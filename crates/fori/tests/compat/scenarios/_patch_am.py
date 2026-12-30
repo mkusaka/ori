@@ -675,7 +675,13 @@ def patch_outputs(repo, client):
         code, out, err = repo.call(client, ['format-patch', '--cover-letter', '--output=saved-series', '-2', option])
         assert code == 128 and not out and error in err, (option, code, err)
         assert repo.state(raw=True) == before, option
-    for option in ('-Mbad', '--find-copies=50%junk', '-B2/3/4', '-l2147483648', '--diff-filter=Z',
+    for args in (('-G[',), ('-S[', '--pickaxe-regex'), ('-Gnew', '-Sold'), ('--find-object=HEAD', '--pickaxe-all')):
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['format-patch', '--output=saved-series', '--cover-letter', '-2', *args])
+        assert code == 128 and not out and err.startswith(b'fatal: '), (args, code, err)
+        assert repo.state(raw=True) == before, args
+    for option in ('-S', '-G', '--find-object=missing', '--ignore-matching-lines=[',
+                   '-Mbad', '--find-copies=50%junk', '-B2/3/4', '-l2147483648', '--diff-filter=Z',
                    '--output-indicator-new=xx', '--src-prefix'):
         before = repo.state(raw=True)
         code, out, err = repo.call(client, ['format-patch', '--output=saved-series', '-1', option])

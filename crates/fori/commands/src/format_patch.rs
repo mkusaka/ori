@@ -491,24 +491,23 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             {
                 search.push(Cow::Borrowed(v));
             }
-            b"-i"
-            | b"--regexp-ignore-case"
-            | b"--invert-grep"
-            | b"--all-match"
-            | b"--basic-regexp"
-            | b"-E"
-            | b"--extended-regexp"
-            | b"-F"
-            | b"--fixed-strings"
-            | b"-P"
-            | b"--perl-regexp" => {
+            b"-i" | b"--regexp-ignore-case" => {
+                search.push(Cow::Borrowed(arg.as_bytes()));
+                opts.diff.push(arg.clone());
+            }
+            b"--invert-grep" | b"--all-match" | b"--basic-regexp" | b"-E" | b"--extended-regexp" | b"-F"
+            | b"--fixed-strings" | b"-P" | b"--perl-regexp" => {
                 search.push(Cow::Borrowed(arg.as_bytes()));
             }
-            b"--no-all-match" => return Err(Error::invalid("unrecognized argument: --no-all-match")),
+            b"--no-all-match" | b"--no-pickaxe-all" | b"--no-pickaxe-regex" => {
+                return Err(Error::invalid(format!("unrecognized argument: {}", arg.to_string_lossy())));
+            }
             b"--unified" => opts.diff.push("-U".into()),
-            [b'-', b'U', ..] | [b'-', b'I' | b'O', _, ..] => opts.diff.push(arg.clone()),
+            [b'-', b'U', ..] | [b'-', b'I' | b'O' | b'S' | b'G', _, ..] => opts.diff.push(arg.clone()),
             v if v.starts_with(b"--unified=") => opts.diff.push(arg.clone()),
             b"-W"
+            | b"--pickaxe-all"
+            | b"--pickaxe-regex"
             | b"--function-context"
             | b"--no-function-context"
             | b"-a"

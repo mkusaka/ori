@@ -18,6 +18,7 @@ pub(super) struct Render {
     pub external_failed: bool,
     pub check_failed: bool,
     picked: bool,
+    pub(super) suppressed: bool,
     status_hit: bool,
     pub omitted: std::collections::HashSet<usize>,
     pub moves: super::colour::moved::Buffer,
@@ -234,7 +235,7 @@ impl Render {
             file
         };
         if let Some(search) = &opts.pickaxe {
-            let hit = search.matches(&mut self.text, file.old, file.new, unified.diff, unified.force_text)?;
+            let hit = search.matches(&mut self.text, file.old, file.new, unified.force_text)?;
             self.picked |= hit;
             // With --pickaxe-all the search hit and the matching status may be on different paths.
             let mut selected = hit || opts.pickaxe_all;
@@ -331,13 +332,15 @@ impl Render {
             Stat::Text { added: 0, deleted: 0 }
         };
         let unchanged = stat == Stat::Text { added: 0, deleted: 0 } && p.status == b'M' && p.old.mode == p.new.mode;
-        if unchanged && !opts.ignored.is_empty() && p.dirty == *b".." {
+        let suppressed = unchanged && p.dirty == *b".." && (opts.bodies() || !opts.ignored.is_empty());
+        self.suppressed |= suppressed;
+        if suppressed && !opts.ignored.is_empty() {
             return Ok(false);
         }
         if !opts.quiet && opts.names != Names::None {
             file.names(opts, &mut self.raw)?;
         }
-        if unchanged && opts.bodies() && p.dirty == *b".." {
+        if suppressed {
             return Ok(false);
         }
         if !opts.quiet {

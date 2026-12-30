@@ -2094,6 +2094,97 @@ def mail_diff_operands(r):
     yield step('format-patch', '--stdout', '-1', '--stat-count', '--', 'f')
 
 
+def pickaxe_series(r):
+    for i, line in enumerate((b'base', b'Needle', b'Needle there', b'gone')):
+        r.write('a', line + b'\n')
+        r.write('b', f'other {i}\n'.encode())
+        r.write('data', b'\0binary ' + line + b'\n')
+        if i == 2:
+            r.write('fresh', b'new file\n')
+        r.setup('add', '-A')
+        r.setup('commit', '-qm', f'edit {i}')
+
+
+def mail_pickaxe(r):
+    pickaxe_series(r)
+    for flags in (('-SNeedle',), ('-G', 'Needle'), ('-Sabsent',), ('-Gabsent', '--pickaxe-all'),
+                  ('-SNeedle', '-Sother'), ('-Gother', '-GNeedle'), ('-SNeedle', '--reverse'),
+                  ('-SNeedle', '--no-stat'), ('-SNeedle', '--pickaxe-all')):
+        yield step('format-patch', '--stdout', '--cover-letter', '-3', *flags)
+    yield step('format-patch', '-o', 'letters', '--cover-letter', '-3', '-S', 'Needle')
+
+
+def mail_pickaxe_modes(r):
+    pickaxe_series(r)
+    for flags in (('-GNeedle', '--pickaxe-all'), ('-GNeedle', '-a'), ('-Gbinary',), ('-Sbinary',),
+                  ('-Gother', '--diff-filter=A'), ('-Gother', '--pickaxe-all', '--diff-filter=A'),
+                  ('-Gother', '--pickaxe-all', '--diff-filter=A*'), ('-SNeedle', '--diff-filter=M*')):
+        yield step('format-patch', '--stdout', '-1', 'HEAD^', '--interdiff=HEAD', *flags)
+
+
+def mail_pickaxe_fold(r):
+    pickaxe_series(r)
+    for flags in (('-Snee', '-i'), ('--regexp-ignore-case', '-Gnee'), ('-Snee', '-i', '--grep=EDIT'),
+                  ('-Gnee', '-i', '--grep=EDIT 2'), ('-S^needle', '-i', '--pickaxe-regex'),
+                  ('-G^Needle', '--skip=1'), ('-SN.*e', '--pickaxe-regex')):
+        yield step('format-patch', '--stdout', '--cover-letter', '-3', *flags)
+
+
+def mail_pickaxe_operands(r):
+    pickaxe_series(r)
+    r.write('peer', b'keep\n')
+    for flag in ('-S', '-G', '--find-object'):
+        yield step('format-patch', '--stdout', '-1', flag, '--output=peer')
+        yield step('format-patch', '--stdout', '-1', flag)
+    for flag in ('-S', '-G'):
+        yield step('format-patch', '--stdout', '-1', flag, '')
+        yield step('diff-tree', '-r', '--name-status', 'HEAD', flag, '--stdin')
+    yield step('format-patch', '--stdout', '-1', '--find-object=missing')
+
+
+def mail_pickaxe_conflicts(r):
+    pickaxe_series(r)
+    for flags in (('-Gother', '--pickaxe-regex'), ('-Snew', '-Gold'), ('-Gold', '-Snew'),
+                  ('--find-object=HEAD:a', '-Gother'), ('-Snew', '--find-object=HEAD:a'),
+                  ('--pickaxe-all', '--find-object=HEAD:a')):
+        yield step('format-patch', '--stdout', '-1', *flags)
+        yield step('diff', 'HEAD^', 'HEAD', *flags)
+    for flag in ('--no-pickaxe-all', '--no-pickaxe-regex'):
+        yield step('format-patch', '--stdout', '-1', flag)
+
+
+def mail_objects(r):
+    pickaxe_series(r)
+    for flags in (('--find-object=HEAD:a',), ('--find-object', 'HEAD:b'), ('--find-object=HEAD',),
+                  ('--find-object=HEAD:a', '--find-object=HEAD:a'), ('--find-object=HEAD~1:fresh',),
+                  ('--find-object=HEAD:a', '--find-object=HEAD:b')):
+        yield step('format-patch', '--stdout', '--cover-letter', '-3', *flags)
+    yield step('format-patch', '--stdout', '-1', 'HEAD^', '--interdiff=HEAD', '--find-object=HEAD~2:a')
+
+
+def diff_objects(r):
+    pickaxe_series(r)
+    for flags in (('--find-object=HEAD:a', '--find-object=HEAD^:b'), ('--find-object', 'HEAD:b', '--find-object', 'HEAD:a'),
+                  ('--find-object=HEAD:a', '--find-object=HEAD:b', '--diff-filter=M*'),
+                  ('--find-object=HEAD',), ('--find-object=missing',), ('--find-object=HEAD:none',)):
+        yield step('diff', 'HEAD^', 'HEAD', *flags)
+        yield step('diff-tree', '-r', '--name-status', 'HEAD', *flags)
+
+
+def diff_pickaxe_lines(r):
+    for text in (b'old', b'new'):
+        r.write('a', b'before\n' + text + b'\nafter\n')
+        r.setup('add', 'a')
+        r.setup('commit', '-qm', text.decode())
+    for flags in (('-S^new$', '--pickaxe-regex'), ('-S^old', '--pickaxe-regex'), ('-Snew$', '--pickaxe-regex'),
+                  ('-Sbefore\nnew',), ('-Gnew', '-Iold', '-Inew'), ('-G[',), ('-S[', '--pickaxe-regex')):
+        yield step('diff', 'HEAD^', 'HEAD', *flags)
+        yield step('format-patch', '--stdout', '-1', *flags)
+    for flag in ('-Gnew', '-Gabsent'):
+        yield step('diff-tree', '-r', '-p', 'HEAD', flag, '-Iold', '-Inew')
+        yield step('diff', '--stat', '-p', 'HEAD^', 'HEAD', flag, '-Iold', '-Inew')
+
+
 def detection_series(r):
     r.write('source', b'stay\n' * 12)
     r.write('old', b'one\ntwo\nthree\nfour\nedit 0\n')
@@ -4499,6 +4590,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-stat-default': mail_stat_default,
          'patches.mail-diff-errors': mail_diff_errors,
          'patches.mail-diff-operands': mail_diff_operands,
+         'patches.mail-pickaxe': mail_pickaxe,
+         'patches.mail-pickaxe-modes': mail_pickaxe_modes,
+         'patches.mail-pickaxe-fold': mail_pickaxe_fold,
+         'patches.mail-pickaxe-operands': mail_pickaxe_operands,
+         'patches.mail-pickaxe-conflicts': mail_pickaxe_conflicts,
+         'patches.mail-objects': mail_objects,
+         'patches.diff-objects': diff_objects,
+         'patches.diff-pickaxe-lines': diff_pickaxe_lines,
          'patches.mail-detection': mail_detection,
          'patches.mail-copy-modes': mail_copy_modes,
          'patches.mail-scores': mail_scores,

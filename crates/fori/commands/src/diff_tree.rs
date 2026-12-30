@@ -61,6 +61,10 @@ enum Command {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    options::arguments(args, false).and_then(|args| tree(ctx, &args)).or_else(option_error)
+}
+
+fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let flags = args.iter().take_while(|s| s.as_bytes() != b"--");
     if flags.clone().any(|s| s == "--stdin") {
         return stream::run(ctx, args);
@@ -259,6 +263,9 @@ pub(crate) fn option_error(error: Error) -> Result<ExitStatus> {
         "color-moved-ws: ",
         "color moved setting must ",
         "invalid regex given to -I:",
+        "-S requires a non-empty argument",
+        "-G requires a non-empty argument",
+        "unable to resolve '",
         "--unified expects ",
         "stat-",
         "invalid --stat value:",
@@ -480,13 +487,16 @@ impl Options {
         after: Option<Id<H>>,
         mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
     ) -> Result<()> {
-        if !self.show_trees && self.find_object.is_none() {
+        if !self.show_trees && self.find_objects.is_empty() {
             return tree_to_tree_with_limit(store, before, after, self.max_depth, emit);
         }
         fori_diff::tree_to_tree_with_directories(store, before, after, self.max_depth, |c| {
             if c.before.or(c.after).is_some_and(|i| i.mode == fori_diff::DIRECTORY) {
-                if let Some(object) = &self.find_object
-                    && ![c.before, c.after].into_iter().flatten().any(|item| item.id.as_bytes() == object)
+                if !self.find_objects.is_empty()
+                    && ![c.before, c.after]
+                        .into_iter()
+                        .flatten()
+                        .any(|item| self.find_objects.contains(item.id.as_bytes()))
                 {
                     return Ok(());
                 }
@@ -630,10 +640,10 @@ impl<H: HashKind> Output<'_, H> {
         if !opts.quiet_rename_limit {
             warn_limit("diff.renameLimit", needed);
         }
-        if let Some(object) = &opts.find_object {
-            self.queue
-                .pairs
-                .retain(|p| [p.old, p.new].iter().any(|item| item.mode != 0 && item.id.as_bytes() == object));
+        if !opts.find_objects.is_empty() {
+            self.queue.pairs.retain(|p| {
+                [p.old, p.new].iter().any(|item| item.mode != 0 && opts.find_objects.contains(item.id.as_bytes()))
+            });
         }
         // A delete/add pair can become a rename, and an unchanged source a copy.
         // Only final pair statuses participate in --diff-filter.
@@ -684,7 +694,9 @@ impl<H: HashKind> Output<'_, H> {
             return Ok(());
         }
         self.render.finish_patch(opts);
-        if (changed || opts.pickaxe.is_none())
+        // A selected pair still introduces a heading and stat separator when -I hides every hunk.
+        let suppressed = std::mem::take(&mut self.render.suppressed);
+        if (changed || suppressed || opts.pickaxe.is_none() && opts.find_objects.is_empty())
             && let Some(id) = self.header.take()
         {
             self.out
@@ -713,7 +725,9 @@ impl<H: HashKind> Output<'_, H> {
                     crate::merge::stat::summary(&self.queue, &mut self.render.raw, quote)?;
                 }
             }
-            if !self.render.raw.is_empty() && !self.render.patch.is_empty() {
+            if !self.render.raw.is_empty() && !self.render.patch.is_empty()
+                || suppressed && opts.stat && opts.patch && self.render.patch.is_empty()
+            {
                 self.render.raw.push(opts.term());
             }
             if opts.record_prefix {
@@ -1207,7 +1221,7 @@ impl LogDiff {
         if self.opts.abbrev.is_some() { self.opts.width() } else { inherited }
     }
     pub(crate) fn find_object<H: HashKind>(&mut self, id: Id<H>) {
-        self.opts.find_object = Some(id.as_bytes().to_vec());
+        self.opts.find_objects.insert(id.as_bytes().to_vec());
     }
 
     pub(crate) fn has_stats(&self) -> bool {
@@ -1456,7 +1470,7 @@ impl LogDiff {
                 patch: false,
                 names: Names::None,
                 pickaxe: None,
-                find_object: None,
+                find_objects: Default::default(),
                 ignored: self.opts.ignored.clone(),
                 order: self.opts.order.clone(),
                 rotate: self.opts.rotate.clone(),
@@ -1510,8 +1524,11 @@ impl LogDiff {
                         )?));
                     }
                 }
-                if let Some(id) = &self.opts.find_object
-                    && !items.iter().chain([&pair.new]).any(|item| item.mode != 0 && item.id.as_bytes() == id)
+                if !self.opts.find_objects.is_empty()
+                    && !items
+                        .iter()
+                        .chain([&pair.new])
+                        .any(|item| item.mode != 0 && self.opts.find_objects.contains(item.id.as_bytes()))
                 {
                     continue;
                 }

@@ -90,7 +90,7 @@ impl<H: HashKind> Output<'_, H> {
         for p in &self.queue.pairs {
             missing.remove(queue::name(paths, p.from.clone().unwrap_or_else(|| p.path.clone()))?);
         }
-        if self.opts.statuses.matches(b'U') && self.opts.pickaxe.is_none() && self.opts.find_object.is_none() {
+        if self.opts.statuses.matches(b'U') && self.opts.pickaxe.is_none() && self.opts.find_objects.is_empty() {
             for path in missing {
                 self.queue.add(Change { path, before: None, after: None, unmerged: true }, false);
             }

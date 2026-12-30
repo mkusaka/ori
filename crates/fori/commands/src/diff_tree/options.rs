@@ -194,7 +194,7 @@ pub(super) struct Options {
     pub dirstat: Option<super::dirstat::Settings>,
     pub pickaxe: Option<super::pickaxe::Search>,
     pub pickaxe_all: bool,
-    pub find_object: Option<Vec<u8>>,
+    pub find_objects: std::collections::HashSet<Vec<u8>>,
     pub words: Option<Box<super::words::Words>>,
     pub drivers: Option<Box<super::drivers::Drivers>>,
     pub whitespace: Option<Box<super::colour::Rules>>,
@@ -627,19 +627,25 @@ impl Options {
                     options.show_trees = true;
                     options.recursive = true;
                 }
-                _ if matches!(command, Command::Tree | Command::Diff)
+                _ if matches!(command, Command::Tree | Command::Diff | Command::Log)
                     && let Some(value) = arg.strip_prefix(b"--find-object=") =>
                 {
                     let ctx = ctx.ok_or_else(|| Error::unsupported("object search without repository"))?;
                     options.recursive = true;
-                    options.find_object = Some(match ctx.repo.layout.format {
-                        fori_core::Format::Sha1 => {
-                            crate::revision::resolve::<fori_core::Sha1>(ctx, value)?.id.as_bytes().to_vec()
+                    let id =
+                        match ctx.repo.layout.format {
+                            fori_core::Format::Sha1 => crate::revision::resolve::<fori_core::Sha1>(ctx, value)
+                                .map(|r| r.id.as_bytes().to_vec()),
+                            fori_core::Format::Sha256 => crate::revision::resolve::<fori_core::Sha256>(ctx, value)
+                                .map(|r| r.id.as_bytes().to_vec()),
                         }
-                        fori_core::Format::Sha256 => {
-                            crate::revision::resolve::<fori_core::Sha256>(ctx, value)?.id.as_bytes().to_vec()
-                        }
-                    });
+                        .map_err(|err| match err.reason() {
+                            fori_core::Reason::Invalid(_) => {
+                                Error::invalid(format!("unable to resolve '{}'", String::from_utf8_lossy(value)))
+                            }
+                            _ => err,
+                        })?;
+                    options.find_objects.insert(id);
                 }
                 b"--combined-all-paths" if command == Command::Tree => options.combined_paths = true,
                 b"-c" | b"--cc" if matches!(command, Command::Tree | Command::Diff | Command::Files) => {
@@ -1001,7 +1007,7 @@ impl Options {
             }
         }
         words.compile(ctx, config, &mut options)?;
-        options.pickaxe = search.compile()?;
+        options.pickaxe = search.compile(!options.find_objects.is_empty(), options.pickaxe_all)?;
         options.pickaxe_all &= options.pickaxe.is_some();
         let no_output = suppressed
             && !options.patch
@@ -1076,7 +1082,7 @@ impl Options {
             options.order = (!order.is_empty()).then_some(order);
         }
         if options.show_trees
-            && options.find_object.is_none()
+            && options.find_objects.is_empty()
             && (options.patch
                 || options.summary()
                 || options.detection != Detection::Off
@@ -1089,9 +1095,7 @@ impl Options {
         {
             return Err(Error::unsupported("combined paths require one merge and no copy detection"));
         }
-        if options.remerge && (options.separate || options.combined_tree)
-            || options.find_object.is_some() && (options.pickaxe.is_some() || options.pickaxe_all)
-        {
+        if options.remerge && (options.separate || options.combined_tree) {
             return Err(Error::invalid("incompatible diff options"));
         }
         options.recursive |= options.patch || options.summary();
