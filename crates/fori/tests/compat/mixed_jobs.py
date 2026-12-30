@@ -75,21 +75,22 @@ SEQUENCE_COST = {
     'sha1-files': {'detach': 32, 'cherry-pick': 42, 'revert': 44, 'rebase': 67, 'apply': 77, 'am': 57},
 }
 
-# Balance both Linux pools. Each shard has two pairs that stopped before
-# continue in mixed-sequence-4, so their return does not overload one job.
+# Run the four detach guards in the first wave. Spread the other repeated
+# failures (apply and rebase) across the first two slots, keeping two pairs
+# with missing continue phases in mixed-sequence-4 on each machine.
 SEQUENCE_GROUPS = (
-    (('sha1-reftable', 'rebase'), ('sha256-reftable', 'detach'),
-     ('sha1-files', 'am'), ('sha256-files', 'detach')),
-    (('sha256-reftable', 'rebase'), ('sha1-files', 'rebase'),
-     ('sha1-files', 'revert'), ('sha1-files', 'detach')),
-    (('sha256-reftable', 'apply'), ('sha256-reftable', 'cherry-pick'),
-     ('sha1-reftable', 'detach'), ('sha1-files', 'cherry-pick')),
-    (('sha1-reftable', 'apply'), ('sha256-files', 'rebase'),
-     ('sha256-files', 'cherry-pick'), ('sha256-files', 'revert')),
-    (('sha1-reftable', 'revert'), ('sha256-reftable', 'revert'),
-     ('sha1-reftable', 'am'), ('sha256-files', 'am')),
-    (('sha256-files', 'apply'), ('sha1-files', 'apply'),
-     ('sha1-reftable', 'cherry-pick'), ('sha256-reftable', 'am')),
+    (('sha1-files', 'detach'), ('sha1-reftable', 'rebase'),
+     ('sha1-files', 'revert'), ('sha1-files', 'am')),
+    (('sha256-files', 'detach'), ('sha256-reftable', 'rebase'),
+     ('sha256-files', 'cherry-pick'), ('sha1-reftable', 'revert')),
+    (('sha1-files', 'rebase'), ('sha256-reftable', 'apply'),
+     ('sha256-files', 'revert'), ('sha256-files', 'am')),
+    (('sha256-reftable', 'detach'), ('sha1-reftable', 'apply'),
+     ('sha1-files', 'cherry-pick'), ('sha256-reftable', 'cherry-pick')),
+    (('sha256-files', 'apply'), ('sha256-files', 'rebase'),
+     ('sha256-reftable', 'revert'), ('sha1-reftable', 'cherry-pick')),
+    (('sha1-reftable', 'detach'), ('sha1-files', 'apply'),
+     ('sha1-reftable', 'am'), ('sha256-reftable', 'am')),
 )
 
 

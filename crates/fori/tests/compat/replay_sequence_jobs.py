@@ -28,8 +28,11 @@ def trial_times(job, start, end):
                        for key in ('started_at', 'completed_at'))
     if not start <= restore <= cursor < end:
         raise ValueError('restore outside job')
-    failed = 0
+    failed = set()
     costs = {}
+    slots = []
+    durations = {}
+    elapsed = 0
     for gf, fg in zip(trials[::2], trials[1::2]):
         kind, case, _ = gf['name'].split(' ')
         if kind not in KINDS or case not in CASES or (kind, case) in costs:
@@ -43,12 +46,46 @@ def trial_times(job, start, end):
             if not cursor <= lo < hi <= end:
                 raise ValueError(f"{job['id']}: invalid interval {step['name']}")
             cursor = hi
-            costs[kind, case] += int((hi - lo).total_seconds())
-            failed += step['conclusion'] == 'failure'
+            key = kind, case, producer
+            seconds = int((hi - lo).total_seconds())
+            durations[key] = seconds
+            costs[kind, case] += seconds
+            # Keep checkout, restore and inter-step gaps with the runner slot.
+            slots.append(int((lo - start).total_seconds()) - elapsed)
+            elapsed += seconds
+            if step['conclusion'] == 'failure':
+                failed.add(key)
     if bool(failed) != (job['conclusion'] == 'failure') or any(
             s['conclusion'] not in ('success', 'skipped') for s in other):
         raise ValueError(f"{job['id']}: unexplained job or setup failure")
-    return costs, failed
+    return costs, failed, durations, slots
+
+
+def milestones(groups, slots, durations, failed):
+    finishes = {}
+    for group, offsets in zip(groups, slots, strict=True):
+        trials = [(*pair, direction) for pair in group for direction in ('GF', 'FG')]
+        elapsed = 0
+        for key, offset in zip(trials, offsets, strict=True):
+            elapsed += durations[key]
+            finishes[key] = offset + elapsed
+    if finishes.keys() != durations.keys():
+        raise ValueError('timeline does not cover the measured trials')
+    return {
+        'failed': sorted(finishes[key] for key in failed),
+        **{case: sorted(end for (_, name, _), end in finishes.items() if name == case)
+           for case in CASES},
+    }
+
+
+def feedback(observed, candidate, slots, durations, failed):
+    # These are step finishes, not evidence that a guard or recovery succeeded.
+    for label, groups in [('observed', observed), ('model', candidate)]:
+        for name, times in milestones(groups, slots, durations, failed).items():
+            if not times:
+                continue
+            print(f'{label} {name} steps={len(times)} first={times[0]}s '
+                  f'half={times[(len(times) - 1) // 2]}s last={times[-1]}s')
 
 
 def workload(directory, costs, owners):
@@ -91,7 +128,11 @@ def replay(directory, head, *, with_workload=False):
         raise ValueError('need plan, tools and six distinct sequence jobs')
     origin = datetime.strptime(jobs['plan']['created_at'], '%Y-%m-%dT%H:%M:%SZ')
     ready = origin
-    machine = failures = 0
+    machine = 0
+    failures = set()
+    durations = {}
+    observed = []
+    slots = []
     costs = {}
     owners = {}
     offsets = []
@@ -112,20 +153,25 @@ def replay(directory, head, *, with_workload=False):
             continue
         if not job['labels'] or job['labels'] != jobs['sequence-tools']['labels']:
             raise ValueError('mixed runner labels')
-        pairs, failed = trial_times(job, start, end)
+        pairs, failed, times, gaps = trial_times(job, start, end)
         if costs.keys() & pairs.keys():
             raise ValueError('duplicate pair across shards')
         costs.update(pairs)
         owners.update(dict.fromkeys(pairs, job['id']))
-        failures += failed
+        failures.update(failed)
+        durations.update(times)
+        observed.append(list(pairs))
+        slots.append([int((start - origin).total_seconds()) + gap for gap in gaps])
         load = sum(pairs.values())
         loads.append(load)
         offsets.append(int((end - origin).total_seconds()) - load)
         print(f"{name} job={job['id']} wait={int((start - created).total_seconds())}s "
-              f'run={duration}s trials={load}s failed={failed}/8')
+              f'run={duration}s trials={load}s failed={len(failed)}/8')
     if set(costs) != {(kind, case) for kind in KINDS for case in CASES}:
         raise ValueError('incomplete trial inventory')
     plan = sequence_jobs(KINDS)
+    if [row['shard'] for row in plan] != list(range(len(names))):
+        raise ValueError('candidate shard numbers do not match timing slots')
     pairs = [[(p['kind'], p['case']) for p in row['pairs']] for row in plan]
     if (len(pairs) != len(names) or any(len(group) != 4 for group in pairs)
             or {pair for group in pairs for pair in group} != costs.keys()):
@@ -134,10 +180,11 @@ def replay(directory, head, *, with_workload=False):
         workload(directory, costs, owners)
     candidate = [sum(costs[pair] for pair in group) for group in pairs]
     print(f'run={directory.name} head={head} starts={len(active)} minutes={machine / 60:.2f} '
-          f'failed-steps={failures}/48')
-    for label, durations in [('observed', loads), ('model', candidate)]:
-        span = max(offset + load for offset, load in zip(offsets, durations))
-        print(f'{label} trial-seconds={durations} max/min={max(durations)/min(durations):.2f} span={span}s')
+          f'failed-steps={len(failures)}/48')
+    for label, totals in [('observed', loads), ('model', candidate)]:
+        span = max(offset + load for offset, load in zip(offsets, totals))
+        print(f'{label} trial-seconds={totals} max/min={max(totals)/min(totals):.2f} span={span}s')
+    feedback(observed, pairs, slots, durations, failures)
     for kind in KINDS:
         print(kind, {case: costs[kind, case] for case in CASES})
     return int(bool(failures))
