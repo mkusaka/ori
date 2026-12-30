@@ -22,7 +22,7 @@ pub(super) struct Session<'a, H: HashKind> {
     pub saved: Option<Id<H>>,
 }
 
-fn envelope<H: HashKind>(mail: &[u8]) -> Result<Id<H>> {
+pub(super) fn envelope<H: HashKind>(mail: &[u8]) -> Result<Id<H>> {
     let name = mail
         .strip_prefix(b"From ")
         .and_then(|s| s.split(|b| *b == b' ').next())

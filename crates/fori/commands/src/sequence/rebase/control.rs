@@ -187,12 +187,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     let moved = destination.as_ref().is_some_and(|dest| dest.name != branch || dest.id != Some(original));
     if moved
         && command == b"--abort"
-        && !apply
         && saved.is_none()
         && head.name == b"HEAD"
         && let Some(tip) = head.id
         && destination.as_ref().is_some_and(|dest| dest.name == branch && dest.id == Some(tip))
-        && super::rollback::published(ctx, &objects, &*refs, branch, original, onto, tip)?
+        && super::rollback::published(ctx, &objects, &*refs, &dir, branch, (original, onto), tip)?
     {
         return Ok(ExitStatus::Success);
     }

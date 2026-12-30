@@ -203,6 +203,7 @@ def check_retry(base, trace, kind):
     check_apply_receipts(base/'apply', kind)
     check_apply_publication(base/'published', trace, kind)
     check_branch_publication(base/'branch-published', trace, kind)
+    check_branch_publication(base/'mail-published', trace, kind, 'apply')
     check_late_apply_head(base/'late-apply', kind)
     check_replay_messages(base/'messages', kind)
     check_late_message_lock(base/'late-message', kind)
@@ -992,18 +993,26 @@ def check_checkout_hook(base, kind):
     r.setup('fsck', '--strict')
 
 
-def check_branch_publication(base, trace, kind):
+def check_branch_publication(base, trace, kind, backend='rebase'):
     r = Repo(base/'seed', TOOLS[0], kind)
-    args, data = series(r, 'rebase')
+    args, data = series(r, backend)
     original = r.setup('rev-parse', 'topic').strip()
     assert r.call(TOOLS[1], args, data)[0] == 1
+    conflict = r.setup('rev-parse', 'AUTO_MERGE').strip()
+    apply = backend == 'apply'
+    directory = '.git/rebase-apply' if apply else '.git/rebase-merge'
     r.write('file', b'resolved\n')
     r.setup('add', 'file')
     args = ['rebase', '--continue']
     clean, _, events = run(base/'clean', trace, r, TOOLS[1], args, b'')
     # Interrupt the final HEAD transaction, after the branch reflog landed.
     path = '.git/logs/HEAD' if kind.endswith('-files') else '.git/reftable/tmp'
-    n = next(n for n, p in reversed(events) if p == path)
+    if apply and kind.endswith('-reftable'):
+        # The first table after am_next moves topic. Interrupt its compaction.
+        last = max(n for n, p in events if p == '.git/rebase-apply/next.lock')
+        n = [n for n, p in events if n > last and p == path][1]
+    else:
+        n = next(n for n, p in reversed(events) if p == path)
     root, code, _ = run(base/'cut', trace, r, TOOLS[1], args, b'', (n, path, 'error'))
     assert code == 128, (events, code)
 
@@ -1013,7 +1022,11 @@ def check_branch_publication(base, trace, kind):
     tip = git(clean, 'rev-parse', 'topic')
     assert tip != original and git(root, 'rev-parse', 'topic', 'HEAD') == tip + b'\n' + tip
     assert git(root, 'rev-parse', '--abbrev-ref', 'HEAD') == b'HEAD'
-    assert git(root, 'rev-parse', 'AUTO_MERGE') == git(root, 'rev-parse', 'HEAD^{tree}')
+    auto = git(root, 'rev-parse', 'AUTO_MERGE')
+    assert auto == (conflict if apply else git(root, 'rev-parse', 'HEAD^{tree}'))
+    if apply:
+        assert auto != git(root, 'rev-parse', 'HEAD^{tree}')
+        assert (root/'.git/MERGE_LABELS').read_bytes() == b'constructed fake ancestor\nHEAD\nsecond\n'
     for i, tool in enumerate(TOOLS):
         dest = base/str(i)
         code, state, err = recover(dest, root, r, 'rebase', 'abort', tool)
@@ -1021,7 +1034,8 @@ def check_branch_publication(base, trace, kind):
         repo = dest/'repo'
         assert git(repo, 'symbolic-ref', 'HEAD') == b'refs/heads/topic'
         assert git(repo, 'rev-parse', 'topic', 'topic@{1}') == original + b'\n' + tip
-        assert not (repo/'.git/rebase-merge').exists() and not git(repo, 'status', '--porcelain')
+        assert not (repo/directory).exists() and not git(repo, 'status', '--porcelain')
+        assert not (repo/'.git/MERGE_LABELS').exists() and b'AUTO_MERGE' not in state['references']
         git(repo, 'fsck', '--strict')
         if not i:
             expected = state
@@ -1036,16 +1050,25 @@ def check_branch_publication(base, trace, kind):
 
     refused('continue')
     refused('skip')
-    journal = root/'.git/rebase-merge'
-    for name, edit in [('end', b'4\n'), ('msgnum', b'2\n'), ('git-rebase-todo', b'break\n'),
-                       ('rewritten-list', b''), ('done', b''), ('git-rebase-todo.backup', b'')]:
+    journal = root/directory
+    if apply:
+        changes = [('last', b'4\n'), ('next', b'3\n'), ('abort-safety', original+b'\n'),
+                   ('rewritten', (journal/'rewritten').read_bytes().splitlines(True)[0]),
+                   ('0002', (journal/'0001').read_bytes()), ('patch-merge-index', b'invalid'),
+                   ('patch', b'diff --git a/other b/other\n'), ('0003', (journal/'0003').read_bytes().splitlines(True)[0]),
+                   ('../MERGE_LABELS', b'constructed fake ancestor\nHEAD\nthird\n'),
+                   ('../MERGE_LABELS', b'peer\n')]
+    else:
+        changes = [('end', b'4\n'), ('msgnum', b'2\n'), ('git-rebase-todo', b'break\n'),
+                   ('rewritten-list', b''), ('done', b''), ('git-rebase-todo.backup', b'')]
+    for name, edit in changes:
         path = journal/name
         prior = path.read_bytes()
         assert prior != edit
         path.write_bytes(edit)
         refused()
         path.write_bytes(prior)
-    for path in [journal/'draft', root/'.git/index.lock', root/'.git/hooks/reference-transaction']:
+    for path in [journal/'draft', root/'.git/index.lock', root/'.git/MERGE_LABELS.lock', root/'.git/hooks/reference-transaction']:
         path.write_bytes(b'#!/bin/sh\nexit 0\n')
         path.chmod(0o755)
         refused()
@@ -1057,7 +1080,10 @@ def check_branch_publication(base, trace, kind):
     git(root, 'restore', '--staged', '--worktree', 'file')
     git(root, 'update-ref', 'AUTO_MERGE', 'HEAD~1^{tree}')
     refused()
-    git(root, 'update-ref', 'AUTO_MERGE', 'HEAD^{tree}')
+    if apply:
+        git(root, 'update-ref', 'AUTO_MERGE', 'HEAD^{tree}')
+        refused()
+    git(root, 'update-ref', 'AUTO_MERGE', auto.decode())
     # Even the same final ID is not a publication receipt after a peer round trip.
     git(root, 'update-ref', 'refs/heads/topic', 'main')
     git(root, 'update-ref', 'refs/heads/topic', 'HEAD')
