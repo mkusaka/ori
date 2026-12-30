@@ -243,6 +243,9 @@ jobs:
       - name: Check GC worker PID and log ownership
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_state.py" --kind '${{ matrix.kind }}' --worker
+      - name: Check detached GC recovery when the diagnostic also runs out of space
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_gc_disk.py" --kind '${{ matrix.kind }}'
       - name: Compare GC and independent reflog expiry in both orders
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_expire.py" --kind '${{ matrix.kind }}' --native

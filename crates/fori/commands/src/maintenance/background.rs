@@ -198,11 +198,13 @@ pub(crate) fn finish(
 ) -> Result<ExitStatus> {
     let status = match result {
         Ok(status) => status,
-        Err(err) if log.is_some() => {
-            eprintln!("fatal: {err}");
+        Err(err) => {
+            let Some(lock) = &log else { return Err(err) };
+            // The same full disk can also reject the diagnostic. Never publish a partial line.
+            writeln!(io::stderr().lock(), "fatal: {err}")
+                .map_err(|e| Error::io("write GC diagnostic", lock.path(), e))?;
             ExitStatus::Failure
         }
-        Err(err) => return Err(err),
     };
     // Never retire the old log before a replacement has closed successfully.
     match log {
