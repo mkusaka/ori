@@ -1,7 +1,8 @@
 //! Flat row spans. Only v4 needs a name arena; other names live in DIRC.
 use super::{
-    Entry, Flags, Slot, StatData, Timestamp,
+    Entry, Slot, StatData, Timestamp,
     decode::{bad, take, varint},
+    flags,
 };
 use fori_core::{Error, HashKind, Id, Result};
 use std::ops::Range;
@@ -52,12 +53,7 @@ impl Span {
             gid: u32::from_be_bytes(gid),
             size: u32::from_be_bytes(size),
         };
-        let flags = Flags {
-            assume_valid: self.bits & 0x8000 != 0,
-            skip_worktree: self.extra & 0x4000 != 0,
-            intent_to_add: self.extra & 0x2000 != 0,
-            fsmonitor_valid: valid,
-        };
+        let flags = flags::decode(self.bits, self.extra, valid);
         let id = Id::from_bytes(tail.get(..H::LEN).ok_or_else(bad)?).ok_or_else(bad)?;
         Ok(Entry { path, stat, flags, stage: self.stage(), mode: u32::from_be_bytes(mode), id })
     }
@@ -190,11 +186,11 @@ impl Layout {
             let mtime = Timestamp { sec: u32::from_be_bytes(*sec), nsec: u32::from_be_bytes(*nsec) };
             let mode = u32::from_be_bytes(*mode);
             layout.has_null |= fields.get(40..40 + H::LEN).ok_or_else(bad)?.iter().all(|&b| b == 0);
-            let Some(flags) = fields.last_chunk() else { return Err(bad()) };
-            let bits = u16::from_be_bytes(*flags);
-            let extra = if bits & 0x4000 != 0 {
+            let Some(raw) = fields.last_chunk() else { return Err(bad()) };
+            let bits = u16::from_be_bytes(*raw);
+            let extra = if flags::extended(bits) {
                 let extra = u16::from_be_bytes(take(data, 2)?.try_into().map_err(|_| bad())?);
-                if extra & !0x6000 != 0 {
+                if !flags::supported(extra) {
                     return Err(Error::unsupported("index entry flags"));
                 }
                 layout.extended.push(i);
@@ -202,7 +198,7 @@ impl Layout {
             } else {
                 0
             };
-            let expected = usize::from(bits & 4095);
+            let expected = flags::expected(bits);
             let (name, len, names) = if version == 4 {
                 let (name, len) = compressed(data, &mut layout.names, previous.map_or(0, |p| p.len as usize), limit)?;
                 if len.min(4095) != expected {

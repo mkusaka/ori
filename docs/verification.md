@@ -1122,6 +1122,27 @@ Path comparison and the removed bit are caller inputs. The proof does not
 establish that the surrounding loop supplies every row exactly once, that
 matched entries have identical metadata, or that the emitted bytes are valid.
 
+### F41 — index entry flag words
+
+`compat/verify/fori_flags.rs` imports `crates/fori/index/src/flags.rs` and
+F26's `layout/validate.rs`. `encode::entry_at` uses `Flags::encode` for the
+primary word and optional extension. For stages 0–3 the low twelve bits are
+the path length capped at 4095. Stage, assume-valid and the extension marker
+occupy distinct bits. Only skip-worktree and intent-to-add set the extra word;
+monitor validity is not serialized there.
+
+`Layout::read` uses `extended`, `supported` and `expected`. Only the four
+combinations of the two supported extra bits are admitted. `Span::entry`
+uses `decode` with the separately supplied monitor state. The harness proves
+round trips for arbitrary lengths, stages and flags in this domain. Starting
+from supported words, re-encoding preserves every bit except that a redundant
+extension marker with a zero extra word is cleared. An absent extension is
+represented by zero in memory.
+
+The caller supplies the stage, path length, byte order and monitor evidence.
+The proof covers the words, not the surrounding byte writes, version choice,
+path encoding, or whether the entry is semantically valid for a given mode.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
