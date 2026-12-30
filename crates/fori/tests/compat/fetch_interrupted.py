@@ -186,6 +186,46 @@ def locked_submodule_head(base, cli, trace):
         print('locked submodule HEAD gate', case, result, 'peer retained', flush=True)
 
 
+def competing_upstream(base, cli, trace, table):
+    r = overlap.Repo(base, cli, trace, table)
+    r.git('branch side')
+    r.git('remote add origin .')
+    r.git('config branch.autoSetupRebase always')
+    peer = base/'update'
+    peer.write_text('#!/bin/sh\ntouch ../called\nexit 1\n')
+    peer.chmod(0o755)
+    original = (r.dot/'config').read_bytes()
+    (r.dot/'FETCH_HEAD').write_bytes(b'original\n')
+    for address in ('https://example.invalid/repo?view', 'ssh://user@example.invalid/repo', 'ext::example'):
+        result = r.run('-c url...insteadOf='+address+' fetch --set-upstream --upload-pack=../update '+address+' main', exe=cli)
+        assert result.returncode == 128 and b'sensitive remote address' in result.stderr, result
+        assert address.encode() not in result.stderr and not (base/'called').exists()
+        assert (r.dot/'config').read_bytes() == original and (r.dot/'FETCH_HEAD').read_bytes() == b'original\n'
+    for command in ('config branch.main.merge refs/heads/side', 'config branch.main.remote peer',
+                    'config branch.main.rebase false', 'config branch.autoSetupRebase never',
+                    'symbolic-ref HEAD refs/heads/side', 'config unrelated.key retained'):
+        peer.write_text('#!/bin/sh\nset -e\ngit '+command+'\ncp .git/config ../accepted\nexec git-upload-pack "$@"\n')
+        result = r.run('fetch --set-upstream --upload-pack=../update origin main', exe=cli)
+        assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
+        assert r.git('rev-parse origin/main') == r.git('rev-parse FETCH_HEAD') == r.b.encode()
+        if command.startswith('config unrelated'):
+            assert result.returncode == 0 and r.git('config unrelated.key') == b'retained', result
+        else:
+            assert result.returncode == 128 and b'changed before' in result.stderr, result
+            assert (r.dot/'config').read_bytes() == (base/'accepted').read_bytes()
+            if command.startswith('symbolic-ref'):
+                assert r.git('symbolic-ref HEAD') == b'refs/heads/side'
+                r.git('symbolic-ref HEAD refs/heads/main')
+            assert r.run('fetch --set-upstream origin main', exe=cli).returncode == 0
+        assert r.git('config branch.main.remote') == b'origin'
+        assert r.git('config --get-all branch.main.merge') == b'refs/heads/main'
+        if not command.endswith('never'):
+            assert r.git('config branch.main.rebase') == b'true'
+        r.git('fsck --full --strict')
+        (r.dot/'config').write_bytes(original)
+        print('reftable' if table else 'files', command, result.returncode, 'peer retained, upstream PASS', flush=True)
+
+
 def competing_tracking(base, cli, trace, table, peer):
     r = overlap.Repo(base, cli, trace, table)
     r.env['GIT_CONFIG_VALUE_0'] = 'true'  # maintenance.auto
@@ -357,6 +397,7 @@ def check(base, cli):
     locked_submodule_head(base/'locked-child', cli, trace)
     for table in (False, True):
         competing_head(base/('head'+str(table)), cli, trace, table)
+        competing_upstream(base/('upstream'+str(table)), cli, trace, table)
         protected_prune(base/('protected'+str(table)), cli, trace, table)
         for peer in ('fetch', 'push'):
             competing_tracking(base/(peer+str(table)), cli, trace, table, peer)

@@ -213,7 +213,8 @@ impl Options {
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     ctx.root()?;
     // git_pull_config validates every declaration, even if superseded or overridden by CLI.
-    for (_, key, value) in ctx.repo.config.entries() {
+    for (source, key, value) in ctx.repo.config.entries() {
+        crate::transfer::config::check_branch_default(source, key, value)?;
         if matches!(key, b"rebase.autostash" | b"pull.autostash" | b"submodule.recurse") {
             crate::transfer::config::boolean(key, value)?;
         }
