@@ -818,8 +818,10 @@ fn prepare<'a>(
                     depth: opts.depth.as_ref(),
                     atomic: false,
                 },
-                snapshot: if !helper || opts.revision.is_some() {
+                snapshot: if !helper {
                     None
+                } else if let Some(spec) = opts.revision {
+                    Some(transfer::Snapshot::Revision(spec.source))
                 } else if !opts.single {
                     Some(transfer::Snapshot::All {
                         bare: opts.init.bare,
@@ -1174,7 +1176,11 @@ fn download<'a, H: HashKind>(
     let empty = listing.advertised().next().is_none();
     let short = branch.as_deref().and_then(|n| n.strip_prefix(b"refs/heads/"));
     let selected = single.as_ref().unwrap_or(&listing);
-    let tags = if !opts.single && (!opts.no_tags || opts.branch.is_some()) { Tags::All } else { Tags::None };
+    let tags = if revision.is_none() && !opts.single && (!opts.no_tags || opts.branch.is_some()) {
+        Tags::All
+    } else {
+        Tags::None
+    };
     if opts.mirror
         && opts.branch.is_some()
         && let Some((name, _)) = selected.advertised().find(|(name, _)| name.starts_with(b"refs/tags/"))
@@ -1192,7 +1198,7 @@ fn download<'a, H: HashKind>(
     let private;
     if let Some(transfer::source::Download::Bundle(source)) = &session {
         if !source.helper_refspecs.is_empty() {
-            if selections.len() != 1 {
+            if selections.len() != usize::from(revision.is_none()) {
                 return Err(Error::unsupported("private helper clone with additional mappings"));
             }
             private = source.helper_refspecs.clone();

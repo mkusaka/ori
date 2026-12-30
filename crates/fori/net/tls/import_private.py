@@ -94,6 +94,22 @@ def serve(mode):
             out.flush()
 
 
+def private_peer(root, env, git, other):
+    (root/'hooks').mkdir()
+    hook = root/'hooks/reference-transaction'
+    hook.write_text('''#!/bin/sh
+set -e
+[ "$1" = preparing ] || exit 0
+while read -r old new name; do
+    [ "$name" = refs/private/bridge/heads/main ] || continue
+    "$PEER" -c core.hooksPath=/dev/null update-ref "$name" "$OTHER" </dev/null
+    touch "$HOME/written"
+done
+''')
+    hook.chmod(0o700)
+    env.update(PEER=str(git), OTHER=other.decode())
+
+
 def check(root, client, fmt):
     git = Path(os.environ['FORI_GIT']).resolve()
     env = dict(HOME=str(root), PATH=str(root)+':'+os.environ['PATH'], GIT_CONFIG_NOSYSTEM='1', LC_ALL='C',
@@ -191,8 +207,10 @@ def check(root, client, fmt):
         result, names = invoke(client, 'missing', [flag])
         assert result.returncode == 128 and names == [MAIN, SIDE] and not (root/'copy').exists(), (flag, names)
         assert b'imported refs do not match' in result.stderr, result.stderr[:160]
-    result, names = invoke(client, 'plain', ['--revision=main'])
+    # Named revisions are paired in import_revision.py; a missing name must not fall back to HEAD.
+    result, names = invoke(client, 'plain', ['--revision=missing'])
     assert result.returncode == 128 and not names and not (root/'copy').exists(), names
+    assert b'requested helper revision not found' in result.stderr, result.stderr[:160]
     result, names = invoke(client, 'plain', ['-c', 'remote.origin.fetch=+refs/heads/*:refs/private/custom/*'])
     assert result.returncode == 128 and not (root/'copy').exists() and b'additional mappings' in result.stderr
     setup('init', '-qb', 'start', '--object-format='+fmt, 'reader')
@@ -200,19 +218,7 @@ def check(root, client, fmt):
     assert result.returncode == 128 and not names and not setup('-C', 'reader', 'for-each-ref')
     print(fmt, '21 failed clones and mapped fetch refused without publication or replay', flush=True)
 
-    (root/'hooks').mkdir()
-    hook = root/'hooks/reference-transaction'
-    hook.write_text('''#!/bin/sh
-set -e
-[ "$1" = preparing ] || exit 0
-while read -r old new name; do
-    [ "$name" = refs/private/bridge/heads/main ] || continue
-    "$PEER" -c core.hooksPath=/dev/null update-ref "$name" "$OTHER" </dev/null
-    touch "$HOME/written"
-done
-''')
-    hook.chmod(0o700)
-    env.update(PEER=str(git), OTHER=tips[SIDE].decode())
+    private_peer(root, env, git, tips[SIDE])
     for backend in ('files', 'reftable'):
         (root/'written').unlink(missing_ok=True)
         result, names = invoke(client, 'peer', ['--ref-format='+backend])

@@ -250,7 +250,7 @@ impl Batch {
             Some(r) => Some(r.symref.as_deref().ok_or_else(|| Error::unsupported("remote import HEAD"))?),
             None => None,
         };
-        let single = matches!(selection, Some(Snapshot::Single { .. }));
+        let single = matches!(selection, Some(Snapshot::Single { .. } | Snapshot::Revision(_)));
         if refs.len() > 2 && selection.is_none() {
             return Err(Error::unsupported("selective multi-branch import"));
         }
@@ -260,6 +260,25 @@ impl Batch {
             return Err(Error::invalid("missing helper HEAD target"));
         }
         let selected = match selection {
+            Some(Snapshot::Revision(source)) => {
+                // Import requests name refs, not object IDs. Never reinterpret a full ID as a branch.
+                let exact = match self.format {
+                    Format::Sha1 => Id::<Sha1>::from_hex(source).is_some(),
+                    Format::Sha256 => Id::<Sha256>::from_hex(source).is_some(),
+                };
+                if exact {
+                    return Err(Error::unsupported("helper import by object ID"));
+                }
+                // Revision lookup, unlike -b, prefers tags over branches.
+                let row = crate::revision::REF_RULES
+                    .iter()
+                    .find_map(|&(prefix, suffix)| {
+                        let name = [prefix, source, suffix].concat();
+                        refs.iter().find(|r| r.name == name)
+                    })
+                    .ok_or_else(|| Error::invalid("requested helper revision not found"))?;
+                Some(row.symref.as_ref().unwrap_or(&row.name).clone())
+            }
             Some(Snapshot::Single { name: Some(short), .. }) => {
                 // Like clone's find_remote_branch, prefer a branch even if the tag was listed first.
                 let name = [b"refs/heads/".as_slice(), short].concat();
