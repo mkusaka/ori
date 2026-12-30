@@ -98,6 +98,7 @@ INDEX_STORAGE = "crates/fori/index/src/layout/storage.rs"
 ARENA_ROUNDTRIP = "compat/verify/arena_roundtrip.rs"
 LAYOUT_SCAN = "crates/fori/index/src/layout/scan.rs"
 PLAIN_FIELDS = "compat/verify/fori_fields.rs"
+PLAIN_PROJECTION = "compat/verify/plain_projection.rs"
 V4_FIELDS = "compat/verify/v4_fields.rs"
 FIELD_HANDOFF = "compat/verify/handoff.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
@@ -1753,6 +1754,18 @@ PROOFS = [
         ("project", V4_FIELDS, "r.len, r.bits, r.extra);", "r.len, r.bits, r.bits);", "assertion failed"),
         ("build", V4_FIELDS, "prev[prev.len()-1].len", "prev[0].len", "assertion failed"),
         ("build", V4_FIELDS, "let mut data = r.field;", "let mut data = r.id;", "assertion failed"),
+        ("span", INDEX_STORAGE, "len: len as u32", "len: name as u32", "postcondition not satisfied"),
+        ("span", INDEX_STORAGE, "as u32, bits, extra }", "as u32, bits, extra: 0 }", "postcondition not satisfied"),
+        ("path", INDEX_STORAGE, "row.len as usize)", "0)", "postcondition not satisfied"),
+        ("fields", INDEX_STORAGE, "fixed::split(data, width)", "fixed::split(bytes, width)", "assertion failed"),
+        ("read", INDEX_WORDS, "size: word(b, 36, &decode)", "size: word(b, 20, &decode)", "postcondition not satisfied"),
+        ("decode", INDEX_FLAGS, "assume_valid: bits & 0x8000", "assume_valid: bits & 0x4000", "postcondition not satisfied"),
+        ("project", PLAIN_PROJECTION, "let at = body.len() - r.1;", "let at = r.1;", "assertion failed"),
+        ("project", PLAIN_PROJECTION, "storage::span(at, first,", "storage::span(at, at,", "assertion failed"),
+        ("project", PLAIN_PROJECTION, "r.4.len(), h.bits, h.extra)", "r.4.len(), h.bits, 0)", "assertion failed"),
+        ("project", PLAIN_PROJECTION, "fields.stat, word", "body, word", "assertion failed"),
+        ("project", PLAIN_PROJECTION, "span.extra, valid)", "span.extra, !valid)", "assertion failed"),
+        ("project", PLAIN_PROJECTION, "let header = first - at;", "let header = first;", "assertion failed"),
     ]),
     ("F79", "verus", "compat/verify/fori_envelope.rs", set(), [
         ("word", INDEX_ENVELOPE, "(s[at] as u32) * 0x1000000", "(s[at] as u32) * 0x10000", "postcondition not satisfied"),

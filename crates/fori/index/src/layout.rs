@@ -303,10 +303,13 @@ fn plain_scan_tracks_relative_padding_across_mixed_headers() -> Result<()> {
     let paths = [b"aaaaaa".as_slice(), b"bbbb", &long];
     let mut bytes = b"DIRC\0\0\0\x03\0\0\0\x03".to_vec();
     for (i, path) in paths.iter().enumerate() {
-        bytes.extend_from_slice(&[0; 40]);
+        bytes.extend_from_slice(&[0; 24]);
+        bytes.extend_from_slice(&[0o100644u32, 0o100755, 0o120000][i].to_be_bytes());
+        bytes.extend_from_slice(&[0; 8]);
+        bytes.extend_from_slice(&(100 + i as u32).to_be_bytes());
         bytes.extend_from_slice(&[i as u8 + 1; Sha256::LEN]);
         match i {
-            0 => bytes.extend_from_slice(&[0, 6]),
+            0 => bytes.extend_from_slice(&[0x80, 6]),
             1 => bytes.extend_from_slice(&[0x40, 4, 0x40, 0]),
             _ => bytes.extend_from_slice(&[0x0f, 0xff]),
         }
@@ -319,13 +322,22 @@ fn plain_scan_tracks_relative_padding_across_mixed_headers() -> Result<()> {
     let layout = Layout::read::<Sha256, false, false>(&mut data, &bytes, 3, 3, Timestamp::default(), false)?;
     assert_eq!(data, extension);
     assert_eq!(layout.extended, [1]);
-    for (i, path) in paths.into_iter().enumerate() {
+    // Revisit the extended row after the saturated name and the short header.
+    for i in [2, 0, 1] {
         let row = layout.rows[i];
         assert_eq!(row.offset as usize, 12 + i * 88);
-        let entry = row.entry::<Sha256>(&bytes, row.path(&bytes)?, false)?;
-        assert_eq!(entry.path, path);
+        assert_eq!(row.name, [86, 176, 262][i]);
+        assert_eq!(row.len as usize, paths[i].len());
+        let next = layout.rows.get(i + 1).map_or(bytes.len() - extension.len(), |r| r.offset as usize);
+        assert_eq!(next - (row.name + row.len) as usize, [8, 8, 6][i]);
+        let entry = row.entry::<Sha256>(&bytes, row.path(&bytes)?, i == 2)?;
+        assert_eq!(entry.path, paths[i]);
         assert_eq!(entry.id.as_bytes(), &[i as u8 + 1; Sha256::LEN]);
+        assert_eq!(entry.stat.size, 100 + i as u32);
+        assert_eq!(entry.mode, [0o100644, 0o100755, 0o120000][i]);
+        assert_eq!(entry.flags.assume_valid, i == 0);
         assert_eq!(entry.flags.skip_worktree, i == 1);
+        assert_eq!(entry.flags.fsmonitor_valid, i == 2);
     }
     bytes[12 + 2 * 88 - 1] = 1;
     let mut data = &bytes[12..];

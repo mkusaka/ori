@@ -2508,6 +2508,29 @@ not the enclosing `Layout::read` closure, component or order validation,
 checksum verification, or the semantic interpretation of stat bytes. F98's
 plain-row projection still takes an offset as input.
 
+### F100 — project plain rows from absolute body offsets (F77 root)
+
+`compat/verify/plain_projection.rs::image` checks v2 and v3 images accepted
+by `envelope::read`, `storage::budget` and the F77 field scan. `locate`
+translates the row-relative partition into absolute offsets in the body,
+including the twelve-byte header. `separate` proves that an earlier row's
+padding ends no later than any later row's start. An empty scan leaves the
+cursor at byte 12. No disk or name offset is supplied by the caller.
+
+For any in-range ordinal, `project` reads the header again at that offset,
+constructs the production `storage::span` and checks `storage::fields` and
+`storage::path` against the scanned ID and path. `stat_words::read` recovers
+the same nine stat words and mode. `flags::decode` preserves the supplied
+monitor-valid bit and interprets the primary and extended bits. `name::next`
+consumes the row-relative padding and returns exactly the next row or the
+extension suffix. If `envelope::finish` succeeds, the name ends before the
+cut and before every recorded extension header.
+
+The second read is proof-only. This uses F77's word and search witnesses,
+not the enclosing layout callback or the native object-ID constructor. It
+does not validate path order, monitor evidence, modes or checksums. As in
+F99, the body and its declared rows come from the same input image.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

@@ -1,4 +1,4 @@
-//! F77/F78/F80: plain and compressed rows through the extension boundary.
+//! F77/F78/F80/F99/F100: field scans and projections through the extension boundary.
 #![feature(proc_macro_hygiene)]
 #[path = "../../crates/fori/index/src/stat.rs"]
 mod stat;
@@ -27,6 +27,7 @@ mod arena;
 #[path = "../../crates/fori/index/src/layout/storage.rs"]
 mod storage;
 mod v4_fields;
+mod plain_projection;
 #[path = "../../crates/fori/index/src/envelope.rs"]
 mod envelope;
 #[path = "../../crates/fori/index/src/dispatch.rs"]
@@ -219,11 +220,10 @@ spec fn complete(input: &[u8], width: u8, count: usize, rest: &[u8]) -> bool {
     exists|rows: Seq<Row>| rows.len() == count && #[trigger] partition(input@, width, rows, rest@)
 }
 
-fn check(input: &[u8], width: u8, count: usize, j: usize) -> (ret: Option<&[u8]>)
+fn collect(input: &[u8], width: u8, count: usize) -> (ret: Option<(Vec<Row<'_>>, &[u8])>)
     requires input@.len() <= u32::MAX,
-    ensures count == 0 ==> ret == Some(input),
-        ret is Some ==> complete(input, width, count, ret->Some_0) &&
-            ret->Some_0@.len() <= input@.len() && ret->Some_0@ == input@.skip(input@.len() - ret->Some_0@.len()),
+    ensures count == 0 ==> ret is Some && ret->Some_0.1 == input,
+        ret is Some ==> ret->Some_0.0.len() == count && partition(input@, width, ret->Some_0.0@, ret->Some_0.1@),
 {
     let Some(total) = scan::admit(input.len(), width as usize, count) else {
         assert(count * (42 + width) > input@.len());
@@ -247,10 +247,20 @@ fn check(input: &[u8], width: u8, count: usize, j: usize) -> (ret: Option<&[u8]>
         }
     }
     if result.is_err() { return None; }
+    Some((rows, cursor.1))
+}
+
+fn check(input: &[u8], width: u8, count: usize, j: usize) -> (ret: Option<&[u8]>)
+    requires input@.len() <= u32::MAX,
+    ensures count == 0 ==> ret == Some(input),
+        ret is Some ==> complete(input, width, count, ret->Some_0) &&
+            ret->Some_0@.len() <= input@.len() && ret->Some_0@ == input@.skip(input@.len() - ret->Some_0@.len()),
+{
+    let (rows, rest) = collect(input, width, count)?;
     if j < rows.len() {
-        lookup(input, width, &rows, cursor.1, j);
+        lookup(input, width, &rows, rest, j);
     }
-    assert(complete(input, width, count, cursor.1));
-    Some(cursor.1)
+    assert(complete(input, width, count, rest));
+    Some(rest)
 }
 }
