@@ -42,7 +42,7 @@ impl Rules {
     }
 
     pub(crate) fn load(repo: &fori_repo::Repository) -> Result<(Self, Vec<u8>)> {
-        let data = read_rules(&repo.layout.git_dir.join("info/sparse-checkout"))?;
+        let data = read_metadata(&repo.layout.git_dir)?;
         let rules = Self::patterns(
             &data,
             repo.config.boolean("core.sparsecheckoutcone", false)?,
@@ -125,15 +125,37 @@ pub(super) fn rejected(ctx: &Context<'_>, names: &[u8]) -> Result<()> {
 
 pub(crate) fn verify_patterns(ctx: &Context<'_>, before: Option<&[u8]>, operation: &str) -> Result<()> {
     if let Some(before) = before
-        && read_rules(&ctx.repo.layout.git_dir.join("info/sparse-checkout"))? != before
+        && read_metadata(&ctx.repo.layout.git_dir)? != before
     {
         return Err(Error::invalid(format!("sparse checkout patterns changed during {operation}")));
     }
     Ok(())
 }
 
+// Never block on a replacement pipe or follow a redirected rules file while
+// holding the index lock. Explicit --rules-file inputs are not repository metadata.
+fn read_metadata(git: &Path) -> Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let info = git.join("info");
+    let dir =
+        fori_core::open_parent_nofollow(&info).map_err(|e| Error::io("open sparse-checkout directory", &info, e))?;
+    let path = info.join("sparse-checkout");
+    let fd = openat(&dir, "sparse-checkout", flags | OFlags::NONBLOCK, Mode::empty())
+        .map_err(|e| Error::io("open sparse-checkout patterns", &path, e.into()))?;
+    let file = fs::File::from(fd);
+    if !file.metadata().map_err(|e| Error::io("stat", &path, e))?.is_file() {
+        return Err(Error::invalid("expected regular sparse-checkout patterns"));
+    }
+    read_contents(file, &path)
+}
+
 pub(crate) fn read_rules(path: &Path) -> Result<Vec<u8>> {
     let file = fs::File::open(path).map_err(|e| Error::io("open sparse-checkout patterns", path, e))?;
+    read_contents(file, path)
+}
+
+fn read_contents(file: fs::File, path: &Path) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     const LIMIT: u64 = 100 * 1024 * 1024;
     file.take(LIMIT).read_to_end(&mut data).map_err(|e| Error::io("read sparse-checkout patterns", path, e))?;

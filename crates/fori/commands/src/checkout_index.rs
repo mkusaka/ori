@@ -489,12 +489,12 @@ pub(super) fn index_identity<H: HashKind>(snapshot: &Snapshot<H>) -> (Option<(u6
 impl<H: HashKind> Prepared<H> {
     // The plan borrows the old index, which publication consumes. Keep only
     // the output names and recipes; reopen blobs only on publication failure.
-    pub(super) fn cleanup(
+    pub(super) fn cleanup_for_unpack(
         &self,
         base: &Snapshot<H>,
         plan: &Plan<'_, H>,
     ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData]) + use<H> {
-        self.cleanup_paths(base, plan, false, None, false)
+        self.cleanup_paths(base, plan, false, None, true)
     }
 
     pub(super) fn cleanup_paths(

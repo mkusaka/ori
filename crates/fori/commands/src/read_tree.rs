@@ -131,13 +131,13 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     if opts.update {
         use crate::switch::{Operation, transition};
         let op = if opts.reset {
-            Operation::ForceCheckout
+            Operation::UnpackReset
         } else if earlier.is_empty() && config.boolean("core.sparsecheckout", false)? {
             Operation::Reapply
         } else if earlier.is_empty() {
-            Operation::Merge
+            Operation::UnpackOne
         } else {
-            Operation::ReadTree
+            Operation::UnpackTwo
         };
         let to = root.ok_or_else(|| Error::invalid("missing checkout tree"))?;
         if config.boolean("core.sparsecheckout", false)? && config.boolean("index.sparse", false)? {
@@ -302,7 +302,8 @@ fn prefix_update<H: HashKind>(
     prepared.check_blobs(objects, &plan)?;
     let lock = LockedIndex::reserve(ctx, &snapshot)?;
     prepared.prefilter(ctx, &snapshot, &plan, |id, data| crate::merge::read_blob(objects, id, data))?;
-    let cleanup = prepared.cleanup(&snapshot, &plan);
+    let cleanup = prepared.cleanup_for_unpack(&snapshot, &plan);
+    verify_rules(ctx, None)?;
     if work.stat(path)? != present {
         return Err(Error::invalid("read-tree prefix changed during preflight"));
     }
@@ -322,12 +323,47 @@ fn prefix_update<H: HashKind>(
         updates.push(name.as_bytes(), Action::Stage(0, item.id, item.mode, stat, Default::default()));
     }
     (|| {
+        verify_rules(ctx, None)?;
+        if !snapshot.unchanged(&ctx.repo.layout.index_file) {
+            return Err(Error::invalid(crate::effects::index::STALE_PLAN));
+        }
         let mut checked = lock.bind(snapshot)?.check(ctx, updates)?;
         checked.prime(ctx, &cache)?;
         checked.publish(ctx)
     })()
     .inspect_err(|_| cleanup(ctx, &work, &stats))?;
     Ok(ExitStatus::Success)
+}
+
+// The checked index owns the projected image. Compare against the original
+// file, not the projection, before publishing after worktree writes.
+pub(super) fn index_guard<H: HashKind>(
+    snapshot: &crate::stage::Snapshot<H>,
+) -> impl FnOnce(&Context<'_>) -> Result<()> + use<H> {
+    let original = crate::checkout_index::index_identity(snapshot);
+    move |ctx| {
+        let current = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        if crate::checkout_index::index_identity(&current) != original {
+            return Err(Error::invalid(crate::effects::index::STALE_PLAN));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn verify_rules(ctx: &Context<'_>, patterns: Option<&[u8]>) -> Result<()> {
+    let repo = crate::sparse_checkout::current_repo(ctx)?;
+    if repo.config.boolean("core.sparsecheckout", false)? != patterns.is_some() {
+        return Err(Error::invalid("sparse settings changed during read-tree"));
+    }
+    if patterns.is_none() {
+        return Ok(());
+    }
+    for key in ["core.sparsecheckoutcone", "index.sparse"] {
+        if repo.config.boolean(key, false)? != ctx.repo.config.boolean(key, false)? {
+            return Err(Error::invalid("sparse settings changed during read-tree"));
+        }
+    }
+    crate::sparse_checkout::verify_patterns(ctx, patterns, "read-tree")
 }
 
 // Only combine disjoint changes. read-tree must not resolve a content conflict
@@ -357,7 +393,8 @@ fn sparse_update<H: HashKind>(
         return Ok(if applied { ExitStatus::Success } else { ExitStatus::Fatal });
     }
     let mut snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let rules = snapshot.sparse_rules(ctx, true)?.ok_or_else(|| Error::unsupported("read-tree without sparse rows"))?;
+    let (rules, patterns) =
+        snapshot.sparse_rules_with_patterns(ctx)?.ok_or_else(|| Error::unsupported("read-tree without sparse rows"))?;
     preflight::sparse_merge(ctx, &snapshot.index)?;
     if snapshot.index.conflicts().len() != 0 {
         return Err(Error::unsupported("unmerged sparse read-tree index"));
@@ -502,6 +539,8 @@ fn sparse_update<H: HashKind>(
     let mut bytes = Vec::new();
     splice.write(Some(&payload), &mut bytes)?;
     let lock = LockedIndex::reserve(ctx, &snapshot)?;
+    let check_index = index_guard(&snapshot);
+    let cleanup = prepared.cleanup_for_unpack(&snapshot, &plan);
     snapshot.index = fori_index::Image::open(bytes, snapshot.timestamp(), false)?;
     let mut updates = Updates::for_image(&snapshot);
     updates.force_write = true;
@@ -510,17 +549,14 @@ fn sparse_update<H: HashKind>(
     for (path, item) in &plan.files {
         updates.push(path.as_bytes(), Action::Stage(0, item.id, item.mode, Default::default(), Default::default()));
     }
-    let cleanup = prepared.cleanup(&snapshot, &plan);
     let mut written = Vec::new();
     let checked = lock.bind(snapshot)?.check(ctx, updates)?;
     checked
         .publish_sparse(ctx, None, || {
-            let (stats, status) =
-                crate::checkout_index::materialize_paths(ctx, objects, prepared, &work, &plan, None, None)?;
-            if status != ExitStatus::Success {
-                return Err(Error::invalid("sparse read-tree checkout failed"));
-            }
-            written = stats;
+            verify_rules(ctx, Some(&patterns))?;
+            written = crate::checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
+            verify_rules(ctx, Some(&patterns))?;
+            check_index(ctx)?;
             pending.commit()?;
             Ok(plan.files.iter().zip(&written).map(|((p, _), &s)| (p.as_bytes().to_vec(), s)).collect())
         })
@@ -565,12 +601,12 @@ fn multi<H: HashKind>(
     }
     let mut paths = Vec::new();
     let mut observed = std::collections::BTreeMap::new();
-    let mut rules = None;
+    let mut sparse = None;
     let work = if opts.update {
         if !store.can_skip_subtrees() || snapshot.index.extension(b"sdir").is_some() {
             return Err(Error::unsupported("read-tree update with replacements or collapsed entries"));
         }
-        rules = crate::sparse_checkout::Rules::open(ctx)?;
+        sparse = crate::sparse_checkout::Rules::snapshot(&ctx.repo)?;
         Some(Worktree::open(ctx.root()?, &ctx.repo.config)?)
     } else {
         None
@@ -617,7 +653,7 @@ fn multi<H: HashKind>(
         if cached.is_some() {
             entry = cursor.advance()?;
         }
-        let excluded = rules.as_ref().is_some_and(|r| !r.includes(path));
+        let excluded = sparse.as_ref().is_some_and(|(rules, _)| !rules.includes(path));
         if cached.is_some_and(|e| e.flags.skip_worktree != excluded || e.flags.intent_to_add) {
             return Err(Error::unsupported("read-tree special flags"));
         }
@@ -755,7 +791,7 @@ fn multi<H: HashKind>(
             }
         }
     }
-    if let Some(work) = work {
+    if let Some(mut work) = work {
         let Decision::Ready(mut plan) = plan(paths, Mode::Protect { overwrite_ignored: false })? else {
             return Err(Error::unsupported("unsafe read-tree checkout"));
         };
@@ -772,7 +808,9 @@ fn multi<H: HashKind>(
             return Err(Error::unsupported("filtered multi-tree checkout"));
         }
         prepared.check_blobs(objects, &plan)?;
-        let cleanup = prepared.cleanup(&snapshot, &plan);
+        let cleanup = prepared.cleanup_for_unpack(&snapshot, &plan);
+        let check_index = index_guard(&snapshot);
+        let patterns = sparse.as_ref().map(|(_, data)| data.as_slice());
         let clean = !updates.discard_tree;
         let mut snapshot = snapshot;
         let lock = LockedIndex::reserve(ctx, &snapshot)?;
@@ -795,18 +833,25 @@ fn multi<H: HashKind>(
             }
         }
         let checked = lock.bind(snapshot)?.check(ctx, updates)?;
+        if !plan.removals.is_empty() {
+            crate::restore::save_inputs(ctx, &mut work, &plan)?;
+        }
         let mut written = Vec::new();
         let edit = || {
+            verify_rules(ctx, patterns)?;
             for (name, _) in &plan.files {
                 if !observed.contains_key(name.as_bytes()) && work.stat(*name)?.is_some() {
                     return Err(Error::invalid("read-tree destination changed during preflight"));
                 }
             }
             written = checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
+            verify_rules(ctx, patterns)?;
+            check_index(ctx)?;
             Ok(plan.files.iter().zip(&written).map(|((p, _), &s)| (p.as_bytes().to_vec(), s)).collect())
         };
-        if clean { checked.publish_sparse(ctx, None, edit) } else { checked.publish_paths(ctx, edit) }
-            .inspect_err(|_| cleanup(ctx, &work, &written))?;
+        let result = if clean { checked.publish_sparse(ctx, None, edit) } else { checked.publish_paths(ctx, edit) }
+            .inspect_err(|_| cleanup(ctx, &work, &written));
+        crate::restore::finish_inputs(&mut work, true, result)?;
     } else if !opts.dry_run {
         let mut checked = LockedIndex::after_preflight(ctx, snapshot)?.check(ctx, updates)?;
         if exact {
