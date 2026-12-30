@@ -2000,6 +2000,49 @@ def commit_racy_filter(r):
         check(b'size: 0\t' in r.git('ls-files --debug b.r'), 'certified rewritten filter input')
 
 
+@case('filter-limit-local-peer')
+@case('filter-limit-out-peer')
+def filter_limit_peer(r):
+    external = r.name == 'filter-limit-out-peer'
+    for name in ('left', 'right'):
+        (r.root / name).write_bytes(hashlib.shake_256(name.encode()).digest(1 << 19))
+    r.git('add left right')
+    r.git('commit -qm filtered')
+    r.git('read-tree --empty')
+    r.git('repack -adn')
+    original, = r.packs.glob('*.idx')
+    donor = {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.iterdir()}
+    dest = r.base / 'other/pack' if external else r.packs
+    dest.mkdir(parents=True, exist_ok=True)
+    cmd = ['repack', '-adn', '--max-pack-size=1m', '--filter=blob:none']
+    if external:
+        cmd.append('--filter-to=' + str(dest / 'pack'))
+    if r.exe == GIT:
+        r.overlap(cmd, 'unlink .idx', 'branch peer', pause_candidate=True)
+    else:
+        def move():
+            # The first index is the primary. At the second link, protect
+            # the peer's replacement of the first filtered index.
+            parts = [p for p in dest.glob('*.idx') if p != original]
+            large = {r.oid('HEAD:left').encode(), r.oid('HEAD:right').encode()}
+            rows = {p: {line.split()[1] for line in r.git('show-index', p.read_bytes()).splitlines()} for p in parts}
+            check(len([p for p in parts if rows[p] & large]) == 1, [(p.name, len(rows[p])) for p in parts])
+            first, = [p for p in parts if rows[p] & large]
+            check(first.with_suffix('.keep').is_file(), 'filtered part not pinned')
+            first.rename(r.base / 'peer-index')
+            r.refusal = r.snapshot()
+        r.overlap(cmd, 'after-link .idx', 'branch peer', pause_candidate=True,
+                  next_gate=('.idx', move), success=(False, True), expected_status=128)
+        check((r.base / 'peer-index').is_file(), 'lost peer index')
+        check(all((p.stat().st_ino, p.read_bytes()) == stamp for p, stamp in donor.items()), 'retired donor')
+        check(not list(dest.glob('*.keep')) and not list(r.packs.glob('*.keep')), 'filtered pin leak')
+        r.run(cmd, exe=r.exe).check_returncode()
+    if external:
+        (r.dot / 'objects/info/alternates').write_bytes(os.fsencode(dest.parent) + b'\n')
+    check(len(list(dest.glob('*.idx'))) >= 2, 'missing filtered parts')
+    r.git('fsck --strict --full')
+
+
 @case('filter-peer')
 def filter_peer(r):
     r.git('read-tree --empty')

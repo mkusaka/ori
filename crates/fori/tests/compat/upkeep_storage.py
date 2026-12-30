@@ -3873,6 +3873,97 @@ def check_filter_options(repo, tool):
     assert code and not out and b'referenced by the current index' in err, err
 
 
+def check_filter_limit(repo, tool, case):
+    git = repo.setup
+    external = case.endswith('-out')
+    mode = case.removeprefix('filter-limit-').removesuffix('-out')
+    local = repo.root / '.git/objects/pack'
+    other = repo.root / '.git/other/pack'
+    other.mkdir(parents=True)
+    sizes = [512, 512, 528, 528]
+    if mode == 'primary':
+        sizes.pop()
+    elif mode == 'secondary':
+        sizes.pop(0)
+    elif mode in ('empty', 'unlimited'):
+        sizes = []
+    elif mode == 'small':
+        sizes = [1, 2]
+    blobs = {}
+    for i, size in enumerate(sizes):
+        name = f'data{i}'
+        repo.write(name, hashlib.shake_256(name.encode()).digest(size * 1024))
+        blobs[git('hash-object', name).strip()] = size
+    if sizes:
+        git('add', '.')
+        git('commit', '-qm', 'filtered')
+        # Entries in the live index are explicit roots even above the limit.
+        if mode != 'index':
+            git('read-tree', '--empty')
+            # Include the index's virtual root in the physical baseline too.
+            git('mktree', data=b'')
+        if mode != 'loose':
+            git('repack', '-adn')
+    if mode == 'unreachable':
+        extra = git('hash-object', '-w', '--stdin', data=b'old').strip()
+        git('pack-objects', '.git/objects/pack/pack', data=extra + b'\n')
+        git('prune-packed')
+    expected = objects(repo)
+    excluded = {oid for oid, size in blobs.items() if size >= 520}
+    spec = 'blob:limit=520k'
+    if mode == 'index':
+        excluded.clear()
+    elif mode == 'none':
+        spec = 'blob:limit=2m'
+        excluded.clear()
+    elif mode == 'tree':
+        spec = 'tree:0'
+        excluded = {*blobs, git('rev-parse', 'HEAD^{tree}').strip()}
+    elif mode == 'unreachable':
+        excluded.add(extra)
+    primary = expected - excluded
+    secondary = set() if mode == 'loose' else excluded
+    args = ['repack', '-adn', '--filter=' + spec]
+    if external:
+        args.append('--filter-to=.git/other/pack/pack')
+    if mode == 'config':
+        git('config', 'pack.packSizeLimit', '1m')
+    elif mode not in ('unlimited', 'small'):
+        args.append('--max-pack-size=1m')
+    for _ in range(2 if mode in ('empty', 'small') or mode == 'both' and not external else 1):
+        code, out, err = repo.call(tool, args)
+        assert code == 0 and out == (b'' if primary else b'Nothing new to pack.\n'), (case, code, out, err)
+        seen = set()
+        groups = [[], []]
+        for directory in (local, other):
+            indexes = sorted(directory.glob('*.idx'))
+            assert set(directory.glob('*.pack')) == {p.with_suffix('.pack') for p in indexes}
+            assert all(p.suffix in ('.pack', '.idx', '.rev') for p in directory.iterdir())
+            for idx in indexes:
+                git('verify-pack', str(idx))
+                rows = git('show-index', data=idx.read_bytes()).splitlines()
+                ids = {line.split()[1] for line in rows}
+                assert len(ids) == len(rows) and not seen.intersection(ids), (case, ids)
+                seen.update(ids)
+                side = int(not ids or bool(ids & secondary))
+                assert ids <= (secondary if side else primary), (case, ids, secondary)
+                assert (directory == other) == (external and side == 1)
+                groups[side].append(ids)
+                size = idx.with_suffix('.pack').stat().st_size
+                assert size <= 1 << 20 and (ids or size == 12 + len(idx.stem.removeprefix('pack-')) // 2)
+        assert seen == primary | secondary, (case, seen, primary, secondary)
+        assert bool(groups[0]) == bool(primary)
+        assert groups[1] and (all(groups[1]) if secondary else groups[1] == [set()])
+        if mode in ('primary', 'both', 'config', 'loose', 'index', 'none', 'unreachable'):
+            assert len(groups[0]) > 1, groups
+        if mode in ('secondary', 'both', 'config', 'tree', 'unreachable'):
+            assert len(groups[1]) > 1, groups
+    if external:
+        repo.write('.git/objects/info/alternates', b'../other\n')
+    assert objects(repo) == expected
+    git('fsck', '--full', '--strict')
+
+
 def check_filter_output(repo, tool, case):
     seed(repo)
     git = repo.setup
@@ -7684,6 +7775,30 @@ def main():
                   'noop-bitmap',
                   'gc-worktrees',
                   'filter-gc-out',
+                  'filter-limit-primary',
+                  'filter-limit-primary-out',
+                  'filter-limit-secondary',
+                  'filter-limit-secondary-out',
+                  'filter-limit-both',
+                  'filter-limit-both-out',
+                  'filter-limit-loose',
+                  'filter-limit-loose-out',
+                  'filter-limit-index',
+                  'filter-limit-index-out',
+                  'filter-limit-none',
+                  'filter-limit-none-out',
+                  'filter-limit-tree',
+                  'filter-limit-tree-out',
+                  'filter-limit-unreachable',
+                  'filter-limit-unreachable-out',
+                  'filter-limit-config',
+                  'filter-limit-config-out',
+                  'filter-limit-empty',
+                  'filter-limit-empty-out',
+                  'filter-limit-unlimited',
+                  'filter-limit-unlimited-out',
+                  'filter-limit-small',
+                  'filter-limit-small-out',
                   'filter-out',
                   'filter-combine',
                   'filter-kept',
@@ -7954,6 +8069,8 @@ def main():
                 check_wire_filters(repo, args.fori.resolve())
             elif case == 'pack-follow':
                 check_pack_follow(repo, args.fori.resolve())
+            elif case.startswith('filter-limit-'):
+                check_filter_limit(repo, args.fori.resolve(), case)
             elif case in ('filter-gc-out', 'filter-out', 'filter-combine', 'filter-kept', 'filter-pack-kept'):
                 check_filter_output(repo, args.fori.resolve(), case)
             elif case == 'noop-bitmap':

@@ -290,7 +290,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.pack_limit.unwrap_or_default() != 0
         && !dropping
         && external.is_none()
-        && (incremental || geometry.is_some() || cruft || !filters.is_empty() || crate::fsck::has_promisor(ctx)?)
+        && (incremental || geometry.is_some() || cruft || crate::fsck::has_promisor(ctx)?)
     {
         return Err(Error::unsupported("pack size limit with special repack layout"));
     }
@@ -1536,30 +1536,33 @@ fn apply<H: HashKind>(
     let sources = plan.old.iter().map(|old| &old.pack.catalog).collect::<Vec<_>>();
     let options = receive_options(ctx)?;
     let limit = opts.pack_limit.unwrap_or_default();
+    // The complement is computed against the entire primary selection, not
+    // against each split part. Check its pin budget before the first link.
+    let mut filtered_parts = match (&plan.filtered, &opts.filter_to) {
+        (Some(ids), None) => Some(store.filtered_parts(ids, &opts.pack, Some(&sources), limit)?),
+        _ => None,
+    };
+    let install =
+        |ids: &[Id<H>]| store.install_repack_bounded(ids, &opts.pack, &options, (&sources, None), limit, |_| Ok(None));
     let mut installed = Vec::new();
     if plan.ids.is_empty() {
         if !opts.quiet {
             ctx.line(b"Nothing new to pack.")?;
         }
+    } else if let Some(receipt) = install(&plan.ids)? {
+        installed.push((receipt, plan.ids.as_slice()));
     } else {
-        let install = |ids: &[Id<H>]| {
-            store.install_repack_bounded(ids, &opts.pack, &options, (&sources, None), limit, |_| Ok(None))
-        };
-        if let Some(receipt) = install(&plan.ids)? {
-            installed.push((receipt, plan.ids.as_slice()));
-        } else {
-            if opts.filter_to.is_some() {
-                return Err(Error::unsupported("split primary filtered pack"));
-            }
-            let parts = store.split_repack(&plan.ids, &opts.pack, &sources, limit)?;
-            // Only a MIDX bitmap can cover more than one new pack.
-            if plan.bitmap.take().is_some() {
-                eprintln!("warning: disabling bitmap writing, packs are split due to pack.packSizeLimit");
-            }
-            for ids in parts {
-                let receipt = install(ids)?.ok_or_else(|| Error::invalid("repack part exceeded planned size"))?;
-                installed.push((receipt, ids));
-            }
+        let parts = store.split_repack(&plan.ids, &opts.pack, &sources, limit)?;
+        if let (Some(ids), Some(_)) = (&plan.filtered, &opts.filter_to) {
+            filtered_parts = Some(store.filtered_parts(ids, &opts.pack, None, limit)?);
+        }
+        // Only a MIDX bitmap can cover more than one new pack.
+        if plan.bitmap.take().is_some() {
+            eprintln!("warning: disabling bitmap writing, packs are split due to pack.packSizeLimit");
+        }
+        for ids in parts {
+            let receipt = install(ids)?.ok_or_else(|| Error::invalid("repack part exceeded planned size"))?;
+            installed.push((receipt, ids));
         }
     }
     if plan.old.iter().any(|old| old.pack.prepared() && !old.pack.source_unchanged()) {
@@ -1587,23 +1590,28 @@ fn apply<H: HashKind>(
     let mut copies = Vec::new();
     // The selected first output is the exclusion set, including when it reuses an old pack.
     let mut external = Vec::new();
-    let filtered_pack = match (&plan.filtered, &opts.filter_to) {
-        (Some(ids), Some(prefix)) if !ids.is_empty() => {
-            let mut pending = vec![ids.as_slice()];
-            while let Some(batch) = pending.pop() {
-                if let Some(receipt) = install_loose_batch(ctx, store, batch, &opts.pack, Some(prefix), Some(limit))? {
-                    filtered::check_output(prefix, receipt.checksum, batch, &mut copies)?;
-                    external.push(receipt);
-                } else {
-                    let (left, right) = batch.split_at(batch.len() / 2);
-                    pending.extend([right, left]);
-                }
+    if let (Some(ids), Some(prefix)) = (&plan.filtered, &opts.filter_to) {
+        // A fitting primary retains the existing streaming external splitter.
+        let planned = filtered_parts.is_some();
+        let mut pending = filtered_parts.unwrap_or_else(|| vec![ids.as_slice()]);
+        pending.reverse();
+        while let Some(batch) = pending.pop() {
+            if let Some(receipt) = install_loose_batch(ctx, store, batch, &opts.pack, Some(prefix), Some(limit))? {
+                filtered::check_output(prefix, receipt.checksum, batch, &mut copies)?;
+                external.push(receipt);
+            } else if planned {
+                return Err(Error::invalid("filtered pack exceeded planned size"));
+            } else {
+                let (left, right) = batch.split_at(batch.len() / 2);
+                pending.extend([right, left]);
             }
-            None
         }
-        (Some(ids), None) if !ids.is_empty() => Some(store.install_repack_from(ids, &opts.pack, &options, &sources)?),
-        _ => None,
-    };
+    } else if let Some(parts) = filtered_parts {
+        for ids in parts {
+            let receipt = install(ids)?.ok_or_else(|| Error::invalid("filtered pack exceeded planned size"))?;
+            installed.push((receipt, ids));
+        }
+    }
     let mut cruft_packs = Vec::new();
     let mut pending = plan.cruft.into_iter().filter(|c| !c.ids.is_empty()).collect::<Vec<_>>();
     let mut age_sources = HashMap::new();
@@ -1695,9 +1703,7 @@ fn apply<H: HashKind>(
         let mut packs =
             if plan.midx_ids.is_some() { prune_packed::midx_catalogs::<H>(&dir)? } else { catalogs::<H>(&dir)? };
         let mut removed = plan.old.iter().map(|old| pack_name(&old.pack.path)).collect::<HashSet<_>>();
-        for receipt in
-            installed.iter().map(|(p, _)| p).chain(filtered_pack.iter()).chain(cruft_packs.iter().map(|(p, _)| p))
-        {
+        for receipt in installed.iter().map(|(p, _)| p).chain(cruft_packs.iter().map(|(p, _)| p)) {
             removed.remove(OsStr::new(&format!("pack-{}.pack", receipt.checksum)));
         }
         packs.retain(|p| !removed.contains(pack_name(&p.path)));
@@ -1731,11 +1737,8 @@ fn apply<H: HashKind>(
     if !plan.old.is_empty() {
         let check = fori_core::trace::region("fori-repack", "replacement-check");
         let mut inventory = catalogs::<H>(&dir)?;
-        let expected = installed
-            .iter()
-            .map(|(p, ids)| (p, *ids))
-            .chain(filtered_pack.iter().zip(plan.filtered.as_deref()))
-            .chain(cruft_packs.iter().map(|(p, ids)| (p, ids.as_slice())));
+        let expected =
+            installed.iter().map(|(p, ids)| (p, *ids)).chain(cruft_packs.iter().map(|(p, ids)| (p, ids.as_slice())));
         for (receipt, ids) in expected {
             let output = dir.join(format!("pack-{}.pack", receipt.checksum));
             let slot = inventory

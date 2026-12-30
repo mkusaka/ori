@@ -58,18 +58,40 @@ impl<H: HashKind> ObjectStore<H> {
         prior: &[&PackIndex<H>],
         limit: u64,
     ) -> Result<Vec<&'a [Id<H>]>> {
-        const MAX_PARTS: usize = 16;
         if ids.len() < 2 || limit == 0 {
             return Err(invalid());
         }
-        let mut parts = Vec::new();
         let (left, right) = ids.split_at(ids.len() / 2);
-        let mut pending = vec![right, left];
+        self.bounded_parts(vec![right, left], pack, Some(prior), limit)
+    }
+
+    /// Plan the filtered complement before installing a split primary. A
+    /// named external output uses write_pack, not the indexed reuse path.
+    /// An empty complement still produces one zero-row pack.
+    pub fn filtered_parts<'a>(
+        &self,
+        ids: &'a [Id<H>],
+        pack: &PackOptions,
+        prior: Option<&[&PackIndex<H>]>,
+        limit: u64,
+    ) -> Result<Vec<&'a [Id<H>]>> {
+        self.bounded_parts(vec![ids], pack, prior, limit)
+    }
+
+    fn bounded_parts<'a>(
+        &self,
+        mut pending: Vec<&'a [Id<H>]>,
+        pack: &PackOptions,
+        prior: Option<&[&PackIndex<H>]>,
+        limit: u64,
+    ) -> Result<Vec<&'a [Id<H>]>> {
+        const MAX_PARTS: usize = 16;
+        let mut parts = Vec::new();
         while let Some(batch) = pending.pop() {
             // Re-encode independently: a delta may lose its base at a cut.
-            if batch.len() > 1 {
-                let input = super::Input::Indexed(prior, None);
-                let result = self.pack_ids(batch, &[], &Default::default(), pack, std::io::sink(), Some(input))?;
+            if limit != 0 && batch.len() > 1 {
+                let input = prior.map(|indexes| super::Input::Indexed(indexes, None));
+                let result = self.pack_ids(batch, &[], &Default::default(), pack, std::io::sink(), input)?;
                 if result.bytes > limit {
                     if parts.len() + pending.len() + 2 > MAX_PARTS {
                         return Err(Error::unsupported("too many pinned repack outputs"));
