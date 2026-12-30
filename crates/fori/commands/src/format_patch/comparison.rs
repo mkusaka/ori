@@ -306,10 +306,11 @@ pub(super) fn prepare<H: HashKind>(
         let mut authors = BTreeMap::<&[u8], Vec<&[u8]>>::new();
         for (head, title, _) in series.iter().rev() {
             let author = map.apply(Person::parse(head, b"From: "));
+            let title = if title.is_empty() { b"<none>".as_slice() } else { title.trim_ascii_start() };
             let subject = title
                 .strip_prefix(b"[PATCH")
                 .and_then(|rest| rest.splitn(2, |&c| c == b']').nth(1))
-                .map_or(title.as_slice(), <[u8]>::trim_ascii_start);
+                .map_or(title, <[u8]>::trim_ascii_start);
             authors.entry(author.name).or_default().push(subject);
         }
         let wrap = crate::shortlog::wrap::Wrap { width: 72, first: 2, later: 4 };

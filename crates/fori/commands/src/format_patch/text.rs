@@ -3,6 +3,40 @@
 use fori_core::{Error, Result};
 use std::io::Write;
 
+/// Skip blank lines, not indentation on the first nonblank line.
+pub(super) fn skip_blank(mut raw: &[u8]) -> &[u8] {
+    for line in raw.split_inclusive(|&c| c == b'\n') {
+        if !line.trim_ascii_end().is_empty() {
+            break;
+        }
+        raw = raw.split_at(line.len()).1;
+    }
+    raw
+}
+
+/// The series filename uses only the first line, even for a folded subject.
+pub(super) fn subject(mut raw: &[u8], keep: bool, limit: usize) -> Result<(Vec<u8>, usize, &[u8])> {
+    let mut title = Vec::new();
+    let mut first = 0;
+    for line in raw.split_inclusive(|&c| c == b'\n') {
+        raw = raw.split_at(line.len()).1;
+        let line = line.trim_ascii_end();
+        if line.is_empty() {
+            break;
+        }
+        if title.is_empty() {
+            first = line.len();
+        } else {
+            title.push(if keep { b'\n' } else { b' ' });
+        }
+        if title.len().saturating_add(line.len()) > limit {
+            return Err(Error::unsupported("oversized mail subject"));
+        }
+        title.extend_from_slice(line);
+    }
+    Ok((title, first, skip_blank(raw)))
+}
+
 pub(super) fn utf8(charset: &[u8]) -> bool {
     charset.eq_ignore_ascii_case(b"utf8") || charset.eq_ignore_ascii_case(b"utf-8")
 }

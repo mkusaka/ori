@@ -2601,6 +2601,87 @@ def mail_note_empty(r):
         yield step('format-patch', '--stdout', '--always', '--notes', '-1', *args)
 
 
+def raw_letter(r, message):
+    # Keep whitespace and missing final newlines that commit normally removes.
+    head = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[0]
+    return r.setup('hash-object', '-t', 'commit', '-w', '--stdin', data=head + b'\n\n' + message).strip().decode()
+
+
+def mail_subject_lines(r):
+    output_series(r)
+    for message in (b'\n\n  title\n\nBody', b'\tTitle\n\n\tindented', b'one  \ntwo\n \nbody',
+                    b'one\r\ntwo\r\n\r\nbody\r\n', b'one\n\t\nbody'):
+        oid = raw_letter(r, message)
+        yield step('format-patch', '--stdout', '-1', oid)
+        yield step('format-patch', '--stdout', '-1', '--cover-letter', '-s', oid)
+    yield step('format-patch', '-1', '-o', 'letters', raw_letter(r, b'one\ntwo\n \nbody'))
+
+
+def mail_body_blanks(r):
+    output_series(r)
+    for message in (b'title\n\n\n\n  body', b'title\n\n  \n\tbody', b'title\n\nbody   \n  \n\n',
+                    b'title\n\nbody\n \nmore\n  ', b'title\n\nFrom body\n>From next\n\n'):
+        oid = raw_letter(r, message)
+        yield step('format-patch', '--stdout', '--pretty=mboxrd', '-1', oid)
+        yield step('format-patch', '--stdout', '--no-stat', '-s', '-1', oid)
+
+
+def mail_empty_titles(r):
+    output_series(r)
+    for message in (b'', b'\t \n\n'):
+        oid = raw_letter(r, message)
+        for flags in ((), ('-s',), ('--cover-letter', '-s'), ('--add-header=X: mail',),
+                      ('--from=Other <other@example.org>', '-s'), ('--attach=part', '-s')):
+            yield step('format-patch', '--stdout', '-1', oid, *flags)
+
+
+def mail_signed_parts(r):
+    output_series(r)
+    for message in (b'title\n\n', b'title\n\n \n', b'title\n\n\nbody\n\n', b'title\n \nbody'):
+        oid = raw_letter(r, message)
+        for flags in (('--inline=part',), ('--attach=part', '--no-stat'),
+                      ('--from=Other <other@example.org>', '--inline=part')):
+            yield step('format-patch', '--stdout', '-1', '-s', oid, *flags)
+
+
+def mail_signed_trailers(r):
+    output_series(r)
+    for body in (b'Key: value\n continuation', b'Key: value\n\tmore', b'Key: value\n# note',
+                 b'Key: value\n\nConflicts:\n\tx', b'Key: value\n\n# end', b'Key: value\nother',
+                 b'(cherry picked from commit abc)', b'foo://example.org'):
+        oid = raw_letter(r, b'title\n\n' + body)
+        yield step('format-patch', '--stdout', '-s', '-1', oid)
+
+
+def mail_signoff_dedup(r):
+    output_series(r)
+    line = b'Signed-off-by: Test <test@example.org>'
+    for tail in (b'  \n', b'\r\n', b'\n\n', b'\n\n# note', b'\n more', b'\nAcked-by: Other <o@example.org>',
+                 b'\n\nNot final', b'\na\nb\nc\nd'):
+        yield step('format-patch', '--stdout', '-s', '-1', raw_letter(r, b'title\n\n' + line + tail))
+    for title in (line, b'one\n' + line):
+        yield step('format-patch', '--stdout', '-s', '-1', raw_letter(r, title))
+
+
+def mail_signoff_config(r):
+    output_series(r)
+    for body in (b'Key=value', b'Key: value\n; note', b'Signed-off-by: Test <test@example.org>'):
+        oid = raw_letter(r, b'title\n\n' + body)
+        yield step('-c', 'trailer.separators==', '-c', 'trailer.test.key=Key', '-c', 'core.commentChar=;',
+                   'format-patch', '--stdout', '-s', '-1', oid)
+        yield step('-c', 'format.signoff=true', '-c', 'trailer.test.cmd=echo unexpected',
+                   'format-patch', '--stdout', '-1', oid)
+
+
+def mail_signed_notes(r):
+    output_series(r)
+    for body in (b'\n', b'\n\nBody\n\n', b'Key: value\n more\n\n'):
+        oid = raw_letter(r, b'title\n\n' + body)
+        r.setup('notes', 'add', '-m', 'detail', oid)
+        for flags in ((), ('--inline=part',), ('--no-stat',)):
+            yield step('format-patch', '--stdout', '--notes', '-s', '-1', oid, *flags)
+
+
 def mail_part_signoff(r):
     note_series(r)
     for args in ((), ('-p',), ('--from',), ('--notes',), ('--notes', '--no-stat'), ('--notes', '--from')):
@@ -4533,6 +4614,8 @@ def trailers(r):
     yield step('interpret-trailers', '--trailer', 'Reviewed-by=R', data=b'Subject')
     yield step('interpret-trailers', '--parse', data=b'Subject\n\nnot: trailer\nplain\n')
     yield step('-c', 'trailer.r.key=Reviewed-by: ', 'interpret-trailers', '--trailer', 'r=R', data=b'Subject\n')
+    yield step('-c', 'trailer.separators==', 'interpret-trailers', '--trailer', 'Key=new',
+               data=b'Subject\n\nSigned-off-by: Test <test@example.org>\n')
 
 
 def patch_ids(r):
@@ -4729,6 +4812,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-encoding-labels': mail_encoding_labels,
          'patches.mail-note-separator': mail_note_separator,
          'patches.mail-note-empty': mail_note_empty,
+         'patches.mail-subject-lines': mail_subject_lines,
+         'patches.mail-body-blanks': mail_body_blanks,
+         'patches.mail-empty-titles': mail_empty_titles,
+         'patches.mail-signed-parts': mail_signed_parts,
+         'patches.mail-signed-trailers': mail_signed_trailers,
+         'patches.mail-signoff-dedup': mail_signoff_dedup,
+         'patches.mail-signoff-config': mail_signoff_config,
+         'patches.mail-signed-notes': mail_signed_notes,
          'patches.mail-part-signoff': mail_part_signoff,
          'patches.mail-limit-errors': mail_limit_errors,
          'patches.mail-skip-matches': mail_skip_matches,

@@ -131,27 +131,19 @@ pub(super) fn text<H: HashKind>(ctx: &Context<'_>, opts: &Mail<'_>) -> Result<(V
         return Err(Error::unsupported("non-UTF-8 or malformed cover description"));
     }
     let mut title = b"*** SUBJECT HERE ***".to_vec();
-    let body = if raw.is_empty() { b"*** BLURB HERE ***".as_slice() } else { raw.as_slice() };
-    let mut lines = body.split_inclusive(|&b| b == b'\n').map(<[u8]>::trim_ascii_end);
+    let mut body = if raw.is_empty() { b"*** BLURB HERE ***".as_slice() } else { super::text::skip_blank(&raw) };
     if !raw.is_empty() && matches!(mode, Mode::Auto | Mode::Subject) {
-        // format_subject stops at the first blank, even when it is the first line.
-        let mut subject = Vec::new();
-        let mut rest = lines.clone();
-        for line in rest.by_ref().take_while(|line| !line.is_empty()) {
-            if !subject.is_empty() {
-                subject.push(b' ');
-            }
-            subject.extend_from_slice(line);
-        }
+        // Unlike a commit, the description can start with an empty subject.
+        let (subject, _, rest) = super::text::subject(&raw, false, raw.len())?;
         if *mode == Mode::Subject || subject.len() <= 100 {
             title = subject;
-            lines = rest;
+            body = rest;
         }
     }
-    // pp_remainder skips leading blanks but keeps all subsequent line boundaries.
+    // Covers preserve final blank lines, unlike individual letters.
     let mut content = Vec::new();
-    for line in lines.skip_while(|line| line.is_empty()) {
-        content.extend_from_slice(line);
+    for line in body.split_inclusive(|&b| b == b'\n') {
+        content.extend_from_slice(line.trim_ascii_end());
         content.push(b'\n');
     }
     content.push(b'\n');

@@ -878,14 +878,14 @@ fn series<H: HashKind>(
     let mut ids = Vec::new();
     let mut base = None;
     let mut parents = Vec::new();
-    let mut signed = Vec::new();
     let signoff = if opts.signoff {
         let actor = ctx.repo.config.committer()?;
         let person = Person::parse(&actor, b"");
         if latin1 && (!person.name.is_ascii() || !person.email.is_ascii()) {
             return Err(Error::unsupported("non-ASCII patch signoff with Latin-1 output"));
         }
-        Some([b"Signed-off-by: ".as_slice(), person.name, b" <", person.email, b">\n"].concat())
+        let line = [b"Signed-off-by: ".as_slice(), person.name, b" <", person.email, b">\n"].concat();
+        Some((crate::mail::Signoff::new(&ctx.repo.config, line)?, !actor.is_ascii()))
     } else {
         None
     };
@@ -941,60 +941,30 @@ fn series<H: HashKind>(
             let identity = start..header.len();
             header.extend_from_slice(b"\nDate: ");
             date_value(person.date, b"rfc", &mut header)?;
-            let mut msg = commit.message().trim_ascii_start();
-            let original_message = msg;
-            if let Some(line) = &signoff {
-                signed.clear();
-                signed.extend_from_slice(msg);
-                if !signed.ends_with(b"\n") {
-                    signed.push(b'\n');
-                }
-                // format-patch deduplicates throughout the final trailer
-                // paragraph, unlike commit -s which checks the last line.
-                let last =
-                    signed.windows(2).rposition(|s| s == b"\n\n").and_then(|i| signed.get(i.saturating_add(2)..));
-                if !last.is_some_and(|block| block.split_inclusive(|&b| b == b'\n').any(|row| row == line)) {
-                    crate::commit::trailer(&mut signed, line, &ctx.repo.config);
-                }
-                msg = &signed;
-            }
-            let (title, body) = if let Some(i) = msg.windows(2).position(|s| s == b"\n\n") {
-                let (t, b) = msg.split_at(i);
-                (t, b.strip_prefix(b"\n\n").unwrap_or_default())
-            } else {
-                (msg.trim_ascii_end(), b"".as_slice())
-            };
-            let mut subject = Vec::new();
-            for (n, line) in title.split(|&c| c == b'\n').enumerate() {
-                if n != 0 {
-                    subject.push(if opts.keep { b'\n' } else { b' ' });
-                }
-                let line = line.trim_ascii_end();
-                if subject.len().saturating_add(line.len()) > 65_536 {
-                    return Err(Error::unsupported("oversized mail subject"));
-                }
-                subject.extend_from_slice(line);
-            }
-            let first_line = title.split(|&c| c == b'\n').next().map_or(0, |line| line.trim_ascii_end().len());
-            let title = subject;
+            let msg = text::skip_blank(commit.message());
+            let (title, first_line, body) = text::subject(msg, opts.keep, 65_536)?;
+            let body = body.trim_ascii_end();
             if title.contains(&b'\r') || title.contains(&0) {
                 return Err(Error::unsupported("control in mail subject"));
             }
             let original = &header[identity];
             let in_body = from.as_deref().is_some_and(|sender| opts.comparison.force_from || sender != original);
-            message_info.push((first_line, !msg.is_ascii() || in_body && !person.name.is_ascii(), author));
+            let eight_bit = !msg.is_ascii()
+                || in_body && !person.name.is_ascii()
+                || signoff.as_ref().is_some_and(|(_, high)| *high);
+            message_info.push((first_line, eight_bit, author));
             budget.charge(header.len())?;
             budget.charge(title.len())?;
             budget.charge(body.len())?;
             let mut content = Vec::new();
             let notes = search.display(id)?;
-            if opts.multipart.is_some() {
-                // Only the original body opens the text part; a generated signoff comes later.
-                let has_body = !body.is_empty()
-                    && (signoff.is_none() || original_message.trim_ascii_end().windows(2).any(|w| w == b"\n\n"));
-                if in_body || has_body || body.is_empty() && !opts.stat && notes.is_empty() && !patch.is_empty() {
-                    content.push(b'\n');
-                }
+            // Only the original body opens the text part; a generated signoff comes later.
+            if opts.multipart.is_some()
+                && (in_body
+                    || !body.is_empty()
+                    || signoff.is_none() && !opts.stat && notes.is_empty() && !patch.is_empty())
+            {
+                content.push(b'\n');
             }
             if in_body {
                 content
@@ -1004,14 +974,20 @@ fn series<H: HashKind>(
                 content.extend_from_slice(original);
                 content.extend_from_slice(b"\n\n");
             }
+            let body_start = content.len();
             crate::pretty::mail::body(body, opts.comparison.mboxrd, 0, &mut content);
             if !content.is_empty() && !content.ends_with(b"\n") {
                 content.push(b'\n');
             }
+            if let Some((signoff, _)) = &signoff {
+                signoff.append(&mut content, body_start)?;
+            }
             if !notes.is_empty() || opts.stat && !patch.is_empty() {
                 content.extend_from_slice(b"---\n");
                 content.extend_from_slice(notes);
-            } else if !patch.is_empty() && (in_body || !body.is_empty() || opts.multipart.is_none()) {
+            } else if !patch.is_empty()
+                && (in_body || !body.is_empty() || signoff.is_some() || opts.multipart.is_none())
+            {
                 content.push(b'\n');
             }
             if !notes.is_empty() && !patch.is_empty() {
@@ -1222,6 +1198,16 @@ fn series<H: HashKind>(
         } else {
             message_info.pop().ok_or_else(|| Error::invalid("missing mail metadata"))?.1
         };
+        // The pretty printer trims an empty Subject only when it ends the original message.
+        if title.is_empty()
+            && !is_cover
+            && opts.multipart.is_none()
+            && !eight_bit
+            && opts.headers.is_empty()
+            && !content.starts_with(b"From: ")
+        {
+            header.truncate(header.trim_ascii_end().len());
+        }
         text::field(&mut header, &title, false, opts.encode, charset)?;
         header.push(b'\n');
         crate::pretty::mail::fold(&mut header, 0);

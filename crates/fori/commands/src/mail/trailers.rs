@@ -124,6 +124,10 @@ impl Driver<'_> {
     }
 }
 fn configured<'a>(config: &'a Config, cwd: Option<&'a Path>) -> Result<(Options<'a>, Policy)> {
+    settings(config, cwd, false)
+}
+
+fn settings<'a>(config: &'a Config, cwd: Option<&'a Path>, read_only: bool) -> Result<(Options<'a>, Policy)> {
     let mut o = Options {
         trim: false,
         only: false,
@@ -148,6 +152,10 @@ fn configured<'a>(config: &'a Config, cwd: Option<&'a Path>) -> Result<(Options<
             }
         }
         let Some(key) = key.strip_prefix(b"trailer.") else { continue };
+        // A signoff inspects existing fields only. Never configure a command or edit policy for it.
+        if read_only && key != b"separators" && !key.ends_with(b".key") {
+            continue;
+        }
         let value = value.ok_or_else(|| Error::invalid("missing trailer setting"))?;
         match key {
             b"separators" if !value.is_empty() => o.separators = value,
@@ -422,7 +430,7 @@ impl<'a> Options<'a> {
 }
 
 // Keep the trailing comments, blanks and diff out of the trailer parser.
-fn bounds(o: &Options<'_>, data: &[u8]) -> (usize, usize) {
+fn bounds(o: &Options<'_>, data: &[u8], body_only: bool) -> (usize, usize) {
     let mut pos = 0;
     let mut end = 0;
     let mut paragraph = 0;
@@ -452,18 +460,20 @@ fn bounds(o: &Options<'_>, data: &[u8]) -> (usize, usize) {
             end = pos;
         }
     }
-    if start == 0 {
+    if start == 0 && !body_only {
         return (end, end);
     }
     (start, end)
 }
 
-fn process(o: &Options<'_>, mut data: Vec<u8>, out: &mut dyn Write) -> Result<()> {
-    if !data.is_empty() && !data.ends_with(b"\n") {
-        data.push(b'\n');
-    }
-    let (mut start, end) = bounds(o, &data);
-    let mut fields = Vec::new();
+fn parse<'a>(
+    o: &Options<'a>,
+    data: &'a [u8],
+    body_only: bool,
+    mut visit: impl FnMut(Field<'a>, &'a [u8]),
+) -> Result<(usize, usize)> {
+    let (start, end) = bounds(o, data, body_only);
+    let mut count = 0usize;
     let mut recognized = false;
     let mut trailers = 0usize;
     let block = data.get(start..end).ok_or_else(|| Error::invalid("invalid trailer section"))?;
@@ -482,21 +492,62 @@ fn process(o: &Options<'_>, mut data: Vec<u8>, out: &mut dyn Write) -> Result<()
         if text.starts_with(o.comment) {
             continue;
         }
+        count += 1;
         if let Some(field) = o.field(text, false) {
             recognized |= text.starts_with(b"Signed-off-by: ") || o.aliases.iter().any(|(_, name)| *name == field.key);
             trailers += 1;
-            fields.push(field);
+            visit(field, text);
         } else {
-            if text.starts_with(b"(cherry picked from commit ") {
+            if text.starts_with(b"(cherry picked from commit ") || text.starts_with(b"Signed-off-by: ") {
                 recognized = true;
                 trailers += 1;
             }
-            fields.push(Field { key: b"", value: Cow::Borrowed(text) });
+            visit(Field { key: b"", value: Cow::Borrowed(text) }, text);
         }
     }
-    if trailers == 0 || trailers < fields.len() && (!recognized || trailers.saturating_mul(4) < fields.len()) {
+    if trailers == 0 || trailers < count && (!recognized || trailers.saturating_mul(4) < count) {
+        return Ok((end, end));
+    }
+    Ok((start, end))
+}
+
+pub(crate) struct Signoff<'a> {
+    options: Options<'a>,
+    line: Vec<u8>,
+}
+
+impl<'a> Signoff<'a> {
+    pub(crate) fn new(config: &'a Config, line: Vec<u8>) -> Result<Self> {
+        let (mut options, _) = settings(config, None, true)?;
+        options.no_divider = true;
+        Ok(Self { options, line })
+    }
+
+    pub(crate) fn append(&self, content: &mut Vec<u8>, body_start: usize) -> Result<()> {
+        // The mail headers already separate the subject from the first body paragraph.
+        let body = content.get(body_start..).ok_or_else(|| Error::invalid("invalid mail body"))?;
+        let mut found = false;
+        let (start, end) = parse(&self.options, body, true, |_, raw| found |= raw.starts_with(&self.line))?;
+        if start == end {
+            if !body.is_empty() {
+                content.push(b'\n');
+            }
+        } else if found {
+            return Ok(());
+        }
+        content.extend_from_slice(&self.line);
+        Ok(())
+    }
+}
+
+fn process(o: &Options<'_>, mut data: Vec<u8>, out: &mut dyn Write) -> Result<()> {
+    if !data.is_empty() && !data.ends_with(b"\n") {
+        data.push(b'\n');
+    }
+    let mut fields = Vec::new();
+    let (start, end) = parse(o, &data, false, |field, _| fields.push(field))?;
+    if start == end {
         fields.clear();
-        start = end;
     }
     for &(arg, policy) in &o.add {
         let field = o

@@ -156,6 +156,10 @@ pub(super) struct Headers {
 }
 
 impl Headers {
+    pub(super) fn is_empty(&self) -> bool {
+        self.other.is_empty() && self.to.is_empty() && self.cc.is_empty()
+    }
+
     pub(super) fn add(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         let mut value = value;
         let mut name = key;

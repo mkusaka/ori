@@ -13,7 +13,7 @@ pub(crate) fn info_standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Re
 }
 mod trailers;
 pub(crate) use trailers::{
-    check_commit as check_commit_trailers, commit as commit_trailers, record as record_trailers,
+    Signoff, check_commit as check_commit_trailers, commit as commit_trailers, record as record_trailers,
 };
 
 pub(crate) fn mailsplit(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
