@@ -562,6 +562,31 @@ fn split_writer_consumes_both_sides_across_gaps_and_empty_tails() -> Result<()> 
 }
 
 #[test]
+fn split_writer_uses_only_named_additions_as_v4_predecessors() -> Result<()> {
+    let base =
+        entries(4, &[(b"dir/b", 0), (b"dir/d", 0), (b"dir/e", 0)])?.split_write(None, 100)?.base.ok_or_else(bad)?;
+    let rows: &[(&[u8], u8)] =
+        &[(b"dir/a-long", 0), (b"dir/b", 0), (b"dir/c", 1), (b"dir/c", 2), (b"dir/d", 0), (b"dir/f", 0)];
+    let original = Index::<Sha1>::parse(encoded(4, rows)?)?;
+    let mut bytes = original.as_bytes().to_vec();
+    bytes[original.offset(1)? + 39] = 7; // Replace b between two named additions.
+    let current = Index::<Sha1>::parse(bytes)?;
+    // Four additions among six rows, not five changes among six.
+    assert!(current.split_write(Some(&base), 66)?.base.is_some());
+    let write = current.split_write(Some(&base), 67)?;
+    assert!(write.base.is_none());
+    let split = Index::<Sha1>::parse(write.delta)?;
+    assert_eq!(split.len(), 5);
+    let names: &[&[u8]] = &[b"\0\0", b"\0dir/a-long\0", b"\x06c\0", b"\0\0", b"\x01f\0"];
+    for (i, name) in names.iter().enumerate() {
+        let start = split.offset(i)? + 40 + Sha1::LEN + 2;
+        assert_eq!(&split.as_bytes()[start..split.offset(i + 1)?], *name);
+    }
+    assert_eq!(split.expand_split(&base)?.as_bytes(), current.as_bytes());
+    Ok(())
+}
+
+#[test]
 fn split_rollover_counts_only_added_names_and_keeps_exact_ties() -> Result<()> {
     use fori_core::Reason;
 

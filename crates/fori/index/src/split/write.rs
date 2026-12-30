@@ -1,4 +1,4 @@
-use super::{delta, delta::Changes, policy, record, record::Row, tally, walk};
+use super::{delta, delta::Changes, emit, policy, record, tally, walk};
 use crate::{Entry, Index, bitmap, decode::bad, encode};
 use fori_core::{Error, HashKind, Result};
 
@@ -9,44 +9,36 @@ pub struct SplitWrite<H: HashKind> {
 }
 
 impl Changes {
-    fn add<H: HashKind>(&mut self, entry: Entry<'_, H>, compressed: bool) -> Result<()> {
-        encode::entry(&mut self.additions, entry, compressed, &self.previous)?;
-        if compressed {
-            self.previous.clear();
-            self.previous.extend_from_slice(entry.path);
-        }
-        (self.count, self.added) = tally::increment(self.count, self.added, true).ok_or_else(bad)?;
-        Ok(())
-    }
-
     fn compare<H: HashKind>(base: &Index<H>, current: &Index<H>, removed: &[u64]) -> Result<Self> {
         let mut changes = delta::new();
         let compressed = current.version == 4;
         // encode_split has already excluded linked inputs on both sides.
-        walk::compare(
+        let state = walk::compare(
             base.len(),
             current.len(),
-            (),
+            emit::start(),
             |i| base.row(i),
             |j| current.row(j),
             |i, before, entry| {
                 tally::step(bitmap::set(removed, i), || entry.path.cmp(before.path), entry.stage, before.stage)
             },
-            |(), edit| {
+            |state, edit| {
                 let row =
                     record::route(&mut changes.deleted, &mut changes.replaced, edit, |a, b| a != b).ok_or_else(bad)?;
-                match row {
-                    Row::Skip => Ok(()),
-                    Row::Add(entry) => changes.add(entry, compressed),
-                    Row::Replace(entry) => {
-                        encode::entry(&mut changes.replacements, Entry { path: b"", ..entry }, compressed, b"")?;
-                        (changes.count, changes.added) =
-                            tally::increment(changes.count, changes.added, false).ok_or_else(bad)?;
-                        Ok(())
-                    }
-                }
+                emit::push(
+                    state,
+                    row,
+                    |entry| entry.path,
+                    |named, entry, path, previous| {
+                        let out = if named { &mut changes.additions } else { &mut changes.replacements };
+                        encode::entry(out, Entry { path, ..entry }, compressed, previous)
+                    },
+                )?
+                .ok_or_else(bad)
             },
         )?;
+        changes.count = state.count;
+        changes.added = state.added;
         Ok(changes)
     }
 }

@@ -119,6 +119,7 @@ INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
 INDEX_FLAGS = "crates/fori/index/src/flags.rs"
 INDEX_TALLY = "crates/fori/index/src/split/tally.rs"
+SPLIT_EMIT = "crates/fori/index/src/split/emit.rs"
 SPLIT_RECORD = "crates/fori/index/src/split/record.rs"
 SPLIT_WALK = "crates/fori/index/src/split/walk.rs"
 SPLIT_DELTA = "crates/fori/index/src/split/delta.rs"
@@ -1443,7 +1444,7 @@ PROOFS = [
         ("entries", SPLIT_DELTA, "b'C', v[0]", "b'X', v[0]", "assertion failed"),
         ("entries", SPLIT_DELTA, "n[1], n[2], n[3]];", "n[2], n[1], n[3]];", "postcondition not satisfied"),
         ("entries", SPLIT_DELTA, "out.extend_from_slice(&changes.replacements);", "out.extend_from_slice(&changes.additions);", "assertion failed"),
-        ("entries", SPLIT_DELTA, "out.extend_from_slice(&changes.additions);", "out.extend_from_slice(&changes.previous);", "assertion failed"),
+        ("entries", SPLIT_DELTA, "out.extend_from_slice(&changes.additions);", "out.extend_from_slice(&changes.replacements);", "assertion failed"),
         ("payload", SPLIT_DELTA, "out.extend_from_slice(id);", "out.push(0);", "postcondition not satisfied"),
         ("payload", SPLIT_DELTA, "write(out, &changes.deleted)", "write(out, &changes.replaced)", "postcondition not satisfied"),
         ("payload", SPLIT_DELTA, "write(first, &changes.replaced)", "write(first, &changes.deleted)", "postcondition not satisfied"),
@@ -1452,6 +1453,24 @@ PROOFS = [
         ("append", SPLIT_DELTA, "b'k', n[0]", "b'K', n[0]", "assertion failed"),
         ("append", SPLIT_DELTA, "n[2], n[3]]);", "n[3], n[2]]);", "postcondition not satisfied"),
         ("append", SPLIT_DELTA, "out.extend_from_slice(link);", "out.push(0);", "assertion failed"),
+    ]),
+    ("F69", "verus", "compat/verify/fori_split_emit.rs", set(), [
+        ("start", SPLIT_EMIT, 'previous: b""', 'previous: b"x"', "postcondition not satisfied"),
+        ("start", SPLIT_EMIT, "count: 0, added: 0", "count: 1, added: 0", "postcondition not satisfied"),
+        ("start", SPLIT_EMIT, "count: 0, added: 0", "count: 0, added: 1", "postcondition not satisfied"),
+        ("push", SPLIT_EMIT, "return Ok(Some(s))", "return Ok(None)", "postcondition not satisfied"),
+        ("push", SPLIT_EMIT, "write(true, entry, path, s.previous)?;", "", "postcondition not satisfied"),
+        ("push", SPLIT_EMIT, "write(false, entry, empty, empty)?;", "", "postcondition not satisfied"),
+        ("push", SPLIT_EMIT, "write(true, entry, path, s.previous)", "write(true, entry, path, path)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("push", SPLIT_EMIT, "write(true, entry, path, s.previous)", "write(false, entry, path, s.previous)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("push", SPLIT_EMIT, "write(false, entry, empty, empty)", "write(false, entry, empty, s.previous)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("push", SPLIT_EMIT, "write(false, entry, empty, empty)", "write(true, entry, empty, empty)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("push", SPLIT_EMIT, "(true, path)", "(true, s.previous)", "postcondition not satisfied"),
+        ("push", SPLIT_EMIT, "(false, s.previous)", "(false, empty)", "postcondition not satisfied"),
+        ("push", SPLIT_EMIT, "tally::increment(s.count, s.added, named)", "tally::increment(s.count, s.added, !named)", "postcondition not satisfied"),
+        ("push", SPLIT_EMIT, "return Ok(None) };", "return Ok(Some(s)) };", "postcondition not satisfied"),
+        ("push", SPLIT_EMIT, "State { previous, count, added }", "State { previous, count: added, added: count }", "postcondition not satisfied"),
+        ("push", SPLIT_EMIT, "write(true, entry, path, s.previous)?;", "let _ = write(true, entry, path, s.previous);", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

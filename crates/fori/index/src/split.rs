@@ -2,6 +2,7 @@
 mod additions;
 mod base;
 mod delta;
+mod emit;
 mod forward;
 mod link;
 mod merge;

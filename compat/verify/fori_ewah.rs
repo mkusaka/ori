@@ -154,21 +154,11 @@ fn round_trip(input: &[u64], suffix: &[u8], limit: usize,
         }
     }
     written?;
-    let bits = stream::length(words).unwrap() as usize;
+    let bits = checked_length(words).unwrap() as usize;
     let ghost s = out@;
+    proof { one(s, suffix@, words@, limit); }
     out.extend_from_slice(suffix);
     let mut data = out.as_slice();
-    proof {
-        if bits <= limit {
-            if bits % 64 != 0 {
-                assert(bits % 64 == bits - (words.len() - 1) * 64);
-            }
-            followed_by(s, suffix@, words@, limit);
-        } else {
-            assert(frame::be(data@, 0) == frame::be(s, 0));
-            assert(!decode::accepted(data@, limit));
-        }
-    }
     assert(data@ == s + suffix@);
     assert(decode::accepted(data@, limit) <==> bits <= limit);
     assert(bits <= limit ==> decode::unpack(data@.subrange(8, decode::end(data@))) == words@);
@@ -266,7 +256,7 @@ spec fn geometry(w: Seq<u64>) -> bool {
 fn checked_length(w: &[u64]) -> (r: Option<u32>)
     requires w.len() == 0 || w@.last() != 0,
     ensures r is Some <==> stream::bits(w@) <= u32::MAX,
-        r is Some ==> geometry(w@),
+        r is Some ==> geometry(w@) && r->Some_0 == stream::bits(w@),
 {
     let bits = stream::length(w)?;
     if bits % 64 != 0 {

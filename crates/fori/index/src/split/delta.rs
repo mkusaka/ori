@@ -10,7 +10,6 @@ pub(super) struct Changes {
     pub(super) additions: Vec<u8>,
     pub(super) count: u32,
     pub(super) added: u32,
-    pub(super) previous: Vec<u8>,
 }
 
 #[cfg(verus_only)]
@@ -18,7 +17,7 @@ verus! {
     pub(super) open spec fn empty(c: Changes) -> bool {
         &&& c.deleted@.len() == 0 && c.replaced@.len() == 0
         &&& c.replacements@.len() == 0 && c.additions@.len() == 0
-        &&& c.count == 0 && c.added == 0 && c.previous@.len() == 0
+        &&& c.count == 0 && c.added == 0
     }
 
     pub(super) open spec fn rows(s: Seq<u8>, version: u32, c: Changes) -> bool {
@@ -43,7 +42,6 @@ pub(super) fn new() -> Changes {
         additions: Vec::new(),
         count: 0,
         added: 0,
-        previous: Vec::new(),
     }
 }
 

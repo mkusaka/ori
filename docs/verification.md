@@ -1113,7 +1113,7 @@ Otherwise the smaller path and stage is an addition on the logical side or
 a deletion on the base side. Only identical keys match. The writer and reader
 share the same ordering decision but handle equal keys differently.
 
-`Changes::add` and the replacement branch use `increment` after encoding.
+F69's `emit::push` uses `increment` after encoding either kind of row.
 Both advance the delta count; only an addition advances the rollover count.
 Overflow returns no pair. For any sequence of encoded row kinds fitting the
 32-bit count, the harness checks that the total partitions into additions
@@ -1677,8 +1677,8 @@ recovers the logical index.
 
 `Index::encode_split` uses `index/src/split/delta.rs` after F39 selects
 whether to reuse a shared index. `resolve` preserves the entire comparison
-result on reuse. Otherwise it clears both bitmaps, both row buffers, the
-previous path and both counters, and returns the fresh builder's identifier
+result on reuse. Otherwise it clears both bitmaps, both row buffers and
+both counters, and returns the fresh builder's identifier
 and base together or propagates its error. `compat/verify/fori_rollover.rs`
 composes this with F39 for a supplied comparison result. A comparison error
 cannot authorize rollover. A tie with a positive threshold retains the base.
@@ -1739,6 +1739,29 @@ never a conflict.
 The history and reachability checks exist only in the harness. The proof
 does not establish the semantics of `Entry` equality, comparison order,
 encoding of selected rows or the resulting counters and checksum.
+
+### F69 — split writer predecessor and counts
+
+`Changes::compare` threads `index/src/split/emit.rs` state through F65's
+walk. `start` has an empty predecessor and zero counts. `push` accepts
+F68's selected row. An addition passes its name and the previous addition's
+name to the writer, then borrows its own name as the next predecessor.
+A replacement passes an empty path and empty predecessor without disturbing
+the addition chain. A skipped row needs neither callback. The path slice
+borrows the immutable logical index and does not survive the comparison.
+
+`compat/verify/fori_split_emit.rs` checks the callback arguments and error
+propagation, including writer failure before a possible count overflow.
+With a successful writer and at most `u32::MAX` input events in any order,
+the total counts all non-skipped rows, the rollover numerator counts only
+additions, and the predecessor is the last added name or empty. The harness
+calls F42's `compress::write` for the v4 name field. The shared prefix and
+suffix reconstruct the addition's name; an anonymous replacement writes
+exactly a zero strip count and a zero terminator.
+
+These are callback contracts, not a trace of buffer writes. They do not
+prove the caller's stream selection, the rest of the entry bytes, or a full
+index round trip. A failed comparison discards its scratch buffers.
 
 ## Properties
 
