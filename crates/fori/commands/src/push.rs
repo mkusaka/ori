@@ -491,12 +491,8 @@ fn push<'a, H: HashKind>(
         }
     }
     let branch = head.name.strip_prefix(b"refs/heads/");
-    let push_key = [b"branch.", branch.unwrap_or_default(), b".pushremote"].concat();
-    let override_name = config
-        .entries()
-        .rev()
-        .find(|(_, k, _)| *k == push_key)
-        .and_then(|(_, _, v)| v)
+    let override_name = branch
+        .and_then(|name| config.branch_values(name, b".pushremote").next_back().flatten())
         .or_else(|| config.get("remote.pushdefault"));
     let remote = config::remote_for_head(config, Some((layout, &head.name)), requested.or(override_name))?
         .ok_or_else(|| Error::invalid("no remote configured"))?;
@@ -548,7 +544,8 @@ fn push_url<H: HashKind>(
         }
         opts.mirror = true;
     }
-    let follow_tags = !opts.plumbing && opts.follow_tags.unwrap_or(config.boolean("push.followtags", false)?);
+    let defaults = upstream::defaults(config, opts.plumbing)?;
+    let follow_tags = opts.follow_tags.unwrap_or(defaults.follow_tags);
     let receive = if opts.plumbing || opts.receive.is_some() {
         opts.receive
     } else {
@@ -577,8 +574,7 @@ fn push_url<H: HashKind>(
     let configured = if opts.plumbing { Vec::new() } else { remote.field(config, b".push")? };
     let explicit = !specs.is_empty() && !opts.plumbing;
     let specs = if specs.is_empty() && !opts.tags && !opts.mirror { configured.clone() } else { specs };
-    let rebase = upstream::rebase(config)?;
-    let mut setup = opts.set_upstream;
+    let mut auto_setup = false;
     let track = !opts.plumbing || opts.tracking_remote.is_some();
     let fetch = if track {
         remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?
@@ -608,7 +604,7 @@ fn push_url<H: HashKind>(
     } else {
         send::Walk::Plain
     };
-    let includes = opts.includes.unwrap_or(config.boolean("push.useforceifincludes", false)?);
+    let includes = opts.includes.unwrap_or(defaults.includes);
     let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
     let diagnostics = transfer::diagnostics::style(config);
     let advice = send::colour(ctx, "advice")?;
@@ -662,34 +658,25 @@ fn push_url<H: HashKind>(
     let upstream;
     let default_spec = if !opts.mirror && specs.is_empty() && !opts.tags {
         let default = config.get("push.default").unwrap_or(b"simple");
-        if matches!(default, b"current" | b"simple" | b"upstream" | b"tracking")
-            && branch.is_some()
-            && config.boolean("push.autosetupremote", false)?
+        // -u records a successful push; only autoSetupRemote can supply a missing upstream.
+        auto_setup = defaults.auto
             && !remote.has_merge
-        {
-            setup = true;
-        }
-        let other = || {
-            config::remote_for_head(config, Some((layout, head)), None)
-                .map(|r| r.is_some_and(|r| r.name != remote.name))
-        };
+            && branch.is_some()
+            && matches!(default, b"current" | b"simple" | b"upstream" | b"tracking");
+        let other = branch.is_some_and(|name| !upstream::same_remote(config, name, remote.name));
+        let display = transfer::anonymize(remote.name);
         let spec = match default {
-            b"upstream" | b"tracking" if branch.is_some() && other()? => {
+            b"upstream" | b"tracking" if other => {
                 return Err(Error::invalid(format!(
                     "You are pushing to remote '{}', which is not the upstream of\nyour current branch '{}', without telling me what to push\nto update which remote branch.",
-                    String::from_utf8_lossy(remote.name),
+                    String::from_utf8_lossy(&display),
                     String::from_utf8_lossy(branch.unwrap_or_default())
                 )));
             }
-            b"upstream" | b"tracking" if setup && branch.is_some() && !remote.has_merge => head,
+            b"upstream" | b"tracking" if auto_setup => head,
             b"matching" => b":".as_slice(),
             b"current" if branch.is_some() => head,
-            b"simple"
-                if branch.is_some()
-                    && (setup && !remote.has_merge || remote.merge.as_slice() == [head] || other()?) =>
-            {
-                head
-            }
+            b"simple" if branch.is_some() && (auto_setup || remote.merge.as_slice() == [head] || other) => head,
             b"upstream" | b"tracking" if branch.is_some() && remote.merge.len() == 1 => {
                 let target = remote.merge.first().ok_or_else(|| Error::invalid("missing upstream"))?;
                 upstream = [head, b":", *target].concat();
@@ -707,13 +694,13 @@ fn push_url<H: HashKind>(
                 let branch = String::from_utf8_lossy(branch);
                 return Err(Error::invalid(format!(
                     "The current branch {branch} has no upstream branch.\nTo push the current branch and set the remote as upstream, use\n\n    git push --set-upstream {} {branch}\n\nTo have this happen automatically for branches without a tracking\nupstream, see 'push.autoSetupRemote' in 'git help config'.\n",
-                    String::from_utf8_lossy(remote.name)
+                    String::from_utf8_lossy(&display)
                 )));
             }
             b"simple" | b"upstream" | b"tracking" | b"current" if branch.is_none() => {
                 return Err(Error::invalid(format!(
                     "You are not currently on a branch.\nTo push the history leading to the current (detached HEAD)\nstate now, use\n\n    git push {} HEAD:<name-of-remote-branch>\n",
-                    String::from_utf8_lossy(remote.name)
+                    String::from_utf8_lossy(&display)
                 )));
             }
             b"simple" | b"upstream" | b"tracking" if remote.merge.len() > 1 => {
@@ -724,7 +711,7 @@ fn push_url<H: HashKind>(
             }
             b"simple" if let [target] = remote.merge.as_slice() => {
                 let target = String::from_utf8_lossy(target.strip_prefix(b"refs/heads/").unwrap_or(target));
-                let name = String::from_utf8_lossy(remote.name);
+                let name = String::from_utf8_lossy(&display);
                 let mut message = format!(
                     "The upstream branch of your current branch does not match\nthe name of your current branch.  To push to the upstream branch\non the remote, use\n\n    git push {name} HEAD:{target}\n\nTo push to the branch of the same name on the remote, use\n\n    git push {name} HEAD\n"
                 );
@@ -742,6 +729,10 @@ fn push_url<H: HashKind>(
     } else {
         None
     };
+    let setup = opts.set_upstream || auto_setup;
+    if setup {
+        upstream::check_destination(config, remote.name)?;
+    }
     let tracking = if fetch.is_empty() { &alias_specs } else { &fetch };
     let observed = if tracking.is_empty() || opts.dry && !leases.uses_tracking() {
         HashMap::new()
@@ -834,9 +825,6 @@ fn push_url<H: HashKind>(
     for candidate in &plan.rows {
         let name = plan.name(&candidate.dest)?;
         order.insert(name, usize::MAX);
-    }
-    if setup && !config::names(config).contains(remote.name) {
-        return Err(Error::unsupported("setting upstream without a named remote"));
     }
     if order.len() != plan.rows.len() || !plan.errors.is_empty() {
         session.finish().map_err(transfer::transport_error)?;
@@ -1173,7 +1161,7 @@ fn push_url<H: HashKind>(
         report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out, exit_failed)
     };
     if let Some(branches) = branches {
-        upstream::install(ctx, &opts, remote.name, &branches, rebase, receipts)?;
+        upstream::install(ctx, &opts, remote.name, &branches, defaults.rebase, auto_setup, receipts)?;
     }
     if !opts.dry && track {
         // --atomic applies to receive-pack. Each local tracking update has
