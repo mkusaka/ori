@@ -231,19 +231,25 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
     };
     let mut selection = Selection::default();
     let mut input = crate::reset::PathInput::default();
-    let mut list_option = false;
+    // List checkout passes the whole command, not a pre-split path suffix.
+    let list_checkout = count && matches!(paths, Some([]));
     let mut args_has_separator = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
             b"--" => {
+                if list_checkout && !opts.paths.is_empty() {
+                    return Err(Error::invalid(format!(
+                        "only one reference expected, {} given.",
+                        opts.paths.len() + 1
+                    )));
+                }
                 args_has_separator = true;
                 opts.count = false;
                 opts.paths.extend(args.cloned());
                 break;
             }
             raw if let Some(flag) = crate::reset::path_input(raw) => {
-                list_option = true;
                 if let Some(status) = input.option(ctx, flag, || args.next().map(|a| a.as_bytes()))? {
                     return Ok(status);
                 }
@@ -293,6 +299,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
                 opts.source = Some(crate::switch::checkout_name(name));
                 opts.staged = true;
             }
+            name if list_checkout && (name == b"-" || !name.starts_with(b"-")) => opts.paths.push(arg.clone()),
             _ => return Err(Error::unsupported(if checkout { "path checkout option" } else { "restore option" })),
         }
     }
@@ -302,36 +309,30 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         opts.quiet = selection.quiet;
     }
     let choice = selection.conflicts;
-    if choice.detach
-        && let Some(path) = opts.paths.first()
-    {
-        return Err(crate::switch::detach_path(path.as_bytes()));
-    }
     let incompatible = choice.detach.then_some("--detach");
-    choice.check(!checkout && opts.staged, opts.source.is_some(), false)?;
-    opts.merge = choice.merging();
-    opts.stage = choice.stage;
-    opts.style = choice.style;
-    opts.ignore_unmerged = choice.ignore || choice.force;
-    opts.ignore_skip = choice.ignore_skip;
-    if opts.ignore_skip && (opts.staged || opts.merge || opts.stage != 0 || opts.recurse) {
-        return Err(Error::unsupported("ignore skip bits with staged, conflicted or recursive checkout"));
-    }
     if opts.overlay && opts.staged && opts.source.is_none() {
         // Selection must retain index-only paths just as with explicit --source=HEAD.
         opts.source = Some(b"HEAD");
     }
-    if opts.merge {
-        opts.stage = 2;
-    }
     // A list reader can block while a peer moves the source or stages files.
     // Pin only the tree now; open the index and a fresh object store afterwards.
-    if list_option && let Some(name) = opts.tree_source() {
-        let kind = if checkout && !args_has_separator { Source::BeforeList } else { opts.source_kind };
+    if input.specified
+        && let Some(name) = opts.tree_source()
+    {
+        let implicit = checkout && !args_has_separator;
+        let kind = if implicit { Source::BeforeList { detach: choice.detach } } else { opts.source_kind };
         opts.pinned_tree = Some(match ctx.repo.layout.format {
             Format::Sha1 => crate::switch::source_tree(ctx, &ctx.objects::<Sha1>()?, name, kind)?.hex(),
             Format::Sha256 => crate::switch::source_tree(ctx, &ctx.objects::<Sha256>()?, name, kind)?.hex(),
         });
+        if implicit && !opts.paths.is_empty() {
+            crate::switch::verify_non_filename(ctx, name)?;
+        }
+    }
+    if choice.detach
+        && let Some(path) = opts.paths.first()
+    {
+        return Err(crate::switch::detach_path(path.as_bytes()));
     }
     // Parse the entire input before selecting the index or starting checkout.
     if let Some(paths) = input.file.read(ctx, &opts.paths, incompatible)? {
@@ -345,11 +346,24 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
     } else if checkout && opts.paths.is_empty() {
         return Err(Error::unsupported("branch checkout without a pathspec source"));
     }
+    // Only a nonempty selection reaches Git's path conflict checks.
+    if opts.paths.is_empty() {
+        return dispatch(ctx, opts);
+    }
+    choice.check(!checkout && opts.staged, opts.source.is_some(), false)?;
+    opts.merge = choice.merging();
+    opts.stage = if opts.merge { 2 } else { choice.stage };
+    opts.style = choice.style;
+    opts.ignore_unmerged = choice.ignore || choice.force;
+    opts.ignore_skip = choice.ignore_skip;
+    if opts.ignore_skip && (opts.staged || opts.merge || opts.stage != 0 || opts.recurse) {
+        return Err(Error::unsupported("ignore skip bits with staged, conflicted or recursive checkout"));
+    }
     dispatch(ctx, opts)
 }
 
-impl Options<'_> {
-    fn tree_source(&self) -> Option<&[u8]> {
+impl<'a> Options<'a> {
+    fn tree_source(&self) -> Option<&'a [u8]> {
         self.source.or_else(|| self.staged.then_some(b"HEAD".as_slice()))
     }
 }

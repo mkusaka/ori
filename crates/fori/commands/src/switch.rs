@@ -223,12 +223,7 @@ fn implicit<H: HashKind>(
         Ok(_) if paths.len() > 1 => {
             // A lone branch wins over a file. With implicit paths the
             // source must be unambiguous in the caller's directory.
-            if filename(ctx, name)? {
-                return Err(Error::invalid(format!(
-                    "ambiguous argument '{}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
-                    String::from_utf8_lossy(name)
-                )));
-            }
+            verify_non_filename(ctx, name)?;
             let (source, rest) = args.split_at(before.len() + 1);
             crate::restore::checkout_selected(ctx, source, rest, true)
         }
@@ -252,6 +247,16 @@ fn implicit<H: HashKind>(
         }
         _ => parse(ctx, args, true),
     }
+}
+
+pub(super) fn verify_non_filename(ctx: &Context<'_>, name: &[u8]) -> Result<()> {
+    if filename(ctx, name)? {
+        return Err(Error::invalid(format!(
+            "ambiguous argument '{}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
+            String::from_utf8_lossy(name)
+        )));
+    }
+    Ok(())
 }
 
 fn filename(ctx: &Context<'_>, name: &[u8]) -> Result<bool> {
@@ -686,7 +691,9 @@ pub(super) enum Source {
     #[default]
     Restore,
     Checkout,
-    BeforeList,
+    BeforeList {
+        detach: bool,
+    },
 }
 
 pub(super) fn source_tree<H: HashKind>(
@@ -700,7 +707,8 @@ pub(super) fn source_tree<H: HashKind>(
         match source {
             Source::Checkout => Error::invalid(format!("invalid reference: {label}")),
             Source::Restore => Error::invalid(format!("could not resolve '{label}'")),
-            Source::BeforeList => {
+            Source::BeforeList { detach: true } => detach_path(name),
+            Source::BeforeList { detach: false } => {
                 Error::invalid("'--pathspec-from-file' and pathspec arguments cannot be used together")
             }
         }

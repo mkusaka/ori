@@ -80,6 +80,7 @@ pub(super) fn takes_path_filename(arg: &[u8]) -> bool {
 #[derive(Default)]
 pub(super) struct PathInput<'a> {
     pub(super) file: crate::add::PathFile<'a>,
+    pub(super) specified: bool,
     restricted: bool,
 }
 
@@ -90,6 +91,7 @@ impl<'a> PathInput<'a> {
         flag: &'a [u8],
         next: impl FnOnce() -> Option<&'a [u8]>,
     ) -> Result<Option<ExitStatus>> {
+        self.specified = true;
         let Some((name, positive)) = crate::options::long_option(flag, &[FROM_FILE, FILE_NUL])? else {
             return Ok(Some(ExitStatus::Usage));
         };
@@ -118,11 +120,10 @@ impl<'a> PathInput<'a> {
         Ok(None)
     }
 
-    pub(super) fn check_patch(self, ctx: &Context<'_>, paths: &[OsString], reset: bool) -> Result<()> {
-        // Checkout diagnoses explicit paths first. Reset diagnoses --patch first.
-        // Either conflict rejects an active list without consuming answers on stdin.
-        let conflict = (reset || paths.is_empty()).then_some("--patch");
-        self.file.read(ctx, paths, conflict)?;
+    pub(super) fn check_patch(self, ctx: &Context<'_>, paths: &[OsString], reset: bool, detach: bool) -> Result<()> {
+        // Checkout diagnoses explicit paths and detach before patch. Reset checks patch first.
+        let flag = if detach { "--detach" } else { "--patch" };
+        self.file.read(ctx, paths, (reset || paths.is_empty()).then_some(flag))?;
         if self.restricted && paths.is_empty() {
             return Err(Error::unsupported("unbounded interactive selection without a pathspec source"));
         }

@@ -13,7 +13,7 @@ from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 
 def path_inputs(base, trace, kind):
     table = kind in ('linked', 'delete', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both',
-                     'force-tree', 'checkout-source-list')
+                     'force-tree', 'checkout-source-list', 'cleared-source-list')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     names = ('one', 'two')
     if kind == 'patch-names':
@@ -29,6 +29,8 @@ def path_inputs(base, trace, kind):
            'overlay-work': 'restore --overlay --source=HEAD .', 'overlay-both': 'restore --overlay -SW .',
            'checkout-list': 'checkout --pathspec-file-nul --pathspec-from-file=-',
            'checkout-source-list': 'checkout marked --pathspec-from-file=-',
+           'cleared-source-list': 'checkout --pathspec-fr=- marked one --pathspec-fr= two',
+           'missing-source-list': 'checkout marked one two --pathspec-fr=:(optional)missing',
            'restore-source-list': 'restore -SWs marked --pathspec-from-file=-',
            'patch': 'checkout -p -- one two', 'patch-unlock': 'restore -p --source=HEAD -- one two',
            'patch-options': 'checkout -p one -U1 two',
@@ -90,7 +92,8 @@ def path_inputs(base, trace, kind):
         a, b = [r.root/n for n in names]
         r.env.update(OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
         a.write_bytes(b'unsaved first\n')
-        if kind in ('linked', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both', 'force-tree'):
+        if kind in ('linked', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both', 'force-tree',
+                    'cleared-source-list'):
             b.unlink()
             os.link(a, b)
         else:
@@ -842,6 +845,37 @@ def source_list_preflight(base, trace, table):
         writers.check_locks(r)
     r.git('fsck --strict')
     print('source list preflight', table, len(commands), 'PASS unread input')
+
+
+def conflict_list_preflight(base, trace, table):
+    r = Repo(base, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    r.git('branch prior HEAD~')
+    path = r.root/'one'
+    path.write_bytes(b'private changes\n')
+    original = path.stat()
+    source = base/'input'
+    before = (r.dot/'index').read_bytes(), r.git('show-ref'), r.git('reflog --format=%H HEAD')
+    unread = ('checkout prior one', 'checkout -dp prior', 'checkout -d prior -- one',
+              'checkout -pm missing -- one', 'checkout -p prior', 'checkout -m missing --',
+              'restore -S2 one', 'restore -mp -s missing', 'restore -p -s prior', 'restore -m -s missing')
+    consumed = ('checkout -f2', 'checkout -m3', 'checkout -fm', 'checkout --th prior', 'checkout -m prior',
+                'restore -S2', 'restore -SWm', 'restore --ignore-u -m', 'restore -m3', 'restore -2s prior')
+    for data in (b'one\n', b'one\n"bad\\q"\n'):
+        source.write_bytes(data)
+        for cmd in unread + consumed:
+            args = cmd.split()
+            args.insert(1, '--pathspec-from-file=-')
+            expected = 0 if cmd in unread else len(data)
+            for exe in (GIT, FORI):
+                with source.open('rb', buffering=0) as stream:
+                    p = subprocess.run(argv(exe, args), cwd=r.root, env=r.env, stdin=stream, capture_output=True)
+                    check(p.returncode == 128 and not p.stdout and p.stderr, (cmd, p))
+                    check(stream.tell() == expected, (cmd, exe, stream.tell(), expected))
+                check(before == ((r.dot/'index').read_bytes(), r.git('show-ref'), r.git('reflog --format=%H HEAD')), cmd)
+                check(os.path.samestat(original, path.stat()) and path.read_bytes() == b'private changes\n', cmd)
+                writers.check_locks(r)
+    r.git('fsck --strict')
+    print('conflict list preflight', table, 'PASS unread and consumed inputs')
 
 
 def path_list_preflight(base, trace):
@@ -3028,6 +3062,7 @@ if __name__ == '__main__':
         path_list_preflight(root/'path-list-preflight', trace)
         for table in (False, True):
             source_list_preflight(root/f'source-list-{table}', trace, table)
+            conflict_list_preflight(root/f'conflict-list-{table}', trace, table)
             discard_deleted(root/f'discard-deleted-{table}', trace, table)
         for table in (False, True):
             restore_selection_preflight(root/f'restore-selection-{table}', trace, table)
@@ -3055,6 +3090,7 @@ if __name__ == '__main__':
         for kind in ('work', 'linked', 'index', 'delete', 'patch', 'restore-list', 'checkout-list',
                      'restore-optional', 'checkout-optional',
                      'selection-both', 'force-path', 'force-tree', 'checkout-source-list', 'restore-source-list',
+                     'cleared-source-list', 'missing-source-list',
                      'patch-selection', 'patch-side', 'patch-style',
                      'overlay-work', 'overlay-both', 'patch-unlock',
                      'patch-options', 'patch-list', 'patch-manual', 'patch-binary',

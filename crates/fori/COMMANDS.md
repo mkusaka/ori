@@ -39,6 +39,14 @@ ambiguous on `checkout` because of `--track`. Use `--ignore-u` for
 
 ### Optional path lists
 
+`checkout` and `restore` resolve tree sources before opening a path list.
+An active list conflicts with explicit paths, `--detach` and `--patch` without
+reading stdin. For noninteractive path selection, Git reads the list before
+checking incompatible combinations of merge, side and force options. A malformed
+record can therefore be reported first. If no list remains after clearing a
+filename or missing an optional file, `checkout prior path` can still restore
+`path` from `prior`. Use `prior -- path` if `prior` also names a local file.
+
 In `add`, `stage`, `rm` and `stash push`, a missing `--pathspec-from-file=:(optional)list`
 leaves the previous path list in effect. With no earlier list, the command behaves
 as if the option were absent. In particular, `stash push` can then save and remove

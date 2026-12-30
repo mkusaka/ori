@@ -436,6 +436,7 @@ fn parse<'a, H: HashKind>(
     manual: bool,
 ) -> Result<ExitStatus> {
     let mut source = selection.source;
+    let mut kind = if target == Target::Checkout { super::Source::Checkout } else { super::Source::Restore };
     let mut paths = paths;
     let mut tree = None;
     if target == Target::Reset {
@@ -462,28 +463,30 @@ fn parse<'a, H: HashKind>(
         let explicit = rest.first().is_some_and(|s| s == "--");
         if explicit || name.windows(3).any(|w| w == b"...") || crate::switch::checkout_revision::<H>(ctx, name).is_ok()
         {
-            if !explicit && ctx.cwd.join(std::ffi::OsStr::from_bytes(name)).symlink_metadata().is_ok() {
-                return Err(Error::unsupported("ambiguous interactive path and revision"));
+            if !explicit {
+                crate::switch::verify_non_filename(ctx, name)?;
+                if input.specified {
+                    kind = super::Source::BeforeList { detach: selection.conflicts.detach };
+                }
             }
             source = Some(name);
             paths = if explicit { &rest[1..] } else { rest };
         }
     }
-    input.check_patch(ctx, paths, target == Target::Reset)?;
-    if selection.conflicts.ignore_skip && ctx.repo.config.boolean("core.sparsecheckout", false)? {
-        return Err(Error::unsupported("interactive sparse checkout ignoring skip bits"));
+    if let Some(name) = source {
+        tree = Some(crate::switch::source_tree(ctx, &ctx.objects::<H>()?, name, kind)?);
     }
     if selection.conflicts.detach
         && let Some(path) = paths.first()
     {
         return Err(crate::switch::detach_path(path.as_bytes()));
     }
+    input.check_patch(ctx, paths, target == Target::Reset, selection.conflicts.detach)?;
+    if selection.conflicts.ignore_skip && ctx.repo.config.boolean("core.sparsecheckout", false)? {
+        return Err(Error::unsupported("interactive sparse checkout ignoring skip bits"));
+    }
     // A side flag is accepted for worktree patches, but does not change the patch input.
     selection.conflicts.check(matches!(target, Target::RestoreBoth | Target::RestoreIndex), source.is_some(), true)?;
-    if let Some(name) = source {
-        let kind = if target == Target::Checkout { super::Source::Checkout } else { super::Source::Restore };
-        tree = Some(crate::switch::source_tree(ctx, &ctx.objects::<H>()?, name, kind)?);
-    }
     let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths)?;
     if spec.needs_attributes() {
         return Err(Error::unsupported("interactive attribute pathspec"));

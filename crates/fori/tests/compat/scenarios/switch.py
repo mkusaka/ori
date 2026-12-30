@@ -1667,6 +1667,75 @@ def list_source(r, command, case):
         assert os.path.samestat(original, path.stat()) and path.read_bytes() == b'unsaved version\n'
 
 
+LIST_CONFLICTS = {
+    'checkout': {
+        'tree-side': '--ours prior', 'tree-merge': '-m prior', 'force-side': '-f2', 'merge-side': '-m3',
+        'merge-force': '-fm', 'missing': '--ours absent --', 'blob': '-m blob',
+        'paths': 'prior a b', 'extra-ref': 'prior a --', 'detach-path': '-d prior a',
+        'detach-missing': '-d absent', 'detach-list': '-dp prior', 'detach-explicit': '-dp prior -- a',
+        'patch-blob': '-p blob', 'patch-missing': '-mp absent -- a', 'patch-base': '-p prior...absent',
+        'late-side': 'prior --co diff3 --no-m --th',
+    },
+    'restore': {
+        'tree-side': '--ours -s prior', 'tree-merge': '-ms prior', 'index-side': '-S2', 'both-merge': '-SWm',
+        'merge-side': '-m3', 'ignore-merge': '-m --ignore-u', 'missing': '-ms absent', 'blob': '-2s blob',
+        'paths': '-S2 a', 'tree-path': '-ms prior a', 'patch-blob': '-ps blob', 'patch-missing': '-ps absent a',
+        'patch-merge': '-pms absent', 'patch-ignore': '-p --ignore-u -s absent',
+        'late-side': '-s prior --co diff3 --no-m --th',
+    },
+}
+
+
+def list_conflict_order(r, cmd, flags, malformed):
+    patch_seed(r)
+    r.setup('branch', 'prior')
+    r.setup('tag', 'blob', 'HEAD:a')
+    path = r.write('a', b'unsaved changes\n')
+    original = path.stat()
+    before = branch_state(r)
+    data = b'a\n"bad\\q"\n' if malformed else b'a\n'
+    yield step(cmd, '--pathspec-from-file=-', *flags.split(), data=data)
+    assert branch_state(r) == before and not (r.root/'.git/index.lock').exists()
+    assert os.path.samestat(original, path.stat()) and path.read_bytes() == b'unsaved changes\n'
+
+
+IMPLICIT_LISTS = {
+    'clear': '--pathspec-fr=- prior a --pathspec-fr=',
+    'missing': 'prior --pathspec-from-file=:(optional)missing a',
+    'negated': 'prior a --no-pathspec-fr',
+    'force': '--pathspec-fr= prior -f a',
+    'active': '--pathspec-fr=- prior --no-pathspec-fr a',
+    'collision': '--pathspec-fr= prior a',
+    'dangling': 'prior a --pathspec-fr=:(optional)missing',
+    'explicit': '--pathspec-fr= prior -- a',
+}
+
+
+def implicit_list(r, case):
+    patch_seed(r)
+    r.setup('branch', 'prior')
+    for name in ('a', 'b'):
+        os.utime(r.write(name, b'staged content\n'), (1577880010,) * 2)
+    r.setup('add', 'a', 'b')
+    path = r.write('a', b'unsaved changes\n')
+    other = r.write('b', b'unselected changes\n')
+    original, untouched = path.stat(), other.stat()
+    if case in ('collision', 'explicit'):
+        r.write('prior', b'local file\n')
+    if case == 'dangling':
+        (r.root/'prior').symlink_to('absent')
+    before = branch_state(r)
+    yield step('checkout', *IMPLICIT_LISTS[case].split(), data=b'b\n')
+    assert os.path.samestat(untouched, other.stat()) and other.read_bytes() == b'unselected changes\n'
+    assert r.setup('show', ':b') == b'staged content\n' and not (r.root/'.git/index.lock').exists()
+    if case in ('collision', 'dangling', 'active'):
+        assert branch_state(r) == before
+        assert os.path.samestat(original, path.stat()) and path.read_bytes() == b'unsaved changes\n'
+    else:
+        assert branch_state(r)[1:] == before[1:]
+        assert path.read_bytes() == r.setup('show', ':a') == b'first\n'
+
+
 def path_file(r, command, case):
     seed(r)
     names = ('a', 'd/b', 'd/c', 'line\nbreak', '"quoted"', '--patch', 'topic')
@@ -8432,6 +8501,12 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{cmd}.list-{case}': lambda r, cmd=cmd, run=run: run(r, cmd)
             for cmd in ('restore', 'checkout')
             for case, run in [('conflict', list_conflict), ('sparse', list_sparse), ('literal', list_literal_option)]},
+         **{f'{cmd}.list-conflict-{case}-{suffix}':
+            lambda r, cmd=cmd, flags=flags, bad=bad: list_conflict_order(r, cmd, flags, bad)
+            for cmd, cases in LIST_CONFLICTS.items() for case, flags in cases.items()
+            for bad, suffix in ((False, 'valid'), (True, 'malformed'))},
+         **{f'checkout.list-implicit-{case}': pin_replaced(lambda r, case=case: implicit_list(r, case))
+            for case in IMPLICIT_LISTS},
          **{f'{cmd}.list-source-{case}': pin_replaced(lambda r, cmd=cmd, case=case: list_source(r, cmd, case))
             for cmd in ('checkout', 'restore') for case in LIST_SOURCES},
          **{f'{cmd}.list-{case}': lambda r, cmd=cmd, case=case: path_file(r, cmd, case)
