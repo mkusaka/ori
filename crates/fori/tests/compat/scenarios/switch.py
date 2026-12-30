@@ -195,6 +195,82 @@ def pin_replaced(fn, *, name='a'):
     return run
 
 
+def patch_names(command, case):
+    def scenario(r):
+        names = {
+            'space': (' trailing ', 'a b'),
+            'quoted': ('a\t b', 'b" c', 'c\\d'),
+            'controls': ('a\nb', 'b\r\n', 'c\x1b[0m\x7f'),
+            'high': ('dir/é', 'dir/☀ a'),
+            'raw': ('dir/é', 'dir/☀ a', 'dir/é\t'),
+            'prefix': ('dir/a b', 'dir/b\tc'),
+            'delete': ('gone\n name',),
+            'source': ('from\t tree',),
+            'manual': ('a\nb', 'a\\nb'),
+        }[case]
+        if case == 'raw':
+            r.setup('config', 'core.quotePath', 'false')
+        if case == 'prefix':
+            # The interactive diff plumbing keeps a/ and b/.
+            r.setup('config', 'diff.noPrefix', 'true')
+            r.setup('config', 'diff.srcPrefix', 'other/')
+        for name in names:
+            os.utime(r.write(name, b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        for name in names:
+            if case == 'delete':
+                (r.root / name).unlink()
+            else:
+                os.utime(r.write(name, b'edited text\n'), (1577880010,) * 2)
+        if command == 'reset' or case == 'source':
+            r.setup('add', '-A')
+        original = {n: (r.root / n).stat() for n in names if (r.root / n).exists()}
+        flags = ()
+        answers = b'y\n' + b'n\n' * (len(names) - 1)
+        selected = names[0]
+        if case == 'manual':
+            flags = ('--no-auto-advance',)
+            answers = b'y\n>\ny\n<\nn\nq\n'
+            selected = names[1]
+        if case == 'source':
+            r.setup('commit', '-qm', 'edits')
+            flags = ('--source=HEAD^',) if command == 'restore' else ('HEAD^',)
+        yield step(command, '-p', *flags, '--', *names, data=answers)
+        for name in names:
+            path = r.root / name
+            if command == 'reset' and case == 'delete':
+                assert not path.exists()
+            elif command != 'reset' and name == selected:
+                assert path.read_bytes() == b'base\n'
+            else:
+                assert os.path.samestat(original[name], path.stat()) and path.read_bytes() == b'edited text\n'
+            staged = command == 'reset' and name != selected or command == 'restore' and case == 'source'
+            assert r.setup('show', ':' + name) == (b'edited text\n' if staged else b'base\n')
+    return scenario
+
+
+def patch_named_addition(r, command, empty):
+    seed(r)
+    name = 'extra\n file'
+    body = b'' if empty else b'new content\n'
+    r.write(name, body)
+    r.setup('add', '--', name)
+    r.setup('commit', '-qm', 'addition')
+    r.setup('tag', 'addition')
+    r.setup('reset', '--hard', 'HEAD^')
+    flags = ('--source=addition',) if command == 'restore' else ('addition',)
+    yield step(command, '-p', *flags, '--', name, data=b'y\n')
+    if command != 'reset':
+        assert (r.root / name).read_bytes() == body
+    else:
+        assert not (r.root / name).exists()
+    if command == 'restore':
+        assert not r.setup('ls-files', '--', name)
+    else:
+        assert r.setup('show', ':' + name) == body
+
+
 def binary_patch(command, case):
     @pin_replaced
     def scenario(r):
@@ -5996,6 +6072,12 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
                          'overlay', 'bad-option', 'negative')},
          'checkout.patch-options-multiple': patch_options('checkout', 'multiple'),
          'checkout.patch-options-previous': patch_previous,
+         **{f'{cmd}.patch-names-{case}': patch_names(cmd, case)
+            for cmd in ('checkout', 'restore', 'reset')
+            for case in ('space', 'quoted', 'controls', 'high', 'raw', 'prefix', 'delete', 'source')},
+         **{f'{cmd}.patch-names-manual': patch_names(cmd, 'manual') for cmd in ('checkout', 'reset')},
+         **{f'{cmd}.patch-names-{case}': (lambda r, cmd=cmd, case=case: patch_named_addition(r, cmd, case == 'empty'))
+            for cmd in ('checkout', 'restore', 'reset') for case in ('empty', 'addition')},
          **{f'{cmd}.patch-binary-{case}': binary_patch(cmd, case)
             for cmd in ('checkout', 'restore', 'reset')
             for case in ('only', 'old', 'new', 'attribute', 'driver', 'macro', 'indexed', 'both')},

@@ -460,6 +460,61 @@ def read_tree_publication(base, trace):
             r.git('fsck --strict')
 
 
+def patch_name_peers(base, trace):
+    # The first name contains a newline; the second contains a literal escape.
+    names = ('a\n b', 'a\\n b')
+    for command in ('checkout', 'restore', 'reset'):
+        reset = command == 'reset'
+        seed = Repo(base/command/'seed', FORI, trace, reset, algorithm='sha256' if reset else 'sha1')
+        for name in names:
+            (seed.root/name).write_bytes(b'base\n')
+        seed.git(['add', '--', *names])
+        seed.git('commit -qm names')
+        for name in names:
+            (seed.root/name).write_bytes(b'local edits\n')
+        if reset:
+            seed.git(['add', '--', *names])
+        cmd = [command, '-p', '--', *names]
+        answers = b'y\nn\n'
+        reference = Repo(base/command/'reference', GIT, trace, reset, seed=seed)
+        prompt = reference.run(cmd, answers, exe=GIT)
+        check(not prompt.returncode and prompt.stdout.count(b'diff --git ') == 2, prompt)
+        check(b'--- "a/a\\n b"\t\n' in prompt.stdout and b'--- "a/a\\\\n b"\t\n' in prompt.stdout, prompt)
+        for dispute in (False, True):
+            r = Repo(base/command/str(dispute), FORI, trace, reset, seed=seed)
+            first, second = (r.root/name for name in names)
+            index = r.dot/'index'
+            before = index.read_bytes()
+            receipt = []
+
+            def replace():
+                check(index.read_bytes() == before and first.read_bytes() == second.read_bytes() == b'local edits\n', cmd)
+                target = index if reset and dispute else first if dispute else second
+                peer = r.root/'peer'
+                if target == index:
+                    # A different, valid index image, not just a refreshed timestamp.
+                    peer.write_bytes((reference.dot/'index').read_bytes())
+                    check(peer.read_bytes() != before, cmd)
+                else:
+                    peer.write_bytes(b'peer edit\n')
+                peer.replace(target)
+                receipt.append((target, target.stat(), target.read_bytes()))
+
+            r.overlap(cmd, 'after-create index.lock', 'rev-parse HEAD', stdin=answers, pause_candidate=True,
+                      held=['index.lock'], receipt=replace, success=(not dispute, True), expected_stdout=prompt.stdout)
+            check(not r.errors and len(receipt) == 1, (cmd, r.errors))
+            target, stat, data = receipt[0]
+            check(os.path.samestat(target.stat(), stat) and target.read_bytes() == data, cmd)
+            if dispute:
+                check(second.read_bytes() == b'local edits\n', cmd)
+                check(first.read_bytes() == b'local edits\n' if reset else index.read_bytes() == before, cmd)
+            else:
+                check(first.read_bytes() == (reference.root/names[0]).read_bytes(), cmd)
+                check(r.git('ls-files -s -z') == reference.git('ls-files -s -z'), cmd)
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), cmd)
+            r.git('fsck --strict')
+
+
 def binary_patch_peers(base, trace):
     for command in ('checkout', 'reset', 'restore'):
         reset = command == 'reset'
@@ -986,6 +1041,8 @@ def main():
         print('Checkout preserved ignored inputs when peers withdrew exclusion rules or edited files')
         directory_editor(root/'directories', trace)
         print('Forced replacements and sparse cleanup kept late directory edits')
+        patch_name_peers(root/'patch-names', trace)
+        print('Interactive patch labels distinguished escaped names while preserving peer edits')
         binary_patch_peers(root/'binary-patch', trace)
         print('Interactive patches left peer replacements of skipped binary files intact')
         manual_patch_peers(root/'manual-patch', trace)

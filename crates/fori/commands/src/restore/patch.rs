@@ -8,7 +8,7 @@ use crate::checkout_index::{self, Recipe};
 use crate::stage::Snapshot;
 use crate::{
     ExitStatus,
-    add::patch::{Edit, labels, pieces::Pieces},
+    add::patch::{Edit, pieces::Pieces},
     output_error, working,
 };
 use fori_core::Id;
@@ -902,6 +902,25 @@ fn collect<H: HashKind>(
     Ok((files, updates))
 }
 
+fn patch_name(prefix: &[u8], path: &[u8], high: bool) -> Vec<u8> {
+    let mut name = Vec::new();
+    fori_diff::quote_path(&mut name, &[prefix, path].concat(), high);
+    name
+}
+
+fn patch_labels(header: &mut Vec<u8>, from: Option<&[u8]>, to: Option<&[u8]>) {
+    for (marker, name) in [(b"--- ", from), (b"+++ ", to)] {
+        header.extend_from_slice(marker);
+        let label = name.unwrap_or(b"/dev/null");
+        header.extend_from_slice(label);
+        // Even quoted names containing a space get a timestamp separator.
+        if label.contains(&b' ') {
+            header.push(b'\t');
+        }
+        header.push(b'\n');
+    }
+}
+
 fn interact<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &ObjectStore<H>,
@@ -911,6 +930,7 @@ fn interact<H: HashKind>(
     manual: bool,
 ) -> Result<Vec<Replacement<H>>> {
     let minimum = revision::minimum(&ctx.repo.config, objects)?;
+    let high = ctx.repo.config.boolean("core.quotepath", true)?;
     let mut input = io::stdin().lock();
     let mut workspace = Workspace::default();
     let mut choices = Vec::new();
@@ -923,7 +943,9 @@ fn interact<H: HashKind>(
         let old = file.old.map_or_else(Id::<H>::null, |v| v.id);
         let new = file.new.map_or_else(Id::<H>::null, |v| v.id);
         let (from, to) = if destination.forward() { (b"b/", b"a/") } else { (b"a/", b"b/") };
-        let mut header = [b"diff --git ".as_slice(), from, path, b" ", to, path, b"\n"].concat();
+        let from = patch_name(from, path, high);
+        let to = patch_name(to, path, high);
+        let mut header = [b"diff --git ".as_slice(), &from, b" ", &to, b"\n"].concat();
         if let (None, Some(item)) = (file.old, file.new) {
             writeln!(header, "new file mode {:o}", item.mode).map_err(output_error)?;
         }
@@ -940,7 +962,7 @@ fn interact<H: HashKind>(
         header.push(b'\n');
         let empty = patch.is_empty() && file.old.is_none() && file.after.is_empty();
         if !empty {
-            labels(&mut header, path, file.old.map(|_| from.as_slice()), file.new.map(|_| to.as_slice()));
+            patch_labels(&mut header, file.old.map(|_| from.as_slice()), file.new.map(|_| to.as_slice()));
         }
         let pieces =
             Pieces::new(&patch, None, destination.prompt(file.old.is_none(), file.new.is_none()), file.new.is_some());
