@@ -332,6 +332,28 @@ def tracking_peers(base, trace):
     print('PASS tracking config kept conflicting and independent peer edits', flush=True)
 
 
+def archive_list_peer(base, trace):
+    r = Repo(base, FORI, trace, False)
+    target = r.root/'formats'
+    receipt = []
+    result = r.overlap('archive --list -o formats', 'link formats',
+                       '-c tar.peer.command=cat archive --list -o formats', pause_candidate=True,
+                       receipt=lambda: receipt.append((target.stat().st_ino, target.read_bytes())),
+                       success=(False, True), expected_stdout=b'')
+    check(not r.errors and result == (128, 0), (result, r.errors))
+    check(receipt == [(target.stat().st_ino, target.read_bytes())] and b'peer\n' in target.read_bytes(), receipt)
+    check(not list(r.root.glob('tmp_fori_*')), 'archive list temporary file left behind')
+    link = r.root/'formats-link'
+    link.symlink_to(target.name)
+    before = (target.stat().st_ino, link.lstat().st_ino, set(r.root.iterdir()))
+    for name in (target.name, link.name):
+        result = r.run('archive --list -o ' + name, exe=FORI)
+        check(result.returncode == 128 and not result.stdout, (name, result))
+        check(receipt == [(target.stat().st_ino, target.read_bytes())] and link.is_symlink(), 'archive list replaced peer')
+        check(before == (target.stat().st_ino, link.lstat().st_ino, set(r.root.iterdir())), 'archive list residue')
+    print('PASS archive list retained existing output and symbolic link', flush=True)
+
+
 def sparse_status_peer(base):
     r = Repo(base, FORI, {}, False)
     for name in ('inside', 'outside'):
@@ -606,6 +628,7 @@ def main():
             dirty_move_advice(base/'advice')
             tracking_peers(base/'tracking', trace)
             sparse_status_peer(base/'sparse-status')
+            archive_list_peer(base/'archive-list', trace)
             saved_stash_cleanup(base/'stash-cleanup')
             replaced_hunk(base/'hunk')
             failed_difftool(base/'tool')
