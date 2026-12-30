@@ -107,7 +107,21 @@ fn edit_log<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, input: &[u8]
     if input.is_empty() {
         return Ok(None);
     }
-    let input = if input == b"@" { b"HEAD".as_slice() } else { input };
+    let previous;
+    let input = if input == b"@" {
+        b"HEAD".as_slice()
+    } else if let Some(count) = input.strip_prefix(b"@{-").and_then(|s| s.strip_suffix(b"}")) {
+        let Some(index) = revision::number(count).ok().and_then(|n| n.checked_sub(1)) else { return Ok(None) };
+        if !refs.reflog_exists(RefName::new(b"HEAD")?)? {
+            return Ok(None);
+        }
+        // Substitute the checkout name, not its object ID: an earlier DWIM rule may own the log.
+        let Some(branch) = crate::refs::previous::<H>(ctx, index)? else { return Ok(None) };
+        previous = branch;
+        previous.as_slice()
+    } else {
+        input
+    };
     for &(prefix, suffix) in revision::REF_RULES {
         let full = [prefix, input, suffix].concat();
         let Ok(name) = RefName::new(&full) else { continue };
@@ -368,6 +382,18 @@ fn prune<H: HashKind>(
     }
     let mut last_delete = std::collections::HashMap::new();
     for input in names {
+        // A failed branch expansion is fatal, not a missing log that permits later deletions.
+        for mark in [b"@{u}".as_slice(), b"@{upstream}", b"@{p}", b"@{push}"] {
+            if input.windows(mark.len()).any(|part| part.eq_ignore_ascii_case(mark)) {
+                return Err(Error::unsupported("reflog tracking selector"));
+            }
+        }
+        // Delete splits at the first @{. A previous checkout by itself supplies no log name.
+        if delete && input.starts_with(b"@{-") {
+            eprintln!("error: no reflog for '{}'", String::from_utf8_lossy(input));
+            status = ExitStatus::Negative;
+            continue;
+        }
         let (name, pos, before) = if delete { selector(input, absolute_date)? } else { (input, None, None) };
         if delete && pos.is_none() && before.is_none() {
             eprintln!("error: not a reflog: {}", String::from_utf8_lossy(input));
@@ -489,20 +515,23 @@ fn prune<H: HashKind>(
                 if update { refs.prune_log_update(name, cut, rewrite) } else { refs.prune_log(name, cut, rewrite) };
             if let Err(e) = result {
                 let fori_core::Reason::Locked(path) = e.reason() else { return Err(e) };
-                if drop_log {
-                    return Err(e);
-                }
                 if let Some(last) = prior.get_mut(name.as_bytes()) {
                     last.ordinal = None;
                     last.rewrite = false;
                 }
                 if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
                     // Git propagates REFTABLE_LOCK_ERROR (-5) as the process status.
-                    if !delete {
-                        return Ok(ExitStatus::Code(251));
-                    }
                     status = ExitStatus::Code(status.code() | 251);
+                    if drop_log {
+                        eprintln!("error: {e}");
+                    }
+                    if !delete {
+                        return Ok(status);
+                    }
                     continue;
+                }
+                if drop_log {
+                    return Err(e);
                 }
                 let (private, shared) = ctx.repo.layout.ref_dirs();
                 let prefix = if path.starts_with(shared.join("logs")) || path.starts_with(private.join("logs")) {
