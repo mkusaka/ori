@@ -1586,7 +1586,7 @@ def transition_faults(trace, cmd, kind, prepare, verify):
     targets = [moves[-1], next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index')]
     if not reset:
         targets.append(next(s for s in sites if s[0] == 'close' and s[2] == '.git/index.lock'))
-    if not reset or kind != 'delete':
+    if kind != 'delete-all' and (not reset or kind != 'delete'):
         first = 'two' if reset else 'one'
         targets.append(next(s for s in sites if s[0] == 'write' and s[2] == first))
     for i, site in enumerate(targets):
@@ -1606,12 +1606,18 @@ def transition_faults(trace, cmd, kind, prepare, verify):
         if kind in ('tree', 'ignored') or (kind == 'sparse' and reset):
             root = r.root/('incoming' if kind == 'ignored' else 'one')
             check((root/'empty').is_dir(), site)
+        if cmd.startswith('read-tree -mu '):
+            check(not (r.root/'z').exists(), site)
         if kind == 'missing' and site[2] == '.git/index':
             # Keep a completed restore if no original input existed to put back.
             check((r.root/'one').read_bytes() == b'one\n', site)
         check(not list(r.dot.glob('.fori-stage-*')), (kind, site))
         writers.check_locks(r)
         r.git('fsck --strict')
+        if cmd.startswith('read-tree -mu '):
+            # Restoring the same inode can advance ctime. Both clients reject
+            # stale stat data; refresh only after proving the original raw index.
+            r.git('update-index --refresh')
         r.run(cmd, exe=FORI).check_returncode()
         check(r.oid() == control.oid() and r.git('ls-files -st') == control.git('ls-files -st'), (kind, site))
         verify(r)
@@ -1686,6 +1692,61 @@ def forced_transition(base, trace, cmd, kind):
             check((r.root/'sub/deep/file').read_bytes() == b'target\n', cmd)
         if kind in ('ignored', 'plain'):
             check((r.root/'incoming').read_bytes() == b'target\n', cmd)
+        check(not list(r.dot.glob('.fori-stage-*')), cmd)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+    transition_faults(trace, cmd, kind, prepare, verify)
+
+
+def read_tree_inputs(base, trace, kind):
+    table = kind in ('two', 'delete-all', 'sparse-three')
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    seed.git('switch -qc target')
+    if kind == 'delete-all':
+        seed.git('rm one two')
+    else:
+        for name in ('one', 'two', 'z'):
+            (seed.root/name).write_bytes(b'incoming\n')
+    if kind == 'conflict':
+        (seed.root/'conflict').write_bytes(b'theirs\n')
+    if kind.startswith('sparse'):
+        (seed.root/'out').mkdir()
+        (seed.root/'out/file').write_bytes(b'excluded\n')
+    seed.git('add .')
+    seed.git('commit -qm target')
+    seed.git('switch -q main')
+    if kind == 'conflict':
+        seed.commit('conflict')
+    if kind.startswith('sparse'):
+        seed.git('sparse-checkout set --no-sparse-index in')
+    trees = {'one': 'target', 'two': 'HEAD target', 'sparse-two': 'HEAD target',
+             'conflict': 'HEAD^ HEAD target', 'delete-all': '--aggressive HEAD HEAD target'}
+    cmd = 'read-tree -mu ' + trees.get(kind, 'HEAD HEAD target')
+
+    def prepare(key):
+        r = Repo(base/key, FORI, trace, table, seed=seed)
+        paths = [r.root/'one', r.root/'two']
+        if kind == 'linked':
+            os.link(paths[0], r.root/'outside')
+        # The fixture copy changes inode and ctime. Exercise verified clean inputs.
+        for path in paths:
+            os.utime(path, (1577880000,) * 2)
+        r.git('update-index --refresh')
+        return r, paths
+
+    def verify(r):
+        check(r.oid() == seed.oid() and r.git('symbolic-ref --short HEAD') == b'main', kind)
+        for name in ('one', 'two', 'z'):
+            f = r.root/name
+            check(not f.exists() if kind == 'delete-all' else f.read_bytes() == b'incoming\n', (cmd, name))
+        if kind == 'conflict':
+            check((r.root/'conflict').read_bytes() == b'conflict\n' and r.git('ls-files -u conflict'), cmd)
+        if kind == 'linked':
+            outside = r.root/'outside'
+            check(outside.read_bytes() == b'one\n' and outside.stat().st_nlink == 1, cmd)
+        if kind.startswith('sparse'):
+            check(not (r.root/'out').exists() and r.git('ls-files -t out') == b'S out/file', cmd)
         check(not list(r.dot.glob('.fori-stage-*')), cmd)
         writers.check_locks(r)
         r.git('fsck --strict')
@@ -1789,6 +1850,9 @@ if __name__ == '__main__':
                           ('switch target', 'plain')):
             forced_transition(root/f'forced-{kind}', trace, cmd, kind)
         print('Forced branch and read-tree updates restored displaced inputs before index publication')
+        for kind in ('one', 'two', 'linked', 'delete-all', 'conflict', 'sparse-two', 'sparse-three'):
+            read_tree_inputs(root/f'unpack-{kind}', trace, kind)
+        print('Read-tree recovered clean worktree inputs through failed index publication')
         for kind in ('aliases', 'plain', 'stage', 'partial', 'restore'):
             index_inputs(root/f'index-{kind}', trace, kind)
         print('Forced checkout-index preserved local files and symlink aliases through write and publication failures')

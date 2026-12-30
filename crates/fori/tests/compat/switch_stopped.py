@@ -81,6 +81,133 @@ def read_tree_editor(base, trace):
         check(not r.errors, r.errors)
 
 
+def read_tree_publication(base, trace):
+    r = Repo(base/'search', FORI, trace, False)
+    r.git('sparse-checkout set --no-sparse-index in')
+    info = r.dot/'info'
+    info.chmod(0o311)
+    try:
+        for tool in (GIT, FORI):
+            r.run('read-tree -mu HEAD', exe=tool).check_returncode()
+    finally:
+        info.chmod(0o755)
+    info.rename(r.dot/'original-info')
+    info.symlink_to('original-info')
+    check(r.run('read-tree -mu HEAD', exe=FORI).returncode == 128, 'redirected sparse directory')
+
+    for i, cmd in enumerate(('read-tree --prefix=vendor/ -u HEAD', 'read-tree -mu HEAD target',
+                             'read-tree -mu HEAD HEAD target')):
+        r = Repo(base/str(i), FORI, trace, False)
+        r.git('switch -qc target')
+        paths = [r.root/'one', r.root/'two']
+        for f in paths:
+            f.write_bytes(b'incoming\n')
+        r.git('commit -qam target')
+        r.git('switch -q main')
+        original = [(f.stat(), f.read_bytes()) for f in paths]
+        before = (r.dot/'index').read_bytes()
+        status = r.overlap(cmd, 'create two', 'rev-parse HEAD', pause_candidate=True, held=['index.lock'],
+                           receipt=lambda: r.git('config core.sparseCheckout true'), success=(False, True))
+        check(status == (128, 0) and not r.errors and b'sparse settings changed' in r.gated_stderr, cmd)
+        check(r.git('config --bool core.sparseCheckout') == b'true' and r.oid() == r.b, cmd)
+        check((r.dot/'index').read_bytes() == before and not (r.dot/'index.lock').exists(), cmd)
+        for f, (st, data) in zip(paths, original):
+            check(os.path.samestat(st, f.stat()) and f.read_bytes() == data, cmd)
+        check(not list((r.root/'vendor').glob('*')) and not list(r.dot.glob('.fori-stage-*')), cmd)
+        r.git('fsck --strict')
+
+    for layout in ('full', 'collapsed'):
+        collapsed = layout == 'collapsed'
+        for case in ('patterns', 'disable', 'late', 'case', 'redirect', 'pipe', 'same', 'index', 'flags'):
+            r = Repo(base/layout/case, FORI, trace, collapsed, algorithm='sha256' if collapsed else 'sha1')
+            r.git('config core.ignoreCase true')
+            (r.root/'out').mkdir()
+            (r.root/'out/base').write_bytes(b'base\n')
+            r.git('add .')
+            r.git('commit -qm base')
+            r.git('switch -qc target')
+            one, y, z = [r.root/name for name in ('one', 'y', 'z')]
+            for f in (y, z, r.root/'out/added'):
+                f.write_bytes(b'incoming\n')
+            if not collapsed:
+                one.write_bytes(b'target\n')
+            r.git('add .')
+            r.git('commit -qm target')
+            r.git('switch -q main')
+            flag = '--sparse-index' if collapsed else '--no-sparse-index'
+            r.git(f'sparse-checkout set {flag} in')
+            check((b'out/' in r.git('ls-files --sparse').splitlines()) == collapsed, layout)
+            index = r.dot/'index'
+            replacement = case in ('index', 'flags')
+            if case == 'flags':
+                r.git('update-index --assume-unchanged two')
+                changed = index.read_bytes()
+                r.git('update-index --no-assume-unchanged two')
+            rules = r.dot/'info/sparse-checkout'
+            original = rules.read_bytes()
+            before, held, first, head = index.read_bytes(), index.stat(), one.stat(), r.oid()
+            early = case in ('patterns', 'disable')
+            receipt = []
+
+            def edit():
+                check(not z.exists() and y.exists() != early, (layout, case, 'wrong worktree phase'))
+                check(os.path.samestat(held, index.stat()) and index.read_bytes() == before, case)
+                if replacement:
+                    peer = r.dot/'peer'
+                    peer.write_bytes(changed if case == 'flags' else before)
+                    peer.replace(index)
+                elif case == 'disable':
+                    r.git('config --worktree core.sparseCheckout false')
+                elif case == 'case':
+                    r.git('config core.ignoreCase false')
+                elif case in ('redirect', 'pipe'):
+                    rules.rename(r.dot/'prior')
+                    if case == 'redirect':
+                        rules.symlink_to('../prior')
+                    else:
+                        os.mkfifo(rules)
+                else:
+                    rules.write_bytes(original if case == 'same' else b'/*\n!/*/\n/out/\n')
+                receipt.append(index.stat())
+
+            cmd = 'read-tree -mu HEAD target' if case in ('patterns', 'late', 'index') else 'read-tree -mu HEAD HEAD target'
+            success = case == 'same'
+            gate = 'after-create index.lock' if early else 'create z'
+            status = r.overlap(cmd, gate, 'rev-parse HEAD', pause_candidate=True, held=['index.lock'],
+                               receipt=edit, success=(success, True))
+            check(status == (0 if success else 128, 0) and len(receipt) == 1 and not r.errors,
+                  (layout, case, status, r.errors, r.gated_stderr))
+            check(not (r.dot/'index.lock').exists(), case)
+            if case == 'pipe':
+                check(rules.is_fifo(), case)
+                rules.unlink()
+                (r.dot/'prior').rename(rules)
+            if case == 'redirect':
+                check(rules.is_symlink() and rules.read_bytes() == original, case)
+            if case in ('patterns', 'late'):
+                check(rules.read_bytes() == b'/*\n!/*/\n/out/\n', case)
+            if case == 'disable':
+                check(r.git('config --bool core.sparseCheckout') == b'false', case)
+            if case == 'case':
+                check(r.git('config --bool core.ignoreCase') == b'false', case)
+            check(r.oid() == head and not (r.root/'out').exists(), case)
+            if not success:
+                check(os.path.samestat(receipt[0], index.stat()), case)
+                check(index.read_bytes() == (changed if case == 'flags' else before), case)
+            if replacement or success:
+                check(y.read_bytes() == z.read_bytes() == b'incoming\n', case)
+            else:
+                check(not y.exists() and not z.exists(), case)
+                check(os.path.samestat(first, one.stat()) and one.read_bytes() == b'one\n', case)
+            if replacement and not collapsed:
+                saved, = r.dot.glob('.fori-stage-*/*')
+                check(os.path.samestat(first, saved.stat()) and saved.read_bytes() == b'one\n', case)
+                check(os.fsencode(saved) in r.gated_stderr and one.read_bytes() == b'target\n', case)
+            else:
+                check(not list(r.dot.glob('.fori-stage-*')), case)
+            r.git('fsck --strict')
+
+
 def patch_filters(base, trace):
     for case in ('rules', 'new-rule', 'failure', 'peer', 'index', 'process'):
         r = Repo(base/case, FORI, trace, False)
@@ -537,6 +664,8 @@ def main():
         print('Sparse read-tree kept late rule changes, edits and additions')
         read_tree_editor(root/'read-tree', trace)
         print('Three-tree checkout kept late edits and additions')
+        read_tree_publication(root/'read-publication', trace)
+        print('Read-tree preserved peer index and sparse settings through materialization')
         for algorithm in ('sha1', 'sha256'):
             for table in (False, True):
                 base = root / f'{algorithm}-{table}'

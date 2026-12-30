@@ -125,13 +125,21 @@ struct Parent {
 }
 
 pub fn open_parent(path: &Path) -> io::Result<File> {
+    open_directory(path, rustix::fs::OFlags::empty())
+}
+
+pub fn open_parent_nofollow(path: &Path) -> io::Result<File> {
+    open_directory(path, rustix::fs::OFlags::NOFOLLOW)
+}
+
+fn open_directory(path: &Path, flags: rustix::fs::OFlags) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags, open};
     // Creating and removing a name requires search permission, not a directory listing.
     #[cfg(target_os = "macos")]
     let search = OFlags::from_bits_retain(nix::libc::O_SEARCH as _);
     #[cfg(not(target_os = "macos"))]
     let search = OFlags::PATH;
-    Ok(open(path, search | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?.into())
+    Ok(open(path, search | flags | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?.into())
 }
 
 fn identity(meta: fs::Metadata) -> (u64, u64) {

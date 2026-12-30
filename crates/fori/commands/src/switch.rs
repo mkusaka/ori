@@ -929,6 +929,9 @@ pub(super) enum Operation {
     Integrate,
     ApplyPatch,
     ReadTree,
+    UnpackOne,
+    UnpackTwo,
+    UnpackReset,
     Reapply,
     RestoreSaved,
     Discard,
@@ -1265,21 +1268,30 @@ fn install_checked<H: HashKind>(
     // fresh merge it keeps undo stages saved by an earlier resolution.
     let preserve_undo = operation == Operation::ApplyPatch;
     // Internal stash, replay and nested checkouts have separate recovery receipts.
-    let standalone = recursion.is_none()
+    let unpack = recursion.is_none()
         && matches!(
             operation,
-            Operation::HardReset | Operation::Checkout | Operation::ForceCheckout | Operation::DiscardChanges
+            Operation::UnpackOne | Operation::UnpackTwo | Operation::UnpackReset | Operation::Reapply
         );
+    let standalone = unpack
+        || recursion.is_none()
+            && matches!(
+                operation,
+                Operation::HardReset | Operation::Checkout | Operation::ForceCheckout | Operation::DiscardChanges
+            );
     let hard_reset = matches!(operation, Operation::HardReset | Operation::StashReset);
     let restore_saved = operation == Operation::RestoreSaved;
     let read_patterns = operation == Operation::Reapply || restore_saved;
     let retain_restored = hard_reset || observed.is_some();
     let operation = match operation {
         Operation::ApplyPatch => Operation::Integrate,
-        Operation::HardReset | Operation::StashReset | Operation::ForceCheckout => Operation::Discard,
+        Operation::HardReset | Operation::StashReset | Operation::ForceCheckout | Operation::UnpackReset => {
+            Operation::Discard
+        }
+        Operation::UnpackTwo => Operation::ReadTree,
         Operation::Checkout => Operation::Switch,
         Operation::DiscardChanges => Operation::DiscardTracked,
-        Operation::Reapply | Operation::RestoreSaved => Operation::Merge,
+        Operation::UnpackOne | Operation::Reapply | Operation::RestoreSaved => Operation::Merge,
         other => other,
     };
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
@@ -2374,11 +2386,11 @@ fn install_checked<H: HashKind>(
     }
     let mut work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
     let before_checkout = |work: &Worktree| -> Result<()> {
-        crate::sparse_checkout::verify_patterns(
-            ctx,
-            patterns.as_deref(),
-            if restore_saved { "am restore" } else { "read-tree" },
-        )?;
+        if restore_saved {
+            crate::sparse_checkout::verify_patterns(ctx, patterns.as_deref(), "am restore")?;
+        } else if unpack {
+            crate::read_tree::verify_rules(ctx, patterns.as_deref())?;
+        }
         if let Some(verify) = verify {
             verify()?;
         }
@@ -2419,8 +2431,9 @@ fn install_checked<H: HashKind>(
         checkout_index::preflight_index(ctx, objects, base, &plan)?;
     }
     let preimages = overlay.as_ref().map(|_| checkout_index::merge_preimages(&work, base, &plan)).transpose()?;
-    let local = standalone && !plan.removals.is_empty() && (discard || !exclusions.is_empty());
-    let cleanup = prepared.cleanup_paths(base, &plan, retain_restored, preimages.as_deref(), local);
+    let local = standalone && !plan.removals.is_empty() && (unpack || discard || !exclusions.is_empty());
+    let cleanup = prepared.cleanup_paths(base, &plan, retain_restored, preimages.as_deref(), local || unpack);
+    let check_index = unpack.then(|| crate::read_tree::index_guard(base));
     let save_inputs = |work: &mut Worktree| {
         crate::restore::save_displaced(
             ctx,
@@ -2473,6 +2486,10 @@ fn install_checked<H: HashKind>(
                         crate::sparse_checkout::expansion_advice(ctx);
                     }
                     written = checkout_index::materialize(ctx, objects, prepared, &work, &retained)?;
+                    if let Some(check) = check_index {
+                        crate::read_tree::verify_rules(ctx, patterns.as_deref())?;
+                        check(ctx)?;
+                    }
                     Ok(retained
                         .files
                         .iter()
@@ -2561,6 +2578,10 @@ fn install_checked<H: HashKind>(
                 checked.prime(ctx, &cache)?;
             } else if prime {
                 checked.prime(ctx, &target.cache)?;
+            }
+            if let Some(check) = check_index {
+                crate::read_tree::verify_rules(ctx, patterns.as_deref())?;
+                check(ctx)?;
             }
             checked.publish(ctx)
         })()

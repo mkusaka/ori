@@ -1840,6 +1840,29 @@ def read_tree_unborn(r):
     assert not r.setup('ls-files', '-s')
 
 
+def read_linked(r, trees):
+    seed(r)
+    r.write('sub/b', b'original\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('switch', '-qc', 'target')
+    r.write('a', b'incoming\n')
+    r.setup('rm', '-q', 'sub/b')
+    r.setup('commit', '-qam', 'target')
+    r.setup('switch', '-q', 'main')
+    for path in ('a', 'sub/b'):
+        os.link(r.root / path, r.root / ('keep-' + path.split('/')[-1]))
+        os.utime(r.root / path, (1577880000,) * 2)
+    r.setup('update-index', '--refresh')
+    yield step('read-tree', '-mu', *trees, 'target')
+    assert (r.root / 'a').read_bytes() == b'incoming\n' and not (r.root / 'sub').exists()
+    for name, data in [('keep-a', b'first\n'), ('keep-b', b'original\n')]:
+        f = r.root / name
+        assert f.read_bytes() == data and f.stat().st_nlink == 1
+    assert not list((r.root / '.git').glob('.fori-stage-*'))
+    yield step('ls-files', '-st')
+
+
 def read_update(kind):
     def run(r):
         for name in ('a', 'b', 'c', 'out/file', 'in/base'):
@@ -4733,6 +4756,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'read-tree.undo': read_undo, 'restore.sides': restore_sides,
          'read-tree.multi': read_multi, 'read-tree.three': read_three,
          'read-tree.unborn-untracked': read_tree_unborn,
+         'read-tree.linked-one': lambda r: read_linked(r, ()),
+         'read-tree.linked-two': lambda r: read_linked(r, ('HEAD',)),
+         'read-tree.linked-three': lambda r: read_linked(r, ('--aggressive', 'HEAD', 'HEAD')),
          'read-tree.update-forward': read_update('forward'),
          'read-tree.update-conflict': read_update('conflict'),
          'read-tree.update-delete': read_update('delete'),

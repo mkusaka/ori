@@ -93,7 +93,16 @@ impl<H: HashKind> Snapshot<H> {
         ctx: &crate::Context<'_>,
         explicit: bool,
     ) -> Result<Option<crate::sparse_checkout::Rules>> {
-        if !explicit || self.index.extension(b"sdir").is_none() {
+        if !explicit {
+            return Ok(None);
+        }
+        Ok(self.sparse_rules_with_patterns(ctx)?.map(|(rules, _)| rules))
+    }
+    pub(super) fn sparse_rules_with_patterns(
+        &self,
+        ctx: &crate::Context<'_>,
+    ) -> Result<Option<(crate::sparse_checkout::Rules, Vec<u8>)>> {
+        if self.index.extension(b"sdir").is_none() {
             return Ok(None);
         }
         // Do not introduce incompatible extensions on write.
@@ -102,7 +111,7 @@ impl<H: HashKind> Snapshot<H> {
         {
             return Err(Error::unsupported("sparse index edit with monitor or non-cone rules"));
         }
-        let rules = crate::sparse_checkout::Rules::open(ctx)?
+        let rules = crate::sparse_checkout::Rules::snapshot(&ctx.repo)?
             .ok_or_else(|| Error::unsupported("sparse index without checkout rules"))?;
         Ok(Some(rules))
     }
