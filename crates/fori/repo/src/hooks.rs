@@ -2,18 +2,67 @@ use crate::{Config, Repository, Scope};
 use fori_core::{Error, Result};
 use rustix::fs::{Access, AtFlags, CWD, accessat};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
     path::PathBuf,
 };
+
+type Events<'a> = HashMap<&'a [u8], Vec<(&'a [u8], Scope)>>;
+
+#[derive(Default)]
+struct Registrations<'a> {
+    events: Events<'a>,
+    order: Vec<&'a [u8]>,
+    positions: HashMap<&'a [u8], BTreeMap<&'a [u8], usize>>,
+}
+
+impl<'a> Registrations<'a> {
+    fn assign(&mut self, name: &'a [u8], event: &'a [u8], scope: Scope) -> Result<()> {
+        if event.is_empty() {
+            if let Some(bindings) = self.positions.remove(name) {
+                for (event, index) in bindings {
+                    self.remove(event, index)?;
+                }
+            }
+            return Ok(());
+        }
+        if let Some(&index) = self.positions.get(name).and_then(|bindings| bindings.get(event)) {
+            self.remove(event, index)?;
+        }
+        let entries = self.events.entry(event).or_insert_with(|| {
+            self.order.push(event);
+            Vec::new()
+        });
+        self.positions.entry(name).or_default().insert(event, entries.len());
+        entries.push((name, scope));
+        Ok(())
+    }
+
+    // Git's unsorted_string_list_remove fills a hole with this event's last
+    // entry. Keep its reverse index current for later overrides and resets.
+    fn remove(&mut self, event: &[u8], index: usize) -> Result<()> {
+        let invalid = || Error::invalid("inconsistent hook registration");
+        let entries = self.events.get_mut(event).ok_or_else(invalid)?;
+        if index >= entries.len() {
+            return Err(invalid());
+        }
+        entries.swap_remove(index);
+        if let Some((moved, _)) = entries.get(index) {
+            let slot = self.positions.get_mut(moved).and_then(|bindings| bindings.get_mut(event));
+            *slot.ok_or_else(invalid)? = index;
+        }
+        Ok(())
+    }
+}
 
 pub struct Hooks<'a> {
     directory: Option<PathBuf>,
     repo: Option<&'a Repository>,
     disabled: HashSet<&'a [u8]>,
     commands: Vec<(&'a [u8], &'a OsStr)>,
-    events: Vec<(&'a [u8], &'a [u8], Scope)>,
+    events: Events<'a>,
+    disabled_events: HashSet<&'a [u8]>,
     jobs: HashMap<&'a [u8], usize>,
     parallel: HashSet<&'a [u8]>,
 }
@@ -53,6 +102,11 @@ fn event_name(name: &[u8]) -> bool {
     )
 }
 impl<'a> Hooks<'a> {
+    /// Explicit custom events must still be a single hook-directory entry.
+    pub fn valid_name(name: &str) -> bool {
+        !matches!(name, "" | "." | "..")
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    }
     pub fn is_known(event: &str) -> bool {
         event_name(event.as_bytes())
     }
@@ -69,7 +123,7 @@ impl<'a> Hooks<'a> {
         Self::load(None, config, None)
     }
     fn load(directory: Option<PathBuf>, config: &'a Config, repo: Option<&'a Repository>) -> Result<Self> {
-        let mut events = Vec::new();
+        let mut registrations = Registrations::default();
         let mut commands = HashMap::new();
         let mut disabled = HashSet::new();
         let mut jobs = HashMap::new();
@@ -101,12 +155,12 @@ impl<'a> Hooks<'a> {
             match field {
                 b".event" => {
                     let event = v.ok_or_else(|| Error::invalid("missing hook event"))?;
-                    // A repeated assignment moves the hook to the end, an empty one
-                    // removes it from every event.
-                    events.retain(|&(n, e, _)| n != name || !event.is_empty() && e != event);
                     if !event.is_empty() {
                         if event_name(name) {
-                            return Err(Error::invalid("hook name collides with a known event name"));
+                            let label = String::from_utf8_lossy(name);
+                            return Err(Error::invalid(format!(
+                                "hook friendly-name '{label}' collides with a known event name; please choose a different friendly-name"
+                            )));
                         }
                         if name == event {
                             let label = String::from_utf8_lossy(name);
@@ -114,8 +168,8 @@ impl<'a> Hooks<'a> {
                                 "warning: hook friendly-name '{label}' is the same as its event; this may cause ambiguity with hook.{label}.enabled"
                             );
                         }
-                        events.push((name, event, source.scope))
                     }
+                    registrations.assign(name, event, source.scope)?;
                 }
                 b".command" => {
                     commands.insert(name, OsStr::from_bytes(v.ok_or_else(|| Error::invalid("missing hook command"))?));
@@ -145,33 +199,41 @@ impl<'a> Hooks<'a> {
                 _ => (),
             }
         }
-        // `.enabled` alone can name either a command or an event.
+        let Registrations { events, order, positions } = registrations;
+        // Classify after all assignments: a friendly name disables just that
+        // command, not a same-named event or its traditional executable.
+        let friendly =
+            |name: &[u8]| commands.contains_key(name) || parallel.contains(name) || positions.contains_key(name);
+        let disabled_events = disabled.iter().copied().filter(|name| !friendly(name)).collect();
         for name in job_names {
-            if commands.contains_key(name) || parallel.contains(name) || events.iter().any(|&(n, _, _)| n == name) {
+            if friendly(name) {
                 let label = String::from_utf8_lossy(name);
                 eprintln!(
                     "warning: hook.{label}.jobs is set but '{label}' looks like a hook friendly-name, not an event name; hook.<event>.jobs uses the event name (e.g. hook.post-receive.jobs), so this setting will be ignored"
                 );
             }
         }
-        let mut hooks = Self { directory, repo, disabled, commands: Vec::new(), jobs, events, parallel };
-        for &(name, event, _) in &hooks.events {
-            if !hooks.parallel.contains(name) {
-                hooks.jobs.insert(event, 1);
-            }
-            let disabled = hooks.disabled.contains(name);
-            let Some(cmd) = commands.get(name) else {
-                let name = String::from_utf8_lossy(name);
-                if disabled {
-                    eprintln!("warning: disabled hook '{name}' has no command configured");
-                    continue;
+        let mut hooks =
+            Self { directory, repo, disabled, disabled_events, commands: Vec::new(), jobs, events, parallel };
+        for event in order {
+            for &(name, _) in hooks.events.get(event).into_iter().flatten() {
+                if !hooks.parallel.contains(name) {
+                    hooks.jobs.insert(event, 1);
                 }
-                return Err(Error::invalid(format!(
-                    "'hook.{name}.command' must be configured or 'hook.{name}.event' must be removed; aborting."
-                )));
-            };
-            if !disabled && !hooks.disabled.contains(event) {
-                hooks.commands.push((event, *cmd))
+                let disabled = hooks.disabled.contains(name);
+                let Some(cmd) = commands.get(name) else {
+                    let name = String::from_utf8_lossy(name);
+                    if disabled {
+                        eprintln!("warning: disabled hook '{name}' has no command configured");
+                        continue;
+                    }
+                    return Err(Error::invalid(format!(
+                        "'hook.{name}.command' must be configured or 'hook.{name}.event' must be removed; aborting."
+                    )));
+                };
+                if !disabled && !hooks.disabled_events.contains(event) {
+                    hooks.commands.push((event, *cmd))
+                }
             }
         }
         Ok(hooks)
@@ -248,20 +310,23 @@ impl<'a> Hooks<'a> {
     }
     /// Includes disabled entries, in the same order used for execution.
     pub fn names<'s>(&'s self, event: &'s str) -> impl Iterator<Item = (&'a [u8], Scope)> + 's {
-        self.events.iter().filter_map(move |&(name, e, scope)| (e == event.as_bytes()).then_some((name, scope)))
+        self.events.get(event.as_bytes()).into_iter().flatten().copied()
     }
     pub fn disabled(&self, name: &[u8]) -> bool {
         self.disabled.contains(name)
     }
+    pub fn event_disabled(&self, event: &str) -> bool {
+        self.disabled_events.contains(event.as_bytes())
+    }
     pub fn find(&self, name: &str) -> Option<PathBuf> {
-        if self.disabled(name.as_bytes()) {
+        if self.event_disabled(name) {
             return None;
         }
         self.traditional(name)
     }
     /// Lookup for `hook list`, even when the event is disabled.
     pub fn traditional(&self, name: &str) -> Option<PathBuf> {
-        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+        if !Self::valid_name(name) {
             return None;
         }
         let p = self.directory.as_ref()?.join(name);

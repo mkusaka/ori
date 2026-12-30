@@ -2,6 +2,16 @@
 use fori_repo::{Hooks, Repository};
 use std::{env, fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 #[test]
+fn custom_events_are_single_components() {
+    for name in ["pre-push", "lint.check", "build_1", "qa.dry_run"] {
+        assert!(Hooks::valid_name(name));
+    }
+    for name in ["", ".", "..", "../escape", "./hook", "a/b", "/hook", "a\\b", "a\nb", "a\0b"] {
+        assert!(!Hooks::valid_name(name));
+    }
+}
+
+#[test]
 fn order() {
     let git = env::var_os("FORI_GIT")
         .map(Into::into)
@@ -56,6 +66,29 @@ fn order() {
         assert_eq!(String::from_utf8(out.stderr).unwrap(), expected, "{tail}")
     }
     tracking_job_limit().unwrap();
+    reset_moved_registrations().unwrap();
+}
+
+fn reset_moved_registrations() -> Result<(), Box<dyn std::error::Error>> {
+    let mut settings = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        settings.push(format!("hook.{name}.command={name}").into());
+        settings.push(format!("hook.{name}.event=pre-push").into());
+        settings.push(format!("hook.{name}.event=pre-commit").into());
+    }
+    settings.push("hook.a.event=pre-push".into());
+    // The first override moved d into a's old slot for just one event.
+    settings.push("hook.d.event=".into());
+    settings.push("hook.a.event=".into());
+    let repo = Repository::discover(Path::new("."), &settings)?;
+    let hooks = Hooks::new(&repo)?;
+    for event in ["pre-push", "pre-commit"] {
+        let names: Vec<_> = hooks.names(event).map(|(name, _)| name).collect();
+        assert_eq!(names, [b"c", b"b"]);
+        let commands: Vec<_> = hooks.explicit_commands(event).collect();
+        assert_eq!(commands, ["c", "b"]);
+    }
+    Ok(())
 }
 
 // Reuse the isolated repository; no child processes need to run these hooks.

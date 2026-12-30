@@ -223,7 +223,7 @@ fn execute(mut site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
         );
         return Ok(ExitStatus::Failure);
     }
-    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+    if !Hooks::valid_name(name) {
         return Err(Error::invalid("invalid hook name"));
     }
     if listing {
@@ -255,7 +255,7 @@ fn list(hooks: Hooks<'_>, out: &mut dyn Write, event: &str, show_scope: bool, en
     use crate::output_error;
     use fori_repo::Scope;
     let mut found = false;
-    let disabled = hooks.disabled(event.as_bytes());
+    let disabled = hooks.event_disabled(event);
     let mut emit = |name: &[u8], scope: Option<Scope>| -> Result<()> {
         found = true;
         if let Some(location) = scope.filter(|_| show_scope) {
