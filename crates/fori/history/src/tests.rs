@@ -2,6 +2,19 @@ use fori_core::{Format, HashKind, Id, ObjectKind, Sha1, Sha256};
 
 use crate::{Commit, Tag};
 
+#[test]
+fn parsed_commits_store_one_boundary_beside_the_raw_slice() {
+    use std::mem::size_of;
+    fn check<H: HashKind>() {
+        let bytes = size_of::<Commit<'_, H>>();
+        let limit = (H::LEN + size_of::<u64>() + 3 * size_of::<usize>()).next_multiple_of(8);
+        eprintln!("{} parsed commit: {bytes} bytes, limit {limit}", H::FORMAT.name());
+        assert!(bytes <= limit);
+    }
+    check::<Sha1>();
+    check::<Sha256>();
+}
+
 fn sample<H: HashKind>() -> String {
     let id = Id::<H>::null();
     format!(
@@ -89,7 +102,21 @@ fn damaged_headers() {
             bytes.truncate(random() % raw.len());
         }
         if let Ok(c) = Commit::<Sha1>::parse(&bytes) {
-            let _ = (c.parents().count(), c.signatures().count(), c.author_time(), c.encoding(), c.message());
+            let _ = (c.parents().count(), c.author_time());
+            assert_eq!(c.encoding(), c.headers().find_map(|h| h.value(b"encoding")));
+            let message = bytes.windows(2).position(|pair| pair == b"\n\n").map_or(&[][..], |at| &bytes[at + 2..]);
+            assert_eq!(c.message(), message);
+            let expected = c.headers().filter_map(|header| {
+                let format = if header.bytes.starts_with(b"gpgsig ") {
+                    Format::Sha1
+                } else if header.bytes.starts_with(b"gpgsig-sha256 ") {
+                    Format::Sha256
+                } else {
+                    return None;
+                };
+                Some((format, header.range))
+            });
+            assert!(c.signatures().eq(expected));
         }
         let _ = Tag::<Sha1>::parse(&bytes);
     }

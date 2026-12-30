@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod tests;
 use std::ops::Range;
 
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result};
@@ -7,7 +9,7 @@ use memchr::{memchr, memrchr};
 pub struct Commit<'a, H: HashKind> {
     pub tree: Id<H>,
     pub time: u64,
-    parents: &'a [u8],
+    metadata: usize,
     raw: &'a [u8],
 }
 
@@ -21,6 +23,18 @@ fn field<'a>(bytes: &mut &'a [u8], key: &[u8]) -> Result<&'a [u8]> {
         bytes.strip_prefix(key).and_then(line).ok_or_else(|| Error::corrupt("missing object header"))?;
     *bytes = rest;
     Ok(value)
+}
+
+// Object names have a fixed width. Keep the line parser's diagnostics
+// for short, overlong and unterminated fields.
+fn object_field<H: HashKind>(bytes: &mut &[u8], key: &[u8]) -> Result<Id<H>> {
+    if let Some((digits, tail)) = bytes.strip_prefix(key).and_then(|rest| rest.split_at_checked(2 * H::LEN))
+        && let Some(rest) = tail.strip_prefix(b"\n")
+    {
+        *bytes = rest;
+        return Id::parse(digits);
+    }
+    Id::parse(field(bytes, key)?)
 }
 
 fn timestamp(bytes: &[u8]) -> u64 {
@@ -103,45 +117,48 @@ impl<'a, H: HashKind> Commit<'a, H> {
 
     pub(crate) fn collect(raw: &'a [u8], dated: bool, mut parent: impl FnMut(Id<H>) -> Result<()>) -> Result<Self> {
         let mut rest = raw;
-        let tree = Id::parse(field(&mut rest, b"tree ")?)?;
-        let start = rest;
+        let tree = object_field(&mut rest, b"tree ")?;
         // Git leaves a short final fragment for the optional headers.
         while rest.len() > 7 + 2 * H::LEN && rest.starts_with(b"parent ") {
-            parent(Id::parse(field(&mut rest, b"parent ")?)?)?;
+            parent(object_field(&mut rest, b"parent ")?)?;
         }
         if rest.is_empty() {
             return Err(Error::corrupt("truncated commit"));
         }
-        let parents =
-            start.get(..start.len().saturating_sub(rest.len())).ok_or_else(|| Error::corrupt("parent headers"))?;
+        let metadata = raw.len() - rest.len();
         let time = if dated { commit_time(rest).unwrap_or_default() } else { 0 };
-        Ok(Self { tree, parents, time, raw })
+        Ok(Self { tree, metadata, time, raw })
     }
 
     pub fn parents(&self) -> impl Iterator<Item = Id<H>> + 'a {
-        self.parents
+        self.raw[6 + 2 * H::LEN..self.metadata]
             .chunks_exact(8 + 2 * H::LEN)
             .filter_map(|entry| Id::from_hex(entry.strip_prefix(b"parent ")?.strip_suffix(b"\n")?))
     }
 
     pub fn author_time(&self) -> u64 {
-        self.headers().find_map(|h| h.value(b"author")).and_then(author_date).unwrap_or_default()
+        self.metadata_headers().find_map(|h| h.value(b"author")).and_then(author_date).unwrap_or_default()
     }
 
     pub fn headers(&self) -> impl Iterator<Item = Header<'a>> {
-        headers(self.raw)
+        headers(self.raw, 0)
+    }
+
+    fn metadata_headers(&self) -> impl Iterator<Item = Header<'a>> {
+        headers(self.raw, self.metadata)
     }
 
     pub fn encoding(&self) -> Option<&'a [u8]> {
-        self.headers().find_map(|h| h.value(b"encoding"))
+        self.metadata_headers().find_map(|h| h.value(b"encoding"))
     }
 
     pub fn signatures(&self) -> impl Iterator<Item = (Format, Range<usize>)> {
-        self.headers().filter_map(|h| h.signature())
+        self.metadata_headers().filter_map(|h| h.signature())
     }
 
     pub fn message(&self) -> &'a [u8] {
-        message(self.raw)
+        // The final mandatory newline can start the blank separator.
+        message(&self.raw[self.metadata - 1..])
     }
 }
 
@@ -174,8 +191,8 @@ impl<'a> Header<'a> {
     }
 }
 
-fn headers(raw: &[u8]) -> impl Iterator<Item = Header<'_>> {
-    let mut rest = raw;
+fn headers(raw: &[u8], start: usize) -> impl Iterator<Item = Header<'_>> {
+    let mut rest = &raw[start..];
     std::iter::from_fn(move || {
         if rest.is_empty() || rest.starts_with(b"\n") {
             return None;
@@ -207,7 +224,7 @@ impl<'a, H: HashKind> Tag<'a, H> {
             return Err(Error::corrupt("short tag"));
         }
         let mut rest = raw;
-        let target = Id::parse(field(&mut rest, b"object ")?)?;
+        let target = object_field(&mut rest, b"object ")?;
         let ty = field(&mut rest, b"type ")?;
         let kind = ty
             .split(|b| *b == 0)
@@ -233,7 +250,7 @@ impl<'a, H: HashKind> Tag<'a, H> {
     }
 
     pub fn signatures(&self) -> impl Iterator<Item = (Format, Range<usize>)> {
-        headers(self.raw)
+        headers(self.raw, 0)
             .filter_map(|h| h.signature())
             .chain(detached_signature(self.raw).map(|range| (H::FORMAT, range)))
     }
