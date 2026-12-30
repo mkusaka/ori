@@ -418,7 +418,10 @@ class Repo:
             p = self.run(cmd, cwd=cwd)
             self.expect(not p.returncode, f'{key}: {p.stderr[:180]!r}')
             state[key] = sorted(p.stdout.splitlines()) if key in ('objects', 'logs') else p.stdout
-        state['sym'] = self.run('symbolic-ref -q HEAD', cwd=cwd).stdout
+        sym = self.run('symbolic-ref -q HEAD', cwd=cwd)
+        # Only exit 1 with no output means detached. A failed observer is not a receipt.
+        self.expect(sym.returncode == (0 if sym.stdout else 1), f'symbolic HEAD: {sym.returncode} {sym.stderr[:180]!r}')
+        state['sym'] = sym.stdout
         fsck = self.run('fsck --full --strict', cwd=cwd)
         self.expect(not fsck.returncode, f'fsck {fsck.returncode}: {(fsck.stderr + fsck.stdout)[:300]!r}')
         return state
@@ -2352,7 +2355,7 @@ for writer in writers.WRITERS:
 
 
 def compare(a, b):
-    return [key for key in a.keys() | b.keys() if a.get(key) != b.get(key)]
+    return [key for key in a.keys() | b.keys() if key not in a or key not in b or a[key] != b[key]]
 
 
 def pair(args):
@@ -2404,8 +2407,8 @@ def main():
             for ok, desc in pool.map(pair, [(name, base, trace, seeds) for name in names]):
                 print('PASS' if ok else 'FAIL', desc, flush=True)
                 failed += not ok
-        print(f'{len(names)} pairs, {failed} failures, {time.monotonic()-start:.1f}s')
-        return int(bool(failed))
+    print(f'{len(names)} pairs, {failed} failures, {time.monotonic()-start:.1f}s')
+    return int(bool(failed))
 
 
 if __name__ == '__main__':

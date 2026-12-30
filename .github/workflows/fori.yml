@@ -356,11 +356,19 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: python3 -Bu crates/fori/tests/compat/checkout_publication.py
+      - name: Verify promised checkout batches and offline refusal
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: python3 -Bu crates/fori/tests/compat/checkout_promised.py
       - name: Preserve a peer's staged file while am reads a pipe
         if: ${{ !cancelled() }}
         timeout-minutes: 2
         working-directory: crates/fori
         run: PYTHONPATH=tests/compat python3 -B -m scenarios._patch_am --upstream "$FORI_GIT" --fori "$FORI"
+      - name: Preserve sparse files and peer updates during mail abort
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: PYTHONPATH=crates/fori/tests/compat python3 -B -m scenarios._patch_rewind
       - name: Check delayed closes before loose object publication
         if: ${{ !cancelled() }}
         timeout-minutes: 5
@@ -395,10 +403,18 @@ jobs:
             result=0
             for scheme in http https ssh git; do
               echo "Transport: $scheme"
-              python3 -Bu crates/fori/net/tls/interrupt.py "$FORI" "$scheme" || result=1
+              status=0
+              python3 -Bu crates/fori/net/tls/interrupt.py "$FORI" "$scheme" || status=$?
+              echo "Transport: $scheme exit $status"
+              if (( status )); then result=1; fi
             done
             exit "$result"
           ) 2>&1 | tee interrupt.txt
+      - name: Verify overlap schedules and transport checkpoints
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -B crates/fori/tests/compat/test_overlap_results.py
+          python3 -B crates/fori/tests/compat/overlap_results.py .
       - name: Read foreign reftables and interrupt compaction
         if: ${{ !cancelled() }}
         timeout-minutes: 10
@@ -433,7 +449,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: overlap-${{ matrix.os }}
-          if-no-files-found: ignore
+          if-no-files-found: error
           path: |
             interrupt.txt
             overlap.txt

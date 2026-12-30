@@ -8,6 +8,8 @@ Recheck `MERGE_MSG.lock` after repairing `rebase --skip`. In [run 52617250460](h
 
 In the next mixed run, separate attempted writers from acknowledged changes and count overlapping `add` calls. Verify actual publication order with stopped writers: overlapping call intervals alone cannot show that two writes reached the same lock. For `am`, stage an unrelated file while the mail pipe remains open and require refusal with the original HEAD and the peer's exact index bytes.
 
+Test `am --abort` separately after an outside-cone file appears. At the first index lock, change the sparse rules, tracked file, index or HEAD. Each refusal must preserve the peer change and the mail journal. Check promised checkout batches with the remote offline before measuring fetch counts online.
+
 Stop checkout after it creates the index lock and edit a destination. Replace the packed reference file or its lock during publication. Check the exact peer bytes, not just the exit status. After injected push failures compare both the remote tip and local reflogs with an uninterrupted run.
 
 ## Now

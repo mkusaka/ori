@@ -16,15 +16,18 @@ class InterruptLog(unittest.TestCase):
         workflow = Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml'
         step = workflow.read_text().split('- name: Interrupt clone, fetch and push before publication')[1]
         script = dedent(step.split('- name:')[0].split('run: |')[1])
-        stub = 'python3() { echo "run $4" >&2; [[ $4 != "$fail" ]]; }\n'
+        stub = 'python3() { echo "run $4" >&2; [[ $4 != "$fail" ]] || return 128; }\n'
         for failed in ('', 'http', 'https', 'ssh', 'git'):
             with self.subTest(failed=failed), tempfile.TemporaryDirectory() as tmp:
                 result = subprocess.run(['bash', '-e', '-c', stub + script], cwd=tmp, capture_output=True,
                                         env={'RUNNER_OS': 'Linux', 'fail': failed}, timeout=10)
                 self.assertEqual(result.returncode, int(bool(failed)), result.stderr)
                 self.assertEqual((Path(tmp)/'interrupt.txt').read_bytes(), result.stdout)
-                self.assertEqual(result.stdout.splitlines(), [f'{prefix} {scheme}'.encode()
-                                 for scheme in ('http', 'https', 'ssh', 'git') for prefix in ('Transport:', 'run')])
+                expected = []
+                for scheme in ('http', 'https', 'ssh', 'git'):
+                    expected.extend([f'Transport: {scheme}', f'run {scheme}',
+                                     f'Transport: {scheme} exit {128 if scheme == failed else 0}'])
+                self.assertEqual(result.stdout.decode().splitlines(), expected)
 
 
 class Receipts(unittest.TestCase):
