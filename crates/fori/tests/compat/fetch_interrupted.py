@@ -799,7 +799,55 @@ def pack_receipts(base, cli, trace, table):
     print('reftable' if table else 'files', 'fetch-pack lock and adopted keep receipts PASS', flush=True)
 
 
-def interrupted_shallow_round(base, cli, trace, table):
+def protected_shallow_parents(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.env.update(GIT_DEFAULT_HASH=algo, GIT_DEFAULT_REF_FORMAT='reftable' if table else 'files')
+    for n in range(3):
+        r.git('commit --allow-empty -qm old'+str(n))
+    r.git('branch old')
+    protected = set(r.git('rev-list --objects --no-object-names --max-count=3 old').splitlines())
+    hidden = r.git('rev-parse old~3')
+    assert hidden not in protected
+    tip = r.commit('tip').encode()
+    incoming = set(r.git('rev-list --objects --no-object-names old..HEAD').splitlines())
+    for stored in (False, True):
+        name = 'stored' if stored else 'missing'
+        client = ['-C', '../'+name]
+        r.git(['init', '-qb', 'local', client[1]])
+        r.git([*client, 'fetch', '-q', '--depth=3', '--no-write-fetch-head', '../repo', 'old:refs/heads/base'])
+        dot = base/name/'.git'
+        cut = dot/'shallow'
+        before = cut.read_bytes(), cut.stat().st_ino
+        assert cut.read_bytes() == r.git('rev-parse old~2')+b'\n'
+        if stored:
+            # Populate hidden history without authorizing the receiver to copy it.
+            data = r.git('rev-list --objects --no-object-names old~3')+b'\n'
+            pack = r.run('pack-objects --stdout', data=data)
+            assert pack.returncode == 0
+            r.git([*client, 'unpack-objects', '-q'], data=pack.stdout)
+        assert (r.run([*client, 'cat-file', '-e', hidden.decode()]).returncode == 0) == stored
+        packs = dot/'objects/pack'
+        assert not list(packs.iterdir())
+        args = [*client, 'fetch-pack', '--no-progress', '--from-promisor', '../repo', 'refs/heads/main']
+        result = r.run(args, exe=cli)
+        assert result.returncode == 0 and result.stdout.endswith(tip+b' refs/heads/main\n'), result
+        groups = {}
+        for idx in packs.glob('*.idx'):
+            assert idx.with_suffix('.promisor').is_file()
+            r.git([*client, 'verify-pack', str(idx)])
+            members = r.git([*client, 'show-index'], data=idx.read_bytes()).splitlines()
+            primary = idx.stem[5:].encode() in result.stdout
+            assert primary not in groups
+            groups[primary] = {row.split()[1] for row in members}
+        assert groups == {True: incoming, False: protected}, (stored, groups, incoming, protected)
+        assert (cut.read_bytes(), cut.stat().st_ino) == before and not (dot/'FETCH_HEAD').exists()
+        assert not list(dot.rglob('*.lock')) and not list(packs.glob('*.keep'))
+        r.git([*client, 'fsck', '--full', '--strict'])
+    print(algo, 'protected local history stops at missing and stored parents PASS', flush=True)
+
+
+def interrupted_shallow_round(base, cli, trace, table, deepen=False):
     algo = 'sha256' if table else 'sha1'
     r = overlap.Repo(base, cli, trace, table, algorithm=algo)
     r.env.update(GIT_DEFAULT_HASH=algo, GIT_DEFAULT_REF_FORMAT='reftable' if table else 'files')
@@ -809,6 +857,8 @@ def interrupted_shallow_round(base, cli, trace, table):
     tip = r.commit('three').encode()
     r.git('clone -q --depth=1 --no-local . ../source')
     r.git('-C ../source config uploadpack.allowFilter true')
+    if deepen:
+        r.git([*client, 'config', 'remote.origin.promisor', 'true'])
     dot = base/'client/.git'
     cut = dot/'shallow'
     receipt = dot/'FETCH_HEAD'
@@ -832,7 +882,7 @@ exit 1
 ''')
     gate.chmod(0o755)
     args = [*client, '-c', 'protocol.version=2', 'fetch-pack', '--no-progress', '--filter=blob:none',
-            '--from-promisor', '--update-shallow', '-k', '--lock-pack']
+            '--from-promisor', '--depth=2' if deepen else '--update-shallow', '-k', '--lock-pack']
     target = ['../source', tip.decode()+' refs/heads/main']
     result = r.run([*args, '--upload-pack=../gate', *target], exe=cli)
     assert (base/'final-request').exists() and result.returncode == 128 and not result.stdout, result
@@ -844,11 +894,13 @@ exit 1
     assert retry.returncode == 0 and retry.stdout == (
         b'lock '+str(keep.relative_to(dot.parent)).encode()+b'\n'+tip+b' refs/heads/main\n'), retry
     assert keep.with_suffix('.promisor').read_bytes() == tip+b' refs/heads/main\n'
-    assert cut.read_bytes() == before[0]+tip+b'\n' and not list(dot.rglob('*.lock'))
+    roots = [before[0].strip(), tip]
+    assert cut.read_bytes() == b'\n'.join(sorted(roots) if deepen else roots)+b'\n'
+    assert not list(dot.rglob('*.lock'))
     assert (dot/'config').read_bytes() == config and receipt.read_bytes() == b'previous\n'
     assert r.git([*client, 'for-each-ref']) == refs
     r.git([*client, 'fsck', '--full', '--strict'])
-    print(algo, 'shallow NAK, interrupted final response and verified retry PASS', flush=True)
+    print(algo, 'depth' if deepen else 'shallow', 'NAK, interrupted final response and verified retry PASS', flush=True)
 
 
 def filtered_cut_retry(base, cli, trace, table):
@@ -1194,6 +1246,8 @@ def check(base, cli):
         repo = promisor_receipts(base/('promisor-receipts'+str(table)), cli, trace, table)
         blocked_parent_marker(repo, cli)
         filtered_pack_retry(base/('filter-retry'+str(table)), cli, trace, table)
+        protected_shallow_parents(base/('protected-shallow'+str(table)), cli, trace, table)
+        interrupted_shallow_round(base/('depth-round'+str(table)), cli, trace, table, deepen=True)
         interrupted_shallow_round(base/('shallow-round'+str(table)), cli, trace, table)
         filtered_cut_retry(base/('filtered-cut'+str(table)), cli, trace, table)
         partial_depth_retry(base/('partial-retry'+str(table)), cli, trace, table)

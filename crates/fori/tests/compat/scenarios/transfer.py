@@ -4159,7 +4159,51 @@ def pack_update_shallow(r):
     r.setup(*client, 'fsck', '--full', '--strict')
 
 
-def shallow_rounds(r, mode):
+def protected_depth(r, relative, filtered):
+    clone_source(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.write('rules', b'/dir/\n')
+    for n in range(3):
+        r.write('a', str(n).encode()+b'\n')
+        r.write('dir/b', b'yes\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', str(n))
+    client = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    r.setup(*client, 'fetch', '-q', '--depth=1', '--no-write-fetch-head', '../repo', 'HEAD:refs/heads/old')
+    dot = r.base/'client/.git'
+    packs = dot/'objects/pack'
+    cut = dot/'shallow'
+    commits = r.setup('rev-list', 'HEAD').splitlines()
+    assert cut.read_bytes().splitlines() == commits[:1] and not list(packs.iterdir())
+    args = ['--depth=2', '--from-promisor']
+    if filtered:
+        r.setup(*client, 'config', 'remote.origin.promisor', 'true')
+        args.append('--filter=blob:none')
+    if relative:
+        args.append('--deepen-relative')
+    refs = r.setup(*client, 'for-each-ref')
+    yield step(*client, 'fetch-pack', '--no-progress', *args, '../repo', 'HEAD')
+    end = 2 if relative else 1
+    assert cut.read_bytes() == commits[end]+b'\n'
+    expected = set(commits[1:end+1])
+    for i in range(1, end+1):
+        paths = ('', 'dir') if filtered else ('', 'dir', 'dir/b', 'rules', 'a')
+        expected.update(r.setup('rev-parse', *(f'HEAD~{i}:'+path for path in paths)).splitlines())
+    groups = []
+    for idx in packs.glob('*.idx'):
+        r.setup(*client, 'verify-pack', str(idx))
+        assert idx.with_suffix('.promisor').read_bytes() == b''
+        groups.append({row.split()[1] for row in r.setup(*client, 'show-index', data=idx.read_bytes()).splitlines()})
+    # The local probe order depends on the hashed object IDs. In this fixture
+    # only SHA-1 relative depth avoids an empty auxiliary protection pack.
+    assert sorted(groups, key=len) == ([expected] if relative and r.algo == 'sha1' else [set(), expected]), groups
+    assert r.setup(*client, 'for-each-ref') == refs and not (dot/'FETCH_HEAD').exists()
+    assert not list(dot.rglob('*.lock')) and not list(packs.glob('*.keep'))
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def shallow_rounds(r, mode, *, depth=False):
     clone_source(r)
     r.setup('config', 'uploadpack.allowFilter', 'true')
     for n in range(5):
@@ -4212,10 +4256,12 @@ def shallow_rounds(r, mode):
         r.setup('clone', '-q', '--depth=1', '--no-local', '.', '../source')
         r.setup('-C', '../source', 'config', 'uploadpack.allowFilter', 'true')
         source = '../source'
+    filtered = not porcelain and (unrelated if depth else mode != 'plain')
+    if depth and filtered:
+        r.setup(*client, 'config', 'remote.origin.promisor', 'true')
     config = (dot/'config').read_bytes()
     refs = r.setup(*client, 'for-each-ref')
     args = ['-c', 'protocol.version='+('0' if mode == 'legacy' else '2')]
-    filtered = not porcelain and mode != 'plain'
     if porcelain:
         args.extend(['fetch', '-q', '--no-auto-maintenance',
                      '--recurse-submodules' if mode == 'recursive' else '--no-recurse-submodules'])
@@ -4230,15 +4276,30 @@ def shallow_rounds(r, mode):
             args.append('--filter=blob:none')
         if mode in ('refetch', 'update'):
             args.append('--refetch' if mode == 'refetch' else '--update-shallow')
+    deepen = []
+    if depth:
+        if filtered:
+            args.append('--from-promisor')
+        if mode == 'exclude':
+            r.setup('branch', 'cut', 'HEAD~3')
+            args.append('--shallow-exclude=cut')
+            deepen = [b'deepen-not cut']
+        else:
+            amount = '2147483647' if mode == 'full' else '2'
+            args.append('--depth='+amount)
+            deepen = [b'deepen '+amount.encode()]
+            if mode == 'relative':
+                args.append('--deepen-relative')
+                deepen.append(b'deepen-relative')
     packets = yield from fetch_packets(r, *client, *args, source, name)
     sent = [line.split(b'> ', 1)[1] for line in packets.splitlines()
             if b'fetch-pack> ' in line or b'fetch> ' in line]
-    sent = [line for line in sent if line.startswith((b'shallow ', b'filter ', b'want ', b'have ', b'done'))]
+    sent = [line for line in sent if line.startswith((b'shallow ', b'deepen', b'filter ', b'want ', b'have ', b'done'))]
     roots = [b'shallow '+oid for oid in sorted(before[0].splitlines())]
     filters = [b'filter blob:none'] if filtered else []
     if mode == 'nested':
         filters = [b'filter combine:tree:2+combine:tree:1%2bblob:none']
-    request = [*roots, *filters, b'want '+tip]
+    request = [*roots, *deepen, *filters, b'want '+tip]
     haves = [b'have '+oid for oid in local]
     if mode == 'legacy':
         assert sent[0].startswith(b'want '+tip+b' ')
@@ -4257,7 +4318,17 @@ def shallow_rounds(r, mode):
         assert sent == expected, (sent, expected)
     objects = set(r.setup(*client, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)').splitlines())
     assert tip in objects and (blob in objects) == (not filtered)
-    assert (cut.read_bytes(), cut.stat().st_ino) == before
+    if not depth:
+        assert (cut.read_bytes(), cut.stat().st_ino) == before
+    elif mode == 'full':
+        assert not cut.exists() and set(history) <= objects
+    else:
+        cuts = before[0].splitlines()
+        if mode == 'relative':
+            cuts = [history[5]]
+        elif not unrelated:
+            cuts.append(history[{'source': 0, 'exclude': 2}.get(mode, 1)])
+        assert cut.read_bytes().splitlines() == sorted(cuts) and set(cuts) <= objects
     assert (dot/'config').read_bytes() == config and not list(dot.rglob('*.lock')) and not list(dot.rglob('*.keep'))
     if porcelain:
         assert r.setup(*client, 'rev-parse', 'other/main').strip() == tip
@@ -11336,6 +11407,24 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch-pack.local-equal-dates': lambda r: pack_local_selection(r, 'equal-dates'),
          'fetch-pack.refetch': pack_refetch,
          'fetch-pack.update-shallow': pack_update_shallow,
+         'fetch-pack.protect-absolute': lambda r: protected_depth(r, False, False),
+         'fetch-pack.protect-filtered': lambda r: protected_depth(r, False, True),
+         'fetch-pack.protect-relative': lambda r: protected_depth(r, True, False),
+         'fetch-pack.protect-relative-filtered': lambda r: protected_depth(r, True, True),
+         'fetch-pack.deep-ready': lambda r: shallow_rounds(r, 'plain', depth=True),
+         'fetch-pack.deep-relative': lambda r: shallow_rounds(r, 'relative', depth=True),
+         'fetch-pack.deep-full': lambda r: shallow_rounds(r, 'full', depth=True),
+         'fetch-pack.deep-exclude': lambda r: shallow_rounds(r, 'exclude', depth=True),
+         'fetch-pack.deep-source': lambda r: shallow_rounds(r, 'source', depth=True),
+         'fetch-pack.deep-batch': lambda r: shallow_rounds(r, 'batch', depth=True),
+         'fetch-pack.deep-nested': lambda r: shallow_rounds(r, 'nested', depth=True),
+         'fetch-pack.deep-multiple': lambda r: shallow_rounds(r, 'multiple', depth=True),
+         'fetch-pack.deep-skipping': lambda r: shallow_rounds(r, 'skipping', depth=True),
+         'fetch-pack.deep-refetch': lambda r: shallow_rounds(r, 'refetch', depth=True),
+         'fetch-pack.deep-noop': lambda r: shallow_rounds(r, 'noop', depth=True),
+         'fetch.deep-direct': lambda r: shallow_rounds(r, 'fetch', depth=True),
+         'fetch.deep-staged': lambda r: shallow_rounds(r, 'recursive', depth=True),
+         'fetch.deep-restricted': lambda r: shallow_rounds(r, 'restricted', depth=True),
          'fetch-pack.graft-ready': lambda r: shallow_rounds(r, 'ready'),
          'fetch-pack.graft-plain': lambda r: shallow_rounds(r, 'plain'),
          'fetch-pack.graft-isolated': lambda r: shallow_rounds(r, 'isolated'),

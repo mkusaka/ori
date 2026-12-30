@@ -3,7 +3,7 @@
 use super::transport_error;
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::{History, Position};
-use fori_net::protocol::BlobFilter;
+use fori_net::protocol::{BlobFilter, Depth};
 use fori_net::session::{Pack, Progress, Session};
 use fori_odb::ObjectStore;
 use std::{
@@ -498,17 +498,25 @@ pub(super) fn initial_window<H: HashKind>(
     Ok(())
 }
 
+// Repeat the client's original request, not the server's proposed roots.
+pub(super) struct Request<'a, H: HashKind> {
+    pub wants: &'a [Id<H>],
+    pub shallow: &'a [Id<H>],
+    pub depth: Option<&'a Depth>,
+    pub filter: Option<BlobFilter>,
+}
+
 pub(super) fn start_with<H: HashKind>(
     mut session: Session<H>,
     store: &ObjectStore<H>,
     algorithm: Algorithm,
-    (wants, shallow, filter): (&[Id<H>], &[Id<H>], Option<BlobFilter>),
+    Request { wants, shallow, depth, filter }: Request<'_, H>,
     tips: &[Id<H>],
     include: &std::collections::BTreeSet<Id<H>>,
     mut change: impl FnMut(Id<H>, bool) -> std::io::Result<()>,
 ) -> Result<Pack> {
     let finish = |session: Session<H>, haves: &[Id<H>], change| {
-        session.fetch_with(wants, haves, shallow, None, filter, change).map_err(transport_error)
+        session.fetch_with(wants, haves, shallow, depth.cloned(), filter, change).map_err(transport_error)
     };
     let tips = if algorithm == Algorithm::Noop { &[][..] } else { tips };
     let stateful = algorithm == Algorithm::Skipping && session.stateful_rounds() && !tips.is_empty();
@@ -580,7 +588,7 @@ pub(super) fn start_with<H: HashKind>(
         }
         let previous = common.len();
         session = match session
-            .negotiate_shallow_with(wants, &haves, &mut common, shallow, filter, &mut change)
+            .negotiate_depth_with(wants, &haves, &mut common, (shallow, depth.cloned()), filter, &mut change)
             .map_err(transport_error)?
         {
             Progress::Ready(pack) => break pack,

@@ -668,12 +668,10 @@ fn receive<H: HashKind>(
     let mut offers =
         if negotiate { negotiate::offers(options.ctx, store, refs, restricted.as_deref(), seeds)? } else { Vec::new() };
     let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
-    // A client cut is not a depth request. Ordinary v2 fetches can negotiate
-    // across it, while clones and lazy hydration keep their direct offers.
-    let rounds = session.supports_rounds() && (ordinary || updating);
-    let direct = depth.is_some()
-        || filtered && (options.filtered_plumbing.is_none() || !rounds)
-        || !rounds && (!boundary.original.is_empty() || accept_boundary && session.supports_depth());
+    // Negotiate depth on v2 fetches, but keep clone and hydration offers direct.
+    let rounds = session.supports_rounds() && matches!(options.source, Source::Fetch | Source::UpdateShallow);
+    let direct = filtered && (options.filtered_plumbing.is_none() || !rounds)
+        || !rounds && (depth.is_some() || !boundary.original.is_empty() || accept_boundary && session.supports_depth());
     // Advertise grafts in object order without disturbing the original file
     // order used for the publication check. Never echo a server addition.
     let shallow: Vec<_> = boundary.current().iter().copied().collect();
@@ -707,6 +705,12 @@ fn receive<H: HashKind>(
     } else {
         Check::Normal
     };
+    let change = |id, add| {
+        if depth.is_none() && shallow.is_empty() && options.source == Source::RejectShallow {
+            return Err(std::io::Error::other("source repository is shallow, reject to clone."));
+        }
+        if updating || ordinary { boundary.source_change(id, add) } else { boundary.change(id, add) }
+    };
     let stream = if unfiltered {
         for id in std::mem::take(&mut session.shallow) {
             boundary.change(id, true).map_err(transport_error)?;
@@ -714,17 +718,8 @@ fn receive<H: HashKind>(
         session.fetch(&wants, &offers).map_err(transport_error)?
     } else if direct {
         let direct_v2 = session.supports_rounds();
-        let stream = session
-            .fetch_with(&wants, &offers, &shallow, depth.clone(), filter, |id, add| {
-                if depth.is_none() && shallow.is_empty() && options.source == Source::RejectShallow {
-                    return Err(std::io::Error::other("source repository is shallow, reject to clone."));
-                }
-                if updating || ordinary {
-                    return boundary.source_change(id, add);
-                }
-                boundary.change(id, add)
-            })
-            .map_err(transport_error)?;
+        let stream =
+            session.fetch_with(&wants, &offers, &shallow, depth.clone(), filter, change).map_err(transport_error)?;
         if direct_v2 {
             // This path sends wants and done together, bypassing the negotiating queue.
             fori_core::trace::number("negotiation_v2", "total_rounds", 1);
@@ -735,10 +730,10 @@ fn receive<H: HashKind>(
             session,
             store,
             options.algorithm,
-            (&wants, &shallow, filter),
+            negotiate::Request { wants: &wants, shallow: &shallow, depth: depth.as_ref(), filter },
             &offers,
             include,
-            |id, add| boundary.source_change(id, add),
+            change,
         )?
     };
     if named {

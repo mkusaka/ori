@@ -28,9 +28,13 @@ impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for LocalLinks<'_, H, C> {
         }
     }
 
+    fn shallow_cut(&self, commit: &Id<H>) -> bool {
+        matches!(self.mode, LocalMode::Plumbing(cut) if cut.contains(commit))
+    }
+
     fn check_parent(&mut self, commit: &Id<H>, parent: &Id<H>) -> Result<()> {
         // A cut edge is neither a required object nor a local protection root.
-        if matches!(self.mode, LocalMode::Plumbing(cut) if cut.contains(commit)) {
+        if self.shallow_cut(commit) {
             return Ok(());
         }
         self.check(parent, ObjectKind::Commit)
@@ -76,6 +80,8 @@ fn internal_copies_are_plumbing_only() -> Result<()> {
             assert!(local.roots.is_empty());
         }
         let mut filtered = super::filter::FilterLinks::new(&mut local, Default::default());
+        assert_eq!(filtered.shallow_cut(&id), plumbing);
+        assert!(!filtered.shallow_cut(&Id::null()));
         filtered.local_link(&id);
         filtered.local_link(&id);
         assert_eq!(local.roots.len(), usize::from(plumbing));
@@ -98,13 +104,14 @@ impl<'a, H: HashKind, C> LocalLinks<'a, H, C> {
         if self.roots.is_empty() {
             return Ok(());
         }
-        if matches!(self.mode, LocalMode::Plumbing(_)) {
-            let protection = crate::index_pack::protect_links(
+        if let LocalMode::Plumbing(cut) = self.mode {
+            let protection = crate::index_pack::protect_links_at(
                 store,
                 verified.ids(),
                 self.roots.into_iter().collect(),
                 &options.receive,
                 options.config.boolean("core.multipackindex", true)?,
+                cut,
             )?;
             options.pack_guards.borrow_mut().extend(protection.and_then(|pack| pack.guard));
             return Ok(());

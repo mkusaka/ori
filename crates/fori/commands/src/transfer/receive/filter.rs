@@ -126,6 +126,10 @@ impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for FilterLinks<'_, C, H> 
         }
     }
 
+    fn shallow_cut(&self, commit: &Id<H>) -> bool {
+        self.links.shallow_cut(commit)
+    }
+
     fn local_link(&mut self, id: &Id<H>) {
         self.links.local_link(id);
     }
