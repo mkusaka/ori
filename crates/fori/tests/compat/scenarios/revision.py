@@ -1204,6 +1204,78 @@ def rename_validation(r):
     yield step('rev-list', '--count', 'HEAD', '--', '-lbad')
 
 
+def mail_titles(r):
+    seed(r)
+    for width in (61, 62, 78, 100):
+        r.write('a', f'{width}\n'.encode())
+        r.setup('commit', '-qam', 'x' * width)
+    yield step('log', '-4', '--pretty=email')
+    yield step('show', '-s', '--format=mboxrd', 'HEAD^')
+    yield step('format-patch', '--stdout', '-4')
+    yield step('format-patch', '--stdout', '-1', '-k')
+    yield step('format-patch', '--stdout', '--subject-prefix=Series [one] extra', '-2')
+
+
+def mail_cover_title(r):
+    seed(r)
+    r.write('a', b'change\n')
+    r.setup('commit', '-qam', 'x' * 78)
+    r.setup('config', 'branch.main.description', 'z' * 100 + '\n\nDetails')
+    yield step('format-patch', '--stdout', '--cover-letter', '-1')
+    yield step('format-patch', '--stdout', '--cover-letter', '--cover-from-description=subject', '-1')
+    yield step('format-patch', '--stdout', '--cover-letter', '--subject-prefix=Patch series', '-v2', '-1')
+
+
+def mail_spacing(r):
+    seed(r)
+    for i, title in enumerate(('a' * 55 + '\tend', 'b' * 58 + '  more  words',
+                               'c' * 62 + ' ' + 'd' * 80, 'first  line\nsecond  line')):
+        r.write('a', f'{i}\n'.encode())
+        r.setup('commit', '-qam', title)
+    yield step('log', '-4', '--format=mboxrd')
+    yield step('format-patch', '--stdout', '-4')
+    yield step('format-patch', '--stdout', '--no-numbered', '-4')
+
+
+def mail_address(r):
+    seed(r)
+    for i, name in enumerate(('Last, First', 'Dr. A', 'a' * 72, 'b' * 73, 'one ' * 22 + 'two')):
+        r.write('a', f'{i}\n'.encode())
+        r.setup('commit', '-qam', 'plain', f'--author={name} <a@example.org>')
+    yield step('log', '-5', '--pretty=email')
+    yield step('show', '--format=mboxrd', 'HEAD~4')
+    yield step('format-patch', '--stdout', '-5')
+    yield step('format-patch', '--stdout', '--from=' + 'r' * 80 + ' <new@example.org>', '-1')
+
+
+def mail_encoded(r):
+    seed(r)
+    for i, (name, title) in enumerate((('René', 'ASCII'), ('Name', '=?literal'),
+                                       ('界' * 30, 'a界' * 24), ('é' * 38, 'résumé\n\nFrom here\n>From there'))):
+        r.write('a', f'{i}\n'.encode())
+        r.setup('commit', '-qam', title, f'--author={name} <a@example.org>')
+    yield step('log', '-4', '--pretty=email')
+    yield step('log', '-4', '--pretty=mboxrd', '--no-encode-email-headers')
+    yield step('-c', 'format.encodeEmailHeaders=false', 'show', '-s', '--format=email', 'HEAD^')
+    yield step('-c', 'format.encodeEmailHeaders=false', 'log', '--encode-email-headers', '--pretty=email', '-4')
+    yield step('format-patch', '--stdout', '-4')
+    yield step('format-patch', '--stdout', '--no-encode-email-headers', '-4')
+
+
+def mail_charset(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'café', '-m', 'entrée', '--author=René <a@example.org>')
+    for charset in ('ISO-8859-1', 'UTF8', 'none', 'us-ascii'):
+        yield step('log', '-1', '--pretty=email', '--encoding=' + charset)
+        yield step('show', '-s', '--pretty=mboxrd', '--encoding=' + charset, '--no-encode-email-headers')
+    yield step('-c', 'i18n.logOutputEncoding=ISO-8859-1', 'log', '-1', '--pretty=email')
+    yield step('log', '-1', '--pretty=email', '--encoding', 'ISO-8859-1')
+    yield step('show', '-s', '--pretty=mboxrd', '--encoding', 'UTF8')
+    yield step('log', '-1', '--pretty=email', '--encoding')
+    yield step('show', '--encoding', '--')
+    yield step('log', '-1', '--pretty=medium', '--no-encode-email-headers')
+
+
 def pretty_wrap_spacing(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'edit  9')
@@ -2367,6 +2439,12 @@ cases = {
     'revision.rename-follow': rename_follow,
     'revision.rename-reflog': rename_reflog,
     'revision.rename-validation': rename_validation,
+    'revision.mail-titles': mail_titles,
+    'revision.mail-cover-title': mail_cover_title,
+    'revision.mail-spacing': mail_spacing,
+    'revision.mail-address': mail_address,
+    'revision.mail-encoded': mail_encoded,
+    'revision.mail-charset': mail_charset,
     'revision.pretty-wrap-spacing': pretty_wrap_spacing,
     'revision.pretty-wrap-lines': pretty_wrap_lines,
     'revision.pretty-wrap-series': pretty_wrap_series,

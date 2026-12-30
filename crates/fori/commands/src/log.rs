@@ -238,6 +238,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         };
         fmt.full = value == b"full";
     }
+    let mut encode_headers = None;
     let mut encoding = ctx
         .repo
         .config
@@ -466,7 +467,17 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 fmt.decorate = true;
                 fmt.full = arg == b"--decorate=full";
             }
-            _ if arg.starts_with(b"--encoding=") => encoding = arg.strip_prefix(b"--encoding=").unwrap_or_default(),
+            b"--encode-email-headers" | b"--no-encode-email-headers" => {
+                encode_headers = Some(arg == b"--encode-email-headers")
+            }
+            b"--encoding" => {
+                encoding = iter
+                    .next()
+                    .filter(|s| *s != "--")
+                    .ok_or_else(|| Error::invalid("Option '--encoding' requires a value"))?
+                    .as_bytes();
+            }
+            _ if let Some(value) = arg.strip_prefix(b"--encoding=") => encoding = value,
             b"--follow" | b"--follow=merges" | b"--no-follow" if !show => {
                 follow = Some(arg != b"--no-follow");
                 follow_merges = arg == b"--follow=merges";
@@ -721,6 +732,15 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         if !full_diff {
             crate::rev_list::input::append_paths(&mut diff, &paths);
         }
+    }
+    if matches!(fmt.style.as_slice(), b"email" | b"mboxrd") {
+        let charset = if encoding.eq_ignore_ascii_case(b"none") { b"".as_slice() } else { encoding };
+        // The label is a MIME token repeated in every encoded word (RFC 2978, section 2.3).
+        if charset.len() > 40 || !charset.iter().all(|c| c.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(c)) {
+            return Err(Error::invalid("invalid mail encoding name"));
+        }
+        fmt.mail_charset = Some(charset.to_vec());
+        fmt.raw_mail_headers = !encode_headers.unwrap_or(ctx.repo.config.boolean("format.encodeemailheaders", true)?);
     }
     if fmt.date.is_empty() && fmt.style != b"reference" {
         fmt.date = ctx.repo.config.get("log.date").unwrap_or_default().to_vec();

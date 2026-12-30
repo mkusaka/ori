@@ -33,6 +33,7 @@
 -g --walk-reflogs|show reflog history
 --pretty[=<format>] --format=<format> --oneline|format commit records
 --date=<format> --encoding=<name>|format dates and message text
+--encode-email-headers --no-encode-email-headers|encode mail headers using RFC 2047
 --expand-tabs[=<n>] --no-expand-tabs|control tab expansion
 --abbrev[=<n>] --no-abbrev|set object name length
 --abbrev-commit --no-abbrev-commit|abbreviate commit IDs

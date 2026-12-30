@@ -25,6 +25,11 @@ impl Wrap {
 
     // Git utf8.c:strbuf_add_wrapped_text. Only the separator at a break is discarded.
     pub(crate) fn write(&self, out: &mut impl Write, text: &[u8]) -> io::Result<()> {
+        self.write_after(out, text, 0)
+    }
+
+    // A mail header prefix already occupies columns, but is not part of the text to wrap.
+    pub(crate) fn write_after(&self, out: &mut impl Write, text: &[u8], mut prefix: usize) -> io::Result<()> {
         let mut rest = text.split(|&b| b == 0).next().unwrap_or_default();
         let mut indent = self.first;
         if self.width == 0 {
@@ -60,8 +65,14 @@ impl Wrap {
                 }
             }
             if gap.is_none() {
+                if prefix != 0 && prefix.saturating_add(size) > self.width {
+                    out.write_all(b"\n")?;
+                    indent = self.later;
+                    prefix = 0;
+                }
                 write!(out, "{:width$}", "", width = indent)?;
-                column = indent;
+                column = indent + prefix;
+                prefix = 0;
                 indent = self.later;
             }
             out.write_all(word)?;

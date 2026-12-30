@@ -17,6 +17,8 @@ pub(crate) struct Format {
     pub(crate) colour: crate::colour::Palette,
     pub(crate) map: mailmap::Map,
     pub(crate) use_map: bool,
+    pub(crate) mail_charset: Option<Vec<u8>>,
+    pub(crate) raw_mail_headers: bool,
     pub(crate) notes_disabled: bool,
     pub(crate) signature: Option<crate::log::signatures::Details>,
     pub(crate) tabs: Option<usize>,
@@ -541,17 +543,28 @@ impl<H: HashKind> Entry<'_, H> {
         if matches!(style, b"email" | b"mboxrd") {
             let author = person(b"author ");
             let (title, body) = message(msg);
+            let charset = fmt.mail_charset.as_deref().unwrap_or(b"UTF-8");
+            let encode = !fmt.raw_mail_headers;
             let start = out.len();
             out.extend_from_slice(b"From ");
             self.oid(self.id, false, out)?;
             out.extend_from_slice(b" Mon Sep 17 00:00:00 2001\nFrom: ");
-            author.print(out);
-            out.extend_from_slice(b"Date: ");
+            mail::field(out, author.name, true, encode, charset)?;
+            out.extend_from_slice(b" <");
+            out.extend_from_slice(author.email);
+            out.extend_from_slice(b">\nDate: ");
+            mail::fold_from(out, start, encode)?;
             date_value(author.date, b"rfc", out)?;
             out.extend_from_slice(b"\nSubject: [PATCH] ");
-            subject(title, out);
+            let mut text = Vec::new();
+            subject(title, &mut text);
+            mail::subject(out, &text, encode, charset)?;
+            if !msg.is_ascii() || msg.contains(&0x1b) {
+                out.extend_from_slice(b"\nMIME-Version: 1.0\nContent-Type: text/plain; charset=");
+                out.extend_from_slice(charset);
+                out.extend_from_slice(b"\nContent-Transfer-Encoding: 8bit");
+            }
             out.extend_from_slice(b"\n\n");
-            mail::fold(out, start);
             mail::body(body, style == b"mboxrd", tabs, out);
             return Ok(());
         }

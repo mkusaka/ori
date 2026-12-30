@@ -1228,9 +1228,9 @@ fn series<H: HashKind>(
         {
             header.truncate(header.trim_ascii_end().len());
         }
-        text::field(&mut header, &title, false, opts.encode, charset)?;
+        crate::pretty::mail::fold_from(&mut header, 0, opts.encode)?;
+        crate::pretty::mail::subject(&mut header, &title, opts.encode, charset)?;
         header.push(b'\n');
-        crate::pretty::mail::fold(&mut header, 0);
         let mime = opts.multipart.as_ref().filter(|_| !is_cover);
         if eight_bit && mime.is_none() {
             header.extend_from_slice(b"MIME-Version: 1.0\nContent-Type: text/plain; charset=");
