@@ -83,18 +83,87 @@ fn reachable<H: HashKind>(
         pending.extend(edges.get(start + 1..end).ok_or_else(invalid)?.iter().map(|&p| p as usize));
     }
     if !tips.is_empty() {
-        let mut history = History::new(store, Default::default());
-        let mut walk = history.walk(&tips, Default::default())?;
-        let mut page = Page::default();
-        while walk.read_page(Need::Ids, 64, &mut page)? {
-            for id in page.ids() {
-                if let Some(&pos) = positions.get(id) {
-                    *reached.get_mut(pos).ok_or_else(invalid)? = true;
-                }
+        walk_positions(store, &tips, positions, |pos| {
+            *reached.get_mut(pos).ok_or_else(invalid)? = true;
+            Ok(())
+        })?;
+    }
+    Ok(reached)
+}
+
+// Equal timestamps keep revision walk order, including the order in which
+// refs and parents enter the date queue. A topological traversal of all
+// objects can instead be ordered by unrelated tags or physical positions.
+fn walk_positions<H: HashKind>(
+    store: &ObjectStore<H>,
+    tips: &[Id<H>],
+    positions: &HashMap<&Id<H>, usize>,
+    mut visit: impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    let mut history = History::new(store, Default::default());
+    let mut walk = history.walk(tips, Default::default())?;
+    let mut page = Page::default();
+    while walk.read_page(Need::Ids, 64, &mut page)? {
+        for id in page.ids() {
+            if let Some(&pos) = positions.get(id) {
+                visit(pos)?;
             }
         }
     }
-    Ok(reached)
+    Ok(())
+}
+
+// Don't reread every commit through History when the indexed graph is
+// closed. Prefix-only walks cannot add a fresh row or change their order.
+fn indexed_ranks(
+    tips: impl Iterator<Item = usize>,
+    candidates: &[(u64, u32, bool)],
+    base: usize,
+    ends: &[usize],
+    edges: &[u32],
+) -> Result<HashMap<u32, usize>> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let mut pending = BinaryHeap::new();
+    let mut unseen = candidates.iter().map(|&(time, row, _)| (row, time)).collect::<HashMap<_, _>>();
+    let mut order = HashMap::new();
+    let mut enqueue = |pos: usize, queue: &mut BinaryHeap<_>| {
+        if pos >= base
+            && let Some(time) = unseen.remove(&(pos as u32))
+        {
+            queue.push((time, Reverse(candidates.len() - unseen.len()), pos));
+        }
+    };
+    for pos in tips {
+        enqueue(pos, &mut pending);
+    }
+    while let Some((_, _, pos)) = pending.pop() {
+        order.insert(pos as u32, order.len());
+        let start = pos.checked_sub(1).and_then(|i| ends.get(i)).copied().unwrap_or_default();
+        let end = *ends.get(pos).ok_or_else(invalid)?;
+        for &parent in edges.get(start + 1..end).ok_or_else(invalid)? {
+            enqueue(parent as usize, &mut pending);
+        }
+    }
+    Ok(order)
+}
+
+fn samples(candidates: &[(u64, u32, bool)], preferred: &HashSet<u32>) -> Result<Vec<(u64, u32)>> {
+    let mut selected = Vec::new();
+    let mut start = 0usize;
+    while start < candidates.len() {
+        let skip = if start <= 20_000 { start.saturating_sub(100).min(100) } else { (start - 20_000).clamp(100, 5000) };
+        let Some(window) = candidates.get(start..=start + skip) else { break };
+        let chosen = window
+            .iter()
+            .find(|row| preferred.contains(&row.1))
+            .or_else(|| window.iter().rfind(|row| row.2))
+            .or_else(|| window.last())
+            .ok_or_else(invalid)?;
+        selected.push((chosen.0, chosen.1));
+        start += skip + 1;
+    }
+    Ok(selected)
 }
 
 // pack.preferBitmapTips matches a hierarchy, not a literal ref, glob or
@@ -272,6 +341,12 @@ impl Anchor {
     }
 }
 
+struct LayerSamples {
+    commits: Vec<u32>,
+    ties: Vec<std::ops::Range<usize>>,
+    groups: Option<Vec<Vec<u32>>>,
+}
+
 /// Retain the graph in topological order, not the closures. Each batch
 /// replays the same edge ranges using one word of scratch per object.
 pub(crate) struct Bitmaps {
@@ -281,6 +356,7 @@ pub(crate) struct Bitmaps {
     traversal: Vec<u32>,
     commits: Vec<u32>,
     midx_commits: Option<Vec<u32>>,
+    dated: Option<LayerSamples>,
     anchor: Option<Anchor>,
     group_anchor: Option<Anchor>,
     lookup: bool,
@@ -420,6 +496,8 @@ impl Bitmaps {
             .entries()
             .any(|(_, key, _)| key.starts_with(b"bitmappseudomerge."))
             .then(|| candidates.iter().map(|&(time, row, _)| (row, time)).collect::<HashMap<_, _>>());
+        candidates.sort_unstable_by_key(|&(time, pos, _)| (std::cmp::Reverse(time), pos));
+        let mut ranks = None;
         let preferred = match source {
             Source::Multi(_, path) | Source::Layer(_, path) => {
                 let mut tips = Vec::new();
@@ -429,13 +507,36 @@ impl Bitmaps {
                     live_tips(ctx, store, &mut tips)?;
                     preferred(ctx, store, &positions)?
                 };
-                let reached = reachable(store, tips, &positions, &kinds, &ends, &edges)?;
-                candidates.retain(|&(_, pos, _)| reached.get(pos as usize) == Some(&true));
+                let tied = candidates.windows(2).any(|pair| pair[0].0 == pair[1].0);
+                let prefix_end = base.checked_sub(1).and_then(|i| ends.get(i)).copied().unwrap_or_default();
+                if tied
+                    && (!tips.iter().all(|id| positions.contains_key(id))
+                        || edges.get(..prefix_end).ok_or_else(invalid)?.iter().any(|&row| row as usize >= base))
+                {
+                    // External roots and paths back into the new layer must
+                    // enter the same date queue as the indexed roots.
+                    let mut order = HashMap::new();
+                    walk_positions(store, &tips, &positions, |pos| {
+                        if pos >= base {
+                            order.insert(pos as u32, order.len());
+                        }
+                        Ok(())
+                    })?;
+                    candidates.retain(|&(_, pos, _)| order.contains_key(&pos));
+                    ranks = Some(order);
+                } else {
+                    let roots =
+                        tied.then(|| tips.iter().filter_map(|id| positions.get(id).copied()).collect::<Vec<_>>());
+                    let reached = reachable(store, tips, &positions, &kinds, &ends, &edges)?;
+                    candidates.retain(|&(_, pos, _)| reached.get(pos as usize) == Some(&true));
+                    if let Some(roots) = roots {
+                        ranks = Some(indexed_ranks(roots.into_iter(), &candidates, base, &ends, &edges)?);
+                    }
+                }
                 selected
             }
             _ => preferred(ctx, store, &positions)?,
         };
-        candidates.sort_unstable_by_key(|&(time, pos, _)| (std::cmp::Reverse(time), pos));
         let hashes = if !ctx.repo.config.boolean("pack.writebitmaphashcache", true)? {
             None
         } else if base != 0 {
@@ -454,36 +555,43 @@ impl Bitmaps {
             Source::Repack(Some(pack)) if candidates.len() >= 128 => Anchor::candidate(pack, &positions, &kinds),
             _ => None,
         };
-        let mut commits = Vec::new();
-        let mut selected = Vec::new();
-        let mut start = 0usize;
-        while start < candidates.len() {
-            let skip =
-                if start <= 20_000 { start.saturating_sub(100).min(100) } else { (start - 20_000).clamp(100, 5000) };
-            let Some(window) = candidates.get(start..=start + skip) else { break };
-            let chosen = window
-                .iter()
-                .find(|row| preferred.contains(&row.1))
-                .or_else(|| window.iter().rfind(|row| row.2))
-                .or_else(|| window.last())
-                .ok_or_else(invalid)?;
-            commits.push(chosen.1);
-            if matches!(source, Source::Layer(..) | Source::Multi(..)) {
-                selected.push((chosen.0, chosen.1));
+        let mut selected = samples(&candidates, &preferred)?;
+        let commits = selected.iter().rev().map(|&(_, row)| row).collect::<Vec<_>>();
+        let select_groups = |rows: &[u32]| -> Result<Vec<Vec<u32>>> {
+            let Some(dates) = &group_dates else { return Ok(Vec::new()) };
+            let mut groups = pseudo::select(ctx, store, &positions, dates, rows)?;
+            for group in &mut groups {
+                group.sort_unstable();
+                group.dedup();
             }
-            start += skip + 1;
-        }
-        // Selection scans from newest to oldest, but the bitmap stream
-        // starts at the oldest selected commit for backward XOR references.
-        commits.reverse();
-        let mut groups = match group_dates {
-            Some(dates) => pseudo::select(ctx, store, &positions, &dates, &commits)?,
-            None => Vec::new(),
+            Ok(groups)
         };
-        for group in &mut groups {
-            group.sort_unstable();
-            group.dedup();
-        }
+        let groups = select_groups(&commits)?;
+        let dated = if let Some(ranks) = ranks {
+            // Resolve ties before sampling: beyond 100 commits even the set
+            // of selected rows can change. Preserve ties in the oldest-first stream.
+            for run in candidates.chunk_by_mut(|a, b| a.0 == b.0) {
+                run.sort_unstable_by_key(|&(_, row, _)| ranks.get(&row));
+            }
+            let mut ordered = samples(&candidates, &preferred)?;
+            ordered.sort_by_key(|&(time, _)| time);
+            let mut ties = Vec::new();
+            let mut rows = Vec::with_capacity(ordered.len());
+            for run in ordered.chunk_by(|a, b| a.0 == b.0) {
+                let start = rows.len();
+                rows.extend(run.iter().map(|&(_, row)| row));
+                if run.len() > 1 {
+                    ties.push(start..rows.len());
+                }
+            }
+            let changed = group_dates.is_some() && rows.len() != candidates.len() && {
+                let prior = commits.iter().copied().collect::<HashSet<_>>();
+                rows.iter().any(|row| !prior.contains(row))
+            };
+            Some(LayerSamples { groups: changed.then(|| select_groups(&rows)).transpose()?, commits: rows, ties })
+        } else {
+            None
+        };
         // Bound extra scratch to one byte per object regardless of group count.
         let mut group_anchor = match source {
             Source::Repack(Some(pack)) if !groups.is_empty() => fori_history::Bitmap::group_candidate(
@@ -550,9 +658,8 @@ impl Bitmaps {
             fori_core::trace::number("pack-bitmap-write", "num_maximal_commits", maximal);
         }
         let lookup = ctx.repo.config.boolean("pack.writebitmaplookuptable", false)?;
-        // Git's stable date sort keeps a descendant before its parent on
-        // equal dates. Keep the old order too for already published layers.
-        let midx_commits = if selected.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        // Earlier layers broke date ties by topological graph position.
+        let midx_commits = if dated.is_some() && selected.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             for (rank, &pos) in traversal.iter().enumerate() {
                 *incoming.get_mut(pos as usize).ok_or_else(invalid)? = rank;
             }
@@ -568,6 +675,7 @@ impl Bitmaps {
             traversal,
             commits,
             midx_commits,
+            dated,
             anchor,
             group_anchor,
             lookup,
@@ -578,6 +686,35 @@ impl Bitmaps {
 
     pub(crate) fn encode<H: HashKind>(&self, sum: Id<H>, order: impl Iterator<Item = usize>) -> Result<Vec<u8>> {
         self.encode_from(sum, order, 0, BitmapEncoding::Full, true)
+    }
+
+    // Git uses the platform qsort, which need not preserve equal-date runs.
+    // Use offsets only as sort keys within those runs, never as read addresses.
+    pub(crate) fn reorder_ties(&mut self, offsets: &HashMap<u32, u64>) -> Result<bool> {
+        let Some(samples) = &mut self.dated else { return Ok(false) };
+        if samples.commits.len() != offsets.len() || !samples.commits.iter().all(|row| offsets.contains_key(row)) {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for range in &samples.ties {
+            let rows = samples.commits.get_mut(range.clone()).ok_or_else(invalid)?;
+            if !rows.is_sorted_by_key(|row| offsets.get(row)) {
+                rows.sort_unstable_by_key(|row| offsets.get(row));
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn lookup_rows(&self) -> Option<usize> {
+        self.dated.as_ref().filter(|s| self.lookup && !s.ties.is_empty()).map(|s| s.commits.len())
+    }
+
+    pub(crate) fn use_legacy_order(&mut self) -> bool {
+        self.dated.take().is_some_and(|samples| {
+            samples.commits != *self.midx_commits.as_ref().unwrap_or(&self.commits)
+                || samples.groups.is_some_and(|groups| groups != self.groups)
+        })
     }
 
     pub(crate) fn encode_layer<H: HashKind>(
@@ -615,8 +752,10 @@ impl Bitmaps {
             return Err(invalid());
         }
         let offset = |row: u32| offsets.get(row as usize).map(|&n| n as usize).ok_or_else(invalid);
-        let groups = self
-            .groups
+        let dated = self.dated.as_ref().filter(|_| encoding == BitmapEncoding::Layer);
+        let groups = dated
+            .and_then(|s| s.groups.as_ref())
+            .unwrap_or(&self.groups)
             .iter()
             .map(|group| group.iter().map(|&row| offsets.get(row as usize).copied().ok_or_else(invalid)).collect())
             .collect::<Result<Vec<_>>>()?;
@@ -672,7 +811,9 @@ impl Bitmaps {
             Ok(())
         };
         let kinds = kinds.get(base..).ok_or_else(invalid)?;
-        let commits = if encoding == BitmapEncoding::Full {
+        let commits = if let Some(samples) = dated {
+            &samples.commits
+        } else if encoding == BitmapEncoding::Full {
             &self.commits
         } else {
             self.midx_commits.as_ref().unwrap_or(&self.commits)
@@ -712,6 +853,17 @@ mod tests {
     use fori_core::{Id, ObjectKind, Sha1};
 
     #[test]
+    fn date_queue_deduplicates_tips_and_keeps_parent_insertion_order() -> fori_core::Result<()> {
+        // Two tips share a parent. The newer tip is popped first, but its
+        // equal-date parents follow the other tip already in the queue.
+        let candidates = [(7, 1, false), (7, 2, false), (7, 3, false), (9, 4, true)];
+        let ranks =
+            super::indexed_ranks([0, 4, 4, 3].into_iter(), &candidates, 1, &[0, 1, 2, 4, 7], &[0, 0, 0, 1, 0, 2, 1])?;
+        assert_eq!(ranks, [(4, 0), (3, 1), (2, 2), (1, 3)].into());
+        Ok(())
+    }
+
+    #[test]
     fn anchor_exact_closure_and_independent_paths() -> fori_core::Result<()> {
         // A merge (0) reaches the shared ancestor (3) both through the
         // cached root (1) and through a separate selected parent (2).
@@ -730,6 +882,7 @@ mod tests {
             traversal: (0..5).collect(),
             commits: (0..5).collect(),
             midx_commits: None,
+            dated: None,
             anchor: Some(anchor),
             lookup: true,
             groups: Vec::new(),
