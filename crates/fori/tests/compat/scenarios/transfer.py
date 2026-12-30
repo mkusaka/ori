@@ -4944,6 +4944,144 @@ def push_series(r, urls=('first', 'missing', 'second')):
         r.setup('config', '--add', 'remote.pair.pushurl', '../'+peer)
 
 
+def receiver_programs(r):
+    push_series(r, ('first', 'second'))
+    for name in ('a', 'b', 'with space', 'stop'):
+        command = 'exit 7' if name == 'stop' else 'exec git-receive-pack "$@"'
+        r.write(name, ('#!/bin/sh\necho "'+name+' $1" >>seen\n'+command+'\n').encode()).chmod(0o755)
+    r.setup('remote', 'add', 'last', '../publish')
+    r.setup('config', 'remotes.all', 'pair last')
+
+
+def push_receiver_first(r):
+    receiver_programs(r)
+    r.setup('config', 'remote.last.receivepack', './stop')
+    r.setup('config', '--add', 'remote.last.receivepack', './b')
+    yield step('push', '--porcelain', 'last', 'main')
+    assert (r.root / 'seen').read_bytes() == b'stop ../publish\n'
+    assert not r.setup('-C', '../publish', 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    yield step('push', '--porcelain', '--exec=./a', 'last', 'main')
+    assert (r.root / 'seen').read_bytes() == b'stop ../publish\na ../publish\nlast ../publish\n'
+    assert r.setup('rev-parse', 'last/main') == r.setup('rev-parse', 'HEAD')
+
+
+def push_receiver_empty_tail(r):
+    receiver_programs(r)
+    r.setup('config', 'remote.last.receivepack', './a')
+    r.setup('config', '--add', 'remote.last.receivepack', '')
+    yield step('push', '--porcelain', 'last', 'main')
+    assert (r.root / 'seen').read_bytes() == b'a ../publish\nlast ../publish\n'
+    assert r.setup('-C', '../publish', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+
+
+def push_receiver_reset(r):
+    receiver_programs(r)
+    r.setup('config', 'remote.last.receivepack', './a')
+    yield step('push', '--receive-pack=./stop', '--no-exec', 'last', 'main')
+    yield step('push', '--exec', './stop', '--no-receive-pack', 'last', 'main:out')
+    assert (r.root / 'seen').read_bytes() == b'a ../publish\nlast ../publish\n'*2
+    assert r.setup('rev-parse', 'last/out') == r.setup('rev-parse', 'HEAD')
+
+
+def push_receiver_invalid(r):
+    receiver_programs(r)
+    for key in ('remote.last.receivepack', 'remote.other.receivepack'):
+        yield step('-c', key, 'push', '--exec=./a', 'last', 'main')
+    yield step('-c', 'remote.last.receivepack', 'send-pack', '--remote=last', '--exec=./a', '../publish', 'main')
+    assert not (r.root / 'seen').exists()
+    assert not r.setup('-C', '../publish', 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes')
+
+
+def push_receiver_urls(r):
+    receiver_programs(r)
+    r.setup('config', 'remote.pair.receivepack', "'./with space'")
+    r.setup('config', '--add', 'remote.pair.receivepack', './stop')
+    yield step('push', '-u', '--atomic', '--porcelain', 'pair', 'main:out')
+    assert (r.root / 'seen').read_bytes() == (b'with space ../first\npair ../first\n'
+                                              b'with space ../second\npair ../second\n')
+    for peer in ('first', 'second'):
+        assert r.setup('-C', '../'+peer, 'rev-parse', 'out') == r.setup('rev-parse', 'HEAD')
+    assert r.setup('rev-parse', 'pair/out') == r.setup('rev-parse', 'HEAD')
+    assert r.setup('config', 'branch.main.merge') == b'refs/heads/out\n'
+
+
+def push_receiver_preview(r):
+    receiver_programs(r)
+    r.setup('config', 'remote.pair.receivepack', './stop')
+    yield step('push', '--dry-run', '--porcelain', '--receive-pack=./a', 'pair', 'main')
+    assert (r.root / 'seen').read_bytes() == b'a ../first\npair ../first\na ../second\npair ../second\n'
+    for peer in ('first', 'second'):
+        assert not r.setup('-C', '../'+peer, 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes')
+
+
+def push_receiver_group_invalid(r):
+    receiver_programs(r)
+    yield step('-c', 'remote.last.receivepack', 'push', '--exec=./a', '--porcelain', 'all', 'main')
+    assert not (r.root / 'seen').exists()
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    for peer in ('first', 'second', 'publish'):
+        assert not r.setup('-C', '../'+peer, 'for-each-ref')
+
+
+def push_receiver_late_exit(r):
+    receiver_programs(r)
+    r.write('late', b'#!/bin/sh\necho "late $1" >>seen\ngit-receive-pack "$@"\nexit 7\n').chmod(0o755)
+    yield step('push', '--porcelain', '--receive-pack=./late', 'pair', 'main:out')
+    assert (r.root / 'seen').read_bytes() == b'late ../first\npair ../first\nlate ../second\npair ../second\n'
+    assert r.setup('rev-parse', 'pair/out') == r.setup('rev-parse', 'HEAD')
+    for peer in ('first', 'second'):
+        assert r.setup('-C', '../'+peer, 'rev-parse', 'out') == r.setup('rev-parse', 'HEAD')
+
+
+def push_receiver_sources(r):
+    receiver_programs(r)
+    r.setup('config', 'remote.pair.receivepack', './a')
+    r.setup('config', 'remote.last.receivepack', './b')
+    r.setup('branch', 'both')
+    r.setup('tag', 'both')
+    for source in ('missing', 'both', 'main:@'):
+        yield step('push', '--porcelain', 'all', source)
+    assert not (r.root / 'seen').exists()
+    for peer in ('first', 'second', 'publish'):
+        assert not r.setup('-C', '../'+peer, 'for-each-ref')
+
+
+def push_receiver_group(r):
+    receiver_programs(r)
+    r.setup('config', 'remote.pair.receivepack', './a')
+    r.setup('config', 'remote.last.receivepack', './b')
+    yield step('push', '--porcelain', 'all', 'main')
+    assert (r.root / 'seen').read_bytes() == (b'a ../first\npair ../first\na ../second\npair ../second\n'
+                                              b'b ../publish\nlast ../publish\n')
+    for peer in ('first', 'second', 'publish'):
+        assert r.setup('-C', '../'+peer, 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+
+
+def push_receiver_group_failure(r):
+    receiver_programs(r)
+    r.setup('config', 'remote.pair.receivepack', './stop')
+    r.setup('config', 'remote.last.receivepack', './b')
+    yield step('push', '--porcelain', 'all', 'main')
+    assert (r.root / 'seen').read_bytes() == b'stop ../first\nb ../publish\nlast ../publish\n'
+    for peer in ('first', 'second'):
+        assert not r.setup('-C', '../'+peer, 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes/pair')
+    assert r.setup('rev-parse', 'last/main') == r.setup('rev-parse', 'HEAD')
+
+
+def push_receiver_group_override(r):
+    receiver_programs(r)
+    for remote in ('pair', 'last'):
+        r.setup('config', 'remote.'+remote+'.receivepack', './stop')
+    yield step('push', '--porcelain', '--exec=./a', '--receive-pack=./b', 'all', 'main')
+    assert (r.root / 'seen').read_bytes() == (b'b ../first\npair ../first\nb ../second\npair ../second\n'
+                                              b'b ../publish\nlast ../publish\n')
+    assert r.setup('rev-parse', 'last/main') == r.setup('rev-parse', 'HEAD')
+
+
 def push_urls_fatal_first(r):
     push_series(r, ('missing', 'first', 'second'))
     config = (r.root / '.git/config').read_bytes()
@@ -6576,6 +6714,18 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.target-hint': push_target_hint,
          'push.config-mirror': push_config_mirror,
          'push.receiver': push_receiver,
+         'push.receiver-first': push_receiver_first,
+         'push.receiver-empty-tail': push_receiver_empty_tail,
+         'push.receiver-reset': push_receiver_reset,
+         'push.receiver-invalid': push_receiver_invalid,
+         'push.receiver-urls': push_receiver_urls,
+         'push.receiver-preview': push_receiver_preview,
+         'push.receiver-sources': push_receiver_sources,
+         'push.receiver-group-invalid': push_receiver_group_invalid,
+         'push.receiver-late-exit': push_receiver_late_exit,
+         'push.receiver-group': push_receiver_group,
+         'push.receiver-group-failure': push_receiver_group_failure,
+         'push.receiver-group-override': push_receiver_group_override,
          'push.send-options': send_options,
          'push.send-literal': send_literal,
          'push.send-literal-alias': send_literal_alias,

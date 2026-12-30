@@ -13,7 +13,7 @@
 --atomic --no-atomic|request an all-or-nothing remote update
 --recurse-submodules=<mode> --no-recurse-submodules|check or push child commits
 --thin --no-thin|allow deltas against remote objects
---receive-pack=<program> --exec=<program>|select the receiving service
+--receive-pack=<program> --exec=<program> --no-receive-pack --no-exec|select or reset the receiving service
 -o --push-option=<value> --no-push-option|send or reset server options
 --no-verify --verify|skip or restore the pre-push hook
 --signed[=<mode>] --no-signed|sign the push certificate (yes, no or if-asked)
