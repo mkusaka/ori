@@ -1345,6 +1345,29 @@ This assumes the requested ordinals, offsets and total row count describe
 the splice. It does not verify the outer piece loop, arbitrary sequences
 of calls, allocation, EOIE hashing or publication.
 
+### F51 — EOIE header scan and relative offset
+
+`compat/verify/fori_eoie.rs` imports `index/src/offsets/eoie.rs`, used by
+`Index::eoie` after splice emission, cache replacement and index rewriting.
+`scan` terminates and returns a state exactly when its input is a complete
+sequence of eight-byte headers followed by their declared payloads. It
+interprets the last four header bytes as a big-endian length. An empty
+payload still advances by eight bytes; a partial header or payload fails.
+
+The successful state follows the supplied transition on each header in
+wire order, starting from the supplied state. The harness instantiates the
+transition with byte concatenation and proves the resulting stream equals
+the ordered headers without payloads. Production passes a mutable file
+digest by reference. The proof does not check the digest implementation,
+its side effects or the state of a discarded accumulator on failure.
+
+`write` checks the supplied image start and entry end against the buffer,
+the relative offset and the payload size before appending anything. It
+preserves the existing bytes and appends `EOIE`, the big-endian size,
+the entry end relative to the image start and the supplied digest bytes.
+The caller chooses the image boundaries and digest width. This is a
+framing proof, not extension admission, checksum validation or publication.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

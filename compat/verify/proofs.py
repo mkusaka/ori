@@ -89,6 +89,7 @@ INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
 INDEX_FIXED = "crates/fori/index/src/fixed.rs"
 INDEX_PLAIN = "crates/fori/index/src/plain.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
+INDEX_EOIE = "crates/fori/index/src/offsets/eoie.rs"
 INDEX_RECORDS = "crates/fori/index/src/offsets/records.rs"
 INDEX_TABLE = "crates/fori/index/src/offsets/table.rs"
 INDEX_BLOCK = "crates/fori/index/src/offsets/block.rs"
@@ -1128,6 +1129,24 @@ PROOFS = [
         ("write", INDEX_RECORDS, "= bytes(size)", "= bytes(4)", "postcondition not satisfied"),
         ("write", INDEX_RECORDS, "d, 0, 0, 0, 1]", "d, 0, 0, 0, 2]", "postcondition not satisfied"),
         ("write", INDEX_RECORDS, "out.extend_from_slice(data)", "out.extend_from_slice(&data[1..])", "assertion failed"),
+    ]),
+    ("F51", "verus", "compat/verify/fori_eoie.rs", set(), [
+        ("scan", INDEX_EOIE, "while !data.is_empty()", "while data.len() >= 8", "assertion failed"),
+        ("scan", INDEX_EOIE, "data.split_at_checked(8)", "data.split_at_checked(9)", "postcondition not satisfied"),
+        ("scan", INDEX_EOIE, "header[4] as u32", "header[0] as u32", "assertion failed"),
+        ("scan", INDEX_EOIE, "header[5] as u32", "header[6] as u32", "assertion failed"),
+        ("scan", INDEX_EOIE, "header[6] as u32", "header[5] as u32", "assertion failed"),
+        ("scan", INDEX_EOIE, "header[7] as u32", "header[3] as u32", "assertion failed"),
+        ("scan", INDEX_EOIE, "tail.split_at_checked(size as usize)", "tail.split_at_checked(0)", "assertion failed"),
+        ("scan", INDEX_EOIE, "let next = step(state, header)", "let next = state", "assertion failed"),
+        ("scan", INDEX_EOIE, "data = rest;", "data = tail;", "invariant not satisfied at end of loop body"),
+        ("write", INDEX_EOIE, "if end > out.len()", "if end >= out.len()", "postcondition not satisfied"),
+        ("write", INDEX_EOIE, "end.checked_sub(start)?", "end", "postcondition not satisfied"),
+        ("write", INDEX_EOIE, "u32::try_from(end.checked_sub(start)?).ok()?", "end.checked_sub(start)? as u32", "postcondition not satisfied"),
+        ("write", INDEX_EOIE, "checked_add(4)", "checked_add(8)", "postcondition not satisfied"),
+        ("write", INDEX_EOIE, "&[b'E', b'O', b'I', b'E',", "&[b'I', b'E', b'O', b'T',", "assertion failed"),
+        ("write", INDEX_EOIE, "a, b, c, d, e, f, g, h]", "e, f, g, h, a, b, c, d]", "postcondition not satisfied"),
+        ("write", INDEX_EOIE, "out.extend_from_slice(digest)", "out.extend_from_slice(&[])", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
