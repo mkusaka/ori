@@ -145,8 +145,9 @@ pub(super) fn start(
             return Err(aborted());
         }
         let cap = line(&mut input)?;
-        match cap.as_slice() {
-            b"" => {
+        let required = cap.strip_prefix(b"*");
+        match required.unwrap_or(&cap) {
+            b"" if required.is_none() => {
                 if private.is_empty() && (import || bidi || export) {
                     eprintln!("warning: this remote helper should implement refspec capability");
                 }
@@ -167,20 +168,19 @@ pub(super) fn start(
                     export: export && no_update && heads && !marks,
                 });
             }
-            b"fetch" | b"*fetch" => fetch = true,
-            b"push" | b"*push" => push = true,
-            b"option" | b"*option" => option = true,
+            b"fetch" => fetch = true,
+            b"push" => push = true,
+            b"option" => option = true,
             b"object-format" => object_format = true,
-            b"connect" | b"*connect" => connect = Some(Connect::Duplex),
-            b"stateless-connect" | b"*stateless-connect" => {
+            b"connect" => connect = Some(Connect::Duplex),
+            b"stateless-connect" => {
                 // Duplex takes precedence in either order. Never request a stateless receive-pack.
                 if objects.is_none() && matches!(version, Version::V2) {
                     connect.get_or_insert(Connect::Stateless);
                 }
             }
-            b"import" | b"*import" => import = true,
+            b"import" => import = true,
             b"export" => export = true,
-            c if c.starts_with(b"export-marks ") || c.starts_with(b"import-marks ") => marks = true,
             b"no-private-update" => no_update = true,
             c if let Some(raw) = c.strip_prefix(b"refspec ") => {
                 super::refspec::Spec::fetch(raw).map_err(|_| Error::invalid("invalid remote helper refspec"))?;
@@ -191,7 +191,9 @@ pub(super) fn start(
                 }
                 mapped = true;
             }
-            [b'*', ..] => return Err(Error::unsupported("mandatory remote helper capability")),
+            // Marks and bidirectional import are recognized only to disable unsupported transfers.
+            _ if required.is_some() => return Err(Error::unsupported("mandatory remote helper capability")),
+            c if c.starts_with(b"export-marks ") || c.starts_with(b"import-marks ") => marks = true,
             b"bidi-import" => {
                 mapped = true;
                 bidi = true;
