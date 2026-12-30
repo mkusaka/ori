@@ -96,16 +96,22 @@ def fetch_reads(lines, receiver):
         totals[file.suffix]['calls'] += 1
         totals[file.suffix]['bytes'] += size
         spans[file].append((start, start + size))
-    # Isolate overlapping large copies without assuming pread size == window size.
-    large = dict(calls=0, bytes=0, repeated_bytes=0)
+    # An index promotion starts at zero; bucket and scalar probes do not.
+    # Count observed copies, not inferred promotions (a read can be short).
+    totals['.pack']['over_4k'] = dict(calls=0, bytes=0, repeated_bytes=0)
+    totals['.idx']['prefix_over_64k'] = dict(calls=0, bytes=0, repeated_bytes=0)
     for file, ranges in spans.items():
-        totals[file.suffix]['repeated_bytes'] += repeated_bytes(ranges)
+        part = totals[file.suffix]
+        part['repeated_bytes'] += repeated_bytes(ranges)
         if file.suffix == '.pack':
+            large = part['over_4k']
             scans = [(a, b) for a, b in ranges if b - a > 4096]
-            large['calls'] += len(scans)
-            large['bytes'] += sum(b - a for a, b in scans)
-            large['repeated_bytes'] += repeated_bytes(scans)
-    totals['.pack']['over_4k'] = large
+        else:
+            large = part['prefix_over_64k']
+            scans = [(a, b) for a, b in ranges if a == 0 and b > 65536]
+        large['calls'] += len(scans)
+        large['bytes'] += sum(b - a for a, b in scans)
+        large['repeated_bytes'] += repeated_bytes(scans)
     return totals
 
 

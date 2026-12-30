@@ -157,26 +157,31 @@ def transfer(root):
     return run, rows
 
 
+def large_reads(part, field, minimum, label):
+    if field not in part:
+        return '—'
+    scans = part[field]
+    keys = ('calls', 'bytes', 'repeated_bytes')
+    if (any(type(scans[k]) is not int or not 0 <= scans[k] <= part[k] for k in keys)
+            or scans['bytes'] < minimum * scans['calls'] or scans['repeated_bytes'] > scans['bytes']
+            or bool(scans['calls']) != bool(scans['bytes'])):
+        raise ValueError(f'invalid large {label} reads')
+    return '/'.join(str(scans[k]) for k in keys)
+
+
 def receiver(row):
     visits = join.closure_visits(row)
     if 'receiver_pread' not in row:
-        return visits, '—', '—', '—', '—'
+        return visits, '—', '—', '—', '—', '—'
     pack, index = (row['receiver_pread'][k] for k in ('.pack', '.idx'))
     for part in (pack, index):
         repeated = part.get('repeated_bytes', 0)
         if type(repeated) is not int or not 0 <= repeated <= part['bytes']:
             raise ValueError('invalid repeated bytes')
     overlap = '/'.join(str(part.get('repeated_bytes', '—')) for part in (pack, index))
-    large = '—'
-    if 'over_4k' in pack:
-        scans = pack['over_4k']
-        keys = ('calls', 'bytes', 'repeated_bytes')
-        if (any(type(scans[k]) is not int or not 0 <= scans[k] <= pack[k] for k in keys)
-                or scans['bytes'] < 4097 * scans['calls'] or scans['repeated_bytes'] > scans['bytes']
-                or bool(scans['calls']) != bool(scans['bytes'])):
-            raise ValueError('invalid large pack reads')
-        large = '/'.join(str(scans[k]) for k in keys)
-    return visits, f"{pack['calls']}/{pack['bytes']}", f"{index['calls']}/{index['bytes']}", overlap, large
+    large = large_reads(pack, 'over_4k', 4097, 'pack')
+    prefixes = large_reads(index, 'prefix_over_64k', 65537, 'index')
+    return visits, f"{pack['calls']}/{pack['bytes']}", f"{index['calls']}/{index['bytes']}", overlap, large, prefixes
 
 
 def compare_transfer(before, after, *, counts_only=False):
@@ -187,8 +192,8 @@ def compare_transfer(before, after, *, counts_only=False):
     timing = '' if counts_only else 'Old ×|New ×|Git ms old → new|fori ms old → new|'
     print(f'|Operation|{timing}pread64 old → new|Visits old → new|'
           'Receiver pack calls/B old → new|Index calls/B old → new|Repeated B (pack/index) old → new|'
-          'Pack >4 KiB calls/B/repeated B old → new|')
-    print('|---|' + ('---:|' * (0 if counts_only else 4)) + '---:|---|---:|---:|---:|---:|')
+          'Pack >4 KiB calls/B/repeated B old → new|Index prefix >64 KiB calls/B/repeated B old → new|')
+    print('|---|' + ('---:|' * (0 if counts_only else 4)) + '---:|---|---:|---:|---:|---:|---:|')
     for name in sorted(before):
         a, b = before[name], after[name]
         old, new = a['fori'][1], b['fori'][1]
