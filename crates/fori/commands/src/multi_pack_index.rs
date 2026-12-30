@@ -244,7 +244,7 @@ fn write_layer<H: HashKind>(
             names = fs::read(&chain).map_err(|e| Error::io("read", &chain, e))?;
             for line in names.split_inclusive(|&b| b == b'\n') {
                 let raw = line.strip_suffix(b"\n").ok_or_else(|| Error::invalid("invalid MIDX chain"))?;
-                capture_layer(&layers, fori_core::Id::<H>::parse(raw)?, &mut pinned)?;
+                capture_layer(&layers, fori_core::Id::<H>::parse(raw)?, &mut pinned, false)?;
                 if through == Some(raw) {
                     break;
                 }
@@ -346,16 +346,39 @@ fn write_layer<H: HashKind>(
     Ok(ExitStatus::Success)
 }
 
+fn check_chunks(path: &Path, stamp: Stamp, bitmap: bool) -> Result<()> {
+    let mut data = Vec::new();
+    open_layer_file(path, stamp)?.take(12 + 256 * 12).read_to_end(&mut data).map_err(|e| Error::io("read", path, e))?;
+    let count = *data.get(6).ok_or_else(|| Error::corrupt("truncated MIDX"))?;
+    for i in 0..usize::from(count) {
+        let at = 12 + i * 12;
+        let id = data.get(at..at + 4);
+        if bitmap && matches!(id, Some(b"RIDX" | b"BTMP")) {
+            continue;
+        }
+        if !matches!(id, Some(b"PNAM" | b"OIDF" | b"OIDL" | b"OOFF" | b"LOFF")) {
+            return Err(Error::unsupported("MIDX with extra chunks"));
+        }
+    }
+    Ok(())
+}
+
 fn capture_layer<H: HashKind>(
     dir: &Path,
     sum: fori_core::Id<H>,
     files: &mut Vec<(PathBuf, Option<Stamp>)>,
+    require_local: bool,
 ) -> Result<()> {
     for ext in ["midx", "bitmap", "rev"] {
         let path = dir.join(format!("multi-pack-index-{sum}.{ext}"));
         let stamp = Stamp::get(&path)?;
-        if ext == "midx" && stamp.is_none() {
-            return Err(Error::invalid("missing MIDX layer"));
+        if ext == "midx" {
+            let prior = stamp.ok_or_else(|| Error::invalid("missing MIDX layer"))?;
+            if require_local {
+                check_chunks(&path, prior, false)?;
+            }
+        } else if require_local && stamp.is_some() {
+            return Err(Error::unsupported("changing the prefix of a MIDX layer with sidecars"));
         }
         files.push((path, stamp));
     }
@@ -1008,22 +1031,8 @@ impl Writer {
             return Err(Error::unsupported("incremental multi-pack-index"));
         }
         let prior = Stamp::get(&path)?;
-        if prior.is_some() {
-            let mut data = Vec::new();
-            fs::File::open(&path)
-                .and_then(|file| file.take(12 + 256 * 12).read_to_end(&mut data))
-                .map_err(|e| Error::io("read", &path, e))?;
-            let count = *data.get(6).ok_or_else(|| Error::corrupt("truncated MIDX"))?;
-            for i in 0..usize::from(count) {
-                let at = 12 + i * 12;
-                let id = data.get(at..at + 4);
-                if bitmap && matches!(id, Some(b"RIDX" | b"BTMP")) {
-                    continue;
-                }
-                if !matches!(id, Some(b"PNAM" | b"OIDF" | b"OIDL" | b"OOFF" | b"LOFF")) {
-                    return Err(Error::unsupported("MIDX with extra chunks"));
-                }
-            }
+        if let Some(stamp) = prior {
+            check_chunks(&path, stamp, bitmap)?;
         }
         if !matches!(version, 1 | 2) {
             return Err(Error::invalid("unknown MIDX version"));

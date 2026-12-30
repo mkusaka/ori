@@ -1132,6 +1132,57 @@ def flat_compact_peer(r):
     r.git('multi-pack-index verify')
 
 
+@case('compact-suffix-index')
+@case('compact-suffix-bitmap')
+@case('compact-suffix-reverse', table=True)
+def compact_suffix_peer(r):
+    write = 'multi-pack-index write --incremental'
+    r.git('repack -adn')
+    r.git(write)
+    for name in ('left', 'right', 'suffix', 'tip'):
+        r.commit(name)
+        r.git('pack-objects --all --unpacked .git/objects/pack/pack')
+        r.git('prune-packed')
+        r.git(write)
+    directory = r.packs / 'multi-pack-index.d'
+    chain = directory / 'multi-pack-index-chain'
+    before = chain.read_bytes()
+    _, left, right, suffix, tip = before.decode().splitlines()
+    cmd = f'multi-pack-index compact --incremental --base=none {left} {right}'
+    ext = {'compact-suffix-index': 'midx', 'compact-suffix-bitmap': 'bitmap', 'compact-suffix-reverse': 'rev'}[r.name]
+    layer = tip if ext == 'rev' else suffix
+    path = directory / f'multi-pack-index-{layer}.{ext}'
+    receipt = []
+
+    def peer():
+        check(chain.read_bytes() == before, 'chain changed before output publication')
+        r.git('multi-pack-index verify')
+        if r.exe == GIT:
+            return
+        if ext == 'midx':
+            replacement = r.base / 'replacement'
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+        else:
+            with path.open('xb') as f:
+                f.write(b'peer')
+        receipt.append((path.stat().st_ino, path.read_bytes()))
+
+    point = 'rename multi-pack-index-chain' if r.exe == GIT else 'after-link midx'
+    status, _ = r.overlap(cmd, point, 'branch peer', pause_candidate=True, receipt=peer,
+                          success=(r.exe == GIT, True))
+    if r.exe != GIT:
+        check(status == 128 and chain.read_bytes() == before, 'shifted a changed suffix')
+        check(receipt == [(path.stat().st_ino, path.read_bytes())], 'lost peer generation')
+        if ext != 'midx':
+            path.unlink()
+        retry = r.run(cmd, exe=r.exe)
+        check(not retry.returncode and not retry.stdout, (retry.returncode, retry.stderr))
+    names = chain.read_text().splitlines()
+    check(len(names) == 3 and names[1:] == [suffix, tip], 'changed suffix on retry')
+    r.git('multi-pack-index verify')
+
+
 @case('compact-pack-peer')
 @case('compact-layer-peer')
 @case('compact-output-peer')

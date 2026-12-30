@@ -73,15 +73,13 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
             eprintln!("error: could not find base MIDX '{}'", String::from_utf8_lossy(raw));
             return Ok(ExitStatus::Code(255));
         };
-        // A detached write leaves the old chain intact. An attached write
-        // must not shift global positions in surviving upper layers.
-        if range.incremental && !range.detached && keep < from && to + 1 != names.len() {
-            return Err(Error::unsupported("changing the MIDX compaction prefix"));
-        }
     }
+    // Plain layers address their own packs and rows. Only an attached
+    // shorter prefix shifts global positions in the surviving suffix.
+    let shifts = range.incremental && !range.detached && keep < from;
     let mut pinned = Vec::new();
-    for sum in &names {
-        capture_layer(&layers, *sum, &mut pinned)?;
+    for (i, sum) in names.iter().enumerate() {
+        capture_layer(&layers, *sum, &mut pinned, shifts && i > to)?;
     }
     let mut packs = index_inputs::<H>(&dir)?;
     let super::chain::Layer { sum, bytes, bitmap, order } =

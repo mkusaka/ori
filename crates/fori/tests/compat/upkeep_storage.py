@@ -3052,6 +3052,106 @@ def check_layer_incomplete(repo, tool, case):
     git('fsck', '--strict', '--full')
 
 
+def check_compact_middle(repo, tool, case):
+    git = repo.setup
+    packs = repo.root / '.git/objects/pack'
+    layers = packs / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    keep = 0 if case == 'compact-middle-none' else 1
+    bitmap = case in ('compact-middle-bitmap', 'compact-middle-adopt')
+    blocked = case == 'compact-middle-indexed'
+    skipped = []
+    for i in range(7):
+        if keep <= i < 3:
+            oid = git('hash-object', '-w', '--stdin', data=f'skipped {i}'.encode()).strip().decode()
+            git('update-ref', f'refs/tags/skip-{i}', oid)
+            skipped.append(oid)
+        else:
+            repo.write('file', bytes([i]))
+            git('add', 'file')
+            git('commit', '-qm', str(i))
+        prefix = f'.git/objects/pack/pack-{i}'
+        git('pack-objects', '--all', '--unpacked', prefix)
+        git('prune-packed')
+        flags = ['--bitmap'] if (bitmap and i <= 4) or (blocked and i <= 5) else []
+        if case == 'compact-middle-alias' and i == 5:
+            original, = packs.glob('pack-5-*.pack')
+            pack_alias(original, 'pack-duplicate-')
+        git('multi-pack-index', 'write', '--incremental', *flags)
+    names = chain.read_text().splitlines()
+    assert len(names) == 7
+    base = names[0] if keep else 'none'
+    cmd = ['multi-pack-index', 'compact', '--incremental', '--base=' + base, names[3], names[4]]
+    if bitmap:
+        cmd.append('--bitmap')
+        repo.env['GIT_TEST_MIDX_WRITE_REV'] = '1'
+    if case == 'compact-middle-adopt':
+        git(*cmd, '--no-write-chain-file')
+
+    def inventory():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in packs.rglob('*') if p.is_file()}
+
+    if blocked:
+        # The first surviving layer has global RIDX rows even without its bitmap.
+        middle = layers / f'multi-pack-index-{names[5]}.midx'
+        middle.with_suffix('.bitmap').unlink()
+        assert b'RIDX' in middle.read_bytes()[:128]
+        if tool != repo.git:
+            before = inventory()
+            code, out, err = repo.call(tool, cmd)
+            assert code == 128 and not out and b'extra chunks' in err, (code, out, err)
+            assert inventory() == before
+        # Keeping the full prefix leaves those same positions valid.
+        cmd[3] = '--base=' + names[2]
+        keep = 3
+    if case == 'compact-middle-sidecars' and tool != repo.git:
+        for suffix, ext in [(5, 'bitmap'), (6, 'rev')]:
+            path = layers / f'multi-pack-index-{names[suffix]}.{ext}'
+            with path.open('xb') as file:
+                file.write(b'peer')
+            before = inventory()
+            code, out, err = repo.call(tool, cmd)
+            assert code == 128 and not out and b'sidecars' in err, (code, out, err)
+            assert inventory() == before
+            path.unlink()
+
+    ids = objects(repo)
+    before = inventory()
+    other = repo.base / 'oracle'
+    shutil.copytree(repo.root, other)
+    reference = other / layers.relative_to(repo.root)
+    expected = git('-C', str(other), *cmd)
+    code, out, err = repo.call(tool, cmd)
+    assert not code and out == expected == b'', (code, out, err)
+    assert chain.read_bytes() == (reference / chain.name).read_bytes()
+    merged = chain.read_text().splitlines()[keep]
+    assert chain.read_text().splitlines() == names[:keep] + [merged] + names[5:]
+    for ext in ('midx', 'bitmap', 'rev'):
+        path = layers / f'multi-pack-index-{merged}.{ext}'
+        assert path.exists() == (ext == 'midx' or bitmap)
+        if path.exists():
+            assert path.read_bytes() == (reference / path.name).read_bytes()
+    after = inventory()
+    for p, image in before.items():
+        if p.parent == packs or (tool != repo.git and p != chain):
+            assert after.get(p) == image, p
+    assert objects(repo) == ids
+    for oid in skipped:
+        code, out, err = repo.call(tool, ['cat-file', 'blob', oid])
+        assert not code and out == git('cat-file', 'blob', oid), (code, out, err)
+    for binary in (repo.git, tool):
+        candidate(repo, binary, 'multi-pack-index', 'verify')
+    git('fsck', '--strict', '--full')
+    # Reuse the old top layers after their global pack and row offsets changed.
+    again = ['multi-pack-index', 'compact', '--incremental', *names[5:]]
+    git('-C', str(other), *again)
+    candidate(repo, tool, *again)
+    assert chain.read_bytes() == (reference / chain.name).read_bytes()
+    assert objects(repo) == ids
+    git('multi-pack-index', 'verify')
+    git('fsck', '--strict', '--full')
+
+
 def check_compact_base(repo, tool, case):
     git = repo.setup
     directory = repo.root / '.git/objects/pack'
@@ -5327,6 +5427,13 @@ def main():
                   'layer-incomplete-first',
                   'layer-incomplete-append',
                   'layer-incomplete-detached',
+                  'compact-middle-plain',
+                  'compact-middle-none',
+                  'compact-middle-alias',
+                  'compact-middle-bitmap',
+                  'compact-middle-adopt',
+                  'compact-middle-indexed',
+                  'compact-middle-sidecars',
                   'compact-base-tip',
                   'compact-base-none',
                   'compact-base-cache',
@@ -5650,6 +5757,8 @@ def main():
                 check_repack_append(repo, args.fori.resolve())
             elif case.startswith('layer-incomplete-'):
                 check_layer_incomplete(repo, args.fori.resolve(), case)
+            elif case.startswith('compact-middle-'):
+                check_compact_middle(repo, args.fori.resolve(), case)
             elif case.startswith('compact-base-'):
                 check_compact_base(repo, args.fori.resolve(), case)
             elif case in ('compact-plain', 'compact-bitmap', 'compact-root', 'compact-detached', 'compact-errors',
