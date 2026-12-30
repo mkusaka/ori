@@ -6,7 +6,7 @@ and print the byte count. Run on each architecture; keep the raw JSON lines.
 """
 
 import argparse
-import http.server
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 import platform
@@ -18,11 +18,13 @@ import threading
 import time
 from pathlib import Path
 
+from loopback_http import HTTPServer
+
 ROOT = Path(__file__).resolve().parents[1]
 BLOCK = bytes(range(256)) * 256
 
 
-class Body(http.server.BaseHTTPRequestHandler):
+class Body(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
     def log_message(self, *args):
@@ -57,9 +59,11 @@ def tls_setup(directory, version, server):
 
     opts = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes']
     openssl('req', '-x509', *opts, '-days', '1', '-subj', '/CN=Trial', '-keyout', 'ca.key',
-            '-out', 'ca.pem', '-addext', 'basicConstraints=critical,CA:TRUE')
+            '-out', 'ca.pem', '-addext', 'basicConstraints=critical,CA:TRUE',
+            '-addext', 'keyUsage=critical,keyCertSign', '-addext', 'subjectKeyIdentifier=hash')
     openssl('req', '-new', *opts, '-subj', '/CN=localhost', '-keyout', 'key', '-out', 'csr')
-    (directory / 'ext').write_text('subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n')
+    (directory / 'ext').write_text('subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n'
+                                   'authorityKeyIdentifier=keyid:always\n')
     openssl('x509', '-req', '-in', 'csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial',
             '-days', '1', '-extfile', 'ext', '-out', 'cert')
     openssl('x509', '-in', 'ca.pem', '-outform', 'DER', '-out', 'ca.der')
@@ -91,7 +95,7 @@ def main():
     args = p.parse_args()
     if min(args.mib, args.pairs) < 1 or (args.tls and not args.client):
         p.error('positive counts required; TLS requires an external client')
-    with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 0), Body) as server:
+    with tempfile.TemporaryDirectory() as tmp, HTTPServer(('127.0.0.1', 0), Body) as server:
         server.length = args.mib * 1024**2
         directory = Path(tmp)
         url = ('https' if args.tls else 'http') + '://127.0.0.1:%d/body' % server.server_port

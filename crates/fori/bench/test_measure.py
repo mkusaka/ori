@@ -17,6 +17,182 @@ import count
 import shards
 
 
+class LoopbackHTTP(unittest.TestCase):
+    def setUp(self):
+        # Fail at the lookup itself, rather than relying on a slow resolver
+        # or a bind timeout to expose it on a particular host.
+        for name in ('getfqdn', 'gethostbyaddr'):
+            lookup = patch('socket.' + name, side_effect=AssertionError(name))
+            lookup.start()
+            self.addCleanup(lookup.stop)
+
+    def check_address(self, server):
+        self.assertEqual(server.server_address, server.socket.getsockname())
+        self.assertEqual(server.server_name, '127.0.0.1')
+        self.assertGreater(server.server_port, 0)
+        self.assertEqual(server.server_address, (server.server_name, server.server_port))
+
+    def test_profile_entry_points_bind_before_starting_work(self):
+        import http_profile
+        import net
+        import socketserver
+
+        class Bound(Exception):
+            pass
+
+        # Exercise both script entry points but stop before any builds,
+        # certificate creation, repository setup or measured requests.
+        for module, args, handler, threaded in [
+            (net, [], net.Body, False),
+            (net, ['--tls', '1.3', '--client', 'probe=unused'], net.Body, False),
+            (http_profile, ['--a', 'unused', '--b', 'unused', '--smoke'], http_profile.Backend, True),
+        ]:
+            def activated(server):
+                self.check_address(server)
+                self.assertIs(server.RequestHandlerClass, handler)
+                self.assertEqual(isinstance(server, socketserver.ThreadingMixIn), threaded)
+                raise Bound
+
+            with self.subTest(args=args), patch.object(sys, 'argv', [module.__file__, *args]), \
+                    patch.object(bench, 'A', create=True), patch.object(bench, 'TINY', create=True), \
+                    patch.object(socketserver.TCPServer, 'server_activate', activated), self.assertRaises(Bound):
+                module.main()
+
+    def download(self, server, context=None):
+        import http.client
+        import net
+        import threading
+
+        self.check_address(server)
+        server.length = len(net.BLOCK)
+        server.timeout = 5
+        listener = threading.Thread(target=server.handle_request, daemon=True)
+        listener.start()
+        try:
+            if context is None:
+                client = http.client.HTTPConnection(*server.server_address, timeout=5)
+            else:
+                client = http.client.HTTPSConnection(*server.server_address, timeout=5, context=context)
+            with contextlib.closing(client):
+                client.connect()
+                if context is not None:
+                    self.assertEqual(client.sock.selected_alpn_protocol(), 'http/1.1')
+                client.request('GET', '/body')
+                with client.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.getheader('Connection'), 'close')
+                    self.assertEqual(response.read(), net.BLOCK)
+        finally:
+            listener.join(5)
+        self.assertFalse(listener.is_alive())
+        return listener
+
+    def test_download_remains_serial_and_serves_the_complete_body(self):
+        import net
+        import threading
+
+        handlers = []
+
+        class Body(net.Body):
+            def do_GET(self):
+                handlers.append(threading.current_thread())
+                super().do_GET()
+
+        with net.HTTPServer(('127.0.0.1', 0), Body) as server:
+            listener = self.download(server)
+            self.assertEqual(handlers, [listener])
+
+    def test_smart_http_accepts_another_client_during_keep_alive(self):
+        import http.client
+        import http_profile
+        import threading
+
+        requests = []
+
+        def backend(cmd, *, input, env, timeout):
+            requests.append((threading.current_thread(), env['REQUEST_METHOD'], input))
+            return b'Content-Type: application/octet-stream\r\n\r\nreply'
+
+        with http_profile.ThreadingHTTPServer(('127.0.0.1', 0), http_profile.Backend) as server, \
+                patch.object(bench, 'A', create=True), patch.object(http_profile.sp, 'check_output', backend):
+            self.check_address(server)
+            server.events = []
+            server.repo = Path('unused')
+            listener = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+            listener.start()
+            try:
+                with contextlib.closing(http.client.HTTPConnection(*server.server_address, timeout=5)) as first, \
+                        contextlib.closing(http.client.HTTPConnection(*server.server_address, timeout=5)) as second:
+                    for client, method, path, body in [
+                        (first, 'GET', '/info/refs', None),
+                        (second, 'GET', '/info/refs', None),
+                        (first, 'POST', '/git-upload-pack', b'payload'),
+                    ]:
+                        client.request(method, path, body)
+                        with client.getresponse() as response:
+                            self.assertEqual(response.status, 200)
+                            self.assertEqual(response.read(), b'reply')
+            finally:
+                server.shutdown()
+                listener.join(5)
+            self.assertFalse(listener.is_alive())
+            self.assertEqual([(m, b) for _, m, b in requests], [('GET', b''), ('GET', b''), ('POST', b'payload')])
+            a, b, c = (thread for thread, _, _ in requests)
+            self.assertIs(a, c)
+            self.assertIsNot(a, b)
+            self.assertTrue(a.daemon and b.daemon)
+            one, two, three = server.events
+            self.assertEqual(one['port'], three['port'])
+            self.assertNotEqual(one['port'], two['port'])
+            self.assertEqual([e['sent'] for e in server.events], [0, 0, 7])
+
+    @unittest.skipUnless(shutil.which('openssl'), 'TLS fixture requires openssl')
+    def test_body_certificate_verifies_for_numeric_loopback(self):
+        import net
+        import ssl
+
+        help_text = sp.run(['openssl', 'req', '-help'], stdout=sp.PIPE, stderr=sp.STDOUT).stdout
+        if b'-addext' not in help_text:
+            self.skipTest('TLS fixture requires openssl req -addext')
+        with tempfile.TemporaryDirectory() as tmp, net.HTTPServer(('127.0.0.1', 0), net.Body) as server:
+            root = Path(tmp)
+            net.tls_setup(root, '1.2', server)
+            context = ssl.create_default_context(cafile=str(root / 'ca.pem'))
+            context.verify_flags |= ssl.VERIFY_X509_STRICT
+            context.set_alpn_protocols(['http/1.1'])
+            self.download(server, context)
+
+    def test_https_clone_listener_keeps_bound_address_after_tls_wrap(self):
+        import http_profile
+        import runpy
+        import ssl
+
+        # clone_cost imports the server from http_profile and adds its own
+        # import paths. Don't leak its compatibility modules into other tests.
+        script = Path(__file__).resolve().parents[1] / 'net/tls/clone_cost.py'
+        with patch.object(sys, 'path', sys.path.copy()), patch.dict(sys.modules):
+            clone = runpy.run_path(str(script))
+        self.assertIs(clone['ThreadingHTTPServer'], http_profile.ThreadingHTTPServer)
+        self.assertTrue(issubclass(clone['Timed'], http_profile.Backend))
+        with clone['ThreadingHTTPServer'](('127.0.0.1', 0), clone['Timed']) as server:
+            self.check_address(server)
+            address = server.server_address
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            self.check_address(server)
+            self.assertEqual(server.server_address, address)
+
+    def test_failed_bind_cannot_report_an_unbound_port(self):
+        import http_profile
+        import net
+
+        with net.HTTPServer(('127.0.0.1', 0), net.Body) as owner:
+            for cls in (net.HTTPServer, http_profile.ThreadingHTTPServer):
+                with self.subTest(server=cls), self.assertRaises(OSError):
+                    with cls(owner.server_address, net.Body):
+                        self.fail('second server acquired the listening port')
+
+
 class Measurement(unittest.TestCase):
     def test_count_template(self):
         with tempfile.TemporaryDirectory() as tmp:

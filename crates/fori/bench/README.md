@@ -25,6 +25,20 @@ below 1.2 or a row median below 0.95 fails a complete panel. Incomplete
 intervals use available valid rows only; a passing panel cannot compensate
 for missing panels. A missing server observation invalidates a network row.
 
+### Checking loopback HTTP setup
+
+Run `python3 -B test_measure.py LoopbackHTTP -v` from this directory. These
+checks bind real loopback sockets without starting a benchmark or building
+clients. A reverse lookup fails the check immediately, even if the host
+resolver normally answers quickly.
+
+`net.py` serves bodies serially. `http_profile.py` and `net/tls/clone_cost.py`
+use threaded listeners so an idle keep-alive connection does not block a
+second client. All three bind `127.0.0.1` on an ephemeral port and retain the
+numeric address and assigned port, including after wrapping a TLS listener.
+This only removes name resolution during server setup. It does not change
+client DNS, TLS verification, helpers, request accounting or time limits.
+
 ### Reading cached jobs
 
 `python3 join.py raw-ubuntu-*.zip` reads one root `samples.json` per archive

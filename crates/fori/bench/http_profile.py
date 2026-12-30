@@ -1,6 +1,6 @@
 """Loopback smart HTTP pairs. Keep CGI, connection and helper costs visible."""
 import argparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 import bench
 import cases
+from loopback_http import ThreadingHTTPServer
 
 
 class Backend(BaseHTTPRequestHandler):
