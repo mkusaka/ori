@@ -413,7 +413,119 @@ fi
           and b"Check 'git status' before retrying" in result.stderr, result.stderr)
     check(r.git('show stash:two') == b'saved' and r.git('show stash^3:extra') == b'untracked edit', 'lost input')
     check((r.dot/'index.lock').read_bytes() == b'peer\n', 'lost peer lock')
+    check((r.root/'extra').read_bytes() == b'untracked edit\n', 'cleaned before checking peer lock')
     print('PASS post-save cleanup failure named the saved stash and retained the peer lock', flush=True)
+
+
+def stash_cleanup_peers(base):
+    # Run the peer after refs/stash is committed, not during the initial scan.
+    # The saved worktree and index parents cannot contain these later edits.
+    cases = {
+        'dirty': 'echo peer >two',
+        'clean': 'echo peer >one',
+        'scoped': 'echo peer >two',
+        'missing': 'echo peer >one',
+        'recreated': 'echo peer >one',
+        'blocker': 'rmdir shape && echo peer >shape',
+        'staged': 'echo peer >two',
+        'staged-delete': 'echo peer >one',
+        'extra': 'echo peer >extra',
+        'index': 'git -c core.hooksPath=/dev/null add extra',
+        'same-index': 'cp .git/index .git/replacement && mv .git/replacement .git/index',
+        'head': 'git -c core.hooksPath=/dev/null symbolic-ref HEAD refs/heads/other',
+        'outside': 'echo peer >one',
+    }
+    for kind, action in cases.items():
+        r = Repo(base/kind, FORI, {}, True)
+        cmd, data = prepare(r, 'push-quiet')
+        if kind in ('scoped', 'outside'):
+            cmd += ' -- two extra'
+        if kind in ('missing', 'recreated', 'staged-delete'):
+            r.git('rm -q one')
+        if kind == 'recreated':
+            (r.root/'one').write_bytes(b'recreated\n')
+        if kind == 'blocker':
+            (r.root/'shape').mkdir()
+            (r.root/'shape/nested').write_bytes(b'staged\n')
+            r.git('add shape/nested')
+            (r.root/'shape/nested').unlink()
+        if kind in ('staged', 'staged-delete'):
+            r.git('add two')
+            cmd = 'stash push -q --staged'
+        if kind == 'head':
+            r.git('branch other')
+        hook = r.dot/'hooks/reference-transaction'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('''#!/bin/sh
+set -e
+if test "$1" = committed && grep -q ' refs/stash$'; then
+    %s
+    cp .git/index ../peer-index
+fi
+''' % action)
+        hook.chmod(0o755)
+        p = r.run(cmd, data, exe=FORI)
+        tip = r.git('rev-parse refs/stash')
+        check((r.base/'peer-index').is_file(), (kind, 'peer did not finish', p.stderr))
+        check(r.git('show stash:two') == b'saved', (kind, 'saved payload'))
+        if kind == 'outside':
+            check(p.returncode == 0 and (r.root/'one').read_bytes() == b'peer\n'
+                  and (r.root/'two').read_bytes() == b'two\n' and not (r.root/'extra').exists(), (kind, p.stderr))
+        else:
+            check(p.returncode == 128 and b'git stash apply ' + tip in p.stderr
+                  and b"Check 'git status' before retrying" in p.stderr, (kind, p.returncode, p.stderr))
+            check((r.dot/'index').read_bytes() == (r.base/'peer-index').read_bytes(), (kind, 'changed index'))
+            for name, saved in [('one', b'one\n'), ('two', b'saved\n'), ('extra', b'untracked edit\n')]:
+                expected = b'peer\n' if action == 'echo peer >' + name else saved
+                check((r.root/name).read_bytes() == expected, (kind, name, 'cleanup lost input'))
+        if kind.startswith('staged'):
+            check(r.git('show stash^2:two') == b'saved', (kind, 'index parent'))
+        else:
+            check(r.git('show stash^3:extra') == b'untracked edit', (kind, 'third parent'))
+        if kind == 'recreated':
+            check(r.git('show stash:one') == r.git('show stash^3:one') == b'recreated', kind)
+        if kind == 'blocker':
+            check((r.root/'shape').read_bytes() == b'peer\n' and r.git('show :shape/nested') == b'staged', kind)
+        if kind == 'index':
+            check(r.git('show :extra') == b'untracked edit', 'lost newly staged input')
+        if kind == 'head':
+            check(r.git('symbolic-ref HEAD') == b'refs/heads/other', 'lost peer HEAD')
+        check(not (r.dot/'index.lock').exists(), (kind, 'leaked index lock'))
+        r.git('fsck --full --strict')
+    print('PASS stash cleanup retained post-publication peers and respected path scope', flush=True)
+
+
+def stash_reservation_closes(base):
+    import errno
+    import io_errors
+
+    base.mkdir()
+    trace = build_trace(base, io_errors=True)
+
+    def run(name, site=None):
+        r = Repo(base/name, FORI, {}, False)
+        cmd, data = prepare(r, 'push-quiet')
+        p, events = io_errors.run(trace, r.base, r.root, argv(FORI, cmd), r.env, data, site, 'push-quiet')
+        check(not (r.dot/'index.lock').exists(), (name, 'leaked lock'))
+        r.git('fsck --full --strict')
+        return r, p, events
+
+    clean, p, events = run('clean')
+    check(p.returncode == 0, p.stderr)
+    tip = clean.git('rev-parse refs/stash')
+    publish = next(i for i, e in enumerate(events) if e[0] == 'rename' and e[2] == '.git/refs/stash')
+    reset = next(i for i, e in enumerate(events) if e[0] == 'write' and e[2] == 'two')
+    for name, window in [('before', events[:publish]), ('after', events[publish+1:reset])]:
+        site, = [e for e in window if e[0] == 'close' and e[2] == '.git/index.lock']
+        r, p, _ = run(name, (*site, errno.EIO))
+        check(p.returncode == 128 and (r.root/'two').read_bytes() == b'saved\n', (site, p.stderr))
+        if name == 'before':
+            check(r.run('rev-parse --verify refs/stash').returncode != 0
+                  and (r.root/'extra').read_bytes() == b'untracked edit\n', 'unexpected stash publication')
+        else:
+            check(r.git('rev-parse refs/stash') == tip and b'git stash apply ' + tip in p.stderr
+                  and r.git('show stash^3:extra') == b'untracked edit', (site, p.stderr))
+        print('PASS stash reservation close EIO', name, site, flush=True)
 
 
 def replaced_hunk(base):
@@ -822,6 +934,8 @@ def main():
             sparse_status_peer(base/'sparse-status')
             archive_list_peer(base/'archive-list', trace)
             saved_stash_cleanup(base/'stash-cleanup')
+            stash_cleanup_peers(base/'stash-peers')
+            stash_reservation_closes(base/'stash-closes')
             replaced_hunk(base/'hunk')
             failed_difftool(base/'tool')
             edited_gitfile(base/'edited', trace)

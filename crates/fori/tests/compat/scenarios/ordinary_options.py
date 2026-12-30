@@ -647,6 +647,28 @@ def removal_tree(r):
     r.setup('commit', '-qm', 'removal input')
 
 
+def stash_cleanup_order(r):
+    seed(r)
+    for name in ('flat', 'dir/mid', 'sub/dir/deep'):
+        os.utime(r.write(name, b'tracked\n'), (1600000000, 1600000000))
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'nested files')
+    for name in ('flat', 'dir/mid', 'sub/dir/deep'):
+        r.write(name, b'edit\n')
+        r.write(name + '.new', b'untracked\n')
+    yield step('stash', 'push', '-q', '-u', '-m', 'mixed depths')
+    yield step('ls-tree', '-r', 'stash^3')
+    for name in ('flat', 'dir/mid', 'sub/dir/deep'):
+        assert (r.root / name).read_bytes() == b'tracked\n'
+        assert not (r.root / (name + '.new')).exists()
+        r.write(name, b'staged\n')
+    r.setup('add', '.')
+    r.setup('rm', '-q', 'a')
+    yield step('stash', 'push', '--staged', '-m', 'nested staged')
+    yield step('ls-tree', '-r', 'stash^2')
+    yield step('status', '--porcelain=v2')
+
+
 def rm_attributes(r):
     removal_tree(r)
     (r.root / 'sub/.gitattributes').unlink()
@@ -1707,6 +1729,7 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.replacement-child': replacement_child,
          'ordinary.edit-replacement': edit_replacement,
          'ordinary.quilt': quilt, 'ordinary.pack-redundant': redundant,
+         'ordinary.stash-cleanup-order': stash_cleanup_order,
          'ordinary.stash-show': stash_show, 'ordinary.clean': interactive_clean,
          'ordinary.clone-reference': clone_reference, 'ordinary.reset-unborn': unborn,
          'ordinary.reset-pick': operation('cherry-pick', False),

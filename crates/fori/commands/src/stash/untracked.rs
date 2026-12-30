@@ -116,18 +116,18 @@ impl Extras {
             return Ok(());
         }
         let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
-        let mut removals = Vec::with_capacity(self.paths.len());
+        let mut inputs = Vec::with_capacity(self.paths.len());
         for (name, expected) in self.selected() {
-            let path = RepoPath::new(name)?;
-            if work.stat(path)?.as_ref() != Some(expected) {
-                return Err(Error::invalid("untracked file changed after saving stash"));
-            }
-            removals.push(path);
+            inputs.push((RepoPath::new(name)?, Some(*expected)));
         }
-        removals.sort_by_cached_key(|path| std::cmp::Reverse(path.as_bytes().iter().filter(|b| **b == b'/').count()));
+        // Keep each saved identity attached through the depth sort. The
+        // checkout executor checks the whole set before the first unlink.
+        inputs
+            .sort_by_cached_key(|(path, _)| std::cmp::Reverse(path.as_bytes().iter().filter(|b| **b == b'/').count()));
+        let (removals, expected) = inputs.into_iter().unzip();
         let plan = Plan::<H> {
             removals,
-            expected: Vec::new(),
+            expected,
             prune_only: Vec::new(),
             directories: Vec::new(),
             files: Vec::new(),

@@ -9,6 +9,7 @@ pub(super) struct Reverse<'a, H: HashKind> {
     work: Worktree,
     plan: Plan<'a, H>,
     prepared: checkout_index::Prepared<H>,
+    absent: Vec<RepoPath<'a>>,
 }
 impl<'a, H: HashKind> Reverse<'a, H> {
     pub(super) fn prepare(
@@ -29,6 +30,8 @@ impl<'a, H: HashKind> Reverse<'a, H> {
         let mut at = 0;
         let mut old = base.get(at)?;
         let mut states = Vec::new();
+        let mut observed = Vec::new();
+        let mut absent = Vec::new();
         while let Some(path) = old.map(|e| e.0).into_iter().chain(entry.map(|e| e.path)).min() {
             let target = old.filter(|e| e.0 == path).map(|e| e.1);
             let index = entry.filter(|e| e.path == path).map(|e| Item { mode: e.mode, id: e.id });
@@ -45,7 +48,10 @@ impl<'a, H: HashKind> Reverse<'a, H> {
             }
             let path = RepoPath::new(path)?;
             let disk = match (index, work.stat(path)?) {
-                (None, None) => Disk::Missing,
+                (None, None) => {
+                    absent.push(path);
+                    Disk::Missing
+                }
                 (Some(item), Some(file)) => {
                     data.clear();
                     cleaner.read(path.as_bytes(), &file, &mut data)?;
@@ -54,19 +60,29 @@ impl<'a, H: HashKind> Reverse<'a, H> {
                     {
                         return Err(Error::unsupported("stash overlapping staged and unstaged changes"));
                     }
+                    observed.push((path, file));
                     Disk::Clean
                 }
                 _ => return Err(Error::unsupported("stash staged path obstructed")),
             };
             states.push(PathState { path, trees: Trees::One, index, target, disk });
         }
-        let Decision::Ready(plan) = plan(states, Mode::Discard)? else {
+        let Decision::Ready(mut plan) = plan(states, Mode::Discard)? else {
             return Err(Error::invalid("cannot reverse staged changes"));
         };
+        plan.expect_removals(observed)?;
+        if plan.expected.len() != plan.removals.len() || plan.expected.iter().any(Option::is_none) {
+            return Err(Error::invalid("missing staged input"));
+        }
         let prepared = checkout_index::prepare(ctx, objects, snapshot, None, &plan)?;
-        Ok(Self { work, plan, prepared })
+        Ok(Self { work, plan, prepared, absent })
     }
     pub(super) fn apply(self, ctx: &Context<'_>, objects: &ObjectStore<H>) -> Result<()> {
+        for path in self.absent {
+            if self.work.stat(path)?.is_some() {
+                return Err(Error::invalid("staged deletion recreated after saving stash"));
+            }
+        }
         checkout_index::materialize(ctx, objects, self.prepared, &self.work, &self.plan)?;
         Ok(())
     }
