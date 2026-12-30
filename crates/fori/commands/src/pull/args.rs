@@ -34,7 +34,9 @@ pub(super) fn split(args: &[OsString]) -> Result<Option<Args>> {
                 b'j' => b"--jobs",
                 b'k' => b"--keep",
                 b'o' => b"--server-option",
-                b'4' | b'6' | b'S' => return Err(Error::unsupported("pull address family or signing")),
+                b'4' => b"--ipv4",
+                b'6' => b"--ipv6",
+                b'S' => return Err(Error::unsupported("pull signing")),
                 _ => {
                     eprintln!("error: unknown switch `{}'", char::from(letter));
                     return Ok(None);

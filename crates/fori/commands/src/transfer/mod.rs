@@ -200,8 +200,17 @@ pub(crate) fn setup_dir<'a>(layout: &'a fori_repo::Layout, cwd: &'a Path) -> &'a
 }
 
 pub(crate) fn open_remote(config: &Config, cwd: &Path, remote: &config::Remote<'_>) -> Result<Peer> {
+    open_remote_with_family(config, cwd, remote, None)
+}
+
+pub(crate) fn open_remote_with_family(
+    config: &Config,
+    cwd: &Path,
+    remote: &config::Remote<'_>,
+    family: Option<Family>,
+) -> Result<Peer> {
     let upload = remote.service(config, b".uploadpack")?;
-    contact(config, cwd, (remote.name, &remote.url), upload, None, None, Controls::default())?
+    contact(config, cwd, (remote.name, &remote.url), upload, family, None, Controls::default())?
         .ok_or_else(|| Error::invalid(INITIAL_CONTACT))
 }
 

@@ -10,6 +10,7 @@ use crate::{
     },
 };
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
+use fori_net::{endpoint::Endpoint, process::Family};
 use fori_refs::{Change, Edit, Follow, RefName};
 use std::{
     ffi::{OsStr, OsString},
@@ -39,6 +40,7 @@ struct Options {
     batch: Option<Arc<Mutex<()>>>,
     no_auto_gc: bool,
     upload: Option<OsString>,
+    family: Option<Family>,
     server: Vec<Vec<u8>>,
     recursion: Option<Mode>,
     integrate: Integration,
@@ -235,6 +237,10 @@ fn execute_for<H: HashKind>(
             | b"--negotiation-tip"
             | b"--negotiation-include"
             | b"--negotiate-only"
+            | b"--ipv4"
+            | b"--ipv6"
+            | b"4"
+            | b"6"
             | b"--all"
             | b"--multiple"
             | b"m"
@@ -305,6 +311,8 @@ fn execute_for<H: HashKind>(
                     });
                 }
             }
+            b"4" | b"--ipv4" => opts.family = Some(Family::V4),
+            b"6" | b"--ipv6" => opts.family = Some(Family::V6),
             b"k" | b"--keep" => opts.keep = enabled,
             b"--prefetch" => opts.prefetch = enabled,
             b"--update-shallow" => opts.update_shallow = enabled,
@@ -348,7 +356,7 @@ fn execute_for<H: HashKind>(
                 opts.quiet = enabled;
                 opts.verbose = 0;
             }
-            [flag] if flag.is_ascii_graphic() && !matches!(flag, b'4' | b'6' | b'h') => {
+            [flag] if flag.is_ascii_graphic() && *flag != b'h' => {
                 eprintln!("error: unknown switch `{}'", char::from(*flag));
                 return crate::help::usage_error(b"fetch");
             }
@@ -487,7 +495,14 @@ fn execute_for<H: HashKind>(
             if name.starts_with(b"-") {
                 return Err(Error::invalid("invalid remote name"));
             }
-            transfer::check_url(config, &remote.url)?;
+            // Reject unsupported transports before fetch_many clears the shared receipt.
+            let (endpoint, _) = transfer::connection(config, &remote.url)?;
+            if opts.family.is_some()
+                && (matches!(endpoint, Endpoint::Helper { .. })
+                    || config::vcs_url(config, remote.name, &remote.url)?.is_some())
+            {
+                return Err(Error::unsupported("address family with remote helper"));
+            }
             if let Some(value) = remote.field(config, b".partialclonefilter")?.last()
                 && *value != b"auto"
             {
@@ -524,7 +539,7 @@ fn execute_for<H: HashKind>(
         }
         let tips: Vec<_> = opts.restrict.iter().map(Vec::as_slice).collect();
         let include: Vec<_> = opts.include.iter().map(Vec::as_slice).collect();
-        let output = transfer::negotiate::only::<H>(ctx, &remote, &tips, &include)?;
+        let output = transfer::negotiate::only::<H>(ctx, &remote, &tips, &include, opts.family)?;
         ctx.out.write_all(&output).map_err(crate::output_error)?;
         return Ok(ExitStatus::Success);
     }
@@ -622,7 +637,7 @@ fn execute_for<H: HashKind>(
         transfer::setup_dir(&ctx.repo.layout, &ctx.cwd),
         (remote.name, &remote.url),
         upload,
-        None,
+        opts.family,
         None,
         transfer::Controls {
             verbose: opts.verbose,
@@ -720,8 +735,8 @@ impl Options {
         let server = transfer::server::Options::select(config, remote.name, &self.server)?;
         let cwd = transfer::setup_dir(&ctx.repo.layout, &ctx.cwd);
         let peer = match self.upload.as_deref() {
-            Some(program) => transfer::open_upload(config, cwd, &remote.url, Some(program), None)?,
-            None => transfer::open_remote(config, cwd, remote)?,
+            Some(program) => transfer::open_upload(config, cwd, &remote.url, Some(program), self.family)?,
+            None => transfer::open_remote_with_family(config, cwd, remote, self.family)?,
         };
         server.apply(peer)?.list::<H>(|_| Ok(())).map(Some).map_err(transfer::transport_error)
     }
@@ -971,6 +986,8 @@ fn forward_options(child: &mut Vec<OsString>, opts: &Options) {
         (opts.verbose >= 2, "-v"),
         (opts.verbose >= 1, "-v"),
         (opts.quiet, "-q"),
+        (matches!(opts.family, Some(Family::V4)), "--ipv4"),
+        (matches!(opts.family, Some(Family::V6)), "--ipv6"),
         (opts.no_head, "--no-write-fetch-head"),
         (opts.porcelain, "--porcelain"),
     ] {

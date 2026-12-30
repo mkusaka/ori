@@ -29,6 +29,8 @@
 -j --jobs=<n> --no-jobs|limit concurrent fetches
 -o --server-option=<value> --no-server-option|pass a protocol option
 --upload-pack=<program> --no-upload-pack|select the upload service
+-4 --ipv4|use IPv4 addresses only
+-6 --ipv6|use IPv6 addresses only
 --prefetch --no-prefetch|redirect fetch mappings into the prefetch namespace
 --write-commit-graph --no-write-commit-graph|control commit graph updates
 --auto-maintenance --no-auto-maintenance|control automatic maintenance

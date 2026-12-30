@@ -3711,6 +3711,114 @@ def recursive_options_repo(r):
     return parent, child
 
 
+def family_ssh(r):
+    script = r.write('../ssh', b'''#!/bin/sh
+base=${0%/*}
+echo "$*" >>"$base/calls"
+case "$*" in
+    *"'sub'") exec git-upload-pack "$base/repo/sub" ;;
+    *"'src'"|*"'/src'") exec git-upload-pack "$base/repo" ;;
+    *) exit 1 ;;
+esac
+''')
+    script.chmod(0o755)
+    r.env.update(GIT_SSH=str(script.resolve()), GIT_SSH_VARIANT='ssh', GIT_TEST_PROTOCOL_VERSION='2')
+    return r.base/'calls'
+
+
+def fetch_family(r, command):
+    seed(r)
+    calls = family_ssh(r)
+    r.setup('remote', 'add', 'origin', 'fixture:src')
+    # Pull passes IPv4 before IPv6 even when the command line says -64.
+    both = 6 if command == 'pull' else 4
+    options = [(['-4'], 4), (['--ipv6'], 6), (['-46'], 6), (['-q64'], both),
+               (['--ipv6', '--ipv4'], both), (['--ipv4', '-6', '-4'], both), (['--dry-run', '-6'], 6)]
+    if command == 'fetch':
+        options.append((['--negotiate-only', '--negotiation-restrict=HEAD', '-4'], 4))
+    for flags, family in options:
+        calls.write_bytes(b'')
+        yield step(command, *flags, 'origin', 'main')
+        assert calls.read_text().splitlines() == [f"-o SendEnv=GIT_PROTOCOL -{family} fixture git-upload-pack 'src'"]
+        assert r.setup('rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+
+
+def family_invalid(r, command):
+    seed(r)
+    calls = family_ssh(r)
+    r.setup('remote', 'add', 'origin', 'fixture:src')
+    calls.write_bytes(b'')
+    receipt = r.root/'.git/FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    for bad in ('--no-ipv6', '--ipv4=1', '--ipv'):
+        yield step(command, '-4', bad, 'origin', 'main')
+        assert not calls.read_bytes() and receipt.read_bytes() == b'previous\n'
+
+
+    r.env['GIT_SSH_VARIANT'] = 'simple'
+    yield step(command, '--append', '--ipv6', 'origin', 'main')
+    assert not calls.read_bytes() and receipt.read_bytes() == b'previous\n'
+
+
+def family_backfill(r, staged):
+    seed(r)
+    calls = family_ssh(r)
+    r.setup('tag', '-am', 'message', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    fmt = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('init', '-q', '-b', 'main', '--ref-format='+fmt, '--object-format='+r.algo, '../client')
+    client = ('-C', '../client')
+    r.setup(*client, 'remote', 'add', 'origin', 'ssh://fixture:2222/src')
+    if staged:
+        (r.base/'client/.git/modules').mkdir()
+    yield step(*client, 'fetch', '-6', '--depth=2', '--upload-pack=custom', 'origin')
+    assert calls.read_text().splitlines() == ["-o SendEnv=GIT_PROTOCOL -6 -p 2222 fixture custom '/src'"]*2
+    for name, ref in [('origin/main', 'HEAD'), ('base', 'base')]:
+        assert r.setup(*client, 'rev-parse', name) == r.setup('rev-parse', ref)
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def family_multiple(r, staged):
+    seed(r)
+    calls = family_ssh(r)
+    for name in ('one', 'two'):
+        r.setup('remote', 'add', name, name+':src')
+    if staged:
+        (r.root/'.git/modules').mkdir()
+    for flags, family in [(['--all', '-q46'], 6), (['--multiple', '--ipv4', 'two', 'one'], 4)]:
+        calls.write_bytes(b'')
+        r.setup('commit', '--allow-empty', '-qm', 'next')
+        yield step('fetch', '--jobs=1', *flags)
+        assert sorted(calls.read_text().splitlines()) == [
+            f"-o SendEnv=GIT_PROTOCOL -{family} {name} git-upload-pack 'src'" for name in ('one', 'two')]
+        for name in ('one', 'two'):
+            ref = name+'/main'
+            assert r.setup('rev-parse', ref) == r.setup('rev-parse', 'HEAD')
+            subject = r.setup('reflog', 'show', '-1', '--format=%gs', ref)
+            assert f' --ipv{family} '.encode() in subject, subject
+
+
+def family_recursive(r, by_id):
+    parent, child = recursive_options_repo(r)
+    compact_child(r, child)
+    calls = family_ssh(r)
+    r.setup(*parent, 'remote', 'set-url', 'origin', 'fixture:src')
+    r.setup(*child, 'remote', 'set-url', 'origin', 'fixture:sub')
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'next')
+    target = r.setup('-C', 'sub', 'rev-parse', 'HEAD').strip()
+    r.setup('commit', '-qam', 'new gitlink')
+    if by_id:
+        r.setup('-C', 'sub', 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+        r.setup('-C', 'sub', 'reset', '--hard', 'HEAD^')
+    yield step(*parent, 'fetch', '-q64', '--recurse-submodules=on-demand', 'origin')
+    assert calls.read_text().splitlines() == ["-o SendEnv=GIT_PROTOCOL -4 fixture git-upload-pack '"+src+"'"
+                                              for src in ['src', 'sub']+['sub']*by_id]
+    assert r.setup(*parent, 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+    r.setup(*child, 'cat-file', '-e', target.decode())
+    if not by_id:
+        assert b' --ipv4 ' in r.setup(*child, 'reflog', 'show', '-1', '--format=%gs', 'origin/main')
+
+
 def fetch_recursive_options(r):
     parent, child = recursive_options_repo(r)
     r.setup(*parent, 'config', 'remote.origin.serverOption', 'parent')
@@ -11812,6 +11920,16 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.branch-prune': branch_prune,
          'fetch.relative': relative_fetch,
          'fetch.negotiation-include': negotiation_include,
+         'fetch.family': lambda r: fetch_family(r, 'fetch'),
+         'pull.family': lambda r: fetch_family(r, 'pull'),
+         'fetch.family-invalid': lambda r: family_invalid(r, 'fetch'),
+         'pull.family-invalid': lambda r: family_invalid(r, 'pull'),
+         'fetch.family-tags': lambda r: family_backfill(r, False),
+         'fetch.family-staged-tags': lambda r: family_backfill(r, True),
+         'fetch.family-multiple': lambda r: family_multiple(r, False),
+         'fetch.family-staged': lambda r: family_multiple(r, True),
+         'fetch.family-child': lambda r: family_recursive(r, False),
+         'fetch.family-by-id': lambda r: family_recursive(r, True),
          'fetch.negotiation-probe': negotiation_probe,
          'fetch.negotiation-probe-selection': negotiation_probe_selection,
          'fetch.negotiation-shallow-probe': negotiation_shallow_probe,

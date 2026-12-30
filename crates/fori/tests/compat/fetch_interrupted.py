@@ -1104,6 +1104,35 @@ def partial_depth_retry(base, cli, trace, table):
     print(algo, 'partial depth: private refusal, retained lock receipt, peer-safe retry PASS', flush=True)
 
 
+def family_preflight(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.git('remote add first fixture:src')
+    r.git('remote add second testhelper::src')
+    ssh = base/'ssh'
+    ssh.write_text('#!/bin/sh\necho "$*" >>../calls\nexec git-upload-pack .\n')
+    ssh.chmod(0o755)
+    r.env.update(GIT_SSH=str(ssh.resolve()), GIT_SSH_VARIANT='simple')
+    receipt = r.dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    refs = r.git('for-each-ref')
+    for args, reason in [('first', b"variant 'simple'"), ('--multiple first second', b'remote helper')]:
+        result = r.run('fetch -4 '+args, exe=cli)
+        assert result.returncode == 128 and reason in result.stderr, result
+        assert not (base/'calls').exists() and receipt.read_bytes() == b'previous\n'
+        assert r.git('for-each-ref') == refs and not list(r.dot.rglob('*.lock'))
+        r.env['GIT_SSH_VARIANT'] = 'ssh'
+    r.git('remote set-url second fixture:src')
+    result = r.run('-c remote.second.vcs=testhelper fetch -4 --multiple first second', exe=cli)
+    assert result.returncode == 128 and b'remote helper' in result.stderr, result
+    assert not (base/'calls').exists() and receipt.read_bytes() == b'previous\n'
+    assert r.git('for-each-ref') == refs and not list(r.dot.rglob('*.lock'))
+    retry = r.run('fetch -4 first', exe=cli)
+    assert retry.returncode == 0 and r.git('rev-parse first/main') == r.b.encode(), retry
+    assert b' -4 fixture ' in (base/'calls').read_bytes() and receipt.read_bytes().startswith(r.b.encode())
+    print(algo, 'family preflight preserved receipt and avoided earlier contact; retry PASS', flush=True)
+
+
 def staged_filter_retry(base, cli, trace, table):
     algo = 'sha256' if table else 'sha1'
     r = overlap.Repo(base, cli, trace, table, algorithm=algo)
@@ -1401,6 +1430,7 @@ def check(base, cli):
         competing_pack_depth(base/('stage-depth'+str(table)), cli, trace, table, staged=True)
         competing_pack_depth(base/('stage-filter'+str(table)), cli, trace, table, staged=True, partial=True)
         staged_filter_retry(base/('stage-retry'+str(table)), cli, trace, table)
+        family_preflight(base/('family'+str(table)), cli, trace, table)
         shallow_pull_retry(base/('pull-shallow'+str(table)), cli, trace, table)
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted'+str(table)), cli, trace, table)

@@ -59,6 +59,8 @@ impl Options {
         let mut cleanup = None;
         let mut strategy_options = Vec::new();
         let mut refmap = None;
+        let mut ipv4 = None;
+        let mut ipv6 = None;
         let mut jobs = None;
         let mut after_jobs = Vec::new();
         for arg in flags {
@@ -89,6 +91,8 @@ impl Options {
                 b"--jobs" | b"--no-jobs" => jobs = Some(arg),
                 raw if raw.starts_with(b"--jobs=") => jobs = Some(arg),
                 raw if raw.starts_with(b"--refmap=") => refmap = Some(arg),
+                b"--ipv4" | b"--no-ipv4" => ipv4 = Some(arg),
+                b"--ipv6" | b"--no-ipv6" => ipv6 = Some(arg),
                 b"--no-cleanup" => cleanup = None,
                 raw if raw.starts_with(b"--cleanup=") => cleanup = Some(arg),
                 b"--no-stat"
@@ -154,6 +158,9 @@ impl Options {
         opts.fetch.extend(jobs);
         opts.fetch.extend(after_jobs);
         opts.fetch.extend(refmap);
+        // run_fetch passes each family once, IPv4 before IPv6 regardless of argument order.
+        opts.fetch.extend(ipv4);
+        opts.fetch.extend(ipv6);
         if opts.dry {
             opts.fetch.push("--dry-run".into());
         }
