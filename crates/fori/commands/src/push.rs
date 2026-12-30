@@ -15,10 +15,10 @@ use crate::{
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_net::session::push::{Rewrite, Status, Update};
 use fori_odb::{ObjectStore, PackOptions};
-use fori_refs::{Change, Edit, Follow, RefName};
+use fori_refs::{Change, Edit, Follow, Next, Query, RefName, RefPage, RefStore};
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::{OsStr, OsString},
     io::{self, Write},
     os::unix::ffi::OsStrExt,
@@ -505,6 +505,72 @@ fn tracking_name<'a>(specs: &[Spec<'_>], name: &[u8], scratch: &'a mut Vec<u8>) 
     Ok(None)
 }
 
+#[cfg(test)]
+#[path = "../tests/transfer/leases.rs"]
+mod lease_tests;
+
+struct Expectation<H: HashKind> {
+    old: Id<H>,
+    // Only a matching, unforced tracking lease relies on local evidence.
+    tracking: Option<Vec<u8>>,
+}
+
+// Re-read the selected names, not the entire remote namespace or one packed
+// image per lease. An unresolved symbolic ref is not evidence of absence.
+fn stale_leases<'a, H: HashKind>(
+    refs: &dyn RefStore<H>,
+    leases: impl Iterator<Item = &'a Expectation<H>>,
+    publishing: bool,
+) -> Result<HashSet<&'a [u8]>> {
+    let mut missing = Vec::new();
+    let mut tips = Vec::new();
+    let mut expected = HashMap::new();
+    for lease in leases {
+        let Some(local) = lease.tracking.as_deref() else { continue };
+        let name = RefName::qualified(local)?;
+        if expected.insert(name, lease.old).is_some() {
+            continue;
+        }
+        // Discovery (and dry run) uses resolved tips. Publication, like
+        // publish_tracking_with, requires raw absence or a direct ref.
+        if publishing && lease.old.is_null() {
+            missing.push(name);
+        } else {
+            tips.push(name);
+        }
+    }
+    let mut stale = HashSet::new();
+    if !missing.is_empty() {
+        let present = refs.present(&missing)?;
+        if present.len() != missing.len() {
+            return Err(Error::invalid("incomplete tracking lease lookup"));
+        }
+        for (name, exists) in missing.into_iter().zip(present) {
+            if exists {
+                stale.insert(name.as_bytes());
+            }
+        }
+    }
+    if !tips.is_empty() {
+        let mut page = RefPage::default();
+        if refs.read_batch(Query::Candidates(&tips), &mut page)? != Next::Done || page.broken().next().is_some() {
+            return Err(Error::invalid("incomplete tracking lease lookup"));
+        }
+        let mut rows = page.rows().peekable();
+        for name in tips {
+            let row = rows.next_if(|row| row.name == name.as_bytes());
+            let current = row.as_ref().map_or_else(Id::null, |row| row.id);
+            if expected.get(&name) != Some(&current) || publishing && row.is_some_and(|r| r.symbolic.is_some()) {
+                stale.insert(name.as_bytes());
+            }
+        }
+        if rows.next().is_some() {
+            return Err(Error::invalid("unexpected tracking lease result"));
+        }
+    }
+    Ok(stale)
+}
+
 // Git transport.c:print_ok_ref_status and transport_update_tracking_ref.
 // One submitted ref may have several successful destinations. Expand only
 // after the entire response and child exit have been checked.
@@ -868,8 +934,8 @@ fn push_url<H: HashKind>(
     let mut bases = Vec::new();
     use transfer::source::Download;
     let (listing, session) = Listing::<H>::read_with_haves(peer, Some(&mut bases))?;
-    let checked = |session: Download<H>, deletions: Result<()>| {
-        if let Err(error) = deletions.and_then(|()| verify_boundary(&shallow_path, &shallow)) {
+    let checked = |session: Download<H>, authorization: Result<()>| {
+        if let Err(error) = authorization.and_then(|()| verify_boundary(&shallow_path, &shallow)) {
             session.finish().map_err(transfer::transport_error)?;
             return Err(error);
         }
@@ -982,17 +1048,35 @@ fn push_url<H: HashKind>(
         None => graph()?,
     };
     let mut scratch = Vec::new();
-    let mut rows = Vec::with_capacity(plan.rows.len());
+    let mut expectations = BTreeMap::new();
     for candidate in &plan.rows {
         let name = plan.name(&candidate.dest)?;
         let local = tracking_name(&fetch, name, &mut scratch)?;
+        let (expected, tracked) = leases.expected(&observed, name, local);
+        if let Some(old) = expected {
+            let tracking = tracked
+                .filter(|_| {
+                    !opts.force
+                        && !candidate.force
+                        && candidate.id != old
+                        && advertised.get(name).copied().unwrap_or_else(Id::null) == old
+                })
+                .map(|name| name.as_bytes().to_vec());
+            expectations.insert(name, Expectation { old, tracking });
+        }
+    }
+    let stale = stale_leases(&*refs, expectations.values(), false)?;
+    let mut rows = Vec::with_capacity(plan.rows.len());
+    for candidate in &plan.rows {
+        let name = plan.name(&candidate.dest)?;
         let old = advertised.get(name).copied().unwrap_or_else(Id::null);
         let change = Update { old, new: candidate.id, name };
-        let (expected, tracked) = leases.expected(&observed, name, local);
+        let lease = expectations.get(name);
+        let expected = lease.map(|lease| lease.old);
         let force = opts.force || candidate.force;
-        let check = tracked.filter(|_| !force && expected == Some(old) && change.new != old);
+        let check = lease.and_then(|lease| lease.tracking.as_deref()).map(RefName::qualified).transpose()?;
         let decision = if let Some(local) = check
-            && refs.resolve(local)?.id.unwrap_or_else(Id::null) != old
+            && stale.contains(local.as_bytes())
         {
             Decision::Reject(b"stale info")
         } else if includes
@@ -1185,7 +1269,19 @@ fn push_url<H: HashKind>(
     } else {
         None
     };
-    let before_send = |session| checked(session, plan.verify_deletions(&*refs, &changes));
+    let verify = || {
+        plan.verify_deletions(&*refs, &changes)?;
+        // Hooks and signers have already seen the command set. Do not drop
+        // individual rows or silently replace their authorization on a race.
+        if !expectations.is_empty() {
+            let outgoing = changes.iter().filter_map(|change| expectations.get(change.name));
+            if !stale_leases(&*refs, outgoing, true)?.is_empty() {
+                return Err(Error::invalid("tracking lease changed during push"));
+            }
+        }
+        Ok(())
+    };
+    let before_send = |session| checked(session, verify());
     if let Some(plan) = child_plan
         && !rows.iter().any(|row| matches!(row.decision, Decision::Reject(_)))
     {
