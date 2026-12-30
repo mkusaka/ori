@@ -123,6 +123,90 @@ def path_inputs(base, trace, kind):
         r.git('fsck --strict')
 
 
+def conflict_inputs(base, trace, kind):
+    table = kind in ('undo', 'driver', 'symlink')
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    cmd = 'checkout -m -- one two' if table else 'restore --conflict=diff3 -- one two'
+    if kind == 'symlink':
+        cmd = 'restore -- one two'
+        # Stage a dangling link without putting it in the seed copied by Repo.
+        oid = seed.git('hash-object -w --stdin', b'tracked-target').decode()
+        seed.git(f'update-index --cacheinfo 120000,{oid},one')
+    else:
+        a, b = seed.oid(':one'), seed.oid(':two')
+        seed.git('update-index --force-remove one')
+        seed.git('update-index --index-info', f'100644 {a} 2\tone\n100644 {b} 3\tone\n'.encode())
+    if kind == 'undo':
+        (seed.root/'one').write_bytes(b'staged resolution\n')
+        seed.git('add one')
+        check(seed.git('ls-files --resolve-undo'), kind)
+    if kind == 'driver':
+        (seed.dot/'info/attributes').write_text('one merge=custom\n')
+        seed.git(['config', 'merge.custom.driver', 'echo one >>.git/calls; echo custom >%A'])
+    if kind == 'smudge':
+        (seed.dot/'info/attributes').write_text('* filter=view\n')
+        seed.git(['config', 'filter.view.smudge', 'echo %f >>.git/calls; tr a-z A-Z'])
+
+    def prepare(key):
+        r = Repo(base/key, FORI, trace, table, seed=seed)
+        one, two = r.root/'one', r.root/'two'
+        one.write_bytes(b'unsaved resolution\n')
+        two.unlink()
+        if kind == 'undo':
+            os.link(one, two)
+        elif kind == 'link-input':
+            two.symlink_to('one')
+        else:
+            two.write_bytes(b'unsaved sibling\n')
+        return r, (one, two)
+
+    def body(path):
+        return os.readlink(path) if path.is_symlink() else path.read_bytes()
+
+    args = argv(FORI, cmd)
+    control, paths = prepare('control')
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'restore')
+    check(not p.returncode and not list(control.dot.glob('.fori-stage-*')), (kind, p.stderr))
+    expected = list(map(body, paths))
+    if kind == 'symlink':
+        check(expected == ['tracked-target', b'two\n'], expected)
+    elif kind == 'driver':
+        check(expected == [b'custom\n', b'two\n'], expected)
+    else:
+        check(b'<<<<<<<' in expected[0] and expected[1].lower() == b'two\n', expected)
+    for i, (op, target) in enumerate((('rename', '1'), ('write', 'two'), ('close', 'two'), ('rename', '.git/index'))):
+        site = next(s for s in sites if s[0] == op and s[2] == target)
+        r, files = prepare(str(i))
+        index = (r.dot/'index').read_bytes()
+        old = [(x.lstat(), body(x)) for x in files]
+        error = errno.ENOSPC if op == 'write' else errno.EIO
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'', (*site, error), 'restore', full=op == 'write')
+        check(p.returncode == 128 and (r.dot/'index').read_bytes() == index, (kind, site, p.stderr))
+        for path, (stat, data) in zip(files, old):
+            check(os.path.samestat(stat, path.lstat()) and stat.st_nlink == path.lstat().st_nlink, (kind, site))
+            check(body(path) == data, (kind, site, path))
+        if kind in ('driver', 'smudge'):
+            calls = ['one'] if kind == 'driver' else ['one', 'two']
+            check((r.dot/'calls').read_text().splitlines() == calls, (kind, site, 'driver replay'))
+        check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), site)
+        r.run(cmd, exe=FORI).check_returncode()
+        check(list(map(body, files)) == expected, (kind, site, 'retry'))
+        check(r.git('ls-files -s --resolve-undo') == control.git('ls-files -s --resolve-undo'), site)
+        r.git('fsck --strict')
+
+    if kind == 'driver':
+        r, files = prepare('peer')
+        before = (r.dot/'index').read_bytes()
+        r.git(['config', 'merge.custom.driver', 'test -f .git/index.lock && cp .git/index .git/peer && '
+               'mv .git/peer .git/index && echo hit >>.git/calls && echo custom >%A'])
+        p = r.run(cmd, exe=FORI)
+        check(p.returncode == 128 and b'index changed during merge driver' in p.stderr, p.stderr)
+        check((r.dot/'calls').read_bytes() == b'hit\n' and (r.dot/'index').read_bytes() == before, kind)
+        check(list(map(body, files)) == [b'unsaved resolution\n', b'unsaved sibling\n'], kind)
+        check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), kind)
+        r.git('fsck --strict')
+
+
 def partial_hunks(base, trace, filtered):
     seed = Repo(base/'seed', FORI, trace, False)
     names = ('one', 'two')
@@ -309,7 +393,13 @@ def patch_publication(base, trace, filtered):
         files = [r.root/n for n in names]
         old = [path.stat() for path in files]
         error = errno.ENOSPC if op == 'write' else errno.EIO
-        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), 'restore', full=op == 'write')
+        try:
+            p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), 'restore', full=op == 'write')
+        except RuntimeError as exc:
+            calls = r.dot/'calls'
+            exc.add_note(f'filtered={filtered}, smudge={calls.read_bytes() if calls.exists() else None}, '
+                         f'index lock present={(r.dot/"index.lock").exists()}')
+            raise
         check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (site, p.stderr))
         check(all(os.path.samestat(stat, path.stat()) and path.read_bytes() == display(current)
                   for stat, path in zip(old, files)), (site, 'lost preimage'))
@@ -1105,6 +1195,9 @@ if __name__ == '__main__':
         for kind in ('work', 'linked', 'index', 'delete', 'patch'):
             path_inputs(root/f'paths-{kind}', trace, kind)
         print('Path checkout restored local edits across retirement, write and publication failures')
+        for kind in ('undo', 'driver', 'smudge', 'link-input', 'symlink'):
+            conflict_inputs(root/f'conflict-{kind}', trace, kind)
+        print('Conflict checkout protected resolutions, links and driver output through index publication')
         for filtered in (False, True):
             partial_hunks(root/f'hunks-{filtered}', trace, filtered)
         print('Partial checkout kept rejected hunks through retirement, write and close failures')

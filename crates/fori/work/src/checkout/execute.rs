@@ -755,6 +755,9 @@ impl Worktree {
             return self
                 .at(name, |dir, leaf| {
                     fs::symlinkat(data, dir, leaf)?;
+                    if let Some(saved) = &self.preimages {
+                        saved.opened(name);
+                    }
                     let before = fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
                     let actual = fs::readlinkat(dir, leaf, Vec::new())?;
                     let after = fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -1238,7 +1241,7 @@ impl Worktree {
                 let _ = stderr.write_all(b"'\n");
             }
         }
-        // A peer can fill a retired patch path before exclusive create. Recover
+        // A peer can fill a retired path before exclusive create. Recover
         // the other proven outputs even when no write or close was attempted there.
         if !failures.is_empty() && self.preimages.as_ref().is_some_and(|saved| saved.local)
             || failures.iter().any(|error| {

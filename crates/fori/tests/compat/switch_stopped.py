@@ -119,7 +119,7 @@ def patch_filters(base, trace):
         r.git('fsck --strict')
 
 
-def retirement_editor(r, cmd, edit):
+def retirement_editor(r, cmd, edit, link):
     # Exclusive descriptor-relative retirement reports a move boundary, not unlink.
     gates = r.base/'moves'
     gates.mkdir()
@@ -135,9 +135,13 @@ def retirement_editor(r, cmd, edit):
                 check(time.monotonic() < deadline, 'checkout retirement timeout')
                 for marker in gates.iterdir():
                     if marker.name.startswith('rename-after-') and Path(os.readlink(marker)).name == '0':
-                        check(not stopped and not (r.root/'one').exists(), 'missed first retirement')
+                        check(not stopped and not os.path.lexists(r.root/'one'), 'missed first retirement')
                         saved, = r.dot.glob('.fori-stage-*/0')
-                        check(saved.read_bytes() == b'first edit\n' and (r.root/'two').read_bytes() == b'second edit\n', cmd)
+                        if link:
+                            check(os.readlink(saved) == 'two', cmd)
+                        else:
+                            check(saved.read_bytes() == b'first edit\n', cmd)
+                        check((r.root/'two').read_bytes() == b'second edit\n', cmd)
                         lock = r.dot/'index.lock'
                         held = lock.stat()
                         check(r.git('rev-parse HEAD').decode() == r.b and os.path.samestat(held, lock.stat()), cmd)
@@ -163,6 +167,8 @@ def path_editor(base, trace):
         ('restore -p -- one two', 'retired'),
         ('checkout -- one two', 'retired'),
         ('restore .', 'retired'),
+        ('restore -m -- one two', 'retired-conflict'),
+        ('checkout --conflict=diff3 -- one two', 'retired-link'),
     )):
         r = Repo(base/str(i), FORI, trace, False)
         one, two = r.root/'one', r.root/'two'
@@ -170,7 +176,10 @@ def path_editor(base, trace):
         two.write_bytes(b'second edit\n')
         if change == 'create':
             two.unlink()
-        elif change == 'conflict':
+        elif change in ('conflict', 'retired-conflict', 'retired-link'):
+            if change == 'retired-link':
+                one.unlink()
+                one.symlink_to('two')
             a, b = r.oid(':one'), r.oid(':two')
             r.git('update-index --force-remove two')
             r.git('update-index --index-info', f'100644 {a} 2\ttwo\n100644 {b} 3\ttwo\n'.encode())
@@ -183,13 +192,16 @@ def path_editor(base, trace):
             else:
                 two.write_bytes(b'editor after planning\n')
 
-        if change == 'retired':
-            retirement_editor(r, cmd, edit)
+        if change.startswith('retired'):
+            retirement_editor(r, cmd, edit, change == 'retired-link')
         else:
             r.overlap(cmd, 'after-create index.lock', 'rev-parse HEAD', stdin=b'y\ny\n', pause_candidate=True,
                       held=['index.lock'], receipt=edit, success=(False, True))
         check(two.is_symlink() if change == 'link' else two.read_bytes() == b'editor after planning\n', cmd)
-        check(one.read_bytes() == b'first edit\n', (cmd, 'partial removal'))
+        if change == 'retired-link':
+            check(os.readlink(one) == 'two', (cmd, 'lost link'))
+        else:
+            check(one.read_bytes() == b'first edit\n', (cmd, 'partial removal'))
         check((r.dot/'index').read_bytes() == before and r.oid() == r.b, cmd)
         r.verify()
         check(not r.errors, r.errors)
