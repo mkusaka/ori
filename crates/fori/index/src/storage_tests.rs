@@ -1216,6 +1216,31 @@ fn directory_misses_return_row_offsets_not_table_positions() -> Result<()> {
 }
 
 #[test]
+fn every_directory_prefix_remains_searchable_after_its_stack_entry_closes() -> Result<()> {
+    let rows: &[(&[u8], u8)] = &[
+        (b"a-/x/y", 0),
+        (b"a/x/y", 1),
+        (b"a/x/y", 3),
+        (b"a/z/k/l", 0),
+        (b"a/z/m", 0),
+        (b"a0/x/y", 0),
+        (b"b/x/y", 0),
+        (b"\xff/x/y", 0),
+    ];
+    let image = entries(4, rows)?;
+    for &(path, _) in rows {
+        for slash in memchr::memchr_iter(b'/', path) {
+            let prefix = &path[..=slash];
+            let first = rows.iter().position(|(p, _)| p.starts_with(prefix)).unwrap();
+            let last = rows.iter().rposition(|(p, _)| p.starts_with(prefix)).unwrap();
+            assert_eq!(image.directory(prefix), first..last + 1);
+            assert_eq!(image.directory(&path[..slash]), first..last + 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn order_and_directory_bounds() -> Result<()> {
     for version in [2, 3, 4] {
         for (a, b) in [(1, 1), (3, 2), (0, 1)] {

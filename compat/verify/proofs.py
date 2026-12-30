@@ -148,6 +148,7 @@ INDEX_COMPONENTS = "crates/fori/index/src/layout/components.rs"
 INDEX_RANGES = "crates/fori/index/src/layout/ranges.rs"
 ANCESTORS = "compat/verify/ancestors.rs"
 DIRECTORY_KEYS = "compat/verify/directory_keys.rs"
+DIRECTORY_COVERAGE = "compat/verify/coverage.rs"
 INDEX_STACK = "crates/fori/index/src/layout/stack.rs"
 INDEX_VALIDATE = "crates/fori/index/src/layout/validate.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
@@ -1738,6 +1739,17 @@ PROOFS = [
         ("probe", DIRECTORY_KEYS, "{ compare(p, dir) }", "{ compare(dir, p) }", "unable to prove post-condition of closure"),
         ("check", DIRECTORY_KEYS, "let answer = probe(name, target);", "let answer = probe(target, name);", "assertion failed"),
         ("check", DIRECTORY_KEYS, "let answer = probe(name, target);", "let answer = probe(target, target);", "assertion failed"),
+        ("open", INDEX_STACK, "active.push(dirs.len());", "active.push(pos as usize);", "postcondition not satisfied"),
+        ("range", INDEX_LOOKUP, "Ok(i) => dirs.get(i)", "Ok(i) => dirs.get(i.saturating_sub(1))", "postcondition not satisfied"),
+        ("range", INDEX_LOOKUP, "Err(_) => None", "Err(_) => dirs.get(0)", "postcondition not satisfied"),
+        ("range", INDEX_LOOKUP, "d.first as usize..d.end as usize", "d.first as usize..d.len as usize", "postcondition not satisfied"),
+        ("find", DIRECTORY_COVERAGE, "split_at(r.len as usize)", "split_at(0)", "assertion failed"),
+        ("find", DIRECTORY_COVERAGE, "probe(prefix, target)", "probe(target, target)", "postcondition not satisfied"),
+        ("find", DIRECTORY_COVERAGE, "return Ok(j);", "return Ok(insertion);", "postcondition not satisfied"),
+        ("find", DIRECTORY_COVERAGE, "j += 1;", "j = dirs.len();", "invariant not satisfied at end of loop body"),
+        ("select", DIRECTORY_COVERAGE, "lookup::range(dirs, found,", "lookup::range(dirs, Err(at),", "assertion failed"),
+        ("select", DIRECTORY_COVERAGE, "range.start <= row && row < range.end", "range.start < row && row < range.end", "assertion failed"),
+        ("select", DIRECTORY_COVERAGE, "range.start <= row && row < range.end", "range.start <= row && row <= range.end", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

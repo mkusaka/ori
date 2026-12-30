@@ -21,6 +21,12 @@ pub(super) closed spec fn change(d: Seq<Directory>, a: Seq<usize>, out: Seq<Dire
     }
 }
 
+pub(super) proof fn stable(d: Seq<Directory>, a: Seq<usize>, out: Seq<Directory>, active: Seq<usize>,
+    prev: Seq<u8>, path: Seq<u8>, pos: u32, count: u32, j: int)
+    requires 0 <= j < d.len() <= out.len(), change(d, a, out, active, prev, path, pos, count, j),
+    ensures out[j].first == d[j].first, out[j].len == d[j].len,
+{}
+
 pub(super) proof fn transition(d: Seq<Directory>, a: Seq<usize>, closed: Seq<Directory>, kept: Seq<usize>,
     out: Seq<Directory>, active: Seq<usize>, prev: Seq<u8>, path: Seq<u8>, start: usize, pos: u32, count: u32)
     requires tracks(d, a, prev, count), tracks(out, active, path, count),
@@ -101,6 +107,15 @@ pub(super) closed spec fn history(paths: Seq<&[u8]>, d: Seq<Directory>, a: Seq<u
     &&& r.first > 0 ==> !member(paths, r, r.first - 1)
     &&& forall|k: int| r.first <= k < i && k < r.end ==> #[trigger] member(paths, r, k)
     &&& if live(a, j) { r.end == paths.len() } else { r.end < i && !member(paths, r, r.end as int) }
+}
+
+pub(super) proof fn current(paths: Seq<&[u8]>, d: Seq<Directory>, a: Seq<usize>, pos: u32, j: int, h: int)
+    requires pos < paths.len(), 0 <= j < d.len(), history(paths, d, a, pos + 1, j),
+        0 <= h < a.len(), a[h] == j,
+    ensures shared(paths[d[j].first as int]@, paths[pos as int]@, d[j].len as int),
+{
+    assert(live(a, j));
+    assert(member(paths, d[j], pos as int));
 }
 
 pub(super) proof fn advance(paths: Seq<&[u8]>, d: Seq<Directory>, a: Seq<usize>, out: Seq<Directory>,

@@ -203,7 +203,7 @@ fn step(dirs: &mut Vec<Directory>, active: &mut Vec<usize>, prev: &[u8], path: &
     true
 }
 
-fn rows(paths: &[&[u8]], record: usize, row: usize, other: usize)
+fn rows(paths: &[&[u8]], record: usize, row: usize, other: usize, target: &[u8], at: usize)
     requires paths@.len() <= u32::MAX,
         forall|i: int| 0 <= i < paths@.len() ==> #[trigger] paths@[i]@.len() <= u32::MAX,
 {
@@ -211,14 +211,14 @@ fn rows(paths: &[&[u8]], record: usize, row: usize, other: usize)
     let mut active = Vec::<usize>::new();
     let mut prev: &[u8] = &[];
     let count = paths.len() as u32;
+    proof { super::coverage::empty(paths@, dirs@, active@); }
     let mut i = 0usize;
     while i < paths.len()
         invariant i <= paths@.len() == count,
             forall|j: int| 0 <= j < paths@.len() ==> #[trigger] paths@[j]@.len() <= u32::MAX,
             i > 0 ==> prev == paths@[i - 1],
             tracks(dirs@, active@, prev@, count),
-            record < dirs@.len() ==> intervals::history(paths@, dirs@, active@, i as int, record as int),
-            other < dirs@.len() ==> intervals::history(paths@, dirs@, active@, i as int, other as int),
+            super::coverage::complete(paths@, dirs@, active@, i as int),
             record < other < dirs@.len() ==> intervals::earlier(dirs@[record as int], dirs@[other as int]),
             other < record < dirs@.len() ==> intervals::earlier(dirs@[other as int], dirs@[record as int]),
         decreases paths.len() - i,
@@ -228,12 +228,8 @@ fn rows(paths: &[&[u8]], record: usize, row: usize, other: usize)
         let ghost a = active@;
         if !step(&mut dirs, &mut active, prev, path, i as u32, count) { return; }
         proof {
-            if record < dirs@.len() {
-                intervals::advance(paths@, d, a, dirs@, active@, prev@, i as u32, count, record as int);
-            }
-            if other < dirs@.len() {
-                intervals::advance(paths@, d, a, dirs@, active@, prev@, i as u32, count, other as int);
-            }
+            super::coverage::grow(paths@, d, a, dirs@, active@, prev@, i as u32, count);
+            super::coverage::histories(paths@, d, a, i as int);
             if record < other < dirs@.len() {
                 intervals::chronology(paths@, d, a, dirs@, active@, prev@, i as u32, count, record as int, other as int);
             }
@@ -245,6 +241,8 @@ fn rows(paths: &[&[u8]], record: usize, row: usize, other: usize)
         i += 1;
     }
     assert(paths@.len() > 0 ==> tracks(dirs@, active@, paths@.last()@, count));
+    proof { super::coverage::histories(paths@, dirs@, active@, i as int); }
+    super::coverage::check(paths, &dirs, &active, target, other, at, row);
     if record < dirs.len() && other < dirs.len() {
         super::directory_keys::check(paths, &dirs, &active, record, other);
     }

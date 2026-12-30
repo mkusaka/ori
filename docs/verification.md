@@ -2203,8 +2203,36 @@ fallback and a nonempty table miss requires no callable width search.
 The proof assumes valid spans, native slice comparisons and searches, a
 correct stored range on a hit and no matching rows on a nonempty table
 miss. F85 and F86 check record membership and table order separately. The
-proof does not cover normalization, the root shortcut, table completeness
-for arbitrary queries or the standard library implementations.
+proof does not cover normalization, the root shortcut or the standard
+library implementations. F88 discharges the full-table membership and
+completeness assumptions for successful scans of sorted paths.
+
+### F88 — complete directory keys and lookup membership (F83 root)
+
+`compat/verify/coverage.rs` follows every successful `stack::close` and
+`ranges::scan` step in `ancestors::rows`. Every slash in every processed
+path has a table record whose key is the prefix through that slash. For the
+new row, the active stack supplies the record and its interval history ties
+the opening path to this row. For earlier rows, a close may change the end
+but neither the opening row nor the key length. This preserves even keys
+whose whole ancestor chain was popped.
+
+For any nonempty slash-terminated byte key, the completed table contains
+the key **if and only if** some row starts with it. This equivalence does
+not require sorting. `find` witnesses the equality part of the search
+contract with F86's verified `bounds::directory` probe. `select` accepts
+any result satisfying that contract, including an arbitrary insertion slot
+on a miss. It calls production `lookup::range` and checks bounds and
+nonemptiness. For nondecreasing paths, membership of any row in the result
+is equivalent to the row starting with the key. A miss returns an empty
+range at the supplied row cut, even if the entire full table is empty.
+
+The witness is linear and proof-only. Production still uses native binary
+search, slice comparisons and path extraction. F87 checks the row cuts and
+compact fallback separately. The zero width in F88 is for a complete table
+with no records, not a compact layout with omitted records. As in F84–86,
+these claims concern a successful full scan of supplied paths, not index
+admission, normalization or search library internals.
 
 ## Properties
 

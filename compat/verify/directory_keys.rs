@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use vstd::prelude::*;
 verus! {
 
-spec fn less(a: Seq<u8>, b: Seq<u8>) -> bool {
+pub(super) open spec fn less(a: Seq<u8>, b: Seq<u8>) -> bool {
     exists|k: int| split(a, b, k) && k < b.len()
 }
 
@@ -25,7 +25,7 @@ proof fn truncate(a: Seq<u8>, b: Seq<u8>, m: int, n: int)
     assert(split(a.take(m), b.take(n), cut));
 }
 
-spec fn key(paths: Seq<&[u8]>, r: Directory) -> Seq<u8> {
+pub(super) open spec fn key(paths: Seq<&[u8]>, r: Directory) -> Seq<u8> {
     paths[r.first as int]@.take(r.len as int)
 }
 
@@ -93,7 +93,7 @@ proof fn strict(a: Seq<u8>, b: Seq<u8>)
     }
 }
 
-fn probe(name: &[u8], target: &[u8]) -> (result: Ordering)
+pub(super) fn probe(name: &[u8], target: &[u8]) -> (result: Ordering)
     requires target@.len() > 0, target@.last() == 47,
     ensures result == Ordering::Equal <==> name@ == target@,
         result == Ordering::Less <==> less(name@, target@),

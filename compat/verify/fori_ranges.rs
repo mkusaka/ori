@@ -10,7 +10,10 @@ mod stack;
 mod validate;
 #[path = "../../crates/fori/index/src/layout/bounds.rs"]
 mod bounds;
+#[path = "../../crates/fori/index/src/layout/lookup.rs"]
+mod lookup;
 mod ancestors;
+mod coverage;
 mod intervals;
 mod directory_keys;
 use stack::Directory;
