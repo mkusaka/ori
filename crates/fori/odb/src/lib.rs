@@ -257,6 +257,9 @@ impl<H: HashKind> ObjectStore<H> {
     }
 
     pub fn find_prefix(&self, digits: &[u8]) -> Result<Prefix<H>> {
+        if digits.len() < 4 {
+            return Ok(Prefix::None);
+        }
         let mut found = Prefix::None;
         self.visit_prefix(digits, |id| {
             if matches!(found, Prefix::One(other) if other != id) {
@@ -271,6 +274,14 @@ impl<H: HashKind> ObjectStore<H> {
 
     /// All distinct matches in object ID order, including alternates.
     pub fn prefix_ids(&self, digits: &[u8]) -> Result<Vec<Id<H>>> {
+        if digits.len() < 4 {
+            return Ok(Vec::new());
+        }
+        self.prefix_matches(digits)
+    }
+
+    /// Enumerate from a two-digit fanout prefix, even when too short to name an object.
+    pub fn prefix_matches(&self, digits: &[u8]) -> Result<Vec<Id<H>>> {
         let mut ids = Vec::new();
         self.visit_prefix(digits, |id| {
             ids.push(id);
@@ -282,7 +293,7 @@ impl<H: HashKind> ObjectStore<H> {
     }
 
     fn visit_prefix(&self, digits: &[u8], mut visit: impl FnMut(Id<H>) -> bool) -> Result<()> {
-        if !(4..=2 * H::LEN).contains(&digits.len()) || !digits.iter().all(u8::is_ascii_hexdigit) {
+        if !(2..=2 * H::LEN).contains(&digits.len()) || !digits.iter().all(u8::is_ascii_hexdigit) {
             return Ok(());
         }
         let lower = digits.to_ascii_lowercase();

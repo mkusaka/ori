@@ -305,15 +305,7 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
                 select.verify();
                 verify = true;
                 short = Some(bytes.strip_prefix(b"--short=").map(|raw| {
-                    // Git assigns the decimal strtoul prefix to a signed int before clamping.
-                    let raw = raw.trim_ascii_start();
-                    let digits = raw.strip_prefix(b"+").or_else(|| raw.strip_prefix(b"-")).unwrap_or(raw);
-                    let width = digits
-                        .iter()
-                        .take_while(|c| c.is_ascii_digit())
-                        .try_fold(0u64, |n, c| n.checked_mul(10)?.checked_add(u64::from(c - b'0')))
-                        .map(|n| if raw.starts_with(b"-") { n.wrapping_neg() } else { n })
-                        .unwrap_or(u64::MAX) as i32;
+                    let width = revision::abbreviation_value(raw) as i32;
                     (width.max(4) as usize).min(2 * H::LEN)
                 }));
             }
@@ -449,10 +441,24 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSt
             bytes if bytes.starts_with(b"--disambiguate=") => {
                 let prefix = bytes.strip_prefix(b"--disambiguate=").unwrap_or_default();
                 let store = ctx.objects::<H>()?;
-                for id in revision::ambiguity::candidates(&store, prefix)? {
-                    if !select.no_revs {
-                        fallback = None;
-                        select.revision(&mut output, &object_name(ctx, &store, id, short)?, negate);
+                let ids = store.prefix_matches(prefix)?;
+                if !select.no_revs && !ids.is_empty() {
+                    fallback = None;
+                    let mut widths = Vec::new();
+                    if let Some(limit) = short {
+                        let minimum = match limit {
+                            Some(n) => n,
+                            None => revision::minimum(&ctx.repo.config, &store)?,
+                        };
+                        widths.resize(ids.len(), 0);
+                        store.abbreviations(&ids, minimum, &mut widths)?;
+                    }
+                    for (index, id) in ids.iter().enumerate() {
+                        let hex = id.hex();
+                        let width = widths.get(index).copied().unwrap_or(2 * H::LEN);
+                        let value =
+                            hex.as_bytes().get(..width).ok_or_else(|| Error::invalid("invalid abbreviation length"))?;
+                        select.revision(&mut output, value, negate);
                     }
                 }
             }
@@ -716,7 +722,7 @@ fn diagnose<H: HashKind>(
     let relative = revision::prefix_path(prefix, &path)?;
     let qualified = String::from_utf8_lossy(&relative);
     let reason = {
-        if let Err(err) = revision::resolve::<H>(ctx, name) {
+        if let Err(err) = revision::resolve_as::<H>(ctx, name, Hint::Treeish, false) {
             if !matches!(err.reason(), fori_core::Reason::Invalid(_)) {
                 return Err(err);
             }
@@ -900,31 +906,33 @@ impl<H: HashKind> Lookup<H> {
         hint: Hint,
         report: bool,
     ) -> Result<(revision::Revision<H>, bool)> {
-        let (rev, ambiguous) = match spec.strip_prefix(b":") {
+        let (mut rev, mut ambiguous) = match spec.strip_prefix(b":") {
             Some(path) => (revision::index_path(ctx, path, &mut self.index)?, false),
             None => revision::parse_named::<H>(ctx, spec, hint, report, &mut self.graph_loaded)?,
         };
-        if report
-            && !ambiguous
-            && spec.len() >= 4
-            && spec.iter().all(u8::is_ascii_hexdigit)
-            && ctx.repo.config.boolean("core.warnambiguousrefs", true)?
-        {
-            let ambiguous = if spec.len() == 2 * H::LEN {
+        if !ambiguous && (4..=2 * H::LEN).contains(&spec.len()) && spec.iter().all(u8::is_ascii_hexdigit) {
+            let warn = ctx.repo.config.boolean("core.warnambiguousrefs", true)?;
+            let full = spec.len() == 2 * H::LEN;
+            if full {
+                // The ID wins for object output, but symbolic modes still resolve the spelling.
                 let refs = revision::refs::<H>(&ctx.repo.layout)?;
-                let mut found = false;
-                for prefix in [b"refs/heads/".as_slice(), b"refs/tags/", b"refs/remotes/", b"refs/"] {
-                    if refs.read(fori_refs::RefName::new(&[prefix, spec].concat())?)?.is_some() {
-                        found = true;
-                        break;
-                    }
-                }
-                found
-            } else {
-                rev.name.is_some() && !matches!(ctx.objects::<H>()?.find_prefix(spec)?, fori_odb::Prefix::None)
-            };
-            if ambiguous {
+                (rev.name, ambiguous) = output::resolve_name(refs.as_ref(), spec, warn)?;
+            }
+            if warn
+                && rev.name.is_some()
+                && (full || report && revision::ambiguity::lookup::<H>(ctx, spec, Hint::Any, false)?.is_some())
+            {
                 eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(spec));
+                if full && crate::advice(&ctx.repo.config, "advice.objectnamewarning")? {
+                    eprintln!(
+                        "Git normally never creates a ref that ends with 40 hex characters\n\
+                        because it will be ignored when you just specify 40-hex. These refs\n\
+                        may be created by mistake. For example,\n\n  git switch -c $br $(git rev-parse ...)\n\n\
+                        where \"$br\" is somehow empty and a 40-hex ref is created. Please\n\
+                        examine these refs and maybe delete them. Turn this message off by\n\
+                        running \"git config set advice.objectNameWarning false\""
+                    );
+                }
             }
         }
         Ok((rev, ambiguous))

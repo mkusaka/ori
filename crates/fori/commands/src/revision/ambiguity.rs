@@ -11,7 +11,6 @@ pub(crate) enum Hint {
     Tree,
     Treeish,
     Blob,
-    Tag,
 }
 impl Hint {
     pub(super) fn context(self, suffix: &[u8], path: bool) -> Self {
@@ -23,10 +22,9 @@ impl Hint {
             || (suffix.starts_with(b"^") && !suffix.starts_with(b"^{"))
         {
             Self::Committish
-        } else if suffix.starts_with(b"^{blob}") {
-            Self::Blob
-        } else if suffix.starts_with(b"^{tag}") {
-            Self::Tag
+        } else if suffix.starts_with(b"^{") {
+            // Other peel operators check the resolved object, not the prefix candidates.
+            Self::Any
         } else if path && suffix.is_empty() {
             Self::Treeish
         } else {
@@ -37,7 +35,7 @@ impl Hint {
         if !matches!(self, Self::Any) {
             return self;
         }
-        match ctx.repo.config.get("core.disambiguate") {
+        match ctx.repo.config.get("core.disambiguate").map(<[u8]>::to_ascii_lowercase).as_deref() {
             Some(b"commit") => Self::Commit,
             Some(b"committish") => Self::Committish,
             Some(b"tree") => Self::Tree,
@@ -52,7 +50,6 @@ impl Hint {
             Self::Tree => kind == Some(ObjectKind::Tree),
             Self::Commit => kind == Some(ObjectKind::Commit),
             Self::Blob => kind == Some(ObjectKind::Blob),
-            Self::Tag => kind == Some(ObjectKind::Tag),
             Self::Committish | Self::Treeish => match kind {
                 Some(ObjectKind::Commit) => true,
                 Some(ObjectKind::Tree) => matches!(self, Self::Treeish),
@@ -60,6 +57,7 @@ impl Hint {
                     store,
                     &fori_history::Overrides::default(),
                     id,
+                    None,
                     if matches!(self, Self::Treeish) { b"tree" } else { b"commit" },
                     &mut Vec::new(),
                     &mut || Ok(()),
@@ -71,22 +69,19 @@ impl Hint {
     }
 }
 pub(crate) fn candidates<H: HashKind>(store: &ObjectStore<H>, prefix: &[u8]) -> Result<Vec<Id<H>>> {
-    if prefix.len() < 4 || prefix.len() > 2 * H::LEN || !prefix.iter().all(u8::is_ascii_hexdigit) {
-        return Ok(Vec::new());
-    }
-    let prefix = prefix.to_ascii_lowercase();
-    let mut ids = store.all_ids()?;
-    ids.retain(|id| id.hex().as_bytes().starts_with(&prefix));
-    Ok(ids)
+    store.prefix_ids(prefix)
 }
-pub(super) fn lookup<H: HashKind>(ctx: &Context<'_>, prefix: &[u8], hint: Hint, report: bool) -> Result<Id<H>> {
+pub(crate) fn lookup<H: HashKind>(ctx: &Context<'_>, prefix: &[u8], hint: Hint, report: bool) -> Result<Option<Id<H>>> {
     let store = ctx.objects::<H>()?;
     match store.find_prefix(prefix)? {
-        Prefix::One(id) => return Ok(id),
-        Prefix::None => return Err(super::missing()),
+        Prefix::One(id) => return Ok(Some(id)),
+        Prefix::None => return Ok(None),
         Prefix::Ambiguous => (),
     }
     let hint = hint.configured(ctx);
+    if !report && matches!(hint, Hint::Any) {
+        return Ok(None);
+    }
     let mut matches = Vec::new();
     let mut invalid_type = false;
     let mut corrupt_headers = Vec::new();
@@ -117,40 +112,73 @@ pub(super) fn lookup<H: HashKind>(ctx: &Context<'_>, prefix: &[u8], hint: Hint, 
     let mut selected = matches.iter().filter(|(_, _, yes)| *yes);
     if let Some((id, _, _)) = selected.next() {
         if selected.next().is_none() {
-            return Ok(*id);
+            return Ok(Some(*id));
         }
         matches.retain(|(_, _, yes)| *yes);
     }
     if !report {
-        return Err(super::missing());
+        return Ok(None);
     }
-    eprintln!("error: short object ID {} is ambiguous", String::from_utf8_lossy(prefix));
+    eprintln!("error: short object ID {} is ambiguous", String::from_utf8_lossy(prefix).to_ascii_lowercase());
     if invalid_type {
         return Err(Error::invalid("invalid object type"));
     }
-    if ctx.repo.config.boolean("advice.objectnamewarning", true)? {
-        matches.sort_by_key(|(_, kind, _)| match kind {
-            None => 0,
-            Some(ObjectKind::Tag) => 1,
-            Some(ObjectKind::Commit) => 2,
-            Some(ObjectKind::Tree) => 3,
-            Some(ObjectKind::Blob) => 4,
-        });
-        // Git reports the read error both when ordering the candidates by
-        // type and when describing them. Keep the header read itself shared.
-        for _ in 0..2 {
-            for (id, bad_check) in &corrupt_headers {
-                let why = if *bad_check { " (incorrect header check)" } else { "" };
-                eprintln!("error: inflate: data stream error{why}\nerror: unable to unpack {id} header");
-            }
-        }
-        let n = super::minimum(&ctx.repo.config, &store)?;
-        eprintln!("hint: The candidates are:");
-        for (id, kind, _) in matches {
-            let hex = id.hex();
-            let abbr = super::abbreviated(&store, id, &hex, n)?;
-            eprintln!("hint:   {} {}", String::from_utf8_lossy(abbr), kind.map_or("[bad object]", ObjectKind::name));
+    // advice.objectNameWarning applies to a ref named like an object, not short IDs.
+    matches.sort_by_key(|(_, kind, _)| match kind {
+        None => 0,
+        Some(ObjectKind::Tag) => 1,
+        Some(ObjectKind::Commit) => 2,
+        Some(ObjectKind::Tree) => 3,
+        Some(ObjectKind::Blob) => 4,
+    });
+    // Git reports the read error both when ordering the candidates by
+    // type and when describing them. Keep the header read itself shared.
+    for _ in 0..2 {
+        for (id, bad_check) in &corrupt_headers {
+            let why = if *bad_check { " (incorrect header check)" } else { "" };
+            eprintln!("error: inflate: data stream error{why}\nerror: unable to unpack {id} header");
         }
     }
-    Err(super::missing())
+    let n = super::minimum(&ctx.repo.config, &store)?;
+    let ids: Vec<_> = matches.iter().map(|entry| entry.0).collect();
+    let mut widths = vec![0; ids.len()];
+    store.abbreviations(&ids, n, &mut widths)?;
+    eprintln!("hint: The candidates are:");
+    let mut raw = Vec::new();
+    for ((id, kind, _), width) in matches.into_iter().zip(widths) {
+        let hex = id.hex();
+        let abbr = hex.as_bytes().get(..width).ok_or_else(|| Error::invalid("invalid abbreviation length"))?;
+        let mut line = [b"hint:   ", abbr, b" "].concat();
+        match kind {
+            Some(ObjectKind::Commit) => {
+                store.read(&id, &mut raw)?;
+                line.extend_from_slice(b"commit ");
+                crate::pretty::Person::parse(&raw, b"author ").display_date(b"short", true, &mut line)?;
+                line.extend_from_slice(b" - ");
+                let encoding = fori_history::Commit::<H>::parse(&raw).ok().and_then(|c| c.encoding());
+                let mut buf = Vec::new();
+                let converted =
+                    crate::log::Encoding::configured(&ctx.repo.config)?.convert(encoding, &raw, &mut buf)?;
+                if let Ok(commit) = fori_history::Commit::<H>::parse(converted) {
+                    crate::pretty::commit_subject(commit.message(), &mut line);
+                }
+            }
+            Some(ObjectKind::Tag) => {
+                store.read(&id, &mut raw)?;
+                if let Ok(tag) = fori_history::Tag::<H>::parse(&raw) {
+                    line.extend_from_slice(b"tag ");
+                    let date = format!("{} +0000", tag.time);
+                    crate::for_each_ref::object::date_value(date.as_bytes(), b"short", &mut line)?;
+                    line.extend_from_slice(b" - ");
+                    line.extend_from_slice(tag.name);
+                } else {
+                    line.extend_from_slice(b"[bad tag, could not parse it]");
+                }
+            }
+            _ => line.extend_from_slice(kind.map_or("[bad object]", ObjectKind::name).as_bytes()),
+        }
+        line.push(b'\n');
+        std::io::Write::write_all(&mut std::io::stderr().lock(), &line).map_err(crate::output_error)?;
+    }
+    Ok(None)
 }

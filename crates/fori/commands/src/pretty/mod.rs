@@ -128,7 +128,7 @@ impl<'a> Person<'a> {
         let date = tail.rsplit(|&b| b == b'>').next().unwrap_or_default().trim_ascii();
         Self { name, email, date }
     }
-    fn display_date(&self, fmt: &[u8], custom: bool, out: &mut Vec<u8>) -> Result<()> {
+    pub(crate) fn display_date(&self, fmt: &[u8], custom: bool, out: &mut Vec<u8>) -> Result<()> {
         let mut fields = self.date.split(|&b| b == b' ');
         let seconds = fields.next().unwrap_or_default();
         let zone = fields.next().unwrap_or_default();

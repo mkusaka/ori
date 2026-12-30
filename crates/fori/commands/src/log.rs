@@ -424,7 +424,10 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 explicit_abbrev = true;
                 fmt.abbrev = arg == b"--abbrev-commit";
             }
-            b"--no-abbrev" => minimum = Some(usize::MAX),
+            b"--abbrev" | b"--no-abbrev" => {
+                minimum = (arg == b"--no-abbrev").then_some(usize::MAX);
+                diff.push(a.clone());
+            }
             b"--clear-decorations" => refs = DecorationRefs { all: true, ..Default::default() },
             _ if arg.starts_with(b"--decorate-refs=") => {
                 refs.include.push(ref_pattern(arg.strip_prefix(b"--decorate-refs=").unwrap_or_default()))
@@ -639,8 +642,10 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 }
                 diff.push(a.clone())
             }
-            _ if arg.starts_with(b"--abbrev=") => {
-                minimum = Some(revision::number(arg.strip_prefix(b"--abbrev=").unwrap_or_default())?.max(4))
+            _ if let Some(value) = arg.strip_prefix(b"--abbrev=") => {
+                let width = revision::abbreviation_value(value).max(4) as usize;
+                minimum = Some(width);
+                diff.push(format!("--abbrev={width}").into());
             }
             b"--cherry-pick" if !show => cherry_pick = true,
             b"--cherry-mark" if !show => cherry_mark = true,

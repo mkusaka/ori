@@ -738,9 +738,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"--no-abbrev-commit" => abbrev_commit = false,
                 b"--no-abbrev" => abbrev = Some(usize::MAX),
                 b"--abbrev" => abbrev = None,
-                value if value.starts_with(b"--abbrev=") => {
-                    let value = value.strip_prefix(b"--abbrev=").unwrap_or_default();
-                    abbrev = Some(revision::number(value)?.max(4));
+                value if let Some(width) = value.strip_prefix(b"--abbrev=") => {
+                    abbrev = Some(revision::abbreviation_value(width).max(4) as usize);
                 }
                 b"--missing-only" | b"--exclude-promisor-objects" => (),
                 b"--missing=error" => missing = objects::Missing::Error,
