@@ -147,6 +147,7 @@ jobs:
       - name: Check native client packaging on this platform
         run: python3 -B -m unittest discover -s crates/fori/tests/compat -p test_compat_clients.py -v
       - &native-clients
+        id: clients
         uses: ./crates/fori/ci
         env: *functional
         with:
@@ -188,12 +189,15 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: clients-${{ matrix.os }}
-      - run: bash crates/fori/ci/compat_clients.sh restore
+      - id: clients
+        run: bash crates/fori/ci/compat_clients.sh restore
       - &compat-writers
+        timeout-minutes: 5
         name: Refuse compatibility-format writers before touching state or stdin
         run: python3 -B crates/fori/tests/compat/revision_writers.py --upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}'
       - name: Test HTTPS with disposable certificates and Git http-backend
-        if: matrix.kind == 'sha1-files'
+        if: ${{ !cancelled() && steps.clients.outcome == 'success' && matrix.kind == 'sha1-files' }}
+        timeout-minutes: 5
         working-directory: crates/fori
         shell: bash
         run: |
@@ -202,19 +206,27 @@ jobs:
             export PATH="$openssl_prefix/bin:$PATH"
           fi
           bin="target/$(rustc -vV | awk '/^host:/ {print $2}')/release"
-          python3 -B tests/compat/https.py "$bin/fori-http" "$FORI"
-          python3 -B net/tls/socks.py "$FORI"
+          # Each probe creates its own certificates, servers and repository.
+          https=0 socks=0
+          python3 -B tests/compat/https.py "$bin/fori-http" "$FORI" || https=$?
+          python3 -B net/tls/socks.py "$FORI" || socks=$?
+          echo "Local transport exits: HTTPS=$https SOCKS=$socks"
+          if ((https)); then exit "$https"; fi
+          exit "$socks"
       - name: Verify the public repository with the system trust store
         if: matrix.kind == 'sha1-files' && runner.os == 'Linux'
+        timeout-minutes: 5
         shell: bash
         run: |
-          [[ "$GITHUB_SERVER_URL" == https://* ]]
-          cd "$RUNNER_TEMP"
+          [[ "$GITHUB_SERVER_URL" == https://* ]] || exit 1
+          cd "$RUNNER_TEMP" || exit 1
           unset GIT_SSL_NO_VERIFY GIT_SSL_CAINFO GIT_SSL_CAPATH
           GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             "$FORI" ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" HEAD
+      # A failed probe must not discard the independent scenario inventory.
       - &compat-compare
         id: compare
+        if: ${{ !cancelled() && steps.clients.outcome == 'success' }}
         env:
           # 500 series of edits of configuration files, once per run.
           FORI_NAMES_STRESS: ${{ runner.os == 'Linux' && matrix.kind == 'sha1-files' && '1' || '' }}

@@ -1,4 +1,5 @@
 """Check control scheduling and exercise the actual workflow shell fragment."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +13,151 @@ WORKFLOW = (ROOT / '.github/workflows/fori.yml').read_text()
 TESTS = WORKFLOW.split('\n  tests:\n')[1].split('\n  compat-linux-tools:')[0]
 CONTROLS = WORKFLOW.split('\n  controls:\n')[1].split('\n  static-tools:')[0]
 SCRIPT = textwrap.dedent(TESTS.split('run: &mutations |\n')[1].split('      - &publish-controls')[0])
+
+
+class CompatibilityJobs(unittest.TestCase):
+    shared = WORKFLOW.split('steps: &compat-steps\n')[1].split('\n  compat-macos:')[0]
+    tls, public = shared.split('Test HTTPS with disposable certificates')[1].split(
+        '      - name: Verify the public repository with the system trust store')
+    public = public.split('      - &compat-compare')[0]
+
+    def test_shared_and_standalone_clients_gate_the_same_comparison(self):
+        jobs = WORKFLOW.split('\n  compat-macos:')[1].split('\n  overlap-tools:')[0]
+        mac, arm = jobs.split('\n  compat-arm:')
+        self.assertIn('steps: *compat-steps', mac)
+        self.assertIn('- &native-clients\n        id: clients\n        uses: ./crates/fori/ci', WORKFLOW)
+        self.assertIn('- *native-clients\n      - *compat-writers\n      - *compat-compare\n      - *compat-log', arm)
+        self.assertIn('id: clients\n        run: bash crates/fori/ci/compat_clients.sh restore', self.shared)
+        self.assertLess(self.shared.index('id: clients'), self.shared.index('&compat-writers'))
+        self.assertIn('revision_writers.py', self.shared.split('Test HTTPS')[0])
+        self.assertIn("if: ${{ !cancelled() && steps.clients.outcome == 'success' && matrix.kind == 'sha1-files' }}",
+                      self.tls)
+        # Keep implicit success for live network access after local checks.
+        self.assertIn("if: matrix.kind == 'sha1-files' && runner.os == 'Linux'", self.public)
+        self.assertEqual(self.shared.count('timeout-minutes: 5\n'), 3)
+        compare, publish = self.shared.split('      - &compat-compare')[1].split('      - &compat-log')
+        self.assertIn("if: ${{ !cancelled() && steps.clients.outcome == 'success' }}", compare)
+        self.assertIn("runner.os == 'Linux' && matrix.kind == 'sha1-files' && '1' || ''", compare)
+        self.assertIn("if: ${{ !cancelled() && steps.compare.outcome != 'skipped' }}", publish)
+        self.assertIn('name: compat-${{ matrix.os }}-${{ matrix.kind }}', publish)
+        self.assertIn('path: ${{ steps.compare.outputs.report }}', publish)
+        self.assertIn('if-no-files-found: error', publish)
+        self.assertNotIn('continue-on-error', self.shared + jobs)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='compat controls ')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.calls = self.root / 'calls'
+        self.env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'],
+                        FORI=str(self.root / 'release client'), FORI_GIT=str(self.root / 'oracle/bin/git'),
+                        RUNNER_TEMP=str(self.root), GITHUB_STEP_SUMMARY=str(self.root / 'summary'),
+                        GITHUB_OUTPUT=str(self.root / 'outputs'), RUNNER_OS='Linux')
+
+    def tool(self, name, body):
+        path = self.root / name
+        path.write_text('#!/bin/sh\nset -eu\n' + body + '\n')
+        path.chmod(0o755)
+
+    def shell(self, block, **env):
+        script = textwrap.dedent(block.split('run: |\n')[1])
+        return subprocess.run(['bash', '-eo', 'pipefail', '-c', script], cwd=self.root,
+                              env=dict(self.env, **env), text=True, capture_output=True)
+
+    def test_local_probes_are_independent_and_neither_failure_turns_green(self):
+        self.tool('rustc', 'echo host: fixture')
+        self.tool('brew', 'test "$*" = "--prefix openssl@3"; echo "${RUNNER_TEMP}/openssl"')
+        self.tool('python3', '''
+if test "$RUNNER_OS" = macOS; then
+  test "${PATH%%:*}" = "$RUNNER_TEMP/openssl/bin"
+fi
+test "$1" = -B
+case "$2" in
+  tests/compat/https.py)
+    test "$#" = 4 && test "$3" = target/fixture/release/fori-http && test "$4" = "$FORI" || exit 90
+    echo https >> calls
+    exit "$HTTPS_EXIT" ;;
+  net/tls/socks.py)
+    test "$#" = 3 && test "$3" = "$FORI" || exit 91
+    echo socks >> calls
+    exit "$SOCKS_EXIT" ;;
+  *) exit 92 ;;
+esac''')
+        for system in ('Linux', 'macOS'):
+            for https, socks in [(0, 0), (7, 0), (0, 8), (7, 8)]:
+                with self.subTest(system=system, https=https, socks=socks):
+                    result = self.shell(self.tls, RUNNER_OS=system, HTTPS_EXIT=str(https), SOCKS_EXIT=str(socks))
+                    self.assertEqual(result.returncode, https or socks, result.stderr)
+                    self.assertIn(f'Local transport exits: HTTPS={https} SOCKS={socks}', result.stdout)
+                    self.assertEqual(self.calls.read_text(), 'https\nsocks\n')
+                    self.calls.unlink()
+
+    def test_local_probe_setup_errors_do_not_fall_back_to_other_clients(self):
+        self.tool('python3', 'echo unexpected >> calls')
+        self.tool('brew', 'exit 12')
+        self.tool('rustc', 'exit 13')
+        self.assertEqual(self.shell(self.tls, RUNNER_OS='macOS').returncode, 12)
+        self.assertEqual(self.shell(self.tls, RUNNER_OS='Linux').returncode, 13)
+        self.assertFalse(self.calls.exists())
+
+    def test_live_probe_requires_https_and_uses_the_system_trust_store(self):
+        self.tool('release client', '''
+echo started >> calls
+test -z "${GIT_SSL_NO_VERIFY+x}${GIT_SSL_CAINFO+x}${GIT_SSL_CAPATH+x}"
+test "$GIT_CONFIG_NOSYSTEM" = 1
+test "$GIT_CONFIG_GLOBAL" = /dev/null
+test "$*" = 'ls-remote --exit-code https://example.invalid/owner/repo.git HEAD'
+echo checked >> calls
+exit 9''')
+        env = dict(GITHUB_REPOSITORY='owner/repo', GIT_SSL_NO_VERIFY='1', GIT_SSL_CAINFO='wrong', GIT_SSL_CAPATH='wrong')
+        self.assertNotEqual(self.shell(self.public, GITHUB_SERVER_URL='http://example.invalid', **env).returncode, 0)
+        self.assertFalse(self.calls.exists())
+        result = self.shell(self.public, GITHUB_SERVER_URL='https://example.invalid', **env)
+        self.assertEqual(result.returncode, 9, result.stderr)
+        self.assertEqual(self.calls.read_text(), 'started\nchecked\n')
+
+    def test_failed_trial_and_failed_review_keep_their_own_reports(self):
+        # Run the real CI shell and reviewer with a one-scenario registry.
+        suite = self.root / 'crates/fori/tests/compat'
+        suite.mkdir(parents=True)
+        (suite / 'results.py').write_bytes((ROOT / 'crates/fori/tests/compat/results.py').read_bytes())
+        (suite / 'run.py').write_text('''import json, os, sys
+from pathlib import Path
+cases = ['case']
+KINDS = ['sha1-files']
+files_only_gap = None
+if __name__ == '__main__':
+    args = sys.argv[1:]
+    assert args[:4] == ['--upstream', str(Path.cwd() / 'oracle'), '--fori', os.environ['FORI']]
+    assert args[6:11] == ['--kinds', 'sha1-files', '--filter', '', '--json']
+    if os.environ['STATE'] != 'empty':
+        check = dict(exit=0, stdout='', stderr='')
+        row = dict(kind='sha1-files', scenario='case', result=os.environ['STATE'], steps=1,
+                   fsck=dict(upstream=check, candidate=check))
+        with Path(args[-1]).open('x') as report:
+            json.dump([row], report)
+    sys.exit(int(os.environ['STATUS']))
+''')
+        stale = self.root / 'run.json'
+        stale.write_text('old')
+        outputs = self.root / 'outputs'
+        paths = set()
+        for state, status, expected in [('equal', 0, 0), ('different', 0, 1), ('failed', 7, 7), ('empty', 0, 1)]:
+            result = subprocess.run(['bash', ROOT / 'crates/fori/ci/compare.sh', 'run', 'sha1-files'], cwd=self.root,
+                                    env=dict(self.env, STATE=state, STATUS=str(status), FORI_FILTER=''),
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            report = Path(outputs.read_text().splitlines()[-1].removeprefix('report='))
+            self.assertEqual(report.parent.parent, self.root)
+            self.assertEqual(report.name, 'run.json')
+            self.assertNotIn(report, paths)
+            paths.add(report)
+            if state == 'empty':
+                self.assertFalse(report.exists())
+                self.assertIn('No compatibility report produced', result.stderr)
+            else:
+                self.assertEqual(json.loads(report.read_text())[0]['result'], state)
+            self.assertEqual(stale.read_text(), 'old')
 
 
 class ControlJobs(unittest.TestCase):
