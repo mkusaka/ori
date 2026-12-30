@@ -158,6 +158,7 @@ INDEX_COMPONENTS = "crates/fori/index/src/layout/components.rs"
 ROW_VALIDATION = "compat/verify/row_validation.rs"
 PLAIN_VALIDATION = "compat/verify/plain_validation.rs"
 V4_VALIDATION = "compat/verify/v4_validation.rs"
+PLAIN_DRIVER = "compat/verify/plain_driver.rs"
 INDEX_RANGES = "crates/fori/index/src/layout/ranges.rs"
 ANCESTORS = "compat/verify/ancestors.rs"
 DIRECTORY_KEYS = "compat/verify/directory_keys.rs"
@@ -1885,6 +1886,19 @@ PROOFS = [
         ("validate", V4_VALIDATION, "bits: h.bits, mode: h.mode", "bits: h.bits, mode: 0", "postcondition not satisfied"),
         ("read", V4_VALIDATION, "last.len, limit, expected, zero, copy", "0, limit, expected, zero, copy", "assertion failed"),
         ("check", V4_VALIDATION, "return Some(Err((i, e)))", "return Some(Err((0, e)))", "postcondition not satisfied"),
+        ("collect", LAYOUT_SCAN, "next(i, previous, cursor)", "next(0, previous, cursor)", "assertion failed"),
+        ("collect", LAYOUT_SCAN, "next(i, previous, cursor)", "next(i, None, cursor)", "assertion failed"),
+        ("collect", LAYOUT_SCAN, "let row = result?;", "let Ok(row) = result else { return Ok(()) };", "postcondition not satisfied"),
+        ("collect", LAYOUT_SCAN, "rows.push(row);", "rows.push(previous.unwrap_or(row));", "invariant not satisfied at end of loop body"),
+        ("collect", LAYOUT_SCAN, "rows.push(row);", "rows.clear(); rows.push(row);", "invariant not satisfied at end of loop body"),
+        ("collect", LAYOUT_SCAN, "previous = Some(row);", "previous = None;", "invariant not satisfied at end of loop body"),
+        ("collect", LAYOUT_SCAN, "let result = next(i, previous, cursor);", "let mut stale = *cursor; let result = next(i, previous, &mut stale);", "assertion failed"),
+        ("next", PLAIN_DRIVER, "ordinal: i, before", "ordinal: 0, before", "postcondition not satisfied"),
+        ("next", PLAIN_DRIVER, "before, after: cursor.2", "before, after: before", "postcondition not satisfied"),
+        ("next", PLAIN_DRIVER, "(r.row, r.saved, r.level, r.sparse)", "(r.row, r.saved, r.level, false)", "postcondition not satisfied"),
+        ("next", PLAIN_DRIVER, "end != r.saved || depth != r.level", "end == r.saved || depth != r.level", "postcondition not satisfied"),
+        ("next", PLAIN_DRIVER, "Err(Some((i, e)))", "Err(None)", "postcondition not satisfied"),
+        ("next", PLAIN_DRIVER, "row, sparse, saved, level })", "row, sparse, saved, level: 0 })", "postcondition not satisfied"),
     ]),
     ("F83", "verus", "compat/verify/fori_ranges.rs", set(), [
         ("scan", INDEX_RANGES, "let mut component = start;", "let mut component = 0usize;", "invariant not satisfied before loop"),

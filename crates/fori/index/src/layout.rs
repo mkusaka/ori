@@ -335,6 +335,44 @@ fn plain_compact_scan_rejects_fields_before_order_and_order_before_the_next_head
 }
 
 #[test]
+fn compact_driver_keeps_the_immediate_stage_and_stops_at_each_plain_boundary() -> Result<()> {
+    use super::{Flags, encode};
+    use fori_core::Sha1;
+
+    let mut bytes = Vec::new();
+    let mut offsets = Vec::new();
+    let rows = [(b"d/a".as_slice(), 0), (b"d/b", 1), (b"d/b", 2), (b"d/b", 3), (b"z", 0)];
+    for (path, stage) in rows {
+        offsets.push(bytes.len());
+        let entry = Entry::<Sha1> {
+            path,
+            stage,
+            mode: 0o100644,
+            id: Id::null(),
+            flags: Flags::default(),
+            stat: StatData::default(),
+        };
+        encode::entry(&mut bytes, entry, false, b"")?;
+    }
+    offsets.push(bytes.len());
+    bytes.extend_from_slice(b"REUC\0\0\0\x01x");
+    for (count, &end) in offsets.iter().enumerate() {
+        let mut data = bytes.as_slice();
+        let layout = Layout::read::<Sha1, false, false>(&mut data, &bytes, count, 2, Timestamp::default(), false)?;
+        assert_eq!(data, &bytes[end..]);
+        assert_eq!(layout.rows.len(), count);
+        for (i, span) in layout.rows.iter().enumerate() {
+            assert_eq!(span.offset as usize, offsets[i]);
+            assert_eq!((span.path(&bytes)?, span.stage()), rows[i]);
+        }
+    }
+    // Stage two is greater than the first stage, but duplicates its immediate predecessor.
+    bytes[offsets[3] + 60] = 0x20;
+    compact_failure(&bytes, rows.len(), 2, offsets[4], false, "unordered index entries");
+    Ok(())
+}
+
+#[test]
 fn plain_scan_tracks_relative_padding_across_mixed_headers() -> Result<()> {
     use fori_core::Sha256;
 

@@ -5,7 +5,7 @@ use vstd::prelude::*;
 
 verus! {
 
-enum Stop { Header(fixed::Failure), Name, Policy(Error) }
+pub(super) enum Stop { Header(fixed::Failure), Name, Policy(Error) }
 
 pub(super) fn word(a: [u8; 4]) -> (n: u32)
     ensures n == stat_words::be(a@, 0),
@@ -27,7 +27,7 @@ pub(super) fn zero(s: &[u8]) -> (n: Option<usize>)
     None
 }
 
-spec fn field(s: Seq<u8>, width: u8, row: Row, rest: Seq<u8>) -> bool {
+pub(super) closed spec fn field(s: Seq<u8>, width: u8, row: Row, rest: Seq<u8>) -> bool {
     exists|h: header::Header, tail: Seq<u8>| {
         let size = (s.len() - tail.len()) as usize;
         let n = row.path.len();
@@ -39,7 +39,7 @@ spec fn field(s: Seq<u8>, width: u8, row: Row, rest: Seq<u8>) -> bool {
     }
 }
 
-spec fn rejected(s: Seq<u8>, width: u8, prev: Row, sparse: bool, rest: Seq<u8>, cause: Stop) -> bool {
+pub(super) closed spec fn rejected(s: Seq<u8>, width: u8, prev: Row, sparse: bool, rest: Seq<u8>, cause: Stop) -> bool {
     match cause {
         Stop::Header(e) => header::parsed(s, width as usize, Err(e), rest),
         Stop::Name => exists|h: header::Header| {
@@ -52,7 +52,7 @@ spec fn rejected(s: Seq<u8>, width: u8, prev: Row, sparse: bool, rest: Seq<u8>, 
     }
 }
 
-fn read<'a>(data: &mut &'a [u8], width: u8, prev: Row, saved: usize, level: usize, sparse: bool)
+pub(super) fn read<'a>(data: &mut &'a [u8], width: u8, prev: Row, saved: usize, level: usize, sparse: bool)
     -> (result: Result<(Row<'a>, usize, usize, bool), Stop>)
     requires walk(prev.path@, 0, 0, 0) == Ok((saved, level)),
     ensures match result {
@@ -110,11 +110,11 @@ spec fn chain(input: Seq<u8>, width: u8, n: int, last: State, states: Seq<State>
     &&& forall|i: int| 0 <= i < n ==> #[trigger] link(width, states[i], states[i+1])
 }
 
-spec fn prefix(input: Seq<u8>, width: u8, n: int, rest: Seq<u8>, prev: Row, sparse: bool) -> bool {
+pub(super) closed spec fn prefix(input: Seq<u8>, width: u8, n: int, rest: Seq<u8>, prev: Row, sparse: bool) -> bool {
     exists|states: Seq<State>| #[trigger] chain(input, width, n, (rest, prev, sparse), states)
 }
 
-proof fn advance(input: Seq<u8>, width: u8, i: int, before: Seq<u8>, prev: Row, sparse: bool,
+pub(super) proof fn advance(input: Seq<u8>, width: u8, i: int, before: Seq<u8>, prev: Row, sparse: bool,
     rest: Seq<u8>, row: Row, seen: bool)
     requires i >= 0, prefix(input, width, i, before, prev, sparse), field(before, width, row, rest),
         failure(prev, row, sparse) is None, seen == (sparse || row.mode == 0o040000),
@@ -128,11 +128,18 @@ proof fn advance(input: Seq<u8>, width: u8, i: int, before: Seq<u8>, prev: Row, 
     assert(chain(input, width, i+1, (rest, row, seen), next));
 }
 
-spec fn stopped(input: Seq<u8>, width: u8, n: int, rest: Seq<u8>, cause: Stop) -> bool {
+pub(super) open spec fn stopped(input: Seq<u8>, width: u8, n: int, rest: Seq<u8>, cause: Stop) -> bool {
     exists|before: Seq<u8>, prev: Row, sparse: bool| {
         &&& #[trigger] prefix(input, width, n, before, prev, sparse)
         &&& rejected(before, width, prev, sparse, rest, cause)
     }
+}
+
+pub(super) proof fn empty(input: Seq<u8>, width: u8, initial: Row)
+    requires initial.path.len() == 0,
+    ensures prefix(input, width, 0, input, initial, false),
+{
+    assert(chain(input, width, 0, (input, initial, false), seq![(input, initial, false)]));
 }
 
 fn check<'a>(data: &mut &'a [u8], width: u8, count: usize, initial: Row<'a>)
@@ -153,7 +160,7 @@ fn check<'a>(data: &mut &'a [u8], width: u8, count: usize, initial: Row<'a>)
     let mut level = 0usize;
     let mut sparse = false;
     let mut i = 0usize;
-    assert(chain((*data)@, width, 0, ((*data)@, prev, false), seq![((*data)@, prev, false)]));
+    proof { empty((*data)@, width, prev); }
     while i < total as usize
         invariant i <= total == count, count * (42 + width) <= (*old(data)).len(),
             walk(prev.path@, 0, 0, 0) == Ok((saved, level)),

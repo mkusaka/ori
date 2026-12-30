@@ -2627,6 +2627,30 @@ byte-sized ID width are supplied. This uses F75's prefix-copy contract and
 verified word and first-NUL witnesses. It does not verify allocation, the
 native copy, `Layout::read` callback wiring, full ranges or extensions.
 
+### F105 — plain validation through the production row driver (F82 root)
+
+`compat/verify/plain_driver.rs` passes F103's interleaved field and policy
+reader to `layout/scan.rs::collect` through a checked adapter. `trace` uses
+the driver's callback history to prove that the stored records are exactly
+an accepted prefix. For every collected ordinal, the record starts where
+the preceding one ended, its decoded fields match those bytes and its
+policy checks use the immediately preceding accepted row and cumulative
+sparse flag. These properties hold for the retained prefix on error too.
+
+Success accounts for the admitted count and leaves the last row's unread
+suffix, or the entire input at count zero. A failure reports the next
+ordinal, with no record appended for it. Its starting cursor follows the
+last accepted row. Its final cursor and reason satisfy F103's header, name
+or validation failure contract.
+
+The generic driver requires a callable reader even for predecessor states
+that cannot occur in a scan. The proof adapter rescans the previous path
+to check its saved directory boundary and depth. Induction shows that the
+adapter's invalid-state exit is unreachable. Production does not rescan.
+The input bounds and witnesses are F103's. This verifies the actual driver
+with the proof adapter, not `Layout::read`'s enclosing closure, allocation,
+full directory ranges or the mutable v4 arena.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
