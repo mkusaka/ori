@@ -70,6 +70,7 @@ mod long;
 pub(crate) mod modules;
 mod recursive;
 mod reference;
+pub(crate) use reference::inherited;
 
 fn storage_error(kind: &str, value: &[u8], error: Error) -> Error {
     if matches!(error.reason(), fori_core::Reason::Invalid(_)) {

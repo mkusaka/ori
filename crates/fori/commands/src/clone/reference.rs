@@ -91,7 +91,7 @@ fn check(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn inherited(src: &Path, dest: &mut Vec<PathBuf>) -> Result<()> {
+pub(crate) fn inherited(src: &Path, dest: &mut Vec<PathBuf>) -> Result<()> {
     use rustix::fs::{Mode, OFlags, open, openat};
     use std::io::Read;
     check(src)?;

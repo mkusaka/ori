@@ -2190,6 +2190,85 @@ def retained_peer(base, trace, table, seed, case):
     print('PASS retained submodule peer', table, case, flush=True)
 
 
+def retained_pool_peer(base, trace, table, seed, phase, change):
+    case = 'pool-' + phase + '-' + change
+    r = Repo(base/case, FORI, trace, table, seed=seed)
+    admin = r.dot/'modules/sub'
+    root = r.root/'sub'
+    alternate = admin/'objects/info/alternates'
+    r.git('init -q --bare ../pool')
+    pool = r.base/'pool/objects'
+    data = (str(pool) + '\n').encode()
+    if change != 'introduce':
+        alternate.write_bytes(data)
+    command = '-c protocol.file.allow=always submodule update --init --force sub'
+
+    def image(path):
+        return (path.stat().st_ino, path.read_bytes()) if path.exists() else None
+
+    def state():
+        return (image(alternate), image(admin/'index'), image(admin/'config'), image(root/'.git'),
+                pool.stat().st_ino, image(pool/'info/alternates'), image(r.dot/'config'))
+
+    if phase == 'before':
+        if change == 'missing':
+            alternate.write_bytes(data.rstrip() + b'/absent\n')
+        elif change == 'chain':
+            (pool/'info/alternates').write_bytes((str(r.dot/'objects') + '\n').encode())
+        elif change == 'count':
+            alternate.write_bytes(data * 65)
+        elif change == 'large':
+            alternate.write_bytes(b'#' * 65537)
+        elif change == 'quoted':
+            alternate.write_bytes(b'"' + data.rstrip() + b'"\n')
+        elif change == 'link':
+            alternate.rename(admin/'original')
+            alternate.symlink_to(admin/'original')
+        elif change == 'stage':
+            r.git('--git-dir=.git/modules/sub --work-tree=sub update-index --force-remove one')
+        before = state()
+        result = r.run(command, exe=FORI)
+        check(result.returncode == 128 and before == state() and not (root/'one').exists(), case)
+        check(not list(r.dot.rglob('*.lock')), case)
+        return
+
+    saved = []
+
+    def edit():
+        if change == 'introduce':
+            alternate.write_bytes(data)
+        elif change == 'rewrite':
+            alternate.write_bytes(data + b'# peer\n')
+        elif change == 'replace':
+            draft = admin/'peer'
+            draft.write_bytes(data)
+            draft.replace(alternate)
+        elif change == 'swap':
+            pool.rename(r.base/'saved')
+            pool.mkdir()
+        elif change == 'chain':
+            (pool/'info/alternates').write_bytes((str(r.dot/'objects') + '\n').encode())
+        elif change == 'unrelated':
+            (pool/'info/peer').write_bytes(b'kept')
+        saved.append(state())
+
+    tracking = 'reftable/tables.list' if table else 'refs/remotes/origin/main'
+    point = {'init': 'after-create /.git/config.lock', 'connect': 'after-rename modules/sub/config',
+             'fetch': 'rename modules/sub/' + tracking, 'checkout': 'after-create modules/sub/index.lock'}[phase]
+    ok = change == 'unrelated'
+    result = r.overlap(command, point, 'rev-parse :sub', pause_candidate=True, receipt=edit,
+                       held=['modules/sub/index.lock'] if phase == 'checkout' else [], success=(ok, True))
+    check(result == (0 if ok else 128, 0) and not r.errors, (case, result, r.errors))
+    if ok:
+        check(r.git('-C sub rev-parse HEAD') == r.git('rev-parse :sub') and (root/'one').is_file(), case)
+        check((pool/'info/peer').read_bytes() == b'kept' and alternate.read_bytes() == data, case)
+    else:
+        check(saved[0][:-1] == state()[:-1] and not (root/'one').exists(), (case, 'changed checkout'))
+    check(not list(r.dot.rglob('*.lock')) and not (root/'.git.lock').exists(), case)
+    r.git('fsck --strict')
+    r.git('--git-dir=.git/modules/sub --work-tree=sub fsck --strict')
+
+
 def retained_peers(base, trace, table):
     seed = Repo(base/'seed', FORI, trace, table)
     seed.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
@@ -2202,11 +2281,19 @@ def retained_peers(base, trace, table):
                  'checkout-index', 'checkout-replace', 'checkout-file', 'checkout-extra', 'checkout-attach',
                  'checkout-config', 'checkout-pointer', 'checkout-unchanged'):
         retained_peer(base, trace, table, seed, case)
+    for change in ('missing', 'chain', 'link', 'stage', 'count', 'large', 'quoted'):
+        retained_pool_peer(base, trace, table, seed, 'before', change)
+    changes = ('introduce', 'replace', 'rewrite', 'swap', 'chain', 'unrelated')
+    for phase in ('init', 'connect', 'checkout'):
+        for change in changes:
+            retained_pool_peer(base, trace, table, seed, phase, change)
     seed.git('-C ../origin commit --allow-empty -qm incoming')
     incoming = seed.git('-C ../origin rev-parse HEAD').decode()
     seed.git('update-index --cacheinfo 160000,' + incoming + ',sub')
     for case in ('fetch-file', 'fetch-stage', 'fetch-unchanged'):
         retained_peer(base, trace, table, seed, case)
+    for change in changes:
+        retained_pool_peer(base, trace, table, seed, 'fetch', change)
 
 
 def local_siblings(base, trace, table):

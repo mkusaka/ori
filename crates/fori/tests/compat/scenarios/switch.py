@@ -7612,6 +7612,64 @@ def module_relocated(r):
     assert (r.root / 'moved/sub dir/a').read_bytes() == b'two'
 
 
+def module_readd_pool(r):
+    import shutil
+    seed(r)
+    module_source(r)
+    r.write('../child/a', b'kept')
+    r.setup('-C', '../child', 'add', 'a')
+    r.setup('-C', '../child', 'commit', '-qm', 'source')
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup(*permit, 'submodule', 'add', '--reference', '../child', '../child', 'sub')
+    admin = r.root/'.git/modules/sub'
+    alternate = admin/'objects/info/alternates'
+    saved = admin.stat().st_ino, alternate.stat().st_ino, alternate.read_bytes()
+    r.setup('reset', '--hard', 'HEAD')
+    shutil.rmtree(r.root/'sub')
+    yield step(*permit, 'submodule', 'add', '--force', '../child', 'sub')
+    assert (admin.stat().st_ino, alternate.stat().st_ino, alternate.read_bytes()) == saved
+    assert r.setup('-C', 'sub', 'symbolic-ref', 'HEAD') == r.setup('-C', '../child', 'symbolic-ref', 'HEAD')
+    assert (r.root/'sub/a').read_bytes() == b'kept'
+    r.setup('-C', 'sub', 'fsck', '--strict')
+
+
+def module_retained_pool(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('clone', '-q', '../repo', '../copy')
+    r.setup('-C', '../copy', *permit, 'submodule', 'update', '--init', '--reference', '../child')
+    admin = r.base/'copy/.git/modules/sub'
+    alternate = admin/'objects/info/alternates'
+    saved = admin.stat().st_ino, alternate.stat().st_ino, alternate.read_bytes()
+    for command in ('submodule', 'submodule--helper'):
+        r.setup('-C', '../copy', 'submodule', 'deinit', '-q', 'sub')
+        yield step('-C', '../copy', *permit, command, 'update', '--init', '--no-fetch', '--reference=../missing')
+        assert (admin.stat().st_ino, alternate.stat().st_ino, alternate.read_bytes()) == saved
+        assert (r.base/'copy/sub/a').read_bytes() == b'two'
+        r.setup('-C', '../copy/sub', 'fsck', '--strict')
+
+
+def module_retained_borrow(r):
+    import os
+    registered_child(r)
+    r.setup('submodule', 'deinit', '-q', 'sub')
+    objects = r.root/'.git/modules/sub/objects'
+    r.setup('init', '-q', '--bare', '../other pool')
+    stores = (r.base/'other pool/objects', r.base/'child/.git/objects')
+    alternate = objects/'info/alternates'
+    data = ''.join(os.path.relpath(path, objects) + '\n' for path in stores).encode()
+    alternate.write_bytes(data)
+    r.write('../child/a', b'borrowed')
+    r.setup('-C', '../child', 'commit', '-qam', 'borrowed')
+    pin = r.setup('-C', '../child', 'rev-parse', 'HEAD').strip().decode()
+    r.setup('update-index', '--cacheinfo', '160000,' + pin + ',sub')
+    yield step('submodule', 'update', '--init', '--recursive', '--no-fetch')
+    assert (r.root/'sub/a').read_bytes() == b'borrowed'
+    assert alternate.read_bytes() == data and not (objects/pin[:2]/pin[2:]).exists()
+    assert r.setup('-C', 'sub', 'rev-parse', 'HEAD').strip().decode() == pin
+    r.setup('-C', 'sub', 'fsck', '--strict')
+
+
 def module_retained_fetch(r):
     registered_child(r)
     r.setup('submodule', 'deinit', 'sub')
@@ -9167,6 +9225,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.relocated-child': module_relocated,
          'submodule.forced-readd': module_readd,
          'submodule.retained-command': module_retained_command,
+         'submodule.readd-pool': module_readd_pool,
+         'submodule.retained-pool': module_retained_pool,
+         'submodule.retained-borrow': module_retained_borrow,
          'submodule.retained-fetch': module_retained_fetch,
          'submodule.storage': module_storage,
          'submodule.filter-only': module_filter_only,

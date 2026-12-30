@@ -6,11 +6,12 @@ use crate::{
     fetch::submodules::{PreparedUpdate, PublishedTarget, UpdateTarget, prepare_update},
     submodule::children,
 };
-use std::{ffi::OsString, io};
+use std::{ffi::OsString, io, path::PathBuf};
 
 pub(super) struct Retained<H: HashKind> {
     head: fori_refs::Resolved<H>,
     inputs: Parent,
+    alternates: Option<Box<Alternates>>,
     identity: (u64, u64),
     former: Option<Vec<u8>>,
     fetch: Option<Box<PreparedUpdate<H>>>,
@@ -25,6 +26,48 @@ pub(super) fn identity(admin: &Path) -> Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
+// Keep the offline borrow graph fixed across reconnect. A clone can move its
+// admin during publication, so only retained checkouts bind existing stores.
+#[derive(PartialEq)]
+struct Alternates {
+    stamp: Stamp,
+    stores: Option<Vec<(PathBuf, (u64, u64))>>,
+}
+
+impl Alternates {
+    fn capture(admin: &Path, retained: bool) -> Result<Option<Box<Self>>> {
+        let objects = admin.join("objects");
+        let file = objects.join("info/alternates");
+        let Some(stamp) = Stamp::get(&file)? else { return Ok(None) };
+        let stores = if retained {
+            // Relative entries can expand to full paths for every planned sibling.
+            if stamp.len > 64 << 10 {
+                return Err(Error::unsupported("large retained submodule alternates file"));
+            }
+            let mut dirs = Vec::new();
+            crate::clone::inherited(&objects, &mut dirs)?;
+            if dirs.len() > 64 {
+                return Err(Error::unsupported("too many retained submodule alternates"));
+            }
+            let mut stores = Vec::with_capacity(dirs.len());
+            for dir in dirs {
+                let store = identity(&dir)?;
+                if Stamp::get(&dir.join("info/alternates"))?.is_some() {
+                    return Err(Error::unsupported("chained retained submodule alternates"));
+                }
+                stores.push((dir, store));
+            }
+            if Stamp::get(&file)? != Some(stamp) {
+                return Err(Error::invalid("retained submodule alternates changed during discovery"));
+            }
+            Some(stores)
+        } else {
+            None
+        };
+        Ok(Some(Box::new(Self { stamp, stores })))
+    }
+}
+
 // The two directories may move from private staging to their public names.
 // Compare the original files at the new location, never adopt a public baseline.
 #[derive(PartialEq)]
@@ -34,14 +77,14 @@ pub(crate) struct Checkout<H: HashKind> {
     gitfile: Option<Stamp>,
     config: Option<Stamp>,
     private_config: Option<Stamp>,
-    alternates: Option<Stamp>,
+    alternates: Option<Box<Alternates>>,
     head_file: Option<Stamp>,
     index: Option<Stamp>,
     head: fori_refs::Resolved<H>,
 }
 
 impl<H: HashKind> Checkout<H> {
-    fn capture(repo: &Repository) -> Result<Self> {
+    fn capture(repo: &Repository, retained: bool) -> Result<Self> {
         let layout = &repo.layout;
         let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
         let admin = &layout.git_dir;
@@ -54,7 +97,7 @@ impl<H: HashKind> Checkout<H> {
             gitfile: Stamp::get(&root.join(".git"))?,
             config: Stamp::get(&admin.join("config"))?,
             private_config: Stamp::get(&admin.join("config.worktree"))?,
-            alternates: Stamp::get(&admin.join("objects/info/alternates"))?,
+            alternates: Alternates::capture(admin, retained)?,
             head_file: Stamp::get(&admin.join("HEAD"))?,
             index: Stamp::get(&layout.index_file)?,
             head: revision::head::<H>(layout)?,
@@ -62,7 +105,7 @@ impl<H: HashKind> Checkout<H> {
     }
 
     pub(crate) fn cloned(repo: &Repository) -> Result<Self> {
-        let checkout = Self::capture(repo)?;
+        let checkout = Self::capture(repo, false)?;
         if checkout.index.is_some() {
             return Err(Error::invalid("unexpected index in new submodule"));
         }
@@ -73,7 +116,7 @@ impl<H: HashKind> Checkout<H> {
         if self.admin != identity(admin)?
             || self.config != Stamp::get(&admin.join("config"))?
             || self.private_config != Stamp::get(&admin.join("config.worktree"))?
-            || self.alternates != Stamp::get(&admin.join("objects/info/alternates"))?
+            || self.alternates.as_ref().map(|a| a.stamp) != Stamp::get(&admin.join("objects/info/alternates"))?
             || self.head_file != Stamp::get(&admin.join("HEAD"))?
             || self.index != Stamp::get(&admin.join("index"))?
         {
@@ -104,7 +147,8 @@ impl<H: HashKind> Checkout<H> {
     }
 
     pub(crate) fn check(&self, repo: &Repository) -> Result<()> {
-        if *self != Self::capture(repo)? {
+        let retained = self.alternates.as_ref().is_some_and(|a| a.stores.is_some());
+        if *self != Self::capture(repo, retained)? {
             return Err(Error::invalid("submodule changed before checkout"));
         }
         let cwd = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
@@ -129,7 +173,7 @@ impl<H: HashKind> Retained<H> {
         original: (&Path, &[u8]),
     ) -> Result<Self> {
         let identity = identity(admin)?;
-        for name in ["worktrees", "config.lock", "index.lock", "HEAD.lock", "objects/info/alternates"] {
+        for name in ["worktrees", "config.lock", "index.lock", "HEAD.lock"] {
             let path = admin.join(name);
             match path.symlink_metadata() {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -137,6 +181,7 @@ impl<H: HashKind> Retained<H> {
                 Ok(_) => return Err(Error::unsupported("busy or shared retained submodule")),
             }
         }
+        let alternates = Alternates::capture(admin, true)?;
         let config = admin.join("config");
         let before = Stamp::get(&config)?;
         let mut repo = Repository::discover_absorbed(admin, overrides)?;
@@ -212,7 +257,16 @@ impl<H: HashKind> Retained<H> {
         }
         switch::check_submodule_update(&child, &store, head, target, true)?;
         inputs.check_files()?;
-        Ok(Self { head: resolved, identity, inputs, fetch, former })
+        let plan = Self { head: resolved, identity, inputs, alternates, fetch, former };
+        plan.check_alternates(admin)?;
+        Ok(plan)
+    }
+
+    fn check_alternates(&self, admin: &Path) -> Result<()> {
+        if self.alternates != Alternates::capture(admin, true)? {
+            return Err(Error::invalid("retained submodule alternates changed"));
+        }
+        Ok(())
     }
 
     fn check_index(child: &Context<'_>, head: Id<H>) -> Result<()> {
@@ -240,6 +294,7 @@ impl<H: HashKind> Retained<H> {
         admin: &Path,
     ) -> Result<(Repository, std::path::PathBuf)> {
         self.inputs.check_files()?;
+        self.check_alternates(admin)?;
         let repo = Repository::discover_absorbed(admin, &ctx.overrides)?;
         if identity(admin)? != self.identity || revision::head::<H>(&repo.layout)? != self.head {
             return Err(Error::invalid("retained repository changed before checkout"));
@@ -257,6 +312,7 @@ impl<H: HashKind> Retained<H> {
             crate::effects::bootstrap::directory(parent)?;
         }
         self.inputs.check_files()?;
+        self.check_alternates(admin)?;
         let cwd = gitlink::reconnect(ctx, path, &repo)?;
         let previous = repo;
         let repo = Repository::discover_child(&cwd, &ctx.overrides)?;
@@ -272,13 +328,14 @@ impl<H: HashKind> Retained<H> {
         {
             return Err(Error::invalid("retained submodule changed during reconnect"));
         }
+        self.check_alternates(admin)?;
         Ok((repo, cwd))
     }
 
     pub(super) fn checkout(&mut self, child: &Context<'_>) -> Result<Checkout<H>> {
-        let checkout = Checkout::capture(&child.repo)?;
+        let checkout = Checkout::capture(&child.repo, true)?;
         self.inputs.registered(child)?;
-        if checkout.head != self.head || checkout.admin != self.identity {
+        if checkout.head != self.head || checkout.admin != self.identity || checkout.alternates != self.alternates {
             return Err(Error::invalid("retained submodule changed before checkout"));
         }
         Ok(checkout)
