@@ -28,7 +28,7 @@ impl Controls<'_> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Operation {
     List,
-    Clone,
+    Clone { all_branches: bool },
     Fetch { follow_tags: bool },
     Push,
 }
@@ -226,27 +226,69 @@ impl Batch {
     }
 
     pub(super) fn snapshot(mut self) -> Result<crate::bundle::Source> {
-        // Import can discover an unknown tip, but never infer mappings or accept additional refs.
         let refs = std::mem::take(&mut self.refs);
-        let (head, branch) = match refs.as_slice() {
-            [head, branch] if head.name == b"HEAD" => (head, branch),
-            [branch, head] if head.name == b"HEAD" => (head, branch),
-            _ => return Err(Error::unsupported("remote import requires a single branch snapshot")),
-        };
-        if !branch.name.starts_with(b"refs/heads/")
-            || branch.symref.is_some()
-            || head.symref.as_ref() != Some(&branch.name)
-        {
-            return Err(Error::unsupported("remote import HEAD"));
+        let head = refs
+            .iter()
+            .find(|r| r.name == b"HEAD")
+            .and_then(|r| r.symref.as_deref())
+            .ok_or_else(|| Error::unsupported("remote import HEAD"))?;
+        let multiple = refs.len() > 2;
+        if multiple && !matches!(self.operation, Operation::Clone { all_branches: true }) {
+            return Err(Error::unsupported("selective multi-branch import"));
         }
+        let mut expected = HashMap::new();
+        let mut request = Vec::new();
+        for branch in refs.iter().filter(|r| r.name != b"HEAD") {
+            if !branch.name.starts_with(b"refs/heads/") || branch.symref.is_some() || multiple && branch.hex.is_empty()
+            {
+                return Err(Error::unsupported("remote import branch"));
+            }
+            expected.insert(branch.name.as_slice(), branch.hex.as_slice());
+            request.extend_from_slice(b"import ");
+            request.extend_from_slice(&branch.name);
+            request.push(b'\n');
+            // A non-bidi helper may start streaming after the first command. Bound the write before reading.
+            if multiple && request.len() + 2 > 4096 {
+                return Err(Error::unsupported("large remote import batch"));
+            }
+        }
+        if !expected.contains_key(head) {
+            return Err(Error::invalid("missing helper HEAD target"));
+        }
+        request.extend_from_slice(b"\n\n");
         if matches!(self.operation, Operation::Fetch { follow_tags: true }) {
             self.helper.option("followtags true", false)?;
         }
         self.confirm_batch()?;
-        if self.operation == Operation::Clone {
+        if matches!(self.operation, Operation::Clone { .. }) {
             self.helper.option("cloning true", false)?;
         }
-        self.helper.import(&branch.name, &branch.hex, self.format)
+        let mut source = self.helper.import(head, &request, self.format)?;
+        let mismatch = || Error::invalid("imported refs do not match helper list");
+        if source.header.format != self.format || source.header.refs.len() != refs.len() {
+            return Err(mismatch());
+        }
+        let mut target = None;
+        let mut current = None;
+        for (name, id) in &source.header.refs {
+            if name == b"HEAD" {
+                current = Some(id);
+                continue;
+            }
+            let tip = expected.remove(name.as_slice()).ok_or_else(mismatch)?;
+            if !tip.is_empty() && !id.eq_ignore_ascii_case(tip) {
+                return Err(mismatch());
+            }
+            if name == head {
+                target = Some(id);
+            }
+        }
+        if !expected.is_empty() || target.is_none() || target != current {
+            return Err(mismatch());
+        }
+        // A bundle records the HEAD ID but cannot distinguish branches sharing that ID.
+        source.helper_head = Some(head.to_vec());
+        Ok(source)
     }
 
     pub(crate) fn emit<H: HashKind>(&self, mut emit: impl FnMut(Reference<'_, H>) -> io::Result<()>) -> io::Result<()> {
@@ -267,7 +309,7 @@ impl Batch {
         self.helper.upload.finish()
     }
     pub(crate) fn fetch<H: HashKind>(mut self, wants: &[Id<H>]) -> Result<(std::fs::File, Vec<Id<H>>)> {
-        if !matches!(self.operation, Operation::Clone | Operation::Fetch { .. }) {
+        if !matches!(self.operation, Operation::Clone { .. } | Operation::Fetch { .. }) {
             return Err(Error::invalid("helper not opened for fetch"));
         }
         let mut missing: HashSet<_> = wants.iter().copied().collect();

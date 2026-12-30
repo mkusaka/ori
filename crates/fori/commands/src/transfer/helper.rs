@@ -211,10 +211,11 @@ impl Helper {
         let push = operation == Operation::Push;
         let batch = match operation {
             Operation::List => self.fetch || self.import,
-            Operation::Clone | Operation::Fetch { .. } => self.fetch,
+            Operation::Clone { .. } | Operation::Fetch { .. } => self.fetch,
             Operation::Push => self.push,
         };
-        let snapshot = matches!(operation, Operation::Clone | Operation::Fetch { .. }) && self.import && !self.mapped;
+        let snapshot =
+            matches!(operation, Operation::Clone { .. } | Operation::Fetch { .. }) && self.import && !self.mapped;
         if self.connect.is_some() || batch || family.is_some() {
             let accepted = self.standard_options(&controls, family)?;
             if self.try_connect(operation)? {
@@ -284,7 +285,7 @@ impl Helper {
         }
     }
 
-    fn import(mut self, name: &[u8], expected: &[u8], format: Format) -> Result<bundle::Source> {
+    fn import(mut self, name: &[u8], request: &[u8], format: Format) -> Result<bundle::Source> {
         // Only the stream may supply the tip, never refs left in the helper's GIT_DIR.
         let scratch = Claimed::scratch(None)?;
         // Reftable preserves branch bytes even on filesystems that require UTF-8 paths.
@@ -302,7 +303,7 @@ impl Helper {
         ]
         .map(OsStr::from_bytes);
         native(&scratch, &args, Stdio::null(), |_| Ok(())).map_err(transport_error)?;
-        self.upload.input.write_all(&[b"import ".as_slice(), name, b"\n\n\n"].concat()).map_err(transport_error)?;
+        self.upload.input.write_all(request).map_err(transport_error)?;
         native(&scratch, &["fast-import", "--quiet", "--done"], Stdio::null(), |pipe| {
             io::copy(&mut self.upload.output, pipe).map(|_| ())
         })
@@ -310,19 +311,7 @@ impl Helper {
         self.upload.finish().map_err(transport_error)?;
         native(&scratch, &["bundle", "create", "snapshot.bundle", "--all"], Stdio::null(), |_| Ok(()))
             .map_err(transport_error)?;
-        let source = bundle::Source::open(&scratch.path().join("snapshot.bundle"))?;
-        let refs = &source.header.refs;
-        let branch = refs.iter().find(|(n, _)| n == name);
-        if source.header.format != format
-            || refs.len() != 2
-            || !branch.is_some_and(|(_, tip)| {
-                (expected.is_empty() || tip.eq_ignore_ascii_case(expected))
-                    && refs.iter().any(|(n, id)| n == b"HEAD" && id == tip)
-            })
-        {
-            return Err(Error::invalid("imported refs do not match helper list"));
-        }
-        Ok(source)
+        bundle::Source::open(&scratch.path().join("snapshot.bundle"))
     }
 }
 

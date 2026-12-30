@@ -54,7 +54,8 @@ impl Peer {
                 // transport.c:get_refs_from_bundle prepends each header row.
                 for (name, hex) in source.header.refs.iter().rev() {
                     let id = Id::<H>::parse(hex).map_err(io::Error::other)?;
-                    emit(Reference { name, id: Some(id), symref: None, peeled: None })?;
+                    let symref = if name == b"HEAD" { source.helper_head.as_deref() } else { None };
+                    emit(Reference { name, id: Some(id), symref, peeled: None })?;
                 }
                 Ok(Transport::Bundle(source))
             }

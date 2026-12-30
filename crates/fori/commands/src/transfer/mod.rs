@@ -252,7 +252,7 @@ pub(crate) fn open_upload(
 
 pub(super) enum Request<'a> {
     List,
-    Clone(Controls<'a>),
+    Clone { controls: Controls<'a>, all_branches: bool },
     Fetch(Controls<'a>, bool),
 }
 
@@ -275,7 +275,7 @@ pub(super) fn contact<'a>(
 ) -> Result<Option<Peer>> {
     let (operation, controls) = match request.into() {
         Request::List => (helper::Operation::List, Controls::default()),
-        Request::Clone(controls) => (helper::Operation::Clone, controls),
+        Request::Clone { controls, all_branches } => (helper::Operation::Clone { all_branches }, controls),
         Request::Fetch(controls, follow_tags) => (helper::Operation::Fetch { follow_tags }, controls),
     };
     let vcs = config::vcs_url(config, alias, url)?;

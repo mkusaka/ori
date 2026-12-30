@@ -810,13 +810,16 @@ fn prepare<'a>(
             opts.upload,
             opts.family,
             None,
-            transfer::Request::Clone(transfer::Controls {
-                verbose: opts.verbose,
-                quiet: opts.init.quiet,
-                progress: opts.progress,
-                depth: opts.depth.as_ref(),
-                atomic: false,
-            }),
+            transfer::Request::Clone {
+                controls: transfer::Controls {
+                    verbose: opts.verbose,
+                    quiet: opts.init.quiet,
+                    progress: opts.progress,
+                    depth: opts.depth.as_ref(),
+                    atomic: false,
+                },
+                all_branches: !opts.single && opts.revision.is_none() && !opts.init.bare,
+            },
         )?
         .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
         if let Peer::Wire(wire) = &mut peer {
@@ -1169,6 +1172,14 @@ fn download<'a, H: HashKind>(
     let mut selections = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
     if let Some(spec) = &mapping {
         selections.push(Spec::fetch(spec)?);
+    }
+    // Git's unmapped import also creates the local source branches. Publish them with the
+    // checked clone mappings, not by giving the helper access to the destination.
+    if let Some(transfer::source::Download::Bundle(source)) = &session
+        && source.helper_head.is_some()
+        && source.header.refs.len() > 2
+    {
+        selections.push(Spec::fetch(b"refs/heads/*:refs/heads/*")?);
     }
     let plan = if empty || selections.is_empty() {
         Plan::default()
