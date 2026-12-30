@@ -88,6 +88,7 @@ INDEX_STAT = "crates/fori/index/src/stat.rs"
 INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
 INDEX_FIXED = "crates/fori/index/src/fixed.rs"
 INDEX_PLAIN = "crates/fori/index/src/plain.rs"
+INDEX_UNCOMPRESSED = "crates/fori/index/src/layout/uncompressed.rs"
 INDEX_ROW = "crates/fori/index/src/row.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
 INDEX_VISIT = "crates/fori/index/src/splice/visit.rs"
@@ -1101,6 +1102,18 @@ PROOFS = [
         ("write", INDEX_PLAIN, "[0; 8][..pad]", "[1; 8][..pad]", "postcondition not satisfied"),
         ("write", INDEX_PLAIN, "[0; 8][..pad]", "[0; 8][..pad % 8]", "postcondition not satisfied"),
         ("write", INDEX_PLAIN, "[0; 8][..pad]", "[0; 8][..pad - 1]", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "let input = *data;", "let input = *data; *data = b\"\";", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "plain::length(expected, find)", "plain::length(4095, find)", "precondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "let len = resolved?;", "let len = resolved.unwrap_or(expected);", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "let len = resolved?;", "let len = expected;", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "let len = resolved?;", "let len = resolved?; if len == 0 { return None; }", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "let len = resolved?;", "let len = resolved?; if len == 4095 { return None; }", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "name::next(input, header, len)?", "name::next(input, 0, len)?", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "name::next(input, header, len)?", "name::next(input, header, expected)?", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "name::next(input, header, len)?", "name::next(input, header, len).unwrap_or(input)", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "*data = name::next", "let _ = name::next", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "    Some(len)\n", "    Some(expected)\n", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "    Some(len)\n", "    *data = b\"\"; Some(len)\n", "postcondition not satisfied"),
     ]),
     ("F47", "verus", "compat/verify/fori_fixed.rs", set(), [
         ("split", INDEX_FIXED, "row.split_at_checked(40)", "row.split_at_checked(39)", "postcondition not satisfied"),

@@ -1808,6 +1808,27 @@ unread. The proof assumes production `memchr` returns the first match. It
 does not cover the subsequent arena copies, allocation, path validation or
 block scheduling.
 
+### F72 — plain name consumption (same F46 proof root)
+
+`layout::plain` calls `index/src/layout/uncompressed.rs::read` with the
+remaining input, low twelve flag bits and actual header width. For lengths
+below 4095 the reader needs no delimiter search. At 4095 it uses F71's
+first-zero contract and rejects both a missing zero and a first zero before
+byte 4095. In either case F17 checks one through eight zero bytes up to the
+next row boundary. Failure leaves the cursor unchanged. Success returns the
+resolved length and skips exactly the path and padding.
+
+`compat/verify/fori_plain.rs` connects F41's flags and F46's writer to this
+reader. For NUL-free paths the borrowed bytes equal the original path and
+all following bytes survive. Conversely, for arbitrary input and flag bits,
+rewriting an accepted field at the same header width reproduces exactly the
+consumed bytes. This is a framing property: a short declared length does
+not establish that the bytes before the padding form a valid path.
+
+The header and remaining input must fit together in `usize`. The caller
+supplies the header width and production `memchr` is assumed to return the
+first match. Allocation and validation of the whole row are not covered.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

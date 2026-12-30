@@ -1,5 +1,5 @@
 //! Flat row spans. Only v4 needs a name arena; other names live in DIRC.
-use super::{Entry, Slot, Timestamp, decode::bad, fixed, flags, varint};
+use super::{Entry, Slot, Timestamp, decode::bad, fixed, flags, plain, varint};
 use fori_core::{Error, HashKind, Id, Result};
 use std::ops::Range;
 
@@ -8,6 +8,7 @@ mod compressed;
 mod name;
 mod prefix;
 mod stack;
+mod uncompressed;
 mod validate;
 use stack::Directory;
 
@@ -74,9 +75,8 @@ fn compressed(data: &mut &[u8], names: &mut Vec<u8>, previous: usize, limit: usi
 
 #[inline]
 fn plain(data: &mut &[u8], expected: usize, header: usize) -> Result<usize> {
-    let len = super::plain::length(expected, || memchr::memchr(0, data)).ok_or_else(bad)?;
-    *data = name::next(data, header, len).ok_or_else(bad)?;
-    Ok(len)
+    let input = *data;
+    uncompressed::read(data, expected, header, || memchr::memchr(0, input)).ok_or_else(bad)
 }
 
 // The active stack contains just the ancestors of the previous path. Its
@@ -253,6 +253,37 @@ fn aligned_names_still_require_eight_zero_bytes() -> Result<()> {
         let mut data = corrupt.as_slice();
         assert!(plain(&mut data, 2, 62).is_err());
         assert_eq!(data, corrupt);
+    }
+    Ok(())
+}
+
+#[test]
+fn plain_sentinel_requires_a_complete_long_name_and_preserves_the_cursor_on_error() -> Result<()> {
+    for header in [62, 64, 74, 76] {
+        for len in [4094usize, 4095, 4096] {
+            let mut field = vec![b'x'; len];
+            let end = (header + len + 1).next_multiple_of(8) - header;
+            field.resize(end, 0);
+            field.extend_from_slice(b"next\0");
+            for cut in len..end {
+                let mut data = &field[..cut];
+                assert!(plain(&mut data, 4095, header).is_err());
+                assert_eq!(data, &field[..cut]);
+            }
+            let mut data = field.as_slice();
+            if len < 4095 {
+                assert!(plain(&mut data, 4095, header).is_err());
+                assert_eq!(data, field);
+            }
+            assert_eq!(plain(&mut data, len.min(4095), header)?, len);
+            assert_eq!(data, b"next\0");
+            if end > len + 1 {
+                field[end - 1] = 1;
+                let mut data = field.as_slice();
+                assert!(plain(&mut data, len.min(4095), header).is_err());
+                assert_eq!(data, field);
+            }
+        }
     }
     Ok(())
 }

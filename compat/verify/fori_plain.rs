@@ -1,4 +1,4 @@
-//! F46: plain index path framing and length resolution.
+//! F46/F72: plain index path framing, length resolution and cursor effects.
 #![feature(proc_macro_hygiene)]
 #[path = "../../crates/fori/index/src/flags.rs"]
 mod flags;
@@ -6,6 +6,12 @@ mod flags;
 mod name;
 #[path = "../../crates/fori/index/src/plain.rs"]
 mod plain;
+#[path = "../../crates/fori/index/src/layout/uncompressed.rs"]
+mod uncompressed;
+#[path = "../../crates/fori/index/src/layout/compressed.rs"]
+mod compressed;
+#[path = "../../crates/fori/index/src/varint.rs"]
+mod varint;
 use vstd::prelude::*;
 
 verus! {
@@ -62,14 +68,74 @@ fn round_trip(out: &mut Vec<u8>, start: usize, path: &[u8], tail: &[u8], flags: 
         assert(data@[j] == path@[j]);
     }
     let expected = flags::expected(bits);
-    let resolved = plain::length(expected, || -> (r: Option<usize>)
+    let mut cursor = data;
+    let resolved = uncompressed::read(&mut cursor, expected, header, || -> (r: Option<usize>)
         requires expected == 4095,
         ensures r == Some(len),
         { Some(len) });
+    assert(uncompressed::accepts(data@, expected, header, len));
     assert(resolved == Some(len));
-    let read = name::next(data, header, resolved.unwrap());
-    assert(read is Some);
-    assert(read->Some_0@ =~= tail@);
+    assert(cursor@ =~= tail@);
+    let borrowed = name::path(data, 0, resolved.unwrap());
+    assert(borrowed is Some && borrowed->Some_0@ == path@);
+}
+
+// Conversely, every accepted field reproduces the exact consumed bytes.
+fn rewrite(out: &mut Vec<u8>, start: usize, input: &[u8], bits: u16, found: Option<usize>)
+    requires start <= old(out)@.len(), old(out)@.len() + input@.len() <= usize::MAX,
+        compressed::first(input@, found),
+{
+    let mut cursor = input;
+    let expected = flags::expected(bits);
+    assert(bits & 4095u16 <= 4095u16) by (bit_vector);
+    let begin = out.len();
+    let header = begin - start;
+    let read = uncompressed::read(&mut cursor, expected, header, || -> (r: Option<usize>)
+        requires expected == 4095,
+        ensures r == found,
+        { found });
+    if let Some(len) = read {
+        assert(uncompressed::accepts(input@, expected, header, len));
+        assert(expected == if len < 4095 { len } else { 4095usize });
+        let path = name::path(input, 0, len).unwrap();
+        plain::write(out, start, path);
+        proof {
+            let end = uncompressed::end(header, len);
+            assert(out@.len() == begin + end);
+            assert(out@.take(begin as int) =~= old(out)@);
+            assert forall|i: int| 0 <= i < end implies out@[begin+i] == input@[i] by {
+                if i < len {
+                    assert(out@.take(begin + len)[begin+i] == (old(out)@ + path@)[begin+i]);
+                } else {
+                    assert(input@[i] == 0);
+                }
+            }
+            assert(out@.skip(begin as int) =~= input@.take(end));
+            assert(out@.skip(begin as int) + cursor@ =~= input@);
+        }
+    } else {
+        assert(cursor == input);
+        assert(forall|len: usize| !#[trigger] uncompressed::accepts(input@, expected, header, len));
+    }
+}
+
+// A sentinel cannot be satisfied by a missing or prematurely terminated name.
+fn invalid_sentinel(input: &[u8], header: usize, found: Option<usize>)
+    requires header + input@.len() <= usize::MAX, compressed::first(input@, found),
+        found is None || found->Some_0 < 4095,
+{
+    let mut cursor = input;
+    let read = uncompressed::read(&mut cursor, 4095, header, || -> (r: Option<usize>)
+        ensures r == found, { found });
+    if let Some(len) = read {
+        assert(uncompressed::accepts(input@, 4095, header, len));
+        proof {
+            compressed::unique(input@, found);
+            compressed::unique(input@, Some(len));
+        }
+        assert(false);
+    }
+    assert(cursor == input);
 }
 
 fn truncated(out: &mut Vec<u8>, start: usize, path: &[u8], missing: usize)
