@@ -231,7 +231,7 @@ impl Fanout {
         let end = start.checked_add(len).filter(|&n| n <= data.len()).ok_or_else(bad)?;
         // Large or skewed buckets can be bigger than the entire cache.
         // Use scalar probes rather than reading the whole index for one ID.
-        if len > MAX_BUCKET && data.full.get().is_none() {
+        if key.len() < 8 || (len > MAX_BUCKET && data.full.get().is_none()) {
             let mut buf = [0u8; 32];
             let item = buf.get_mut(..key.len()).ok_or_else(bad)?;
             return lower_bound(lo, hi, |row| {
@@ -239,10 +239,15 @@ impl Fanout {
                 Ok((&*item).cmp(key))
             });
         }
+        // Most probes differ in the first word. Keep the fanout byte in
+        // the comparison too: an unchecked bucket can contain other names.
+        let (word, suffix) = key.split_first_chunk::<8>().ok_or_else(bad)?;
+        let prefix = u64::from_be_bytes(*word);
         data.with(start..end, |names| {
             lower_bound(lo, hi, |row| {
                 let item = names.get((row - lo) * stride..).and_then(|tail| tail.get(..key.len())).ok_or_else(bad)?;
-                Ok(item.cmp(key))
+                let (word, rest) = item.split_first_chunk::<8>().ok_or_else(bad)?;
+                Ok(u64::from_be_bytes(*word).cmp(&prefix).then_with(|| rest.cmp(suffix)))
             })
         })
     }
@@ -274,6 +279,9 @@ fn fanout_uses_absolute_rows_for_packed_and_strided_names() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
 
 #[test]
 fn first_match_without_a_second_probe() -> Result<()> {

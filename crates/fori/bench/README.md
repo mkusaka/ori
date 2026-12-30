@@ -604,6 +604,20 @@ across revisions within each layout and mode. A change in direction also
 changes locality, so comparing two layouts on one revision cannot isolate
 the cost of cycle checks. These work counts are not timings.
 
+`index-{sha1-v1,sha1-v2,sha256-v2}-batch-check-*` exercises packed name
+search with 16,384 distinct eight-byte blobs in shuffled query order.
+The SHA-1 runs use identical packs, with offsets interleaved in the v1
+index or separate in v2. The SHA-256 control changes the IDs and trailer
+but keeps the same entries and physical offsets. Before measuring hits,
+both clients must reject 16 absent IDs that differ from present names only
+in the final byte. These misses run separately so catalog refresh does not
+enter the counters. The small `--check` uses 256 names per layout.
+
+Compare Cachegrind instructions, allocations and index reads **within**
+each layout across revisions. These are whole `cat-file --batch-check`
+counts including parsing, header reads and output, not isolated search
+costs. The controls do not exercise a fetch or establish elapsed speed.
+
 The same job checks two distant runs of whole objects in one strictly
 indexed pack. `ascending`, `descending`, `interleaved` and `shuffled`
 use the same 1,366 IDs, every third entry in each half of a 4,096-blob

@@ -845,6 +845,71 @@ class Measurement(unittest.TestCase):
             self.assertEqual(targets[0], targets[1])
             self.assertEqual(targets[0], targets[2])
 
+    def test_packed_index_layouts(self):
+        import delta_headers
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), patch.dict(os.environ), \
+                patch.object(bench, 'A', Path(os.getenv('FORI_GIT', 'git')), create=True):
+            root = Path.cwd()
+            bench.environment(root)
+            with patch.object(delta_headers, 'batches', wraps=delta_headers.batches) as run, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                delta_headers.check_indexes(root, None, bench.A, True)
+            self.assertEqual(out.getvalue().count('256 index-'), 3)
+            self.assertEqual([call.args[-2] for call in run.call_args_list],
+                             ['index-sha1-v1', 'index-sha1-v2', 'index-sha256-v2'])
+            first, second, wide = [call.args[-1] for call in run.call_args_list]
+            self.assertEqual(first, second)
+            self.assertEqual([body for _, body in first], [body for _, body in wide])
+            self.assertEqual(len(set(first)), 256)
+            self.assertTrue(all(len(oid) == 32 for oid, _ in wide))
+            packs = []
+            for call in run.call_args_list:
+                self.assertEqual(call.kwargs['modes'], ('--batch-check',))
+                pack, = (root / call.args[-2] / '.git/objects/pack').glob('*.pack')
+                packs.append(pack.read_bytes())
+            self.assertEqual(packs[0], packs[1])
+            self.assertEqual(packs[0][:-20], packs[2][:-32])
+
+    def test_index_misses_must_compare_the_suffix(self):
+        import delta_headers
+
+        requests = [(bytes(20), b'')]
+        with patch.object(bench, 'A', Path('git'), create=True), \
+                patch.object(sp, 'check_output', side_effect=[b'0' * 39 + b'1 missing\n', b'false hit\n']) as call:
+            with self.assertRaisesRegex(ValueError, 'last-byte misses differ'):
+                delta_headers.check_misses(Path('fori'), 'test', requests)
+            self.assertEqual(call.call_count, 2)
+            self.assertEqual(call.call_args.kwargs['input'], b'0' * 39 + b'1\n')
+            with self.assertRaisesRegex(ValueError, 'existing object'):
+                delta_headers.check_misses(Path('fori'), 'test', requests + [(bytes(19) + b'\x01', b'')])
+
+    def test_index_hit_profile(self):
+        import delta_headers
+
+        requests = [(bytes(20), b'01234567')]
+        expected = b'0' * 40 + b' blob 8\n'
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, 'A', Path('git'), create=True), \
+                patch.object(sp, 'check_output', return_value=expected), patch.object(sp, 'run'), \
+                patch.object(count, 'static_image', return_value=False), \
+                patch.object(count, 'linux', return_value=dict(instructions=100, allocations=5)) as work, \
+                contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            (root / 'delta-trace').write_text(
+                f'7 0.01 pread64(3<{Path.cwd()}/.git/objects/pack/a.pack>, "...", 128, 12) = 12\n')
+            delta_headers.batches(root, root, Path('fori'), False, 'index-sha1-v1', requests,
+                                  modes=('--batch-check',))
+            self.assertEqual((root / 'delta-ids').read_bytes(), b'0' * 40 + b'\n')
+            self.assertEqual(work.call_count, 2)
+            for client in ('git', 'fori'):
+                row = json.loads((root / f'index-sha1-v1-batch-check-{client}.json').read_bytes())
+                self.assertEqual((row['requests'], row['instructions'], row['allocations']), (1, 100, 5))
+                self.assertEqual(row['.pack']['bytes'], 12)
+            (root / 'delta-trace').write_text('')
+            with self.assertRaisesRegex(RuntimeError, 'missing packed read'):
+                delta_headers.batches(root, root, Path('fori'), False, 'index-sha1-v1', requests,
+                                      modes=('--batch-check',))
+
     def test_pack_stream_controls(self):
         import delta_headers
 
