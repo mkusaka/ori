@@ -80,6 +80,42 @@ def repeated_bytes(ranges):
     return repeated
 
 
+def walk_summary(row, detail, timed):
+    # The per-read events and per-object clocks have different overheads.
+    # Compare work before combining counts, and keep both out of phase times.
+    for probe in (detail, timed):
+        for key in ('closure_objects', 'closure_reused_lookups', 'boundary_headers', 'boundary_blob_edges',
+                    'boundary_scan_reads', 'boundary_scan_bytes', 'boundary_direct_rows', 'boundary_direct_hits'):
+            if not probe.get(key) or probe[key] != row.get(key):
+                raise ValueError(f'walk probe changed {key}')
+    durations = [us for name, us in timed['fetch_phases_us'] if name == 'walk_objects']
+    if len(durations) != 1 or any(len(timed.get(k, [])) != 1 for k in bench.WALK_FIELDS):
+        raise ValueError('expected one timed walk')
+    sizes = detail.get('buffered_tree_bytes', [])
+    work = {key: timed[key][0] for key in bench.WALK_FIELDS}
+    work.update(walk_us=durations[0], buffered=len(sizes), buffered_bytes=sum(sizes),
+                below_260=sum(n < 260 for n in sizes))
+    check_walk(work, row['closure_objects'])
+    return work
+
+
+def check_walk(work, visits):
+    fields = {*bench.WALK_FIELDS, 'walk_us', 'buffered', 'buffered_bytes', 'below_260'}
+    if (not isinstance(work, dict) or set(work) != fields or len(visits) != 1
+            or any(type(n) is not int or n < 0 for n in work.values())):
+        raise ValueError('invalid walk work')
+    # The enclosing Trace2 duration is rounded to microseconds.
+    if sum(work[k] for k in fields if k.endswith('_ns')) > (work['walk_us'] + 1) * 1000:
+        raise ValueError('walk timers exceed enclosing phase')
+    short, buffered, trees = work['below_260'], work['buffered'], work['walk_trees']
+    minimum = (buffered - short) * 260
+    maximum = short * 259 + (buffered - short) * (32 << 20)
+    if (not short <= buffered <= trees <= visits[0]
+            or not minimum <= work['buffered_bytes'] <= min(maximum, work['walk_tree_bytes'])
+            or (trees == buffered and work['buffered_bytes'] != work['walk_tree_bytes'])):
+        raise ValueError('inconsistent walk tree counts')
+
+
 def pack_overlap(events, probe):
     # Count each covered byte in exactly one bucket, even across three streams
     # or repeated visits by the same stream. Never combine different packs.
@@ -317,11 +353,14 @@ def profile(args, root):
                     with data.open('rb') as stream:
                         bench.fetch_probe(cmd, stream, root, detail, ranges=ranges).check_returncode()
                     cases.check_edit(bench.git, label, cmd)
-                    for key in ('closure_objects', 'closure_reused_lookups', 'boundary_headers', 'boundary_blob_edges',
-                                'boundary_scan_reads', 'boundary_scan_bytes', 'boundary_direct_rows', 'boundary_direct_hits'):
-                        if not detail.get(key) or detail[key] != row.get(key):
-                            raise ValueError(f'pack probe changed {key}')
+                    restore()
+                    timed = {}
+                    with data.open('rb') as stream:
+                        bench.fetch_probe(cmd, stream, root, timed, FORI_TRACE_FETCH_WORK='1').check_returncode()
+                    cases.check_edit(bench.git, label, cmd)
+                    row['walk_work'] = walk_summary(row, detail, timed)
                     row['pack_overlap'] = pack_overlap(ranges, detail)
+                    print(label, 'walk work', row['walk_work'])
                     print(label, 'pack coverage', row['pack_overlap'])
             if client == bench.A:
                 restore()
