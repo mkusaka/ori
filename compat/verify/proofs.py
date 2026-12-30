@@ -89,6 +89,7 @@ INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
 INDEX_FIXED = "crates/fori/index/src/fixed.rs"
 INDEX_PLAIN = "crates/fori/index/src/plain.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
+INDEX_OUTPUT = "crates/fori/index/src/emit/output.rs"
 INDEX_WALK = "crates/fori/index/src/offsets/walk.rs"
 INDEX_EOIE = "crates/fori/index/src/offsets/eoie.rs"
 INDEX_RECORDS = "crates/fori/index/src/offsets/records.rs"
@@ -1162,6 +1163,24 @@ PROOFS = [
         ("runs", INDEX_WALK, "cursor += len;", "cursor = end;", "invariant not satisfied at end of loop body"),
         ("runs", INDEX_WALK, "cursor += len;", "cursor += 1;", "invariant not satisfied at end of loop body"),
         ("runs", INDEX_WALK, "cursor += len;", "cursor += len - 1;", "decreases not satisfied at end of loop"),
+    ]),
+    ("F53", "verus", "compat/verify/fori_output.rs", set(), [
+        ("boundary", INDEX_OUTPUT, "if n == rows.len()", "if n >= rows.len()", "postcondition not satisfied"),
+        ("boundary", INDEX_OUTPUT, "return Some(end)", "return Some(0)", "postcondition not satisfied"),
+        ("boundary", INDEX_OUTPUT, "rows.get(n)?", "rows.get(0)?", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("boundary", INDEX_OUTPUT, "Some(offset(rows.get(n)?) as usize)", "None", "postcondition not satisfied"),
+        ("position", INDEX_OUTPUT, "    end - start\n", "    end\n", "postcondition not satisfied"),
+        ("mark", INDEX_OUTPUT, "position(start, end)", "position(0, end)", "postcondition not satisfied"),
+        ("mark", INDEX_OUTPUT, "u32::try_from(position(start, end)).ok()?", "position(start, end) as u32", "postcondition not satisfied"),
+        ("mark", INDEX_OUTPUT, "offsets.push(u32", "offsets.clear(); offsets.push(u32", "postcondition not satisfied"),
+        ("copy", INDEX_OUTPUT, "source.get(from..to)", "source.get(..to)", "postcondition not satisfied"),
+        ("copy", INDEX_OUTPUT, "source.get(from..to)", "source.get(from..)", "postcondition not satisfied"),
+        ("copy", INDEX_OUTPUT, "source.get(from..to)", "source.get(to..from)", "postcondition not satisfied"),
+        ("copy", INDEX_OUTPUT, "out.extend_from_slice(source", "out.clear(); out.extend_from_slice(source", "postcondition not satisfied"),
+        ("finish", INDEX_OUTPUT, "if result.is_err()", "if result.is_ok()", "postcondition not satisfied"),
+        ("finish", INDEX_OUTPUT, "out.truncate(start)", "out.truncate(0)", "postcondition not satisfied"),
+        ("finish", INDEX_OUTPUT, "out.truncate(start)", "out.truncate(out.len())", "postcondition not satisfied"),
+        ("finish", INDEX_OUTPUT, "    result\n}", "    Ok(())\n}", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
