@@ -47,6 +47,12 @@ Earlier logs recorded failures without individual passes. `not reported` means t
 
 For a run with a private volume, use `python3 -B volume_results.py writer-errors-ubuntu-24.04-volume.zip` from a checkout with the tested `writers.py` and `full_volume.py`. Require a successful retry for each kernel trial, and exactly one ordered set of blob interruptions for add, commit and stash. Worker counts determine the link offsets. A writer can refuse while the collector succeeds. Check the four workflow steps separately: a ZIP cannot prove the final unmount succeeded.
 
+## Compare clone tracking updates
+
+After checking archive digests and shard assignments, run `python3 -B clone_results.py BEFORE AFTER ubuntu-24.04-arm` here on the separate `mixed-io` directories from before and after batching. Repeat on a Mac only with both Mac inventories. Require `8/8 clone config selections verified`: both writers in all four formats. The reader lists lost and new config keys, including ordinals that shift outside the batch. A shared key is not proof that the edits were the same. Changes to the config operation sequence outside tracking need separate investigation.
+
+Between publication of `refs/heads/main` and checkout, require the writable config probe, lock write, lock close and config rename, twice before batching and once after. For the recursive clone check the child separately, before relocation writes its own config lock. Each batch has nine fault trials: ENOSPC and EIO at all four sites, plus persistent ENOSPC at the write. New logs need both `verified clone tracking` and ordinary `verified site` evidence. A failed update must leave no destination or private stage. Retry must publish the exact upstream settings, not just a checkout at the correct commit.
+
 ## Check GC expiry before retry
 
 Run `python3 -B faults.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-reftable --io-errors --effects gc-full` here and repeat with `sha256-reftable`. In native runs, `verified GC expiry prefix` checks the first attempt, not recovery. The current fixture has 189 trials per hash: 13 startup, two pack-refs, 60 append, two idle guard, 52 compaction and 60 object maintenance. Each must still pass its ordinary retry checks.

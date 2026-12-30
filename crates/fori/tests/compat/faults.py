@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 
+import clone_faults
 import diagnostic_zip
 import filter_files
 import gc_faults
@@ -482,7 +483,7 @@ def trace_failed_removal(opts, writer, env):
 
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
                  full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False,
-                 filter_phase=None, staged_mail=False, reset_phase=None, expiry=None):
+                 filter_phase=None, staged_mail=False, reset_phase=None, expiry=None, clone_tracking=None):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -827,6 +828,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if reset_phase and phase == 'before':
                     committed_reset = reset_faults.check(r, initial_reset, baseline, opts.kind.split('-')[0],
                                                          p, io_site, reset_phase, tip)
+                if clone_tracking and phase == 'before':
+                    clone_faults.failed(r, p, io_site)
                 if gc_inputs and phase == 'before':
                     gc_inputs.check(r, opts.kind.split('-')[0], expiry, p, io_site)
                 if filter_phase and phase == 'before':
@@ -943,6 +946,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         archive_start = int(time.time())
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
+                    if clone_tracking:
+                        if retry.returncode:
+                            raise RuntimeError(('clone tracking retry failed', retry.returncode, retry.stderr[:240]))
+                        clone_faults.published(r, writer, tip)
+                        print('verified clone tracking', writer, clone_tracking, 'full' if full else 'once', io_site, flush=True)
                     if loose_filter:
                         loose_filter.success(retry)
                     if writer == trailer_faults.WRITER:

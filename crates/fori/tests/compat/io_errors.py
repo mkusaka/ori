@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+import clone_faults
 import gc_faults
 import module_guard
 import module_retirement
@@ -1685,6 +1686,9 @@ def effects(opts, trial):
                     raise RuntimeError('no interposed I/O sites')
                 if writer in module_retirement.WRITERS and opts.fori != opts.upstream:
                     module_retirement.inventory(writer, candidate)
+                tracking = {}
+                if writer in clone_faults.WRITERS and opts.fori != opts.upstream:
+                    tracking = clone_faults.tracking(writer, candidate)
                 resets = {}
                 if writer == 'reset-hard' and opts.fori != opts.upstream:
                     resets = reset_faults.phases(candidate, refs == 'reftable')
@@ -1800,7 +1804,8 @@ def effects(opts, trial):
                         am_index = writer == 'am-apply' and path in ('.git/index', '.git/index.lock')
                         compacting = (op, nth, path) in final
                         filter_phase = filters.get((op, nth, path))
-                        compare_image = (op == 'write' or staged_mail or staged_archive or retirement or reset_table
+                        clone_tracking = tracking.get((op, nth, path))
+                        compare_image = (op == 'write' or clone_tracking or staged_mail or staged_archive or retirement or reset_table
                                          or checkout_table or publication or resets or filter_phase or compacting
                                          or writer == trailer_faults.WRITER
                                          or (writer == 'filter-branch' and refs == 'files' and opts.fori != opts.upstream)
@@ -1812,7 +1817,8 @@ def effects(opts, trial):
                                                   am_phase=purpose if am_index else None, compacting=compacting,
                                                   filter_phase=filter_phase, staged_mail=staged_mail,
                                                   reset_phase=resets.get((op, nth, path)),
-                                                  expiry=(baseline, expiry[op, nth, path]) if expiry else None)
+                                                  expiry=(baseline, expiry[op, nth, path]) if expiry else None,
+                                                  clone_tracking=clone_tracking)
                         if resets and (not code or retry_error):
                             raise RuntimeError(('ignored hard reset failure or failed recovery', code, retry_error))
                         if staged_archive and (not code or retry_error):
