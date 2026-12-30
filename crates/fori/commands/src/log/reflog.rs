@@ -159,7 +159,7 @@ fn display<H: HashKind>(
             b"--pretty" if !rev_list => style.select(&ctx.repo.config, b"medium")?,
             b"--no-abbrev" | b"--abbrev" if !rev_list => {
                 abbrev = (value == b"--no-abbrev").then_some(usize::MAX);
-                diff_abbrev = Some(value);
+                diff_abbrev = Some(std::ffi::OsStr::from_bytes(value).to_owned());
             }
             b"--no-abbrev" | b"--no-abbrev-commit" => abbreviate = false,
             b"--all" => all = true,
@@ -171,8 +171,10 @@ fn display<H: HashKind>(
             }
             b"--abbrev-commit" => abbreviate = true,
             _ if let Some(n) = value.strip_prefix(b"--abbrev=") => {
-                abbrev = Some(revision::number(n)?.clamp(4, H::LEN * 2));
-                diff_abbrev = Some(value);
+                let width = if rev_list { revision::number(n)? } else { revision::abbreviation_value(n) as usize };
+                let width = width.clamp(4, H::LEN * 2);
+                abbrev = Some(width);
+                diff_abbrev = Some(format!("--abbrev={width}").into());
             }
             _ if let Some(spec) = value.strip_prefix(b"--format=").or_else(|| value.strip_prefix(b"--pretty=")) => {
                 style.select(&ctx.repo.config, spec)?;
@@ -224,9 +226,7 @@ fn display<H: HashKind>(
         if stash_list && end == b"\0" {
             diff_args.push("-z".into());
         }
-        if let Some(flag) = diff_abbrev {
-            diff_args.push(std::ffi::OsStr::from_bytes(flag).to_owned());
-        }
+        diff_args.extend(diff_abbrev);
         diff_args.extend_from_slice(path_args);
         Some(super::LogDiff::parse(ctx, &diff_args)?)
     } else {

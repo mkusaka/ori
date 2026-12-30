@@ -7,7 +7,7 @@ use std::{borrow::Cow, ffi::OsString, os::unix::ffi::OsStrExt};
 
 // Bind values before looking for no-index paths or --output. A prefix or search
 // string that looks like another option must never redirect the command.
-pub(super) fn arguments(args: &[OsString], mut no_index: bool) -> Result<Cow<'_, [OsString]>> {
+pub(crate) fn arguments(args: &[OsString], mut no_index: bool) -> Result<Cow<'_, [OsString]>> {
     let mut joined: Option<Vec<OsString>> = None;
     let mut iter = args.iter().enumerate();
     while let Some((i, arg)) = iter.next() {
@@ -663,7 +663,7 @@ impl Options {
                 _ if let Some(value) = arg.strip_prefix(b"--ws-error-highlight=") => {
                     options.highlight = super::colour::highlight(value)?
                 }
-                b"-s" | b"--no-patch" if command != Command::Log => {
+                b"-s" | b"--no-patch" => {
                     // Git replaces the whole output mask here. Subsequent
                     // formats can re-enable output without enabling --exit-code.
                     suppressed = true;

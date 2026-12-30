@@ -1140,13 +1140,17 @@ fn compare<H: HashKind>(
     if let Some(drivers) = &opts.drivers {
         drivers.publish(ctx);
     }
-    Ok(if checked {
-        ExitStatus::Code(2 + u8::from(opts.exit && changed))
-    } else if opts.exit && changed {
+    Ok(result_code(opts.exit, changed, checked))
+}
+
+fn result_code(exit: bool, changed: bool, checked: bool) -> ExitStatus {
+    if checked {
+        ExitStatus::Code(2 + u8::from(exit && changed))
+    } else if exit && changed {
         ExitStatus::Failure
     } else {
         ExitStatus::Success
-    })
+    }
 }
 
 pub(crate) struct LogDiff {
@@ -1279,17 +1283,21 @@ impl LogDiff {
         &self,
         store: &ObjectStore<H>,
         minimum: usize,
-        [base, work, extra]: [Id<H>; 3],
+        (base, work, extra): (Option<Id<H>>, Id<H>, Option<Id<H>>),
         out: &mut Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<ExitStatus> {
         let reader = stage::Store(store);
         let mut changes = std::collections::BTreeMap::new();
-        fori_diff::tree_to_tree(&reader, None, Some(extra), |c| {
-            changes.insert(c.path.to_vec(), (None, c.after));
-            Ok(())
-        })?;
+        if let Some(extra) = extra {
+            fori_diff::tree_to_tree(&reader, None, Some(extra), |c| {
+                changes.insert(c.path.to_vec(), (None, c.after));
+                Ok(())
+            })?;
+        }
         if changes.is_empty() {
-            return self.render(store, minimum, Some(base), work, out);
+            let trees = crate::show::Trees::new(store);
+            let (changed, checked) = self.render_receipt(None, &trees, minimum, (base, work), out, None)?;
+            return Ok(result_code(self.opts.exit, changed, checked));
         }
         fori_diff::tree_to_tree(&reader, None, Some(work), |c| {
             if changes.contains_key(c.path) {
@@ -1300,8 +1308,8 @@ impl LogDiff {
             }
             Ok(())
         })?;
-        let before = revision::tree(store, base, &mut Vec::new())?;
-        fori_diff::tree_to_tree(&reader, Some(before), Some(work), |c| {
+        let before = base.map(|id| revision::tree(store, id, &mut Vec::new())).transpose()?;
+        fori_diff::tree_to_tree(&reader, before, Some(work), |c| {
             changes.entry(c.path.to_vec()).and_modify(|(old, _)| *old = c.before).or_insert((c.before, c.after));
             Ok(())
         })?;
@@ -1311,7 +1319,8 @@ impl LogDiff {
                 output.push(Change { path: &path, before, after, unmerged: false })?;
             }
         }
-        output.flush()
+        let (changed, checked) = output.finish(None)?;
+        Ok(result_code(self.opts.exit, changed, checked))
     }
     fn multi<H: HashKind>(&self, ctx: &mut Context<'_>, revs: &[&[u8]]) -> Result<ExitStatus> {
         let store = ctx.objects::<H>()?;
@@ -1471,10 +1480,21 @@ impl LogDiff {
         ctx: Option<&Context<'_>>,
         trees: &crate::show::Trees<'_, H>,
         minimum: usize,
-        (parent, tree): (Option<Id<H>>, Id<H>),
+        pair: (Option<Id<H>>, Id<H>),
         out: &mut Vec<u8>,
         follow: Option<&mut Vec<u8>>,
     ) -> Result<bool> {
+        Ok(self.render_receipt(ctx, trees, minimum, pair, out, follow)?.0)
+    }
+    fn render_receipt<H: HashKind>(
+        &self,
+        ctx: Option<&Context<'_>>,
+        trees: &crate::show::Trees<'_, H>,
+        minimum: usize,
+        (parent, tree): (Option<Id<H>>, Id<H>),
+        out: &mut Vec<u8>,
+        follow: Option<&mut Vec<u8>>,
+    ) -> Result<(bool, bool)> {
         let store = trees.store;
         let before = parent.map(|p| trees.parent_tree(p)).transpose()?;
         let mut output = self.output(store, minimum, out);
@@ -1495,7 +1515,7 @@ impl LogDiff {
             q.copy_sources(&stage::Store(store), before, |_| Ok(true), self.opts.max_depth)?;
             q.detect_configured(store, Detection::Copies, &self.opts)?;
             let Some(i) = q.pairs.iter().position(|p| q.paths.get(p.path.clone()) == Some(path.as_slice())) else {
-                return Ok(false);
+                return Ok((false, false));
             };
             let selected = q.pairs.swap_remove(i);
             if let Some(span) = &selected.from {
@@ -1516,7 +1536,7 @@ impl LogDiff {
             |path| self.paths.matches(path, None),
             &self.opts,
         )?;
-        Ok(output.finish(promisor)?.0)
+        output.finish(promisor)
     }
 }
 

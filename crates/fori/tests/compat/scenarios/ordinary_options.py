@@ -1963,6 +1963,111 @@ def stash_list_names(r):
     yield step('stash', 'list', '--format=%gd', '-p')
 
 
+def stash_show_changes(r):
+    seed(r)
+    r.write('a', b'changed \n')
+    r.write('extra', b'untracked \n')
+    r.setup('stash', 'push', '-uq', '-m', 'both')
+
+
+def stash_show_status(r):
+    stash_show_changes(r)
+    for flags in [('--exit-code',), ('--quiet',), ('--check',), ('--check', '--exit-code'),
+                  ('--quiet', '--check'), ('--summary', '--exit-code'), ('--name-only', '--exit-code'),
+                  ('--stat', '--quiet'), ('--stat', '--exit-code', '--diff-filter=A'),
+                  ('--exit-code', '--diff-filter=M', '--name-status', '-z')]:
+        yield step('stash', 'show', *flags)
+
+
+def stash_show_untracked_status(r):
+    stash_show_changes(r)
+    for source in ('--include-untracked', '--only-untracked'):
+        yield step('stash', 'show', source, '--check')
+        yield step('stash', 'show', source, '--check', '--exit-code')
+        yield step('stash', 'show', source, '--quiet')
+        yield step('stash', 'show', source, '--name-status', '-z', '--exit-code')
+        yield step('stash', 'show', source, '--diff-filter=M', '--exit-code', '--stat')
+    r.write('a', b'clean\n')
+    r.setup('stash', 'push', '-q')
+    yield step('stash', 'show', '--only-untracked', '--quiet')
+    yield step('stash', 'show', '--only-untracked', '--check', '--exit-code')
+    yield step('stash', 'show', '-u', '--check', '--exit-code')
+    yield step('stash', 'show', '1', '--only-untracked', '--check', '--exit-code')
+
+
+def stash_show_empty(r):
+    seed(r)
+    r.write('new', b'untracked\n')
+    r.setup('stash', 'push', '-uq')
+    yield step('stash', 'show', '--quiet')
+    yield step('stash', 'show', '--exit-code', '--stat')
+    yield step('stash', 'show', '-u', '--exit-code', '--stat')
+    yield step('stash', 'show', '--only-untracked', '--quiet')
+    r.write('a', b'only tracked\n')
+    r.setup('stash', 'push', '-uq')
+    yield step('stash', 'show', '-u', '--exit-code', '--name-only')
+    yield step('stash', 'show', '--only-untracked', '--quiet')
+    yield step('stash', 'show', '--include-untracked', '--check')
+
+
+def stash_show_order(r):
+    stash_show_changes(r)
+    for flags in [('-s',), ('--no-patch', '--exit-code'), ('--stat', '-s'), ('-s', '--stat'),
+                  ('--check', '-s'), ('-s', '--check'), ('--no-patch', '-p'),
+                  ('--name-only', '-s'), ('-s', '--name-only'), ('--quiet', '--no-quiet'),
+                  ('--quiet', '--no-exit-code'), ('--exit-code', '--no-quiet'),
+                  ('--exit-code', '--no-exit-code', '--stat'), ('-u', '--quiet', '--no-quiet', '--exit-code')]:
+        yield step('stash', 'show', *flags)
+
+
+def stash_show_clusters(r):
+    stash_show_changes(r)
+    # A leading -u belongs to stash. A later -u is a unified diff switch.
+    for flag in ('-up', '-pu', '-uz', '-zu', '-uu', '-upz', '-puz', '-us', '-su'):
+        yield step('stash', 'show', flag)
+    yield step('stash', 'show', '--only-untracked', '-up')
+    yield step('stash', 'show', '-up', '--no-include-untracked')
+    yield step('stash', 'show', '-S', '--quiet', '--exit-code')
+    yield step('stash', 'show', '--src-prefix', '--quiet', '--name-only')
+
+
+def stash_show_usage(r):
+    seed(r)
+    yield step('-C', '.', 'stash', 'show', '-h')
+    yield step('stash', 'show', '-uh')
+    yield step('stash', 'show', '--only-untracked=value')
+    yield step('stash', 'show', '--no-include-untracked=value')
+    yield step('stash', 'show', '-q')
+    r.write('a', b'edit\n')
+    r.setup('stash', 'push', '-q')
+    yield step('stash', 'show', '-q')
+    yield step('stash', 'show', '-')
+    yield step('stash', 'show', '--no-only-untracked')
+    yield step('stash', 'show', '--include-untracked=value')
+
+
+def stash_show_widths(r):
+    stash_show_changes(r)
+    r.setup('config', 'core.abbrev', '10')
+    for flag in ('--abbrev=11', '--abbrev=bad', '--abbrev=7more', '--abbrev=4294967304',
+                 '--abbrev=-4294967288', '--no-abbrev', '--abbrev'):
+        yield step('stash', 'show', '--raw', '-u', flag)
+        yield step('stash', 'show', '-p', '--only-untracked', flag)
+    yield step('stash', 'show', '--raw', '-p', '-z', '--abbrev=11')
+    yield step('stash', 'show', '-u', '--raw', '-p', '--no-abbrev')
+    yield step('stash', 'show', '--raw', '--abbrev=8', '--abbrev')
+    yield step('stash', 'show', '--raw', '--abbrev=999')
+
+
+def reflog_numeric_widths(r):
+    listed_stashes(r)
+    for flag in ('--abbrev=bad', '--abbrev=+11tail', '--abbrev=4294967304', '--abbrev=-4294967288'):
+        yield step('stash', 'list', '-1', '--raw', '--format=%h', flag)
+        yield step('stash', 'list', '-1', '-p', '--format=%h', flag)
+        yield step('log', '-g', '-1', '-p', '--abbrev-commit', flag)
+        yield step('reflog', 'show', '-1', '--format=%gd %h', flag)
+
+
 def stash_show(r):
     seed(r)
     r.write('a', b'tracked change\n')
@@ -2466,6 +2571,14 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.stash-option-values': stash_option_values,
          'ordinary.stash-patch-options': stash_patch_options,
          'ordinary.stash-cleanup-order': stash_cleanup_order,
+         'ordinary.stash-show-status': stash_show_status,
+         'ordinary.stash-show-untracked-status': stash_show_untracked_status,
+         'ordinary.stash-show-empty': stash_show_empty,
+         'ordinary.stash-show-order': stash_show_order,
+         'ordinary.stash-show-clusters': stash_show_clusters,
+         'ordinary.stash-show-usage': stash_show_usage,
+         'ordinary.stash-show-widths': stash_show_widths,
+         'ordinary.reflog-numeric-widths': reflog_numeric_widths,
          'ordinary.stash-show': stash_show, 'ordinary.clean': interactive_clean,
          'ordinary.clone-reference': clone_reference, 'ordinary.reset-unborn': unborn,
          'ordinary.reset-pick': operation('cherry-pick', False),

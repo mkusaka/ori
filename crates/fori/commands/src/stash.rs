@@ -2,7 +2,6 @@
 //! index; the first is the original HEAD. Publish refs/stash before cleanup.
 use crate::{
     Context, ExitStatus,
-    diff_tree::LogDiff,
     effects::{index, refs},
     reset, revision,
     stage::{Snapshot, Store},
@@ -24,6 +23,7 @@ pub(crate) fn autostash_conflict() {
     );
 }
 mod exchange;
+mod show;
 mod staged;
 mod untracked;
 
@@ -234,65 +234,7 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             validate(&objects, id, &mut buf)?;
             save(ctx, &*store, id, msg)?;
         }
-        b"show" => {
-            enum Untracked {
-                None,
-                Include,
-                Only,
-            }
-            let mut untracked = if ctx.repo.config.boolean("stash.showincludeuntracked", false)? {
-                Untracked::Include
-            } else {
-                Untracked::None
-            };
-            let mut options = Vec::new();
-            let mut selector = None;
-            for arg in args {
-                match arg.as_bytes() {
-                    b"-u" | b"--include-untracked" => untracked = Untracked::Include,
-                    b"--no-include-untracked" => untracked = Untracked::None,
-                    b"--only-untracked" => untracked = Untracked::Only,
-                    value if !value.starts_with(b"-") => selector = Some(value),
-                    _ => options.push(arg.clone()),
-                }
-            }
-            let Some((id, _)) = select(ctx, &*store, selector)? else {
-                return Ok(ExitStatus::Fatal);
-            };
-            let objects = ctx.objects::<H>()?;
-            let mut buf = Vec::new();
-            let commit = validate(&objects, id, &mut buf)?;
-            if options.is_empty() {
-                if ctx.repo.config.boolean("stash.showstat", true)? {
-                    options.push(OsString::from("--stat"));
-                }
-                if ctx.repo.config.boolean("stash.showpatch", false)? {
-                    options.push(OsString::from("-p"));
-                }
-                if options.is_empty() {
-                    return Ok(ExitStatus::Success);
-                }
-            }
-            let diff = LogDiff::parse(ctx, &options)?;
-            let mut out = Vec::new();
-            let minimum = revision::minimum(&ctx.repo.config, &objects)?;
-            let mut parents = commit.parents();
-            let base = parents.next().ok_or_else(|| Error::invalid("missing stash base"))?;
-            match (untracked, parents.nth(1)) {
-                (Untracked::Only, None) => (),
-                (Untracked::Only, Some(extra)) => {
-                    diff.render(&objects, minimum, None, revision::tree(&objects, extra, &mut Vec::new())?, &mut out)?
-                }
-                (Untracked::Include, Some(extra)) => diff.render_stash(
-                    &objects,
-                    minimum,
-                    [base, commit.tree, revision::tree(&objects, extra, &mut Vec::new())?],
-                    &mut out,
-                )?,
-                _ => diff.render(&objects, minimum, Some(base), commit.tree, &mut out)?,
-            }
-            ctx.out.write_all(&out).map_err(crate::output_error)?;
-        }
+        b"show" => return show::run(ctx, &*store, args),
         b"" | b"save" | b"create" | b"push" => return create_with(ctx, &*store, op, args, None),
         _ => return Err(unexpected(op)),
     }
