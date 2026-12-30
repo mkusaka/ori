@@ -3,20 +3,23 @@ use super::{Options, config, transfer};
 use fori_core::{Error, Result};
 use fori_repo::{Config, Layout};
 
-pub(super) fn option<'a>(opts: &mut Options<'a>, arg: &'a [u8], args: &mut crate::options::Flags<'a>) -> Result<bool> {
+pub(super) fn option<'a>(
+    opts: &mut Options<'a, impl fori_core::HashKind>,
+    arg: &[u8],
+    value: impl FnOnce() -> Option<&'a [u8]>,
+) -> bool {
     match arg {
         b"--remote" => {
-            let Some(value) = args.value() else { return Ok(false) };
+            let Some(value) = value() else { return false };
             opts.tracking_remote = Some(value);
         }
-        _ if let Some(value) = arg.strip_prefix(b"--remote=") => opts.tracking_remote = Some(value),
         b"--no-remote" => opts.tracking_remote = None,
         b"--helper-status" | b"--no-helper-status" => opts.helper_status = arg == b"--helper-status",
         b"--stdin" | b"--no-stdin" => opts.stdin = arg == b"--stdin",
-        b"--stateless-rpc" => return Err(Error::unsupported("stateless send-pack")),
-        _ => return Ok(false),
+        b"--stateless-rpc" | b"--no-stateless-rpc" => opts.stateless = arg == b"--stateless-rpc",
+        _ => return false,
     }
-    Ok(true)
+    true
 }
 
 /// The name authorizes tracking via a fetch URL, never redirection to a push URL.

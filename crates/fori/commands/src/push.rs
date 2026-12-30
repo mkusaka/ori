@@ -26,6 +26,7 @@ use std::{
 
 mod certificate;
 mod children;
+mod long;
 mod plumbing;
 mod upstream;
 use certificate::Signing;
@@ -39,7 +40,7 @@ struct Receipts {
 }
 
 #[derive(Clone, Default)]
-struct Options<'a> {
+struct Options<'a, H: HashKind> {
     signed: Signing,
     set_upstream: bool,
     multiple: bool,
@@ -50,6 +51,7 @@ struct Options<'a> {
     plumbing: bool,
     tracking_remote: Option<&'a [u8]>,
     stdin: bool,
+    stateless: bool,
     helper_status: bool,
     thin: bool,
     atomic: bool,
@@ -68,9 +70,8 @@ struct Options<'a> {
     transport: crate::colour::Palette,
     errors: crate::colour::Palette,
     no_verify: bool,
-    lease_all: bool,
     includes: Option<bool>,
-    leases: Vec<&'a [u8]>,
+    leases: Leases<'a, H>,
     push_options: Option<Vec<&'a [u8]>>,
 }
 
@@ -83,6 +84,13 @@ pub(crate) fn send_pack(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
 }
 
 fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<ExitStatus> {
+    match ctx.repo.layout.format {
+        Format::Sha1 => parse::<Sha1>(ctx, args, plumbing),
+        Format::Sha256 => parse::<Sha256>(ctx, args, plumbing),
+    }
+}
+
+fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<ExitStatus> {
     let mut recurse = if plumbing { Recursion::No } else { children::configured(&ctx.repo)? };
     let mut opts = Options { plumbing, no_verify: plumbing, thin: !plumbing, ..Options::default() };
     opts.transport = send::colour(ctx, "transport")?;
@@ -98,7 +106,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     let mut verbosity = 0i32;
     use crate::options::{Argument, Flags};
     let mut args = Flags::with_dash_operand(args);
-    while let Some(item) = args.next() {
+    while let Some(item) = args.next_with_end_of_options() {
         let arg = match item {
             Argument::Operand(value) => {
                 positional.push(value.as_bytes());
@@ -106,12 +114,15 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             }
             Argument::Flag(arg) => arg,
         };
+        let Some((arg, attached)) = long::resolve(arg, plumbing)? else {
+            return crate::help::usage_error(if plumbing { b"send-pack" } else { b"push" });
+        };
+        let mut value = || attached.or_else(|| args.value());
         match arg {
             b"--repo" if !plumbing => {
-                let Some(value) = args.value() else { return Ok(ExitStatus::Usage) };
+                let Some(value) = value() else { return Ok(ExitStatus::Usage) };
                 repo = Some(value);
             }
-            _ if !plumbing && let Some(value) = arg.strip_prefix(b"--repo=") => repo = Some(value),
             b"--no-repo" if !plumbing => repo = None,
             b"--all" | b"--no-all" => opts.all = arg == b"--all",
             b"--branches" | b"--no-branches" if !plumbing => opts.all = arg == b"--branches",
@@ -120,16 +131,12 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             b"--mirror" | b"--no-mirror" => opts.mirror = arg == b"--mirror",
             b"--no-receive-pack" | b"--no-exec" if !plumbing => opts.receive = None,
             b"--receive-pack" | b"--exec" => {
-                let Some(value) = args.value() else { return Ok(ExitStatus::Usage) };
-                opts.receive = Some(OsStr::from_bytes(value));
-            }
-            _ if let Some(value) = arg.strip_prefix(b"--receive-pack=").or_else(|| arg.strip_prefix(b"--exec=")) => {
+                let Some(value) = value() else { return Ok(ExitStatus::Usage) };
                 opts.receive = Some(OsStr::from_bytes(value));
             }
             b"--atomic" | b"--no-atomic" => opts.atomic = arg == b"--atomic",
-            b"--signed" => opts.signed = Signing::Required,
+            b"--signed" => opts.signed = signing(attached)?,
             b"--no-signed" => opts.signed = Signing::Off,
-            _ if let Some(value) = arg.strip_prefix(b"--signed=") => opts.signed = signing(Some(value))?,
             b"--no-ipv4" | b"--no-ipv6" if !plumbing => {
                 eprintln!("error: unknown option `{}'", String::from_utf8_lossy(&arg[2..]));
                 return Ok(ExitStatus::Code(129));
@@ -138,11 +145,12 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             b"--no-thin" => opts.thin = false,
             b"--force" | b"f" => opts.force = true,
             b"--no-force" => opts.force = false,
-            b"--force-with-lease" => opts.lease_all = true,
-            b"--no-force-with-lease" => {
-                opts.lease_all = false;
-                opts.leases.clear();
+            b"--force-with-lease" => {
+                if !opts.leases.add(ctx, attached)? {
+                    return Ok(ExitStatus::Code(129));
+                }
             }
+            b"--no-force-with-lease" => opts.leases = Leases::default(),
             b"--force-if-includes" => opts.includes = Some(true),
             b"--no-force-if-includes" => opts.includes = Some(false),
             b"--dry-run" | b"n" => opts.dry = true,
@@ -158,21 +166,17 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             b"--no-quiet" | b"--no-verbose" => verbosity = 0,
             b"--no-verify" | b"--verify" if !plumbing => opts.no_verify = arg == b"--no-verify",
             b"--no-recurse-submodules" if !plumbing => recurse = Recursion::No,
-            b"--recurse-submodules" if !plumbing => recurse = push_recursion(args.value())?,
-            _ if !plumbing && let Some(value) = arg.strip_prefix(b"--recurse-submodules=") => {
-                recurse = push_recursion(Some(value))?;
+            b"--recurse-submodules" if !plumbing => {
+                let Some(mode) = value() else { return Ok(ExitStatus::Usage) };
+                recurse = push_recursion(Some(mode))?;
             }
             b"--no-push-option" => opts.push_options = None,
             b"--push-option" | b"o" if !plumbing || arg == b"--push-option" => {
-                let Some(value) = args.value() else { return Ok(ExitStatus::Usage) };
+                let Some(value) = value() else { return Ok(ExitStatus::Usage) };
                 opts.push_options.get_or_insert_default().push(value);
             }
-            _ if let Some(value) = arg.strip_prefix(b"--push-option=") => {
-                opts.push_options.get_or_insert_default().push(value);
-            }
-            _ if let Some(lease) = arg.strip_prefix(b"--force-with-lease=") => opts.leases.push(lease),
             _ if plumbing => {
-                if !plumbing::option(&mut opts, arg, &mut args)? {
+                if !plumbing::option(&mut opts, arg, value) {
                     return crate::help::usage_error(b"send-pack");
                 }
             }
@@ -202,6 +206,9 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
         for spec in &specs {
             validate(spec)?;
         }
+    }
+    if opts.stateless {
+        return Err(Error::unsupported("stateless send-pack"));
     }
     if opts.stdin {
         use std::io::Read;
@@ -248,12 +255,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     }
     let mut receipts = Receipts::default();
     let mut checks = Vec::new();
-    let status = match ctx.repo.layout.format {
-        Format::Sha1 => push_targets::<Sha1>(ctx, opts, requested, specs, &mut receipts, &mut Vec::new(), &mut checks),
-        Format::Sha256 => {
-            push_targets::<Sha256>(ctx, opts, requested, specs, &mut receipts, &mut Vec::new(), &mut checks)
-        }
-    };
+    let status = push_targets::<H>(ctx, opts, requested, specs, &mut receipts, &mut Vec::new(), &mut checks);
     // A later local error must not discard the receiver's porcelain rows.
     ctx.out.write_all(&receipts.output).map_err(crate::output_error)?;
     status
@@ -310,7 +312,7 @@ pub(super) fn push_dir<'a>(ctx: &'a Context<'_>) -> &'a std::path::Path {
 
 fn push_targets<'a, H: HashKind>(
     ctx: &'a Context<'_>,
-    opts: Options<'_>,
+    opts: Options<'_, H>,
     requested: Option<&'a [u8]>,
     specs: Vec<&[u8]>,
     out: &mut Receipts,
@@ -384,13 +386,13 @@ struct Check {
     nested: Vec<Check>,
 }
 
-fn push_many<'a, 'b>(
-    opts: Options<'a>,
+fn push_many<'a, 'b, H: HashKind>(
+    opts: Options<'a, H>,
     targets: impl Iterator<Item = &'b [u8]> + Clone,
     out: &mut Receipts,
     checks: &mut Vec<Check>,
     group: bool,
-    mut send: impl FnMut(&'b [u8], Options<'a>, &mut Receipts, &mut Vec<Check>) -> Result<ExitStatus>,
+    mut send: impl FnMut(&'b [u8], Options<'a, H>, &mut Receipts, &mut Vec<Check>) -> Result<ExitStatus>,
 ) -> Result<ExitStatus> {
     if opts.preview || !opts.multiple {
         for name in targets.clone() {
@@ -454,7 +456,7 @@ fn push_many<'a, 'b>(
 fn changed_url_list_stops_before_the_first_send() -> Result<()> {
     let mut receipts = Receipts::default();
     let mut checks = Vec::new();
-    let opts = Options { multiple: true, ..Options::default() };
+    let opts = Options::<Sha1> { multiple: true, ..Options::default() };
     let first = b"first".as_slice();
     push_many(
         Options { preview: true, ..opts.clone() },
@@ -549,7 +551,7 @@ fn rewritten<'a, H: HashKind>(
 
 fn push<'a, H: HashKind>(
     ctx: &'a Context<'_>,
-    mut opts: Options<'a>,
+    mut opts: Options<'a, H>,
     requested: Option<&'a [u8]>,
     specs: Vec<&'a [u8]>,
     out: &mut Receipts,
@@ -607,7 +609,7 @@ fn push<'a, H: HashKind>(
 
 fn push_url<H: HashKind>(
     ctx: &Context<'_>,
-    mut opts: Options<'_>,
+    mut opts: Options<'_, H>,
     (remote, url): (&config::Remote<'_>, &[u8]),
     selected: &fori_refs::Resolved<H>,
     mut specs: Vec<&[u8]>,
@@ -692,13 +694,6 @@ fn push_url<H: HashKind>(
     } else {
         Vec::new()
     };
-    for lease in &opts.leases {
-        let name = lease.split(|&b| b == b':').next().unwrap_or_default();
-        if RefName::new(name).is_err() {
-            eprintln!("error: '{}' is not a valid refname", String::from_utf8_lossy(name));
-            return Ok(ExitStatus::Code(129));
-        }
-    }
     let negotiate = config.boolean("push.negotiate", false)?;
     // send-pack can disable the packer's bitmap policy, not force it on.
     let push_bitmaps = config.boolean("push.usebitmaps", true)?;
@@ -711,7 +706,7 @@ fn push_url<H: HashKind>(
         send::Walk::Plain
     };
     let includes = opts.includes.unwrap_or(defaults.includes);
-    let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
+    let leases = &opts.leases;
     let diagnostics = transfer::diagnostics::style(config);
     let advice = send::colour(ctx, "advice")?;
     if opts.verbosity > 0 && !opts.preview && !opts.plumbing {
@@ -1462,7 +1457,7 @@ fn pretty(name: &[u8]) -> &[u8] {
         .unwrap_or(name)
 }
 
-fn failed_push(opts: &Options<'_>, url: &[u8]) {
+fn failed_push(opts: &Options<'_, impl HashKind>, url: &[u8]) {
     let colour = String::from_utf8_lossy(opts.errors.slot("error", b"\x1b[31m"));
     let reset = String::from_utf8_lossy(opts.errors.reset());
     eprint!("{colour}error: failed to push some refs to '{}'\n{reset}", String::from_utf8_lossy(url));
@@ -1473,7 +1468,7 @@ fn report<H: HashKind>(
     store: &ObjectStore<H>,
     url: &[u8],
     rows: &[Row<'_, H>],
-    opts: &Options<'_>,
+    opts: &Options<'_, H>,
     out: &mut Vec<u8>,
     exit_failed: bool,
 ) -> Result<ExitStatus> {

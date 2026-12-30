@@ -95,7 +95,7 @@ pub(super) fn branches<'a, H: HashKind>(
 
 pub(super) fn install(
     ctx: &Context<'_>,
-    opts: &Options<'_>,
+    opts: &Options<'_, impl HashKind>,
     remote: &[u8],
     branches: &[(&[u8], &[u8])],
     rebase: bool,

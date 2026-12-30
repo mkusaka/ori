@@ -5156,6 +5156,127 @@ def push_tag_receiver(r):
     assert r.setup('-C', '../peer', 'tag', '--list') == b'copied\nv1\n'
 
 
+def push_lease_reset_invalid(r, plumbing):
+    upstream_peer(r)
+    r.write('receiver', b'#!/bin/sh\ntouch contacted\nexit 7\n').chmod(0o755)
+    cmd = ('send-pack', '--remote=origin') if plumbing else ('push', '--porcelain')
+    dest = '../peer' if plumbing else 'origin'
+    for bad in ('bad..ref', 'topic:missing', '', 'topic:HEAD^'):
+        yield step(*cmd, '--exec=./receiver', '--force-with-lease='+bad,
+                   '--no-force-with-lease', dest, 'main:topic')
+        assert not (r.root / 'contacted').exists()
+    yield step(*cmd, '--exec=./receiver', '--force-with-lease=topic:',
+               '--force-with-lease=topic:missing', '--force', dest, 'main:topic')
+    assert not (r.root / 'contacted').exists()
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes')
+
+
+def push_lease_urls(r):
+    upstream_peer(r)
+    r.setup('branch', 'expect')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    previous = r.setup('rev-parse', 'HEAD')
+    r.setup('push', '-q', 'origin', 'main:topic')
+    r.setup('commit', '--allow-empty', '-qm', 'third')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../other')
+    r.setup('push', '-q', '../other', 'expect:topic')
+    for url in ('../other', '../peer'):
+        r.setup('config', '--add', 'remote.origin.pushurl', url)
+    # Moving the named expectation during the first send cannot authorize the second.
+    r.write('.git/hooks/pre-push', b'''#!/bin/sh
+cat >>seen
+if test "$2" = ../other; then git update-ref refs/heads/expect HEAD^; fi
+''').chmod(0o755)
+    yield step('push', '--porcelain', '--force-with-lease=topic:expect', 'origin', 'main:topic')
+    assert r.setup('rev-parse', 'expect') == previous
+    assert r.setup('-C', '../peer', 'rev-parse', 'topic') == previous
+    assert r.setup('-C', '../other', 'rev-parse', 'topic') == r.setup('rev-parse', 'HEAD')
+    assert len((r.root / 'seen').read_bytes().splitlines()) == 1
+
+
+def push_lease_order(r):
+    upstream_peer(r)
+    yield step('push', '--po', '--force-w=topic:HEAD', '--force-w=topic:', 'origin', 'main:topic')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    yield step('push', '--po', '--force-w=topic:', '--force-w=topic:HEAD', 'origin', 'main:topic')
+    assert r.setup('rev-parse', 'origin/topic') == r.setup('rev-parse', 'HEAD')
+    yield step('push', '--po', '--force-with-lease=next:HEAD', '--no-force-w',
+               '--force-w', 'origin', 'main:next')
+    assert r.setup('rev-parse', 'origin/next') == r.setup('rev-parse', 'HEAD')
+
+
+def push_long_values(r):
+    upstream_peer(r)
+    r.setup('-C', '../peer', 'config', 'receive.advertisePushOptions', 'true')
+    r.write('../peer/hooks/pre-receive', b'''#!/bin/sh
+cat >/dev/null
+echo "$GIT_PUSH_OPTION_COUNT:$GIT_PUSH_OPTION_0:$GIT_PUSH_OPTION_1" >>options
+''').chmod(0o755)
+    yield step('push', '--po', '--pu=left=right', 'origin', '--pu', '--dr', 'main:topic')
+    yield step('push', '--po', '--pu=x', '--no-pu', '-o--end-of-options',
+               'origin', '--pu=--no-veri', 'main:other')
+    assert (r.base / 'peer/options').read_bytes() == (
+        b'2:left=right:--dr\n2:--end-of-options:--no-veri\n')
+
+
+def push_long_verify(r):
+    upstream_peer(r)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >>seen\nexit 1\n').chmod(0o755)
+    for verify in ('--veri', '--no-no-veri', '--no-no-verify'):
+        yield step('push', '--po', '--no-verify', verify, 'origin', 'main:blocked')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    assert len((r.root / 'seen').read_bytes().splitlines()) == 3
+    yield step('push', '--po', '--no-veri', 'origin', 'main:topic')
+    assert r.setup('rev-parse', 'origin/topic') == r.setup('rev-parse', 'HEAD')
+
+
+def push_long_ambiguous(r, plumbing):
+    upstream_peer(r)
+    r.write('receiver', b'#!/bin/sh\ntouch contacted\nexit 7\n').chmod(0o755)
+    if plumbing:
+        command, dest = 'send-pack', '../peer'
+        flags = ('--st', '--no-st', '--re=origin', '--no-re', '--f', '--he=yes')
+    else:
+        command, dest = 'push', 'origin'
+        flags = ('--rec=no', '--s', '--ver', '--no-v', '--no-n', '--no-d', '--po=1', '--no-pu=x')
+    for flag in flags:
+        yield step(command, '--exec=./receiver', dest, flag, 'main:topic')
+        assert not (r.root / 'contacted').exists()
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+
+
+def push_long_strict(r):
+    upstream_peer(r)
+    r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = 'true'
+    for flag in ('--po', '--fo', '--no-ver', '--pu=value'):
+        yield step('push', flag, 'origin', 'main:blocked')
+    yield step('send-pack', '--hel', '../peer', 'main:blocked')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    yield step('push', '--force', '--porcelain', 'origin', 'main:ok')
+    assert r.setup('rev-parse', 'origin/ok') == r.setup('rev-parse', 'HEAD')
+
+
+def push_long_literal(r):
+    upstream_peer(r)
+    r.setup('update-ref', 'refs/heads/--dry', 'HEAD')
+    yield step('push', '--po', '--dr', 'origin', '--no-dr', '--end-of-options', '--dry')
+    assert r.setup('-C', '../peer', 'rev-parse', 'refs/heads/--dry') == r.setup('rev-parse', 'HEAD')
+    yield step('send-pack', '--hel', '../peer', '--end-of-options', '--dry:refs/heads/next')
+    assert r.setup('-C', '../peer', 'rev-parse', 'next') == r.setup('rev-parse', 'HEAD')
+
+
+def send_long_remote(r):
+    upstream_peer(r)
+    yield step('send-pack', '--rem=origin', '--hel', '--std', '../peer', data=b'main:topic\n')
+    assert r.setup('rev-parse', 'origin/topic') == r.setup('rev-parse', 'HEAD')
+    yield step('send-pack', '--rem', 'origin', '--no-rem', '--hel', '--stateless-rpc',
+               '--no-stat', '--std', '--no-std', '../peer', 'main:extra', data=b'main:unused\n')
+    assert r.setup('-C', '../peer', 'rev-parse', 'extra') == r.setup('rev-parse', 'HEAD')
+    assert not r.setup('for-each-ref', 'refs/remotes/origin/extra')
+    assert not r.setup('-C', '../peer', 'for-each-ref', 'refs/heads/unused')
+
+
 def push_short_flags(r):
     upstream_peer(r)
     yield step('push', '--porcelain', 'origin', '-qun', 'main:preview')
@@ -7296,6 +7417,17 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.tag-patterns': push_tag_patterns,
          'push.tag-receiver': push_tag_receiver,
          'push.short-flags': push_short_flags,
+         'push.lease-reset-invalid': lambda r: push_lease_reset_invalid(r, False),
+         'push.lease-reset-send': lambda r: push_lease_reset_invalid(r, True),
+         'push.lease-urls': push_lease_urls,
+         'push.lease-order': push_lease_order,
+         'push.long-values': push_long_values,
+         'push.long-verify': push_long_verify,
+         'push.long-ambiguous': lambda r: push_long_ambiguous(r, False),
+         'push.long-send-ambiguous': lambda r: push_long_ambiguous(r, True),
+         'push.long-strict': push_long_strict,
+         'push.long-literal': push_long_literal,
+         'push.long-send': send_long_remote,
          'push.cluster-value': push_cluster_value,
          'push.dash-operand': push_dash_operand,
          'push.send-short-flags': send_short_flags,

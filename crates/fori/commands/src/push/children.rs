@@ -158,7 +158,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
         ctx: &Context<'_>,
         objects: &ObjectStore<H>,
         ids: &[Id<H>],
-        opts: &Options<'_>,
+        opts: &Options<'_, H>,
         name: &'a [u8],
         specs: Vec<&'a [u8]>,
         options: &[&'a [u8]],

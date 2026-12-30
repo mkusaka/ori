@@ -39,6 +39,16 @@ impl<'a> Flags<'a> {
         }
     }
 
+    pub(super) fn next_with_end_of_options(&mut self) -> Option<Argument<'a>> {
+        match self.next()? {
+            Argument::Flag(b"--end-of-options") => {
+                self.literal = true;
+                self.next()
+            }
+            arg => Some(arg),
+        }
+    }
+
     pub(super) fn next(&mut self) -> Option<Argument<'a>> {
         loop {
             if let Some((flag, tail)) = self.cluster.split_at_checked(1) {

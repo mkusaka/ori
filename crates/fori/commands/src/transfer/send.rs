@@ -475,34 +475,48 @@ impl Decision {
     }
 }
 
+#[derive(Clone)]
 enum Lease<H: HashKind> {
     Tracking,
     Exact(Id<H>),
 }
 
+#[derive(Clone, Default)]
 pub(crate) struct Leases<'a, H: HashKind> {
     all: bool,
     named: Vec<(&'a [u8], Lease<H>)>,
 }
 
 impl<'a, H: HashKind> Leases<'a, H> {
-    pub(crate) fn parse(ctx: &Context<'_>, all: bool, args: &[&'a [u8]]) -> Result<Self> {
-        let mut named = Vec::new();
-        for raw in args {
-            let mut fields = raw.splitn(2, |b| *b == b':');
-            let name = fields.next().ok_or_else(|| Error::invalid("missing lease reference"))?;
-            RefName::new(name)?;
-            let expected = match fields.next() {
-                None => Lease::Tracking,
-                Some(b"") => Lease::Exact(Id::null()),
-                Some(value) => Lease::Exact(match Id::from_hex(value) {
-                    Some(id) => id,
-                    None => revision::resolve(ctx, value)?.id,
-                }),
-            };
-            named.push((name, expected));
+    // Resolve explicit expectations once, before any receiver or hook can move a local ref.
+    pub(crate) fn add(&mut self, ctx: &Context<'_>, arg: Option<&'a [u8]>) -> Result<bool> {
+        let Some(raw) = arg else {
+            self.all = true;
+            return Ok(true);
+        };
+        let mut fields = raw.splitn(2, |b| *b == b':');
+        let name = fields.next().unwrap_or_default();
+        if RefName::new(name).is_err() {
+            eprintln!("error: '{}' is not a valid refname", String::from_utf8_lossy(name));
+            return Ok(false);
         }
-        Ok(Self { all, named })
+        let expected = match fields.next() {
+            None => Lease::Tracking,
+            Some(b"") => Lease::Exact(Id::null()),
+            Some(value) => Lease::Exact(match Id::from_hex(value) {
+                Some(id) => id,
+                None => match revision::resolve(ctx, value) {
+                    Ok(rev) => rev.id,
+                    Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_)) => {
+                        eprintln!("error: cannot parse expected object name '{}'", String::from_utf8_lossy(value));
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                },
+            }),
+        };
+        self.named.push((name, expected));
+        Ok(true)
     }
 
     pub(crate) fn uses_tracking(&self) -> bool {
