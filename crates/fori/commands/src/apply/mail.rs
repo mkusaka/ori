@@ -227,34 +227,43 @@ pub(crate) struct MailPatch<'a> {
     fallback: Option<Options>,
     patches: Result<Vec<parse::Patch<'a>>>,
 }
+#[derive(Default)]
+pub(crate) struct MailSeries {
+    pub after_skip: bool,
+    pub dirty: bool,
+    pub attributes: HashSet<Vec<u8>>,
+}
+
 impl<'a> MailPatch<'a> {
     pub(crate) fn check<H: HashKind>(ctx: &Context<'_>, raw: &'a [u8]) -> Result<Self> {
-        Self::prepare::<H>(ctx, raw, false, None, &[], false, false)
+        Self::prepare::<H>(ctx, raw, false, None, &[], false)
     }
     pub(crate) fn for_am<H: HashKind>(
         ctx: &Context<'_>,
         raw: &'a [u8],
         three: bool,
         args: &[OsString],
-        after_skip: bool,
         first: bool,
-        attributes: &mut HashSet<Vec<u8>>,
+        series: &mut MailSeries,
     ) -> Result<Self> {
-        Self::prepare::<H>(ctx, raw, three, Some(attributes), args, after_skip, first)
+        Self::prepare::<H>(ctx, raw, three, Some(series), args, first)
     }
     fn prepare<H: HashKind>(
         ctx: &Context<'_>,
         raw: &'a [u8],
         three: bool,
-        mut attributes: Option<&mut HashSet<Vec<u8>>>,
+        series: Option<&mut MailSeries>,
         args: &[OsString],
-        after_skip: bool,
         first: bool,
     ) -> Result<Self> {
-        let resumable = attributes.is_some();
+        let resumable = series.is_some();
+        let after_skip = series.as_ref().is_some_and(|s| s.after_skip);
+        let dirty = series.as_ref().is_some_and(|s| s.dirty);
+        let mut attributes = series.map(|s| &mut s.attributes);
         let (mut opts, _) = options(&ctx.repo.config, args)?;
         opts.target = Target::Both;
         opts.am = resumable;
+        opts.refresh_failed_mail = resumable && !three;
         let mut fallback = if three {
             opts.quiet = true;
             let mut fallback = args.to_vec();
@@ -381,19 +390,24 @@ impl<'a> MailPatch<'a> {
                     }
                     changed.insert(dir.to_ascii_lowercase());
                 }
-                if let Some(entry) = entry
-                    && (entry.flags.intent_to_add
-                        || entry.flags.skip_worktree
-                            && (!resumable
-                                || three
-                                || opts.reject
-                                || patch.copy
-                                || patch.gitlink()
-                                || !ctx.repo.config.boolean("core.sparsecheckout", false)?
-                                || super::files::stat(ctx.root()?, name)?.is_some())
-                        || !matches!(entry.mode, 0o100644 | 0o100755 | 0o160000))
-                {
-                    return Err(Error::unsupported("am index entry"));
+                if let Some(entry) = entry {
+                    // A dirty start saves the series for abort, but never applies it.
+                    if entry.flags.intent_to_add && !dirty || !matches!(entry.mode, 0o100644 | 0o100755 | 0o160000) {
+                        return Err(Error::unsupported("am index entry"));
+                    }
+                    if entry.flags.skip_worktree {
+                        if !resumable
+                            || three
+                            || opts.reject
+                            || patch.copy
+                            || patch.gitlink()
+                            || !ctx.repo.config.boolean("core.sparsecheckout", false)?
+                        {
+                            return Err(Error::unsupported("am index entry"));
+                        }
+                        // Check the file type now; execution still verifies mode and canonical bytes.
+                        super::files::stat(ctx.root()?, name)?;
+                    }
                 }
             }
         }

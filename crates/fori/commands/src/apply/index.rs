@@ -208,10 +208,12 @@ impl Source {
             }
             if source.identity.is_some() {
                 // A present excluded file must not be replaced using the indexed blob.
-                if opts.am || opts.reject || opts.multiple {
+                if opts.reject || opts.multiple {
                     return Err(Error::unsupported("materialized sparse patch preimage"));
                 }
-                return Ok(Preimage::Mismatch);
+                if !opts.am || ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)? {
+                    return Ok(Preimage::Mismatch);
+                }
             }
         }
         if source.identity.is_none() {
@@ -444,6 +446,87 @@ fn sparse_recovery_separates_absent_paths() {
     assert_eq!(recovery(std::slice::from_ref(&removed), false, true), rm);
     assert_eq!(recovery(std::slice::from_ref(&added), false, true), add);
     assert_eq!(recovery(&[added, removed], true, true), format!("{rm} && {add} && git am --continue"));
+}
+
+// Git refreshes the index before trying the first letter. Reveal tracked files
+// even if a later hunk fails, without staging the worktree's content.
+pub(crate) fn refresh_sparse_mail<H: HashKind>(
+    ctx: &Context<'_>,
+    base: Snapshot<H>,
+    store: &ObjectStore<H>,
+) -> Result<bool> {
+    if !ctx.repo.config.boolean("core.sparsecheckout", false)?
+        || ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?
+    {
+        return Ok(false);
+    }
+    // Without a write there is no lock-time check after the worktree scan.
+    let unchanged = |snapshot: &Snapshot<H>| {
+        if snapshot.unchanged(&ctx.repo.layout.index_file) {
+            Ok(false)
+        } else {
+            Err(Error::invalid("index changed while refreshing am"))
+        }
+    };
+    let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
+    let mut stat = work.candidates(true);
+    let mut present = false;
+    for slot in base.index.slots() {
+        let entry = base.index.entry(slot)?;
+        if entry.flags.skip_worktree
+            && stat(fori_core::RepoPath::new(entry.path.strip_suffix(b"/").unwrap_or(entry.path))?)?.is_some()
+        {
+            present = true;
+            break;
+        }
+    }
+    if !present {
+        return unchanged(&base);
+    }
+    drop(stat);
+    let rules = base.sparse_rules(ctx, true)?;
+    let (base, _) = crate::sparse_checkout::expand_snapshot(ctx, base)?;
+    let mut updates = Updates::for_image(&base);
+    let mut cleaner = fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(drop))?;
+    let policy = working::policy(ctx)?;
+    let mut data = Vec::new();
+    let mut stat = work.candidates(true);
+    for slot in base.index.slots() {
+        let entry = base.index.entry(slot)?;
+        if !entry.flags.skip_worktree || !matches!(entry.mode, 0o100644 | 0o100755) {
+            continue;
+        }
+        let Some(file) = stat(fori_core::RepoPath::new(entry.path)?)? else { continue };
+        if file.mode & 0o170000 != 0o100000 {
+            continue;
+        }
+        let mut metadata = entry.stat;
+        if working::mode(&file, Some(entry.mode), policy)? == entry.mode
+            && matches!(cleaner.attributes(entry.path, false)?.get(b"filter"), fori_repo::Attribute::Unspecified)
+        {
+            let read = cleaner.read(entry.path, &file, &mut data)?;
+            if hash_object::<H>(ObjectKind::Blob, &data)? == entry.id {
+                metadata = read.stat.stat;
+            }
+        }
+        let flags = fori_index::Flags { skip_worktree: false, ..entry.flags };
+        updates.push(entry.path, Action::Stage(0, entry.id, entry.mode, metadata, flags));
+        updates.updated_skipworktree = true;
+    }
+    if updates.is_empty() {
+        return unchanged(&base);
+    }
+    working::preflight_racy(&base, &mut cleaner)?;
+    drop(cleaner);
+    drop(stat);
+    let mut checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+    if let Some(rules) = rules {
+        checked.recollapse(ctx, &rules)?;
+    } else {
+        checked.tree(ctx, store)?;
+    }
+    checked.publish(ctx)?;
+    Ok(true)
 }
 
 pub(super) fn publish_sparse<H: HashKind>(

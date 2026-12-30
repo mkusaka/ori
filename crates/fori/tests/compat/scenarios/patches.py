@@ -231,6 +231,145 @@ def am_stat_preimage(r):
     assert r.setup('show', 'HEAD:p') == b'next\n'
 
 
+def am_racy_failure(r):
+    r.setup('config', 'core.trustctime', 'false')
+    r.setup('config', 'core.checkstat', 'minimal')
+    path = r.write('p', b'base\n')
+    r.setup('add', 'p')
+    r.setup('commit', '-qm', 'base')
+    path.write_bytes(b'next\n')
+    r.setup('commit', '-qam', 'incoming')
+    mail = r.setup('format-patch', '-1', '--stdout')
+    r.setup('reset', '-q', '--hard', 'HEAD^')
+    # Make the changed bytes stat-identical and the entry newer than the index.
+    stamp = path.stat().st_mtime_ns
+    path.write_bytes(b'user\n')
+    os.utime(path, ns=(stamp, stamp))
+    os.utime(r.root / '.git/index', (1700000000,) * 2)
+    yield step('am', data=mail)
+    assert path.read_bytes() == b'user\n' and r.setup('show', ':p') == b'base\n'
+    assert b'size: 0\t' in r.setup('ls-files', '--debug', 'p')
+    yield step('am', '--quit')
+
+
+def am_intent_start(r):
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    r.write('new', b'incoming\n')
+    r.setup('add', 'new')
+    r.setup('commit', '-qm', 'incoming')
+    mail = r.setup('format-patch', '-1', '--stdout')
+    r.setup('reset', '-q', '--hard', 'HEAD^')
+    r.write('new', b'uncommitted\n')
+    r.setup('add', '-N', 'new')
+    before = r.setup('ls-files', '--stage')
+    yield step('am', data=mail)
+    assert (r.root / '.git/rebase-apply/dirtyindex').read_bytes() == b't\n'
+    yield step('am', '--abort')
+    assert r.setup('ls-files', '--stage') == before
+    assert (r.root / 'new').read_bytes() == b'uncommitted\n'
+
+
+def am_sparse_visible(r):
+    sparse_patch_base(r)
+    r.setup('mv', 'out/b', 'in/moved')
+    mail = sparse_patch_input(r, mail=True)
+    r.write('out/b', b'out/b\n')
+    yield step('am', data=mail)
+    assert not (r.root / 'out/b').exists()
+    assert r.setup('show', 'HEAD:in/moved') == b'out/b\n'
+    yield step('ls-files', '-st', '--sparse')
+
+
+def am_sparse_dirty(r):
+    sparse_patch_base(r)
+    r.write('out/b', b'incoming\n')
+    mail = sparse_patch_input(r, mail=True)
+    r.write('out/b', b'local\n')
+    yield step('am', data=mail)
+    assert (r.root / 'out/b').read_bytes() == b'local\n'
+    assert r.setup('show', ':out/b') == b'out/b\n'
+    yield step('am', '--show-current-patch=diff')
+    yield step('am', '--quit')
+    assert (r.root / 'out/b').read_bytes() == b'local\n'
+
+
+def am_sparse_abort(r):
+    sparse_patch_base(r)
+    r.setup('rm', '-q', 'out/b')
+    mail = sparse_patch_input(r, mail=True)
+    head = r.setup('rev-parse', 'HEAD')
+    r.write('out/b', b'unsaved\n')
+    yield step('am', data=mail)
+    assert (r.root / '.git/rebase-apply/next').read_bytes() == b'1\n'
+    yield step('am', '--abort')
+    assert not (r.root / '.git/rebase-apply').exists()
+    assert r.setup('rev-parse', 'HEAD') == head
+    assert r.setup('show', ':out/b') == b'out/b\n'
+    assert (r.root / 'out/b').read_bytes() == b'unsaved\n'
+
+
+def am_sparse_full_index(r):
+    sparse_patch_base(r)
+    r.write('out/b', b'after\n')
+    mail = sparse_patch_input(r, mail=True)
+    r.setup('sparse-checkout', 'reapply', '--no-sparse-index')
+    r.write('out/b', b'local\n')
+    yield step('am', data=mail)
+    assert r.setup('show', ':out/b') == b'out/b\n'
+    assert (r.root / 'out/b').read_bytes() == b'local\n'
+    yield step('am', '--quit')
+
+
+def am_sparse_mode(r):
+    sparse_patch_base(r)
+    r.setup('rm', '-q', 'out/b')
+    mail = sparse_patch_input(r, mail=True)
+    path = r.write('out/b', b'out/b\n')
+    path.chmod(0o755)
+    yield step('am', data=mail)
+    assert path.stat().st_mode & 0o100 and path.read_bytes() == b'out/b\n'
+    path.chmod(0o644)
+    yield step('am', '--retry')
+    assert not path.exists() and not r.setup('ls-files', 'out/b')
+
+
+def am_sparse_expected(r):
+    sparse_patch_base(r)
+    r.write('out/b', b'incoming\n')
+    mail = sparse_patch_input(r, mail=True)
+    r.setup('config', 'sparse.expectFilesOutsideOfPatterns', 'true')
+    r.write('out/b', b'out/b\n')
+    yield step('am', data=mail)
+    assert (r.root / 'out/b').read_bytes() == b'out/b\n'
+    assert b'S out/\n' in r.setup('ls-files', '-t', '--sparse')
+    yield step('am', '--quit')
+
+
+def am_sparse_siblings(r):
+    sparse_patch_base(r)
+    r.write('out/n', b'incoming\n')
+    mail = sparse_patch_input(r, mail=True)
+    r.write('out/b', b'out/b\n')
+    r.write('other/e', b'local\n')
+    yield step('am', data=mail)
+    assert r.setup('show', 'HEAD:other/e') == b'other/e\n'
+    assert (r.root / 'other/e').read_bytes() == b'local\n'
+    yield step('ls-files', '-st', '--sparse')
+
+
+def am_sparse_advice(r):
+    sparse_patch_base(r)
+    for name in ('in/added', 'new/path'):
+        r.write(name, b'new\n')
+        r.setup('add', name)
+        r.setup('commit', '-qm', name)
+    mail = r.setup('format-patch', '-2', '--stdout')
+    r.setup('reset', '-q', '--hard', 'HEAD~2')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    yield step('am', data=mail)
+    assert r.setup('show', 'HEAD:new/path') == b'new\n'
+
+
 def am_sparse_occupied(r):
     sparse_patch_base(r)
     r.write('out/n', b'incoming\n')
@@ -2199,6 +2338,16 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.apply-rename-reject': apply_rename_reject,
          'patches.apply-sparse-obstruction': apply_sparse_obstruction,
          'patches.am-stat-preimage': am_stat_preimage,
+         'patches.am-racy-failure': am_racy_failure,
+         'patches.am-intent-start': am_intent_start,
+         'patches.am-sparse-visible': am_sparse_visible,
+         'patches.am-sparse-dirty': am_sparse_dirty,
+         'patches.am-sparse-mode': am_sparse_mode,
+         'patches.am-sparse-abort': am_sparse_abort,
+         'patches.am-sparse-full-index': am_sparse_full_index,
+         'patches.am-sparse-expected': am_sparse_expected,
+         'patches.am-sparse-siblings': am_sparse_siblings,
+         'patches.am-sparse-advice': am_sparse_advice,
          'patches.am-sparse-occupied': am_sparse_occupied,
          'patches.apply-missing': apply_missing, 'patches.apply-multiple': apply_multiple,
          'patches.apply-series': apply_series, 'patches.column': columns,

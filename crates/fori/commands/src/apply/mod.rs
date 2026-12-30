@@ -4,10 +4,10 @@ mod files;
 mod hunk;
 mod image;
 mod index;
-pub(crate) use index::SparseTrees;
+pub(crate) use index::{SparseTrees, refresh_sparse_mail};
 mod mail;
 mod obstructions;
-pub(crate) use mail::{MailPatch, MailResult, replay, validate_mail_options};
+pub(crate) use mail::{MailPatch, MailResult, MailSeries, replay, validate_mail_options};
 
 // Compare patch contents independently of blob IDs and line numbers.
 pub(crate) fn range_body(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
@@ -118,6 +118,7 @@ struct Options {
     target: Target,
     three: bool,
     am: bool,
+    refresh_failed_mail: bool,
     mail_subject: Option<Vec<u8>>,
     favor: Favor,
     driver: Driver,
@@ -877,6 +878,19 @@ fn sparse_plan<H: HashKind>(
             }
         }
     }
+    // Removing a revealed leaf can leave only skipped siblings. Rebuild their
+    // directory even though the old name no longer crosses a collapsed row.
+    if !expand
+        && options.am
+        && !options.three
+        && !options.reject
+        && patches.iter().all(|p| !p.copy && !p.gitlink() && p.before != Some(0o120000) && p.after != Some(0o120000))
+        && patches.iter().any(|p| p.old.is_some() && p.old != p.new)
+        && let Some(rules) = index.sparse_rules(ctx, true)?
+        && patches.iter().any(|p| p.old != p.new && p.old.as_ref().is_some_and(|old| !rules.includes(old)))
+    {
+        return Ok(Some(rules));
+    }
     let sparse = index.sparse_rules(ctx, expand)?;
     if sparse.is_some()
         && (options.three
@@ -1024,7 +1038,7 @@ fn execute<H: HashKind>(
             return Err(Error::unsupported("partial application in a sparse directory"));
         }
         // The lookup expanded the index even for --check or a failed hunk.
-        if ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+        if !options.am && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
             crate::sparse_checkout::expansion_advice(ctx);
         }
         return plan
@@ -1032,7 +1046,7 @@ fn execute<H: HashKind>(
     }
     // Lock failure takes precedence over a dirty preimage, but no lock
     // may be created until every unsupported case has been ruled out.
-    let locked = if (target != Target::Worktree || options.intent) && (!options.check || options.apply) {
+    let mut locked = if (target != Target::Worktree || options.intent) && (!options.check || options.apply) {
         Some(index::lock(ctx, index, &plan.changes, &options)?)
     } else {
         None
@@ -1062,6 +1076,21 @@ fn execute<H: HashKind>(
             }
             Ok(())
         });
+    }
+    // am refreshes before trying a letter. Successful publication already checks
+    // racy entries; on failure publish only their invalidated stats, never the patch.
+    if options.refresh_failed_mail
+        && plan.failed
+        && !options.reject
+        && plan.missing.is_empty()
+        && !ctx.repo.config.entries().any(|(_, key, _)| key.starts_with(b"filter."))
+        && let Some(held) = locked.take_if(|held| {
+            let image = &held.base().index;
+            !image.racy().is_empty() && image.extension(b"sdir").is_none()
+        })
+    {
+        let updates = crate::working::Updates::for_image(held.base());
+        held.check(ctx, updates)?.publish(ctx)?;
     }
     plan.finish(root, &options, |changes| {
         index::publish(ctx, locked, &store, &options, changes, patches)?;
