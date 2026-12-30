@@ -2,6 +2,12 @@
 
 Start at the repository root on macOS or Linux. Read [HANDOFF.md](HANDOFF.md) before testing. Use disposable repositories: [the latest repairs](STATUS.md#open-safety-problems) are not confirmed on Linux yet.
 
+## Check Shift-JIS before sharing a worktree
+
+From the repository root, run `python3 -B compat/upstream/mac_iconv.py "$FORI_GIT"` and repeat with `"$FORI"` in place of `"$FORI_GIT"`. Use the paths to the two executables you intend to use. The probe makes a temporary SHA-1 repository, writes the attributed byte pair `81 5c` through `hash-object` and reads the stored blob. It expects UTF-8 `e28095` (U+2015), the mapping used by fori. A result of `e28094` (U+2014) means that Git and fori would stage different contents. Use one writer for those paths. Passing this one probe does not establish agreement for all input.
+
+## Check the build and saved results
+
 Before running the mixed I/O tests, check both binaries in one invocation from `crates/fori`: `cargo check --locked -p fori -p fori-net --bins --features fori-net/plain-http`. Separate builds missed a type error in `prune` that appeared only with the combined dependency graph. This checks types, not the Linux release link or the runtime interception of writes.
 
 For a [cached branch check](tests/compat/README.md#verify-a-saved-branch-check), run `python3 -B crates/fori/tests/compat/check_results.py RUN_ID ubuntu-24.04-arm sha1-files --head FULL_SHA` from the tested revision. Use `self` instead of the platform for Git self-comparisons. For a comparison with the five diff usage scenarios and raw diagnostic receipts, add `--require-diff-usage` to check all 82 paired commands, including 58 exit-129 diagnostics. Omit the format and comparison flags to verify the overlap job and its archive together. A successful review covers only that job.

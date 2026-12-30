@@ -107,9 +107,11 @@ def harness_controls(git):
         (install/'bin/git').symlink_to(git)
         env = dict(os.environ, HOME=td, RUNNER_TEMP=td, GIT_EXEC_PATH=str(install/'libexec/git-core'))
 
-        def verify():
-            return subprocess.run(['bash', 'crates/fori/ci/upstream.sh', '--verify'],
-                                  cwd=Path(__file__).resolve().parents[4], env=env, capture_output=True)
+        root = Path(__file__).resolve().parents[4]
+
+        def verify(cwd=root):
+            return subprocess.run(['bash', root/'crates/fori/ci/upstream.sh', '--verify'],
+                                  cwd=cwd, env=env, capture_output=True)
 
         assert b'helper directory' in verify().stderr
         helpers = install/'libexec/git-core'
@@ -121,17 +123,16 @@ def harness_controls(git):
         template.parent.mkdir(parents=True)
         template.touch()
         assert verify().returncode == 0
-        # Bash 3.2 can continue past a false [[ ... ]] under set -e.
-        client = install/'bin/git'
-        client.unlink()
-        client.write_text('#!/bin/sh\nif test "$1" = version; then echo "git version $WRONG_VERSION"; '
-                          'else echo "$GIT_EXEC_PATH"; fi\n')
-        client.chmod(0o755)
+        # A script is rejected by the Mach-O guard before its version can be checked.
+        upstream = Path(td)/'compat/upstream'
+        upstream.mkdir(parents=True)
+        (upstream/'mac_libraries.py').symlink_to(root/'compat/upstream/mac_libraries.py')
         version = subprocess.check_output([git, 'version'], text=True).strip().split()[-1]
-        for wrong in ('0.0.0', version + '1'):
-            env['WRONG_VERSION'] = wrong
-            rejected = verify()
-            assert rejected.returncode != 0 and b'Expected Git' in rejected.stderr
+        for wrong in ('0.0.0', version + '1', version[:-1]):
+            (upstream/'BASE').write_text('tag=' + shlex.quote('v' + wrong) + '\n')
+            rejected = verify(td)
+            expected = f'Expected Git {wrong}, got git version {version}'.encode()
+            assert rejected.returncode != 0 and expected in rejected.stderr, rejected.stderr
 
     unlink = ('unlink', 1, 'object')
     rmdir = ('rmdir', 1, 'fanout')

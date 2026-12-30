@@ -32,6 +32,7 @@ then
 	# NO_GETTEXT also disables Git's HTTP language fallback. Keep it with static libintl.
 	pcre=$(brew --prefix pcre2)
 	intl=$(brew --prefix gettext)
+	iconv=$(brew --prefix libiconv)
 	mkdir -p "$dst/portable-libs"
 	cp "$pcre/lib/libpcre2-8.a" "$intl/lib/libintl.a" "$dst/portable-libs/"
 	cat >>"$dst/config.mak" <<EOF
@@ -39,7 +40,10 @@ NO_HOMEBREW = YesPlease
 MSGFMT = $intl/bin/msgfmt
 CURL_CONFIG = /usr/bin/curl-config
 CURL_LDFLAGS = -lcurl
-CFLAGS += -I$pcre/include -I$intl/include
+# Use Git's GNU Shift-JIS mapping, but leave -liconv for libintl's system symbols.
+HAS_GOOD_LIBICONV = YesPlease
+CFLAGS += -I$iconv/include -I$pcre/include -I$intl/include
+EXTLIBS += $iconv/lib/libiconv.a
 LDFLAGS += -L$dst/portable-libs -framework CoreFoundation
 EOF
 fi
@@ -51,5 +55,6 @@ make -C "$dst/t" -j"$jobs" unit-tests 2>/dev/null || :
 if test "$(uname -s)" = Darwin
 then
 	python3 -B "$here/mac_libraries.py" "$dst/git"
+	python3 -B "$here/mac_iconv.py" "$dst/git"
 fi
 "$dst/git" version --build-options | tee "$dst/build-options.txt"

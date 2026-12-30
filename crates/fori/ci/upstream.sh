@@ -25,14 +25,17 @@ verify() {
     echo 'The Git installation is missing its info template.' >&2
     exit 1
   fi
+  if [[ $OSTYPE == darwin* ]]; then
+    python3 -B compat/upstream/mac_iconv.py "$FORI_GIT"
+  fi
 }
 if [[ ${1:-} == --verify ]]; then
   verify
   exit
 fi
 if [[ $OSTYPE == darwin* ]]; then
-  # Only the build needs PCRE2 and libintl; TLS fixtures use the OpenSSL command.
-  for dep in pcre2 gettext openssl@3; do
+  # The oracle uses static PCRE2, libintl and GNU libiconv; TLS fixtures use the OpenSSL command.
+  for dep in pcre2 gettext libiconv openssl@3; do
     brew list --versions "$dep" || brew install "$dep"
   done
 else

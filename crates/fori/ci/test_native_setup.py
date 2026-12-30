@@ -38,7 +38,7 @@ PATH=$HOME
 OSTYPE=$PLATFORM
 sudo() { echo "$*"; if [[ $2 == "$FAIL" ]]; then return 42; fi; }
 brew() { echo "brew $*"; }
-python3() { echo "python3 $*"; }
+python3() { echo "python3 $*"; if [[ $2 == "$FAIL" ]]; then return 42; fi; }
 . crates/fori/ci/upstream.sh
 '''
             command = ['bash', '-c', script, 'setup']
@@ -67,11 +67,13 @@ python3() { echo "python3 $*"; }
     def test_macos_and_verify_do_not_run_linux_setup(self):
         for flag in ('', 'true'):
             mac = self.setup_git(flag, platform='darwin')
-            self.assertEqual(mac[:3], ['brew list --versions pcre2', 'brew list --versions gettext',
-                                      'brew list --versions openssl@3'])
-            self.assertTrue(mac[3].startswith('python3 -B compat/upstream/mac_libraries.py '))
-            self.assertTrue(mac[3].endswith('/upstream-install/bin/git'))
-            self.assertTrue(self.setup_git(flag, platform='darwin', verify=True)[0].startswith('python3 -B '))
+            self.assertEqual(mac[:4], ['brew list --versions ' + name for name in
+                                       ('pcre2', 'gettext', 'libiconv', 'openssl@3')])
+            for commands in (mac[4:], self.setup_git(flag, platform='darwin', verify=True)):
+                self.assertTrue(commands[0].startswith('python3 -B compat/upstream/mac_libraries.py '))
+                self.assertTrue(commands[-1].startswith('python3 -B compat/upstream/mac_iconv.py '))
+                self.assertTrue(commands[0].endswith('/upstream-install/bin/git'))
+                self.assertTrue(commands[-1].endswith('/upstream-install/bin/git'))
             out = self.setup_git(flag, verify=True)
             self.assertTrue(out[0].startswith('git version '))
             self.assertFalse(any('apt-get' in line or 'brew' in line for line in out))
@@ -83,6 +85,15 @@ python3() { echo "python3 $*"; }
         self.assertIn('MSGFMT = $intl/bin/msgfmt', build)
         self.assertIn('-L$dst/portable-libs -framework CoreFoundation', build)
         self.assertNotIn('-L$intl/lib', build)
+
+    def test_macos_checks_shift_jis_before_export_and_after_restore(self):
+        for verify in (False, True):
+            self.setup_git(platform='darwin', failure='compat/upstream/mac_iconv.py', verify=verify)
+        build = (ROOT / 'compat/upstream/build.sh').read_text()
+        self.assertIn('EXTLIBS += $iconv/lib/libiconv.a', build)
+        self.assertIn('-I$iconv/include', build)
+        self.assertNotIn('-L$iconv/lib', build)
+        self.assertIn('python3 -B "$here/mac_iconv.py" "$dst/git"', build)
 
     def test_macos_producer_checks_the_oracle_and_every_archived_binary(self):
         with TemporaryDirectory() as tmp:
