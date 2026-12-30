@@ -364,7 +364,8 @@ class Repo:
             self.errors.append(detail)
 
     def overlap(self, first, point, second, *, pause_candidate=False, stdin=b'', other_input=b'',
-                held=(), receipt=None, success=(True, True), expected_stdout=None, next_gate=None, gate_dir=None):
+                held=(), receipt=None, success=(True, True), expected_stdout=None, next_gate=None, gate_dir=None,
+                failed_peer=None):
         """1 start, 2 intercept exactly point, 3 complete peer + receipt, 4 release."""
         op, path = point.split(' ', 1)
         gate_dir = gate_dir or self.base
@@ -395,6 +396,8 @@ class Repo:
                     self.expect(file.exists() and file.stat().st_ino == ino, 'foreign lock replaced: ' + file.name)
                 if receipt and not q.returncode:
                     receipt()
+                if failed_peer and q.returncode:
+                    failed_peer(q)
                 if next_gate and not q.returncode:
                     go.touch()
                     wait_for(hit2, next_gate[0])
