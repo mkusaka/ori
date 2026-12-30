@@ -3,7 +3,8 @@
 //! moves we must not roll it back, even if final index publication fails.
 mod editor;
 pub(crate) use editor::{
-    append_cut, cut_at, draft_prefix, instructions, message_is_empty, read_template, untouched, warn_auto,
+    append_cut, cut_at, draft_prefix, instructions, message_is_empty, read_template, template_path, untouched,
+    warn_auto,
 };
 mod maintenance;
 pub(crate) use maintenance::Auto;
@@ -521,16 +522,15 @@ fn record<H: HashKind>(
         }
         reused = Some(text);
     }
-    // A template supplies the draft and hook source even with --no-edit.
-    let template = if reused.is_some() || opts.supplied || opts.reuse.is_some() {
+    // MERGE_MSG and SQUASH_MSG override the draft, not the final template check.
+    let template = if opts.supplied || opts.reuse.is_some() {
         None
     } else if let Some(path) = &opts.template {
-        if path.as_os_str().is_empty() { None } else { Some(crate::effects::message::Message::budget().file(path)?) }
-    } else if let Some(raw) = ctx.repo.config.get("commit.template") {
-        read_template(ctx, raw)?
+        (!path.as_os_str().is_empty()).then(|| path.clone())
     } else {
-        None
+        template_path(ctx)?
     };
+    let from_template = reused.is_none() && template.is_some();
     if let Some(rev) = &opts.reuse {
         let spec = [rev.as_bytes(), b"^{commit}"].concat();
         let source = revision::resolve::<H>(ctx, &spec)?;
@@ -668,8 +668,11 @@ fn record<H: HashKind>(
         .map(Private::editable_path)
         .or_else(|| candidate.lock.as_ref().map(Held::path))
         .unwrap_or(&layout.index_file);
-    let prior_draft =
-        if automatic { crate::prune_packed::Stamp::get(&layout.git_dir.join("COMMIT_EDITMSG"))? } else { None };
+    let prior_draft = if automatic || from_template {
+        crate::prune_packed::Stamp::get(&layout.git_dir.join("COMMIT_EDITMSG"))?
+    } else {
+        None
+    };
     let pre = if opts.verify { ctx.commit_hook(Hook::PreCommit(index), opts.edit)? } else { Outcome::Absent };
     if pre == Outcome::Veto {
         return Ok(ExitStatus::Failure);
@@ -677,7 +680,7 @@ fn record<H: HashKind>(
     let mut message = match reused {
         Some(text) => text,
         None => match &template {
-            Some(template) => template.clone(),
+            Some(path) => read_template(path)?,
             None => opts.read()?,
         },
     };
@@ -708,7 +711,11 @@ fn record<H: HashKind>(
     {
         editor.append_status(&mut message, opts, draft, has_cut);
     }
-    let draft = crate::effects::message::Message::commit(ctx, &message)?;
+    let draft = if from_template {
+        crate::effects::message::Message::replay_checked(ctx, &message, prior_draft)?
+    } else {
+        crate::effects::message::Message::commit(ctx, &message)?
+    };
     // Git decides emptiness from the original candidate, even when pre-commit replaced it.
     let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;
     let compare = if pre == Outcome::Passed && !opts.amend && !opts.allow_empty {
@@ -769,24 +776,24 @@ fn record<H: HashKind>(
     if message.contains(&0) {
         return Err(Error::invalid("NUL in commit message"));
     }
+    let strip_prefix = if opts.cleanup == message::Cleanup::Strip { cleanup_prefix.as_deref() } else { None };
     if opts.cleanup != message::Cleanup::Verbatim {
         let raw = std::mem::take(&mut message);
-        let strip_prefix = if opts.cleanup == message::Cleanup::Strip { cleanup_prefix.as_deref() } else { None };
         crate::config::editor::strip(&raw, strip_prefix, &mut message);
-        if !opts.allow_empty_message
-            && let Some(initial) = &template
-            && !initial.is_empty()
-            && untouched(&message, initial, strip_prefix)
-        {
-            let _ = writeln!(std::io::stderr(), "Aborting commit; you did not edit the message.");
-            return Ok(ExitStatus::Failure);
-        }
     }
     if !opts.allow_empty_message
         && (message.is_empty() || opts.cleanup != message::Cleanup::Verbatim)
         && message_is_empty(&message)
     {
         let _ = writeln!(std::io::stderr(), "Aborting commit due to empty commit message.");
+        return Ok(ExitStatus::Failure);
+    }
+    if !opts.allow_empty_message
+        && opts.cleanup != message::Cleanup::Verbatim
+        && let Some(path) = &template
+        && untouched(&message, path, strip_prefix)?
+    {
+        let _ = writeln!(std::io::stderr(), "Aborting commit; you did not edit the message.");
         return Ok(ExitStatus::Failure);
     }
     if !opts.allow_empty_message

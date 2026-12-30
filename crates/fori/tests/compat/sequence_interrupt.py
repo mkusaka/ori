@@ -293,6 +293,7 @@ def check_retry(base, trace, kind):
         check_resolution_draft(base/'resolution'/command, kind, command)
     if TOOLS[0] != TOOLS[1]:
         check_exhausted_draft(base/'exhausted', kind)
+        check_template_draft(base/'template', trace, kind)
     check_replay_input(base/'replay-input', kind)
     for target in ('HEAD', 'topic'):
         check_local_upstream(base/('upstream-'+target), kind, target)
@@ -817,6 +818,46 @@ def check_exhausted_draft(base, kind):
         code, out, _ = r.call(TOOLS[1], ['commit', '--allow-empty', '-e', '-m', AUTO_FULL.decode()])
         assert code == 128 and not out and draft.read_bytes() == b'peer\n'
         assert r.setup('rev-parse', 'HEAD') == tip and not draft.with_name('COMMIT_EDITMSG.lock').exists()
+
+
+def check_template_draft(base, trace, kind):
+    for command in ('commit', 'cherry-pick', 'revert'):
+        for event in ('pre', 'create', 'replace', 'remove'):
+            trial = base/command/event
+            r = Repo(trial, TOOLS[0], kind)
+            divergence(r, True)
+            git = r.root/'.git'
+            draft = git/'COMMIT_EDITMSG'
+            head = r.setup('rev-parse', 'HEAD')
+            args = ['commit']
+            if command != 'commit':
+                assert r.call(TOOLS[0], [command, 'topic'])[0] == 1
+                (git/'MERGE_MSG').unlink()
+                args = [command, '--continue']
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+            r.setup('config', 'commit.template', '.git/template')
+            r.write('.git/template', b'title\n')
+            r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\ntouch hook-ran\n').chmod(0o755)
+            r.env['GIT_EDITOR'] = 'touch editor-ran; :'
+            lock = draft.with_suffix('.lock')
+            if event == 'pre':
+                r.write('.git/hooks/pre-commit', b'#!/bin/sh\necho new >.git/template\necho peer >.git/COMMIT_EDITMSG\n').chmod(0o755)
+                code, _, err = r.call(TOOLS[1], args)
+                assert code == 128 and b'message changed' in err, (command, err)
+                assert (git/'template').read_bytes() == b'new\n'
+            else:
+                if event == 'create':
+                    draft.unlink()
+                edit = draft.unlink if event == 'remove' else lambda: draft.write_bytes(b'peer\n')
+                stopped_peer(trial, trace, r, [TOOLS[1], *args], 'after-create', lock, edit)
+            assert not lock.exists() and not (r.root/'hook-ran').exists() and not (r.root/'editor-ran').exists()
+            assert not draft.exists() if event == 'remove' else draft.read_bytes() == b'peer\n'
+            assert r.setup('rev-parse', 'HEAD') == head and r.setup('show', ':file') == b'resolved\n'
+            if command != 'commit':
+                marker = 'CHERRY_PICK_HEAD' if command == 'cherry-pick' else 'REVERT_HEAD'
+                assert r.setup('rev-parse', marker) == r.setup('rev-parse', 'topic')
+            r.setup('fsck', '--strict')
 
 
 def check_resolution_draft(base, kind, command):

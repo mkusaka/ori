@@ -254,17 +254,21 @@ fn receipts(ctx: &Context<'_>) -> Result<[Option<Stamp>; 3]> {
     ])
 }
 
-enum Source {
+enum Source<'a> {
     Merge,
     Squash,
-    Template,
+    Template(&'a std::path::Path),
     Pick,
     Blank,
 }
 
 // A failed reset can retire MERGE_MSG before it clears the operation ref.
 // As in commit, absence selects another draft source; an unreadable file is an error.
-fn replay_draft(ctx: &Context<'_>, action: Action) -> Result<(Source, Vec<u8>)> {
+fn replay_draft<'a>(
+    ctx: &Context<'_>,
+    action: Action,
+    template: Option<&'a std::path::Path>,
+) -> Result<(Source<'a>, Vec<u8>)> {
     let mut budget = crate::effects::message::Message::budget();
     let mut read = |name: &str| match budget.regular_file(&ctx.repo.layout.git_dir.join(name)) {
         Ok((data, _)) => Ok(Some(data)),
@@ -280,10 +284,9 @@ fn replay_draft(ctx: &Context<'_>, action: Action) -> Result<(Source, Vec<u8>)> 
         (Source::Squash, text)
     } else if let Some(text) = merge {
         (Source::Merge, text)
-    } else if let Some(path) = ctx.repo.config.get("commit.template")
-        && let Some(text) = commit::read_template(ctx, path)?
-    {
-        return Ok((Source::Template, text));
+    } else if let Some(path) = template {
+        // A pre-commit hook can still create or replace the selected file.
+        return Ok((Source::Template(path), Vec::new()));
     } else {
         return Ok((if action == Action::Pick { Source::Pick } else { Source::Blank }, Vec::new()));
     };
@@ -319,23 +322,24 @@ pub(super) fn finish<H: HashKind>(
     };
     let observed = replay.is_some().then(|| receipts(ctx)).transpose()?;
     let state = CommitState::capture(ctx, store, &branch, merge, replay)?;
+    let template_path = commit::template_path(ctx)?;
     let (source, mut text) = match kind {
         Kind::Merge(..) => (Source::Merge, crate::effects::message::Message::merge_text(ctx)?),
-        Kind::Replay(action, _) => replay_draft(ctx, action)?,
+        Kind::Replay(action, _) => replay_draft(ctx, action, template_path.as_deref())?,
     };
     // The old cut belongs to MERGE_MSG. Choose the editor prefix only after normalization.
     let add_cut = cleanup == commit::Cleanup::Scissors && commit::cut_at(&text, initial) == text.len();
     if editing && cleanup != commit::Cleanup::Verbatim {
         text = message::draft(&text);
     }
-    let selected = commit::draft_prefix(ctx, &text);
+    let selected = editing.then(|| commit::draft_prefix(ctx, &text));
     let mut parents = std::slice::from_ref(&tip);
     let mut author = config.author()?;
     let committer = config.committer()?;
     let action = match kind {
         Kind::Merge(ref next, _) => {
             parents = next;
-            if let Ok(prefix) = &selected
+            if let Some(Ok(prefix)) = &selected
                 && config.boolean("commit.status", true)?
             {
                 if add_cut {
@@ -372,12 +376,20 @@ pub(super) fn finish<H: HashKind>(
     if ctx.hook(Hook::PreCommit(index))? == Outcome::Veto {
         return Ok(None);
     }
+    if let Source::Template(path) = source {
+        text = commit::read_template(path)?;
+    }
+    let selected = selected.unwrap_or_else(|| commit::draft_prefix(ctx, &text));
     if let Some(observed) = observed
         && (receipts(ctx)? != observed || store.resolve(head)? != branch)
     {
         return Err(Error::invalid("checkout or message changed during replay"));
     }
-    let draft = crate::effects::message::Message::replay(ctx, &text)?;
+    let draft = if let (Source::Template(_), Some([_, _, prior])) = (&source, observed) {
+        crate::effects::message::Message::replay_checked(ctx, &text, prior)?
+    } else {
+        crate::effects::message::Message::replay(ctx, &text)?
+    };
     // On exhaustion Git leaves the draft but never invokes the editor or message hooks.
     let prefix = selected?;
     if let Kind::Replay(operation, id) = kind
@@ -391,7 +403,7 @@ pub(super) fn finish<H: HashKind>(
     let prepare = match source {
         Source::Merge => Hook::PrepareMergeMessage(path, editing),
         Source::Squash => Hook::SquashMessage(index, path),
-        Source::Template => Hook::Draft(index, path, true),
+        Source::Template(_) => Hook::Draft(index, path, true),
         Source::Pick => Hook::ReuseMessage(index, path, std::ffi::OsStr::new("CHERRY_PICK_HEAD")),
         Source::Blank => Hook::Draft(index, path, false),
     };
@@ -404,7 +416,6 @@ pub(super) fn finish<H: HashKind>(
     if draft.verify_merge(ctx, editing)? == Outcome::Veto {
         return Ok(None);
     }
-    let template = matches!(source, Source::Template).then(|| std::mem::take(&mut text));
     text =
         if editing { draft.read()? } else { crate::effects::message::Message::budget().regular_file(draft.path())?.0 };
     message::clean(&mut text, cleanup, &prefix, editing);
@@ -412,7 +423,10 @@ pub(super) fn finish<H: HashKind>(
         eprintln!("Aborting commit due to empty commit message.");
         return Ok(None);
     }
-    if template.is_some_and(|initial| commit::untouched(&text, &initial, Some(&prefix))) {
+    if cleanup != commit::Cleanup::Verbatim
+        && let Some(path) = &template_path
+        && commit::untouched(&text, path, (cleanup == commit::Cleanup::Strip).then_some(&prefix))?
+    {
         eprintln!("Aborting commit; you did not edit the message.");
         return Ok(None);
     }

@@ -78,7 +78,8 @@ pub(crate) fn warn_auto(ctx: &Context<'_>) {
     );
 }
 
-pub(crate) fn read_template(ctx: &Context<'_>, raw: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(crate) fn template_path(ctx: &Context<'_>) -> Result<Option<std::path::PathBuf>> {
+    let Some(raw) = ctx.repo.config.get("commit.template") else { return Ok(None) };
     let optional = raw.strip_prefix(b":(optional)");
     let name = optional.unwrap_or(raw);
     let path = if let Some(rest) = name.strip_prefix(b"~/") {
@@ -87,11 +88,19 @@ pub(crate) fn read_template(ctx: &Context<'_>, raw: &[u8]) -> Result<Option<Vec<
     } else {
         ctx.root()?.join(OsStr::from_bytes(name))
     };
-    match crate::effects::message::Message::budget().file(&path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if optional.is_some() && e.is_not_found() => Ok(None),
-        Err(e) => Err(e),
+    if optional.is_some() && !path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
+        return Ok(None);
     }
+    Ok(Some(path))
+}
+
+pub(crate) fn read_template(path: &Path) -> Result<Vec<u8>> {
+    // Follow user-selected symlinks, but never block on a FIFO substituted by a hook.
+    let resolved = path.canonicalize().map_err(|e| Error::io("read", path, e))?;
+    if resolved == Path::new("/dev/null") {
+        return Ok(Vec::new());
+    }
+    Ok(crate::effects::message::Message::budget().regular_file(&resolved)?.0)
 }
 
 // Git wt-status.c:wt_status_append_cut_line and wt_status_locate_end.
@@ -151,10 +160,17 @@ pub(crate) fn message_is_empty(message: &[u8]) -> bool {
     message.split(|&b| b == b'\n').all(|line| line.trim_ascii().is_empty() || line.starts_with(b"Signed-off-by: "))
 }
 
-pub(crate) fn untouched(message: &[u8], template: &[u8], comment: Option<&[u8]>) -> bool {
+pub(crate) fn untouched(message: &[u8], path: &Path, comment: Option<&[u8]>) -> Result<bool> {
+    // The editor and message hooks can change or remove the template itself.
+    let template = match read_template(path) {
+        Ok(bytes) if bytes.is_empty() => return Ok(false),
+        Ok(bytes) => bytes,
+        Err(e) if e.is_not_found() => return Ok(false),
+        Err(e) => return Err(e),
+    };
     let mut initial = Vec::new();
-    strip(template, comment, &mut initial);
-    message.strip_prefix(initial.as_slice()).is_some_and(message_is_empty)
+    strip(&template, comment, &mut initial);
+    Ok(message.strip_prefix(initial.as_slice()).is_some_and(message_is_empty))
 }
 
 pub(crate) fn instructions(text: &mut Vec<u8>, mode: Cleanup, prefix: &[u8], allow_empty: bool) {

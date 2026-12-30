@@ -787,6 +787,96 @@ def commit_filename(mode):
     return run
 
 
+def merge_template_match(r):
+    divergence(r, True)
+    interrupted(r, 'merge', 'topic')
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    r.setup('config', 'commit.status', 'false')
+    r.setup('config', 'commit.template', '.git/template')
+    r.write('.git/template', b'old\n# advice\n')
+    r.write('.git/MERGE_MSG', b'old\n')
+    r.env['GIT_EDITOR'] = ':'
+    before = r.setup('rev-parse', 'HEAD')
+    yield step('merge', '--continue')
+    assert r.setup('rev-parse', 'HEAD') == before and r.setup('show', ':file') == b'resolved\n'
+    assert r.setup('rev-parse', 'MERGE_HEAD') == r.setup('rev-parse', 'topic')
+    r.write('.git/template', b'changed\n')
+    yield step('merge', '--continue')
+    assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'topic')
+    assert r.setup('log', '-1', '--format=%B') == b'old\n\n'
+
+
+def template_hook(command, mode):
+    def run(r):
+        divergence(r, True)
+        git = r.root/'.git'
+        head = r.setup('rev-parse', 'HEAD')
+        original = (git/'COMMIT_EDITMSG').read_bytes()
+        args = ['commit']
+        if command != 'commit':
+            interrupted(r, command, 'topic')
+            args = [command, '--continue']
+            (git/'MERGE_MSG').unlink()
+        r.write('file', b'resolved\n')
+        r.setup('add', 'file')
+        r.env['GIT_EDITOR'] = ':'
+        r.setup('config', 'commit.status', 'false')
+        r.setup('config', 'commit.template', (':(optional)' if mode == 'optional' else '')+'.git/t')
+        if mode not in ('create', 'optional', 'veto'):
+            r.write('.git/t', b'' if mode == 'fill' else b'old\n')
+        if mode == 'comments':
+            r.write('.git/t', b'# advice\n')
+        if mode in ('merge', 'squash'):
+            r.write('.git/'+mode.upper()+'_MSG', b'old\n')
+        if mode == 'cli':
+            r.setup('config', 'commit.template', 'missing')
+            args += ['--no-edit', '-t', '.git/t']
+        if mode == 'link':
+            (git/'link').symlink_to('t')
+            args += ['-t', '.git/link']
+        if mode == 'auto':
+            r.setup('config', 'core.commentChar', 'auto')
+        if mode == 'allow':
+            args.append('--allow-empty-message')
+        if mode == 'verbatim':
+            args.append('--cleanup=verbatim')
+        pre = {'replace': 'echo new >.git/t', 'create': 'echo made >.git/t', 'optional': 'echo made >.git/t',
+               'remove': 'rm .git/t', 'veto': 'exit 1', 'auto': 'echo "# title" >.git/t'}.get(mode, ':')
+        r.write('.git/hooks/pre-commit', ('#!/bin/sh\necho pre >.git/order\n'+pre+'\n').encode()).chmod(0o755)
+        match = 'echo edited >>"$1"; cp "$1" .git/t'
+        prepare = {'prepare': 'echo changed >.git/t', 'empty': ': >.git/t', 'fill': 'echo filled >"$1"; cp "$1" .git/t',
+                   'replace': 'echo added >>"$1"', 'create': 'echo added >>"$1"', 'optional': 'echo added >>"$1"',
+                   'auto': 'echo added >>"$1"', 'allow': match, 'verbatim': match, 'match': match}.get(mode, ':')
+        r.write('.git/hooks/prepare-commit-msg', ('#!/bin/sh\necho "prepare:$2" >>.git/order\ncp "$1" .git/initial\n'+prepare+'\n').encode()).chmod(0o755)
+        if mode == 'editor':
+            r.env['GIT_EDITOR'] = "sh -c '"+match+"' -"
+        verify = {'delete': 'rm .git/t', 'cli': match, 'link': 'echo changed >.git/t'}.get(mode, ':')
+        r.write('.git/hooks/commit-msg', ('#!/bin/sh\necho verify >>.git/order\n'+verify+'\n').encode()).chmod(0o755)
+        yield step(*args)
+        assert r.setup('show', ':file') == b'resolved\n'
+        if mode in ('remove', 'veto'):
+            assert (git/'order').read_bytes() == b'pre\n' and (git/'COMMIT_EDITMSG').read_bytes() == original
+        else:
+            source = {'optional': '', 'merge': 'merge', 'squash': 'squash'}.get(mode, 'template')
+            assert (git/'order').read_text() == 'pre\nprepare:'+source+'\nverify\n'
+            initial = {'create': b'made\n', 'replace': b'new\n', 'auto': b'# title\n', 'optional': b'', 'fill': b'',
+                       'comments': b'# advice\n'}
+            assert (git/'initial').read_bytes() == initial.get(mode, b'old\n')
+        success = {'create': b'made\nadded', 'replace': b'new\nadded', 'auto': b'# title\nadded', 'optional': b'added',
+                   'prepare': b'old', 'empty': b'old', 'delete': b'old', 'link': b'old',
+                   'allow': b'old\nedited', 'verbatim': b'old\nedited'}
+        if mode in success:
+            assert r.setup('log', '-1', '--format=%B') == success[mode]+b'\n\n'
+            assert r.setup('show', 'HEAD:file') == b'resolved\n'
+        else:
+            assert r.setup('rev-parse', 'HEAD') == head
+            if command != 'commit':
+                marker = 'CHERRY_PICK_HEAD' if command == 'cherry-pick' else 'REVERT_HEAD'
+                assert r.setup('rev-parse', marker) == r.setup('rev-parse', 'topic')
+    return run
+
+
 def commit_unedited_template(mode):
     def run(r):
         commit_draft_setup(r)
@@ -6483,6 +6573,11 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          **{'sequence.commit-instructions-allow-'+k: commit_instruction(k, True) for k in ('whitespace', 'verbatim')},
          **{'sequence.commit-pick-cut-'+k: commit_pick_cut(k) for k in ('new', 'existing', 'verbose')},
          'sequence.commit-cleanup-reset': commit_cleanup_reset,
+         **{'sequence.template-'+cmd+'-'+k: template_hook(cmd, k) for cmd in ('commit', 'cherry-pick', 'revert')
+            for k in ('create', 'replace', 'remove', 'veto', 'prepare', 'match', 'empty', 'delete', 'merge', 'auto')},
+         'sequence.template-merge-match': merge_template_match,
+         **{'sequence.template-commit-'+k: template_hook('commit', k) for k in ('cli', 'link', 'editor', 'fill', 'optional', 'comments',
+                                                                              'allow', 'verbatim', 'squash')},
          **{'sequence.commit-source-preview-'+k: commit_source_preview(k) for k in ('only', 'staged', 'selected', 'cleared')},
          'sequence.commit-partial-merge': commit_partial_pending('merge'),
          'sequence.commit-partial-pick': commit_partial_pending('cherry-pick'),
