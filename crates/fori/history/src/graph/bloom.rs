@@ -7,6 +7,22 @@ pub struct Filter<'a> {
     version: u32,
 }
 
+type Key = (u32, u32);
+
+// Keep keys with the immutable literal. The filter width and number of
+// probes belong to the current graph layer, not to the path.
+pub(crate) struct BloomPath {
+    path: Vec<u8>,
+    leaf: Option<Key>,
+    directories: Vec<Key>,
+}
+
+impl BloomPath {
+    pub(crate) fn new(path: Vec<u8>) -> Self {
+        Self { path, leaf: None, directories: Vec::new() }
+    }
+}
+
 impl<'a> Filter<'a> {
     pub(super) fn from_bits(data: &[u8], bits: &'a [u8]) -> Option<Self> {
         let version = word(data, 0)?;
@@ -38,8 +54,45 @@ impl<'a> Filter<'a> {
         if self.version == 1 && !path.is_ascii() {
             return true;
         }
+        self.contains(hashes(path, self.version))
+    }
+
+    pub(crate) fn maybe_changed_path(self, path: &[u8], fixed: Option<&mut BloomPath>) -> bool {
+        // Even ASCII directories cannot disambiguate a v1 non-ASCII leaf.
+        if self.version == 1 && !path.is_ascii() {
+            return true;
+        }
+        // ASCII keys agree across versions. Non-ASCII probes here are v2 only.
+        let mut fixed = fixed.filter(|p| p.path == path);
+        let leaf = match &mut fixed {
+            Some(p) => *p.leaf.get_or_insert_with(|| hashes(path, 2)),
+            None => hashes(path, 2),
+        };
+        if !self.contains(leaf) {
+            return false;
+        }
+        // A directory negative can rule out a leaf false positive. Compute
+        // only prefixes reached before the first negative, at most 32.
+        for (i, end) in memchr::memchr_iter(b'/', path).take(32).filter(|&end| end != 0).enumerate() {
+            let key = if let Some(&key) = fixed.as_ref().and_then(|p| p.directories.get(i)) {
+                key
+            } else {
+                let Some(dir) = path.get(..end) else { return true };
+                let key = hashes(dir, 2);
+                if let Some(p) = &mut fixed {
+                    p.directories.push(key);
+                }
+                key
+            };
+            if !self.contains(key) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn contains(self, (a, b): Key) -> bool {
         let Some(width) = self.bits.len().checked_mul(8) else { return true };
-        let (a, b) = hashes(path, self.version);
         (0..self.hashes).all(|i| {
             let bit = a.wrapping_add(i.wrapping_mul(b)) as usize % width;
             self.bits.get(bit / 8).is_none_or(|byte| byte & (1 << (bit % 8)) != 0)
@@ -47,8 +100,18 @@ impl<'a> Filter<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests;
+
 // Version 1 follows the platform's C char signedness (Git bloom.c).
 pub(super) fn hashes(path: &[u8], version: u32) -> (u32, u32) {
+    #[cfg(test)]
+    PAIRS.set(PAIRS.get() + 1);
     let signed = version == 1 && std::ffi::c_char::MIN != 0 && !path.is_ascii();
     (murmur(0x293ae76f, path, signed), murmur(0x7e646e2c, path, signed))
 }

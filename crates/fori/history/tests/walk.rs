@@ -290,6 +290,51 @@ fn replay_only_reuses_the_verified_tip() -> Test {
 }
 
 #[test]
+fn bloom_probes_follow_the_current_name_without_discarding_the_walk_literal() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::init::<H>()?;
+        let mut input = String::new();
+        for i in 0..8 {
+            let path = if i % 3 == 0 { "dir/sub/file" } else { "unrelated" };
+            writeln!(
+                input,
+                "commit refs/heads/main\ncommitter A <a@b> 170000000{i} +0000\ndata 1\nx\nM 100644 inline {path}\ndata 1\n{i}\n"
+            )?;
+        }
+        repo.git(&["fast-import", "--quiet"], &input)?;
+        repo.git(&["commit-graph", "write", "--reachable", "--changed-paths"], "")?;
+        let tips = repo.list::<H>(&["rev-parse", "HEAD"])?;
+        let expected = repo.list::<H>(&["rev-list", "HEAD", "--", "dir/sub/file"])?;
+        assert_eq!(expected.len(), 3);
+        let store = repo.store::<H>()?;
+        let graph = Graph::open(&repo.0.join(".git/objects")).ok_or("missing graph")?;
+        let changed = expected[0];
+        let filter = graph.filter(changed).ok_or("missing filter")?;
+        let missing = (0..32)
+            .map(|i| format!("absent-{i}").into_bytes())
+            .find(|p| !filter.maybe_changed(p))
+            .ok_or("no negative control")?;
+        let mut history = History::with_graph(&store, Overrides::default(), Some(graph));
+        let path = b"dir/sub/file".to_vec();
+        let mut walk = history.walk(&tips, Options { paths: vec![path.clone()], ..Default::default() })?;
+        let mut name = path.clone();
+        assert!(walk.follow_change(changed, &mut name, |name| {
+            name.clone_from(&missing);
+            Ok(true)
+        })?);
+        assert!(!walk.follow_change(changed, &mut name, |_| unreachable!())?);
+        assert_eq!(walk.bloom_skips(), 1);
+        name.clone_from(&path);
+        assert!(walk.follow_change(changed, &mut name, |_| Ok(true))?);
+        assert_eq!(walk.by_ref().collect::<fori_core::Result<Vec<_>>>()?, expected);
+        assert!(walk.bloom_skips() > 1);
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn portable_changed_paths() -> Test {
     let repo = Repo::init::<Sha1>()?;
     repo.git(&["fast-import", "--quiet"], "commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata 1\nx\nM 100644 inline dir/café\ndata 1\na\n\n")?;

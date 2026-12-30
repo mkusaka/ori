@@ -26,6 +26,7 @@ pub(super) struct Paths<H: HashKind> {
     pub skipped: usize,
     pub(super) last_hidden: Option<Position>,
     bloom: Option<fori_core::trace::Bloom>,
+    bloom_path: Option<Box<crate::graph::BloomPath>>,
     pub(super) rewritten: HashMap<Position, std::ops::Range<usize>>,
     pub(super) edges: Vec<Position>,
 }
@@ -61,22 +62,10 @@ impl<H: HashKind> Paths<H> {
             .graph()?
             .filter(id)
             .filter(|f| history.changed_paths == -1 || i64::from(f.version()) == history.changed_paths);
-        // A changed file also marks each parent directory. A negative
-        // directory probe can rule out a false positive for the leaf. Bound
-        // extra hashing on unusually deep paths; positives still compare trees.
         let result = filter.map(|filter| {
-            // Keep the v1 signed-char ambiguity conservative for the
-            // entire path, including any leading ASCII directories.
-            if filter.version() == 1 && !path.is_ascii() {
-                return true;
-            }
-            filter.maybe_changed(path)
-                && path
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, byte)| **byte == b'/')
-                    .take(32)
-                    .all(|(end, _)| path.get(..end).is_none_or(|dir| dir.is_empty() || filter.maybe_changed(dir)))
+            // Retain just the first probed name, even across renames or many pathspecs.
+            let fixed = self.bloom_path.get_or_insert_with(|| Box::new(crate::graph::BloomPath::new(path.to_vec())));
+            filter.maybe_changed_path(path, Some(fixed))
         });
         if result == Some(false) {
             self.skipped = self.skipped.saturating_add(1);

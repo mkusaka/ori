@@ -18,6 +18,7 @@ fn layer_name<H: HashKind>(line: &[u8]) -> Option<(Id<H>, String)> {
     name.push_str(".graph");
     Some((id, name))
 }
+pub(crate) use bloom::BloomPath;
 pub use bloom::Filter;
 pub use write::{BloomWrite, GraphCheck, GraphImage};
 
