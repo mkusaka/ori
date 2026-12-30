@@ -53,6 +53,7 @@ on:
       - 'crates/fori/index/src/split/forward.rs'
       - 'crates/fori/index/src/split/policy.rs'
       - 'crates/fori/index/src/split/tally.rs'
+      - 'crates/fori/index/src/flags.rs'
       - 'crates/fori/index/src/bitmap/frame.rs'
       - 'crates/fori/index/src/bitmap/expand.rs'
       - 'crates/gitcore/**'
