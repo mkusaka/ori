@@ -66,11 +66,15 @@ def check_image(initial, clean, actual, phase):
 
 def acknowledged(r, stack, initial, clean, algorithm, phase, site, result, tip):
     lines = result.stderr.splitlines()
-    if (result.returncode != 128 or lines[:2] != [b'To ../source', b' * [new branch]      main -> published']
-            or not any(line.startswith(b'fatal: ') and os.strerror(site[3]).encode() in line for line in lines)):
+    status, prefix = (0, b'error: ') if phase == 'compact' else (128, b'fatal: ')
+    if (result.returncode != status or lines[:2] != [b'To ../source', b' * [new branch]      main -> published']
+            or not any(line.startswith(prefix) and os.strerror(site[3]).encode() in line for line in lines)):
         raise RuntimeError(('missing push acknowledgement or tracking error', phase, site, result.stderr[:240]))
     # check_publication separately verifies pending compaction and recovery copies.
-    if phase == 'guard':
+    if phase == 'compact':
+        if result.stdout or len(lines) != 5 or not lines[-1].startswith(prefix):
+            raise RuntimeError('unexpected tracking compaction output')
+    elif phase == 'guard':
         retry_tables.compaction_diagnostic(result, 'push', site)
         if writers.retry_state(r, algorithm) != clean:
             raise RuntimeError('idle guard failure lost published tracking state')

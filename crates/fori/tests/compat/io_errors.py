@@ -1911,6 +1911,10 @@ def effects(opts, trial):
                             if not code:
                                 raise RuntimeError('ignored saved-work I/O error')
                             retries['native refusal' if retry_error else 'native success'] += 1
+                        elif writer == 'push' and paired:
+                            # effect_trial already matched the exact Git compaction range and both images.
+                            if push_phase != 'compact' or code != 0 or retry_error:
+                                raise RuntimeError(('unconfirmed tracking compaction', push_phase, code, retry_error))
                         elif retry_error or code == 0:
                             # Never infer optionality from a different file or an unfired error.
                             if upstream is None:

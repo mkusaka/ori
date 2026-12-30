@@ -150,8 +150,11 @@ def compare(writer, clean, reference, git, native, site):
     statuses = git.status, native.status, git.retry_status, native.retry_status
     if differences:
         raise RuntimeError(('late Git counterpart differs', writer, site, differences, statuses))
-    if not git.status or git.retry_status:
+    # Git reports a successful push despite failed local tracking compaction.
+    if (git.status == 0) != (writer == 'push') or git.retry_status:
         raise RuntimeError(('unconfirmed late failure or unsuccessful retry', writer, site, statuses))
+    if writer == 'push' and git.first != git.retry:
+        raise RuntimeError(('push retry changed published tracking state', site))
     if writer == 'gc-full':
         end = tables.parts(git.first.layers)[-1]['range'][1]
         layers, _ = tables.gc(clean, [(1, 4), (5, end)])

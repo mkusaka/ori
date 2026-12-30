@@ -24,6 +24,18 @@ class LateRetry(unittest.TestCase):
     def compare(self, native, git=None):
         return late.compare('commit-amend', self.clean, self.reference, git or self.git, native, 'site')
 
+    def test_push_requires_success_and_no_second_update(self):
+        def compare(outcome):
+            return late.compare('push', self.clean, self.reference, outcome, outcome, 'site')
+
+        pushed = replace(self.git, status=0, retry=self.first)
+        self.assertEqual(tables.members(compare(pushed)), self.first.layers)
+        for damage in (dict(status=128), dict(retry_status=1), dict(retry=self.git.retry)):
+            with self.subTest(damage=damage), self.assertRaises(RuntimeError):
+                compare(replace(pushed, **damage))
+        with self.assertRaisesRegex(RuntimeError, 'unconfirmed late failure'):
+            self.compare(pushed, pushed)
+
     def test_only_the_proved_difference(self):
         expected = self.compare(self.git)
         self.assertEqual(tables.members(expected), self.git.retry.layers)

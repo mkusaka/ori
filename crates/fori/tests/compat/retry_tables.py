@@ -207,7 +207,8 @@ def check_publication(r, writer, initial, clean, algorithm, result, site, events
     expected = []
     if writer == 'commit-amend' and committed:
         expected = [f'warning: HEAD was updated to {r.published} (previously {tip}); do not retry'.encode()]
-    if not result.returncode or warnings != expected:
+    tracking = writer == 'push' and compacting
+    if (result.returncode == 0) != tracking or warnings != expected:
         raise RuntimeError(('incorrect publication result', writer, result.returncode, result.stderr[:200]))
     if compacting and (not committed or before == clean):
         raise RuntimeError(('expected a published, uncompacted transaction', writer, site))
@@ -220,6 +221,8 @@ def check_publication(r, writer, initial, clean, algorithm, result, site, events
         return
     missing_marks = writer == 'import-checkpoint' and full
     status = 1 if writer == 'import-checkpoint' and not full else 128
+    if tracking:
+        status = 0
     if result.returncode != status or (missing_marks and b'fatal: cannot write marks ' not in result.stderr):
         raise RuntimeError(('unexpected late transaction error', result.returncode, result.stderr[:200]))
     if writer == 'import-checkpoint':
@@ -390,7 +393,7 @@ def compaction_diagnostic(result, writer, site, *, status=128):
     lines = result.stderr.splitlines()
     warning = b'warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update'
     hints = [line for line in lines if line.startswith(b"hint: after correcting the error, run 'pack-refs --auto'")]
-    prefix = b'error: ' if status == 1 else b'fatal: '
+    prefix = b'error: ' if status in (0, 1) else b'fatal: '
     if (result.returncode != status or lines.count(warning) != 1 or len(hints) != 1
             or not hints[0].endswith(b'; verify other command outputs separately')
             or not any(line.startswith(prefix) for line in lines)):

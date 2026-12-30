@@ -153,6 +153,12 @@ class Push(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'rewrote acknowledged receiver'):
                         push.unchanged(pins, 'ref', self.site)
 
+    def test_success_is_only_for_required_tracking_compaction(self):
+        for phase in ('ref', 'log', 'append', 'guard', 'compact'):
+            result = SimpleNamespace(returncode=128 if phase == 'compact' else 0, stderr=self.error.stderr)
+            with self.subTest(phase=phase), self.assertRaisesRegex(RuntimeError, 'missing push acknowledgement'):
+                push.acknowledged(None, None, self.initial, self.clean, 'sha1', phase, self.site, result, self.tip)
+
     def test_idle_guard_needs_the_complete_image(self):
         lock = ('close', 9, push.LOCK, errno.EIO)
         with patch.object(writers, 'retry_state', return_value=self.received), patch.object(retry_tables, 'compaction_diagnostic'):
