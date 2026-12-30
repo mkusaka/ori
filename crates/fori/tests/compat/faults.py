@@ -20,6 +20,7 @@ import time
 import diagnostic_zip
 import io_errors
 import module_guard
+import module_retirement
 import retry_tables
 import writers
 from mixed_checks import check, controls
@@ -537,6 +538,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             # Compare complete images outside the lifetime of the fixture's foreign lock.
             writers.check_listed_tables(r)
             initial_stack = writers.retry_state(r, opts.kind.split('-')[0])
+        removal = None
+        if (io_site and not oracle and opts.fori != opts.upstream
+                and module_retirement.selected(writer, io_site[0], io_site[2])):
+            removal = module_retirement.Removal(r, writer, io_site)
         lock.write_bytes(b'held')
         inode = lock.stat()
         log = r.base / 'trace'
@@ -632,10 +637,6 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 admin = r.root/'sub/.git'
                 config = admin/'config'
                 embedded = admin.lstat(), config.lstat(), config.read_bytes()
-            cleanup = (native_site and writer in ('module-rm-populated', 'module-rm-embedded')
-                       and io_site[0] == 'rmdir' and io_site[2] == '.git/objects/tmp_objdir')
-            if cleanup and any((r.dot/'objects').glob('tmp_objdir-*')):
-                raise RuntimeError('unexpected pre-existing object transaction')
             if writer == 'diagnose':
                 archive_start = int(time.time())
             if volume is not None:
@@ -653,19 +654,6 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         or r.git('-C sub rev-parse HEAD') != r.private_tip):
                     raise RuntimeError('failed absorption changed embedded repository')
                 r.git('-C sub fsck --full --strict')
-            if cleanup and not p.returncode:
-                import stat
-                leftover, = (r.dot/'objects').glob('tmp_objdir-fori-*')
-                meta = leftover.lstat()
-                if (not stat.S_ISDIR(meta.st_mode) or stat.S_IMODE(meta.st_mode) != 0o700
-                        or meta.st_uid != os.geteuid() or any(leftover.iterdir())):
-                    raise RuntimeError('unverified object transaction residue')
-                writers.check_child(r)
-                writers.check_publication(r, writer)
-                warnings = [line for line in p.stderr.splitlines() if os.fsencode(leftover.name) in line]
-                print('retained empty object transaction', meta.st_dev, meta.st_ino, r.private_tip, warnings, flush=True)
-                if len(warnings) != 1 or not warnings[0].startswith(b'warning: unable to remove '):
-                    raise RuntimeError('unreported object transaction residue')
             if (not oracle and opts.fori != opts.upstream and writer in ('merge-pending', 'merge-driver')
                     and io_site and io_site[0] in ('write', 'close')
                     and io_site[2] in {f'.git/{name}.lock' for name in writers.MERGE_STATE}):
@@ -716,6 +704,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         if not os.path.samestat(inode, lock.stat()) or lock.read_bytes() != b'held':
             raise RuntimeError('foreign lock changed')
         lock.unlink()
+        if removal:
+            removal.failed(p, list(io_errors.records(base/'io.log', r.root)), stack)
         trace = '' if probe or mac or io else log.read_text(errors='replace')
         if kind and migration_state(r) != before:
             raise RuntimeError('changed refs or reflogs during migration')
@@ -917,6 +907,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         archive_start = int(time.time())
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
+                    if removal:
+                        removal.retried(retry)
+                        # The retry must not reclaim the failed invocation's pinned directory.
+                        if baseline is not None:
+                            baseline = baseline | removal.retained
                     if retry.returncode < 0:
                         raise RuntimeError(('retry signal', retry.returncode))
                     if paired_stack and retry.returncode:

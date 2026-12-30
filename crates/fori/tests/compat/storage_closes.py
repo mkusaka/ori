@@ -1,4 +1,4 @@
-"""Inject delayed close errors before loose object publication (dynamic binaries)."""
+"""Inject delayed closes and private cleanup errors around loose publication."""
 import errno
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -62,6 +62,73 @@ def trial(base, trace, seed, tool, mode, site=None):
     return added, events
 
 
+def retirement(base, trace, seed, tool, mode, site=None):
+    r = Repo(base, tool, trace, False, seed)
+    data = b'published loose object\n'
+    oid = r.git('hash-object --stdin', data)
+    root = r.dot / 'objects'
+    path = root / oid[:2].decode() / oid[2:].decode()
+    expected = inventory(r)
+    check(oid not in expected, 'fixture object already exists')
+    expected.add(oid)
+    donors = {}
+    if mode == 'loosen':
+        r.git('hash-object -w --stdin', data)
+        name = r.git('pack-objects .git/objects/pack/pack', oid + b'\n').decode()
+        r.git('prune-packed')
+        check(not path.exists(), 'fixture retained loose copy')
+        for ext in ('pack', 'idx'):
+            donor = r.packs / f'pack-{name}.{ext}'
+            donors[donor] = donor.stat().st_ino, donor.read_bytes()
+        cmd, stdin, stdout = 'repack -Adn', b'', b''
+    else:
+        cmd, stdin, stdout = 'hash-object -w --stdin', data, oid + b'\n'
+    env = dict(r.env, OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
+    result, events = io_errors.run(trace, r.base, r.root, argv(tool, cmd), env, stdin, site, 'storage')
+    check(inventory(r) == expected, ('wrong public object set', site))
+    check(path.stat().st_nlink == 1, ('left private hard link', site))
+    receipt = path.stat().st_ino, path.read_bytes()
+    for reader in (GIT, tool):
+        read = r.run('cat-file blob ' + oid.decode(), exe=reader)
+        check(not read.returncode and read.stdout == data, ('unreadable publication', reader, site))
+    if site:
+        check(result.returncode == 128 and not result.stdout, (site, result))
+        check(f'os error {site[-1]}'.encode() in result.stderr, ('lost first error', result))
+        dirs = list(root.glob('tmp_objdir-*'))
+        if site[0] == 'rmdir':
+            directory, = dirs
+            check(directory.stat().st_mode & 0o777 == 0o700 and not list(directory.iterdir()), directory)
+        else:
+            check(not dirs, ('private cleanup retry failed', dirs))
+        saved = {d: d.stat().st_ino for d in dirs}
+        for donor, original in donors.items():
+            check((donor.stat().st_ino, donor.read_bytes()) == original, ('retired source on error', donor))
+        r.git('fsck --strict --full')
+        result = r.run(cmd, stdin, tool)
+        check(saved == {d: d.stat().st_ino for d in root.glob('tmp_objdir-*')}, 'retry scavenged old directory')
+        check(receipt == (path.stat().st_ino, path.read_bytes()), 'retry replaced published object')
+    check(not result.returncode and result.stdout == stdout, result)
+    check(not any(donor.exists() for donor in donors), 'did not retire source after success')
+    check(inventory(r) == expected, 'wrong final object set')
+    r.git('fsck --strict --full')
+    return events
+
+
+def check_retirement(root, trace, seed, mode):
+    retirement(root / (mode + '-git'), trace, seed, GIT, mode)
+    print('PASS', mode, 'loose object Git publication')
+    if FORI == GIT:
+        return
+    events = retirement(root / mode, trace, seed, FORI, mode)
+    targets = [e for e in events if e[0] in ('unlink', 'rmdir') and e[2].startswith('.git/objects/tmp_objdir')]
+    check([(op, path) for op, _, path in targets] == [
+        ('unlink', '.git/objects/tmp_objdir/tmp'), ('rmdir', '.git/objects/tmp_objdir')], events)
+    for target in targets:
+        for error in (errno.ENOSPC, errno.EIO):
+            retirement(root / f'{mode}-{target[0]}-{error}', trace, seed, FORI, mode, (*target, error))
+            print('PASS', mode, *target, errno.errorcode[error], '128, publication intact, retry 0')
+
+
 def closes(events, mode):
     # Select by purpose, not a hard-coded ordinal. The empty pack opened
     # for the next checkpoint closes after ref publication and is not input.
@@ -81,6 +148,8 @@ if __name__ == '__main__':
         trace = build_trace(root, io_errors=True)
         seed = Repo(root / 'seed', GIT, {}, False, algorithm='sha1')
         require_dynamic(FORI, trace, root)
+        for mode in ('single', 'loosen'):
+            check_retirement(root, trace, seed, mode)
         for mode in ('unpack', 'import'):
             expected, _ = trial(root / (mode + '-git'), trace, seed, GIT, mode)
             actual, events = trial(root / mode, trace, seed, FORI, mode)

@@ -1,11 +1,15 @@
 """Check path and collector stops with and without the errno interposer."""
+from contextlib import ExitStack
 import errno
+import os
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
 import io_errors
+import module_retirement
 import names_pairs
+import writers
 from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 from path_overlap import trial
 from upkeep_linked import scenario
@@ -55,9 +59,84 @@ def rebase_receipts(base, trace, table, algorithm):
     print('PASS rejected damaged rebase receipts', algorithm, 'reftable' if table else 'files', len(cases))
 
 
+def object_retirement(base, trace, writer):
+    clean = Repo(base/'clean', FORI, trace, False)
+    cmd, data = prepare(clean, writer)
+    result, events = io_errors.run(trace, clean.base, clean.root, argv(FORI, cmd), clean.env, data, None, writer)
+    check(not result.returncode and not module_retirement.transactions(clean), result)
+    writers.check_child(clean)
+    writers.check_publication(clean, writer)
+    if FORI == GIT:
+        # Git publishes a loose blob without the native private transaction directory.
+        check(not any(module_retirement.selected(writer, op, path) for op, _, path in events), events)
+        print('PASS Git removal baseline', writer)
+        return
+    expected = clean.git('ls-files -s -z')
+    sites = module_retirement.inventory(writer, events)
+    for bad in (sites[:1], sites[1:], sites[::-1], sites*2):
+        try:
+            module_retirement.inventory(writer, bad)
+        except RuntimeError:
+            continue
+        raise AssertionError(('accepted wrong object retirement plan', bad))
+    for event in sites:
+        for error in io_errors.ERRORS:
+            site = (*event, error)
+            r = Repo(base/f'{event[0]}-{error}', FORI, trace, False)
+            cmd, data = prepare(r, writer)
+            removal = module_retirement.Removal(r, writer, site)
+            peer = r.dot/'info/exclude.lock'
+            peer.parent.mkdir(exist_ok=True)
+            with ExitStack() as stack:
+                with peer.open('xb') as held:
+                    held.write(b'peer')
+                    held.flush()
+                    result, _ = io_errors.run(trace, r.base, r.root, argv(FORI, cmd), r.env, data, site, writer)
+                    check(os.path.samestat(os.fstat(held.fileno()), peer.lstat()) and peer.read_bytes() == b'peer', site)
+                    peer.unlink()
+                records = list(io_errors.records(r.base/'io.log', r.root))
+                removal.failed(result, records, stack)
+                if removal.directory and error == errno.EIO:
+                    directory_controls(removal)
+                retry = r.run(cmd, data, exe=FORI)
+                removal.retried(retry)
+                check(r.git('ls-files -s -z') == expected, ('different retry index', writer, site))
+                print('injected', event[0], Path(event[2]).name, 'exit', result.returncode,
+                      writer, errno.errorcode[error], 'peer preserved, retry', retry.returncode)
+
+
+def directory_controls(removal):
+    path, _ = removal.directory
+    saved = removal.r.base/'saved-directory'
+    def reject():
+        try:
+            removal.check_directory()
+        except RuntimeError:
+            return
+        raise AssertionError('accepted damaged private directory receipt')
+    (path/'unexpected').touch()
+    reject()
+    (path/'unexpected').unlink()
+    path.chmod(0o755)
+    reject()
+    path.chmod(0o700)
+    path.rename(saved)
+    reject()
+    path.mkdir(mode=0o700)
+    reject()
+    path.rmdir()
+    path.symlink_to(saved)
+    reject()
+    path.unlink()
+    saved.rename(path)
+    removal.check_directory()
+    print('PASS rejected damaged object directory receipts', removal.writer, 5)
+
+
 def injections(base, trace):
-    # The path driver uses unlinkat on child files and rmdir for staging directories.
-    for op, leaf in (('unlink', 'one'), ('rmdir', 'tmp_objdir'), ('rename', '.gitmodules')):
+    for writer in module_retirement.WRITERS:
+        object_retirement(base/writer, trace, writer)
+    for op, leaf in (('unlink', 'one'), ('rename', '.gitmodules')):
         site = None
         for inject in (False, True):
             r = Repo(base / f'{op}-{inject}', FORI, trace, False)
@@ -70,11 +149,7 @@ def injections(base, trace):
                 check(len(matches) == 1, (op, events))
                 site = (*matches[0], errno.EIO)
             else:
-                if op == 'rmdir':
-                    # The retired temporary directory is best-effort cleanup.
-                    check(not result.returncode and list((r.dot / 'objects').glob('tmp_objdir-*')), result)
-                else:
-                    check(result.returncode and b'Input/output error' in result.stderr, result)
+                check(result.returncode and b'Input/output error' in result.stderr, result)
                 print('injected', op, leaf, 'exit', result.returncode)
 
 
