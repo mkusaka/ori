@@ -16,6 +16,7 @@ from graft_retirement import check_grafts
 from hook_indexes import check_hook_indexes
 from index_preimages import check_indexes
 from journal_locks import check_journals
+from marker_reservations import check_reservations
 from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 from path_overlap import trial
 from upkeep_linked import scenario
@@ -192,5 +193,6 @@ if __name__ == '__main__':
         check_hook_indexes(base / 'hook-indexes')
         check_grafts(base / 'grafts', trace)
         check_journals(base / 'journals', trace)
+        check_reservations(base / 'markers', trace)
         for algorithm in ('sha1', 'sha256'):
             check_compaction(base / 'compaction' / algorithm, trace, algorithm)

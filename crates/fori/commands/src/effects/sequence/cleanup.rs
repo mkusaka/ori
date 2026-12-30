@@ -49,6 +49,16 @@ impl Stamp {
     }
 }
 
+// Compare with the descriptor generation sealed for cleanup, not a fresh path snapshot.
+fn check_reservation(path: &Path, draft: &fs::Metadata) -> Result<()> {
+    let current = path.symlink_metadata().map_err(|e| Error::io("verify lock", path, e))?;
+    let stamp = |m: &fs::Metadata| (crate::prune_packed::Stamp::from_metadata(m), m.mode(), m.uid(), m.gid());
+    if current.nlink() != 1 || stamp(&current) != stamp(draft) {
+        return Err(Error::invalid(format!("operation lock changed: {}", path.display())));
+    }
+    Ok(())
+}
+
 /// Pin the input before parsing, not just when its replacement refs are ready.
 pub(crate) struct GraftFile {
     info: PathBuf,
@@ -90,15 +100,12 @@ impl GraftFile {
     pub(crate) fn convert(self, publish: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<bool>) -> Result<()> {
         let path = self.info.join("grafts");
         self.check_binding()?;
-        let (lock, draft) = Lock::take(&path, 0o666)?.close_sealed()?;
+        let (lock, draft) = Lock::take(&path, 0o666)?.close_empty_sealed()?;
         let _pin = fori_core::pin_verified_file(lock.path(), &draft, b"")?;
         let check = || {
             fori_core::verify_file(&path, &self.meta, &self.data)?;
             fori_core::verify_file(lock.path(), &draft, b"")?;
-            let current = lock.path().symlink_metadata().map_err(|e| Error::io("inspect lock", lock.path(), e))?;
-            if current.nlink() != 1 || (current.ctime(), current.ctime_nsec()) != (draft.ctime(), draft.ctime_nsec()) {
-                return Err(Error::invalid("graft lock changed during conversion"));
-            }
+            check_reservation(lock.path(), &draft)?;
             self.check_binding()
         };
         check()?;
@@ -135,12 +142,11 @@ pub(in crate::effects) fn remove_checked(
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
             return Err(Error::invalid("unexpected operation marker"));
         }
-        let lock = Lock::take(&file, 0o666)?;
-        let guard = Stamp::of(fstat(lock.file()).map_err(|e| Error::io("inspect", lock.path(), e.into()))?);
-        held.push((file, Stamp::of(stat), lock.close()?, guard));
+        let (lock, draft) = Lock::take(&file, 0o666)?.close_empty_sealed()?;
+        held.push((file, Stamp::of(stat), lock, draft));
     }
-    let check = |(file, original, lock, guard): &(PathBuf, Stamp, fori_core::ClosedLock, Stamp)| {
-        guard.check(CWD, lock.path()).map_err(|e| Error::io("verify lock", lock.path(), e))?;
+    let check = |(file, original, lock, draft): &(PathBuf, Stamp, fori_core::ClosedLock, fs::Metadata)| {
+        check_reservation(lock.path(), draft)?;
         original.check(CWD, file).map_err(|e| Error::io("verify marker", file, e))
     };
     verify()?;
@@ -492,6 +498,53 @@ fn preserve_replaced_markers() -> std::result::Result<(), Box<dyn std::error::Er
     fs::remove_file(lock)?;
     remove([head, msg])?;
     fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[test]
+fn preserve_disputed_marker_reservations_on_every_exit() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("fori-reservations-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let head = dir.join("MERGE_HEAD");
+    let msg = dir.join("MERGE_MSG");
+    let first = head.with_extension("lock");
+    let last = msg.with_extension("lock");
+    let peer = dir.join("alias");
+    fs::write(&head, b"head")?;
+    fs::write(&msg, b"message")?;
+    for disputed in [&first, &last] {
+        for linked in [false, true] {
+            for veto in [false, true] {
+                let mut observed = None;
+                let result = remove_checked([head.clone(), msg.clone()], || {
+                    assert!(first.exists() && last.exists());
+                    observed = Some(disputed.metadata().unwrap().ino());
+                    if linked {
+                        fs::hard_link(disputed, &peer).unwrap();
+                    } else {
+                        fs::write(disputed, b"peer").unwrap();
+                    }
+                    if veto { Err(Error::invalid("marker check failed")) } else { Ok(()) }
+                });
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(if veto { "marker check failed" } else { "operation lock changed" }));
+                assert_eq!(observed, Some(disputed.metadata()?.ino()));
+                assert_eq!(first.exists(), disputed == &first);
+                assert_eq!(last.exists(), disputed == &last);
+                assert_eq!(fs::read(&head)?, b"head");
+                assert_eq!(fs::read(&msg)?, b"message");
+                if linked {
+                    assert_eq!(observed, Some(peer.metadata()?.ino()));
+                    fs::remove_file(&peer)?;
+                } else {
+                    assert_eq!(fs::read(disputed)?, b"peer");
+                }
+                fs::remove_file(disputed)?;
+            }
+        }
+    }
+    remove([head, msg])?;
+    fs::remove_dir(dir)?;
     Ok(())
 }
 
