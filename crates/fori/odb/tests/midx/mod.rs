@@ -216,3 +216,67 @@ fn compare<H: HashKind>() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn external_rollup_order_is_local_and_bound_to_its_layer() -> Test {
+    use fori_core::{FileDigest, Id};
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::new::<H>("midx-external-order")?;
+        let objects = repo.objects().canonicalize()?;
+        let chain = objects.join("pack/multi-pack-index.d/multi-pack-index-chain");
+        for i in 0..4 {
+            let hex = repo.git(&["hash-object", "-w", "--stdin"], &[i]);
+            repo.git(&["pack-objects", ".git/objects/pack/pack"], &hex);
+            if i != 1 {
+                repo.git(&["multi-pack-index", "write", "--incremental"], &[]);
+            }
+        }
+        let names = fs::read_to_string(chain)?;
+        let sums = names.lines().map(|line| Id::<H>::parse(line.as_bytes())).collect::<fori_core::Result<Vec<_>>>()?;
+        let [base, middle, tip] = sums.as_slice() else { panic!("expected three layers") };
+        let store = ObjectStore::<H>::open(&objects, &Default::default())?;
+        let image = |rows: [u32; 2], binding: Id<H>| {
+            let mut data = b"RIDX\0\0\0\x01".to_vec();
+            data.extend_from_slice(&(if H::LEN == 20 { 1u32 } else { 2 }).to_be_bytes());
+            for row in rows {
+                data.extend_from_slice(&row.to_be_bytes());
+            }
+            data.extend_from_slice(binding.as_bytes());
+            let mut digest = H::File::default();
+            digest.update(&data);
+            data.extend_from_slice(digest.finish().as_bytes());
+            data
+        };
+        let read = |data: Vec<u8>| {
+            let mut slots = Vec::new();
+            store.multi_pack_rollup(
+                &objects,
+                *tip,
+                |sum, len| {
+                    assert_ne!(sum, *tip);
+                    if sum == *base {
+                        return Ok(None);
+                    }
+                    assert_eq!(sum, *middle);
+                    assert_eq!(len, 20 + 2 * H::LEN);
+                    Ok(Some(data.clone()))
+                },
+                |_, _, _, slot| slots.push(slot),
+            )?;
+            Ok::<_, fori_core::Error>(slots)
+        };
+        let a = read(image([0, 1], *middle))?;
+        let b = read(image([1, 0], *middle))?;
+        assert!(matches!(a.as_slice(), [None, Some(0 | 1), None]));
+        assert!(matches!(b.as_slice(), [None, Some(0 | 1), None]));
+        assert_ne!(a, b);
+        let mut damaged = image([0, 1], *middle);
+        *damaged.last_mut().unwrap() ^= 1;
+        for data in [damaged, image([0, 1], *base), image([0, 0], *middle), image([0, 2], *middle), vec![]] {
+            assert!(read(data).is_err());
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}

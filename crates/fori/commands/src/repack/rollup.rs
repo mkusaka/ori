@@ -4,10 +4,12 @@ use super::{
     bitmap, fs, plain, prune_packed,
 };
 use crate::effects::bitmap::Sidecar;
-use crate::multi_pack_index::pack_name;
+use crate::multi_pack_index::{open_layer_file, pack_name};
 use fori_core::Lock;
 use fori_odb::PackIndex;
+use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 
 pub(super) struct Tip<H: HashKind> {
@@ -94,7 +96,7 @@ impl<H: HashKind> Tip<H> {
         let bytes = fs::read(&chain).map_err(|e| Error::io("read", &chain, e))?;
         let mut proof = Published { stamp: prior, files: Vec::new(), obsolete: Vec::new() };
         let mut names = Vec::new();
-        let mut external = Vec::new();
+        let mut external = HashMap::new();
         for line in bytes.split_inclusive(|&b| b == b'\n') {
             let sum = Id::<H>::parse(line.strip_suffix(b"\n").ok_or_else(changed)?)?;
             names.push(sum);
@@ -102,15 +104,35 @@ impl<H: HashKind> Tip<H> {
             proof.pin(path.clone())?.ok_or_else(changed)?;
             let bitmap = proof.pin(path.with_extension("bitmap"))?;
             let reverse = proof.pin(path.with_extension("rev"))?;
-            external.push(reverse.is_some());
-            if bitmap.is_none() && reverse.is_none() {
+            if let Some(stamp) = reverse {
+                external.insert(sum, (path.with_extension("rev"), stamp));
+            } else if bitmap.is_none() {
                 proof.obsolete.push(path);
             }
         }
         let mut ends = Vec::new();
         let tip = *names.last().ok_or_else(changed)?;
-        let indexed =
-            store.multi_pack_rollup(root, tip, |sum, rows, packs, slot| ends.push((sum, rows, packs, slot)))?;
+        let mut external_only = false;
+        let indexed = store.multi_pack_rollup(
+            root,
+            tip,
+            |sum, len| {
+                let Some((path, stamp)) = external.get(&sum) else { return Ok(None) };
+                external_only = true;
+                if stamp.len != len as u64 {
+                    return Ok(None);
+                }
+                let mut data = Vec::new();
+                data.try_reserve_exact(len).map_err(|_| Error::invalid("MIDX reverse index too large"))?;
+                data.resize(len, 0);
+                open_layer_file(path, *stamp)?.read_exact(&mut data).map_err(|e| Error::io("read", path, e))?;
+                if !stamp.matches(path) {
+                    return Err(changed());
+                }
+                Ok(Some(data))
+            },
+            |sum, rows, packs, slot| ends.push((sum, rows, packs, slot)),
+        )?;
         if !names.iter().copied().eq(ends.iter().map(|e| e.0)) {
             return Err(changed());
         }
@@ -120,24 +142,15 @@ impl<H: HashKind> Tip<H> {
         let mut preferred = None;
         let mut missing_preference = false;
         let mut remaining = indexed.as_slice();
-        let mut external_only = false;
-        for ((_, rows, count, slot), reverse) in ends.into_iter().zip(external) {
+        for (_, rows, count, slot) in ends {
             let (layer, rest) = remaining.split_at_checked(count).ok_or_else(changed)?;
             remaining = rest;
             bases.extend(layer.iter().map(|p| pack_name(p).to_owned()));
             base_rows.push(rows);
             // Git absorbs newest to oldest; the oldest preference wins.
-            let slot = match slot {
-                Some(slot) => slot,
-                None if reverse && count == 1 => {
-                    external_only = true;
-                    0
-                }
-                None if reverse => return Err(Error::unsupported("external MIDX base preference")),
-                None => {
-                    missing_preference = true;
-                    continue;
-                }
+            let Some(slot) = slot else {
+                missing_preference = true;
+                continue;
             };
             let path = layer.get(slot).ok_or_else(changed)?;
             preferred.get_or_insert_with(|| pack_name(path).to_owned());

@@ -4556,6 +4556,30 @@ def check_append_bitmap(repo, tool):
         candidate(repo, tool, 'multi-pack-index', 'verify')
 
 
+def external_layer_order(chain, preferred):
+    """Write a standalone reverse index for a plain incremental layer."""
+    name = chain.read_text().splitlines()[-1]
+    path = chain.with_name(f'multi-pack-index-{name}.midx')
+    raw = path.read_bytes()
+    chunks = {raw[i:i+4]: int.from_bytes(raw[i+4:i+12], 'big') for i in range(12, 12+12*raw[6], 12)}
+    assert b'RIDX' not in chunks and b'LOFF' not in chunks
+    names = raw[chunks[b'PNAM']:].split(b'\0')[:int.from_bytes(raw[8:12], 'big')]
+    slot = names.index(preferred.name.encode())
+    end = chunks[b'OIDF'] + 1024
+    count = int.from_bytes(raw[end-4:end], 'big')
+    def order(row):
+        at = chunks[b'OOFF'] + row*8
+        pack = int.from_bytes(raw[at:at+4], 'big')
+        return pack != slot, pack, int.from_bytes(raw[at+4:at+8], 'big')
+    rows = sorted(range(count), key=order)
+    assert not order(rows[0])[0]
+    body = b'RIDX\0\0\0\1' + (1 if len(name) == 40 else 2).to_bytes(4, 'big')
+    body += b''.join(i.to_bytes(4, 'big') for i in rows) + bytes.fromhex(name)
+    reverse = path.with_suffix('.rev')
+    reverse.write_bytes(body + hashlib.new('sha1' if len(name) == 40 else 'sha256', body).digest())
+    return reverse
+
+
 def check_rollup_bases(repo, tool, mode):
     git = repo.setup
     shared = git('hash-object', '-w', '--stdin', data=b'shared base row').strip()
@@ -4566,7 +4590,9 @@ def check_rollup_bases(repo, tool, mode):
     layers = directory / 'multi-pack-index.d'
     chain = layers / 'multi-pack-index-chain'
     write = ['multi-pack-index', 'write', '--incremental']
-    if mode == 'v2':
+    sidecar = mode.startswith('rev-') and mode not in ('rev-shadow', 'rev-middle')
+    bad_header = mode in ('rev-short', 'rev-long', 'rev-signature', 'rev-version', 'rev-hash', 'rev-single-short')
+    if mode in ('v2', 'rev-v2'):
         git('config', 'midx.version', '2')
     if mode == 'external':
         repo.env['GIT_TEST_MIDX_WRITE_REV'] = '1'
@@ -4584,18 +4610,36 @@ def check_rollup_bases(repo, tool, mode):
             data += git('hash-object', '-w', '--stdin', data=b'shared tip row')
         name = git('pack-objects', '--revs', '.git/objects/pack/pack', data=data).strip().decode()
         return directory / f'pack-{name}.idx'
-    bases = sorted(pack(i) for i in range(3))
-    preferred = bases[0 if mode == 'first' else -1]
+    bases = sorted(pack(i) for i in range(1 if mode.startswith('rev-single') else 3))
+    preferred = bases[0 if mode in ('first', 'rev-first') else -1]
     for idx in bases:
         age = 1400000000 if idx == preferred else 1500000000
         os.utime(idx.with_suffix('.pack'), (age, age))
     if mode == 'missing':
         git(*write)
+    elif sidecar:
+        git(*write, '--preferred-pack=' + preferred.name)
+        reverse = external_layer_order(chain, preferred)
+        raw = reverse.read_bytes()
+        if bad_header:
+            if mode.endswith('-short'):
+                raw = raw[:11]
+            elif mode == 'rev-long':
+                raw += b'\0'
+            else:
+                at = {'rev-signature': 0, 'rev-version': 4, 'rev-hash': 8}[mode]
+                raw = raw[:at] + b'\0\0\0\7' + raw[at+4:]
+            reverse.write_bytes(raw)
     else:
         git(*write, '--bitmap', '--preferred-pack=' + preferred.name)
-    if mode in ('deep', 'middle', 'deep-plain', 'boundary'):
+    if mode == 'rev-shadow':
+        name, = chain.read_text().splitlines()
+        (layers / f'multi-pack-index-{name}.rev').write_bytes(b'ignored beside RIDX')
+    if mode in ('deep', 'middle', 'deep-plain', 'boundary', 'rev-deep', 'rev-middle'):
         bases.extend(pack(i) for i in range(3, 5))
-        git(*write, *([] if mode == 'middle' else ['--bitmap']))
+        git(*write, *([] if mode in ('middle', 'rev-middle') else ['--bitmap']))
+        if mode == 'rev-middle':
+            external_layer_order(chain, bases[-1])
     repo.env.pop('GIT_TEST_MIDX_WRITE_REV', None)
     tip = [pack(i) for i in range(len(bases), len(bases) + 3)]
     git('prune-packed')
@@ -4604,12 +4648,25 @@ def check_rollup_bases(repo, tool, mode):
     assert len(old) == (3 if len(bases) == 5 else 2)
     before = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.rglob('*') if p.is_file()}
     expected = objects(repo)
-    bitmap = mode not in ('plain', 'deep-plain', 'missing')
+    bitmap = mode not in ('plain', 'deep-plain', 'missing', 'rev-plain')
     args = ['-c', 'repack.midxNewLayerThreshold=3', 'repack', '-dn', '--geometric=2', '--write-midx=incremental']
     if bitmap:
         args.append('--write-bitmap-index')
+    if mode == 'rev-last' and tool != repo.git:
+        # The preferred pack has four rows. Keep a valid checksum and
+        # permutation but reverse offsets or split the preferred run.
+        width = hashlib.new(repo.algo).digest_size
+        for other in (20, 28):
+            body = bytearray(raw[:-width])
+            body[16:20], body[other:other+4] = body[other:other+4], body[16:20]
+            reverse.write_bytes(body + hashlib.new(repo.algo, body).digest())
+            damaged = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.rglob('*') if p.is_file()}
+            code, out, err = repo.call(tool, args)
+            assert (code, out) == (128, b'') and b'reverse index order' in err, (code, err)
+            assert {p: (p.stat().st_ino, p.read_bytes()) for p in directory.rglob('*') if p.is_file()} == damaged
+        reverse.write_bytes(raw)
     code, out, err = repo.call(tool, args)
-    if mode in ('missing', 'middle'):
+    if mode in ('missing', 'middle') or bad_header:
         assert (code, out) == (255, b'') and b'preferred pack' in err, (mode, code, err)
         assert all((p.stat().st_ino, p.read_bytes()) == row for p, row in before.items())
         if tool != repo.git:
@@ -4626,7 +4683,7 @@ def check_rollup_bases(repo, tool, mode):
             git('verify-pack', str(idx))
             assert raw.count(idx.name.encode() + b'\0') == 1
         for p, row in before.items():
-            if p.with_suffix('.idx') in bases:
+            if p.with_suffix('.idx') in bases or (tool != repo.git and p.parent == layers and p.suffix == '.rev'):
                 assert (p.stat().st_ino, p.read_bytes()) == row
         def chunk(name):
             at = next(i for i in range(12, 12 + raw[6]*12, 12) if raw[i:i+4] == name)
@@ -8304,6 +8361,20 @@ def main():
                   'append-bitmap',
                   'rollup-reuse',
                   'rollup-reuse-bitmap',
+                  'rollup-rev-first',
+                  'rollup-rev-last',
+                  'rollup-rev-v2',
+                  'rollup-rev-single',
+                  'rollup-rev-plain',
+                  'rollup-rev-deep',
+                  'rollup-rev-middle',
+                  'rollup-rev-shadow',
+                  'rollup-rev-short',
+                  'rollup-rev-long',
+                  'rollup-rev-signature',
+                  'rollup-rev-version',
+                  'rollup-rev-hash',
+                  'rollup-rev-single-short',
                   'rollup-limit-plain',
                   'rollup-limit-loose',
                   'rollup-limit-additive',
@@ -8643,6 +8714,8 @@ def main():
                 check_append_bitmap(repo, args.fori.resolve())
             elif case in ('rollup-reuse', 'rollup-reuse-bitmap'):
                 check_rollup_reuse(repo, args.fori.resolve(), case.endswith('-bitmap'))
+            elif case.startswith('rollup-rev-'):
+                check_rollup_bases(repo, args.fori.resolve(), case.removeprefix('rollup-'))
             elif case.startswith('rollup-limit-'):
                 check_rollup_limit(repo, args.fori.resolve(), case)
             elif case == 'repack-append':

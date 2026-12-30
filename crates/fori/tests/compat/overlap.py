@@ -1378,15 +1378,24 @@ def tip_alias_peer(r):
 @case('tip-bases-before')
 @case('tip-bases-after')
 @case('tip-bases-middle')
+@case('tip-bases-rev-before')
+@case('tip-bases-rev-after')
+@case('tip-bases-rev-late')
 def tip_split(r):
     bases = []
+    reverse = None
+    chain = r.packs / 'multi-pack-index.d/multi-pack-index-chain'
     if r.name.startswith('tip-bases-'):
         for i in range(4):
             r.commit(f'base{i}')
             revs = b'HEAD\n^HEAD^\n' if i else b'HEAD\n'
             name = r.git('pack-objects --revs .git/objects/pack/pack', revs).decode()
             bases.append(r.packs / f'pack-{name}.idx')
-            if i % 2:
+            if i == 1 and r.name.startswith('tip-bases-rev-'):
+                from upkeep_storage import external_layer_order
+                r.git(f'multi-pack-index write --incremental --preferred-pack={bases[-1].name}')
+                reverse = external_layer_order(chain, bases[-1])
+            elif i % 2:
                 r.git(f'multi-pack-index write --incremental --bitmap --preferred-pack={bases[-1].name}')
     for i in range(3):
         (r.root / 'large').write_bytes(hashlib.shake_256(bytes([i])).digest(360000))
@@ -1395,7 +1404,6 @@ def tip_split(r):
         r.git('pack-objects --revs .git/objects/pack/pack', b'HEAD\n^HEAD^\n' if i or bases else b'HEAD\n')
     r.git('prune-packed')
     r.git('multi-pack-index write --incremental --bitmap')
-    chain = r.packs / 'multi-pack-index.d/multi-pack-index-chain'
     prior = chain.read_bytes()
     if bases:
         check(len(prior.splitlines()) == 3, 'missing multi-pack base layers')
@@ -1403,21 +1411,30 @@ def tip_split(r):
     cmd = ('-c repack.midxNewLayerThreshold=2 repack -dn --geometric=2 --max-pack-size=1m '
            '--write-midx=incremental --write-bitmap-index')
     native = r.exe != GIT
-    before = native and r.name in ('tip-split-before', 'tip-bases-before')
+    before = native and r.name.endswith('-before')
+    late = native and r.name == 'tip-bases-rev-late'
+    removed = []
     saved = []
 
     def peer():
         check((chain.read_bytes() == prior) == before, 'wrong publication boundary')
         fresh = sorted(set(r.packs.glob('*.idx')) - sources.keys())
         check(len(fresh) >= 2, 'expected multiple new indexes')
-        check(all(p.exists() for p in sources), 'early retirement')
+        if late:
+            gone, = [p for p in sources if not p.exists()]
+            check(gone.suffix == '.idx' and gone not in bases, 'unexpected first retirement')
+            removed.append(gone)
+        else:
+            check(all(p.exists() for p in sources), 'early retirement')
         if not before:
             r.git('multi-pack-index verify')
             r.git('rev-list --test-bitmap HEAD')
         if native:
             check(all(p.with_suffix('.keep').exists() for p in fresh), 'unprotected split output')
             path = fresh[-1]
-            if bases:
+            if reverse:
+                path = reverse
+            elif bases:
                 path = bases[1] if before else bases[2]
                 if r.name == 'tip-bases-middle':
                     path = chain.with_name('multi-pack-index-' + prior.splitlines()[1].decode() + '.midx')
@@ -1436,11 +1453,17 @@ def tip_split(r):
             r.refusal = r.snapshot()
 
     point = 'after-link midx' if before else 'after-rename multi-pack-index-chain'
+    if late:
+        point = 'after-unlink .idx'
     r.overlap(cmd, point, 'branch peer', pause_candidate=True, receipt=peer,
               success=(not native, True), expected_status=128 if native else 0)
     if native:
         path, ino, data = saved[0]
         check((path.stat().st_ino, path.read_bytes()) == (ino, data), 'lost peer replacement')
+        if late:
+            gone, = removed
+            check(not gone.exists(), 'restored over unpublished index')
+            del sources[gone]
         check(all((p.stat().st_ino, p.read_bytes()) == old for p, old in sources.items()), 'lost donor')
         check((chain.read_bytes() == prior) == before, 'unexpected chain change')
     if bases:

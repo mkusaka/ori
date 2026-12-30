@@ -100,11 +100,13 @@ impl<H: HashKind> ObjectStore<H> {
     }
 
     /// As for multi_pack_layout, also resolve each absorbed layer's preferred
-    /// physical pack slot. The rewritten tip doesn't need reverse order.
+    /// physical pack slot. Request the pinned .rev by checksum and expected
+    /// byte length only if an absorbed layer has no embedded RIDX.
     pub fn multi_pack_rollup(
         &self,
         object_dir: &Path,
         tip: Id<H>,
+        mut external: impl FnMut(Id<H>, usize) -> Result<Option<Vec<u8>>>,
         mut layer_end: impl FnMut(Id<H>, usize, usize, Option<usize>),
     ) -> Result<Vec<std::path::PathBuf>> {
         self.visit_layers(
@@ -113,7 +115,19 @@ impl<H: HashKind> ObjectStore<H> {
             None,
             |_, _| {},
             |sum, layer, base| {
-                let preferred = if sum == tip { None } else { layer.preferred_slot(base)? };
+                let preferred = if sum == tip {
+                    None
+                } else if let Some(slot) = layer.preferred_slot(base)? {
+                    Some(slot)
+                } else {
+                    let len =
+                        layer.count.checked_mul(4).and_then(|n| n.checked_add(12 + 2 * H::LEN)).ok_or_else(invalid)?;
+                    match external(sum, len)? {
+                        Some(data) if data.len() == len => layer.external_slot(sum, &data)?,
+                        Some(_) => return Err(invalid()),
+                        None => None,
+                    }
+                };
                 layer_end(sum, layer.count, layer.packs.len(), preferred);
                 Ok(())
             },
@@ -318,14 +332,7 @@ impl<H: HashKind> ObjectStore<H> {
                 let pack = midx.packs.get(slot).copied().flatten().ok_or_else(|| {
                     Error::corrupt(format!("bad pack-int-id: {slot} ({} total packs)", midx.packs.len()))
                 })?;
-                let raw = word(offsets, at + 4)?;
-                let offset = if !large.is_empty() && raw >= 0x8000_0000 {
-                    let at = (raw & 0x7fff_ffff).checked_mul(8).ok_or_else(invalid)?;
-                    let data = large.get(at..).and_then(|s| s.first_chunk()).ok_or_else(invalid)?;
-                    u64::from_be_bytes(*data)
-                } else {
-                    raw as u64
-                };
+                let offset = object_offset(offsets, large, at)?;
                 let index = indexes.get(pack).and_then(super::Slot::loaded).ok_or_else(invalid)?;
                 let actual = index.find(&id)?.unwrap_or(0);
                 if actual != offset || actual == 0 {
@@ -354,6 +361,15 @@ impl<H: HashKind> ObjectStore<H> {
                 Ok(index)
             })
             .collect()
+    }
+}
+
+fn object_offset(offsets: &[u8], large: &[u8], at: usize) -> Result<u64> {
+    let raw = word(offsets, at + 4)?;
+    if !large.is_empty() && raw >= 0x8000_0000 {
+        wide(large, (raw & 0x7fff_ffff).checked_mul(8).ok_or_else(invalid)?)
+    } else {
+        Ok(raw as u64)
     }
 }
 
@@ -598,9 +614,48 @@ impl Layer {
     }
 
     fn preferred_slot(&self, base: usize) -> Result<Option<usize>> {
-        let Some(first) = self.visit_reverse(base, |_| Ok(()))? else { return Ok(None) };
+        self.visit_reverse(base, |_| Ok(()))?.map(|row| self.owner_slot(row)).transpose()
+    }
+
+    fn external_slot<H: HashKind>(&self, sum: Id<H>, data: &[u8]) -> Result<Option<usize>> {
+        // Unreadable headers give Git's missing-preference status. Never
+        // authorize retirement with an unbound or damaged permutation.
+        if !data.starts_with(b"RIDX\0\0\0\x01") || word(data, 8)? != if H::LEN == 20 { 1 } else { 2 } {
+            return Ok(None);
+        }
+        let (body, trailer) = data.split_at(data.len() - H::LEN);
+        let (table, binding) = body.split_at(body.len() - H::LEN);
+        let mut digest = H::File::default();
+        digest.update(body);
+        if binding != sum.as_bytes() || trailer != digest.finish().as_bytes() {
+            return Err(Error::corrupt("invalid MIDX reverse index checksum"));
+        }
+        // External rows are local. Each pack must form one contiguous run
+        // in increasing physical offset order, even with a valid checksum.
+        let index = self.data.all()?;
+        let offsets = index.get(self.offsets.clone()).ok_or_else(invalid)?;
+        let large = index.get(self.large.clone()).ok_or_else(invalid)?;
+        let mut started = vec![false; self.packs.len()];
+        let mut previous = None;
+        let reverse = table.get(12..).ok_or_else(invalid)?;
+        visit_reverse(reverse, 0, |row| {
+            let at = row.checked_mul(8).ok_or_else(invalid)?;
+            let slot = word(offsets, at)?;
+            let offset = object_offset(offsets, large, at)?;
+            if std::mem::replace(started.get_mut(slot).ok_or_else(invalid)?, true)
+                && !previous.is_some_and(|(pack, last)| pack == slot && last < offset)
+            {
+                return Err(Error::corrupt("invalid MIDX reverse index order"));
+            }
+            previous = Some((slot, offset));
+            Ok(())
+        })?;
+        self.owner_slot(word(reverse, 0)?).map(Some)
+    }
+
+    fn owner_slot(&self, first: usize) -> Result<usize> {
         let offsets = self.data.all()?.get(self.offsets.clone()).ok_or_else(invalid)?;
-        Ok(Some(word(offsets, first.checked_mul(8).ok_or_else(invalid)?)?))
+        word(offsets, first.checked_mul(8).ok_or_else(invalid)?)
     }
 
     fn chunk(&self, name: &[u8; 4], len: usize) -> Result<&[u8]> {

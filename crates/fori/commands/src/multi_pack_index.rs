@@ -579,7 +579,7 @@ fn lookup_offsets(path: &Path, stamp: Stamp, count: usize, tail: usize) -> Resul
     Ok(offsets)
 }
 
-fn open_layer_file(path: &Path, stamp: Stamp) -> Result<fs::File> {
+pub(super) fn open_layer_file(path: &Path, stamp: Stamp) -> Result<fs::File> {
     use rustix::fs::{Mode, OFlags, open};
     let io = |e| Error::io("read MIDX layer", path, e);
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
