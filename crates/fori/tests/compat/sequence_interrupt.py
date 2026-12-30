@@ -15,6 +15,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 
 import io_errors
 import overlap
@@ -201,6 +202,7 @@ def check_retry(base, trace, kind):
     for event in ('editor', 'current', 'forward'):
         check_saved_hook(base/event, kind, 'rebase', event)
     check_apply_receipts(base/'apply', kind)
+    check_rescheduled_pick(base/'rescheduled', trace, kind)
     check_apply_publication(base/'published', trace, kind)
     check_branch_publication(base/'branch-published', trace, kind)
     check_branch_publication(base/'mail-published', trace, kind, 'apply')
@@ -991,6 +993,122 @@ def check_checkout_hook(base, kind):
     assert not (r.root/'one').exists() and not r.setup('status', '--porcelain')
     assert (r.root/'.git/rebase-merge').is_dir()
     r.setup('fsck', '--strict')
+
+
+def check_initial_total(base, trace, r, source):
+    cmd = [TOOLS[1], 'rebase', '--continue']
+    path = '.git/rebase-merge/end'
+    for fault in (None, 'close', 'rename'):
+        trial = base/str(fault)
+        root = shutil.copytree(source, trial/'repo')
+        target = root/path
+        site = None if not fault else (*next(e for e in events if e[0] == fault and
+                                            e[2] == path + ('.lock' if fault == 'close' else '')), errno.EIO)
+        p, observed = io_errors.run(trace, trial, root, cmd, r.env, b'', site, 'rebase')
+        if not fault:
+            events = observed
+            assert p.returncode == 1 and target.read_bytes() == b'3\n', p
+        else:
+            assert p.returncode == 128 and not target.exists(), p
+        assert not target.with_suffix('.lock').exists()
+
+    for gate, name in [('after-create', 'done'), ('before-exclusive', 'end')]:
+        trial = base/gate
+        root = shutil.copytree(source, trial/'repo')
+        target = root/path
+        hit, go = trial/'hit', trial/'go'
+        env = dict(r.env, **trace, OV_OP=gate, OV_PATH='rebase-merge/end' + ('.lock' if gate == 'after-create' else ''),
+                   OV_HIT=str(hit), OV_GO=str(go))
+        with subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            try:
+                deadline = time.monotonic() + 15
+                while not hit.exists():
+                    assert p.poll() is None and time.monotonic() < deadline, gate
+                    time.sleep(.003)
+                assert target.with_suffix('.lock').exists()
+                peer = target.with_name(name)
+                with peer.open('xb') as out:
+                    out.write(b'peer\n')
+            finally:
+                go.touch()
+                _, err = p.communicate(timeout=15)
+        assert p.returncode == 128 and peer.read_bytes() == b'peer\n', err
+        assert not target.with_suffix('.lock').exists() and (name == 'end' or not target.exists())
+
+
+def check_rescheduled_pick(base, trace, kind):
+    r = Repo(base/'seed', TOOLS[0], kind)
+    args, data = series(r, 'rebase')
+    # A stopped start can leave the first tree staged before writing end.
+    _, _, events = run(base/'start', trace, r, TOOLS[1], args, data)
+    site = next(pair for pair in events if pair[1] == '.git/rebase-merge/end.lock')
+    root, code, _ = run(base/'staged', trace, r, TOOLS[1], args, data, (*site, 'error'))
+    assert code == 128 and not (root/'.git/rebase-merge/end').exists()
+    for i, tool in enumerate(TOOLS):
+        code, state, err = recover(base/f'refused{i}', root, r, 'rebase', 'continue', tool)
+        assert code == 1 and b'you have staged changes' in err, err
+        if not i:
+            expected = state
+        else:
+            assert not difference(expected, state), difference(expected, state)
+
+    check_initial_total(base/'total', trace, r, root)
+
+    # If todo advanced but done did not, restoring the staged files must not
+    # allow the next continue to lose the first pick.
+    site = next(pair for pair in events if pair[1] == '.git/rebase-merge/done.lock')
+    root, code, _ = run(base/'gap', trace, r, TOOLS[1], args, data, (*site, 'error'))
+    assert code == 128 and not (root/'.git/rebase-merge/done').exists()
+    cmd = [TOOLS[1], 'rebase', '--continue']
+    p = subprocess.run(cmd, cwd=root, env=r.env, capture_output=True, timeout=15)
+    assert p.returncode == 1 and b'you have staged changes' in p.stderr, p
+    assert (root/'.git/rebase-merge/end').read_bytes() == b'3\n'
+    subprocess.run([r.git, 'restore', '--staged', '--worktree', 'one'], cwd=root, env=r.env, check=True)
+    before = snapshot(r.git, base/'gap', r.env, r.algo, raw=True)
+    p = subprocess.run(cmd, cwd=root, env=r.env, capture_output=True, timeout=15)
+    assert p.returncode == 1 and b'incomplete rebase todo' in p.stderr, p
+    assert snapshot(r.git, base/'gap', r.env, r.algo, raw=True) == before
+
+    assert r.call(TOOLS[0], args, data)[0] == 1
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    args = ['rebase', '--continue']
+    _, _, events = run(base/'clean', trace, r, TOOLS[0], args, b'')
+    site = next(pair for pair in events if pair[1] == '.git/rebase-merge/author-script.lock')
+    root, code, _ = run(base/'cut', trace, r, TOOLS[0], args, b'', (*site, 'error'))
+    journal = root/'.git/rebase-merge'
+    assert code == 1 and not (journal/'author-script').exists()
+    todo = (journal/'git-rebase-todo').read_bytes()
+    assert todo and (journal/'done').read_bytes().endswith(todo)
+    for i, tool in enumerate(TOOLS):
+        code, state, err = recover(base/f'retried{i}', root, r, 'rebase', 'continue', tool)
+        assert code == 0, err
+        check_completion(state)
+        if not i:
+            expected = state
+        else:
+            assert not difference(expected, state), difference(expected, state)
+
+    def refused():
+        before = snapshot(r.git, base/'cut', r.env, r.algo, raw=True)
+        p = subprocess.run([TOOLS[1], *args], cwd=root, env=r.env, capture_output=True, timeout=15)
+        assert p.returncode in (1, 128), p
+        assert snapshot(r.git, base/'cut', r.env, r.algo, raw=True) == before
+
+    for name, data in [('end', b'4\n'), ('msgnum', b'2\n'), ('rewritten-list', b''),
+                       ('git-rebase-todo.backup', todo), ('author-script', b'peer\n'),
+                       ('message', b'peer\n'), ('extra', b'peer\n'), ('../MERGE_MSG', b'peer\n'),
+                       ('../REBASE_HEAD.lock', b'peer\n'), ('../../file', b'peer\n')]:
+        path = journal/name
+        old = path.read_bytes() if path.exists() else None
+        path.write_bytes(data)
+        refused()
+        if old is None:
+            path.unlink()
+        else:
+            path.write_bytes(old)
+    subprocess.run([r.git, 'update-ref', 'REBASE_HEAD', 'HEAD'], cwd=root, env=r.env, check=True)
+    refused()
 
 
 def check_branch_publication(base, trace, kind, backend='rebase'):

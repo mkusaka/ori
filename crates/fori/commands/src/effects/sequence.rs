@@ -174,6 +174,12 @@ pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {
     draft(&ctx.repo.layout.git_dir, name, data)?.commit()
 }
 
+pub(crate) fn fresh_rebase_total(ctx: &Context<'_>, data: &[u8], check: impl FnOnce() -> Result<()>) -> Result<()> {
+    let lock = draft(&ctx.repo.layout.git_dir, "rebase-merge/end", data)?;
+    check()?;
+    lock.commit_new()
+}
+
 pub(crate) fn update_rebase_refs(
     ctx: &Context<'_>,
     data: Option<&[u8]>,

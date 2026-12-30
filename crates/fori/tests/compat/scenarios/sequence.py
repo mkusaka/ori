@@ -2714,6 +2714,35 @@ def reschedule_merge(r):
     assert (r.root / 'rewrites').read_bytes() == expected
 
 
+def retry_linear(repeated):
+    def run(r):
+        divergence(r, True)
+        capture_rewrites(r)
+        for name in ('b', 'c'):
+            r.write(name, name.encode() + b'\n')
+            r.setup('add', name)
+            r.setup('commit', '-qm', name)
+        sources = r.setup('rev-list', '--reverse', 'topic..main').splitlines()
+        interrupted(r, 'rebase', 'topic')
+        r.write('file', b'resolved\n')
+        r.setup('add', 'file')
+        d = r.root / '.git/rebase-merge'
+        for name in (('b', 'c') if repeated else ('b',)):
+            r.write(name, b'private\n')
+            for _ in range(2 if repeated else 1):
+                yield step('rebase', '--continue')
+                line = (d / 'git-rebase-todo').read_bytes().splitlines()[0]
+                assert (d / 'done').read_bytes().splitlines()[-1] == line
+                assert r.setup('rev-parse', 'REBASE_HEAD').strip() == line.split()[1]
+                assert (r.root / name).read_bytes() == b'private\n'
+            (r.root / name).unlink()
+        yield step('rebase', '--continue')
+        targets = r.setup('rev-list', '--reverse', 'topic..main').splitlines()
+        assert len(sources) == len(targets) == 3 and not d.exists()
+        assert (r.root / 'rewrites').read_bytes().splitlines() == [a + b' ' + b for a, b in zip(sources, targets)]
+    return run
+
+
 def reschedule_pick(mode):
     def run(r):
         divergence(r, False)
@@ -4562,6 +4591,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-exec-staged': rebase_exec_staged,
          'sequence.rebase-verbose': rebase_verbose(False), 'sequence.rebase-verbose-continue': rebase_verbose(True),
          **{'sequence.strategy-' + k: replay_strategy(k) for k in ('cherry-pick', 'revert', 'rebase', 'range')},
+         'sequence.rebase-retry-linear': retry_linear(False),
+         'sequence.rebase-retry-repeated': retry_linear(True),
          **{'sequence.rebase-reschedule-' + k: reschedule_pick(k) for k in ('exec', 'edit', 'squash', 'divergent')},
          'merge.described': described_merge, 'merge.ours': ours_merge,
          'merge.conflict-cache': conflict_cache,
