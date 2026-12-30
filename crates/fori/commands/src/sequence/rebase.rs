@@ -808,10 +808,10 @@ fn finish_saved<H: HashKind>(
     }
     if apply || saved.is_some() {
         check_saved(ctx, apply, saved)?;
-        if apply {
-            state::retire_rebase(&ctx.repo.layout.git_dir.join("rebase-apply"))?;
+        if let Some(id) = saved {
+            state::RebaseDir::finish_saved(ctx, id, apply)?;
         } else {
-            state::RebaseDir::finish_saved(ctx)?;
+            state::retire_rebase_checked::<H>(&ctx.repo.layout.git_dir.join("rebase-apply"), None)?;
         }
     }
     Ok(())
@@ -1454,11 +1454,11 @@ fn start<H: HashKind>(
                 return Ok(ExitStatus::Failure);
             }
             Ok(edit::Edited::Cancelled) => {
-                journal.finish(ctx)?;
+                journal.finish(ctx, captured)?;
                 return Ok(ExitStatus::Failure);
             }
             Err(err) => {
-                journal.finish(ctx)?;
+                journal.finish(ctx, captured)?;
                 return Err(if matches!(err.reason(), fori_core::Reason::Unsupported(_)) {
                     Error::invalid(format!("cannot execute edited todo: {err}"))
                 } else {
@@ -1799,7 +1799,7 @@ impl<H: HashKind> Chain<H> {
                 }
                 if early || request.interactive || request.autostash {
                     check_saved(ctx, false, saved)?;
-                    journal.finish(ctx)?;
+                    journal.finish(ctx, saved)?;
                 }
                 eprintln!("error: could not detach HEAD");
             }
@@ -2436,7 +2436,7 @@ impl<H: HashKind> Chain<H> {
             return Ok(ExitStatus::Failure);
         };
         check_saved(ctx, false, saved)?;
-        if let Err(error) = journal.finish(ctx) {
+        if let Err(error) = journal.finish(ctx, saved) {
             // The branch is already published. Retrying the pick or aborting can undo it.
             eprintln!("fatal: {error}");
             if ctx.repo.layout.git_dir.join("rebase-merge").is_dir() {

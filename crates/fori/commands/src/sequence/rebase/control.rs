@@ -85,7 +85,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     };
     let remove = |ctx: &Context<'_>| {
         super::check_saved(ctx, apply, saved)?;
-        state::retire_rebase(&dir)
+        state::retire_rebase_checked(&dir, saved)
     };
     if command == b"--quit" {
         if let Some(id) = saved {

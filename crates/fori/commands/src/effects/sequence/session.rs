@@ -1,6 +1,6 @@
 //! Operation-specific state: cleanup after switching is best effort, reset is not.
 use crate::Context;
-use fori_core::{Error, Result};
+use fori_core::{Error, HashKind, Id, Result};
 use std::{fs, path::PathBuf};
 
 pub(crate) struct RebaseDir(PathBuf);
@@ -26,9 +26,9 @@ impl RebaseDir {
         }
         result
     }
-    pub(crate) fn finish_saved(ctx: &Context<'_>) -> Result<()> {
-        let Self(dir) = Self::at(ctx);
-        super::cleanup::retire(&dir, Some(&["autostash"]))
+    pub(crate) fn finish_saved<H: HashKind>(ctx: &Context<'_>, id: Id<H>, apply: bool) -> Result<()> {
+        let dir = ctx.repo.layout.git_dir.join(if apply { "rebase-apply" } else { "rebase-merge" });
+        super::cleanup::inspect(&dir, Some(&["autostash"]))?.with_autostash(Some(id)).retire()
     }
 }
 

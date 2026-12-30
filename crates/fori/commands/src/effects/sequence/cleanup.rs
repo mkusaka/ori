@@ -1,5 +1,5 @@
 //! Journal retirement must never recurse through another writer's locks.
-use fori_core::{Error, Lock, Reason, Result};
+use fori_core::{Error, HashKind, Hex, Id, Lock, Reason, Result};
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, Stat, fstat, openat, statat, unlinkat};
 use std::{
     ffi::OsString,
@@ -108,14 +108,52 @@ pub(super) fn retire(dir: &Path, allowed: Option<&[&str]>) -> Result<()> {
     inspect(dir, allowed)?.retire()
 }
 
+pub(crate) fn retire_rebase_checked<H: HashKind>(dir: &Path, saved: Option<Id<H>>) -> Result<()> {
+    inspect(dir, None)?.with_autostash(saved).retire()
+}
+
+enum Receipt {
+    Unchecked,
+    Absent,
+    Saved(Hex),
+}
+
+fn check_receipt(pin: &File, dir: &Path, stamp: Stamp, id: &Hex) -> Result<()> {
+    use std::io::Read;
+    let path = dir.join("autostash");
+    let io = |e| Error::io("verify autostash", &path, e);
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = File::from(openat(pin, "autostash", flags, Mode::empty()).map_err(|e| io(e.into()))?);
+    let verify = || -> Result<()> {
+        if Stamp::of(fstat(&file).map_err(|e| io(e.into()))?) != stamp {
+            return Err(Error::invalid("autostash replaced during retirement"));
+        }
+        Ok(())
+    };
+    verify()?;
+    // Match the sequencer reader's bound and accepted trailing whitespace.
+    let mut bytes = Vec::new();
+    (&file).take((64 << 20) + 1).read_to_end(&mut bytes).map_err(io)?;
+    if bytes.len() > 64 << 20 || !bytes.trim_ascii_end().eq_ignore_ascii_case(id.as_bytes()) {
+        return Err(Error::invalid(format!("autostash changed; verify the original commit {}", id.as_str())));
+    }
+    verify()
+}
+
 // Keep the exact directory and entry versions used to decide whether retirement is safe.
 pub(super) struct Journal<'a> {
     dir: &'a Path,
     pin: File,
     files: Vec<(OsString, Stamp)>,
+    receipt: Receipt,
 }
 
 impl Journal<'_> {
+    pub(super) fn with_autostash<H: HashKind>(mut self, saved: Option<Id<H>>) -> Self {
+        self.receipt = saved.map_or(Receipt::Absent, |id| Receipt::Saved(id.hex()));
+        self
+    }
+
     pub(super) fn entries(&self) -> impl ExactSizeIterator<Item = (&[u8], i64)> {
         self.files.iter().map(|(name, stamp)| (name.as_encoded_bytes(), stamp.2))
     }
@@ -152,7 +190,7 @@ pub(super) fn inspect<'a>(dir: &'a Path, allowed: Option<&[&str]>) -> Result<Jou
         }
         files.push((name, Stamp::of(stat)));
     }
-    Ok(Journal { dir, pin, files })
+    Ok(Journal { dir, pin, files, receipt: Receipt::Unchecked })
 }
 
 fn retire_to(
@@ -161,7 +199,7 @@ fn retire_to(
     mut close: impl FnMut(File) -> std::io::Result<()>,
     mut before_remove: impl FnMut(&Path) -> Result<()>,
 ) -> Result<()> {
-    let Journal { dir, pin, files } = journal;
+    let Journal { dir, pin, files, receipt } = journal;
     let io = |e| Error::io("inspect journal", dir, e);
     let original = pin.metadata().map_err(io)?;
     let same = |path: &Path| -> Result<()> {
@@ -173,8 +211,17 @@ fn retire_to(
     };
     same(dir)?;
     let mut locks = Locks { dir: &pin, names: Vec::new() };
-    for (name, _) in &files {
-        let mut lock = name.clone();
+    let saved = files.iter().find(|(name, _)| name == "autostash");
+    let absent = match (&receipt, saved) {
+        (Receipt::Absent, Some(_)) => return Err(Error::invalid("unexpected autostash during retirement")),
+        (Receipt::Saved(id), None) => {
+            return Err(Error::invalid(format!("missing autostash; verify the original commit {}", id.as_str())));
+        }
+        (Receipt::Absent, None) => Some(OsString::from("autostash")),
+        _ => None,
+    };
+    // A checked absence needs its own reservation, but no marker to remove.
+    for mut lock in files.iter().map(|(name, _)| name.clone()).chain(absent) {
         lock.push(".lock");
         let flags = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC;
         let fd = openat(&pin, &lock, flags, Mode::RUSR | Mode::WUSR)
@@ -197,6 +244,9 @@ fn retire_to(
         close(file).map_err(|e| Error::io("close journal lock", path, e))?;
     }
     same(dir)?;
+    if let (Receipt::Saved(id), Some((_, stamp))) = (&receipt, saved) {
+        check_receipt(&pin, dir, *stamp, id)?;
+    }
     let mut expected: std::collections::BTreeMap<_, _> =
         files.iter().chain(&locks.names).map(|(n, s)| (n, s)).collect();
     for entry in fs::read_dir(dir).map_err(io)? {
@@ -240,6 +290,72 @@ fn retire_to(
     })?;
     if private != parent {
         fs::remove_dir(parent).map_err(|e| Error::io("remove", parent, e))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn retire_only_expected_autostash() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use fori_core::{Sha1, Sha256};
+    let root = crate::effects::claim::Claimed::scratch(None)?;
+    let saved = Id::<Sha1>::parse(&[b'a'; 40])?;
+    let peer = Id::<Sha1>::parse(&[b'b'; 40])?;
+    let allowed = &["autostash"][..];
+    for name in ["rebase-apply", "rebase-merge"] {
+        let dir = root.path().join(name);
+        fs::create_dir(&dir)?;
+        let path = dir.join("autostash");
+        let lock = dir.join("autostash.lock");
+        let todo = dir.join("todo");
+        let only = || inspect(&dir, Some(allowed))?.with_autostash(Some(saved)).retire();
+        assert!(only().is_err());
+        fs::write(&path, format!("{peer}\n"))?;
+        assert!(only().is_err());
+        assert!(retire_rebase_checked::<Sha1>(&dir, None).is_err());
+        assert_eq!(fs::read(&path)?, format!("{peer}\n").as_bytes());
+        assert!(!lock.exists());
+        fs::write(&path, format!("{saved}\n"))?;
+        fs::write(&todo, b"keep")?;
+        assert!(only().is_err());
+        let journal = inspect(&dir, None)?.with_autostash(Some(saved));
+        let mut edited = false;
+        let result = retire_to(
+            journal,
+            &root.path().join("private"),
+            |file| {
+                fori_core::close(file)?;
+                if lock.exists() && !edited {
+                    edited = true;
+                    fs::write(&path, format!("{peer}\n"))?;
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        assert!(edited && result.is_err());
+        assert_eq!(fs::read(&todo)?, b"keep");
+        assert_eq!(fs::read(&path)?, format!("{peer}\n").as_bytes());
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+        retire_rebase_checked(&dir, Some(peer))?;
+        fs::create_dir(&dir)?;
+        let journal = inspect(&dir, None)?.with_autostash::<Sha1>(None);
+        let result = retire_to(
+            journal,
+            &root.path().join("private"),
+            |file| {
+                fori_core::close(file)?;
+                assert!(lock.exists());
+                fs::write(&path, format!("{saved}\n"))
+            },
+            |_| Ok(()),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path)?, format!("{saved}\n").as_bytes());
+        only()?;
+        fs::create_dir(&dir)?;
+        fs::write(&path, [b'A'; 64])?;
+        retire_rebase_checked(&dir, Some(Id::<Sha256>::parse(&[b'a'; 64])?))?;
+        assert!(!dir.exists());
     }
     Ok(())
 }

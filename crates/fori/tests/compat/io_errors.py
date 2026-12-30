@@ -145,7 +145,9 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
     if site:
         op, nth, path, error = site
         if full:
-            assert (op == 'write' and error == errno.ENOSPC) or (writer == 'linked-remove' and retired_unlink(op, path))
+            assert ((op == 'write' and error == errno.ENOSPC)
+                    or (writer == 'linked-update' and op == 'rename' and error == errno.ENOSPC)
+                    or (writer == 'linked-remove' and retired_unlink(op, path)))
             env['OV_IO_FULL'] = '1'
         if unordered_leaf(op, path):
             leaf = path.replace(RETIRED, '.git/.fori-stage-*-*/retired').replace('#', '????????')
@@ -177,6 +179,18 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
     if p.returncode < 0 or p.returncode == 125:
         raise RuntimeError(('signal or tracer failure', p.returncode, p.stderr[:160]))
     return p, events
+
+
+def paired_rename(trace, root, args, env, first, second):
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td).resolve()
+        again = base/'restore-failed'
+        result, events = run(trace, base, root, args, dict(env, OV_IO_AGAIN=str(again)), b'',
+                             (*second, errno.ENOSPC), 'linked-update', full=True)
+        restore = ('rename', second[1] + 1, first[2])
+        if not again.is_dir() or events != [first, second, restore]:
+            raise RuntimeError(('missed or shifted paired rename', events))
+        return result, events
 
 
 # A visible marker alone does not prove the wrapper returned the requested
@@ -243,6 +257,11 @@ int main(int argc, char **argv) {
     }
     int fd = open("data",O_CREAT|O_WRONLY|O_TRUNC,0600);
     if (fd < 0) return 2;
+    if (getenv("OV_IO_AGAIN")) {
+        if (close(fd) || rename("data","first")) return 7;
+        if (rename("first","second") != -1 || errno != ENOSPC) return 8;
+        return rename("backup","first") != -1 || errno != ENOSPC;
+    }
     if (getenv("OV_IO_FULL")) {
         if (write(fd,"a",1) != 1) return 5;
         if (write(fd,"b",1) != -1 || errno != ENOSPC) return 6;
@@ -478,6 +497,15 @@ def controls(trace, base):
         if p.returncode or len(events) != 3 or (root/'data').read_bytes() != b'a':
             raise RuntimeError('ENOSPC did not persist after the first successful write')
     print('PASS full disk control: one write succeeded, next two returned ENOSPC')
+    with tempfile.TemporaryDirectory(dir=base) as td:
+        root = Path(td)
+        (root/'backup').write_bytes(b'old')
+        p, _ = paired_rename(trace, root, [exe, 'rename', 'full'], os.environ,
+                             ('rename', 1, 'first'), ('rename', 2, 'second'))
+        if (p.returncode or (root/'first').read_bytes() or (root/'second').exists()
+                or (root/'backup').read_bytes() != b'old'):
+            raise RuntimeError('paired rename did not block publication and restore')
+    print('PASS paired rename control: first moved, second and restore returned ENOSPC')
     # A crash or a nonzero exit at a different site is not proof of injection.
     with tempfile.TemporaryDirectory(dir=base) as td:
         root = Path(td)
@@ -737,6 +765,74 @@ def linked_update_sites(events):
             yield first[key]
 
 
+def linked_barriers(events):
+    # The immutable files and both list drafts must be durable before publication.
+    first = {}
+    for event in events:
+        op, _, path = event
+        first.setdefault((op, path), event)
+        if op == 'rename' and path.endswith('/tables.list'):
+            break
+    for directory in ('.git/reftable/', '.git/worktrees/linked/reftable/'):
+        for op, leaf in (('fsync', 'tmp'), ('fsync', 'tables.list.lock'), ('unlink', 'tmp')):
+            yield first[op, directory + leaf]
+
+
+def linked_compensation(events):
+    # Do not silently lose coverage if the temporary names or publication order change.
+    moves = [event for event in events if event[0] == 'rename' and event[2].endswith('/tables.list')]
+    first, second = moves[:2]
+    if first[2] == second[2]:
+        raise RuntimeError('compaction before the second list moved')
+    draft, saved = first[2] + '.new', first[2] + '.prev'
+    positions = []
+    for op, path in (('write', draft), ('fsync', draft), ('close', draft), ('link', saved), ('unlink', saved)):
+        hits = [s for s in events if s[0] == op and s[2] == path]
+        if len(hits) != 1:
+            raise RuntimeError(('expected one paired list operation', op, path, hits))
+        event, = hits
+        positions.append(events.index(event))
+        yield event
+    if not (positions[0] < positions[1] < positions[2] and max(positions[:-1]) < events.index(first)
+            and events.index(second) < positions[-1]):
+        raise RuntimeError(('misordered paired publication', events))
+
+
+def linked_peer(r, trace, cmd, move, site, peer):
+    # A writer targeting either stack must be excluded until the failed move is undone.
+    log, hit = r.base/'io.log', r.base/'injected'
+    log.write_bytes(b'')
+    op, nth, _, error = site
+    r.trace = dict(trace, OV_IO_LOG=str(log), OV_IO_OP=op, OV_IO_NTH=str(nth),
+                   OV_IO_ERR=str(error), OV_IO_HIT=str(hit))
+    held = ('reftable/tables.list.lock', 'worktrees/linked/reftable/tables.list.lock')
+    with tempfile.TemporaryDirectory() as td:
+        codes = r.overlap(cmd, 'after-rename /' + move[2], peer, pause_candidate=True, held=held,
+                          success=(False, False), gate_dir=Path(td))
+    events = list(sites(log, r.root))
+    if not hit.is_dir() or codes != (128, 128) or r.errors or events != [move, site[:3], ('rename', nth + 1, move[2])]:
+        raise RuntimeError(('missing lock, peer refusal, second failure or restore', codes, r.errors, events))
+    return subprocess.CompletedProcess(cmd, codes[0]), events
+
+
+def linked_trials(events, sync, fixed):
+    if sync:
+        for plan in (linked_barriers, linked_compensation):
+            for event in plan(events):
+                yield (*event, errno.EIO), {}
+        return
+    for event in linked_update_sites(events):
+        if not fixed or event[0] == 'rename':
+            yield (*event, errno.EIO), {}
+    if fixed:
+        first, second = [e for e in events if e[0] == 'rename' and e[2].endswith('/tables.list')][:2]
+        if first[2] == second[2]:
+            raise RuntimeError('first stack compacted before paired update')
+        for peer in ('update-ref refs/heads/peer HEAD', '-C ../linked update-ref refs/worktree/peer HEAD'):
+            yield (*second, errno.EIO), dict(race=(first, '-c reftable.lockTimeout=0 ' + peer))
+        yield (*second, errno.ENOSPC), dict(restore=first)
+
+
 def linked_records(image):
     # %H:%gs cannot distinguish an old-to-new entry from a new-to-new entry.
     return sorted((path.rsplit('/', 1)[0], key[1], *value[:2])
@@ -744,9 +840,11 @@ def linked_records(image):
                   for key, value in entry[1].items() if key[0] == 'log' and value and value[-1] == b'inspected\n')
 
 
-def linked_update(opts, target, revision, site=None, clean=None):
+def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, race=None, restore=None):
     import overlap
     prefix = '-C ../linked '
+    if sync:
+        prefix += '-c core.fsync=reference -c core.fsyncMethod=writeout-only '
     cmd = prefix + 'update-ref -m inspected ' + target + ' ' + revision
     algorithm = opts.kind.split('-')[0]
     with tempfile.TemporaryDirectory() as td:
@@ -772,15 +870,44 @@ def linked_update(opts, target, revision, site=None, clean=None):
             return image
 
         def check():
+            r.git('fsck --full --strict')
             r.git(prefix + 'fsck --full --strict')
             if r.oid() != r.b or r.git(prefix + 'symbolic-ref HEAD') != b'refs/heads/linked':
                 raise RuntimeError('changed main tip or detached linked HEAD')
 
         old = logs()
         before = snapshot(same_fixture=True)
-        result, events = run(opts.trace_env, r.base, r.root, overlap.argv(r.exe, cmd), r.env, b'', site, 'update-ref')
+        discard = site and site[0] == 'unlink' and site[2].endswith('/tables.list.prev')
+        if discard:
+            path = r.root/site[2]
+            original = path.with_suffix('')
+            backup = original.stat().st_mode, original.read_bytes()
+        if restore:
+            prev = r.root/(restore[2] + '.prev')
+            original = (r.root/restore[2]).read_bytes()
+            result, events = paired_rename(opts.trace_env, r.root, overlap.argv(r.exe, cmd), r.env, restore, site[:3])
+            check()
+            current = snapshot(same_fixture=True)
+            if result.returncode != 128 or current != before or logs() != old or r.oid('linked') != r.b:
+                retained = (prev.is_file() and not prev.is_symlink() and prev.read_bytes() == original
+                            and os.fsencode(prev) in result.stderr)
+                # Never replay over a visible partial transaction, even with a named backup.
+                raise RuntimeError(('paired rename split', result.returncode, events, 'exact named backup', retained,
+                                    r.oid('linked'), linked_records(current)))
+        elif race:
+            move, peer = race
+            result, events = linked_peer(r, opts.trace_env, cmd, move, site, peer)
+        else:
+            env = dict(r.env, OV_IO_UNLINK='1') if sync else r.env
+            result, events = run(opts.trace_env, r.base, r.root, overlap.argv(r.exe, cmd), env, b'', site, 'update-ref')
         initial_error = None
-        if site:
+        if discard:
+            # The transaction is already visible. Never repeat the update to clean up its backup.
+            warning = b'warning: both reference stacks were published; do not repeat the update:'
+            if result.returncode != 128 or not any(line.startswith(warning) and os.fsencode(path) in line
+                                                   for line in result.stderr.splitlines()):
+                raise RuntimeError(('unreported committed linked update', result.returncode, result.stderr[:240]))
+        elif site:
             check()
             now = logs()
             tip = r.oid('linked')
@@ -792,13 +919,20 @@ def linked_update(opts, target, revision, site=None, clean=None):
         check()
         expected = [r.a.encode() + b':inspected\n' + log for log in old]
         image = snapshot(same_fixture=False)
+        if discard:
+            name = 'repo/' + site[2]
+            if image.pop(name) != backup:
+                raise RuntimeError('retained backup differs from original manifest')
         changed = sorted(k for k in clean.keys() | image.keys() if clean.get(k) != image.get(k)) if site else []
         records = linked_records(image)
         wanted = [('repo/.git/reftable', b'refs/heads/linked', r.b, r.a),
                   ('repo/.git/worktrees/linked/reftable', b'HEAD', r.b, r.a)]
-        if (initial_error or result.returncode or r.oid('linked') != r.a or logs() != expected
+        if (initial_error or (result.returncode and not discard) or r.oid('linked') != r.a or logs() != expected
                 or records != wanted or changed):
             raise RuntimeError(('linked update first error', initial_error, 'replay', result.returncode, records, changed))
+        if race:
+            r.git(peer)  # The same peer must succeed when both guards have been released.
+            check()
         return events, image
 
 
@@ -942,6 +1076,56 @@ exec {git} -c core.hooksPath=/dev/null symbolic-ref -m peer HEAD refs/heads/main
         print('PASS checkout warning retained original target after peer move', writer, flush=True)
 
 
+def merge_retirement(opts, suffix=None, error=None, clean=None):
+    import overlap
+    algorithm, backend = opts.kind.split('-')
+    with tempfile.TemporaryDirectory() as td:
+        r = overlap.Repo(Path(td).resolve(), opts.fori, {}, backend == 'reftable', seed=opts.io_seed)
+        cmd, data = writers.prepare(r, 'merge-driver')
+        r.git('branch keep-tip')
+        original = (r.root/'two').lstat()
+        env = dict(r.env, OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
+        stage = '.git/.fori-stage-#'
+        site = None
+        if suffix is not None:
+            env['OV_IO_LEAF'] = str(r.dot/'.fori-stage-*-*') + suffix
+            site = ('unlink', 1, stage + suffix, error)
+        result, events = run(opts.trace_env, r.base, r.root, overlap.argv(r.exe, cmd), env, data, site, 'merge-driver')
+        writers.check_locks(r)
+        if backend == 'reftable':
+            writers.check_listed_tables(r)
+        r.git('fsck --full --strict')
+        image = writers.retry_state(r, algorithm)
+        if not site:
+            writers.check_publication(r, 'merge-driver')
+            keys = [event[::2] for event in events]
+            move, = [n for n, key in enumerate(keys) if key == ('rename', '0')]
+            publish = max(n for n, key in enumerate(keys) if key == ('rename', '.git/index'))
+            if not (result.returncode == 0 and move < publish < keys.index(('unlink', stage + '/0'))
+                    < keys.index(('unlink', stage)) < keys.index(('rename', '.git/MERGE_HEAD'))):
+                raise RuntimeError(('unexpected merge retirement order', result.returncode, events))
+            for marker in writers.MERGE_STATE:
+                del image['repo/.git/' + marker]
+            return image
+        # The index is installed, but the pending merge markers must not be. Inspect, never replay.
+        directory, = r.dot.glob('.fori-stage-*')
+        path = directory/'0' if suffix else directory
+        warning = b'warning: merge index was installed; inspect the worktree before retrying'
+        if (result.returncode != 128 or events != [site[:3]] or warning not in result.stderr.splitlines()
+                or os.fsencode(path) not in result.stderr or directory.lstat().st_mode != 0o40700):
+            raise RuntimeError(('unreported merge cleanup failure', site, result.returncode, result.stderr[:240]))
+        key = str(directory.relative_to(r.base))
+        expected = clean | {key: 0o40700}
+        if suffix:
+            if not os.path.samestat(original, path.lstat()) or path.lstat().st_nlink != 1:
+                raise RuntimeError('retained merge input is not the original inode')
+            expected[key + suffix] = original.st_mode, b'main\n'
+        if image != expected:
+            raise RuntimeError(('unexpected post-index merge state', site,
+                                [k for k in image.keys() | expected.keys() if image.get(k) != expected.get(k)]))
+        print('verified merge cleanup without replay', site, flush=True)
+
+
 def persistent_retirement(opts, site):
     import overlap
     # Git has no private retirement stage. Prove that success on a transient
@@ -1003,28 +1187,40 @@ def effects(opts, trial):
         if 'update-ref' in opts.effects and refs == 'reftable':
             for target in ('HEAD', 'refs/heads/linked'):
                 # Also replay a fixed id: HEAD~ may no longer resolve after a split move.
-                for revision in ('HEAD~ HEAD', opts.io_seed.a):
+                for revision, sync in (('HEAD~ HEAD', False), (opts.io_seed.a, False), ('HEAD~ HEAD', True)):
                     try:
-                        events, clean = linked_update(opts, target, revision)
+                        events, clean = linked_update(opts, target, revision, sync=sync)
                         if opts.fori == opts.upstream:
-                            print('verified linked update-ref Git baseline', target, revision, flush=True)
+                            print('verified linked update-ref Git baseline', target, revision, sync, flush=True)
                             continue  # Native staging uses private temporary files and hard links.
-                        sites = list(linked_update_sites(events))
+                        for site, extra in linked_trials(events, sync, revision == opts.io_seed.a):
+                            planned += 1
+                            try:
+                                linked_update(opts, target, revision, site, clean, sync=sync, **extra)
+                                passed += 1
+                                print('verified linked update-ref', target, revision, site, extra, flush=True)
+                            except Exception as exc:
+                                failures += 1
+                                print('FAIL linked update-ref', target, revision, site, extra, repr(exc), flush=True)
                     except Exception as exc:
                         failures += 1
-                        print('FAIL linked update-ref', target, revision, 'baseline', repr(exc), flush=True)
-                        continue
-                    for event in sites:
-                        if revision == opts.io_seed.a and event[0] != 'rename':
-                            continue
+                        print('FAIL linked update-ref', target, revision, 'baseline or coverage', repr(exc), flush=True)
+        if 'merge-driver' in opts.effects and opts.fori != opts.upstream:
+            try:
+                clean = merge_retirement(opts)
+            except Exception as exc:
+                failures += 1
+                print('FAIL merge-driver retirement baseline', repr(exc), flush=True)
+            else:
+                for suffix in ('/0', ''):
+                    for error in ERRORS:
                         planned += 1
                         try:
-                            linked_update(opts, target, revision, (*event, errno.EIO), clean)
+                            merge_retirement(opts, suffix, error, clean)
                             passed += 1
-                            print('verified linked update-ref', target, revision, event, flush=True)
                         except Exception as exc:
                             failures += 1
-                            print('FAIL linked update-ref', target, revision, event, repr(exc), flush=True)
+                            print('FAIL merge-driver retirement', suffix, error, repr(exc), flush=True)
         for writer in opts.effects:
             try:
                 if writer == 'commit-staged' and opts.fori != opts.upstream:
@@ -1122,6 +1318,9 @@ def effects(opts, trial):
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
                                                   baseline=baseline if compare_image else None,
                                                   am_phase=purpose if am_index else None)
+                        if (writer == 'merge-driver' and opts.fori != opts.upstream and op == 'rename'
+                                and path == '0' and retry_error):
+                            raise RuntimeError(('merge input retirement retry failed', retry_error))
                         if writer == 'diagnose' and opts.fori != opts.upstream and op in ('write', 'close'):
                             if code != 128 or retry_error:
                                 raise RuntimeError(('ignored diagnostic archive error or failed retry', code, retry_error))

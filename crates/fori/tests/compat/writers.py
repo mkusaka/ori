@@ -399,12 +399,14 @@ def driver_install_site(writer, op, path):
         return False
     if op in ('write', 'close') and path in ('two', '.git/index.lock', '.git/AUTO_MERGE.lock'):
         return True
-    if op == 'rename' and path in ('.git/index', '.git/AUTO_MERGE'):
+    if op == 'rename' and path in ('0', '.git/index', '.git/AUTO_MERGE'):
         return True
     return op in ('write', 'close', 'link', 'rename') and path.startswith('.git/reftable/')
 
 
 def check_driver_install(r, tip, result, site, diagnostics):
+    if site[0] == 'rename' and site[2] == '0' and result.returncode != 128:
+        raise RuntimeError(('failed to stop before retiring merge input', site, result.returncode))
     # This fixture starts clean. A retry can hide a missing tracked file by
     # saving its deletion as a new stash before installing the merge again.
     if not result.returncode:

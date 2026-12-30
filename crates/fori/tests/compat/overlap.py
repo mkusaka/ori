@@ -350,16 +350,17 @@ class Repo:
             self.errors.append(detail)
 
     def overlap(self, first, point, second, *, pause_candidate=False, stdin=b'', other_input=b'',
-                held=(), receipt=None, success=(True, True), expected_stdout=None, next_gate=None):
+                held=(), receipt=None, success=(True, True), expected_stdout=None, next_gate=None, gate_dir=None):
         """1 start, 2 intercept exactly point, 3 complete peer + receipt, 4 release."""
         op, path = point.split(' ', 1)
-        hit, go = self.base / 'hit', self.base / 'go'
+        gate_dir = gate_dir or self.base
+        hit, go = gate_dir / 'hit', gate_dir / 'go'
         left, right = (self.exe, self.upstream) if pause_candidate else (self.upstream, self.exe)
         env = dict(self.env, **self.trace, OV_OP=op, OV_PATH=path, OV_HIT=str(hit), OV_GO=str(go))
-        hit2, go2 = self.base / 'hit2', self.base / 'go2'
+        hit2, go2 = gate_dir / 'hit2', gate_dir / 'go2'
         if next_gate:
             env.update(OV_NEXT_PATH=next_gate[0], OV_HIT2=str(hit2), OV_GO2=str(go2))
-        source = self.base / 'input'
+        source = gate_dir / 'input'
         source.write_bytes(stdin)
         with source.open('rb') as inp, sp.Popen(argv(left, first), cwd=self.root, env=env,
                                               stdin=inp, stdout=sp.PIPE, stderr=sp.PIPE) as p:
