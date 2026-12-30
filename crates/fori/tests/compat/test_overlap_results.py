@@ -8,9 +8,9 @@ import zipfile
 
 from overlap import Repo, compare
 from names_pairs import PAIRS
-from overlap_results import (CASES, audit, export_branches, folded, helper_exports, helper_imports, helper_options,
-                             helper_ref_bytes, import_branches, import_default, import_duplex, import_selected,
-                             interruptions, pairs, paths,
+from overlap_results import (CASES, audit, export_branches, folded, helper_archive, helper_exports, helper_imports,
+                             helper_options, helper_ref_bytes, import_branches, import_default, import_duplex,
+                             import_namespaces, import_private, import_selected, import_tags, interruptions, pairs, paths,
                              recursive_clone, reference_pairs, stopped_branches,
                              storage_controls, storage_schedule, trace_controls)
 from path_overlap import replay_stops
@@ -123,6 +123,60 @@ def snapshot_rows(default):
             if native:
                 rows.extend([f'{fmt} {guard}', f'{fmt} {cases[0][0]} () paired'])
     return rows
+
+
+def tag_rows():
+    rows = []
+    single, no_tags = '--single-branch', '--no-tags'
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            for mode, *args in [('plain', single), ('reverse', single, '--ref-format=reftable'),
+                                ('no-peel', single, '-b', 'topic'), ('fallback', single, '-b', 'main'),
+                                ('absent', single, '-b', 'topic'), ('plain', no_tags), ('one', no_tags),
+                                ('one-unknown', no_tags), ('fallback', no_tags, '--ref-format=reftable')]:
+                rows.append(f'{fmt} {mode} {tuple(args)} paired')
+            if native:
+                rows.extend([f'{fmt} eleven refused tag snapshots without publication or replay',
+                             f"{fmt} plain ('--single-branch',) paired"])
+    return rows
+
+
+def private_rows(tags=False):
+    if tags:
+        cases = [('plain',), ('reverse', '--ref-format=reftable'), ('heads',), ('fallback', '--no-tags'),
+                 ('plain', '-b', 'base'), ('plain', '--no-tags', '-b', 'topic'), ('plain', '--single-branch'),
+                 ('fallback', '--single-branch', '-b', 'topic')]
+        refused = 'seventeen invalid imports refused without publication or replay'
+        peer = 'peer tag retained without partial publication'
+    else:
+        cases = [('plain',), ('one',), ('flat',), ('reverse', '--ref-format=reftable'),
+                 ('fallback', '--no-tags'), ('plain', '-b', 'topic/base'), ('plain', '--single-branch'),
+                 ('fallback', '--single-branch', '-b', 'topic/base')]
+        refused = '21 failed clones and mapped fetch refused without publication or replay'
+        peer = 'private peer retained, no tracking publication'
+    rows = []
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            for mode, *args in cases:
+                rows.append(f'{fmt} {mode} {tuple(args)} paired')
+            if native:
+                rows.append(f'{fmt} {refused}')
+                for backend in ('files', 'reftable'):
+                    rows.append(f'{fmt} {backend} {peer}')
+                    rows.append(f"{fmt} plain ('--ref-format={backend}',) paired")
+    return rows
+
+
+def archive_rows():
+    rows = []
+    for _ in range(2):
+        for label in 'wire legacy both rpc named file zip tgz tar.gz override virtual fallback v1'.split():
+            size = 0 if label in ('fallback', 'v1') else 245 if label == 'zip' else 10240
+            rows.append(f'{label} paired {size}')
+        for route in 'configured no-url explicit reset legacy branch rewrite override'.split():
+            rows.append(f'route-{route} paired')
+    return rows + ['unprotected, ungranted, denied and reset archive routes refused before contact',
+                   'seven failed sessions, draft edit, competing creation, six preflight refusals and clean retry passed']
 
 
 def duplex_rows():
@@ -336,12 +390,27 @@ class Evidence(unittest.TestCase):
                                      (import_selected, selection_rows(), (16, 18)),
                                      (import_default, snapshot_rows(True), (16, 18)),
                                      (import_branches, snapshot_rows(False), (14, 16)),
-                                     (import_duplex, duplex_rows(), (6, 6))):
+                                     (import_duplex, duplex_rows(), (6, 6)),
+                                     (import_tags, tag_rows(), (18, 20)),
+                                     (import_private, private_rows(), (16, 20)),
+                                     (import_namespaces, private_rows(tags=True), (16, 20))):
             self.assertIn(f'{counts[0]} Git and {counts[1]} native pairs', review(rows))
             for i in range(len(rows)):
                 for replacement in ([], [rows[i], rows[i]], [rows[(i+1) % len(rows)]]):
                     with self.assertRaises(AssertionError):
                         review(rows[:i] + replacement + rows[i+1:])
+
+    def test_archive_helper_sessions_routes_and_publication_are_independent(self):
+        rows = archive_rows()
+        self.assertIn('21 Git and 21 native pairs', helper_archive(rows))
+        for i, row in enumerate(rows):
+            for replacement in ([], [row, row], [rows[i-1]]):
+                with self.assertRaises(AssertionError):
+                    helper_archive(rows[:i] + replacement + rows[i+1:])
+        for label, size in [('wire', 0), ('rpc', 10241), ('named', 1), ('file', 2), ('v1', 1),
+                            ('fallback', 3), ('tgz', -1), ('tar.gz', '00'), ('both', '10240 extra')]:
+            with self.subTest(label=label), self.assertRaises(AssertionError):
+                helper_archive([f'{label} paired {size}' if r.startswith(label + ' ') else r for r in rows])
 
     def test_recursive_clone_requires_every_retry_in_each_backend(self):
         rows = clone_rows()
@@ -614,7 +683,9 @@ class Evidence(unittest.TestCase):
                     'helper-options.txt': option_rows(), 'helper-ref-bytes.txt': byte_rows(),
                     'export-branches.txt': branch_rows(), 'import-selected.txt': selection_rows(),
                     'import-default.txt': snapshot_rows(True), 'import-branches.txt': snapshot_rows(False),
-                    'import-duplex.txt': duplex_rows()}
+                    'import-duplex.txt': duplex_rows(), 'import-tags.txt': tag_rows(),
+                    'import-private.txt': private_rows(), 'import-namespaces.txt': private_rows(tags=True),
+                    'helper-archive.txt': archive_rows()}
             with zipfile.ZipFile(root/'results.zip', 'w') as archive:
                 for name, rows in data.items():
                     (root/name).write_text('\n'.join(rows))
@@ -624,7 +695,7 @@ class Evidence(unittest.TestCase):
                 audit(root/'results.zip')
             for name in ('import-format.txt', 'helper-export.txt', 'helper-options.txt', 'helper-ref-bytes.txt',
                          'export-branches.txt', 'import-selected.txt', 'import-default.txt', 'import-branches.txt',
-                         'import-duplex.txt'):
+                         'import-duplex.txt', 'import-tags.txt', 'import-private.txt', 'import-namespaces.txt'):
                 (root/name).unlink()
                 with self.assertRaisesRegex(AssertionError, name + ':'):
                     audit(root)
@@ -634,7 +705,7 @@ class Evidence(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, 'unknown runner'):
                 audit(root, 'Darwin')
             for name in ('names-pairs.txt', 'names-stopped.txt', 'trace-gates.txt', 'storage-closes.txt',
-                         'clone-recursive.txt', 'switch-stopped.txt', 'checkout-publication.txt'):
+                         'clone-recursive.txt', 'switch-stopped.txt', 'checkout-publication.txt', 'helper-archive.txt'):
                 with patch.object(zipfile.ZipFile, 'namelist', return_value=[*data, name]):
                     with self.assertRaisesRegex(AssertionError, f'expected one {name}'):
                         audit(root/'results.zip')

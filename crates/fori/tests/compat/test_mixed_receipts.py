@@ -38,12 +38,12 @@ class InterruptLog(unittest.TestCase):
         inventory = before.split('FILES: &overlap-files |')[1].split('run:')[0].split()
         for name in ('overlap', 'path-overlap', 'interrupt', 'trace-gates', 'names-pairs', 'names-stopped',
                      'storage-closes', 'clone-recursive', 'switch-stopped', 'checkout-publication',
-                     'import-format', 'helper-export'):
+                     'import-format', 'helper-export', 'helper-archive'):
             self.assertIn(f'tee {name}.txt', before)
             self.assertEqual(inventory.count(f'{name}.txt'), 1)
         self.assertIn('if: *checkpoints', before.rsplit('- name:', 1)[1])
         for name in ('helper-options', 'helper-ref-bytes', 'export-branches', 'import-selected',
-                     'import-default', 'import-branches', 'import-duplex'):
+                     'import-default', 'import-branches', 'import-duplex', 'import-tags', 'import-private', 'import-namespaces'):
             self.assertEqual(inventory.count(f'{name}.txt'), 1)
         self.assertTrue(after.startswith(' --runner-os "$RUNNER_OS"'))
         self.assertIn('path: *overlap-files', after)
@@ -67,9 +67,19 @@ class InterruptLog(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
         steps = [step for step in workflow.split('- name: ') if 'net/tls/helper_archive.py' in step]
         self.assertEqual(len(steps), 2)
-        for step, client in zip(steps, ('FORI_GIT', 'FORI')):
-            self.assertRegex(step, r'if: (?:\$\{\{ !cancelled\(\) \}\}|\*checkpoints)\n')
-            self.assertIn(f'run: python3 -B crates/fori/net/tls/helper_archive.py "${client}"\n', step)
+        stub = 'python3() { echo "$2 $3"; echo "failed $3" >&2; return 128; }\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            expected = b''
+            for step, client in zip(steps, ('FORI_GIT', 'FORI')):
+                self.assertRegex(step, r'if: (?:\$\{\{ !cancelled\(\) \}\}|\*checkpoints)\n')
+                self.assertIn('shell: bash', step)
+                script = step.split('run: ')[1].splitlines()[0]
+                self.assertIn(f'python3 -Bu crates/fori/net/tls/helper_archive.py "${client}"', script)
+                result = subprocess.run(['bash', '-eo', 'pipefail', '-c', stub + f'{client}=tool-{client}\n' + script],
+                                        cwd=tmp, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 128)
+                expected += f'crates/fori/net/tls/helper_archive.py tool-{client}\nfailed tool-{client}\n'.encode()
+                self.assertEqual((Path(tmp)/'helper-archive.txt').read_bytes(), expected)
 
     def test_failure_keeps_later_schemes_and_stderr(self):
         workflow = Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml'

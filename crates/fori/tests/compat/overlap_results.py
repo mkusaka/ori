@@ -383,8 +383,9 @@ def helper_pairs(lines, pairs, guards, retry):
                     expected.append(f'{fmt} {pairs[retry]} paired')
     check(lines == expected, 'missing, reordered or unexpected helper pairs or controls')
     count = len(pairs) * 2
-    native_count = count if retry is None else count + 2
-    return f'{count} Git and {native_count} native pairs, control groups per hash: {len(guards)}'
+    extra_pairs = sum(row.endswith(' paired') for row in guards)
+    native_count = count + 2 * (extra_pairs + (retry is not None))
+    return f'{count} Git and {native_count} native pairs, control groups per hash: {len(guards) - extra_pairs}'
 
 
 def helper_ref_bytes(lines):
@@ -431,11 +432,64 @@ def import_duplex(lines):
     return helper_pairs(lines, pairs, guards, retry=None)
 
 
+def import_tags(lines):
+    pairs = ["plain ('--single-branch',)", "reverse ('--single-branch', '--ref-format=reftable')",
+             "no-peel ('--single-branch', '-b', 'topic')", "fallback ('--single-branch', '-b', 'main')",
+             "absent ('--single-branch', '-b', 'topic')", "plain ('--no-tags',)", "one ('--no-tags',)",
+             "one-unknown ('--no-tags',)", "fallback ('--no-tags', '--ref-format=reftable')"]
+    return helper_pairs(lines, pairs, ['eleven refused tag snapshots without publication or replay'], retry=0)
+
+
+def import_private(lines):
+    pairs = ['plain ()', 'one ()', 'flat ()', "reverse ('--ref-format=reftable',)", "fallback ('--no-tags',)",
+             "plain ('-b', 'topic/base')", "plain ('--single-branch',)",
+             "fallback ('--single-branch', '-b', 'topic/base')"]
+    return peer_imports(lines, pairs, '21 failed clones and mapped fetch refused without publication or replay',
+                        'private peer retained, no tracking publication')
+
+
+def import_namespaces(lines):
+    pairs = ['plain ()', "reverse ('--ref-format=reftable',)", 'heads ()', "fallback ('--no-tags',)",
+             "plain ('-b', 'base')", "plain ('--no-tags', '-b', 'topic')", "plain ('--single-branch',)",
+             "fallback ('--single-branch', '-b', 'topic')"]
+    return peer_imports(lines, pairs, 'seventeen invalid imports refused without publication or replay',
+                        'peer tag retained without partial publication')
+
+
+def peer_imports(lines, pairs, refusals, peer):
+    guards = [refusals]
+    for backend in ('files', 'reftable'):
+        guards.extend([f'{backend} {peer}',
+                       f"plain ('--ref-format={backend}',) paired"])
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
+def helper_archive(lines):
+    sessions = 'wire legacy both rpc named file zip tgz tar.gz override virtual fallback v1'.split()
+    routes = 'configured no-url explicit reset legacy branch rewrite override'.split()
+    rows = iter(lines)
+    for client in ('Git', 'native'):
+        sizes = {}
+        for label in sessions:
+            pattern = '0' if label in ('fallback', 'v1') else '[1-9][0-9]{0,18}'
+            match = re.fullmatch(re.escape(label) + f' paired ({pattern})', next(rows, ''))
+            check(match is not None, f'missing or invalid {client} archive session {label}')
+            sizes[label] = match[1]
+        check(all(sizes[key] == sizes['wire'] for key in ('rpc', 'named', 'file')),
+              f'inconsistent {client} archive sizes')
+        for label in routes:
+            check(next(rows, '') == f'route-{label} paired', f'missing {client} archive route {label}')
+    check(list(rows) == ['unprotected, ungranted, denied and reset archive routes refused before contact',
+                         'seven failed sessions, draft edit, competing creation, six preflight refusals and clean retry passed'],
+          'missing or unexpected archive publication controls')
+    return '21 Git and 21 native pairs, route refusals and output preservation with retry'
+
+
 def audit(path, runner_os='Linux'):
     reviews = {'overlap.txt': pairs, 'interrupt.txt': interruptions, 'path-overlap.txt': paths,
                'names-stopped.txt': stopped_branches, 'names-pairs.txt': reference_pairs,
                'trace-gates.txt': trace_controls, 'storage-closes.txt': storage_controls,
-               'clone-recursive.txt': recursive_clone,
+               'clone-recursive.txt': recursive_clone, 'helper-archive.txt': helper_archive,
                'switch-stopped.txt': lambda lines: folded(lines, stopped=True),
                'checkout-publication.txt': lambda lines: folded(lines, stopped=False)}
     check(runner_os in ('Linux', 'macOS'), 'unknown runner OS')
@@ -444,7 +498,8 @@ def audit(path, runner_os='Linux'):
                         'helper-options.txt': helper_options, 'helper-ref-bytes.txt': helper_ref_bytes,
                         'export-branches.txt': export_branches, 'import-selected.txt': import_selected,
                         'import-default.txt': import_default, 'import-branches.txt': import_branches,
-                        'import-duplex.txt': import_duplex})
+                        'import-duplex.txt': import_duplex, 'import-tags.txt': import_tags,
+                        'import-private.txt': import_private, 'import-namespaces.txt': import_namespaces})
     failures = []
     with (nullcontext(None) if isinstance(path, Path) and path.is_dir() else zipfile.ZipFile(path)) as archive:
         for name, review in reviews.items():
