@@ -9,7 +9,7 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 pub use settings::FsckScope;
 use special::Special;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 type CheckModules = fn(&[u8], &Fsck) -> Result<()>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -429,10 +429,10 @@ impl<H: HashKind> Resolver<'_, H> {
         let fsck = options.strict || options.fsck_objects;
         let mut special = BTreeSet::new();
         let suppressed = Fsck { suppress: true, ..Default::default() };
-        // Only mixed stores need the probe order. Delta workers can visit
-        // non-blob objects in a different order from their wire positions.
+        // Even when all incoming objects exist, an external target can be
+        // missing. Delta workers need not visit non-blobs in wire order.
+        let mut external = BTreeMap::new();
         let mut order = (local.iter().any(|s| matches!(s, CopyState::Local))
-            && local.iter().any(|s| matches!(s, CopyState::Absent))
             && items.iter().all(|item| {
                 matches!(item.entry, super::Entry::Whole(_))
                     || item.resolved.is_some_and(|(_, kind)| kind == ObjectKind::Blob)
@@ -446,13 +446,19 @@ impl<H: HashKind> Resolver<'_, H> {
             }
             let outgoing = kind == ObjectKind::Tag || expected != ObjectKind::Blob;
             let index = self.ids.get(&id).copied();
-            // External targets have independent availability. Do not guess
-            // where they would trigger a refresh in a mixed walk.
-            if outgoing
-                && let Some(table) = &mut order
-                && index.and_then(|row| table.insert(row, id.as_bytes())).is_none()
-            {
-                order = None;
+            if outgoing && let Some(table) = &mut order {
+                // Give repeated external edges one slot beyond the incoming
+                // rows. Their normal connectivity callbacks still run below.
+                let row = match index {
+                    Some(row) => row,
+                    None => {
+                        let next = items.len().checked_add(external.len()).ok_or_else(invalid)?;
+                        *external.entry(id).or_insert(next)
+                    }
+                };
+                if table.insert(row, id.as_bytes()).is_none() {
+                    order = None;
+                }
             }
             if let Some(index) = index {
                 if items.get(index).and_then(|item| item.resolved).ok_or_else(invalid)?.1 != expected {
@@ -515,10 +521,25 @@ impl<H: HashKind> Resolver<'_, H> {
         if fsck {
             self.check_special(store, items, special, &options.fsck, options.promisor.is_some())?;
         }
+        // A successful callback may also mean the peer promised a missing
+        // object. Only stored copies can be found without a pack refresh.
+        let mut missing = HashSet::new();
+        if order.is_some() && !external.is_empty() && local.iter().any(|s| matches!(s, CopyState::Protect)) {
+            let mut reader = store.reader();
+            for (id, row) in external {
+                match reader.stored_header(&id) {
+                    Ok(_) => (),
+                    Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
+                        missing.insert(row);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         if virtual_tree {
             links.local_link(&store.empty_tree);
         }
-        if all_local {
+        if all_local && missing.is_empty() {
             for (item, copy) in items.iter().zip(local) {
                 if matches!(copy, CopyState::Protect) {
                     links.local_link(&item.resolved.ok_or_else(invalid)?.0);
@@ -526,6 +547,12 @@ impl<H: HashKind> Resolver<'_, H> {
             }
         } else if let Some(order) = order {
             for row in order.rows() {
+                if row >= items.len() {
+                    if missing.contains(&row) {
+                        break;
+                    }
+                    continue;
+                }
                 let id = items.get(row).and_then(|item| item.resolved).ok_or_else(invalid)?.0;
                 match local.get(row).ok_or_else(invalid)? {
                     CopyState::Absent if id != store.empty_tree => break,

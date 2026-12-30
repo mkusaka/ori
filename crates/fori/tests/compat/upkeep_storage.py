@@ -1069,21 +1069,131 @@ def check_index_promisor(repo, tool):
     git('fsck', '--full', '--strict')
 
 
-def check_index_mixed(repo, tool, case):
+def mixed_chain(repo, count, merge=False):
     git = repo.setup
-    directory = repo.root / '.git/objects'
     blob = git('hash-object', '-w', '--stdin', data=b'obj').strip()
     tree = git('mktree', data=b'100644 blob ' + blob + b'\tf\n').strip()
-    # Git's first lookup miss refreshes the pack list. Keep the inputs fixed:
-    # the protected subset depends on object IDs and insertion order, not age.
-    count = {'index-mixed-repeat': 6, 'index-mixed-grow': 10, 'index-mixed-large': 20}.get(case, 4)
     commits = []
     for i in range(count):
         parents = ['-p', commits[-1].decode()] if commits else []
-        if case == 'index-mixed-merge' and i == count - 1:
+        if merge and i == count - 1:
             parents.extend(['-p', commits[0].decode()])
         commits.append(git('commit-tree', tree.decode(), '-m', str(i), *parents).strip())
-    entries = [blob, tree, *commits]
+    return [blob, tree, *commits]
+
+
+def check_outside_errors(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects'
+    packs = directory / 'pack'
+    entries = mixed_chain(repo, 4)
+    parent = entries[2]
+    incoming = [oid for oid in entries if oid != parent]
+    data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(reversed(incoming)) + b'\n')
+    digest = data[-hashlib.new(repo.algo).digest_size:].hex()
+
+    def loose(oid):
+        return directory / oid[:2].decode() / oid[2:].decode()
+
+    donor = loose(parent)
+    saved = repo.root / 'parent'
+    donor.rename(saved)
+    args = ['index-pack', '--stdin']
+    if case == 'index-outside-strict':
+        # A normal strict receive may not silently treat a missing parent as promised.
+        code, out, err = repo.call(tool, [*args, '--strict'], data)
+        assert (code, out) == (128, b''), (code, out, err)
+        assert not donor.exists() and not list(packs.glob('pack-*'))
+    else:
+        donor.write_bytes(loose(entries[0]).read_bytes() if case == 'index-outside-type' else b'invalid')
+        image = donor.stat().st_ino, donor.read_bytes()
+        code, out, err = repo.call(tool, [*args, '--promisor=original'], data)
+        assert code == 128 and (donor.stat().st_ino, donor.read_bytes()) == image, (code, out, err)
+        # Git discovers the bad external object after emitting its receipt.
+        # The native writer must stop before publishing either index.
+        if tool == repo.git:
+            assert out == b'pack\t' + digest.encode() + b'\n'
+            assert (packs / f'pack-{digest}.pack').read_bytes() == data
+            assert (packs / f'pack-{digest}.promisor').read_bytes() == b'original\n'
+            assert (packs / f'pack-{digest}.idx').is_file()
+            return
+        assert not out, (out, err)
+    if tool != repo.git:
+        assert not list(packs.iterdir())
+    saved.replace(donor)
+    check_duplicate_receipts(repo, tool, case, data, entries, incoming, set(entries[2:-1]))
+
+
+def check_index_outside(repo, tool, case):
+    git = repo.setup
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    git('config', 'remote.origin.promisor', 'true')
+    directory = repo.root / '.git/objects'
+    # A missing external parent or explicit tag target is a valid promise
+    # but triggers refresh, unlike a physically available target.
+    sha1 = repo.algo == 'sha1'
+    count, missing, expected = {
+        'index-outside-tree': (4, [1], [2, 4]),
+        'index-outside-chain': (4, [1], [2, 3, 4] if sha1 else [2, 3]),
+        'index-outside-tag': (4, [1], [2, 4, 6]),
+        'index-outside-tag-parent': (4, [4], [2, 6]),
+        'index-outside-tag-missing': (4, [6], [2, 4]),
+        'index-outside-tag-both': (4, [1, 6], [2, 4]),
+        'index-outside-shared': (4, [1], [2, 4]),
+        'index-outside-shared-missing': (4, [2], []),
+        'index-outside-packed': (4, [1], [2, 4]),
+        'index-outside-marked': (4, [1], [4]),
+        'index-outside-root': (4, [2], []),
+        'index-outside-first': (4, [2, 4], []),
+        'index-outside-late': (4, [4], [2]),
+        'index-outside-blob': (6, [0], [2, 3, 4, 5, 6]),
+        'index-outside-repeat': (6, [1], [2, 4] if sha1 else [2, 4, 5, 6]),
+        'index-outside-parent': (6, [3], [2, 4, 5] if sha1 else [2, 4, 5, 6]),
+        'index-outside-several': (6, [3, 5], [2, 4] if sha1 else [2]),
+    }[case]
+    entries = mixed_chain(repo, count)
+    if case.startswith('index-outside-tag'):
+        entries.append(git('hash-object', '-w', '--stdin', data=b'external').strip())
+        outside = 6
+    else:
+        outside = 2
+    target = entries[outside]
+    if case.startswith(('index-outside-tag', 'index-outside-shared')):
+        # Two tag edges must occupy just one probe slot, including when
+        # their target is also referenced as a commit parent.
+        kind = b'blob' if outside == 6 else b'commit'
+        for i in range(2):
+            body = (b'object ' + target + b'\ntype ' + kind + b'\ntag side' + str(i).encode() +
+                    b'\ntagger Test <test@example.org> 1700000000 +0000\n\nside\n')
+            entries.append(git('hash-object', '-w', '-t', 'tag', '--stdin', data=body).strip())
+    # With two unsent ancestors the outgoing set contains only the nearer
+    # parent; the external walk, not another slot, supplies its ancestor.
+    omitted = entries[2:4] if case == 'index-outside-chain' else [target]
+    incoming = [oid for oid in entries if oid not in omitted]
+    data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(reversed(incoming)) + b'\n')
+    if case in ('index-outside-packed', 'index-outside-marked'):
+        git('pack-objects', str(directory / 'pack/pack'), data=target + b'\n')
+        donor, = (directory / 'pack').glob('*.pack')
+        os.utime(donor, (1500000000, 1500000000))
+        if case == 'index-outside-marked':
+            donor.with_suffix('.promisor').write_bytes(b'peer\n')
+        git('prune-packed')
+    for i in missing:
+        name = entries[i].decode()
+        (directory / name[:2] / name[2:]).unlink()
+    assert objects(repo) == set(entries) - {entries[i] for i in missing}
+    present = set(incoming) if outside in missing else set(entries)
+    check_duplicate_receipts(repo, tool, case, data, present, incoming, {entries[i] for i in expected})
+
+
+def check_index_mixed(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects'
+    # Git's first lookup miss refreshes the pack list. Keep the inputs fixed:
+    # the protected subset depends on object IDs and insertion order, not age.
+    count = {'index-mixed-repeat': 6, 'index-mixed-grow': 10, 'index-mixed-large': 20}.get(case, 4)
+    entries = mixed_chain(repo, count, case == 'index-mixed-merge')
+    commits = entries[2:]
     order = entries if case == 'index-mixed-forward' else reversed(entries)
     data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(order) + b'\n')
     if case in ('index-mixed-packed', 'index-mixed-marked'):
@@ -6114,6 +6224,26 @@ def main():
                   'index-tag-return-tree-type',
                   'index-tag-return-conflict',
                   'index-tag-return-selected',
+                  'index-outside-strict',
+                  'index-outside-type',
+                  'index-outside-unreadable',
+                  'index-outside-tree',
+                  'index-outside-chain',
+                  'index-outside-tag',
+                  'index-outside-tag-parent',
+                  'index-outside-tag-missing',
+                  'index-outside-tag-both',
+                  'index-outside-shared',
+                  'index-outside-shared-missing',
+                  'index-outside-packed',
+                  'index-outside-marked',
+                  'index-outside-root',
+                  'index-outside-first',
+                  'index-outside-late',
+                  'index-outside-blob',
+                  'index-outside-repeat',
+                  'index-outside-parent',
+                  'index-outside-several',
                   'index-mixed-tree',
                   'index-mixed-forward',
                   'index-mixed-merge',
@@ -6261,6 +6391,10 @@ def main():
                 check_auto_temp(repo, args.fori.resolve())
             elif case == 'index-promisor':
                 check_index_promisor(repo, args.fori.resolve())
+            elif case in ('index-outside-strict', 'index-outside-type', 'index-outside-unreadable'):
+                check_outside_errors(repo, args.fori.resolve(), case)
+            elif case.startswith('index-outside-'):
+                check_index_outside(repo, args.fori.resolve(), case)
             elif case.startswith('index-mixed-'):
                 check_index_mixed(repo, args.fori.resolve(), case)
             elif case.startswith('index-virtual-'):
