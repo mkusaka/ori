@@ -1,20 +1,30 @@
 use crate::{ExitStatus, diff_tree::OutputDirectory, output_error, prune_packed::Stamp};
 use fori_core::{Error, FileMode, Result, TempFile};
+use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::{
     ffi::{OsStr, OsString},
-    fs::{self, File},
+    fs::File,
     io::{self, BufRead, BufReader, BufWriter, Write},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
+// Git's isspace() for mailbox prefixes excludes vertical tab and form feed.
+fn trim_start(mut bytes: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t' | b'\r' | b'\n', rest @ ..] = bytes {
+        bytes = rest;
+    }
+    bytes
+}
+
 pub(crate) fn messages(input: &[u8], cr: bool, rd: bool, maildir: bool) -> impl Iterator<Item = Vec<u8>> {
     let rules = Rules { cr, rd, bare: true };
-    let input = if maildir { input } else { input.trim_ascii_start() };
+    let input = if maildir { input } else { trim_start(input) };
     let mut lines = input.split_inclusive(|&c| c == b'\n').peekable();
+    let bare = lines.peek().is_some_and(|line| !envelope(line));
     std::iter::from_fn(move || {
         let mut message = Vec::new();
-        while let Some(line) = lines.next_if(|line| maildir || message.is_empty() || !envelope(line)) {
+        while let Some(line) = lines.next_if(|line| bare || message.is_empty() || !envelope(line)) {
             let line = rules.line(line);
             if !rules.cr
                 && let Some(body) = line.strip_suffix(b"\r\n")
@@ -27,6 +37,7 @@ pub(crate) fn messages(input: &[u8], cr: bool, rd: bool, maildir: bool) -> impl 
         }
         (!message.is_empty()).then_some(message)
     })
+    .take(if maildir { 1 } else { usize::MAX })
 }
 fn envelope(line: &[u8]) -> bool {
     if line.len() < 20 || !line.starts_with(b"From ") {
@@ -87,7 +98,7 @@ impl Rules {
             let mut line = buf.as_slice();
             if current.is_none() {
                 if !maildir {
-                    line = line.trim_ascii_start();
+                    line = trim_start(line);
                     if line.is_empty() {
                         continue;
                     }
@@ -153,26 +164,93 @@ fn natural(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
     }
     a.len().cmp(&b.len())
 }
-pub(crate) fn maildir_paths(path: &Path) -> Result<Vec<std::path::PathBuf>> {
+fn diagnostic(action: &str, path: &Path, e: io::Error) {
+    let text = e.to_string();
+    let reason = text.split_once(" (os error ").map_or(text.as_str(), |(reason, _)| reason);
+    eprintln!("error: {action} {}: {reason}", path.display());
+}
+
+// Only the root is a caller-supplied path. Pin cur/new, then open the
+// enumerated names relative to those descriptors, never through a link.
+pub(crate) fn maildir(
+    cwd: &Path,
+    name: &Path,
+    mut visit: impl FnMut(&File, &Path, u64, &dyn Fn() -> Result<()>) -> Result<()>,
+) -> Result<bool> {
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+    let root = fs::open(cwd.join(name), flags | OFlags::DIRECTORY, Mode::empty())
+        .map_err(|e| Error::io("open maildir", name, e.into()))?;
+    let flags = flags | OFlags::NOFOLLOW;
+    let mut dirs = Vec::new();
     let mut paths = Vec::new();
     for sub in ["cur", "new"] {
-        let sub = path.join(sub);
-        let entries = match fs::read_dir(&sub) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            other => other.map_err(|e| Error::io("read maildir", &sub, e))?,
-        };
-        for item in entries {
-            let item = item.map_err(|e| Error::io("read maildir", &sub, e))?;
-            if !item.file_name().as_bytes().starts_with(b".") {
-                if paths.len() >= 65_536 {
-                    return Err(Error::invalid("too many maildir entries"));
-                }
-                paths.push(item.path());
+        let path = name.join(sub);
+        let dir = match fs::openat(&root, sub, flags | OFlags::DIRECTORY, Mode::empty()) {
+            Ok(dir) => dir,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(e) => {
+                diagnostic("cannot opendir", &path, e.into());
+                return Ok(false);
             }
+        };
+        let fail = |e: rustix::io::Errno| Error::io("read maildir", &path, e.into());
+        for item in fs::Dir::read_from(&dir).map_err(fail)? {
+            let item = item.map_err(fail)?;
+            let leaf = OsStr::from_bytes(item.file_name().to_bytes());
+            if leaf.as_bytes().starts_with(b".") {
+                continue;
+            }
+            if paths.len() >= 65_536 {
+                return Err(Error::invalid("too many maildir entries"));
+            }
+            let stat = fs::statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(fail)?;
+            if !fs::FileType::from_raw_mode(stat.st_mode).is_file() {
+                return Err(Error::invalid("expected a regular Maildir message"));
+            }
+            paths.push((dirs.len(), leaf.to_owned(), fori_work::FileStat::from(stat)));
         }
+        dirs.push((dir, path));
     }
-    paths.sort_by(|a, b| natural(a.as_os_str().as_bytes(), b.as_os_str().as_bytes()));
-    Ok(paths)
+    paths.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| natural(a.1.as_bytes(), b.1.as_bytes())));
+    for (index, leaf, expected) in paths {
+        let (dir, path) = &dirs[index];
+        let file = path.join(&leaf);
+        let input = match fs::openat(dir, &leaf, flags | OFlags::NONBLOCK, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(e) => {
+                diagnostic("cannot open mail", &file, e.into());
+                return Ok(false);
+            }
+        };
+        let verify = || {
+            let stat = fs::fstat(&input).map_err(|e| Error::io("stat mail", &file, e.into()))?;
+            if fori_work::FileStat::from(stat) != expected {
+                return Err(Error::invalid("Maildir message changed"));
+            }
+            Ok(())
+        };
+        verify()?;
+        let len = input.metadata().map_err(|e| Error::io("stat mail", &file, e))?.len();
+        if len == 0 {
+            diagnostic("cannot read mail", &file, io::Error::from_raw_os_error(0));
+            return Ok(false);
+        }
+        visit(&input, &file, len, &verify)?;
+    }
+    Ok(true)
+}
+
+fn decimal(bytes: &[u8]) -> Option<i32> {
+    let bytes = bytes.iter().position(|b| !b.is_ascii_whitespace() && *b != 11).map_or(&[][..], |i| &bytes[i..]);
+    let digits = match bytes {
+        [b'+' | b'-', tail @ ..] => tail,
+        _ => bytes,
+    };
+    let n = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+    if n == 0 {
+        return Some(0);
+    }
+    std::str::from_utf8(&bytes[..bytes.len() - digits.len() + n]).ok()?.parse().ok()
 }
 fn bad() -> Error {
     Error::invalid("invalid mailsplit arguments")
@@ -228,7 +306,7 @@ pub(super) fn run(
 ) -> Result<ExitStatus> {
     let mut rules = Rules::default();
     let mut width = 4;
-    let mut start = 0usize;
+    let mut start = 0i32;
     let mut dir = None;
     let mut files = args;
     while let Some((arg, rest)) = files.split_first() {
@@ -242,20 +320,12 @@ pub(super) fn run(
             b"--mboxrd" => rules.rd = true,
             [b'-', b'o', name @ ..] if !name.is_empty() => dir = Some(OsStr::from_bytes(name)),
             [b'-', b'd', n @ ..] => {
-                let n = n.trim_ascii_start();
-                let n = n.strip_prefix(b"+").unwrap_or(n);
-                let end = n.iter().position(|b| !b.is_ascii_digit()).unwrap_or(n.len());
-                let Ok(value @ 3..=9) = crate::revision::number(&n[..end]) else {
+                let Some(value @ 3..=9) = decimal(n) else {
                     return crate::help::usage_error(b"mailsplit");
                 };
-                width = value;
+                width = value as usize;
             }
-            [b'-', b'f', n @ ..] => {
-                start = crate::revision::number(n)?;
-                if start > i32::MAX as usize {
-                    return Err(bad());
-                }
-            }
+            [b'-', b'f', n @ ..] => start = decimal(n).ok_or_else(bad)?,
             [b'-', ..] => return Err(Error::invalid(format!("unknown option: {}", arg.to_string_lossy()))),
             _ => break,
         }
@@ -270,16 +340,54 @@ pub(super) fn run(
         files = rest;
         Path::new(d)
     };
-    let folder = OutputDirectory::bind(repo, &cwd.join(dir))?;
+    let requested = cwd.join(dir);
+    let folder = OutputDirectory::bind(repo, &requested)?;
+    // Git am delegates splitting to a child after creating an empty journal.
+    let journal =
+        repo.filter(|r| rules.bare && width == 4 && start == 0 && requested == r.layout.git_dir.join("rebase-apply"));
+    if journal.is_some()
+        && (folder.initially_missing()
+            || folder.checked_root()? != requested
+            || requested.read_dir().map_err(|e| Error::io("inspect am directory", &requested, e))?.next().is_some())
+    {
+        return Err(Error::invalid("expected an empty am directory"));
+    }
+    let check_journal = || {
+        if journal.is_some() {
+            let root = folder.checked_root()?;
+            for marker in [
+                root.with_extension("lock"),
+                root.join("applying"),
+                root.join("rebasing"),
+                root.join("next"),
+                root.join("last"),
+            ] {
+                if !marker.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                    return Err(Error::invalid("am directory is in use"));
+                }
+            }
+        }
+        Ok(())
+    };
+    check_journal()?;
     let mut next = start;
-    let mut create = || {
-        next = next.checked_add(1).ok_or_else(bad)?;
+    let create = |next: &mut i32| {
+        *next = next.checked_add(1).ok_or_else(bad)?;
         let name = format!("{next:0width$}");
         let failure = |reason: &str| Error::invalid(format!("unable to create '{}/{}': {reason}", dir.display(), name));
         if folder.initially_missing() {
             return Err(failure("No such file or directory"));
         }
-        let target = folder.numbered(repo, &name)?;
+        let target = if let Some(r) = journal {
+            check_journal()?;
+            let target = folder.checked_root()?.join(&name);
+            if target == r.layout.index_file {
+                return Err(Error::invalid("message overlaps index"));
+            }
+            target
+        } else {
+            folder.numbered(repo, &name)?
+        };
         match target.symlink_metadata() {
             Ok(_) => return Err(failure("File exists")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -289,34 +397,56 @@ pub(super) fn run(
         let stamp = Stamp::from_metadata(&file.file().metadata().map_err(|e| Error::io("stat message", &target, e))?);
         Ok(Message { target, file: Some(file), stamp })
     };
-    let finish = |message: Message| message.finish(&folder);
+    let finish = |message: Message| {
+        check_journal()?;
+        message.finish(&folder)
+    };
     let stdin = [OsString::from("-")];
     for name in if files.is_empty() { &stdin[..] } else { files } {
         let path = cwd.join(name);
-        if name == "-" {
-            if !rules.read(io::stdin().lock(), Path::new("-"), false, &mut create, finish)? {
-                return Ok(ExitStatus::Failure);
+        let display = Path::new(name);
+        let mut open = || create(&mut next);
+        let source = if name == "-" {
+            None
+        } else {
+            match path.metadata() {
+                Ok(meta) => Some(meta),
+                Err(e) => {
+                    diagnostic("cannot stat", display, e);
+                    return Ok(ExitStatus::Failure);
+                }
             }
-            continue;
-        }
-        let maildir = match path.metadata() {
-            Ok(meta) => meta.is_dir(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                eprintln!("error: cannot stat {}: No such file or directory", name.to_string_lossy());
-                return Ok(ExitStatus::Failure);
-            }
-            Err(e) => return Err(Error::io("stat mailbox", name, e)),
         };
-        let paths = if maildir { maildir_paths(&path)? } else { vec![path] };
-        for file in paths {
-            let input = File::open(&file).map_err(|e| Error::io("open mbox", &file, e))?;
-            let display = if maildir { file.strip_prefix(cwd).unwrap_or(&file) } else { Path::new(name) };
-            if !rules.read(BufReader::new(input), display, maildir, &mut create, finish)? {
+        if source.is_none() {
+            if !rules.read(io::stdin().lock(), display, false, open, finish)? {
                 return Ok(ExitStatus::Failure);
             }
+        } else if source.is_some_and(|meta| meta.is_dir()) {
+            if !maildir(cwd, display, |input, file, _, verify| {
+                if !rules.read(BufReader::new(input), file, true, &mut open, |message| {
+                    verify()?;
+                    finish(message)
+                })? {
+                    return Err(Error::invalid("Maildir message changed"));
+                }
+                Ok(())
+            })? {
+                eprintln!("error: cannot split patches from {}", display.display());
+                return Ok(ExitStatus::Failure);
+            }
+        } else {
+            let input = File::open(&path).map_err(|e| Error::io("open mbox", &path, e))?;
+            if !rules.read(BufReader::new(input), display, false, open, finish)? {
+                return Ok(ExitStatus::Failure);
+            }
+        }
+        if next < 0 {
+            let source = if name == "-" { Path::new("stdin") } else { display };
+            eprintln!("error: cannot split patches from {}", source.display());
+            return Ok(ExitStatus::Failure);
         }
     }
-    writeln!(out, "{}", next - start).map_err(output_error)?;
+    writeln!(out, "{}", i64::from(next) - i64::from(start)).map_err(output_error)?;
     Ok(ExitStatus::Success)
 }
 

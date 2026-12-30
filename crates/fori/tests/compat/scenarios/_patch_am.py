@@ -63,6 +63,120 @@ def check(repo, client):
     assert not (repo.root / '.git/rebase-apply').exists()
 
 
+def original_peer(repo, client):
+    mail, head = series(repo)
+    for data in (mail, b' \n'):
+        for change in ('create', 'replace', 'remove', 'session'):
+            if change == 'create':
+                repo.setup('update-ref', '-d', 'ORIG_HEAD')
+            else:
+                repo.setup('update-ref', 'ORIG_HEAD', 'HEAD')
+            read, write = os.pipe()
+            with os.fdopen(read, 'rb') as reader, subprocess.Popen(
+                [client, 'am'], cwd=repo.root, env=repo.env, stdin=reader,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            ) as child, os.fdopen(write, 'wb') as writer:
+                writer.write(data)
+                writer.flush()
+                consumed(reader, child)
+                if change == 'session':
+                    repo.write('.git/rebase-apply/foreign', b'peer\n')
+                elif change == 'remove':
+                    repo.setup('update-ref', '-d', 'ORIG_HEAD')
+                else:
+                    repo.setup('update-ref', 'ORIG_HEAD', 'HEAD@{1}')
+                before = repo.state(raw=True)
+                original = repo.call(repo.git, ['rev-parse', '--verify', '--quiet', 'ORIG_HEAD'])
+                writer.close()
+                out, err = child.communicate(timeout=10)
+            assert child.returncode == 128 and not out and err, (change, out, err)
+            assert repo.call(repo.git, ['rev-parse', '--verify', '--quiet', 'ORIG_HEAD']) == original
+            assert repo.state(raw=True) == before and repo.setup('rev-parse', 'HEAD') == head, change
+            if change == 'session':
+                assert (repo.root / '.git/rebase-apply/foreign').read_bytes() == b'peer\n'
+                shutil.rmtree(repo.root / '.git/rebase-apply')
+
+
+def empty_dirty(repo, client):
+    series(repo)
+    repo.write('staged', b'keep\n')
+    repo.setup('add', 'staged')
+    assert repo.call(repo.git, ['am'])[0] == 128
+    journal = repo.root / '.git/rebase-apply'
+    assert (journal / 'last').read_bytes() == b'0\n'
+    for name, value in [('dirtyindex', b'f\n'), ('next', b'2\n'), ('0001', b'foreign'), ('next.lock', b'peer')]:
+        path = journal / name
+        prior = path.read_bytes() if path.exists() else None
+        path.write_bytes(value)
+        for action in ('--abort', '--quit'):
+            before = repo.state(raw=True)
+            code, out, err = repo.call(client, ['am', action])
+            assert code == 128 and not out and err and repo.state(raw=True) == before, (name, action, err)
+        if prior is None:
+            path.unlink()
+        else:
+            path.write_bytes(prior)
+    assert repo.call(client, ['am', '--quit']) == (0, b'', b'')
+    assert not journal.exists() and repo.setup('show', ':staged') == b'keep\n'
+
+
+def split_journal(repo, client):
+    journal = repo.root / '.git/rebase-apply'
+    journal.mkdir()
+    args = ['mailsplit', '-d4', '-o.git/rebase-apply', '-b', '--']
+    for marker in (journal / 'foreign', journal / 'next', journal.with_suffix('.lock')):
+        marker.write_bytes(b'peer\n')
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, args, LETTER)
+        assert code == 128 and not out and err and repo.state(raw=True) == before, (marker, err)
+        marker.unlink()
+    read, write = os.pipe()
+    with os.fdopen(read, 'rb') as reader, subprocess.Popen(
+        [client, *args], cwd=repo.root, env=repo.env, stdin=reader, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as child, os.fdopen(write, 'wb') as writer:
+        writer.write(LETTER)
+        writer.flush()
+        consumed(reader, child)
+        (journal / 'applying').touch()
+        writer.close()
+        out, err = child.communicate(timeout=10)
+    assert child.returncode == 128 and not out and err and list(journal.iterdir()) == [journal / 'applying']
+    (journal / 'applying').unlink()
+    assert repo.call(client, args, LETTER * 2) == (0, b'2\n', b'')
+    assert (journal / '0001').read_bytes() == (journal / '0002').read_bytes() == LETTER
+
+
+def maildir_inputs(repo, client):
+    mail, _ = series(repo)
+    repo.write('other/one', mail)
+    repo.write('out/keep', b'keep')
+    for action in ('subdir', 'leaf', 'fifo', 'empty', 'later'):
+        box = repo.root / action
+        box.mkdir()
+        if action == 'subdir':
+            (box / 'new').symlink_to('../other')
+        else:
+            (box / 'new').mkdir()
+            member = box / 'new/one'
+            if action == 'leaf':
+                member.symlink_to('../../other/one')
+            elif action == 'fifo':
+                os.mkfifo(member)
+            else:
+                member.touch()
+                if action == 'later':
+                    repo.write('later/cur/one', mail)
+        for args in (['am', action], ['mailsplit', '-oout', action]):
+            result = subprocess.run([client, *args], cwd=repo.root, env=repo.env, capture_output=True, timeout=10)
+            assert result.returncode in (1, 128) and not result.stdout and result.stderr, (action, result)
+            if action == 'later' and args[0] == 'mailsplit':
+                assert (repo.root / 'out/0001').read_bytes() == mail
+                (repo.root / 'out/0001').unlink()
+            assert list((repo.root / 'out').iterdir()) == [repo.root / 'out/keep']
+            assert not (repo.root / '.git/rebase-apply').exists()
+            assert (repo.root / 'p').read_bytes() == b'base\n'
+
+
 def interactive(repo, client, action):
     mail, head = series(repo)
     repo.write('mail', mail)
@@ -608,6 +722,10 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
         client = Path(args.fori).resolve()
         check(Repo(Path(directory) / 'repo', args.upstream, 'sha1-files'), client)
+        original_peer(Repo(Path(directory) / 'original', args.upstream, 'sha256-reftable'), client)
+        maildir_inputs(Repo(Path(directory) / 'maildir', args.upstream, 'sha1-files'), client)
+        empty_dirty(Repo(Path(directory) / 'empty-dirty', args.upstream, 'sha1-files'), client)
+        split_journal(Repo(Path(directory) / 'split-journal', args.upstream, 'sha256-reftable'), client)
         output_guard(Repo(Path(directory) / 'output', args.upstream, 'sha1-files'), client)
         patch_outputs(Repo(Path(directory) / 'format', args.upstream, 'sha256-reftable'), client)
         trailer_batch(Repo(Path(directory) / 'batch', args.upstream, 'sha256-reftable'), client)
