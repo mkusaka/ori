@@ -3007,6 +3007,131 @@ def check_midx_short(repo, tool, case):
     git('fsck', '--full', '--strict')
 
 
+def check_layer_incomplete(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    directory = repo.root / '.git/objects/pack'
+    layers = directory / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    write = ['multi-pack-index', 'write', '--incremental', '--bitmap']
+    prefix = '.git/objects/pack/pack'
+    if case != 'layer-incomplete-first':
+        git('pack-objects', '--all', prefix)
+        git('prune-packed')
+        git(*write)
+    repo.write('new', b'data')
+    git('add', 'new')
+    git('commit', '-qm', 'change')
+    git('pack-objects', prefix, data=git('rev-parse', 'HEAD'))
+    detached = case == 'layer-incomplete-detached'
+    cmd = write + (['--no-write-chain-file'] if detached else [])
+
+    def inventory():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in directory.rglob('*') if p.is_file()}
+
+    before = inventory()
+    missing = git('rev-parse', 'HEAD^' if case == 'layer-incomplete-first' else 'HEAD^{tree}').strip()
+    code, out, err = repo.call(tool, cmd)
+    assert code == 255 and not out and b'full closure' in err and missing in err, (code, out, err)
+    assert inventory() == before
+    # --unpacked would stop at the already packed tip without visiting its tree.
+    closure = git('rev-list', '--objects', '--no-object-names', 'HEAD',
+                  *([] if case == 'layer-incomplete-first' else ['^HEAD^']))
+    git('pack-objects', prefix, data=closure.replace(git('rev-parse', 'HEAD'), b''))
+    git('prune-packed')
+    code, out, err = repo.call(tool, cmd)
+    assert not code, (code, err)
+    if detached:
+        assert before[chain] == (chain.stat().st_ino, chain.read_bytes())
+        candidate(repo, tool, *write)
+        assert chain.read_bytes().splitlines()[-1] + b'\n' == out
+    else:
+        assert not out
+    git('multi-pack-index', 'verify')
+    git('rev-list', '--test-bitmap', 'HEAD')
+    git('fsck', '--strict', '--full')
+
+
+def check_compact_base(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    layers = directory / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    repo.env['GIT_TEST_MIDX_WRITE_REV'] = '1'
+    if case == 'compact-base-cache':
+        git('config', 'pack.writeBitmapHashCache', 'true')
+        git('config', 'pack.writeBitmapLookupTable', 'true')
+    keep = 0 if case == 'compact-base-none' else 1
+    detached = case == 'compact-base-detached'
+    incomplete = case == 'compact-base-incomplete'
+    commits = []
+    for i in range(6):
+        if keep <= i < 3 and not incomplete:
+            # These layers own packs but no edges from the retained graph.
+            blob = git('hash-object', '-w', '--stdin', data=f'skipped {i}'.encode())
+            git('update-ref', f'refs/tags/skip-{i}', blob.strip().decode())
+        else:
+            repo.write('file', bytes([i]))
+            git('add', 'file')
+            git('commit', '-qm', str(i))
+            commits.append(git('rev-parse', 'HEAD').strip().decode())
+        git('pack-objects', '--all', '--unpacked', '.git/objects/pack/pack')
+        git('prune-packed')
+        git('multi-pack-index', 'write', '--incremental', '--bitmap')
+    names = chain.read_text().splitlines()
+    assert len(names) == 6
+    base = names[0] if keep else 'none'
+    cmd = ['multi-pack-index', 'compact', '--incremental', '--bitmap', '--base=' + base,
+           names[3], names[4 if detached else 5]]
+    if detached:
+        cmd.append('--no-write-chain-file')
+    if case == 'compact-base-adopt':
+        git(*cmd, '--no-write-chain-file')
+
+    def image(path):
+        return path.stat().st_ino, path.read_bytes()
+
+    def inventory():
+        return {p: image(p) for p in directory.rglob('*') if p.is_file()}
+
+    before = inventory()
+    ids = objects(repo)
+    if incomplete:
+        # Compare the normal failure path, then exercise optional reverse staging too.
+        repo.env.pop('GIT_TEST_MIDX_WRITE_REV')
+        for reverse in ([False] if tool == repo.git else [False, True]):
+            if reverse:
+                repo.env['GIT_TEST_MIDX_WRITE_REV'] = '1'
+            code, out, err = repo.call(tool, cmd)
+            assert code == 255 and not out and b'full closure' in err, (code, out, err)
+            assert inventory() == before
+    else:
+        other = repo.base / 'oracle'
+        shutil.copytree(repo.root, other)
+        expected = git('-C', str(other), *cmd)
+        reference = other / layers.relative_to(repo.root)
+        code, out, err = repo.call(tool, cmd)
+        assert not code and out == expected, (code, out, err)
+        assert chain.read_bytes() == (reference / chain.name).read_bytes()
+        merged = out.strip().decode() if detached else chain.read_text().splitlines()[-1]
+        assert chain.read_text().splitlines() == (names if detached else names[:keep] + [merged])
+        for ext in ('midx', 'rev', 'bitmap'):
+            name = f'multi-pack-index-{merged}.{ext}'
+            assert (layers / name).read_bytes() == (reference / name).read_bytes(), ext
+        for path, prior in before.items():
+            if path.parent == directory or (path == chain and detached) or (tool != repo.git and path != chain):
+                assert image(path) == prior, path
+        if detached:
+            # Read the detached layer above the requested prefix, not the original tip.
+            chain.write_text(''.join(x + '\n' for x in names[:keep] + [merged]))
+            commits.pop()
+    assert objects(repo) == ids
+    git('multi-pack-index', 'verify')
+    for commit in commits:
+        git('rev-list', '--test-bitmap', commit)
+    git('fsck', '--strict', '--full')
+
+
 def check_compact(repo, tool, case):
     git = repo.setup
     flat = case.startswith('compact-flat-')
@@ -5199,6 +5324,15 @@ def main():
                   'compact-flat-preferred',
                   'compact-flat-isolated',
                   'compact-flat-incomplete',
+                  'layer-incomplete-first',
+                  'layer-incomplete-append',
+                  'layer-incomplete-detached',
+                  'compact-base-tip',
+                  'compact-base-none',
+                  'compact-base-cache',
+                  'compact-base-detached',
+                  'compact-base-adopt',
+                  'compact-base-incomplete',
                   'compact-shorter',
                   'compact-preferred',
                   'compact-plain',
@@ -5514,6 +5648,10 @@ def main():
                 check_append_bitmap(repo, args.fori.resolve())
             elif case == 'repack-append':
                 check_repack_append(repo, args.fori.resolve())
+            elif case.startswith('layer-incomplete-'):
+                check_layer_incomplete(repo, args.fori.resolve(), case)
+            elif case.startswith('compact-base-'):
+                check_compact_base(repo, args.fori.resolve(), case)
             elif case in ('compact-plain', 'compact-bitmap', 'compact-root', 'compact-detached', 'compact-errors',
                           'compact-shorter', 'compact-preferred', 'compact-flat-plain', 'compact-flat-middle',
                           'compact-flat-prefix', 'compact-flat-preferred', 'compact-flat-isolated',
