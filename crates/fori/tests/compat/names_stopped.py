@@ -841,9 +841,128 @@ def changed_stack(base, trace, command, *, adopt=False):
     check(r.oid('topic') == r.b and r.oid('new' if adopt else 'peer') == r.b, command)
     if not adopt:
         check(not r.git('for-each-ref refs/heads/new'), command)
-    check({p.name for p in directory.glob('*.ref')} == set(listing.read_text().splitlines()), command)
+    actual = {p.name for p in directory.glob('*.ref')}
+    listed = set(listing.read_text().splitlines())
+    check(actual == listed, (command, actual - listed, listed - actual, r.gated_stderr))
     check(not list(directory.glob('*.lock')), command)
     r.git('fsck --full --strict')
+
+
+def grown_stack(base, trace, algorithm, adopt, replacement=None):
+    r = Repo(base, FORI, trace, True, algorithm=algorithm)
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('branch topic')
+    directory = r.dot / 'reftable'
+    listing = directory / 'tables.list'
+    lock = directory / 'tables.list.lock'
+    original = listing.read_bytes()
+    before = set(directory.glob('*.ref'))
+    expected = {}
+    foreign = base / 'foreign'
+
+    def image():
+        return {p.name: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()
+                if p == listing or p.suffix == '.ref'}
+
+    def append():
+        # Let Git append multiple updates, optionally on top of the new compacted
+        # table. Neither a longer list nor the old input locks prove adoption.
+        draft, = set(directory.glob('*.ref')) - before
+        saved = base / 'guard'
+        lock.rename(saved)
+        try:
+            if adopt:
+                peer = base / 'list'
+                peer.write_bytes(os.fsencode(draft.name) + b'\n')
+                peer.replace(listing)
+            for tip in (r.a, r.b, r.a):
+                r.git('update-ref -m peer refs/heads/peer ' + tip)
+            check(listing.stat().st_size > len(original), listing.read_bytes())
+            check((draft.name in listing.read_text().splitlines()) == adopt, draft)
+            # Matching bytes and timestamps cannot authorize removing a peer's
+            # table or cleaning up under a replaced guard.
+            if replacement:
+                path = saved if replacement == 'lock' else draft
+                stamp = path.stat()
+                foreign.write_bytes(path.read_bytes())
+                os.utime(foreign, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                path.unlink()
+                path.hardlink_to(foreign)
+            expected.update(image())
+            if not adopt and not replacement:
+                del expected[draft.name]
+        finally:
+            saved.rename(lock)
+
+    status = r.overlap('pack-refs --all', 'after-link ref', 'rev-parse HEAD', pause_candidate=True,
+                       held=('reftable/tables.list.lock',), receipt=append, success=(False, True))
+    check(status == (128, 0) and not r.errors, (status, r.errors))
+    check(image() == expected, (adopt, replacement, r.gated_stderr))
+    if replacement == 'lock':
+        check(lock.samefile(foreign) and b'rollback failed' in r.gated_stderr, r.gated_stderr)
+        lock.unlink()  # Release only the test peer's guard.
+    else:
+        check(b'rollback failed' not in r.gated_stderr, r.gated_stderr)
+    if replacement == 'table':
+        check(any(p.samefile(foreign) for p in directory.glob('*.ref')), replacement)
+        check(b'leaving unpublished table' in r.gated_stderr, r.gated_stderr)
+    check(set(directory.iterdir()) == {directory / name for name in expected}, replacement)
+    check(r.oid('topic') == r.b and r.oid('peer') == r.a, adopt)
+    check(r.git('reflog show --format=%H:%gs peer').splitlines() ==
+          [(tip + ':peer').encode() for tip in (r.a, r.b, r.a)], adopt)
+    r.git('fsck --full --strict')
+
+
+def disputed_list(base, trace, case):
+    r = Repo(base, FORI, trace, True)
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('branch topic')
+    directory = r.dot / 'reftable'
+    listing = directory / 'tables.list'
+    original = listing.read_bytes()
+    before = set(directory.glob('*.ref'))
+    peer = base / 'peer'
+    expected = {}
+
+    def image():
+        state = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.glob('*.ref')}
+        stamp = listing.lstat()
+        data = None if case == 'fifo' else listing.read_bytes()
+        state[listing] = stamp.st_ino, stamp.st_mode, data
+        return state
+
+    def replace():
+        draft, = set(directory.glob('*.ref')) - before
+        if case == 'same-size':
+            peer.write_bytes(original.replace(original.splitlines()[-1], os.fsencode(draft.name)))
+            check(peer.stat().st_size == len(original) and peer.read_bytes() != original, case)
+        elif case == 'fifo':
+            os.mkfifo(peer)
+        elif case == 'symlink':
+            target = base / 'target'
+            target.write_bytes(original)
+            peer.symlink_to(target)
+        else:
+            # Check the tail beyond the first read buffer, not just a prefix.
+            padding = b''.join(f'{i:040x}.ref\n'.encode() for i in range(200))
+            tail = {'partial': b'missing.ref', 'invalid': b'../bad.ref\n', 'empty': b'\n',
+                    'oversized': b'x' * 4096 + b'.ref\n',
+                    'adopt': os.fsencode(draft.name) + b'\n',
+                    'alias': os.fsencode(draft.name.replace('0x', '0X')) + b'\n',
+                    'ignorable': os.fsencode(draft.name.replace('0x', '0\u200cx')) + b'\n'}[case]
+            peer.write_bytes(original + padding + tail)
+        peer.replace(listing)
+        expected.update(image())
+
+    status = r.overlap('pack-refs --all', 'after-link ref', 'rev-parse HEAD', pause_candidate=True,
+                       held=('reftable/tables.list.lock',), receipt=replace, success=(False, True))
+    check(status == (128, 0) and not r.errors, (case, status, r.errors))
+    check(image() == expected, (case, r.gated_stderr))
+    check(set(directory.iterdir()) == set(expected), case)
+    adopted = case in ('same-size', 'adopt', 'alias', 'ignorable')
+    check((b'rollback failed' in r.gated_stderr) == (not adopted), (case, r.gated_stderr))
+    if case == 'symlink':
+        check(listing.is_symlink() and listing.read_bytes() == original, case)
 
 
 def compaction_input(base, trace, target):
@@ -1727,6 +1846,14 @@ if __name__ == '__main__':
         changed_stack(root / 'append-peer', trace, update)
         changed_stack(root / 'adopt-peer', trace, update, adopt=True)
         changed_stack(root / 'compact-peer', trace, 'pack-refs --all')
+        for algo in ('sha1', 'sha256'):
+            for adopt in (False, True):
+                grown_stack(root / f'grown-{algo}-{adopt}', trace, algo, adopt)
+            for replacement in ('lock', 'table'):
+                grown_stack(root / f'grown-{algo}-{replacement}', trace, algo, False, replacement)
+        for case in ('partial', 'invalid', 'empty', 'oversized', 'same-size', 'adopt', 'alias', 'ignorable',
+                     'fifo', 'symlink'):
+            disputed_list(root / 'disputed' / case, trace, case)
         for target in ('member', 'lock'):
             compaction_input(root / 'input' / target, trace, target)
         for duplicate in (False, True):
