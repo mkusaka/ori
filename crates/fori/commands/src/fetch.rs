@@ -173,7 +173,6 @@ fn execute_for<H: HashKind>(
     deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
     let mut probe = false;
-    let mut probe_compatible = true;
     let mut set_upstream = false;
     let mut depth = None;
     let mut deepen = 0;
@@ -230,34 +229,6 @@ fn execute_for<H: HashKind>(
             };
             (flag, true, value)
         };
-        // Check parsed options, not raw argv: values and operands can start with '-'.
-        probe_compatible &= match opt {
-            b"--tags" | b"--write-fetch-head" => !enabled,
-            b"--negotiation-restrict"
-            | b"--negotiation-tip"
-            | b"--negotiation-include"
-            | b"--negotiate-only"
-            | b"--upload-pack"
-            | b"--server-option"
-            | b"o"
-            | b"--ipv4"
-            | b"--ipv6"
-            | b"4"
-            | b"6"
-            | b"--all"
-            | b"--multiple"
-            | b"m"
-            | b"--stdin"
-            | b"--atomic"
-            | b"--verbose"
-            | b"v"
-            | b"n"
-            | b"--recurse-submodules"
-            | b"--quiet"
-            | b"q"
-            | b"--dry-run" => true,
-            _ => false,
-        };
         match opt {
             b"--depth" => depth = enabled.then_some(value),
             b"--unshallow" => unshallow = true,
@@ -265,7 +236,11 @@ fn execute_for<H: HashKind>(
             b"--shallow-exclude" if enabled => exclusions.push(value),
             b"--shallow-exclude" => exclusions.clear(),
             b"--refetch" => opts.refetch = true,
-            b"--refmap" => refmap.push(value),
+            b"--refmap" => {
+                opts.empty_refmap = value.is_empty() && (!opts.refmap || opts.empty_refmap);
+                opts.refmap = true;
+                refmap.push(explicit_spec::<H>(value)?);
+            }
             b"--server-option" if !enabled => opts.server.clear(),
             b"o" | b"--server-option" => opts.server.push(value.to_vec()),
             b"--jobs" if !enabled => opts.jobs = Some(0),
@@ -366,6 +341,20 @@ fn execute_for<H: HashKind>(
             _ => return Err(Error::unsupported("fetch option")),
         }
     }
+    if probe {
+        if matches!(opts.recursion, Some(Mode::Yes | Mode::Demand)) {
+            return Err(Error::invalid(
+                "options '--negotiate-only' and '--recurse-submodules' cannot be used together",
+            ));
+        }
+        if opts.integrate != Integration::None {
+            return Err(Error::unsupported("combined negotiation-only options"));
+        }
+        opts.recursion = Some(Mode::No);
+    }
+    if opts.porcelain && matches!(opts.recursion, Some(Mode::Yes | Mode::Demand)) {
+        return Err(Error::invalid("options '--porcelain' and '--recurse-submodules' cannot be used together"));
+    }
     if deepen < 0 {
         return Err(Error::invalid("negative depth in --deepen is not supported"));
     }
@@ -382,11 +371,12 @@ fn execute_for<H: HashKind>(
         }
         opts.depth = Some(Depth::Unshallow);
     } else if let Some(raw) = depth {
-        opts.depth = Some(Depth::Absolute(transfer::shallow::number(raw)?));
+        opts.depth = Some(Depth::Absolute(fetch_depth(raw)?));
     } else {
         opts.depth = std::num::NonZeroU32::new(deepen as u32).map(Depth::Relative);
     }
-    if since.is_some() || !exclusions.is_empty() {
+    // A want-less probe never builds a deepen request or resolves its exclusions.
+    if !probe && (since.is_some() || !exclusions.is_empty()) {
         if opts.depth.is_some() {
             return Err(Error::invalid("incompatible depth options"));
         }
@@ -394,20 +384,6 @@ fn execute_for<H: HashKind>(
     }
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
-    if probe {
-        // Git builtin/fetch.c: option compatibility diagnostics.
-        if matches!(opts.recursion, Some(Mode::Yes | Mode::Demand)) {
-            return Err(Error::invalid(
-                "options '--negotiate-only' and '--recurse-submodules' cannot be used together",
-            ));
-        }
-        if opts.integrate != Integration::None || !probe_compatible {
-            return Err(Error::unsupported("combined negotiation-only options"));
-        }
-    }
-    if opts.porcelain && matches!(opts.recursion, Some(Mode::Yes | Mode::Demand)) {
-        return Err(Error::invalid("options '--porcelain' and '--recurse-submodules' cannot be used together"));
-    }
     opts.no_recurse = opts.recursion == Some(Mode::No) || opts.porcelain;
     opts.configure(config)?;
     opts.write_graph = write_graph.unwrap_or(config.boolean("fetch.writecommitgraph", false)?);
@@ -448,11 +424,9 @@ fn execute_for<H: HashKind>(
     if !probe && (all || many) && (!opts.restrict.is_empty() || !opts.include.is_empty()) {
         return Err(Error::unsupported("negotiation tips with multiple remotes"));
     }
-    if (all || many) && opts.upload.is_some() {
+    if !probe && (all || many) && opts.upload.is_some() {
         return Err(Error::unsupported("custom upload-pack with multiple remotes"));
     }
-    opts.refmap = !refmap.is_empty();
-    opts.empty_refmap = opts.refmap && refmap.iter().all(|raw| raw.is_empty());
     let multiple_stdin = || Error::invalid("--stdin can only be used when fetching from one remote");
     if all || many && !positional.is_empty() {
         if all && !positional.is_empty() {
@@ -544,7 +518,10 @@ fn execute_for<H: HashKind>(
         }
         let tips: Vec<_> = opts.restrict.iter().map(Vec::as_slice).collect();
         let include: Vec<_> = opts.include.iter().map(Vec::as_slice).collect();
-        let output = transfer::negotiate::only::<H>(ctx, &tips, &include, || opts.open_fetch(ctx, &remote))?;
+        let Some(output) = transfer::negotiate::only::<H>(ctx, &tips, &include, || opts.open_fetch(ctx, &remote))?
+        else {
+            return Ok(ExitStatus::Negative);
+        };
         ctx.out.write_all(&output).map_err(crate::output_error)?;
         return Ok(ExitStatus::Success);
     }
@@ -591,7 +568,7 @@ fn execute_for<H: HashKind>(
     let mut configured = if refmap.is_empty() {
         remote.field(config, b".fetch")?.into_iter().map(explicit_spec::<H>).collect::<Result<Vec<_>>>()?
     } else {
-        refmap.into_iter().map(explicit_spec::<H>).collect::<Result<Vec<_>>>()?
+        refmap
     };
     // fetch_one adds the tag mapping before reading stdin. A named remote's
     // mapping is opportunistic with explicit input; a literal URL's is primary.
@@ -776,6 +753,22 @@ impl Options {
         }
         Ok(())
     }
+}
+
+fn fetch_depth(raw: &[u8]) -> Result<std::num::NonZeroU32> {
+    // fetch checks for a positive decimal prefix before the transport parses base zero.
+    let label = String::from_utf8_lossy(raw);
+    let value = label.trim_ascii_start();
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    if !digits.bytes().take_while(u8::is_ascii_digit).any(|c| c != b'0') {
+        return Err(Error::invalid(format!("depth {label} is not a positive number")));
+    }
+    let base = if digits.starts_with('0') { 8 } else { 10 };
+    u32::from_str_radix(digits, base)
+        .ok()
+        .filter(|&n| n <= i32::MAX as u32)
+        .and_then(std::num::NonZeroU32::new)
+        .ok_or_else(|| Error::invalid(format!("transport: invalid depth option '{label}'")))
 }
 
 fn explicit_spec<H: HashKind>(raw: &[u8]) -> Result<Spec<'_>> {

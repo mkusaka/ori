@@ -3045,6 +3045,103 @@ def negotiation_probe_selection(r):
     assert not r.setup('for-each-ref', 'refs/remotes')
 
 
+def negotiation_probe_options(r, mode):
+    seed(r)
+    root = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('clone', '-q', '--bare', '.', '../peer')
+    r.setup('-C', '../peer', 'remote', 'set-url', 'origin', '../repo')
+    r.setup('remote', 'add', 'up', '../peer')
+    r.setup('config', 'remote.up.serverOption', 'probe')
+    r.setup('config', 'fetch.recurseSubmodules', 'true')
+    r.setup('update-ref', 'refs/remotes/up/stale', 'HEAD')
+    r.setup('commit', '--allow-empty', '-qm', 'local')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    if mode == 'unshallow':
+        r.write('.git/shallow', root+b'\n')
+    git = r.root/'.git'
+
+    def resources():
+        return (r.setup('for-each-ref'), receipt.read_bytes(), (git/'config').read_bytes(),
+                (git/'shallow').read_bytes() if (git/'shallow').exists() else None,
+                sorted(p.name for p in (git/'objects/pack').iterdir()), (git/'objects/info/commit-graphs').exists())
+
+    before = resources()
+    args = ('fetch', '--negotiate-only', '--negotiation-tip=HEAD')
+    flags = {
+        'publication': [('-afptPku', '--atomic', '--write-fetch-head', '--set-upstream'),
+                        ('--prefetch', '--refetch', '--prune', '--no-show-forced-updates', '--porcelain'),
+                        ('--jobs=2', '--progress', '--write-commit-graph', '--auto-maintenance'),
+                        ('--recurse-submodules-default=on-demand', '--submodule-prefix=child/'),
+                        ('--refmap=refs/heads/*:refs/probe/*', '--refmap='),
+                        ('--all', '--upload-pack=git-upload-pack')],
+        'transfer': [('--depth=1', '--shallow-exclude=HEAD', '--update-shallow'),
+                     ('--shallow-since=2023-01-01', '--deepen=2'), ('--filter=auto',),
+                     ('--filter=tree:0', '--filter=blob:none'), ('--filter=blob:none', '--no-filter')],
+        'unshallow': [('--unshallow', '--filter=blob:none'), ('--deepen=3', '--update-shallow')],
+    }[mode]
+    for options in flags:
+        tail = () if '--all' in options else ('up', 'main:refs/heads/copy')
+        packets = yield from fetch_packets(r, *args, *options, *tail)
+        assert packets.count(b'fetch> wait-for-done') == 1 and b'fetch> server-option=probe' in packets
+        assert b'fetch> have '+root in packets
+        for field in (b'want ', b'filter ', b'shallow ', b'deepen', b'command=ls-refs'):
+            assert b'fetch> '+field not in packets, (options, field)
+        assert resources() == before, options
+
+
+def negotiation_probe_errors(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    for flags in [('--refmap=bad..name', '--depth=0'), ('--depth=0', '--recurse-submodules'),
+                  ('--porcelain', '--recurse-submodules=on-demand'), ('--unshallow',),
+                  ('--filter=auto', '--filter=tree:0'), ('--depth=2', '--deepen=1'),
+                  ('--depth=invalid',), ('--depth=09',), ('--depth=02x',), ('--depth=0x10',)]:
+        trace = r.base/'probe-packets'
+        trace.write_bytes(b'')
+        r.env['GIT_TRACE_PACKET'] = str(trace)
+        try:
+            yield step('fetch', '--negotiate-only', '--negotiation-tip=HEAD', *flags, 'up')
+        finally:
+            del r.env['GIT_TRACE_PACKET']
+        assert not trace.read_bytes(), flags
+    for version in ('0', '1'):
+        yield step('-c', 'protocol.version='+version, 'fetch', '--negotiate-only', '--negotiation-tip=HEAD',
+                   '--prune', '--tags', 'up')
+    assert receipt.read_bytes() == b'previous\n' and not r.setup('for-each-ref', 'refs/remotes')
+
+
+def negotiation_probe_overlap(r):
+    seed(r)
+    root = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '--allow-empty', '-qm', 'shared')
+    shared = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('clone', '-q', '--bare', '.', '../peer')
+    r.setup('-C', '../peer', 'remote', 'set-url', 'origin', '../repo')
+    r.setup('commit', '--allow-empty', '-qm', 'local')
+    local = r.setup('rev-parse', 'HEAD').strip()
+    for tip, expected in [('HEAD', [shared, local]), ('HEAD^', [shared])]:
+        packets = yield from fetch_packets(r, 'fetch', '--negotiate-only', '--negotiation-tip='+tip,
+                                           '--negotiation-include=HEAD^', '--negotiation-include=HEAD^', '../peer')
+        assert packets.count(b'fetch> have ') == len(expected)
+        assert all(b'fetch> have '+oid in packets for oid in expected)
+        assert b'fetch> have '+root not in packets and b'fetch> want ' not in packets
+
+
+def fetch_depth_radix(r):
+    seed(r)
+    for i in range(10):
+        r.setup('commit', '--allow-empty', '-qm', str(i))
+    client = ('-C', '../short')
+    r.setup('clone', '-q', '--no-local', '--depth=1', '.', '../short')
+    r.setup(*client, 'remote', 'set-url', 'origin', '../repo')
+    for depth, count in [('010', 8), (' +011', 9), ('+10', 10)]:
+        packets = yield from fetch_packets(r, *client, 'fetch', '-q', '--depth='+depth, 'origin')
+        assert b'fetch> deepen '+str(count).encode() in packets
+        assert int(r.setup(*client, 'rev-list', '--count', 'origin/main')) == count
+        r.setup(*client, 'fsck', '--full', '--strict')
+
+
 def negotiation_shallow_probe(r):
     seed(r)
     root = r.setup('rev-parse', 'HEAD').strip()
@@ -12365,6 +12462,12 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.family-by-id': lambda r: family_recursive(r, True),
          'fetch.negotiation-probe': negotiation_probe,
          'fetch.negotiation-probe-selection': negotiation_probe_selection,
+         'fetch.probe-publication': lambda r: negotiation_probe_options(r, 'publication'),
+         'fetch.probe-transfer': lambda r: negotiation_probe_options(r, 'transfer'),
+         'fetch.probe-unshallow': lambda r: negotiation_probe_options(r, 'unshallow'),
+         'fetch.probe-errors': negotiation_probe_errors,
+         'fetch.probe-overlap': negotiation_probe_overlap,
+         'fetch.depth-radix': fetch_depth_radix,
          'fetch.negotiation-shallow-probe': negotiation_shallow_probe,
          'fetch.negotiation-recursive': negotiation_recursive,
          'fetch.negotiation-staged-retry': lambda r: negotiation_recursive(r, True),

@@ -157,13 +157,17 @@ pub(crate) fn only<H: HashKind>(
     tips: &[&[u8]],
     include: &[&[u8]],
     open: impl FnOnce() -> Result<super::source::Peer>,
-) -> Result<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
+    let Some(common) = probe_with::<H>(ctx, tips, include, &[], open)? else {
+        eprintln!("warning: --negotiate-only requires protocol v2");
+        return Ok(None);
+    };
     let mut output = Vec::new();
-    for id in probe_with::<H>(ctx, tips, include, &[], open)? {
+    for id in common {
         output.extend_from_slice(id.hex().as_bytes());
         output.push(b'\n');
     }
-    Ok(output)
+    Ok(Some(output))
 }
 
 pub(crate) fn resolve<'a, H: HashKind>(
@@ -233,7 +237,8 @@ pub(crate) fn probe<H: HashKind>(
         let config = &ctx.repo.config;
         let options = super::server::Options::select(config, remote.name, &[])?;
         options.apply(super::open_remote(config, cwd, remote)?)
-    })
+    })?
+    .ok_or_else(|| Error::invalid("--negotiate-only requires protocol v2"))
 }
 
 fn probe_with<H: HashKind>(
@@ -242,7 +247,7 @@ fn probe_with<H: HashKind>(
     include: &[&[u8]],
     outgoing: &[Id<H>],
     open: impl FnOnce() -> Result<super::source::Peer>,
-) -> Result<std::collections::BTreeSet<Id<H>>> {
+) -> Result<Option<std::collections::BTreeSet<Id<H>>>> {
     let layout = &ctx.repo.layout;
     let algorithm = Algorithm::parse(ctx)?;
     if algorithm == Algorithm::Noop {
@@ -265,11 +270,20 @@ fn probe_with<H: HashKind>(
     }
     let extra: std::collections::BTreeSet<_> =
         resolve(ctx, &store, include.iter().copied(), true)?.into_iter().collect();
+    // have_sent marks an unseen include without walking its parents. An
+    // independent restriction may still need to offer one of those parents.
+    for &id in &extra {
+        let pos = history.position(id)?;
+        if let Entry::Vacant(slot) = queue.seen.entry(pos) {
+            slot.insert(State { common: true, ..State::default() });
+        } else {
+            queue.acknowledge(&mut history, id)?;
+        }
+    }
     let peer = open()?;
     let super::source::Peer::Wire(peer) = peer else { return Err(Error::unsupported("negotiation with bundle")) };
     if !peer.is_v2() {
-        // Git transport.c: negotiate-only protocol diagnostic.
-        return Err(Error::invalid("--negotiate-only requires protocol v2"));
+        return Ok(None);
     }
     let mut session = peer.by_id::<H>().map_err(transport_error)?;
     let mut common = std::collections::BTreeSet::new();
@@ -284,7 +298,7 @@ fn probe_with<H: HashKind>(
         haves.extend(extra.iter().copied());
         for _ in 0..batch {
             let Some(id) = queue.next(&mut history, algorithm, &session)? else { break };
-            if !extra.contains(&id) && store.stored(&id)? {
+            if store.stored(&id)? {
                 haves.push(id);
             }
         }
@@ -296,7 +310,7 @@ fn probe_with<H: HashKind>(
         }
         session.probe(&haves, &mut reply).map_err(transport_error)?;
         rounds = rounds.saturating_add(1);
-        unanswered = if reply.is_empty() { unanswered.saturating_add(haves.len()) } else { 0 };
+        unanswered = if reply.is_empty() { unanswered.saturating_add(haves.len() - extra.len()) } else { 0 };
         for &id in &reply {
             queue.acknowledge(&mut history, id)?;
             common.insert(id);
@@ -308,7 +322,7 @@ fn probe_with<H: HashKind>(
     }
     session.finish().map_err(transport_error)?;
     fori_core::trace::number("negotiation_v2", "total_rounds", rounds);
-    Ok(common)
+    Ok(Some(common))
 }
 
 // fetch-pack.c:mark_tips visits refs, not detached HEAD. Restrictions replace
