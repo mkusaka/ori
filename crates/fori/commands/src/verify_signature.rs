@@ -45,7 +45,6 @@ fn run(ctx: &mut Context<'_>, args: &[OsString], kind: ObjectKind) -> Result<Exi
         return Ok(ExitStatus::Usage);
     }
     let mut format = spec.map(VerifiedFormat::parse).transpose()?;
-    signature::check_verification(ctx)?;
     match ctx.repo.layout.format {
         Format::Sha1 => verify::<Sha1>(ctx, &names, kind, verbose, raw_status, format.as_mut()),
         Format::Sha256 => verify::<Sha256>(ctx, &names, kind, verbose, raw_status, format.as_mut()),
@@ -75,6 +74,7 @@ fn verify<H: HashKind>(
     }
     let mut raw = Vec::new();
     let mut status = ExitStatus::Success;
+    let mut checked = false;
     for (&input, id) in names.iter().zip(ids) {
         let name = String::from_utf8_lossy(input);
         let Some((id, physical)) = id else {
@@ -98,6 +98,9 @@ fn verify<H: HashKind>(
             continue;
         }
         let valid = if kind == ObjectKind::Tag {
+            if !checked {
+                checked = check_tag_config::<H>(ctx, &raw)?;
+            }
             verify_tag(ctx, &raw, verbose, raw_status, input, id, format.as_deref_mut())
         } else {
             let mut payload = Vec::new();
@@ -109,12 +112,17 @@ fn verify<H: HashKind>(
                 Err(e) => Err(e),
                 Ok(_) if armor.is_empty() => Ok(false),
                 Ok(time) => {
-                    // Unknown armor is fatal before verbose output, not a per-object failure.
+                    // Config and unknown armor are fatal before any verbose output.
+                    if !checked {
+                        signature::check_verification(ctx)?;
+                        checked = true;
+                    }
                     signature::check_armor(&armor)?;
                     if verbose {
                         ctx.out.write_all(&payload).map_err(output_error)?;
                     }
                     signature::verify_status(ctx, &payload, &armor, time, raw_status, &mut io::stderr())
+                        .or_else(unavailable)
                 }
             }
         };
@@ -129,6 +137,18 @@ fn verify<H: HashKind>(
         }
     }
     Ok(status)
+}
+
+// A missing verifier fails this object, not the whole list. Never downgrade
+// failures reading the object, writing detached data or reporting results.
+fn unavailable(error: Error) -> Result<bool> {
+    if let Reason::Io { action: "start", source, .. } = error.reason()
+        && matches!(source.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied)
+    {
+        let _ = writeln!(io::stderr(), "error: {error}");
+        return Ok(false);
+    }
+    Err(error)
 }
 
 pub(crate) fn split_tag<'a, H: HashKind>(
@@ -160,6 +180,15 @@ pub(crate) fn split_tag<'a, H: HashKind>(
     Ok((payload, armor))
 }
 
+// Leave malformed tags to the caller's per-object error handling.
+pub(crate) fn check_tag_config<H: HashKind>(ctx: &Context<'_>, raw: &[u8]) -> Result<bool> {
+    if !Tag::<H>::parse(raw).is_ok_and(|tag| tag.signatures().any(|(_, span)| span.end == raw.len())) {
+        return Ok(false);
+    }
+    signature::check_verification(ctx)?;
+    Ok(true)
+}
+
 pub(crate) fn verify_tag<H: HashKind>(
     ctx: &mut Context<'_>,
     raw: &[u8],
@@ -180,15 +209,15 @@ pub(crate) fn verify_tag<H: HashKind>(
         return Ok(false);
     }
     if let Some(format) = format {
-        if !signature::verify_to(ctx, payload, armor, tag.time, &mut io::sink())? {
+        if !signature::verify_to(ctx, payload, armor, tag.time, &mut io::sink()).or_else(unavailable)? {
             return Ok(false);
         }
         ctx.line(&format.render(name, id, &tag)?)?;
         Ok(true)
     } else if raw_status {
-        signature::verify_status(ctx, payload, armor, tag.time, true, &mut io::stderr())
+        signature::verify_status(ctx, payload, armor, tag.time, true, &mut io::stderr()).or_else(unavailable)
     } else {
-        signature::verify(ctx, payload, armor, tag.time)
+        signature::verify(ctx, payload, armor, tag.time).or_else(unavailable)
     }
 }
 

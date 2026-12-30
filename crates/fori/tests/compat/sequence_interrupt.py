@@ -299,6 +299,7 @@ def check_retry(base, trace, kind):
         check_private_joins(base/'private-joins', kind)
         check_signer_headers(base/'signer-headers', kind)
         check_verifier_peer(base/'verifier-peer', kind)
+        check_verifier_paths(base/'verifier-paths', kind)
         check_lock_excerpt(base/'lock-excerpt', kind)
         check_step_draft(base/'step-draft', kind)
     check_replay_input(base/'replay-input', kind)
@@ -1348,6 +1349,34 @@ echo %s >.git/%s/autostash
     code, _, err = r.call(TOOLS[1], ['rebase', '--quit'])
     assert code and original in err and r.setup('rev-parse', 'stash').strip() == original, err
     assert (journal/'autostash').read_bytes().strip() == peer and r.setup('show', 'stash:one') == b'private edit\n'
+    r.setup('fsck', '--strict')
+
+
+def check_verifier_paths(base, kind):
+    from scenarios.sequence import signature_inputs, signature_object
+    r = Repo(base, TOOLS[0], kind)
+    calls = signature_inputs(r)
+    oid = signature_object(r, 'signed')
+    r.setup('branch', 'side', oid)
+    for path, error in (('%(prefix)/verifier', b'config installation prefix'),
+                        ('~no-such-verifier-user/helper', b'failed to expand user dir')):
+        # An expansion failure must not run a same-named executable from the checkout.
+        r.write(path, b'#!/bin/sh\necho unexpected >>.git/calls\n').chmod(0o755)
+        commands = [['verify-commit', '-v', oid], ['merge', '--verify-signatures', 'side']]
+        if path.startswith('%'):
+            commands.append(['pull', '--verify-signatures', '.', 'side'])
+        for args in commands:
+            before = r.state(raw=True)
+            code, out, err = r.call(TOOLS[1], ['-c', 'gpg.program='+path, *args])
+            assert code == 128 and not out and error in err, (args, code, out, err)
+            assert not calls.exists() and before == r.state(raw=True)
+    # ENOENT creating detached verification material is not a missing executable.
+    r.env['TMPDIR'] = str(r.root/'absent')
+    before = r.state(raw=True)
+    code, out, err = r.call(TOOLS[1], ['verify-commit', oid, oid])
+    assert code == 128 and not out and b'cannot create' in err and not calls.exists()
+    assert before == r.state(raw=True)
+    del r.env['TMPDIR']
     r.setup('fsck', '--strict')
 
 

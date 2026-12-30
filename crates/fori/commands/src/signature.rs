@@ -40,7 +40,7 @@ impl Provider {
             Self::X509 => config.get("gpg.x509.program").unwrap_or(b"gpgsm"),
             Self::Ssh => config.get("gpg.ssh.program").unwrap_or(b"ssh-keygen"),
         };
-        let mut command = Command::new(interpolate(program)?);
+        let mut command = Command::new(fori_repo::Config::expand_path(program)?);
         command.current_dir(ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir));
         ctx.repo.child_env(&mut command);
         Ok(command)
@@ -245,6 +245,32 @@ pub(crate) enum Trust {
     Ultimate,
 }
 
+fn verification_path(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"gpg.program"
+            | b"gpg.openpgp.program"
+            | b"gpg.x509.program"
+            | b"gpg.ssh.program"
+            | b"gpg.ssh.allowedsignersfile"
+            | b"gpg.ssh.revocationfile"
+    )
+}
+
+// Pull can publish FETCH_HEAD before seeing the signature. Reject unsupported
+// installation-relative paths up front, not ordinary invalid config values.
+pub(crate) fn preflight_paths(ctx: &Context<'_>) -> Result<()> {
+    for (_, key, value) in ctx.repo.config.entries() {
+        if let Some(path) = value
+            && path.starts_with(b"%(prefix)/")
+            && verification_path(key)
+        {
+            fori_repo::Config::expand_path(path)?;
+        }
+    }
+    Ok(())
+}
+
 impl Trust {
     pub(crate) fn parse(value: &[u8]) -> Option<Self> {
         [Self::Undefined, Self::Never, Self::Marginal, Self::Fully, Self::Ultimate]
@@ -252,18 +278,52 @@ impl Trust {
             .zip([b"undefined".as_slice(), b"never", b"marginal", b"fully", b"ultimate"])
             .find_map(|(level, name)| value.eq_ignore_ascii_case(name).then_some(level))
     }
-    fn minimum(ctx: &Context<'_>) -> Result<Self> {
-        match ctx.repo.config.raw("gpg.mintrustlevel") {
-            None => Ok(Self::Undefined),
-            Some(value) => value.and_then(Self::parse).ok_or_else(|| Error::invalid("invalid gpg.minTrustLevel")),
+    fn minimum(ctx: &Context<'_>, default: Self) -> Result<Self> {
+        // Git initializes the signature interface lazily, but its config callback
+        // validates every occurrence, even for providers not selected by the armor.
+        let mut minimum = default;
+        for (index, (source, key, raw)) in ctx.repo.config.entries().enumerate() {
+            let required = || crate::refs::required(ctx, index, source, key, raw);
+            match key {
+                b"gpg.format" => {
+                    if matches!(required()?, b"openpgp" | b"x509" | b"ssh") {
+                        continue;
+                    }
+                }
+                b"gpg.mintrustlevel" => {
+                    if let Some(level) = Self::parse(required()?) {
+                        minimum = level;
+                        continue;
+                    }
+                }
+                b"user.signingkey" | b"gpg.ssh.defaultkeycommand" => {
+                    required()?;
+                    continue;
+                }
+                key if verification_path(key) => {
+                    let path = required()?;
+                    if path.starts_with(b"~") || path.starts_with(b"%(prefix)/") {
+                        fori_repo::Config::expand_path(path)?;
+                    }
+                    continue;
+                }
+                _ => continue,
+            }
+            eprintln!(
+                "error: invalid value for '{}': '{}'",
+                String::from_utf8_lossy(key),
+                String::from_utf8_lossy(required()?)
+            );
+            return Err(crate::refs::config_error(ctx, index, source, key));
         }
+        Ok(minimum)
     }
 }
 
 pub(crate) use fori_history::{check_armor, has_signer};
 
 pub(crate) fn check_verification(ctx: &Context<'_>) -> Result<()> {
-    Trust::minimum(ctx).map(|_| ())
+    Trust::minimum(ctx, Trust::Undefined).map(|_| ())
 }
 
 pub(crate) fn verify(ctx: &Context<'_>, payload: &[u8], armor: &[u8], time: u64) -> Result<bool> {
@@ -289,7 +349,10 @@ pub(crate) fn verify_status(
     diagnostics: &mut dyn Write,
 ) -> Result<bool> {
     let stream = if raw { Stream::Status } else { Stream::Message };
-    Ok(matches!(inspect(ctx, payload, armor, time, Trust::minimum(ctx)?, stream, diagnostics)?, Verdict::Good(_)))
+    Ok(matches!(
+        inspect(ctx, payload, armor, time, Trust::minimum(ctx, Trust::Undefined)?, stream, diagnostics)?,
+        Verdict::Good(_)
+    ))
 }
 
 pub(crate) fn verify_details(
@@ -300,7 +363,7 @@ pub(crate) fn verify_details(
     status: &mut Vec<u8>,
     message: &mut Vec<u8>,
 ) -> Result<()> {
-    inspect(ctx, payload, armor, time, Trust::minimum(ctx)?, Stream::Both(message), status)?;
+    inspect(ctx, payload, armor, time, Trust::minimum(ctx, Trust::Undefined)?, Stream::Both(message), status)?;
     Ok(())
 }
 
@@ -320,8 +383,7 @@ pub(crate) enum Verdict {
 pub(crate) fn merge_check(ctx: &Context<'_>, payload: &[u8], armor: &[u8], time: u64) -> Result<Verdict> {
     // Git requires at least marginal trust for merges unless the user
     // explicitly selected a minimum (including `undefined`).
-    let minimum =
-        if ctx.repo.config.raw("gpg.mintrustlevel").is_none() { Trust::Marginal } else { Trust::minimum(ctx)? };
+    let minimum = Trust::minimum(ctx, Trust::Marginal)?;
     inspect(ctx, payload, armor, time, minimum, Stream::Message, &mut io::sink())
 }
 
@@ -402,31 +464,46 @@ fn ssh_verify(
     diagnostics: &mut dyn Write,
 ) -> Result<Option<Vec<u8>>> {
     let config = &ctx.repo.config;
-    let allowed = interpolate(
-        config
-            .get("gpg.ssh.allowedsignersfile")
-            .ok_or_else(|| Error::invalid("gpg.ssh.allowedSignersFile needs to be configured"))?,
-    )?;
-    let time = i64::try_from(time)
-        .ok()
-        .and_then(|t| jiff::Timestamp::from_second(t).ok())
-        .ok_or_else(|| Error::invalid("invalid signature time"))?;
-    let option = format!("verify-time={}", time.strftime("%Y%m%d%H%M%SZ"));
+    let allowed = config
+        .path("gpg.ssh.allowedsignersfile")?
+        .ok_or_else(|| Error::invalid("gpg.ssh.allowedSignersFile needs to be configured"))?;
+    // SSH key validity uses local time. Git passes one empty argument for an undated payload.
+    let option = if time == 0 {
+        String::new()
+    } else {
+        let time = i64::try_from(time)
+            .ok()
+            .and_then(|t| jiff::Timestamp::from_second(t).ok())
+            .ok_or_else(|| Error::invalid("invalid signature time"))?;
+        let zone = jiff::tz::TimeZone::try_system().map_err(|_| Error::invalid("invalid local time zone"))?;
+        format!("-Overify-time={}", time.to_zoned_datetime(zone).strftime("%Y%m%d%H%M%S"))
+    };
     let mut find = Provider::Ssh.command(ctx)?;
-    find.args(["-Y", "find-principals", "-f"]).arg(&allowed).arg("-s").arg(signature).arg("-O").arg(&option);
+    find.args(["-Y", "find-principals", "-f"]).arg(&allowed).arg("-s").arg(signature).arg(&option);
     let output = child::capture(find, b"")?;
+    if !output.status.success() && memchr::memmem::find(&output.stderr, b"usage:").is_some() {
+        eprintln!(
+            "error: ssh-keygen -Y find-principals/verify is needed for ssh signature verification (available in openssh version 8.2p1+)"
+        );
+        return Ok(None);
+    }
     if !output.status.success() || output.stdout.is_empty() {
         // An unknown signer may still have a well-formed signature. Report
         // what ssh-keygen found, but never grant trust from this check.
         let mut describe = Provider::Ssh.command(ctx)?;
-        describe.args(["-Y", "check-novalidate", "-n", "git", "-s"]).arg(signature).arg("-O").arg(&option);
+        describe.args(["-Y", "check-novalidate", "-n", "git", "-s"]).arg(signature).arg(&option);
         let result = child::capture(describe, payload)?;
         for bytes in [&result.stdout, &output.stderr, &result.stderr] {
             diagnostics.write_all(bytes).map_err(|e| Error::io("write", "signature diagnostics", e))?;
         }
         return Ok(None);
     }
-    let mut principals = output.stdout.split(|&b| b == b'\n').filter(|s| !s.is_empty()).peekable();
+    let mut principals = output
+        .stdout
+        .split_inclusive(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line))
+        .filter(|s| !s.is_empty())
+        .peekable();
     while let Some(principal) = principals.next() {
         let mut command = Provider::Ssh.command(ctx)?;
         command
@@ -436,10 +513,9 @@ fn ssh_verify(
             .arg(OsStr::from_bytes(principal))
             .arg("-s")
             .arg(signature)
-            .arg("-O")
             .arg(&option);
-        if let Some(revoked) = config.get("gpg.ssh.revocationfile") {
-            command.arg("-r").arg(interpolate(revoked)?);
+        if let Some(revoked) = config.path("gpg.ssh.revocationfile")? {
+            command.arg("-r").arg(revoked);
         }
         let result = child::capture(command, payload)?;
         if result.status.success() && result.stdout.starts_with(b"Good \"git\" signature for ") {

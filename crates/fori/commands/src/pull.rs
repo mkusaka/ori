@@ -373,7 +373,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let advise = ctx.repo.config.boolean("advice.diverging", true)?;
     let colors = ctx.colour("advice")?;
     let defaults = merge::preflight_pull(ctx, &head.name)?;
-    let checked = defaults.check::<H>(ctx, &opts.merge)?;
+    let checked = defaults.check::<H>(ctx, &opts.merge, head.id.is_none() && opts.verify_initial)?;
     if opts.recurse && !opts.dry {
         if opts.ff == Some(Ff::Never) {
             return Err(Error::unsupported("recursive pull with forced merge"));

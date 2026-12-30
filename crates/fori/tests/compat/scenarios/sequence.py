@@ -4670,6 +4670,128 @@ def signature_object(r, name, armor=b'-----BEGIN PGP SIGNATURE-----', signer=Non
     return r.setup('hash-object', '--literally', '-w', '-t', 'tag' if tag else 'commit', '--stdin', data=raw).strip().decode()
 
 
+def verification_config(mode):
+    def run(r):
+        calls = signature_inputs(r)
+        start = r.setup('rev-parse', 'HEAD')
+        signed = signature_object(r, 'signed')
+        tag = signature_object(r, 'tag', tag=True)
+        r.setup('update-ref', 'refs/tags/signed', tag)
+        r.setup('tag', '-am', 'plain', 'plain')
+        r.setup('branch', 'side', signed)
+        invalid = ['-c', 'gpg.minTrustLevel=invalid']
+        if mode == 'unsigned':
+            for args in (('verify-commit', '-v', 'HEAD'), ('verify-tag', '-v', 'plain'), ('tag', '-v', 'plain'),
+                         ('merge', '--verify-signatures', 'HEAD'), ('merge', '--no-verify-signatures', 'side')):
+                yield step(*invalid, *args)
+            assert r.setup('rev-parse', 'HEAD').strip().decode() == signed and not calls.exists()
+            return
+        if mode == 'valid':
+            # Providers are chosen by the signature, not the configured default signing format.
+            r.setup('config', 'gpg.program', './absent')
+            r.setup('config', 'gpg.openpgp.program', './.git/provider')
+            flags = ['-c', 'gpg.format=ssh', '-c', 'gpg.minTrustLevel=ultimate', '-c', 'gpg.minTrustLevel=FuLLy']
+            yield step(*flags, 'verify-commit', '-v', signed, signed)
+            yield step(*flags, 'verify-tag', '--format=%(tag)', 'signed')
+            yield step(*flags, 'merge', '--verify-signatures', 'side')
+            assert calls.read_bytes() == b'signed\nsigned\ntag\nsigned\n'
+            assert r.setup('rev-parse', 'HEAD').strip().decode() == signed
+            return
+        if mode == 'mixed':
+            yield step(*invalid, 'verify-tag', '-v', 'plain', 'signed')
+            yield step(*invalid, 'tag', '-v', 'plain', 'signed')
+            yield step(*invalid, 'verify-commit', '-v', 'HEAD', signed)
+            yield step(*invalid, 'verify-commit', '-v', signature_object(r, 'bad', b'junk'))
+        elif mode == 'pull':
+            yield step(*invalid, 'pull', '--verify-signatures', '.', 'side')
+            assert (r.root/'.git/FETCH_HEAD').read_bytes().startswith(signed.encode()+b'\t')
+        else:
+            if mode == 'file':
+                r.setup('config', '--add', 'gpg.format', 'SSH')
+                r.setup('config', '--add', 'gpg.format', 'ssh')
+                flags = []
+            elif mode == 'trust':
+                flags = [*invalid, '-c', 'gpg.minTrustLevel=fully']
+            elif mode == 'format':
+                flags = ['-c', 'gpg.format=OpenPGP', '-c', 'gpg.format=openpgp']
+            elif mode == 'path':
+                flags = ['-c', 'gpg.x509.program=~no-such-verifier-user/key', '-c', 'gpg.x509.program=unused']
+            else:
+                flags = ['-c', mode, '-c', mode+'=unused']
+            for args in (('verify-commit', '-v', signed), ('verify-tag', '--raw', 'signed'),
+                         ('tag', '-v', 'signed'), ('merge', '--verify-signatures', 'side')):
+                yield step(*flags, *args)
+        assert not calls.exists() and r.setup('rev-parse', 'HEAD') == start
+        assert r.call(r.git, ['rev-parse', '-q', '--verify', 'ORIG_HEAD'])[0] == 1
+    return run
+
+
+def unavailable_verifier(mode):
+    def run(r):
+        calls = signature_inputs(r)
+        signed = signature_object(r, 'signed')
+        ssh = signature_object(r, 'ssh', b'-----BEGIN SSH SIGNATURE-----')
+        r.setup('update-ref', 'refs/tags/signed', signature_object(r, 'tag', tag=True))
+        second = signature_object(r, 'second', b'-----BEGIN SSH SIGNATURE-----', tag=True)
+        r.setup('update-ref', 'refs/tags/second', second)
+        r.write('locked', b'not executable\n').chmod(0o644)
+        path = {'empty': '', 'missing': './missing', 'denied': './locked'}[mode]
+        flags = ['-c', 'gpg.program='+path]
+        for cmd in (('verify-tag', '-v'), ('tag', '-v'), ('verify-tag', '--format=%(tag)'),
+                    ('tag', '-v', '--format=%(tag)'), ('verify-tag', '--raw')):
+            yield step(*flags, *cmd, 'signed', 'second')
+            assert calls.read_bytes() == b'find\nssh\n'
+            calls.unlink()
+        yield step(*flags, 'merge', '--verify-signatures', signed)
+        assert r.call(r.git, ['rev-parse', '-q', '--verify', 'ORIG_HEAD'])[0] == 1
+        yield step('-c', 'gpg.ssh.program='+path, 'verify-commit', '-v', ssh)
+        assert not calls.exists()
+        yield step(*flags, 'verify-commit', '-v', signed, ssh)
+        assert calls.read_bytes() == b'find\nssh\n'
+    return run
+
+
+def ssh_verification(mode):
+    def run(r):
+        calls = signature_inputs(r)
+        r.env.update(TZ='Asia/Tokyo', MODE=mode)
+        if mode == 'revocation':
+            r.setup('config', 'gpg.ssh.revocationFile', '.git/revoked')
+            r.write('.git/revoked', b'')
+        r.write('.git/provider', b'''#!/bin/sh
+for arg; do
+    case "$arg" in /*) arg=TEMP;; esac
+    printf '%s|' "$arg" >>.git/calls
+done
+echo >>.git/calls
+case "$2" in
+find-principals)
+    case "$MODE" in
+    usage) echo 'usage: example' >&2; exit 1;;
+    empty) exit 0;;
+    crlf) printf '\\r\\np\\r\\n';;
+    multi) printf 'other\\np\\n';;
+    *) echo p;;
+    esac;;
+verify) cat >/dev/null; test "$8" = p || exit 1; echo 'Good "git" signature for p with ED25519 key SHA256:test';;
+check-novalidate) cat >/dev/null; echo untrusted;;
+esac
+''').chmod(0o755)
+        signer = b'committer Example <t> 0 +0000\n' if mode == 'zero' else None
+        oid = signature_object(r, 'ssh', b'-----BEGIN SSH SIGNATURE-----', signer)
+        yield step('verify-commit', '--raw', oid)
+        option = '' if mode == 'zero' else '-Overify-time=20231115071320'
+        expected = [f'-Y|find-principals|-f|.git/allowed|-s|TEMP|{option}|']
+        if mode == 'empty':
+            expected.append(f'-Y|check-novalidate|-n|git|-s|TEMP|{option}|')
+        elif mode != 'usage':
+            for name in (['other', 'p'] if mode == 'multi' else ['p']):
+                suffix = '-r|.git/revoked|' if mode == 'revocation' else ''
+                expected.append(f'-Y|verify|-n|git|-f|.git/allowed|-I|{name}|-s|TEMP|{option}|{suffix}')
+        assert calls.read_bytes() == ('\n'.join(expected)+'\n').encode()
+    return run
+
+
 def verify_armor(mode):
     def run(r):
         calls = signature_inputs(r)
@@ -6738,6 +6860,14 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-root-apply': rebase_root_apply,
          'sequence.rebase-force-base': rebase_force_base(False),
          'sequence.merge-reduced-heads': merge_reduced_heads,
+         **{'sequence.verify-config-'+k: verification_config(k) for k in (
+             'unsigned', 'mixed', 'pull', 'valid', 'file', 'trust', 'format', 'path', 'gpg.format',
+             'gpg.mintrustlevel', 'user.signingkey', 'gpg.ssh.defaultkeycommand', 'gpg.program',
+             'gpg.openpgp.program', 'gpg.x509.program', 'gpg.ssh.program', 'gpg.ssh.allowedsignersfile',
+             'gpg.ssh.revocationfile')},
+         **{'sequence.verify-unavailable-'+k: unavailable_verifier(k) for k in ('empty', 'missing', 'denied')},
+         **{'sequence.verify-ssh-'+k: ssh_verification(k) for k in (
+             'default', 'zero', 'crlf', 'multi', 'usage', 'empty', 'revocation')},
          **{'sequence.verify-armor-'+k: verify_armor(k) for k in (
              'unknown', 'empty', 'late', 'indented', 'ssh', 'message', 'x509', 'suffix')},
          **{'merge.verify-replace-'+k: verify_replacement(k) for k in (

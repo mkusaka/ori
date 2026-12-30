@@ -32,13 +32,18 @@ pub(crate) fn preflight_pull(ctx: &Context<'_>, branch: &[u8]) -> Result<PullDef
 }
 
 impl PullDefaults {
-    pub(crate) fn check<'a, H: HashKind>(&'a self, ctx: &Context<'_>, args: &'a [OsString]) -> Result<CheckedPull<'a>> {
+    pub(crate) fn check<'a, H: HashKind>(
+        &'a self,
+        ctx: &Context<'_>,
+        args: &'a [OsString],
+        verify_initial: bool,
+    ) -> Result<CheckedPull<'a>> {
         let opts = options::parse(ctx, &self.0, args, || Err(Error::invalid("missing pull merge target")))?;
         if requires_staged_refusal(&opts) {
             return Err(Error::unsupported("pull merge strategy"));
         }
-        if opts.verify_signatures {
-            crate::signature::check_verification(ctx)?;
+        if opts.verify_signatures || verify_initial {
+            crate::signature::preflight_paths(ctx)?;
         }
         if opts.commit
             && (ctx.repo.config.boolean("commit.gpgsign", false)?
@@ -419,9 +424,6 @@ fn execute<H: HashKind>(
     let (next, kind) = fori_history::peel(&objects, source.id, fori_history::Peel::Tags, &mut Vec::new())?;
     if kind != fori_core::ObjectKind::Commit {
         return Err(Error::invalid("expected commit"));
-    }
-    if action.is_none() && opts.verify_signatures {
-        crate::signature::check_verification(ctx)?;
     }
     // Keep logical parent IDs, but check out the same commit bytes we authenticate.
     let replacements = if opts.verify_signatures { ranges::replacements(ctx)? } else { Default::default() };

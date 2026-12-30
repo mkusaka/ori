@@ -145,7 +145,7 @@ fn verify<H: HashKind>(
     names: &[&[u8]],
     mut format: Option<&mut crate::verify_signature::VerifiedFormat<'_>>,
 ) -> Result<ExitStatus> {
-    crate::signature::check_verification(ctx)?;
+    let mut checked = false;
     let store = revision::refs::<H>(&ctx.repo.layout)?;
     let objects = ctx.objects::<H>()?;
     let mut result = ExitStatus::Success;
@@ -166,6 +166,9 @@ fn verify<H: HashKind>(
             );
             result = ExitStatus::Failure;
             continue;
+        }
+        if !checked {
+            checked = crate::verify_signature::check_tag_config::<H>(ctx, &raw)?;
         }
         if !crate::verify_signature::verify_tag(ctx, &raw, format.is_none(), false, name, id, format.as_deref_mut())? {
             result = ExitStatus::Failure;
