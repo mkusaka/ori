@@ -548,18 +548,18 @@ fn finish_collection<H: HashKind>(
         let temporary = stale_temporaries(&ctx.repo.layout.objects_dir, opts.expiry)?;
         Some((prepared, horizon, temporary))
     };
-    let _maintenance = if let Some(task) = invocation {
+    let permit = if let Some(task) = invocation {
         let status = task.check_companion(ctx)?;
         if status != ExitStatus::Success {
             return Ok(status);
         }
         let Some(lock) = task.acquire(ctx)? else { return Ok(ExitStatus::Success) };
-        Some(lock)
+        lock
     } else {
         if opts.auto && ctx.hook(Hook::PreAutoGc)? == Outcome::Veto {
             return Ok(ExitStatus::Success);
         }
-        None
+        maintenance::Permit::default()
     };
     let auto_task = opts.auto && invocation.is_some();
     let pid_path = ctx.repo.layout.common_dir.join("gc.pid");
@@ -575,6 +575,7 @@ fn finish_collection<H: HashKind>(
     // A hook or another checkout can start a sequence after planning. A full
     // collection cannot switch to additive retention with an already prepared pack.
     let check_roots = |ctx: &Context<'_>| -> Result<()> {
+        permit.check()?;
         if precious && let Some(task) = invocation {
             return task.check_log_roots(ctx);
         }
@@ -597,7 +598,7 @@ fn finish_collection<H: HashKind>(
         announce(opts.detach.unwrap_or(ctx.repo.config.boolean("gc.autodetach", true)?));
     }
     if let Some(mut task) = invocation
-        && task.foreground_with_gc::<H>(ctx, false)? != ExitStatus::Success
+        && task.foreground_with_gc::<H>(ctx, false, &permit)? != ExitStatus::Success
     {
         return Ok(ExitStatus::Failure);
     }
@@ -605,6 +606,7 @@ fn finish_collection<H: HashKind>(
     // A builtin may have printed its own diagnostic and returned a nonzero status instead of Err.
     let failed = if invocation.is_some() { ExitStatus::Failure } else { ExitStatus::Fatal };
     if pack_refs {
+        permit.check()?;
         let status = maintenance::pack_refs(ctx, opts.auto, invocation.map(|_| "gc"));
         if !matches!(status, Ok(ExitStatus::Success)) {
             eprintln!("error: gc: preflight completed; pack-refs failed; reflog expiry, repack and prune not run");
@@ -624,7 +626,7 @@ fn finish_collection<H: HashKind>(
     }
     drop(foreground);
     if let Some(mut task) = invocation {
-        if task.foreground_with_gc::<H>(ctx, true)? != ExitStatus::Success {
+        if task.foreground_with_gc::<H>(ctx, true, &permit)? != ExitStatus::Success {
             return Ok(ExitStatus::Failure);
         }
         // A hook can change HEAD eligibility. Use actual surviving logs, never a skipped cut.
@@ -641,6 +643,7 @@ fn finish_collection<H: HashKind>(
             })?;
         }
     }
+    permit.check()?;
     let log_lock = if invocation.is_some_and(|task| task.child) {
         background::release(None)?
     } else if opts.detach.unwrap_or(opts.auto && ctx.repo.config.boolean("gc.autodetach", true)?) {
@@ -657,9 +660,12 @@ fn finish_collection<H: HashKind>(
     }
     // Replan after GC: its monolithic graph may already cover every tip,
     // or a hook may have introduced a new tip since preflight.
-    let after_gc = |ctx: &Context<'_>| match companion {
-        Some(GcTask::Graph { threshold, after: true }) => write_graph(ctx, threshold, None),
-        _ => Ok(ExitStatus::Success),
+    let after_gc = |ctx: &Context<'_>| {
+        permit.check()?;
+        match companion {
+            Some(GcTask::Graph { threshold, after: true }) => write_graph(ctx, threshold, None),
+            _ => Ok(ExitStatus::Success),
+        }
     };
     // A skipped background GC must keep gc.log and still allow the next task.
     if auto_task && automatic::<H>(ctx)?.is_none() {
@@ -667,7 +673,9 @@ fn finish_collection<H: HashKind>(
     }
     let background = invocation.map(|_| fori_core::trace::region("maintenance", "gc"));
     if auto_task {
-        if ctx.hook(Hook::PreAutoGc)? == Outcome::Veto {
+        let outcome = ctx.hook(Hook::PreAutoGc)?;
+        permit.check()?;
+        if outcome == Outcome::Veto {
             drop(background);
             return after_gc(ctx);
         }
@@ -698,6 +706,7 @@ fn finish_collection<H: HashKind>(
             if status != ExitStatus::Success {
                 return Ok(status);
             }
+            permit.check()?;
             if !retain && !external && opts.expiry != 0 {
                 let status = horizon.prune(ctx, opts.expiry)?;
                 if status != ExitStatus::Success {
@@ -727,6 +736,7 @@ fn finish_collection<H: HashKind>(
             eprintln!("warning: There are too many unreachable loose objects; run 'git prune' to remove them.");
         }
         let progress = !opts.quiet && log_lock.is_none() && crate::maintenance::show_progress(start);
+        permit.check()?;
         if graph && let Err(e) = commit_graph::gc(ctx, progress) {
             match e.reason() {
                 fori_core::Reason::Locked(_) if invocation.is_some() => {

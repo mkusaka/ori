@@ -2,7 +2,7 @@
 pub(super) mod background;
 mod register;
 use crate::effects::hooks::{Hook, Outcome};
-use crate::{Context, ExitStatus, commit_graph, gc, reflog, refs};
+use crate::{Context, ExitStatus, commit_graph, gc, prune_packed::Stamp, reflog, refs};
 use fori_core::{Error, FileMode, Lock, Reason, Result};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
@@ -574,7 +574,7 @@ pub(super) fn group<H: fori_core::HashKind>(
     }
     if incremental && ctx.repo.config.boolean("core.multipackindex", true)? {
         let lock = ctx.repo.layout.objects_dir.join("pack/multi-pack-index.lock");
-        if crate::prune_packed::Stamp::get(&lock)?.is_some() {
+        if Stamp::get(&lock)?.is_some() {
             return Err(Reason::Locked(lock).into());
         }
         crate::multi_pack_index::incremental::<H>(ctx, check)?;
@@ -600,7 +600,6 @@ pub(super) fn group<H: fori_core::HashKind>(
         && let Some(threshold) = graph
         && ctx.repo.config.boolean("core.commitgraph", true)?
     {
-        use crate::prune_packed::Stamp;
         // Validate the current graph without publishing. Fetch can add tips,
         // so the real write must plan again rather than reuse this layer.
         let info = ctx.repo.layout.objects_dir.join("info");
@@ -630,7 +629,7 @@ pub(super) fn group<H: fori_core::HashKind>(
             return Ok(ExitStatus::Success);
         }
     }
-    let Some(_lock) = run.acquire(ctx)? else { return Ok(ExitStatus::Success) };
+    let Some(permit) = run.acquire(ctx)? else { return Ok(ExitStatus::Success) };
     for task in tasks {
         let status = match task {
             Task::PackRefs if pack_refs => pack_refs_task(ctx, run.auto)?,
@@ -640,6 +639,7 @@ pub(super) fn group<H: fori_core::HashKind>(
         if status != ExitStatus::Success {
             return Ok(ExitStatus::Failure);
         }
+        permit.check()?;
     }
     if run.child {
         // An automatic prune may only have seen debris before the scheduling hook.
@@ -656,6 +656,7 @@ pub(super) fn group<H: fori_core::HashKind>(
     };
     let mut refresh = false;
     for task in tasks {
+        permit.check()?;
         match task {
             Task::Prefetch if !run.auto => {
                 let _task = fori_core::trace::region("maintenance", "prefetch");
@@ -744,6 +745,7 @@ pub(super) fn group<H: fori_core::HashKind>(
             _ => (),
         }
     }
+    permit.check()?;
     Ok(ExitStatus::Success)
 }
 
@@ -755,8 +757,20 @@ enum Phase {
     Grouped,
 }
 
+#[derive(Default)]
 pub(super) struct Permit {
-    _lock: Option<fori_core::ClosedLock>,
+    held: Option<(fori_core::ClosedLock, Stamp)>,
+}
+
+impl Permit {
+    pub(super) fn check(&self) -> Result<()> {
+        if let Some((lock, stamp)) = &self.held
+            && !stamp.matches(lock.path())
+        {
+            return Err(Error::invalid("maintenance lock changed"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -787,6 +801,7 @@ impl Invocation {
         &mut self,
         ctx: &mut Context<'_>,
         after: bool,
+        permit: &Permit,
     ) -> Result<ExitStatus> {
         let Some(GcTask::Foreground { mut tasks, sampled }) = self.companion else { return Ok(ExitStatus::Success) };
         // An earlier writer may have packed refs or expired logs. Resample against the new store.
@@ -808,6 +823,7 @@ impl Invocation {
             if phase != after {
                 continue;
             }
+            permit.check()?;
             let status = match task {
                 Task::PackRefs => pack_refs_task(ctx, self.auto),
                 Task::Expire => expire_task(ctx, *self),
@@ -870,7 +886,7 @@ impl Invocation {
     pub(super) fn acquire(self, ctx: &Context<'_>) -> Result<Option<Permit>> {
         match self.phase {
             Phase::Check => return Ok(None),
-            Phase::Grouped => return Ok(Some(Permit { _lock: None })),
+            Phase::Grouped => return Ok(Some(Permit::default())),
             Phase::Acquire | Phase::Watched => (),
         }
         if self.auto {
@@ -879,13 +895,24 @@ impl Invocation {
         }
         let path = ctx.repo.layout.objects_dir.join("maintenance");
         match Lock::take(&path, FileMode::Normal).and_then(|lock| {
-            if matches!(self.phase, Phase::Watched) {
-                background::confirm(&lock)?;
-            }
-            lock.close()
+            let confirmed = if matches!(self.phase, Phase::Watched) { background::confirm(&lock) } else { Ok(()) };
+            // Seal even on a failed handshake: the changed file may belong to a peer.
+            let closed = lock.close_empty_sealed();
+            confirmed?;
+            closed
         }) {
-            Ok(_) if self.auto && ctx.hook(Hook::PreAutoGc)? == Outcome::Veto => Ok(None),
-            Ok(lock) => Ok(Some(Permit { _lock: Some(lock) })),
+            Ok((lock, meta)) => {
+                let permit = Permit { held: Some((lock, Stamp::from_metadata(&meta))) };
+                permit.check()?;
+                if self.auto {
+                    let outcome = ctx.hook(Hook::PreAutoGc)?;
+                    permit.check()?;
+                    if outcome == Outcome::Veto {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(permit))
+            }
             Err(err) if matches!(err.reason(), Reason::Locked(_)) => {
                 self.warn_skip(ctx);
                 Ok(None)

@@ -171,6 +171,39 @@ fn sealed_publication_and_cleanup_refuse_late_edits() -> Test {
 }
 
 #[test]
+fn empty_reservations_preserve_edits_before_and_after_seal() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-empty-lock-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    for action in ["early", "late", "linked", "normal"] {
+        let lock = Lock::take(&dir.join(action), FileMode::Private)?;
+        let path = lock.path().to_owned();
+        match action {
+            "early" => fs::write(&path, b"peer")?,
+            "linked" => fs::hard_link(&path, dir.join("alias"))?,
+            _ => (),
+        }
+        let closed = lock.close_empty_sealed();
+        if matches!(action, "early" | "linked") {
+            assert!(closed.is_err());
+        } else {
+            let (held, stamp) = closed?;
+            assert_eq!(stamp.len(), 0);
+            if action == "late" {
+                fs::write(&path, b"peer")?;
+            }
+            drop(held);
+        }
+        match action {
+            "normal" => assert!(!path.exists()),
+            "linked" => assert!(path.exists()),
+            _ => assert_eq!(fs::read(path)?, b"peer"),
+        }
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn private_index_cleanup_stops_following_edits_after_seal() -> Test {
     let dir = std::env::temp_dir().join(format!("fori-private-index-{}", std::process::id()));
     fs::create_dir(&dir)?;

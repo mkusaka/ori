@@ -630,12 +630,29 @@ impl Lock {
     /// Protect a completed draft across a hook, including cleanup on early return.
     /// Take the generation from the writer, never from a possibly replaced pathname.
     pub fn close_sealed(self) -> Result<(ClosedLock, fs::Metadata)> {
-        let stamp = self.file().metadata().map_err(|e| Error::io("inspect lock", self.path(), e))?;
-        {
+        self.seal_and_close(false)
+    }
+
+    /// An empty reservation must not adopt another writer's edits as its own draft.
+    pub fn close_empty_sealed(self) -> Result<(ClosedLock, fs::Metadata)> {
+        self.seal_and_close(true)
+    }
+
+    fn seal_and_close(self, empty: bool) -> Result<(ClosedLock, fs::Metadata)> {
+        let stamp = {
             let mut files = live();
+            let stamp = self.file().metadata().map_err(|e| Error::io("inspect lock", self.path(), e))?;
+            if empty && (stamp.len() != 0 || stamp.nlink() != 1) {
+                // Disarm signal and drop cleanup before even a failing close can release the writer.
+                files.remove(&self.temp.guard.1);
+                drop(files);
+                self.close()?;
+                return Err(Error::invalid("expected an empty private lock"));
+            }
             let file = files.get_mut(&self.temp.guard.1).ok_or_else(|| Error::invalid("unregistered lock"))?;
             file.sealed = Some(Box::new(stamp.clone()));
-        }
+            stamp
+        };
         let lock = self.close()?;
         if stamp.nlink() != 1 {
             lock.guard.keep();
