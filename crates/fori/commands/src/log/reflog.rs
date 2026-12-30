@@ -1,5 +1,6 @@
 //! Compile the log format once. Only %g fields come from the reflog;
 //! commit fields use the same renderer as log, never reparsing log messages.
+use super::MergeDiff;
 use crate::{Context, ExitStatus, for_each_ref::object::date_value, pretty, revision};
 use fori_core::{Error, HashKind, ObjectKind, Result};
 use fori_refs::{RefName, RefStore};
@@ -52,13 +53,29 @@ fn compile(mut input: &[u8], date: &[u8]) -> Result<Vec<Field>> {
     Ok(result)
 }
 
+#[derive(PartialEq)]
+enum Walk {
+    RevList,
+    Reflog,
+    Log,
+    Stash,
+}
+
 pub(crate) fn show<H: HashKind>(
     ctx: &mut Context<'_>,
     refs: &dyn RefStore<H>,
     args: &[OsString],
     rev_list: bool,
 ) -> Result<ExitStatus> {
-    display(ctx, refs, args, rev_list, false)
+    display(ctx, refs, args, if rev_list { Walk::RevList } else { Walk::Reflog })
+}
+
+pub(super) fn show_log<H: HashKind>(
+    ctx: &mut Context<'_>,
+    refs: &dyn RefStore<H>,
+    args: &[OsString],
+) -> Result<ExitStatus> {
+    display(ctx, refs, args, Walk::Log)
 }
 
 pub(crate) fn show_stash<H: HashKind>(
@@ -66,16 +83,17 @@ pub(crate) fn show_stash<H: HashKind>(
     refs: &dyn RefStore<H>,
     args: &[OsString],
 ) -> Result<ExitStatus> {
-    display(ctx, refs, args, false, true)
+    display(ctx, refs, args, Walk::Stash)
 }
 
 fn display<H: HashKind>(
     ctx: &mut Context<'_>,
     refs: &dyn RefStore<H>,
     args: &[OsString],
-    rev_list: bool,
-    stash_list: bool,
+    walk: Walk,
 ) -> Result<ExitStatus> {
+    let rev_list = walk == Walk::RevList;
+    let stash_list = walk == Walk::Stash;
     let (args, paths) = args.split_at(args.iter().position(|s| s == "--").unwrap_or(args.len()));
     let path_args = paths;
     let paths = if let [_, paths @ ..] = paths
@@ -105,8 +123,11 @@ fn display<H: HashKind>(
     let mut shown = 0;
     let mut style = pretty::Format::default();
     let mut diff_args = Vec::new();
-    let mut combined = false;
-    let mut suppressed = false;
+    let mut merge_diff = None;
+    let mut implicit_patch = false;
+    let mut first_parent = stash_list;
+    let mut non_dense = false;
+    let mut full_index = false;
     let mut abbreviate = !rev_list;
     let mut rev_style = None;
     let mut header = true;
@@ -134,15 +155,51 @@ fn display<H: HashKind>(
                 rev_style = Some(style);
             }
             b"-p" | b"--patch" => diff_args.push(OsString::from("-p")),
-            b"-s" | b"--no-patch" => {
-                diff_args.clear();
-                suppressed = true;
-            }
-            b"--cc" if stash_list => combined = true,
-            b"--stat" | b"--shortstat" | b"--numstat" | b"--summary" | b"--name-only" | b"--name-status" | b"--raw"
-                if stash_list =>
+            b"-s" | b"--no-patch" if rev_list => diff_args.clear(),
+            b"-s" | b"--no-patch" => diff_args.push("-s".into()),
+            b"--first-parent" if !rev_list => first_parent = true,
+            b"-c"
+            | b"--cc"
+            | b"--diff-merges=c"
+            | b"--diff-merges=combined"
+            | b"--diff-merges=cc"
+            | b"--diff-merges=dense-combined"
+                if !rev_list =>
             {
-                diff_args.push(std::ffi::OsStr::from_bytes(value).to_owned())
+                implicit_patch = matches!(value, b"-c" | b"--cc");
+                merge_diff = Some(MergeDiff::Combined);
+                non_dense = matches!(value, b"-c" | b"--diff-merges=c" | b"--diff-merges=combined");
+            }
+            b"--dd" | b"--diff-merges=1" | b"--diff-merges=first-parent" if !rev_list => {
+                implicit_patch = value == b"--dd";
+                merge_diff = Some(MergeDiff::First);
+            }
+            b"--no-diff-merges" | b"--diff-merges=off" | b"--diff-merges=none" if !rev_list => {
+                merge_diff = Some(MergeDiff::Off);
+            }
+            b"--full-index" if !rev_list => full_index = true,
+            b"-u" | b"--patch-with-stat" | b"--patch-with-raw" | b"--compact-summary" | b"--stat" | b"--shortstat"
+            | b"--numstat" | b"--summary" | b"--name-only" | b"--name-status" | b"--raw"
+                if !rev_list =>
+            {
+                diff_args.push(std::ffi::OsStr::from_bytes(value).to_owned());
+            }
+            _ if !rev_list && value.starts_with(b"--stat=") => {
+                diff_args.push(std::ffi::OsStr::from_bytes(value).to_owned());
+            }
+            _ if !rev_list
+                && matches!(
+                    value.split(|&c| c == b'=').next(),
+                    Some(b"--stat-count" | b"--stat-width" | b"--stat-name-width" | b"--stat-graph-width")
+                ) =>
+            {
+                let mut flag = std::ffi::OsStr::from_bytes(value).to_owned();
+                if !value.contains(&b'=') {
+                    let size = args.next().ok_or_else(|| Error::invalid("missing diffstat size"))?;
+                    flag.push("=");
+                    flag.push(std::ffi::OsStr::from_bytes(size));
+                }
+                diff_args.push(flag);
             }
             _ if grep.option(value) => (),
             _ if let Some(pattern) = value.strip_prefix(b"--grep-reflog=") => {
@@ -200,35 +257,29 @@ fn display<H: HashKind>(
     if !date.is_empty() {
         date_value(b"1700000000 +0000", date, &mut Vec::new())?;
     }
-    // Name output conflicts with -s unless another output mode re-enabled the diff.
-    if suppressed && !diff_args.is_empty() && diff_args.iter().all(|arg| arg == "--name-only" || arg == "--name-status")
-    {
-        return Err(Error::invalid(
-            "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",
-        ));
-    }
-    if combined && !suppressed && diff_args.is_empty() {
+    // Unlike -c, --cc and --dd, long merge formats alone do not request non-merge patches.
+    let merges_only = !implicit_patch && diff_args.is_empty();
+    if matches!(merge_diff, Some(MergeDiff::First | MergeDiff::Combined)) && diff_args.is_empty() {
         diff_args.push("-p".into());
     }
-    let raw = diff_args.iter().any(|arg| arg == "--raw");
-    let patch = diff_args.iter().any(|arg| arg == "-p");
-    diff_args.dedup();
-    if combined && diff_args.len() > 1 {
-        return Err(Error::unsupported("multiple combined stash output modes"));
-    }
-    if raw && patch && abbrev == Some(usize::MAX) {
-        return Err(Error::unsupported("full raw names with abbreviated stash patch"));
-    }
+    // Only log (including stash list) defaults merge output to the first parent.
+    let merge_diff =
+        merge_diff.unwrap_or(if first_parent && walk != Walk::Reflog { MergeDiff::First } else { MergeDiff::Off });
+    let suppressed = diff_args.last().is_some_and(|arg| arg == "-s");
     let diff = if !diff_args.is_empty() {
-        if !stash_list && multiline.is_none() {
+        if rev_list && multiline.is_none() {
             return Err(Error::unsupported("custom reflog patch format"));
         }
-        if stash_list && end == b"\0" {
+        if end == b"\0" {
             diff_args.push("-z".into());
+        }
+        if full_index {
+            diff_args.push("--full-index".into());
         }
         diff_args.extend(diff_abbrev);
         diff_args.extend_from_slice(path_args);
-        Some(super::LogDiff::parse(ctx, &diff_args)?)
+        let diff = super::LogDiff::parse(ctx, &diff_args)?.non_dense(non_dense);
+        (!suppressed).then_some(diff)
     } else {
         None
     };
@@ -384,12 +435,6 @@ fn display<H: HashKind>(
         Some(n) => n,
         None => revision::minimum(&ctx.repo.config, &store)?,
     };
-    // Combined patch headers use the configured default even with --abbrev=N.
-    let diff_minimum = if patch && (combined && abbrev.is_some() || abbrev == Some(usize::MAX)) {
-        revision::minimum(&ctx.repo.config, &store)?
-    } else {
-        minimum
-    };
     let mut line = Vec::new();
     let mut raw = Vec::new();
     let output_encoding = super::Encoding::parse(
@@ -480,8 +525,8 @@ fn display<H: HashKind>(
                 keep = changed(None)?;
             } else {
                 for parent in parents {
-                    if !changed(Some(revision::tree(&store, parent, &mut parent_bytes)?))? {
-                        keep = false;
+                    keep = changed(Some(revision::tree(&store, parent, &mut parent_bytes)?))?;
+                    if !keep || first_parent {
                         break;
                     }
                 }
@@ -587,22 +632,23 @@ fn display<H: HashKind>(
             let mut parents = entry.commit.parents();
             let parent = parents.next();
             let merge = parents.next().is_some();
-            if combined && merge {
-                diff.merge(&store, diff_minimum, &entry.commit, &mut changes)?;
+            let single = if merge { merge_diff == MergeDiff::First } else { !merges_only };
+            if merge && merge_diff == MergeDiff::Combined {
+                diff.merge(&store, minimum, &entry.commit, &mut changes)?;
                 if !template.is_empty() {
                     separator = end;
                 }
-            } else if (stash_list || !merge) && (parent.is_some() || root) {
+            } else if single && (parent.is_some() || root) {
                 let changed = diff.render_follow(
                     (!stash_list).then_some(&*ctx),
                     &crate::show::Trees::new(&store),
-                    diff_minimum,
+                    minimum,
                     (parent, entry.commit.tree),
                     &mut changes,
                     None,
                 )?;
                 // --summary opens a section even for a content-only change.
-                if (!changes.is_empty() || stash_list && changed) && !oneline && !template.is_empty() {
+                if (!changes.is_empty() || changed) && !oneline && !template.is_empty() {
                     separator = if diff.stat_patch() { b"---\n" } else { b"\n" };
                 }
             }

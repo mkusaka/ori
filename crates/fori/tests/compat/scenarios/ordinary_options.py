@@ -1934,6 +1934,139 @@ def stash_list_abbrev(r):
     yield step('stash', 'list', '--patch', '--raw', '--abbrev=12', '-1')
 
 
+def stash_mixed_entries(r):
+    seed(r)
+    r.setup('config', 'core.abbrev', '10')
+    r.write('a', b'index\n')
+    r.write('two', b'second file\n')
+    r.write('nested/long filename', b'only staged\n')
+    r.setup('add', 'a', 'two', 'nested')
+    r.write('a', b'work\n')
+    r.write('two', b'changed again\n')
+    r.setup('stash', 'push', '-qm', 'two changed paths')
+
+
+def stash_list_mixed_widths(r):
+    stash_mixed_entries(r)
+    for flag in ('--no-abbrev', '--abbrev=11', '--abbrev', '--abbrev=4294967304', '--abbrev=40'):
+        yield step('stash', 'list', '--format=%gd:%h', '--raw', '-p', flag)
+        yield step('stash', 'list', '--cc', '--raw', '-p', flag, '-z')
+    yield step('stash', 'list', '--raw', '-p', '--abbrev=5', '--no-abbrev', '-z')
+    yield step('stash', 'list', '--cc', '--raw', '-p', '--no-abbrev', '--abbrev=5')
+
+
+def stash_show_mixed_widths(r):
+    stash_show_changes(r)
+    r.setup('config', 'core.abbrev', '10')
+    for source in ((), ('-u',), ('--only-untracked',)):
+        yield step('stash', 'show', *source, '--raw', '-p', '--no-abbrev', '-z')
+        yield step('stash', 'show', *source, '--patch-with-raw', '--abbrev=11')
+        yield step('stash', 'show', *source, '--patch-with-raw', '--no-abbrev', '--abbrev')
+        yield step('stash', 'show', *source, '--raw', '-p', '--full-index', '--abbrev=6')
+
+
+def stash_list_sections(r):
+    stash_mixed_entries(r)
+    for flags in (('--stat', '-p'), ('--stat', '--raw'), ('--numstat', '--raw', '-p'),
+                  ('--summary', '-p'), ('--raw', '--stat', '-p'), ('--shortstat', '-p')):
+        yield step('stash', 'list', '--cc', *flags)
+        yield step('stash', 'list', '--cc', '-z', '--format=%gd', *flags)
+    yield step('stash', 'list', '--cc', '--stat', '-p', '--format=')
+    yield step('stash', 'list', '--cc', '--stat', '-p', '--format=format:%gd')
+
+
+def stash_list_empty_sections(r):
+    stash_diff_entries(r)
+    # A stash with only staged changes has first-parent stats but no combined patch.
+    for flags in (('--stat', '-p'), ('--numstat', '--raw', '-p'), ('--summary', '-p')):
+        yield step('stash', 'list', '--cc', '-3', *flags)
+        yield step('stash', 'list', '--cc', '-3', '-z', '--format=format:%gd', *flags)
+    yield step('stash', 'list', '--cc', '--name-only', '-p', '-3')
+    yield step('stash', 'list', '--cc', '--name-status', '--stat', '-p', '-z', '-3')
+
+
+def stash_list_patch_aliases(r):
+    stash_mixed_entries(r)
+    for mode in ((), ('--cc',), ('-c',)):
+        yield step('stash', 'list', *mode, '--patch-with-raw', '--no-abbrev')
+        yield step('stash', 'list', *mode, '--patch-with-stat', '-z')
+        yield step('stash', 'list', *mode, '--full-index', '--abbrev=6', '--raw', '-p')
+        yield step('stash', 'list', *mode, '--full-index')
+    yield step('stash', 'list', '-u', '--format=%gd')
+    yield step('stash', 'list', '-s', '--patch-with-raw')
+    yield step('stash', 'list', '--patch-with-stat', '-s', '--full-index')
+
+
+def stash_list_merge_modes(r):
+    stash_mixed_entries(r)
+    for mode in ('c', 'combined', 'cc', 'dense-combined', 'first-parent', '1', 'off', 'none'):
+        yield step('stash', 'list', '--diff-merges=' + mode)
+        yield step('stash', 'list', '--diff-merges=' + mode, '--raw', '-p', '--abbrev=8')
+    yield step('stash', 'list', '--dd', '--stat')
+    yield step('stash', 'list', '--dd')
+    yield step('stash', 'list', '--no-diff-merges', '--stat', '-p')
+
+
+def stash_list_merge_order(r):
+    stash_mixed_entries(r)
+    for flags in (('-c', '--cc'), ('--cc', '-c'), ('--cc', '--diff-merges=first-parent'),
+                  ('--cc', '--diff-merges=off'), ('--no-diff-merges', '--cc'),
+                  ('--cc', '--first-parent'), ('--cc', '--dd', '--raw'), ('--dd', '--cc', '--raw'),
+                  ('-s', '--cc'), ('--cc', '-s', '--raw'), ('--cc', '-s', '--name-only'),
+                  ('--cc', '--name-only', '-s'), ('--cc', '-s', '--stat', '--name-only')):
+        yield step('stash', 'list', *flags)
+
+
+def stash_list_stat_sizes(r):
+    stash_mixed_entries(r)
+    for mode in ((), ('--cc',)):
+        yield step('stash', 'list', *mode, '--stat=32,12,2')
+        yield step('stash', 'list', *mode, '--stat-count=1', '-p')
+        yield step('stash', 'list', *mode, '--stat-count', '1', '-s', '--stat')
+        yield step('stash', 'list', *mode, '--stat-width=30', '--stat-name-width=12')
+        yield step('stash', 'list', *mode, '--stat-graph-width=4', '--stat', '--raw', '-z')
+        yield step('stash', 'list', *mode, '--compact-summary', '-p')
+
+
+def reflog_mixed_widths(r):
+    stash_mixed_entries(r)
+    r.write('a', b'next\n')
+    r.setup('commit', '-qam', 'next')
+    for cmd in (('reflog', 'show'), ('log', '-g')):
+        for flags in (('--raw', '-p', '--no-abbrev'), ('--cc', '--stat', '-p', '-z'),
+                      ('--cc', '--raw', '-p', '--abbrev=11')):
+            yield step(*cmd, *flags)
+            yield step(*cmd, *flags, 'refs/stash')
+
+
+def reflog_mixed_formats(r):
+    seed(r)
+    r.write('a', b'next\n')
+    r.setup('commit', '-qam', 'next')
+    for fmt in ('--format=%gd %h', '--format=format:%gd', '--format=', '--oneline'):
+        yield step('reflog', 'show', fmt, '--raw', '-p', '--no-abbrev', '-z')
+        yield step('log', '-g', fmt, '--patch-with-stat', '-z')
+        yield step('log', '-g', fmt, '--summary')
+    yield step('reflog', 'show', '-p', '--', 'a')
+    yield step('reflog', 'show', '-p', '--', 'missing')
+
+
+def reflog_merge_selection(r):
+    stash_mixed_entries(r)
+    for flags in (('--raw', '-p'), ('--first-parent', '--raw'), ('--dd', '--stat'),
+                  ('--cc', '--stat', '-p', '-z'), ('-c', '--patch-with-raw'),
+                  ('--diff-merges=cc',), ('--diff-merges=first-parent',), ('--no-diff-merges', '-p')):
+        yield step('reflog', 'show', *flags, 'refs/stash')
+        yield step('log', '-g', *flags, '-1', 'HEAD')
+    # Both limit the walk to one parent, but only log defaults to showing its diff.
+    for cmd in (('log', '-g'), ('reflog', 'show')):
+        yield step(*cmd, '--first-parent', '--raw', 'refs/stash')
+        yield step(*cmd, '--first-parent', '--raw', 'refs/stash', '--', 'nested')
+        yield step(*cmd, '--cc', '-p', 'refs/stash', '--', 'nested')
+        yield step(*cmd, '--cc', '--raw', 'refs/stash', '--', 'a')
+        yield step(*cmd, '--dd', '--raw', 'refs/stash', '--', 'a')
+
+
 def reflog_patch_widths(r):
     seed(r)
     r.write('a', b'next\n')
@@ -2561,6 +2694,17 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.stash-list-diff-order': stash_list_diff_order,
          'ordinary.stash-list-combined-files': stash_list_combined_files,
          'ordinary.stash-list-abbrev': stash_list_abbrev,
+         'ordinary.stash-list-mixed-widths': stash_list_mixed_widths,
+         'ordinary.stash-show-mixed-widths': stash_show_mixed_widths,
+         'ordinary.stash-list-sections': stash_list_sections,
+         'ordinary.stash-list-empty-sections': stash_list_empty_sections,
+         'ordinary.stash-list-patch-aliases': stash_list_patch_aliases,
+         'ordinary.stash-list-merge-modes': stash_list_merge_modes,
+         'ordinary.stash-list-merge-order': stash_list_merge_order,
+         'ordinary.stash-list-stat-sizes': stash_list_stat_sizes,
+         'ordinary.reflog-mixed-widths': reflog_mixed_widths,
+         'ordinary.reflog-mixed-formats': reflog_mixed_formats,
+         'ordinary.reflog-merge-selection': reflog_merge_selection,
          'ordinary.reflog-patch-widths': reflog_patch_widths,
          'ordinary.stash-clusters': stash_clusters,
          'ordinary.stash-negations': stash_negations,

@@ -56,10 +56,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         return match ctx.repo.layout.format {
             fori_core::Format::Sha1 => {
-                show_reflog(ctx, &*revision::display_refs::<Sha1>(&ctx.repo.layout)?, &options, false)
+                reflog::show_log(ctx, &*revision::display_refs::<Sha1>(&ctx.repo.layout)?, &options)
             }
             fori_core::Format::Sha256 => {
-                show_reflog(ctx, &*revision::display_refs::<Sha256>(&ctx.repo.layout)?, &options, false)
+                reflog::show_log(ctx, &*revision::display_refs::<Sha256>(&ctx.repo.layout)?, &options)
             }
         };
     }

@@ -20,7 +20,8 @@
 --grep=<pattern> --grep-reflog=<pattern>|filter saved commits or reflog messages
 --first-parent|compare stash patches with the original HEAD (default)
 --reverse|incompatible with the stash list reflog walk
---cc|show a combined diff
+-c --cc|show combined or dense combined changes in stash list
+--dd --diff-merges=<format> --no-diff-merges|select first-parent, combined or suppressed merge output in stash list
 --print --to-ref <ref>|select the export destination
 -q --quiet --no-quiet|control progress messages; show uses --quiet for difference status without output
 -i --regexp-ignore-case|ignore case in stash show searches

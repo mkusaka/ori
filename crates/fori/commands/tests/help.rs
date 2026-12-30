@@ -30,7 +30,7 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
         (
             "stash",
             "stash stash/show stash/apply stash/exchange add/path_file add/patch diff_tree/options diff_tree/words diff_tree/dirstat diff_tree/colour/moved",
-            "--no-auto-advance --no-rename --graph --no-graph --combined-all-paths --remerge-diff --no-pickaxe-regex --line-prefix --find-object --merge-base --cached --staged -c -t",
+            "--no-auto-advance --no-rename --graph --no-graph --combined-all-paths --remerge-diff --no-pickaxe-regex --line-prefix --find-object --merge-base --cached --staged -t",
         ),
         ("branch", "branch branch/change", "--html --man --info --no-all --no-remotes --set-upstream"),
         ("tag", "tag", "--no-with --no-without"),
