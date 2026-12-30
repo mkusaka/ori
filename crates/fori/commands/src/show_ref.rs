@@ -1,12 +1,39 @@
 use crate::{Context, ExitStatus, output_error, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_odb::ObjectStore;
-use fori_refs::{Peel, RefName, RefStore};
+use fori_refs::{Peel, RefName};
 use std::{
     ffi::OsString,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read, Write},
     os::unix::ffi::OsStrExt,
 };
+
+#[derive(Default)]
+enum Abbrev {
+    #[default]
+    Full,
+    Configured,
+    Digits(usize),
+}
+
+impl Abbrev {
+    fn parse(raw: &[u8]) -> Option<Self> {
+        // parse_opt_abbrev_cb reads a decimal long into an int before clamping.
+        let decimal = std::str::from_utf8(raw.trim_ascii_start()).ok()?;
+        if !decimal.strip_prefix(['+', '-']).unwrap_or(decimal).bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n = match decimal.parse::<i64>() {
+            Ok(n) => n,
+            Err(e) => match e.kind() {
+                std::num::IntErrorKind::PosOverflow => i64::MAX,
+                std::num::IntErrorKind::NegOverflow => i64::MIN,
+                _ => return None,
+            },
+        } as i32;
+        Some(if n == 0 { Self::Full } else { Self::Digits(n.max(4) as usize) })
+    }
+}
 
 #[derive(Default)]
 struct Options<'a> {
@@ -18,7 +45,7 @@ struct Options<'a> {
     quiet: bool,
     hash: bool,
     dereference: bool,
-    abbrev: Option<usize>,
+    abbrev: Abbrev,
     exclude: Option<&'a [u8]>,
     patterns: Vec<&'a [u8]>,
 }
@@ -37,32 +64,125 @@ pub(crate) fn exists(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     }
 }
 
+// Option order and text from Git's builtin/show-ref.c.
+const NAMES: &[&[u8]] = &[
+    b"tags",
+    b"branches",
+    b"heads",
+    b"exists",
+    b"verify",
+    b"head",
+    b"dereference",
+    b"hash",
+    b"abbrev",
+    b"quiet",
+    b"exclude-existing",
+];
+
+pub(super) fn usage(out: &mut dyn Write, all: bool) -> Result<ExitStatus> {
+    let synopsis = crate::help::reserved_usage(b"show-ref").ok_or_else(|| Error::invalid("missing show-ref usage"))?;
+    let heads = if all { "    --[no-]heads          deprecated synonym for --branches\n" } else { "" };
+    let short =
+        if all { "    -h                    show the HEAD reference, even if it would be filtered out\n" } else { "" };
+    writeln!(
+        out,
+        "{synopsis}\n
+    --[no-]tags           only show tags (can be combined with --branches)
+    --[no-]branches       only show branches (can be combined with --tags)
+{heads}    --[no-]exists         check for reference existence without resolving
+    --[no-]verify         stricter reference checking, requires exact ref path
+{short}    --[no-]head           show the HEAD reference, even if it would be filtered out
+    -d, --[no-]dereference
+                          dereference tags into object IDs
+    -s, --[no-]hash[=<n>] only show SHA1 hash using <n> digits
+    --[no-]abbrev[=<n>]   use <n> digits to display object names
+    -q, --[no-]quiet      do not print results to stdout (useful with --verify)
+    --exclude-existing[=<pattern>]
+                          show refs from stdin that aren't in local repository
+"
+    )
+    .map_err(output_error)?;
+    Ok(ExitStatus::Success)
+}
+
+fn usage_error() -> Result<ExitStatus> {
+    usage(&mut io::stderr().lock(), false)?;
+    Ok(ExitStatus::Usage)
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
-    let mut args = args.iter().map(|s| s.as_bytes());
-    while let Some(arg) = args.next() {
-        match arg {
-            b"--" => {
-                opts.patterns.extend(args);
-                break;
+    let mut literal = false;
+    for arg in args {
+        let arg = arg.as_bytes();
+        if literal || !arg.starts_with(b"-") || arg == b"-" {
+            opts.patterns.push(arg);
+            continue;
+        }
+        if matches!(arg, b"--" | b"--end-of-options") {
+            literal = true;
+            continue;
+        }
+        if matches!(arg, b"--help" | b"--help-all") {
+            return usage(ctx.out, arg == b"--help-all");
+        }
+        let (key, enabled, value) = if let Some(long) = arg.strip_prefix(b"--") {
+            // Only --exclude-existing lacks a negated form.
+            let names = if long.starts_with(b"no-") || matches!(long, b"n" | b"no") {
+                NAMES.split_last().map_or(NAMES, |(_, rest)| rest)
+            } else {
+                NAMES
+            };
+            let Some((key, enabled)) = crate::options::long_option(long, names)? else {
+                return usage_error();
+            };
+            let value = long.splitn(2, |&b| b == b'=').nth(1);
+            if value.is_some() && (!enabled || !matches!(key, b"hash" | b"abbrev" | b"exclude-existing")) {
+                let neg = if enabled { "" } else { "no-" };
+                eprintln!("error: option `{neg}{}' takes no value", String::from_utf8_lossy(key));
+                return Ok(ExitStatus::Usage);
             }
-            b"--head" => opts.head = true,
-            b"--heads" | b"--branches" => opts.branches = true,
-            b"--tags" => opts.tags = true,
-            b"--verify" => opts.verify = true,
-            b"--exists" => opts.exists = true,
-            b"--quiet" | b"-q" => opts.quiet = true,
-            b"--dereference" | b"-d" => opts.dereference = true,
-            b"--hash" | b"-s" => opts.hash = true,
-            b"--abbrev" => opts.abbrev = Some(0),
-            b"--exclude-existing" => opts.exclude = Some(b""),
-            _ if arg.starts_with(b"--exclude-existing=") => opts.exclude = arg.strip_prefix(b"--exclude-existing="),
-            _ if arg.starts_with(b"--hash=") || arg.starts_with(b"--abbrev=") => {
-                opts.hash |= arg.starts_with(b"--hash=");
-                opts.abbrev = Some(revision::number(arg.rsplit(|&b| b == b'=').next().unwrap_or_default())?);
+            (key, enabled, value)
+        } else {
+            // -s takes an optional attached width, never the next argument.
+            let mut parts = arg.strip_prefix(b"-").unwrap_or_default().splitn(2, |&b| b == b's');
+            for &flag in parts.next().unwrap_or_default() {
+                match flag {
+                    b'h' => opts.head = true,
+                    b'q' => opts.quiet = true,
+                    b'd' => opts.dereference = true,
+                    _ => {
+                        eprintln!("error: unknown switch `{}'", char::from(flag));
+                        return usage_error();
+                    }
+                }
             }
-            _ if arg.starts_with(b"-") => return Err(Error::unsupported("show-ref option")),
-            _ => opts.patterns.push(arg),
+            let Some(width) = parts.next() else { continue };
+            (b"hash".as_slice(), true, (!width.is_empty()).then_some(width))
+        };
+        match key {
+            b"head" => opts.head = enabled,
+            b"heads" | b"branches" => opts.branches = enabled,
+            b"tags" => opts.tags = enabled,
+            b"verify" => opts.verify = enabled,
+            b"exists" => opts.exists = enabled,
+            b"quiet" => opts.quiet = enabled,
+            b"dereference" => opts.dereference = enabled,
+            b"exclude-existing" => opts.exclude = Some(value.unwrap_or_default()),
+            b"hash" | b"abbrev" => {
+                // The hash callback selects hash-only even without a width.
+                opts.hash |= key == b"hash";
+                if let Some(raw) = value {
+                    let Some(width) = Abbrev::parse(raw) else {
+                        eprintln!("error: option `{}' expects a numerical value", String::from_utf8_lossy(key));
+                        return Ok(ExitStatus::Usage);
+                    };
+                    opts.abbrev = width;
+                } else if key == b"abbrev" {
+                    opts.abbrev = if enabled { Abbrev::Configured } else { Abbrev::Full };
+                }
+            }
+            _ => return Err(Error::unsupported("show-ref option")),
         }
     }
     match ctx.repo.layout.format {
@@ -75,10 +195,19 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
     let modes = [(opts.exclude.is_some(), "--exclude-existing"), (opts.verify, "--verify"), (opts.exists, "--exists")];
     let mut active = modes.into_iter().filter_map(|(set, name)| set.then_some(name));
     if let (Some(a), Some(b)) = (active.next(), active.next()) {
+        if let Some(c) = active.next() {
+            return Err(Error::invalid(format!("options '{a}', '{b}', and '{c}' cannot be used together")));
+        }
         return Err(Error::invalid(format!("options '{a}' and '{b}' cannot be used together")));
     }
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
+    if let Some(prefix) = opts.exclude {
+        return exclude(ctx, &*refs, prefix);
+    }
     if opts.exists {
+        if opts.patterns.is_empty() {
+            return Err(Error::invalid("--exists requires a reference"));
+        }
         let [name] = opts.patterns.as_slice() else {
             return Err(Error::invalid("--exists requires exactly one reference"));
         };
@@ -96,17 +225,11 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
             }
         });
     }
-    if let Some(prefix) = opts.exclude {
-        if opts.verify {
-            return Ok(ExitStatus::Usage);
-        }
-        return exclude(ctx, &*refs, prefix);
-    }
     let objects = ctx.objects::<H>()?;
     let width = match opts.abbrev {
-        None => usize::MAX,
-        Some(0) => revision::minimum(&ctx.repo.config, &objects)?,
-        Some(n) => n.max(4),
+        Abbrev::Full => usize::MAX,
+        Abbrev::Configured => revision::minimum(&ctx.repo.config, &objects)?,
+        Abbrev::Digits(n) => n,
     };
     let mut printer = Printer { objects, out: ctx.out, opts, width, scratch: Vec::new(), found: false };
     if opts.verify {
@@ -245,25 +368,49 @@ impl<H: HashKind> Printer<'_, H> {
     }
 }
 
-fn exclude<H: HashKind>(ctx: &mut Context<'_>, refs: &dyn RefStore<H>, prefix: &[u8]) -> Result<ExitStatus> {
+fn exclude<H: HashKind>(ctx: &mut Context<'_>, refs: &dyn fori_refs::RefStore<H>, prefix: &[u8]) -> Result<ExitStatus> {
+    // Git enumerates before reading stdin. A later update must not change the
+    // answer halfway through a stream, even for a repeated input name.
+    let mut names = Vec::new();
+    let mut spans = Vec::new();
+    ranges::ref_pages(refs, b"refs/", |page| {
+        for row in page.rows().filter(|row| row.name.starts_with(prefix)) {
+            let start = names.len();
+            names.extend_from_slice(row.name);
+            spans.push(start..names.len());
+        }
+        Ok(())
+    })?;
     let mut input = io::stdin().lock();
-    let mut buf = Vec::new();
+    // Match the 1024-byte fgets buffer, including room for its terminator.
+    let mut buf = Vec::with_capacity(1023);
     loop {
         buf.clear();
-        if input.read_until(b'\n', &mut buf).map_err(|e| Error::io("read", "stdin", e))? == 0 {
+        if input.by_ref().take(1023).read_until(b'\n', &mut buf).map_err(|e| Error::io("read", "stdin", e))? == 0 {
             break;
         }
-        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        let line = buf.split(|&b| b == 0).next().unwrap_or_default();
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
         let line = line.strip_suffix(b"^{}").unwrap_or(line);
-        let name = line.rsplit(u8::is_ascii_whitespace).next().unwrap_or_default();
+        let name = line.rsplit(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')).next().unwrap_or_default();
         if !name.starts_with(prefix) {
             continue;
         }
-        let Ok(reference) = RefName::qualified(name) else {
-            eprintln!("warning: ref '{}' ignored", String::from_utf8_lossy(name));
+        if RefName::qualified(name).is_err() {
+            let mut warning = name.to_vec();
+            for byte in &mut warning {
+                if byte.is_ascii_control() {
+                    *byte = b'?';
+                }
+            }
+            let mut err = io::stderr().lock();
+            err.write_all(b"warning: ref '")
+                .and_then(|()| err.write_all(&warning))
+                .and_then(|()| err.write_all(b"' ignored\n"))
+                .map_err(output_error)?;
             continue;
-        };
-        if !name.starts_with(b"refs/") || refs.resolve(reference)?.id.is_none() {
+        }
+        if spans.binary_search_by(|span| names.get(span.clone()).unwrap_or_default().cmp(name)).is_err() {
             ctx.line(line)?;
         }
     }

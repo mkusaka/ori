@@ -1567,6 +1567,35 @@ def compaction_input(base, trace, target):
     r.git('fsck --full --strict')
 
 
+def exclude_during_input(base, table, algorithm):
+    import select
+    import subprocess as sp
+    from overlap import TIMEOUT
+
+    r = Repo(base, FORI, {}, table, algorithm=algorithm)
+    r.git('update-ref refs/tags/old HEAD')
+    r.git('pack-refs --all')
+    rows = b'refs/tags/old\nrefs/tags/new\n'
+    with sp.Popen([FORI, 'show-ref', '--exclude-existing'], cwd=r.root, env=r.env,
+                  stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+        try:
+            # An invalid name is acknowledged on stderr even when stdout is buffered.
+            p.stdin.write(rows + b'marker\n')
+            p.stdin.flush()
+            check(select.select([p.stderr], [], [], TIMEOUT)[0], 'missing show-ref input gate')
+            gate = os.read(p.stderr.fileno(), 128)
+            check(gate.startswith(b'warning:'), gate)
+            r.git('update-ref --stdin', b'delete refs/tags/old\ncreate refs/tags/new HEAD\n')
+            out, err = p.communicate(rows, timeout=TIMEOUT)
+            check(p.returncode == 0 and out == b'refs/tags/new\n' * 2, (p.returncode, out, err))
+            check(gate + err == b"warning: ref 'marker' ignored\n", (gate, err))
+        finally:
+            if p.poll() is None:
+                p.kill()
+    check(r.git('show-ref --exclude-existing', rows) == b'refs/tags/old', 'missing peer update')
+    r.git('fsck --full --strict')
+
+
 def deep_stack_display(base, algorithm):
     import resource
 
@@ -2702,6 +2731,7 @@ if __name__ == '__main__':
         require_dynamic(FORI, trace, root)
         for algo in ('sha1', 'sha256'):
             for tables in (False, True):
+                exclude_during_input(root / f'exclude-{tables}' / algo, tables, algo)
                 occupied_aliases(root / f'occupied-{tables}' / algo, trace, tables, algo)
         for cmd in ('pack-refs --all', 'update-ref -d refs/heads/topic'):
             for target in ('packed-refs', 'packed-refs.lock', 'packed-refs.new', 'redirect'):

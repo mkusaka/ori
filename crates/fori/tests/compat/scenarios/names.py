@@ -352,6 +352,57 @@ def listing(r):
     yield step('refs', 'list', '--format=%(objectname) %(refname)')
 
 
+def show_widths(r):
+    seed(r)
+    r.setup('tag', '-m', 'release', 'release')
+    for args in [('--hash=0',), ('--abbrev=0',), ('--hash=+6',), ('--hash=010',), ('--abbrev=-1',),
+                 ('--hash=5', '--no-abbrev'), ('--no-hash',), ('--hash=7', '--no-hash'),
+                 ('--abbrev=6', '--hash'), ('--hash=8', '--abbrev=4'), ('-ds6',), ('-s0',),
+                 ('--hash=4294967296',), ('--abbrev=9999999999999999999999',)]:
+        yield step('show-ref', *args, '--verify', 'refs/tags/release')
+    yield step('-c', 'core.abbrev=11', 'show-ref', '--abbrev', '--tags')
+    yield step('-c', 'core.abbrev=11', 'show-ref', '--abbrev', '--abbrev=0', '--tags')
+    yield step('show-ref', '-s', 'release')
+    r.setup('pack-refs', '--all')
+    yield step('show-ref', '-hds6', '--tags')
+    yield step('show-ref', '--dereference', '--hash=0', 'release')
+    for arg in ('-sd', '-s=6', '--hash=', '--abbrev=3k', '--hash=0x6', '--hash=4=5'):
+        yield step('show-ref', arg)
+
+
+def show_options(r):
+    seed(r)
+    r.setup('tag', '-m', 'release', 'release')
+    r.setup('update-ref', 'refs/other/extra', 'HEAD')
+    for args in [('--tags', '--no-tags'), ('--heads', '--no-branches', '--tags'),
+                 ('--branches', '--no-heads'), ('--head', '--no-head', 'absent'),
+                 ('-h', 'absent'), ('-hdq', '--no-quiet', 'release'), ('-d', '--no-dereference'),
+                 ('--verify', '--no-verify', 'main'), ('--exists', '--no-exists', 'main'),
+                 ('--ver', '-q', 'refs/heads/main'), ('--br', '--ha=6'), ('--no-ex', '--tag'),
+                 ('--he',), ('--ex',), ('--no-exclude-existing',), ('--quiet=x',), ('--no-abbrev=1',),
+                 ('--exists',), ('--exclude-existing', '--verify', '--exists'), ('-x',), ('-',),
+                 ('--end-of-options', '--head'), ('--', '-q'), ('--tags', '--help-all')]:
+        yield step('show-ref', *args)
+    r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = '1'
+    yield step('show-ref', '--bran')
+    yield step('show-ref', '--head', '--heads')
+
+
+def show_exclude(r):
+    seed(r)
+    r.setup('tag', 'release')
+    r.setup('pack-refs', '--all')
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/main')
+    data = (b'refs/heads/main\nold refs/tags/release^{}\nrefs/heads/alias\nnew\trefs/tags/next^{}\n'
+            b'other/name\nnew refs/tags/next\ninvalid\nrefs/heads/topic')
+    yield step('show-ref', '--exclude-existing', data=data)
+    yield step('show-ref', '--excl=refs/tags/', data=data)
+    yield step('show-ref', '--exclude-existing=refs/heads/', data=data)
+    yield step('show-ref', '--exclude-existing', data=b'x refs/tags/next\0tail\nx\x0crefs/tags/new\n')
+    # The second record starts at the input buffer boundary, not at a newline.
+    yield step('show-ref', '--exclude-existing=refs/', data=b'x' * 1023 + b' refs/tags/new^{}\n')
+
+
 def display_flags(r):
     seed(r)
     r.setup('tag', '-m', 'release', 'release')
@@ -2240,6 +2291,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.broken-tag-links': broken_tag_links,
          'names.broken-main-head': broken_main_head,
          'names.symref-conflicts': symref_conflicts,
+         'names.show-widths': show_widths,
+         'names.show-options': show_options,
+         'names.show-exclude': show_exclude,
          'names.display-flags': display_flags,
          'names.list-format-errors': list_format_errors,
          'names.list-counts': list_counts,
