@@ -37,16 +37,16 @@ use render::Render;
 use std::{cmp::Ordering, ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 pub(crate) fn warn_rename_limit(setting: &str, needed: usize) {
-    warn_limit(setting, queue::Limit { needed, degraded: false });
+    warn_limit(setting, queue::Limit { needed, ..Default::default() });
 }
 
-fn warn_limit(setting: &str, queue::Limit { needed, degraded }: queue::Limit) {
+fn warn_limit(setting: &str, queue::Limit { needed, degraded, .. }: queue::Limit) {
+    if degraded {
+        eprintln!("warning: only found copies from modified paths due to too many files.");
+    } else if needed != 0 {
+        eprintln!("warning: exhaustive rename detection was skipped due to too many files.");
+    }
     if needed != 0 {
-        if degraded {
-            eprintln!("warning: only found copies from modified paths due to too many files.");
-        } else {
-            eprintln!("warning: exhaustive rename detection was skipped due to too many files.");
-        }
         eprintln!("warning: you may want to set your {setting} variable to at least {needed} and retry the command.");
     }
 }
@@ -640,16 +640,17 @@ impl<H: HashKind> Output<'_, H> {
                 return Ok(());
             }
         }
-        let needed = if opts.queue_rewrites() {
-            self.queue.detect_rewrites(self.store, opts)?
-        } else {
-            self.queue.detect_configured(self.store, opts.detection, opts)?
-        };
+        let needed = self.queue.detect_changes(self.store, opts)?;
         if !opts.quiet_rename_limit {
             if let Some(limit) = &opts.walk_limit {
-                // Git builtin/log.c:cmd_log_walk retains the maximum over all comparisons.
                 let mut total = limit.take();
-                total.needed = total.needed.max(needed.needed);
+                // A log walk takes the maximum. Separate parents of one diff-tree
+                // request share the last matrix check, not the last path pair.
+                if !opts.separate {
+                    total.needed = total.needed.max(needed.needed);
+                } else if needed.checked {
+                    total.needed = needed.needed;
+                }
                 total.degraded |= needed.degraded;
                 limit.set(total);
             } else {
@@ -1027,7 +1028,7 @@ fn compare<H: HashKind>(
     if opts.harder
         && opts.detection == Detection::Copies
         && command != Command::Files
-        && (blobs.is_some() || !opts.recursive)
+        && (blobs.is_some() || !opts.recursive && command != Command::Tree)
     {
         return Err(Error::unsupported("unchanged copies require a recursive tree or staged comparison"));
     }
@@ -1133,12 +1134,19 @@ fn compare<H: HashKind>(
         {
             links.check_index(&base.index)?;
         }
+        let top_sources = !opts.recursive && opts.harder && opts.detection == Detection::Copies;
         let emit = |c: Change<'_, H>| {
             let attrs = match &mut source {
                 Some(s) => walk.resolve(s, paths, c.path)?,
                 None => None,
             };
             if !c.unmerged && c.before == c.after {
+                if top_sources
+                    && let Some(item) = c.before
+                    && paths.matches(c.path, attrs.as_ref())?
+                {
+                    output.queue.copy_source(c.path, item);
+                }
                 return Ok(());
             }
             output.push_with_attrs(c, attrs.as_ref())
@@ -1159,9 +1167,16 @@ fn compare<H: HashKind>(
         } else if opts.recursive {
             opts.walk(&trees, before, after, emit)?;
         } else {
-            top_level(&store, before, after, emit)?;
+            top_level(&store, before, after, top_sources, emit)?;
         }
-        let tree = if opts.reverse { after.or(before) } else { before };
+        // Nonrecursive copies already saw exactly the entries at this level.
+        let tree = if top_sources {
+            None
+        } else if opts.reverse {
+            after.or(before)
+        } else {
+            before
+        };
         output.queue.unchanged(
             &store,
             tree,
@@ -1533,7 +1548,9 @@ impl LogDiff {
             || self.opts.detection != Detection::Off
             || self.opts.statuses.active()
             || self.opts.break_rewrites;
-        let parent_stats = self.opts.summary() && (search || self.opts.detection == Detection::Copies);
+        // Generic walks flush first-parent statistics from the processed queue.
+        // Its rename limit belongs to the private comparison, not the outer walk.
+        let parent_stats = self.opts.summary() && per_parent;
         if paths || parent_stats {
             let mut batches = search.then(|| Batches::new(store, minimum, self.high));
             let includes = |path: &[u8]| -> Result<bool> {
@@ -1553,7 +1570,7 @@ impl LogDiff {
                 })?;
                 // Each parent has its own copy sources, even for the same result path.
                 side.unchanged(store, Some(base), includes, &self.opts)?;
-                side.detect_configured(store, self.opts.detection, &self.opts)?;
+                side.detect_changes(store, &self.opts)?;
                 if per_parent {
                     side.filter_objects(&self.opts);
                 }
@@ -1734,6 +1751,7 @@ fn top_level<H: HashKind>(
     store: &ObjectStore<H>,
     old: Option<Id<H>>,
     new: Option<Id<H>>,
+    visit_equal: bool,
     mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
 ) -> Result<()> {
     let mut a = Vec::new();
@@ -1772,7 +1790,7 @@ fn top_level<H: HashKind>(
         } else {
             None
         };
-        if before != after {
+        if visit_equal || before != after {
             emit(Change { path, before, after, unmerged: false })?;
         }
     }

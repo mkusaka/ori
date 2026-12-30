@@ -154,7 +154,7 @@ fn render<H: HashKind>(
         if opts.recursive {
             opts.walk(&stage::Store(&store), before, Some(after), |c| output.push(c))?;
         } else {
-            top_level(&store, before, Some(after), |c| output.push(c))?;
+            top_level(&store, before, Some(after), false, |c| output.push(c))?;
         }
         output.flush()?;
         output.render.raw.clear();

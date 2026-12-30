@@ -7,7 +7,7 @@ use fori_repo::Pathspec;
 
 pub(super) fn show<H: HashKind>(
     ctx: &mut Context<'_>,
-    opts: Options,
+    mut opts: Options,
     paths: Pathspec,
     name: &[u8],
     capture: Option<&mut Vec<u8>>,
@@ -51,6 +51,7 @@ pub(super) fn show<H: HashKind>(
     };
     let mut body = Vec::new();
     if opts.separate {
+        let limit = opts.walk_limit.insert(Default::default()).clone();
         for parent in commit.parents() {
             body.clear();
             compare::<H>(
@@ -63,6 +64,7 @@ pub(super) fn show<H: HashKind>(
             )?;
             append(&body);
         }
+        super::warn_limit("diff.renameLimit", limit.take());
     } else {
         let minimum = if opts.remerge && opts.width() == 0 { revision::auto_minimum(&store)? } else { opts.width() };
         let diff = LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? };

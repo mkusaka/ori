@@ -85,7 +85,7 @@ impl<H: HashKind> Scores<H> {
         left.number();
         right.number();
         if left.ids.is_empty() || right.ids.is_empty() {
-            return Ok(Matches { pairs: first_pairs, needed_limit: 0 });
+            return Ok(Matches { pairs: first_pairs, ..Matches::default() });
         }
         for &id in left
             .ids

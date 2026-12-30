@@ -15,6 +15,7 @@ use std::ops::Range;
 pub(crate) struct Limit {
     pub needed: usize,
     pub degraded: bool,
+    pub checked: bool,
 }
 
 #[derive(Clone)]
@@ -197,7 +198,10 @@ impl<H: HashKind> Queue<H> {
         })
     }
 
-    pub(super) fn detect_rewrites(&mut self, store: &ObjectStore<H>, opts: &super::options::Options) -> Result<Limit> {
+    pub(super) fn detect_changes(&mut self, store: &ObjectStore<H>, opts: &super::Options) -> Result<Limit> {
+        if !opts.queue_rewrites() {
+            return self.detect_configured(store, opts.detection, opts);
+        }
         let mut original = std::collections::HashMap::new();
         let mut reader = store.reader();
         let (mut old, mut new) = (Vec::new(), Vec::new());
@@ -431,6 +435,6 @@ impl<H: HashKind> Queue<H> {
             new.score = ((u32::from(m.score) * 100) / u32::from(MAX_SCORE)) as u16;
         }
         self.pairs.retain(|p| !matches!(p.status, 0 | b'='));
-        Ok(Some(Limit { needed: matches.needed_limit, degraded }))
+        Ok(Some(Limit { needed: matches.needed_limit, degraded, checked: matches.checked_limit }))
     }
 }

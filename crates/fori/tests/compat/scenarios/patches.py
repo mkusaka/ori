@@ -1683,19 +1683,128 @@ def mail_merge_objects(r):
             yield step('format-patch', '--stdout', '-1', '--no-max-parents', '-c', *flags, '--find-object=' + obj, merge)
 
 
-def copied_merge(r, unchanged=False, mixed=False, nested=False):
-    def record(files, *parents):
-        r.setup('read-tree', '--empty')
-        for path, data in files.items():
-            r.write(path, data)
-            r.setup('add', path)
-        tree = r.setup('write-tree').strip().decode()
-        args = [arg for parent in parents for arg in ('-p', parent)]
-        return r.setup('commit-tree', tree, *args, '-m', 'copies').strip().decode()
+def detection_commit(r, files, *parents):
+    r.setup('read-tree', '--empty')
+    for path, data in files.items():
+        r.write(path, data)
+        r.setup('add', path)
+    tree = r.setup('write-tree').strip().decode()
+    args = [arg for parent in parents for arg in ('-p', parent)]
+    return r.setup('commit-tree', tree, *args, '-m', 'copies').strip().decode()
 
+
+def rewritten_merge(r, swap=False):
+    a, b, c, d, e = [(letter.encode() + b'012345678\n') * 45 for letter in 'abcde']
+    left = detection_commit(r, dict(a=a, b=b, f=c, g=a))
+    right = detection_commit(r, dict(a=b, b=a, f=d, g=b))
+    files = dict(a=b, b=a, f=e, g=c) if swap else dict(a=c, b=d, f=e, g=e, to=a)
+    merge = detection_commit(r, files, left, right)
+    r.setup('reset', '--hard', merge)
+    return merge, left, right
+
+
+def combined_rewrites(r):
+    ids = rewritten_merge(r)
+    for mode in ('-M', '-C', '--no-renames'):
+        for flags in (('--raw',), ('--name-status', '-z'), ('--summary', '-p'), ('--numstat', '-p')):
+            yield step('diff-tree', '-c', '-B', mode, *flags, ids[0])
+            yield step('diff', '-c', '-B', mode, *flags, *ids)
+
+
+def combined_rewrite_filters(r):
+    ids = rewritten_merge(r, swap=True)
+    for status in ('B', 'M', 'R', 'C', 'B*', 'b'):
+        flag = '--diff-filter=' + status
+        yield step('diff-tree', '-c', '-B', '--no-renames', '--raw', flag, ids[0])
+        yield step('diff', '--cc', '-B', '-M', '--raw', flag, *ids)
+
+
+def combined_rewrite_sources(r):
+    merge = rewritten_merge(r, swap=True)[0]
+    for mode in ('-M', '-C'):
+        for flags in (('--raw', '-z'), ('--stat', '-p'), ('--stat', '-p', '-Se012'), ('--raw', '-l1')):
+            yield step('diff-tree', '-c', '-B', mode, '--combined-all-paths', *flags, merge)
+
+
+def mail_merge_rewrites(r):
+    merge = rewritten_merge(r)[0]
+    for mode in ('-M', '-C', '--no-renames'):
+        for flags in (('--raw',), ('--diff-filter=B',), ('--summary',), ('-Se012', '--stat')):
+            yield step('format-patch', '--stdout', '-1', '--no-max-parents', '-c', '-B', mode, *flags, merge)
+
+
+def limit_merge(r, left_count, right_count, unchanged=0):
+    def files(prefix, count):
+        data = {'keep' + str(i): b'keep\n' for i in range(unchanged)}
+        for i in range(count):
+            data[prefix + str(i)] = (str(i) + ' words here\n').encode() * 15 + prefix.encode() + b'\n'
+        return data
+
+    left = detection_commit(r, files('l', left_count))
+    # A zero count leaves one exact destination and no deletions on the right.
+    right = detection_commit(r, files('r', right_count) if right_count else files('n', 1))
+    merge = detection_commit(r, files('n', 2), left, right)
+    r.setup('reset', '--hard', merge)
+    return merge, left, right
+
+
+def combined_rename_limit(r):
+    ids = limit_merge(r, 5, 3)
+    for flags in (('--stat',), ('--summary',), ('--stat', '-p'), ('--stat', '--diff-filter=A'), ('--raw',)):
+        yield step('diff-tree', '--cc', '-M', '-l1', *flags, ids[0])
+        yield step('diff', '--cc', '-M', '-l1', *flags, *ids)
+    yield step('format-patch', '--stdout', '-1', '--no-max-parents', '-c', '-M', '-l1', ids[0])
+    yield step('diff-tree', '-r', '-M', '-l1', ids[1], ids[0])
+
+
+def separate_rename_limit(r):
+    merge = limit_merge(r, 5, 3)[0]
+    for limit in ('-l1', '-l3', '-l0'):
+        for flags in (('--stat',), ('--raw', '-Swords'), ('--summary', '-p'), ('--raw', '--diff-filter=A')):
+            yield step('diff-tree', '-m', '-M', limit, *flags, merge)
+
+
+def separate_exact_limit(r):
+    merge = limit_merge(r, 5, 0)[0]
+    for mode in ('-M', '-C', '-M100%'):
+        yield step('diff-tree', '-m', mode, '-l1', '--raw', merge)
+        yield step('diff-tree', '-m', mode, '-l2', '--stat', '-p', merge)
+
+
+def separate_copy_limit(r):
+    merge = limit_merge(r, 1, 2, unchanged=4)[0]
+    for limit in ('-l1', '-l2', '-l3', '-l4'):
+        yield step('diff-tree', '-m', '-C', '-C', limit, '--raw', merge)
+        yield step('diff-tree', '-m', '-C', limit, '--stat', merge)
+        yield step('diff-tree', '-c', '-C', '-C', limit, '--stat', merge)
+
+
+def separate_copy_degraded(r):
+    merge = limit_merge(r, 1, 0, unchanged=4)[0]
+    # Only the first matrix degrades at three. The second clears the number.
+    for limit in ('-l2', '-l3', '-l4'):
+        yield step('diff-tree', '-m', '-C', '-C', limit, '--raw', merge)
+        yield step('diff-tree', '-r', '-m', '-C', '-C', limit, '--name-status', merge)
+
+
+def top_level_copies(r):
+    files = {'source': b'visible\n', 'dir/nested': b'hidden\n'}
+    base = detection_commit(r, files)
+    files.update(copy=files['source'], other=files['dir/nested'])
+    files['clone/nested'] = files['dir/nested']
+    tip = detection_commit(r, files, base)
+    r.setup('reset', '--hard', tip)
+    for flags in (('--raw',), ('--name-status', '-z'), ('--diff-filter=C',), ('-R', '--raw')):
+        yield step('diff-tree', '-C', '-C', *flags, base, tip)
+        yield step('diff-tree', '-r', '--find-copies-harder', *flags, tip)
+    yield step('diff-tree', '-C', '-C', '--raw', tip, '--', 'copy')
+    yield step('diff-tree', '-C', '-C', '--raw', tip, '--', 'copy', 'source')
+
+
+def copied_merge(r, unchanged=False, mixed=False, nested=False):
     text = b'one\ntwo\nthree\nfour\nfive\n'
-    left = record({'left': text, 'a': b'first\n'})
-    right = record({'right': text, 'a': b'second\n'})
+    left = detection_commit(r, {'left': text, 'a': b'first\n'})
+    right = detection_commit(r, {'right': text, 'a': b'second\n'})
     source = text if unchanged else b'changed\n'
     files = {'left': source, 'a': b'new\n', 'to': text, 'more': text + b'six\n'}
     if not mixed:
@@ -1703,7 +1812,7 @@ def copied_merge(r, unchanged=False, mixed=False, nested=False):
     if nested:
         for name in ('to', 'more'):
             files['dir/' + name] = files.pop(name)
-    merge = record(files, left, right)
+    merge = detection_commit(r, files, left, right)
     r.setup('reset', '--hard', merge)
     return merge, left, right
 
@@ -5658,6 +5767,16 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.combined-object-stats': combined_object_stats,
          'patches.combined-object-filters': combined_object_filters,
          'patches.mail-merge-objects': mail_merge_objects,
+         'patches.combined-rewrites': combined_rewrites,
+         'patches.combined-rewrite-filters': combined_rewrite_filters,
+         'patches.combined-rewrite-sources': combined_rewrite_sources,
+         'patches.mail-merge-rewrites': mail_merge_rewrites,
+         'patches.combined-rename-limit': combined_rename_limit,
+         'patches.separate-rename-limit': separate_rename_limit,
+         'patches.separate-exact-limit': separate_exact_limit,
+         'patches.separate-copy-limit': separate_copy_limit,
+         'patches.separate-copy-degraded': separate_copy_degraded,
+         'patches.top-level-copies': top_level_copies,
          'patches.combined-copies': combined_copies,
          'patches.combined-relative-copies': combined_relative_copies,
          'patches.combined-type-status': combined_type_status,

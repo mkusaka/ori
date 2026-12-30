@@ -100,6 +100,8 @@ pub struct Matches {
     pub pairs: Vec<Pair>,
     /// Nonzero if exhaustive search was skipped.
     pub needed_limit: usize,
+    /// A nonempty inexact search supersedes earlier advice even when it fits.
+    pub checked_limit: bool,
 }
 
 struct Pool<'a, 'p, Id> {
@@ -182,6 +184,7 @@ pub fn select_copies<Id: Ord>(
         return (result, false);
     }
     let m = destinations.len() - result.pairs.len();
+    result.checked_limit = !sources.is_empty();
     let mut eligible: Vec<_> = (0..sources.len()).collect();
     if over_limit(eligible.len(), m, limit) {
         result.needed_limit = sources.len().max(m);
@@ -237,6 +240,7 @@ pub fn select<Id: Ord>(
     }
     let n = src.remaining().count();
     let m = dst.remaining().count();
+    result.checked_limit = n != 0 && m != 0;
     if over_limit(n, m, limit) {
         result.needed_limit = n.max(m);
     } else if n != 0 && m != 0 {
@@ -352,6 +356,22 @@ mod tests {
         });
         assert_eq!(calls, 10);
         assert_eq!(found.pairs.iter().map(|p| p.source).collect::<Vec<_>>(), [4, 4]);
+    }
+
+    #[test]
+    fn only_remaining_candidates_reset_advice() {
+        let src = [file(b"old/a", 1)];
+        let same = [file(b"new/a", 2)];
+        let other = [file(b"new/b", 3)];
+        let exact = [file(b"new/c", 1)];
+        for (dst, checked) in [(&same, false), (&other, true), (&exact, false)] {
+            let found = select(&src, dst, 0, 1, |_, _| 49000);
+            assert_eq!(found.checked_limit, checked);
+            assert_eq!(found.needed_limit, 0);
+            let (copies, _) = select_copies(&src, dst, 0, 1, |_| CopySource::Deleted, |_, _| 49000);
+            assert_eq!(copies.checked_limit, dst[0].id != 1);
+        }
+        assert!(!select(&src, &other, MAX_SCORE, 1, |_, _| unreachable!()).checked_limit);
     }
 
     #[test]
