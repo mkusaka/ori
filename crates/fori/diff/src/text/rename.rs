@@ -127,6 +127,79 @@ impl<'a, 'p, Id> Pool<'a, 'p, Id> {
     }
 }
 
+fn exact<Id: Ord>(src: &mut Pool<'_, '_, Id>, dst: &mut Pool<'_, '_, Id>, copies: bool) -> Matches {
+    let mut result = Matches::default();
+    let mut exact: Vec<_> = src.files.iter().enumerate().collect();
+    exact.sort_unstable_by_key(|(i, file)| (&file.id, *i));
+    for (j, to) in dst.files.iter().enumerate() {
+        let start = exact.partition_point(|(_, file)| file.id < to.id);
+        let candidates = exact
+            .iter()
+            .skip(start)
+            .take_while(|(_, file)| file.id == to.id)
+            .filter(|(i, file)| {
+                (copies || src.used.get(*i) == Some(&false)) && (file.mode == to.mode || file.regular() && to.regular())
+            })
+            .take(100);
+        // An unused deletion and an equal basename each earn one point.
+        if let Some(&(i, _)) = candidates
+            .min_by_key(|(i, file)| u8::from(src.used.get(*i) == Some(&true)) + u8::from(file.base() != to.base()))
+        {
+            src.take(i);
+            dst.take(j);
+            result.pairs.push(Pair { source: i, destination: j, score: MAX_SCORE });
+        }
+    }
+    result
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CopySource {
+    Deleted,
+    Modified,
+    Unchanged,
+}
+
+/// Copy detection keeps exact sources available, skips the basename shortcut,
+/// and tries unused deletions before reusing any source from the same ranking.
+/// The flag reports degradation from -C -C to -C, not a complete skip.
+pub fn select_copies<Id: Ord>(
+    sources: &[File<'_, Id>],
+    destinations: &[File<'_, Id>],
+    minimum: u16,
+    limit: usize,
+    kind: impl Fn(usize) -> CopySource,
+    score: impl FnMut(usize, usize) -> u16,
+) -> (Matches, bool) {
+    let minimum = if minimum == 0 { MAX_SCORE / 2 } else { minimum.min(MAX_SCORE) };
+    let mut src = Pool::new(sources);
+    let mut dst = Pool::new(destinations);
+    for (i, used) in src.used.iter_mut().enumerate() {
+        *used = kind(i) != CopySource::Deleted;
+    }
+    let mut result = exact(&mut src, &mut dst, true);
+    if minimum == MAX_SCORE || result.pairs.len() == destinations.len() {
+        return (result, false);
+    }
+    let m = destinations.len() - result.pairs.len();
+    let mut eligible: Vec<_> = (0..sources.len()).collect();
+    if over_limit(eligible.len(), m, limit) {
+        result.needed_limit = sources.len().max(m);
+        eligible.retain(|&i| kind(i) != CopySource::Unchanged);
+        if over_limit(eligible.len(), m, limit) {
+            return (result, false);
+        }
+    }
+    let degraded = result.needed_limit != 0;
+    exhaustive(&mut src, &mut dst, minimum, &eligible, true, score, &mut result);
+    result.pairs.sort_unstable_by_key(|pair| pair.destination);
+    (result, degraded)
+}
+
+fn over_limit(n: usize, m: usize, limit: usize) -> bool {
+    limit != 0 && n as u128 * m as u128 > (limit as u128).pow(2)
+}
+
 /// Pass files in diff queue order. `score` receives indices into the original
 /// lists and is called only for regular files. Limit zero means unlimited.
 /// Selection phases and tie rules follow Git diffcore-rename.c.
@@ -140,25 +213,7 @@ pub fn select<Id: Ord>(
     let minimum = if minimum == 0 { MAX_SCORE / 2 } else { minimum.min(MAX_SCORE) };
     let mut src = Pool::new(sources);
     let mut dst = Pool::new(destinations);
-    let mut result = Matches::default();
-    let mut exact: Vec<_> = sources.iter().enumerate().collect();
-    exact.sort_unstable_by_key(|(i, file)| (&file.id, *i));
-    for (j, to) in destinations.iter().enumerate() {
-        let start = exact.partition_point(|(_, file)| file.id < to.id);
-        let candidates = exact
-            .iter()
-            .skip(start)
-            .take_while(|(_, file)| file.id == to.id)
-            .filter(|(i, file)| {
-                src.used.get(*i) == Some(&false) && (file.mode == to.mode || file.regular() && to.regular())
-            })
-            .take(100);
-        if let Some(&(i, _)) = candidates.min_by_key(|(_, file)| file.base() != to.base()) {
-            src.take(i);
-            dst.take(j);
-            result.pairs.push(Pair { source: i, destination: j, score: MAX_SCORE });
-        }
-    }
+    let mut result = exact(&mut src, &mut dst, false);
     if minimum == MAX_SCORE {
         return result;
     }
@@ -180,7 +235,14 @@ pub fn select<Id: Ord>(
             }
         }
     }
-    exhaustive(&mut src, &mut dst, minimum, limit, score, &mut result);
+    let n = src.remaining().count();
+    let m = dst.remaining().count();
+    if over_limit(n, m, limit) {
+        result.needed_limit = n.max(m);
+    } else if n != 0 && m != 0 {
+        let eligible: Vec<_> = src.remaining().map(|(i, _)| i).collect();
+        exhaustive(&mut src, &mut dst, minimum, &eligible, false, score, &mut result);
+    }
     result.pairs.sort_unstable_by_key(|pair| pair.destination);
     result
 }
@@ -191,15 +253,12 @@ fn exhaustive<Id>(
     src: &mut Pool<'_, '_, Id>,
     dst: &mut Pool<'_, '_, Id>,
     minimum: u16,
-    limit: usize,
+    eligible: &[usize],
+    copies: bool,
     mut score: impl FnMut(usize, usize) -> u16,
     result: &mut Matches,
 ) {
-    let n = src.remaining().count();
-    let m = dst.remaining().count();
-    if limit != 0 && n as u128 * m as u128 > (limit as u128).pow(2) {
-        result.needed_limit = n.max(m);
-    } else if n != 0 && m != 0 {
+    if !eligible.is_empty() {
         let mut candidates = Vec::new();
         for (j, to) in dst.remaining() {
             if !to.regular() {
@@ -208,7 +267,8 @@ fn exhaustive<Id>(
             // Keep slot order: replacing the first worst candidate can
             // change which of two later ties wins the stable global sort.
             let mut slots: [Option<Candidate>; 4] = [None; 4];
-            for (i, from) in src.remaining() {
+            for &i in eligible {
+                let Some(from) = src.files.get(i) else { continue };
                 let value = if from.regular() { score(i, j) } else { 0 };
                 let rank = (value, from.base() == to.base());
                 if let Some(slot) = slots.iter_mut().min_by_key(|entry| entry.map(|e| e.0))
@@ -224,11 +284,18 @@ fn exhaustive<Id>(
             }
         }
         candidates.sort_by_key(|entry| entry.0);
-        for (_, pair) in candidates {
-            if src.used.get(pair.source) == Some(&false) && dst.used.get(pair.destination) == Some(&false) {
-                src.take(pair.source);
-                dst.take(pair.destination);
-                result.pairs.push(pair);
+        for reuse in [false, true] {
+            if reuse && !copies {
+                break;
+            }
+            for &(_, pair) in &candidates {
+                if (reuse || src.used.get(pair.source) == Some(&false))
+                    && dst.used.get(pair.destination) == Some(&false)
+                {
+                    src.take(pair.source);
+                    dst.take(pair.destination);
+                    result.pairs.push(pair);
+                }
             }
         }
     }
@@ -255,6 +322,38 @@ mod tests {
             [Pair { source: 1, destination: 1, score: 45000 }, Pair { source: 2, destination: 2, score: MAX_SCORE }]
         );
     }
+    #[test]
+    fn copies_keep_exact_sources_but_limit_scoring_to_changes() {
+        let src = [file(b"a", 1), file(b"b", 2), file(b"c", 3)];
+        let dst = [file(b"x", 1), file(b"y", 1), file(b"z", 4)];
+        let kind = |i| if i == 1 { CopySource::Modified } else { CopySource::Unchanged };
+        let (found, degraded) = select_copies(&src, &dst, 0, 1, kind, |i, j| {
+            assert_eq!((i, j), (1, 2));
+            45000
+        });
+        assert!(degraded);
+        assert_eq!(found.needed_limit, 3);
+        assert_eq!(found.pairs.iter().map(|p| p.source).collect::<Vec<_>>(), [0, 0, 1]);
+        let (skipped, degraded) = select_copies(&src, &dst, 0, 1, |_| CopySource::Modified, |_, _| unreachable!());
+        assert!(!degraded);
+        assert_eq!(skipped.needed_limit, 3);
+        assert_eq!(skipped.pairs, found.pairs[..2]);
+    }
+
+    #[test]
+    fn copy_pass_reuses_the_same_four_slots() {
+        let src = [file(b"a", 1), file(b"b", 2), file(b"c", 3), file(b"d", 4), file(b"e", 5)];
+        let dst = [file(b"x", 6), file(b"y", 7)];
+        let kind = |i| if i == 4 { CopySource::Deleted } else { CopySource::Modified };
+        let mut calls = 0;
+        let (found, _) = select_copies(&src, &dst, 0, 0, kind, |i, _| {
+            calls += 1;
+            if i == 0 { 31000 } else { 35000 }
+        });
+        assert_eq!(calls, 10);
+        assert_eq!(found.pairs.iter().map(|p| p.source).collect::<Vec<_>>(), [4, 4]);
+    }
+
     #[test]
     fn stable_four_slot_ties() {
         let src = [file(b"a", 1), file(b"b", 2), file(b"c", 3), file(b"d", 4), file(b"e", 5)];

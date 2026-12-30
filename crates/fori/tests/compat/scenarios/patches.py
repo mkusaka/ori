@@ -1,6 +1,8 @@
 """Object plumbing and interchange of patches, mail and archives."""
 
 import os
+import re
+import time
 
 from . import step, _patch_payload as patch_payload, _patch_pairs
 
@@ -686,7 +688,31 @@ def am_selection(r):
     yield step('am', 'bad')
     yield step('am', '--abort')
     yield step('format-patch', '-s', '--cc=One <one@example.org>', '--cc=two@example.org', '-n', 'HEAD^1')
+    r.thread_start = int(time.time())
     yield step('format-patch', '-o', 'threaded', '--thread=shallow', '-s', '--in-reply-to=format', 'HEAD^1')
+
+
+def observe_thread(r, args, stdout):
+    if args[0] != 'format-patch' or '--thread=shallow' not in args:
+        return stdout
+    path = r.root / 'threaded/0001-topic.patch'
+    assert not path.is_symlink() and path.is_file() and path.stat().st_nlink == 1
+    oid = r.setup('rev-parse', 'HEAD').strip()
+    email = r.env['GIT_COMMITTER_EMAIL'].encode()
+    # Only the generated Message-ID clock varies between the two invocations.
+    with path.open('r+b') as patch:
+        headers = patch.read().split(b'\n\n', 1)[0]
+        match = re.match(rb'From ' + oid + rb' Mon Sep 17 00:00:00 2001\nMessage-ID: <' + oid +
+                         rb'\.([1-9][0-9]{9})\.git\.' + re.escape(email) +
+                         rb'>\nIn-Reply-To: <format>\nReferences: <format>\nFrom: ', headers)
+        assert match and r.thread_start <= int(match[1]) <= int(time.time()), headers
+        assert len(re.findall(rb'^(?:Message-ID|In-Reply-To|References):', headers, re.M | re.I)) == 3
+        patch.seek(match.start(1))
+        patch.write(b'0' * len(match[1]))
+    return stdout
+
+
+am_selection.observe = observe_thread
 
 
 def am_hook_edits(r):
@@ -1386,6 +1412,118 @@ def diff_sources(r):
     r.setup('clone', '-q', '--bare', '--no-local', '--filter=blob:none', '.', '../filtered')
     r.setup('-C', '../filtered', 'remote', 'set-url', 'origin', '../repo')
     yield step('-C', '../filtered', 'diff', '--break-rewrites', '--raw', '-M', 'HEAD^', 'HEAD')
+
+
+def copy_images(r, before, after):
+    for name, content in before.items():
+        r.write(name, content)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'sources')
+    for name in before.keys() - after.keys():
+        (r.root / name).unlink()
+    for name, content in after.items():
+        r.write(name, content)
+    r.setup('add', '-A')
+
+
+def diff_copy_exact(r):
+    # The deleted path is free; the modified path already has a destination.
+    copy_images(r, {'a': b'old\n', 'b': b'old\n'}, {'a': b'new\n', 'x': b'old\n', 'y': b'old\n'})
+    yield step('diff', '--cached', '-C100%', '--name-status')
+    yield step('diff', '--cached', '-C', '--summary', '--diff-filter=R')
+
+
+def diff_copy_basename(r):
+    copy_images(r, {'old/p': b'same\n', 'old/q': b'same\n'}, {'new/p': b'same\n', 'other/p': b'same\n'})
+    yield step('diff', '--cached', '-C', '--raw')
+    yield step('diff', '--cached', '-M', '--raw')
+
+
+def diff_copy_rank(r):
+    # A stronger copy must not consume a destination in the rename pass.
+    common = b'content\n' * 20
+    copy_images(r, {'a': common, 'b': common[:128]}, {'a': b'changed\n', 'x': common[:-8], 'y': common[:-8]})
+    yield step('diff', '--cached', '-C', '--name-status')
+    r.setup('commit', '-qm', 'targets')
+    yield step('diff-tree', '-r', '-C', '--name-status', 'HEAD^', 'HEAD')
+    yield step('diff', '-C', '--stat', '--summary', 'HEAD^', 'HEAD')
+
+
+def diff_copy_shortcut(r):
+    common = b'line\n' * 20
+    copy_images(r, {'old/n': common[:80], 'b': common}, {'new/n': common[:-5]})
+    # The unique basename shortcut is specific to rename-only detection.
+    for flag in ('-C', '-M'):
+        yield step('diff', '--cached', flag, '--name-status')
+        yield step('diff', '--cached', flag, '-l1', '--name-status')
+
+
+def diff_copy_degrade(r):
+    common = b'line\n' * 20
+    copy_images(r, {'a': common, 'b': common, 'c': b'unrelated\n'},
+                {'a': common, 'b': b'changed\n', 'c': b'unrelated\n', 'x': common, 'y': common[:-5]})
+    # The exact source stays selected, but only b is eligible for inexact reuse.
+    for limit in ('-l1', '-l2', '-l0'):
+        yield step('diff', '--cached', '-C', '-C', limit, '--name-status')
+    yield step('diff', '--cached', '--find-copies-harder', '-l1', '--diff-filter=C', '--summary')
+
+
+def diff_copy_skip(r):
+    common = b'line\n' * 20
+    copy_images(r, {'a': common, 'b': common[:-5], 'c': b'keep\n'},
+                {'a': b'changed\n', 'b': b'changed\n', 'c': b'keep\n', 'x': common, 'y': common[:-10]})
+    yield step('diff', '--cached', '-C', '-C', '-l1', '--name-status')
+    yield step('diff', '--cached', '-C', '-l1', '--name-status')
+    yield step('diff', '--cached', '-C100%', '-l1', '--name-status')
+
+
+def diff_copy_reuse(r):
+    common = b'line\n' * 20
+    copy_images(r, {'a': common, 'b': common[:-5]}, {'x': common, 'y': common, 'z': common[:-20]})
+    yield step('diff', '--cached', '-C', '--name-status')
+    yield step('diff', '--cached', '-C', '-l1', '--raw')
+
+
+def diff_copy_reverse(r):
+    common = b'line\n' * 20
+    copy_images(r, {'gone': common, 'keep': common, 'dir/other': common},
+                {'keep': common, 'dir/other': common})
+    r.write('keep', b'local change\n')
+    yield step('diff', '--cached', '-R', '-C', '-C', '--name-status')
+    yield step('diff-index', '--cached', '-R', '-C', '-C', '--name-status', 'HEAD', '--', 'gone', 'keep')
+    yield step('diff', '-R', '--find-copies-harder', '--name-status', 'HEAD', '--', 'gone', 'keep')
+    yield step('diff-index', '-R', '-C', '-C', '--name-status', 'HEAD')
+
+
+def diff_copy_worktree(r):
+    common = b'line\n' * 20
+    original = common + b'original\n'
+    copy_images(r, {'gone': common, 'keep': original}, {'keep': original})
+    # Plumbing may report a stat-only modification, but a scored source needs an ID.
+    path = r.write('keep', common[:-5])
+    os.utime(path, (1700000000,) * 2)
+    yield step('diff-index', '-R', '-C', '-C', 'HEAD', '--', 'gone', 'keep')
+    yield step('diff-index', '-R', '-C', 'HEAD', '--', 'keep')
+    path.write_bytes(common)
+    os.utime(path, (1700000000,) * 2)
+    yield step('diff-index', '-R', '-C', 'HEAD')
+    r.write('fresh', b'staged\n')
+    r.setup('add', 'fresh')
+    r.write('fresh', common[:-5])
+    yield step('diff-index', '-M', 'HEAD', '--', 'gone', 'fresh')
+    yield step('diff-index', '-R', '-M', 'HEAD', '--', 'gone', 'fresh')
+
+
+def diff_rename_empty(r):
+    copy_images(r, {'old': b'', 'keep': b''}, {'new': b'', 'keep': b''})
+    yield step('diff', '--cached', '-M', '--no-rename-empty', '--name-status')
+    yield step('diff', '--cached', '-C', '-C', '--no-rename-empty', '--raw')
+    yield step('diff', '--cached', '-C', '--no-rename-empty', '--rename-empty', '--summary')
+    r.setup('commit', '-qm', 'move empty file')
+    yield step('diff-tree', '-r', '-M', '--no-rename-empty', '--name-status', 'HEAD^', 'HEAD')
+    r.write('left/old', b'')
+    r.write('right/new', b'')
+    yield step('diff', '--no-index', '-M', '--no-rename-empty', '--name-status', 'left', 'right')
 
 
 def diff_pair_options(r):
@@ -2375,6 +2513,16 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.diff-drivers': diff_drivers, 'patches.diff-conflicts': diff_conflicts,
          'patches.combined-gitlink': combined_gitlink,
          'patches.sparse-diff-index': sparse_diff_index, 'patches.patch-range': patch_range,
+         'patches.diff-copy-exact': diff_copy_exact,
+         'patches.diff-copy-basename': diff_copy_basename,
+         'patches.diff-copy-rank': diff_copy_rank,
+         'patches.diff-copy-shortcut': diff_copy_shortcut,
+         'patches.diff-copy-degrade': diff_copy_degrade,
+         'patches.diff-copy-skip': diff_copy_skip,
+         'patches.diff-copy-reuse': diff_copy_reuse,
+         'patches.diff-copy-reverse': diff_copy_reverse,
+         'patches.diff-copy-worktree': diff_copy_worktree,
+         'patches.diff-rename-empty': diff_rename_empty,
          'patches.diff-pair-options': diff_pair_options,
          'patches.path-cherry': path_cherry,
          'patches.remerge': remerge,
