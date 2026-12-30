@@ -60,6 +60,21 @@ pub(super) struct Journal {
 pub(super) struct Opening(Vec<(&'static str, crate::prune_packed::Stamp)>);
 
 impl Opening {
+    pub(super) fn capture(ctx: &Context<'_>, files: &[(&'static str, &[u8])]) -> Result<Self> {
+        let dir = ctx.repo.layout.git_dir.join("rebase-merge");
+        let mut opening = Self::default();
+        for &(key, expected) in files {
+            let stamp = crate::prune_packed::Stamp::get(&dir.join(key))?
+                .ok_or_else(|| Error::invalid("missing initial rebase file"))?;
+            if crate::sequence::resume::read(&dir, key)?.as_deref() != Some(expected) {
+                return Err(Error::invalid("initial rebase state changed"));
+            }
+            opening.0.push((key, stamp));
+        }
+        opening.check(ctx)?;
+        Ok(opening)
+    }
+
     fn save(&mut self, ctx: &Context<'_>, name: &'static str, data: &[u8]) -> Result<()> {
         self.0.push((name, state::fresh_rebase_start(ctx, name, data)?));
         Ok(())

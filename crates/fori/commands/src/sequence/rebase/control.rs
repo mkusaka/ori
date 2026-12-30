@@ -482,9 +482,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         Some(todo) => todo,
         None => required("git-rebase-todo")?,
     };
-    // The todo replacement can land before the first done entry is durable.
-    if done.is_none() && todo.trim_ascii().is_empty() {
-        // A fast-forward can lose its sole noop between replacing todo and closing done.
+    // A fast-forward publishes the empty todo, then its sole noop in done,
+    // then msgnum. Only the first gap needs the noop put back on the todo.
+    let mut recorded_noop = None;
+    if done.is_none() && todo.trim_ascii().is_empty()
+        || done.as_deref() == Some(b"noop\n") && todo.is_empty() && read(&dir, "msgnum")?.is_none()
+    {
         let minimum = revision::minimum(&ctx.repo.config, &objects)?;
         let plan = Journal::plan(&objects, &[], (Some(onto), original), onto, minimum, &[], &Default::default())?;
         if command != b"--continue"
@@ -494,14 +497,48 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             || read(&dir, "msgnum")?.is_some()
             || read(&dir, "stopped-sha")?.is_some()
             || read(&dir, "drop_redundant_commits")?.is_none()
-            || read(&dir, "git-rebase-todo.backup")? != Some(plan.text)
+            || read(&dir, "git-rebase-todo.backup")?.as_deref() != Some(plan.text.as_slice())
             || !crate::ranges::history(ctx, &objects)?.is_ancestor(original, onto)?
             || crate::sequence::plan::preview_index(ctx, &objects, &snapshot.index)?.0 != tree
         {
             eprintln!("error: no commits parsed.");
             return Ok(ExitStatus::Failure);
         }
-        todo = b"noop\n".to_vec();
+        if done.is_none() {
+            todo = b"noop\n".to_vec();
+        } else {
+            super::check_observers(ctx)?;
+            if target.is_none()
+                || !matches!(refs.read(RefName::new(b"ORIG_HEAD")?)?, Some(fori_refs::Target::Direct(id, _)) if id == original)
+            {
+                return Err(Error::invalid("unexpected fast-forward rebase origin"));
+            }
+            for key in [b"REBASE_HEAD".as_slice(), b"AUTO_MERGE", b"CHERRY_PICK_HEAD", b"REVERT_HEAD", b"MERGE_HEAD"] {
+                if refs.read(RefName::new(key)?)?.is_some() {
+                    return Err(Error::invalid("unexpected operation during fast-forward rebase"));
+                }
+            }
+            for key in ["MERGE_MSG", "MERGE_MODE", "MERGE_LABELS", "MERGE_RR", "SQUASH_MSG"] {
+                if read(&ctx.repo.layout.git_dir, key)?.is_some() {
+                    return Err(Error::invalid("unexpected merge state during fast-forward rebase"));
+                }
+            }
+            recorded_noop = Some(super::journal::Opening::capture(
+                ctx,
+                &[
+                    ("head-name", &[branch, b"\n"].concat()),
+                    ("orig-head", format!("{original}\n").as_bytes()),
+                    ("onto", format!("{onto}\n").as_bytes()),
+                    ("interactive", b""),
+                    ("no-reschedule-failed-exec", b""),
+                    ("drop_redundant_commits", b""),
+                    ("git-rebase-todo.backup", &plan.text),
+                    ("git-rebase-todo", b""),
+                    ("done", b"noop\n"),
+                    ("end", b"1\n"),
+                ],
+            )?);
+        }
     }
     let dropped = read(&dir, "dropped")?.is_some();
     if dropped || done.is_none() {
@@ -626,6 +663,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
                 .is_some_and(|end| revision::number(end.trim_ascii()).is_ok_and(|n| n > journal.count()));
         // done is published before msgnum, and neither implies execution.
         let pending = completed > 0
+            && recorded_noop.is_none()
             && (edited || !journal.line(completed - 1)?.starts_with(b"pick "))
             && read(&dir, "msgnum")?.as_deref() != Some(format!("{completed}\n").as_bytes());
         if lost || pending {
@@ -860,6 +898,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         } else {
             chain.reparent(new_tip)?;
         }
+    }
+    if let Some(opening) = recorded_noop {
+        opening.check(ctx)?;
     }
     if attempted.is_some() {
         let refresh = state::refresh_snapshot(ctx, &objects, snapshot)?;

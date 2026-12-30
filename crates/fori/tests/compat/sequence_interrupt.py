@@ -110,6 +110,64 @@ def check_late_cleanup(r):
         assert not lock.parent.exists() and run(r.git, 'rev-parse', 'HEAD').stdout == head
 
 
+def check_noop_counter(base, trace, r, args, events):
+    # The first close publishes progress. A later close can be retirement.
+    site = next(e for e in events if e[0] == 'close' and e[2] == '.git/rebase-merge/msgnum.lock')
+    root = shutil.copytree(r.root, base/'repo')
+    p, _ = io_errors.run(trace, base, root, args, r.env, b'', (*site, errno.EIO), 'rebase-ff')
+    assert p.returncode == 128, p
+    original = r.setup('rev-parse', 'main')
+    onto = r.setup('rev-parse', 'topic')
+    journal = root/'.git/rebase-merge'
+    assert (journal/'done').read_bytes() == b'noop\n' and not (journal/'msgnum').exists()
+    assert (journal/'git-rebase-todo').read_bytes() == b'' and (journal/'end').read_bytes() == b'1\n'
+    assert (journal/'git-rebase-todo.backup').read_bytes().startswith(b'noop\n\n# Rebase ')
+
+    def git(*cmd):
+        return subprocess.check_output([r.git, *cmd], cwd=root, env=r.env, timeout=15)
+
+    def refused(action='--continue'):
+        before = snapshot(r.git, base, r.env, r.algo, raw=True)
+        p = subprocess.run([TOOLS[1], 'rebase', action], cwd=root, env=r.env, capture_output=True, timeout=15)
+        assert p.returncode in (1, 128), p
+        assert snapshot(r.git, base, r.env, r.algo, raw=True) == before
+
+    assert git('rev-parse', 'HEAD', 'main') == onto+original
+    refused('--skip')
+    for name, data in [('end', b'2\n'), ('msgnum', b'0\n'), ('done', b'noop\nnoop\n'),
+                       ('done', b'exec touch ran\n'), ('git-rebase-todo.backup', b'noop\n'),
+                       ('git-rebase-todo', b'noop\n'), ('stopped-sha', original), ('message', b'peer'),
+                       ('dropped', b''), ('rewritten-list', original), ('keep_redundant_commits', b''),
+                       ('peer', b'peer'), ('author-script', b'peer'), ('message-squash', b'peer')]:
+        path = journal/name
+        saved = path.read_bytes() if path.exists() else None
+        path.write_bytes(data)
+        refused()
+        if saved is None:
+            path.unlink()
+        else:
+            path.write_bytes(saved)
+    merge = root/'.git/MERGE_MSG'
+    merge.write_bytes(b'peer')
+    refused()
+    merge.unlink()
+    git('update-ref', 'REBASE_HEAD', original.strip())
+    refused()
+    git('update-ref', '-d', 'REBASE_HEAD')
+    git('update-ref', 'ORIG_HEAD', onto.strip())
+    refused()
+    git('update-ref', 'ORIG_HEAD', original.strip())
+    git('read-tree', 'main')
+    refused()
+    git('read-tree', 'HEAD')
+    subprocess.run([TOOLS[1], 'rebase', '--continue'], cwd=root, env=r.env, capture_output=True,
+                   check=True, timeout=15)
+    assert not journal.exists() and git('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+    assert git('rev-parse', 'HEAD', 'main', 'ORIG_HEAD') == onto+onto+original
+    assert git('status', '--porcelain') == b''
+    git('fsck', '--strict')
+
+
 def check_retry(base, trace, kind):
     # Fault the first done publication, not the later retirement lock.
     r = Repo(base, TOOLS[0], kind)
@@ -122,6 +180,7 @@ def check_retry(base, trace, kind):
     trial = shutil.copytree(r.root, base/'trial')
     p, events = io_errors.run(trace, base, trial, args, r.env, b'', None, 'rebase-ff')
     p.check_returncode()
+    check_noop_counter(base/'counter', trace, r, args, events)
     site = next(e for e in events if e[0] == 'close' and e[2].endswith('/done.lock'))
     p, _ = io_errors.run(trace, base, r.root, args, r.env, b'', (*site, errno.EIO), 'rebase-ff')
     assert p.returncode == 128 and r.setup('rev-parse', 'main') == original
@@ -1710,6 +1769,13 @@ def check_stale_reset(base, trace, kind, producer, command, mode):
     trial = base/'cut'
     root, code, _ = run(trial, trace, r, producer, args, b'', (*site, 'error'))
     assert code == 128, (site, code)
+    row = (root/'.git/sequencer/todo').read_bytes().splitlines()[0]
+    source = 'topic~1' if mode in ('conflict', 'skip') else ('topic~2' if pick else 'topic')
+    assert r.setup('rev-parse', source).startswith(row.split()[1]), row
+    assert subprocess.check_output([r.git, 'rev-parse', 'HEAD', 'ORIG_HEAD'], cwd=root, env=r.env,
+                                   timeout=15).splitlines() == [tip, tip]
+    if mode == 'draft':
+        assert (root/'.git/COMMIT_EDITMSG').read_bytes() == b'first\n'
     before = snapshot(r.git, trial, r.env, r.algo, raw=True)
     p = subprocess.run([TOOLS[1], command, '--continue'], cwd=root, env=r.env, capture_output=True, timeout=15)
     if mode == 'skip':
@@ -1795,6 +1861,9 @@ def check_resolution_row(base, trace, kind, producer):
         trial = base/str(site[0])
         root, code, _ = run(trial, trace, r, producer, args, b'', (*site, 'error'))
         assert code == 128 and not (root/'three').exists(), site
+        row = (root/'.git/sequencer/todo').read_bytes().splitlines()[0]
+        assert r.setup('rev-parse', 'topic~2' if site == todo else 'topic~1').startswith(row.split()[1]), row
+        assert (root/'file').read_bytes() == b'first\nx\ny\nz\nmanual\n'
         assert subprocess.check_output([r.git, 'ls-files', '--resolve-undo'], cwd=root, env=r.env, timeout=15) == undo
         for damage in (('missing', 'duplicate') if site == todo else ()):
             damaged = base/damage
@@ -1831,8 +1900,56 @@ def check_resolution_row(base, trace, kind, producer):
         subprocess.run([r.git, 'fsck', '--strict'], cwd=root, env=r.env, check=True, capture_output=True, timeout=15)
 
 
+def check_modify_delete(base, trace, kind, producer):
+    # A real skip and a reset before the series can leave the same journal.
+    # The modify/delete marker tree is HEAD itself in both cases.
+    r = Repo(base/'seed', TOOLS[0], kind)
+    for name in ('base', 'first', 'second', 'third'):
+        r.write(name, name.encode()+b'\n')
+        r.setup('add', name)
+        r.setup('commit', '-qm', name)
+    r.setup('branch', 'topic')
+    r.write('third', b'local\n')
+    r.setup('commit', '-qam', 'other')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    args = ['revert', 'topic~3..topic']
+    for skip in (False, True):
+        work = base/str(skip)
+        if skip:
+            assert r.call(producer, args)[0] == 1 and r.setup('ls-files', '-u', 'third')
+            assert r.setup('rev-parse', 'AUTO_MERGE') == r.setup('rev-parse', 'HEAD^{tree}')
+            cmd = ['revert', '--skip']
+        else:
+            r.setup('reset', '--hard', tip.decode())
+            cmd = args
+        probe = work/'probe'
+        root = shutil.copytree(r.root, probe/'repo')
+        p, _ = io_errors.run(trace, probe, root, [producer, *cmd], r.env, b'', None, 'revert')
+        assert p.returncode == (0 if skip else 1), p
+        events = writes(probe/'io.log', root)
+        todo = next(e for e in events if e[1] == '.git/sequencer/todo.lock')
+        site = todo if skip else events[todo[0]]
+        if not skip:
+            assert site[1] == '.git/AUTO_MERGE.lock' or site[1].startswith('.git/reftable/'), events
+        trial = work/'cut'
+        root, code, _ = run(trial, trace, r, producer, cmd, b'', (*site, 'error'))
+        assert code == 128, (site, code)
+        rows = (root/'.git/sequencer/todo').read_bytes().splitlines()
+        assert len(rows) == 3 and r.setup('rev-parse', 'topic').startswith(rows[0].split()[1])
+        before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+        p = subprocess.run([TOOLS[1], 'revert', '--continue'], cwd=root, env=r.env, capture_output=True, timeout=15)
+        assert p.returncode == 128 and b'cannot verify the pending pick' in p.stderr, p
+        assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
+        subprocess.run([TOOLS[1], 'revert', '--skip'], cwd=root, env=r.env, check=True, capture_output=True, timeout=15)
+        assert not (root/'.git/sequencer').exists() and (root/'third').read_bytes() == b'local\n'
+        assert not (root/'first').exists() and not (root/'second').exists()
+        assert subprocess.check_output([r.git, 'rev-parse', 'HEAD~2'], cwd=root, env=r.env, timeout=15).strip() == tip
+        subprocess.run([r.git, 'fsck', '--strict'], cwd=root, env=r.env, check=True, capture_output=True, timeout=15)
+
+
 def check_replay_progress(base, trace, kind):
     for i, producer in enumerate(TOOLS):
+        check_modify_delete(base/'modify-delete'/str(i), trace, kind, producer)
         check_resolution_row(base/'manual-row'/str(i), trace, kind, producer)
         check_empty_reset(base/'empty-reset'/str(i), trace, kind, producer)
         check_stale_reset(base/'draft'/str(i), trace, kind, producer, 'cherry-pick', 'draft')
@@ -1850,6 +1967,7 @@ def check_replay_progress(base, trace, kind):
             for first in (False, True):
                 work = base/'local'/str(conflict)/str(first)/str(i)
                 check_pick_overlap(work, trace, kind, producer, conflict, first)
+    print('PASS replay evidence', kind, 'reset draft manual modify-delete GF FG', file=sys.stderr, flush=True)
     # The opposing edit makes the pending revert's path differ from both
     # sides. The last revert's attribution belongs to a different source.
     for i, producer in enumerate(TOOLS):
@@ -2848,15 +2966,20 @@ def recover(base, root, r, command, action, tool):
     return p.returncode, snapshot(r.git, base, r.env, r.algo), p.stderr
 
 
-def check_completion(state):
-    # Even identical exits and snapshots cannot prove the pending pick ran.
+def check_completion(state, *, revert=False):
+    # Even identical exits and snapshots cannot prove the pending row ran.
     head = state['references'][b'HEAD'][1]
-    for expected in (b'third', b'second', b'first', b'opposing'):
+    subjects = (b'Revert "first"', b'Revert "second"', b'Revert "third"') if revert else (b'third', b'second', b'first')
+    for expected in (*subjects, b'opposing'):
         commit = state['objects'][head][1]
         assert commit.partition(b'\n\n')[2].splitlines()[0] == expected, (head, expected)
         head = next(line[7:] for line in commit.splitlines() if line.startswith(b'parent '))
-    for path, data in [('file', b'resolved\n'), ('one', b'first\n'), ('three', b'third\n')]:
-        assert state['repo/'+path][1] == data, path
+    assert state['repo/file'][1] == b'resolved\n'
+    for path, data in [('repo/one', b'first\n'), ('repo/three', b'third\n')]:
+        if revert:
+            assert path not in state, path
+        else:
+            assert state[path][1] == data, path
 
 
 INDEX = 'repo/.git/index'
@@ -3088,8 +3211,11 @@ def compare(trace, r, producer, args, data, actions, key, site, *, verify_total=
                     failed = True
                 result.extend([delta, ge.decode(errors='replace')[:140], fe.decode(errors='replace')[:140]])
             row['controls'][action] = result
-            if action == 'continue' and not f and key[0] in ('cherry-pick', 'rebase', 'am'):
-                check_completion(right)
+            if action == 'continue' and not f:
+                if key[0] in ('cherry-pick', 'rebase', 'am'):
+                    check_completion(right)
+                elif key[0] == 'revert' and TOOLS[0] != TOOLS[1]:
+                    check_completion(right, revert=True)
             if verify_total and action == 'abort':
                 require(left == right, 'different abort snapshots')
                 check_restored(r.state(), right)
