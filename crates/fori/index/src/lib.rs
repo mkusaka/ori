@@ -30,6 +30,7 @@ pub use splice::Splice;
 mod split;
 pub use split::SplitWrite;
 mod stat;
+mod stat_words;
 #[cfg(test)]
 mod storage_tests;
 mod undo;

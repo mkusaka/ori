@@ -23,10 +23,7 @@ pub(super) fn entry_at<H: HashKind>(
     restart: bool,
 ) -> Result<()> {
     let start = out.len();
-    let s = e.stat;
-    for n in [s.ctime.sec, s.ctime.nsec, s.mtime.sec, s.mtime.nsec, s.dev, s.ino, e.mode, s.uid, s.gid, s.size] {
-        out.extend_from_slice(&n.to_be_bytes());
-    }
+    super::stat_words::write(out, e.stat, e.mode);
     let (flags, extra) = e.flags.encode(e.stage, e.path.len());
     super::fixed::write(out, e.id.as_bytes(), flags, extra);
     if compressed {
