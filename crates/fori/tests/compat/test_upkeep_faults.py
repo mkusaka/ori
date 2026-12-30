@@ -265,6 +265,163 @@ class RetryOwnership(unittest.TestCase):
         self.repo.run.return_value = SimpleNamespace(returncode=0, stderr=b'')
         self.assertCountEqual(self.recover(), [('pin', '.keep'), ('orphan', '.pack')] * 2)
 
+    def test_correct_final_inventory_cannot_hide_pack_drafts(self):
+        self.stage.unlink()
+        self.lock.unlink()
+        self.repo.run.return_value = SimpleNamespace(returncode=0, stderr=b'')
+        files = {
+            'tmp_fori_1_2': b'PACKpayload',
+            'tmp_pack_aBc123': b'PACKpayload',
+            'tmp_rev_abc123': b'RIDXdata',
+            'tmp_idx_abc123': b'\xfftOcdata',
+            'tmp_fori_1_3': b'fori repack in progress pid 12\n',
+            'tmp_fori_1_4': b'',
+            'tmp_fori_1_5': b'partial',
+        }
+        for name, data in files.items():
+            (self.root / name).write_bytes(data)
+        actual = self.recover()
+        self.assertCountEqual(actual, [('pack-stage', ('temporary', kind)) for kind in
+                                       ('pack', 'pack', 'reverse', 'index', 'pin', 'empty', 'other')])
+        # Two independently interrupted controls cannot jointly excuse the drafts.
+        controls = [Counter(actual[:3]), Counter(actual[3:])]
+        self.assertTrue(faults.extra_effects(actual, controls))
+        self.assertEqual(faults.extra_effects(actual, [Counter(actual)]), [])
+
+    def test_pack_draft_digest_includes_the_type_header(self):
+        path = self.root / 'tmp_fori_1_2'
+        data = b'PACK' + b'contents' * 10000
+        path.write_bytes(data)
+        stamp = faults.pack_drafts(self.repo)[path]
+        self.assertEqual(stamp.kind, 'pack')
+        self.assertEqual(stamp.digest, hashlib.sha256(data).hexdigest())
+        self.assertEqual(stamp.size, len(data))
+
+    def test_draft_and_published_alias_are_not_independent_files(self):
+        tmp = self.root / 'tmp_fori_1_2'
+        tmp.write_bytes(b'PACKdata')
+        final = self.root / 'pack-a.pack'
+        final.hardlink_to(tmp)
+        drafts = faults.pack_drafts(self.repo)
+        linked = faults.pack_effects(self.repo, drafts)
+        stage = ('pack-stage', ('temporary', 'pack'))
+        alias = ('pack-alias', (2, (('published', '.pack'), ('temporary', 'pack'))))
+        self.assertCountEqual(linked, [stage, alias])
+        self.assertEqual(faults.extra_effects(linked, [Counter([stage, stage])]), [alias])
+        final.unlink()
+        final.write_bytes(tmp.read_bytes())
+        with self.assertRaisesRegex(AssertionError, 'changed pack draft'):
+            faults.check_drafts(self.repo, drafts)
+        self.assertEqual(faults.pack_effects(self.repo, faults.pack_drafts(self.repo)), [stage])
+
+    def test_retirement_only_changes_the_published_link(self):
+        tmp = self.root / 'tmp_pack_aBc123'
+        tmp.write_bytes(b'PACKdata')
+        peer = self.root / ('pack-' + 'a' * 40 + '.pack')
+        peer.hardlink_to(tmp)
+        before = faults.pack_drafts(self.repo)
+        published = faults.published_links(self.repo, before)
+        peer.unlink()
+        with self.assertRaisesRegex(AssertionError, 'changed pack draft'):
+            faults.check_drafts(self.repo, before)
+        with redirect_stdout(StringIO()):
+            faults.check_drafts(self.repo, before, published)
+        self.assertEqual(before[tmp].links, 1)
+        self.assertEqual(faults.pack_effects(self.repo, before), [('pack-stage', ('temporary', 'pack'))])
+
+    def test_detaching_a_published_link_does_not_allow_a_rewrite(self):
+        tmp = self.root / 'tmp_pack_aBc123'
+        tmp.write_bytes(b'PACKdata')
+        peer = self.root / ('pack-' + 'b' * 64 + '.pack')
+        peer.hardlink_to(tmp)
+        before = faults.pack_drafts(self.repo)
+        published = faults.published_links(self.repo, before)
+        peer.unlink()
+        tmp.write_bytes(b'PACKpeer')
+        with self.assertRaisesRegex(AssertionError, 'changed pack draft'):
+            faults.check_drafts(self.repo, before, published)
+
+    def test_blocked_retry_cannot_claim_a_retirement(self):
+        tmp = self.root / 'tmp_idx_aBc123'
+        tmp.write_bytes(b'\xfftOcdata')
+        peer = self.root / ('pack-' + 'c' * 40 + '.idx')
+        peer.hardlink_to(tmp)
+
+        def replace(*args, **kwargs):
+            peer.unlink()
+            return self.denied
+
+        self.repo.run.side_effect = replace
+        with self.assertRaisesRegex(AssertionError, 'changed pack draft'):
+            self.recover()
+        self.assertTrue(self.lock.exists())
+        self.assertEqual(self.repo.run.call_count, 1)
+
+    def test_named_stage_link_is_not_a_published_link(self):
+        tmp = self.root / 'tmp_idx_aBc123'
+        tmp.write_bytes(b'\xfftOcdata')
+        named = self.root / '.tmp-12-pack-abc.idx'
+        named.hardlink_to(tmp)
+        effects = faults.pack_effects(self.repo, faults.pack_drafts(self.repo))
+        self.assertCountEqual(effects, [
+            ('pack-stage', ('temporary', 'index')), ('pack-stage', ('named', 'index')),
+            ('pack-alias', (2, (('named', 'index'), ('temporary', 'index')))),
+        ])
+
+    def test_same_bytes_at_replaced_draft_stop_before_lock_removal(self):
+        tmp = self.root / 'tmp_fori_1_2'
+        tmp.write_bytes(b'PACKdata')
+        peer = self.root / 'peer'
+        peer.write_bytes(tmp.read_bytes())
+        inode = peer.stat().st_ino
+
+        def replace(*args, **kwargs):
+            peer.replace(tmp)
+            return self.denied
+
+        self.repo.run.side_effect = replace
+        with self.assertRaisesRegex(AssertionError, 'changed pack draft'):
+            self.recover()
+        self.assertTrue(self.lock.exists())
+        self.assertEqual(tmp.stat().st_ino, inode)
+        self.assertEqual(self.repo.run.call_count, 1)
+
+    def test_draft_created_by_blocked_retry_is_protected(self):
+        tmp = self.root / 'tmp_fori_1_2'
+
+        def retry(*args, **kwargs):
+            if self.lock.exists():
+                tmp.write_bytes(b'PACKdata')
+                return self.denied
+            tmp.unlink()
+            return self.blocked
+
+        self.repo.run.side_effect = retry
+        with self.assertRaisesRegex(AssertionError, 'changed pack draft'):
+            self.recover()
+        self.assertEqual(self.repo.run.call_count, 2)
+
+    def test_unsafe_pack_drafts_stop_before_retry(self):
+        for name in ('tmp_fori_1_1', '.tmp-1-pack-abc.idx'):
+            path = self.root / name
+            path.symlink_to(self.log)
+            with self.assertRaisesRegex(AssertionError, 'unexpected recovery entry'):
+                self.recover()
+            self.repo.run.assert_not_called()
+            self.assertTrue(self.lock.exists())
+            path.unlink()
+
+    def test_pinned_sidecars_cannot_be_silently_replaced(self):
+        marker = self.root / 'pending.keep'
+        marker.touch()
+        for suffix in ('.mtimes', '.promisor', '.bitmap'):
+            path = marker.with_suffix(suffix)
+            path.write_bytes(b'original')
+            pins = faults.pinned_files(self.repo)
+            path.write_bytes(b'changed')
+            with self.assertRaisesRegex(AssertionError, 'changed pinned file'):
+                faults.check_pins(self.repo, pins)
+
     def test_equal_byte_pin_replacement_stops_before_lock_removal(self):
         marker = self.root / 'pending.keep'
         marker.write_bytes(b'peer')
