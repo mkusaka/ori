@@ -82,6 +82,13 @@ fn packfile_uri_origin_and_sideband() -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AckMode {
+    Single,
+    Multi,
+    Detailed,
+}
+
 fn legacy<H: HashKind>(
     wants: &[Id<H>],
     haves: &[Id<H>],
@@ -90,8 +97,19 @@ fn legacy<H: HashKind>(
     shallow: &[Id<H>],
     depth: Option<&protocol::Depth>,
     filter: Option<protocol::BlobFilter>,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(Vec<u8>, AckMode)> {
     let caps = &session.caps;
+    // Duplex peers can reply to each have before we finish writing. Keep large
+    // unbatched requests in single-ACK mode until they can be drained concurrently.
+    let mode = if matches!(round, Round::Done) && haves.len() > 16 {
+        AckMode::Single
+    } else if caps.detailed {
+        AckMode::Detailed
+    } else if caps.multi_ack && !session.http_legacy() {
+        AckMode::Multi
+    } else {
+        AckMode::Single
+    };
     if wants.is_empty() {
         return Err(invalid("fetch needs a want"));
     }
@@ -102,22 +120,25 @@ fn legacy<H: HashKind>(
         buf.extend_from_slice(b"want ");
         buf.extend_from_slice(id.hex().as_bytes());
         if i == 0 {
-            buf.extend_from_slice(b" side-band-64k");
-            if caps.no_progress && !session.pack.show_progress() {
-                buf.extend_from_slice(b" no-progress");
-            }
-            if let Some(sid) = caps.client_sid {
-                buf.extend_from_slice(b" session-id=");
-                buf.extend_from_slice(sid.as_bytes());
-            }
-            if matches!(round, Round::Negotiate) {
-                buf.extend_from_slice(b" multi_ack_detailed");
-                if session.http_legacy() {
-                    buf.extend_from_slice(b" no-done");
+            match mode {
+                AckMode::Detailed => {
+                    buf.extend_from_slice(b" multi_ack_detailed");
+                    if session.http_legacy() && caps.no_done {
+                        buf.extend_from_slice(b" no-done");
+                    }
                 }
+                AckMode::Multi => buf.extend_from_slice(b" multi_ack"),
+                AckMode::Single => (),
+            }
+            buf.extend_from_slice(b" side-band-64k");
+            if matches!(depth, Some(protocol::Depth::Relative(_))) {
+                buf.extend_from_slice(b" deepen-relative");
             }
             if session.pack.thin {
                 buf.extend_from_slice(b" thin-pack");
+            }
+            if caps.no_progress && !session.pack.show_progress() {
+                buf.extend_from_slice(b" no-progress");
             }
             if session.pack.include_tag {
                 buf.extend_from_slice(b" include-tag");
@@ -125,8 +146,18 @@ fn legacy<H: HashKind>(
             if caps.ofs_delta {
                 buf.extend_from_slice(b" ofs-delta");
             }
-            if matches!(depth, Some(protocol::Depth::Relative(_))) {
-                buf.extend_from_slice(b" deepen-relative");
+            if caps.since {
+                buf.extend_from_slice(b" deepen-since");
+            }
+            if caps.exclude {
+                buf.extend_from_slice(b" deepen-not");
+            }
+            if caps.agent {
+                buf.extend_from_slice(concat!(" agent=fori/", env!("CARGO_PKG_VERSION")).as_bytes());
+            }
+            if let Some(sid) = caps.client_sid {
+                buf.extend_from_slice(b" session-id=");
+                buf.extend_from_slice(sid.as_bytes());
             }
             if filter.is_some() {
                 buf.extend_from_slice(b" filter");
@@ -154,7 +185,7 @@ fn legacy<H: HashKind>(
     if depth.is_none() || session.http_legacy() {
         legacy_haves(&mut request, haves, round)?;
     }
-    Ok(request)
+    Ok((request, mode))
 }
 
 fn legacy_haves<H: HashKind>(request: &mut Vec<u8>, haves: &[Id<H>], round: Round) -> io::Result<()> {
@@ -265,7 +296,7 @@ impl<H: HashKind> Session<H> {
             // response. A NAK without ready needs a fresh, final request.
             if self.http_legacy() && self.caps.no_done && self.caps.detailed && haves.len() >= 16 {
                 let batch = haves.get(..16).ok_or_else(|| invalid("incomplete initial have batch"))?;
-                let request = legacy(wants, batch, &self, Round::Negotiate, shallow, depth.as_ref(), filter)?;
+                let (request, _) = legacy(wants, batch, &self, Round::Negotiate, shallow, depth.as_ref(), filter)?;
                 let ready = fori_core::trace::with_packet_identity("fetch-pack", || {
                     self.upload.request(&request)?;
                     ready_pack(&mut self.upload, batch, depth.is_some(), &mut change)
@@ -274,13 +305,14 @@ impl<H: HashKind> Session<H> {
                     return Ok(self.into_pack());
                 }
             }
-            // Single-ACK mode: offer one base so a second ACK cannot enter the pack stream.
+            // Limit duplex offers to one small batch, or one base for single-ACK peers.
             let haves = if (depth.is_some() || filter.is_some()) && !self.http_legacy() {
-                &haves[..haves.len().min(1)]
+                let limit = if self.caps.detailed || self.caps.multi_ack { 16 } else { 1 };
+                &haves[..haves.len().min(limit)]
             } else {
                 haves
             };
-            let request = legacy(wants, haves, &self, Round::Done, shallow, depth.as_ref(), filter)?;
+            let (request, mode) = legacy(wants, haves, &self, Round::Done, shallow, depth.as_ref(), filter)?;
             self.upload.request(&request)?;
             if depth.is_some() {
                 shallow_lines(&mut Reader::new(&mut self.upload), &mut change)?;
@@ -291,7 +323,7 @@ impl<H: HashKind> Session<H> {
                 }
             }
             let mut reader = Reader::new(&mut self.upload);
-            ack(line(&mut reader)?.ok_or_else(|| invalid("missing fetch response"))?, haves)?;
+            final_ack(&mut reader, haves, mode)?;
             return Ok(self.into_pack());
         }
         let request = protocol::fetch_with(wants, haves, Round::Done, shallow, depth, filter, &self.pack)?;
@@ -391,7 +423,7 @@ impl<H: HashKind> Session<H> {
             legacy_haves(&mut request, haves, Round::Negotiate)?;
             request
         } else {
-            legacy(wants, haves, self, Round::Negotiate, &[], None, None)?
+            legacy(wants, haves, self, Round::Negotiate, &[], None, None)?.0
         };
         self.upload.request(&request)?;
         let mut reader = Reader::new(&mut self.upload);
@@ -623,6 +655,32 @@ fn detailed_ack<H: HashKind>(row: &[u8]) -> io::Result<(Id<H>, &[u8])> {
     }
 }
 
+// A `done` request has no have-flush: at most one status per offer,
+// then a bare ACK (or NAK without common history), then the pack.
+fn final_ack<H: HashKind>(reader: &mut Reader<impl Read>, haves: &[Id<H>], mode: AckMode) -> io::Result<()> {
+    for count in 0..=haves.len() {
+        let row = line(reader)?.ok_or_else(|| invalid("missing fetch response"))?;
+        if mode == AckMode::Single || row == b"NAK" || row.len() == 4 + H::LEN * 2 {
+            if count != 0 && row == b"NAK" {
+                return Err(invalid("expected final ACK"));
+            }
+            return ack(row, haves);
+        }
+        let id = if mode == AckMode::Multi {
+            row.strip_prefix(b"ACK ")
+                .and_then(|r| r.strip_suffix(b" continue"))
+                .and_then(Id::from_hex)
+                .ok_or_else(|| invalid("invalid multi-ack reply"))?
+        } else {
+            detailed_ack::<H>(row)?.0
+        };
+        if !haves.contains(&id) {
+            return Err(invalid("acknowledgment of unknown offer"));
+        }
+    }
+    Err(invalid("too many acknowledgments"))
+}
+
 fn ack<H: HashKind>(response: &[u8], haves: &[Id<H>]) -> io::Result<()> {
     if response != b"NAK"
         && !response.strip_prefix(b"ACK ").and_then(Id::<H>::from_hex).is_some_and(|id| haves.contains(&id))
@@ -735,6 +793,72 @@ mod tests {
     use fori_core::{Sha1, Sha256};
     use std::path::Path;
     use std::process::Command;
+
+    #[test]
+    fn legacy_final_ack_stops_before_the_pack() -> io::Result<()> {
+        use AckMode::{Detailed, Multi, Single};
+        let tip = Id::<Sha1>::from_hex(&[b'1'; 40]).unwrap();
+        let base = Id::<Sha1>::from_hex(&[b'2'; 40]).unwrap();
+        let ack = format!("ACK {tip}");
+        let common = format!("{ack} common");
+        let ready = format!("ACK {base} ready");
+        let more = format!("{ack} continue");
+        let unknown = format!("ACK {} common", "3".repeat(40));
+        for (mode, rows, valid) in [
+            (Single, vec![ack.as_str()], true),
+            (Single, vec![&common, &ack], false),
+            (Detailed, vec!["NAK"], true),
+            (Detailed, vec![&common, &ready, &ack], true),
+            (Detailed, vec![&common, &common, &common, &ack], false),
+            (Detailed, vec![&common, "NAK"], false),
+            (Detailed, vec![&common], false),
+            (Detailed, vec![&unknown, &ack], false),
+            (Detailed, vec![&more, &ack], false),
+            (Multi, vec![&more, &ack], true),
+            (Multi, vec![&common, &ack], false),
+            (Multi, vec![&more, "NAK"], false),
+            (Multi, vec![&more, "ACK bad"], false),
+        ] {
+            let mut input = Vec::new();
+            for row in &rows {
+                Packet::Data(row.as_bytes()).encode(&mut input)?;
+            }
+            let pack = Packet::Data(b"\x01PACK");
+            pack.encode(&mut input)?;
+            let mut reader = Reader::new(input.as_slice());
+            assert_eq!(final_ack(&mut reader, &[tip, base], mode).is_ok(), valid, "{mode:?} {rows:?}");
+            if valid {
+                assert_eq!(reader.read()?, pack);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_capabilities_follow_the_offer_and_batch_size() -> io::Result<()> {
+        for (extra, expected, mode) in [
+            ("", " side-band-64k", AckMode::Single),
+            (" multi_ack", " multi_ack side-band-64k", AckMode::Multi),
+            (" multi_ack multi_ack_detailed no-done", " multi_ack_detailed side-band-64k", AckMode::Detailed),
+        ] {
+            let id = Id::<Sha256>::from_hex(&[b'1'; 64]).unwrap();
+            let line = format!("{id} HEAD\0side-band-64k object-format=sha256{extra}\n");
+            let mut helper = Command::new("/bin/sh");
+            let body = line.replace('\0', "\\000");
+            helper.arg("-c").arg(format!("printf '{:04x}{body}0000'", line.len() + 4));
+            let peer = crate::session::Negotiated::start(crate::process::Upload::local(helper, Path::new("."))?)?;
+            let session = peer.list::<Sha256>(|_| Ok(()))?;
+            for n in [0, 1, 16, 17] {
+                let (request, selected) = legacy(&[id, id], &vec![id; n], &session, Round::Done, &[], None, None)?;
+                assert_eq!(selected, if n > 16 { AckMode::Single } else { mode });
+                let suffix = if n > 16 { " side-band-64k" } else { expected };
+                let mut reader = Reader::new(request.as_slice());
+                assert_eq!(super::line(&mut reader)?, Some(format!("want {id}{suffix}").as_bytes()));
+                assert_eq!(super::line(&mut reader)?, Some(format!("want {id}").as_bytes()));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn legacy_depth_requires_every_requested_capability() -> io::Result<()> {
