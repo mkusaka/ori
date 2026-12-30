@@ -1,4 +1,8 @@
-use super::{Reftable, Settings, Snapshot, encode::Delta, write::stage};
+use super::{
+    Reftable, Settings, Snapshot,
+    encode::Delta,
+    write::{require_clear, stage},
+};
 use crate::files::same_generation;
 use fori_core::{Error, FileMode, HashKind, Lock, Result};
 use std::os::unix::fs::MetadataExt;
@@ -38,6 +42,8 @@ impl<H: HashKind> Reftable<H> {
     /// Merge all tables, discarding tombstones no longer hiding an older entry.
     pub fn pack_refs(&self) -> Result<()> {
         if let Some(common) = &self.common {
+            // Do not repack the common stack before discovering a private recovery.
+            require_clear(&self.dir.join("tables.list"))?;
             compact::<H>(&common.dir, false, self.settings)?;
         }
         compact::<H>(&self.dir, false, self.settings)
@@ -146,6 +152,7 @@ fn compact_prefix<H: HashKind>(
     let background = matches!(mode, Mode::Automatic);
     let path = dir.join("tables.list");
     let lock = settings.timeout.take(&path)?;
+    require_clear(&path)?;
     let (list, _) = super::read_list(&path)?;
     let invalid = || Error::corrupt("invalid reftable stack");
     let mut names: Vec<_> = super::list_names(&list, false)?.collect();
@@ -206,6 +213,7 @@ fn compact_prefix<H: HashKind>(
     }
     let publication = stage(dir, min, snapshot.max, &delta.encode(min, snapshot.max, settings)?, settings.sync)?;
     let lock = settings.timeout.take(&path)?;
+    require_clear(&path)?;
     let (latest, manifest) = super::read_list(&path)?;
     let current: Vec<_> = super::list_names(&latest, false)?.collect();
     // A second spelling of an input outside the segment would remain live.
@@ -299,6 +307,11 @@ fn compact_prefix<H: HashKind>(
             }
             if adopted.contains(&(original.dev(), original.ino())) {
                 break;
+            }
+            // A peer may have saved the old manifest after we released the list lock.
+            if let Err(error) = require_clear(&path) {
+                let _ = writeln!(std::io::stderr(), "warning: retaining compaction inputs: {error}");
+                return Ok(());
             }
             if let Err(error) = crate::publish::check_draft(guard.path(), owner) {
                 let _ = writeln!(std::io::stderr(), "warning: retaining compaction input {name}: {error}");

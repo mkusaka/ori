@@ -1,5 +1,5 @@
 //! Publish the first stack without releasing its conventional list lock.
-use super::{Addition, Installed, Pending, Settings, adjust};
+use super::{Addition, Installed, Pending, Settings, adjust, require_clear};
 use fori_core::{Error, FileDigest, FileMode, HashKind, Result, Sha256, TempFile, pin_verified_file, verify_file};
 use std::{
     fs,
@@ -7,17 +7,6 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
-
-// Publication order can reverse between attempts. A recovery link on either
-// side can be the only surviving copy of the pre-transaction list.
-fn require_clear(dir: &Path) -> Result<()> {
-    let path = dir.join("tables.list.prev");
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::io("inspect saved tables.list", &path, e)),
-        Ok(_) => Err(Error::invalid(format!("check linked stack recovery at {} before updating", path.display()))),
-    }
-}
 
 fn inspect(path: &Path) -> Result<fs::Metadata> {
     path.symlink_metadata().map_err(|e| Error::io("inspect tables.list", path, e))
@@ -38,15 +27,12 @@ impl Bases {
         let [Pending::Write { dir: a, .. }, Pending::Write { dir: b, .. }] = pending else {
             return Ok(None);
         };
-        require_clear(a)?;
-        require_clear(b)?;
         Ok(Some(Box::new(Self([inspect(&a.join("tables.list"))?, inspect(&b.join("tables.list"))?]))))
     }
 
     pub(super) fn check(&self, pending: &[Pending]) -> Result<()> {
         for (item, stamp) in pending.iter().zip(&self.0) {
             let Pending::Write { dir, prefix, .. } = item else { return Err(Error::invalid("missing linked update")) };
-            require_clear(dir)?;
             let path = dir.join("tables.list");
             unchanged(&path, stamp)?;
             verify_file(&path, stamp, prefix)?;
@@ -168,7 +154,7 @@ pub(super) fn commit(
     let verify = |left: &Installed, right: &Installed| {
         let pins = (left.verify(&first.bytes, &bytes)?, right.verify(&second.bytes, &other_bytes)?);
         verify_other()?;
-        require_clear(&second.dir)?;
+        require_clear(&other_list)?;
         previous.check(original)?;
         Ok::<_, Error>(pins)
     };

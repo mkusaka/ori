@@ -1032,6 +1032,41 @@ fn linked_reftable_preserves_prepared_generations_and_recovery_links() -> Test {
             assert_eq!(store.resolve(head)?.id, Some(old));
         }
     }
+    // A later single-stack write is just as dangerous as a second paired move.
+    for (dir, key) in dirs.iter().zip([b"refs/heads/fresh".as_slice(), b"refs/bisect/fresh"]) {
+        let edit = Edit {
+            name: RefName::new(key)?,
+            expected: Expected::Missing,
+            change: Change::Set(old),
+            follow: Follow::NoDeref,
+            message: b"single stack",
+        };
+        let before = snapshot()?;
+        let saved = dir.join("tables.list.prev");
+        let edits = [edit];
+        let mut hook = SaveDuringPrepare(&saved, false);
+        assert!(store.prepare(tx(&edits, &mut hook)).is_err());
+        assert!(hook.1);
+        let mut retry = Recorder::default();
+        assert!(store.prepare(tx(&edits, &mut retry)).is_err());
+        assert!(!retry.0.split(|&b| b == b'\n').any(|line| line == b"prepared"));
+        // A read-only verification must remain available for inspection.
+        let verify = [Edit { change: Change::Verify, ..edits[0] }];
+        store.prepare(tx(&verify, &mut Recorder::default()))?.commit()?;
+        assert!(store.pack_refs().is_err());
+        assert_eq!(fs::read(&saved)?, b"prior.ref\n");
+        fs::remove_file(&saved)?;
+        assert_eq!(snapshot()?, before);
+
+        let mut hook = Recorder::default();
+        let prepared = store.prepare(tx(&edits, &mut hook))?;
+        symlink("missing", &saved)?;
+        assert!(prepared.commit().is_err());
+        assert_eq!(fs::read_link(&saved)?, PathBuf::from("missing"));
+        assert!(hook.0.split(|&b| b == b'\n').any(|line| line == b"aborted"));
+        fs::remove_file(&saved)?;
+        assert_eq!(snapshot()?, before);
+    }
     Ok(())
 }
 

@@ -751,13 +751,89 @@ def verified_stack_peer(base, trace, algorithm, case, shared):
     r.git('fsck --full --strict')
 
 
-def paired_cleanup(base, trace):
+def paired_recovery(base, trace, algorithm, branch_first):
+    import io_errors
+    from linked_sites import COMMON, PRIVATE
+    from overlap import argv
+
+    r = Repo(base, FORI, trace, True, algorithm=algorithm)
+    if FORI == r.upstream:
+        return  # Only the native paired writer saves a recovery manifest.
+    r.git('worktree add -q -b linked ../linked main')
+    linked = '-C ../linked '
+    target = 'refs/heads/linked' if branch_first else 'HEAD'
+    first, second = (COMMON, PRIVATE) if branch_first else (PRIVATE, COMMON)
+    old = [r.git(linked + 'reflog --format=%H:%gs ' + ref) for ref in ('HEAD', 'refs/heads/linked')]
+    original = io_errors.physical_tree(base)
+    command = linked + 'update-ref -m inspected ' + target + ' HEAD~'
+    result, _ = io_errors.paired_rename(trace, r.root, argv(FORI, command), r.env,
+                                        ('rename', 1, first + 'tables.list'), ('rename', 2, second + 'tables.list'))
+    check(result.returncode == 128 and not result.stdout, result)
+    split = io_errors.physical_tree(base)
+    member, = io_errors.linked_prefix(r, original, Path(first), Path(second), 'split', current=split)
+    paths = (r.root / first / 'tables.list.prev', r.root / first / 'tables.list',
+             r.root / second / 'tables.list', member)
+    io_errors.linked_receipts(result.stderr, paths)
+    # This is still a split, not a successful rollback. Even unrelated single-stack
+    # writers can destroy the saved generation through automatic compaction.
+    prefix = '' if branch_first else linked
+    fresh = 'refs/heads/new' if branch_first else 'refs/bisect/new'
+    for action in ('pack-refs --all', 'refs optimize', 'update-ref ' + fresh + ' HEAD',
+                   'reflog expire --expire=all ' + target, 'reflog drop ' + target,
+                   f'reflog write {target} {r.a} {r.b} blocked'):
+        p = r.run(prefix + action, exe=FORI)
+        check(p.returncode == 128 and not p.stdout and b'check linked stack recovery' in p.stderr, (action, p))
+        check(io_errors.physical_tree(base) == split, ('changed recovery input', action))
+    check(r.run(linked + 'rev-parse HEAD', exe=FORI).stdout.strip() ==
+          (r.a if branch_first else r.b).encode(), target)
+    io_errors.offline_linked_copy(r, original, split, paths, old)
+
+
+def recovery_during_publication(base, trace, algorithm, case):
+    r = Repo(base, FORI, trace, True, algorithm=algorithm)
+    if FORI == r.upstream:
+        return
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('branch topic')
+    directory = r.dot / 'reftable'
+    listing = directory / 'tables.list'
+    saved = directory / 'tables.list.prev'
+    before = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+    check(len(before) >= 3, case)
+    command = {'append': 'update-ref refs/heads/topic HEAD~', 'expire': 'reflog expire --expire=all topic',
+               'relock': 'pack-refs --all', 'compact': 'pack-refs --all'}[case]
+    gate = 'after-unlink tables.list.lock' if case == 'relock' else 'after-link ref'
+
+    def save():
+        saved.write_bytes(listing.read_bytes())
+        before[saved] = (saved.stat().st_ino, saved.read_bytes())
+
+    status = r.overlap(command, gate, 'rev-parse HEAD', pause_candidate=True, receipt=save, success=(False, True))
+    check(status == (128, 0) and not r.errors and b'check linked stack recovery' in r.gated_stderr,
+          (case, status, r.errors, r.gated_stderr))
+    check({p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()} == before, case)
+    saved.unlink()
+    r.run(command, exe=FORI).check_returncode()
+    writers.check_locks(r)
+    writers.check_listed_tables(r)
+    r.git('fsck --full --strict')
+
+
+def paired_cleanup(base, trace, automatic=False):
     r = Repo(base, FORI, trace, True)
+    if automatic and FORI == r.upstream:
+        return
     r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
     r.git('worktree add -qb topic ../linked')
+    if automatic:
+        del r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION']
+        r.git('config reftable.geometricFactor 255')
     directory = r.dot / 'worktrees/linked/reftable'
     saved = directory / 'tables.list.prev'
     old = (directory / 'tables.list').read_bytes()
+    lists = [d / 'tables.list' for d in (directory, r.dot / 'reftable')]
+    originals = {p: p.read_bytes() for p in lists}
+    members = {p: (p.stat().st_ino, p.read_bytes()) for d in lists for p in d.parent.glob('*.ref')}
     hook = r.dot / 'hooks/reference-transaction'
     hook.parent.mkdir(exist_ok=True)
     hook.write_bytes(b'#!/bin/sh\necho "$1" >>trace\ncat >/dev/null\n')
@@ -769,6 +845,11 @@ def paired_cleanup(base, trace):
         p = r.run('-C ../linked update-ref HEAD HEAD~', exe=FORI)
     check(hit.is_dir() and p.returncode == 128 and os.fsencode(saved) in p.stderr, p)
     check(b'do not repeat' in p.stderr and saved.read_bytes() == old and r.oid('topic') == r.a, p)
+    for path, before in originals.items():
+        after = path.read_bytes()
+        check(after.startswith(before) and len(after.splitlines()) == len(before.splitlines()) + 1, path)
+    for path, generation in members.items():
+        check((path.stat().st_ino, path.read_bytes()) == generation, path)
     check((base / 'linked/trace').read_bytes() == b'preparing\nprepared\n', p)
     for ref in ('HEAD', 'refs/heads/topic'):
         check(r.git(f'-C ../linked rev-parse {ref}@{{0}}') == r.a.encode(), ref)
@@ -1880,6 +1961,8 @@ def compaction_retirement(base, trace, algorithm, case):
             foreign.write_bytes(original)
             foreign.replace(listing)
             r.git('update-ref -m peer refs/heads/peer HEAD')
+        elif case in ('recovery', 'retry-recovery'):
+            (directory / 'tables.list.prev').write_bytes(original)
         elif case in ('member', 'guard'):
             path = last if case == 'member' else last.with_name(last.name + '.lock')
             stamp = path.stat()
@@ -2972,6 +3055,7 @@ if __name__ == '__main__':
         for target in ('tables.list', 'tables.list.lock', 'tables.list.prev'):
             paired_peer(root / 'paired-peer' / target, injection, target)
         paired_cleanup(root / 'paired-cleanup', injection)
+        paired_cleanup(root / 'paired-auto-cleanup', injection, automatic=True)
         linked_drafts.run(root / 'linked-drafts', injection)
         for branch_first in (False, True):
             linked_publication(root / f'linked-{branch_first}', injection, branch_first)
@@ -2980,6 +3064,10 @@ if __name__ == '__main__':
         for target in ('suffix', 'log', 'guard', 'before-publish'):
             append_peer(root / 'append-peer' / target, injection, target)
         for algo in ('sha1', 'sha256'):
+            for branch_first in (False, True):
+                paired_recovery(root / 'recovery' / algo / str(branch_first), injection, algo, branch_first)
+            for case in ('append', 'expire', 'relock', 'compact'):
+                recovery_during_publication(root / 'saved' / algo / case, injection, algo, case)
             source_veto(root / 'source-veto' / algo, injection, algo)
             for policy in ('normal', 'always', 'existing', 'packed'):
                 rewrite_retry(root / 'rewrite' / algo / policy, injection, algo, policy)
@@ -2987,6 +3075,7 @@ if __name__ == '__main__':
                            'packed', 'directory'):
                 rewrite_peer(root / 'rewrite-peer' / algo / change, injection, algo, change)
             for case in ('restore', 'between', 'retry-restore', 'automatic', 'append', 'retry-clean', 'member', 'guard',
+                         'recovery', 'retry-recovery',
                          'fifo', 'symlink', 'partial', 'retry-partial', 'empty', 'missing', 'blank', 'oversized'):
                 compaction_retirement(root / 'retire' / algo / case, injection, algo, case)
             for writer in ('merge-pending', 'merge-driver', 'commit-amend', 'pull'):

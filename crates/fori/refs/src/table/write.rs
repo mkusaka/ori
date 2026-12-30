@@ -16,6 +16,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// A failed paired restore can leave the only pre-update manifest here.
+// Even a single-stack append can compact away the members it names.
+pub(super) fn require_clear(list: &Path) -> Result<()> {
+    let path = list.with_file_name("tables.list.prev");
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("inspect saved tables.list", &path, e)),
+        Ok(_) => Err(Error::invalid(format!("check linked stack recovery at {} before updating", path.display()))),
+    }
+}
+
 #[must_use]
 pub struct TablePrepared<'a> {
     publications: Vec<Pending>,
@@ -51,6 +62,7 @@ impl Verification {
     }
 
     fn locked<H: HashKind>(list: &Lock, snapshot: &Snapshot<H>) -> Result<Self> {
+        require_clear(list.path())?;
         let mut verified = Self::default();
         verified.capture(list, snapshot)?;
         verified.check()?;
@@ -271,7 +283,7 @@ impl Installed {
         for (path, expected) in &self.tables {
             check_draft(path, expected)?;
         }
-        Ok(())
+        require_clear(&self.lock_path)
     }
 
     fn commit(&mut self, original: &[u8]) -> Result<()> {
@@ -327,7 +339,7 @@ impl TablePrepared<'_> {
         self.bases = pair::Bases::capture(&self.publications)?;
         // Never offer a displaced cached member to the prepared hook.
         if self.hook.is_some() {
-            self.verified.check()?;
+            self.check_bases()?;
             notify(&mut self.hook, Phase::Prepared, &self.lines)?;
         }
         // A caller may publish other effects as soon as prepare succeeds.
@@ -336,6 +348,11 @@ impl TablePrepared<'_> {
     }
 
     fn check_bases(&self) -> Result<()> {
+        for pending in &self.publications {
+            if let Pending::Write { list, .. } = pending {
+                require_clear(list.path())?;
+            }
+        }
         if let Some(bases) = &self.bases {
             bases.check(&self.publications)?;
         }
@@ -368,23 +385,25 @@ impl TablePrepared<'_> {
 
         // Staged list drafts have their own publication checks. Only unused locks stay unchanged.
         self.verified.locks.retain(|(path, _)| guards.iter().any(|guard| guard.path() == path));
-        let mut late = Ok(());
         match additions.as_mut_slice() {
             [] => self.verified.check()?,
             [one] => one.stack.commit_verified(&one.original, &self.verified)?,
             [first, second] => {
                 self.verified.check()?;
                 let bases = self.bases.take().ok_or_else(|| Error::invalid("missing paired list generations"))?;
-                late =
+                let discard =
                     pair::commit(first, second, *bases, self.settings)?.discard(&first.original).inspect_err(|error| {
                         eprintln!("warning: both reference stacks were published; do not repeat the update: {error}");
                     });
                 drop(first.stack.list.take());
+                // Keep both published generations intact for inspection on a failed discard.
+                discard.map_err(Error::after_ref_publication)?;
             }
             _ => return Err(Error::invalid("too many reftable stacks")),
         }
         drop(guards);
-        let mut finished = late.is_ok();
+        let mut late = Ok(());
+        let mut finished = true;
         for addition in additions {
             let outcome = (self.auto_compact)(&addition.dir, self.settings);
             finished &= outcome.finished;
