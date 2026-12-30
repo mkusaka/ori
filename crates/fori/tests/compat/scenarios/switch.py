@@ -6714,6 +6714,51 @@ def module_summary_operands(r):
         yield step('submodule--helper', 'summary', *args)
 
 
+def module_summary_helper(r):
+    registered_child(r)
+    r.setup('-C', 'sub', 'checkout', '-q', 'HEAD~')
+    before = r.setup('ls-files', '--stage')
+    for args in [('-h',), ('--help-all',), ('sub', '-h'), ('--bad',), ('--f',), ('--no-f',),
+                 ('-files',), ('-no-files',), ('--files=yes',), ('--no-s=3',), ('--s',),
+                 ('sub', '--fi', '--ca'), ('sub', '--fi', '--ca', '--no-ca', '--s=1'),
+                 ('--for', '--no-for', 'HEAD', '-n1'), ('--no-s', '--files', '--cached'),
+                 ('-n0', '--bad'), ('--s=bad', '-n1'), ('--end-of-options', '--cached'),
+                 ('--cached', '--no-cached', 'sub', '--summary-lim', '0x1'), ('-',)]:
+        yield step('submodule--helper', 'summary', *args)
+    assert r.setup('ls-files', '--stage') == before
+
+
+def module_summary_conflicts(r):
+    registered_child(r)
+    one = r.setup('-C', 'sub', 'rev-parse', 'HEAD~').strip()
+    two = r.setup('rev-parse', ':sub').strip()
+    blob = r.setup('rev-parse', 'HEAD:.gitmodules').strip()
+    r.setup('update-index', '--cacheinfo', '160000,' + one.decode() + ',sub')
+    yield step('submodule', 'summary')
+    assert r.setup('rev-parse', ':sub').strip() == one
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'third')
+    head = r.setup('-C', 'sub', 'rev-parse', 'HEAD')
+    for stages in [((1, one), (2, one), (3, two)), ((1, two), (3, one)),
+                   ((2, blob), (3, two)), ((2, head.strip()), (3, one))]:
+        rows = b'0 ' + b'0' * len(two) + b'\tsub\n'
+        for stage, oid in stages:
+            mode = b'100644' if oid == blob else b'160000'
+            rows += b'%s %s %d\tsub\n' % (mode, oid, stage)
+        r.setup('update-index', '--index-info', data=rows)
+        before = r.setup('ls-files', '--stage')
+        for args in [(), ('--cached',), ('--files',), ('--files', '-n1'), ('--cached', 'other')]:
+            yield step('submodule', 'summary', *args)
+        r.setup('config', 'submodule.sub.ignore', 'all')
+        for args in [(), ('--cached',), ('--files',)]:
+            yield step('submodule--helper', 'summary', '--for-status', *args)
+        r.setup('config', '--unset', 'submodule.sub.ignore')
+        assert r.setup('ls-files', '--stage') == before and r.setup('-C', 'sub', 'rev-parse', 'HEAD') == head
+    (r.root/'sub').rename(r.base/'offline')
+    for args in [(), ('--cached',), ('--files',)]:
+        yield step('submodule', 'summary', *args)
+    assert r.setup('ls-files', '--stage') == before
+
+
 def module_summary_unborn(r):
     module_source(r)
     r.setup('-C', '../child', 'commit', '--allow-empty', '-qm', 'initial')
@@ -8483,6 +8528,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.summary-limits': module_summary_limits,
          'submodule.summary-operands': module_summary_operands,
          'submodule.summary-unborn': module_summary_unborn,
+         'submodule.summary-helper': module_summary_helper,
+         'submodule.summary-conflicts': module_summary_conflicts,
          'submodule.summary-replacement': module_summary_replacement,
          'submodule.summary-subdirectory': module_summary_subdirectory,
          'submodule.deinit-operands': module_deinit_operands,

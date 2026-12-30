@@ -16,6 +16,7 @@ enum Change {
     Link,
     FromBlob,
     ToBlob,
+    Unmerged,
 }
 
 struct Summary {
@@ -25,65 +26,124 @@ struct Summary {
     limit: usize,
 }
 
+const USAGE: &str = "usage: git submodule summary [<options>] [<commit>] [--] [<path>]
+
+    --[no-]cached         use the commit stored in the index instead of the submodule HEAD
+    --[no-]files          compare the commit in the index with that in the submodule HEAD
+    --[no-]for-status     skip submodules with 'ignore_config' value set to 'all'
+    -n, --[no-]summary-limit <n>
+                          limit the summary size\n\n";
+
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], cached: bool, helper: bool) -> Result<ExitStatus> {
     let mut opts = Summary { for_status: false, cached, files: false, limit: usize::MAX };
-    let mut iter = args.iter();
-    let mut paths = Vec::new();
+    if helper {
+        return opts.direct(ctx, args);
+    }
+    // The script forwards only the final limit and stops at the first operand.
     let mut limit = None;
-    // The script keeps only the final limit. Direct helper calls parse every occurrence.
-    loop {
-        let arg = iter.next();
-        if (helper || arg.is_none())
-            && let Some((label, value)) = limit.take()
-        {
-            let Some(n) = super::options::integer(label, value) else { return Ok(ExitStatus::Usage) };
-            opts.limit = usize::try_from(n).unwrap_or(usize::MAX);
-        }
-        let Some(arg) = arg else { break };
+    let mut paths = args;
+    while let Some((arg, rest)) = paths.split_first() {
         match arg.as_bytes() {
             b"--cached" => opts.cached = true,
             b"--files" => opts.files = true,
             b"--for-status" => opts.for_status = true,
-            b"--no-cached" if helper => opts.cached = false,
-            b"--no-files" if helper => opts.files = false,
-            b"--no-for-status" if helper => opts.for_status = false,
-            b"--no-summary-limit" if helper => opts.limit = 0,
             b"-n" | b"--summary-limit" => {
-                let label = if helper && arg == "-n" { "switch `n'" } else { "option `summary-limit'" };
-                let Some(value) = iter.next().filter(|v| helper || !v.is_empty()) else {
-                    if !helper {
-                        return super::options::usage();
-                    }
-                    eprintln!("error: {label} requires a value");
-                    return Ok(ExitStatus::Usage);
+                let Some((value, rest)) = rest.split_first().filter(|(v, _)| !v.is_empty()) else {
+                    return super::options::usage();
                 };
-                limit = Some((label, value.as_bytes()));
+                limit = Some(("option `summary-limit'", value.as_bytes()));
+                paths = rest;
+                continue;
             }
             [b'-', b'n', value @ ..] => limit = Some(("switch `n'", value)),
             a if let Some(value) = a.strip_prefix(b"--summary-limit=") => {
                 limit = Some(("option `summary-limit'", value))
             }
-            b"--" => paths.extend(iter.by_ref().cloned()),
-            a if a.starts_with(b"-") && !helper => return super::options::usage(),
-            a if a.starts_with(b"-") => return Err(Error::unsupported("submodule summary option")),
-            _ => {
-                paths.push(arg.clone());
-                if !helper {
-                    paths.extend(iter.by_ref().cloned());
-                }
+            b"--" => {
+                paths = rest;
+                break;
             }
+            a if a.starts_with(b"-") => return super::options::usage(),
+            _ => break,
         }
+        paths = rest;
     }
-    if opts.limit == 0 {
-        return Ok(ExitStatus::Success);
+    if let Some((label, value)) = limit {
+        let Some(n) = super::options::integer(label, value) else { return Ok(ExitStatus::Usage) };
+        opts.limit = usize::try_from(n).unwrap_or(usize::MAX);
     }
-    match ctx.repo.layout.format {
-        Format::Sha1 => opts.execute::<Sha1>(ctx, &paths),
-        Format::Sha256 => opts.execute::<Sha256>(ctx, &paths),
-    }
+    opts.finish(ctx, paths)
 }
 
 impl Summary {
+    fn direct(mut self, ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+        use crate::options::{long_option, no_value, short_typo};
+        const NAMES: &[&[u8]] = &[b"cached", b"files", b"for-status", b"summary-limit"];
+        let mut paths = Vec::new();
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let (label, attached) = match arg.as_bytes() {
+                b"--" | b"--end-of-options" => {
+                    paths.extend(iter.cloned());
+                    break;
+                }
+                [b'-', b'h', ..] | b"--help" | b"--help-all" => {
+                    ctx.out.write_all(USAGE.as_bytes()).map_err(output_error)?;
+                    return Ok(ExitStatus::Success);
+                }
+                [b'-', b'n', value @ ..] => ("switch `n'", (!value.is_empty()).then_some(value)),
+                [b'-', b'-', long @ ..] => {
+                    let Some((key, on)) = long_option(long, NAMES)? else {
+                        eprint!("{USAGE}");
+                        return Ok(ExitStatus::Usage);
+                    };
+                    let value = long.splitn(2, |&b| b == b'=').nth(1);
+                    if key == b"summary-limit" && on {
+                        ("option `summary-limit'", value)
+                    } else {
+                        if value.is_some() {
+                            return no_value(key, on);
+                        }
+                        match key {
+                            b"cached" => self.cached = on,
+                            b"files" => self.files = on,
+                            b"for-status" => self.for_status = on,
+                            _ => self.limit = 0,
+                        }
+                        continue;
+                    }
+                }
+                word @ [b'-', flag, ..] => {
+                    if !short_typo(word, NAMES) {
+                        eprint!("error: unknown switch `{}'\n{USAGE}", char::from(*flag));
+                    }
+                    return Ok(ExitStatus::Usage);
+                }
+                _ => {
+                    paths.push(arg.clone());
+                    continue;
+                }
+            };
+            let Some(value) = attached.or_else(|| iter.next().map(|v| v.as_bytes())) else {
+                eprintln!("error: {label} requires a value");
+                return Ok(ExitStatus::Usage);
+            };
+            let Some(n) = super::options::integer(label, value) else { return Ok(ExitStatus::Usage) };
+            self.limit = usize::try_from(n).unwrap_or(usize::MAX);
+        }
+        self.finish(ctx, &paths)
+    }
+
+    fn finish(&self, ctx: &mut Context<'_>, paths: &[OsString]) -> Result<ExitStatus> {
+        if self.limit == 0 {
+            return Ok(ExitStatus::Success);
+        }
+        match ctx.repo.layout.format {
+            Format::Sha1 => self.execute::<Sha1>(ctx, paths),
+            Format::Sha256 => self.execute::<Sha256>(ctx, paths),
+        }
+    }
+
     fn execute<H: HashKind>(&self, ctx: &mut Context<'_>, mut paths: &[OsString]) -> Result<ExitStatus> {
         let root = ctx.root()?;
         let mut start = revision::head::<H>(&ctx.repo.layout)?.id;
@@ -109,20 +169,26 @@ impl Summary {
         let disk = fori_work::checkout::Worktree::open(root, &ctx.repo.config)?;
         for slot in base.index.slots() {
             let e = base.index.entry(slot)?;
-            if e.mode != 0o160000 {
-                // A tracked blob may have been replaced by an embedded repository.
-                if !self.cached
-                    && !e.flags.skip_worktree
-                    && disk.stat(fori_core::RepoPath::new(e.path)?)?.is_some_and(|f| f.mode & 0o170000 == 0o040000)
-                {
-                    links.insert(e.path.to_vec(), (e.id, e.id, Change::FromBlob));
-                }
+            if self.cached && e.stage != 0 {
                 continue;
             }
-            if e.stage != 0 {
-                return Err(Error::unsupported("summary with unmerged gitlink"));
+            // A tracked blob may have been replaced by an embedded repository.
+            let kind = if e.mode == 0o160000 {
+                Change::Link
+            } else if !self.cached
+                && !e.flags.skip_worktree
+                && disk.stat(fori_core::RepoPath::new(e.path)?)?.is_some_and(|f| f.mode & 0o170000 == 0o040000)
+            {
+                Change::FromBlob
+            } else {
+                continue;
+            };
+            if e.stage == 0 {
+                links.insert(e.path.to_vec(), (e.id, e.id, kind));
+            } else {
+                // diff-index stats the first stage. diff-files also compares stage two below.
+                links.entry(e.path.to_vec()).or_insert((Id::null(), e.id, Change::Unmerged));
             }
-            links.insert(e.path.to_vec(), (e.id, e.id, Change::Link));
         }
         if !self.files {
             let store = ctx.objects::<H>()?;
@@ -130,10 +196,19 @@ impl Summary {
             fori_diff::staged(&stage::Store(&store), tree, &base.index, fori_diff::Intent::Hide, |change| {
                 let old = change.before.filter(|i| i.mode == 0o160000);
                 let new = change.after.filter(|i| i.mode == 0o160000);
-                if old.is_none() && new.is_none() {
+                if change.unmerged && self.cached {
+                    // A cached conflict has a tree side but no destination mode, unlike a deletion.
+                    if let Some(old) = old {
+                        links.insert(change.path.to_vec(), (old.id, Id::null(), Change::Unmerged));
+                    }
+                    return Ok(());
+                }
+                if change.unmerged || old.is_none() && new.is_none() {
                     if let Some(link) = links.get_mut(change.path) {
                         link.0 = change.before.map_or_else(Id::null, |i| i.id);
-                        link.2 = if change.before.is_some() { Change::FromBlob } else { Change::Link };
+                        link.2 = if old.is_none() && change.before.is_some() { Change::FromBlob } else { Change::Link };
+                    } else if let Some(old) = old {
+                        links.insert(change.path.to_vec(), (old.id, old.id, Change::Link));
                     }
                     return Ok(());
                 }
@@ -153,7 +228,8 @@ impl Summary {
         }
         let mut out = Vec::new();
         let mut diagnostics = Vec::new();
-        for (path, (old, index, kind)) in links {
+        let mut cursor = base.index.cursor();
+        for (path, (mut old, index, mut kind)) in links {
             if !selection.selected(&path)? {
                 continue;
             }
@@ -161,7 +237,17 @@ impl Summary {
             let regular = file.is_some_and(|f| f.mode & 0o170000 == 0o100000);
             let dir = root.join(std::ffi::OsStr::from_bytes(&path));
             let display = rev_parse::relative(&ctx.cwd, &dir);
-            if index.is_null() || !self.cached && file.is_none() {
+            let unmerged_files = self.files && kind == Change::Unmerged;
+            if unmerged_files {
+                if let Some(ours) = cursor.get(&path, 2)? {
+                    old = ours.id;
+                    kind = if ours.mode == 0o160000 { Change::Link } else { Change::FromBlob };
+                }
+                if kind != Change::Link && !file.is_some_and(|f| f.mode & 0o170000 == 0o040000) {
+                    continue;
+                }
+            }
+            if index.is_null() && kind != Change::Unmerged || !self.cached && file.is_none() {
                 if !old.is_null() {
                     out.extend_from_slice(b"* ");
                     out.extend_from_slice(&display);
@@ -169,7 +255,7 @@ impl Summary {
                 }
                 continue;
             }
-            if regular && (kind == Change::FromBlob || old.is_null() || self.cached && kind == Change::Link) {
+            if regular && (kind == Change::FromBlob || old.is_null() || self.cached && kind != Change::ToBlob) {
                 continue;
             }
             if regular || kind == Change::ToBlob && !file.is_some_and(|f| f.mode & 0o170000 == 0o040000) {
@@ -202,11 +288,19 @@ impl Summary {
             }
             let dir = mapping::directory(root, &path)?;
             let name = modules.get(path.as_slice()).map_or(path.as_slice(), |m| m.name);
-            if self.for_status && kind == Change::Link && !old.is_null() && modules.contains_key(path.as_slice()) {
+            let mut show_unmerged = unmerged_files;
+            if self.for_status
+                && (unmerged_files || kind == Change::Unmerged || kind == Change::Link && !old.is_null())
+                && modules.contains_key(path.as_slice())
+            {
                 let name = std::str::from_utf8(name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
                 let key = format!("submodule.{name}.ignore");
                 if ctx.repo.config.get(&key).or_else(|| cfg.get(&key)) == Some(b"all") {
-                    continue;
+                    // Ignore the unmerged pair, but never suppress a stage-two type change.
+                    if kind != Change::FromBlob {
+                        continue;
+                    }
+                    show_unmerged = false;
                 }
             }
             if foreach::populated(&ctx.repo, root, &path, name)?.is_none() {
@@ -214,12 +308,19 @@ impl Summary {
             }
             let session = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::GitDir)?;
             let new = if self.cached { index } else { revision::head::<H>(&session.repo.layout)?.id.unwrap_or(index) };
-            if old == new {
-                continue;
-            }
             let mut sink = io::sink();
             let child = session.context(dir, &mut sink);
-            self.describe(&child, old, new, kind, &display, &mut out)?;
+            // diff-files emits the unmerged worktree pair before the optional ours pair.
+            if show_unmerged {
+                self.describe(&child, Id::null(), new, Change::Link, &display, &mut out)?;
+                if old.is_null() {
+                    continue;
+                }
+            }
+            // diff-index has already queued a dirty gitlink even if HEAD returned to the tree tip.
+            if old != new || !self.files && !self.cached && index != new {
+                self.describe(&child, old, new, kind, &display, &mut out)?;
+            }
         }
         io::stderr().write_all(&diagnostics).map_err(output_error)?;
         ctx.out.write_all(&out).map_err(output_error)?;
@@ -241,7 +342,7 @@ impl Summary {
         out.extend_from_slice(b"* ");
         out.extend_from_slice(path);
         let (separator, suffix): (&[u8], &[u8]) = match kind {
-            Change::Link => (b"...", b""),
+            Change::Link | Change::Unmerged => (b"...", b""),
             Change::FromBlob => (b"(blob)->", b"(submodule)"),
             Change::ToBlob => (b"(submodule)->", b"(blob)"),
         };
@@ -264,7 +365,8 @@ impl Summary {
             out.extend(hex.as_bytes().iter().take(7));
         }
         out.extend_from_slice(suffix);
-        if !missing.is_empty() && kind == Change::ToBlob {
+        let source_only = matches!(kind, Change::ToBlob | Change::Unmerged);
+        if !missing.is_empty() && source_only {
             out.extend_from_slice(b":\n\n");
             return Ok(());
         }
@@ -282,7 +384,7 @@ impl Summary {
         let mut history = ranges::history(child, &store)?;
         let options = Options { first_parent: true, ..Default::default() };
         let mut left = std::collections::HashSet::new();
-        let mut tips = vec![if kind == Change::ToBlob { old } else { new }];
+        let mut tips = vec![if source_only { old } else { new }];
         let mut bases = Vec::new();
         let mut limit = 1;
         if !old.is_null() && kind == Change::Link {
@@ -307,7 +409,7 @@ impl Summary {
                 if commit.encoding().is_some() {
                     return Err(Error::unsupported("encoded submodule summary"));
                 }
-                let marker = if kind == Change::ToBlob || left.contains(&id) { b'<' } else { b'>' };
+                let marker = if source_only || left.contains(&id) { b'<' } else { b'>' };
                 subjects.extend_from_slice(&[b' ', b' ', marker, b' ']);
                 let mut first = true;
                 for line in commit.message().split(|b| *b == b'\n').map(<[u8]>::trim_ascii_end) {
