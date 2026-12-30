@@ -1104,6 +1104,7 @@ fn fetch<H: HashKind>(
             eprintln!("warning: filtering not recognized by server, ignoring");
         }
         options.promisor(Vec::new());
+        options.protect_local = receive::Omissions::parse(filter)?.blobs_only();
     }
     let selection = if missing_sources {
         Err(Error::invalid("--refmap option is only meaningful with command-line refspec(s)"))

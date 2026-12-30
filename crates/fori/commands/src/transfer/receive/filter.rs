@@ -13,6 +13,10 @@ pub(crate) struct Omissions {
 }
 
 impl Omissions {
+    pub(crate) fn blobs_only(&self) -> bool {
+        !self.parents && !self.trees && self.depth.is_none()
+    }
+
     pub(crate) fn parse(filter: BlobFilter) -> Result<Self> {
         let mut policy = Self::default();
         let spec = filter.to_string();

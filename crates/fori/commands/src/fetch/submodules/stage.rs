@@ -137,9 +137,16 @@ pub(super) fn prepare<H: HashKind>(
         || stage_boundary
             && (sparse_rebase
                 || !matches!(opts.integrate, Integration::None | Integration::Merge | Integration::Rebase))
-        || opts.register
+        || opts.register && (opts.dry_run || stage_boundary)
     {
         return Err(Error::unsupported("recursive fetch policy"));
+    }
+    if opts.register {
+        let filter = opts.filter.ok_or_else(|| Error::invalid("missing fetch filter"))?;
+        // Recursive planning needs commits and trees before the new promisor is live.
+        if !receive::Omissions::parse(filter)?.blobs_only() {
+            return Err(Error::unsupported("recursive registration with omitted history or trees"));
+        }
     }
     let mut shallow =
         stage_boundary.then(|| transfer::shallow::Boundary::<H>::from_file(path, opts.depth.clone())).transpose()?;
@@ -530,7 +537,10 @@ impl<H: HashKind> Pending<H> {
         }
         let mut options = receive::options::<H>(ctx, self.opts.keep)?;
         options.explicit_keep(self.opts.keep);
-        if self.opts.filter.is_some() {
+        if let Some(filter) = self.opts.filter {
+            if self.opts.register {
+                receive::register(ctx, &self.name, filter, self.opts.auto_filter)?;
+            }
             options.promisor(Vec::new());
         }
         let prepared = if let Some(boundary) = &self.shallow {

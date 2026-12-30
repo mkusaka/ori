@@ -20,6 +20,7 @@ pub(crate) struct Options<'a, 'out> {
     pub(crate) filter: BlobFilter,
     pub(crate) filtered_plumbing: Option<Omissions>,
     pub(crate) from_promisor: bool,
+    pub(crate) protect_local: bool,
     pub(crate) connectivity: Option<std::cell::Cell<bool>>,
     pub(crate) borrowed: bool,
     pub(crate) refetch: bool,
@@ -135,15 +136,30 @@ pub(crate) fn blob_filter(value: &[u8]) -> Result<BlobFilter> {
 }
 
 pub(crate) fn register(ctx: &Context<'_>, name: &[u8], filter: BlobFilter, auto: bool) -> Result<()> {
-    use crate::config::set_local;
-    if !super::promisor::registered(ctx, name)? {
-        if ctx.repo.config.integer("core.repositoryformatversion", 0)? == 0 {
-            set_local(ctx, b"core.repositoryformatversion", Some(b"1"))?;
-        }
-        set_local(ctx, &[b"remote.", name, b".promisor"].concat(), Some(b"true"))?;
+    use crate::config::LocalPair::{Check, ReplaceAll};
+    let key = |suffix: &[u8]| [b"remote.".as_slice(), name, suffix].concat();
+    let default = key(b".partialclonefilter");
+    if ctx.repo.config.entries().any(|(_, k, _)| k == default) {
+        return Ok(());
     }
+    // A staged transfer can outlive a remote edit. Never bind its promises
+    // to a replacement URL or publish only part of the format upgrade.
+    let url = key(b".url");
+    let promisor = key(b".promisor");
+    let format = b"core.repositoryformatversion";
+    let registered = super::promisor::registered(ctx, name)?;
+    let upgrade = !registered && ctx.repo.config.integer("core.repositoryformatversion", 0)? == 0;
     let value = if auto { "auto".to_owned() } else { filter.to_string() };
-    super::promisor::remember_filter(ctx, name, value.as_bytes())
+    crate::config::set_local_checked(
+        ctx,
+        &[
+            Check(&url),
+            Check(b"extensions.partialclone"),
+            if upgrade { ReplaceAll(format, Some(b"1")) } else { Check(format) },
+            if registered { Check(&promisor) } else { ReplaceAll(&promisor, Some(b"true")) },
+            ReplaceAll(&default, Some(value.as_bytes())),
+        ],
+    )
 }
 
 pub(crate) fn options<'a, 'out, H: HashKind>(ctx: &'a Context<'out>, keep: bool) -> Result<Options<'a, 'out>> {
@@ -192,6 +208,7 @@ pub(crate) fn options<'a, 'out, H: HashKind>(ctx: &'a Context<'out>, keep: bool)
         filter: BlobFilter::OMIT,
         filtered_plumbing: None,
         from_promisor: false,
+        protect_local: false,
         connectivity: None,
         borrowed: false,
         refetch: false,
@@ -246,7 +263,16 @@ pub(crate) fn install_staged<H: HashKind>(
     let loose = !keep && !options.strict && options.promisor.is_none();
     options.retain_loose = loose;
     let incoming = store.receive(file, &options)?;
-    let verified = incoming.verify(&mut boundary.links(store))?;
+    let mut links = boundary.links(store);
+    let verified = if options.promisor.is_some() {
+        // Only the destination, not the scratch store, owns local dependencies.
+        let mut local = promises::LocalLinks::new(&mut links, promises::LocalMode::Plumbing(boundary.current()));
+        let verified = incoming.verify(&mut local)?;
+        local.repack(opts, store, &verified)?;
+        verified
+    } else {
+        incoming.verify(&mut links)?
+    };
     if loose {
         verified.install_loose()?;
         Ok(None)
@@ -1091,8 +1117,9 @@ fn install<'a, H: HashKind>(
         untracked = boundary.links(store);
         &mut untracked
     };
-    let verified = if options.from_promisor || options.borrowed && receive.promisor.is_some() {
-        let mode = if options.from_promisor {
+    let protect = options.from_promisor || options.protect_local;
+    let verified = if protect || options.borrowed && receive.promisor.is_some() {
+        let mode = if protect {
             promises::LocalMode::Plumbing(boundary.current())
         } else {
             promises::LocalMode::Borrowed { filtered }
@@ -1100,6 +1127,8 @@ fn install<'a, H: HashKind>(
         let mut local = promises::LocalLinks::new(links, mode);
         let result = if options.from_promisor {
             plumbing.unwrap_or_default().verify(incoming, &mut local, wants)
+        } else if options.protect_local {
+            incoming.verify_with_bases(&mut local, Some(wants), recover)
         } else {
             incoming.verify_tips(&mut local, wants)
         };

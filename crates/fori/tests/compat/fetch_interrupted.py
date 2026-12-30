@@ -186,6 +186,92 @@ def locked_submodule_head(base, cli, trace):
         print('locked submodule HEAD gate', case, result, 'peer retained', flush=True)
 
 
+def protected_registration(base, cli, table):
+    from run import Repo
+    from scenarios.transfer import register_filter, register_with_child
+    kind = 'sha256-reftable' if table else 'sha1-files'
+    client = ('-C', '../client', '--no-lazy-fetch')
+    # Locally generated protection packs can use different compression. Check
+    # each pack's membership and read every object back after pruning loose copies.
+    for mode in ('child', 'direct', 'staged'):
+        results = []
+        for label, exe in (('git', overlap.GIT), ('candidate', cli)):
+            r = Repo(base/mode/label, overlap.GIT, kind)
+            steps = register_with_child(r) if mode == 'child' else register_filter(r, 'refetch', staged=mode == 'staged')
+            args, data = next(steps)
+            code, out, err = r.call(exe, args, data)
+            assert code == 0 and next(steps, None) is None, (args, code, err)
+            dot = r.base/'client/.git'
+            r.setup(*client, 'prune-packed')
+            groups = []
+            for idx in (dot/'objects/pack').glob('*.idx'):
+                r.setup(*client, 'verify-pack', str(idx))
+                members = [row.split()[1].decode() for row in r.setup(*client, 'show-index', data=idx.read_bytes()).splitlines()]
+                groups.append((idx.with_suffix('.promisor').read_bytes(),
+                               [(oid, r.setup(*client, 'cat-file', '-p', oid)) for oid in members]))
+            assert len(groups) == 2
+            r.setup(*client, 'fsck', '--full', '--strict')
+            results.append(r.normalize((out, err, sorted(groups), (dot/'config').read_bytes(),
+                                        (dot/'FETCH_HEAD').read_bytes(), r.setup(*client, 'for-each-ref'),
+                                        r.setup(*client, 'reflog', 'show', '--all', '--format=%H %gs'))))
+        assert results[0] == results[1], (kind, mode, [i for i, pair in enumerate(zip(*results)) if pair[0] != pair[1]])
+        print(kind, mode, 'registered fetch protection packs PASS', flush=True)
+
+
+def competing_registration(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.env.update(GIT_DEFAULT_HASH=algo, GIT_DEFAULT_REF_FORMAT='reftable' if table else 'files')
+    r.git('config uploadpack.allowFilter true')
+    peer = base/'update'
+    target = r.git('rev-parse HEAD')
+    for staged in (False, True):
+        name = 'staged' if staged else 'direct'
+        client = ['-C', '../'+name]
+        dot = base/name/'.git'
+        r.git(['init', '-qb', 'local', client[1]])
+        r.git([*client, 'remote', 'add', 'origin', '../repo'])
+        if staged:
+            (dot/'modules').mkdir()
+        opts = [*client, 'fetch', '--no-auto-maintenance', '--filter=blob:none',
+                '--recurse-submodules' if staged else '--no-recurse-submodules']
+        args = [*opts, '--upload-pack=../update', 'origin', 'main']
+        receipt = dot/'FETCH_HEAD'
+        config = dot/'config'
+        original = config.read_bytes()
+        receipt.write_bytes(b'prior\n')
+        for edit in ('remote.origin.url ../replacement', 'remote.origin.promisor false',
+                     'remote.origin.partialclonefilter blob:limit=77', 'extensions.partialclone other'):
+            peer.write_text('#!/bin/sh\nset -e\ngit config '+edit+'\ncp .git/config ../accepted\n'
+                            'exec git upload-pack "$@"\n')
+            peer.chmod(0o755)
+            result = r.run(args, exe=cli)
+            assert result.returncode == 128 and b'config changed before updating' in result.stderr, result
+            assert config.read_bytes() == (base/'accepted').read_bytes()
+            assert not list(dot.rglob('*.lock')) and not list((dot/'objects/pack').iterdir())
+            config.write_bytes(original)
+            assert not r.git([*client, 'for-each-ref']) and receipt.read_bytes() == b'prior\n'
+            assert r.run([*client, 'cat-file', '-e', target.decode()]).returncode != 0
+        lock = dot/'config.lock'
+        lock.write_bytes(b'peer\n')
+        inode = lock.stat().st_ino
+        result = r.run([*client, '-c', 'core.configLockTimeout=0', *opts[2:], 'origin', 'main'], exe=cli)
+        assert result.returncode and lock.stat().st_ino == inode and lock.read_bytes() == b'peer\n', result
+        assert config.read_bytes() == original and not list((dot/'objects/pack').iterdir())
+        assert not r.git([*client, 'for-each-ref']) and receipt.read_bytes() == b'prior\n'
+        lock.unlink()
+        peer.write_text('#!/bin/sh\nset -e\ngit config unrelated.key preserved\nexec git upload-pack "$@"\n')
+        retry = r.run(args, exe=cli)
+        assert retry.returncode == 0 and r.git([*client, 'rev-parse', 'origin/main']) == target, retry
+        assert r.git([*client, 'config', 'unrelated.key']) == b'preserved'
+        assert r.git([*client, 'config', '--get-all', 'remote.origin.promisor']) == b'true'
+        assert r.git([*client, 'config', '--get-all', 'remote.origin.partialclonefilter']) == b'blob:none'
+        assert receipt.read_bytes().startswith(target+b'\t\t') and len(list(dot.rglob('*.promisor'))) == 1
+        assert not list(dot.rglob('*.lock')) and not list(dot.rglob('*.keep'))
+        r.git([*client, '--no-lazy-fetch', 'fsck', '--full', '--strict'])
+        print(algo, name, 'promisor registration preserved peer edits and lock; retry PASS', flush=True)
+
+
 def competing_upstream(base, cli, trace, table):
     r = overlap.Repo(base, cli, trace, table)
     r.git('branch side')
@@ -1258,6 +1344,8 @@ def check(base, cli):
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted-head'+str(table)), cli, trace, table, head=True)
+        protected_registration(base/('protect-register'+str(table)), cli, table)
+        competing_registration(base/('register'+str(table)), cli, trace, table)
         competing_upstream(base/('upstream'+str(table)), cli, trace, table)
         redirected_upstream(base/('redirect'+str(table)), cli, trace, table)
         protected_prune(base/('protected'+str(table)), cli, trace, table)

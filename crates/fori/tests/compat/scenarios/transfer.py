@@ -1265,6 +1265,108 @@ exec git upload-pack "$@"
     assert not (dot/'config.lock').exists() and (dot/'FETCH_HEAD').read_bytes() == receipt
 
 
+def register_with_child(r):
+    parent, child = recursive_options_repo(r)
+    r.setup(*child, 'config', 'reftable.geometricFactor', '255')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.write('sub/file', b'child')
+    r.setup('-C', 'sub', 'add', 'file')
+    r.setup('-C', 'sub', 'commit', '-qm', 'next')
+    r.write('new', b'parent')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'update')
+    old = set(r.setup(*parent, 'rev-list', '--objects', '--no-object-names', 'HEAD').splitlines())
+    incoming = set(r.setup('rev-parse', 'HEAD', 'HEAD:').splitlines())
+    yield step(*parent, 'fetch', '--filter=blob:none', '--recurse-submodules=on-demand', 'origin', 'main')
+    for client, source in ((parent, ()), (child, ('-C', 'sub'))):
+        assert r.setup(*client, 'rev-parse', 'origin/main') == r.setup(*source, 'rev-parse', 'HEAD')
+        r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+    assert r.setup(*parent, 'config', 'remote.origin.partialclonefilter') == b'blob:none\n'
+    assert r.call(r.git, [*child, 'config', 'remote.origin.promisor'])[0] == 1
+    r.setup(*child, '--no-lazy-fetch', 'cat-file', '-e', 'origin/main:file')
+    assert r.call(r.git, [*parent, '--no-lazy-fetch', 'cat-file', '-e', 'origin/main:new'])[0] != 0
+    dot = r.base/'client/.git'
+    groups = []
+    for marker in (dot/'objects/pack').glob('*.promisor'):
+        idx = marker.with_suffix('.idx')
+        r.setup(*parent, 'verify-pack', str(idx))
+        groups.append({line.split()[1] for line in r.setup(*parent, 'show-index', data=idx.read_bytes()).splitlines()})
+    assert sorted(groups, key=len) == [incoming, old]
+    assert not list(dot.rglob('*.keep')) and not list(dot.rglob('*.lock'))
+
+
+def register_filter(r, mode, *, staged=True):
+    clone_source(r)
+    r.setup('config', 'uploadpack.allowFilter', 'false' if mode == 'ignored' else 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    r.write('dir/large', b'x'*2048)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'large')
+    r.setup('tag', '-am', 'recent', 'recent')
+    client = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    dot = r.base/'client/.git'
+    if staged:
+        (dot/'modules').mkdir()
+    name = 'peer.a' if mode == 'dotted' else 'origin'
+    r.setup(*client, 'remote', 'add', name, '../repo')
+    if mode == 'literal':
+        name = '../repo'
+    key = 'remote.'+name+'.'
+    if mode in ('existing', 'disabled'):
+        r.setup(*client, 'config', key+'promisor', 'yes' if mode == 'existing' else 'false')
+    if mode in ('noop', 'refetch'):
+        r.setup(*client, 'fetch', '-q', name)
+    if mode == 'legacy':
+        r.setup(*client, 'config', 'protocol.version', '0')
+    before = r.setup(*client, 'config', 'core.repositoryformatversion')
+    args = ['--recurse-submodules=on-demand' if staged else '--no-recurse-submodules']
+    if mode in ('atomic', 'refetch'):
+        args.append('--'+mode)
+    specs = ['blob:limit=1k'] if mode == 'limit' else ['blob:none']
+    if mode == 'combine':
+        specs.append('blob:limit=1k')
+    args.extend('--filter='+spec for spec in specs)
+    command = [*client, 'fetch', '--no-auto-maintenance', *args, name]
+    packets = yield from fetch_packets(r, *command, *([] if mode == 'tag' else ['main']))
+    expected = {'limit': b'blob:limit=1024', 'combine': b'combine:blob:none+blob:limit=1k'}.get(mode, b'blob:none')
+    assert r.setup(*client, 'config', '--get-all', key+'partialclonefilter') == expected+b'\n'
+    assert r.setup(*client, 'config', '--get-all', key+'promisor') == (b'yes\n' if mode == 'existing' else b'true\n')
+    assert r.setup(*client, 'config', 'core.repositoryformatversion') == (before if mode == 'existing' else b'1\n')
+    tip, small, large = r.setup('rev-parse', 'HEAD', 'HEAD:a', 'HEAD:dir/large').splitlines()
+    assert (dot/'FETCH_HEAD').read_bytes().startswith(tip+b'\t')
+    if mode != 'literal':
+        assert r.setup(*client, 'rev-parse', name+'/main').strip() == tip
+    if mode == 'tag':
+        assert r.setup(*client, 'rev-parse', 'recent') == r.setup('rev-parse', 'recent')
+    inventory = set(r.setup(*client, '--no-lazy-fetch', 'cat-file', '--batch-all-objects',
+                            '--batch-check=%(objectname)').splitlines())
+    full = mode in ('ignored', 'noop', 'refetch')
+    assert tip in inventory and (large in inventory) == full and (small in inventory) == (full or mode == 'limit')
+    markers = list(dot.rglob('*.promisor'))
+    assert len(markers) == (0 if mode == 'noop' else 2 if mode == 'refetch' else 1)
+    for marker in markers:
+        assert marker.read_bytes() == b''
+        r.setup(*client, 'verify-pack', str(marker.with_suffix('.idx')))
+    if mode not in ('noop', 'ignored'):
+        assert b'> filter '+expected in packets
+    assert not list(dot.rglob('*.lock')) and not list(dot.rglob('*.keep'))
+    r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+    if mode == 'first':
+        config = (dot/'config').read_bytes()
+        r.write('next', b'next\n')
+        r.setup('add', 'next')
+        r.setup('commit', '-qm', 'next')
+        packets = yield from fetch_packets(r, *client, 'fetch', args[0], name, 'main')
+        assert b'> filter blob:none' in packets and (dot/'config').read_bytes() == config
+        missing = r.setup('rev-parse', 'HEAD:next').strip().decode()
+        assert r.call(r.git, [*client, '--no-lazy-fetch', 'cat-file', '-e', missing])[0] != 0
+        receipt = (dot/'FETCH_HEAD').read_bytes()
+        yield step(*client, 'cat-file', '-p', missing)
+        r.setup(*client, '--no-lazy-fetch', 'cat-file', '-e', missing)
+        assert (dot/'config').read_bytes() == config and (dot/'FETCH_HEAD').read_bytes() == receipt
+
+
 def existing_promisor(r):
     client, _, dot = promisor_without_default(r)
     key = 'remote.origin.partialclonefilter'
@@ -11709,6 +11811,19 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'clone.select-v1': lambda r: clone_selection(r, '--single-branch', '--no-tags', version='1'),
          'clone.inferred': clone_detached_source, 'clone.shared': clone_shared, 'clone.attributes': clone_attributes, 'clone.blob-limit': blob_limit,
          'fetch.filter-promisor': filter_promisor,
+         'fetch.register-first': lambda r: register_filter(r, 'first'),
+         'fetch.register-limit': lambda r: register_filter(r, 'limit'),
+         'fetch.register-combine': lambda r: register_filter(r, 'combine'),
+         'fetch.register-noop': lambda r: register_filter(r, 'noop'),
+         'fetch.register-existing': lambda r: register_filter(r, 'existing'),
+         'fetch.register-disabled': lambda r: register_filter(r, 'disabled'),
+         'fetch.register-dotted': lambda r: register_filter(r, 'dotted'),
+         'fetch.register-literal': lambda r: register_filter(r, 'literal'),
+         'fetch.register-atomic': lambda r: register_filter(r, 'atomic'),
+         'fetch.register-legacy': lambda r: register_filter(r, 'legacy'),
+         'fetch.register-ignored': lambda r: register_filter(r, 'ignored'),
+         'fetch.register-tag': lambda r: register_filter(r, 'tag'),
+         'fetch.register-direct': lambda r: register_filter(r, 'first', staged=False),
          'fetch.lazy-default': lazy_default,
          'fetch.lazy-filter-race': lazy_filter_race,
          'fetch.lazy-filter-lock': lazy_filter_lock,
