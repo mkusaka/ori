@@ -104,9 +104,18 @@ pub(crate) fn find<'a, 'cfg>(records: &'a [Tracking<'cfg>], branch: &[u8]) -> Op
 }
 
 pub(crate) fn read(config: &Config) -> Result<Vec<Tracking<'_>>> {
+    read_matching(config, None)
+}
+
+fn read_matching<'a>(config: &'a Config, only: Option<&[u8]>) -> Result<Vec<Tracking<'a>>> {
     let mut branches = BTreeMap::new();
     for (source, full, value) in config.entries() {
         let Some(key) = full.strip_prefix(b"branch.") else { continue };
+        if let Some(name) = only
+            && !key.strip_prefix(name).is_some_and(|suffix| matches!(suffix, b".remote" | b".merge"))
+        {
+            continue;
+        }
         let required = || {
             value.ok_or_else(|| {
                 let key = String::from_utf8_lossy(full);
@@ -307,7 +316,23 @@ impl Tracking<'_> {
 }
 
 pub(crate) fn read_with<'a, H: HashKind>(config: &'a Config, store: &dyn RefStore<H>) -> Result<Vec<Tracking<'a>>> {
-    let mut records = read(config)?;
+    resolve_local(config, store, read(config)?)
+}
+
+// A single branch query must not follow unrelated local shorthand chains.
+pub(crate) fn read_for<'a, H: HashKind>(
+    config: &'a Config,
+    store: &dyn RefStore<H>,
+    branch: &[u8],
+) -> Result<Vec<Tracking<'a>>> {
+    resolve_local(config, store, read_matching(config, Some(branch))?)
+}
+
+fn resolve_local<'a, H: HashKind>(
+    config: &'a Config,
+    store: &dyn RefStore<H>,
+    mut records: Vec<Tracking<'a>>,
+) -> Result<Vec<Tracking<'a>>> {
     for record in &mut records {
         if record.shorthand() {
             record.target = local_target(config, store, record.merge)?;

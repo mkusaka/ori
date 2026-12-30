@@ -2382,6 +2382,7 @@ def deletion_config(base, trace, table, algorithm):
         ('direct-head', direct, 'symbolic-ref HEAD refs/heads/survivor'),
         ('direct-shadow', direct, 'tag topic'),
         ('direct-order', 'branch -d absent @{p} twin', 'update-ref refs/heads/absent HEAD'),
+        ('mark-namespace', 'branch -D topic twin main@{u}@{u}', 'config branch.main.remote team'),
         ('direct-url', direct, 'config --unset url.../team.insteadOf'),
         ('direct-legacy', direct, 'config --file .git/remotes/team remote.team.url ../other'),
         ('dependent', bulk, 'config branch.survivor.merge refs/heads/topic'),
@@ -2413,6 +2414,11 @@ def deletion_config(base, trace, table, algorithm):
             else:
                 r.git('config extensions.worktreeConfig true')
                 r.git('config --worktree branch.topic.merge refs/heads/main')
+        if case == 'mark-namespace':
+            # A local first mark consumes the suffix. A remote one exposes the fatal second mark.
+            r.git('config branch.main.remote .')
+            r.git('config branch.main.merge refs/heads/survivor')
+            r.git('config remote.team.fetch refs/heads/*:refs/remotes/team/*')
         if case == 'direct-legacy':
             (r.dot / 'remotes').mkdir(exist_ok=True)
         if case == 'direct-order':

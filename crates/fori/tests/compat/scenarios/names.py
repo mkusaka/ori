@@ -389,6 +389,109 @@ def held_locks(r):
     yield step('show-ref')
 
 
+def check_branch_marks(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('checkout', '-qb', 'child', '--track', 'topic')
+    r.setup('checkout', '-q', 'main')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'refs/heads/topic')
+    for name in ('@{u}', 'HEAD@{UPSTREAM}', 'child@{U}-new', '@{-+1}', '@{- 1}-extra',
+                 '@{-01}@{u}', '@{-1}@{upstream}-copy', '@{-2}@{u}', '@{-99}@{u}',
+                 '@{-1}x@{u}', '@{-0}@{u}', '@{-1 }', '@@{u}', 'missing@{upstream}',
+                 'topic@{u}', '@{u}..', '@{u}@{p}', ':child@{u}', '@', 'HEAD'):
+        yield step('check-ref-format', '--branch', name)
+    yield step('tag', 'topic')
+    yield step('check-ref-format', '--branch', '@{u}')
+    yield step('check-ref-format', '--branch', '@{-1}@{u}-copy')
+    yield step('checkout', '-q', '--detach', 'main')
+    yield step('check-ref-format', '--branch', '@{u}')
+    yield step('check-ref-format', '--branch', 'main@{u}')
+    yield step('checkout', '-q', 'main')
+    yield step('check-ref-format', '--branch', '@{-1}')
+
+
+def check_branch_push(r):
+    seed(r)
+    r.setup('branch', 'local')
+    r.setup('config', 'branch.main.remote', 'team')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    r.setup('config', 'remote.team.fetch', 'refs/heads/main:refs/heads/local')
+    r.setup('config', 'push.default', 'nothing')
+    for policy in ('nothing', 'upstream', 'tracking', 'current', 'matching', 'simple', 'bad'):
+        yield step('-c', 'push.default=' + policy, 'check-ref-format', '--branch', 'HEAD@{push}')
+    for spec in ('@{P}-new', 'main@{PUSH}', 'local@{p}', 'missing@{p}'):
+        yield step('check-ref-format', '--branch', spec)
+    yield step('config', 'branch.main.merge', 'refs/heads/other')
+    yield step('check-ref-format', '--branch', '@{p}')
+    yield step('config', '--add', 'remote.team.fetch', 'refs/heads/other:refs/heads/second')
+    yield step('check-ref-format', '--branch', '@{p}')
+    yield step('-c', 'remote.team.mirror=true', 'check-ref-format', '--branch', '@{p}')
+    yield step('config', 'remote.team.push', 'refs/heads/main:refs/heads/other')
+    yield step('check-ref-format', '--branch', '@{push}-suffix')
+    yield step('check-ref-format', '--branch', 'local@{push}')
+    yield step('show-ref')
+
+
+def check_branch_config(r):
+    seed(r)
+    r.setup('branch', '--track', 'child', 'main')
+    for cfg in ('remote.bad.push=bad..name', 'branch.other.remote', 'remote.bad.tagOpt',
+                'branch.autoSetupMerge=bogus'):
+        for name in ('ordinary', '@{-99}@{u}', 'bad@{x}', 'child@{u}', 'child@{push}'):
+            yield step('-c', cfg, 'check-ref-format', '--branch', name)
+    yield step('check-ref-format', '--branch', os.fsdecode(b'raw-\xff'))
+    yield step('check-ref-format', '--branch', os.fsdecode(b'bad-\xff..'))
+
+
+def check_branch_scope(r):
+    seed(r)
+    r.setup('branch', '--track', 'child.with.dots', 'main')
+    r.setup('config', 'branch.child.remote', '.')
+    r.setup('config', 'branch.child.merge', 'unrelated')
+    r.setup('symbolic-ref', 'refs/heads/unrelated', 'refs/heads/unrelated')
+    yield step('check-ref-format', '--branch', 'child.with.dots@{u}')
+    yield step('check-ref-format', '--branch', 'child.with.dots@{p}')
+    yield step('check-ref-format', '--branch', '@{u}')
+    yield step('check-ref-format', '--branch', 'missing@{u}')
+    r.setup('update-ref', '--no-deref', '-d', 'refs/heads/unrelated')
+    yield step('show-ref')
+
+
+def check_ref_usage(r):
+    seed(r)
+    for args in ((), ('--branch',), ('--branch', 'a', 'b'), ('-x',), ('--print',), ('--', 'refs/a'),
+                 ('--normalize', '--branch', 'a'), ('--allow-onelevel', '-a'), ('--no-normalize', 'refs/a'),
+                 ('--normalize', 'refs/a', 'refs/b'), ('--refspec-pattern', '--', 'refs/*'),
+                 ('--branch', '-h'), ('--branch', '--help-all'), ('--print', '///refs///heads/main'),
+                 ('--allow-onelevel', '--no-allow-onelevel', 'single'), ('--normalize', '///'),
+                 ('--normalize', '--refspec-pattern', '///refs//heads/*'), ('--branch', 'refs/heads/main')):
+        yield step('check-ref-format', *args)
+
+
+def rejected_branch_marks(r):
+    seed(r)
+    r.setup('remote', 'add', 'team', '../team')
+    r.setup('update-ref', 'refs/remotes/team/main', 'HEAD')
+    r.setup('config', 'branch.main.remote', 'team')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    r.setup('branch', '--track', 'local', 'main')
+    r.setup('branch', 'keep')
+    r.setup('config', 'branch.keep.description', 'keep')
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    for name in ('@{u}@{u}', '@{p}@{u}', 'main@{u}@{push}', '@{push}-x@{upstream}'):
+        yield step('check-ref-format', '--branch', name)
+        yield step('branch', '-D', 'keep', name)
+    yield step('branch', '-rd', 'team/main', 'local@{u}@{u}')
+    yield step('show-ref', '--verify', 'refs/heads/keep', 'refs/remotes/team/main')
+    yield step('config', '--get', 'branch.keep.description')
+    yield step('reflog', 'show', 'keep')
+    yield step('check-ref-format', '--branch', '@{u}')
+    yield step('check-ref-format', '--branch', '@{push}')
+    yield step('branch', '-D', 'keep', 'local@{u}@{u}')
+
+
 def validation(r):
     seed(r)
     yield step('branch', '--man', '--help')
@@ -3637,6 +3740,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.merged-config-guards': merged_config_guards,
          'names.merged-order': merged_order,
          'names.merged-stack': merged_stack,
+         'names.check-branch-marks': check_branch_marks, 'names.check-branch-push': check_branch_push,
+         'names.check-branch-config': check_branch_config, 'names.check-ref-usage': check_ref_usage,
+         'names.rejected-branch-marks': rejected_branch_marks, 'names.check-branch-scope': check_branch_scope,
          'names.config-selection': config_selection, 'names.config-inputs': config_inputs, 'names.config': configuration, 'names.config-file': config_file, 'names.tags': tags, 'names.validation': validation, 'names.listing': listing, 'names.branches': branches,
          'names.ref-colours': ref_colours,
          'names.base-sort': base_sort,

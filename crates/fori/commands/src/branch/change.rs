@@ -63,11 +63,11 @@ pub(super) struct Options<'a> {
 
 impl Options<'_> {
     fn push_operands(&self) -> bool {
-        self.names.iter().any(|name| super::push_mark(super::branch_operand(name)).is_some())
+        self.names.iter().any(|name| super::branch_marks(name).any(|(_, push, _)| push))
     }
 
     fn upstream_operands(&self) -> bool {
-        self.names.iter().any(|name| upstream_mark(super::branch_operand(name)).is_some())
+        self.names.iter().any(|name| super::branch_marks(name).any(|(_, push, _)| !push))
     }
 
     pub(super) fn actions(&self) -> usize {
@@ -94,15 +94,8 @@ pub(super) fn upstream_mark(input: &[u8]) -> Option<&[u8]> {
 pub(super) fn upstream_target<'a, H: HashKind>(
     records: &'a [upstream::Tracking<'_>],
     store: &dyn RefStore<H>,
-    branch: &[u8],
+    short: &[u8],
 ) -> Result<&'a [u8]> {
-    let head;
-    let short = if matches!(branch, b"" | b"HEAD") {
-        head = store.resolve(RefName::new(b"HEAD")?)?;
-        head.name.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("HEAD does not point to a branch"))?
-    } else {
-        branch
-    };
     let Some(record) = upstream::find(records, short) else {
         let full = [b"refs/heads/".as_slice(), short].concat();
         let name = String::from_utf8_lossy(short);
@@ -133,14 +126,13 @@ fn selected_name<H: HashKind>(store: &dyn RefStore<H>, target: &[u8], prefix: &[
 }
 
 fn local_name<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, input: &[u8]) -> Result<Vec<u8>> {
-    if let Some(branch) = upstream_mark(input)
-        && let Some(full) = selected_name(
-            store,
-            upstream_target(&upstream::read_with(&ctx.repo.config, store)?, store, branch)?,
-            b"refs/heads/",
-        )?
-    {
-        return Ok(full);
+    if let Some(branch) = upstream_mark(input) {
+        let records = upstream::read_with(&ctx.repo.config, store)?;
+        let short = super::mark_branch(store, branch)?;
+        let target = upstream_target(&records, store, &short)?;
+        if let Some(full) = selected_name(store, target, b"refs/heads/")? {
+            return Ok(full);
+        }
     }
     branch_name(ctx, input)
 }
@@ -273,10 +265,48 @@ enum Selection<'a> {
 // an unavailable prior checkout is a miss, not a fatal creation error.
 fn deletion_name<'a, H: HashKind>(
     records: &[upstream::Tracking<'a>],
-    mappings: Option<&mut crate::for_each_ref::Selectors<'a>>,
+    mut mappings: Option<&mut crate::for_each_ref::Selectors<'a>>,
     store: &dyn RefStore<H>,
     input: &[u8],
     prefix: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    copy_name(store, input, prefix, |branch, push| {
+        let short = super::mark_branch(store, branch)?;
+        let target = match mappings.as_deref_mut() {
+            Some(pass) => super::mark_target(pass, records, store, &short, push)?,
+            None if !push => upstream_target(records, store, &short)?,
+            None => return Err(Error::invalid("missing push selector state")),
+        };
+        selected_name(store, target, prefix)
+    })
+}
+
+pub(crate) fn check_name<H: HashKind>(ctx: &Context<'_>, input: &[u8]) -> Result<Option<Vec<u8>>> {
+    let store = revision::refs::<H>(&ctx.repo.layout)?;
+    let prefix = b"refs/heads/".as_slice();
+    let mut settings = None;
+    copy_name(&*store, input, prefix, |branch, push| {
+        let pass = match &mut settings {
+            Some(pass) => pass,
+            None => settings.insert(crate::for_each_ref::Selectors::for_validation(&ctx.repo)?),
+        };
+        let short = super::mark_branch(&*store, branch)?;
+        let records = upstream::read_for(&ctx.repo.config, &*store, &short)?;
+        let target = super::mark_target(pass, &records, &*store, &short, push)?;
+        if !target.starts_with(prefix) {
+            return Ok(None);
+        }
+        Ok(Some([prefix, upstream::short_name(&*store, target)?].concat()))
+    })
+}
+
+// Like copy_branchname, expand a previous checkout before looking for a mark.
+// Defer remote configuration until the mark is actually interpreted.
+fn copy_name<H: HashKind>(
+    store: &dyn RefStore<H>,
+    input: &[u8],
+    prefix: &[u8],
+    mut resolve: impl FnMut(&[u8], bool) -> Result<Option<Vec<u8>>>,
 ) -> Result<Option<Vec<u8>>> {
     let expanded;
     let name = if prefix == b"refs/heads/"
@@ -290,22 +320,15 @@ fn deletion_name<'a, H: HashKind>(
     } else {
         input
     };
-    let operand = super::branch_operand(name);
-    if operand.contains(&b':') {
-        return Ok(None);
+    let mut rejected = false;
+    for (branch, push, suffix) in super::branch_marks(name) {
+        if let Some(mut full) = resolve(branch, push)? {
+            full.extend_from_slice(suffix);
+            return Ok(Some(full));
+        }
+        rejected = true;
     }
-    let push = super::push_mark(operand);
-    if let Some(branch) = push.or_else(|| upstream_mark(operand)) {
-        let target = match mappings {
-            Some(pass) => super::mark_target(pass, records, store, branch, push.is_some())?,
-            None if push.is_none() => upstream_target(records, store, branch)?,
-            None => return Err(Error::invalid("missing push selector state")),
-        };
-        let Some(mut full) = selected_name(store, target, prefix)? else { return Ok(None) };
-        full.extend_from_slice(&name[operand.len()..]);
-        return Ok(Some(full));
-    }
-    Ok(Some([prefix, name].concat()))
+    Ok((!rejected && !name.contains(&b':')).then(|| [prefix, name].concat()))
 }
 
 fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Options<'_>) -> Result<ExitStatus> {

@@ -28,6 +28,13 @@ impl<'a> Selectors<'a> {
         self.destinations.clear();
     }
 
+    // check-ref-format initializes remote configuration, not git_default_config.
+    pub(crate) fn for_validation(repo: &'a fori_repo::Repository) -> Result<Self> {
+        let mut pass = Self::read(repo)?;
+        pass.mappings.policy = b"simple";
+        Ok(pass)
+    }
+
     pub(crate) fn register(&mut self, remote: &'a [u8]) {
         self.mappings.register(remote);
     }
@@ -56,6 +63,7 @@ struct Remote<'a> {
 
 pub(crate) struct Push<'a> {
     config: &'a Config,
+    policy: &'a [u8],
     branches: BTreeMap<&'a [u8], Branch<'a>>,
     remotes: BTreeMap<&'a [u8], Remote<'a>>,
     aliases: BTreeMap<&'a [u8], Option<&'a [u8]>>,
@@ -111,7 +119,8 @@ impl<'a> Push<'a> {
             Some((&name, _)) if remotes.len() == 1 => Some(name),
             _ => Some(b"origin".as_slice()),
         };
-        Ok(Self { config, branches, remotes, aliases: BTreeMap::new(), implicit })
+        let policy = config.get("push.default").unwrap_or(b"simple");
+        Ok(Self { config, policy, branches, remotes, aliases: BTreeMap::new(), implicit })
     }
 
     // Bulk deletion tests the fetch remote's mappings, not the user's default push policy.
@@ -193,7 +202,7 @@ impl<'a> Push<'a> {
             dst.as_slice()
         } else {
             if !remote.is_some_and(|r| r.mirror) {
-                match self.config.get("push.default").unwrap_or(b"simple") {
+                match self.policy {
                     b"nothing" if field.is_none() => {
                         return Err(Error::invalid("push has no destination (push.default is 'nothing')"));
                     }

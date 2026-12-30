@@ -349,24 +349,41 @@ pub(crate) fn branch_name(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
     } else {
         None
     };
-    validate_branch(input, expanded.as_deref().unwrap_or(input))
-}
-
-fn validate_branch(input: &[u8], name: &[u8]) -> Result<Vec<u8>> {
-    let full = [b"refs/heads/".as_slice(), name].concat();
-    if input.starts_with(b"-") || name == b"HEAD" || RefName::new(&full).is_err() {
+    let full = [b"refs/heads/".as_slice(), expanded.as_deref().unwrap_or(input)].concat();
+    if !valid_branch(input, &full) {
         return Err(Error::invalid(format!("'{}' is not a valid branch name", String::from_utf8_lossy(input))));
     }
     Ok(full)
+}
+
+fn valid_branch(input: &[u8], full: &[u8]) -> bool {
+    !input.starts_with(b"-") && full != b"refs/heads/HEAD" && RefName::new(full).is_ok()
+}
+
+fn print_branch(out: &mut dyn std::io::Write, input: &[u8], full: &[u8]) -> Result<ExitStatus> {
+    let Some(short) = full.strip_prefix(b"refs/heads/").filter(|_| valid_branch(input, full)) else {
+        let message = [b"fatal: '".as_slice(), input, b"' is not a valid branch name\n"].concat();
+        std::io::Write::write_all(&mut std::io::stderr().lock(), &message).map_err(crate::output_error)?;
+        return Ok(ExitStatus::Fatal);
+    };
+    out.write_all(short).and_then(|()| out.write_all(b"\n")).map_err(crate::output_error)?;
+    Ok(ExitStatus::Success)
 }
 
 pub(crate) fn check(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if let [flag, value] = args
         && flag == "--branch"
     {
-        let full = branch_name(ctx, value.as_bytes())?;
-        ctx.line(full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch"))?)?;
-        return Ok(ExitStatus::Success);
+        let input = value.as_bytes();
+        let full = if input.windows(2).any(|s| s == b"@{") {
+            match ctx.repo.layout.format {
+                Format::Sha1 => crate::branch::change::check_name::<Sha1>(ctx, input)?,
+                Format::Sha256 => crate::branch::change::check_name::<Sha256>(ctx, input)?,
+            }
+        } else {
+            Some([b"refs/heads/".as_slice(), input].concat())
+        };
+        return print_branch(ctx.out, input, full.as_deref().unwrap_or_default());
     }
     check_format(ctx.out, args)
 }
@@ -375,17 +392,17 @@ pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> 
     if let [flag, value] = args
         && flag == "--branch"
     {
-        validate_branch(value.as_bytes(), value.as_bytes())?;
-        ctx.out.write_all(value.as_bytes()).and_then(|()| ctx.out.write_all(b"\n")).map_err(crate::output_error)?;
-        return Ok(ExitStatus::Success);
+        let input = value.as_bytes();
+        return print_branch(ctx.out, input, &[b"refs/heads/".as_slice(), input].concat());
     }
     check_format(ctx.out, args)
 }
 
 fn check_format(out: &mut dyn std::io::Write, args: &[OsString]) -> Result<ExitStatus> {
-    let Some((value, options)) = args.split_last() else { return Ok(ExitStatus::Usage) };
+    let usage = || crate::help::usage_error(b"check-ref-format");
+    let Some((value, options)) = args.split_last() else { return usage() };
     if value.as_bytes().starts_with(b"-") {
-        return Ok(ExitStatus::Usage);
+        return usage();
     }
     let (mut normalize, mut single, mut pattern) = (false, false, false);
     for option in options {
@@ -394,7 +411,7 @@ fn check_format(out: &mut dyn std::io::Write, args: &[OsString]) -> Result<ExitS
             b"--allow-onelevel" => single = true,
             b"--no-allow-onelevel" => single = false,
             b"--refspec-pattern" => pattern = true,
-            _ => return Ok(ExitStatus::Usage),
+            _ => return usage(),
         }
     }
     let mut collapsed = Vec::new();

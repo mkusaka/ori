@@ -215,37 +215,42 @@ fn push_mark(input: &[u8]) -> Option<&[u8]> {
     (selector.eq_ignore_ascii_case(b"@{p}") || selector.eq_ignore_ascii_case(b"@{push}")).then_some(branch)
 }
 
-// Fork filters require a complete spelling; branch deletion appends the unused suffix.
-fn branch_operand(input: &[u8]) -> &[u8] {
-    for (i, &c) in input.iter().enumerate() {
+// A mark outside the requested namespace does not consume the operand.
+// Git keeps looking with the rejected mark still part of the branch name.
+fn branch_marks(input: &[u8]) -> impl Iterator<Item = (&[u8], bool, &[u8])> {
+    input.iter().enumerate().take_while(|&(_, &c)| c != b':').filter_map(move |(i, &c)| {
         if c != b'@' {
-            continue;
+            return None;
         }
-        for mark in [b"@{u}".as_slice(), b"@{p}", b"@{upstream}", b"@{push}"] {
-            if let Some((prefix, _)) = input.split_at_checked(i + mark.len())
-                && prefix.get(i..).is_some_and(|s| s.eq_ignore_ascii_case(mark))
+        for (mark, push) in [(b"@{u}".as_slice(), false), (b"@{p}", true), (b"@{upstream}", false), (b"@{push}", true)]
+        {
+            if let Some((selector, suffix)) = input[i..].split_at_checked(mark.len())
+                && selector.eq_ignore_ascii_case(mark)
             {
-                return prefix;
+                return Some((&input[..i], push, suffix));
             }
         }
+        None
+    })
+}
+
+fn mark_branch<'a, H: HashKind>(store: &dyn RefStore<H>, name: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>> {
+    if !matches!(name, b"" | b"HEAD") {
+        return Ok(std::borrow::Cow::Borrowed(name));
     }
-    input
+    let head = store.resolve(RefName::new(b"HEAD")?)?;
+    let branch =
+        head.name.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("HEAD does not point to a branch"))?;
+    Ok(std::borrow::Cow::Owned(branch.to_vec()))
 }
 
 fn mark_target<'a, 'b, H: HashKind>(
     mappings: &'b mut for_each_ref::Selectors<'a>,
     tracking: &'b [for_each_ref::tracking::Tracking<'a>],
     store: &dyn RefStore<H>,
-    name: &[u8],
+    short: &[u8],
     push: bool,
 ) -> Result<&'b [u8]> {
-    let head;
-    let short = if matches!(name, b"" | b"HEAD") {
-        head = store.resolve(RefName::new(b"HEAD")?)?;
-        head.name.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("HEAD does not point to a branch"))?
-    } else {
-        name
-    };
     if let Some(row) = for_each_ref::tracking::find(tracking, short) {
         mappings.register(row.remote);
     }
@@ -275,10 +280,8 @@ impl<'a> Forks<'a> {
         let invalid =
             || Error::invalid(format!("'{}' is not a valid branch or pattern", String::from_utf8_lossy(spec)));
         // Substitute branch shorthand before DWIM: a literal refs/heads/@ is not HEAD.
-        let operand = branch_operand(spec);
-        let upstream = change::upstream_mark(operand);
-        let push = push_mark(operand);
-        let branch = upstream.or(push).unwrap_or(operand);
+        let mark = branch_marks(spec).next();
+        let branch = mark.map_or(spec, |(name, _, _)| name);
         if branch.contains(&b':') {
             return Err(invalid());
         }
@@ -291,20 +294,21 @@ impl<'a> Forks<'a> {
         } else {
             branch
         };
-        let name = if push.is_some() || upstream.is_some() {
+        let name = if let Some((_, push, suffix)) = mark {
             let mappings = match &mut self.push {
                 Some(mappings) => mappings,
                 None => self.push.insert(for_each_ref::Selectors::read(repo)?),
             };
             let branch = if name == b"@" { b"HEAD" } else { name };
-            let target = mark_target(mappings, tracking, store, branch, push.is_some())?;
+            let short = mark_branch(store, branch)?;
+            let target = mark_target(mappings, tracking, store, &short, push)?;
+            if !suffix.is_empty() {
+                return Err(invalid());
+            }
             for_each_ref::tracking::short_name(store, target)?
         } else {
             name
         };
-        if operand.len() != spec.len() {
-            return Err(invalid());
-        }
         let full = for_each_ref::tracking::dwim_target(&repo.config, store, name)?
             .filter(|name| name.starts_with(b"refs/heads/") || name.starts_with(b"refs/remotes/"))
             .ok_or_else(invalid)?;
