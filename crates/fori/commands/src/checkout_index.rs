@@ -195,7 +195,7 @@ fn normalize(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
 // A forced checkout in argv order may replace a directory with a link and
 // then recreate the directory. A sorted batch cannot represent that sequence.
 // Check filesystem aliases even when precomposition of argv is disabled.
-fn check_link_aliases<H: HashKind>(entries: &[fori_index::Entry<'_, H>]) -> Result<()> {
+fn check_link_aliases<H: HashKind>(entries: &[(usize, fori_index::Entry<'_, H>)]) -> Result<()> {
     fn key(name: &[u8], buf: &mut Vec<u8>) {
         buf.clear();
         #[cfg(target_os = "macos")]
@@ -211,14 +211,14 @@ fn check_link_aliases<H: HashKind>(entries: &[fori_index::Entry<'_, H>]) -> Resu
         buf.extend(name.iter().map(u8::to_ascii_lowercase));
     }
     let mut links = std::collections::HashSet::new();
-    for entry in entries.iter().filter(|e| e.mode == 0o120000) {
+    for (_, entry) in entries.iter().filter(|(_, e)| e.mode == 0o120000) {
         let mut name = Vec::new();
         key(entry.path, &mut name);
         links.insert(name);
     }
     if !links.is_empty() {
         let mut name = Vec::new();
-        for entry in entries.iter().filter(|e| e.path.contains(&b'/')) {
+        for (_, entry) in entries.iter().filter(|(_, e)| e.path.contains(&b'/')) {
             key(entry.path, &mut name);
             for slash in memchr::memchr_iter(b'/', &name) {
                 if name.get(..slash).is_some_and(|dir| links.contains(dir)) {
@@ -245,6 +245,37 @@ fn report_unmerged<H: HashKind>(index: &fori_index::Image<H>) -> Result<()> {
         writeln!(err, ": unmerged ({})", entry.id.hex().as_str()).map_err(crate::output_error)?;
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Problem {
+    Exists,
+    Missing,
+    SparseDirectory,
+    Skipped,
+    Unmerged,
+    Stage(u8),
+}
+
+impl Problem {
+    fn report(self, path: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let mut err = std::io::stderr().lock();
+        let write = |e| Error::io("write", "stderr", e);
+        if !matches!(self, Self::Exists) {
+            err.write_all(b"git checkout-index: ").map_err(write)?;
+        }
+        err.write_all(path).map_err(write)?;
+        let reason = match self {
+            Self::Exists => "already exists, no checkout",
+            Self::Missing => "is not in the cache",
+            Self::SparseDirectory => "is a sparse directory",
+            Self::Skipped => "has skip-worktree enabled; use '--ignore-skip-worktree-bits' to checkout",
+            Self::Unmerged => "is unmerged",
+            Self::Stage(stage) => return writeln!(err, " does not exist at stage {stage}").map_err(write),
+        };
+        writeln!(err, " {reason}").map_err(write)
+    }
 }
 
 fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
@@ -331,48 +362,48 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
                 || (!opts.update && probe && tree.stat(RepoPath::new(entry.path)?)?.is_some())))
     };
     let mut entries = Vec::new();
+    // Keep one small result per explicit operand. Planning needs path order,
+    // but Git interleaves index and filesystem errors in request order.
+    let mut problems = vec![None; names.len()];
     let mut status = ExitStatus::Success;
     let prefix = ctx.repo.layout.prefix.as_slice();
     if opts.all {
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
             if entry.stage == opts.stage && entry.path.starts_with(prefix) && selected(entry)? {
-                entries.push(entry);
+                entries.push((0, entry));
             }
         }
     } else {
         let mut cursor = base.index.cursor();
-        for path in names {
-            let entry = cursor.get(&path, opts.stage)?;
+        for (i, path) in names.iter().enumerate() {
+            let entry = cursor.get(path, opts.stage)?;
             if let Some(e) = entry
                 && selected(e)?
             {
-                entries.push(e);
+                entries.push((i, e));
                 continue;
             }
             status = ExitStatus::Failure;
             if !opts.quiet {
-                let reason = if entry.is_some_and(|e| e.mode == 0o040000) {
-                    "is a sparse directory".to_owned()
-                } else if entry.is_some() {
-                    "has skip-worktree enabled; use '--ignore-skip-worktree-bits' to checkout".to_owned()
-                } else if cursor.get(&path, 0)?.is_some()
-                    || cursor.get(&path, 1)?.is_some()
-                    || cursor.get(&path, 2)?.is_some()
-                    || cursor.get(&path, 3)?.is_some()
+                // Git checks skip-worktree before comparing the requested stage.
+                let zero = if opts.stage == 0 { entry } else { cursor.get(path, 0)? };
+                problems[i] = Some(if zero.is_some_and(|e| e.mode == 0o040000) {
+                    Problem::SparseDirectory
+                } else if entry.is_some() || matches!(zero, Some(e) if !selected(e)?) {
+                    Problem::Skipped
+                } else if zero.is_some()
+                    || cursor.get(path, 1)?.is_some()
+                    || cursor.get(path, 2)?.is_some()
+                    || cursor.get(path, 3)?.is_some()
                 {
-                    if opts.stage == 0 {
-                        "is unmerged".to_owned()
-                    } else {
-                        format!("does not exist at stage {}", opts.stage)
-                    }
+                    if opts.stage == 0 { Problem::Unmerged } else { Problem::Stage(opts.stage) }
                 } else {
-                    "is not in the cache".to_owned()
-                };
-                eprintln!("git checkout-index: {} {reason}", String::from_utf8_lossy(&path));
+                    Problem::Missing
+                });
             }
         }
-        entries.sort_unstable_by_key(|entry| entry.path);
+        entries.sort_unstable_by_key(|(i, entry)| (entry.path, *i));
     }
     if opts.force && (cfg!(target_os = "macos") || ctx.repo.config.boolean("core.ignorecase", false)?) {
         check_link_aliases(&entries)?;
@@ -388,16 +419,24 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     let mut observed = Vec::new();
     let mut missing = Vec::new();
     let mut probe = tree.candidates(!ctx.repo.config.entries().any(|(_, k, _)| k.starts_with(b"filter.")));
-    for entry in entries {
+    let mut exists = |i: usize, path: &[u8]| -> Result<()> {
+        status = ExitStatus::Failure;
+        if !opts.quiet {
+            if opts.all {
+                Problem::Exists.report(path)?;
+            } else {
+                problems[i] = Some(Problem::Exists);
+            }
+        }
+        Ok(())
+    };
+    for (i, entry) in entries {
         let path = RepoPath::new(entry.path)?;
         // An earlier occurrence creates the leaf. Only -u refreshes the cached
         // stat for the next occurrence to recognize it as already up to date.
         if paths.last().is_some_and(|prior| prior.path == path) {
             if !opts.force && !opts.update {
-                if !opts.quiet {
-                    eprintln!("{} already exists, no checkout", String::from_utf8_lossy(entry.path));
-                }
-                status = ExitStatus::Failure;
+                exists(i, entry.path)?;
             }
             continue;
         }
@@ -433,10 +472,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
                     }
                 }
                 if !opts.force {
-                    if !opts.quiet {
-                        eprintln!("{} already exists, no checkout", String::from_utf8_lossy(entry.path));
-                    }
-                    status = ExitStatus::Failure;
+                    exists(i, entry.path)?;
                     continue;
                 }
                 if actual.mode & 0o170000 == 0o040000 {
@@ -458,6 +494,13 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         paths.push(PathState { path, trees: Trees::One, index: target, target, disk });
     }
     drop(probe);
+    if !opts.quiet {
+        for (name, problem) in names.into_iter().zip(problems) {
+            if let Some(problem) = problem {
+                problem.report(&name)?;
+            }
+        }
+    }
     let Decision::Ready(mut plan) = plan(paths, Mode::Discard)? else {
         return Err(Error::invalid("checkout-index refused"));
     };

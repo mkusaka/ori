@@ -842,6 +842,7 @@ def index_expansion_receipts(base, trace):
 
 def index_inputs(base, trace, kind):
     refresh_stage = kind in ('stage-refresh', 'stage-expand')
+    partial = kind in ('partial', 'partial-stdin')
     table = refresh_stage or kind in ('aliases', 'partial', 'stdin', 'collapsed')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     cmd = {'aliases': 'checkout-index -afu', 'plain': 'checkout-index -f -- one two',
@@ -849,6 +850,7 @@ def index_inputs(base, trace, kind):
            'stage': 'checkout-index -f --stage=2 -- one two', 'stdin': 'checkout-index -fuz --stdin',
            'stage-refresh': 'checkout-index -fu --stage 2 -- one two',
            'stage-expand': 'checkout-index -afu --stage=2 --ignore-skip-worktree-bits',
+           'partial-stdin': 'checkout-index -fuz --stdin',
            'partial': 'checkout-index -fu -- one two missing', 'restore': 'restore -- one two'}[kind]
     if kind in ('full', 'collapsed', 'stage-expand'):
         (seed.root/'outside').mkdir()
@@ -872,6 +874,15 @@ def index_inputs(base, trace, kind):
         check(b'outside/' in seed.git('ls-files --sparse').splitlines(), kind)
     links = refresh_stage or kind in ('aliases', 'restore', 'stdin', 'full', 'collapsed')
     data = b'two\0one\0' if kind == 'stdin' else b''
+    if kind == 'partial-stdin':
+        (seed.root/'skip').write_bytes(b'skipped\n')
+        seed.git('add skip')
+        seed.git('update-index --skip-worktree skip')
+        (seed.root/'skip').unlink()
+        data = b'two\0z-missing\0skip\0one\0bad\xff\0two\0'
+        diagnostics = (b'git checkout-index: z-missing is not in the cache\n'
+                       b"git checkout-index: skip has skip-worktree enabled; use '--ignore-skip-worktree-bits' to checkout\n"
+                       b'git checkout-index: bad\xff is not in the cache\n')
 
     def prepare(key):
         r = Repo(base/key, FORI, trace, table, seed=seed)
@@ -885,13 +896,16 @@ def index_inputs(base, trace, kind):
             a.write_bytes(b'unsaved\n')
         os.link(a, b, follow_symlinks=False)
         check(a.lstat().st_nlink == 2 and os.path.samestat(a.lstat(), b.lstat()), kind)
-        if kind == 'partial':
+        if partial:
             r.env['OV_IO_UNLINK'] = '1'
         return r, (a, b)
 
     control, outputs = prepare('control')
     p, sites = io_errors.run(trace, control.base, control.root, args, control.env, data, None, 'checkout-index')
-    check(p.returncode == int(kind == 'partial') and not list(control.dot.glob('.fori-stage-*')), (kind, p.stderr))
+    check(p.returncode == int(partial) and not list(control.dot.glob('.fori-stage-*')), (kind, p.stderr))
+    if kind == 'partial-stdin':
+        check(p.stderr == diagnostics and not (control.root/'skip').exists(), p.stderr)
+        check((control.dot/'index').read_bytes() == (seed.dot/'index').read_bytes(), kind)
     check([x.read_bytes() for x in outputs] == [b'one\n', b'one\n' if kind == 'stage' else b'two\n'], cmd)
     if kind == 'stage-expand':
         check(b'S outside/b' in control.git('ls-files --sparse -t').splitlines(), cmd)
@@ -913,7 +927,7 @@ def index_inputs(base, trace, kind):
     if refresh_stage:
         targets.extend((next(s for s in sites if s[0] == op and s[2] == '.git/index.lock'), error)
                        for op, error in (('write', errno.ENOSPC), ('close', errno.EIO)))
-    if kind == 'partial':
+    if partial:
         targets.extend((next(s for s in sites if s[0] == op and s[2] == '.git/index.lock'), errno.EIO)
                        for op in ('close', 'unlink'))
     for i, (site, error) in enumerate(targets):
@@ -935,7 +949,10 @@ def index_inputs(base, trace, kind):
             check((r.root/'outside').read_bytes() == b'untouched\n' and (r.root/'outside').stat().st_nlink == 1, site)
         check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), site)
         retry = r.run(cmd, data, exe=FORI)
-        check(retry.returncode == int(kind == 'partial'), (cmd, retry.stderr))
+        check(retry.returncode == int(partial), (cmd, retry.stderr))
+        if kind == 'partial-stdin':
+            check(retry.stderr == diagnostics and not (r.root/'skip').exists(), retry.stderr)
+            check((r.dot/'index').read_bytes() == index, site)
         check([x.read_bytes() for x in files] == [x.read_bytes() for x in outputs], cmd)
         check(r.git('ls-files -s') == control.git('ls-files -s'), cmd)
         r.git('fsck --strict')
@@ -2805,7 +2822,7 @@ if __name__ == '__main__':
         index_expansion_receipts(root/'index-expansion', trace)
         print('Unmerged sparse expansion kept conflict rows, resolve-undo and bounded raw diagnostics')
         for kind in ('aliases', 'plain', 'stage', 'stage-refresh', 'stage-expand', 'partial', 'restore', 'stdin',
-                     'full', 'collapsed'):
+                     'full', 'collapsed', 'partial-stdin'):
             index_inputs(root/f'index-{kind}', trace, kind)
         print('Forced checkout-index preserved local files and symlink aliases through write and publication failures')
         for update in (False, True):

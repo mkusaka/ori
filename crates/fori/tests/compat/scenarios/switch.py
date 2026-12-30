@@ -1138,6 +1138,80 @@ def checkout_index(r):
     yield step('checkout-index', 'a')
 
 
+def index_diagnostics(r, source, case):
+    for name in ('a', 'z', 'skip', 'sub/b'):
+        os.utime(r.write(name, b'tracked\n'), (1577880000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'tracked')
+    r.setup('update-index', '--skip-worktree', 'skip')
+    blob = r.setup('rev-parse', ':a').strip()
+    # A never-materialized entry has zero stat data even after a partial checkout.
+    r.setup('update-index', '--index-info', data=b'100644 ' + blob + b'\tnew\n100644 ' + blob +
+            b' 2\tconflict\n100644 ' + blob + b' 3\tother\n')
+    (r.root/'skip').unlink()
+    edits = {name: r.write(name, b'unsaved changes\n').stat() for name in ('z', 'a', 'sub/b', 'conflict')}
+    flags, names = {
+        'reverse': ([], ['z', 'sub/b', 'a', 'z']),
+        'mixed': ([], ['z', 'missing', 'conflict', 'skip', 'a', 'missing']),
+        'repeat': ([], ['new', 'z', 'missing', './new', 'a', 'new']),
+        'refresh': (['-u'], ['new', 'z', 'missing', './new', 'a', 'new']),
+        'quiet': (['-qu'], ['z', 'new', 'skip', 'conflict', 'a']),
+        'existing': (['-n'], ['z', 'new', 'absent', 'a', 'new']),
+        'stage': (['--stage=2'], ['conflict', 'skip', 'other', 'absent', 'z']),
+        'ignore': (['--stage=2', '--ignore-skip-worktree-bits'], ['skip', 'conflict', 'z']),
+        'subdir': ([], ['b', '../missing', '../z', './b', '../a']),
+    }[case]
+    args = ['-C', 'sub'] if case == 'subdir' else []
+    args.extend(['checkout-index', *flags])
+    data = b''
+    if source == 'argv':
+        args.extend(names)
+    else:
+        args.append('--stdin')
+        if source == 'nul':
+            args.append('-z')
+        data = (b'\0' if source == 'nul' else b'\n').join(map(os.fsencode, names))
+    index = r.root/'.git/index'
+    before = index.read_bytes()
+    yield step(*args, data=data)
+    assert index.read_bytes() == before and not (r.root/'.git/index.lock').exists()
+    assert not (r.root/'skip').exists() and not (r.root/'other').exists()
+    for name, original in edits.items():
+        path = r.root/name
+        assert os.path.samestat(original, path.stat()) and path.read_bytes() == b'unsaved changes\n'
+    if case in ('repeat', 'refresh', 'quiet'):
+        assert (r.root/'new').read_bytes() == b'tracked\n'
+    else:
+        assert not (r.root/'new').exists()
+
+
+def index_all_diagnostics(r):
+    for name in ('z', 'a'):
+        os.utime(r.write(name, b'tracked\n'), (1577880000,) * 2)
+    r.setup('add', '.')
+    r.setup('update-index', '--index-info', data=b'100644 ' + r.setup('rev-parse', ':a').strip() + b'\tnew\n')
+    index = r.root/'.git/index'
+    before = index.read_bytes()
+    edits = {name: r.write(name, b'unsaved changes\n').stat() for name in ('a', 'z')}
+    for flags in ('-au', '-aqu'):
+        (r.root/'new').unlink(missing_ok=True)
+        yield step('checkout-index', flags)
+        assert (r.root/'new').read_bytes() == b'tracked\n'
+        assert index.read_bytes() == before and not (r.root/'.git/index.lock').exists()
+        for name, original in edits.items():
+            path = r.root/name
+            assert os.path.samestat(original, path.stat()) and path.read_bytes() == b'unsaved changes\n'
+
+
+def index_raw_diagnostics(r):
+    seed(r)
+    path = r.write('a', b'unsaved changes\n')
+    before = path.stat()
+    yield step('checkout-index', '--stdin', data=b'a\n"bad\\377"\nmissing\na\n')
+    yield step('checkout-index', '--stdin', '-z', data=b'a\0bad\xff\0missing\0a')
+    assert os.path.samestat(before, path.stat()) and path.read_bytes() == b'unsaved changes\n'
+
+
 def index_stdin_quoted(r):
     seed(r)
     files = {'horizontal\ttab': b'tab', 'line\nbreak': b'line', '"start': b'quote',
@@ -6640,6 +6714,10 @@ def index_attrs(r):
 
 cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree.index': read_tree, 'read-tree.head': read_head,
          'checkout-index.files': checkout_index, 'checkout-index.attrs': index_attrs,
+         'checkout-index.errors-raw': index_raw_diagnostics, 'checkout-index.errors-all': index_all_diagnostics,
+         **{f'checkout-index.errors-{source}-{case}': lambda r, source=source, case=case: index_diagnostics(r, source, case)
+            for source in ('argv', 'lf', 'nul')
+            for case in ('reverse', 'mixed', 'repeat', 'refresh', 'quiet', 'existing', 'stage', 'ignore', 'subdir')},
          'checkout-index.stdin-quoted': index_stdin_quoted, 'checkout-index.stdin-literal': index_stdin_literal,
          'checkout-index.stdin-options': index_stdin_options, 'checkout-index.stdin-partial': index_stdin_partial,
          'checkout-index.stdin-records': index_stdin_records,
