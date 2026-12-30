@@ -847,6 +847,28 @@ The caller supplies sorted rows, correct positions, prefix comparisons and
 component lengths. This does not verify the enclosing scan, allocation, the
 compact reader or binary search over the completed directory table.
 
+### F28 — compact prefix reuse and sparse directory overlap
+
+`compat/verify/fori_prefix.rs` imports `crates/fori/index/src/layout/prefix.rs`
+and F26's `layout/validate.rs`. In the compact reader, `reuse` keeps a matching
+nonempty directory prefix and its depth together. A mismatch resets both to
+zero. With no saved prefix, the comparison need not be callable. Given a valid
+saved boundary, the retained bytes are equal, end at a slash if nonempty and
+fit the new path. Composition with `separator` checks the first separator after
+reuse, including an empty component and the nesting limit.
+
+Both readers use `overlap`. Following an admitted row, a prefix match rejects
+the next row exactly when the previous row is a collapsed directory. Even if an
+earlier directory was sparse, an ordinary file may prefix another name. For
+bytewise ordered keys `dir <= next <= later`, the harness proves that if `later`
+begins with the slash-terminated `dir`, `next` does too. Thus a later descendant
+cannot hide behind a nonmatching neighbor. Controls break the comparison guards,
+reset, returned offset, slash test and match polarity.
+
+The contracts assume correct native prefix answers. Composition assumes a valid
+saved state, correct sparse flag accumulation and lexicographic order; it does
+not verify the entire scan, `sdir` extension validation or sparse expansion.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

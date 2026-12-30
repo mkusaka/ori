@@ -27,6 +27,38 @@ fn encoded(version: u32, rows: &[(&[u8], u8)]) -> Result<Vec<u8>> {
 }
 
 #[test]
+fn sparse_prefix_excludes_descendants_but_not_later_siblings() -> Result<()> {
+    let tree = Entry::<Sha1> {
+        path: b"p/a/",
+        stage: 0,
+        mode: 0o040000,
+        id: Id::null(),
+        flags: Flags { skip_worktree: true, ..Default::default() },
+        stat: StatData::default(),
+    };
+    // An ordinary file can prefix the next name even after a sparse row.
+    for (path, accepted) in [(b"p/a/file".as_slice(), false), (b"p/a0", true), (b"p/b", true)] {
+        let mut bytes = b"DIRC\0\0\0\x04\0\0\0\x03".to_vec();
+        let file = Entry { path, mode: 0o100644, flags: Flags::default(), ..tree };
+        encode::entry(&mut bytes, tree, true, b"")?;
+        encode::entry(&mut bytes, file, true, tree.path)?;
+        encode::entry(&mut bytes, Entry { path: b"p/b2", ..file }, true, file.path)?;
+        bytes.extend_from_slice(b"sdir\0\0\0\0");
+        encode::finish::<Sha1>(&mut bytes, 0, true)?;
+        let full = Image::<Sha1>::open(bytes.clone(), Timestamp::default(), false);
+        let compact = Image::<Sha1>::open_for_diff(bytes);
+        for result in [full, compact] {
+            assert_eq!(result.is_ok(), accepted, "{path:?}");
+            if let Ok(image) = result {
+                assert_eq!(image.directory(b"p/a"), 0..1);
+                assert_eq!(image.directory(b"p"), 0..3);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn closing_nested_directories_keeps_only_shared_ancestors() -> Result<()> {
     let image = entries(
         4,
