@@ -72,6 +72,24 @@ pub(super) fn complete(out: &mut dyn Write) -> Result<ExitStatus> {
     Ok(ExitStatus::Success)
 }
 
+pub(super) fn walk_limit<'a>(
+    walk: &mut fori_history::Options,
+    word: &'a [u8],
+    args: &mut impl Iterator<Item = &'a std::ffi::OsString>,
+) -> Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let value = match word {
+        b"--max-count" | b"--skip" | b"--since" | b"--after" | b"--since-as-filter" | b"--until" | b"--before"
+        | b"--max-age" | b"--min-age" => Some(
+            args.next()
+                .ok_or_else(|| super::Error::invalid(format!("Option '{}' requires a value", word.escape_ascii())))?
+                .as_bytes(),
+        ),
+        _ => None,
+    };
+    crate::rev_list::walk_limit(walk, word, &mut value.into_iter())
+}
+
 pub(super) fn diff_value(word: &[u8]) -> bool {
     matches!(word, b"-I" | b"-O")
         || matches!(

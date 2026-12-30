@@ -2014,6 +2014,92 @@ def mail_diff_operands(r):
     yield step('format-patch', '--stdout', '-1', '--stat-count', '--', 'f')
 
 
+def walk_series(r):
+    for i in range(6):
+        r.env['GIT_COMMITTER_DATE'] = r.env['GIT_AUTHOR_DATE'] = f'{1100000000 + 100 * i} +0000'
+        r.write('p' if i % 2 else 'q', f'{i}\n'.encode())
+        r.setup('add', '.')
+        r.setup('commit', '-qm', ('odd' if i % 2 else 'even') + str(i))
+
+
+def mail_counts(r):
+    walk_series(r)
+    for args in (('--max-count=+2',), ('--max-count=-1', 'HEAD~3'), ('--max-count=0', '--root'),
+                 ('--skip=-1', '-2'), ('--skip', '2', '-2'), ('--skip=2', 'HEAD~4'), ('--skip', '2', '--root'),
+                 ('--skip', '--no-signature', '1', '-2'), ('--skip', '1', '-2', '--end-of-options', 'HEAD')):
+        yield step('format-patch', '--stdout', *args)
+
+
+def mail_limit_errors(r):
+    output_series(r)
+    for flag in ('--skip', '--skip=bad', '--skip=2147483648', '--max-count=2147483648', '-2147483648',
+                 '--max-count=bad', '--min-parents', '--max-parents', '--since', '--until', '--max-age'):
+        yield step('format-patch', '-o', 'missing', flag)
+
+
+def mail_skip_matches(r):
+    walk_series(r)
+    for args in (('--grep=odd', '--skip=1', '--max-count=2'), ('--skip=1', '--grep=odd', '-1', '--', 'p'),
+                 ('--skip=1', '--root', '--', 'p'), ('--skip=1', '-1', '--base=HEAD~3'),
+                 ('--skip=1', '-1', '--interdiff=HEAD~3'), ('--skip=3', '--grep=odd', '--root')):
+        yield step('format-patch', '--stdout', *args)
+
+
+def mail_cover_boundaries(r):
+    walk_series(r)
+    for args in (('--grep=odd', '--root'), ('--grep=even', '--root'), ('--skip=1', '--grep=odd', '-2'),
+                 ('--skip=1', '--root', '--', 'p'), ('--grep=odd[35]', '-2'), ('--skip=1', '-2')):
+        yield step('format-patch', '--stdout', '--cover-letter', *args)
+
+
+def mail_reverse(r):
+    walk_series(r)
+    for args in (('-2', '--reverse'), ('-3', '--attach=x'), ('--grep=odd', '-2'), ('--grep=even', '--skip=1', '-2'),
+                 ('--skip=2', '--cover-letter', '-2'), ('-3', '--cover-letter', '--interdiff=HEAD~3'),
+                 ('-3', '--cover-letter', '--commit-list-format=modern'), ('-3', '--', 'p')):
+        yield step('format-patch', '--stdout', '--reverse', *args)
+    yield step('format-patch', '--reverse', '-3', '--cover-letter', '-o', 'letters')
+    yield step('format-patch', '--reverse', '-3', '--skip=1', '--numbered-files', '-o', 'numbered')
+
+
+def mail_dates(r):
+    walk_series(r)
+    for flag in ('--since', '--since-as-filter', '--after', '--before', '--until', '--max-age', '--min-age'):
+        yield step('format-patch', '--stdout', '--root', flag, '1100000300')
+        yield step('format-patch', '--stdout', '--root', flag + '=1100000300')
+    yield step('format-patch', '--stdout', '--root', '--since=@1100000300', '--cover-letter')
+    yield step('format-patch', '--stdout', '--root', '--before=@1100000300', '--skip=1', '-2')
+
+
+def mail_skew(r):
+    for i, offset in enumerate((0, 4, 1, 6)):
+        r.env['GIT_COMMITTER_DATE'] = r.env['GIT_AUTHOR_DATE'] = f'{1100000000 + 100 * offset} +0000'
+        r.write('f', f'{i}\n'.encode())
+        r.setup('add', 'f')
+        r.setup('commit', '-qm', f'edit {i}')
+    # Only the filtering form walks past the older commit to find edit 1.
+    for flag in ('--since', '--since-as-filter', '--after'):
+        yield step('format-patch', '--stdout', '--root', flag, '1100000300')
+
+
+def mail_parent_limits(r):
+    output_series(r)
+    for args in (('--max-parents=0',), ('--min-parents=1',), ('--merges',), ('--no-merges',),
+                 ('--min-parents=2', '--no-min-parents'), ('--max-parents=0', '--no-max-parents'),
+                 ('--max-parents=-1',), ('--min-parents=-1',)):
+        yield step('format-patch', '--stdout', '--root', *args)
+
+
+def mail_merge_walk(r):
+    walk_series(r)
+    tree = r.setup('rev-parse', 'HEAD^{tree}').strip().decode()
+    side = r.setup('commit-tree', tree, '-p', 'HEAD~3', '-m', 'side change').strip().decode()
+    merge = r.setup('commit-tree', tree, '-p', 'HEAD', '-p', side, '-m', 'join').strip().decode()
+    for flag in ('--date-order', '--author-date-order', '--topo-order', '--first-parent', '--no-merges', '--merges'):
+        yield step('format-patch', '--stdout', flag, 'HEAD~3..' + merge)
+    yield step('format-patch', '--stdout', '--exclude-first-parent-only', merge + '..' + side)
+
+
 def mail_output_nested(r):
     output_series(r)
     yield step('format-patch', '-o', 'new/empty', 'HEAD..HEAD')
@@ -4010,6 +4096,15 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-stat-default': mail_stat_default,
          'patches.mail-diff-errors': mail_diff_errors,
          'patches.mail-diff-operands': mail_diff_operands,
+         'patches.mail-counts': mail_counts,
+         'patches.mail-limit-errors': mail_limit_errors,
+         'patches.mail-skip-matches': mail_skip_matches,
+         'patches.mail-cover-boundaries': mail_cover_boundaries,
+         'patches.mail-reverse': mail_reverse,
+         'patches.mail-dates': mail_dates,
+         'patches.mail-skew': mail_skew,
+         'patches.mail-parent-limits': mail_parent_limits,
+         'patches.mail-merge-walk': mail_merge_walk,
          'patches.mail-output-nested': mail_output_nested,
          'patches.mail-output-config': mail_output_config,
          'patches.am-messages': am_messages,

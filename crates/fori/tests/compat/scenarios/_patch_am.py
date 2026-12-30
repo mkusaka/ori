@@ -651,6 +651,12 @@ def patch_outputs(repo, client):
         code, out, err = repo.call(client, ['format-patch', '-1', '--cover-letter', '-o', 'unsent',
                                             f'--{option}=input', f'--no-{option}'])
         assert code == 128 and not out and b'negating a selected' in err and repo.state(raw=True) == before, option
+    repo.write('saved-series', b'keep original mail\n')
+    for option in ('--max-count=2147483648', '-2147483648', '--skip=2147483648'):
+        before = repo.state(raw=True)
+        result = repo.call(client, ['format-patch', '--output=saved-series', option])
+        assert result == (128, b'', b"fatal: '2147483648': not an integer\n"), (option, result)
+        assert repo.state(raw=True) == before, option
     # Zero is a valid patch serial but cannot share a file with the cover.
     repo.write('numbered/0', b'keep cover')
     for args in (['--numbered-files', '-o', 'numbered'], ['--filename-max-length=10', '-o', 'new']):

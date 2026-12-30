@@ -172,7 +172,7 @@ pub(super) fn prepare<H: HashKind>(
     opts: &Mail<'_>,
     series: &mut Vec<Message>,
     ids: &[Id<H>],
-    base: Option<Id<H>>,
+    parents: Vec<Id<H>>,
     minimum: usize,
     mut diff: LogDiff,
 ) -> Result<bool> {
@@ -187,6 +187,10 @@ pub(super) fn prepare<H: HashKind>(
         let flag = if spec.interdiff.is_some() { "--interdiff" } else { "--range-diff" };
         return Err(Error::invalid(format!("{flag} requires --cover-letter or single patch")));
     }
+    // A cover diff needs exactly one distinct parent outside the selected commits.
+    let selected: std::collections::HashSet<_> = ids.iter().copied().collect();
+    let mut edges = parents.into_iter().filter(|id| !selected.contains(id));
+    let base = edges.next().filter(|first| edges.all(|id| id == *first));
     let mut comment = Vec::new();
     let store = ctx.objects::<H>()?;
     for (prior, interdiff) in [(spec.interdiff, true), (spec.previous, false)] {

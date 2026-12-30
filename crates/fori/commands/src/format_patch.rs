@@ -31,7 +31,7 @@ struct Mail<'a> {
     ignore_upstream: bool,
     right_only: bool,
     cherry_pick: bool,
-    topo: bool,
+    walk: Options,
     encoding: &'a [u8],
     paths: &'a [OsString],
     multipart: Option<Multipart<'a>>,
@@ -50,7 +50,6 @@ struct Mail<'a> {
     optional_base: bool,
     signature: &'a [u8],
     signoff: bool,
-    limit: Option<usize>,
     stat: bool,
     summary: bool,
     graph: bool,
@@ -138,7 +137,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         ignore_upstream: false,
         right_only: false,
         cherry_pick: false,
-        topo: false,
+        walk: Options { parents: fori_history::Parents { min: 0, max: Some(1) }, ..Default::default() },
         encoding: &encoding,
         paths: &[],
         multipart: attach
@@ -162,7 +161,6 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         optional_base,
         signature: &signature,
         signoff: ctx.repo.config.boolean("format.signoff", false)?,
-        limit: None,
         stat: true,
         summary: true,
         graph: false,
@@ -448,16 +446,21 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             }
             b"--right-only" => opts.right_only = true,
             b"--cherry-pick" => opts.cherry_pick = true,
-            b"--topo-order" => opts.topo = true,
-            b"--encoding" | b"--grep" | b"--max-count" => {
+            b"--topo-order" => opts.walk.order = fori_history::Order::Topo,
+            b"--date-order" => opts.walk.order = fori_history::Order::Date,
+            b"--author-date-order" => opts.walk.order = fori_history::Order::AuthorDate,
+            b"--first-parent" => opts.walk.first_parent = true,
+            b"--exclude-first-parent-only" => opts.walk.exclude_first_parent = true,
+            b"--reverse" => opts.walk.reverse = !opts.walk.reverse,
+            b"--encoding" | b"--grep" => {
                 let value = iter
                     .next()
                     .ok_or_else(|| Error::invalid(format!("Option '{}' requires a value", arg.to_string_lossy())))?
                     .as_bytes();
-                match arg.as_bytes() {
-                    b"--encoding" => opts.encoding = value,
-                    b"--grep" => opts.grep.push(value),
-                    _ => opts.limit = Some(revision::number(value)?),
+                if arg == "--encoding" {
+                    opts.encoding = value;
+                } else {
+                    opts.grep.push(value);
                 }
             }
             v if let Some(label) = v.strip_prefix(b"--encoding=") => opts.encoding = label,
@@ -519,10 +522,10 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             b"--relative" | b"--no-relative" | b"--ignore-submodules" => opts.diff.push(arg.clone()),
             v if v.starts_with(b"--ignore-submodules=") => opts.diff.push(arg.clone()),
             v if v.starts_with(b"--relative=") => opts.diff.push(arg.clone()),
-            v if let Some(n) = v.strip_prefix(b"--max-count=") => opts.limit = Some(revision::number(n)?),
-            [b'-', n @ ..] if !n.is_empty() && n.iter().all(u8::is_ascii_digit) => {
-                opts.limit = Some(revision::number(n)?)
+            b"--min-parents" | b"--max-parents" => {
+                return Err(Error::invalid(format!("unrecognized argument: {}", arg.to_string_lossy())));
             }
+            v if options::walk_limit(&mut opts.walk, v, &mut iter)? => (),
             [b'-', ..] => return Err(Error::unsupported("format-patch option")),
             v => opts.revs.push(v),
         }
@@ -637,7 +640,7 @@ fn series<H: HashKind>(
         };
         if !opts.right_only
             || opts.revs.len() != 1
-            || opts.cherry_pick && (opts.limit.is_some() || !opts.paths.is_empty())
+            || opts.cherry_pick && (opts.walk.max_count.is_some() || opts.walk.skip != 0 || !opts.paths.is_empty())
         {
             return Err(Error::unsupported("symmetric patch series selection"));
         }
@@ -650,7 +653,7 @@ fn series<H: HashKind>(
     if range.tips.is_empty() {
         range.tips.push(ranges::commit(ctx, &store, b"HEAD")?);
     }
-    if !opts.root && opts.limit.is_none() && range.negative.is_empty() && range.tips.len() == 1 {
+    if !opts.root && opts.walk.max_count.is_none() && range.negative.is_empty() && range.tips.len() == 1 {
         range.negative.append(&mut range.tips);
         range.tips.push(ranges::commit(ctx, &store, b"HEAD")?);
     }
@@ -669,8 +672,14 @@ fn series<H: HashKind>(
         None
     };
     let filter = crate::log::MessageFilter::messages(ctx, &opts.grep)?;
-    let mut remaining = opts.limit.unwrap_or(usize::MAX);
-    let mut walk_opts = Options { max_count: opts.limit.filter(|_| filter.is_none()), ..Default::default() };
+    let mut walk_opts = opts.walk.clone();
+    // Select newest matches before reversing. The mail buffers already hold the selected series.
+    let reverse = std::mem::take(&mut walk_opts.reverse);
+    let (mut skip, mut remaining) = if filter.is_some() {
+        (std::mem::take(&mut walk_opts.skip), walk_opts.max_count.take().unwrap_or(usize::MAX))
+    } else {
+        (0, usize::MAX)
+    };
     if !opts.paths.is_empty() {
         let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, opts.paths)?;
         if let Some(paths) = spec.literal_prefixes() {
@@ -678,9 +687,6 @@ fn series<H: HashKind>(
         } else {
             crate::rev_list::filter_paths(&mut history, &store, spec.into());
         }
-    }
-    if opts.topo {
-        walk_opts.order = fori_history::Order::Topo;
     }
     let charset = if opts.encoding.eq_ignore_ascii_case(b"utf8") || opts.encoding.eq_ignore_ascii_case(b"utf-8") {
         b"UTF-8".as_slice()
@@ -698,8 +704,8 @@ fn series<H: HashKind>(
     };
     let encoding = crate::log::Encoding::parse(charset)?;
     let mut converted = Vec::new();
-    if !opts.per_parent {
-        walk_opts.parents.max = Some(1);
+    if opts.per_parent {
+        walk_opts.parents.max = None;
     }
     let mut walk = history.excluding(&range.tips, &range.negative, walk_opts)?;
     let mut page = Page::default();
@@ -713,7 +719,7 @@ fn series<H: HashKind>(
     let mut splits = Vec::new();
     let mut ids = Vec::new();
     let mut base = None;
-    let mut contiguous = true;
+    let mut parents = Vec::new();
     let mut signed = Vec::new();
     let signoff = if opts.signoff {
         let actor = ctx.repo.config.committer()?;
@@ -726,6 +732,9 @@ fn series<H: HashKind>(
     // Resolve every diff and encoding before exposing a numbered series.
     'pages: while remaining != 0 && walk.read_page(Need::Bodies, 128, &mut page)? {
         for (id, raw) in page.bodies() {
+            if remaining == 0 {
+                break 'pages;
+            }
             let original = Commit::<H>::parse(raw)?;
             let source = original.encoding();
             let bytes = encoding.convert(source, raw, &mut converted)?;
@@ -737,16 +746,17 @@ fn series<H: HashKind>(
             }
             let raw = bytes;
             let commit = Commit::<H>::parse(raw)?;
-            if opts.per_parent && commit.parents().nth(1).is_some() {
+            if let Some(filter) = &filter {
+                if !filter.matches_message(commit.message())? {
+                    continue;
+                }
+                if skip != 0 {
+                    skip -= 1;
+                    continue;
+                }
+            }
+            if commit.parents().nth(1).is_some() {
                 return Err(Error::unsupported("per-parent merge mail"));
-            }
-            if remaining == 0 {
-                break 'pages;
-            }
-            if let Some(filter) = &filter
-                && !filter.matches_message(commit.message())?
-            {
-                continue;
             }
             remaining = remaining.saturating_sub(1);
             let parent = commit.parents().next().map(|p| revision::tree(&store, p, &mut scratch)).transpose()?;
@@ -868,8 +878,8 @@ fn series<H: HashKind>(
                 splits.push(content.len().saturating_add(offset));
             }
             content.extend_from_slice(&patch);
-            contiguous &= ids.is_empty() || base == Some(id);
             base = commit.parents().next();
+            parents.extend(base);
             ids.push(id);
             series.try_reserve(1).map_err(|_| Error::invalid("patch series allocation"))?;
             series.push((header, title, content));
@@ -894,9 +904,13 @@ fn series<H: HashKind>(
     {
         return Err(Error::unsupported("patch filename length or truncated serial number"));
     }
-    // A pruned series with several boundaries has no single cover diffstat.
-    let cover_base = base.filter(|_| opts.paths.is_empty() || contiguous);
-    let cover = comparison::prepare(ctx, opts, &mut series, &ids, cover_base, minimum, diff)?;
+    if reverse {
+        series.reverse();
+        ids.reverse();
+        message_info.reverse();
+        splits.reverse();
+    }
+    let cover = comparison::prepare(ctx, opts, &mut series, &ids, parents, minimum, diff)?;
     if let Some(name) = opts.base
         && let Some((_, _, content)) = series.last_mut()
     {

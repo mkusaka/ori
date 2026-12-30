@@ -42,7 +42,7 @@ fn description<H: HashKind>(ctx: &Context<'_>, opts: &Mail<'_>, tip: Id<H>) -> R
             .windows(2)
             .position(|w| w == b"..")
             .and_then(|i| last.get(i.saturating_add(2)..))
-            .or_else(|| (opts.limit.is_some() || opts.revs.len() > 1 || opts.root).then_some(last));
+            .or_else(|| (opts.walk.max_count.is_some() || opts.revs.len() > 1 || opts.root).then_some(last));
         if let Some(name) = named.filter(|n| !matches!(*n, b"" | b"HEAD") && !n.starts_with(b"^")) {
             let short = name.strip_prefix(b"refs/heads/").unwrap_or(name);
             let full = [b"refs/heads/".as_slice(), short].concat();
