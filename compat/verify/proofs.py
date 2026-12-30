@@ -146,6 +146,7 @@ INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
 INDEX_COMPONENTS = "crates/fori/index/src/layout/components.rs"
 INDEX_RANGES = "crates/fori/index/src/layout/ranges.rs"
 ANCESTORS = "compat/verify/ancestors.rs"
+DIRECTORY_KEYS = "compat/verify/directory_keys.rs"
 INDEX_STACK = "crates/fori/index/src/layout/stack.rs"
 INDEX_VALIDATE = "crates/fori/index/src/layout/validate.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
@@ -1713,6 +1714,16 @@ PROOFS = [
         ("rows", ANCESTORS, "same(paths[first], paths[row], r.len as usize)", "same(paths[first], paths[row], 0)", "assertion failed"),
         ("rows", ANCESTORS, "same(paths[first], paths[row], r.len as usize)", "same(paths[0], paths[row], r.len as usize)", "assertion failed"),
         ("rows", ANCESTORS, "let end = r.end as usize;", "let end = paths.len();", "assertion failed"),
+        ("directory", INDEX_BOUNDS, "None => Ordering::Less", "None => Ordering::Greater", "postcondition not satisfied"),
+        ("directory", INDEX_BOUNDS, "byte < b'/'", "byte < b'.'", "postcondition not satisfied"),
+        ("directory", INDEX_BOUNDS, "Some(&b'/') if tail.len() == 1", "Some(&b'/') if tail.len() > 1", "postcondition not satisfied"),
+        ("directory", INDEX_BOUNDS, "order => order,", "order => Ordering::Greater,", "postcondition not satisfied"),
+        ("open", INDEX_STACK, "dirs.push(Directory { first: pos, end: count, len });", "dirs.push(Directory { first: pos, end: count, len: count });", "postcondition not satisfied"),
+        ("compare", DIRECTORY_KEYS, "if a[k] < b[k]", "if a[k] <= b[k]", "assertion failed"),
+        ("probe", DIRECTORY_KEYS, "let n = target.len() - 1;", "let n = target.len();", "assertion failed"),
+        ("probe", DIRECTORY_KEYS, "{ compare(p, dir) }", "{ compare(dir, p) }", "unable to prove post-condition of closure"),
+        ("check", DIRECTORY_KEYS, "let answer = probe(name, target);", "let answer = probe(target, name);", "assertion failed"),
+        ("check", DIRECTORY_KEYS, "let answer = probe(name, target);", "let answer = probe(target, target);", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

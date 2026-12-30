@@ -17,6 +17,7 @@ pub(super) closed spec fn change(d: Seq<Directory>, a: Seq<usize>, out: Seq<Dire
         &&& live(active, j)
         &&& out[j].first == pos && out[j].end == count
         &&& !shared(prev, path, out[j].len as int)
+        &&& forall|i: int| d.len() <= i < j ==> #[trigger] out[i].len < out[j].len
     }
 }
 
@@ -75,7 +76,15 @@ pub(super) proof fn transition(d: Seq<Directory>, a: Seq<usize>, closed: Seq<Dir
     assert forall|j: int| 0 <= j < out.len() implies
         #[trigger] change(d, a, out, active, prev, path, pos, count, j) by {
         if j < d.len() { assert(out[j] == closed[j]); }
-        else { assert(out[j].first == pos); }
+        else {
+            assert(out[j].first == pos);
+            let k = kept.len() + (j - d.len());
+            assert(active[kept.len() + (j - d.len())] == j);
+            assert forall|i: int| d.len() <= i < j implies #[trigger] out[i].len < out[j].len by {
+                assert(active[kept.len() + (i - d.len())] == i);
+                assert(len(out, active, kept.len() + (i - d.len())) < len(out, active, k));
+            }
+        }
     }
 }
 
@@ -117,15 +126,15 @@ pub(super) proof fn advance(paths: Seq<&[u8]>, d: Seq<Directory>, a: Seq<usize>,
     }
 }
 
-spec fn split(a: Seq<u8>, b: Seq<u8>, k: int) -> bool {
+pub(super) open spec fn split(a: Seq<u8>, b: Seq<u8>, k: int) -> bool {
     shared(a, b, k) && (k == a.len() || (k < b.len() && a[k] < b[k]))
 }
 
-spec fn le(a: Seq<u8>, b: Seq<u8>) -> bool {
+pub(super) open spec fn le(a: Seq<u8>, b: Seq<u8>) -> bool {
     exists|k: int| split(a, b, k)
 }
 
-pub(super) closed spec fn sorted(paths: Seq<&[u8]>) -> bool {
+pub(super) open spec fn sorted(paths: Seq<&[u8]>) -> bool {
     forall|i: int, j: int| 0 <= i < j < paths.len() ==> le(#[trigger] paths[i]@, #[trigger] paths[j]@)
 }
 
@@ -147,6 +156,22 @@ proof fn convex(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>, n: int)
     }
     assert(a.take(i).take(n) =~= a.take(n));
     assert(b.take(i).take(n) =~= b.take(n));
+}
+
+pub(super) open spec fn earlier(a: Directory, b: Directory) -> bool {
+    a.first < b.first || (a.first == b.first && a.len < b.len)
+}
+
+pub(super) proof fn chronology(paths: Seq<&[u8]>, d: Seq<Directory>, a: Seq<usize>, out: Seq<Directory>,
+    active: Seq<usize>, prev: Seq<u8>, pos: u32, count: u32, i: int, j: int)
+    requires pos < count == paths.len(), 0 <= i < j < out.len(),
+        i < d.len() ==> history(paths, d, a, pos as int, i),
+        j < d.len() ==> earlier(d[i], d[j]),
+        change(d, a, out, active, prev, paths[pos as int]@, pos, count, i),
+        change(d, a, out, active, prev, paths[pos as int]@, pos, count, j),
+    ensures earlier(out[i], out[j]),
+{
+    if d.len() <= i { assert(out[i].len < out[j].len); }
 }
 
 pub(super) proof fn bounds(paths: Seq<&[u8]>, d: Seq<Directory>, a: Seq<usize>, j: int)

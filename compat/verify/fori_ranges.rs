@@ -8,8 +8,11 @@ mod ranges;
 mod stack;
 #[path = "../../crates/fori/index/src/layout/validate.rs"]
 mod validate;
+#[path = "../../crates/fori/index/src/layout/bounds.rs"]
+mod bounds;
 mod ancestors;
 mod intervals;
+mod directory_keys;
 use stack::Directory;
 use vstd::prelude::*;
 verus! {

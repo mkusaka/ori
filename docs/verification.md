@@ -2157,6 +2157,29 @@ successful completion and sorted paths; this does not prove that the decoder
 establishes that order, that the table itself is sorted for binary search,
 or that a lookup finds the right record.
 
+### F86 — strict directory table order (F83 root)
+
+`compat/verify/directory_keys.rs` connects F85's exact intervals to the
+production F25 `layout/bounds.rs::directory` comparison. After a successful
+scan of nondecreasing byte paths, comparing any stored prefix to another
+record's key gives the same ordering as comparing their table indexes.
+The target omits its final slash; `directory` supplies it virtually. Thus
+different records cannot compare equal, even with repeated input paths.
+
+The proof follows two arbitrary records through F27 closure and F83 range
+creation. Records first opened in the same row have increasing prefix
+lengths. Otherwise the earlier opening row is outside the later record's
+interval. By F85 it cannot already have the later prefix. Truncating those
+two sorted paths to their respective directory lengths therefore preserves
+strict order, including the case where one directory contains the other.
+Comparing the names without their slashes would not suffice: `a-/` sorts
+before `a/` even though `a-` sorts after `a`.
+
+The harness verifies a bytewise comparison witness for the native slice
+comparison and uses the actual directory comparator in both directions.
+F84–85 assumptions apply. This establishes table order, not the enclosing
+binary search, fallback for missing directories, or decoder row ordering.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

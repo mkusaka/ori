@@ -203,7 +203,7 @@ fn step(dirs: &mut Vec<Directory>, active: &mut Vec<usize>, prev: &[u8], path: &
     true
 }
 
-fn rows(paths: &[&[u8]], record: usize, row: usize)
+fn rows(paths: &[&[u8]], record: usize, row: usize, other: usize)
     requires paths@.len() <= u32::MAX,
         forall|i: int| 0 <= i < paths@.len() ==> #[trigger] paths@[i]@.len() <= u32::MAX,
 {
@@ -218,6 +218,9 @@ fn rows(paths: &[&[u8]], record: usize, row: usize)
             i > 0 ==> prev == paths@[i - 1],
             tracks(dirs@, active@, prev@, count),
             record < dirs@.len() ==> intervals::history(paths@, dirs@, active@, i as int, record as int),
+            other < dirs@.len() ==> intervals::history(paths@, dirs@, active@, i as int, other as int),
+            record < other < dirs@.len() ==> intervals::earlier(dirs@[record as int], dirs@[other as int]),
+            other < record < dirs@.len() ==> intervals::earlier(dirs@[other as int], dirs@[record as int]),
         decreases paths.len() - i,
     {
         let path = paths[i];
@@ -228,11 +231,23 @@ fn rows(paths: &[&[u8]], record: usize, row: usize)
             if record < dirs@.len() {
                 intervals::advance(paths@, d, a, dirs@, active@, prev@, i as u32, count, record as int);
             }
+            if other < dirs@.len() {
+                intervals::advance(paths@, d, a, dirs@, active@, prev@, i as u32, count, other as int);
+            }
+            if record < other < dirs@.len() {
+                intervals::chronology(paths@, d, a, dirs@, active@, prev@, i as u32, count, record as int, other as int);
+            }
+            if other < record < dirs@.len() {
+                intervals::chronology(paths@, d, a, dirs@, active@, prev@, i as u32, count, other as int, record as int);
+            }
         }
         prev = path;
         i += 1;
     }
     assert(paths@.len() > 0 ==> tracks(dirs@, active@, paths@.last()@, count));
+    if record < dirs.len() && other < dirs.len() {
+        super::directory_keys::check(paths, &dirs, &active, record, other);
+    }
     if record < dirs.len() && row < paths.len() {
         let r = &dirs[record];
         let first = r.first as usize;

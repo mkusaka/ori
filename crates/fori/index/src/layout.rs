@@ -221,8 +221,20 @@ impl Layout {
 
 #[test]
 fn completed_ranges_cover_exactly_the_rows_with_each_directory_prefix() -> Result<()> {
-    let paths: &[&[u8]] =
-        &[b"a-", b"a/child", b"a/child", b"a/child-x", b"a/child/x", b"a/child0", b"a0", b"b/a/", b"b/z/x", b"b/z/y"];
+    let paths: &[&[u8]] = &[
+        b"a-",
+        b"a-/x",
+        b"a/child",
+        b"a/child",
+        b"a/child-x",
+        b"a/child/x",
+        b"a/child0",
+        b"a0",
+        b"a0/y",
+        b"b/a/",
+        b"b/z/x",
+        b"b/z/y",
+    ];
     let mut dirs = Vec::new();
     let mut active = Vec::new();
     let mut prev: &[u8] = b"";
@@ -230,10 +242,14 @@ fn completed_ranges_cover_exactly_the_rows_with_each_directory_prefix() -> Resul
         directories(&mut dirs, &mut active, prev, path, i as u32, paths.len() as u32)?;
         prev = path;
     }
-    assert_eq!(dirs.len(), 5);
-    for d in dirs {
+    assert_eq!(dirs.len(), 7);
+    for (j, d) in dirs.iter().enumerate() {
         let prefix = &paths[d.first as usize][..d.len as usize];
         assert!(prefix.ends_with(b"/"));
+        for (k, target) in dirs.iter().enumerate() {
+            let dir = &paths[target.first as usize][..target.len as usize - 1];
+            assert_eq!(bounds::directory(prefix, dir.len(), |head| head.cmp(dir)), j.cmp(&k));
+        }
         for (i, path) in paths.iter().enumerate() {
             assert_eq!((d.first..d.end).contains(&(i as u32)), path.starts_with(prefix), "{prefix:?} at {i}");
         }
