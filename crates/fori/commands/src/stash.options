@@ -2,7 +2,7 @@
 -k --keep-index --no-keep-index|preserve staged changes in the worktree
 -S --staged --no-staged|control whether to save only staged changes
 -p --patch --no-patch|control hunk selection when saving or patch output when listing or showing changes
--s|suppress diff output in stash list
+-s|suppress diff output in stash list or show
 --auto-advance|advance to the next file in patch mode
 --end-of-options|treat following arguments as operands
 -U --unified=<n> --inter-hunk-context=<n>|control patch context and hunk separation
@@ -22,7 +22,7 @@
 --reverse|incompatible with the stash list reflog walk
 --cc|show a combined diff
 --print --to-ref <ref>|select the export destination
--q --quiet --no-quiet|control progress messages
+-q --quiet --no-quiet|control progress messages; show uses --quiet for difference status without output
 -i --regexp-ignore-case|ignore case in stash show searches
 -S<string> -G<regex>|search for changes in stash show
 --src-prefix=<text> --dst-prefix=<text>|set stash show path prefixes

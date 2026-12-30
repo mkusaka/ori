@@ -29,7 +29,7 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
         ("rebase", "sequence/rebase", ""),
         (
             "stash",
-            "stash stash/apply stash/exchange add/path_file add/patch diff_tree/options diff_tree/words diff_tree/dirstat diff_tree/colour/moved",
+            "stash stash/show stash/apply stash/exchange add/path_file add/patch diff_tree/options diff_tree/words diff_tree/dirstat diff_tree/colour/moved",
             "--no-auto-advance --no-rename --graph --no-graph --combined-all-paths --remerge-diff --no-pickaxe-regex --line-prefix --find-object --merge-base --cached --staged -c -t",
         ),
         ("branch", "branch branch/change", "--html --man --info --no-all --no-remotes --set-upstream"),
@@ -76,6 +76,7 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
                             | "--auto-gc"
                     )
                     | ("send-pack", "--stateless-rpc")
+                    | ("stash", "--no-only-untracked")
             ) {
                 assert!(!listed.contains(flag), "{name} advertises rejected option {flag}");
             } else if !listed.contains(flag) && !excluded.split_ascii_whitespace().any(|s| s == flag) {
