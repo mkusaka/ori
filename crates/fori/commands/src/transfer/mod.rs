@@ -177,10 +177,7 @@ pub(crate) fn open_push(
         }
         let alias = alias.ok_or_else(|| Error::unsupported("send-pack via helper"))?;
         let helper = helper::start(cwd, &name, &address, alias, Some(objects))?;
-        if helper.batch(helper::Operation::Push) {
-            return helper.list(helper::Operation::Push, controls).map(Peer::Helper);
-        }
-        return helper.connect(true).map(Peer::Wire);
+        return helper.open(helper::Operation::Push, controls);
     }
     endpoint.open_push_version(cwd, &ssh, version, receive).map(Peer::Wire).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
@@ -270,8 +267,10 @@ pub(super) fn contact<'a>(
         }
     }
     let version = version(config)?;
+    let progress = controls.show_progress();
+    let quiet = controls.quiet;
     let wire = |mut peer: Negotiated| {
-        peer.set_progress(controls.show_progress(), controls.quiet);
+        peer.set_progress(progress, quiet);
         peer.set_diagnostics(diagnostics::fetch_style(config, url));
         promisor::negotiate(config, &mut peer, None)?;
         Ok(Some(Peer::Wire(peer)))
@@ -287,16 +286,10 @@ pub(super) fn contact<'a>(
             return Err(Error::unsupported("custom service, lazy fetch or address family with remote helper"));
         }
         let helper = helper::start(cwd, &name, &address, alias, None)?;
-        if helper.batch(operation) {
-            return helper.list(operation, controls).map(Peer::Helper).map(Some);
-        }
-        if controls.progress.is_some() || controls.verbose != 0 {
-            return Err(Error::unsupported("helper progress or verbosity without fetch capability"));
-        }
-        if helper.import_only() {
-            return helper.import().map(Peer::Bundle).map(Some);
-        }
-        return wire(helper.connect(false)?);
+        return match helper.open(operation, controls)? {
+            Peer::Wire(peer) => wire(peer),
+            peer => Ok(Some(peer)),
+        };
     }
     let result = match (upload, depth) {
         (_, Some(depth)) => endpoint.open_lazy(cwd, &ssh, version, upload, depth),
