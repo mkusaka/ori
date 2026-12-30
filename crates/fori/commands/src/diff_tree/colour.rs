@@ -139,6 +139,14 @@ fn highlighted(palette: &Palette, style: Style, sign: &[u8], text: &[u8], color:
     }
 }
 
+#[test]
+fn interactive_label_tabs() {
+    let palette = Palette::default().force(true);
+    let mut out = Vec::new();
+    render(&palette, b"--- \"a/a space\\ttab\"\t\n+++ b/a space\t\n", &mut out, true);
+    assert_eq!(out, b"\x1b[1m--- \"a/a space\\ttab\"\x1b[m\t\n\x1b[1m+++ b/a space\x1b[m\t\n");
+}
+
 // Structural lines precede the first hunk. Inside a hunk, a line starting
 // with +++ or --- is content, never a filename.
 pub(super) fn patch(palette: &Palette, bytes: &[u8], out: &mut Vec<u8>) {
@@ -192,7 +200,14 @@ fn paint(palette: &Palette, bytes: &[u8], out: &mut Vec<u8>, mask: u8, style: St
                 out.extend_from_slice(raw);
                 return;
             }
-            emit(meta, line);
+            if (line.starts_with(b"--- ") || line.starts_with(b"+++ "))
+                && let Some(label) = line.strip_suffix(b"\t")
+            {
+                emit(meta, label);
+                out.push(b'\t');
+            } else {
+                emit(meta, line);
+            }
         } else if let Some(text) = line.strip_prefix(b"+") {
             number = number.saturating_add(1);
             prior = 1;

@@ -411,6 +411,7 @@ fn run<H: HashKind>(
         0 => 7,
         n => n,
     };
+    opts.record_prefix = !opts.line_prefix.is_empty();
     let mut compare = Comparison {
         queue: Queue::<H>::default(),
         budget: crate::bounded::Budget::new(128 << 20),
@@ -435,6 +436,7 @@ fn run<H: HashKind>(
     }
     render.finish_patch(&compare.opts);
     if !compare.opts.quiet {
+        let records = render.framed_len(&compare.opts);
         render.stats.render(&compare.opts, &mut render.raw)?;
         if let Some(settings) = compare.opts.dirstat {
             render.directories.render(settings, &mut render.raw)?;
@@ -444,10 +446,9 @@ fn run<H: HashKind>(
             render.raw.push(compare.opts.term());
         }
         if let Some(dest) = dest {
-            dest.diff(&compare.opts, &render.raw, &render.patch)?;
+            dest.publish_with(|file| render.write(&compare.opts, file, records))?;
         } else {
-            compare.opts.write_output(out, &render.raw)?;
-            compare.opts.write_output(out, &render.patch)?;
+            render.write(&compare.opts, out, records)?;
         }
     } else if let Some(dest) = dest {
         dest.publish(&[])?;

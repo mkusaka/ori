@@ -3825,6 +3825,99 @@ def filesystem_output_binary(r):
         yield step('diff', '--no-index', '--output=report', *flags, 'a', 'b')
 
 
+def label_changes(r):
+    for text in (b'old', b'new'):
+        for path in ('a space\ttab', 'b space\nline', 'c space', 'd\ttab', 'e spaceé'):
+            r.write(path, text + b'\n--- content\t\n+++ content\t\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', text.decode())
+
+
+def quoted_labels(r):
+    label_changes(r)
+    for flags in ((), ('-R',), ('--no-prefix',), ('--src-prefix=old space/', '--dst-prefix=new/'),
+                  ('--line-prefix=> ',), ('--word-diff=plain',)):
+        yield step('diff', *flags, 'HEAD^', 'HEAD')
+    yield step('-c', 'core.quotePath=false', 'diff', 'HEAD^', 'HEAD')
+    yield step('diff-tree', '-p', 'HEAD')
+    yield step('format-patch', '--stdout', '-1')
+    patch = r.setup('diff', 'HEAD^', 'HEAD')
+    yield step('apply', '--check', '-R', data=patch)
+
+
+def coloured_labels(r):
+    label_changes(r)
+    for flags in ((), ('--word-diff=color',), ('--color-moved',), ('--line-prefix=|',)):
+        yield step('diff', '--color=always', *flags, 'HEAD^', 'HEAD')
+    yield step('-c', 'color.diff.meta=red', 'diff', '--color=always', 'HEAD^', 'HEAD')
+
+
+def filesystem_labels(r):
+    r.write('a space\ttab', b'before\n')
+    r.write('plain', b'after\n')
+    for other in ('plain', '/dev/null'):
+        for flags in ((), ('--color=always',), ('--no-prefix',)):
+            yield step('diff', '--no-index', *flags, 'a space\ttab', other)
+            yield step('diff', '--no-index', *flags, other, 'a space\ttab')
+
+
+def record_prefixes(r):
+    label_changes(r)
+    for flags in (('--raw',), ('--name-only',), ('--name-status',), ('--numstat',), ('--raw', '--numstat'),
+                  ('--raw', '-p'), ('--numstat', '--stat', '-p'), ('--stat', '-p')):
+        yield step('diff', '--line-prefix=P: ', '-z', *flags, 'HEAD^', 'HEAD')
+        yield step('diff', '--line-prefix=P: ', '-z', *flags, '--cached', 'HEAD^', '--output=report')
+    r.setup('mv', 'b space\nline', 'renamed\npath')
+    yield step('diff', '--cached', '--line-prefix=>', '--raw', '--numstat', '-z', '-M')
+    yield step('diff', '--cached', '--line-prefix=>', '--name-status', '-z', '-M')
+
+
+def filesystem_prefixes(r):
+    for side in ('left', 'right'):
+        for path in ('a space\nline', 'b\ttab'):
+            r.write(side + '/' + path, side.encode() + b' \n')
+    for flags in (('--raw',), ('--name-status',), ('--numstat',), ('--raw', '--numstat'),
+                  ('--raw', '-p'), ('--stat', '--numstat', '-p'), ('--check',)):
+        yield step('diff', '--no-index', '--line-prefix=|', '-z', *flags, 'left', 'right')
+        yield step('diff', '--no-index', '--line-prefix=|', '-z', *flags, '--output=report', 'left', 'right')
+
+
+def check_prefixes(r):
+    label_changes(r)
+    r.write('b space\nline', b'bad \n\n')
+    for flags in ((), ('-z',), ('--color=always',), ('--output=report',)):
+        yield step('diff', '--line-prefix=|', '--check', *flags)
+
+
+def combined_prefixes(r):
+    ids = width_merge(r)
+    for flags in (('--no-prefix',), ('--src-prefix=one space/', '--dst-prefix=two/'),
+                  ('--src-prefix=X\t/',), ('--dst-prefix=',), ('--default-prefix',)):
+        yield step('diff', '--cc', *flags, *ids)
+        yield step('diff', '-c', *flags, 'HEAD^!')
+    yield step('-c', 'diff.srcPrefix=custom/', 'diff', '--cc', *ids)
+
+
+def combined_records(r):
+    ids = width_merge(r)
+    for flags in (('--raw',), ('--name-only',), ('--name-status',), ('--raw', '-p'),
+                  ('--numstat', '--stat', '-p'), ('--stat', '-p')):
+        yield step('diff', '--line-prefix=> ', '--cc', '-z', *flags, *ids)
+        yield step('diff', '--line-prefix=> ', '-c', *flags, *ids)
+    r.setup('read-tree', '--empty')
+    r.setup('update-index', '-z', '--index-info', data=b''.join(
+        b'100644 ' + r.setup('rev-parse', rev + ':a').strip() + b' ' + stage + b'\t' + path + b'\0'
+        for path in (b'a\nline', b'z') for rev, stage in zip(ids[1:], (b'2', b'3'))))
+    r.write('a\nline', b'merge \n')
+    for flag in ('--raw', '--name-only', '--name-status', '-p', '--numstat', '--check'):
+        yield step('diff', '--cc', '--line-prefix=|', '-z', flag)
+    r.write('ordinary', b'before\n')
+    r.setup('add', 'ordinary')
+    r.write('ordinary', b'after \n')
+    for flag in ('--stat', '--numstat', '--check'):
+        yield step('diff', '-c', '--line-prefix=|', flag)
+
+
 def diff_output_replace(r):
     option_changes(r)
     r.write('result', b'old report\n')
@@ -5072,6 +5165,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.filesystem-output-prefix': filesystem_output_prefix,
          'patches.filesystem-output-check': filesystem_output_check,
          'patches.filesystem-output-binary': filesystem_output_binary,
+         'patches.quoted-labels': quoted_labels,
+         'patches.coloured-labels': coloured_labels,
+         'patches.filesystem-labels': filesystem_labels,
+         'patches.record-prefixes': record_prefixes,
+         'patches.filesystem-prefixes': filesystem_prefixes,
+         'patches.check-prefixes': check_prefixes,
+         'patches.combined-prefixes': combined_prefixes,
+         'patches.combined-records': combined_records,
          'patches.diff-output-replace': diff_output_replace,
          'patches.filesystem-order': filesystem_order,
          'patches.filesystem-trailing': filesystem_trailing,

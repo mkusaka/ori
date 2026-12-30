@@ -169,20 +169,29 @@ pub(super) fn compare<H: HashKind>(
                     combined = false;
                 }
                 let combined_names = output.opts.combined_tree && output.opts.names != super::Names::None;
-                if tree.is_none() && (output.opts.patch || combined_names) && output.opts.worktree_stage.is_none() {
-                    if output.opts.rotate.is_some()
-                        || output.opts.statuses.all_or_none()
-                        || !output.opts.anchors.is_empty()
+                if tree.is_none()
+                    && (output.opts.patch || output.opts.combined_tree)
+                    && output.opts.worktree_stage.is_none()
+                {
+                    let show = output.opts.patch || combined_names;
+                    if show
+                        && (output.opts.rotate.is_some()
+                            || output.opts.statuses.all_or_none()
+                            || !output.opts.anchors.is_empty())
                     {
                         return Err(Error::unsupported("whole-queue options with combined patches"));
                     }
-                    if output.opts.statuses.active() && !output.opts.statuses.matches(b'U') {
+                    if show && output.opts.statuses.active() && !output.opts.statuses.matches(b'U') {
                         continue;
                     }
                     // Modify/delete conflicts have no second comparison. Git
                     // emits U followed by an ordinary diff against stage 2.
                     if first && let (Some(ours), Some(theirs)) = (stages.get(path, 2)?, stages.get(path, 3)?) {
                         combined = true;
+                        // Two-stage conflicts bypass the ordinary queue, even for stat or check alone.
+                        if !show {
+                            continue;
+                        }
                         let parents = [ours, theirs].map(|side| Item { mode: side.mode, id: side.id });
                         bytes.clear();
                         let mode = if let Observation::Present(f) = obs {
@@ -231,7 +240,11 @@ pub(super) fn compare<H: HashKind>(
                             output.opts.names,
                             &mut output.render.patch,
                         )?;
-                        output.out.write_all(&output.render.patch).map_err(crate::output_error)?;
+                        if output.opts.record_prefix && output.opts.names == super::Names::None {
+                            output.opts.write_output(output.out, &output.render.patch)?;
+                        } else {
+                            output.out.write_all(&output.render.patch).map_err(crate::output_error)?;
+                        }
                         output.render.patch.clear();
                         output.changed = true;
                     }

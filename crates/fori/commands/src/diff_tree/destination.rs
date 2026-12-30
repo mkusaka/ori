@@ -1,5 +1,5 @@
 //! Bind output before reading stdin or running drivers. Publish only complete output.
-use super::{Context, Options};
+use super::Context;
 use crate::prune_packed::Stamp;
 use fori_core::{Error, FileDigest, FileMode, HashKind, Id, RepoPath, Result, Sha256, TempFile};
 use fori_repo::Repository;
@@ -347,15 +347,5 @@ impl Destination {
 
     pub(crate) fn publish_with(&self, write: impl FnOnce(&mut TempFile) -> Result<()>) -> Result<()> {
         self.install(self.stage(write)?)
-    }
-
-    pub(super) fn diff(&self, opts: &Options, raw: &[u8], patch: &[u8]) -> Result<()> {
-        if opts.line_prefix.is_empty() && patch.is_empty() {
-            return self.publish(raw);
-        }
-        self.publish_with(|file| {
-            opts.write_output(file, raw)?;
-            opts.write_output(file, patch)
-        })
     }
 }

@@ -425,6 +425,8 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
             Format::Sha256 => merge::show::<Sha256>(ctx, opts, paths, name, None),
         };
     }
+    opts.record_prefix =
+        !opts.line_prefix.is_empty() && (opts.z || opts.check || opts.combined_tree || revs.len() >= 3);
     if command == Command::Diff && revs.len() >= 3 {
         if paths.needs_attributes()
             || dest.is_some()
@@ -434,9 +436,6 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
             || opts.pickaxe.is_some()
             || opts.words.is_some()
             || opts.colour.enabled()
-            || opts.source.is_some()
-            || opts.destination.is_some()
-            || opts.prefixes.is_some()
         {
             return Err(Error::unsupported("combined diff options"));
         }
@@ -459,7 +458,13 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     }?;
     if let Some(bytes) = buffered {
         if let Some(dest) = dest {
-            dest.diff(&opts, &bytes, &[])?;
+            if opts.record_prefix || opts.line_prefix.is_empty() {
+                dest.publish(&bytes)?;
+            } else {
+                dest.publish_with(|file| opts.write_output(file, &bytes))?;
+            }
+        } else if opts.record_prefix {
+            ctx.out.write_all(&bytes).map_err(output_error)?;
         } else {
             opts.write_output(ctx.out, &bytes)?;
         }
@@ -714,13 +719,7 @@ impl<H: HashKind> Output<'_, H> {
         }
         self.changed |= changed;
         if !opts.quiet {
-            // Paths in -z records can contain LF, and renames have several NUL fields.
-            // Names, numstat and check diagnostics already carry their prefix.
-            let records = if opts.record_prefix && (opts.z || opts.check) {
-                self.render.raw.len() + self.render.stats.numbers.len()
-            } else {
-                0
-            };
+            let records = self.render.framed_len(opts);
             if opts.summary() {
                 self.render.stats.render(opts, &mut self.render.raw)?;
                 if let Some(settings) = opts.dirstat {
@@ -739,14 +738,7 @@ impl<H: HashKind> Output<'_, H> {
                 self.render.raw.push(opts.term());
             }
             if opts.record_prefix {
-                let (framed, text) = self
-                    .render
-                    .raw
-                    .split_at_checked(records)
-                    .ok_or_else(|| Error::corrupt("invalid diff record boundary"))?;
-                self.out.write_all(framed).map_err(output_error)?;
-                opts.write_output(self.out, text)?;
-                opts.write_output(self.out, &self.render.patch)?;
+                self.render.write(opts, self.out, records)?;
             } else {
                 self.out
                     .write_all(&self.render.raw)
@@ -1438,8 +1430,10 @@ impl LogDiff {
         let parents = rest.iter().map(|name| resolve(name)).collect::<Result<Vec<_>>>()?;
         let tree = revision::tree(&store, result, &mut Vec::new())?;
         let mut patch = Vec::new();
-        self.combined(&store, self.opts.width(), tree, || parents.iter().copied(), &mut patch)?;
-        self.opts.write_output(ctx.out, &patch)?;
+        let start = self.combined(&store, self.opts.width(), tree, || parents.iter().copied(), &mut patch)?;
+        let (records, text) = patch.split_at(start);
+        ctx.out.write_all(records).map_err(output_error)?;
+        self.opts.write_output(ctx.out, text)?;
         Ok(ExitStatus::Success)
     }
     /// A combined diff includes only paths changed against every parent.
@@ -1451,8 +1445,9 @@ impl LogDiff {
         commit: &Commit<'_, H>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        self.combined(store, minimum, commit.tree, || commit.parents(), out)
+        self.combined(store, minimum, commit.tree, || commit.parents(), out).map(|_| ())
     }
+    // Return the start of the patch. Everything before it is already framed.
     fn combined<H: HashKind, I: Iterator<Item = Id<H>>>(
         &self,
         store: &ObjectStore<H>,
@@ -1460,7 +1455,7 @@ impl LogDiff {
         tree: Id<H>,
         parents: impl Fn() -> I,
         out: &mut Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let mut candidates = Queue::default();
         let mut others = Vec::new();
         let mut data = Vec::new();
@@ -1509,7 +1504,7 @@ impl LogDiff {
                 rotate: self.opts.rotate.clone(),
                 anchors: self.opts.anchors.clone(),
                 relative: self.opts.relative.clone(),
-                line_prefix: Vec::new(),
+                line_prefix: self.opts.line_prefix.clone(),
                 drivers: None,
                 words: None,
                 whitespace: None,
@@ -1526,7 +1521,7 @@ impl LogDiff {
             output.flush()?;
         }
         if candidates.pairs.is_empty() || self.opts.quiet {
-            return Ok(());
+            return Ok(out.len());
         }
         if self.opts.order.is_some() {
             candidates
@@ -1535,7 +1530,8 @@ impl LogDiff {
         }
         let mut items = Vec::new();
         let mut sources = Vec::new();
-        let mut render = |names, width, out: &mut Vec<u8>| -> Result<()> {
+        let mut render = |names, width, out: &mut Vec<u8>| -> Result<usize> {
+            let mut start = out.len();
             let mut separate = names == Names::None && (self.opts.names != Names::None || self.opts.summary());
             for pair in &candidates.pairs {
                 let path = queue::name(&candidates.paths, pair.path.clone())?;
@@ -1571,13 +1567,15 @@ impl LogDiff {
                 }
                 let path = self.opts.display_path(path);
                 if separate {
+                    out.extend_from_slice(&self.opts.line_prefix);
                     out.push(self.opts.term());
+                    start = out.len();
                     separate = false;
                 }
                 combined::Combined { path, parents: &items, sources: &sources, result: pair.new, work: None }
                     .render(store, &self.opts, self.high, width, names, out)?;
             }
-            Ok(())
+            Ok(start)
         };
         // Emit all records before any patch, without buffering a second copy of the patches.
         let width = |n| if n == 0 { revision::auto_minimum(store) } else { Ok(n) };
@@ -1585,9 +1583,9 @@ impl LogDiff {
             render(self.opts.names, width(self.minimum(minimum))?, out)?;
         }
         if self.opts.patch {
-            render(Names::None, width(self.opts.default_abbrev)?, out)?;
+            return render(Names::None, width(self.opts.default_abbrev)?, out);
         }
-        Ok(())
+        Ok(out.len())
     }
     pub(crate) fn render_follow<H: HashKind>(
         &self,

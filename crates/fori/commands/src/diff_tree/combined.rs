@@ -41,6 +41,7 @@ impl<H: HashKind> Combined<'_, H> {
         };
         if names != Names::None {
             if names == Names::Raw {
+                out.extend_from_slice(&opts.line_prefix);
                 out.extend(std::iter::repeat_n(b':', self.parents.len()));
                 for item in items.clone() {
                     write!(out, "{:06o} ", item.mode).map_err(output_error)?;

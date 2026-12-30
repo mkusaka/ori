@@ -118,6 +118,21 @@ fn label(out: &mut Vec<u8>, scratch: &mut Vec<u8>, prefix: &[u8], base: &[u8], n
 }
 
 impl Render {
+    // Capture before adding text stats: raw names and numstat can contain literal LF.
+    pub(super) fn framed_len(&self, opts: &Options) -> usize {
+        if opts.record_prefix && (opts.z || opts.check) { self.raw.len() + self.stats.numbers.len() } else { 0 }
+    }
+
+    pub(super) fn write(&self, opts: &Options, out: &mut dyn Write, records: usize) -> Result<()> {
+        let (framed, text) = self
+            .raw
+            .split_at_checked(records)
+            .ok_or_else(|| fori_core::Error::corrupt("invalid diff record boundary"))?;
+        out.write_all(framed).map_err(output_error)?;
+        opts.write_output(out, text)?;
+        opts.write_output(out, &self.patch)
+    }
+
     pub(super) fn discard(&self, opts: &Options) -> bool {
         opts.pickaxe_all && !self.picked || opts.pickaxe.is_some() && opts.statuses.all_or_none() && !self.status_hit
     }
@@ -517,7 +532,7 @@ impl Render {
             for (prefix, path) in [(b"--- ", a), (b"+++ ", b)] {
                 out.extend_from_slice(prefix);
                 out.extend_from_slice(path);
-                if path.contains(&b' ') && !path.starts_with(b"\"") {
+                if path.contains(&b' ') {
                     out.push(b'\t');
                 }
                 out.push(b'\n');
