@@ -434,7 +434,7 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
         }
     }
     let mut unmatched = Vec::new();
-    for (i, ((arg, found), skipped)) in args.iter().zip(found).zip(skipped).enumerate() {
+    for (i, ((arg, &found), skipped)) in args.iter().zip(&found).zip(skipped).enumerate() {
         if found {
             continue;
         }
@@ -457,6 +457,10 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
         return Err(Error::invalid(format!("pathspec '{}' did not match any files", arg.to_string_lossy())));
     }
     if !unmatched.is_empty() {
+        // add -u reports exclusions too when no positive argument matched.
+        if found == parsed.exclusions() {
+            unmatched = args.iter().collect();
+        }
         for arg in unmatched {
             crate::work_path::unmatched(arg)?;
         }

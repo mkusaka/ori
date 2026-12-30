@@ -115,14 +115,14 @@ impl<'a, H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> P
         Ok(Self { cleaner: Cleaner::with_blobs(repo, index, read)?, repo, overrides, index })
     }
 
-    pub(super) fn resolve(&mut self, spec: &fori_repo::Pathspec, path: &[u8]) -> Result<fori_repo::Resolved<'_>> {
-        self.resolve_entry(spec, path, false)
-    }
-
     pub(super) fn work_mode(&mut self, path: &[u8]) -> Result<u32> {
         let name = path.strip_suffix(b"/").unwrap_or(path);
         let indexed = self.index.cursor().get(name, 0)?.map(|e| e.mode);
         work_mode(&mut self.cleaner, self.repo, self.overrides, name, indexed)
+    }
+
+    pub(super) fn resolve(&mut self, spec: &fori_repo::Pathspec, path: &[u8]) -> Result<fori_repo::Resolved<'_>> {
+        self.resolve_entry(spec, path, false)
     }
 
     pub(super) fn resolve_entry(
@@ -132,8 +132,20 @@ impl<'a, H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> P
         gitlink: bool,
     ) -> Result<fori_repo::Resolved<'_>> {
         let name = path.strip_suffix(b"/").unwrap_or(path);
-        let mode = spec.needs_object_mode(path, gitlink).then(|| self.work_mode(name)).transpose()?;
-        Ok(self.cleaner.indexed_path_attributes(name, path.ends_with(b"/"))?.with_object_mode(mode))
+        let directory = path.ends_with(b"/");
+        let need_mode = if gitlink || directory {
+            // Directory traversal can match leading components, not just leaves.
+            spec.needs_object_mode(path, gitlink)
+        } else if spec.has_object_mode() {
+            let rules = (spec.has_exclusions() && !spec.only_negative())
+                .then(|| self.cleaner.indexed_attributes(name))
+                .transpose()?;
+            spec.diff_needs_object_mode(path, false, rules.as_ref())?
+        } else {
+            false
+        };
+        let mode = need_mode.then(|| self.work_mode(path)).transpose()?;
+        Ok(self.cleaner.indexed_path_attributes(name, directory)?.with_object_mode(mode))
     }
 
     pub(super) fn reachable(&mut self, spec: &fori_repo::Pathspec, path: &[u8]) -> Result<bool> {

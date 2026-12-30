@@ -137,7 +137,27 @@ pub(super) fn lookup(name: &[u8]) -> Option<&'static str> {
             "usage: git init [-q | --quiet] [--bare] [--template=<template-directory>]\n                [--separate-git-dir <git-dir>] [--object-format=<format>]\n                [--ref-storage-format=<format>] [--object-storage-format=<format>]\n                [-b <branch-name> | --initial-branch=<branch-name>]\n                [--shared[=<permissions>]] [<directory>]"
         }
         b"interpret-trailers" => {
-            "usage: git interpret-trailers [--in-place] [--trim-empty]\n                              [(--trailer (<key>|<key-alias>)[(=|:)<value>])...]\n                              [--parse] [<file>...]"
+            r#"usage: git interpret-trailers [--in-place] [--trim-empty]
+                              [(--trailer (<key>|<key-alias>)[(=|:)<value>])...]
+                              [--parse] [<file>...]
+
+    --[no-]in-place       edit files in place
+    --[no-]trim-empty     trim empty trailers
+    --[no-]where <placement>
+                          where to place the new trailer
+    --[no-]if-exists <action>
+                          action if trailer already exists
+    --[no-]if-missing <action>
+                          action if trailer is missing
+    --[no-]only-trailers  output only the trailers
+    --[no-]only-input     do not apply trailer.<key-alias> configuration variables
+    --[no-]unfold         reformat multiline trailer values as single-line values
+    --parse               alias for --only-trailers --only-input --unfold
+    --no-divider          do not treat "---" as the end of input
+    --divider             opposite of --no-divider
+    --[no-]trailer <trailer>
+                          trailer(s) to add
+"#
         }
         b"last-modified" => {
             "usage: git last-modified [--recursive] [--show-trees] [--max-depth=<depth>] [-z]\n                         [<revision-range>] [[--] <pathspec>...]"

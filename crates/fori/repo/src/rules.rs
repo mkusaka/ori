@@ -3,7 +3,7 @@ use fori_core::{Error, Result};
 use std::{
     env, fs,
     io::Read,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -56,12 +56,12 @@ pub(crate) fn read(path: &Path, nofollow: bool) -> Result<Option<Vec<u8>>> {
     Ok(read_with_stat(path, nofollow)?.map(|(_, bytes)| bytes))
 }
 fn read_with_stat(path: &Path, nofollow: bool) -> Result<Option<(fs::Metadata, Vec<u8>)>> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
+    use rustix::fs::OFlags;
+    let mut flags = OFlags::NONBLOCK | OFlags::NOCTTY;
     if nofollow {
-        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        flags |= OFlags::NOFOLLOW;
     }
-    let file = match options.open(path) {
+    let file = match fs::OpenOptions::new().read(true).custom_flags(flags.bits() as i32).open(path) {
         Ok(f) => f,
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
@@ -74,6 +74,13 @@ fn read_with_stat(path: &Path, nofollow: bool) -> Result<Option<(fs::Metadata, V
     let mut data = Vec::new();
     const LIMIT: u64 = 100 * 1024 * 1024;
     let meta = file.metadata().map_err(|e| Error::io("stat", path, e))?;
+    if !meta.is_file() {
+        // /dev/null (including a symlink to it) explicitly disables a rule source.
+        if meta.file_type().is_char_device() && fs::metadata("/dev/null").is_ok_and(|null| meta.rdev() == null.rdev()) {
+            return Ok(Some((meta, data)));
+        }
+        return Err(Error::invalid(format!("rule source '{}' is not a regular file", path.display())));
+    }
     let size = meta.len();
     if size >= LIMIT {
         return Ok(None);
