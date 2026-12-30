@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import tempfile
+from state import index
 from . import step, status
 
 
@@ -17,10 +18,15 @@ def modes(r):
     (r.root / 'link').unlink()
     yield step('checkout-index', 'link')
     (r.root / 'exec').chmod(0o644)
-    # The two checkouts can straddle different one-second ctime ticks.
-    # Force both status runs to compare the bytes and refresh the stat.
-    os.utime(r.root / 'exec', (1550000000, 1550000000))
+    # The regular replacement can reuse the symlink's inode in the same second.
+    # Force a stat refresh for both paths regardless of inode reuse.
+    assert not (r.root / 'link').is_symlink()
+    for name in ('exec', 'link'):
+        os.utime(r.root / name, (1550000000, 1550000000))
     yield status
+    cached = index((r.root / '.git/index').read_bytes(), r.root, r.algo)
+    for i in (0, 1):
+        assert cached[i]['stat'][:2] == ('match', 'match'), cached[i]
     r.write('exec', b'changed\n')
     r.write('link', b'elsewhere')
     r.write('new', b'new\n').chmod(0o755)

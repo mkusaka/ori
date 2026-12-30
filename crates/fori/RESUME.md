@@ -2,6 +2,8 @@
 
 Start at the repository root on macOS or Linux. Read [HANDOFF.md](HANDOFF.md) before testing. Use disposable repositories: [the latest repairs](STATUS.md#open-safety-problems) are not confirmed on Linux yet.
 
+For new overlap archives, run `python3 -B crates/fori/tests/compat/overlap_results.py ARCHIVE.zip` at the tested revision. Check the workflow result separately. The pair summary does not cover path writers or transport interruptions, and older archives lack transport exit records.
+
 ## Build and smoke test
 
 Use Bash, Python, rustup and native build tools. Match the [CI toolchain](../../.github/workflows/fori.yml). Run Cargo inside `crates/fori` so it reads the [target configuration](.cargo/config.toml).

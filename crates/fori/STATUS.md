@@ -4,6 +4,8 @@
 
 **Use disposable repositories. Do not run fori alongside another writer on important data.** On a case-insensitive filesystem, deleting `MAIN` while `main` is checked out removed the loose branch and left `HEAD` pointing to a missing ref in a disposable repository at `ae79a8b9`. Check aliases in every worktree, including linked worktrees. Interrupted writes also need more testing: a retry can succeed yet leave an extra reflog entry. Treat the repairs as unconfirmed until the runs for concurrent writers, random upkeep and injected errors pass at one commit.
 
+In a disposable SHA-1 files repository at `78240f80`, `branch -d main` deleted `main` where Git refused. `HEAD` was detached at the branch tip, and the configured local upstream `topic` named both a branch at that tip and a tag one commit behind. With `core.warnAmbiguousRefs=false`, Git checked the tag. Verify that refusal preserves the branch and its log.
+
 The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet the compatibility, safety and speed targets on both systems, with both hashes and reference backends.
 
 ## Safety repairs
@@ -46,6 +48,8 @@ A row describes the named jobs only. A successful job does not certify the rest 
 
 | Commit and run | Observation |
 |---|---|
+| `6cbf709c`, [52646360190](https://github.com/mkusaka/ori/actions/runs/52646360190) | Ten warm Linux arm64 jobs put the measured Network subset at 1.240 times Git (95% interval 1.215–1.242). `fetch-ssh-little` improved to 0.761 (0.755–0.763) but still missed the 0.95 floor. `rev-list-count` reached 1.059 (1.040–1.086). These results do not cover macOS or the full workload. |
+| `49276e12`, [52644385721](https://github.com/mkusaka/ori/actions/runs/52644385721) | Linux [x64](https://github.com/mkusaka/ori/actions/runs/52644385721/job/162920057321) and [arm64](https://github.com/mkusaka/ori/actions/runs/52644385721/job/162921869651) each passed 298 writer pairs, 16 path schedules and the transport interruption step. All four reftable comparison reports failed a files-only scenario with no commands. Both SHA-1 reports also differed on recursive submodule state. The SHA-256 Git self-comparison differed on the cached stat of a symlink replaced with a regular file. |
 | `86a90398`, [52642321198](https://github.com/mkusaka/ori/actions/runs/52642321198) | Ten warm Linux arm64 samples put the Network subset at 1.174 times Git (95% interval 1.160–1.180). `fetch-ssh-little` reached 0.679 (0.670–0.686), below the 0.95 floor. `rev-list-count` reached 1.055 (1.040–1.076). These samples do not cover macOS. |
 | `87d92fda`, [52636409841](https://github.com/mkusaka/ori/actions/runs/52636409841) | All four Linux arm64 comparison reports matched `remote.push-rows` and `remote.push-ties`. The reftable reports failed a files-only fixture with no command pairs. SHA-1 reftable also differed on a recursive submodule update, reproduced with Git on both sides when the fixture paths differed in length by one byte. |
 | `ddcf7e36`, [52630309201](https://github.com/mkusaka/ori/actions/runs/52630309201) | Five warm arm64 jobs on the Linux repository measured `rev-list-count` at 1.084 times Git (95% interval 1.071–1.102; 20 pairs per job). Five on the Go repository measured `fetch-ssh-little` at 0.633 (0.620–0.638). The Network subset reached 1.131 (1.108–1.136), below the group target. |
