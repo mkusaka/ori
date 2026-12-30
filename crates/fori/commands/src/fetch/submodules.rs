@@ -489,7 +489,7 @@ pub(super) fn multiple<H: HashKind>(
     jobs: usize,
 ) -> Result<ExitStatus> {
     use std::os::unix::ffi::OsStrExt;
-    let plan = |ctx: &mut Context<'_>, name: &OsString, previous: Option<&Pending<H>>| {
+    let plan = |ctx: &mut Context<'_>, name: &OsString, serial: Option<&stage::Serial<H>>| {
         let config = &ctx.repo.config;
         let remote = config::fetch_remote(config, Some(&ctx.repo.layout), Some(name.as_bytes()))?;
         // Staging bypasses the child argument parser. Copy only child_args
@@ -537,23 +537,17 @@ pub(super) fn multiple<H: HashKind>(
             specs: Vec::new(),
             configured,
         };
-        stage::prepare(ctx, request, peer, Vec::new(), None, 0, previous)
+        stage::prepare(ctx, request, peer, Vec::new(), None, 0, serial)
     };
     // A serial Git child can see the preceding child's objects. Keep that
     // visibility private until every plan succeeds. Parallel peers never share.
     let results = if jobs == 1 {
         let mut results = Vec::with_capacity(names.len());
-        let mut previous: Option<usize> = None;
+        let mut serial = stage::Serial::default();
         for (i, name) in names.iter().enumerate() {
-            let prior = match previous.map(|index| &results[index]) {
-                Some((_, Ok(Some(pending)))) => Some(pending),
-                _ => None,
-            };
-            let result = plan(ctx, name, prior);
-            if let Ok(Some(pending)) = &result
-                && pending.supplies_pack()
-            {
-                previous = Some(i);
+            let result = plan(ctx, name, Some(&serial));
+            if let Ok(Some(pending)) = &result {
+                serial.remember(pending);
             }
             results.push((i, result));
         }

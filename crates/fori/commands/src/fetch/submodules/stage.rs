@@ -3,13 +3,13 @@ use super::{
     fetch_head, receive, report, revision, transfer, updates,
 };
 use crate::transfer::{
-    map::{Entry, Listing, Tags},
+    map::{Entry, Listing, Plan, Tags},
     updates::{Action, Decided, Publication, RemoteHead},
 };
 use effects::claim::Claimed;
 use fori_odb::ReceivedPack;
 use fori_refs::RefName;
-use std::os::unix::fs::MetadataExt;
+use std::{collections::HashSet, os::unix::fs::MetadataExt, sync::Arc};
 
 pub(super) mod update;
 
@@ -54,7 +54,7 @@ struct Retry<H: HashKind> {
 pub(crate) struct Pending<H: HashKind> {
     pub(crate) replay: Option<Id<H>>,
     pub(super) opts: Options,
-    scratch: Claimed,
+    scratch: Arc<Claimed>,
     reused: bool,
     shallow: Option<transfer::shallow::Boundary<H>>,
     packs: Vec<ReceivedPack<H>>,
@@ -68,6 +68,54 @@ pub(crate) struct Pending<H: HashKind> {
     head: Option<(RemoteHead<H>, Vec<u8>)>,
     widths: super::super::DisplayWidths,
     children: Vec<Child<H>>,
+}
+
+// Tag names accumulate even when no download was needed. Only one
+// independent pack store is available for object reuse.
+#[derive(Default)]
+pub(super) struct Serial<H: HashKind> {
+    tags: HashSet<Vec<u8>>,
+    tips: HashSet<Id<H>>,
+    scratch: Option<Arc<Claimed>>,
+}
+
+impl<H: HashKind> Serial<H> {
+    fn covers_backfill(&self, plan: &Plan<'_, H>, list: &Listing<H>) -> bool {
+        let mut unknown: HashSet<_> = list
+            .advertised()
+            .filter_map(|(name, id)| {
+                (name.starts_with(b"refs/tags/") && !self.tags.contains(name) && !self.tips.contains(&id))
+                    .then_some(name)
+            })
+            .collect();
+        // Already mapped destinations (including existing local tags) are
+        // excluded by Plan::backfill. Only a new candidate needs isolation.
+        if !unknown.is_empty() {
+            for name in plan.rows.iter().filter_map(|row| row.destination(&plan.destinations)) {
+                unknown.remove(name);
+            }
+        }
+        unknown.is_empty()
+    }
+
+    pub(super) fn remember(&mut self, plan: &Pending<H>) {
+        if !plan.opts.dry_run {
+            for (name, _) in &plan.stale {
+                self.tags.remove(name);
+            }
+            for row in &plan.rows {
+                if let Some(name) = &row.dest
+                    && name.starts_with(b"refs/tags/")
+                {
+                    self.tags.insert(name.clone());
+                }
+            }
+        }
+        if plan.supplies_pack() {
+            self.tips = plan.rows.iter().map(|row| row.new).collect();
+            self.scratch = Some(plan.scratch.clone());
+        }
+    }
 }
 
 fn check_writes<H: HashKind>(ctx: &Context<'_>, opts: &Options, rows: &[Decided<'_, H>]) -> Result<()> {
@@ -121,7 +169,7 @@ pub(super) fn prepare<H: HashKind>(
     mut required: Vec<Id<H>>,
     fallback: Option<&[u8]>,
     depth: usize,
-    previous: Option<&Pending<H>>,
+    serial: Option<&Serial<H>>,
 ) -> Result<Option<Pending<H>>> {
     use crate::fetch::Integration;
     let Request { action, opts, remote, specs, configured, observed, mut follow } = request;
@@ -184,7 +232,17 @@ pub(super) fn prepare<H: HashKind>(
         return Err(Error::unsupported("shallow source"));
     }
     let plan = opts.plan(&list, remote, &specs, &configured, &store, &mut session)?;
+    // find_non_local_tags skips names, not target IDs. Explicit mappings
+    // still require their own receipt and update checks.
+    let skip_planned = |rows: &mut Vec<updates::Mapped<'_, H>>| {
+        if let Some(s) = serial
+            && !s.tags.is_empty()
+        {
+            rows.retain(|row| row.entry != Entry::AutoTag || !s.tags.contains(row.source));
+        }
+    };
     let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, opts.force, opts.update_head)?;
+    skip_planned(&mut rows);
     let stale = super::super::stale_refs(ctx, &*refs, &list, &opts, &specs, &configured)?;
     if let Some(policy) = &mut follow {
         policy.plan_prune(remote.name, &stale)?;
@@ -222,21 +280,23 @@ pub(super) fn prepare<H: HashKind>(
             return Ok(None);
         }
     }
-    // Only reuse a verified plan for the same advertised tips. Auto tags
-    // may add further wants, and must not inherit another peer's objects.
-    let previous = previous.filter(|prior| {
-        !stage_boundary
-            && opts.filter.is_none()
-            && !opts.existing_promises
-            && !opts.refetch
-            && matches!(session, transfer::source::Download::Wire(_))
-            && !rows.is_empty()
-            && rows.len() == prior.rows.len()
-            && rows.iter().zip(&prior.rows).all(|(row, old)| row.new == old.new && !row.virtual_tree(empty))
-            && !(plan.follow_tags && list.advertised().any(|(name, _)| name.starts_with(b"refs/tags/")))
-    });
-    if let Some(prior) = previous {
-        store = staged_store(ctx, &scratch, Some(&prior.scratch))?;
+    // A later alias may have fewer rows after removing auto tags. Check
+    // coverage of every remaining tip and every possible backfill.
+    let previous = serial
+        .filter(|s| {
+            s.scratch.is_some()
+                && !stage_boundary
+                && opts.filter.is_none()
+                && !opts.existing_promises
+                && !opts.refetch
+                && matches!(session, transfer::source::Download::Wire(_))
+                && !rows.is_empty()
+                && rows.iter().all(|row| s.tips.contains(&row.new) && !row.virtual_tree(empty))
+                && (!plan.follow_tags || s.covers_backfill(&plan, &list))
+        })
+        .and_then(|s| s.scratch.as_deref());
+    if previous.is_some() {
+        store = staged_store(ctx, &scratch, previous)?;
     }
     let listing = (!by_id).then_some(&list);
     let received = receive::try_fetch(
@@ -258,7 +318,8 @@ pub(super) fn prepare<H: HashKind>(
     let backfill;
     if plan.follow_tags {
         backfill = plan.backfill(&list, if specs.is_empty() { &configured } else { &specs }, &store)?;
-        let extra = updates::prepare(ctx, &*refs, &backfill, &observed, false, opts.update_head)?;
+        let mut extra = updates::prepare(ctx, &*refs, &backfill, &observed, false, opts.update_head)?;
+        skip_planned(&mut extra);
         if !extra.is_empty() {
             let ids: Vec<_> = extra.iter().map(|r| r.new).collect();
             if let Some(session) = opts.tag_session(ctx, remote, &store, &ids)? {
@@ -441,7 +502,7 @@ pub(super) fn prepare<H: HashKind>(
     Ok(Some(Pending {
         replay,
         opts,
-        scratch,
+        scratch: Arc::new(scratch),
         reused: previous.is_some(),
         shallow,
         packs,
@@ -546,7 +607,7 @@ fn invalidate_head<H: HashKind>(ctx: &Context<'_>, opts: &Options) -> Result<()>
 }
 
 impl<H: HashKind> Pending<H> {
-    pub(super) fn supplies_pack(&self) -> bool {
+    fn supplies_pack(&self) -> bool {
         !self.reused
             && !self.packs.is_empty()
             && self.shallow.is_none()

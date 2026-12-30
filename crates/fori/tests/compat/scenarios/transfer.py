@@ -4934,6 +4934,97 @@ def named_http(r, mode):
         assert not list((r.root/'.git').rglob('*.lock'))
 
 
+def staged_alias_tags(r, mode, version='2'):
+    clone_source(r)
+    c = ('-C', '../client')
+    dot = r.base/'client/.git'
+    r.setup('init', '-qb', 'local', '../client')
+    r.setup(*c, 'fetch', '-qu', '../repo', 'main:local')
+    (dot/'modules').mkdir()
+    base = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '-qm', 'middle', '--allow-empty')
+    r.setup('commit', '-qm', 'tip', '--allow-empty')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    names = ['one', 'two', 'three'] if mode in ('many', 'intervening') else ['one', 'two']
+    for name in names:
+        r.setup(*c, 'remote', 'add', name, '../repo')
+    target = {'backfill': 'HEAD^', 'old': 'HEAD~2', 'tree': 'HEAD:'}.get(mode, 'HEAD')
+    if mode == 'light':
+        r.setup('tag', 't')
+    else:
+        r.setup('tag', '-a', '-m', 'first', 't', target)
+    tag = r.setup('rev-parse', 'refs/tags/t').strip()
+    expected = [tip, tag]
+    if mode == 'backfill':
+        expected = [tip]
+    elif mode == 'many':
+        # Different names can point at the same commit. Keep both rows.
+        r.setup('tag', 'a')
+        r.setup('tag', '-a', '-m', 'middle', 'z', 'HEAD^')
+        expected = [tip, tip, tag]
+    elif mode == 'existing':
+        r.setup(*c, 'tag', 't', 'local')
+        expected = [tip]
+    elif mode == 'resident':
+        r.setup(*c, 'fetch-pack', '--no-progress', '--all', '../repo')
+        expected = []
+    elif mode in ('collision', 'intervening'):
+        peer = ('-C', '../other')
+        r.setup('init', '-qb', 'main', '../other')
+        r.setup(*peer, 'fetch', '-qu', '--no-tags', '../repo', 'main:main')
+        if mode == 'intervening':
+            r.setup(*peer, 'reset', '-q', '--hard', 'HEAD')
+            r.setup(*peer, 'commit', '--allow-empty', '-qm', 'other')
+        r.setup(*peer, 'tag', '-a', '-m', 'second', 't')
+        rival = r.setup(*peer, 'rev-parse', 'refs/tags/t').strip()
+        r.setup(*c, 'remote', 'set-url', 'two', '../other')
+    elif mode in ('explicit', 'mapped', 'rename'):
+        remote = 'two' if mode == 'explicit' else 'one'
+        dest = 'copy' if mode == 'rename' else 't'
+        if mode == 'rename':
+            r.setup(*c, 'config', 'remote.one.tagOpt', '--no-tags')
+        r.setup(*c, 'config', '--add', 'remote.'+remote+'.fetch', 'refs/tags/t:refs/tags/'+dest)
+    elif mode == 'cut':
+        (dot/'shallow').write_bytes(base+b'\n')
+    receipt = dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    flags = ['--'+mode] if mode in ('tags', 'append', 'no-write-fetch-head', 'dry-run') else []
+    trace = yield from fetch_packets(r, *c, '-c', 'protocol.version='+version, 'fetch', '-q', '--jobs=1',
+                                     '--no-auto-maintenance', *flags, '--multiple', *names)
+    wants = [line.split(b'fetch> want ')[1].split()[0] for line in trace.splitlines() if b'fetch> want ' in line]
+    if mode not in ('intervening', 'cut'):
+        assert wants == expected, (mode, wants, expected)
+    if mode in ('collision', 'intervening'):
+        assert rival not in wants and not r.setup(*c, 'for-each-ref', '--points-at='+rival.decode(), 'refs/tags')
+    if mode == 'dry-run':
+        assert not r.setup(*c, 'for-each-ref', 'refs/tags', 'refs/remotes')
+        assert r.setup(*c, 'cat-file', '-t', tag.decode()) == b'tag\n'
+    else:
+        assert r.setup(*c, 'rev-parse', 'refs/tags/t').strip() == (base if mode == 'existing' else tag)
+        for name in names:
+            source = ('-C', '../other') if mode == 'intervening' and name == 'two' else ()
+            assert r.setup(*c, 'rev-parse', name+'/main') == r.setup(*source, 'rev-parse', 'HEAD')
+    if mode in ('no-write-fetch-head', 'dry-run'):
+        assert receipt.read_bytes() == b'previous\n'
+    else:
+        lines = receipt.read_bytes().splitlines()
+        if mode == 'append':
+            assert lines.pop(0) == b'previous'
+        tags = [line for line in lines if b"tag '" in line]
+        count = {'existing': 0, 'many': 3, 'tags': 2, 'explicit': 2, 'rename': 2}.get(mode, 1)
+        assert len(tags) == count and len(lines) == count+len(names), (mode, lines)
+        if mode == 'many':
+            assert [line.split(b"'")[1] for line in tags] == [b'a', b't', b'z']
+            assert r.setup(*c, 'rev-parse', 'refs/tags/a').strip() == tip
+            assert r.setup(*c, 'rev-parse', 'refs/tags/z') == r.setup('rev-parse', 'refs/tags/z')
+        else:
+            assert all(line.startswith(tag+b'\t') and b"tag 't'" in line for line in tags)
+        if mode == 'rename':
+            assert r.setup(*c, 'rev-parse', 'refs/tags/copy').strip() == tag
+    assert not list(dot.rglob('*.keep')) and not list(dot.rglob('*.lock'))
+    r.setup(*c, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
 def staged_aliases(r, mode, version='2'):
     clone_source(r)
     client = ('-C', '../client')
@@ -15649,6 +15740,24 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.family-invalid': lambda r: family_invalid(r, 'pull'),
          'fetch.family-tags': lambda r: family_backfill(r, False),
          'fetch.family-staged-tags': lambda r: family_backfill(r, True),
+         'fetch.serial-tag-tip': lambda r: staged_alias_tags(r, 'tip'),
+         'fetch.serial-tag-light': lambda r: staged_alias_tags(r, 'light', '0'),
+         'fetch.serial-tag-backfill': lambda r: staged_alias_tags(r, 'backfill'),
+         'fetch.serial-tag-old': lambda r: staged_alias_tags(r, 'old', '1'),
+         'fetch.serial-tag-tree': lambda r: staged_alias_tags(r, 'tree'),
+         'fetch.serial-tag-many': lambda r: staged_alias_tags(r, 'many'),
+         'fetch.serial-tag-existing': lambda r: staged_alias_tags(r, 'existing'),
+         'fetch.serial-tag-resident': lambda r: staged_alias_tags(r, 'resident'),
+         'fetch.serial-tag-collision': lambda r: staged_alias_tags(r, 'collision', '0'),
+         'fetch.serial-tag-intervening': lambda r: staged_alias_tags(r, 'intervening'),
+         'fetch.serial-tag-explicit': lambda r: staged_alias_tags(r, 'explicit'),
+         'fetch.serial-tag-mapped': lambda r: staged_alias_tags(r, 'mapped'),
+         'fetch.serial-tag-rename': lambda r: staged_alias_tags(r, 'rename'),
+         'fetch.serial-tag-all': lambda r: staged_alias_tags(r, 'tags'),
+         'fetch.serial-tag-append': lambda r: staged_alias_tags(r, 'append'),
+         'fetch.serial-tag-no-head': lambda r: staged_alias_tags(r, 'no-write-fetch-head'),
+         'fetch.serial-tag-dry': lambda r: staged_alias_tags(r, 'dry-run'),
+         'fetch.serial-tag-cut': lambda r: staged_alias_tags(r, 'cut'),
          'fetch.staged-alias-three': lambda r: staged_aliases(r, 'three'),
          'fetch.staged-alias-multi': lambda r: staged_aliases(r, 'multi', '0'),
          'fetch.staged-alias-append': lambda r: staged_aliases(r, 'append'),
