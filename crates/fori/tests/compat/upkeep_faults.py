@@ -231,7 +231,39 @@ def extra_effects(effects, controls):
     return sorted(min(differences, key=Counter.total, default=actual).elements())
 
 
-TableFile = namedtuple('TableFile', 'device inode links ctime mode size digest')
+Entry = namedtuple('Entry', 'device inode links ctime mode size digest')
+
+
+def entry_stamp(path):
+    # A stopped link/unlink pair can legitimately leave two names on one inode.
+    st = path.lstat()
+    check(stat.S_ISREG(st.st_mode) and path.resolve() == path, ('unexpected recovery entry', path.name))
+    with path.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    after = path.lstat()
+    check((after.st_dev, after.st_ino, after.st_ctime_ns) == (st.st_dev, st.st_ino, st.st_ctime_ns),
+          ('entry changed while reading', path.name))
+    return Entry(st.st_dev, st.st_ino, st.st_nlink, st.st_ctime_ns, st.st_mode, st.st_size, digest)
+
+
+def pinned_files(repo):
+    # The marker can precede the index. Never infer ownership from its contents.
+    files = {}
+    for marker in repo.packs.glob('*.keep'):
+        files[marker] = entry_stamp(marker)
+        for suffix in ('.pack', '.idx', '.rev'):
+            path = marker.with_suffix(suffix)
+            if os.path.lexists(path):
+                files[path] = entry_stamp(path)
+    return files
+
+
+def check_pins(repo, before):
+    current = pinned_files(repo)
+    for path, stamp in before.items():
+        check(current.get(path) == stamp, ('changed pinned file', path.name))
+    # A successful repair may finish publishing an index. Protect it from now on.
+    before.update(current)
 
 
 def table_inventory(repo, *, clean=False):
@@ -257,14 +289,7 @@ def table_inventory(repo, *, clean=False):
     for name in sorted(actual - listed):
         if name.endswith('.lock'):
             continue  # Handled by the dead-lock ownership checks.
-        path = directory / name
-        st = path.lstat()
-        check(stat.S_ISREG(st.st_mode) and path.resolve() == path, ('unexpected reftable entry', name))
-        residue[name] = TableFile(st.st_dev, st.st_ino, st.st_nlink, st.st_ctime_ns, st.st_mode,
-                                  st.st_size, hashlib.sha256(path.read_bytes()).hexdigest())
-        after = path.lstat()
-        check((after.st_dev, after.st_ino, after.st_ctime_ns) == (st.st_dev, st.st_ino, st.st_ctime_ns),
-              ('reftable entry changed while reading', name))
+        residue[name] = entry_stamp(directory / name)
     return (listing.stat().st_mode, records), residue
 
 
@@ -298,7 +323,12 @@ def original_tables(repo):
 
 
 def recover(repo, tool, command, names, expected, done, *, stacks, protected):
+    pins = {}
+
     def check_state():
+        check_pins(repo, pins)
+        if staged is not None:
+            check(private_stamp(stage, optional=True) == staged, 'lost or changed staging file during retry')
         # An empty symbolic HEAD log may still display the branch's entries.
         # Compare the original bytes before a retry can conceal any damage.
         for path, contents in protected.items():
@@ -325,8 +355,12 @@ def recover(repo, tool, command, names, expected, done, *, stacks, protected):
         if stacks is not None:
             blocked, pending = table_inventory(repo)
             check(blocked in stacks, ('torn blocked table stack', blocked))
+            # A stack cleanup can retire obsolete tables. A surviving name must not be substituted.
+            for name in residue.keys() & pending.keys():
+                check(pending[name] == residue[name], ('changed unlisted table before lock removal', name))
             if pending != residue:
                 print('blocked retry tables', tool.name, pending, flush=True)
+                residue.update(pending)
         graph_lock = repo.dot / 'objects/info/commit-graph.lock'
         if command == COMMANDS['gc'] and graph_lock in dead:
             check(retry.returncode == 128 and os.fsencode(graph_lock.resolve()) in retry.stderr,
@@ -512,9 +546,12 @@ def replay(base, trace, args):
                 if effects:
                     print('effects', tool.name, number, error, sorted(effects), flush=True)
                 if tool == FORI and ('pin', '.keep') in effects and error == 'SIGKILL':
+                    pins = pinned_files(r)
                     for probe in ('count-objects -v', 'gc --no-detach'):
                         p = r.run(probe, exe=tool)
-                        check(not p.returncode and b'retained fori repack pin' in p.stderr, (probe, p.returncode, p.stderr))
+                        check_pins(r, pins)
+                        check(not p.returncode and b'retained fori repack pin' in p.stderr,
+                              (probe, p.returncode, diagnostic(tool, p.stderr)))
                         verify(r, names, expected)
                     print('PASS retained pin diagnostics and GC receipts', number, flush=True)
                 key = (phase(target), error)

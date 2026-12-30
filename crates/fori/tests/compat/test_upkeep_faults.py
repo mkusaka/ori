@@ -116,7 +116,7 @@ class TableRecovery(unittest.TestCase):
 
     def test_listed_or_staged_aliases_are_not_followed(self):
         self.stage.symlink_to(self.first)
-        with self.assertRaisesRegex(AssertionError, 'unexpected reftable entry'):
+        with self.assertRaisesRegex(AssertionError, 'unexpected recovery entry'):
             faults.table_inventory(self.repo)
         self.stage.unlink()
         self.stage.hardlink_to(self.first)
@@ -146,6 +146,21 @@ class TableRecovery(unittest.TestCase):
         completed = (self.seed[0], list(reversed(self.seed[1])))
         with self.assertRaisesRegex(AssertionError, 'differs from completed'):
             self.retry(Mock(return_value=SimpleNamespace(returncode=0)), (self.seed, completed))
+
+    def test_unlisted_substitution_stops_before_table_lock_removal(self):
+        lock = self.stage.parent / 'tables.list.lock'
+        lock.write_bytes(b'locked')
+        self.stage.write_bytes(b'contents')
+        replacement = self.repo.dot / 'replacement'
+        replacement.write_bytes(self.stage.read_bytes())
+
+        def substitute(*args, **kwargs):
+            replacement.replace(self.stage)
+            return SimpleNamespace(returncode=128, stderr=b'tables.list.lock')
+
+        with self.assertRaisesRegex(AssertionError, 'changed unlisted table before lock removal'):
+            self.retry(substitute, (self.seed, self.seed))
+        self.assertTrue(lock.exists())
 
     def test_substituted_stage_does_not_inherit_an_allowance(self):
         self.stage.write_bytes(b'contents')
@@ -227,6 +242,16 @@ class RetryOwnership(unittest.TestCase):
             self.recover()
         self.assertEqual(self.stage.read_bytes(), b'edited')
 
+    def test_lost_staging_file_stops_before_lock_removal(self):
+        def remove_stage(*args, **kwargs):
+            self.stage.unlink()
+            return self.denied
+
+        self.repo.run.side_effect = remove_stage
+        with self.assertRaisesRegex(AssertionError, 'lost or changed staging file'):
+            self.recover()
+        self.assertTrue(self.lock.exists())
+
     def test_success_with_staging_debris_is_incomplete(self):
         self.repo.run.side_effect = [self.denied, SimpleNamespace(returncode=0, stderr=b'')]
         self.assertEqual(self.recover(), [('incomplete', 0)])
@@ -239,6 +264,77 @@ class RetryOwnership(unittest.TestCase):
             (self.root / name).touch()
         self.repo.run.return_value = SimpleNamespace(returncode=0, stderr=b'')
         self.assertCountEqual(self.recover(), [('pin', '.keep'), ('orphan', '.pack')] * 2)
+
+    def test_equal_byte_pin_replacement_stops_before_lock_removal(self):
+        marker = self.root / 'pending.keep'
+        marker.write_bytes(b'peer')
+        replacement = self.root / 'replacement'
+        replacement.write_bytes(marker.read_bytes())
+        inode = replacement.stat().st_ino
+
+        def retry(*args, **kwargs):
+            replacement.replace(marker)
+            return self.denied
+
+        self.repo.run.side_effect = retry
+        with self.assertRaisesRegex(AssertionError, 'changed pinned file'):
+            self.recover()
+        self.assertEqual(marker.stat().st_ino, inode)
+        self.assertTrue(self.lock.exists())
+
+    def test_unchanged_pin_cannot_hide_a_lost_pack(self):
+        marker = self.root / 'pending.keep'
+        marker.touch()
+        pack = marker.with_suffix('.pack')
+        pack.write_bytes(b'only copy')
+
+        def retry(*args, **kwargs):
+            pack.unlink()
+            return self.denied
+
+        self.repo.run.side_effect = retry
+        with self.assertRaisesRegex(AssertionError, 'changed pinned file'):
+            self.recover()
+        self.assertTrue(self.lock.exists())
+        self.assertTrue(marker.exists())
+
+    def test_new_index_is_protected_on_the_next_retry(self):
+        marker = self.root / 'pending.keep'
+        marker.touch()
+        marker.with_suffix('.pack').touch()
+        index = marker.with_suffix('.idx')
+
+        def retry(*args, **kwargs):
+            if self.lock.exists():
+                index.write_bytes(b'published')
+                return self.denied
+            index.write_bytes(b'damaged')
+            return self.blocked
+
+        self.repo.run.side_effect = retry
+        with self.assertRaisesRegex(AssertionError, 'changed pinned file'):
+            self.recover()
+        self.assertEqual(self.repo.run.call_count, 2)
+
+    def test_interrupted_link_alias_cannot_disappear(self):
+        marker = self.root / 'pending.keep'
+        marker.touch()
+        alias = self.root / 'draft'
+        alias.hardlink_to(marker)
+        pins = faults.pinned_files(self.repo)
+        self.assertEqual(pins[marker].links, 2)
+        alias.unlink()
+        with self.assertRaisesRegex(AssertionError, 'changed pinned file'):
+            faults.check_pins(self.repo, pins)
+
+    def test_symlinked_pin_family_stops_before_retry(self):
+        marker = self.root / 'pending.keep'
+        marker.touch()
+        marker.with_suffix('.pack').symlink_to(self.log)
+        with self.assertRaisesRegex(AssertionError, 'unexpected recovery entry'):
+            self.recover()
+        self.repo.run.assert_not_called()
+        self.assertTrue(self.lock.exists())
 
     def test_equal_byte_lock_substitution_survives_retry(self):
         replacement = self.root / 'replacement'

@@ -229,6 +229,9 @@ jobs:
       - name: Check GC retention across hooks and concurrent rebases
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_late_roots.py" --kind '${{ matrix.kind }}' --native
+      - name: Protect pending pack receipts through collection and late publication
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_pins.py" --kind '${{ matrix.kind }}'
       - name: Check GC worker PID and log ownership
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_state.py" --kind '${{ matrix.kind }}' --worker
