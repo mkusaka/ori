@@ -580,7 +580,7 @@ fn finish_collection<H: HashKind>(
     // A builtin may have printed its own diagnostic and returned a nonzero status instead of Err.
     let failed = if invocation.is_some() { ExitStatus::Failure } else { ExitStatus::Fatal };
     if pack_refs {
-        let status = maintenance::pack_refs(ctx, opts.auto);
+        let status = maintenance::pack_refs(ctx, opts.auto, invocation.map(|_| "gc"));
         if !matches!(status, Ok(ExitStatus::Success)) {
             eprintln!("error: gc: preflight completed; pack-refs failed; reflog expiry, repack and prune not run");
             return status.map(|_| failed);

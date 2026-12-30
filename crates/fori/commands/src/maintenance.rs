@@ -493,24 +493,25 @@ fn expire_due<H: fori_core::HashKind>(ctx: &Context<'_>) -> Result<bool> {
     reflog::expire::Policy::new(ctx, [None, None])?.due(ctx, store.as_ref(), limit)
 }
 
-pub(super) fn pack_refs(ctx: &mut Context<'_>, auto: bool) -> Result<ExitStatus> {
+pub(super) fn pack_refs(ctx: &mut Context<'_>, auto: bool, task: Option<&str>) -> Result<ExitStatus> {
     let mut args = vec!["--all".into(), "--prune".into()];
     if auto {
         args.push("--auto".into());
     }
     fori_core::trace::builtin("pack-refs", &args);
-    refs::pack(ctx, &args)
+    // Maintenance reports a failed foreground task, not the child builtin's fatal status.
+    match (task, refs::pack(ctx, &args)) {
+        (Some(name), Err(err)) if !matches!(err.reason(), Reason::Unsupported(_)) => {
+            eprintln!("error: task '{name}' failed: {err}");
+            Ok(ExitStatus::Failure)
+        }
+        (_, result) => result,
+    }
 }
 
 fn pack_refs_task(ctx: &mut Context<'_>, auto: bool) -> Result<ExitStatus> {
     let _task = fori_core::trace::region("maintenance foreground", "pack-refs");
-    match pack_refs(ctx, auto) {
-        Err(err) if matches!(err.reason(), Reason::Locked(_)) => {
-            eprintln!("error: task 'pack-refs' failed: {err}");
-            Ok(ExitStatus::Failure)
-        }
-        result => result,
-    }
+    pack_refs(ctx, auto, Some("pack-refs"))
 }
 
 pub(super) fn protected_logs(ctx: &Context<'_>) -> Result<bool> {
