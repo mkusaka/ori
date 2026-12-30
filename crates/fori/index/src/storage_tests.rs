@@ -1198,8 +1198,8 @@ fn expanded_split_rows_stop_before_extensions_after_saturated_stage_names() -> R
             stage,
             mode: 0o100644,
             id: Id::from_bytes(&[stage; 20]).ok_or_else(bad)?,
-            flags: Flags { skip_worktree: stage == 1, ..Default::default() },
-            stat: StatData::default(),
+            flags: Flags { skip_worktree: stage == 1, assume_valid: stage == 3, ..Default::default() },
+            stat: StatData { ino: u32::from(stage), size: 4095, ..Default::default() },
         };
         encode::entry(&mut wire, entry, false, b"")?;
     }
@@ -1225,6 +1225,29 @@ fn expanded_split_rows_stop_before_extensions_after_saturated_stage_names() -> R
             assert_eq!(row.stage, stage);
             assert_eq!(row.flags.skip_worktree, i == 0);
             assert_eq!(row.path, if i == 3 { &long[..] } else { path });
+        }
+        if version == 4 {
+            // Revisit earlier stages after the arena has grown. Their empty
+            // suffixes still occupy separate full spans, not the same slice.
+            assert_eq!(expanded.names().len(), 3 * 4095 + 4096);
+            for i in (0..4).rev() {
+                let span = expanded.layout.rows[i];
+                let name = span.path(expanded.names())?;
+                assert_eq!(name.as_ptr(), expanded.names()[i * 4095..].as_ptr());
+                assert_eq!(span.offset, [12, 4173, 4237, 4301][i]);
+                let tag = [1, 0, 3, 0][i];
+                for valid in [false, true] {
+                    let projected = span.entry::<Sha1>(expanded.as_bytes(), name, valid)?;
+                    assert_eq!(projected.id.as_bytes(), &[tag; Sha1::LEN]);
+                    assert_eq!(projected.stat.ino, u32::from(tag));
+                    assert_eq!(projected.stat.size, if tag == 0 { 0 } else { 4095 });
+                    assert_eq!(projected.mode, 0o100644);
+                    assert_eq!(projected.stage, [1, 2, 3, 0][i]);
+                    assert_eq!(projected.flags.assume_valid, i == 2);
+                    assert_eq!(projected.flags.skip_worktree, i == 0);
+                    assert_eq!(projected.flags.fsmonitor_valid, valid);
+                }
+            }
         }
         expanded.verify_checksum()?;
     }

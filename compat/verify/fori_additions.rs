@@ -33,6 +33,8 @@ mod merged_reader;
 mod arena;
 #[path = "../../crates/fori/index/src/layout/storage.rs"]
 mod storage;
+#[path = "../../crates/fori/index/src/layout/validate.rs"]
+mod validate;
 #[path = "../../crates/fori/index/src/layout/header.rs"]
 mod header;
 #[path = "../../crates/fori/index/src/layout/name.rs"]

@@ -2899,6 +2899,41 @@ not a verification of native `extend_from_within`. This checks storage in
 isolation from allocation failures, row policy and the enclosing closures;
 an earlier policy error can stop the real parser first.
 
+### F113 — project merged v4 rows after the arena grows (F64 root)
+
+A v4 span uses two different offsets. Its stat words and object ID stay
+in the index body, but its path starts in the expanded name arena. A
+correct final arena and a correct byte cursor alone would not rule out
+returning a neighboring row's object ID or stage.
+
+`compat/verify/merged_bytes.rs::collect` now keeps the primary and extra
+flag words read by `layout/header.rs::read`. Before reading each row it
+subtracts the remaining row slice length from the recovered body length.
+`locate` proves that this absolute offset is the start of the selected
+writer append. The other offset and the full length come directly from
+`layout/arena.rs::expand`. The body and arena bounds from F112 justify
+the conversions in production `layout/storage.rs::span`.
+
+`table` relates **every** stored ordinal to a source at F107's cuts.
+`extend_table` proves that appending a path leaves all earlier projections
+intact. On success there is one span per merged row. On budget refusal
+there is one per accepted predecessor, none for the rejected name. The
+prefix on refusal is transient, not a partial index returned to the caller.
+
+After collection, `inspect` visits that table. `project` checks production
+`storage::path`, `storage::fields`, `stat_words::read`, `flags::decode`
+and `layout/validate.rs::stage` against the same source witness. The path,
+ID bytes, stat words, mode, stage and persisted flags agree. Monitor
+validity comes from the supplied boolean, not a persisted flag. The
+regression revisits saturated names in reverse order with both validity
+values, distinct IDs, metadata and an extended header.
+
+F112's assumptions still apply. The table and traversal are proof adapters,
+not additional runtime work. The proof uses the body for fixed fields;
+`Span::entry` normally receives the whole image. The regression exercises
+that wrapper, not a proof of its wiring, typed ID construction, native
+callbacks, monitor selection or row policy.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

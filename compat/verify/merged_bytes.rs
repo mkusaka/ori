@@ -309,13 +309,14 @@ proof fn selected_field(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, q: int,
 }
 
 fn start_row<'a>(disk: &'a [u8], width: u8, v: Ghost<u32>, before: Ghost<Seq<u8>>, bytes: Ghost<Seq<u8>>,
-    prior: Ghost<&[u8]>, entry: Ghost<Disk>, following: Ghost<Seq<u8>>) -> (r: (&'a [u8], usize))
+    prior: Ghost<&[u8]>, entry: Ghost<Disk>, following: Ghost<Seq<u8>>) -> (r: (&'a [u8], usize, u16, u16))
     requires disk@ == bytes@.skip(before@.len() as int) + following@,
         written(before@, bytes@, entry@, prior@, v@), entry@.data.id.len() == width,
     ensures ({
         let e = entry@;
         let size = row::width(e.data.id@, e.data.flags);
         let field = bytes@.skip(before@.len() + size);
+        &&& reader::persisted(r.2, r.3, e.data.flags, e.stage)
         &&& disk.len() == size + r.0.len() && r.0@ == field + following@
         &&& r.1 == if e.path.len() < 4095 { e.path.len() } else { 4095usize }
         &&& row::name(field, size, e.path@, if v@ == 4 { Some((prior@, false)) } else { None })
@@ -342,7 +343,7 @@ fn consume<'a>(disk: &'a [u8], width: u8, compressed: bool, previous: usize, v: 
 {
     let ghost e = entry@;
     let ghost field = bytes@.skip(before@.len() + row::width(e.data.id@, e.data.flags));
-    let (tail, expected) = start_row(disk, width, v, before, bytes, prior, entry, following);
+    let (tail, expected, _, _) = start_row(disk, width, v, before, bytes, prior, entry, following);
     if compressed {
         reader::v4(tail, previous, expected, prior, Ghost(field), Ghost(e.path@), following)
     } else {
@@ -452,36 +453,147 @@ proof fn charge(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, i: usize, befor
 
 fn grow<'a>(disk: &'a [u8], width: u8, names: &mut Vec<u8>, previous: usize, limit: usize,
     before: Ghost<Seq<u8>>, bytes: Ghost<Seq<u8>>, prior: Ghost<&[u8]>, entry: Ghost<Disk>,
-    following: Ghost<Seq<u8>>) -> (r: (&'a [u8], Result<(usize, usize), name::Failure>))
+    following: Ghost<Seq<u8>>) -> (r: (&'a [u8], Result<(usize, usize), name::Failure>, u16, u16))
     requires disk@ == bytes@.skip(before@.len() as int) + following@,
         written(before@, bytes@, entry@, prior@, 4),
         previous == prior@.len() <= old(names)@.len() <= limit,
         old(names)@.skip(old(names)@.len() - previous) == prior@@,
         reader::clean(entry@.path@), entry@.data.id.len() == width,
-    ensures r.0@ == following@,
+    ensures r.0@ == following@, reader::persisted(r.2, r.3, entry@.data.flags, entry@.stage),
         if old(names)@.len() + entry@.path.len() <= limit {
             r.1 == Ok((old(names)@.len() as usize, entry@.path.len())) && final(names)@ == old(names)@ + entry@.path@
         } else { r.1 == Err(name::Failure::Limit) && final(names)@ == old(names)@ },
 {
     let ghost e = entry@;
     let ghost field = bytes@.skip(before@.len() + row::width(e.data.id@, e.data.flags));
-    let (tail, expected) = start_row(disk, width, Ghost(4u32), before, bytes, prior, entry, following);
-    reader::store(tail, names, previous, limit, expected, prior, Ghost(field), Ghost(e.path@), following)
+    let (tail, expected, bits, extra) = start_row(disk, width, Ghost(4u32), before, bytes, prior, entry, following);
+    let (cursor, result) = reader::store(tail, names, previous, limit, expected, prior, Ghost(field), Ghost(e.path@), following);
+    (cursor, result, bits, extra)
+}
+
+// F113: retain both coordinate systems until the whole arena has grown.
+#[verifier::opaque]
+spec fn points(body: Seq<u8>, names: Seq<u8>, width: u8, span: storage::Span, e: Disk) -> bool {
+    let at = span.offset as int;
+    let first = span.name as int;
+    &&& 12 <= at && at + 42 + width <= body.len()
+    &&& first + span.len <= names.len()
+    &&& names.subrange(first, first + span.len) == e.path@
+    &&& body.subrange(at + 40, at + 40 + width) == e.data.id@
+    &&& stat_words::fields(body.subrange(at, at+40), 0, e.data.stat.0, e.data.stat.1)
+    &&& reader::persisted(span.bits, span.extra, e.data.flags, e.stage)
+}
+
+spec fn located(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, body: Seq<u8>, names: Seq<u8>,
+    width: u8, spans: Seq<storage::Span>, i: int) -> bool {
+    exists|e: Disk| from(x, slots, cuts, i, e) && #[trigger] points(body, names, width, spans[i], e)
+}
+
+spec fn table(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, body: Seq<u8>, names: Seq<u8>,
+    width: u8, spans: Seq<storage::Span>) -> bool {
+    forall|i: int| 0 <= i < spans.len() ==> #[trigger] located(x, slots, cuts, body, names, width, spans, i)
+}
+
+proof fn retain(body: Seq<u8>, old_names: Seq<u8>, names: Seq<u8>, width: u8, span: storage::Span, e: Disk)
+    requires points(body, old_names, width, span, e), old_names.len() <= names.len(),
+        names.take(old_names.len() as int) == old_names,
+    ensures points(body, names, width, span, e),
+{
+    reveal(points);
+    let at = span.name as int;
+    assert(names.subrange(at, at + span.len) =~= old_names.subrange(at, at + span.len));
+}
+
+proof fn extend_table(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, body: Seq<u8>, old_names: Seq<u8>,
+    names: Seq<u8>, width: u8, spans: Seq<storage::Span>, span: storage::Span, e: Disk)
+    requires table(x, slots, cuts, body, old_names, width, spans), names == old_names + e.path@,
+        from(x, slots, cuts, spans.len() as int, e), points(body, names, width, span, e),
+    ensures table(x, slots, cuts, body, names, width, spans.push(span)),
+{
+    let next = spans.push(span);
+    assert(names.take(old_names.len() as int) =~= old_names);
+    assert forall|i: int| 0 <= i < next.len() implies #[trigger] located(x, slots, cuts, body, names, width, next, i) by {
+        if i < spans.len() {
+            assert(located(x, slots, cuts, body, old_names, width, spans, i));
+            let prior = choose|p: Disk| from(x, slots, cuts, i, p) && #[trigger] points(body, old_names, width, spans[i], p);
+            retain(body, old_names, names, width, spans[i], prior);
+            assert(next[i] == spans[i]);
+        } else { assert(next[i] == span); }
+    }
+}
+
+proof fn locate(body: Seq<u8>, before: Seq<u8>, bytes: Seq<u8>, prior: &[u8], e: Disk, width: u8,
+    old_names: Seq<u8>, names: Seq<u8>, span: storage::Span)
+    requires written(before, bytes, e, prior, 4), e.data.id.len() == width,
+        12 <= before.len() <= bytes.len() <= body.len(), body.take(bytes.len() as int) == bytes,
+        span.offset == before.len(), span.name == old_names.len(), span.len == e.path.len(),
+        names == old_names + e.path@, reader::persisted(span.bits, span.extra, e.data.flags, e.stage),
+    ensures points(body, names, width, span, e),
+{
+    reveal(points);
+    let at = before.len() as int;
+    let h = bytes.subrange(at, at + row::width(e.data.id@, e.data.flags));
+    assert(body.subrange(at, at+40) =~= h.take(40));
+    assert(body.subrange(at+40, at+40+width) =~= h.subrange(40, 40+width));
+    assert(names.subrange(span.name as int, span.name + span.len) =~= e.path@);
+}
+
+fn project(body: &[u8], names: &[u8], width: u8, span: storage::Span, valid: bool, entry: Ghost<Disk>)
+    requires points(body@, names@, width, span, entry@),
+{
+    proof { reveal(points); }
+    let ghost e = entry@;
+    let path = storage::path(span, names).unwrap();
+    assert(path@ == e.path@);
+    let fields = storage::fields(span, body, width as usize).unwrap();
+    assert(fields.id@ == e.data.id@);
+    let (stat, mode) = stat_words::read(fields.stat, reader::word).unwrap();
+    assert(stat == e.data.stat.0 && mode == e.data.stat.1);
+    let flags = super::flags::decode(span.bits, span.extra, valid);
+    assert(flags.fsmonitor_valid == valid && flags.assume_valid == e.data.flags.assume_valid);
+    assert(flags.intent_to_add == e.data.flags.intent_to_add && flags.skip_worktree == e.data.flags.skip_worktree);
+    let stage = super::validate::stage(span.bits);
+    assert(stage == e.stage);
+}
+
+fn inspect(body: &[u8], names: &[u8], width: u8, spans: &[storage::Span], valid: bool,
+    x: Ghost<Inputs>, slots: Ghost<Seq<Origin>>, cuts: Ghost<Seq<usize>>)
+    requires table(x@, slots@, cuts@, body@, names@, width, spans@),
+{
+    let mut i = 0usize;
+    while i < spans.len()
+        invariant i <= spans.len(), table(x@, slots@, cuts@, body@, names@, width, spans@),
+        decreases spans.len() - i,
+    {
+        assert(located(x@, slots@, cuts@, body@, names@, width, spans@, i as int));
+        let ghost e = choose|e: Disk| from(x@, slots@, cuts@, i as int, e) &&
+            #[trigger] points(body@, names@, width, spans@[i as int], e);
+        project(body, names, width, spans[i], valid, Ghost(e));
+        i += 1;
+    }
 }
 
 fn collect<'a>(rows: &'a [u8], count: usize, width: u8, limit: usize, names: &mut Vec<u8>,
+    body: &[u8], spans: &mut Vec<storage::Span>,
     x: Ghost<Inputs>, slots: Ghost<Seq<Origin>>, cuts: Ghost<Seq<usize>>,
     bytes: Ghost<Seq<u8>>, prev: Ghost<&[u8]>, following: Ghost<Seq<u8>>)
     -> (r: Result<(&'a [u8], usize), usize>)
-    requires readable(x@, width), old(names)@.len() == 0,
+    requires readable(x@, width), old(names)@.len() == 0, old(spans)@.len() == 0,
+        body@ == bytes@ + following@, body.len() <= u32::MAX, limit <= u32::MAX,
         history(x@, slots@, cuts@, 4, count as int, bytes@, prev@), rows@ == bytes@.skip(12) + following@,
     ensures match r {
         Ok((cursor, last)) => {
             &&& cursor@ == following@ && last == prev@.len() <= final(names)@.len() <= limit
             &&& final(names)@.skip(final(names)@.len() - last) == prev@@
             &&& stored(x@, slots@, cuts@, count as int, final(names)@)
+            &&& final(spans)@.len() == count
+            &&& table(x@, slots@, cuts@, body@, final(names)@, width, final(spans)@)
         },
-        Err(i) => i < count && refused(x@, slots@, cuts@, i, final(names)@, limit),
+        Err(i) => {
+            &&& i < count && refused(x@, slots@, cuts@, i, final(names)@, limit)
+            &&& final(spans)@.len() == i
+            &&& table(x@, slots@, cuts@, body@, final(names)@, width, final(spans)@)
+        },
     },
     decreases count,
 {
@@ -501,10 +613,12 @@ fn collect<'a>(rows: &'a [u8], count: usize, width: u8, limit: usize, names: &mu
         e = r.2;
     }
     let ghost tail = bytes@.skip(before.len() as int) + following@;
-    let (disk, last) = collect(rows, count - 1, width, limit, names, x, slots, cuts,
+    assert(body@ =~= before + tail);
+    let (disk, last) = collect(rows, count - 1, width, limit, names, body, spans, x, slots, cuts,
         Ghost(before), Ghost(prior), Ghost(tail))?;
     let ghost accepted = names@;
-    let (cursor, result) = grow(disk, width, names, last, limit, Ghost(before), bytes, Ghost(prior), Ghost(e), following);
+    let offset = body.len() - disk.len();
+    let (cursor, result, bits, extra) = grow(disk, width, names, last, limit, Ghost(before), bytes, Ghost(prior), Ghost(e), following);
     proof { charge(x@, slots@, cuts@, (count-1) as usize, accepted, e, limit); }
     match result {
         Err(failure) => {
@@ -514,6 +628,14 @@ fn collect<'a>(rows: &'a [u8], count: usize, width: u8, limit: usize, names: &mu
         Ok((at, len)) => {
             assert(at == accepted.len() && len == e.path.len());
             assert(names@.skip(at as int) =~= e.path@);
+            let span = storage::span(offset, at, len, bits, extra);
+            proof {
+                header(x@, slots@, cuts@, 4, count-1, before, prior);
+                assert(body@.take(bytes@.len() as int) =~= bytes@);
+                locate(body@, before, bytes@, prior, e, width, accepted, names@, span);
+                extend_table(x@, slots@, cuts@, body@, accepted, names@, width, spans@, span, e);
+            }
+            spans.push(span);
             Ok((cursor, len))
         },
     }
@@ -582,16 +704,22 @@ fn seal(x: Inputs, slots: &[Origin], cuts: &[usize], v: u32, mut out: expand::Pl
             if let Some(limit) = storage::budget(decoded.body.len()) {
                 assert(limit == if decoded.body.len() * 8 <= u32::MAX { decoded.body.len() * 8 } else { u32::MAX as int });
                 let mut names = Vec::new();
-                match collect(decoded.rows, decoded.count, size, limit, &mut names,
+                let mut spans = Vec::new();
+                assert(decoded.body@ =~= bytes + following);
+                match collect(decoded.rows, decoded.count, size, limit, &mut names, decoded.body, &mut spans,
                     Ghost(x), Ghost(slots@), Ghost(cuts@), Ghost(bytes), Ghost(out.previous), Ghost(following)) {
                     Ok((rest, len)) => {
                         assert(rest@ == cursor@ && len == last);
                         assert(stored(x, slots@, cuts@, total as int, names@));
+                        assert(spans.len() == total);
                     },
                     Err(i) => {
                         assert(i < total && refused(x, slots@, cuts@, i, names@, limit));
+                        assert(spans.len() == i);
                     },
                 }
+                inspect(decoded.body, names.as_slice(), size, spans.as_slice(), false,
+                    Ghost(x), Ghost(slots@), Ghost(cuts@));
             } else { assert(decoded.body.len() > u32::MAX); }
         }
         Some(cursor)

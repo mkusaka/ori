@@ -5,7 +5,7 @@ use std::ops::Range;
 use vstd::prelude::*;
 verus! {
 
-fn word(a: [u8; 4]) -> (n: u32)
+pub(super) fn word(a: [u8; 4]) -> (n: u32)
     ensures n == stat_words::be(a@, 0),
 {
     a[0] as u32 * 0x1000000 + a[1] as u32 * 0x10000 + a[2] as u32 * 256 + a[3] as u32
@@ -30,13 +30,21 @@ pub(super) open spec fn clean(path: Seq<u8>) -> bool {
     &&& forall|i: int| 0 <= i < path.len() ==> #[trigger] path[i] != 0
 }
 
+pub(super) open spec fn persisted(bits: u16, extra: u16, flags: Flags, stage: u8) -> bool {
+    &&& (bits >> 12) & 3 == stage as u16
+    &&& (bits & 0x8000 != 0) == flags.assume_valid
+    &&& (extra & 0x4000 != 0) == flags.skip_worktree
+    &&& (extra & 0x2000 != 0) == flags.intent_to_add
+}
+
 // Only the hash width is supplied to the fixed reader. The primary flag
 // word determines whether the two extra bytes belong to this header.
 pub(super) fn fixed_fields<'a>(disk: &'a [u8], width: u8, h: Ghost<Seq<u8>>, tail: Ghost<Seq<u8>>,
     stat: Ghost<(StatData, u32)>, id: Ghost<Seq<u8>>, flags: Ghost<Flags>, stage: Ghost<u8>, len: Ghost<usize>)
-    -> (r: (&'a [u8], usize))
+    -> (r: (&'a [u8], usize, u16, u16))
     requires disk@ == h@ + tail@, width == id@.len(), row::header(h@, stat@, id@, flags@, stage@, len@),
     ensures r.0@ == tail@, r.1 == if len@ < 4095 { len@ } else { 4095usize },
+        persisted(r.2, r.3, flags@, stage@),
 {
     let mut cursor = disk;
     let result = header::read(&mut cursor, width as usize, word);
@@ -57,7 +65,7 @@ pub(super) fn fixed_fields<'a>(disk: &'a [u8], width: u8, h: Ghost<Seq<u8>>, tai
     assert(got.assume_valid == flags@.assume_valid);
     assert(got.skip_worktree == flags@.skip_worktree && got.intent_to_add == flags@.intent_to_add);
     assert(cursor@ =~= tail@);
-    (cursor, flags::expected(fields.bits))
+    (cursor, flags::expected(fields.bits), fields.bits, fields.extra)
 }
 
 pub(super) fn plain<'a>(tail: &'a [u8], header: usize, expected: usize,
