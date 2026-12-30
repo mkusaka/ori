@@ -337,8 +337,10 @@ jobs:
           name: ${{ matrix.static && 'static-tools' || format('clients-{0}', matrix.os) }}
       - if: matrix.static
         run: &restore-static |
-          bash crates/fori/ci/compat_clients.sh restore-static
           bash crates/fori/ci/transfer.sh restore upstream.tar
+          bash crates/fori/ci/compat_clients.sh restore-static
+        env: &upstream-transfer
+          FORI_TRANSFER_SHA256: ${{ join(needs.*.outputs.transfer, '') }}
       - if: ${{ !matrix.static }}
         run: bash crates/fori/ci/compat_clients.sh restore
       - if: runner.os == 'Linux'
@@ -551,6 +553,8 @@ jobs:
         run: *mutations
       - *publish-controls
   static-tools:
+    outputs:
+      transfer: ${{ steps.package.outputs.transfer }}
     if: &counts github.event_name != 'push' || github.ref != 'refs/heads/main'
     timeout-minutes: 25
     runs-on: &linux-x64 ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && vars.FORI_LINUX_X64 || 'ubuntu-24.04' }}
@@ -558,6 +562,7 @@ jobs:
       - *checkout
       - uses: ./crates/fori/ci
       - name: Preserve the resolved executable path used by work counts
+        id: package
         run: |
           bash crates/fori/ci/compat_clients.sh pack-static
           bash crates/fori/ci/transfer.sh pack upstream.tar
@@ -582,6 +587,7 @@ jobs:
       - &restore-tools
         name: Restore static clients and install runtime dependencies
         run: *restore-static
+        env: *upstream-transfer
       - name: Upstream recovery control
         shell: bash
         run: python3 crates/fori/tests/compat/faults.py --upstream "$FORI_GIT" --fori "$FORI_GIT" 2>&1 | tee faults.txt

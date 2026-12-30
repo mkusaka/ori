@@ -35,6 +35,8 @@ jobs:
     runs-on: &linux ${{ vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 29
     outputs:
+      # Only effects builds its archive in plan, never alongside another producer.
+      transfer: ${{ steps.package.outputs.transfer }}
       races_x64: ${{ steps.plan.outputs.races_x64 }}
       races_arm: ${{ steps.plan.outputs.races_arm }}
       races_macos: ${{ steps.plan.outputs.races_macos }}
@@ -72,6 +74,7 @@ jobs:
         with:
           http: true
       - if: *effects
+        id: package
         run: &pack-release |
           cli=$(realpath "$FORI")
           bash crates/fori/ci/transfer.sh pack release.tar -C "${cli%/*}" fori fori-http fori-tls
@@ -86,10 +89,13 @@ jobs:
     if: needs.plan.outputs.races_x64 != '' || needs.plan.outputs.kills_x64 != ''
     runs-on: &x64 ${{ vars.FORI_LINUX_X64 || 'ubuntu-24.04' }}
     timeout-minutes: 45
+    outputs: &transfer-output
+      transfer: ${{ steps.package.outputs.transfer }}
     steps: &writer-build
       - *checkout
       - uses: ./crates/fori/ci
       - name: Pack the regular release for timed races and interruptions
+        id: package
         shell: bash
         run: |
           cp -L crates/fori/target/release/fori "$HOME/fori-work/fori"
@@ -104,12 +110,14 @@ jobs:
     if: needs.plan.outputs.races_arm != '' || needs.plan.outputs.kills_arm != ''
     runs-on: &arm ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 45
+    outputs: *transfer-output
     steps: *writer-build
   writer-macos-tools:
     needs: plan
     if: needs.plan.outputs.races_macos != '' || needs.plan.outputs.kills_macos != ''
     runs-on: &macos ${{ vars.FORI_MACOS || 'macos-26' }}
     timeout-minutes: 45
+    outputs: *transfer-output
     steps: *writer-build
   # Only stopped stash needs an interposable Linux client. Build it beside
   # the regular release so kills need not wait for both compilations.
@@ -166,6 +174,8 @@ jobs:
           name: writer-tools-${{ runner.os }}-${{ runner.arch }}
       - &restore-writers
         name: Restore the release client and install runtime dependencies
+        env: &transfer-input
+          FORI_TRANSFER_SHA256: ${{ join(needs.*.outputs.transfer, '') }}
         shell: bash
         run: |
           work="$HOME/fori-work"
@@ -264,6 +274,7 @@ jobs:
     steps: *race-steps
   sequence-tools:
     needs: plan
+    outputs: *transfer-output
     if: needs.plan.outputs.sequence != ''
     runs-on: *linux
     timeout-minutes: 10
@@ -273,6 +284,7 @@ jobs:
         with:
           mode: controls
       - name: Build interposable clients once for all interruption shards
+        id: package
         working-directory: crates/fori
         env:
           RUSTFLAGS: -C target-feature=-crt-static --cfg rustix_use_libc
@@ -301,6 +313,7 @@ jobs:
         with:
           name: sequence-tools
       - id: clients
+        env: *transfer-input
         shell: bash
         run: |
           bash crates/fori/ci/transfer.sh restore-sequence clients.tar
@@ -437,6 +450,7 @@ jobs:
           name: effects-tools
       - &restore-release
         name: Restore native clients and install runtime dependencies
+        env: *transfer-input
         run: |
           bash crates/fori/ci/transfer.sh restore release.tar
           for exe in fori fori-http fori-tls; do
@@ -460,6 +474,7 @@ jobs:
     if: &has-linux-io needs.plan.outputs.io_linux != ''
     runs-on: *linux
     timeout-minutes: 45
+    outputs: *transfer-output
     steps: &io-tools
       - *checkout
       - &io-setup
@@ -490,6 +505,7 @@ jobs:
               print(f'{next(iter(trace))} interposition passed for both clients')
           PY
       - name: Pack the interposable client and its HTTP sibling
+        id: package
         run: |
           bash crates/fori/ci/transfer.sh pack io.tar -C "${FORI%/*}" fori fori-http
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -502,6 +518,7 @@ jobs:
     if: &has-macos-io needs.plan.outputs.io_macos != ''
     runs-on: *macos
     timeout-minutes: 45
+    outputs: *transfer-output
     steps: *io-tools
   io:
     needs: [plan, io-linux-tools]
@@ -521,6 +538,7 @@ jobs:
           name: io-tools-${{ runner.os }}-${{ runner.arch }}
       - name: Restore interposable clients and install runtime dependencies
         id: io-clients
+        env: *transfer-input
         run: |
           bash crates/fori/ci/transfer.sh restore io.tar
           for exe in fori fori-http; do
@@ -665,13 +683,15 @@ jobs:
     if: &has-x64-series needs.plan.outputs.series_x64 != ''
     runs-on: *x64
     timeout-minutes: 29
+    outputs: *transfer-output
     steps: &series-build
       - *checkout
       - &series-clients
         uses: ./crates/fori/ci
         with:
           http: true
-      - run: *pack-release
+      - id: package
+        run: *pack-release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: series-tools-${{ runner.arch }}
@@ -682,6 +702,7 @@ jobs:
     if: &has-arm-series needs.plan.outputs.series_arm != ''
     runs-on: *arm
     timeout-minutes: 29
+    outputs: *transfer-output
     steps: *series-build
   sequences:
     needs: plan

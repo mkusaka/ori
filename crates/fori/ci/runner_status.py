@@ -42,10 +42,28 @@ def seconds(start, end):
 
 
 def stage(name):
-    if name == 'Build interposable clients once for all interruption shards':
+    if name in ('Build interposable clients once for all interruption shards',
+                'Run # Direct Linux syscalls and static binaries bypass LD_PRELOAD.'):
         return 'build'
-    if name == 'Run bash crates/fori/ci/transfer.sh restore-sequence clients.tar':
+    if name in ('Run bash crates/fori/ci/transfer.sh restore-sequence clients.tar',
+                'Run bash crates/fori/ci/transfer.sh restore upstream.tar',
+                'Run bash crates/fori/ci/compat_clients.sh restore-static',
+                'Restore static clients and install runtime dependencies',
+                'Restore interposable clients and install runtime dependencies',
+                'Restore the release client and install runtime dependencies',
+                'Restore native clients and install runtime dependencies'):
         return 'setup'
+    if name in ('Pack the regular release for timed races and interruptions',
+                'Pack the interposable client and its HTTP sibling',
+                'Preserve the resolved executable path used by work counts',
+                'Run cli=$(realpath "$FORI")'):
+        return 'artifacts'
+    if name in ('Check both loaders before publishing the I/O clients',
+                'Recover from kernel ENOSPC on a private filesystem',
+                'Interrupt add blob workers and publication',
+                'Interrupt commit blob workers and publication',
+                'Interrupt stash blob workers and publication'):
+        return 'checks'
     if re.fullmatch(r'sha(?:1|256)-(?:files|reftable) [a-z-]+ (?:GF|FG)', name):
         return 'checks'
     if name == 'Run ./crates/fori/ci':
