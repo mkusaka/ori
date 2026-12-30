@@ -111,6 +111,29 @@ fn has_refs<H: HashKind>(store: &dyn RefStore<H>, prefix: &[u8]) -> Result<bool>
     Ok(page.rows().next().is_some())
 }
 
+// A peer can move HEAD away and back, or append only a message. A failed add
+// owns at most its initial HEAD record and reset's same-tip entry.
+fn check_head_log<H: HashKind>(log: &fori_refs::Reflog<H>, id: fori_core::Id<H>) -> Result<()> {
+    let changed = || Error::invalid("new worktree HEAD log changed");
+    let mut rows = log.checked_entries();
+    let Some(first) = rows.next().transpose()? else { return Ok(()) };
+    if id.is_null() || !first.old.is_null() || first.new != id || !first.message.is_empty() {
+        return Err(changed());
+    }
+    if let Some(reset) = rows.next().transpose()? {
+        let message = std::env::var_os("GIT_REFLOG_ACTION").map_or_else(
+            || b"reset: moving to HEAD".to_vec(),
+            |action| [action.as_bytes(), b": updating HEAD"].concat(),
+        );
+        let words = message.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
+        if reset.old != id || reset.new != id || !words.eq(reset.message.split(|&b| b == b' ')) || rows.next().is_some()
+        {
+            return Err(changed());
+        }
+    }
+    Ok(())
+}
+
 // HEAD hooks can leave private state that reset --hard would overwrite or clear.
 // Check only the new registration, never the shared refs or another worktree.
 fn check_metadata<H: HashKind>(
@@ -150,14 +173,27 @@ fn check_metadata<H: HashKind>(
             if kind.is_file() {
                 let bytes = match name.as_os_str().as_bytes() {
                     b"commondir" | b"gitdir" | b"locked" if base == dir => continue,
-                    b"HEAD" | b"logs/HEAD" | b"reftable/tables.list" => continue,
+                    b"HEAD" | b"reftable/tables.list" => continue,
+                    b"logs/HEAD" => {
+                        if let Some(id) = reset {
+                            let (raw, _) = crate::bounded::Budget::new(1 << 20).regular_file(&entry.path())?;
+                            // checked_entries skips short fragments; cleanup must preserve those too.
+                            let lines = raw.split_inclusive(|&b| b == b'\n').count();
+                            let log = fori_refs::Reflog::from_bytes(raw);
+                            check_head_log(&log, id)?;
+                            if lines != log.checked_entries().count() {
+                                return Err(Error::invalid("incomplete worktree HEAD log"));
+                            }
+                        }
+                        continue;
+                    }
                     b"refs/heads" if table || base != refs_dir => continue,
                     file if subdir == Path::new("reftable") && file.ends_with(b".ref") => {
                         unlisted.insert(entry.file_name().as_bytes().to_vec());
                         continue;
                     }
                     b"index" if base == dir && reset.is_some() => continue,
-                    b"ORIG_HEAD" if base == refs_dir && !table && reset.is_some() => continue,
+                    b"ORIG_HEAD" if base == refs_dir && !table && reset.is_some_and(|id| !id.is_null()) => continue,
                     b"config.worktree" if base == dir => config,
                     b"info/sparse-checkout" => patterns,
                     _ => None,
@@ -182,6 +218,9 @@ fn check_metadata<H: HashKind>(
                 return Err(Error::invalid("new worktree has unlisted reference tables"));
             }
         }
+        if let Some(id) = reset {
+            check_head_log(&local.reflog(RefName::new(b"HEAD")?)?, id)?;
+        }
         let mut page = fori_refs::RefPage::default();
         let next = local.read_batch(fori_refs::Query::Prefix { prefix: b"", after: None }, &mut page)?;
         if next == fori_refs::Next::More
@@ -195,7 +234,7 @@ fn check_metadata<H: HashKind>(
 }
 
 // A failed reset may leave only private metadata as evidence of another writer.
-fn check_failed_reset<H: HashKind>(
+fn check_failed_checkout<H: HashKind>(
     store: &dyn RefStore<H>,
     objects: &fori_odb::ObjectStore<H>,
     id: fori_core::Id<H>,
@@ -213,14 +252,10 @@ fn check_failed_reset<H: HashKind>(
     }
     let snapshot = crate::stage::Snapshot::<H>::read(path)?;
     if snapshot.metadata.is_some() {
-        let tree = revision::tree(objects, id, &mut Vec::new())?;
-        fori_diff::staged(
-            &crate::show::Trees::new(objects),
-            Some(tree),
-            &snapshot.index,
-            fori_diff::Intent::Show,
-            |_| Err(Error::invalid("new worktree has staged changes")),
-        )?;
+        let tree = (!id.is_null()).then(|| revision::tree(objects, id, &mut Vec::new())).transpose()?;
+        fori_diff::staged(&crate::show::Trees::new(objects), tree, &snapshot.index, fori_diff::Intent::Show, |_| {
+            Err(Error::invalid("new worktree has staged changes"))
+        })?;
     }
     if !snapshot.unchanged(path) {
         return Err(Error::invalid("new worktree index changed"));
@@ -787,7 +822,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             if error.is_ref_published() || child_store.read(edit.name)?.is_some() {
                 return Err(Error::invalid(format!("worktree HEAD published despite failure: {error}")));
             }
-            initial()
+            initial()?;
+            if child_store.reflog_exists(edit.name)? {
+                return Err(Error::invalid("unpublished worktree has a HEAD log"));
+            }
+            Ok(())
         })?;
         return Err(error);
     }
@@ -846,6 +885,19 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             author_env: None,
             paging: false,
         };
+        let check_after = |pending: &mut Pending, child: &Context<'_>, failed: bool| {
+            pending.check_checkout(false, || {
+                check_head()?;
+                if failed {
+                    check_failed_checkout(&*child_store, &objects, id, &child.repo.layout.index_file)?;
+                }
+                // Orphan setup runs the index hook before clearing private merge state.
+                if failed || orphan {
+                    check_metadata(&dir, refs_dir, storage, Some(id), inherited.as_deref(), patterns.as_deref())?;
+                }
+                Ok(())
+            })
+        };
         if orphan {
             let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
             let transition = crate::switch::transition(
@@ -856,10 +908,10 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
                 (crate::switch::Operation::Discard, crate::switch::Ignored::Overwrite),
                 true,
             );
-            pending.check_checkout(false, check_head)?;
+            check_after(&mut pending, &child, transition.is_err())?;
             transition?;
             let cleared = crate::switch::clear_state(&child, &*child_store, &committer);
-            pending.check_checkout(false, check_head)?;
+            check_after(&mut pending, &child, cleared.is_err())?;
             cleared?;
         } else {
             let mut options = vec![OsString::from("--hard"), OsString::from("--no-recurse-submodules")];
@@ -873,14 +925,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
                 let status = reset::run(&mut child, &options);
                 child.repo.layout.worktree = Some(child.cwd.clone());
                 // Even a failed reset may have published its index and run post-index-change.
-                pending.check_checkout(false, || {
-                    check_head()?;
-                    if !matches!(status, Ok(ExitStatus::Success)) {
-                        check_failed_reset(&*child_store, &objects, id, &child.repo.layout.index_file)?;
-                        check_metadata(&dir, refs_dir, storage, Some(id), inherited.as_deref(), patterns.as_deref())?;
-                    }
-                    Ok(())
-                })?;
+                check_after(&mut pending, &child, !matches!(status, Ok(ExitStatus::Success)))?;
                 let status = status?;
                 if status == ExitStatus::Success {
                     // Moving individual entries into an existing directory changes their ctimes.

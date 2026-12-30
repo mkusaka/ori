@@ -3846,6 +3846,26 @@ def worktree_expiry_relative(r):
     assert not index.parent.exists()
 
 
+def worktree_expiry_calendar(r):
+    index = expiry_link(r)
+    original = index.stat().st_ino, index.read_bytes()
+    r.env['GIT_TEST_DATE_NOW'] = '1711886400'  # Sunday, March 31, 2024 at noon UTC
+    # March 31 minus one month normalizes to March 2, not February 29.
+    for age, boundary in [('1.month.ago', 1709380800), ('one year ago', 1680264000),
+                          ('last.sunday', 1711281600), ('2.sundays.ago', 1710676800),
+                          ('2024-02-29', 1709208000), ('02/29/2024', 1709208000), ('29.02.2024', 1709208000)]:
+        os.utime(index, (boundary + 1, boundary + 1))
+        yield step('worktree', 'list', '--porcelain', '-z', '--expire=' + age)
+        yield step('worktree', 'prune', '-v', '--expire', age)
+        assert (index.stat().st_ino, index.read_bytes()) == original
+        os.utime(index, (boundary, boundary))
+        yield step('worktree', 'list', '--porcelain', '--expire=' + age)
+        yield step('worktree', 'prune', '-nv', '--expire', age)
+        assert (index.stat().st_ino, index.read_bytes()) == original
+    yield step('worktree', 'prune', '-v', '--expire=02-29-2024')
+    assert not index.parent.exists()
+
+
 def worktree_expiry_headers(r):
     index = expiry_link(r)
     for cutoff in ('@0 +0000', '@99999999 +0100', '@1699999999 -1100', '1700000000 +1200',
@@ -6433,6 +6453,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.prune-boundary': worktree_prune_boundary,
          'worktree.expiry-headers': worktree_expiry_headers,
          'worktree.expiry-relative': worktree_expiry_relative,
+         'worktree.expiry-calendar': worktree_expiry_calendar,
          'worktree.expiry-zones': worktree_expiry_zones,
          'worktree.expiry-epoch': worktree_expiry_epoch,
          'worktree.expiry-rejections': worktree_expiry_rejections,

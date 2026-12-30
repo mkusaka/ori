@@ -1501,6 +1501,146 @@ test "$PHASE" != prepared
         r.git('fsck --full --strict')
 
 
+def pending_log_peer(base, trace, table, branch, change, late):
+    r = Repo(base, FORI, trace, table)
+    root, admin = base/'linked', r.dot/'worktrees/linked'
+    receipt, veto = base/'receipt', base/'veto'
+    if branch:
+        r.git('branch topic')
+    if change == 'disabled':
+        r.git('config core.logAllRefUpdates false')
+    if change == 'action':
+        r.env['GIT_REFLOG_ACTION'] = 'custom   action'
+    r.env.update(DEST=str(root), ADMIN=str(admin), PEER_GIT=str(GIT), OLD=r.a, NEW=r.b, CHANGE=change,
+                 LATE=str(int(late)), RECEIPT=str(receipt), VETO=str(veto))
+    hooks = r.dot/'hooks'
+    hooks.mkdir(exist_ok=True)
+    # Both the immediate HEAD and its resolved name and tip will match the original.
+    (hooks/'post-index-change').write_text('''#!/bin/sh
+set -e
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
+cd "$DEST"
+peer () { "$PEER_GIT" -c core.hooksPath=/dev/null "$@"; }
+case "$CHANGE" in
+roundtrip)
+    peer update-ref -m away HEAD "$OLD" "$NEW"
+    peer update-ref -m back HEAD "$NEW" "$OLD" ;;
+message) peer reflog write HEAD "$NEW" "$NEW" saved ;;
+partial) echo abc >>"$ADMIN/logs/HEAD" ;;
+esac
+peer rev-parse HEAD >"$RECEIPT"
+if test "$CHANGE" = message || test "$CHANGE" = roundtrip; then
+    peer reflog show --format=%gs HEAD >>"$RECEIPT"
+fi
+''')
+    (hooks/'reference-transaction').write_text('''#!/bin/sh
+input=$(cat)
+test "$1" = prepared && test -f "$RECEIPT" || exit 0
+if test "$LATE" = 1; then
+    case "$input" in *' AUTO_MERGE') ;; *) exit 0 ;; esac
+fi
+echo rejected >"$VETO"
+exit 1
+''')
+    for name in ('post-index-change', 'reference-transaction'):
+        (hooks/name).chmod(0o755)
+    args = 'topic' if branch else '--detach HEAD'
+    result = r.run('worktree add -q ../linked ' + args, exe=FORI)
+    before = receipt.read_bytes().splitlines()
+    check(before[0].decode() == r.b and veto.read_bytes() == b'rejected\n', 'missed reset refusal')
+    check(result.returncode == 128 and not list(base.glob('.fori-stage-*')), ('wrong reset result', result.stderr))
+    if change in ('roundtrip', 'message', 'partial'):
+        wanted = {'roundtrip': [b'back', b'away'], 'message': [b'saved'], 'partial': []}[change]
+        check(before[1:1+len(wanted)] == wanted, ('missing peer history before veto', before))
+        check(b'retained' in result.stderr and os.fsencode(admin) in result.stderr, ('discarded log', result.stderr))
+        check((admin/'locked').read_bytes() == b'initializing\n' and list(root.iterdir()) == [root/'.git'],
+              'lost interrupted registration or published files')
+        check(r.git('rev-parse HEAD', cwd=root).decode() == r.b, 'wrong retained tip')
+        if change == 'partial':
+            # Check the interrupted append before removing only the test fragment for fsck.
+            path = admin/'logs/HEAD'
+            data = path.read_bytes()
+            check(data.endswith(b'\nabc\n'), 'lost unfinished log entry')
+            path.write_bytes(data[:-4])
+        else:
+            history = r.git('reflog show --format=%gs HEAD', cwd=root).splitlines()
+            check(history[-len(wanted):] == wanted, ('lost peer history', history))
+        check(r.git('show :two', cwd=root) == b'two', 'lost reset index')
+        r.git('fsck --full --strict', cwd=root)
+    else:
+        check(not admin.exists() and not root.exists(), ('ordinary failure retained', change, result.stderr))
+    r.git('fsck --full --strict')
+
+
+def pending_orphan_peer(base, trace, table, change, during_cleanup):
+    r = Repo(base, FORI, trace, table)
+    root, admin = base/'linked', r.dot/'worktrees/linked'
+    receipt = base/'receipt'
+    empty = r.git('mktree')
+    r.env.update(DEST=str(root), ADMIN=str(admin), RECEIPT=str(receipt), PEER_GIT=str(GIT), TIP=r.a)
+    hooks = r.dot/'hooks'
+    hooks.mkdir(exist_ok=True)
+    actions = {'nothing': ':', 'index': 'echo saved >draft; peer add draft; rm draft',
+               'intent': 'echo saved >draft; peer add -N draft; rm draft',
+               'ref': 'peer update-ref refs/worktree/peer "$TIP"', 'orig': 'peer update-ref ORIG_HEAD "$TIP"',
+               'message': 'echo merge >"$ADMIN/MERGE_MSG"',
+               'todo': 'mkdir "$ADMIN/sequencer"; echo pick >"$ADMIN/sequencer/todo"',
+               'lock': 'echo draft >"$ADMIN/config.worktree.lock"'}
+    peer = '''set -e
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+cd "$DEST"
+peer () { "$PEER_GIT" -c core.hooksPath=/dev/null "$@"; }
+''' + actions[change] + '\necho done >"$RECEIPT"\n'
+    veto = '''#!/bin/sh
+input=$(cat)
+case "$input" in *' AUTO_MERGE') ;; *) exit 0 ;; esac
+'''
+    if during_cleanup and change in ('ref', 'orig'):
+        # The private stack is locked at prepared. Write after the first cleanup and veto the second.
+        veto += '''if test -f "$RECEIPT"; then
+    test "$1" != prepared
+    exit $?
+fi
+test "$1" = committed || exit 0
+''' + peer
+    else:
+        veto += 'test "$1" = prepared || exit 0\n'
+        if during_cleanup:
+            veto += peer
+        else:
+            (hooks/'post-index-change').write_text('#!/bin/sh\n' + peer)
+            (hooks/'post-index-change').chmod(0o755)
+        veto += 'exit 1\n'
+    (hooks/'reference-transaction').write_text(veto)
+    (hooks/'reference-transaction').chmod(0o755)
+    result = r.run('worktree add -q --orphan -b blank ../linked', exe=FORI)
+    check(receipt.read_bytes() == b'done\n' and result.returncode == 128, ('missed orphan peer', result.stderr))
+    if change == 'nothing':
+        check(not admin.exists() and not root.exists(), ('leaked orphan registration', result.stderr))
+    else:
+        check(b'retained' in result.stderr and os.fsencode(admin) in result.stderr, ('lost orphan', result.stderr))
+        check((admin/'locked').read_bytes() == b'initializing\n' and list(root.iterdir()) == [root/'.git'],
+              'orphan checkout unlocked or populated')
+        check(r.git('symbolic-ref HEAD', cwd=root) == b'refs/heads/blank', 'wrong orphan HEAD')
+        check(r.run('rev-parse --verify HEAD', cwd=root).returncode != 0, 'orphan unexpectedly born')
+        if change == 'index':
+            check(r.git('show :draft', cwd=root) == b'saved', 'lost orphan staging')
+        elif change == 'intent':
+            check(r.git('ls-files', cwd=root) == b'draft', 'lost intent entry')
+        else:
+            r.git('diff-index --cached --quiet ' + empty.decode(), cwd=root)
+            if change in ('ref', 'orig'):
+                name = 'ORIG_HEAD' if change == 'orig' else 'refs/worktree/peer'
+                check(r.git('rev-parse ' + name, cwd=root).decode() == r.a, 'lost orphan ref')
+            else:
+                files = {'lock': ('config.worktree.lock', b'draft\n'), 'message': ('MERGE_MSG', b'merge\n'),
+                         'todo': ('sequencer/todo', b'pick\n')}
+                name, data = files[change]
+                check((admin/name).read_bytes() == data, ('lost orphan state', change))
+        r.git('fsck --full --strict', cwd=root)
+    r.git('fsck --full --strict')
+
+
 def pending_reset_rejected(base, trace, table, change):
     r = Repo(base, FORI, trace, table)
     root, admin = base/'linked', r.dot/'worktrees/linked'
@@ -2093,6 +2233,15 @@ def retire_refs(base, trace, table):
         pending_metadata(base/'table-draft', trace, table, 'reftable/peer.ref', 'prepared')
     for change in ('config.worktree.lock', 'sequencer/todo'):
         pending_metadata(base/'veto'/change, trace, table, change, 'prepared')
+    if not table:
+        pending_metadata(base/'log-veto', trace, table, 'logs/HEAD', 'prepared')
+        pending_log_peer(base/'log-fragment', trace, table, False, 'partial', False)
+    for late in (False, True):
+        for branch in (False, True):
+            for change in ('roundtrip', 'message', 'nothing', 'disabled', 'action'):
+                pending_log_peer(base/'log'/str(late)/str(branch)/change, trace, table, branch, change, late)
+        for change in ('nothing', 'index', 'intent', 'ref', 'orig', 'message', 'todo', 'lock'):
+            pending_orphan_peer(base/'unborn'/str(late)/change, trace, table, change, late)
     for change in ('nothing', 'index', 'ref', 'orig', 'lock', 'todo', 'message', 'inherit', 'config', 'patterns'):
         pending_reset_rejected(base/'reset-veto'/change, trace, table, change)
     pending_rejected(base/'pending'/'rejected', trace, table)
