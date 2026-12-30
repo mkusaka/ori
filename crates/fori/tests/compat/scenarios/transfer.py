@@ -3537,6 +3537,94 @@ def local_shallow_options(r, numeric=False):
         b'refs/remotes/origin/HEAD', b'refs/remotes/origin/main']
 
 
+def clone_reference_filter(r, mode):
+    clone_source(r)
+    r.write('shared/base', b'unchanged\n')
+    r.setup('add', 'shared')
+    r.setup('commit', '-qm', 'base')
+    base = r.setup('rev-parse', 'HEAD').strip()
+    if mode == 'empty':
+        r.setup('init', '-qb', 'main', '../cache')
+    elif mode != 'full':
+        r.setup('clone', '-q', '--no-hardlinks', '.', '../cache')
+    r.write('a', b'history\n')
+    r.setup('commit', '-qam', 'intermediate')
+    old = r.setup('rev-parse', 'HEAD:a').strip()
+    r.write('a', b'current\n')
+    r.write('new/b', b'x'*80)
+    r.setup('add', 'a', 'new')
+    r.setup('commit', '-qm', 'updated')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    if mode == 'full':
+        r.setup('clone', '-q', '--no-hardlinks', '.', '../cache')
+    if mode != 'ignored':
+        r.setup('config', 'uploadpack.allowFilter', 'true')
+    if mode == 'legacy':
+        r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    url = r.root.as_uri()
+    if mode == 'ssh':
+        ssh_script(r)
+        url = 'fixture:' + str(r.root)
+    flags = ['--reference-if-able' if mode == 'optional' else '--reference', '../cache']
+    if mode == 'multiple':
+        r.setup('init', '-qb', 'main', '../empty')
+        flags.extend(['--reference', '../empty'])
+    if mode in ('no-checkout', 'limit'):
+        flags.append('--no-checkout')
+    elif mode in ('bare', 'single-branch', 'no-tags'):
+        flags.append('--' + mode)
+    elif mode == 'revision':
+        flags.append('--revision=' + tip.decode())
+    spec = 'blob:limit=16' if mode == 'limit' else 'blob:none'
+    version = '0' if mode == 'legacy' else '2'
+    dst = '../copy/.git' if mode == 'bare' else '../copy'
+    # This secondary repo compares physical pack names. Store blocks verbatim
+    # so a different deflater cannot obscure the local-link pack membership.
+    packets = yield from fetch_packets(r, '-c', 'protocol.version=' + version, '-c', 'pack.compression=0',
+                                       'clone', '-q', *flags, '--filter=' + spec, url, dst)
+    git = r.base/'copy/.git'
+    paths = [(r.base/'cache/.git/objects').resolve()]
+    if mode == 'multiple':
+        paths.append((r.base/'empty/.git/objects').resolve())
+    assert (git/'objects/info/alternates').read_bytes() == b''.join(bytes(p) + b'\n' for p in paths)
+    markers = list((git/'objects/pack').glob('*.promisor'))
+    if mode == 'full':
+        assert not markers and b'> want ' not in packets
+    else:
+        assert markers and b'> want ' + tip in packets
+        if mode != 'empty':
+            assert b'> have ' + base in packets
+            expected = set(r.setup('rev-list', '--objects', '--no-object-names', base.decode()).splitlines())
+            copies = []
+            for marker in markers:
+                if marker.read_bytes():
+                    continue
+                rows = r.setup('show-index', data=marker.with_suffix('.idx').read_bytes())
+                copies.append({line.split()[1] for line in rows.splitlines()})
+            assert copies.count(expected) == 1, copies
+        if mode != 'ignored':
+            assert b'> filter ' + spec.encode() in packets
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    def get(*args, data=b''):
+        return r.setup('-C', dst, *args, data=data).strip()
+    assert get('rev-parse', 'HEAD') == tip
+    assert get('config', 'remote.origin.promisor') == b'true'
+    assert get('config', 'remote.origin.partialclonefilter') == spec.encode()
+    assert get('rev-list', '--count', 'HEAD') == b'4'
+    checkout = mode not in ('bare', 'no-checkout', 'limit')
+    if checkout:
+        assert (r.base/'copy/a').read_bytes() == b'current\n'
+        assert (r.base/'copy/shared/base').read_bytes() == b'unchanged\n'
+        assert (r.base/'copy/new/b').read_bytes() == b'x'*80
+    def present(oid):
+        return get('cat-file', '--batch-check=%(objecttype)', data=oid + b'\n') == b'blob'
+    assert present(old) == (mode in ('full', 'ignored', 'limit'))
+    assert present(r.setup('rev-parse', 'HEAD:new/b').strip()) == checkout
+    assert present(r.setup('rev-parse', 'HEAD:a').strip()) == (checkout or mode == 'limit')
+    get('fsck', '--full', '--strict')
+    del r.env['GIT_NO_LAZY_FETCH']
+
+
 def clone_reference_depth(r, mode):
     clone_source(r)
     commits = [r.setup('rev-parse', 'HEAD').strip()]
@@ -7341,6 +7429,20 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'clone.boundaries-v1': lambda r: shallow_revisions(r, 'v1'),
          'clone.boundaries-local': local_shallow_options,
          'clone.boundaries-local-all': lambda r: local_shallow_options(r, True),
+         'clone.cache-filter': lambda r: clone_reference_filter(r, 'older'),
+         'clone.cache-filter-empty': lambda r: clone_reference_filter(r, 'empty'),
+         'clone.cache-filter-full': lambda r: clone_reference_filter(r, 'full'),
+         'clone.cache-filter-optional': lambda r: clone_reference_filter(r, 'optional'),
+         'clone.cache-filter-multiple': lambda r: clone_reference_filter(r, 'multiple'),
+         'clone.cache-filter-ssh': lambda r: clone_reference_filter(r, 'ssh'),
+         'clone.cache-filter-legacy': lambda r: clone_reference_filter(r, 'legacy'),
+         'clone.cache-filter-bare': lambda r: clone_reference_filter(r, 'bare'),
+         'clone.cache-filter-single': lambda r: clone_reference_filter(r, 'single-branch'),
+         'clone.cache-filter-no-tags': lambda r: clone_reference_filter(r, 'no-tags'),
+         'clone.cache-filter-no-checkout': lambda r: clone_reference_filter(r, 'no-checkout'),
+         'clone.cache-filter-limit': lambda r: clone_reference_filter(r, 'limit'),
+         'clone.cache-filter-revision': lambda r: clone_reference_filter(r, 'revision'),
+         'clone.cache-filter-ignored': lambda r: clone_reference_filter(r, 'ignored'),
          'clone.borrow-empty': lambda r: clone_reference_depth(r, 'empty'),
          'clone.borrow-boundary': lambda r: clone_reference_depth(r, 'boundary'),
          'clone.borrow-full': lambda r: clone_reference_depth(r, 'full'),

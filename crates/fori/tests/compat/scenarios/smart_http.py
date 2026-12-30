@@ -531,6 +531,39 @@ def filtered_delta(r):
         assert r.setup('--no-lazy-fetch', '-C', '../copy', 'cat-file', 'blob', 'origin/main:data') == original + b'new line\n'
 
 
+def filtered_reference(r, version, limit=100):
+    peer(r)
+    r.setup('clone', '-q', '--no-hardlinks', '.', '../cache')
+    cached = r.setup('rev-parse', 'HEAD').strip()
+    r.write('a', b'updated\n')
+    r.setup('commit', '-qam', 'update')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    blob = r.setup('rev-parse', 'HEAD:a').strip()
+    r.setup('push', '-q', '../peer/.git', 'main')
+    r.setup('-C', '../peer/.git', 'config', 'uploadpack.allowFilter', 'true')
+    r.setup('-C', '../peer/.git', 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+    with backend(r) as url:
+        r.requests = []
+        yield step('-c', 'protocol.version=' + version, '-c', 'pack.compression=0', '-c',
+                   'fetch.unpackLimit=' + str(limit), 'clone', '-q', '--filter=blob:none',
+                   '--reference=../cache', url, '../copy')
+        bodies = [body for body in r.requests if b'want ' in body]
+        assert any(b'want ' + tip in body and b'have ' + cached in body and b'filter blob:none' in body
+                   for body in bodies)
+        assert b'want ' + blob in bodies[-1] and all(b'want ' + cached not in body for body in bodies)
+        assert (r.base/'copy/a').read_bytes() == b'updated\n'
+        markers = [path.read_bytes() for path in (r.base/'copy/.git/objects/pack').glob('*.promisor')]
+        assert len(markers) == 3
+        expected = [b'']
+        if version == '0':
+            expected.append(tip + b' refs/heads/main\n' if limit in (1, 2) else b'')
+            expected.append(blob + b' ' + blob + b'\n' if limit == 1 else b'')
+        else:
+            expected.extend([b'', tip + b' HEAD\n' + tip + b' refs/heads/main\n'])
+        assert sorted(markers) == sorted(expected), markers
+        r.setup('-C', '../copy', 'fsck', '--full', '--strict')
+
+
 def combined_boundaries(r, version):
     peer(r)
     for i in range(1, 5):
@@ -619,6 +652,11 @@ def bad_refs(r):
 
 
 cases = {'http.smart': smart, 'http.login': login, 'http.cookies': cookies, 'http.shallow': shallow, 'http.revisions': revisions,
+         'http.cache-filter': lambda r: filtered_reference(r, '2'),
+         'http.cache-filter-legacy': lambda r: filtered_reference(r, '0'),
+         'http.cache-filter-keep': lambda r: filtered_reference(r, '0', 1),
+         'http.cache-filter-zero': lambda r: filtered_reference(r, '0', 0),
+         'http.cache-filter-threshold': lambda r: filtered_reference(r, '0', 2),
          'http.boundaries': lambda r: combined_boundaries(r, '2'),
          'http.boundaries-legacy': lambda r: combined_boundaries(r, '0'),
          'http.progress': lambda r: progress(r, '2'),

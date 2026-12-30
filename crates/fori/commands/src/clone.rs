@@ -784,13 +784,19 @@ fn prepare<'a>(
         return Err(Error::invalid("--filter=auto requires a negotiated promisor"));
     }
     if !references.is_empty() {
-        if local.is_none()
-            && !opts.dissociate
-            && (opts.filter.is_some()
-                || config.raw("core.alternaterefscommand").is_some()
-                || config.get("core.alternaterefsprefixes").is_some_and(|s| s.iter().any(|b| b"*?[".contains(b))))
-        {
-            return Err(Error::unsupported("non-local clone reference with filter or custom enumeration"));
+        if local.is_none() && !opts.dissociate {
+            if config.raw("core.alternaterefscommand").is_some()
+                || config.get("core.alternaterefsprefixes").is_some_and(|s| s.iter().any(|b| b"*?[".contains(b)))
+            {
+                return Err(Error::unsupported("clone reference with custom enumeration"));
+            }
+            if let Some(filter) = opts.filter
+                && (opts.depth.is_some()
+                    || filter.omits_trees()
+                    || !matches!(&peer, Source::Remote(remote) if matches!(**remote, Peer::Wire(_))))
+            {
+                return Err(Error::unsupported("filtered reference requires a full-history wire clone with trees"));
+            }
         }
         let source_args = reference::protected(cwd, config, overrides);
         let mut dirs = Vec::new();
@@ -885,6 +891,9 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
         && !session.as_ref().is_some_and(|s| s.supports_depth_request(depth))
     {
         return Err(Error::unsupported("server lacks required shallow capabilities"));
+    }
+    if opts.filter.is_some() && !opts.alternates.is_empty() && session.as_ref().is_some_and(|s| s.shallow()) {
+        return Err(Error::unsupported("filtered clone reference with shallow source"));
     }
     if opts.reject_shallow && session.as_ref().is_some_and(|s| s.shallow()) {
         return Err(Error::invalid("source repository is shallow, reject to clone."));
@@ -1213,7 +1222,6 @@ fn download<'a, H: HashKind>(
     }
     let mut options = receive::options::<H>(&ctx, true)?;
     options.clone_source(opts.reject_shallow);
-    options.borrowed_depth = opts.depth.is_some() && !opts.alternates.is_empty();
     if let Some(filter) = opts.filter {
         options.filter = filter;
         receive::register(&ctx, remote.name, filter, opts.auto_filter)?;
@@ -1221,13 +1229,23 @@ fn download<'a, H: HashKind>(
             eprintln!("warning: filtering not recognized by server, ignoring");
         }
         let mut marker = Vec::new();
-        // The sidecar describes requested names, not every advertised
-        // alias of a wanted ID. Explicit single-branch clones omit HEAD.
-        let mut record = |name: &[u8], id: Id<H>| {
+        let mut append = |name: &[u8], id: Id<H>| {
             marker.extend_from_slice(id.hex().as_bytes());
             marker.push(b' ');
             marker.extend_from_slice(name);
             marker.push(b'\n');
+        };
+        let legacy = matches!(&session, Some(transfer::source::Download::Wire(wire)) if wire.http_legacy());
+        let mut sought = std::collections::BTreeMap::new();
+        // Legacy remote-http gives fetch-pack symref targets, which are
+        // then sorted and deduplicated by name, not by object ID.
+        let mut record = |name: &[u8], id: Id<H>| {
+            if legacy {
+                let target = if name == b"HEAD" { listing.head.as_deref().unwrap_or(name) } else { name };
+                sought.insert(target.to_vec(), id);
+            } else {
+                append(name, id);
+            }
         };
         if let (Some(name), Some(id)) = (&revision, head) {
             record(name, id);
@@ -1240,6 +1258,9 @@ fn download<'a, H: HashKind>(
                     record(name, id);
                 }
             }
+        }
+        for (name, id) in sought {
+            append(&name, id);
         }
         options.promisor(marker);
     }
@@ -1273,6 +1294,7 @@ fn download<'a, H: HashKind>(
         if opts.filter.is_some() && !bare && !opts.no_checkout {
             options.checkout_commit = head.as_ref().map(Id::as_bytes);
         }
+        options.borrowed = !opts.alternates.is_empty();
         let pack =
             receive::fetch_seeded(&options, session, opts.depth.clone(), &*refs, &store, tips.iter().copied(), haves)
                 .map_err(|error| match error.reason() {
@@ -1282,12 +1304,12 @@ fn download<'a, H: HashKind>(
                 _ => error,
             })?;
         options.checkout_commit = None;
-        // Explicit depth forces receive to check every want through the
-        // negotiated boundary, including borrowed trees. A full walk here
-        // would incorrectly require parents beyond that boundary.
-        if opts.depth.is_none() && !opts.alternates.is_empty() {
+        // Receive checks explicit depth through the boundary and filtered
+        // clones through the borrowed links. Neither allows a full walk.
+        if options.borrowed && opts.depth.is_none() && opts.filter.is_none() {
             connectivity::check(&store, &tips)?;
         }
+        options.borrowed = false;
         pack
     };
     if opts.filter.is_some() {
@@ -1350,14 +1372,15 @@ fn download<'a, H: HashKind>(
             let missing = transfer::promisor::missing(&store, ids)?;
             if let Some(&first) = missing.first() {
                 let depth = transfer::promisor::next_depth(first)?;
-                checkout_packs.extend(receive::fetch(
-                    &options,
-                    reconnect(Some(depth))?,
-                    None,
-                    &*refs,
-                    &store,
-                    missing.into_iter(),
-                )?);
+                let peer = reconnect(Some(depth))?;
+                let mut marker = Vec::new();
+                if matches!(&peer, transfer::source::Download::Wire(wire) if wire.http_legacy()) {
+                    for id in &missing {
+                        marker.extend_from_slice(format!("{id} {id}\n").as_bytes());
+                    }
+                }
+                options.promisor(marker);
+                checkout_packs.extend(receive::fetch(&options, peer, None, &*refs, &store, missing.into_iter())?);
             }
             Ok(())
         };
@@ -1506,7 +1529,7 @@ fn download<'a, H: HashKind>(
     publish()?;
     // Git builtin/clone.c releases transport keeps after refs protect the
     // pack but before post-index-change and post-checkout can observe it.
-    drop((installed, extra_pack, checkout_packs));
+    drop((installed, extra_pack, checkout_packs, options));
     // Git's dissociating repack also updates the public ref and pack listings.
     if opts.borrowed && ctx.repo.config.boolean("repack.updateserverinfo", true)? {
         crate::update_server_info::run(&mut ctx, &[])?;

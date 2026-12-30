@@ -161,6 +161,73 @@ def borrowed_depth():
     print('borrowed depth: three incomplete closures refused, retry, filter, enumeration and reference guards passed')
 
 
+def borrowed_filter():
+    url = (root / 'origin').as_uri()
+    run('-C', 'origin', 'config', 'uploadpack.allowFilter', 'true')
+    dst = root / 'borrowed-filter'
+    dst.mkdir()
+    args = ['clone', '-q', '-n', '--reference=cache', '--filter=blob:none', url, dst.name]
+    cached = run('-C', 'cache', 'rev-parse', 'HEAD')
+
+    def missing(rev, contacted):
+        oid = run('-C', 'cache', 'rev-parse', rev).decode()
+        path = root / 'cache/.git/objects' / oid[:2] / oid[2:]
+        data = path.read_bytes()
+        path.unlink()
+        try:
+            error = run(*args, exe=cli, trace='broken-filter', fail=True)
+            assert b'not supported' not in error and not list(dst.iterdir()), error[:200]
+            trace = root / 'broken-filter'
+            lines = trace.read_bytes()
+            assert (b'> have ' + cached in lines) == contacted, lines[-300:]
+            assert b'> want ' + oid.encode() not in lines
+            trace.unlink()
+        finally:
+            path.write_bytes(data)
+
+    # The exact tip needs no pack, hence not even a blob is promised.
+    missing('HEAD:file', False)
+    (root / 'origin/extra').write_text('new')
+    run('-C', 'origin', 'add', 'extra')
+    run('-C', 'origin', 'commit', '-qm', 'one more file')
+    # HEAD:file is also named by the incoming tree. That edge cannot
+    # excuse an incomplete borrowed commit or a missing ancestor tree.
+    for rev in ['HEAD:file', 'HEAD^:file', 'HEAD^^{tree}']:
+        missing(rev, True)
+    for spec in ['tree:0', 'combine:blob:none+tree:1']:
+        error = run('clone', '--reference=cache', '--filter=' + spec, url, dst.name, exe=cli, fail=True)
+        assert b'not supported' in error and not list(dst.iterdir())
+    run('clone', '-q', '--depth=1', url, 'short-source')
+    run('-C', 'short-source', 'config', 'uploadpack.allowFilter', 'true')
+    for version in ('0', '2'):
+        error = run('-c', 'protocol.version=' + version, *args[:-2], (root / 'short-source').as_uri(),
+                    dst.name, exe=cli, fail=True)
+        assert b'shallow source' in error and not list(dst.iterdir()), error[:200]
+
+    def members(name):
+        packs = root / name / '.git/objects/pack'
+        assert not list(packs.glob('*.keep'))
+        run('-C', name, 'fsck', '--full', '--strict')
+        result = {}
+        for index in packs.glob('*.idx'):
+            raw = run('-C', name, 'show-index', data=index.read_bytes())
+            marker = index.with_suffix('.promisor').read_bytes()
+            assert marker not in result
+            result[marker] = sorted(line.split()[1] for line in raw.splitlines())
+        assert len(result) == 2
+        assert result[b''] == sorted(run('-C', 'cache', 'rev-list', '--objects', '--no-object-names', 'HEAD').splitlines())
+        return result
+
+    run(*args, exe=cli)
+    run(*args[:-1], 'filtered-control')
+    assert members(dst.name) == members('filtered-control')
+    run('-C', 'cache', 'repack', '-ad')
+    run(*args[:-1], 'packed-cache', exe=cli)
+    run(*args[:-1], 'packed-control')
+    assert members('packed-cache') == members('packed-control')
+    print('filtered reference: four incomplete closures refused, tree and shallow guards, retry and loose/packed membership passed')
+
+
 def progress():
     # A quiet client can still ask the server for progress. Check the actual
     # counters separately from the request packets in the compatibility tests.
@@ -330,6 +397,7 @@ if __name__ == '__main__':
         reference_guards()
         shallow_guards()
         borrowed_depth()
+        borrowed_filter()
         progress()
         parent = run('-C', 'src', 'rev-parse', 'HEAD')
         run('-C', 'src', 'checkout', '-q', '--detach')
