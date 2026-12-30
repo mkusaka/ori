@@ -85,6 +85,7 @@ DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
 INDEX_STAT = "crates/fori/index/src/stat.rs"
+INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
 INDEX_FIXED = "crates/fori/index/src/fixed.rs"
 INDEX_PLAIN = "crates/fori/index/src/plain.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
@@ -1082,6 +1083,32 @@ PROOFS = [
         ("compare", INDEX_STAT, "_ => return TypeChanged", "_ => return Clean", "postcondition not satisfied"),
         ("compare", INDEX_STAT, "self.size == 0 && !empty_blob", "self.size == 0 && empty_blob", "postcondition not satisfied"),
         ("compare", INDEX_STAT, "else if self.matches(actual, opts)", "else if !self.matches(actual, opts)", "postcondition not satisfied"),
+    ]),
+    ("F49", "verus", "compat/verify/fori_stat_words.rs", set(), [
+        ("word", INDEX_WORDS, "decode([b[i], b[i + 1]", "decode([b[i + 1], b[i]", "postcondition not satisfied"),
+        ("word", INDEX_WORDS, "b[i + 2], b[i + 3]", "b[i + 3], b[i + 2]", "postcondition not satisfied"),
+        ("read", INDEX_WORDS, "if b.len() < 40", "if b.len() <= 40", "postcondition not satisfied"),
+        ("read", INDEX_WORDS, "if b.len() < 40", "if b.len() < 39", "precondition not satisfied"),
+        ("read", INDEX_WORDS, "word(b, 0,", "word(b, 4,", "postcondition not satisfied"),
+        ("read", INDEX_WORDS, "word(b, 4,", "word(b, 8,", "postcondition not satisfied"),
+        ("read", INDEX_WORDS, "word(b, 8,", "word(b, 0,", "postcondition not satisfied"),
+        ("read", INDEX_WORDS, "word(b, 12,", "word(b, 4,", "postcondition not satisfied"),
+        ("read", INDEX_WORDS, "word(b, 16,", "word(b, 20,", "postcondition not satisfied"),
+        ("read", INDEX_WORDS, "word(b, 20,", "word(b, 24,", "postcondition not satisfied"),
+        ("read", INDEX_WORDS, "word(b, 24,", "word(b, 20,", "postcondition not satisfied"),
+        ("read", INDEX_WORDS, "word(b, 28,", "word(b, 32,", "postcondition not satisfied"),
+        ("read", INDEX_WORDS, "word(b, 32,", "word(b, 28,", "postcondition not satisfied"),
+        ("read", INDEX_WORDS, "word(b, 36,", "word(b, 35,", "postcondition not satisfied"),
+        ("bytes", INDEX_WORDS, "(n / 0x1000000)", "(n / 0x2000000)", "postcondition not satisfied"),
+        ("bytes", INDEX_WORDS, "(n / 0x10000 % 256)", "(n / 256 % 256)", "postcondition not satisfied"),
+        ("bytes", INDEX_WORDS, "(n % 256)", "(n % 255)", "postcondition not satisfied"),
+        ("write", INDEX_WORDS, "s.ctime.sec, s.ctime.nsec", "s.ctime.nsec, s.ctime.sec", "postcondition not satisfied"),
+        ("write", INDEX_WORDS, "s.mtime.sec, s.mtime.nsec", "s.ctime.sec, s.ctime.nsec", "postcondition not satisfied"),
+        ("write", INDEX_WORDS, "s.ino, mode, s.uid", "s.ino, s.uid, mode", "postcondition not satisfied"),
+        ("write", INDEX_WORDS, "s.gid, s.size]", "s.size, s.gid]", "postcondition not satisfied"),
+        ("write", INDEX_WORDS, "while i < 10", "while i < 9", "postcondition not satisfied"),
+        ("write", INDEX_WORDS, "bytes(words[i])", "bytes(words[0])", "invariant not satisfied at end of loop body"),
+        ("write", INDEX_WORDS, "out.extend_from_slice(&block)", "out.extend_from_slice(&block[1..])", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

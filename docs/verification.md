@@ -1300,6 +1300,28 @@ exclude a racy timestamp or prove content equality. The proofs assume
 the supplied metadata, modes, policies, timestamps and blob/HEAD facts;
 they do not verify filesystem sampling, object reads or caller decisions.
 
+### F49 — index stat words and mode
+
+`compat/verify/fori_stat_words.rs` imports the production `index/src/stat_words.rs`
+used by `encode::entry_at`, `Layout::read` and `Span::entry`. One mapping
+serves both the scan (mode and mtime for racy slots) and full projection.
+The first 40 bytes are ten big-endian words: ctime seconds and nanoseconds,
+mtime seconds and nanoseconds, device, inode, mode, uid, gid and size.
+
+`write` preserves the output prefix and appends exactly those words. Its
+bounded loop fills a fixed-size buffer before a single append. `read` accepts
+exactly inputs of at least 40 bytes and returns the corresponding fields.
+`rewrite` proves the reverse direction too: decoding and writing an arbitrary
+complete prefix reproduces its bytes. With F47's ID/flag writer and splitter,
+`round_trip` recovers the supplied ID, stat data and mode and preserves F48's
+racy decision at either timestamp precision.
+
+The decoder takes a four-byte conversion with a big-endian contract. The
+harness verifies an arithmetic instance; production supplies the standard
+`u32::from_be_bytes`, whose agreement is assumed. This does not verify
+allocation, metadata collection, the choice of hash width or the entire
+layout loop and its slot list.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

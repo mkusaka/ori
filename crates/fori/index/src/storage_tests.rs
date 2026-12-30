@@ -287,6 +287,40 @@ fn compressed_restart_strips_the_full_previous_name_even_for_equal_paths() -> Re
 }
 
 #[test]
+fn stat_words_preserve_wire_order_and_racy_scan_inputs() -> Result<()> {
+    let stat = StatData {
+        ctime: Timestamp { sec: 0x81020304, nsec: 0x05060708 },
+        mtime: Timestamp { sec: 0x090a0b0c, nsec: 0x0d0e0f10 },
+        dev: 0x11121314,
+        ino: 0x15161718,
+        uid: 0x1d1e1f20,
+        gid: 0x21222324,
+        size: 0x252627ff,
+    };
+    let mut bytes = b"DIRC\0\0\0\x02\0\0\0\x02".to_vec();
+    for (path, mode) in [(b"a", 0o100755u32), (b"b", 0o160000)] {
+        let row = Entry::<Sha1> { path, mode, stage: 0, id: Id::null(), stat, flags: Flags::default() };
+        let start = bytes.len();
+        encode::entry(&mut bytes, row, false, b"")?;
+        let mut expected = (1..=40u8).collect::<Vec<_>>();
+        expected[0] = 0x81;
+        expected[24..28].copy_from_slice(&mode.to_be_bytes());
+        expected[39] = 0xff;
+        assert_eq!(&bytes[start..start + 40], expected);
+    }
+    encode::finish::<Sha1>(&mut bytes, 0, false)?;
+    let image = Image::<Sha1>::open(bytes.clone(), stat.mtime, true)?;
+    assert_eq!(image.racy().iter().map(|s| s.index()).collect::<Vec<_>>(), [0]);
+    for (i, mode) in [0o100755, 0o160000].into_iter().enumerate() {
+        let row = image.row(i)?;
+        assert_eq!((row.stat, row.mode), (stat, mode));
+    }
+    let later = Timestamp { nsec: stat.mtime.nsec + 1, ..stat.mtime };
+    assert!(Image::<Sha1>::open(bytes, later, true)?.racy().is_empty());
+    Ok(())
+}
+
+#[test]
 fn fixed_headers_keep_both_edges_of_the_object_id_out_of_the_flags() -> Result<()> {
     fn check<H: HashKind>() -> Result<()> {
         for version in [3u32, 4] {

@@ -1,6 +1,6 @@
 //! Flat row spans. Only v4 needs a name arena; other names live in DIRC.
 use super::{
-    Entry, Slot, StatData, Timestamp,
+    Entry, Slot, Timestamp,
     decode::{bad, take, varint},
     fixed, flags,
 };
@@ -42,20 +42,10 @@ impl Span {
     pub(super) fn entry<'a, H: HashKind>(self, bytes: &[u8], path: &'a [u8], valid: bool) -> Result<Entry<'a, H>> {
         let row = bytes.get(self.offset as usize..).ok_or_else(bad)?;
         let fields = fixed::split(row, H::LEN).ok_or_else(bad)?;
-        let [cs, cn, ms, mn, dev, ino, mode, uid, gid, size] =
-            *fields.stat.as_chunks::<4>().0.first_chunk::<10>().ok_or_else(bad)?;
-        let stat = StatData {
-            ctime: Timestamp { sec: u32::from_be_bytes(cs), nsec: u32::from_be_bytes(cn) },
-            mtime: Timestamp { sec: u32::from_be_bytes(ms), nsec: u32::from_be_bytes(mn) },
-            dev: u32::from_be_bytes(dev),
-            ino: u32::from_be_bytes(ino),
-            uid: u32::from_be_bytes(uid),
-            gid: u32::from_be_bytes(gid),
-            size: u32::from_be_bytes(size),
-        };
+        let (stat, mode) = super::stat_words::read(fields.stat, u32::from_be_bytes).ok_or_else(bad)?;
         let flags = flags::decode(self.bits, self.extra, valid);
         let id = Id::from_bytes(fields.id).ok_or_else(bad)?;
-        Ok(Entry { path, stat, flags, stage: self.stage(), mode: u32::from_be_bytes(mode), id })
+        Ok(Entry { path, stat, flags, stage: self.stage(), mode, id })
     }
 }
 
@@ -183,11 +173,7 @@ impl Layout {
             }
             let fields = fixed::split(data, H::LEN).ok_or_else(bad)?;
             *data = fields.tail;
-            let Some([_, _, sec, nsec, _, _, mode]) = fields.stat.as_chunks::<4>().0.first_chunk::<7>() else {
-                return Err(bad());
-            };
-            let mtime = Timestamp { sec: u32::from_be_bytes(*sec), nsec: u32::from_be_bytes(*nsec) };
-            let mode = u32::from_be_bytes(*mode);
+            let (stat, mode) = super::stat_words::read(fields.stat, u32::from_be_bytes).ok_or_else(bad)?;
             layout.has_null |= fields.id.iter().all(|&b| b == 0);
             let (bits, extra) = fixed::read(data).map_err(|e| match e {
                 fixed::Failure::Truncated => bad(),
@@ -246,7 +232,7 @@ impl Layout {
                 return Err(bad());
             }
             layout.sparse |= validate::sparse(mode, extra, row.stage(), path.ends_with(b"/")).ok_or_else(bad)?;
-            if RACY && (StatData { mtime, ..StatData::default() }).is_racy(mode, time, nanos) {
+            if RACY && stat.is_racy(mode, time, nanos) {
                 layout.racy.push(Slot(layout.owner, i));
             }
             layout.rows.push(row);
