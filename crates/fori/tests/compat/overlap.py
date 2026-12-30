@@ -957,6 +957,87 @@ def tip_compact(r):
     r.git('rev-list --test-bitmap HEAD')
 
 
+@case('flat-compact-collision')
+@case('flat-compact-installed')
+@case('flat-compact-edited')
+@case('flat-compact-restored')
+@case('flat-write-restored')
+@case('flat-compact-sidecar')
+def flat_compact_peer(r):
+    r.git('repack -adn')
+    write = 'multi-pack-index write --incremental --bitmap'
+    r.git(write)
+    r.commit('third')
+    r.git('repack -dn')
+    r.git(write)
+    directory = r.packs / 'multi-pack-index.d'
+    chain = directory / 'multi-pack-index-chain'
+    flat = r.packs / 'multi-pack-index'
+    prior = chain.read_bytes()
+    lower, upper = prior.decode().splitlines()
+    cmd = 'multi-pack-index compact --bitmap ' + lower + ' ' + upper
+    if r.name == 'flat-write-restored':
+        r.commit('fourth')
+        r.git('repack -dn')
+        cmd = 'multi-pack-index write'
+    old = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir() if p != chain}
+    control = r.exe == GIT
+    restored = r.name.endswith('-restored')
+    point = 'after-rename multi-pack-index'
+    if not control:
+        if restored:
+            point = 'after-unlink multi-pack-index-chain'
+        elif r.name == 'flat-compact-collision':
+            point = 'after-link bitmap'
+        else:
+            point = 'after-link multi-pack-index'
+    receipt = {}
+
+    def peer():
+        if control:
+            r.git('multi-pack-index verify')
+            return
+        check((directory / 'multi-pack-index-chain.lock').is_file(), 'chain unlocked early')
+        check((r.packs / 'multi-pack-index.lock').is_file(), 'flat index unlocked early')
+        if restored:
+            check(not chain.exists(), 'chain still advertised')
+            chain.write_bytes(prior)
+            path = chain
+        elif r.name == 'flat-compact-collision':
+            check(not flat.exists(), 'index exposed before bitmap')
+            # A complete independent flat index wins the destination.
+            other = r.base / 'other'
+            shutil.copytree(r.root, other, ignore=shutil.ignore_patterns('*.lock'))
+            r.git(['-C', str(other), 'multi-pack-index', 'compact', lower, upper])
+            shutil.copyfile(other / '.git/objects/pack/multi-pack-index', flat)
+            path = flat
+        elif r.name == 'flat-compact-edited':
+            path = flat
+            stamp = flat.stat()
+            data = bytearray(flat.read_bytes())
+            data[-1] ^= 1
+            flat.write_bytes(data)
+            os.utime(flat, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        else:
+            path = flat
+            if r.name == 'flat-compact-sidecar':
+                path, = r.packs.glob('multi-pack-index-*.bitmap')
+            tmp = r.base / 'replace'
+            shutil.copyfile(path, tmp)
+            tmp.replace(path)
+        receipt[path] = (path.stat().st_ino, path.read_bytes())
+
+    status, _ = r.overlap(cmd, point, 'branch peer', pause_candidate=True, receipt=peer, success=(control, True))
+    if not control:
+        check(status == 128 and chain.read_bytes() == prior, 'lost chain after competing publication')
+        check(receipt and all((p.stat().st_ino, p.read_bytes()) == state for p, state in receipt.items()),
+              'lost peer file')
+        check(all((p.stat().st_ino, p.read_bytes()) == state for p, state in old.items()), 'retired peer layer')
+        if r.name == 'flat-compact-edited':
+            flat.unlink()  # Verify the preserved chain without the deliberately damaged peer index.
+    r.git('multi-pack-index verify')
+
+
 @case('compact-pack-peer')
 @case('compact-layer-peer')
 @case('compact-output-peer')
