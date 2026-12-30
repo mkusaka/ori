@@ -304,9 +304,22 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             }
             b"--allow-empty" if action == Action::Pick => opts.allow_empty = true,
             b"--allow-empty-message" if action == Action::Pick => opts.empty_message = true,
-            b"--empty=keep" | b"--keep-redundant-commits" if action == Action::Pick => opts.redundant = Redundant::Keep,
-            b"--empty=drop" if action == Action::Pick => opts.redundant = Redundant::Drop,
-            b"--empty=stop" if action == Action::Pick => opts.redundant = Redundant::Stop,
+            b"--keep-redundant-commits" if action == Action::Pick => opts.redundant = Redundant::Keep,
+            _ if action == Action::Pick && (arg == b"--empty" || arg.starts_with(b"--empty=")) => {
+                opts.redundant = match arg.strip_prefix(b"--empty=").or_else(|| args.next()) {
+                    Some(b"keep") => Redundant::Keep,
+                    Some(b"drop") => Redundant::Drop,
+                    Some(b"stop") => Redundant::Stop,
+                    Some(value) => {
+                        eprintln!("error: invalid value for '--empty': '{}'", String::from_utf8_lossy(value));
+                        return Ok(ExitStatus::Usage);
+                    }
+                    None => {
+                        eprintln!("error: option `empty' requires a value");
+                        return Ok(ExitStatus::Usage);
+                    }
+                };
+            }
             _ if arg.starts_with(b"-m") || arg == b"--mainline" || arg.starts_with(b"--mainline=") => {
                 let value = match arg {
                     b"-m" | b"--mainline" => args.next(),

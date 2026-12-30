@@ -4342,6 +4342,20 @@ def replay_empty(r):
     yield step('cherry-pick', '--allow-empty', 'HEAD')
 
 
+def pick_empty_option(r):
+    divergence(r, False)
+    original = r.setup('rev-parse', 'HEAD')
+    for args in [('--empty',), ('--empty=', 'HEAD'), ('--empty', 'KEEP', 'HEAD'), ('--empty=unknown', 'HEAD')]:
+        yield step('cherry-pick', *args)
+    yield step('cherry-pick', '--empty', 'drop', 'HEAD')
+    assert r.setup('rev-parse', 'HEAD') == original
+    yield step('cherry-pick', '--empty', 'stop', 'HEAD')
+    assert r.setup('rev-parse', 'CHERRY_PICK_HEAD') == original
+    yield step('cherry-pick', '--skip')
+    yield step('cherry-pick', '--empty=drop', '--empty', 'keep', 'HEAD')
+    assert r.setup('rev-parse', 'HEAD^') == original
+
+
 def replay_abort(r):
     divergence(r, True)
     interrupted(r, 'cherry-pick', 'topic')
@@ -4790,6 +4804,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.revert-untouched': replay_refresh('revert', False),
          'sequence.rerere': rerere, 'sequence.rerere-continue': rerere_continue,
          'sequence.rerere-auto': rerere_auto, 'sequence.rerere-stash': rerere_stash,
+         'sequence.pick-empty-option': pick_empty_option,
          'sequence.empty': replay_empty, 'merge.squash-ff': squash('forward'), 'merge.squash': squash('clean'),
          'merge.squash-conflict': squash('conflict'), 'merge.rename': rename_merge, 'merge.editor': edit_merge,
          'sequence.continue': resolved('cherry-pick'), 'sequence.range-continue': range_continue,
