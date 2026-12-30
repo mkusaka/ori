@@ -1,10 +1,12 @@
 //! Flat row spans. Only v4 needs a name arena; other names live in DIRC.
-use super::{Entry, Slot, Timestamp, decode::bad, fixed, flags, plain, varint};
+use super::{Entry, Slot, StatData, Timestamp, decode::bad, fixed, flags, plain, stat_words, varint};
 use fori_core::{Error, HashKind, Id, Result};
 use std::ops::Range;
 
+mod arena;
 pub(super) mod bounds;
 mod compressed;
+mod header;
 mod name;
 mod prefix;
 mod stack;
@@ -40,7 +42,7 @@ impl Span {
     pub(super) fn entry<'a, H: HashKind>(self, bytes: &[u8], path: &'a [u8], valid: bool) -> Result<Entry<'a, H>> {
         let row = bytes.get(self.offset as usize..).ok_or_else(bad)?;
         let fields = fixed::split(row, H::LEN).ok_or_else(bad)?;
-        let (stat, mode) = super::stat_words::read(fields.stat, u32::from_be_bytes).ok_or_else(bad)?;
+        let (stat, mode) = stat_words::read(fields.stat, u32::from_be_bytes).ok_or_else(bad)?;
         let flags = flags::decode(self.bits, self.extra, valid);
         let id = Id::from_bytes(fields.id).ok_or_else(bad)?;
         Ok(Entry { path, stat, flags, stage: self.stage(), mode, id })
@@ -61,16 +63,19 @@ pub(super) struct Layout {
     pub sparse: bool,
 }
 
-fn compressed(data: &mut &[u8], names: &mut Vec<u8>, previous: usize, limit: usize) -> Result<(usize, usize)> {
-    let start = names.len();
-    let parts =
-        compressed::read(data, start, previous, limit, |s| memchr::memchr(0, s)).map_err(|error| match error {
+fn compressed(
+    data: &mut &[u8],
+    names: &mut Vec<u8>,
+    previous: usize,
+    limit: usize,
+    expected: usize,
+) -> Result<(usize, usize)> {
+    arena::expand(data, names, previous, limit, expected, |s| memchr::memchr(0, s), Vec::extend_from_within).map_err(
+        |error| match error {
             name::Failure::Invalid => bad(),
             name::Failure::Limit => Error::unsupported("expanded index names exceed storage limit"),
-        })?;
-    names.extend_from_within(parts.prefix);
-    names.extend_from_slice(parts.suffix);
-    Ok((start, parts.len))
+        },
+    )
 }
 
 #[inline]
@@ -161,28 +166,19 @@ impl Layout {
         let mut depth = 0;
         for i in 0..count as u32 {
             let offset = size - data.len();
-            // Keep one bounds check for the fixed header, including the
-            // few stat fields needed to collect racy slots.
-            if data.len() < minimum {
-                return Err(bad());
-            }
-            let fields = fixed::split(data, H::LEN).ok_or_else(bad)?;
-            *data = fields.tail;
-            let (stat, mode) = super::stat_words::read(fields.stat, u32::from_be_bytes).ok_or_else(bad)?;
-            layout.has_null |= fields.id.iter().all(|&b| b == 0);
-            let (bits, extra) = fixed::read(data).map_err(|e| match e {
-                fixed::Failure::Truncated => bad(),
-                fixed::Failure::Unsupported => Error::unsupported("index entry flags"),
-            })?;
+            let header::Header { stat, mode, id, bits, extra } = header::read(data, H::LEN, u32::from_be_bytes)
+                .map_err(|e| match e {
+                    fixed::Failure::Truncated => bad(),
+                    fixed::Failure::Unsupported => Error::unsupported("index entry flags"),
+                })?;
+            layout.has_null |= id.iter().all(|&b| b == 0);
             if flags::extended(bits) {
                 layout.extended.push(i);
             }
             let expected = flags::expected(bits);
             let (name, len, names) = if version == 4 {
-                let (name, len) = compressed(data, &mut layout.names, previous.map_or(0, |p| p.len as usize), limit)?;
-                if len.min(4095) != expected {
-                    return Err(bad());
-                }
+                let prior = previous.map_or(0, |p| p.len as usize);
+                let (name, len) = compressed(data, &mut layout.names, prior, limit, expected)?;
                 (name, len, layout.names.as_slice())
             } else {
                 let name = size - data.len();
@@ -258,6 +254,34 @@ fn aligned_names_still_require_eight_zero_bytes() -> Result<()> {
 }
 
 #[test]
+fn header_stops_after_complete_flag_words_and_leaves_the_name_unread() -> Result<()> {
+    for width in [20, 32] {
+        let mut row = vec![0; 40 + width];
+        row[24..28].copy_from_slice(&0o100755u32.to_be_bytes());
+        row[39] = 13;
+        row[40] = 0x80;
+        row[39 + width] = 0xff;
+        let primary = row.len() + 2;
+        row.extend_from_slice(b"\xe0\x01\x40\0a\0next");
+        for cut in 0..primary + 2 {
+            let mut data = &row[..cut];
+            assert!(matches!(header::read(&mut data, width, u32::from_be_bytes), Err(fixed::Failure::Truncated)));
+            assert_eq!(data, if cut < primary { &row[..cut] } else { &row[primary..cut] });
+        }
+        let mut data = row.as_slice();
+        let fields = header::read(&mut data, width, u32::from_be_bytes).map_err(|_| bad())?;
+        assert_eq!(fields.id, &row[40..40 + width]);
+        assert_eq!((fields.stat.size, fields.mode, fields.bits, fields.extra), (13, 0o100755, 0xe001, 0x4000));
+        assert_eq!(data, b"a\0next");
+        row[primary + 1] = 1;
+        let mut data = row.as_slice();
+        assert!(matches!(header::read(&mut data, width, u32::from_be_bytes), Err(fixed::Failure::Unsupported)));
+        assert_eq!(data, b"a\0next");
+    }
+    Ok(())
+}
+
+#[test]
 fn plain_sentinel_requires_a_complete_long_name_and_preserves_the_cursor_on_error() -> Result<()> {
     for header in [62, 64, 74, 76] {
         for len in [4094usize, 4095, 4096] {
@@ -298,15 +322,62 @@ fn compressed_name_failures_stop_at_the_offending_field_without_appending() -> R
         (b"\x01missing", b"missing"),
     ] {
         let mut data = encoded;
-        let error = compressed(&mut data, &mut names, 128, 258).unwrap_err();
+        let error = compressed(&mut data, &mut names, 128, 258, 1).unwrap_err();
         assert!(matches!(error.reason(), fori_core::Reason::Corrupt(_)));
         assert_eq!(data, rest);
         assert_eq!(names, [b'x'; 129]);
     }
     let mut data = b"\x80\0a\0\0\0next".as_slice();
-    assert_eq!(compressed(&mut data, &mut names, 128, 131)?, (129, 1));
-    assert_eq!(compressed(&mut data, &mut names, 1, 131)?, (130, 1));
+    assert_eq!(compressed(&mut data, &mut names, 128, 131, 1)?, (129, 1));
+    assert_eq!(compressed(&mut data, &mut names, 1, 131, 1)?, (130, 1));
     assert_eq!(&names[129..], b"aa");
+    assert_eq!(data, b"next");
+    Ok(())
+}
+
+#[test]
+fn compressed_spans_survive_empty_names_restarts_and_late_failure() -> Result<()> {
+    let mut names = Vec::new();
+    let mut spans = Vec::new();
+    let mut previous = 0;
+    let mut input = b"\0dir/a\0\x01b\0\0\0\x05\0\0sub/c\0\x01d\0\x06bad\0".as_slice();
+    let paths = [&b"dir/a"[..], b"dir/b", b"dir/b", b"", b"sub/c", b"sub/d"];
+    let limit = paths.iter().map(|p| p.len()).sum();
+    for path in paths {
+        let (start, len) = compressed(&mut input, &mut names, previous, limit, path.len())?;
+        assert_eq!(start + len, names.len());
+        spans.push((start, len));
+        previous = len;
+    }
+    assert!(compressed(&mut input, &mut names, previous, limit, 3).is_err());
+    assert_eq!(input, b"bad\0");
+    assert_eq!(names.len(), limit);
+    for ((start, len), path) in spans.into_iter().zip(paths) {
+        assert_eq!(name::path(&names, start, len), Some(path));
+    }
+    Ok(())
+}
+
+#[test]
+fn compressed_length_mismatch_never_appends_the_rejected_path() -> Result<()> {
+    let mut names = vec![b'x'; 4094];
+    for (suffix, declared) in [(&b""[..], 4095), (b"y", 1), (b"yz", 4094)] {
+        let mut field = vec![0];
+        field.extend_from_slice(suffix);
+        field.extend_from_slice(b"\0next");
+        let mut data = field.as_slice();
+        let error = compressed(&mut data, &mut names, 4094, 8190, declared).unwrap_err();
+        assert!(matches!(error.reason(), fori_core::Reason::Corrupt(_)));
+        assert_eq!(data, b"next");
+        assert_eq!(names, [b'x'; 4094]);
+    }
+    let mut data = b"\0yz\0next".as_slice();
+    let error = compressed(&mut data, &mut names, 4094, 8189, 2).unwrap_err();
+    assert!(matches!(error.reason(), fori_core::Reason::Unsupported(_)));
+    assert_eq!(names.len(), 4094);
+    let mut data = b"\0yz\0next".as_slice();
+    assert_eq!(compressed(&mut data, &mut names, 4094, 8190, 4095)?, (4094, 4096));
+    assert_eq!(&names[8188..], b"yz");
     assert_eq!(data, b"next");
     Ok(())
 }
@@ -315,12 +386,12 @@ fn compressed_name_failures_stop_at_the_offending_field_without_appending() -> R
 fn compressed_name_uses_only_the_last_prefix_and_fits_exactly() -> Result<()> {
     let mut names = b"olderdir/a".to_vec();
     let mut data = b"\x01b\0next".as_slice();
-    let error = compressed(&mut data, &mut names, 5, 14).unwrap_err();
+    let error = compressed(&mut data, &mut names, 5, 14, 5).unwrap_err();
     assert!(matches!(error.reason(), fori_core::Reason::Unsupported(_)));
     assert_eq!(data, b"next");
     assert_eq!(names, b"olderdir/a");
     let mut data = b"\x01b\0next".as_slice();
-    let (start, len) = compressed(&mut data, &mut names, 5, 15)?;
+    let (start, len) = compressed(&mut data, &mut names, 5, 15, 5)?;
     assert_eq!(name::path(&names, start, len), Some(b"dir/b".as_slice()));
     assert_eq!(names, b"olderdir/adir/b");
     assert_eq!(data, b"next");

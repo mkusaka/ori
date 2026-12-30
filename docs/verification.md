@@ -1781,12 +1781,13 @@ untouched. The harness checks v4 path reconstruction and plain alignment.
 
 This assumes a stage in 0–3, successful allocation and exact big-endian
 conversion as in F49. The caller supplies the field values, ID width,
-format, predecessor and restart decision. This does not verify path validity,
-name parsing, stream selection, checksums or whole-index round trips.
+format, predecessor and restart decision. F73 connects the plain name reader.
+This does not verify path validity, stream selection, checksums or whole-index
+round trips.
 
 ### F71 — compressed name consumption (same F18 proof root)
 
-`layout::compressed` calls `index/src/layout/compressed.rs::read` before
+`layout::compressed` uses F75 to call `index/src/layout/compressed.rs::read` before
 appending anything to the name arena. For an arena within its limit, the
 reader verifies the following decisions under a first-NUL search contract:
 
@@ -1796,13 +1797,15 @@ reader verifies the following decisions under a first-NUL search contract:
   the reader advances through the first NUL, even if expansion then fails.
 * F17 checks the reconstructed length and previous span. Length overflow is
   invalid; a representable length beyond the remaining budget reports the
-  storage limit before checking the previous span. Success selects exactly
-  the retained prefix of the last name and the suffix before the NUL.
+  storage limit before checking the previous span. F74 then checks the
+  declared length. Success selects exactly the retained prefix of the last
+  name and the suffix before the NUL.
 
 `compat/verify/fori_varint.rs` proves a linear instance of the search
 contract. It passes F42's output through `read` for NUL-free names, including
 restarts and empty suffixes. Given the correct previous name at the end of
-the arena, success is equivalent to fitting the budget. The two selected
+the arena and matching length bits, success is equivalent to fitting the
+budget. The two selected
 slices concatenate to the original path and arbitrary following bytes remain
 unread. The proof assumes production `memchr` returns the first match. It
 does not cover the subsequent arena copies, allocation, path validation or
@@ -1828,6 +1831,78 @@ not establish that the bytes before the padding form a valid path.
 The header and remaining input must fit together in `usize`. The caller
 supplies the header width and production `memchr` is assumed to return the
 first match. Allocation and validation of the whole row are not covered.
+
+### F73 — index header scan and plain row recovery (same F70 proof root)
+
+`Layout::read` calls `index/src/layout/header.rs::read` before choosing the
+name format. It reads the stat words, mode, borrowed ID and flag words at
+F70's offsets. The ID width plus 42 must fit in `usize`. For arbitrary
+input the proof distinguishes three failure positions:
+
+* A short primary header leaves the input untouched.
+* A missing or partial extended word leaves the cursor immediately after
+  the primary word, including any lone byte in the unread input.
+* Unsupported extended bits consume both complete words before rejection.
+
+Success leaves the first name byte, if present, and all following bytes
+unread. The primary flag, not the value of the extended word, determines
+whether the reader consumes that word.
+
+`compat/verify/fori_row.rs` passes the entire emitted row and arbitrary
+following bytes to the header reader. For plain rows it uses the actual
+bytes consumed and the decoded length bits to call F72's reader. For a
+NUL-free path, the borrowed name equals the input path and the final cursor
+contains exactly the following bytes. F70's assumptions apply, along with
+the first-zero search contract. This checks the field readers together,
+not the enclosing scan loop, version selection, v4 arena updates, null-ID
+classification or validation of path order.
+
+### F74 — v4 row recovery and declared length (F18 and F70 proof roots)
+
+`Layout::read` passes the low twelve bits from the primary flags to
+`layout/compressed.rs::read`. After F71's range and budget checks, the
+reader compares those bits with the **reconstructed** length capped at
+4095. A mismatch is invalid even when the declared length matches the
+suffix. It consumes through the suffix terminator but returns no parts to
+append to the arena. A storage-limit failure still takes precedence.
+
+`compat/verify/fori_row.rs` passes the remaining bytes and length from
+F73's header reader directly to the compressed reader. The F18 and F70
+harnesses share `compat/verify/varint_inverse.rs` to establish the strip
+count and exact start of the suffix. For a NUL-free path and an arena
+within budget with room for the predecessor, the next cursor contains
+exactly the following bytes, even on a budget refusal. Success is equivalent
+to fitting the reconstructed path in the remaining budget. The returned
+slices concatenate to that path if the arena ends in the supplied previous
+name. At a restart only its length must agree, not its contents.
+
+F70's field and conversion assumptions and F71's first-zero contract apply.
+F18 separately checks arbitrary incorrect length declarations on writer
+output, including limit-error precedence. F75 covers arena growth.
+
+### F75 — v4 name arena growth and span stability
+
+`layout::compressed` uses `index/src/layout/arena.rs::expand` to read a
+field and append its name. Starting within the storage limit, a failed read
+leaves the arena unchanged and preserves F71/F74's error and cursor. On
+success the returned span starts at the old arena length and ends at the
+new length, within budget. The old bytes are unchanged. The appended bytes
+are the preceding name minus the strip count, then the suffix up to (but
+not including) the first NUL.
+
+`compat/verify/fori_arena.rs` runs this production step over an arbitrary
+sequence of name fields and declared lengths. Starting with no predecessor,
+it checks that each successful step uses the last reconstructed name and
+that all earlier spans still select their original bytes via `name::path`,
+even after a subsequent failure. Empty names can share a start offset.
+
+Production passes `Vec::extend_from_within` as the in-place prefix copier.
+Its contract requires a valid source range and sufficient remaining budget;
+it must append exactly that range. The harness verifies a bytewise instance,
+not the standard library implementation. The suffix append is checked directly.
+The first-zero search and successful allocation are assumed. The harness
+supplies the field boundaries and threads the previous length; this does not
+verify the surrounding `Layout::read` loop or its ordering checks.
 
 ## Properties
 

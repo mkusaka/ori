@@ -1,4 +1,4 @@
-//! F70: complete index row serialization at an arbitrary append offset.
+//! F70/F73/F74: index row serialization, header decoding and name recovery.
 #![feature(proc_macro_hygiene)]
 #[path = "../../crates/fori/index/src/stat.rs"]
 mod stat;
@@ -10,39 +10,48 @@ mod flags;
 mod fixed;
 #[path = "../../crates/fori/index/src/varint.rs"]
 mod varint;
+mod varint_inverse;
 #[path = "../../crates/fori/index/src/compress.rs"]
 mod compress;
 #[path = "../../crates/fori/index/src/plain.rs"]
 mod plain;
 #[path = "../../crates/fori/index/src/row.rs"]
 mod row;
+#[path = "../../crates/fori/index/src/layout/header.rs"]
+mod header;
+#[path = "../../crates/fori/index/src/layout/name.rs"]
+mod name;
+#[path = "../../crates/fori/index/src/layout/compressed.rs"]
+mod compressed;
+#[path = "../../crates/fori/index/src/layout/uncompressed.rs"]
+mod uncompressed;
+use stat::StatData;
 use vstd::prelude::*;
 verus! {
-fn recover(disk: &[u8], header: &[u8], suffix: &[u8], stat: (stat::StatData, u32), id: &[u8],
+fn recover<'a>(disk: &'a [u8], header: &[u8], suffix: &[u8], stat: (StatData, u32), id: &[u8],
     flags: flags::Flags, stage: u8, len: usize, valid: bool,
-    decode: impl Fn([u8; 4]) -> u32)
-    requires disk@ == header@ + suffix@, row::header(header@, stat, id@, flags, stage, len), stage <= 3,
+    decode: impl Fn([u8; 4]) -> u32) -> (r: (&'a [u8], usize))
+    requires disk@.len() <= usize::MAX, disk@ == header@ + suffix@,
+        row::header(header@, stat, id@, flags, stage, len), stage <= 3,
         forall|a: [u8; 4]| #[trigger] decode.requires((a,)),
         forall|a: [u8; 4], n: u32| #[trigger] decode.ensures((a,), n) ==> n == stat_words::be(a@, 0),
+    ensures r.0@ == suffix@, r.1 == if len < 4095 { len } else { 4095usize },
 {
-    let fields = fixed::split(disk, id.len()).unwrap();
-    assert(fields.id@ =~= id@);
-    assert(fields.stat@ =~= header@.take(40));
-    let (metadata, mode) = stat_words::read(fields.stat, decode).unwrap();
-    assert(metadata == stat.0 && mode == stat.1);
-    let mut tail = fields.tail;
+    let mut tail = disk;
+    let result = header::read(&mut tail, id.len(), decode);
     proof {
         let i = 40 + id@.len() as int;
-        assert(tail@[0] == header@[i] && tail@[1] == header@[i+1]);
-        assert(fixed::word(tail@, 0) == fixed::word(header@, i));
+        assert(disk@.take(40) =~= header@.take(40));
+        assert(disk@.subrange(40, i) =~= id@);
+        assert(fixed::word(disk@, i) == fixed::word(header@, i));
         if flags.skip_worktree || flags.intent_to_add {
-            assert(tail@[2] == header@[i+2] && tail@[3] == header@[i+3]);
-            assert(fixed::word(tail@, 2) == fixed::word(header@, i+2));
+            assert(fixed::word(disk@, i+2) == fixed::word(header@, i+2));
         }
     }
-    let result = fixed::read(&mut tail);
     assert(result is Ok);
-    let (bits, extra) = result.ok().unwrap();
+    let header::Header { stat: metadata, mode, id: object, bits, extra } = result.ok().unwrap();
+    assert(object@ == id@);
+    assert(metadata == stat.0 && mode == stat.1);
     assert(tail@ =~= suffix@);
     let decoded = flags::decode(bits, extra, valid);
     assert(decoded.assume_valid == flags.assume_valid);
@@ -52,12 +61,103 @@ fn recover(disk: &[u8], header: &[u8], suffix: &[u8], stat: (stat::StatData, u32
     assert((bits >> 12) & 3 == stage as u16);
     let expected = flags::expected(bits);
     assert(expected == if len < 4095 { len } else { 4095usize });
+    (tail, expected)
+}
+
+fn plain_name(tail: &[u8], field: &[u8], following: &[u8], header: usize, expected: usize, path: &[u8],
+    find: impl Fn(&[u8]) -> Option<usize>)
+    requires tail@ == field@ + following@, header + tail@.len() <= usize::MAX,
+        row::name(field@, header as int, path@, None),
+        expected == if path@.len() < 4095 { path@.len() } else { 4095nat },
+        forall|s: &[u8]| #[trigger] find.requires((s,)),
+        forall|s: &[u8], n: Option<usize>| #[trigger] find.ensures((s,), n) ==> compressed::first(s@, n),
+{
+    let mut cursor = tail;
+    let result = uncompressed::read(&mut cursor, expected, header, || -> (n: Option<usize>)
+        ensures compressed::first(tail@, n), { find(tail) });
+    let len = path.len();
+    proof {
+        assert(tail@.take(len as int) =~= path@);
+        assert forall|i: int| len <= i < field@.len() implies #[trigger] tail@[i] == 0 by {
+            assert(tail@[i] == field@[i]);
+        }
+        if len < 4095 || (forall|i: int| 0 <= i < len ==> path@[i] != 0) {
+            if len >= 4095 {
+                assert forall|i: int| 0 <= i < len implies #[trigger] tail@[i] != 0 by {
+                    assert(tail@[i] == path@[i]);
+                }
+                assert(compressed::first(tail@, Some(len)));
+            }
+            assert(uncompressed::accepts(tail@, expected, header, len));
+            assert(result == Some(len));
+            assert(cursor@ =~= following@);
+        }
+    }
+    if let Some(n) = result {
+        assert(uncompressed::accepts(tail@, expected, header, n));
+        let borrowed = name::path(tail, 0, n).unwrap();
+        assert(n == len ==> borrowed@ == path@);
+    }
+}
+
+// The reader gets only the header's remaining bytes and decoded length.
+fn compressed_name(tail: &[u8], field: &[u8], following: &[u8], expected: usize, path: &[u8],
+    previous: &[u8], restart: bool, arena: &[u8], limit: usize,
+    find: impl Fn(&[u8]) -> Option<usize>)
+    requires tail@ == field@ + following@,
+        row::name(field@, 0, path@, Some((previous, restart))),
+        expected == if path@.len() < 4095 { path@.len() } else { 4095nat },
+        forall|s: &[u8]| #[trigger] find.requires((s,)),
+        forall|s: &[u8], n: Option<usize>| #[trigger] find.ensures((s,), n) ==> compressed::first(s@, n),
+{
+    let ghost n = choose|n: int| #[trigger] compress::shared(previous@, path@, restart, n) &&
+        field@ == (varint::encoded(previous@.len() - n, 0) + path@.skip(n)).push(0);
+    assert(previous@.take(n) + path@.skip(n) =~= path@);
+    proof {
+        if restart { assert(field@ =~= (varint::encoded(previous@.len() as int, 0) + path@).push(0)); }
+    }
+    let used = arena.len();
+    if previous.len() > used || used > limit { return; }
+    let mut cursor = tail;
+    let result = compressed::read(&mut cursor, used, previous.len(), limit, expected, find);
+    let _ = path.len();
+    proof {
+        let suffix = path@.skip(n);
+        let rest = suffix.push(0) + following@;
+        assert(tail@ =~= varint::encoded(previous@.len() - n, 0) + rest);
+        varint_inverse::inverse(previous@.len() - n, 0, rest);
+        if forall|i: int| 0 <= i < path@.len() ==> path@[i] != 0 {
+            assert forall|i: int| 0 <= i < suffix.len() implies #[trigger] rest[i] != 0 by {
+                assert(rest[i] == path@[n+i]);
+            }
+            assert(rest[suffix.len() as int] == 0);
+            compressed::unique(rest, Some(suffix.len() as usize));
+            assert(rest.skip(suffix.len() as int + 1) =~= following@);
+            assert(cursor@ == following@);
+            assert(result is Ok <==> used + path@.len() <= limit);
+            assert(result == Err(name::Failure::Limit) <==> used + path@.len() > limit);
+            if let Ok(parts) = &result {
+                let start = parts.prefix.start as int;
+                let end = parts.prefix.end as int;
+                assert(start == used - previous@.len());
+                assert(end == start + n);
+                assert(parts.len == path@.len());
+                assert(parts.suffix@ =~= suffix);
+                if restart || arena@.skip(start) == previous@ {
+                    assert(arena@.subrange(start, end) =~= previous@.take(n));
+                    assert(arena@.subrange(start, end) + parts.suffix@ =~= path@);
+                }
+            }
+        }
+    }
 }
 
 fn check(mut out: Vec<u8>, stat: (stat::StatData, u32), id: &[u8], flags: flags::Flags,
-    stage: u8, path: &[u8], v4: Option<(&[u8], bool)>, valid: bool, following: &[u8],
-    decode: impl Fn([u8; 4]) -> u32)
-    requires stage <= 3, forall|a: [u8; 4]| #[trigger] decode.requires((a,)),
+    stage: u8, path: &[u8], v4: Option<(&[u8], bool)>, valid: bool, following: &[u8], arena: &[u8], limit: usize,
+    decode: impl Fn([u8; 4]) -> u32, find: impl Fn(&[u8]) -> Option<usize>)
+    requires forall|s: &[u8]| #[trigger] find.requires((s,)),
+        forall|s: &[u8], n: Option<usize>| #[trigger] find.ensures((s,), n) ==> compressed::first(s@, n),
+        stage <= 3, forall|a: [u8; 4]| #[trigger] decode.requires((a,)),
         forall|a: [u8; 4], n: u32| #[trigger] decode.ensures((a,), n) ==> n == stat_words::be(a@, 0),
 {
     let start = out.len();
@@ -71,21 +171,21 @@ fn check(mut out: Vec<u8>, stat: (stat::StatData, u32), id: &[u8], flags: flags:
     let (header, suffix) = disk.split_at(width);
     assert(header@ =~= written.subrange(start as int, start + width));
     assert(disk@ =~= header@ + suffix@);
-    recover(disk, header, suffix, stat, id, flags, stage, path.len(), valid, decode);
+    let _ = disk.len();
+    let (tail, expected) = recover(disk, header, suffix, stat, id, flags, stage, path.len(), valid, decode);
     let (name, rest) = suffix.split_at(end - start - width);
     assert(rest@ =~= following@);
     assert(name@ =~= written.skip(start + width));
     if let Some((previous, restart)) = v4 {
-        proof {
-            let n = choose|n: int| #[trigger] compress::shared(previous@, path@, restart, n) &&
-                name@ == (varint::encoded(previous@.len() - n, 0) + path@.skip(n)).push(0);
-            assert(previous@.take(n) + path@.skip(n) =~= path@);
-            if restart { assert(name@ =~= (varint::encoded(previous@.len() as int, 0) + path@).push(0)); }
-        }
+        assert(tail@ =~= name@ + following@);
+        compressed_name(tail, name, following, expected, path, previous, restart, arena, limit, find);
     } else {
         assert((end - start) % 8 == 0);
         assert(1 <= name.len() - path.len() <= 8);
         assert(name@[path.len() as int] == 0);
+        let consumed = disk.len() - tail.len();
+        assert(tail@ =~= name@ + following@);
+        plain_name(tail, name, following, consumed, expected, path, find);
     }
 }
 }

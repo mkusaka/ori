@@ -90,6 +90,8 @@ INDEX_FIXED = "crates/fori/index/src/fixed.rs"
 INDEX_PLAIN = "crates/fori/index/src/plain.rs"
 INDEX_UNCOMPRESSED = "crates/fori/index/src/layout/uncompressed.rs"
 INDEX_ROW = "crates/fori/index/src/row.rs"
+INDEX_HEADER = "crates/fori/index/src/layout/header.rs"
+INDEX_ARENA = "crates/fori/index/src/layout/arena.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
 INDEX_VISIT = "crates/fori/index/src/splice/visit.rs"
 INDEX_CUTS = "crates/fori/index/src/splice/cuts.rs"
@@ -601,6 +603,14 @@ PROOFS = [
         ("read", INDEX_COMPRESSED, "Ok(Parts { prefix, suffix, len })", "Ok(Parts { prefix: 0..keep, suffix, len })", "postcondition not satisfied"),
         ("read", INDEX_COMPRESSED, "Ok(Parts { prefix, suffix, len })", "Ok(Parts { prefix, suffix: tail, len })", "postcondition not satisfied"),
         ("read", INDEX_COMPRESSED, "Ok(Parts { prefix, suffix, len })", "Ok(Parts { prefix, suffix, len: suffix.len() })", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "len.min(4095) != expected", "len != expected", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "len.min(4095) != expected", "suffix.len().min(4095) != expected", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "len.min(4095) != expected", "keep.min(4095) != expected", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "len.min(4095) != expected", "len.min(4094) != expected", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "len.min(4095) != expected", "expected != 4095 && len != expected", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "len.min(4095) != expected", "len.min(4095) < expected", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "len.min(4095) != expected", "len.min(4095) > expected", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "return Err(Failure::Invalid);", "return Err(Failure::Limit);", "postcondition not satisfied"),
     ]),
     ("F19", "verus", "compat/verify/fori_bitmap.rs", set(), [
         ("pack", BITMAP_MARKER, "(literals as u64) << 33", "(literals as u64) << 32", "postcondition not satisfied"),
@@ -1518,6 +1528,38 @@ PROOFS = [
         ("suffix", INDEX_ROW, "compress::write(out, previous, path, restart)?;", "compress::write(out, previous, path, false)?;", "assertion failed"),
         ("suffix", INDEX_ROW, "plain::write(out, start, path);", "plain::write(out, 0, path);", "postcondition not satisfied"),
         ("suffix", INDEX_ROW, "plain::write(out, start, path);", "plain::write(out, start, b\"\");", "assertion failed"),
+        ("read", INDEX_HEADER, "data.len() < 42 + width", "data.len() <= 42 + width", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "data.len() < 42 + width", "data.len() < 40 + width", "assertion failed"),
+        ("read", INDEX_HEADER, "return Err(Failure::Truncated);", "return Err(Failure::Unsupported);", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "return Err(Failure::Truncated);", "*data = b\"\"; return Err(Failure::Truncated);", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "*data = fields.tail;", "*data = fields.id;", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "stat_words::read(fields.stat, decode)", "stat_words::read(fields.id, decode)", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "let (bits, extra) = flags?;", "let (bits, extra) = flags.ok().ok_or(Failure::Truncated)?;", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "let (bits, extra) = flags?;", "let (bits, extra) = flags.unwrap_or((0, 0));", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "let (bits, extra) = flags?;", "let (bits, extra) = flags?; *data = fields.tail;", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "stat, mode, id: fields.id", "stat, mode: stat.size, id: fields.id", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "id: fields.id, bits, extra", "id: fields.stat, bits, extra", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "id: fields.id, bits, extra", "id: fields.id, bits: extra, extra: bits", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "id: fields.id, bits, extra", "id: fields.id, bits, extra: 0", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "id: fields.id, bits, extra", "id: fields.id, bits: bits & 4095, extra", "postcondition not satisfied"),
+    ]),
+    ("F75", "verus", "compat/verify/fori_arena.rs", set(), [
+        ("expand", INDEX_ARENA, "let start = names.len();", "let start = 0usize;", "postcondition not satisfied"),
+        ("expand", INDEX_ARENA, "data, start, previous, limit, expected, find", "data, start, 0, limit, expected, find", "postcondition not satisfied"),
+        ("expand", INDEX_ARENA, "data, start, previous, limit, expected, find", "data, start, start, limit, expected, find", "postcondition not satisfied"),
+        ("expand", INDEX_ARENA, "data, start, previous, limit, expected, find", "data, start, previous, start, expected, find", "postcondition not satisfied"),
+        ("expand", INDEX_ARENA, "data, start, previous, limit, expected, find", "data, start, previous, limit, previous, find", "postcondition not satisfied"),
+        ("expand", INDEX_ARENA, "let start = names.len();", "names.clear(); let start = names.len();", "postcondition not satisfied"),
+        ("expand", INDEX_ARENA, "copy(names, parts.prefix);", "copy(names, 0..parts.prefix.end);", "assertion failed"),
+        ("expand", INDEX_ARENA, "copy(names, parts.prefix);", "copy(names, parts.prefix.start..start);", "assertion failed"),
+        ("expand", INDEX_ARENA, "copy(names, parts.prefix);", "copy(names, 0..0);", "assertion failed"),
+        ("expand", INDEX_ARENA, "copy(names, parts.prefix);", "copy(names, 0..parts.prefix.end - parts.prefix.start);", "assertion failed"),
+        ("expand", INDEX_ARENA, "names.extend_from_slice(parts.suffix);", "names.extend_from_slice(data);", "assertion failed"),
+        ("expand", INDEX_ARENA, "names.extend_from_slice(parts.suffix);", "names.push(0); names.extend_from_slice(parts.suffix);", "assertion failed"),
+        ("expand", INDEX_ARENA, "names.extend_from_slice(parts.suffix);", "names.extend_from_slice(&[]);", "assertion failed"),
+        ("expand", INDEX_ARENA, "Ok((start, parts.len))", "Ok((names.len(), parts.len))", "postcondition not satisfied"),
+        ("expand", INDEX_ARENA, "Ok((start, parts.len))", "Ok((start, parts.suffix.len()))", "postcondition not satisfied"),
+        ("expand", INDEX_ARENA, "Ok((start, parts.len))", "*data = b\"\"; Ok((start, parts.len))", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

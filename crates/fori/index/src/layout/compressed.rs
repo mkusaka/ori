@@ -34,7 +34,7 @@ verus! {
     }
 
     pub(super) open spec fn outcome(input: Seq<u8>, used: usize, previous: usize, limit: usize,
-        result: Result<Parts, Failure>, rest: Seq<u8>) -> bool {
+        expected: usize, result: Result<Parts, Failure>, rest: Seq<u8>) -> bool {
         let (strip, tail) = varint::parse(input, 0);
         if strip is None || strip->Some_0 > previous {
             result == Err(Failure::Invalid) && rest == tail
@@ -46,7 +46,8 @@ verus! {
                     let len = keep + i;
                     &&& rest == tail.skip(i + 1)
                     &&& (result == Err(Failure::Limit) <==> len <= usize::MAX && used + len > limit)
-                    &&& (result is Ok <==> previous <= used && used + len <= limit)
+                    &&& (result is Ok <==> previous <= used && used + len <= limit &&
+                        expected == if len < 4095 { len } else { 4095int })
                     &&& result is Ok ==> ({
                         let p = result->Ok_0;
                         &&& p.prefix.start == used - previous
@@ -65,7 +66,7 @@ verus! {
     requires used <= limit,
         forall|s: &[u8]| #[trigger] find.requires((s,)),
         forall|s: &[u8], n: Option<usize>| #[trigger] find.ensures((s,), n) ==> first(s@, n),
-    ensures outcome((*old(data))@, used, previous, limit, ret, (*final(data))@),
+    ensures outcome((*old(data))@, used, previous, limit, expected, ret, (*final(data))@),
 ))]
 #[inline(always)]
 pub(super) fn read<'a>(
@@ -73,6 +74,7 @@ pub(super) fn read<'a>(
     used: usize,
     previous: usize,
     limit: usize,
+    expected: usize,
     find: impl FnOnce(&[u8]) -> Option<usize>,
 ) -> Result<Parts<'a>, Failure> {
     let strip = varint::decode(data).ok_or(Failure::Invalid)?;
@@ -86,5 +88,8 @@ pub(super) fn read<'a>(
     proof! { assert(rest@ =~= (*data)@.skip(suffix@.len() as int + 1)); }
     *data = rest;
     let (prefix, len) = name::expanded(used, previous, keep, suffix.len(), limit)?;
+    if len.min(4095) != expected {
+        return Err(Failure::Invalid);
+    }
     Ok(Parts { prefix, suffix, len })
 }

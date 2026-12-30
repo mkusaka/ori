@@ -441,6 +441,7 @@ fn compressed_rows_keep_the_full_name_length_across_header_changes_and_restart()
 
     let mut bytes = b"prefix!DIRC\0\0\0\x04\0\0\0\x03".to_vec();
     let name = [b'x'; 4096];
+    let mut lengths = Vec::new();
     let mut previous = &[][..];
     for (i, len) in [4094, 4095, 4096].into_iter().enumerate() {
         let row = Entry::<Sha256> {
@@ -454,12 +455,22 @@ fn compressed_rows_keep_the_full_name_length_across_header_changes_and_restart()
         let start = bytes.len();
         encode::entry_at(&mut bytes, row, true, previous, i == 2)?;
         let flags = start + 40 + Sha256::LEN;
+        lengths.push(flags - 7);
         match i {
             0 => assert!(bytes[flags..].starts_with(&[0xaf, 0xfe, 0])),
             1 => assert_eq!(&bytes[flags..], &[0xef, 0xff, 0x40, 0, 0, b'x', 0]),
             _ => assert!(bytes[flags..].starts_with(&[0xaf, 0xff, 0x9e, 0x7f])),
         }
         previous = row.path;
+    }
+    // Recompute the checksum so only the full path length can reject the row.
+    for (at, wrong) in lengths.into_iter().zip([0xafffu16, 0xe001, 0xaffe]) {
+        let mut malformed = bytes[7..].to_vec();
+        malformed[at..at + 2].copy_from_slice(&wrong.to_be_bytes());
+        encode::finish::<Sha256>(&mut malformed, 0, false)?;
+        assert!(
+            matches!(Index::<Sha256>::parse(malformed), Err(e) if matches!(e.reason(), fori_core::Reason::Corrupt(_)))
+        );
     }
     encode::finish::<Sha256>(&mut bytes, 7, false)?;
     assert_eq!(&bytes[..7], b"prefix!");

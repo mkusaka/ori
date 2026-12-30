@@ -8,36 +8,12 @@ mod compressed;
 mod name;
 #[path = "../../crates/fori/index/src/varint.rs"]
 mod varint;
+mod varint_inverse;
+use varint_inverse::inverse;
 use varint::{encoded, parse};
 use vstd::prelude::*;
 
 verus! {
-proof fn inverse(n: int, flag: int, tail: Seq<u8>)
-    requires 0 <= n <= usize::MAX, flag == 0 || flag == 128,
-    ensures parse(encoded(n, flag) + tail, 0) == if flag == 0 {
-        (Some(n as usize), tail)
-    } else if n == usize::MAX {
-        (None, tail)
-    } else {
-        parse(tail, n + 1)
-    },
-    decreases n,
-{
-    reveal_with_fuel(encoded, 2);
-    let b = (n % 128 + flag) as u8;
-    let last = seq![b] + tail;
-    if n >= 128 {
-        inverse(n / 128 - 1, 128, last);
-        assert(encoded(n, flag) + tail =~= encoded(n / 128 - 1, 128) + last);
-    } else {
-        assert(encoded(n, flag) + tail =~= last);
-    }
-    assert(last.skip(1) =~= tail);
-    assert(n / 128 * 128 + b as int % 128 == n);
-    reveal_with_fuel(parse, 2);
-    assert(parse(encoded(n, flag) + tail, 0) == parse(last, n / 128));
-}
-
 spec fn prefix(acc: int) -> Seq<u8> {
     if acc == 0 { Seq::empty() } else { encoded(acc - 1, 128) }
 }
@@ -144,7 +120,7 @@ fn find(s: &[u8]) -> (r: Option<usize>)
     None
 }
 
-fn missing(strip: usize, previous: usize, suffix: &[u8], used: usize, limit: usize)
+fn missing(strip: usize, previous: usize, suffix: &[u8], used: usize, limit: usize, expected: usize)
     requires used <= limit, forall|i: int| 0 <= i < suffix@.len() ==> suffix@[i] != 0,
 {
     let mut bytes = Vec::new();
@@ -153,13 +129,13 @@ fn missing(strip: usize, previous: usize, suffix: &[u8], used: usize, limit: usi
     assert(bytes@ =~= encoded(strip as int, 0) + suffix@);
     proof { inverse(strip as int, 0, suffix@); }
     let mut data = bytes.as_slice();
-    let result = compressed::read(&mut data, used, previous, limit, find);
+    let result = compressed::read(&mut data, used, previous, limit, expected, find);
     proof { compressed::unique(suffix@, None); }
     assert(result == Err(name::Failure::Invalid));
     assert(data@ == suffix@);
 }
 
-fn excessive(strip: usize, previous: usize, rest: &[u8], used: usize, limit: usize)
+fn excessive(strip: usize, previous: usize, rest: &[u8], used: usize, limit: usize, expected: usize)
     requires previous < strip, used <= limit,
 {
     let mut bytes = Vec::new();
@@ -168,12 +144,13 @@ fn excessive(strip: usize, previous: usize, rest: &[u8], used: usize, limit: usi
     assert(bytes@ =~= encoded(strip as int, 0) + rest@);
     proof { inverse(strip as int, 0, rest@); }
     let mut data = bytes.as_slice();
-    let result = compressed::read(&mut data, used, previous, limit, find);
+    let result = compressed::read(&mut data, used, previous, limit, expected, find);
     assert(result == Err(name::Failure::Invalid));
     assert(data@ == rest@);
 }
 
-fn compressed(arena: &[u8], previous: &[u8], path: &[u8], restart: bool, rest: &[u8], limit: usize)
+fn compressed(arena: &[u8], previous: &[u8], path: &[u8], restart: bool, rest: &[u8], limit: usize,
+    declared: usize)
     requires previous@.len() <= arena@.len() <= limit,
         arena@.skip(arena@.len() - previous@.len()) == previous@,
         forall|i: int| 0 <= i < path@.len() ==> path@[i] != 0,
@@ -206,7 +183,20 @@ fn compressed(arena: &[u8], previous: &[u8], path: &[u8], restart: bool, rest: &
     let used = arena.len();
     proof { compressed::unique(data@, Some(len)); }
     let mut cursor = bytes.as_slice();
-    let plan = compressed::read(&mut cursor, used, previous.len(), limit, find);
+    let expected = path.len().min(4095);
+    if declared != expected {
+        let mut wrong = bytes.as_slice();
+        let mismatch = compressed::read(&mut wrong, used, previous.len(), limit, declared, find);
+        assert(wrong@ == rest@);
+        assert(mismatch is Err);
+        assert(mismatch == Err(name::Failure::Limit) <==> used + path@.len() > limit);
+        proof {
+            if used + path@.len() <= limit {
+                match mismatch { Err(name::Failure::Invalid) => {}, _ => assert(false) }
+            }
+        }
+    }
+    let plan = compressed::read(&mut cursor, used, previous.len(), limit, expected, find);
     assert(cursor@ == rest@);
     assert(plan is Ok <==> used + path@.len() <= limit);
     assert(plan == Err(name::Failure::Limit) <==> used + path@.len() > limit);
