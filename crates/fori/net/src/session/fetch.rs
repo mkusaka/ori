@@ -447,7 +447,7 @@ impl<H: HashKind> Session<H> {
             common.clear();
             return Err(invalid("unexpected ready in negotiation-only response"));
         }
-        Ok(())
+        self.end_round(common)
     }
 
     pub fn negotiate(self, wants: &[Id<H>], haves: &[Id<H>], common: &mut Vec<Id<H>>) -> io::Result<Progress<H>> {
@@ -471,10 +471,15 @@ impl<H: HashKind> Session<H> {
         let mut reader = Reader::new(&mut self.upload);
         reader.banded = self.pack.uri_origin.is_some();
         if !Self::acknowledgments(&mut reader, haves, common)? {
+            self.end_round(common)?;
             return Ok(Progress::Continue(self));
         }
         Self::pack_section(&mut reader, &mut self.pack, change)?;
         Ok(Progress::Ready(self.into_pack()))
+    }
+
+    fn end_round(&mut self, common: &mut Vec<Id<H>>) -> io::Result<()> {
+        self.upload.end_response().inspect_err(|_| common.clear())
     }
 
     fn acknowledgments(reader: &mut Reader<impl Read>, haves: &[Id<H>], common: &mut Vec<Id<H>>) -> io::Result<bool> {
@@ -689,6 +694,7 @@ impl Pack {
         if !self.finished {
             return Err(invalid("unconsumed pack data"));
         }
+        self.upload.end_response()?;
         self.upload.finish()
     }
 }

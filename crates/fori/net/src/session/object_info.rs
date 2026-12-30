@@ -55,6 +55,7 @@ impl Negotiated {
         if line(&mut reader)?.is_some() {
             return Err(invalid("extra object-info reply"));
         }
+        super::Channel::end_buffered(reader)?;
         self.upload.finish()?;
         Ok(replies)
     }
