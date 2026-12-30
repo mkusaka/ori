@@ -14,6 +14,7 @@ from client_receipt import check_candidates, client_digest, read_receipt
 
 
 CLI = 'target/aarch64-unknown-linux-gnu/release/fori'
+MAC_CLI = 'target/aarch64-apple-darwin/release/fori'
 RELEASE = 'upkeep-release-ARM64'
 UPKEEP_PAIRS = {
     f'storage and random (ubuntu-24.04-arm, {kind}, {start})':
@@ -28,11 +29,14 @@ def plan(panel):
         return 'profile-tools', client, {
             f'transfer ({size})': (client, f'transfer-profile-{size}')
             for size in ('small', 'go-200', 'go')}
-    if panel == 'hour':
-        client = 'bench-client-Linux-ARM64'
-        return 'linux-tools', client, {
-            f'sample (ubuntu-24.04-arm, {i}, 20, hour-{fixture},':
-                (client, f'raw-ubuntu-24.04-arm-{i}-hour-{fixture}')
+    if panel in ('hour', 'hour-macos'):
+        mac = panel == 'hour-macos'
+        system = 'macos-26' if mac else 'ubuntu-24.04-arm'
+        client = 'bench-client-macOS-ARM64' if mac else 'bench-client-Linux-ARM64'
+        sample = 'sample-macos' if mac else 'sample'
+        return ('macos-tools' if mac else 'linux-tools'), client, {
+            f'{sample} ({system}, {i}, 20, hour-{fixture},':
+                (client, f'raw-{system}-{i}-hour-{fixture}')
             for fixture in ('go', 'linux') for i in range(1, 6)}
     if panel != 'upkeep':
         raise ValueError('unknown panel')
@@ -56,7 +60,7 @@ EVENTS = {
     'download': rb'- (\S+) \(ID: (\d+), Size: \d+, Expected Digest: sha256:([a-f0-9]{64})\)',
     'received': rb'SHA256 digest of downloaded artifact is ([a-f0-9]{64})',
     'expected': rb'  FORI_CLIENT_DIGEST: ([a-f0-9]{64})',
-    'cli': rb'([a-f0-9]{64})  ' + re.escape(CLI.encode()),
+    'cli': rb'([a-f0-9]{64})  (target/[^/]+/release/fori)',
 }
 PATTERNS = [(name, re.compile(pattern)) for name, pattern in EVENTS.items()]
 
@@ -96,7 +100,7 @@ def job_logs(root, run, head, jobs, panel, selected):
     logs = {}
     for name in jobs.keys() | saved.keys():
         key = name
-        if panel == 'hour' and name.startswith('sample (ubuntu-24.04-arm, '):
+        if panel in ('hour', 'hour-macos') and name.startswith(('sample (', 'sample-macos (')):
             key = ','.join(name.split(',', 4)[:4]) + ','
         if key not in selected:
             if panel == 'upkeep' and name.startswith(('storage and random (', 'storage (', 'random (')):
@@ -126,7 +130,7 @@ def job_logs(root, run, head, jobs, panel, selected):
     return logs
 
 
-def sample_candidate(stream, target, run, head):
+def sample_candidate(stream, target, run, head, cli):
     with ZipFile(stream) as archive:
         names = archive.namelist()
         if 'client.json' not in names:
@@ -137,7 +141,7 @@ def sample_candidate(stream, target, run, head):
         samples = archive.read('samples.json')
         path, candidate = read_receipt(archive.read('client.json'), target, str(run), head,
                                        hashlib.sha256(samples).hexdigest())
-    if path != CLI or not re.fullmatch('[a-f0-9]{64}', candidate):
+    if path != cli or not re.fullmatch('[a-f0-9]{64}', candidate):
         raise ValueError(f'{target}: wrong ARM client identity')
     check_candidates(samples, candidate)
     return candidate
@@ -152,7 +156,8 @@ def check(root, panel):
     run, head, jobs = original_jobs(root)
     items = manifest(root / 'artifacts.json', run, head)
     producer, client, trials = plan(panel)
-    prefixes = {'hour': ('raw-ubuntu-24.04-arm-',), 'transfer': ('transfer-profile-',),
+    cli = MAC_CLI if panel == 'hour-macos' else CLI
+    prefixes = {'hour': ('raw-ubuntu-24.04-arm-',), 'hour-macos': ('raw-macos-26-',), 'transfer': ('transfer-profile-',),
                 'upkeep': ('sample-', 'random-', 'storage-')}
     extra = {x for x in items if x.startswith(prefixes[panel])} - {target for _, target in trials.values()}
     if extra:
@@ -170,11 +175,11 @@ def check(root, panel):
     missing = None, [], False, False
     number, events, closed, assigned = logs.get(producer, missing)
     outputs = [client, RELEASE] if panel == 'upkeep' else [client]
-    candidate = events[0][1] if events and events[0][0] == 'cli' else None
+    candidate = events[0][1] if events and events[0][0] == 'cli' and events[0][2] == cli else None
     published = bool(candidate and closed and all(x in items for x in outputs)
                      and events[1:] == [event for x in outputs for event in upload(items, x)])
     proven = published and assigned
-    digest = client_digest(CLI, candidate) if candidate else None
+    digest = client_digest(cli, candidate) if candidate else None
     print(f'{producer} job={number} outputs={[(x, items.get(x, (None,))[0]) for x in outputs]} '
           f'candidate={candidate} ordered={digest} logged={published} verified={proven}')
     verified = archives = chains = receipts = 0
@@ -200,7 +205,7 @@ def check(root, panel):
                 if checksum.hexdigest() != items[target][1]:
                     raise ValueError(f'wrong ZIP digest: {target}')
                 if timing:
-                    returned = sample_candidate(stream, target, run, head)
+                    returned = sample_candidate(stream, target, run, head, cli)
                     if returned:
                         if expected_client and expected_client != returned:
                             raise ValueError(f'{target}: inconsistent returned client')
@@ -213,7 +218,7 @@ def check(root, panel):
             artifact, sha = items[source]
             expected.extend([('download', source, str(artifact), sha), ('received', sha)])
             if source == client:
-                expected.extend([('expected', digest), ('cli', candidate)])
+                expected.extend([('expected', digest), ('cli', candidate, cli)])
         chain = (archive and closed and (source is None or (published and source in items))
                  and all(result in items for result in results)
                  and events == expected + [event for result in results for event in upload(items, result)])
@@ -230,7 +235,7 @@ def check(root, panel):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('panel', choices=['hour', 'transfer', 'upkeep'])
+    parser.add_argument('panel', choices=['hour', 'hour-macos', 'transfer', 'upkeep'])
     parser.add_argument('directory', type=Path)
     args = parser.parse_args()
     try:

@@ -109,13 +109,13 @@ class SequenceJobs(unittest.TestCase):
                                   runner_id=10+i, status='completed', labels=['linux'], steps=steps,
                                   created_at=stamp(min(20, start))))
 
-    def run_snapshot(self, *, workload=False, guards=False):
+    def run_snapshot(self, *, workload=False, guards=False, evidence=False):
         (self.root / 'jobs.json').write_text(json.dumps(dict(total_count=len(self.jobs), jobs=self.jobs[::-1])))
         with redirect_stdout(StringIO()) as output:
-            result = replay(self.root, HEAD, with_workload=workload, require_guards=guards)
+            result = replay(self.root, HEAD, with_workload=workload, require_guards=guards, require_replay=evidence)
         return result, output.getvalue()
 
-    def archives(self, change=None, *, guards=()):
+    def archives(self, change=None, *, guards=(), evidence=()):
         items = []
         for trial in TRIALS:
             name = 'sequence-' + '-'.join(trial)
@@ -126,6 +126,8 @@ class SequenceJobs(unittest.TestCase):
             with ZipFile(path, 'w') as archive:
                 archive.writestr('sequence.jsonl', '\n'.join(map(json.dumps, data)))
                 marker = f'PASS native sequence guards {trial[0]} detach FG\n'
+                if trial[0] in evidence:
+                    marker = f'PASS replay evidence {trial[0]} reset draft manual modify-delete GF FG\n' + marker
                 archive.writestr('sequence.stderr', marker if trial[0] in guards and trial[1:] == ('detach', 'FG') else '')
             items.append(dict(id=len(items)+1, name=name, workflow_run=dict(id=42, head_sha=HEAD),
                               digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()))
@@ -159,6 +161,16 @@ class SequenceJobs(unittest.TestCase):
         status, text = self.run_snapshot(workload=True, guards=True)
         self.assertEqual(status, 0)
         self.assertEqual(text.count('relative-ms/site='), 24)
+
+    def test_replay_evidence_is_required_in_all_four_formats(self):
+        with self.assertRaisesRegex(ValueError, 'needs --workload'):
+            self.run_snapshot(evidence=True)
+        for kinds in ((), KINDS[:-1]):
+            self.archives(guards=KINDS, evidence=kinds)
+            with self.assertRaisesRegex(ValueError, '48 verified'):
+                self.run_snapshot(workload=True, evidence=True)
+        self.archives(guards=KINDS, evidence=KINDS)
+        self.assertEqual(self.run_snapshot(workload=True, evidence=True)[0], 0)
 
     def test_equal_counts_do_not_hide_different_targets(self):
         def moved(data):

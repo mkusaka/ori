@@ -61,7 +61,7 @@ def trace_controls(lines):
                 'PASS rejected damaged rebase receipts', 'PASS rejected damaged object directory receipts',
                 'PASS Git removal baseline', 'injected unlink ', 'injected rmdir ', 'injected rename ',
                 'PASS draft creation', 'Index preimages:', 'PASS hook indexes', 'PASS graft retirement',
-                'PASS journal reservations', 'PASS compaction boundary')
+                'PASS journal reservations', 'PASS marker reservations', 'PASS compaction boundary')
     events = iter(line for line in lines if line.startswith(prefixes))
     for errors in (False, True):
         for client in ('git', 'fori'):
@@ -94,6 +94,8 @@ def trace_controls(lines):
         controls.append(f'PASS graft retirement {kind} reservation 1 initial 1 hooks 14 faults 6')
     for backend in ('merge', 'apply'):
         controls.append(f'PASS journal reservations {backend} created 3 moved 2 close 2')
+    for kind in ('sha1-files', 'sha256-reftable'):
+        controls.append(f'PASS marker reservations {kind} quit 6 commit 6 graft 4')
     for algorithm in ('sha1', 'sha256'):
         for client, late in (('Git', 26), ('native', 23)):
             controls.append(f'PASS compaction boundary {algorithm} {client} early 2 contention 1 late {late} '
@@ -102,7 +104,7 @@ def trace_controls(lines):
         check(next(events, '') == expected, f'missing trace receipt: {expected}')
     check(next(events, None) is None, 'unexpected trace control')
     return ('12 path traces, 4 linked collectors, 28 damaged rebase controls, 10 damaged directory controls, '
-            '8 removal retries, 2 injected failures, 11 draft, index, graft, journal and compaction controls')
+            '8 removal retries, 2 injected failures, 13 draft, index, graft, journal, marker and compaction controls')
 
 
 def storage_schedule():

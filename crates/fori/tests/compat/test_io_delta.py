@@ -93,6 +93,45 @@ def driver_log(kind):
 
 
 class Inventory(unittest.TestCase):
+    def test_trailer_prefix_and_retry_must_precede_each_pass(self):
+        from trailer_faults import schedule
+
+        events = schedule(False)
+        lines = ["trailers-in-place sha1-files baseline {'close': 8, 'write': 2, 'rename': 2}",
+                 'site targets trailers-in-place ' + json.dumps(events), 'site trials trailers-in-place 26']
+        trials = [(i, 'full disk', 28) for i in (4, 8)]
+        trials.extend((i, mode, error) for i in range(12) for mode, error in [('ENOSPC', 28), ('EIO', 5)])
+        for i, mode, error in trials:
+            site = repr((*events[i], error))
+            prefix = 'empty' if i < 8 else 'first'
+            lines.append(f'checked trailer prefix {site} {prefix}')
+            disk = f'full disk trailers-in-place fori {site}'
+            if mode == 'full disk':
+                lines.append(disk + " before status 128 {'HEAD': '02ca6acbc5'}")
+            lines.append(f'PASS retry state trailers-in-place {site}')
+            if mode == 'full disk':
+                lines.append(disk + " after status 0 {'HEAD': '02ca6acbc5'}")
+            lines.append(f'verified site trailers-in-place {mode} {site}')
+        lines.append('I/O writers 1 planned 26 passed 26 failures 0')
+        self.assertEqual(len(read_log(lines, KIND, require_targets=True)[1]), 26)
+        for j in (3, 8):
+            for k in range(j, j+4):
+                with self.assertRaisesRegex(ValueError, 'trailer publication'):
+                    read_log(lines[:k] + lines[k+1:], KIND)
+            for k, a, b in [(1, '128', '0'), (3, 'status 0', 'status 128'), (3, '02ca6acbc5', '02ca6acbc6')]:
+                bad = lines.copy()
+                bad[j+k] = bad[j+k].replace(a, b)
+                with self.assertRaisesRegex(ValueError, 'trailer publication'):
+                    read_log(bad, KIND)
+        for j in range(13, len(lines)-1, 3):
+            wrong = ' first' if lines[j].endswith(' empty') else ' empty'
+            for replacement in (lines[j:j+1], lines[j+1:j+2], lines[j:j+2][::-1], lines[j:j+1] + lines[j:j+2],
+                                [lines[j].rsplit(' ', 1)[0] + wrong, lines[j+1]]):
+                with self.assertRaisesRegex(ValueError, 'trailer publication'):
+                    read_log(lines[:j] + replacement + lines[j+2:], KIND)
+        with self.assertRaisesRegex(ValueError, 'trailer targets'):
+            read_log([lines[0], lines[1].replace('out/first', 'out/other'), *lines[2:]], KIND)
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

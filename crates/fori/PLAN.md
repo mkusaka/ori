@@ -2,7 +2,9 @@
 
 [DESIGN.md](DESIGN.md#goal-fixed) sets the goal. [STATUS.md](STATUS.md) separates measurements from later changes.
 
-Recheck the four [remaining first-write differences](https://github.com/mkusaka/ori/actions/runs/52713461237) after an I/O error at `rebase-merge/done.lock` (write 18 with files, 19 with reftable). Compare `end`, the backup, the remaining todo and the staged tree after both clients refuse to continue. Verify that a later retry cannot skip the missing pick. Do not treat a matching exit status or a shorter total as proof of recovery.
+Compare the next interrupted sequence run with [the complete run at `d9cc4769`](https://github.com/mkusaka/ori/actions/runs/52733912343). Track the 162 lost `revert --continue` successes separately from matching refusals. Verify the earlier reset and repeated manual resolution controls in each native detach trial. Keep the four `done.lock` write errors (18 with files, 19 with reftable) separate: retaining the original total does not prove that a retry cannot skip a pick.
+
+Repeat the fast-forward rebase faults at write 15, close 1 and rename 15 in both files formats. Check the interrupted journal, the explicit continuation, the restored branch and the original tip. For GC, require the four Git server information writes before the commit graph. Compare the earlier stops and private writes separately from the ordinary retries.
 
 Repeat the macOS packaging check from [job 162856264670](https://github.com/mkusaka/ori/actions/runs/52627212723/job/162856264670) using the system shell. Reject the wrong platform and Git version before testing restored clients. Compare both index timestamp cases for `trace.ignored-link` against Git itself before interpreting native differences.
 

@@ -51,6 +51,7 @@ on:
       - 'crates/fori/index/src/layout/scan.rs'
       - 'crates/fori/index/src/envelope.rs'
       - 'crates/fori/index/src/extension.rs'
+      - 'crates/fori/index/src/metadata.rs'
       - 'crates/fori/index/src/dispatch.rs'
       - 'crates/fori/index/src/sections.rs'
       - 'crates/fori/index/src/split/link.rs'

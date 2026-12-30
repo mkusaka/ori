@@ -2,6 +2,12 @@
 
 ## Open safety problems
 
+After an interrupted rebase, cherry-pick or revert, save local edits and use `--abort` rather than `--continue` or `--skip`. Evidence from an earlier identical conflict can be mistaken for completion of the current row. A passing interruption run alone cannot rule out a skipped commit.
+
+[Interrupted sequences at `d9cc4769`](https://github.com/mkusaka/ori/actions/runs/52733912343) covered all 48 traces, 9,468 injections and the same 40,730 actions as `985aeb2d`. No difference was unexplained. The four `done.lock` cases below now have a separate classification: fori keeps the original total. They still differ from Git. Another 208 `revert --continue` actions now refused with status 128 because fori could not verify progress. Of those, 162 previously succeeded with both clients and 46 previously returned 1 with both. The run did not exercise the later reset and manual resolution controls.
+
+[Writer faults at `5fe10be4`](https://github.com/mkusaka/ori/actions/runs/52727690646) exposed another problem on Linux ARM. In the first two shards, `rebase --continue` refused to return to the original branch after seven faults per files format at `rebase-merge/msgnum` or its lock. The fast-forward had completed the only `noop` but lacked the counter. Both reftable formats still had 44 GC differences each. The separate GC recovery check stopped before its first trial because the trace lacked Git's server information writes.
+
 [Interrupted sequences at `985aeb2d`](https://github.com/mkusaka/ori/actions/runs/52713461237) covered all 48 traces, 9,468 injections and the same 40,730 recovery actions as `d94d8dc3`. Of the previous 150 unexplained differences, 146 now matched Git's refusal and resulting state. The remaining four were all `rebase --continue` after fori failed the first `done.lock` write. Both clients returned 1 with staged changes, but Git recorded two picks in `rebase-merge/end` and fori retained three. This happened in both hashes and both backends.
 
 [The writer run at `9a820d9e`](https://github.com/mkusaka/ori/actions/runs/52716606164) supplied no Linux trial results. The combined CLI and HTTP helper build failed before the volume and writer tests. `4f0d5262` fixed the expiry comparisons in `prune`. A successful build alone does not confirm recovery.

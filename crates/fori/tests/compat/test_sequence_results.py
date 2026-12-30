@@ -266,6 +266,18 @@ class SequenceResults(unittest.TestCase):
                 self.assertEqual(list(transitions({key: left}, {key: right}, {key: old}, {key: new})),
                                  [(key, left, old, right, new)])
 
+    def test_new_refusals_after_shared_success_are_not_matching_rejections(self):
+        before, after, old, new = {}, {}, {}, {}
+        for i, (prior, later) in enumerate([((0, 0), (0, 128)), ((1, 1), (1, 128)),
+                                            ((0, 0), (1, 1)), ((0, 0), (0, 128))]):
+            key = ('sha1-files', 'revert', 'FG', 'start', i + 1, 'index.lock', 'error', 'continue')
+            before[key], after[key] = 'equal', 'unverified-progress' if later[1] == 128 else 'equal'
+            old[key], new[key] = (128, *prior), (128, *later)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertTrue(report_changes(before, after, old, new))
+        self.assertIn('previously successful, now only Git succeeds: revert continue unverified-progress 2',
+                      output.getvalue().splitlines())
+
     def test_guard_and_truncated_trial(self):
         with self.assertRaisesRegex(ValueError, 'missing start baseline'):
             read([])
@@ -336,14 +348,32 @@ class SequenceResults(unittest.TestCase):
             trial = ('sha1-files', 'detach', 'FG')
             marker = 'PASS native sequence guards sha1-files detach FG\n'
 
-            def read_guard(text, identity=trial):
+            def read_guard(text, identity=trial, *, replay=False):
                 with ZipFile(path, 'w') as z:
                     z.writestr('sequence.jsonl', 'trace')
                     z.writestr('sequence.stderr', text)
                 item = dict(digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest())
-                return list(archive(path, item, trial=identity, require_guards=True))
+                return list(archive(path, item, trial=identity, require_guards=not replay, require_replay=replay))
 
             self.assertEqual(read_guard('warning\n' + marker), [b'trace'])
+            evidence = 'PASS replay evidence sha1-files reset draft manual modify-delete GF FG\n'
+            self.assertEqual(read_guard(evidence + 'warning\n' + marker, replay='progress'), [b'trace'])
+            ambiguous = 'PASS ambiguous replay refusals sha1-files cherry-pick revert GF FG\n'
+            for pair in (evidence + ambiguous, ambiguous + evidence):
+                self.assertEqual(read_guard(pair + marker, replay='ambiguous'), [b'trace'])
+            for text in (evidence + marker, ambiguous + marker, evidence + marker + ambiguous,
+                         evidence + ambiguous * 2 + marker, evidence + ambiguous.replace('revert ', '') + marker,
+                         evidence + ambiguous.replace('sha1-files', 'sha256-files') + marker):
+                with self.assertRaisesRegex(ValueError, 'guard receipt'):
+                    read_guard(text, replay='ambiguous')
+            for text in (marker, evidence, marker + evidence, evidence * 2 + marker,
+                         evidence.replace('sha1', 'sha256') + marker, evidence.replace('manual ', '') + marker,
+                         evidence.replace('GF FG', 'FG GF') + marker):
+                with self.assertRaisesRegex(ValueError, 'guard receipt'):
+                    read_guard(text, replay='progress')
+            for identity in [('sha1-files', 'detach', 'GF'), ('sha1-files', 'rebase', 'FG')]:
+                with self.assertRaisesRegex(ValueError, 'guard receipt'):
+                    read_guard(evidence, identity)
             for text in ('', marker * 2, marker.replace('sha1', 'sha256'), marker.replace('FG', 'GF')):
                 with self.assertRaisesRegex(ValueError, 'guard receipt'):
                     read_guard(text)

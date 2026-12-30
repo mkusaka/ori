@@ -8,7 +8,7 @@ from io_assignments import snapshot
 from mixed_jobs import KINDS, sequence_jobs
 from replay_arm_io import interval
 from sequence_interrupt import CASES
-from sequence_results import grouped_jobs, review, shard_trials
+from sequence_results import grouped_jobs, replay_options, review, shard_trials
 
 
 def trial_times(job, start, end):
@@ -72,11 +72,11 @@ def feedback(observed, candidate, slots, durations, failed):
                   f'half={times[(len(times) - 1) // 2]}s last={times[-1]}s')
 
 
-def workload(directory, costs, owners, require_guards):
+def workload(directory, costs, owners, require_guards, require_replay):
     # A fast shard may simply have stopped early. Never normalize a prefix.
     if (directory / 'artifacts.json').stat().st_size > 8 << 20:
         raise ValueError('oversized artifact manifest')
-    actions, complete = review(directory, require_guards=require_guards)
+    actions, complete = review(directory, require_guards=require_guards, require_replay=require_replay)
     if not complete or 'exception' in actions.values():
         raise ValueError('need all 48 verified traces without site exceptions')
     sites = {pair: set() for pair in costs}
@@ -97,7 +97,9 @@ def workload(directory, costs, owners, require_guards):
               f'relative-ms/site={relative:.3f}')
 
 
-def replay(directory, head, *, with_workload=False, require_guards=False):
+def replay(directory, head, *, with_workload=False, require_guards=False, require_replay=None):
+    if require_replay and not with_workload:
+        raise ValueError('replay verification needs --workload')
     if require_guards and not with_workload:
         raise ValueError('--require-guards needs --workload')
     if (directory / 'jobs.json').stat().st_size > 8 << 20:
@@ -155,7 +157,7 @@ def replay(directory, head, *, with_workload=False, require_guards=False):
             or {pair for group in pairs for pair in group} != costs.keys()):
         raise ValueError('candidate inventory differs from measured jobs')
     if with_workload:
-        workload(directory, costs, owners, require_guards)
+        workload(directory, costs, owners, require_guards, require_replay)
     candidate = [sum(costs[pair] for pair in group) for group in pairs]
     print(f'run={directory.name} head={head} starts={len(jobs)} minutes={machine / 60:.2f} '
           f'failed-steps={len(failures)}/48')
@@ -175,8 +177,10 @@ if __name__ == '__main__':
     parser.add_argument('--workload', action='store_true',
                         help='require complete trace ZIPs and compare seconds per injection across hashes')
     parser.add_argument('--require-guards', action='store_true', help='verify native detach guards before computing rates')
+    replay_options(parser)
     args = parser.parse_args()
     try:
-        raise SystemExit(replay(args.directory, args.head, with_workload=args.workload, require_guards=args.require_guards))
+        raise SystemExit(replay(args.directory, args.head, with_workload=args.workload, require_guards=args.require_guards,
+                                require_replay=args.require_replay))
     except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
         parser.error(str(error))

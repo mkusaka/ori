@@ -32,7 +32,9 @@ class Handoffs(unittest.TestCase):
         bundles = {client: self.artifact(client)}
         if panel == 'upkeep':
             bundles['upkeep-release-ARM64'] = self.artifact('upkeep-release-ARM64')
-        self.record(producer, [LINE] + [line for _, _, lines in bundles.values() for line in lines])
+        self.line = LINE.replace('unknown-linux-gnu', 'apple-darwin') if panel == 'hour-macos' else LINE
+        client_digest = hashlib.sha256((self.line + '\n').encode()).hexdigest()
+        self.record(producer, [self.line] + [line for _, _, lines in bundles.values() for line in lines])
         for name, (source, result) in trials.items():
             events = []
             if source:
@@ -40,8 +42,8 @@ class Handoffs(unittest.TestCase):
                 events = [f'- {source} (ID: {number}, Size: 43, Expected Digest: sha256:{digest})',
                           'SHA256 digest of downloaded artifact is ' + digest]
                 if source == client:
-                    events.extend(['  FORI_CLIENT_DIGEST: ' + DIGEST, LINE])
-            if panel == 'hour':
+                    events.extend(['  FORI_CLIENT_DIGEST: ' + client_digest, self.line])
+            if panel in ('hour', 'hour-macos'):
                 name += ' more arguments...'
             timing = panel != 'transfer' and source == client
             self.record(name, events + self.artifact(result, timing, change)[2])
@@ -52,7 +54,7 @@ class Handoffs(unittest.TestCase):
         with ZipFile(path, 'w') as archive:
             if timing:
                 samples = json.dumps([dict(host=dict(candidate_sha256=candidate))]).encode()
-                receipt = dict(artifact=name, run='42', commit=HEAD, client=LINE.split()[1],
+                receipt = dict(artifact=name, run='42', commit=HEAD, client=self.line.split()[1],
                                candidate_sha256=candidate, samples_sha256=hashlib.sha256(samples).hexdigest())
                 if change:
                     change(receipt, archive)
@@ -81,6 +83,24 @@ class Handoffs(unittest.TestCase):
         with redirect_stdout(StringIO()) as output:
             status = check(self.root, self.panel)
         return status, output.getvalue()
+
+    def test_macos_hour_requires_the_darwin_producer_restore_and_receipt(self):
+        self.build('hour-macos')
+        self.assertEqual(self.jobs[0]['name'], 'macos-tools')
+        self.assertEqual(self.items[0]['name'], 'bench-client-macOS-ARM64')
+        self.assertIn('raw-macos-26-5-hour-linux', self.run_check()[1])
+        self.assertEqual(self.run_check()[0], 0)
+        for number, count in [(1, 0), (2, 9)]:
+            path = self.root / f'{number}.log'
+            original = path.read_text()
+            path.write_text(original.replace(self.line, LINE))
+            status, text = self.run_check()
+            self.assertEqual(status, 1)
+            self.assertIn(f'handoffs={count}/10', text)
+            path.write_text(original)
+        self.build('hour-macos', change=lambda receipt, _: receipt.update(client=LINE.split()[1]))
+        with self.assertRaisesRegex(ValueError, 'wrong ARM client'):
+            self.run_check()
 
     def test_transfer_and_truncated_hour_matrix(self):
         self.assertIn('handoffs=3/3', self.run_check()[1])

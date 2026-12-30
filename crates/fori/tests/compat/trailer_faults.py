@@ -22,6 +22,9 @@ def target(op, path):
             return 'out/git-interpret-trailers-#'
         if NATIVE_TEMP.fullmatch(path):
             return 'out/tmp'
+    if op == 'close' and (draft := re.fullmatch(r'out/tmp_fori_[0-9]+_([01]) \(deleted\)', path)):
+        # Keep the draft number: only the interrupted input's final cleanup may use it.
+        return 'out/deleted-' + draft[1]
     raise RuntimeError(('unexpected trailer target', op, path))
 
 
@@ -86,8 +89,11 @@ def failure(out, originals, result, site, git, observed):
     events = schedule(git)
     op, nth, _, _ = site
     # Only the selected syscall class is traced. A failed input close still drops its draft.
-    end = nth + int(not git and op == 'close' and nth in (5, 7))
-    if observed != [e for e in events if e[0] == op][:end]:
+    cleanup = not git and op == 'close' and nth in (5, 7)
+    expected = [e for e in events if e[0] == op][:nth + cleanup]
+    if cleanup and observed != expected:
+        expected[-1] = ('close', nth + 1, 'out/deleted-0' if nth == 5 else 'out/deleted-1')
+    if observed != expected:
         raise RuntimeError(('unexpected interrupted trailer trace', site, observed))
     first = events.index(('rename', 1, 'out/first'))
     published = int(events.index(site[:3]) > first)

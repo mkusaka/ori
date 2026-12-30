@@ -161,6 +161,8 @@ def gates():
         'PASS graft retirement sha256-reftable reservation 1 initial 1 hooks 14 faults 6',
         'PASS journal reservations merge created 3 moved 2 close 2',
         'PASS journal reservations apply created 3 moved 2 close 2',
+        'PASS marker reservations sha1-files quit 6 commit 6 graft 4',
+        'PASS marker reservations sha256-reftable quit 6 commit 6 graft 4',
         'PASS compaction boundary sha1 Git early 2 contention 1 late 26 exact [1-3,4] maintenance [1-4]',
         'PASS compaction boundary sha1 native early 2 contention 1 late 23 exact [1-3,4] maintenance [1-4]',
         'PASS compaction boundary sha256 Git early 2 contention 1 late 26 exact [1-3,4] maintenance [1-4]',
@@ -174,7 +176,7 @@ class Evidence(unittest.TestCase):
         rows = gates()
         self.assertEqual(trace_controls(['module-rm-populated baseline git'] + rows + ['verified removal retry']),
                          '12 path traces, 4 linked collectors, 28 damaged rebase controls, 10 damaged directory controls, '
-                         '8 removal retries, 2 injected failures, 11 draft, index, graft, journal and compaction controls')
+                         '8 removal retries, 2 injected failures, 13 draft, index, graft, journal, marker and compaction controls')
         for i, row in enumerate(rows):
             for replacement in ([], [row, row]):
                 with self.subTest(row=row), self.assertRaises(AssertionError):
@@ -185,6 +187,7 @@ class Evidence(unittest.TestCase):
                          ('receipts 13', 'receipts 12'), ('unlink one exit 128', 'unlink one exit 1'),
                          ('embedded', 'populated'), ('tmp_objdir', 'tmp'), ('rejected 6 veto 6', 'Git only'),
                          ('reservation 1 initial 1 hooks 14 faults 6', 'Git only'), ('apply created', 'merge created'),
+                         ('quit 6 commit 6 graft 4', 'Git only quit 1 commit 1'), ('commit 6 graft 4', 'commit 6 graft 3'),
                          ('link 5 close 10', 'link 5 close 9'), ('FIFO 4', 'FIFO 3'), ('native early', 'Git early'),
                          ('late 23', 'late 26'), ('exact [1-3,4]', 'exact [1-4]'), ('maintenance [1-4]', 'maintenance []')]:
             with self.subTest(old=old), self.assertRaises(AssertionError):

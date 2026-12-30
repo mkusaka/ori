@@ -137,7 +137,15 @@ def legacy(path):
                 yield line[29:]
 
 
-def archive(path, item, *, trial=None, require_guards=False):
+def replay_options(parser):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--require-replay', action='store_const', const='progress',
+                       help='require replay evidence before each detach guard')
+    group.add_argument('--require-ambiguous', dest='require_replay', action='store_const', const='ambiguous',
+                       help='also require ambiguous cherry-pick and revert refusals')
+
+
+def archive(path, item, *, trial=None, require_guards=False, require_replay=None):
     limit = 12 << 20
     with path.open('rb') as stream:
         data = stream.read(limit + 1)
@@ -149,15 +157,25 @@ def archive(path, item, *, trial=None, require_guards=False):
             # Digest verification binds the ZIP, but does not check member CRCs.
             require(z.getinfo('sequence.stderr').file_size <= 12 << 20, 'oversized producer stderr')
             with z.open('sequence.stderr') as stderr:
-                markers = [line.rstrip(b'\r\n') for line in stderr if line.startswith(b'PASS native sequence guards')]
-            if markers or require_guards:
+                markers = [line.rstrip(b'\r\n') for line in stderr
+                           if line.startswith((b'PASS native sequence guards', b'PASS replay evidence',
+                                               b'PASS ambiguous replay refusals'))]
+            if markers or require_guards or require_replay:
                 expected = []
                 require(trial in TRIALS, 'missing trial identity for guard receipt')
                 if trial[1:] == ('detach', 'FG'):
-                    expected = [f'PASS native sequence guards {trial[0]} detach FG'.encode()]
-                require(markers == expected, 'missing, duplicate or misplaced native guard receipt')
+                    ambiguous = require_replay == 'ambiguous' or any(
+                        line.startswith(b'PASS ambiguous replay refusals') for line in markers)
+                    if require_replay or ambiguous or any(line.startswith(b'PASS replay evidence') for line in markers):
+                        expected.append(f'PASS replay evidence {trial[0]} reset draft manual modify-delete GF FG'.encode())
+                    if ambiguous:
+                        expected.append(f'PASS ambiguous replay refusals {trial[0]} cherry-pick revert GF FG'.encode())
+                    expected.append(f'PASS native sequence guards {trial[0]} detach FG'.encode())
+                # Independent subchecks must both precede the final guard.
+                require(markers[-1:] == expected[-1:] and Counter(markers) == Counter(expected),
+                        'missing, duplicate or misplaced native guard receipt')
         else:
-            require(not require_guards and members == ['sequence.jsonl'],
+            require(not require_guards and not require_replay and members == ['sequence.jsonl'],
                     'missing stderr or wrong trace inventory')
         require(z.getinfo('sequence.jsonl').file_size <= 64 << 20, 'oversized trace')
         with z.open('sequence.jsonl') as stream:
@@ -201,7 +219,7 @@ def shard_trials(job):
     return steps[first - 1], trials
 
 
-def inventory(directory, *, require_guards=False):
+def inventory(directory, *, require_guards=False, require_replay=None):
     snapshot = json.loads((directory/'jobs.json').read_bytes(), object_pairs_hook=unique)
     jobs = snapshot['jobs']
     require(jobs and len(jobs) == snapshot['total_count'] == len({j['id'] for j in jobs}),
@@ -219,7 +237,7 @@ def inventory(directory, *, require_guards=False):
             require(trial in TRIALS and trial not in trials, 'duplicate or unknown sequence job')
             trials[trial] = legacy(directory/f"{int(job['id'])}.log"), job['conclusion']
     if trials:
-        require(not require_guards, 'legacy job logs have no separate producer stderr')
+        require(not require_guards and not require_replay, 'legacy job logs have no separate producer stderr')
         require(not any(j['name'].startswith('sequence shard ') for j in jobs), 'mixed trial formats')
         return sha, trials
     snapshot = json.loads((directory/'artifacts.json').read_bytes(), object_pairs_hook=unique)
@@ -242,13 +260,14 @@ def inventory(directory, *, require_guards=False):
         require(run['head_sha'] == sha and str(run['id']) == directory.name, 'wrong artifact revision or run')
         require(name in names and names[name] not in trials, 'unexpected or repeated sequence archive')
         trial = names[name]
-        lines = archive(directory/(name + '.zip'), item, trial=trial, require_guards=require_guards)
+        lines = archive(directory/(name + '.zip'), item, trial=trial, require_guards=require_guards,
+                        require_replay=require_replay)
         trials[trial] = lines, steps.get(trial)
     return sha, trials
 
 
-def review(directory, *, statuses=None, require_guards=False):
-    sha, trials = inventory(directory, require_guards=require_guards)
+def review(directory, *, statuses=None, require_guards=False, require_replay=None):
+    sha, trials = inventory(directory, require_guards=require_guards, require_replay=require_replay)
     verified = sites = 0
     outcomes = {}
     for trial in TRIALS:
@@ -301,6 +320,7 @@ def transitions(before, after, old_status, new_status):
 
 def report_changes(before, after, old_status, new_status, *, details=False):
     counts = Counter()
+    regressions = Counter()
     for key, left, old, right, new in transitions(before, after, old_status, new_status):
         _, case, _, phase, _, _, _, action = key
         # Group only after joining by all eight fields. Keep the producer exit
@@ -308,10 +328,15 @@ def report_changes(before, after, old_status, new_status, *, details=False):
         prior = (left, *old[1:]) if old else (left,)
         later = (right, *new[1:]) if new else (right,)
         counts[case, phase, action, prior, later] += 1
+        # A newly classified refusal can hide a loss of working recovery in a green run.
+        if left == 'equal' and old[1:] == (0, 0) and new and new[1] == 0 and new[2] != 0:
+            regressions[case, action, right] += 1
         if details:
             print('action', json.dumps(dict(key=key, before=left, after=right, old=old, new=new)))
     for (case, phase, action, prior, later), count in counts.items():
         print('recovery', case, phase, action, prior, '->', later, count)
+    for (case, action, reason), count in regressions.items():
+        print('previously successful, now only Git succeeds:', case, action, reason, count)
     delta = changes(before, after)
     print('unclassified changes', dict(delta))
     lost = before.keys() - after.keys()
@@ -328,12 +353,14 @@ def main():
     parser.add_argument('--before', type=Path)
     parser.add_argument('--details', action='store_true', help='print changed, missing and new actions, unresolved differences and exceptions')
     parser.add_argument('--require-guards', action='store_true', help='require four native detach receipts and stderr')
+    replay_options(parser)
     args = parser.parse_args()
     if args.details and not args.before:
         parser.error('--details requires --before')
     try:
         new_status = {} if args.before else None
-        current, complete = review(args.directory, statuses=new_status, require_guards=args.require_guards)
+        current, complete = review(args.directory, statuses=new_status, require_guards=args.require_guards,
+                                   require_replay=args.require_replay)
         if args.before:
             old_status = {}
             previous, full = review(args.before, statuses=old_status)

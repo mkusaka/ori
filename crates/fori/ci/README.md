@@ -266,7 +266,9 @@ python3 crates/fori/ci/arm_handoffs.py transfer DIRECTORY
 ```
 
 `transfer` checks the three transfer profiles. `hour` checks ten Linux ARM
-hour samples (not the Mac panel). `upkeep` expects the shared hosted build
+hour samples. Run `hour-macos` separately on the same directory for the ten
+Mac samples. Each panel requires its own producer, client path, digest and
+restore logs. A missing panel cannot inherit the other's result. `upkeep` expects the shared hosted build
 with both Linux variables unset: two uploads from `bench-tools`, ten timing
 samples, four random and four storage archives on ARM, and the independent
 Mac random job on the default label. Do not apply that inventory to configured

@@ -132,6 +132,34 @@ def driver_recovery(sites, markers):
         raise ValueError('missing, displaced or contradictory driver recovery evidence')
 
 
+TRAILER_DISK = 'full disk trailers-in-place fori '
+
+
+def trailer_receipts(mode, site, receipts):
+    # The first rename is itself interrupted; only later operations may have published it.
+    from trailer_faults import schedule
+
+    events = schedule(False)
+    first = events.index(('rename', 1, 'out/first'))
+    error = 5 if mode == 'EIO' else 28
+    prefixes = {repr((*event, error)): 'first' if i > first else 'empty' for i, event in enumerate(events)}
+    if site not in prefixes:
+        raise ValueError('unexpected trailer site')
+    prefix = f'checked trailer prefix {site} {prefixes[site]}'
+    retry = f'PASS retry state trailers-in-place {site}'
+    expected = [prefix, retry]
+    if mode == 'full disk':
+        # Persistent and one-shot ENOSPC have identical site tuples.
+        disk = TRAILER_DISK + site
+        before = re.fullmatch(re.escape(disk) + r" before status 128 (\{'HEAD': '[0-9a-f]{10}'\})",
+                              receipts[1] if len(receipts) == 4 else '')
+        if not before:
+            raise ValueError(f'missing trailer publication failure: {site}')
+        expected = [prefix, before[0], retry, f'{disk} after status 0 {before[1]}']
+    if receipts != expected:
+        raise ValueError(f'missing or incorrect trailer publication evidence: {site}')
+
+
 def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=None, driver=None):
     baselines = {}
     targets = {}
@@ -142,6 +170,7 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
     summary = None
     markers = []
     receipts = []
+    trailers = []
     paired = Counter()
     reported = {}
     failures = special_passes = linked_failures = supplemental_failures = 0
@@ -150,6 +179,11 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
             raise ValueError('data after I/O summary')
         summary = SUMMARY.fullmatch(line)
         if summary:
+            continue
+        if line.startswith(('checked trailer prefix ', 'PASS retry state trailers-in-place ', TRAILER_DISK)):
+            if len(trailers) == 4 or 'trailers-in-place' not in expected:
+                raise ValueError('unexpected trailer publication evidence')
+            trailers.append(line)
             continue
         if driver is not None and line.startswith('Driver recovery '):
             # Keep ordinary failures visible even if a supplemental receipt is malformed.
@@ -199,6 +233,10 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
             except RecursionError as exc:
                 raise ValueError(f'{writer}: nested target inventory') from exc
             targets[writer] = planned_sites(writer, events, baselines[writer])
+            if writer == 'trailers-in-place':
+                from trailer_faults import schedule
+                if events != [list(e) for e in schedule(False)]:
+                    raise ValueError('unexpected trailer targets')
             continue
         if line.startswith('site trials '):
             _, _, writer, count = line.split()
@@ -254,6 +292,12 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
             raise ValueError(f'unexpected or duplicate site: {key}')
         if writer in reported:
             raise ValueError(f'ordinary site after late retry counts: {writer}')
+        if writer == 'trailers-in-place':
+            if outcome == 'passed':
+                trailer_receipts(mode, site, trailers)
+            trailers.clear()
+        elif trailers:
+            raise ValueError('displaced trailer evidence')
         if receipts and outcome == 'passed':
             peer = paired_retry(receipts, writer, mode, site, error)
             paired[writer] += 1
@@ -267,6 +311,8 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
         markers.clear()
     if not summary:
         raise ValueError('missing I/O summary')
+    if trailers:
+        raise ValueError('trailing trailer evidence')
     if receipts or paired.keys() - reported.keys():
         raise ValueError('incomplete late retry evidence')
     failed_sites = Counter(key[0] for key, result in sites.items() if result != 'passed')

@@ -73,6 +73,35 @@ class TrailerFaults(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 trailers.target(op, path)
 
+    def test_deleted_draft_is_only_the_last_close_after_input_failure(self):
+        log = self.root/'trace'
+        for i, nth in enumerate((5, 7)):
+            paths = ['out/first', 'out/second'] * 2 + ['out/first', 'out/tmp_fori_42_0', 'out/second']
+            draft = f'out/tmp_fori_42_{i} (deleted)'
+            log.write_bytes(b''.join(f'close {p}'.encode().ljust(1024, b'\0') for p in paths[:nth] + [draft]))
+            events = list(io_errors.sites(log, self.root, trailers.WRITER))
+            with self.assertRaises(RuntimeError):
+                trailers.inventory(events, [], False)
+            for error in (errno.EIO, errno.ENOSPC):
+                failure = CompletedProcess([], 128, b'', b'fatal: ' + os.fsencode(os.strerror(error)))
+                site = (*events[nth - 1], error)
+                args = self.out, self.files, failure, site
+                with redirect_stdout(StringIO()):
+                    trailers.failure(*args, False, events)
+                with self.assertRaises(RuntimeError):
+                    trailers.failure(*args, True, events)
+                wrong = ('close', nth + 1, f'out/deleted-{1-i}')
+                for bad in (events[:-1] + [wrong], events + events[-1:], events[:-2] + events[-1:]):
+                    with self.assertRaises(RuntimeError):
+                        trailers.failure(*args, False, bad)
+                with self.assertRaises(RuntimeError):
+                    trailers.failure(self.out, self.files, failure, (*events[-1], error), False, events)
+            for op, path in [('write', draft), ('rename', draft), ('close', draft + ' (deleted)'),
+                             ('close', 'out/git-interpret-trailers-123abc (deleted)'), ('close', 'x/' + draft)]:
+                with self.assertRaises(RuntimeError):
+                    trailers.target(op, path)
+            self.replace(i)
+
     def test_publication_boundary(self):
         failure = CompletedProcess([], 128, b'', b'fatal: ' + os.fsencode(os.strerror(errno.EIO)))
         with redirect_stdout(StringIO()):
