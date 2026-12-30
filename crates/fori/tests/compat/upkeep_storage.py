@@ -3173,6 +3173,68 @@ def check_incremental_midx(repo, tool):
     assert not status and body == repo.setup('cat-file', 'commit', tip) and b'warning:' in err, err
 
 
+def check_layer_reverse(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    directory = repo.root / '.git/objects/pack'
+    layers = directory / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    width = hashlib.new(repo.algo).digest_size
+    write = ['multi-pack-index', 'write', '--bitmap', '--incremental']
+    repo.env['GIT_TEST_MIDX_WRITE_REV'] = '1'
+    counts = []
+
+    def check_reverse(path, prefix, count):
+        data = path.read_bytes()
+        at = data.index(b'RIDX', 12)
+        offset = int.from_bytes(data[at+4:at+12], 'big')
+        raw = path.with_suffix('.rev').read_bytes()
+        assert raw[:8] == b'RIDX\0\0\0\1' and len(raw) == 12 + 4*count + 2*width
+        assert raw[-2*width:-width] == data[-width:]
+        assert raw[-width:] == hashlib.new(repo.algo, raw[:-width]).digest()
+        # Embedded positions are global; the external permutation is layer-local.
+        rows = [int.from_bytes(raw[12+4*i:16+4*i], 'big') for i in range(count)]
+        assert sorted(rows) == list(range(count))
+        assert data[offset:offset+4*count] == b''.join((prefix+n).to_bytes(4, 'big') for n in rows)
+
+    for i in range(3):
+        repo.write('changed', bytes([i]))
+        git('add', 'changed')
+        git('commit', '-qm', str(i))
+        git('repack', '-dn')
+        prefix = sum(counts)
+        counts.append(len(objects(repo)) - prefix)
+        if i == 2 and case == 'layer-reverse-adopt':
+            # Model interruption after the reverse link. Bitmap encodings can
+            # differ between writers, so test that receipt independently.
+            name = git(*write, '--no-write-chain-file').strip().decode()
+            detached = layers / f'multi-pack-index-{name}.midx'
+            prior = detached.with_suffix('.rev').read_bytes()
+            detached.with_suffix('.bitmap').unlink()
+            del repo.env['GIT_TEST_MIDX_WRITE_REV']
+            code, out, err = repo.call(tool, [*write, '--no-write-chain-file'])
+            assert not code and out.strip().decode() == name, (code, out, err)
+            assert detached.with_suffix('.rev').read_bytes() == prior
+            assert len(chain.read_text().splitlines()) == 2
+        candidate(repo, tool, *write)
+        names = chain.read_text().splitlines()
+        assert len(names) == i+1
+        path = layers / f'multi-pack-index-{names[-1]}.midx'
+        check_reverse(path, prefix, counts[-1])
+        git('multi-pack-index', 'verify')
+        git('rev-list', '--test-bitmap', 'HEAD')
+    if case == 'layer-reverse-adopt':
+        assert name == names[-1] and path.with_suffix('.rev').read_bytes() == prior
+    else:
+        candidate(repo, tool, 'multi-pack-index', 'compact', '--incremental', '--bitmap', *names[1:])
+        lower, upper = chain.read_text().splitlines()
+        assert lower == names[0]
+        check_reverse(layers / f'multi-pack-index-{upper}.midx', counts[0], sum(counts[1:]))
+        git('multi-pack-index', 'verify')
+        git('rev-list', '--test-bitmap', 'HEAD')
+    git('fsck', '--strict', '--full')
+
+
 def check_layer_bitmap(repo, tool):
     seed(repo)
     directory = repo.root/'.git/objects/pack/multi-pack-index.d'
@@ -4891,6 +4953,8 @@ def main():
                   'live-outside',
                   'live-detached',
                   'live-tag',
+                  'layer-reverse',
+                  'layer-reverse-adopt',
                   'layer-cache',
                   'layer-cache-off',
                   'layer-cache-snapshot',
@@ -5263,6 +5327,8 @@ def main():
                 check_named_bitmap(repo, args.fori.resolve())
             elif case in ('live-flat', 'live-first', 'live-append', 'live-outside', 'live-detached', 'live-tag'):
                 check_live_bitmap(repo, args.fori.resolve(), case)
+            elif case in ('layer-reverse', 'layer-reverse-adopt'):
+                check_layer_reverse(repo, args.fori.resolve(), case)
             elif case in ('layer-cache', 'layer-cache-off', 'layer-cache-snapshot'):
                 check_layer_cache(repo, args.fori.resolve(), case)
             elif case in ('layer-preference', 'layer-bitmap-preference', 'layer-base-preference',

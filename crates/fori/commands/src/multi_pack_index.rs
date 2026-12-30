@@ -9,7 +9,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod chain;
 mod compact;
@@ -213,6 +213,7 @@ fn write_layer<H: HashKind>(
         ExitStatus::Code(255)
     };
     let mut moved = Vec::new();
+    let mut pinned = Vec::new();
     if (prior.is_some() || original.is_some()) && requested != Some(b"none") {
         if let Some(stamp) = original {
             let bytes = fs::read(&flat).map_err(|e| Error::io("read", &flat, e))?;
@@ -228,10 +229,21 @@ fn write_layer<H: HashKind>(
                 let path = dir.join(&name);
                 if let Some(stamp) = Stamp::get(&path)? {
                     moved.push((path, stamp, layers.join(name)));
+                } else {
+                    // A detached sidecar must not become part of the converted base by accident.
+                    pinned.push((path, None));
+                    pinned.push((layers.join(name), None));
                 }
             }
         } else {
             names = fs::read(&chain).map_err(|e| Error::io("read", &chain, e))?;
+            for line in names.split_inclusive(|&b| b == b'\n') {
+                let raw = line.strip_suffix(b"\n").ok_or_else(|| Error::invalid("invalid MIDX chain"))?;
+                capture_layer(&layers, fori_core::Id::<H>::parse(raw)?, &mut pinned)?;
+                if through == Some(raw) {
+                    break;
+                }
+            }
         }
         if let Some(raw) = through
             && (raw.is_empty() || !names.split(|&b| b == b'\n').any(|id| id == raw))
@@ -253,15 +265,17 @@ fn write_layer<H: HashKind>(
         Err(status) => return Ok(status),
     };
     let layer = chain::prepare(ctx, store, &packs, &base, &indexed, order.as_deref(), options)?;
+    let Some(chain::Layer { sum, bytes, bitmap, order }) = layer else { return Ok(ExitStatus::Success) };
+    let reverse = layer_reverse(&layers, sum, order)?;
     match fs::create_dir(&layers) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && layers.symlink_metadata().is_ok_and(|m| m.is_dir()) => (),
         Err(e) => return Err(Error::io("create", &layers, e)),
     }
-    let Some(chain::Layer { sum, bytes, bitmap }) = layer else { return Ok(ExitStatus::Success) };
     let lock = if detached { None } else { Some(Lock::take(&chain, FileMode::Normal)?) };
-    let _flat_lock = original.map(|_| Lock::take(&flat, FileMode::Normal)).transpose()?;
+    let _flat_lock = original.map(|_| Lock::take(&flat, FileMode::Normal)?.close()).transpose()?;
     let mut old = Vec::new();
+    let mut linked_files = Vec::new();
     for (src, stamp, dest) in moved {
         let meta = src.symlink_metadata().map_err(|e| Error::io("stat", &src, e))?;
         if Stamp::from_metadata(&meta) != stamp {
@@ -276,21 +290,18 @@ fn write_layer<H: HashKind>(
             .filter(|s| s.published_from(&meta) && s.matches(&src))
             .ok_or_else(|| Error::invalid("conflicting MIDX layer"))?;
         old.push((src, linked));
+        linked_files.push((dest, Some(linked)));
     }
     let check = || {
         let expected = old.first().map(|(_, stamp)| *stamp);
         if Stamp::get(&chain)? != prior || Stamp::get(&flat)? != expected || !packs.iter().all(|p| p.unchanged()) {
             return Err(Error::invalid("MIDX inputs changed during publication"));
         }
-        Ok(())
+        check_files(&linked_files)?;
+        check_files(&pinned)
     };
     check()?;
-    // A detached writer can race a chain writer. Relink only byte-identical layers.
-    let path = layers.join(format!("multi-pack-index-{sum}.midx"));
-    install_layer(&path, &bytes, sync)?;
-    if let Some(data) = bitmap {
-        install_layer(&path.with_extension("bitmap"), &data, sync)?;
-    }
+    let output = publish_layer(&layers, sum, Some(&bytes), bitmap.as_deref(), reverse.as_deref(), sync, check)?;
     if let Some(mut lock) = lock {
         names.extend_from_slice(sum.hex().as_bytes());
         names.push(b'\n');
@@ -298,34 +309,141 @@ fn write_layer<H: HashKind>(
         if let Some(method) = sync {
             fori_core::fsync_with(lock.file(), method).map_err(|e| Error::io("sync", &chain, e))?;
         }
-        check()?;
         let written = lock.file().metadata().map_err(|e| Error::io("stat", &chain, e))?;
+        let lock = lock.close()?;
+        check()?;
+        check_files(&output)?;
         lock.commit()?;
         if !old.is_empty() {
             let _guard = Lock::take(&chain, FileMode::Normal)?.close()?;
             let installed = Stamp::get(&chain)?
                 .filter(|s| s.published_from(&written))
                 .ok_or_else(|| Error::invalid("MIDX chain changed after publication"))?;
-            retire_index(old, || {
-                if !installed.matches(&chain) {
+            retire_index(old, |removed| {
+                if !installed.matches(&chain) || !packs.iter().all(|p| p.unchanged()) {
                     return Err(Error::invalid("MIDX chain changed after publication"));
                 }
-                Ok(())
+                check_files(&pinned)?;
+                // Unlinking the old name changes the corresponding hard link's ctime.
+                check_files(linked_files.get(removed..).ok_or_else(|| Error::invalid("missing MIDX link"))?)?;
+                check_files(&output)
             })?;
         }
     } else {
+        check()?;
+        check_files(&output)?;
         ctx.line(sum.hex().as_bytes())?;
     }
     Ok(ExitStatus::Success)
 }
 
-fn install_layer(path: &Path, data: &[u8], sync: Option<fori_core::FsyncMethod>) -> Result<()> {
-    if let Some(stamp) = Stamp::get(path)? {
-        if fs::read(path).map_err(|e| Error::io("read", path, e))? != data || !stamp.matches(path) {
+fn capture_layer<H: HashKind>(
+    dir: &Path,
+    sum: fori_core::Id<H>,
+    files: &mut Vec<(PathBuf, Option<Stamp>)>,
+) -> Result<()> {
+    for ext in ["midx", "bitmap", "rev"] {
+        let path = dir.join(format!("multi-pack-index-{sum}.{ext}"));
+        let stamp = Stamp::get(&path)?;
+        if ext == "midx" && stamp.is_none() {
+            return Err(Error::invalid("missing MIDX layer"));
+        }
+        files.push((path, stamp));
+    }
+    Ok(())
+}
+
+fn check_files(files: &[(PathBuf, Option<Stamp>)]) -> Result<()> {
+    for (path, stamp) in files {
+        if Stamp::get(path)? != *stamp {
+            return Err(Error::invalid("MIDX layer changed during publication"));
+        }
+    }
+    Ok(())
+}
+
+fn write_reverse() -> Result<bool> {
+    std::env::var_os("GIT_TEST_MIDX_WRITE_REV")
+        .map_or(Ok(false), |value| fori_repo::config_boolean(Some(value.as_bytes())))
+}
+
+fn layer_reverse<H: HashKind>(dir: &Path, sum: fori_core::Id<H>, order: Vec<usize>) -> Result<Option<Vec<u8>>> {
+    // An earlier detached writer may have installed the optional sidecar.
+    if order.is_empty() || !write_reverse()? && Stamp::get(&dir.join(format!("multi-pack-index-{sum}.rev")))?.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(reverse_index(sum, &order)?))
+}
+
+fn reverse_index<H: HashKind>(checksum: fori_core::Id<H>, order: &[usize]) -> Result<Vec<u8>> {
+    // External reverse indexes use local rows even when embedded RIDX includes a prefix.
+    let mut rev = b"RIDX\0\0\0\x01".to_vec();
+    rev.extend_from_slice(&(if H::LEN == 20 { 1u32 } else { 2 }).to_be_bytes());
+    for &row in order {
+        let n = u32::try_from(row).map_err(|_| Error::invalid("MIDX row overflow"))?;
+        rev.extend_from_slice(&n.to_be_bytes());
+    }
+    rev.extend_from_slice(checksum.as_bytes());
+    let mut digest = H::File::default();
+    digest.update(&rev);
+    rev.extend_from_slice(digest.finish().as_bytes());
+    Ok(rev)
+}
+
+// Detached writers do not take the chain lock. Check all destinations before
+// linking and bind both adopted and new files before advertising the layer.
+fn publish_layer<H: HashKind>(
+    dir: &Path,
+    sum: fori_core::Id<H>,
+    index: Option<&[u8]>,
+    bitmap: Option<&[u8]>,
+    reverse: Option<&[u8]>,
+    sync: Option<fori_core::FsyncMethod>,
+    check: impl Fn() -> Result<()>,
+) -> Result<Vec<(PathBuf, Option<Stamp>)>> {
+    let mut files = Vec::new();
+    let mut missing = Vec::new();
+    let layer = index.map(|data| ("midx", Some(data)));
+    for (ext, content) in layer.into_iter().chain([("rev", reverse), ("bitmap", bitmap)]) {
+        let path = dir.join(format!("multi-pack-index-{sum}.{ext}"));
+        match (Stamp::get(&path)?, content) {
+            (None, Some(data)) => missing.push((path, data)),
+            (None, None) => files.push((path, None)),
+            (Some(_), None) => return Err(Error::invalid("conflicting MIDX sidecar")),
+            (Some(prior), Some(data)) => {
+                verify_layer_file(&path, prior, data)?;
+                files.push((path, Some(prior)));
+            }
+        }
+    }
+    for (path, data) in missing {
+        let staged = Sidecar::stage(&path, None, data, sync)?;
+        check()?;
+        check_files(&files)?;
+        staged.publish()?;
+        let installed = Stamp::get(&path)?.ok_or_else(|| Error::invalid("missing published MIDX file"))?;
+        verify_layer_file(&path, installed, data)?;
+        files.push((path, Some(installed)));
+    }
+    Ok(files)
+}
+
+fn verify_layer_file(path: &Path, stamp: Stamp, data: &[u8]) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    let io = |e| Error::io("read MIDX layer", path, e);
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let mut file = fs::File::from(open(path, flags, Mode::empty()).map_err(|e| io(e.into()))?);
+    let mut buf = [0; 32768];
+    if stamp.len != data.len() as u64 || Stamp::from_metadata(&file.metadata().map_err(io)?) != stamp {
+        return Err(Error::invalid("MIDX layer differs"));
+    }
+    for expected in data.chunks(buf.len()) {
+        let chunk = buf.get_mut(..expected.len()).ok_or_else(|| Error::invalid("invalid layer block"))?;
+        file.read_exact(chunk).map_err(io)?;
+        if chunk != expected {
             return Err(Error::invalid("existing MIDX layer differs"));
         }
-    } else {
-        Sidecar::stage(path, None, data, sync)?.publish()?;
     }
     Ok(())
 }
@@ -334,11 +452,11 @@ fn install_layer(path: &Path, data: &[u8], sync: Option<fori_core::FsyncMethod>)
 // only its captured sidecars. Never sweep detached layers or pack files.
 fn retire_index(
     files: impl IntoIterator<Item = (std::path::PathBuf, Stamp)>,
-    check_output: impl Fn() -> Result<()>,
+    check_output: impl Fn(usize) -> Result<()>,
 ) -> Result<()> {
     let mut withdrawn: Option<std::path::PathBuf> = None;
-    for (path, stamp) in files {
-        check_output()?;
+    for (removed, (path, stamp)) in files.into_iter().enumerate() {
+        check_output(removed)?;
         if let Some(ref entry) = withdrawn
             && Stamp::get(entry)?.is_some()
         {
@@ -448,7 +566,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
     if guard.is_some() {
         let path = dir.join("pack/multi-pack-index");
         let _flat = Lock::take(&path, FileMode::Normal)?.close()?;
-        retire_index(old, || {
+        retire_index(old, |_| {
             if !installed.matches(&path) {
                 return Err(Error::invalid("flat MIDX changed after publication"));
             }
@@ -859,24 +977,7 @@ impl Writer {
                 .and_then(fori_core::Id::<H>::from_bytes)
                 .ok_or_else(|| Error::invalid("missing MIDX checksum"))?;
             let file = path.with_file_name(format!("multi-pack-index-{checksum}.bitmap"));
-            let reverse = if let Some(value) = std::env::var_os("GIT_TEST_MIDX_WRITE_REV")
-                && fori_repo::config_boolean(Some(value.as_bytes()))?
-            {
-                // The standalone reverse index carries the same permutation as RIDX.
-                let mut rev = b"RIDX\0\0\0\x01".to_vec();
-                rev.extend_from_slice(&(if H::LEN == 20 { 1u32 } else { 2 }).to_be_bytes());
-                for &row in &order {
-                    let n = u32::try_from(row).map_err(|_| Error::invalid("MIDX row overflow"))?;
-                    rev.extend_from_slice(&n.to_be_bytes());
-                }
-                rev.extend_from_slice(checksum.as_bytes());
-                let mut digest = H::File::default();
-                digest.update(&rev);
-                rev.extend_from_slice(digest.finish().as_bytes());
-                Some(rev)
-            } else {
-                None
-            };
+            let reverse = write_reverse()?.then(|| reverse_index(checksum, &order)).transpose()?;
             let data = bitmaps.encode(checksum, order.into_iter())?;
             (bytes, Some((file, data, reverse)))
         } else if let Some(batch) = batch {
