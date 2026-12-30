@@ -831,6 +831,31 @@ def midx(r):
         r.overlap(cmd, 'rename multi-pack-index', cmd, held=['objects/pack/multi-pack-index.lock'], success=(True, False))
 
 
+@case('midx-short-peer')
+def midx_short_peer(r):
+    r.git('repack -adn')
+    original, = r.packs.glob('*.pack')
+    alias = r.packs / 'pack-short.pack'
+    index = alias.with_suffix('.idx')
+    for ext in ('.pack', '.idx'):
+        shutil.copyfile(original.with_suffix(ext), alias.with_suffix(ext))
+    peer = r.packs / 'new-index'
+    shutil.copyfile(index, peer)
+    inode = peer.stat().st_ino
+
+    def replace():
+        os.replace(peer, index)
+
+    cmd = 'multi-pack-index write --stdin-packs'
+    status, _ = r.overlap(cmd, 'create multi-pack-index.lock', 'rev-parse HEAD',
+                          pause_candidate=True, receipt=replace, stdin=b'pack-short.idx\n',
+                          success=(r.exe == GIT, True))
+    check(index.stat().st_ino == inode, 'lost replacement index')
+    if r.exe != GIT:
+        check(status == 128 and not (r.packs / 'multi-pack-index').exists(), 'published from stale alias')
+    check(not (r.packs / 'multi-pack-index.lock').exists(), 'leaked index lock')
+
+
 @case('midx-flatten')
 @case('midx-split')
 def midx_conversion(r):

@@ -13,12 +13,12 @@ pub(super) fn prepare<H: HashKind>(
     store: &ObjectStore<H>,
     packs: &[Pack<H>],
     base: &HashSet<Id<H>>,
-    indexed: &HashSet<Id<H>>,
+    indexed: &HashSet<std::path::PathBuf>,
     bitmap_order: Option<&[Id<H>]>,
 ) -> Result<Option<Layer<H>>> {
     let version = u8::try_from(ctx.repo.config.integer("midx.version", 1)?)
         .map_err(|_| Error::invalid("unknown MIDX version"))?;
-    let fresh = packs.iter().filter(|p| !indexed.contains(&p.catalog.checksum()));
+    let fresh = packs.iter().filter(|p| !indexed.contains(&p.path));
     let mut ids = Vec::new();
     'packs: for pack in fresh.clone() {
         for row in 0..pack.catalog.count() {

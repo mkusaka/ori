@@ -2811,6 +2811,124 @@ def check_repack_append(repo, tool):
     repo.setup('cat-file', '-e', 'HEAD')
 
 
+def check_short_bitmap(repo, tool):
+    seed(repo)
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    layers = directory / 'multi-pack-index.d'
+    stem = '.git/objects/pack/pack'
+    write = ['multi-pack-index', 'write', '--incremental', '--bitmap', '--stdin-packs']
+    for i in range(2):
+        if i:
+            git('commit', '--allow-empty', '-qm', 'tip')
+        revisions = ['HEAD', '^HEAD^'] if i else ['HEAD']
+        ids = git('rev-list', '--objects', '--no-object-names', *revisions)
+        digest = git('pack-objects', stem, data=ids).strip().decode()
+        pack = directory / f'pack-{digest}.pack'
+        alias = directory / f'pack-short-{i}.pack'
+        for ext in ('.idx', '.pack'):
+            shutil.copyfile(pack.with_suffix(ext), alias.with_suffix(ext))
+        name = alias.with_suffix('.idx').name.encode()
+        code, out, err = repo.call(tool, write, data=name + b'\n')
+        assert not code and not out, err
+        rows = (layers / 'multi-pack-index-chain').read_bytes().splitlines()
+        assert len(rows) == i + 1
+        layer = layers / ('multi-pack-index-' + rows[-1].decode() + '.midx')
+        raw = layer.read_bytes()
+        assert int.from_bytes(raw[8:12], 'big') == 1 and name + b'\0' in raw
+        assert layer.with_suffix('.bitmap').exists()
+        git('multi-pack-index', 'verify')
+        git('rev-list', '--test-bitmap', 'HEAD')
+    git('fsck', '--full', '--strict')
+
+
+def check_midx_short(repo, tool, case):
+    git = repo.setup
+    stem = '.git/objects/pack/pack'
+    write = ['multi-pack-index', 'write']
+    oid = git('hash-object', '-w', '--stdin', data=b'blob')
+    digest = git('pack-objects', stem, data=oid).strip().decode()
+    original = repo.root / f'{stem}-{digest}.pack'
+    git('prune-packed')
+    directory = original.parent
+    flat = directory / 'multi-pack-index'
+    layers = directory / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    if case == 'short-convert':
+        git(*write)
+    elif case in ('short-append', 'short-detached'):
+        git(*write, '--incremental')
+    aliases = [directory / f'pack-alias-{i:04}.pack' for i in range(3)]
+    for alias in aliases:
+        for ext in ('.idx', '.pack'):
+            shutil.copyfile(original.with_suffix(ext), alias.with_suffix(ext))
+    expected = [original, *aliases]
+    if case == 'short-only':
+        for path in directory.glob(original.stem + '.*'):
+            path.unlink()
+        expected = aliases
+    before = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.glob('pack-*')}
+
+    def index(p):
+        return p.with_suffix('.idx').name.encode()
+
+    def check_names(path, packs):
+        raw = path.read_bytes()
+        assert int.from_bytes(raw[8:12], 'big') == len(packs), (path, raw[8:12])
+        assert all(index(p) + b'\0' in raw for p in packs)
+        return raw
+
+    if case in ('short-append', 'short-convert', 'short-detached'):
+        args = [*write, '--incremental']
+        hash_size = len(oid.strip()) // 2
+        base = chain.read_bytes() if chain.exists() else flat.read_bytes()[-hash_size:].hex().encode() + b'\n'
+        other = git('hash-object', '-w', '--stdin', data=b'other')
+        new = directory / ('pack-' + git('pack-objects', stem, data=other).strip().decode() + '.pack')
+        expected = [*aliases, new]
+        data = b''
+        if case != 'short-append':
+            args.append('--stdin-packs')
+            expected = [aliases[1], new]
+            data = b'\n'.join(map(index, [original, aliases[1], new, new])) + b'\nunknown.idx\n'
+        if case == 'short-detached':
+            code, name, err = repo.call(tool, [*args, '--no-write-chain-file', '--base=' + base.strip().decode()], data=data)
+            assert not code and name and chain.read_bytes() == base, err
+            check_names(layers / ('multi-pack-index-' + name.strip().decode() + '.midx'), expected)
+        code, out, err = repo.call(tool, args, data=data)
+        assert not code and not out, err
+        rows = chain.read_bytes().splitlines()
+        assert len(rows) == 2 and rows[0] == base.strip() and not flat.exists()
+        check_names(layers / ('multi-pack-index-' + rows[1].decode() + '.midx'), expected)
+        if case == 'short-detached':
+            assert rows[1] == name.strip()
+        prior = chain.read_bytes()
+        candidate(repo, tool, *write, '--incremental')
+        assert chain.read_bytes() == prior
+    else:
+        if case == 'short-select':
+            expected = aliases[1:]
+            data = b'\n'.join(map(index, expected)) + b'\nunknown.idx\n'
+            # An excluded alias may be incomplete while its producer writes it.
+            aliases[0].write_bytes(b'unfinished')
+            code, out, err = repo.call(tool, [*write, '--stdin-packs'], data=data)
+            assert not code and not out, err
+            assert aliases[0].read_bytes() == b'unfinished'
+            aliases[0].write_bytes(before[aliases[0]][1])
+        elif case == 'short-preferred':
+            candidate(repo, tool, *write, '--preferred-pack=' + aliases[1].name)
+        else:
+            candidate(repo, tool, *write)
+        raw = check_names(flat, expected)
+        if case == 'short-preferred':
+            start = int.from_bytes(raw[raw.index(b'OOFF')+4:][:8], 'big')
+            assert int.from_bytes(raw[start:start+4], 'big') == sorted(expected).index(aliases[1])
+    assert all((p.stat().st_ino, p.read_bytes()) == stamp for p, stamp in before.items())
+    git('multi-pack-index', 'verify')
+    candidate(repo, tool, 'multi-pack-index', 'verify')
+    assert git('cat-file', 'blob', oid.strip().decode()) == b'blob'
+    git('fsck', '--full', '--strict')
+
+
 def check_incremental_midx(repo, tool):
     seed(repo)
     repo.setup('repack', '-ad')
@@ -4283,6 +4401,14 @@ def main():
                   'pack-lazy',
                   'pack-lazy-filter',
                   'pack-sources', 'pack-missing', 'pack-filters', 'pack-follow', 'incremental-midx', 'named-bitmap', 'wire-filters',
+                  'short-bitmap',
+                  'short-all',
+                  'short-only',
+                  'short-preferred',
+                  'short-select',
+                  'short-append',
+                  'short-convert',
+                  'short-detached',
                   'layer-bitmap',
                   'tree-checkout',
                   'cruft-input',
@@ -4415,6 +4541,11 @@ def main():
                 check_local_tag(repo, args.fori.resolve())
             elif case == 'filter-options':
                 check_filter_options(repo, args.fori.resolve())
+            elif case == 'short-bitmap':
+                check_short_bitmap(repo, args.fori.resolve())
+            elif case in ('short-all', 'short-only', 'short-preferred', 'short-select',
+                          'short-append', 'short-convert', 'short-detached'):
+                check_midx_short(repo, args.fori.resolve(), case)
             elif case == 'layer-bitmap':
                 check_layer_bitmap(repo, args.fori.resolve())
             elif case == 'tree-checkout':
