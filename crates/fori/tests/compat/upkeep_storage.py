@@ -3506,6 +3506,172 @@ def check_inline_bitmap(repo, tool, case):
     git('fsck', '--strict', '--full')
 
 
+def check_single_sample(repo, tool):
+    git = repo.setup
+    seed(repo)
+    git('repack', '-adn')
+    write = ['multi-pack-index', 'write', '--incremental', '--bitmap']
+    git(*write)
+    base = git('rev-parse', 'HEAD').strip().decode()
+    data = bytearray()
+    for i in range(107):
+        parent = base if not i else f':{i}'
+        date = 1700000100 + max(i, 3)
+        data.extend((f'commit refs/heads/line\nmark :{i+1}\ncommitter A <a@b> {date} +0000\n'
+                     f'data 3\n{i:03}\nfrom {parent}\n\n').encode())
+    git('fast-import', '--quiet', data=data)
+    git('repack', '-dn')
+    directory = repo.root / '.git/objects/pack/multi-pack-index.d'
+    chain = directory / 'multi-pack-index-chain'
+    before = chain.read_bytes()
+    # Exactly one sample falls in the four-way tie. Have Git generate all
+    # choices explicitly, then ask the native writer to adopt without a hint.
+    detached = [*write, '--no-write-chain-file', '--refs-snapshot=snapshot']
+    images = []
+    for depth in range(103, 107):
+        tip = git('rev-parse', f'line~{depth}')
+        repo.write('snapshot', git('rev-parse', 'line') + b'+' + tip)
+        name = git(*detached)
+        path = directory / f'multi-pack-index-{name.strip().decode()}.bitmap'
+        raw = path.read_bytes()
+        rows, _ = bitmap_rows(raw, hashlib.new(repo.algo).digest_size)
+        assert len(rows) == 103 and chain.read_bytes() == before
+        images.append((name, {r[0] for r in rows}))
+        if tool != repo.git:
+            stamp = path.stat().st_ino
+            code, out, err = repo.call(tool, [*write, '--no-write-chain-file'])
+            assert not code and out == name, (code, out, err)
+            assert (path.stat().st_ino, path.read_bytes()) == (stamp, raw)
+            assert chain.read_bytes() == before
+        path.unlink()
+    assert all(layer == name for layer, _ in images)
+    assert len(set.intersection(*(ids for _, ids in images))) == 102
+    assert len(set.union(*(ids for _, ids in images))) == 106
+    candidate(repo, tool, *write)
+    assert chain.read_bytes() == before + name
+    git('multi-pack-index', 'verify')
+    git('rev-list', '--test-bitmap', 'line')
+    git('fsck', '--strict', '--full')
+
+
+def check_sample_window(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    base = git('rev-parse', 'HEAD').strip()
+    git('repack', '-adn')
+    first = case == 'layer-sample-first'
+    compact = case == 'layer-sample-compact'
+    lookup = case in ('layer-sample-lookup', 'layer-sample-guards')
+    git('config', 'pack.writeBitmapLookupTable', str(lookup).lower())
+    directory = repo.root / '.git/objects/pack/multi-pack-index.d'
+    chain = directory / 'multi-pack-index-chain'
+    write = ['multi-pack-index', 'write', '--incremental', '--bitmap']
+    prefix = 0 if first else len(objects(repo))
+    if not first:
+        git(*write)
+    # Independent tips: removing one makes that commit ineligible, not an
+    # ancestor of another root. Both 107 and 108 tips yield 103 samples.
+    for batch in range(2):
+        data = bytearray()
+        for n in range(batch * 54, (batch + 1) * 54):
+            data.extend((f'commit refs/heads/tip-{n:03}\ncommitter A <a@b> 1700000100 +0000\n'
+                         f'data 3\n{n:03}\nfrom {base.decode()}\n\n').encode())
+        git('fast-import', '--quiet', data=data)
+        git('repack', '-dn')
+        if compact:
+            git(*write)
+    tips = git('for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads/tip-*').splitlines()
+    refs = dict(line.split() for line in tips)
+    assert len(refs) == 108
+    before = chain.read_bytes() if chain.exists() else b''
+    if compact:
+        write = ['multi-pack-index', 'compact', '--incremental', '--bitmap', *before.decode().splitlines()[1:]]
+    if case == 'layer-sample-snapshot':
+        repo.write('snapshot', b'\n'.join(refs) + b'\n')
+        write.append('--refs-snapshot=snapshot')
+    detached = [*write, '--no-write-chain-file']
+    name = git(*detached)
+    bitmap = directory / f'multi-pack-index-{name.strip().decode()}.bitmap'
+    width = hashlib.new(repo.algo).digest_size
+    indexed = sorted(objects(repo) if first else refs)
+
+    def selected(data):
+        rows, _ = bitmap_rows(data, width)
+        assert len(rows) == 103 and bool(data[7] & 16) == lookup
+        assert all(row >= prefix for row, _, _ in rows)
+        return {indexed[row-prefix] for row, _, _ in rows}
+
+    original = bitmap.read_bytes()
+    prior = selected(original)
+    assert len(prior) == 103 and prior <= refs.keys()
+    omit = next(oid for oid in refs if oid in prior)
+    # Ask Git for a second valid set on the same physical layer. The two
+    # encodings must differ even on platforms with a stable date sort.
+    git('update-ref', '-d', refs[omit].decode(), omit.decode())
+    if case == 'layer-sample-snapshot':
+        repo.write('snapshot', b'\n'.join(oid for oid in refs if oid != omit) + b'\n')
+    bitmap.unlink()
+    assert git(*detached) == name
+    alternate = bitmap.read_bytes()
+    current = selected(alternate)
+    assert len(current) == 103 and current <= refs.keys() and omit not in current
+    assert current != prior
+
+    def reject(data):
+        bitmap.unlink()
+        bitmap.write_bytes(data)
+
+        def inventory():
+            return {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+
+        saved = inventory()
+        for cmd in (detached, write):
+            code, out, err = repo.call(tool, cmd)
+            assert code == 128 and not out, (code, out, err)
+            assert inventory() == saved
+
+    if tool != repo.git:
+        # Correctly sealed Git rows, but one tip no longer belongs to this walk.
+        reject(original)
+        bitmap.unlink()
+        bitmap.write_bytes(alternate)
+    git('update-ref', refs[omit].decode(), omit.decode())
+    if case == 'layer-sample-snapshot':
+        repo.write('snapshot', b'\n'.join(refs) + b'\n')
+    if case == 'layer-sample-guards' and tool != repo.git:
+        # A priority change or pseudo-merge policy invalidates free exchange.
+        git('update-ref', 'refs/heads/prefer/chosen', omit.decode())
+        git('config', 'pack.preferBitmapTips', 'refs/heads/prefer')
+        reject(alternate)
+        git('config', '--unset', 'pack.preferBitmapTips')
+        git('update-ref', '-d', 'refs/heads/prefer/chosen', omit.decode())
+        git('config', 'bitmapPseudoMerge.tags.pattern', 'refs/tags/')
+        reject(alternate)
+        git('config', '--unset', 'bitmapPseudoMerge.tags.pattern')
+        rows, _ = bitmap_rows(alternate, width)
+        damaged = bytearray(alternate[:-width])
+        damaged[rows[0][2]+5] ^= 1
+        reject(bytes(damaged) + hashlib.new(repo.algo, damaged).digest())
+        bitmap.unlink()
+        bitmap.write_bytes(alternate)
+    expected = original if tool == repo.git else alternate
+    inode = bitmap.stat().st_ino
+    status, out, err = repo.call(tool, detached)
+    assert not status and out == name and bitmap.read_bytes() == expected, (status, out, err)
+    assert (chain.read_bytes() if chain.exists() else b'') == before
+    candidate(repo, tool, *write)
+    assert chain.read_bytes() == (before.splitlines(keepends=True)[0] if compact else before) + name
+    assert bitmap.read_bytes() == expected
+    if tool != repo.git:
+        assert bitmap.stat().st_ino == inode
+    git('multi-pack-index', 'verify')
+    git('rev-list', '--test-bitmap', min(selected(expected)).decode())
+    args = ['rev-list', '--objects', '--count', '--all']
+    code, out, err = repo.call(tool, [*args, '--use-bitmap-index'])
+    assert not code and out == git(*args), (code, out, err)
+    git('fsck', '--strict', '--full')
+
+
 def check_layer_dates(repo, tool, case):
     git = repo.setup
     seed(repo)
@@ -5464,6 +5630,13 @@ def main():
                   'live-outside',
                   'live-detached',
                   'live-tag',
+                  'layer-sample-single',
+                  'layer-sample-append',
+                  'layer-sample-lookup',
+                  'layer-sample-first',
+                  'layer-sample-compact',
+                  'layer-sample-snapshot',
+                  'layer-sample-guards',
                   'layer-inline-append',
                   'layer-inline-compact',
                   'layer-inline-cache',
@@ -5885,6 +6058,10 @@ def main():
                 check_named_bitmap(repo, args.fori.resolve())
             elif case in ('live-flat', 'live-first', 'live-append', 'live-outside', 'live-detached', 'live-tag'):
                 check_live_bitmap(repo, args.fori.resolve(), case)
+            elif case == 'layer-sample-single':
+                check_single_sample(repo, args.fori.resolve())
+            elif case.startswith('layer-sample-'):
+                check_sample_window(repo, args.fori.resolve(), case)
             elif case.startswith('layer-inline-'):
                 check_inline_bitmap(repo, args.fori.resolve(), case)
             elif case.startswith('layer-dates-'):

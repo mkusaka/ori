@@ -344,7 +344,43 @@ impl Anchor {
 struct LayerSamples {
     commits: Vec<u32>,
     ties: Vec<std::ops::Range<usize>>,
+    alternatives: Vec<(std::ops::Range<usize>, Vec<u32>)>,
     groups: Option<Vec<Vec<u32>>>,
+}
+
+impl LayerSamples {
+    // A date sort can exchange any two candidates with identical selection
+    // priority. Keep every window's preferred/merge/fallback decision fixed.
+    fn reorder(&mut self, offsets: &HashMap<u32, u64>) -> Result<bool> {
+        if self.commits.len() != offsets.len() {
+            return Ok(false);
+        }
+        let mut proposed = self.commits.clone();
+        for (range, candidates) in &self.alternatives {
+            let mut matching = candidates.iter().filter(|row| offsets.contains_key(row));
+            for row in proposed.get_mut(range.clone()).ok_or_else(invalid)? {
+                let Some(next) = matching.next() else { return Ok(false) };
+                *row = *next;
+            }
+            if matching.next().is_some() {
+                return Ok(false);
+            }
+        }
+        if !proposed.iter().all(|row| offsets.contains_key(row)) {
+            return Ok(false);
+        }
+        for range in &self.ties {
+            let rows = proposed.get_mut(range.clone()).ok_or_else(invalid)?;
+            if !rows.is_sorted_by_key(|row| offsets.get(row)) {
+                rows.sort_unstable_by_key(|row| offsets.get(row));
+            }
+        }
+        if proposed == self.commits {
+            return Ok(false);
+        }
+        self.commits = proposed;
+        Ok(true)
+    }
 }
 
 /// Retain the graph in topological order, not the closures. Each batch
@@ -576,19 +612,39 @@ impl Bitmaps {
             let mut ordered = samples(&candidates, &preferred)?;
             ordered.sort_by_key(|&(time, _)| time);
             let mut ties = Vec::new();
+            let mut alternatives = Vec::new();
             let mut rows = Vec::with_capacity(ordered.len());
+            let mut dates = candidates.chunk_by(|a, b| a.0 == b.0).rev();
+            // Pseudo-merge membership may depend on precisely which tips were sampled.
+            let exchange = group_dates.is_none() && ordered.len() < candidates.len();
             for run in ordered.chunk_by(|a, b| a.0 == b.0) {
                 let start = rows.len();
                 rows.extend(run.iter().map(|&(_, row)| row));
                 if run.len() > 1 {
                     ties.push(start..rows.len());
                 }
+                if exchange {
+                    let date = run.first().ok_or_else(invalid)?.0;
+                    let pool = dates.find(|set| set.first().is_some_and(|r| r.0 == date)).ok_or_else(invalid)?;
+                    if pool.len() > run.len() {
+                        let priority = |&(_, row, merge): &(u64, u32, bool)| (preferred.contains(&row), merge);
+                        let first = priority(pool.first().ok_or_else(invalid)?);
+                        if pool.iter().all(|row| priority(row) == first) {
+                            alternatives.push((start..rows.len(), pool.iter().map(|r| r.1).collect()));
+                        }
+                    }
+                }
             }
             let changed = group_dates.is_some() && rows.len() != candidates.len() && {
                 let prior = commits.iter().copied().collect::<HashSet<_>>();
                 rows.iter().any(|row| !prior.contains(row))
             };
-            Some(LayerSamples { groups: changed.then(|| select_groups(&rows)).transpose()?, commits: rows, ties })
+            Some(LayerSamples {
+                groups: changed.then(|| select_groups(&rows)).transpose()?,
+                commits: rows,
+                ties,
+                alternatives,
+            })
         } else {
             None
         };
@@ -692,22 +748,11 @@ impl Bitmaps {
     // Use offsets only as sort keys within those runs, never as read addresses.
     pub(crate) fn reorder_ties(&mut self, offsets: &HashMap<u32, u64>) -> Result<bool> {
         let Some(samples) = &mut self.dated else { return Ok(false) };
-        if samples.commits.len() != offsets.len() || !samples.commits.iter().all(|row| offsets.contains_key(row)) {
-            return Ok(false);
-        }
-        let mut changed = false;
-        for range in &samples.ties {
-            let rows = samples.commits.get_mut(range.clone()).ok_or_else(invalid)?;
-            if !rows.is_sorted_by_key(|row| offsets.get(row)) {
-                rows.sort_unstable_by_key(|row| offsets.get(row));
-                changed = true;
-            }
-        }
-        Ok(changed)
+        samples.reorder(offsets)
     }
 
     pub(crate) fn tied_rows(&self) -> Option<usize> {
-        self.dated.as_ref().filter(|s| !s.ties.is_empty()).map(|s| s.commits.len())
+        self.dated.as_ref().filter(|s| !s.ties.is_empty() || !s.alternatives.is_empty()).map(|s| s.commits.len())
     }
 
     pub(crate) fn use_legacy_order(&mut self) -> bool {
@@ -860,6 +905,27 @@ mod tests {
         let ranks =
             super::indexed_ranks([0, 4, 4, 3].into_iter(), &candidates, 1, &[0, 1, 2, 4, 7], &[0, 0, 0, 1, 0, 2, 1])?;
         assert_eq!(ranks, [(4, 0), (3, 1), (2, 2), (1, 3)].into());
+        Ok(())
+    }
+
+    #[test]
+    fn tied_sample_exchange_preserves_each_date_quota() -> fori_core::Result<()> {
+        let mut samples = super::LayerSamples {
+            commits: vec![2, 4, 5, 9],
+            ties: std::iter::once(1..3).collect(),
+            alternatives: vec![(0..1, vec![1, 2]), (1..3, vec![3, 4, 5])],
+            groups: None,
+        };
+        // Neither matching the total nor being a reachable commit is sufficient.
+        for rows in [[1, 2, 3, 9], [3, 4, 5, 9], [1, 3, 4, 8], [1, 3, 3, 9]] {
+            let offsets = rows.into_iter().zip(0..).collect();
+            assert!(!samples.reorder(&offsets)?);
+            assert_eq!(samples.commits, [2, 4, 5, 9]);
+        }
+        let offsets = [1, 5, 3, 9].into_iter().zip(0..).collect();
+        assert!(samples.reorder(&offsets)?);
+        assert_eq!(samples.commits, [1, 5, 3, 9]);
+        assert!(!samples.reorder(&offsets)?);
         Ok(())
     }
 
