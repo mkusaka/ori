@@ -386,6 +386,11 @@ class Measurement(unittest.TestCase):
             self.assertEqual(len(jobs), 10)
             fetch = 'go/fetch-ssh-little/plain'
             self.assertEqual(jobs[-1][fetch]['_archive'], path.name)
+            count = 'linux/rev-list-count/plain'
+            next(j[count] for j in jobs if count in j)['count_first'] = list('ab' * 10)
+            with patch.object(hour_compare.join, 'load_jobs', return_value=jobs):
+                with self.assertRaisesRegex(ValueError, 'two count starts'):
+                    load(items)
             for broken in [items[:-1], items + items[:1], [dict(items[0], digest=''), *items[1:]],
                            [dict(items[0], id=1), *items[1:]],
                            [dict(items[0], workflow_run=dict(id=123, head_sha='b' * 40)), *items[1:]]]:
@@ -576,6 +581,26 @@ class Measurement(unittest.TestCase):
             self.assertIn(f'|{name}|7 → 4|', out.getvalue())
             self.assertNotIn('Git ms', out.getvalue())
             self.assertNotIn('Old ×', out.getvalue())
+
+    def test_hour_group_draws_stay_aligned(self):
+        import hour_compare as hc
+
+        fetch = 'go/fetch-ssh-little/plain'
+        clone = 'go/clone-ssh/plain'
+        count = 'linux/rev-list-count/plain'
+        # Inverse fluctuations on shared jobs cancel only within each draw.
+        old = {fetch: (1, [1, 4]), clone: (1, [1, .25]), count: (1, [1, 1])}
+        new = {fetch: (.8, [.5, 2]), clone: (2.45, [4, 1]), count: (1.1, [1, 1.2])}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.hour_groups(old, new)
+        self.assertIn('Network (2 rows): 1.0000 [1.000–1.000] → 1.4000 [1.414–1.414]', out.getvalue())
+        self.assertIn('change 1.4000 [1.414–1.414]; new below 0.95: ' + fetch, out.getvalue())
+        self.assertIn('Asked by tools (1 row): 1.0000 [1.000–1.000] → 1.1000 [1.000–1.200]', out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.hour_groups(old, {fetch: new[fetch], 'linux/log/plain': new[count]})
+        self.assertEqual(out.getvalue(), '')
+        with self.assertRaises(ValueError):
+            hc.hour_groups(old, {clone: (1, [1]), fetch: new[fetch]})
 
     def test_hour_comparison_deltas(self):
         import hour_compare
@@ -1799,6 +1824,87 @@ class Measurement(unittest.TestCase):
             self.assertEqual(row['boundary_scan_bytes'], [8000])
             self.assertEqual(row['fetch_phases_us'], [['walk_objects', 120]])
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_count_starts(self):
+        import random
+        import hour_compare as hc
+        from types import SimpleNamespace
+
+        name = 'linux/rev-list-count/plain'
+        row = dict(name=name, cold=False, starts=2)
+        ok = sp.CompletedProcess([], 0, b'129\n', b'')
+        samples = []
+        order = 'abba'
+        times = [(1100, 900), (900, 1100), (1100, 1100), (1000, 1000)]
+        for first, both in zip(order, times):
+            for side in ('ab' if first == 'a' else 'ba'):
+                for i, wall in enumerate(both if side == 'b' else (1200, 1200)):
+                    data = f'0 {wall * 1000} 0.00100{i} {900 - i} 12 3 0.00090{i} 24 5 {len(samples)} 1000'
+                    samples.append(sp.CompletedProcess([], 0, data.encode(), b''))
+        with (patch.object(bench.random, 'randrange', side_effect=[0, 1]),
+              patch.object(bench.cases, 'check_edit', return_value=None),
+              patch.object(bench.sp, 'run', side_effect=[ok, ok, *samples]) as run):
+            bench.run(row, [['git'], ['fori']], Path(os.devnull), [lambda: None] * 2,
+                      SimpleNamespace(exe='launcher', pairs=4))
+        self.assertEqual(run.call_count, 18)  # Two controls, no extra timed launches.
+        row = json.loads(json.dumps(row, sort_keys=True))
+        self.assertEqual(row['count_first'], list(order))
+        self.assertNotIn('fetch_first', row)
+        self.assertEqual(row['ratio'], 1.2)
+        self.assertEqual([p['b']['count_starts'][0]['involuntary_switches'] for p in row['pairs']], [2, 4, 8, 14])
+        self.assertEqual(row['pairs'][0]['a']['rss_bytes'], 900)
+        hc.check_count_pairs([{name: row}])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.count_report('new', name, [{name: row}])
+        self.assertIn('1/4 pairs below 1.2', out.getvalue())
+        self.assertIn('wall +0.00 µs, CPU +166.75 µs', out.getvalue())
+        self.assertIn('first only/second only/both/neither: 1/1/1/1', out.getvalue())
+        self.assertIn('Start 1, Git first (2): median excess +50.00 µs', out.getvalue())
+        self.assertIn('Start 2, fori first (2): median excess +100.00 µs', out.getvalue())
+        for key in ['wall_ns', 'cpu_s', 'rss_bytes']:
+            bad = copy.deepcopy(row)
+            bad['pairs'][0]['a'][key] += 1
+            with self.assertRaisesRegex(ValueError, 'disagree'):
+                hc.check_count_pairs([{name: bad}])
+        for key, value in [('wall_ns', 0), ('cpu_s', False), ('system_cpu_s', .002), ('input_blocks', -1),
+                           ('minor_faults', .5), ('major_faults', float('nan')), ('rss_bytes', True),
+                           ('unexpected', 1), ('voluntary_switches', None)]:
+            bad = copy.deepcopy(row)
+            start = bad['pairs'][-1]['b']['count_starts'][1]
+            if value is None:
+                del start[key]
+            else:
+                start[key] = value
+            with self.assertRaises(ValueError, msg=key):
+                hc.check_count_pairs([{name: bad}])
+        for invalid in [None, [], [None, None], [1], [1, 2, 3]]:
+            bad = copy.deepcopy(row)
+            bad['pairs'][-1]['a']['count_starts'] = invalid
+            with self.assertRaises(ValueError):
+                hc.check_count_pairs([{name: bad}])
+        for change in (dict(count_first=list('aabb')), dict(count_first=None), dict(cold=True), dict(starts=1)):
+            with self.assertRaisesRegex(ValueError, 'order'):
+                hc.check_count_pairs([{name: dict(row, **change)}])
+        legacy = copy.deepcopy(row)
+        del legacy['count_first']
+        with self.assertRaisesRegex(ValueError, 'without order'):
+            hc.check_count_pairs([{name: legacy}])
+        for pair in legacy['pairs']:
+            for arm in pair.values():
+                del arm['count_starts']
+        hc.check_count_pairs([{name: legacy}])
+        self.assertEqual(list(hc.estimates([{name: legacy}], random.Random(42))),
+                         list(hc.estimates([{name: row}], random.Random(42))))
+        with self.assertRaisesRegex(ValueError, 'mixed count'):
+            hc.check_count_pairs([{name: legacy}, {name: row}])
+        with self.assertRaisesRegex(ValueError, 'two count starts'):
+            hc.check_count_pairs([{name: dict(legacy, count_first=list(order))}])
+        with self.assertRaisesRegex(ValueError, 'unexpected count'):
+            hc.check_count_pairs([{'linux/log/plain': row}])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.count_report('old', name, [{name: legacy}])
+        self.assertIn('1/4 pairs below 1.2', out.getvalue())
+        self.assertIn('not recorded', out.getvalue())
 
     def test_fetch_pair_resources(self):
         import hour_compare as hc

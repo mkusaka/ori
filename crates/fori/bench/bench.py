@@ -328,7 +328,8 @@ class Failed(Exception):
     pass
 
 
-def measure(exe, cmd, data, count, cold, *, faults=False, server=None):
+def measure(exe, cmd, data, count, cold, *, faults=False, server=None, keep_starts=False):
+    starts = [] if keep_starts else None
     wall = cpu = peak = minor = major = 0
     system = blocks = voluntary = involuntary = 0
     with data.open("rb") as f:
@@ -347,6 +348,8 @@ def measure(exe, cmd, data, count, cold, *, faults=False, server=None):
              voluntary_cs, involuntary_cs, start) = p.stdout.split()
             if int(status):
                 raise Failed(f'exit {int(status)}: {p.stderr.decode(errors="replace")}')
+            if starts is not None:
+                starts.append((elapsed, used, rss, soft, hard, kernel, inputs, voluntary_cs, involuntary_cs))
             wall += int(elapsed)
             cpu += float(used)
             peak = max(peak, int(rss))
@@ -358,6 +361,13 @@ def measure(exe, cmd, data, count, cold, *, faults=False, server=None):
                 voluntary += int(voluntary_cs)
                 involuntary += int(involuntary_cs)
     row = dict(wall_ns=wall / count, cpu_s=cpu / count, rss_bytes=peak)
+    if starts is not None:
+        row['count_starts'] = [
+            dict(wall_ns=int(elapsed), cpu_s=float(used), rss_bytes=int(rss), minor_faults=int(soft),
+                 major_faults=int(hard), system_cpu_s=float(kernel), input_blocks=int(inputs),
+                 voluntary_switches=int(voluntary_cs), involuntary_switches=int(involuntary_cs))
+            for elapsed, used, rss, soft, hard, kernel, inputs, voluntary_cs, involuntary_cs in starts
+        ]
     if server and server.exists():
         calls = [tuple(map(int, line.split())) for line in server.read_text().splitlines()]
         if count != 1 or not calls:
@@ -605,8 +615,10 @@ def run(row, commands, data, restore, args, *, faults=False):
     pairs = row["pairs"] = []
     # JSON object member order is not a durable record of execution order.
     fetch = '/fetch-ssh-little/' in row['name'] and row['starts'] == 1 and not row['cold']
-    if fetch:
-        row['fetch_first'] = []
+    keep_starts = '/rev-list-count/' in row['name'] and row['starts'] == 2 and not row['cold']
+    order = [] if fetch or keep_starts else None
+    if order is not None:
+        row['fetch_first' if fetch else 'count_first'] = order
     for i in range(args.pairs):
         if i % 2 == 0:
             first = random.randrange(2)
@@ -621,7 +633,7 @@ def run(row, commands, data, restore, args, *, faults=False):
                     server = Path(server)
                     server.unlink(missing_ok=True)
                 sample = measure(args.exe, commands[j], data, row['starts'], row['cold'],
-                                 faults=faults or fetch, server=server)
+                                 faults=faults or fetch, server=server, keep_starts=keep_starts)
                 if server and 'server_ns' not in sample:
                     if j == 1 and row['name'].startswith(('small/clone-local/', 'go-200/clone-local/')):
                         sample.update(server_ns=0, server_rss_bytes=0, server_calls=0)
@@ -633,8 +645,8 @@ def run(row, commands, data, restore, args, *, faults=False):
                 row.update(state='invalid', error=f'pair {i+1}, {"ab"[j]} {e}')
                 return
         pairs.append(pair)
-        if fetch:
-            row['fetch_first'].append('ab'[first])
+        if order is not None:
+            order.append('ab'[first])
     # Repeat the same snapshot after all native pairs. Never trace a timing or its output control.
     if commands[1][1:] == ['fetch', 'origin'] and os.getenv('FORI_SERVER_LOG'):
         restore[1]()

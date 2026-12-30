@@ -116,6 +116,43 @@ A long wall interval with little extra CPU does not identify a scheduler,
 storage or network cause. Compare against other pairs on the same CPU
 model before investigating; do not subtract CPU or service to infer idle time.
 
+#### Group comparisons
+
+The `Hour subset` lines compare geometric means only when every scheduled
+member of the group is present in both panels. Each bootstrap draw combines
+operation ratios from the same job resample. Runs are drawn independently;
+matching the CPU model does not pair machines across runs. The CPU report
+splits by fixture, so it omits groups that span fixtures. Network includes
+both SSH little fetch and SSH clone. A strong clone result can lift the
+mean while fetch still misses the floor; the report names every operation
+below 0.95. Asked by tools includes only the short count on this schedule.
+These are diagnostics, not the full group gates.
+
+#### Short revision counts
+
+The warm `rev-list-count` row starts each client twice after one restore.
+The score still uses each arm's mean wall time. CPU remains the mean and
+RSS the maximum. The two starts are not independent pairs. For each pair the row
+keeps `count_first` (`a` for Git first or `b` for fori first, reversed on
+the next pair in the block). Each arm's `count_starts` lists the two
+launcher results in execution order, including the `wait4` counters above.
+No extra commands or tracing run between starts. The hour reader checks
+that both starts reproduce the reported means and peak. Older jobs without
+these fields provide aggregate comparisons only; mixed coverage is invalid.
+
+`hour_compare.py` shows the median paired excess over Git/1.2 for wall and
+CPU, in microseconds. Positive wall excess is how much faster fori would
+need to be at fixed Git time. For new panels it also counts pairs missing
+1.2 on the first start only, second only, both or neither. Exactly 1.2 is
+not a miss. Compare the first Git launch with the first fori launch and
+likewise for the second, separately by which client ran first. Resource
+gaps are fori minus Git, not divided by the target. A gap on both starts
+is not explained by a first-start penalty alone. This cannot separate
+process startup from traversal. Do not filter pairs or treat this short
+shallow workload as the full Asked by tools group.
+
+#### Transfer profiles
+
 For the corresponding ARM transfer profiles use
 `python3 hour_compare.py transfer BEFORE AFTER` with the manifests and all
 three `transfer-profile-*.zip` files per run. These are ratios of full-command

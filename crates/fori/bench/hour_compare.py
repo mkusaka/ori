@@ -105,6 +105,7 @@ def load(root, platform):
                         raise ValueError(f'invalid service observation for {name}')
     check_status_age(jobs)
     check_fetch_pairs(jobs)
+    check_count_pairs(jobs)
     print(f'Run {run[0]} candidate SHA-256:', candidate(row for job in jobs for row in job.values()))
     return run, jobs
 
@@ -243,6 +244,61 @@ def fetch_tail(name, jobs):
     return len(pairs), gaps, excess, statistics.median(tails), max(tails)
 
 
+def check_order(order, pairs, label):
+    if (not isinstance(order, list) or len(order) != len(pairs) or len(order) % 2
+            or any(x not in ('a', 'b') for x in order)
+            or any(x == y for x, y in zip(order[::2], order[1::2]))):
+        raise ValueError(f'invalid {label} order')
+
+
+def check_start(arm, label):
+    for key in join.COLD_METRICS:
+        value = arm.get(key)
+        if (type(value) not in (int, float) or not math.isfinite(value) or value < 0
+                or (key not in ('cpu_s', 'system_cpu_s') and value != int(value))):
+            raise ValueError(f'invalid single-start {label} {key}')
+    if arm['system_cpu_s'] > arm['cpu_s']:
+        raise ValueError(f'{label} system CPU exceeds total CPU')
+
+
+def check_count_pairs(jobs):
+    formats = set()
+    fields = join.COLD_METRICS.keys() | {'rss_bytes'}
+    for job in jobs:
+        for name, row in job.items():
+            count = '/rev-list-count/' in name
+            present = 'count_first' in row
+            if present:
+                if not count or row['starts'] != 2 or row['cold']:
+                    raise ValueError('unexpected count order')
+                check_order(row['count_first'], row['pairs'], 'count')
+            if count:
+                formats.add(present)
+            for pair in row['pairs']:
+                for side in 'ab':
+                    arm = pair[side]
+                    if not present:
+                        if 'count_starts' in arm:
+                            raise ValueError('count starts without order')
+                        continue
+                    starts = arm.get('count_starts')
+                    if not isinstance(starts, list) or len(starts) != 2:
+                        raise ValueError('expected two count starts')
+                    for start in starts:
+                        if not isinstance(start, dict) or start.keys() != fields:
+                            raise ValueError('incomplete count start')
+                        check_start(start, 'count')
+                        if not start['wall_ns'] or type(start['rss_bytes']) is not int or start['rss_bytes'] < 0:
+                            raise ValueError('invalid count wall or RSS')
+                    for key in ('wall_ns', 'cpu_s', 'rss_bytes'):
+                        a, b = (s[key] for s in starts)
+                        expected = max(a, b) if key == 'rss_bytes' else (a + b) / 2
+                        if type(arm.get(key)) not in (int, float) or arm[key] != expected:
+                            raise ValueError(f'count starts disagree with {key}')
+    if len(formats) > 1:
+        raise ValueError('mixed count start evidence')
+
+
 def check_fetch_pairs(jobs):
     # Old warm jobs have neither explicit order nor extended wait4 counters.
     counters = join.COLD_METRICS.keys() - {'wall_ns', 'cpu_s'}
@@ -257,11 +313,7 @@ def check_fetch_pairs(jobs):
             present = 'fetch_first' in row
             formats.add(present)
             if present:
-                order = row['fetch_first']
-                if (not isinstance(order, list) or len(order) != len(pairs) or len(order) % 2
-                        or any(x not in ('a', 'b') for x in order)
-                        or any(x == y for x, y in zip(order[::2], order[1::2]))):
-                    raise ValueError('invalid fetch order')
+                check_order(row['fetch_first'], pairs, 'fetch')
             for pair in pairs:
                 for side in 'ab':
                     arm = pair[side]
@@ -269,13 +321,7 @@ def check_fetch_pairs(jobs):
                         if counters.intersection(arm):
                             raise ValueError('fetch resources without order')
                         continue
-                    for key in join.COLD_METRICS:
-                        value = arm.get(key)
-                        if (type(value) not in (int, float) or not math.isfinite(value) or value < 0
-                                or (key not in ('cpu_s', 'system_cpu_s') and value != int(value))):
-                            raise ValueError(f'invalid single-start fetch {key}')
-                    if arm['system_cpu_s'] > arm['cpu_s']:
-                        raise ValueError('fetch system CPU exceeds total CPU')
+                    check_start(arm, 'fetch')
     if len(formats) > 1:
         raise ValueError('mixed fetch resource evidence')
 
@@ -360,6 +406,63 @@ def status_report(before, after, *, counts_only=False):
             f"{label} ({groups['old'][label]}/{groups['new'][label]})" for label in sorted(common)))
 
 
+def count_report(label, name, jobs):
+    rows = [job[name] for job in jobs if name in job]
+    pairs = [pair for row in rows for pair in row['pairs']]
+
+    def short(pair):
+        return 6 * pair['b']['wall_ns'] > 5 * pair['a']['wall_ns']
+
+    def excess(pair):
+        return (pair['b']['wall_ns'] - pair['a']['wall_ns'] / 1.2) / 1000
+
+    cpu = statistics.median((p['b']['cpu_s'] - p['a']['cpu_s'] / 1.2) * 1e6 for p in pairs)
+    print(f'\n{label} {name}: {sum(map(short, pairs))}/{len(pairs)} pairs below 1.2; '
+          f'median paired fori − Git/1.2 wall {statistics.median(map(excess, pairs)):+.2f} µs, CPU {cpu:+.2f} µs.')
+    if 'count_first' not in rows[0]:
+        print('Individual count starts and launch order not recorded.')
+        return
+    order = [first for row in rows for first in row['count_first']]
+    starts = [[{s: p[s]['count_starts'][i] for s in 'ab'} for p in pairs] for i in range(2)]
+    misses = Counter((short(a), short(b)) for a, b in zip(*starts))
+    print('Below 1.2 on first only/second only/both/neither: ' + '/'.join(
+        str(misses[key]) for key in [(True, False), (False, True), (True, True), (False, False)]))
+    for i, launches in enumerate(starts, 1):
+        for first, client in [('a', 'Git'), ('b', 'fori')]:
+            group = [p for p, side in zip(launches, order) if side == first]
+            fields = []
+            for key, (title, scale) in join.COLD_METRICS.items():
+                gap = statistics.median((p['b'][key] - p['a'][key]) * scale for p in group)
+                fields.append(f'{title} {gap:+.4f}' if key.endswith(('_ns', '_s')) else f'{title} {gap:+g}')
+            print(f'- Start {i}, {client} first ({len(group)}): median excess {statistics.median(map(excess, group)):+.2f} µs; '
+                  'median paired fori − Git: ' + ', '.join(fields))
+
+
+def hour_groups(old, current):
+    # Keep each draw aligned across operations from the same sample jobs.
+    groups = {op: group for group, op, *_ in bench.OPS}
+    members = {}
+    for shard in shards.hour():
+        for op in shard['ops'].split():
+            members.setdefault(groups[op], []).append(f"{shard['size']}/{op}/plain")
+    for group, names in members.items():
+        # CPU subsets are split by fixture. Never label half a group as complete.
+        if not all(name in old and name in current for name in names):
+            continue
+        points, samples = [], []
+        for panel in (old, current):
+            points.append(statistics.geometric_mean(panel[n][0] for n in names))
+            draws = zip(*(panel[n][1] for n in names), strict=True)
+            samples.append([statistics.geometric_mean(draw) for draw in draws])
+        left, right = samples
+        change = [y / x for x, y in zip(left, right, strict=True)]
+        slow = [n for n in names if current[n][0] < .95]
+        size = '1 row' if len(names) == 1 else f'{len(names)} rows'
+        print(f'- Hour subset {group} ({size}): {points[0]:.4f} [{join.verdict(left)[0]}] → '
+              f'{points[1]:.4f} [{join.verdict(right)[0]}]; change {points[1] / points[0]:.4f} '
+              f'[{join.verdict(change)[0]}]; new below 0.95: {", ".join(slow) or "none"}.')
+
+
 def compare(before, after):
     # Replica numbers do not identify the same host across runs. Draw independently.
     rng = random.Random(42)
@@ -382,8 +485,13 @@ def compare(before, after):
     for name in ordered:
         fields = '|'.join(f'{x:.3f} → {y:.3f}' for x, y in zip(old[name][2][2:], current[name][2][2:]))
         print(f'|{name}|{fields}|')
+    print()
+    hour_groups(old, current)
     status_report(before, after)
     for name in ordered:
+        if '/rev-list-count/' in name:
+            count_report('old', name, before)
+            count_report('new', name, after)
         if '/fetch-' not in name:
             continue
         for side, jobs in [('old', before), ('new', after)]:
