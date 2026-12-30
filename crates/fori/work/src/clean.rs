@@ -23,6 +23,11 @@ pub struct Cleaned {
     pub stat: FileStat,
 }
 type Reader<H> = fn(&Id<H>, &mut Vec<u8>) -> Result<()>;
+type ObjectReader<'a, H> = &'a (dyn Fn(&Id<H>, &mut Vec<u8>) -> Result<fori_core::ObjectKind> + Sync);
+struct RuleLookup<'a, H: HashKind> {
+    source: crate::snapshot::Source<'a, H>,
+    read: ObjectReader<'a, H>,
+}
 pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
     blobs: F,
     scratch: Vec<u8>,
@@ -30,6 +35,7 @@ pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
     conversion: &'a fori_repo::Conversion,
     writing: bool,
     index_first: bool,
+    rule_lookup: Option<Box<RuleLookup<'a, H>>>,
     missing_layers: usize,
     symlinks: Vec<std::path::PathBuf>,
     repo: &'a Repository,
@@ -56,7 +62,20 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     }
 
     pub fn with_blobs(repo: &'a Repository, index: &'a Index<H>, blobs: F) -> Result<Self> {
-        Self::open(repo, index, blobs, false)
+        Self::open(repo, index, blobs, false, None)
+    }
+    /// Worktree-first queries can fall back to sparse trees and unmerged stage two.
+    pub fn for_query(
+        repo: &'a Repository,
+        index: &'a fori_index::Image<H>,
+        blobs: F,
+        read: ObjectReader<'a, H>,
+    ) -> Result<Self> {
+        if index.extension(b"sdir").is_none() && index.conflicts().len() == 0 {
+            return Self::with_blobs(repo, index, blobs);
+        }
+        let lookup = Box::new(RuleLookup { source: crate::snapshot::Source::index(index, true), read });
+        Self::open(repo, index, blobs, false, Some(lookup))
     }
     /// Freeze the parent rules for additions under an empty prefix. Unpack-trees
     /// consults the index first, even below a missing worktree directory.
@@ -66,11 +85,17 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         blobs: F,
         prefix: RepoPath<'_>,
     ) -> Result<Attributes> {
-        let mut this = Self::open(repo, index, blobs, true)?;
+        let mut this = Self::open(repo, index, blobs, true, None)?;
         this.indexed_parents(prefix.as_bytes())?;
         Ok(this.attrs)
     }
-    fn open(repo: &'a Repository, index: &'a Index<H>, blobs: F, index_first: bool) -> Result<Self> {
+    fn open(
+        repo: &'a Repository,
+        index: &'a Index<H>,
+        blobs: F,
+        index_first: bool,
+        rule_lookup: Option<Box<RuleLookup<'a, H>>>,
+    ) -> Result<Self> {
         let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
         let fd = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
             .map_err(|e| Error::io("open worktree", root, e.into()))?;
@@ -81,6 +106,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             conversion: &repo.policies()?.conversion,
             writing: false,
             index_first,
+            rule_lookup,
             missing_layers: 0,
             symlinks: Vec::new(),
             repo,
@@ -101,11 +127,24 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         self.dirs.push((base.len(), fd));
         Ok(())
     }
+    fn read_index_rules(&mut self, base: &[u8], data: &mut Vec<u8>) -> Result<bool> {
+        let blob = if let Some(lookup) = &mut self.rule_lookup {
+            let blob = lookup.source.lookup(base, data, &mut lookup.read)?;
+            data.clear();
+            blob
+        } else {
+            let file = path(base).join(".gitattributes");
+            self.index.get(file.as_os_str().as_encoded_bytes(), 0)?.map(|entry| entry.id)
+        };
+        let Some(id) = blob else { return Ok(false) };
+        (self.blobs)(&id, data)?;
+        Ok(true)
+    }
     fn load_index(&mut self, base: &[u8]) -> Result<bool> {
-        let file = path(base).join(".gitattributes");
-        let Some(entry) = self.index.get(file.as_os_str().as_encoded_bytes(), 0)? else { return Ok(false) };
         let mut data = Vec::new();
-        (self.blobs)(&entry.id, &mut data)?;
+        if !self.read_index_rules(base, &mut data)? {
+            return Ok(false);
+        }
         self.attrs.push(base, &data);
         Ok(true)
     }
@@ -125,13 +164,10 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
                 }
             }
             Err(err @ (Errno::NOENT | Errno::LOOP)) => {
-                let file = path(base).join(".gitattributes");
                 if err == Errno::LOOP {
-                    self.symlinks.push(file.clone());
+                    self.symlinks.push(path(base).join(".gitattributes"));
                 }
-                if let Some(entry) = self.index.get(file.as_os_str().as_encoded_bytes(), 0)? {
-                    (self.blobs)(&entry.id, &mut data)?;
-                }
+                self.read_index_rules(base, &mut data)?;
             }
             Err(e) => return Err(Error::io("open", ".gitattributes", e.into())),
         }

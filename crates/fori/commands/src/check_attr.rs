@@ -112,7 +112,16 @@ impl<'a, H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> P
         index: &'a fori_index::Image<H>,
         read: F,
     ) -> Result<Self> {
-        Ok(Self { cleaner: Cleaner::with_blobs(repo, index, read)?, repo, overrides, index })
+        Ok(Self::with_cleaner(repo, overrides, index, Cleaner::with_blobs(repo, index, read)?))
+    }
+
+    pub(super) fn with_cleaner(
+        repo: &'a fori_repo::Repository,
+        overrides: &'a [OsString],
+        index: &'a fori_index::Image<H>,
+        cleaner: Cleaner<'a, H, F>,
+    ) -> Self {
+        Self { cleaner, repo, overrides, index }
     }
 
     pub(super) fn work_mode(&mut self, path: &[u8]) -> Result<u32> {
@@ -193,12 +202,12 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatu
     let mut snapshot = if let Some(tree) = tree.filter(|_| !o.cached) {
         Some(SnapshotAttributes::from_tree(repo, tree, read)?)
     } else if o.cached || repo.layout.worktree.is_none() {
-        Some(SnapshotAttributes::from_index(repo, &base.index, read)?)
+        Some(SnapshotAttributes::for_query(repo, &base.index, read)?)
     } else {
         None
     };
     let mut work = if repo.layout.worktree.is_some() && (!o.cached || snapshot.is_none()) {
-        Some(Cleaner::with_blobs(repo, &base.index, |id, data| crate::merge::read_blob(&store, *id, data))?)
+        Some(Cleaner::for_query(repo, &base.index, |id, data| crate::merge::read_blob(&store, *id, data), &read)?)
     } else {
         None
     };

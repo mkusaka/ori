@@ -618,6 +618,101 @@ def hook_synopsis(r):
     yield step('-C', '.', 'hook', '-h')
 
 
+def collapsed_rules(r):
+    r.write('in/visible.txt', b'visible\n')
+    for directory in ('before', 'out'):
+        r.write(directory + '/.gitattributes', b'*.txt parent=tree text eol=lf\ninner/ folder\n')
+        r.write(directory + '/inner/.gitattributes', b'*.txt pick origin=nested\nb.txt -pick -text\n')
+        r.write(directory + '/inner/a.txt', b'alpha\n')
+        r.write(directory + '/inner/b.txt', b'beta\n')
+        r.write(directory + '/other/c.txt', b'gamma\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'sparse rules')
+    r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'in')
+    r.setup('config', 'advice.sparseIndexExpanded', 'false')
+    assert r.setup('ls-files', '--sparse') == b'before/\nin/visible.txt\nout/\n'
+
+
+def collapsed_rule_queries(r):
+    collapsed_rules(r)
+    index = (r.root / '.git/index').read_bytes()
+    paths = ('out/inner/a.txt', 'out/other/c.txt', 'before/inner/b.txt', 'in/visible.txt',
+             'out/inner/', 'out/inner', 'out/inner/new.txt', 'outside/inner/a.txt',
+             'out/missing/a.txt', 'out/inner/a.txt')
+    for flags in [(), ('--cached',), ('--source=HEAD',)]:
+        yield step('check-attr', *flags, 'pick', 'origin', 'parent', 'folder', '--', *paths)
+    yield step('check-attr', '--all', '-z', '--stdin', data=b'\0'.join(p.encode() for p in paths) + b'\0')
+    yield step('-C', 'in', 'check-attr', 'pick', '--', '../before/inner/a.txt', '../out/inner/b.txt')
+    assert (r.root / '.git/index').read_bytes() == index
+    assert not (r.root / 'out').exists()
+
+
+def collapsed_rule_listing(r):
+    collapsed_rules(r)
+    index = (r.root / '.git/index').read_bytes()
+    yield step('ls-files', '--eol')
+    yield step('ls-files', '--format=%(eolattr)|%(path)', '--', ':(attr:pick)')
+    yield step('ls-files', '-sz', '--', ':(attr:-pick)')
+    yield step('ls-files', '--', ':(attr:parent=tree)', ':(exclude,attr:pick)')
+    yield step('ls-files', '--sparse', '--', ':(attr:pick)')
+    yield step('ls-files', '--sparse', '-ts')
+    assert (r.root / '.git/index').read_bytes() == index
+    assert not (r.root / 'before').exists()
+
+
+def collapsed_rule_overlay(r):
+    collapsed_rules(r)
+    r.write('out/.gitattributes', b'*.txt parent=live\n')
+    r.write('.git/info/attributes', b'out/inner/b.txt origin=info\n')
+    paths = ('before/inner/a.txt', 'out/inner/b.txt', 'out/inner/a.txt', 'out/other/c.txt')
+    for flags in [(), ('--cached',), ('--source=HEAD',)]:
+        yield step('check-attr', *flags, 'pick', 'origin', 'parent', '--', *paths)
+    r.write('out/inner/.gitattributes', b'*.txt origin=live -pick\n')
+    yield step('check-attr', 'pick', 'origin', 'parent', '--', *paths)
+    yield step('check-attr', '--cached', 'pick', 'origin', 'parent', '--', *paths)
+    assert not (r.root / 'out/inner/a.txt').exists()
+
+
+def indexed_link_rules(r):
+    r.write('a.txt', b'content\n')
+    r.write('dir/a.txt', b'nested\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'files')
+    # The indexed link is blob data, not a path to open.
+    for stage, base, key in [(b'0', b'', b'root'), (b'2', b'dir/', b'child')]:
+        target = b'*.txt ' + key + b'=index'
+        r.write((base + target).decode(), b'*.txt wrong\n')
+        oid = r.setup('hash-object', '-w', '--stdin', data=target).strip()
+        r.setup('update-index', '--index-info', data=b'120000 ' + oid + b' ' + stage + b'\t' + base + b'.gitattributes\n')
+    for flags in [(), ('--cached',)]:
+        yield step('check-attr', *flags, 'root', 'child', 'wrong', '--', 'a.txt', 'dir/a.txt')
+    yield step('ls-files', '--', ':(attr:child=index)')
+
+
+def conflicted_rules(r, stages):
+    r.write('a.txt', b'root\n')
+    r.write('dir/a.txt', b'child\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'files')
+    rows = []
+    for path, key in [(b'.gitattributes', b'root'), (b'dir/.gitattributes', b'child')]:
+        for stage in stages:
+            data = b'*.txt ' + key + b'=' + stage + b' text eol=lf\n'
+            oid = r.setup('hash-object', '-w', '--stdin', data=data).strip()
+            rows.append(b'100644 ' + oid + b' ' + stage + b'\t' + path + b'\n')
+    r.setup('update-index', '--index-info', data=b''.join(rows))
+    index = (r.root / '.git/index').read_bytes()
+    paths = ('a.txt', 'dir/a.txt', 'dir/new.txt')
+    yield step('check-attr', 'root', 'child', '--', *paths)
+    yield step('check-attr', '--cached', 'root', 'child', '--', *paths)
+    yield step('ls-files', '--eol', '--', 'a.txt', 'dir/a.txt')
+    yield step('ls-files', '--', ':(attr:child=2)')
+    r.write('dir/.gitattributes', b'*.txt child=live\n')
+    yield step('check-attr', 'root', 'child', '--', *paths)
+    yield step('check-attr', '--cached', 'root', 'child', '--', *paths)
+    assert (r.root / '.git/index').read_bytes() == index
+
+
 def missing_rules(r):
     import shutil
     for name, data in [('.gitattributes', b'*.txt origin=root\n'),
@@ -2283,6 +2378,12 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.mixed-mode-missing': mixed_mode_missing,
          'ordinary.mixed-mode-unmatched': mixed_mode_unmatched,
          'ordinary.hook-synopsis': hook_synopsis,
+         'ordinary.collapsed-rule-queries': collapsed_rule_queries,
+         'ordinary.collapsed-rule-listing': collapsed_rule_listing,
+         'ordinary.collapsed-rule-overlay': collapsed_rule_overlay,
+         'ordinary.indexed-link-rules': indexed_link_rules,
+         'ordinary.conflicted-rules': lambda r: conflicted_rules(r, (b'1', b'2', b'3')),
+         'ordinary.conflicted-rules-deleted': lambda r: conflicted_rules(r, (b'1', b'3')),
          'ordinary.missing-rule-queries': missing_rule_queries,
          'ordinary.missing-rule-sources': missing_rule_sources,
          'ordinary.missing-rule-listing': missing_rule_listing,
