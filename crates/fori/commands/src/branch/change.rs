@@ -1,3 +1,4 @@
+mod deletion;
 mod merged;
 mod protected;
 pub(crate) use protected::in_use_batch;
@@ -379,7 +380,6 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let mut observed = Vec::new();
     let mut selectors = Vec::new();
     let mut messages = Vec::new();
-    let mut sections = Vec::new();
     let protected = protected::Protected::read(ctx, store, None)?;
     let marks = opts.names.iter().any(|name| upstream_mark(name).is_some());
     let upstreams =
@@ -498,10 +498,6 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             };
             messages.push([b"Deleted ".as_slice(), kind.as_bytes(), b" ", short, b" (was ", previous, b")."].concat());
         }
-        let section = [b"branch.".as_slice(), short].concat();
-        if ctx.repo.config.entries().any(|(_, k, _)| k.rsplitn(2, |&c| c == b'.').nth(1) == Some(&section)) {
-            sections.push(section);
-        }
         if input.windows(2).any(|s| s == b"@{") {
             selectors.push((input, full.clone()));
         }
@@ -509,7 +505,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
         observed.push(target);
     }
     // Keep the hook's null old ID, but recheck tips, checkouts and merge evidence under the branch locks.
-    if !refs::delete_names(ctx, store, &names, || {
+    if !deletion::publish(ctx, store, &names, opts, || {
         let keys: Vec<_> = names.iter().map(|n| n.0.as_slice()).collect();
         let occupied = in_use_batch(ctx, store, &keys)?;
         let fresh = if marks { upstream::read_with(&ctx.repo.config, store)? } else { Vec::new() };
@@ -540,9 +536,6 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
         Ok(())
     })? {
         return Ok(ExitStatus::Failure);
-    }
-    for section in sections {
-        config::remove_local(ctx, &section)?;
     }
     for message in messages {
         ctx.line(&message)?;

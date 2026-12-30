@@ -297,7 +297,10 @@ pub(crate) fn apply_locked(
     if expected.is_some_and(|prior| prior != bytes) {
         return Err(Error::invalid("config changed before update"));
     }
-    let section = matches!(request, Request::Section { .. } | Request::Copy { .. } | Request::AddSection { .. });
+    let section = matches!(
+        request,
+        Request::Section { .. } | Request::Copy { .. } | Request::AddSection { .. } | Request::RemoveBranches { .. }
+    );
     if let Some(meta) = &original {
         if !section && expected.is_none() {
             let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;

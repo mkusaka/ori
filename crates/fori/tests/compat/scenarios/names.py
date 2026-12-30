@@ -589,6 +589,20 @@ def same_branch(r):
     yield step('reflog', 'show', 'main')
 
 
+def relocation_veto(r, phase):
+    seed(r)
+    r.setup('config', 'branch.main.description', 'original')
+    # Veto the HEAD transaction, not an earlier source deletion in the files backend.
+    hook = r.write('.git/hooks/reference-transaction',
+                   b'#!/bin/sh\necho "$1" >>trace\ncat >last\ncat last >>trace\n'
+                   b'if grep -q " HEAD$" last; then test "$1" != ' + phase + b'; fi\n')
+    hook.chmod(0o755)
+    yield step('branch', '-m', 'main', 'moved')
+    yield step('symbolic-ref', 'HEAD')
+    yield step('show-ref', '--heads')
+    yield step('config', '--get-regexp', '^branch[.]')
+
+
 def relocation_hooks(r):
     seed(r)
     hook = r.write('.git/hooks/reference-transaction',
@@ -1854,6 +1868,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.log-only': log_only, 'names.refs-changes': refs_changes, 'names.startup-queries': startup_queries, 'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.quarantine': quarantine, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
          'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.rewrite-notes': rewrite_notes, 'names.edit-notes': edit_notes, 'names.migration': migration, 'names.update-log': update_log,
          'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,
+         'names.relocation-preparing': lambda r: relocation_veto(r, b'preparing'),
+         'names.relocation-prepared': lambda r: relocation_veto(r, b'prepared'),
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,
          'names.relocate': relocate, 'names.long-log': long_log, 'names.merge-start': merge_start,
          'names.verified-tags': verified_tags, 'names.signatures': signatures, 'names.linked': linked, 'names.operations': operations, 'names.reflogs': reflogs, 'names.config-failures': config_failures, 'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,
