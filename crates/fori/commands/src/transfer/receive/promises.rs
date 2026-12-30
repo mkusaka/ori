@@ -1,9 +1,90 @@
-//! An unfiltered fetch can reuse an unchanged file from an earlier filtered
-//! tree. Unlike a new filtered pack, it may omit only *existing* promises.
+//! Keep links from an incoming filtered pack separate from existing promises.
 use fori_core::{Error, HashKind, Id, ObjectKind, Reason, Result};
 use fori_odb::{Connectivity, ObjectStore, PackIndex};
 use std::{collections::HashSet, fs, io::ErrorKind};
 
+// index-pack's repack_local_links starts at stored edges leaving the incoming
+// pack, not at all advertised alternate tips. The receiver resolves internal
+// edges itself and checks the type of every external edge through this hook.
+pub(super) struct LocalLinks<'a, H: HashKind, C> {
+    links: &'a mut C,
+    filtered: bool,
+    roots: std::collections::BTreeSet<Id<H>>,
+}
+
+impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for LocalLinks<'_, H, C> {
+    fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
+        match self.links.check(id, expected) {
+            Ok(()) => {
+                self.roots.insert(*id);
+                Ok(())
+            }
+            Err(e) if !self.filtered && matches!(e.reason(), Reason::Missing(_)) => {
+                Err(Error::corrupt("missing object in unfiltered clone"))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<'a, H: HashKind, C> LocalLinks<'a, H, C> {
+    pub(super) fn new(links: &'a mut C, filtered: bool) -> Self {
+        Self { links, filtered, roots: Default::default() }
+    }
+
+    pub(super) fn repack(
+        self,
+        options: &super::Options<'_, '_>,
+        store: &ObjectStore<H>,
+        verified: &fori_odb::Verified<'_, H>,
+    ) -> Result<()> {
+        if self.roots.is_empty() {
+            return Ok(());
+        }
+        // A borrowed subtree must be complete, even if an incoming tree
+        // independently promises one of the same blobs.
+        let mut seen = verified.ids().collect();
+        let mut history = fori_history::History::new(store, Default::default());
+        let roots = self.roots.into_iter().collect::<Vec<_>>();
+        let ids = crate::pack_objects::closure_with_hints(
+            store,
+            &mut history,
+            &roots,
+            &mut seen,
+            Some(&mut Default::default()),
+        )?;
+        let storage = options.ctx.storage()?;
+        let config = options.config;
+        let tuning = fori_odb::PackOptions {
+            window: usize::try_from(config.integer("pack.window", 10)?.max(0))
+                .map_err(|_| Error::invalid("pack.window"))?,
+            window_memory: usize::try_from(config.integer("pack.windowmemory", 0)?)
+                .map_err(|_| Error::invalid("pack.windowMemory"))?,
+            depth: usize::try_from(config.integer("pack.depth", 50)?).map_err(|_| Error::invalid("pack.depth"))?,
+            compression: storage.pack_compression,
+            threads: storage.pack_threads.unwrap_or(0),
+            preserve_order: true,
+            ..Default::default()
+        };
+        let source = &options.receive;
+        let receive = fori_odb::ReceiveOptions {
+            keep: source.keep.clone(),
+            promisor: Some(Vec::new()),
+            fsync_method: source.fsync_method,
+            fsync_pack: source.fsync_pack,
+            fsync_index: source.fsync_index,
+            no_reverse_index: source.no_reverse_index,
+            index_v1: source.index_v1,
+            ..Default::default()
+        };
+        let pack = store.install_repack(&ids, &tuning, &receive)?;
+        options.pack_guards.borrow_mut().extend(pack.guard);
+        Ok(())
+    }
+}
+
+// An unfiltered fetch may omit only existing promises, such as unchanged
+// files referenced by an earlier filtered tree.
 pub(super) struct Promises<'a, H: HashKind, C> {
     store: &'a ObjectStore<H>,
     links: C,

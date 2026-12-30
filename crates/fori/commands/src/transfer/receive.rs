@@ -14,12 +14,12 @@ pub(crate) struct Options<'a, 'out> {
     dir: &'a std::path::Path,
     ctx: &'a Context<'out>,
     config: &'a fori_repo::Config,
-    uri_guards: std::cell::RefCell<Vec<fori_odb::KeepGuard>>,
+    pack_guards: std::cell::RefCell<Vec<fori_odb::KeepGuard>>,
     receive: ReceiveOptions,
     algorithm: Algorithm,
     pub(crate) filter: BlobFilter,
     pub(crate) filtered_plumbing: bool,
-    pub(crate) borrowed_depth: bool,
+    pub(crate) borrowed: bool,
     pub(crate) refetch: bool,
     pub(crate) deepen_backfill: bool,
     pub(crate) existing_promises: bool,
@@ -170,12 +170,12 @@ pub(crate) fn options<'a, 'out, H: HashKind>(ctx: &'a Context<'out>, keep: bool)
         dir: &ctx.repo.layout.common_dir,
         ctx,
         config,
-        uri_guards: Default::default(),
+        pack_guards: Default::default(),
         receive: options,
         algorithm: Algorithm::parse(ctx)?,
         filter: BlobFilter::OMIT,
         filtered_plumbing: false,
-        borrowed_depth: false,
+        borrowed: false,
         refetch: false,
         deepen_backfill: false,
         existing_promises: false,
@@ -441,6 +441,11 @@ fn receive<H: HashKind>(
                 };
             }
         }
+        if options.borrowed && !check_objects {
+            // No incoming pack can vouch for a tip satisfied entirely by the cache.
+            let local = wants.iter().zip(&present).filter_map(|(&id, &found)| found.then_some(id)).collect::<Vec<_>>();
+            boundary.verify_objects(store, &local, &[], |_, _| Ok(false))?;
+        }
         let mut present = present.into_iter();
         wants.retain(|_| !present.next().unwrap_or(false));
     }
@@ -531,7 +536,7 @@ fn receive<H: HashKind>(
     // Defer peeling and alternate enumeration until there is something to transfer.
     let mut offers =
         if negotiate { negotiate::offers(options.ctx, store, refs, restricted.as_deref(), seeds)? } else { Vec::new() };
-    if options.borrowed_depth && depth.is_some() && negotiate {
+    if options.borrowed && (depth.is_some() || filtered) && negotiate {
         negotiate::clone_window(&session, store, options.algorithm, &mut offers)?;
     }
     let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
@@ -599,6 +604,9 @@ fn receive<H: HashKind>(
         }
         wants.sort_unstable();
         wants.dedup();
+    }
+    if options.borrowed && !check_objects && boundary.changed() {
+        return Err(Error::unsupported("filtered clone reference with shallow source"));
     }
     if updating || ordinary && boundary.changed() {
         boundary.exclude_complete(store)?;
@@ -865,6 +873,11 @@ fn install<'a, H: HashKind>(
     let receive = if !keep {
         unpack = options.receive.clone();
         unpack.keep = None;
+        // fetch-pack writes sought names only when it receives a keep.
+        // Otherwise index-pack leaves the empty promisor marker in place.
+        if let Some(marker) = &mut unpack.promisor {
+            marker.clear();
+        }
         unpack.retain_loose = loose;
         &unpack
     } else {
@@ -884,7 +897,7 @@ fn install<'a, H: HashKind>(
     }
     for pack in staged {
         let result = pack.verify(&mut &*store)?.install()?;
-        options.uri_guards.borrow_mut().extend(result.guard);
+        options.pack_guards.borrow_mut().extend(result.guard);
     }
     let blob_filter = matches!(check, Check::BlobFilter);
     let tree_promises = matches!(check, Check::Filtered { trees: true, .. });
@@ -900,6 +913,7 @@ fn install<'a, H: HashKind>(
         }
         Ok(None)
     };
+    let filtered = matches!(check, Check::Filtered { .. });
     let mut untracked;
     let links = if let Check::Track(links) = check {
         if keep {
@@ -910,7 +924,13 @@ fn install<'a, H: HashKind>(
         untracked = boundary.links(store);
         &mut untracked
     };
-    let verified = if options.existing_promises {
+    let verified = if options.borrowed && receive.promisor.is_some() {
+        let mut local = promises::LocalLinks::new(links, filtered);
+        incoming.verify_tips(&mut local, wants).and_then(|verified| {
+            local.repack(options, store, &verified)?;
+            Ok(verified)
+        })
+    } else if options.existing_promises {
         incoming.verify_with_bases(&mut promises::Promises::new(store, links), Some(wants), recover)
     } else if blob_filter {
         incoming.verify_tips(&mut BlobFilterLinks(links), wants)
