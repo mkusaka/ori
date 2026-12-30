@@ -213,9 +213,9 @@ pub(super) fn run(
         }
     }
     let name = remote.ok_or_else(|| Error::invalid("missing archive remote"))?;
-    let urls = transfer::config::urls(config, name, false, true)?;
-    let url = urls.first().ok_or_else(|| Error::invalid("missing archive URL"))?;
-    let (endpoint, ssh) = transfer::connection(config, url)?;
+    let url = transfer::config::fetch_url(config, repo.map(|r| &r.layout), Some(name))?;
+    let vcs = transfer::config::vcs_url(config, name, &url)?;
+    let (endpoint, ssh) = transfer::prepare_connection(config, vcs.as_deref().unwrap_or(&url))?;
     if service.is_some_and(OsStr::is_empty) {
         return Err(Error::invalid("empty archive service"));
     }
@@ -267,8 +267,9 @@ pub(super) fn run(
             if !matches!(version, Version::V2) {
                 return Err(Error::invalid("can't connect to subservice git-upload-archive"));
             }
-            transfer::http::authenticated(config, cwd, url)?
-                .archive(cwd, &transfer::anonymize(url), &request, consume)
+            let settings = transfer::http::settings(config, &url, Some(name))?;
+            transfer::http::with_credentials(config, cwd, &url, settings)?
+                .archive(cwd, &transfer::anonymize(&url), &request, consume)
                 .map_err(transfer::transport_error)?
         };
         if status == ExitStatus::Success

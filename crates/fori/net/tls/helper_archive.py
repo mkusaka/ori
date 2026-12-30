@@ -103,9 +103,11 @@ def check(root, client):
     def setup(*args):
         return sp.check_output([git, *args], cwd=root, env=env, stderr=sp.PIPE, timeout=10)
 
-    def invoke(exe, remote, *args, version=2, grant=True):
+    def invoke(exe, remote, *args, version=2, grant=True, config=()):
         log.write_bytes(b'')
         allow = ['-c', 'protocol.sample.allow=always'] if grant else []
+        for field in config:
+            allow.extend(['-c', field])
         result = sp.run([exe, *allow, '-c', f'protocol.version={version}', '-C', 'caller', 'archive',
                          '--remote=' + remote, *args], cwd=root, env=env, capture_output=True, timeout=15)
         return result, log.read_text().splitlines()
@@ -155,9 +157,49 @@ def check(root, client):
         assert results[0] == results[1], (label, results[0][1], results[1][1])
         print(label, 'paired', len(results[0][0]), flush=True)
 
+    # A same-named local repository must not win over a legacy remote or a configured helper.
+    metadata = root/'caller/.git'
+    for kind in ('branches', 'remotes'):
+        (metadata/kind).mkdir(exist_ok=True)
+    (metadata/'remotes/old').write_text('URL: sample::wire\nURL: sample::fallback\n')
+    (metadata/'branches/topic').write_text('sample::rpc#main\n')
+    (metadata/'remotes/short').write_text('URL: seed:wire\n')
+    for name in ('old', 'topic', 'short', 'rpc'):
+        setup('init', '-qb', 'empty', 'caller/'+name)
+    routes = [
+        ('configured', 'alias', 'wire', ['remote.alias.url=wire', 'remote.alias.vcs=sample']),
+        ('no-url', 'rpc', 'rpc', ['remote.rpc.vcs=sample']),
+        ('explicit', 'up', 'rpc', ['remote.up.vcs=unused']),
+        ('reset', 'up', 'wire', ['remote.up.url=', 'remote.up.url=sample::wire']),
+        ('legacy', 'old', 'wire', []),
+        ('branch', 'topic', 'rpc', []),
+        ('rewrite', 'short', 'wire', ['url.sample::.insteadOf=seed:']),
+        ('override', 'old', 'rpc', ['remote.old.url=sample::rpc']),
+    ]
+    for label, alias, mode, config in routes:
+        for exe in (git, client):
+            result, lines = invoke(exe, alias, 'HEAD', config=config)
+            assert result.returncode == 0 and result.stdout == expected, (label, result.stderr[:160], lines[:6])
+            method = 'connect' if mode == 'wire' else 'stateless-connect'
+            assert lines[:5] == [alias, 'capabilities', 'option progress false', 'option verbosity 1',
+                                 method+' git-upload-archive'], (label, lines)
+        print('route-'+label, 'paired', flush=True)
     if client == Path(git).resolve():
         return
     output = '--output=../saved.tar'
+    setup('-C', 'caller', 'config', 'remote.local.vcs', 'sample')
+    setup('-C', 'caller', 'config', 'remote.local.url', 'sample::wire')
+    (metadata/'remotes/reset').write_text('URL: sample::wire\nURL: \n')
+    for alias, grant, config, diagnostic in [
+        ('local', True, [], b'protected configuration'),
+        ('up', False, ['remote.up.vcs=sample'], b'permission'),
+        ('up', True, ['remote.up.vcs=sample', 'protocol.sample.allow=never'], b'explicit protocol permission'),
+        ('reset', True, [], b'without a remaining URL'),
+    ]:
+        result, lines = invoke(client, alias, output, 'HEAD', grant=grant, config=config)
+        assert result.returncode == 128 and diagnostic in result.stderr, (alias, result.stderr[:160])
+        assert not lines and not result.stdout and not saved.exists(), alias
+    print('unprotected, ungranted, denied and reset archive routes refused before contact', flush=True)
     before = set(root.iterdir())
     for mode in ('bad-ack', 'cut', 'no-end', 'bad-end', 'extra', 'late', 'fallback'):
         result, lines = invoke(client, 'sample::'+mode, output, 'HEAD')

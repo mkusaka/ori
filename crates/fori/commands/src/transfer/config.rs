@@ -218,10 +218,20 @@ pub(crate) fn vcs_url(config: &Config, name: &[u8], url: &[u8]) -> Result<Option
     if !matches!(source.scope, fori_repo::Scope::System | fori_repo::Scope::Global | fori_repo::Scope::Command) {
         return Err(Error::unsupported("remote.*.vcs requires protected configuration"));
     }
-    let address = [vcs, b"::", url].concat();
+    // remove_ext_force strips a doubled first colon even when the prefix isn't a scheme.
+    let prefix = url.split(|&b| b == b':').next().unwrap_or_default();
+    let forced = url[prefix.len()..].strip_prefix(b"::");
+    let address = [vcs, b"::", forced.unwrap_or(url)].concat();
     use fori_net::endpoint::Endpoint;
     if !matches!(Endpoint::parse_user(&address)?, Endpoint::Helper { name, .. } if name.as_bytes() == vcs) {
         return Err(Error::invalid("invalid helper name"));
+    }
+    // transport_get lets an explicit scheme::address select its own helper and protocol policy.
+    if forced.is_some()
+        && prefix.first().is_some_and(u8::is_ascii_alphanumeric)
+        && prefix.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return Ok(None);
     }
     Ok(Some(address))
 }

@@ -135,7 +135,7 @@ fn checked_connection(config: &Config, remote: Option<&[u8]>, url: &[u8]) -> Res
 }
 
 // HTTP sessions validate their effective proxy in http::open, not a shadowed default here.
-fn prepare_connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
+pub(crate) fn prepare_connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
     let mut endpoint = authorized_endpoint(config, url)?;
     match &mut endpoint {
         Endpoint::Git(git) => {

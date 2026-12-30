@@ -152,6 +152,48 @@ def check(root, client):
             assert tip.strip() + b'\trefs/heads/main\n' in results[0]
         print(label, 'paired', flush=True)
 
+    # transport_get selects scheme::address after reading remote.<name>.vcs.
+    other = root/'git-remote-other'
+    other.write_text('#!/bin/sh\necho unexpected >>"$HOME/requests"\nexit 1\n')
+    other.chmod(0o700)
+    common = ['-c', 'remote.named.vcs=other', '-c', 'protocol.other.allow=always']
+    for label, flags in [
+        ('explicit', ['-c', 'remote.named.url=sample::wire']),
+        ('rewritten', ['-c', 'remote.named.url=short:wire', '-c', 'url.sample::.insteadOf=short:']),
+    ]:
+        for exe in (git, client):
+            result, lines = invoke(exe, *common, *flags, 'ls-remote', 'named', 'refs/heads/main')
+            assert result.returncode == 0 and result.stdout == tip.rstrip()+b'\trefs/heads/main\n', (
+                label, result.stderr[:160], lines)
+            assert lines == ['capabilities', 'option progress false', 'option verbosity 1',
+                             'connect git-upload-pack'], lines
+        print(label, 'helper precedence paired', flush=True)
+    # remove_ext_force strips through a doubled first colon even without a scheme.
+    routed = root/'git-remote-routed'
+    routed.write_text('#!/bin/sh\nprintf "%s\\n" "$1" "$2" >"$HOME/address"\nexec git-remote-sample "$1" wire\n')
+    routed.chmod(0o700)
+    for address, expected in [('path/name::file', 'file'), ('a_b::one::two', 'one::two'),
+                              ('ssh://[::1]/repo', 'ssh://[::1]/repo'), ('host:one::two', 'host:one::two')]:
+        for exe in (git, client):
+            recorded = root/'address'
+            recorded.unlink(missing_ok=True)
+            result, lines = invoke(exe, '-c', 'remote.named.vcs=routed', '-c', 'protocol.routed.allow=always',
+                                   '-c', 'remote.named.url='+address, 'ls-remote', 'named', 'refs/heads/main')
+            assert result.returncode == 0 and result.stdout == tip.rstrip()+b'\trefs/heads/main\n', (
+                address, result.stderr[:160], lines)
+            actual = recorded.read_text().splitlines()
+            assert actual == ['named', expected], (address, expected, actual)
+        print(address, 'configured helper paired', flush=True)
+    if client != Path(git).resolve():
+        for address in ('sample::wire', 'sample::-bad', 'sample::', 'other+invalid::wire', 'ext::false'):
+            result, lines = invoke(client, *common, '-c', 'protocol.sample.allow=never',
+                                   '-c', 'remote.named.url='+address, 'ls-remote', 'named')
+            assert result.returncode == 128 and not lines and not result.stdout, (address, lines)
+        for address in ('path/name::', 'path/name::-flag', 'path/name::bad\nvalue'):
+            result, lines = invoke(client, *common, '-c', 'remote.named.url='+address, 'ls-remote', 'named')
+            assert result.returncode == 128 and not lines and not result.stdout, (address, lines)
+            assert b'remote helper name or address' in result.stderr, result.stderr[:160]
+        print('explicit invalid and denied helpers and unsafe stripped addresses refused before launch', flush=True)
     for mode in ('wire', 'batch'):
         for flags, family in [(['-4'], 'ipv4'), (['--ipv4', '-6'], 'ipv6')]:
             for exe in (git, client):

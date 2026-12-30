@@ -174,8 +174,77 @@ def check(root, client):
                 pair(mode+'-'+(name or 'anonymous'), peer, ['http.proxy='+default] if name else [], mode=mode, name=name)
         pair('push-invalid-default', selected, ['http.proxy='+other+'/bad'], mode='push')
         pair('push-basic', selected, [key+'='+auth, key+'AuthMethod=basic'], mode='push', login=True)
+        tar = sp.check_output([git, '-C', 'peer', 'archive', 'HEAD'], cwd=root, env=env, timeout=10)
+        zipped = sp.check_output([git, '-C', 'peer', 'archive', '--format=zip', 'HEAD'], cwd=root, env=env, timeout=10)
+        output = root/'saved.zip'
+
+        def archive(label, expected, config=(), *, name='Team.one', standalone=False, save=False, login=False,
+                    fail=False, previous=None):
+            for tool in ([client] if fail else [git, client]):
+                for peer in peers:
+                    peer.events.clear()
+                tunnel.seen.clear()
+                cmd = [tool, '-c', 'http.sslCAInfo='+str(root/'ca.pem')]
+                for setting in config:
+                    cmd.extend(['-c', setting])
+                if not standalone:
+                    cmd.extend(['-C', 'sender'])
+                cmd.extend(['archive', '--remote='+name])
+                if save:
+                    cmd.append('--output='+str(output))
+                p = sp.run([*cmd, 'HEAD'], cwd=root, env=env, capture_output=True, timeout=15)
+                assert secret.encode() not in p.stderr and encoded not in p.stderr, label
+                assert (p.returncode != 0) == fail, (label, tool.name, p.returncode, p.stderr[:155])
+                assert bool(tunnel.seen) == (expected is secure), label
+                for peer in peers:
+                    if peer is not expected:
+                        assert not peer.events, (label, tool.name, 'wrong archive listener')
+                if expected:
+                    prefix = base if expected in (selected, fallback) else ''
+                    calls = [(verb, path) for verb, path, _ in expected.events]
+                    requests = [('GET', prefix+'/peer.git/info/refs?service=git-upload-pack')]
+                    if not expected.reject:
+                        requests.append(('POST', prefix+'/peer.git/git-upload-archive'))
+                    assert calls == requests, (label, tool.name, calls)
+                    for verb, _, headers in expected.events:
+                        assert headers['Host'] == urlsplit(tls if expected is secure else url).netloc
+                        assert headers['Proxy-Authorization'] == ('Basic '+encoded.decode() if login else None)
+                        assert not headers['Authorization']
+                        if verb == 'POST':
+                            assert headers['Content-Type'] == 'application/x-git-upload-archive-request'
+                if fail:
+                    assert not p.stdout and (output.read_bytes() if output.exists() else None) == previous, label
+                elif save:
+                    assert not p.stdout and output.read_bytes() == zipped, label
+                    output.unlink()
+                else:
+                    assert p.stdout == tar, label
+                assert not list(root.glob('tmp_fori_*'))
+            print('archive-'+label, 'refused' if fail else 'paired', flush=True)
+
+        archive('named', selected)
+        archive('second', fallback, ['http.proxy='+route], name='second')
+        archive('clear', direct, [scoped+other], name='clear')
+        archive('anonymous', direct, name=url)
+        archive('override', selected, ['http.proxy='+other+'/bad'], save=True)
+        archive('basic', selected, [key+'='+auth, key+'AuthMethod=basic'], login=True)
+        archive('first', selected, ['remote.Team.one.url='+tls, 'remote.Team.one.pushurl='+tls])
+        archive('reset', selected, ['remote.Team.one.url=', 'remote.Team.one.url=seed:peer.git',
+                                    'url.'+base+'/.insteadOf=seed:'])
+        archive('standalone', selected, ['remote.Team.one.url='+url, named], standalone=True)
+        archive('tunnel', secure, ['remote.Team.one.url='+tls, key+'='+tunnel.url], standalone=True, save=True)
         if client == git:
             return
+        archive('invalid', None, [key+'='+route+'/bad'], fail=True, save=True)
+        archive('method', None, [key+'AuthMethod=digest'], fail=True, save=True)
+        archive('policy', None, ['protocol.http.allow=never'], fail=True, save=True)
+        output.write_bytes(b'peer')
+        archive('occupied', None, fail=True, save=True, previous=b'peer')
+        output.unlink()
+        selected.reject = True
+        archive('down', selected, fail=True, save=True)
+        selected.reject = False
+        archive('retry', selected, save=True)
         for mode in ('clone', 'list', 'preview', 'push'):
             run(client, mode+'-invalid', None, [key+'='+route+'/bad'], mode=mode, failed=True)
             run(client, mode+'-method', None, [named, key+'AuthMethod=digest'], mode=mode, failed=True)

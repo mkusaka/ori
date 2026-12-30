@@ -109,6 +109,25 @@ def check(root, client):
                 if existing:
                     assert stat.S_IMODE(target.stat().st_mode) == 0o640
         print(label, 'new and existing paired', flush=True)
+    # Use the real upload-archive to distinguish the selected repository from a local namesake.
+    gitdir = root/'caller/.git'
+    for kind in ('branches', 'remotes'):
+        (gitdir/kind).mkdir(exist_ok=True)
+    (gitdir/'remotes/old').write_text('URL: ../source\nURL: ../missing\n')
+    (gitdir/'branches/branch').write_text((root/'source').as_uri()+'#main\n')
+    for alias in ('old', 'branch', 'named'):
+        setup('init', '-qb', 'empty', 'caller/'+alias)
+    setup('-C', 'caller', 'remote', 'add', 'named', '../source')
+    setup('-C', 'caller', 'remote', 'set-url', '--push', 'named', '../missing')
+    setup('-C', 'caller', 'worktree', 'add', '--orphan', '-b', 'topic', '../linked')
+    server_env = dict(env, PATH=setup('--exec-path').decode().strip()+':'+env['PATH'])
+    for context in ('caller', 'linked'):
+        for alias in ('old', 'branch', 'named'):
+            for tool in (git, client):
+                result = sp.run([tool, '-C', context, 'archive', '--remote='+alias, 'HEAD'], env=server_env,
+                                cwd=root, capture_output=True, timeout=15)
+                assert result.returncode == 0 and result.stdout == expected, (context, alias, result.stderr[:190])
+            print(context, alias, 'repository selection paired', flush=True)
     if client == Path(git).resolve():
         return
     for label, remote in cases.items():
