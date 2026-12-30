@@ -99,6 +99,9 @@ pub(super) fn save_displaced<'a, H: HashKind>(
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if crate::reset::has_path_file(args) {
+        return parse(ctx, args, None, false);
+    }
     // Only inspect leading restore options: a source argument or path can be named -p.
     let mut options = args.iter();
     while let Some(option) = options.next() {
@@ -149,13 +152,23 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         recurse: ctx.repo.config.boolean("submodule.recurse", false)?,
         ..Options::default()
     };
+    let mut file = crate::add::PathFile::default();
+    let mut incompatible = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
-            b"--" if !checkout => {
+            b"--" => {
+                opts.count = false;
                 opts.paths.extend(args.cloned());
                 break;
             }
+            b"--pathspec-from-file" if args.as_slice().is_empty() => {
+                eprintln!("error: option `pathspec-from-file' requires a value");
+                return Ok(ExitStatus::Usage);
+            }
+            flag if file.option(flag, &mut args)? => (),
+            b"-p" | b"--patch" => incompatible = Some("--patch"),
+            flag if checkout && let Some(option) = crate::switch::detach_option(flag) => incompatible = Some(option),
             b"--worktree" | b"-W" if !checkout => opts.work = true,
             b"--overlay" if !checkout => opts.overlay = true,
             b"--staged" | b"-S" if !checkout => opts.staged = true,
@@ -209,6 +222,16 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
             return Err(Error::invalid("options '--ignore-unmerged' and '-m' cannot be used together"));
         }
         opts.stage = 2;
+    }
+    // Parse the entire input before selecting the index or starting checkout.
+    if let Some(paths) = file.read(ctx, &opts.paths, incompatible)? {
+        if checkout && paths.is_empty() {
+            return Err(Error::unsupported("empty checkout pathspec file"));
+        }
+        opts.count &= opts.source.is_some();
+        opts.paths = paths;
+    } else if let Some(option) = incompatible {
+        return Err(Error::unsupported(option));
     }
     dispatch(ctx, opts)
 }

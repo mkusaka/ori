@@ -84,6 +84,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    // A file supplies path operands even without `--`. Never reinterpret
+    // decoded records or an empty list as a request to switch branches.
+    if crate::reset::has_path_file(args) {
+        return crate::restore::checkout_selected(ctx, args, &[], true);
+    }
     if let [source, option, rest @ ..] = args
         && !source.as_bytes().starts_with(b"-")
         && matches!(option.as_bytes(), b"-p" | b"--patch")
@@ -107,7 +112,7 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         if let Some((_, paths)) = rest.split_first()
             && !paths.is_empty()
         {
-            if before.iter().any(|arg| arg == "--detach" || arg == "-d")
+            if before.iter().any(|arg| detach_option(arg.as_bytes()).is_some())
                 && let Some(path) = paths.first()
             {
                 return Err(detach_path(path.as_bytes()));
@@ -204,6 +209,10 @@ fn implicit<H: HashKind>(
     }
 }
 
+pub(super) fn detach_option(arg: &[u8]) -> Option<&'static str> {
+    matches!(arg, b"--detach" | b"-d").then_some("--detach")
+}
+
 fn detach_path(path: &[u8]) -> Error {
     Error::invalid(format!("git checkout: --detach does not take a path argument '{}'", String::from_utf8_lossy(path)))
 }
@@ -231,7 +240,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             b"--track" | b"--track=direct" | b"-t" => opts.track = tracking::Mode::Direct,
             b"--no-track" => opts.track = tracking::Mode::None,
             b"--track=inherit" => opts.track = tracking::Mode::Inherit,
-            b"--detach" | b"-d" => opts.detach = true,
+            flag if detach_option(flag).is_some() => opts.detach = true,
             b"--orphan" if opts.create.is_none() => {
                 let Some(branch) = args.next() else { return Ok(ExitStatus::Usage) };
                 opts.create = Some(branch.as_bytes());

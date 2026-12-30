@@ -746,6 +746,120 @@ def index_refresh(r):
     yield step('checkout-index', '--ignore-skip-worktree-bits', 'a')
 
 
+def path_file(r, command, case):
+    seed(r)
+    names = ('a', 'd/b', 'd/c', 'line\nbreak', '"quoted"', '--patch', 'topic')
+    for name in names:
+        os.utime(r.write(name, b'committed\n'), (1577880000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'paths')
+    r.setup('branch', 'topic', 'HEAD^')
+    for name in names:
+        os.utime(r.write(name, b'staged\n'), (1577880010,) * 2)
+    r.setup('add', '.')
+    for name in names:
+        r.write(name, b'local edits\n')
+    head = r.setup('reflog', '--format=%H', 'HEAD')
+    source = ['HEAD'] if command == 'checkout' else ['--source=HEAD']
+    stdin = '--pathspec-from-file=-'
+    if case == 'quoted':
+        selected = {'a', 'line\nbreak', '--patch'}
+        yield step(command, stdin, data=b'"\\141"\r\n"line\\nbreak"\r\n--patch')
+    elif case == 'nul':
+        selected = {'"quoted"', 'line\nbreak', 'topic'}
+        yield step(command, '--pathspec-file-nul', stdin, data=b'"quoted"\0line\nbreak\0topic')
+    elif case == 'subdir':
+        selected = {'a', 'd/b'}
+        r.write('d/list', b'b\n../a\n')
+        yield step('-C', 'd', command, '--pathspec-from-file', 'list')
+    elif case == 'magic':
+        selected = {'d/b'}
+        yield step(command, stdin, '--pathspec-file-nul', '--no-pathspec-file-nul',
+                   data=b':(glob)d/*\n:(exclude)d/c\n')
+    elif case == 'file':
+        selected = {'d/b', 'd/c'}
+        r.write('-p', b'd/b\0d/c\0')
+        yield step(command, '--pathspec-from-file', '-p', '--pathspec-file-nul')
+    elif case == 'source':
+        selected = {'a', 'd/c'}
+        yield step(command, *source, stdin, data=b'a\nd/c\n')
+    elif case == 'separator':
+        selected = {'a', 'topic'}
+        yield step(command, stdin, *source, '--', data=b'a\ntopic\n')
+    elif case == 'repeat':
+        selected = {'topic'}
+        yield step(command, '--pathspec-from-file=missing', stdin, data=b'topic\ntopic\n')
+    elif case == 'unmatched':
+        selected = set()
+        yield step(command, stdin, data=b'a\nabsent\n')
+    else:
+        raise AssertionError(case)
+    assert r.setup('symbolic-ref', '--short', 'HEAD').strip() == b'main'
+    assert r.setup('reflog', '--format=%H', 'HEAD') == head
+    expected = b'committed\n' if case in ('source', 'separator') else b'staged\n'
+    for name in names:
+        assert (r.root / name).read_bytes() == (expected if name in selected else b'local edits\n'), name
+    indexed = expected if 'a' in selected and command == 'checkout' else b'staged\n'
+    assert r.setup('show', ':a') == indexed
+
+
+def list_conflict(r, command):
+    conflict(r)
+    stages = r.setup('ls-files', '-u')
+    for side in ('ours', 'theirs'):
+        yield step(command, '--' + side, '--pathspec-from-file=-', data=b'a\n')
+        assert (r.root / 'a').read_bytes() == side.encode()
+        assert r.setup('ls-files', '-u') == stages
+
+
+def list_sparse(r, command):
+    for path in ('inside/a', 'outside/b', 'outside/c'):
+        os.utime(r.write(path, path.encode() + b'\n'), (1577880000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'paths')
+    r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
+    inside = r.write('inside/a', b'local edits\n')
+    before = r.setup('ls-files', '--sparse', '-st')
+    assert b'outside/' in before
+    yield step(command, '--pathspec-file-nul', '--pathspec-from-file=-', data=b'inside/a\0')
+    assert inside.read_bytes() == b'inside/a\n' and not (r.root / 'outside').exists()
+    assert r.setup('ls-files', '--sparse', '-st') == before
+
+
+def list_literal_option(r, command):
+    seed(r)
+    path = r.write('--pathspec-from-file=-', b'tracked\n')
+    r.setup('add', '--', path.name)
+    path.unlink()
+    a = r.write('a', b'local edits\n')
+    yield step(command, '--', path.name, data=b'a\n')
+    assert path.read_bytes() == b'tracked\n' and a.read_bytes() == b'local edits\n'
+
+
+def restore_list_targets(r):
+    seed(r)
+    r.write('a', b'staged\n')
+    r.setup('add', 'a')
+    r.write('a', b'local edits\n')
+    yield step('restore', '--staged', '--pathspec-from-file=-', data=b'a\n')
+    assert r.setup('show', ':a') == b'first\n' and (r.root / 'a').read_bytes() == b'local edits\n'
+    r.write('a', b'staged again\n')
+    r.setup('add', 'a')
+    r.write('a', b'other edits\n')
+    yield step('restore', '-SW', '--pathspec-from-file=-', '-s', 'HEAD', data=b'a\n')
+    assert r.setup('show', ':a') == (r.root / 'a').read_bytes() == b'first\n'
+
+
+def invalid_path_file(r, command, args):
+    seed(r)
+    path = r.write('a', b'local edits\n')
+    index = r.root / '.git/index'
+    original, before = path.stat(), index.read_bytes()
+    yield step(command, *args)
+    assert index.read_bytes() == before and not (r.root / '.git/index.lock').exists()
+    assert os.path.samestat(original, path.stat()) and path.read_bytes() == b'local edits\n'
+
+
 @pin_replaced
 def restore(r):
     seed(r)
@@ -5260,7 +5374,20 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout-index.refresh': index_refresh, 'checkout-index.stage-cycle': index_stage_cycle,
          **{'checkout-index.stage-' + case: lambda r, case=case: index_stage_refresh(r, case)
             for case in ('base', 'all', 'stdin', 'repeat', 'prefix-digit', 'partial', 'blocked', 'missing', 'invalid')},
-         'restore.paths': restore,
+         'restore.paths': restore, 'restore.list-targets': restore_list_targets,
+         **{f'{cmd}.list-{case}': lambda r, cmd=cmd, run=run: run(r, cmd)
+            for cmd in ('restore', 'checkout')
+            for case, run in [('conflict', list_conflict), ('sparse', list_sparse), ('literal', list_literal_option)]},
+         **{f'{cmd}.list-{case}': lambda r, cmd=cmd, case=case: path_file(r, cmd, case)
+            for cmd in ('restore', 'checkout')
+            for case in ('quoted', 'nul', 'subdir', 'magic', 'file', 'source', 'separator', 'repeat', 'unmatched')},
+         **{f'{cmd}.list-error-{case}': lambda r, cmd=cmd, args=args: invalid_path_file(r, cmd, args)
+            for cmd in ('restore', 'checkout')
+            for case, args in {'missing': ('--pathspec-from-file',), 'nul': ('--pathspec-file-nul', '--', 'a'),
+                               'explicit': ('--pathspec-from-file=absent', '--', 'a'),
+                               'patch': ('-p', '--pathspec-from-file=absent')}.items()},
+         'restore.list-error-empty': lambda r: invalid_path_file(r, 'restore', ['--pathspec-from-file=-']),
+         'checkout.list-error-detach': lambda r: invalid_path_file(r, 'checkout', ['--pathspec-from-file=absent', '--detach']),
          'read-tree.undo': read_undo, 'restore.sides': restore_sides,
          'read-tree.multi': read_multi, 'read-tree.three': read_three,
          'read-tree.unborn-untracked': read_tree_unborn,

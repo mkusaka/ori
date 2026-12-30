@@ -64,7 +64,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
-fn has_path_file(args: &[OsString]) -> bool {
+pub(super) fn has_path_file(args: &[OsString]) -> bool {
     args.iter().take_while(|arg| *arg != "--").any(|arg| {
         matches!(arg.as_bytes(), b"--pathspec-from-file" | b"--pathspec-file-nul" | b"--no-pathspec-file-nul")
             || arg.as_bytes().starts_with(b"--pathspec-from-file=")

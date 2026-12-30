@@ -11,14 +11,17 @@ from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 
 
 def path_inputs(base, trace, kind):
-    table = kind in ('linked', 'delete')
+    table = kind in ('linked', 'delete', 'checkout-list')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     cmd = {'work': 'restore --source=HEAD -- one two', 'linked': 'checkout -- one two',
            'index': 'restore .', 'delete': 'restore -SW --source=HEAD^ -- dir',
+           'restore-list': 'restore --source=HEAD --pathspec-from-file=-',
+           'checkout-list': 'checkout --pathspec-file-nul --pathspec-from-file=-',
            'patch': 'checkout -p -- one two', 'hard': 'reset --hard HEAD'}[kind]
     writer = 'reset-hard' if kind == 'hard' else 'restore'
     args = argv(FORI, cmd)
-    answers = b'y\ny\n' if kind == 'patch' else b''
+    answers = {'patch': b'y\ny\n', 'restore-list': b'two\r\n"\\157ne"\n',
+               'checkout-list': b'two\0one\0'}.get(kind, b'')
     names = ('one', 'two')
     if kind == 'delete':
         names = ('dir/a', 'dir/b')
@@ -35,7 +38,7 @@ def path_inputs(base, trace, kind):
         a, b = [r.root/n for n in names]
         r.env.update(OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
         a.write_bytes(b'unsaved first\n')
-        if kind == 'linked':
+        if kind in ('linked', 'checkout-list'):
             b.unlink()
             os.link(a, b)
         else:
@@ -56,7 +59,7 @@ def path_inputs(base, trace, kind):
     if kind != 'delete':
         targets.extend(next(s for s in sites if s[0] == op and s[2] == name)
                        for op, name in [('write', 'one'), ('close', 'two')])
-    if kind in ('work', 'patch'):
+    if kind in ('work', 'patch', 'restore-list'):
         targets.extend(next(s for s in sites if s[0] == op and s[2] == '.git/index.lock') for op in ('close', 'unlink'))
     else:
         targets.append(next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'))
@@ -158,6 +161,30 @@ def check_index_stop(r, status, hit, peer_stat):
         # A replaced index must stop publication before the armed rename.
         check(not hit.exists() and b'fatal: index changed while locked' in r.gated_stderr, r.gated_stderr)
         check(os.path.samestat(peer_stat, (r.dot/'index').stat()), 'replaced peer index')
+
+
+def path_list_preflight(base, trace):
+    r = Repo(base, FORI, trace, False)
+    r.git('branch topic HEAD^')
+    one, two = r.root/'one', r.root/'two'
+    one.write_bytes(b'local edits\n')
+    two.unlink()
+    os.link(one, two)
+    original = one.stat()
+    index = r.dot/'index'
+    before = index.read_bytes(), r.git('symbolic-ref HEAD'), r.git('reflog --format=%H HEAD')
+    for cmd, data in [('checkout topic', b''), ('checkout', b''), ('restore', b'one\n"bad\\q"\n'),
+                      ('checkout HEAD', b'one\n"two\\000extra"\n'), ('restore -SW', b'one\n\ntwo\n'),
+                      ('restore', b'one\n../outside\n'), ('checkout', b'one\n:(attr:bad)two\n')]:
+        p = r.run(cmd + ' --pathspec-from-file=-', data, exe=FORI)
+        check(p.returncode == 128 and p.stderr, (cmd, data, p.returncode, p.stderr))
+        check(before == (index.read_bytes(), r.git('symbolic-ref HEAD'), r.git('reflog --format=%H HEAD')), cmd)
+        for path in (one, two):
+            check(os.path.samestat(original, path.stat()) and path.stat().st_nlink == 2, (cmd, path))
+            check(path.read_bytes() == b'local edits\n', (cmd, path))
+        check(not list(r.dot.glob('.fori-stage-*')), cmd)
+        writers.check_locks(r)
+    r.git('fsck --strict')
 
 
 def index_output_preflight(base, trace):
@@ -2133,7 +2160,8 @@ if __name__ == '__main__':
         trace = build_trace(root, io_errors=True)
         require_dynamic(FORI, trace, root)
         directory_blocker(root/'blocker')
-        for kind in ('work', 'linked', 'index', 'delete', 'patch'):
+        path_list_preflight(root/'path-list-preflight', trace)
+        for kind in ('work', 'linked', 'index', 'delete', 'patch', 'restore-list', 'checkout-list'):
             path_inputs(root/f'paths-{kind}', trace, kind)
         print('Path checkout restored local edits across retirement, write and publication failures')
         path_inputs(root/'paths-hard', trace, 'hard')
