@@ -1529,6 +1529,104 @@ def registration_hook(base, trace, table, target, veto, seed):
     r.git('-C sub fsck --full --strict')
 
 
+def attached_peer(base, trace, table, seed, mode, case):
+    r = Repo(base, FORI, trace, table, seed=seed)
+    r.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
+    r.git('clone -q . ../source')
+    r.git('-C ../source branch side HEAD^')
+    root = r.root/'sub'
+    admin = r.dot/'modules/lib'
+    permit = '-c protocol.file.allow=always submodule add --name lib '
+    if mode == 'reuse':
+        r.git(permit + '../source sub')
+        r.git('commit -qm register')
+        shutil.rmtree(root)
+        r.git('rm -qf sub')
+        r.git('commit -qm remove')
+        command = permit + '-f ../source sub'
+        visible = 'after-rename modules/lib/config'
+    else:
+        # A checkout hook requires publication before the initial checkout.
+        hook = base/'template/hooks/post-checkout'
+        hook.parent.mkdir(parents=True)
+        hook.write_text('#!/bin/sh\necho seen > note\n')
+        hook.chmod(0o755)
+        r.env['GIT_TEMPLATE_DIR'] = str(base/'template')
+        command = permit + ('-b side ' if mode == 'branch' else '') + '../source sub'
+        visible = 'after-exclusive sub'
+    phase, change = case.split('-')
+    point = visible if phase == 'visible' else 'after-create modules/lib/index.lock'
+    locks = ['index.lock'] + (['modules/lib/index.lock'] if phase == 'locked' else [])
+    saved = []
+
+    def state():
+        files = [r.dot/'config', r.dot/'index', r.root/'.gitmodules', admin/'index', admin/'config',
+                 root/'.git', root/'one', root/'two', root/'note']
+        return ([(p.stat().st_ino, p.read_bytes()) if p.is_file() else None for p in files],
+                r.git('-C sub symbolic-ref HEAD'), r.git('-C sub for-each-ref --format=%(refname):%(objectname)'))
+
+    def edit():
+        check(r.git('-C sub rev-parse --show-ref-format') == r.env['GIT_DEFAULT_REF_FORMAT'].encode(), mode)
+        check(not (root/'one').exists() and not (root/'note').exists(), 'already checked out')
+        if change == 'file':
+            (root/'one').write_bytes(b'peer\n')
+        elif change == 'stage':
+            r.git('-C sub update-index --add --cacheinfo 100644,' + r.git('rev-parse :one').decode() + ',peer')
+        elif change == 'index':
+            shutil.copyfile(base/'source/.git/index', admin/'index')
+        elif change == 'pointer':
+            shutil.copyfile(root/'.git', base/'copy')
+            (base/'copy').replace(root/'.git')
+        elif change == 'config':
+            r.git('-C sub config test.owner peer')
+        elif change == 'attach':
+            r.git('-C sub branch peer HEAD')
+            r.git('-C sub symbolic-ref HEAD refs/heads/peer')
+        elif change == 'remote':
+            r.git('-C sub update-ref refs/remotes/origin/side HEAD')
+        elif change in ('local', 'unrelated'):
+            r.git('-C sub branch ' + ('side' if change == 'local' else 'peer') + ' HEAD')
+        elif change != 'unchanged':
+            raise AssertionError(case)
+        saved.append(state())
+
+    ok = change in ('unchanged', 'unrelated')
+    result = r.overlap(command, point, 'rev-parse HEAD', pause_candidate=True, held=locks, receipt=edit,
+                       success=(ok, True))
+    check(result == (0 if ok else 128, 0) and not r.errors, (mode, case, result, r.errors))
+    if ok:
+        branch = 'side' if mode == 'branch' else 'main'
+        tip = r.git('-C ../source rev-parse ' + branch)
+        check(r.git('-C sub symbolic-ref --short HEAD') == branch.encode(), case)
+        check(r.git('rev-parse :sub') == r.git('-C sub rev-parse HEAD') == tip, case)
+        check((root/'one').read_bytes() == b'one\n' and not r.git('-C sub diff --cached --name-only'), case)
+        if mode != 'reuse':
+            check((root/'note').read_bytes() == b'seen\n', 'missing hook')
+        if mode == 'branch':
+            check(r.git('-C sub config branch.side.merge') == b'refs/heads/side', 'wrong upstream')
+        if change == 'unrelated':
+            check(r.git('-C sub rev-parse peer') == r.git('-C ../source rev-parse main'), 'lost unrelated branch')
+    else:
+        check(saved == [state()], ('changed attachment', mode, case))
+    check(not list(r.root.rglob('*.lock')), ('attachment lock', mode, case))
+    r.git('fsck --full --strict')
+    r.git('-C sub fsck --full --strict')
+
+
+def attached_peers(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table)
+    for mode in ('reuse', 'clone', 'branch'):
+        for phase in ('visible', 'locked'):
+            changes = ['file', 'stage' if phase == 'visible' else 'index', 'attach', 'config', 'unchanged']
+            if mode == 'branch':
+                changes += ['remote', 'local']
+            if phase == 'locked':
+                changes += ['pointer', 'unrelated']
+            for change in changes:
+                case = phase + '-' + change
+                attached_peer(base/mode/case, trace, table, seed, mode, case)
+
+
 def registration_peers(base, trace, table):
     seed = Repo(base/'seed', FORI, trace, table)
     for veto in (False, True):
@@ -3697,6 +3795,7 @@ def main():
                 deinit_peers(base/('deinit-' + backend), trace, backend == 'reftable')
                 sync_peers(base/('sync-' + backend), trace, backend == 'reftable')
                 registration_peers(base/('registration-' + backend), trace, backend == 'reftable')
+                attached_peers(base/('attached-' + backend), trace, backend == 'reftable')
                 retained_peers(base/('retained-' + backend), trace, backend == 'reftable')
                 local_siblings(base/('local-' + backend), trace, backend == 'reftable')
         seed = Repo(base/'seed', GIT, {}, False)

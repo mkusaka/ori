@@ -87,25 +87,34 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     parse(ctx, args, false)
 }
 
-// Reconnected submodules need a forced checkout but must still own the empty destination under index.lock.
+pub(crate) enum Reconnected<'a> {
+    Detached(&'a [u8]),
+    Current,
+    Branch { branch: &'a [u8], start: &'a [u8] },
+}
+
+// A forced first checkout must still own its empty destination under index.lock.
 pub(crate) fn checkout_reconnected(
     ctx: &mut Context<'_>,
-    target_hex: &[u8],
+    target: Reconnected<'_>,
     verify: ReconnectCheck<'_>,
 ) -> Result<ExitStatus> {
-    checked_switch(
-        ctx,
-        Options {
-            name: Some(target_hex),
-            checkout: true,
-            quiet: true,
-            detach: true,
-            force: true,
-            discard: true,
-            reconnected: Some(verify),
-            ..Default::default()
-        },
-    )
+    let opts = Options {
+        checkout: true,
+        quiet: true,
+        force: true,
+        discard: true,
+        reconnected: Some(verify),
+        ..Default::default()
+    };
+    let opts = match target {
+        Reconnected::Detached(hex) => Options { name: Some(hex), detach: true, ..opts },
+        Reconnected::Current => opts,
+        Reconnected::Branch { branch, start } => {
+            Options { name: Some(start), create: Some(branch), replace: true, ..opts }
+        }
+    };
+    checked_switch(ctx, opts)
 }
 
 pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -854,7 +863,9 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         }
     };
     let check = || {
-        if let Some(edit) = &verify {
+        if opts.create.is_none()
+            && let Some(edit) = &verify
+        {
             check_destination(&*store, edit.name, target.id)?;
             release(reserve(edit)?)?;
         }
@@ -875,7 +886,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         overlay: None,
         changes: report.then_some(&mut changes),
         destination: Some((target.id, target.branch.as_deref())),
-        verify: if opts.create.is_none() && (verify.is_some() || opts.reconnected.is_some()) {
+        verify: if (opts.create.is_none() && verify.is_some()) || opts.reconnected.is_some() {
             Some(&check)
         } else {
             None

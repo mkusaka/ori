@@ -307,10 +307,12 @@ impl<H: HashKind> Fresh<H> {
         }
         let mut sink = io::sink();
         let mut staged = None;
-        let mut child = match self.source {
-            Source::Retained(plan) => {
+        let (mut child, checkout) = match self.source {
+            Source::Retained(mut plan) => {
                 let (repo, cwd) = plan.open(ctx, &self.path, &self.admin)?;
-                super::children::context(repo, cwd, &ctx.overrides, &mut sink)
+                let child = super::children::context(repo, cwd, &ctx.overrides, &mut sink);
+                let checkout = plan.checkout(&child)?;
+                (child, checkout)
             }
             Source::Staged(_) => return Err(Error::invalid("unexpected staged add")),
             Source::Clone(source) => {
@@ -325,8 +327,25 @@ impl<H: HashKind> Fresh<H> {
                     Some(stage) => (stage.dir.clone(), stage.admin.clone(), Some(self.dir.as_path())),
                     None => (self.dir, self.admin, None),
                 };
-                clone::modules::checkout::<H>(client, &source, paths, quiet, None, policy, references)?
+                let child = clone::modules::checkout::<H>(client, &source, paths, quiet, None, policy, references)?;
+                let checkout = reconnect::Checkout::cloned(&child.repo)?;
+                (child, checkout)
             }
+        };
+        // -B can replace a local branch. Pin both ends before exposing the clone.
+        let branches = |repo: &Repository| -> Result<_> {
+            let Some(branch) = branch else { return Ok(None) };
+            let refs = revision::refs::<H>(&repo.layout)?;
+            let resolve = |prefix: &[u8]| refs.resolve(fori_refs::RefName::qualified(&[prefix, branch].concat())?);
+            Ok(Some((resolve(b"refs/heads/")?, resolve(b"refs/remotes/origin/")?)))
+        };
+        let expected = branches(&child.repo)?;
+        let verify = |repo: &Repository| {
+            checkout.check(repo)?;
+            if branches(repo)? != expected {
+                return Err(Error::invalid("submodule branch changed before checkout"));
+            }
+            Ok(())
         };
         // A template hook must see the public checkout, and its writes must
         // survive even when it vetoes the command. Inspect the installed hooks.
@@ -346,24 +365,24 @@ impl<H: HashKind> Fresh<H> {
         if progress {
             eprintln!("Preparing submodule: 50% (1/2), cloned");
         }
-        let mut args = vec!["-f".into(), "-q".into(), "--no-recurse-submodules".into()];
-        let actual = if let Some(branch) = branch {
+        verify(&child.repo)?;
+        let start;
+        let (actual, target) = if let Some(branch) = branch {
             // Checkout records the spelling of the start point in the branch reflog.
-            let start = [b"origin/".as_slice(), branch].concat();
+            start = [b"origin/".as_slice(), branch].concat();
             let remote = [b"refs/remotes/".as_slice(), &start].concat();
-            args.extend(["-B".into(), OsStr::from_bytes(branch).into(), OsStr::from_bytes(&start).into()]);
             let resolved = revision::resolve::<H>(&child, &start)?;
             if resolved.name.as_deref() != Some(remote.as_slice()) {
                 return Err(Error::invalid("unexpected submodule checkout reference"));
             }
-            Some(resolved.id)
+            (Some(resolved.id), switch::Reconnected::Branch { branch, start: &start })
         } else {
-            revision::head::<H>(&child.repo.layout)?.id
+            (revision::head::<H>(&child.repo.layout)?.id, switch::Reconnected::Current)
         };
         if actual != Some(self.target) {
             return Err(Error::invalid("submodule source changed during clone"));
         }
-        if switch::checkout(&mut child, &args)? != ExitStatus::Success
+        if switch::checkout_reconnected(&mut child, target, &verify)? != ExitStatus::Success
             || revision::head::<H>(&child.repo.layout)?.id != Some(self.target)
         {
             return Err(Error::invalid("submodule checkout failed"));

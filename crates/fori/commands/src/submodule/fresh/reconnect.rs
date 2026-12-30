@@ -25,6 +25,62 @@ fn identity(admin: &Path) -> Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
+// The two directories may move from private staging to their public names.
+// Compare the original files at the new location, never adopt a public baseline.
+#[derive(PartialEq)]
+pub(super) struct Checkout<H: HashKind> {
+    root: (u64, u64),
+    admin: (u64, u64),
+    files: [Option<Stamp>; 4],
+    index: Option<Stamp>,
+    head: fori_refs::Resolved<H>,
+}
+
+impl<H: HashKind> Checkout<H> {
+    fn capture(repo: &Repository) -> Result<Self> {
+        let layout = &repo.layout;
+        let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
+        let admin = &layout.git_dir;
+        if layout.common_dir != *admin || Repository::resolve_child_git_dir(root)?.as_ref() != Some(admin) {
+            return Err(Error::invalid("submodule gitdir changed before checkout"));
+        }
+        Ok(Self {
+            root: identity(root)?,
+            admin: identity(admin)?,
+            files: [
+                Stamp::get(&root.join(".git"))?,
+                Stamp::get(&admin.join("config"))?,
+                Stamp::get(&admin.join("config.worktree"))?,
+                Stamp::get(&admin.join("HEAD"))?,
+            ],
+            index: Stamp::get(&layout.index_file)?,
+            head: revision::head::<H>(layout)?,
+        })
+    }
+
+    pub(super) fn cloned(repo: &Repository) -> Result<Self> {
+        let checkout = Self::capture(repo)?;
+        if checkout.index.is_some() {
+            return Err(Error::invalid("unexpected index in new submodule"));
+        }
+        Ok(checkout)
+    }
+
+    pub(super) fn check(&self, repo: &Repository) -> Result<()> {
+        if *self != Self::capture(repo)? {
+            return Err(Error::invalid("submodule changed before checkout"));
+        }
+        let cwd = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
+        let inspect = |e| Error::io("inspect", cwd, e);
+        for entry in std::fs::read_dir(cwd).map_err(inspect)? {
+            if entry.map_err(inspect)?.file_name() != ".git" {
+                return Err(Error::invalid("submodule destination changed before checkout"));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<H: HashKind> Retained<H> {
     pub(super) fn inspect(
         admin: &Path,
@@ -182,28 +238,20 @@ impl<H: HashKind> Retained<H> {
         Ok((repo, cwd))
     }
 
+    pub(super) fn checkout(&mut self, child: &Context<'_>) -> Result<Checkout<H>> {
+        let checkout = Checkout::capture(&child.repo)?;
+        self.inputs.registered(child)?;
+        if checkout.head != self.head || checkout.admin != self.identity {
+            return Err(Error::invalid("retained submodule changed before checkout"));
+        }
+        Ok(checkout)
+    }
+
     pub(super) fn install(mut self, ctx: &mut Context<'_>, path: &[u8], admin: &Path, target: Id<H>) -> Result<()> {
         let (repo, cwd) = self.open(ctx, path, admin)?;
-        let root = identity(&cwd)?;
-        self.inputs.watch(cwd.join(".git"))?;
-        let mut child = children::context(repo, cwd.clone(), &ctx.overrides, ctx.out);
-        self.inputs.registered(&child)?;
-        let verify = |repo: &Repository| {
-            self.inputs.check(repo)?;
-            if identity(&cwd)? != root
-                || identity(admin)? != self.identity
-                || revision::head::<H>(&repo.layout)? != self.head
-            {
-                return Err(Error::invalid("retained submodule changed before checkout"));
-            }
-            let inspect = |e| Error::io("inspect", &cwd, e);
-            for entry in std::fs::read_dir(&cwd).map_err(inspect)? {
-                if entry.map_err(inspect)?.file_name() != ".git" {
-                    return Err(Error::invalid("retained submodule destination changed before checkout"));
-                }
-            }
-            Ok(())
-        };
+        let mut child = children::context(repo, cwd, &ctx.overrides, ctx.out);
+        let checkout = self.checkout(&child)?;
+        let verify = |repo: &Repository| checkout.check(repo);
         verify(&child.repo)?;
         if let Some(fetch) = self.fetch {
             if let PublishedTarget::Mismatch(_) = fetch.publish(&mut child)? {
@@ -211,7 +259,10 @@ impl<H: HashKind> Retained<H> {
             }
             verify(&child.repo)?;
         }
-        if switch::checkout_reconnected(&mut child, target.hex().as_bytes(), &verify)? != crate::ExitStatus::Success {
+        let hex = target.hex();
+        if switch::checkout_reconnected(&mut child, switch::Reconnected::Detached(hex.as_bytes()), &verify)?
+            != crate::ExitStatus::Success
+        {
             return Err(Error::invalid("unable to checkout retained submodule"));
         }
         Ok(())
