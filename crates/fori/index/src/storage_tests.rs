@@ -1815,6 +1815,8 @@ fn splice_monitor_wire_length_ends_at_the_last_surviving_dirty_bit() -> Result<(
 
 #[test]
 fn splice_monitor_is_selected_between_offset_tables_and_the_sparse_marker() -> Result<()> {
+    use fori_core::FileDigest;
+
     let mut bytes = encoded(4, &[(b"a", 0), (b"b", 0), (b"c", 0), (b"d", 0), (b"e", 0)])?;
     bytes.truncate(bytes.len() - Sha1::LEN);
     bitmap::Monitor::baseline(b"old", 5)?.write(&mut bytes, &[1])?;
@@ -1830,14 +1832,22 @@ fn splice_monitor_is_selected_between_offset_tables_and_the_sparse_marker() -> R
     let options = WriteOptions { allow_null: true, ..Default::default() };
     let plan = image.splice(&[Edit::Remove(b"b")], &options)?.with_monitor(&update)?.with_acceleration(true, 2);
     let mut output = b"prefix".to_vec();
-    plan.write(None, &mut output)?;
+    let offsets = plan.write_with_offsets(None, &mut output)?;
     let index = Index::<Sha1>::parse(output.split_off(6))?;
     assert_eq!(output, b"prefix");
     index.verify_checksum()?;
     let rows = &index.extensions;
     assert_eq!(rows.iter().map(|row| &row.tag).collect::<Vec<_>>(), [b"IEOT", b"FSMN", b"sdir", b"EOIE"]);
     let cut = rows[0].payload.start - 8;
-    assert_eq!(&index.extension(b"EOIE").ok_or_else(bad)?[..4], &(cut as u32).to_be_bytes());
+    let ieot = [1, offsets[0], 2, offsets[2], 2].map(u32::to_be_bytes);
+    assert_eq!(index.extension(b"IEOT"), Some(ieot.as_flattened()));
+    let eoie = index.extension(b"EOIE").ok_or_else(bad)?;
+    assert_eq!(&eoie[..4], &(cut as u32).to_be_bytes());
+    let mut digest = <Sha1 as HashKind>::File::default();
+    digest.update(b"IEOT\0\0\0\x14");
+    digest.update(b"FSMN\0\0\0\x31");
+    digest.update(b"sdir\0\0\0\0");
+    assert_eq!(&eoie[4..], digest.finish().as_bytes());
     assert_eq!(rows[1].payload.start, rows[0].payload.end + 8);
     assert_eq!(rows[1].payload.end + 8, rows[2].payload.start);
     assert!(rows[2].payload.is_empty());
@@ -1847,6 +1857,25 @@ fn splice_monitor_is_selected_between_offset_tables_and_the_sparse_marker() -> R
     for n in 0..index.len() {
         assert_eq!(index.row(n)?.flags.fsmonitor_valid, n != 2);
     }
+    // Changing only payload bytes must not affect EOIE.
+    let mut other = image.monitor_update(Some(b"EOIEsdirFSMN"))?;
+    for slot in image.slots() {
+        if slot.index() != 4 {
+            other.checked(slot)?;
+        }
+    }
+    let mut changed = Vec::new();
+    image
+        .splice(&[Edit::Remove(b"b")], &options)?
+        .with_monitor(&other)?
+        .with_acceleration(true, 2)
+        .write(None, &mut changed)?;
+    let changed = Index::<Sha1>::parse(changed)?;
+    changed.verify_checksum()?;
+    assert_ne!(changed.extension(b"FSMN"), index.extension(b"FSMN"));
+    assert_eq!(changed.extension(b"EOIE"), Some(eoie));
+    assert!(changed.row(2)?.flags.fsmonitor_valid);
+    assert!(!changed.row(3)?.flags.fsmonitor_valid);
     Ok(())
 }
 

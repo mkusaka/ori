@@ -1483,6 +1483,9 @@ PROOFS = [
         ("read", INDEX_SECTIONS, "&mut rest, body, len as usize", "&mut rest, input.len(), len as usize", "invariant not satisfied at end of loop body"),
         ("monitor", INDEX_METADATA, "Ok(get(bytes, rows, &[0x46, 0x53, 0x4d, 0x4e]))", "Ok(marker)", "postcondition not satisfied"),
         ("select", "compat/verify/splice_table.rs", "content.split_at(a.cut)", "content.split_at(base)", "assertion failed"),
+        ("write", INDEX_RECORDS, "checked_add(4)", "checked_add(8)", "postcondition not satisfied"),
+        ("scan", INDEX_EOIE, "tail.split_at_checked(size as usize)", "tail.split_at_checked(0)", "assertion failed"),
+        ("append", "compat/verify/splice_offsets.rs", "eoie::write(out, 0, cut, digest)", "eoie::write(out, 0, 0, digest)", "postcondition not satisfied"),
     ]),
     ("F62", "verus", "compat/verify/fori_fsmn.rs", set(), [
         ("header", INDEX_FSMN, "match version {", "match version & 3 {", "postcondition not satisfied"),

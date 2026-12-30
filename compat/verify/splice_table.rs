@@ -4,20 +4,22 @@ use vstd::prelude::*;
 
 verus! {
 
+#[derive(Clone, Copy)]
 pub(super) struct Around<'a> {
     pub cut: usize,
     pub tail: &'a [u8],
     pub trailer: &'a [u8],
     pub sparse: bool,
+    pub digest: Option<&'a [u8]>,
 }
 
-spec fn monitor() -> [u8; 4] { [b'F', b'S', b'M', b'N'] }
+pub(super) open spec fn monitor() -> [u8; 4] { [b'F', b'S', b'M', b'N'] }
 spec fn link() -> [u8; 4] { [b'l', b'i', b'n', b'k'] }
-spec fn marker() -> [u8; 4] { [b's', b'd', b'i', b'r'] }
+pub(super) open spec fn marker() -> [u8; 4] { [b's', b'd', b'i', b'r'] }
 
 // IEOT, TREE, REUC and UNTR before the monitor, EOIE after it. Allow
 // other optional records; payload bytes never participate in dispatch.
-spec fn neighbors(s: Seq<u8>) -> bool
+pub(super) open spec fn neighbors(s: Seq<u8>) -> bool
     decreases s.len(),
 {
     s.len() == 0 || {
@@ -29,20 +31,24 @@ spec fn neighbors(s: Seq<u8>) -> bool
     }
 }
 
-pub(super) closed spec fn valid(before: Seq<u8>, a: Around) -> bool {
+pub(super) open spec fn suffix(t: Seq<u8>, sparse: bool) -> bool {
+    if sparse {
+        t.len() >= 8 && sections::tag(t) == marker() && sections::length(t) == 0 && neighbors(t.skip(8))
+    } else { neighbors(t) }
+}
+
+pub(super) open spec fn valid(before: Seq<u8>, a: Around) -> bool {
     &&& a.cut <= before.len()
     &&& neighbors(before.skip(a.cut as int))
-    &&& if a.sparse {
-        a.tail@.len() >= 8 && sections::tag(a.tail@) == marker() && sections::length(a.tail@) == 0 &&
-            neighbors(a.tail@.skip(8))
-    } else { neighbors(a.tail@) }
+    &&& suffix(a.tail@, a.sparse)
+    &&& a.digest is Some ==> a.cut <= u32::MAX && a.digest->Some_0@.len() + 4 <= u32::MAX
 }
 
 // The original single-extension case remains available for every prefix.
 fn alone(before: &[u8]) -> (a: Around<'static>)
     ensures valid(before@, a), a.cut == before.len(), a.tail.len() == 0, a.trailer.len() == 0,
 {
-    Around { cut: before.len(), tail: &[], trailer: &[], sparse: false }
+    Around { cut: before.len(), tail: &[], trailer: &[], sparse: false, digest: None }
 }
 
 pub(super) open spec fn framed(wire: Seq<u8>) -> bool {
@@ -170,13 +176,27 @@ pub(super) fn select<'a>(out: &'a mut Vec<u8>, base: usize, a: Around) -> (data:
     let ghost before = out@.take(base as int);
     let ghost wire = out@.skip(base as int);
     assert(out@ =~= before + wire);
-    out.extend_from_slice(a.tail);
-    assert(out@ =~= before + wire + a.tail@);
+    let end = out.len();
+    if let Some(digest) = a.digest {
+        super::splice_offsets::seal(out, base, a, digest);
+    } else {
+        out.extend_from_slice(a.tail);
+        assert(out@ =~= before + wire + a.tail@);
+        assert(out@.skip(end as int) =~= a.tail@);
+    }
+    assert(out@.take(end as int) =~= before + wire);
     let body = out.len();
+    let ghost complete = out@;
     out.extend_from_slice(a.trailer);
-    assert(out@ =~= before + wire + a.tail@ + a.trailer@);
-    proof { table(out@, before, wire, a, body); }
     let (content, _) = out.as_slice().split_at(body);
+    let (_, tail) = content.split_at(end);
+    proof {
+        assert(content@ =~= complete);
+        assert(tail@ =~= complete.skip(end as int));
+        assert(complete =~= before + wire + tail@);
+        assert(out@ =~= complete + a.trailer@);
+        table(out@, before, wire, Around { tail, digest: None, ..a }, body);
+    }
     let (_, rest) = content.split_at(a.cut);
     assert(rest@ =~= out@.subrange(a.cut as int, body as int));
     let (cut, rows) = envelope::finish(body, rest).ok().unwrap();

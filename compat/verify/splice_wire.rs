@@ -72,11 +72,13 @@ proof fn restored(input: Seq<u64>, dirty: Seq<u64>, decoded: Seq<u64>, p: Piece<
     }
 }
 
-fn persist(pieces: &[Piece<bool>], count: u32, input: &[u64], out: Vec<u8>, token: &[u8], around: splice_table::Around,
+fn persist(pieces: &[Piece<bool>], count: u32, input: &[u64], mut out: Vec<u8>, token: &[u8],
+    around: splice_table::Around, records: &[u8],
     field: impl Fn(u32) -> [u8; 4] + Copy, bytes: impl Fn(u64) -> [u8; 8],
     find: impl Fn(&[u8]) -> Option<usize>, trailer: impl Fn([u8; 4]) -> u32,
     read: impl Fn(&[u8]) -> Option<u64>) -> (rows: Vec<u64>)
     requires plan::valid(pieces@, count as usize), splice_table::valid(out@, around),
+        records.len() + 4 <= u32::MAX, records.len() > 0 ==> around.cut == out.len(),
         token.len() <= 65535, forall|i: int| 0 <= i < token.len() ==> #[trigger] token@[i] != 0,
         forall|w: u64| #[trigger] bytes.requires((w,)),
         forall|w: u64, b: [u8; 8]| #[trigger] bytes.ensures((w,), b) ==> expand::value(b@) == w,
@@ -92,6 +94,7 @@ fn persist(pieces: &[Piece<bool>], count: u32, input: &[u64], out: Vec<u8>, toke
 {
     let dirty = splice_monitor::remap(pieces, count as usize, input);
     bounded(&dirty, count);
+    super::splice_offsets::blocks(&mut out, records, around);
     let decoded = monitor(out, token, &dirty, count as usize, around, field, bytes, find, trailer, read);
     proof {
         assert forall|j: int| 0 <= j < pieces.len() implies #[trigger] placed(input@, decoded@, pieces@[j]) by {

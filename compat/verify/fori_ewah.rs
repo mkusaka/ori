@@ -26,7 +26,19 @@ mod sections;
 mod metadata;
 #[path = "../../crates/fori/index/src/envelope.rs"]
 mod envelope;
+#[path = "../../crates/fori/index/src/stat.rs"]
+mod stat;
+#[path = "../../crates/fori/index/src/stat_words.rs"]
+mod stat_words;
+#[path = "../../crates/fori/index/src/offsets/block.rs"]
+mod block;
+#[path = "../../crates/fori/index/src/offsets/records.rs"]
+mod records;
+#[path = "../../crates/fori/index/src/offsets/eoie.rs"]
+mod eoie;
+mod eoie_headers;
 mod splice_table;
+mod splice_offsets;
 #[path = "../../crates/fori/index/src/split/delta.rs"]
 mod delta;
 #[path = "../../crates/fori/index/src/split/link.rs"]

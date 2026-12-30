@@ -3096,9 +3096,32 @@ monitor, writes IEOT, FSMN, `sdir` and EOIE after an unrelated output
 prefix, and checks ranges, checksum, token and shifted dirty position.
 
 This assumes named rows, no split link or competing monitor, a correct
-row cut and well-framed neighbors as above. It does not verify the
-capturing emitter, construction of those neighbors, the checksum itself,
-or freshness of the update.
+row cut and well-framed neighbors as above. F120 discharges framing for
+the acceleration records. The capturing emitter, checksum itself and
+freshness of the update remain outside the proof.
+
+### F120 — frame the splice monitor with IEOT and EOIE (F51/F60 roots)
+
+`compat/verify/splice_offsets.rs` calls production `offsets/records.rs::write`
+at the supplied row cut. Empty record data appends nothing. Otherwise the
+version-one IEOT and its supplied bytes form a complete optional record
+before FSMN. The accelerated case starts directly at the row boundary;
+F119's arbitrary preceding records remain available with empty record data.
+
+When a digest is supplied, `seal` appends the supplied suffix (which may
+start with an empty `sdir`) and scans the actual extension bytes with
+`offsets/eoie.rs::scan`. F51 and F60 share `eoie_headers.rs`, whose
+callback collects the bytes a digest would receive. The sequence is the
+preceding headers, exactly eight bytes from the written FSMN, then the
+suffix headers. Neither payloads nor EOIE itself contribute. Production
+`eoie::write` appends the supplied digest and the image-relative row cut.
+F119 then parses the extended body and selects the same FSMN payload.
+
+Lengths must fit their wire fields. The proof uses a single image starting
+at zero and does not derive the supplied record pairs, digest value or
+row cut from the enclosing writer. The regression writes after a prefix,
+checks IEOT against output offsets and hashes the expected headers. A
+second token and dirty map of the same wire size leave EOIE unchanged.
 
 ## Properties
 
