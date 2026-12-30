@@ -40,6 +40,96 @@ def listing_prefixes(r):
     assert b'ref-prefix ' not in packets
 
 
+def listing_option_prefixes(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', '.')
+    r.setup('branch', 'other')
+    r.setup('tag', '-am', 'one', 'annotated')
+    for args in [('--ta', '--re'), ('--h', '--sy'), ('--br', '--ta', '--no-he'),
+                 ('--sh', '--so=-refname'), ('--so', 'objectname', '--no-so'),
+                 ('--exe=git-upload-pack', '--q'), ('--u', 'git-upload-pack', '--sym'),
+                 ('--exec=missing', '--no-u'), ('--no-qui', '--no-sh', '--g')]:
+        yield step('ls-remote', *args, 'origin')
+    yield step('ls-remote', '--q')
+    yield step('ls-remote', '--exi', 'origin', 'absent')
+    yield step('ls-remote', '--exit-code', '--no-exi', 'origin', 'absent')
+    r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = '1'
+    yield step('ls-remote', '--ta', 'origin')
+    yield step('ls-remote', '--s', 'origin')
+    yield step('ls-remote', '--tags', 'origin')
+
+
+def listing_option_stop(r):
+    seed(r)
+    r.setup('tag', 'v1')
+    r.setup('remote', 'add', 'origin', '.')
+    yield step('ls-remote', '--end-of-options', 'origin', 'main')
+    yield step('ls-remote', '--get-url', '--end-of-options', '--tags')
+    yield step('ls-remote', '--get-url', '--', '-o')
+    yield step('ls-remote', '--quiet', '--end-of-options')
+    yield step('ls-remote', '--exit-code', 'origin', '--ta')
+    yield step('ls-remote', '--get-url', 'origin', '--end-of-options', '--unknown')
+
+
+def listing_server_clusters(r):
+    seed(r)
+    r.setup('tag', 'v1')
+    for args, expected in [(('-btoone', '-qo', 'two'), [b'one', b'two']),
+                           (('-hqo=one', '--se=two'), [b'=one', b'two']),
+                           (('-tqoearlier', '--no-se', '-bo', 'last'), [b'last']),
+                           (('-qo', '--tags', '--server-o', '-b'), [b'--tags', b'-b'])]:
+        packets = yield from fetch_packets(r, '-c', 'protocol.version=2', 'ls-remote', *args, '.')
+        sent = [line.split(b'ls-remote> server-option=')[1] for line in packets.splitlines()
+                if b'ls-remote> server-option=' in line]
+        assert sent == expected, sent
+
+
+def listing_completion(r):
+    seed(r)
+    r.write('gate', b'#!/bin/sh\ntouch called\nexit 1\n').chmod(0o755)
+    r.setup('remote', 'add', 'origin', '.')
+    r.setup('config', 'remote.origin.uploadpack', './gate')
+    for flag in ('--git-completion-helper', '--git-completion-helper-all'):
+        yield step('ls-remote', flag)
+        yield step('ls-remote', '--get-url', '--', flag)
+    for typo in ('-tags', '-branches', '-heads', '-quiet', '-no-tags', '-exi'):
+        yield step('ls-remote', typo)
+    assert not (r.root/'called').exists()
+
+
+def listing_option_errors(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', '.')
+    r.write('gate', b'#!/bin/sh\ntouch called\nexit 1\n').chmod(0o755)
+    for arg in ('--s', '--ex', '--no-s', '--unknown', '--tags=x', '--no-sort=x', '--no-exec=x',
+                '--sort', '--upload-pack', '--server-option', '-bto', '-btZ'):
+        yield step('ls-remote', '--upload-pack=./gate', arg)
+        assert not (r.root/'called').exists()
+
+
+def listing_format_atoms(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('tag', '-am', 'marked', 'release')
+    for key in ('align:1', 'align:width=4,position=middle', 'align:right,0', 'align:4,left,9',
+                'if', 'if:equals=', 'if:notequals=HEAD', 'then', 'else', 'end', 'rest',
+                'then:ignored', 'color:red', 'color:bold blue', '*align:3', '*if', '*color:reset'):
+        yield step('ls-remote', '--sort=-refname', '--sort='+key, '.')
+    yield step('ls-remote', '--sort=align:2', '.')
+    r.setup('init', '-q', '--object-format='+r.algo, '../empty')
+    for key in ('align:2', 'if', '*if', '*rest'):
+        yield step('-C', '../empty', 'ls-remote', '--sort='+key, '../repo')
+
+
+def listing_format_errors(r):
+    seed(r)
+    for key in ('align', 'align:left', 'align:width=-1', 'align:position=bad', '*align:1,no',
+                'align:4294967295', 'if:bad', '*rest:bad', 'color', 'color:notacolor'):
+        yield step('ls-remote', '--show-object-format', '--sort='+key, '.')
+    yield step('ls-remote', '--sort=color:notacolor', '--no-sort', '.')
+    yield step('ls-remote', '--sort=align:bad', '--get-url', '.')
+
+
 def listing_reset(r):
     seed(r)
     r.setup('tag', '-am', 'version', 'v1')
@@ -451,6 +541,25 @@ def upload_missing(r):
     yield step('ls-remote', '--get-url', 'up')
     yield step('ls-remote', '--upload-pack=./gate', '.')
     yield step('fetch', '--upload-pack=./gate', 'up')
+    assert not (r.root/'called').exists() and receipt.read_bytes() == b'original\n'
+
+
+def transport_missing(r):
+    seed(r)
+    for name in ('up', 'second'):
+        r.setup('remote', 'add', name, '.')
+    r.write('gate', b'#!/bin/sh\ntouch called\nexit 1\n').chmod(0o755)
+    receipt = r.write('.git/FETCH_HEAD', b'original\n')
+    for field in ('serveroption', 'negotiationinclude', 'negotiationrestrict'):
+        key = 'remote.other.'+field
+        yield step('-c', key, 'ls-remote', '--get-url', 'up')
+        yield step('-c', key, 'ls-remote', '--upload-pack=./gate', '--server-option=x', 'up')
+        yield step('-c', key, 'fetch', '--all', '--jobs=1', '--no-auto-maintenance')
+        assert not (r.root/'called').exists() and receipt.read_bytes() == b'original\n'
+    with (r.root/'.git/config').open('ab') as f:
+        f.write(b'[remote "up"]\n serverOption = first\n serverOption\n serverOption = last\n')
+    yield step('fetch', '--upload-pack=./gate', 'up')
+    yield step('ls-remote', '--get-url', 'up')
     assert not (r.root/'called').exists() and receipt.read_bytes() == b'original\n'
 
 
@@ -7158,7 +7267,15 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'ls-remote.peeled-replace': listing_peeled_replace,
          'fetch.upload-selection': upload_selection,
          'fetch.upload-missing': upload_missing,
+         'fetch.transport-missing': transport_missing,
          'fetch.upload-lazy': upload_lazy,
+         'ls-remote.option-prefixes': listing_option_prefixes,
+         'ls-remote.option-stop': listing_option_stop,
+         'ls-remote.server-clusters': listing_server_clusters,
+         'ls-remote.option-errors': listing_option_errors,
+         'ls-remote.completion': listing_completion,
+         'ls-remote.format-atoms': listing_format_atoms,
+         'ls-remote.format-errors': listing_format_errors,
          'ls-remote.messages': listing_messages,
          'ls-remote.peeled-messages': listing_peeled_messages,
          'ls-remote.raw': listing_raw,
