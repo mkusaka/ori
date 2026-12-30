@@ -3023,6 +3023,35 @@ adapters, not a proof of native reads, timestamp formatting, token
 freshness, how the producer chose dirty bits or the enclosing parser.
 There is no extra traversal in production.
 
+### F117 — relocate monitor evidence through a splice (F20 root)
+
+`compat/verify/splice_monitor.rs` checks the producer side of a changed
+index with a monitor update. The input is a valid F55 piece plan, with
+changed entries reduced to their `fsmonitor_valid` boolean. Each raw
+range reads the **update** bitmap at its original ordinals, not the old
+index's persisted state. Each changed entry instead supplies its own
+validity. Skipped source rows contribute nothing.
+
+`remap` calls production `splice/visit.rs::visit` with an adapter that
+calls `bitmap/dirty.rs::copy` for retained ranges and `bitmap/slot.rs::mark`
+for dirty changes. `trace` proves that each reachable destination has no
+set bits from its next output ordinal onward. This matters because copy
+combines words with OR, and the clean changed-entry case writes nothing.
+The bound on the vector length also rules out truncating earlier words
+on a mark. The callback guard for arbitrary states is unreachable.
+
+For every piece and every output ordinal in it, `agree` checks the final
+bit through production `slot::set` against `splice/plan.rs::entry` with a
+raw lookup into the update. The regression writes and reopens a splice
+with a deletion, two replacement stages with opposite validity, an
+insertion and a retained bit moving from position 63 to 64.
+
+The proof assumes an applicable update, valid source ranges for actual
+rows and successful allocation. It allows omitted clean words. It does
+not verify the capturing `emit.rs` closure, the origin of changed-entry
+evidence, bitmap serialization or token freshness. F116 checks the
+separate split-expansion reader, not this writer's complete round trip.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

@@ -2,6 +2,13 @@
 #![feature(proc_macro_hygiene)]
 #[path = "../../crates/fori/index/src/bitmap/slot.rs"]
 mod slot;
+#[path = "../../crates/fori/index/src/bitmap/dirty.rs"]
+mod dirty;
+#[path = "../../crates/fori/index/src/splice/plan.rs"]
+mod plan;
+#[path = "../../crates/fori/index/src/splice/visit.rs"]
+mod visit;
+mod splice_monitor;
 #[path = "../../crates/fori/index/src/split/merge.rs"]
 mod merge;
 #[path = "../../crates/fori/index/src/split/tally.rs"]

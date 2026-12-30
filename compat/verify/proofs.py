@@ -698,6 +698,9 @@ PROOFS = [
         ("route", SPLIT_RECORD, "Some(Row::Replace(entry))", "Some(Row::Replace(before))", "postcondition not satisfied"),
         ("route", SPLIT_RECORD, "Some(Row::Replace(entry))", "Some(Row::Add(entry))", "postcondition not satisfied"),
         ("route", SPLIT_RECORD, "Some(Row::Replace(entry))", "None", "postcondition not satisfied"),
+        ("visit", INDEX_VISIT, "Ok(next) => next,", "Ok(next) => return Ok(next),", "postcondition not satisfied"),
+        ("copy", BITMAP_DIRTY, "input.get(from / 64)", "input.get(to / 64)", "assertion failed"),
+        ("relocate", "compat/verify/splice_monitor.rs", "if !*valid {", "if *valid {", "postcondition not satisfied"),
     ]),
     ("F21", "verus", "compat/verify/fori_dirty.rs", set(), [
         ("chunk", BITMAP_DIRTY, "len.min(64 - src % 64)", "len.min(63 - src % 64)", "postcondition not satisfied"),

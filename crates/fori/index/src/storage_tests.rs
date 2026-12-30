@@ -1746,6 +1746,46 @@ fn monitor_delta_preserves_omitted_clean_words_and_rejects_foreign_slots() -> Re
 }
 
 #[test]
+fn splice_monitor_relocates_raw_runs_around_changed_stages() -> Result<()> {
+    let original = two_word_image()?;
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let mut update = original.monitor_update(Some(b"after"))?;
+    for slot in original.slots() {
+        if !matches!(slot.index(), 0 | 62 | 63 | 65) {
+            update.checked(slot)?;
+        }
+    }
+    let entry = original.entry(original.slot(62).ok_or_else(bad)?)?;
+    let clean = Flags { fsmonitor_valid: true, ..entry.flags };
+    let edits = [
+        Edit::Remove(b"file00"),
+        Edit::Put(Entry { stage: 1, ..entry }),
+        Edit::Put(Entry { stage: 3, flags: clean, ..entry }),
+        Edit::Put(Entry { path: b"file62a", ..entry }),
+    ];
+    let plan = original.splice(&edits, &options)?.with_monitor(&update)?;
+    let mut bytes = Vec::new();
+    plan.write(None, &mut bytes)?;
+    let index = Index::<Sha1>::parse(bytes)?;
+    assert_eq!(index.len(), 67);
+    assert_eq!(index.monitor.as_ref().ok_or_else(bad)?.token, b"after");
+    // The deleted dirty bit must not stick to file01. The replacement
+    // stages disagree, then the raw file63 moves from bit 63 to bit 64.
+    for i in 0..index.len() {
+        let row = index.row(i)?;
+        let expected = plan.entry(i)?;
+        assert_eq!((row.path, row.stage), (expected.path, expected.stage));
+        assert_eq!(row.flags.fsmonitor_valid, !matches!(i, 61 | 63 | 64 | 66), "row {i}");
+    }
+    assert_eq!(index.row(0)?.path, b"file01");
+    assert_eq!(index.row(61)?.stage, 1);
+    assert_eq!(index.row(62)?.stage, 3);
+    assert_eq!(index.row(63)?.path, b"file62a");
+    assert_eq!(index.row(64)?.path, b"file63");
+    Ok(())
+}
+
+#[test]
 fn monitor_budget_exhaustion_discards_inherited_clean_bits() -> Result<()> {
     let original = entries(4, &[(b"Dir", 0), (b"dir/a", 0), (b"dir/b", 0), (b"direct", 0)])?;
     let options = WriteOptions { allow_null: true, ..Default::default() };
