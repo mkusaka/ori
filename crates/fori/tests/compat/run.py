@@ -266,9 +266,12 @@ def main():
     parser.add_argument('--jobs',type=int,default=2)
     parser.add_argument('--filter',default='')
     parser.add_argument('--json',type=Path)
+    parser.add_argument('--timings', action='store_true', help='record worker intervals for one JSON panel')
     parser.add_argument('--keep',action='store_true')
     opts = parser.parse_args()
     kinds = list(dict.fromkeys(opts.kinds.split(',')))
+    if opts.timings and (not opts.json or len(kinds) != 1 or opts.keep):
+        parser.error('--timings requires one kind, --json and normal fixture cleanup')
     tasks = [(k,name) for k in kinds for name in cases if re.search(opts.filter,name)]
     if not tasks or any(k not in KINDS for k,_ in tasks):
         parser.error('check --filter and --kinds: '+','.join(KINDS))
@@ -276,6 +279,8 @@ def main():
     keep = Path(tempfile.mkdtemp(prefix='compat-')).resolve() if opts.keep else None
 
     def run(task):
+        if opts.timings:
+            started = time.monotonic_ns()
         kind,name = task
         base = keep/kind/name if keep else Path(tempfile.mkdtemp(prefix='compat-')).resolve()
         row = dict(kind=kind, scenario=name)
@@ -293,8 +298,13 @@ def main():
             summary = detail.splitlines()[-1].split(': ',1)[0][:120]
             print(kind,name,result,summary,flush=True)
         row.update(result=result, detail=detail)
+        if opts.timings:
+            row['timing'] = dict(workers=opts.jobs, start_ns=started - origin,
+                                 elapsed_ns=time.monotonic_ns() - started)
         return row
 
+    if opts.timings:
+        origin = time.monotonic_ns()
     with ThreadPoolExecutor(opts.jobs) as pool:
         rows = list(pool.map(run,tasks))
     for kind in kinds:

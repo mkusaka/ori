@@ -118,6 +118,35 @@ a matching report cannot clear an earlier failure, even if the upload was
 successful. Cancellation, runner loss and a job timeout may prevent publication.
 Keep upstream self-comparisons separate; those do not depend on native clients.
 
+### Diagnose long comparison steps
+
+`compare.sh run` records the worker pool in the existing `run.json` for
+both native and upstream self-comparisons. To replay a downloaded report,
+use the registry from the tested revision. Add `--self-test` for Git versus
+Git and pass the same `--filter` for a subset. For example:
+
+```sh
+python3 -B crates/fori/tests/compat/results.py compat-ubuntu-24.04-arm-sha1-files.zip sha1-files --timings
+```
+
+Each `timing` records the pool's `workers` limit, `start_ns` relative to
+pool creation and `elapsed_ns` through fixture cleanup. Local `run.py` needs
+`--timings --json FILE` with one kind and no `--keep` to collect these.
+Older archives still support ordinary review but not timing replay.
+
+- Last finish measures the pool, not checkout, queue, JSON encoding or
+  publication. The last scenario need not be the longest. Summed worker
+  seconds overlap and are **not** machine seconds.
+- Compare the registry and longest-first models to each other. Both start
+  with empty slots and use fixed observed durations, ignoring idle gaps and
+  changes in contention. The lower bound is the larger of the longest task
+  and total work divided by available slots. These are estimates, not a
+  second measurement. No change to scenario order is made.
+- Check the slowest rows for early failures or refusals before planning
+  work. Keep the extended Linux configuration-edit trial separate from its
+  ordinary counterpart. A command count excludes setup and strict checks;
+  it is not a duration. Do not use a short failed prefix as a success cost.
+
 ## Check the fast main test profile
 
 Only a push to `main` selects `fast-tests`. It sets Cargo's test optimization

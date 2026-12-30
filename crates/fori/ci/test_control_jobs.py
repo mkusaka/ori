@@ -130,11 +130,13 @@ files_only_gap = None
 if __name__ == '__main__':
     args = sys.argv[1:]
     assert args[:4] == ['--upstream', str(Path.cwd() / 'oracle'), '--fori', os.environ['FORI']]
-    assert args[6:11] == ['--kinds', 'sha1-files', '--filter', '', '--json']
+    assert args[6:12] == ['--kinds', 'sha1-files', '--filter', '', '--timings', '--json']
     if os.environ['STATE'] != 'empty':
         check = dict(exit=0, stdout='', stderr='')
         row = dict(kind='sha1-files', scenario='case', result=os.environ['STATE'], steps=1,
                    fsck=dict(upstream=check, candidate=check))
+        if os.environ['STATE'] != 'equal, other wording':
+            row['timing'] = dict(workers=int(args[5]), start_ns=1000, elapsed_ns=2000)
         with Path(args[-1]).open('x') as report:
             json.dump([row], report)
     sys.exit(int(os.environ['STATUS']))
@@ -143,7 +145,8 @@ if __name__ == '__main__':
         stale.write_text('old')
         outputs = self.root / 'outputs'
         paths = set()
-        for state, status, expected in [('equal', 0, 0), ('different', 0, 1), ('failed', 7, 7), ('empty', 0, 1)]:
+        for state, status, expected in [('equal', 0, 0), ('different', 0, 1), ('failed', 7, 7),
+                                        ('equal, other wording', 0, 1), ('empty', 0, 1)]:
             result = subprocess.run(['bash', ROOT / 'crates/fori/ci/compare.sh', 'run', 'sha1-files'], cwd=self.root,
                                     env=dict(self.env, STATE=state, STATUS=str(status), FORI_FILTER=''),
                                     text=True, capture_output=True)
@@ -158,6 +161,8 @@ if __name__ == '__main__':
                 self.assertIn('No compatibility report produced', result.stderr)
             else:
                 self.assertEqual(json.loads(report.read_text())[0]['result'], state)
+                if state == 'equal, other wording':
+                    self.assertIn('missing worker timing', result.stderr)
             self.assertEqual(stale.read_text(), 'old')
 
 
