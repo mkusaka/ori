@@ -12,7 +12,7 @@ from runner_status import classify, peak, saved_jobs
 STAMP = re.compile(rb'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z) (.*)')
 
 
-def read_log(stream, run, head):
+def read_log(stream, run, head, *, observe=None):
     start = name = checkout = end = None
     errors = 0
     bound = pending = False
@@ -26,6 +26,8 @@ def read_log(stream, run, head):
         if start is None:
             start = stamp
         text = match[2]
+        if observe is not None:
+            observe(text)
         if text.startswith(b'Complete job name: '):
             if name is not None:
                 raise ValueError('repeated job name')
@@ -55,7 +57,7 @@ def timestamp(value):
     return datetime.fromisoformat(value[:26])
 
 
-def inspect(directory):
+def original_jobs(directory):
     jobs = saved_jobs(directory / 'jobs.json', set())
     identities = {(job['run_id'], job['run_attempt'], job['head_sha']) for job in jobs}
     if len(identities) != 1:
@@ -70,7 +72,12 @@ def inspect(directory):
         if job['name'] in by_name:
             raise ValueError('ambiguous job name')
         by_name[job['name']] = job
-    print(f'run={run} attempt={attempt} head={head}')
+    return run, head, by_name
+
+
+def inspect(directory):
+    run, head, by_name = original_jobs(directory)
+    print(f'run={run} attempt=1 head={head}')
     counts = Counter()
     intervals = []
     latest = longest = None

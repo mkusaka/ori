@@ -116,6 +116,37 @@ match, 1 lists changes, and 2 means missing, failed or incompatible evidence.
 Do not infer a speedup from compiler time alone: compare queue plus whole
 job time and check for slower tests or timeouts.
 
+## Check hosted ARM handoffs offline
+
+Use a trusted original-attempt cache with complete `jobs.json` and
+`artifacts.json` responses, one `JOB_ID.log` per selected job, and the
+result ZIPs named `ARTIFACT_NAME.zip`. Do not mix runs or attempts. Example:
+
+```sh
+python3 crates/fori/ci/arm_handoffs.py transfer DIRECTORY
+```
+
+`transfer` checks the three transfer profiles. `hour` checks ten Linux ARM
+hour samples (not the Mac panel). `upkeep` expects the shared hosted build
+with both Linux variables unset: two uploads from `bench-tools`, ten timing
+samples, four random and four storage jobs on ARM, and the independent
+Mac random job on the default label. Do not apply that inventory to configured
+pools, earlier split builds or the companion Mac workflow.
+
+Compare the run and head with the intended revision. Each selected job needs
+its exact checkout, job name, successful assigned metadata and cleanup. The
+checker follows artifact IDs and digests from publication through download
+and hashes the returned ZIPs without extracting them. For timing and transfer
+clients it also checks the ordered executable digest and restored CLI hash.
+For the functional Git bundle it checks archive identity, not individual
+members. The independent Mac random job has no producer download.
+
+Exit 0 confirms these handoffs only. Exit 1 needs review (including missing
+logs, unsuccessful jobs or changed action messages); exit 2 indicates invalid
+input. A partial cache can establish ZIP integrity without proving a restore.
+The logs are not signatures. Inspect trial results and sample receipts
+separately; a successful upload does not certify performance or safety.
+
 ## Measure logs when a job snapshot lags behind
 
 Run `python3 crates/fori/ci/log_spans.py DIRECTORY` with a complete saved
