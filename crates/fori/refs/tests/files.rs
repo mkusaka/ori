@@ -224,6 +224,47 @@ fn reftable_auto_pack_threshold() -> Test {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn reftable_compaction_uses_strict_physical_weights() -> Test {
+    let repo = fixture("sha1", true, "geometry")?;
+    // Reproduce a parent checkout's size boundary without a path-dependent compressed clone log.
+    for (first, factor, expected) in [(501, 2, true), (502, 2, true), (503, 2, false), (503, 4, true)] {
+        let root = format!("stack-{first}-{factor}");
+        repo.git(&["init", "-b", "main", "--object-format=sha1", "--ref-format=reftable", &root]);
+        let oid = repo.git(&["-C", &root, "hash-object", "-w", "--stdin"]);
+        let id = std::str::from_utf8(oid.trim_ascii())?;
+        let long = format!("refs/tags/{}/{}", "a".repeat(180), "b".repeat(first - 342));
+        let short = format!("refs/tags/{}", "z".repeat(162));
+        repo.git(&["-C", &root, "update-ref", &long, id]);
+        repo.git(&["-C", &root, "pack-refs", "--all"]);
+        let status = repo
+            .command(&["-C", &root, "update-ref", &short, id])
+            .env("GIT_TEST_REFTABLE_AUTOCOMPACTION", "0")
+            .status()?;
+        assert!(status.success());
+        let git = repo.0.join(&root).join(".git");
+        let dir = git.join("reftable");
+        let list = dir.join("tables.list");
+        let before = fs::read_to_string(&list)?;
+        let sizes =
+            before.lines().map(|name| fs::metadata(dir.join(name)).map(|m| m.len())).collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(sizes, [first as u64, 297]);
+        let store = fori_refs::Reftable::<Sha1>::new(git).with_geometric_factor(factor);
+        repo.git(&["-C", &root, "config", "reftable.geometricFactor", &factor.to_string()]);
+        let needed = repo.command(&["-C", &root, "maintenance", "is-needed", "--auto", "--task=pack-refs"]).status()?;
+        assert_eq!(needed.code(), Some(i32::from(!expected)));
+        assert_eq!(store.optimize_required()?, expected);
+        store.optimize(true)?;
+        assert_eq!(fs::read_to_string(list)?.lines().count(), if expected { 1 } else { 2 });
+        for name in [&long, &short] {
+            assert_eq!(repo.git(&["-C", &root, "rev-parse", name]), oid);
+        }
+        repo.git(&["-C", &root, "fsck", "--full", "--strict"]);
+    }
+    Ok(())
+}
+
 #[test]
 fn failed_stack_open_is_empty_only_for_display() -> Test {
     let repo = fixture("sha1", true, "damaged-display")?;

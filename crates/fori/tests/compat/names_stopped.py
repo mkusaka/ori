@@ -1319,6 +1319,68 @@ def writer_generation(base, trace, algorithm, operation, phase):
     r.git('fsck --full --strict')
 
 
+def direct_writer_generation(base, trace, algorithm, operation, replace):
+    r = Repo(base, FORI, trace, True, algorithm=algorithm)
+    if FORI == r.upstream and replace:
+        return  # Only the native writer stages a pair under one manifest.
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    if operation == 'rewrite':
+        command, data = writers.prepare(r, 'filter-branch')
+        old = r.oid('topic')
+    elif operation == 'stash':
+        (r.root / 'two').write_bytes(b'saved\n')
+        r.git('stash push -qm saved')
+        command, data = 'stash drop', b''
+        old = r.oid('refs/stash')
+    else:
+        r.git('branch topic')
+        command = {'expire': 'reflog expire --expire=all refs/heads/topic',
+                   'drop': 'reflog drop refs/heads/topic'}[operation]
+        data = b''
+        old = r.oid('topic')
+        check(r.git('reflog show topic'), operation)
+    directory = r.dot / 'reftable'
+    listing = directory / 'tables.list'
+    before = listing.read_text().splitlines()
+    paired = operation in ('rewrite', 'stash')
+    if replace:
+        path = listing if replace == 'list' else directory / before[-1]
+        peer = base / 'peer'
+        stamp = path.stat()
+        peer.write_bytes(path.read_bytes())
+        os.utime(peer, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+        def image():
+            return {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+
+        expected = image()
+        expected[path] = (peer.stat().st_ino, peer.read_bytes())
+        check(expected[path][0] != stamp.st_ino and peer.stat().st_mtime_ns == stamp.st_mtime_ns, replace)
+        status = r.overlap(command, 'after-link ref', 'rev-parse HEAD', pause_candidate=True, stdin=data,
+                           held=('reftable/tables.list.lock',), receipt=lambda: peer.replace(path), success=(False, True))
+        check(status[0] != 0 and not r.errors, (operation, replace, status, r.errors, r.gated_stderr))
+        check(image() == expected, (operation, replace, image().keys(), expected.keys()))
+        check(r.oid('refs/stash' if operation == 'stash' else 'topic') == old, operation)
+        writers.check_locks(r)
+        writers.check_listed_tables(r)
+        r.git('fsck --full --strict')
+
+    # A new command must reload the peer's stack and publish exactly once.
+    r.run(command, data=data, exe=FORI).check_returncode()
+    after = listing.read_text().splitlines()
+    check(after[:len(before)] == before and len(after) == len(before) + (2 if paired else 1), (before, after))
+    if operation == 'rewrite':
+        check(r.oid('topic') == r.b and r.oid('refs/original/refs/heads/topic') == old, operation)
+    elif operation == 'stash':
+        check(r.run('show-ref --verify --quiet refs/stash').returncode == 1 and not r.git('stash list'), operation)
+    else:
+        check(r.oid('topic') == old and not r.git('reflog show topic'), operation)
+        check(r.run('reflog exists refs/heads/topic').returncode == int(operation == 'drop'), operation)
+    writers.check_locks(r)
+    writers.check_listed_tables(r)
+    r.git('fsck --full --strict')
+
+
 def changed_stack(base, trace, command, *, adopt=False):
     r = Repo(base, FORI, trace, True)
     r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
@@ -2485,6 +2547,9 @@ if __name__ == '__main__':
         changed_stack(root / 'adopt-peer', trace, update, adopt=True)
         changed_stack(root / 'compact-peer', trace, 'pack-refs --all')
         for algo in ('sha1', 'sha256'):
+            for op in ('expire', 'drop', 'stash', 'rewrite'):
+                for replace in (None, 'list', 'member'):
+                    direct_writer_generation(root / 'direct' / algo / op / (replace or 'clean'), trace, algo, op, replace)
             for op in ('update', 'log', 'copy', 'rename'):
                 phases = ('clean', 'prepared', 'staged') if op in ('update', 'log') else ('clean', 'staged')
                 for phase in phases:

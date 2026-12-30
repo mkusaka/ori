@@ -177,6 +177,56 @@ fn refusals<H: HashKind>(algo: &str) -> Test {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn direct_writers_reject_replaced_cached_inputs() -> Test {
+    for operation in ["rewrite", "expire", "drop", "stash", "absent"] {
+        let repo = fixture("sha1", true, &format!("direct-{operation}"))?;
+        let git = repo.0.join(".git");
+        let dir = git.join("reftable");
+        let list = dir.join("tables.list");
+        let store = Reftable::<Sha1>::new(&git);
+        let branch = "refs/heads/side";
+        if operation == "stash" {
+            repo.git(&["update-ref", "--create-reflog", "refs/stash", "side"]);
+        }
+        let target = match operation {
+            "stash" => "refs/stash",
+            "absent" => "refs/heads/added",
+            _ => branch,
+        };
+        let name = RefName::new(target.as_bytes())?;
+        repo.git(&["pack-refs", "--all"]);
+        let original = fs::read_to_string(&list)?;
+        let old = store.resolve(RefName::new(branch.as_bytes())?)?.id.ok_or("missing side")?;
+        let cached = store.reflog(name)?;
+        repo.git(&["update-ref", target, "main"]);
+        repo.git(&["pack-refs", "--all"]);
+        let latest = fs::read_to_string(&list)?;
+        assert_eq!((original.lines().count(), latest.lines().count()), (1, 1));
+        fs::rename(dir.join(latest.trim_end()), dir.join(original.trim_end()))?;
+        fs::write(&list, original)?;
+        let expected = super::table_image(&[&dir], None)?;
+        let current = repo.git(&["rev-parse", target]);
+        assert_ne!(Id::parse(current.trim_ascii())?, old);
+        let result = match operation {
+            "rewrite" => {
+                let [edit, backup] = edits(branch, "refs/original/refs/heads/side", old, None)?;
+                store.rewrite_with_backup(edit, backup, ACTOR, LogPolicy::Normal)
+            }
+            "stash" => store.prune_log_update(name, cached.stash_cut(0)?, true),
+            "drop" => store.prune_log(name, fori_refs::LogCut::Drop, false),
+            _ => store.prune_log(name, fori_refs::LogCut::All, true),
+        };
+        assert!(result.is_err(), "accepted stale {operation}");
+        assert_eq!(super::table_image(&[&dir], None)?, expected);
+        assert!(!dir.join("tables.list.lock").exists());
+        assert_eq!(repo.git(&["rev-parse", target]), current);
+        repo.git(&["fsck", "--full", "--strict"]);
+    }
+    Ok(())
+}
+
 #[test]
 fn rewrite_refusals_preserve_the_entire_stack() -> Test {
     refusals::<Sha1>("sha1")?;

@@ -50,6 +50,13 @@ impl Verification {
         Ok(())
     }
 
+    fn locked<H: HashKind>(list: &Lock, snapshot: &Snapshot<H>) -> Result<Self> {
+        let mut verified = Self::default();
+        verified.capture(list, snapshot)?;
+        verified.check()?;
+        Ok(verified)
+    }
+
     fn check(&self) -> Result<()> {
         for (path, expected) in self.inputs.iter().chain(&self.locks) {
             let current = path.symlink_metadata().map_err(|e| Error::io("inspect verified stack", path, e))?;
@@ -96,20 +103,30 @@ impl Publication {
         self.prepare(list, original, edit, settings)?.commit(original)
     }
 
-    // Keep both update indices visible together, but compact as if the first
-    // addition had been committed before the second was appended.
-    fn publish_two<H: HashKind>(
+    fn append<H: HashKind>(
         self,
         dir: &Path,
         list: Lock,
         original: &[u8],
-        second: Publication,
+        mut verified: Verification,
+        second: Option<Publication>,
         settings: Settings,
     ) -> Result<()> {
-        adjust(second.table.file(), second.table.path(), settings.shared)?;
-        let boundary = second.name.clone();
-        self.publish(list, original, ListEdit::Append(Some(second)), settings)?;
-        super::compact::before_second::<H>(dir, settings, &boundary)?;
+        let boundary = if let Some(extra) = &second {
+            adjust(extra.table.file(), extra.table.path(), settings.shared)?;
+            Some(extra.name.clone())
+        } else {
+            None
+        };
+        verified.check()?;
+        let mut installed = self.prepare(list, original, ListEdit::Append(second), settings)?;
+        // The written list lock now belongs to Installed, which checks it at rename.
+        verified.locks.clear();
+        installed.commit_verified(original, &verified)?;
+        // Publish both indices together, then replay the two geometric decisions in order.
+        if let Some(boundary) = boundary {
+            super::compact::before_second::<H>(dir, settings, &boundary)?;
+        }
         super::compact::auto::<H>(dir, settings).result
     }
 
@@ -261,6 +278,10 @@ impl Installed {
         self.commit_with(|stack| stack.check_tables(original), |_| Ok(()))
     }
 
+    fn commit_verified(&mut self, original: &[u8], verified: &Verification) -> Result<()> {
+        self.commit_with(|stack| stack.check_tables(original).and_then(|()| verified.check()), |_| Ok(()))
+    }
+
     fn commit_with(
         &mut self,
         validate: impl FnOnce(&Self) -> Result<()>,
@@ -350,10 +371,7 @@ impl TablePrepared<'_> {
         let mut late = Ok(());
         match additions.as_mut_slice() {
             [] => self.verified.check()?,
-            [one] => one.stack.commit_with(
-                |stack| stack.check_tables(&one.original).and_then(|()| self.verified.check()),
-                |_| Ok(()),
-            )?,
+            [one] => one.stack.commit_verified(&one.original, &self.verified)?,
             [first, second] => {
                 self.verified.check()?;
                 let bases = self.bases.take().ok_or_else(|| Error::invalid("missing paired list generations"))?;
@@ -649,6 +667,7 @@ impl<H: HashKind> Reftable<H> {
         second.validate_table()?;
         let list = self.settings.timeout.take(&self.dir.join("tables.list"))?;
         let snapshot = self.snapshot()?;
+        let verified = Verification::locked(&list, &snapshot)?;
         let view = View { current: &snapshot, shared: &snapshot };
         let overflow = || Error::corrupt("reftable index overflow");
         let next = snapshot.max.checked_add(1).ok_or_else(overflow)?;
@@ -663,7 +682,7 @@ impl<H: HashKind> Reftable<H> {
         };
         let rewrite = draft(change, next)?;
         let backup = draft(save, last)?;
-        rewrite.publish_two::<H>(&self.dir, list, &snapshot.list, backup, self.settings)
+        rewrite.append::<H>(&self.dir, list, &snapshot.list, verified, Some(backup), self.settings)
     }
 
     pub(super) fn cut_log(
@@ -681,6 +700,7 @@ impl<H: HashKind> Reftable<H> {
         };
         let list = self.settings.timeout.take(&backend.dir.join("tables.list"))?;
         let snapshot = backend.snapshot()?;
+        let verified = Verification::locked(&list, &snapshot)?;
         let name = name.as_bytes();
         // Expiry may have listed the log before a final drop. Tombstones alone are not an empty-log marker.
         let Some(records) = snapshot.logs.get(name).filter(|records| !records.is_empty()) else {
@@ -749,17 +769,17 @@ impl<H: HashKind> Reftable<H> {
         }
         let data = delta.encode(next, next, self.settings)?;
         let publication = stage(&backend.dir, next, next, &data, self.settings.sync)?;
-        if cleanup {
+        let delete = if cleanup {
             let last = next.checked_add(1).ok_or_else(|| Error::corrupt("reftable index overflow"))?;
             let mut removal = Delta::<H>::default();
             removal.refs.insert(name.to_vec(), (last, None));
             removal.logs.insert((name.to_vec(), Reverse(next)), None);
             let data = removal.encode(last, last, self.settings)?;
-            let delete = stage(&backend.dir, last, last, &data, self.settings.sync)?;
-            return publication.publish_two::<H>(&backend.dir, list, &snapshot.list, delete, self.settings);
-        }
-        publication.publish(list, &snapshot.list, ListEdit::Append(None), self.settings)?;
-        super::compact::auto::<H>(&backend.dir, self.settings).result
+            Some(stage(&backend.dir, last, last, &data, self.settings.sync)?)
+        } else {
+            None
+        };
+        publication.append::<H>(&backend.dir, list, &snapshot.list, verified, delete, self.settings)
     }
 
     fn pending(
