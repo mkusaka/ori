@@ -589,6 +589,104 @@ fn linked_reftable_validates_both_stacks_before_publishing_either() -> Test {
 
 #[cfg(unix)]
 #[test]
+fn linked_reftable_preserves_prepared_generations_and_recovery_links() -> Test {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    struct SaveDuringPrepare<'a>(&'a std::path::Path, bool);
+    impl TransactionHook for SaveDuringPrepare<'_> {
+        fn run(&mut self, phase: Phase, _: &[u8]) -> fori_core::Result<()> {
+            if phase == Phase::Prepared {
+                fs::write(self.0, b"prior.ref\n").map_err(|e| fori_core::Error::io("save list", self.0, e))?;
+            }
+            self.1 |= phase == Phase::Aborted;
+            Ok(())
+        }
+    }
+
+    fn tx<'a>(edits: &'a [Edit<'a, Sha256>], hook: &'a mut dyn TransactionHook) -> Transaction<'a, Sha256> {
+        Transaction {
+            edits,
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Normal,
+            hook: Some(hook),
+        }
+    }
+
+    let repo = fixture("sha256", true, "linked-generations")?;
+    repo.git(&["worktree", "add", "-q", "-b", "topic", "linked"]);
+    let common = repo.0.join(".git");
+    let private = common.join("worktrees/linked");
+    let store = fori_refs::Reftable::<Sha256>::with_common_dir(&private, &common);
+    let head = RefName::new(b"HEAD")?;
+    let old = store.resolve(head)?.id.ok_or("missing linked HEAD")?;
+    let new = Id::parse(repo.git(&["rev-parse", "HEAD^"]).trim_ascii())?;
+    let dirs = [&common, &private].map(|dir| dir.join("reftable"));
+    let snapshot = || -> std::io::Result<_> {
+        let mut image = std::collections::BTreeMap::new();
+        for dir in &dirs {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                let meta = path.symlink_metadata()?;
+                image.insert(path.clone(), (meta.ino(), meta.nlink(), fs::read(path)?));
+            }
+        }
+        Ok(image)
+    };
+    for name in [head, RefName::new(b"refs/heads/topic")?] {
+        let edits = [Edit {
+            name,
+            expected: Expected::Id(old),
+            change: Change::Set(new),
+            follow: Follow::Dereference,
+            message: b"prepared pair",
+        }];
+        for dir in &dirs {
+            let list = &dir.join("tables.list");
+            let previous = dir.join("tables.list.prev");
+            let before = snapshot()?;
+            // No prepare acknowledgement if the hook introduced a recovery file.
+            let mut hook = SaveDuringPrepare(&previous, false);
+            assert!(store.prepare(tx(&edits, &mut hook)).is_err());
+            assert!(hook.1);
+            assert_eq!(fs::read(&previous)?, b"prior.ref\n");
+            let inode = previous.symlink_metadata()?.ino();
+            let mut retry = Recorder::default();
+            assert!(store.prepare(tx(&edits, &mut retry)).is_err());
+            assert!(!retry.0.split(|&b| b == b'\n').any(|line| line == b"prepared"));
+            assert_eq!(previous.symlink_metadata()?.ino(), inode);
+            fs::remove_file(&previous)?;
+            assert_eq!(snapshot()?, before);
+
+            let mut hook = Recorder::default();
+            let prepared = store.prepare(tx(&edits, &mut hook))?;
+            symlink("missing", &previous)?;
+            assert!(prepared.commit().is_err());
+            assert_eq!(fs::read_link(&previous)?, PathBuf::from("missing"));
+            fs::remove_file(&previous)?;
+            assert_eq!(snapshot()?, before);
+
+            // Same bytes and mtime, but an intervening writer now owns the name.
+            let mut hook = Recorder::default();
+            let prepared = store.prepare(tx(&edits, &mut hook))?;
+            let saved = repo.0.join("displaced");
+            fs::rename(list, &saved)?;
+            fs::copy(&saved, list)?;
+            fs::File::options().write(true).open(list)?.set_modified(saved.metadata()?.modified()?)?;
+            let inode = list.metadata()?.ino();
+            assert!(prepared.commit().is_err());
+            assert_eq!(list.metadata()?.ino(), inode);
+            assert_eq!(fs::read(list)?, fs::read(&saved)?);
+            assert!(hook.0.split(|&b| b == b'\n').any(|line| line == b"aborted"));
+            fs::rename(saved, list)?;
+            assert_eq!(snapshot()?, before);
+            assert_eq!(store.resolve(head)?.id, Some(old));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn linked_reftable_locks_only_stacks_with_updates() -> Test {
     let repo = fixture("sha1", true, "linked-locks")?;
     repo.git(&["worktree", "add", "-q", "-b", "topic", "linked"]);

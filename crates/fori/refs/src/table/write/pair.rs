@@ -1,5 +1,5 @@
 //! Publish the first stack without releasing its conventional list lock.
-use super::{Addition, Installed, Settings, adjust, check_draft};
+use super::{Addition, Installed, Pending, Settings, adjust, check_draft};
 use fori_core::{Error, FileDigest, FileMode, HashKind, Result, Sha256, TempFile, verify_file};
 use std::{
     fs,
@@ -7,6 +7,53 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
+
+// Publication order can reverse between attempts. A recovery link on either
+// side can be the only surviving copy of the pre-transaction list.
+fn require_clear(dir: &Path) -> Result<()> {
+    let path = dir.join("tables.list.prev");
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("inspect saved tables.list", &path, e)),
+        Ok(_) => Err(Error::invalid(format!("check linked stack recovery at {} before updating", path.display()))),
+    }
+}
+
+fn inspect(path: &Path) -> Result<fs::Metadata> {
+    path.symlink_metadata().map_err(|e| Error::io("inspect tables.list", path, e))
+}
+
+fn unchanged(path: &Path, expected: &fs::Metadata) -> Result<()> {
+    if !crate::files::same_generation(&inspect(path)?, expected) {
+        return Err(Error::invalid(format!("{} changed after preparing linked update", path.display())));
+    }
+    Ok(())
+}
+
+pub(super) struct Bases([fs::Metadata; 2]);
+
+impl Bases {
+    // Capture under both locks, before a prepared hook or a streamed commit can yield to a peer.
+    pub(super) fn capture(pending: &[Pending]) -> Result<Option<Box<Self>>> {
+        let [Pending::Write { dir: a, .. }, Pending::Write { dir: b, .. }] = pending else {
+            return Ok(None);
+        };
+        require_clear(a)?;
+        require_clear(b)?;
+        Ok(Some(Box::new(Self([inspect(&a.join("tables.list"))?, inspect(&b.join("tables.list"))?]))))
+    }
+
+    pub(super) fn check(&self, pending: &[Pending]) -> Result<()> {
+        for (item, stamp) in pending.iter().zip(&self.0) {
+            let Pending::Write { dir, prefix, .. } = item else { return Err(Error::invalid("missing linked update")) };
+            require_clear(dir)?;
+            let path = dir.join("tables.list");
+            unchanged(&path, stamp)?;
+            verify_file(&path, stamp, prefix)?;
+        }
+        Ok(())
+    }
+}
 
 pub(super) struct Previous {
     path: PathBuf,
@@ -17,6 +64,7 @@ impl Previous {
     fn save(list: &Path, stamp: fs::Metadata, original: &[u8]) -> Result<Self> {
         let path = list.with_file_name("tables.list.prev");
         verify_file(list, &stamp, original)?;
+        unchanged(list, &stamp)?;
         fs::hard_link(list, &path).map_err(|e| Error::io("save tables.list", &path, e))?;
         Ok(Self { path, stamp })
     }
@@ -64,14 +112,12 @@ fn receipt(path: &Path, stamp: &fs::Metadata, bytes: &[u8]) {
     );
 }
 
-pub(super) fn commit(first: &Addition, second: &mut Addition, settings: Settings) -> Result<Previous> {
+pub(super) fn commit(first: &Addition, second: &mut Addition, bases: Bases, settings: Settings) -> Result<Previous> {
     let list = first.dir.join("tables.list");
     let other_list = second.dir.join("tables.list");
     let original = &first.original;
     let other = &second.original;
-    let inspect = |p: &Path| p.symlink_metadata().map_err(|e| Error::io("inspect tables.list", p, e));
-    let prior = inspect(&list)?;
-    let other_stamp = inspect(&other_list)?;
+    let Bases([prior, other_stamp]) = bases;
     // Do not hard-link a live list to a lock file that a user might edit or remove.
     let bytes = first.manifest()?;
     let other_bytes = second.manifest()?;
@@ -85,10 +131,15 @@ pub(super) fn commit(first: &Addition, second: &mut Addition, settings: Settings
     // Finish the fallible close before validating either stack for the rename.
     let next = next.close()?;
     let previous = Previous::save(&list, prior, original)?;
+    let verify_other = || {
+        verify_file(&other_list, &other_stamp, other)?;
+        unchanged(&other_list, &other_stamp)
+    };
     let verify = |stack: &Installed| {
         first.stack.verify(&first.bytes, &bytes)?;
         stack.verify(&second.bytes, &other_bytes)?;
-        verify_file(&other_list, &other_stamp, other)?;
+        verify_other()?;
+        require_clear(&second.dir)?;
         previous.check(original)
     };
     let publish = || {
@@ -123,7 +174,7 @@ pub(super) fn commit(first: &Addition, second: &mut Addition, settings: Settings
             check_draft(path, owner)?;
             check_draft(&installed.lock_path, &installed.owner)?;
         }
-        verify_file(&other_list, &other_stamp, other)?;
+        verify_other()?;
         previous.check(original)?;
         verify_file(&list, &stamp, &bytes)?;
         fs::rename(&previous.path, &list).map_err(|e| Error::io("restore tables.list", &list, e))?;

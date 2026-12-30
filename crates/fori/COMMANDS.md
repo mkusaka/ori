@@ -27,6 +27,13 @@ update may be split, **do not repeat it**. Stop all writers and maintenance in
 all worktrees, preserve the repository and diagnostics, and resolve any disk
 errors. `tables.list.prev` alone does not prove which list is current.
 
+A new update that writes both stacks checks for `tables.list.prev` in
+**both** directories. Naming the branch instead of `HEAD` reverses the
+publication order; it is not a way to resume an interrupted update. A saved
+list can also remain after both stacks were published. Preserve it until
+you have established which case occurred. This check does not stop other
+clients, single-stack writes or maintenance.
+
 For a failed second replacement followed by a failed restore, the warning
 lists the expected saved list, first live list, second live list and added
 member, in that order. Check each regular file's device, inode and SHA-256
