@@ -162,7 +162,7 @@ impl<H: HashKind> Tip<H> {
         if bitmap {
             let all = super::midx_members(&self.members, ids)?;
             self.maps = Some(
-                bitmap::Bitmaps::for_midx(ctx, store, &all, &self.members, None)?
+                bitmap::Bitmaps::for_plan(ctx, store, &all, &self.members)?
                     .ok_or_else(|| Error::unsupported("incomplete MIDX bitmap closure"))?,
             );
         }
