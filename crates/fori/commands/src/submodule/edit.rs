@@ -10,7 +10,13 @@ use crate::{
 use fori_core::{Error, Result};
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], url: bool, mut quiet: bool) -> Result<ExitStatus> {
+pub(super) fn run(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    url: bool,
+    mut quiet: bool,
+    helper: bool,
+) -> Result<ExitStatus> {
     let mut args = args.iter();
     let mut flags = true;
     let mut default = false;
@@ -22,19 +28,46 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], url: bool, mut quiet
             b"-q" | b"--quiet" if flags => quiet = true,
             b"-d" | b"--default" if flags && !url => default = true,
             b"-b" | b"--branch" if flags && !url => {
-                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                let Some(value) = args.next().filter(|v| helper || !v.is_empty()) else {
+                    return super::options::usage();
+                };
                 branch = Some(value.as_bytes());
             }
             arg if flags && !url && arg.starts_with(b"--branch=") => branch = arg.strip_prefix(b"--branch="),
-            arg if flags && arg.starts_with(b"-") => return Err(Error::unsupported("submodule edit option")),
-            arg => values.push(arg),
+            [b'-', b'b', value @ ..] if flags && !url => branch = Some(value),
+            arg if flags && arg.starts_with(b"-") => return super::options::usage(),
+            arg => {
+                values.push(arg);
+                flags &= helper;
+            }
         }
     }
     let (path, value) = match (url, values.as_slice()) {
         (true, [path, new]) => (*path, Some(*new)),
-        (false, [path]) if default != branch.is_some() => (*path, branch),
-        (false, [_]) => return Err(Error::invalid("specify either --branch or --default")),
-        _ => return Ok(ExitStatus::Usage),
+        (false, _) if default && branch.is_some() => {
+            return Err(Error::invalid("options '--branch' and '--default' cannot be used together"));
+        }
+        (false, _) if !default && branch.is_none() => return Err(Error::invalid("--branch or --default required")),
+        (false, [path]) => (*path, branch),
+        _ => {
+            if url {
+                eprintln!(
+                    "usage: git submodule set-url [--quiet] <path> <newurl>
+
+    -q, --[no-]quiet      suppress output for setting url of a submodule\n"
+                );
+            } else {
+                eprintln!(
+                    "usage: git submodule set-branch [-q|--quiet] (-d|--default) <path>
+   or: git submodule set-branch [-q|--quiet] (-b|--branch) <branch> <path>
+
+    -d, --[no-]default    set the default tracking branch to master
+    -b, --[no-]branch <branch>
+                          set the default tracking branch\n"
+                );
+            }
+            return Ok(ExitStatus::Usage);
+        }
     };
     if !ctx.repo.layout.prefix.is_empty() {
         return Err(Error::unsupported("submodule edit from subdirectory"));

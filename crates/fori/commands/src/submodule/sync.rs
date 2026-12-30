@@ -92,11 +92,9 @@ impl Plan {
         let manifest = super::mapping::load(ctx, &snapshot)?;
         let modules = super::mapping::by_path(&manifest)?;
         let mut selection = super::Selection::new(ctx, paths)?;
-        for slot in snapshot.index.slots() {
+        let Some(slots) = selection.gitlinks(&snapshot.index, paths)? else { return Ok(false) };
+        for slot in slots {
             let e = snapshot.index.entry(slot)?;
-            if !selection.selected(e.path)? || e.mode != 0o160000 {
-                continue;
-            }
             if e.stage != 0 {
                 return Err(Error::unsupported("sync unmerged submodule"));
             }
@@ -105,7 +103,7 @@ impl Plan {
                 self.add::<H>(ctx, e.path, module.name, module.url.unwrap_or_default(), base, depth)?;
             }
         }
-        selection.matched(paths)
+        Ok(true)
     }
 
     pub(super) fn prepare(&self) -> Result<Configs> {

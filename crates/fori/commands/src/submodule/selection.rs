@@ -62,9 +62,27 @@ impl Selection {
             Ok(config.raw(&format!("submodule.{name}.url")).is_some())
         }
     }
-    pub(super) fn matched(self, paths: &[OsString]) -> Result<bool> {
+    // Validate all operands before resolving URLs, refreshing a child index or moving a gitdir.
+    pub(super) fn gitlinks<H: fori_core::HashKind>(
+        &mut self,
+        index: &fori_index::Image<H>,
+        paths: &[OsString],
+    ) -> Result<Option<Vec<fori_index::Slot>>> {
+        let mut links = Vec::new();
+        for slot in index.slots() {
+            let entry = index.entry(slot)?;
+            if entry.mode == 0o040000 {
+                return Err(Error::unsupported("sparse submodule index"));
+            }
+            if self.selected(entry.path)? && entry.mode == 0o160000 {
+                links.push(slot);
+            }
+        }
+        Ok(self.matched(paths)?.then_some(links))
+    }
+    pub(super) fn matched(&self, paths: &[OsString]) -> Result<bool> {
         let mut ok = true;
-        for (matched, arg) in self.hits.into_iter().zip(paths) {
+        for (matched, arg) in self.hits.iter().copied().zip(paths) {
             if !matched {
                 crate::work_path::unmatched(arg)?;
                 ok = false;

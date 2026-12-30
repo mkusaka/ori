@@ -505,11 +505,9 @@ impl<H: HashKind> Plan<H> {
         let mut pending = Vec::new();
         let mut missing_refs = Vec::new();
         let mut last_conflict = None;
-        for slot in image.index.slots() {
+        let Some(slots) = selection.gitlinks(&image.index, paths)? else { return Ok(false) };
+        for slot in slots {
             let entry = image.index.entry(slot)?;
-            if !selection.selected(entry.path)? || entry.mode != 0o160000 {
-                continue;
-            }
             if entry.stage != 0 {
                 if last_conflict != Some(entry.path) {
                     let path = root.join(std::ffi::OsStr::from_bytes(entry.path));
@@ -763,9 +761,6 @@ impl<H: HashKind> Plan<H> {
                     self.parents.push(display);
                 }
             }
-        }
-        if !selection.matched(paths)? {
-            return Ok(false);
         }
         if let Some((first, path, _)) = missing_refs.first() {
             let report = |name: &str, reference: &std::path::Path| {

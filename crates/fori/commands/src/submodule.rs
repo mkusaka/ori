@@ -47,93 +47,67 @@ pub(crate) fn manifest_section(bytes: &[u8], path: &[u8]) -> Result<Option<Vec<u
     Ok(mapping::by_path(&config)?.get(path).map(|entry| [b"submodule.".as_slice(), entry.name].concat()))
 }
 
-pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+pub(crate) fn run(ctx: &mut Context<'_>, mut args: &[OsString]) -> Result<ExitStatus> {
+    let (mut quiet, mut cached) = (false, false);
+    while let Some((flag, rest)) = args.split_first() {
+        match flag.as_bytes() {
+            b"-q" | b"--quiet" => quiet = true,
+            b"--cached" => cached = true,
+            _ => break,
+        }
+        args = rest;
+    }
+    dispatch(ctx, args, quiet, cached, false)
+}
+
+fn dispatch(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    mut quiet: bool,
+    mut cached: bool,
+    helper: bool,
+) -> Result<ExitStatus> {
     if !ctx.cwd.starts_with(ctx.root()?) {
         eprintln!("fatal: git-submodule cannot be used without a working tree.");
         return Ok(ExitStatus::Failure);
     }
-    match args {
-        [action, rest @ ..] if action == "set-branch" || action == "set-url" => {
-            return edit::run(ctx, rest, action == "set-url", false);
-        }
-        [flag, action, rest @ ..]
-            if (flag == "--quiet" || flag == "-q") && (action == "set-branch" || action == "set-url") =>
-        {
-            return edit::run(ctx, rest, action == "set-url", true);
-        }
-        [action, rest @ ..] if action == "add" => return add::run(ctx, rest, false, false),
-        [flag, action, rest @ ..] if (flag == "--quiet" || flag == "-q") && action == "add" => {
-            return add::run(ctx, rest, true, false);
-        }
-        [action, rest @ ..] if action == "summary" => return summary::run(ctx, rest),
-        [action, rest @ ..] if action == "absorbgitdirs" => return absorb::run(ctx, rest),
-        [action, rest @ ..] if action == "deinit" => return deinit::run(ctx, rest, false),
-        [flag, action, rest @ ..] if (flag == "--quiet" || flag == "-q") && action == "deinit" => {
-            return deinit::run(ctx, rest, true);
-        }
-        [action, rest @ ..] if action == "update" => return update::run(ctx, rest, false, false),
-        [flag, action, rest @ ..] if (flag == "--quiet" || flag == "-q") && action == "update" => {
-            return update::run(ctx, rest, true, false);
-        }
-        [action, rest @ ..] if action == "foreach" => return foreach::run(ctx, rest, false, false),
-        [flag, action, rest @ ..] if (flag == "--quiet" || flag == "-q") && action == "foreach" => {
-            return foreach::run(ctx, rest, true, false);
-        }
-        _ => (),
+    let (action, rest) = args.split_first().map_or((b"status".as_slice(), args), |(a, rest)| (a.as_bytes(), rest));
+    if cached && !matches!(action, b"status" | b"summary") {
+        return options::usage();
     }
-    let mut op = Operation::Status;
-    let mut quiet = false;
-    let mut cached = false;
+    let op = match action {
+        b"set-branch" | b"set-url" => return edit::run(ctx, rest, action == b"set-url", quiet, helper),
+        b"add" => return add::run(ctx, rest, quiet, helper),
+        b"summary" => return summary::run(ctx, rest, cached),
+        b"absorbgitdirs" => return absorb::run(ctx, rest),
+        b"deinit" => return deinit::run(ctx, rest, quiet, helper),
+        b"update" => return update::run(ctx, rest, quiet, helper),
+        b"foreach" => return foreach::run(ctx, rest, quiet, helper),
+        b"init" => Operation::Init,
+        b"status" => Operation::Status,
+        b"sync" => Operation::Sync,
+        _ => return options::usage(),
+    };
     let mut recursive = false;
-    let mut action = false;
-    let mut options = true;
     let mut paths = Vec::new();
-    for arg in args {
+    let mut iter = rest.iter();
+    // The script forwards all remaining operands after an implicit `--`.
+    for arg in iter.by_ref() {
         match arg.as_bytes() {
-            b"--" | b"--end-of-options" | b"--recursive" if options && !action => {
-                eprintln!("usage: git submodule [--quiet] [--cached]");
-                return Ok(ExitStatus::Failure);
+            b"-q" | b"--quiet" => quiet = true,
+            b"--cached" if op == Operation::Status => cached = true,
+            b"--recursive" if op != Operation::Init => recursive = true,
+            b"--" => break,
+            v if v.starts_with(b"-") => return options::usage(),
+            _ => {
+                paths.push(arg.clone());
+                if !helper {
+                    break;
+                }
             }
-            b"--" if options => options = false,
-            b"init" if options && !action => {
-                op = Operation::Init;
-                action = true;
-            }
-            b"status" if options && !action => action = true,
-            b"sync" if options && !action => {
-                op = Operation::Sync;
-                action = true;
-            }
-            b"-q" | b"--quiet" if options => quiet = true,
-            b"--cached" if options => cached = true,
-            b"--recursive" if options => recursive = true,
-            v if options
-                && !action
-                && !v.starts_with(b"-")
-                && !matches!(
-                    v,
-                    b"add"
-                        | b"deinit"
-                        | b"update"
-                        | b"summary"
-                        | b"foreach"
-                        | b"absorbgitdirs"
-                        | b"set-url"
-                        | b"set-branch"
-                ) =>
-            {
-                eprintln!("usage: git submodule [--quiet] [--cached]");
-                return Ok(ExitStatus::Failure);
-            }
-            v if options && (!action || v.starts_with(b"-")) => {
-                return Err(Error::unsupported("submodule command or option"));
-            }
-            _ => paths.push(arg.clone()),
         }
     }
-    if op != Operation::Status && cached || op == Operation::Init && recursive {
-        return Ok(ExitStatus::Usage);
-    }
+    paths.extend(iter.cloned());
     if op == Operation::Sync {
         let mut plan = sync::Plan { quiet, recursive, ..Default::default() };
         let matched = match ctx.repo.layout.format {
@@ -216,7 +190,7 @@ pub(crate) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             || a == "set-branch"
             || a == "set-url"
     }) {
-        return run(ctx, args);
+        return dispatch(ctx, args, false, false, true);
     }
     Err(Error::unsupported("submodule helper"))
 }
@@ -235,14 +209,9 @@ fn execute<H: HashKind>(
     let mappings = mapping::by_path(&cfg)?;
     let mut links = Vec::new();
     let mut last_conflict = None;
-    for slot in image.index.slots() {
+    let Some(slots) = selection.gitlinks(&image.index, paths)? else { return Ok(false) };
+    for slot in slots {
         let entry = image.index.entry(slot)?;
-        if entry.mode == 0o040000 {
-            return Err(Error::unsupported("sparse submodule index"));
-        }
-        if !selection.selected(entry.path)? || entry.mode != 0o160000 {
-            continue;
-        }
         if entry.stage != 0 && op != Operation::Status {
             return Err(Error::unsupported("unmerged submodule"));
         }
@@ -290,9 +259,6 @@ fn execute<H: HashKind>(
             listing.push(ctx, &dir, entry.id, populated, depth)?;
         }
         links.push((entry, module, key, active, resolved));
-    }
-    if !selection.matched(paths)? {
-        return Ok(false);
     }
     if op == Operation::Status || links.is_empty() {
         return Ok(true);
