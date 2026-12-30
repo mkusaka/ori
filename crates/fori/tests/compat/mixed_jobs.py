@@ -151,6 +151,23 @@ def writer_shards(matrices):
     return result
 
 
+# Mean writer step seconds by original macOS shard in mixed-io-7 and -8.
+# The last four have only one usable run; exclude interrupted intervals.
+MAC_IO_SECONDS = (198, 207, 194, 179, 252, 248, 209, 200, 220, 234, 194, 192,
+                  308, 292, 192, 202, 282, 322, 218, 261, 271, 309, 180, 184)
+
+
+def mac_io_pairs(rows):
+    # Pair whole trial processes, not writer lists: every partition keeps its
+    # controls, durability selection, failure status and artifact identity.
+    if len(rows) % 2 or sorted(row['shard'] for row in rows) != list(range(len(MAC_IO_SECONDS))):
+        raise ValueError('expected every macOS I/O shard exactly once')
+    ordered = sorted(rows, key=lambda row: (MAC_IO_SECONDS[row['shard']], row['shard']))
+    middle = len(ordered) // 2
+    pairs = [dict(first, peer=second) for first, second in zip(reversed(ordered[middle:]), ordered[:middle])]
+    return sorted(pairs, key=lambda row: -(MAC_IO_SECONDS[row['shard']] + MAC_IO_SECONDS[row['peer']['shard']]))
+
+
 def native_shards(matrices):
     # Each push matrix waits only for the matching native build.
     if 'series' in matrices:
@@ -167,6 +184,9 @@ def native_shards(matrices):
     result = {}
     for row in rows:
         result.setdefault(groups[row['os']], {'include': []})['include'].append(row)
+    if 'io_macos' in result:
+        mac = result['io_macos']
+        mac['include'] = mac_io_pairs(mac['include'])
     return result
 
 

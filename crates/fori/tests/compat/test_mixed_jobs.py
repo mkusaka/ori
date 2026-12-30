@@ -8,13 +8,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 import unittest
 
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from mixed_jobs import KINDS, SEQUENCE_COST, native_shards, plan, series, series_order
+from mixed_jobs import KINDS, MAC_IO_SECONDS, SEQUENCE_COST, mac_io_pairs, native_shards, plan, series, series_order
 from replay_effects import replay as replay_effects, trials as effect_trials
+from replay_io import replay as replay_io
 from replay_series import replay, timings
 
 
@@ -252,6 +254,114 @@ Path(args[-1]).write_text(Path(args[6]).read_text())
             self.assertFalse(self.log.exists())
             shutil.rmtree(self.root / 'fori-work/stopped')
             fake.unlink()
+
+
+def io_rows(matrix):
+    for row in matrix['include']:
+        first = row.copy()
+        peer = first.pop('peer', None)
+        yield first
+        if peer is not None:
+            yield peer
+
+
+class PairedWriterJobs(unittest.TestCase):
+    def test_pairs_fit_the_recorded_target_and_reject_a_substituted_id(self):
+        rows = [dict(shard=i) for i in range(24)]
+        pairs = mac_io_pairs(rows)
+        self.assertEqual(len(pairs), 12)
+        self.assertEqual(mac_io_pairs(rows[::-1]), pairs)
+        times = [MAC_IO_SECONDS[p['shard']] + MAC_IO_SECONDS[p['peer']['shard']] for p in pairs]
+        self.assertEqual(times, sorted(times, reverse=True))
+        self.assertLess(max(times), 600)
+        self.assertLess(max(times), min(times) * 1.2)
+        for broken in [rows[:-1], rows[:-1] + rows[:1]]:
+            with self.assertRaisesRegex(ValueError, 'exactly once'):
+                mac_io_pairs(broken)
+
+    def test_archive_replay_distinguishes_missing_evidence_from_failed_trials(self):
+        row = dict(os='macos-26', shard=3, writers='sha1-files add commit')
+        with tempfile.TemporaryDirectory() as tmp, patch('replay_io.io_jobs', return_value=[row]), \
+                redirect_stdout(StringIO()) as output:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, 'missing'):
+                replay_io(root)
+
+            def write(log, durability='pass'):
+                with ZipFile(root / 'writer-errors-macos-26-3.zip', 'w') as archive:
+                    archive.writestr('sha1-files.log', log)
+                    archive.writestr('durability.log', durability)
+
+            good = ('add sha1-files baseline {}\ncommit sha1-files baseline {}\n'
+                    'I/O writers 2 planned 4 passed 4 failures 0\n')
+            write(good)
+            self.assertEqual(replay_io(root), 0)
+            write(good.replace('commit sha1-files', 'FAIL commit').replace('failures 0', 'failures 1'))
+            self.assertEqual(replay_io(root), 1)
+            self.assertIn('1 failed baselines', output.getvalue())
+            write(good.replace('passed 4', 'passed 3'))
+            self.assertEqual(replay_io(root), 1)
+            for bad in (good.replace('commit', 'add'), good.replace('sha1-files', 'sha256-files'),
+                        good.replace('passed 4', 'passed 5'), good.split('I/O')[0],
+                        good.replace('commit sha1-files', 'FAIL commit')):
+                write(bad)
+                with self.assertRaises(ValueError):
+                    replay_io(root)
+            write(good, '')
+            with self.assertRaisesRegex(ValueError, 'durability'):
+                replay_io(root)
+
+    def test_failed_shard_and_upload_do_not_gate_the_second_on_job_success(self):
+        workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
+        shared = workflow.split('steps: &io-shard', 1)[1].split('  io-macos:', 1)[0]
+        self.assertIn("!cancelled() && steps.io-clients.outcome == 'success' && matrix.os == 'macos-26'", shared)
+        self.assertIn('id: io-clients', shared)
+        self.assertEqual(shared.count('timeout-minutes: 90'), 2)
+        self.assertIn('if: *paired', shared)
+        self.assertIn('run: *writer-trials', shared)
+        self.assertIn('WRITERS: ${{ matrix.peer.writers }}', shared)
+        self.assertIn('SHARD: ${{ matrix.peer.shard }}', shared)
+        self.assertIn('name: writer-errors-${{ matrix.os }}-${{ matrix.peer.shard }}', shared)
+        self.assertIn("path: 'paired-logs/*.log'", shared)
+        self.assertEqual(shared.count('if-no-files-found: error'), 2)
+        self.assertLess(shared.index('- &io-results'), shared.index('run: *writer-trials'))
+
+    def test_separate_shard_processes_keep_only_their_own_logs_and_exit_status(self):
+        workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
+        script = dedent(workflow.split('run: &writer-trials |\n', 1)[1].split('      - &io-results', 1)[0])
+        stub = '''python3() {
+  printf '%s\\n' "$*"
+  case "$*" in
+    *durability.py*) return "$DURABILITY" ;;
+    *broken*) return 1 ;;
+  esac
+  return 0
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='io reports ') as tmp:
+            root = Path(tmp)
+
+            def trial(shard, writers, logs, durability=0):
+                env = dict(os.environ, FORI_GIT='git', FORI='fori', SUITE='trials', LOGS=logs,
+                           DURABILITY=str(durability), SHARD=str(shard), WRITERS=writers)
+                return subprocess.run(['bash', '-eo', 'pipefail', '-c', stub + script], cwd=root,
+                                      env=env, capture_output=True, text=True).returncode
+
+            self.assertEqual(trial(17, 'sha1-files broken\nsha256-files good', '.'), 1)
+            self.assertFalse((root / 'durability.log').exists())
+            self.assertIn('--effects good', (root / 'sha256-files.log').read_text())
+            self.assertEqual(trial(3, 'sha1-files first second', 'paired-logs'), 0)
+            peer = root / 'paired-logs'
+            self.assertIn('--shard 3', (peer / 'durability.log').read_text())
+            self.assertEqual((peer / 'sha1-files.log').read_text().strip(),
+                             '-u trials/faults.py --upstream git --fori fori --kind sha1-files --io-errors --effects first second')
+            self.assertIn('--effects broken', (root / 'sha1-files.log').read_text())
+            self.assertFalse((peer / 'sha256-files.log').exists())
+            self.assertNotEqual(trial(1, 'sha1-files stale', 'paired-logs'), 0)
+            self.assertNotIn('stale', (peer / 'sha1-files.log').read_text())
+            self.assertEqual(trial(0, 'sha1-files checked', 'failed-durability', 1), 1)
+            self.assertIn('--effects checked', (root / 'failed-durability/sha1-files.log').read_text())
+            self.assertNotEqual(trial('', '', 'missing'), 0)
 
 
 class VolumeTrials(unittest.TestCase):
@@ -578,7 +688,8 @@ class MixedJobs(unittest.TestCase):
                 groups = workflow_outputs('push', '', ref, x64)
                 expected = {'io_linux', 'io_macos'} if x64 else {'io_linux', 'io_macos', 'io_volume'}
                 self.assertEqual(set(groups), expected)
-                all_rows = [row for matrix in groups.values() for row in matrix['include']]
+                self.assertEqual(len(groups['io_macos']['include']), 12)
+                all_rows = [row for matrix in groups.values() for row in io_rows(matrix)]
                 self.assertCountEqual(all_rows, pushed['io']['include'])
                 self.assertEqual({row['os'] for row in groups['io_linux']['include']},
                                  {'ubuntu-24.04' if x64 else 'ubuntu-24.04-arm'})
@@ -595,7 +706,8 @@ class MixedJobs(unittest.TestCase):
 
         pushed = plan('push', '', '', '', 170, 'fori-ci/mixed-io-7', x64=True)
         for group, count in [('io_linux', 6), ('io_macos', 24)]:
-            rows = [row for row in native_shards(pushed)[group]['include'] if row['shard'] != 'volume']
+            rows = [row for row in io_rows(native_shards(pushed)[group]) if row['shard'] != 'volume']
+            rows.sort(key=lambda row: row['shard'])
             self.assertEqual([row['shard'] for row in rows], list(range(count)))
             # Shards 0 through 5 also run one durability policy partition each.
             self.assertEqual([row['shard'] for row in rows if row['shard'] < 6], list(range(6)))
