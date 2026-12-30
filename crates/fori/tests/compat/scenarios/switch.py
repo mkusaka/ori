@@ -3362,6 +3362,94 @@ def module_deinit_operands(r):
     assert not list((r.root / 'sub').iterdir())
 
 
+def module_helper_usage(r):
+    registered_child(r)
+    for action in ('deinit', 'init', 'sync', 'status', 'foreach'):
+        for option in ('-qh', '--help', '--help-all', '-qx', '--no-', '--q=yes', '--no-q=0'):
+            yield step('submodule--helper', action, 'sub', option)
+    for action in ('init', 'deinit', 'sync', 'status', 'foreach'):
+        yield step('submodule', action, '-qq', 'sub')
+        yield step('submodule', action, '--q', 'sub')
+
+
+def module_helper_force(r):
+    registered_child(r)
+    r.write('sub/a', b'staged change')
+    r.setup('-C', 'sub', 'add', 'a')
+    r.write('sub/a', b'unstaged change')
+    r.write('sub/loose', b'keep')
+    helper = ('submodule--helper', 'deinit')
+    for args in [('-qf', 'sub', '--no-f'), ('--force', '--no-force', '--all'),
+                 ('sub', '-ff', '--no-force'), ('-qf', 'sub', '--no'), ('-fqx', 'sub'),
+                 ('--f', 'sub', '--all'), ('--all', '--no-a', '-f'), ('-qf', '--', 'sub', '--no-f')]:
+        yield step(*helper, *args)
+        assert r.setup('-C', 'sub', 'show', ':a') == b'staged change'
+        assert (r.root / 'sub/a').read_bytes() == b'unstaged change'
+        assert (r.root / 'sub/loose').read_bytes() == b'keep'
+    yield step(*helper, '--all', 'sub', '--no-all', '-qf')
+    assert not list((r.root / 'sub').iterdir())
+
+
+def module_helper_init(r):
+    registered_child(r)
+    r.setup('config', '--remove-section', 'submodule.sub')
+    helper = ('submodule--helper', 'init')
+    for args in [('sub', '--no-q=1'), ('sub', '--recursive'), ('-qq', '--', 'sub', '--q'), ('-',)]:
+        yield step(*helper, *args)
+        assert r.call(r.git, ['config', 'submodule.sub.url'])[0] == 1
+    yield step(*helper, '-qq', 'sub', '--no-q')
+    assert r.setup('config', 'submodule.sub.url').strip().endswith(b'/child')
+    r.setup('config', '--remove-section', 'submodule.sub')
+    yield step(*helper, 'sub', '--q')
+    assert r.setup('config', 'submodule.sub.url').strip().endswith(b'/child')
+
+
+def module_helper_sync(r):
+    registered_child(r)
+    helper = ('submodule--helper', 'sync')
+    r.setup('config', 'submodule.sub.url', '../keep')
+    r.setup('-C', 'sub', 'config', 'remote.origin.url', '../keep-child')
+    for args in [('sub', '--s'), ('sub', '--no-s=one'), ('-qq', 'sub', '--n'), ('--', 'sub', '-q')]:
+        yield step(*helper, *args)
+        assert r.setup('config', 'submodule.sub.url') == b'../keep\n'
+        assert r.setup('-C', 'sub', 'config', 'remote.origin.url') == b'../keep-child\n'
+    yield step(*helper, '--s=outer/', 'sub', '--r', '--no-rec', '-qq', '--no-q')
+    assert r.setup('config', 'submodule.sub.url').strip().endswith(b'/child')
+    assert r.setup('-C', 'sub', 'config', 'remote.origin.url').strip() != b'../keep-child'
+    yield step(*helper, '--super-prefix', 'top:', 'sub', '--no-s')
+    r.setup('-C', 'sub', '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', '../child', 'nested')
+    r.setup('-C', 'sub', 'config', 'submodule.nested.url', '../keep-nested')
+    yield step(*helper, '--super-prefix=nested/', '--recursive', '--no-r')
+    assert r.setup('-C', 'sub', 'config', 'submodule.nested.url') == b'../keep-nested\n'
+    yield step(*helper, '--super-prefix=nested/', '--recursive')
+    assert r.setup('-C', 'sub', 'config', 'submodule.nested.url').strip().endswith(b'/child')
+    assert not (r.root / 'outer').exists()
+
+
+def module_foreach_label(r):
+    registered_child(r)
+    r.setup('mv', 'sub', "odd'! $name")
+    command = 'printf "%s|%s|%s" "$0" "$path" "$#"'
+    yield step('submodule--helper', 'foreach', '-qq', '--', command)
+    yield step('submodule', 'foreach', command)
+    yield step('submodule--helper', 'foreach', '--', 'printf "%s|%s"', '$0', '$path')
+
+
+def module_helper_abbreviations(r):
+    registered_child(r)
+    r.setup('-C', 'sub', 'checkout', '-q', 'HEAD^')
+    yield step('submodule--helper', 'status', '--c', 'sub', '--s=outer/')
+    yield step('submodule--helper', 'status', '--c', '-qq', '--no-c', '--no-q', '--r')
+    yield step('submodule--helper', 'status', '-')
+    helper = ('submodule--helper', 'foreach')
+    script = 'printf "%s" "$displaypath" >visited'
+    for flag in ('-qqx', '--no', '--no-s=x', '--s'):
+        yield step(*helper, script, flag)
+        assert not (r.root / 'sub/visited').exists()
+    yield step(*helper, script, '-qq', '--no-q', '--s=outer/')
+    assert (r.root / 'sub/visited').read_bytes() == b'outer/sub'
+
+
 def module_deinit_helper(r):
     registered_child(r)
     r.write('sub/loose', b'keep')
@@ -4420,6 +4508,12 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.summary-replacement': module_summary_replacement,
          'submodule.summary-subdirectory': module_summary_subdirectory,
          'submodule.deinit-operands': module_deinit_operands,
+         'submodule.helper-usage': module_helper_usage,
+         'submodule.helper-force': module_helper_force,
+         'submodule.helper-init': module_helper_init,
+         'submodule.helper-sync': module_helper_sync,
+         'submodule.helper-abbreviations': module_helper_abbreviations,
+         'submodule.foreach-label': module_foreach_label,
          'submodule.deinit-helper': module_deinit_helper,
          'submodule.path-operands': module_path_operands,
          'submodule.edit-operands': module_edit_operands,

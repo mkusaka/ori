@@ -22,45 +22,17 @@ struct Walk<'a> {
     out: &'a mut dyn Write,
 }
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool, helper: bool) -> Result<ExitStatus> {
-    const USAGE: &str = "usage: git submodule foreach [--quiet] [--recursive] [--] <command>
+pub(super) const USAGE: &str = "usage: git submodule foreach [--quiet] [--recursive] [--] <command>
 
     -q, --[no-]quiet      suppress output of entering each submodule command
     --[no-]recursive      recurse into nested submodules\n\n";
-    let mut recursive = false;
-    let mut super_prefix = b"".as_slice();
-    let mut command = Vec::new();
-    let mut iter = args.iter();
-    // The wrapper inserts -- before the command. Direct helper callers must supply it themselves.
-    while let Some(arg) = iter.next() {
-        match arg.as_bytes() {
-            b"--" if helper => break,
-            b"--recursive" => recursive = true,
-            b"--no-recursive" if helper => recursive = false,
-            b"-q" | b"--quiet" => quiet = true,
-            b"--no-quiet" if helper => quiet = false,
-            b"--no-super-prefix" if helper => super_prefix = b"",
-            b"--super-prefix" if helper => {
-                let Some(value) = iter.next() else {
-                    eprintln!("error: option `super-prefix' requires a value");
-                    return Ok(ExitStatus::Usage);
-                };
-                super_prefix = value.as_bytes();
-            }
-            v if helper && let Some(value) = v.strip_prefix(b"--super-prefix=") => super_prefix = value,
-            v if !helper && v.starts_with(b"-") => return super::options::usage(),
-            v if v.starts_with(b"-") && v != b"-" => {
-                return super::options::helper_usage(ctx, v, USAGE, &[b"quiet", b"recursive"]);
-            }
-            _ => {
-                command.push(arg.clone());
-                if !helper {
-                    break;
-                }
-            }
-        }
-    }
-    command.extend(iter.cloned());
+
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, helper: bool) -> Result<ExitStatus> {
+    let super::options::Arguments { quiet, recursive, super_prefix, operands: command, .. } =
+        match super::options::parse(ctx, b"foreach", args, helper, quiet, false)? {
+            Ok(options) => options,
+            Err(status) => return Ok(status),
+        };
     if !super_prefix.is_empty() && !ctx.repo.layout.prefix.is_empty() {
         return Err(Error::unsupported("submodule foreach with both prefix and super-prefix"));
     }
@@ -73,7 +45,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool, hel
     let mut walk = Walk {
         quiet,
         recursive,
-        super_prefix,
+        super_prefix: &super_prefix,
         command: &command,
         overrides: &ctx.overrides,
         cwd: &ctx.cwd,
@@ -213,9 +185,21 @@ impl Walk<'_> {
         }
         let mut script = OsString::from("path=$sm_path; ");
         script.push(program);
+        // Match Git's $0 without ever using the repository path as shell source.
+        let mut label = b"path='".to_vec();
+        for &byte in path {
+            if matches!(byte, b'\'' | b'!') {
+                label.extend_from_slice(&[b'\'', b'\\', byte, b'\'']);
+            } else {
+                label.push(byte);
+            }
+        }
+        label.extend_from_slice(b"'; ");
+        label.extend_from_slice(program.as_bytes());
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
             .arg(script)
+            .arg(OsStr::from_bytes(&label))
             .env("name", OsStr::from_bytes(name))
             .env("sm_path", OsStr::from_bytes(path))
             .env("displaypath", OsStr::from_bytes(display))

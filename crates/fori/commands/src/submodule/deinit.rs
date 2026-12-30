@@ -21,39 +21,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool, helper: bool) -> Result<ExitStatus> {
-    let mut force = false;
-    let mut all = false;
-    let mut paths = Vec::new();
-    let mut iter = args.iter();
-    for arg in iter.by_ref() {
-        match arg.as_bytes() {
-            b"-q" | b"--quiet" => quiet = true,
-            b"-f" | b"--force" => force = true,
-            b"--all" => all = true,
-            b"--" => break,
-            a if a.starts_with(b"-") => return super::options::usage(),
-            _ => {
-                paths.push(arg.clone());
-                if !helper {
-                    break;
-                }
-            }
-        }
-    }
-    paths.extend(iter.cloned());
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, helper: bool) -> Result<ExitStatus> {
+    let super::options::Arguments { force, all, quiet, operands: paths, .. } =
+        match super::options::parse(ctx, b"deinit", args, helper, quiet, false)? {
+            Ok(options) => options,
+            Err(status) => return Ok(status),
+        };
     if !all && paths.is_empty() {
         return Err(Error::invalid("Use '--all' if you really want to deinitialize all submodules"));
     }
     if all && !paths.is_empty() {
-        eprintln!(
-            "error: pathspec and --all are incompatible
-usage: git submodule deinit [--quiet] [-f | --force] [--all | [--] [<path>...]]
-
-    -q, --[no-]quiet      suppress submodule status output
-    -f, --[no-]force      remove submodule working trees even if they contain local changes
-    --[no-]all            unregister all submodules\n"
-        );
+        eprint!("error: pathspec and --all are incompatible\n{}", super::options::DEINIT);
         return Ok(ExitStatus::Usage);
     }
     match ctx.repo.layout.format {

@@ -1,17 +1,14 @@
 //! Collect status before writing so a nested refusal leaves stdout empty.
 use super::children::{Check, Child};
-use crate::{Context, ExitStatus, describe, output_error, ranges, rev_parse, revision};
+use crate::{Context, describe, output_error, ranges, rev_parse, revision};
 use fori_core::{Error, HashKind, Id, Reason, Result};
 use std::{ffi::OsString, io::Write, path::Path};
 
-pub(super) fn usage(ctx: &mut Context<'_>, arg: &[u8]) -> Result<ExitStatus> {
-    const USAGE: &str = "usage: git submodule status [--quiet] [--cached] [--recursive] [<path>...]
+pub(super) const USAGE: &str = "usage: git submodule status [--quiet] [--cached] [--recursive] [<path>...]
 
     -q, --[no-]quiet      suppress submodule status output
     --[no-]cached         use commit stored in the index instead of the one stored in the submodule HEAD
     --[no-]recursive      recurse into nested submodules\n\n";
-    super::options::helper_usage(ctx, arg, USAGE, &[b"quiet", b"cached", b"recursive"])
-}
 
 #[derive(Default)]
 pub(super) struct Listing {
