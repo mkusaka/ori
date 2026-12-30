@@ -763,7 +763,7 @@ struct Plan<H: HashKind> {
     midx: Option<Writer>,
     midx_ids: Option<(Vec<Id<H>>, bool)>,
     tip: Option<rollup::Tip<H>>,
-    existing: Option<Existing<H>>,
+    existing: Option<Existing>,
     bitmap: Option<bitmap::Bitmaps>,
     stale_bitmaps: Vec<(PathBuf, Stamp)>,
     server_before: Option<[Option<Stamp>; 2]>,

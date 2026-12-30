@@ -1262,6 +1262,100 @@ def check_pack_promisor_chain(repo, tool):
     repo.setup('fsck', '--full', '--strict')
 
 
+def pack_alias(pack, prefix='pack-copy-'):
+    alias = pack.with_name(pack.name.replace('pack-', prefix, 1))
+    for ext in ('.idx', '.pack'):
+        shutil.copyfile(pack.with_suffix(ext), alias.with_suffix(ext))
+    return alias
+
+
+def check_midx_alias_batch(repo, tool, case):
+    git = repo.setup
+    ids = [git('hash-object', '-w', '--stdin', data=body).strip() for body in (b'A', b'B', b'C')]
+    stem = '.git/objects/pack/pack'
+    packs = []
+    for oid in ids:
+        digest = git('pack-objects', stem, data=oid + b'\n').strip().decode()
+        packs.append(repo.root / f'{stem}-{digest}.pack')
+    original = packs[0]
+    git('prune-packed')
+    keep = original.with_suffix('.keep')
+    keep.write_bytes(b'peer\n')
+    late = case == 'midx-alias-late'
+    if not late:
+        pack_alias(original)
+    git('multi-pack-index', 'write', '--preferred-pack=' + original.name)
+    if late:
+        pack_alias(original)
+    before = {p: (p.stat().st_ino, p.read_bytes()) for p in original.parent.glob('pack-*')}
+    include = case == 'midx-alias-include'
+    limit = '0' if case == 'midx-alias-full' else '100000'
+    candidate(repo, tool, '-c', 'repack.packKeptObjects=' + str(include).lower(),
+              'multi-pack-index', 'repack', '--batch-size=' + limit)
+    added, = set(original.parent.glob('*.idx')) - before.keys()
+    rows = git('show-index', data=added.read_bytes()).splitlines()
+    assert [row.split()[1] for row in rows] == sorted(ids if include else ids[1:]), rows
+    assert keep.read_bytes() == b'peer\n' and set(original.parent.glob('*.keep')) == {keep}
+    assert all((p.stat().st_ino, p.read_bytes()) == stamp for p, stamp in before.items())
+    assert objects(repo) == set(ids)
+    git('verify-pack', str(added))
+    git('multi-pack-index', 'verify')
+    git('fsck', '--full', '--strict')
+
+
+def check_midx_alias_retire(repo, tool, indexed):
+    git = repo.setup
+    oid = git('hash-object', '-w', '--stdin', data=b'blob')
+    git('update-ref', 'refs/tags/keep', oid.strip().decode())
+    stem = '.git/objects/pack/pack'
+    digest = git('pack-objects', stem, data=oid).strip().decode()
+    original = repo.root / f'{stem}-{digest}.pack'
+    keep = original.with_suffix('.keep')
+    keep.write_bytes(b'peer\n')
+    git('prune-packed')
+    if not indexed:
+        git('multi-pack-index', 'write')
+    alias = pack_alias(original, 'loose-')
+    if indexed:
+        git('multi-pack-index', 'write', '--preferred-pack=' + original.name)
+    midx = original.parent / 'multi-pack-index'
+    prior = midx.read_bytes()
+    git('commit', '--allow-empty', '-qm', 'tip')
+    before = objects(repo)
+    candidate(repo, tool, 'repack', '-adn')
+    assert not alias.exists() and not alias.with_suffix('.idx').exists()
+    assert original.exists() and keep.read_bytes() == b'peer\n'
+    if indexed:
+        # The alias has no selected rows but is still named by the MIDX.
+        assert not midx.exists()
+    else:
+        assert midx.read_bytes() == prior
+        git('multi-pack-index', 'verify')
+    assert objects(repo) == before
+    git('fsck', '--full', '--strict')
+
+
+def check_midx_alias_update(repo, tool):
+    git = repo.setup
+    oid = git('hash-object', '-w', '--stdin', data=b'blob')
+    stem = '.git/objects/pack/pack'
+    digest = git('pack-objects', stem, data=oid).strip().decode()
+    original = repo.root / f'{stem}-{digest}.pack'
+    git('prune-packed')
+    git('multi-pack-index', 'write')
+    alias = pack_alias(original)
+    os.utime(original, (1700001800, 1700001800))
+    os.utime(alias, (1700000000, 1700000000))
+    candidate(repo, tool, 'multi-pack-index', 'write')
+    git('multi-pack-index', 'verify')
+    # Ask the oracle which path the updated row references.
+    git('multi-pack-index', 'expire')
+    assert not original.exists() and alias.exists()
+    assert git('cat-file', 'blob', oid.strip().decode()) == b'blob'
+    git('multi-pack-index', 'verify')
+    git('fsck', '--full', '--strict')
+
+
 def check_pack_promisor_alias(repo, tool):
     plain, marked, tree, blob = duplicate_tree(repo)
     alias = plain.with_name(plain.name.replace('pack-', 'pack-other-', 1))
@@ -4165,6 +4259,13 @@ def main():
                   'pack-promisor-order',
                   'pack-promisor-midx',
                   'pack-promisor-chain',
+                  'midx-alias-full',
+                  'midx-alias-batch',
+                  'midx-alias-late',
+                  'midx-alias-include',
+                  'midx-alias-update',
+                  'midx-alias-retire',
+                  'midx-alias-indexed',
                   'pack-promisor-alias',
                   'pack-promisor-alternate',
                   'pack-promisor-boundaries',
@@ -4282,6 +4383,12 @@ def main():
                 check_pack_promisor_midx(repo, args.fori.resolve())
             elif case == 'pack-promisor-chain':
                 check_pack_promisor_chain(repo, args.fori.resolve())
+            elif case in ('midx-alias-retire', 'midx-alias-indexed'):
+                check_midx_alias_retire(repo, args.fori.resolve(), case == 'midx-alias-indexed')
+            elif case == 'midx-alias-update':
+                check_midx_alias_update(repo, args.fori.resolve())
+            elif case in ('midx-alias-full', 'midx-alias-batch', 'midx-alias-late', 'midx-alias-include'):
+                check_midx_alias_batch(repo, args.fori.resolve(), case)
             elif case == 'pack-promisor-alias':
                 check_pack_promisor_alias(repo, args.fori.resolve())
             elif case == 'pack-promisor-alternate':
