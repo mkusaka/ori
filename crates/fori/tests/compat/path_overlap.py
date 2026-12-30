@@ -394,6 +394,7 @@ printf 'token\\0outside/a\\0'
     check((r.dot/'count').read_bytes() == b'query\n', 'repeated monitor during expansion')
     check((index.read_bytes(), index.stat().st_ino) == expected, 'stale sparse refresh replaced peer')
     check(not (r.dot/'index.lock').exists(), 'left sparse refresh lock')
+    print('PASS sparse refresh preserved the peer index', flush=True)
 
 
 def saved_stash_cleanup(base):
@@ -492,6 +493,7 @@ fi
             check(r.git('symbolic-ref HEAD') == b'refs/heads/other', 'lost peer HEAD')
         check(not (r.dot/'index.lock').exists(), (kind, 'leaked index lock'))
         r.git('fsck --full --strict')
+        print('PASS stash cleanup peer', kind, flush=True)
     print('PASS stash cleanup retained post-publication peers and respected path scope', flush=True)
 
 
@@ -732,6 +734,7 @@ def local_siblings(base, trace, table):
             check([receipt()] == saved, (case, 'changed peer or parent inputs'))
             check(not (child/'two').exists(), (case, 'unexpected second checkout'))
         r.git('-C second fsck --full --strict')
+        print('PASS local sibling peer', backend, case, flush=True)
     print('PASS local submodule siblings preserved peer and parent changes', backend, len(cases))
 
 
@@ -802,6 +805,7 @@ def fetched_checkout(base, trace, table):
         else:
             check([state()] == saved, (case, 'peer checkout changed'))
         r.git('-C sub fsck --full --strict')
+        print('PASS fetched checkout peer', backend, case, flush=True)
     print('PASS fetched submodule preserved peer checkout', backend, len(peers))
 
 
@@ -852,6 +856,7 @@ def retire_refs(base, trace, table):
         (prune, late, head),
         (prune, late, private),
     ]
+    backend = 'reftable' if table else 'files'
     for i, (command, point, edit) in enumerate(cases):
         r = Repo(base/str(i), FORI, trace, table)
         r.git('worktree add -q --detach ../linked HEAD')
@@ -901,6 +906,8 @@ def retire_refs(base, trace, table):
                 check(r.git('rev-parse --verify ' + ref, cwd=root).decode() == r.a, 'lost private ref')
             check((root/'two').read_bytes() == b'two\n', 'removed a changed checkout')
         r.git('fsck --full --strict')
+        outcome = 'blocked' if blocked else 'retained' if retained else 'live'
+        print('PASS retirement peer', backend, command, point, edit, outcome, flush=True)
     # A clean status refresh can run a writer before gitdir.lock is taken.
     r = Repo(base/'refresh', FORI, trace, table)
     r.git('worktree add -q --detach ../linked HEAD')
@@ -917,7 +924,19 @@ def retire_refs(base, trace, table):
     check((root/'two').read_bytes() == b'two\n', 'removed refreshed worktree')
     check(not list((r.dot/'worktrees/linked').rglob('*.lock')), 'leaked refresh lock')
     r.git('fsck --full --strict')
-    print('PASS worktree retirement preserved private refs and logs', 'reftable' if table else 'files', flush=True)
+    print('PASS worktree retirement preserved private refs and logs', backend, flush=True)
+
+
+def replay_stops(label, run):
+    events = run(None)
+    print('Planned stops', label, len(events), flush=True)
+    for n, point in enumerate(events, 1):
+        print(label, n, point, flush=True)
+        actual = run(n)
+        # Cleanup uses fresh temporary names, but rename destinations are fixed in these fixtures.
+        check(actual[0] == point[0] and (not point[0].startswith('rename-') or actual == point),
+              ('different stop', point, actual))
+    print('PASS', label, flush=True)
 
 
 def main():
@@ -957,16 +976,12 @@ def main():
                     def run(stop):
                         with TemporaryDirectory(dir=base) as work:
                             return trial(Path(work), trace, seed, writer, left, reverse, stop, dirty)
-                    events = run(None)
                     order = 'dirty commit first' if dirty else 'peer first' if reverse else 'path first'
                     if dirty and left == FORI and writer == 'module-rm-embedded':
                         order = 'external admin move'
                     label = ('fori' if left == FORI else 'git', writer, order)
-                    for n, point in enumerate(events, 1):
-                        print(label, n, point, flush=True)
-                        actual = run(n)
-                        check(actual[0] == point[0], ('different stop', point, actual))
-                    print('PASS', label, flush=True)
+                    replay_stops(label, run)
+    print('PASS path overlap cleanup', flush=True)
 
 
 if __name__ == '__main__':
