@@ -975,8 +975,29 @@ an unconditional refusal also fails.
 
 The word callback must accept eight-byte slices. Interpreting the result as
 EWAH assumes accurate big-endian conversion of controls, literals and trailer.
-The general result describes successful expansions, not acceptance of every
-valid encoding, allocation success or the caller's choice of bit limit.
+The backward `stream` predicate describes successful expansions. The forward
+acceptance result below adds the converse for exact reads. Neither proof covers
+allocation success or the caller's choice of bit limit.
+
+### F34 — exact bitmap acceptance (same F33 proof root)
+
+`bitmap/expand.rs` also specifies `fits`, a forward interpretation of the
+encoded bytes. It reads each big-endian control, checks its literal span and
+output budget, appends mathematical sequences of fill and literal words and
+continues at the next control. At the end it checks the last marker position,
+word count and unused high bits. For a nonempty whole-word region and an exact
+eight-byte reader, production `expand` returns `Some` **if and only if** this
+interpretation accepts. Each loop step preserves the answer for the remaining
+bytes, including when a later marker will fail.
+
+`compat/verify/fori_expand.rs` instantiates this contract with a checked
+arithmetic decoder and proves the acceptance boundaries for one literal,
+a truncated literal region and two opposite runs. Production still uses native
+`u64::from_be_bytes`; its agreement with the mathematical byte weights is a
+caller assumption, not a new trusted specification. The F33 runner row covers
+both results. Additional controls reject valid streams selectively, including
+zero or all-one literals, partial final words and later markers, so a decoder
+that only accepts the empty-output examples cannot pass.
 
 ## Properties
 
