@@ -244,7 +244,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
     let mut args = args.iter().map(|arg| arg.as_bytes());
     let mut names = Vec::new();
     let mut stdin_at = None;
-    let mut walk = None;
+    let mut walk = fori_history::Options::default();
     let mut reverse = false;
     while let Some(arg) = args.next() {
         match arg {
@@ -258,10 +258,27 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
                 }
             }
             b"--reverse" => reverse = !reverse,
-            b"--not" => names.push(arg),
+            _ if todo::pseudo(arg) => names.push(arg),
+            b"--first-parent" => walk.first_parent = true,
+            b"--exclude-first-parent-only" => walk.exclude_first_parent = true,
+            b"--date-order" => walk.order = fori_history::Order::Date,
+            b"--author-date-order" => walk.order = fori_history::Order::AuthorDate,
+            b"--topo-order" => walk.order = fori_history::Order::Topo,
             _ if matches!(arg, b"--max-count" | [b'-', b'0'..=b'9', ..]) || arg.starts_with(b"--max-count=") => {
-                crate::rev_list::walk_limit(walk.get_or_insert_with(Default::default), arg, &mut args)?;
+                crate::rev_list::walk_limit(&mut walk, arg, &mut args)?;
+                // A count enables traversal at this position; a later --no-walk can undo it.
+                names.push(b"--do-walk");
             }
+            _ if arg.starts_with(b"--no-walk=") => {
+                eprintln!("error: invalid argument to --no-walk");
+                return Ok(ExitStatus::Usage);
+            }
+            _ if arg.starts_with(b"--skip=") => {
+                eprintln!("error: option `skip' takes no value");
+                return Ok(ExitStatus::Usage);
+            }
+            // The remaining revision filters take inline values, never the next commit.
+            _ if arg.starts_with(b"--") && crate::rev_list::walk_limit(&mut walk, arg, &mut std::iter::empty())? => {}
             b"-n" | b"--no-commit" => opts.no_commit = true,
             b"-x" if action == Action::Pick => opts.origin = true,
             b"--reference" | b"--no-reference" if action == Action::Revert => opts.reference = arg == b"--reference",
@@ -341,7 +358,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             input.push(OsString::from("--not"));
         }
         let paths = crate::rev_list::input::read(ctx, &mut input)?;
-        if !paths.is_empty() || input.iter().any(|s| s.as_bytes().starts_with(b"-") && s != "--not") {
+        if !paths.is_empty() || input.iter().any(|s| s.as_bytes().starts_with(b"-") && !todo::pseudo(s.as_bytes())) {
             return Err(Error::unsupported("replay stdin paths or revision options"));
         }
         names.splice(at..at, input.iter().skip(usize::from(inverted)).map(|s| s.as_bytes()));

@@ -1333,6 +1333,111 @@ def replay_input(kind):
     return run
 
 
+def replay_walk(mode):
+    def run(r):
+        def commit(name, time):
+            r.env['GIT_COMMITTER_DATE'] = f'{1700000000 + time} +0000'
+            r.write(name+'.txt', name.encode()+b'\n')
+            r.setup('add', name+'.txt')
+            r.setup('commit', '-qm', name)
+            r.setup('tag', 'set/'+name)
+        commit('base', 0)
+        commit('one', 100)
+        commit('two', 300)
+        r.setup('switch', '-qc', 'side', 'set/base')
+        commit('other', 200)
+        r.setup('switch', '-q', 'main')
+        r.env['GIT_COMMITTER_DATE'] = '1700000400 +0000'
+        r.setup('merge', '--no-ff', '-qm', 'join', 'side')
+        r.setup('tag', 'join')
+        if mode.startswith('revert'):
+            if mode == 'revert-limit':
+                yield step('revert', '--no-edit', '-2', 'side', 'set/two')
+                assert r.setup('write-tree') == r.setup('rev-parse', 'set/one^{tree}')
+            else:
+                yield step('revert', '--no-edit', '-m1', '--first-parent', 'set/base..join')
+                assert r.setup('write-tree') == r.setup('rev-parse', 'set/base^{tree}')
+            return
+        r.setup('reset', '-q', '--hard', 'set/base')
+        if mode == 'group-invalid':
+            r.setup('tag', 'set/tree', 'side^{tree}')
+            before = r.setup('rev-parse', 'HEAD')
+            for args in (['--tags=set'], ['--glob=refs/tags/set/*'], ['--stdin']):
+                yield step('cherry-pick', *args, data=b'set/one\n--tags=set\n' if args == ['--stdin'] else b'')
+                assert r.setup('rev-parse', 'HEAD') == before and not (r.root/'.git/sequencer').exists()
+                assert r.setup('status', '--porcelain') == b''
+            yield step('rev-list', '--count', '--tags=set')
+            return
+        if mode == 'empty':
+            for args in (['--merges', 'side'], ['--max-parents=0', 'set/one', 'side'],
+                         ['--no-walk=bad', 'side'], ['--skip=1', 'set/base..join']):
+                yield step('cherry-pick', *args)
+                assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'set/base')
+                assert not (r.root/'.git/sequencer').exists()
+            return
+        if mode in ('resume', 'skip'):
+            r.write('other.txt', b'local\n')
+            r.setup('add', 'other.txt')
+            r.setup('commit', '-qm', 'local')
+            yield step('cherry-pick', '--no-merges', '-3', 'side', 'set/two')
+            seq = r.root/'.git/sequencer'
+            assert (seq/'abort-safety').read_bytes() == r.setup('rev-parse', 'HEAD')
+            assert [line.split()[-1] for line in (seq/'todo').read_bytes().splitlines()] == [b'other', b'two']
+            if mode == 'resume':
+                r.write('other.txt', b'resolved\n')
+                r.setup('add', 'other.txt')
+                yield step('cherry-pick', '--continue')
+            else:
+                yield step('cherry-pick', '--skip')
+            assert r.setup('log', '-1', '--format=%s') == b'two\n' and not seq.exists()
+            assert (r.root/'other.txt').read_bytes() == (b'local\n' if mode == 'skip' else b'resolved\n')
+            return
+        if mode in ('single', 'many', 'empty-group', 'one-group'):
+            r.write('two.txt', b'foreign\n')
+            args = {'single': ['-2', '--no-walk', 'set/two'], 'many': ['-1', 'side', 'set/two'],
+                    'empty-group': ['set/two', '--tags=absent'], 'one-group': ['--tags=set/t*']}[mode]
+            yield step('cherry-pick', *args)
+            todo = r.root/'.git/sequencer/todo'
+            assert (r.root/'two.txt').read_bytes() == b'foreign\n'
+            if mode in ('single', 'empty-group'):
+                assert not todo.exists()
+            else:
+                assert [line.split()[-1] for line in todo.read_bytes().splitlines()] == [b'two']
+            return
+        span = 'set/base..join'
+        args, expected = {
+            'limit': (['-2', 'side', 'set/two'], 'other two'),
+            'reverse': (['--reverse', '-2', 'set/two', 'side'], 'two other'),
+            'overlap': (['-2', 'set/one', 'set/two', 'set/two'], 'one two'),
+            'first': (['--first-parent', '-m1', span], 'one two join'),
+            'only': (['--merges', '-m1', span], 'join'),
+            'parents': (['--min-parents=2', '--max-parents=2', '-m1', span], 'join'),
+            'linear': (['--no-merges', '--first-parent', span], 'one two'),
+            'date': (['--date-order', '--no-merges', span], 'one other two'),
+            'topo': (['--topo-order', '--no-merges', span], 'one two other'),
+            'since': (['--since=@1700000150', '--no-merges', span], 'other two'),
+            'until': (['--until=@1700000250', span], 'one other'),
+            'filter': (['--since-as-filter=@1700000150', 'set/one', 'side'], 'other'),
+            'sorted': (['--no-walk=sorted', 'set/one', 'set/two', 'side'], 'two other one'),
+            'unsorted': (['--no-walk=unsorted', 'set/one', 'set/two', 'side'], 'one two other'),
+            'late': (['set/one..set/two', 'side', 'set/one', '--no-walk'], 'two other'),
+            'resume-walk': (['--no-walk', '--do-walk', '--min-parents=1', 'set/two'], 'one two'),
+            'count-walk': (['--no-walk', '-2', 'set/two'], 'one two'),
+            'reset-parents': (['--merges', '--no-min-parents', '--no-merges', span], 'one other two'),
+            'exclude-first': (['--exclude-first-parent-only', 'side', '^join'], 'other'),
+            'stdin': (['--stdin'], 'two other'),
+            'tags': (['--exclude=set/base', '--tags=set'], 'one other two'),
+            'branches': (['--exclude=main', '--branches'], 'other'),
+            'stdin-group': (['--stdin'], 'one other two'),
+            'glob': (['--glob=refs/tags/set/o*'], 'one other'),
+        }[mode]
+        data = {'stdin': b'--no-walk=sorted\nside\nset/two\n', 'stdin-group': b'--exclude=set/base\n--tags=set\n'}
+        yield step('cherry-pick', *args, data=data.get(mode, b''))
+        assert r.setup('log', '--reverse', '--format=%s', 'set/base..HEAD').splitlines() == expected.encode().split()
+        assert not (r.root/'.git/sequencer').exists()
+    return run
+
+
 def replay_advice(command, mode):
     def run(r):
         divergence(r, True)
@@ -4147,6 +4252,40 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.pick-forward-skip': pick_forward_series('skip'),
          'sequence.pick-forward-continue': pick_forward_series('continue'),
          'sequence.pick-forward-abort': pick_forward_series('abort'),
+         'sequence.walk-limit': replay_walk('limit'),
+         'sequence.walk-reverse': replay_walk('reverse'),
+         'sequence.walk-overlap': replay_walk('overlap'),
+         'sequence.walk-first': replay_walk('first'),
+         'sequence.walk-only': replay_walk('only'),
+         'sequence.walk-parents': replay_walk('parents'),
+         'sequence.walk-linear': replay_walk('linear'),
+         'sequence.walk-date': replay_walk('date'),
+         'sequence.walk-topo': replay_walk('topo'),
+         'sequence.walk-since': replay_walk('since'),
+         'sequence.walk-until': replay_walk('until'),
+         'sequence.walk-filter': replay_walk('filter'),
+         'sequence.walk-sorted': replay_walk('sorted'),
+         'sequence.walk-unsorted': replay_walk('unsorted'),
+         'sequence.walk-late': replay_walk('late'),
+         'sequence.walk-resume-walk': replay_walk('resume-walk'),
+         'sequence.walk-count-walk': replay_walk('count-walk'),
+         'sequence.walk-reset-parents': replay_walk('reset-parents'),
+         'sequence.walk-exclude-first': replay_walk('exclude-first'),
+         'sequence.walk-resume': replay_walk('resume'),
+         'sequence.walk-skip': replay_walk('skip'),
+         'sequence.walk-stdin': replay_walk('stdin'),
+         'sequence.walk-tags': replay_walk('tags'),
+         'sequence.walk-branches': replay_walk('branches'),
+         'sequence.walk-stdin-group': replay_walk('stdin-group'),
+         'sequence.walk-group-invalid': replay_walk('group-invalid'),
+         'sequence.walk-glob': replay_walk('glob'),
+         'sequence.walk-single': replay_walk('single'),
+         'sequence.walk-empty-group': replay_walk('empty-group'),
+         'sequence.walk-one-group': replay_walk('one-group'),
+         'sequence.walk-many': replay_walk('many'),
+         'sequence.walk-empty': replay_walk('empty'),
+         'sequence.walk-revert-limit': replay_walk('revert-limit'),
+         'sequence.walk-revert-first': replay_walk('revert-first'),
          'sequence.input-bounds': replay_input('bounds'),
          'sequence.input-resume': replay_input('resume'),
          'sequence.input-resume-count': replay_input('resume-count'),

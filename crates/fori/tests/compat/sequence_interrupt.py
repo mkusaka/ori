@@ -464,8 +464,11 @@ def check_replay_input(base, kind):
     r.setup('switch', '-q', 'main')
     r.setup('reset', '--hard', 'topic~3')
     first = r.setup('rev-parse', 'topic~2')
+    # An empty tag group is valid. Put a non-commit after a usable tip in the group.
+    r.setup('tag', 'set/a', 'topic~1')
+    r.setup('tag', 'set/tree', 'topic^{tree}')
     before = r.state(raw=True)
-    for tail in (b'bad\0name\n', b'--tags\n', b'--\nfile\n', b'unknown\n'):
+    for tail in (b'bad\0name\n', b'--tags\n', b'--\nfile\n', b'unknown\n', b'--glob=refs/tags/set/*\n'):
         code, _, err = r.call(TOOLS[1], ['cherry-pick', '--ff', '--stdin'], first + tail)
         assert code and r.state(raw=True) == before, (tail, err)
     r.setup('fsck', '--strict')

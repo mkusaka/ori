@@ -13,49 +13,89 @@ pub(super) struct Todo<H: HashKind> {
     persist: bool,
 }
 
+pub(super) fn pseudo(arg: &[u8]) -> bool {
+    matches!(
+        arg,
+        b"--not"
+            | b"--do-walk"
+            | b"--no-walk"
+            | b"--no-walk=sorted"
+            | b"--no-walk=unsorted"
+            | b"--branches"
+            | b"--tags"
+            | b"--remotes"
+    ) || [b"--glob=".as_slice(), b"--tags=", b"--branches=", b"--remotes=", b"--exclude="]
+        .iter()
+        .any(|prefix| arg.starts_with(prefix))
+}
+
 pub(super) fn plan<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
     names: &[&[u8]],
-    options: Option<fori_history::Options>,
+    mut options: fori_history::Options,
     reverse: bool,
 ) -> Result<Todo<H>> {
-    let walk = options.is_some() || names.iter().any(|name| name.windows(2).any(|s| s == b".."));
-    let mut persist = walk
-        || names
-            .iter()
-            .any(|name| name.ends_with(b"^!") || name.ends_with(b"^@") || name.windows(2).any(|s| s == b"^-"));
+    let mut persist = names.iter().any(|name| {
+        !name.starts_with(b"--")
+            && (name.ends_with(b"^!") || name.ends_with(b"^@") || name.windows(2).any(|s| matches!(s, b"^-" | b"..")))
+    });
     let mut ids = Vec::new();
     let objects = machine.objects;
-    if persist || names.iter().any(|name| name.starts_with(b"^") || *name == b"--not") {
+    if persist
+        || options != Default::default()
+        || names.iter().any(|name| name.starts_with(b"^") || name.starts_with(b"-"))
+    {
         let mut graph = ranges::history(ctx, objects)?;
-        let mut range = ranges::Range::default();
-        for arg in names {
-            range.add(ctx, objects, &mut graph, arg)?;
-        }
-        // A cancelled exclusion or ^@ expands the input without enabling a walk.
-        if !walk && range.negative.is_empty() {
-            ids = range.tips;
-        } else {
-            if options.is_some() && range.tips.len() > 1 {
-                return Err(Error::unsupported("limited replay with multiple tips"));
+        let mut range = ranges::Range::replay();
+        let mut traverse = false;
+        let mut sorted = false;
+        for &arg in names {
+            match arg {
+                b"--do-walk" => traverse = true,
+                b"--no-walk" | b"--no-walk=sorted" | b"--no-walk=unsorted" => {
+                    traverse = false;
+                    if arg != b"--no-walk" {
+                        sorted = arg == b"--no-walk=sorted";
+                    }
+                }
+                _ => {
+                    if arg.starts_with(b"-") && !pseudo(arg) {
+                        return Err(Error::unsupported("replay revision option"));
+                    }
+                    let tips = range.tips.len();
+                    let negative = range.negative.len();
+                    range.add(ctx, objects, &mut graph, arg)?;
+                    traverse |= range.negative.len() != negative;
+                    // Only a group that contributed a revision affects single-pick recovery.
+                    persist |= arg.starts_with(b"--") && range.tips.len() != tips;
+                }
             }
-            let mut walk = graph.excluding(&range.tips, &range.negative, options.unwrap_or_default())?;
-            let mut page = Page::default();
-            while walk.read_page(Need::Ids, 256, &mut page)? {
-                ids.extend_from_slice(page.ids());
-            }
-            // Apply the limit before reversing for cherry-pick, but not revert.
-            if (machine.action == Action::Pick) != reverse {
-                ids.reverse();
-            }
-            let first_body = ids.first().and_then(|&id| graph.into_verified_commit(id).map(|body| (id, body)));
-            return Todo::new(ids, first_body, true);
         }
-    } else {
-        for name in names {
-            ids.push(ranges::commit(ctx, objects, name)?);
+        persist |= traverse || range.tips.len() > 1 || !range.negative.is_empty();
+        if !traverse {
+            // A late --no-walk hides excluded tips, not their ancestors.
+            let excluded: std::collections::HashSet<_> = range.negative.drain(..).collect();
+            range.tips.retain(|id| !excluded.contains(id));
+            options.order = fori_history::Order::Default;
         }
+        let mut walk = graph.excluding(&range.tips, &range.negative, options)?;
+        if !traverse {
+            walk.tips_only(sorted)?;
+        }
+        let mut page = Page::default();
+        while walk.read_page(Need::Ids, 256, &mut page)? {
+            ids.extend_from_slice(page.ids());
+        }
+        // Filter and limit before reversing, and only invert genuine walks for picks.
+        if (traverse && machine.action == Action::Pick) != reverse {
+            ids.reverse();
+        }
+        let first_body = ids.first().and_then(|&id| graph.into_verified_commit(id).map(|body| (id, body)));
+        return Todo::new(ids, first_body, persist);
+    }
+    for name in names {
+        ids.push(ranges::commit(ctx, objects, name)?);
     }
     if ids.len() > 1 {
         persist = true;
