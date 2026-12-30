@@ -4079,6 +4079,127 @@ def pack_update_shallow(r):
     r.setup(*client, 'fsck', '--full', '--strict')
 
 
+def pack_source_cut(r, mode):
+    clone_source(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('branch', 'old')
+    for n in range(3):
+        r.write('a', str(n).encode()+b'\n')
+        r.setup('commit', '-qam', str(n))
+    tip, cut, parent, old, tree, blob = r.setup('rev-parse', 'HEAD', 'HEAD^', 'HEAD~2', 'old', 'HEAD:', 'HEAD:a').splitlines()
+    client = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    dot = r.base/'client/.git'
+    shallow = dot/'shallow'
+    local = mode.startswith(('local', 'both'))
+    filtered_parents = mode in ('hint-type', 'both-type')
+    if local:
+        if mode == 'local-marked':
+            r.setup(*client, 'fetch-pack', '--no-progress', '--depth=1', '--from-promisor', '../repo', 'refs/heads/old')
+            r.setup(*client, 'update-ref', 'refs/heads/old', old.decode())
+        else:
+            r.setup(*client, 'fetch', '-q', '--depth=1', '--no-write-fetch-head', '../repo', 'old:refs/heads/old')
+        assert shallow.read_bytes() == old+b'\n'
+        inode = shallow.stat().st_ino
+    source = not mode.startswith('local')
+    if source:
+        r.setup('clone', '-q', '--depth=2', '--no-local', '.', '../source')
+        r.setup('-C', '../source', 'config', 'uploadpack.allowFilter', 'true')
+    before = r.setup(*client, 'for-each-ref')
+    config = (dot/'config').read_bytes()
+    receipt = dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    filtered = mode not in ('plain', 'legacy', 'marked', 'literal', 'local-marked')
+    marked = mode in ('marked', 'filtered-marked', 'local-marked', 'hint-marked', 'local-strict')
+    update = mode.startswith('hint') or mode in ('literal', 'both-update', 'both-type')
+    version = '0' if mode in ('legacy', 'local-legacy') else '2'
+    args = ['-c', 'protocol.version='+version, 'fetch-pack', '--no-progress']
+    spec = 'object:type=tree' if filtered_parents else 'blob:none'
+    if filtered:
+        args.append('--filter='+spec)
+    if marked:
+        args.append('--from-promisor')
+    if mode == 'local-refetch':
+        args.append('--refetch')
+    if mode == 'local-strict':
+        args.append('--check-self-contained-and-connected')
+    if mode == 'clone':
+        args.append('--cloning')
+    if update:
+        args.append('--update-shallow')
+    name = 'refs/heads/old' if mode == 'local-same' else 'HEAD'
+    if update:
+        name = tip.decode() if mode == 'literal' else tip.decode()+' refs/heads/main'
+    packets = yield from fetch_packets(r, *client, *args, '../source' if source else '../repo', name)
+    sent = [line.split(b'fetch-pack> ')[1] for line in packets.splitlines() if b'fetch-pack> ' in line]
+    transfer = mode != 'local-same'
+    if version == '2':
+        # The server can return a pack immediately or require another request.
+        # Every request must describe the same local boundary, filter and tip.
+        requests = [line for line in sent if line.startswith((b'shallow ', b'filter ', b'want '))]
+        expected = [b'shallow '+old] if local else []
+        if filtered:
+            expected.append(b'filter '+spec.encode())
+        expected.append(b'want '+tip)
+        rounds = sent.count(b'command=fetch')
+        assert (rounds > 0) == transfer and requests == expected * rounds, (requests, rounds)
+    else:
+        assert sent.count(b'filter blob:none') == int(filtered)
+    roots = [old] if local else []
+    if (update and not filtered_parents) or mode == 'clone':
+        roots.append(cut)
+    if roots:
+        assert shallow.read_bytes().splitlines() == roots
+        if local and not update:
+            assert shallow.stat().st_ino == inode
+    else:
+        assert not shallow.exists()
+    installed = transfer and mode != 'local-strict'
+    ids = set(r.setup(*client, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)').splitlines())
+    assert (tip in ids) == (tree in ids) == installed
+    assert (cut in ids) == (installed and not filtered_parents)
+    assert (parent in ids) == (installed and not source)
+    assert (blob in ids) == (installed and not filtered)
+    assert (old in ids) == local
+    assert r.setup(*client, 'for-each-ref') == before and receipt.read_bytes() == b'previous\n'
+    assert (dot/'config').read_bytes() == config and not list(dot.rglob('*.lock')) and not list(dot.rglob('*.keep'))
+    markers = list(dot.rglob('*.promisor'))
+    assert len(markers) == (2 if mode == 'local-marked' else int(marked and installed))
+    for marker in markers:
+        assert marker.read_bytes() == b''
+        r.setup(*client, 'verify-pack', str(marker.with_suffix('.idx')))
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def pack_sought_roots(r, mode):
+    clone_source(r)
+    r.setup('branch', 'base')
+    roots = []
+    names = []
+    for name in ('left', 'right'):
+        r.setup('switch', '-qc', name, 'base')
+        r.setup('commit', '--allow-empty', '-qm', name)
+        roots.append(r.setup('rev-parse', 'HEAD').strip())
+        r.setup('commit', '--allow-empty', '-qm', 'tip '+name)
+        r.setup('tag', '-am', name, name+'-tag')
+        ref = 'refs/tags/'+name+'-tag' if mode == 'tag' else 'refs/heads/'+name
+        names.append(r.setup('rev-parse', ref).strip()+b' '+ref.encode()+b'\n')
+    r.write('.git/shallow', b''.join(oid+b'\n' for oid in reversed(roots)))
+    r.setup('init', '-qb', 'local', '../client')
+    client = ('-C', '../client')
+    dot = r.base/'client/.git'
+    args = ['fetch-pack', '--no-progress', '--stdin', '--update-shallow']
+    if mode == 'all':
+        args.append('--all')
+    data = b''.join(names) if mode == 'pair' else names[0]
+    yield step(*client, *args, '../repo', data=data)
+    expected = roots if mode == 'pair' else roots[:1]
+    assert sorted((dot/'shallow').read_bytes().splitlines()) == sorted(expected)
+    assert not r.setup(*client, 'for-each-ref') and not (dot/'FETCH_HEAD').exists()
+    assert not list(dot.rglob('*.lock')) and not list(dot.rglob('*.keep'))
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
 def pack_local_selection(r, mode):
     clone_source(r)
     r.setup('branch', 'old')
@@ -10802,6 +10923,28 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch-pack.local-equal-dates': lambda r: pack_local_selection(r, 'equal-dates'),
          'fetch-pack.refetch': pack_refetch,
          'fetch-pack.update-shallow': pack_update_shallow,
+         'fetch-pack.cut-plain': lambda r: pack_source_cut(r, 'plain'),
+         'fetch-pack.cut-legacy': lambda r: pack_source_cut(r, 'legacy'),
+         'fetch-pack.cut-marked': lambda r: pack_source_cut(r, 'marked'),
+         'fetch-pack.cut-filter': lambda r: pack_source_cut(r, 'filter'),
+         'fetch-pack.cut-filtered-marked': lambda r: pack_source_cut(r, 'filtered-marked'),
+         'fetch-pack.cut-clone': lambda r: pack_source_cut(r, 'clone'),
+         'fetch-pack.cut-literal': lambda r: pack_source_cut(r, 'literal'),
+         'fetch-pack.cut-hint': lambda r: pack_source_cut(r, 'hint'),
+         'fetch-pack.cut-hint-marked': lambda r: pack_source_cut(r, 'hint-marked'),
+         'fetch-pack.cut-local': lambda r: pack_source_cut(r, 'local'),
+         'fetch-pack.cut-local-refetch': lambda r: pack_source_cut(r, 'local-refetch'),
+         'fetch-pack.cut-local-same': lambda r: pack_source_cut(r, 'local-same'),
+         'fetch-pack.cut-local-legacy': lambda r: pack_source_cut(r, 'local-legacy'),
+         'fetch-pack.cut-local-marked': lambda r: pack_source_cut(r, 'local-marked'),
+         'fetch-pack.cut-local-strict': lambda r: pack_source_cut(r, 'local-strict'),
+         'fetch-pack.cut-both': lambda r: pack_source_cut(r, 'both'),
+         'fetch-pack.cut-both-update': lambda r: pack_source_cut(r, 'both-update'),
+         'fetch-pack.cut-hint-type': lambda r: pack_source_cut(r, 'hint-type'),
+         'fetch-pack.cut-both-type': lambda r: pack_source_cut(r, 'both-type'),
+         'fetch-pack.cut-pair': lambda r: pack_sought_roots(r, 'pair'),
+         'fetch-pack.cut-all': lambda r: pack_sought_roots(r, 'all'),
+         'fetch-pack.cut-tag': lambda r: pack_sought_roots(r, 'tag'),
          'fetch.summary-width': fetch_summary_width,
          'fetch.forced-updates': fetch_forced_updates,
          'fetch.recursive-policy': recursive_policy,

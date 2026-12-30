@@ -799,6 +799,61 @@ def pack_receipts(base, cli, trace, table):
     print('reftable' if table else 'files', 'fetch-pack lock and adopted keep receipts PASS', flush=True)
 
 
+def filtered_cut_retry(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.env.update(GIT_DEFAULT_HASH=algo, GIT_DEFAULT_REF_FORMAT='reftable' if table else 'files')
+    r.git('config uploadpack.allowFilter true')
+    r.git('branch old')
+    tip = r.commit('three').encode()
+    client = ['-C', '../client']
+    r.git('init -qb local ../client')
+    r.git([*client, 'fetch', '-q', '--depth=1', '--no-write-fetch-head', '../repo', 'old:refs/heads/old'])
+    dot = base/'client/.git'
+    shallow = dot/'shallow'
+    lock = dot/'shallow.lock'
+    packs = dot/'objects/pack'
+    receipt = dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    config = (dot/'config').read_bytes()
+    refs = r.git([*client, 'for-each-ref'])
+    args = [*client, 'fetch-pack', '--no-progress', '--from-promisor', '--filter=blob:none', '-k', '--lock-pack']
+    target = ['../repo', 'HEAD']
+    lock.write_bytes(b'peer\n')
+    blocked = r.run([*args, *target], exe=cli)
+    assert blocked.returncode == 128 and not blocked.stdout and lock.read_bytes() == b'peer\n', blocked
+    assert shallow.read_bytes() == r.b.encode()+b'\n' and not list(packs.iterdir())
+    lock.unlink()
+    # Remove the offered boundary between advertisement and receipt. Do not
+    # install using the obsolete cut, re-create it, or claim the peer's work.
+    gate = base/'gate'
+    gate.write_bytes(b'''#!/bin/sh
+set -e
+git upload-pack --stateless-rpc --advertise-refs "$@"
+git upload-pack --stateless-rpc "$@"
+git fetch -q --unshallow --no-write-fetch-head ../repo old
+exec git upload-pack --stateless-rpc "$@"
+''')
+    gate.chmod(0o755)
+    result = r.run([*args, '--upload-pack=../gate', *target], exe=cli)
+    assert result.returncode == 128 and not result.stdout and b'shallow file changed' in result.stderr, result
+    assert not shallow.exists() and not lock.exists() and not list(packs.iterdir())
+    assert r.git([*client, 'rev-list', '--count', 'old']) == b'2'
+    assert r.run([*client, 'cat-file', '-e', tip.decode()]).returncode != 0
+    assert r.git([*client, 'for-each-ref']) == refs and receipt.read_bytes() == b'previous\n'
+    r.git([*client, 'fsck', '--full', '--strict'])
+    retry = r.run([*args, *target], exe=cli)
+    keep, = packs.glob('*.keep')
+    assert retry.returncode == 0 and retry.stdout == (
+        b'lock '+str(keep.relative_to(dot.parent)).encode()+b'\n'+tip+b' HEAD\n'), retry
+    assert keep.with_suffix('.promisor').read_bytes() == b'0'*len(tip)+b' HEAD\n'
+    assert not shallow.exists() and not list(dot.rglob('*.lock'))
+    assert (dot/'config').read_bytes() == config and receipt.read_bytes() == b'previous\n'
+    assert r.git([*client, 'for-each-ref']) == refs
+    r.git([*client, 'fsck', '--full', '--strict'])
+    print(algo, 'filtered fetch-pack preserved competing unshallow and retried PASS', flush=True)
+
+
 def partial_depth_retry(base, cli, trace, table):
     algo = 'sha256' if table else 'sha1'
     r = overlap.Repo(base, cli, trace, table, algorithm=algo)
@@ -1040,6 +1095,7 @@ def check(base, cli):
         repo = promisor_receipts(base/('promisor-receipts'+str(table)), cli, trace, table)
         blocked_parent_marker(repo, cli)
         filtered_pack_retry(base/('filter-retry'+str(table)), cli, trace, table)
+        filtered_cut_retry(base/('filtered-cut'+str(table)), cli, trace, table)
         partial_depth_retry(base/('partial-retry'+str(table)), cli, trace, table)
         competing_pack_depth(base/('partial-depth'+str(table)), cli, trace, table, partial=True)
         competing_pack_depth(base/('pack-depth'+str(table)), cli, trace, table)

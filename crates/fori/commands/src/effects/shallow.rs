@@ -12,11 +12,22 @@ pub(crate) struct Prepared<'a, H: HashKind> {
     boundary: &'a Boundary<H>,
 }
 
-pub(crate) fn prepare<H: HashKind>(boundary: &Boundary<H>) -> Result<Prepared<'_, H>> {
-    let mut lock = Lock::take(boundary.path(), FileMode::Normal)?;
+fn check_original<H: HashKind>(boundary: &Boundary<H>) -> Result<()> {
     if shallow::read::<H>(boundary.path())? != boundary.original {
         return Err(Error::invalid("shallow file changed during fetch"));
     }
+    Ok(())
+}
+
+pub(crate) fn guard<H: HashKind>(boundary: &Boundary<H>) -> Result<fori_core::ClosedLock> {
+    let (lock, _) = Lock::take(boundary.path(), FileMode::Normal)?.close_empty_sealed()?;
+    check_original(boundary)?;
+    Ok(lock)
+}
+
+pub(crate) fn prepare<H: HashKind>(boundary: &Boundary<H>) -> Result<Prepared<'_, H>> {
+    let mut lock = Lock::take(boundary.path(), FileMode::Normal)?;
+    check_original(boundary)?;
     for id in boundary.publication_order() {
         writeln!(lock, "{id}").map_err(|e| Error::io("write shallow file", lock.path(), e))?;
     }
@@ -60,7 +71,14 @@ fn stale_boundary_releases_lock_without_overwriting_peer() -> Result<()> {
     let peer = b"1111111111111111111111111111111111111111\n";
     fs::write(&path, peer).map_err(|e| Error::io("write", &path, e))?;
     assert!(matches!(prepare(&boundary), Err(e) if e.to_string().contains("shallow file changed")));
+    assert!(matches!(guard(&boundary), Err(e) if e.to_string().contains("shallow file changed")));
     assert_eq!(fs::read(&path).map_err(|e| Error::io("read", &path, e))?, peer);
-    assert!(!dir.path().join("shallow.lock").exists());
+    let lock = dir.path().join("shallow.lock");
+    assert!(!lock.exists());
+    let current = Boundary::<fori_core::Sha1>::from_file(path, None)?;
+    let held = guard(&current)?;
+    fs::write(&lock, peer).map_err(|e| Error::io("write", &lock, e))?;
+    assert!(held.unlock().is_err());
+    assert_eq!(fs::read(&lock).map_err(|e| Error::io("read", &lock, e))?, peer);
     Ok(())
 }

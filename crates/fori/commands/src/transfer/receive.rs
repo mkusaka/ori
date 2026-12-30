@@ -271,6 +271,7 @@ pub(crate) struct Plumbing<'a, H: HashKind> {
     pub(crate) selected: &'a [(&'a [u8], Id<H>)],
     pub(crate) listing: &'a super::map::Listing<H>,
     pub(crate) verbose: bool,
+    pub(crate) shallow_tips: std::collections::HashSet<Id<H>>,
 }
 
 pub(crate) fn fetch_pack<H: HashKind>(
@@ -441,9 +442,7 @@ fn receive<H: HashKind>(
         return Err(Error::unsupported("promisor fetch-pack without a wire session"));
     }
     let partial_pack = options.filtered_plumbing.is_some() || options.from_promisor;
-    if partial_pack
-        && (session.shallow() || !boundary.original.is_empty() && (depth.is_none() || options.source == Source::Clone))
-    {
+    if partial_pack && (session.shallow() || !boundary.original.is_empty() && options.source == Source::Clone) {
         return Err(Error::unsupported("filtered fetch-pack with shallow history"));
     }
     let partial_depth = partial_pack && depth.is_some();
@@ -543,7 +542,7 @@ fn receive<H: HashKind>(
         let mut present = present.into_iter();
         wants.retain(|_| !present.next().unwrap_or(false));
     }
-    if !options.refetch && plumbing.is_some_and(|p| p.verbose) {
+    if !options.refetch && plumbing.as_ref().is_some_and(|p| p.verbose) {
         let requested: std::collections::HashSet<_> = wants.iter().copied().collect();
         for (name, id) in advertised {
             report_selection(name, id, !requested.contains(id));
@@ -732,6 +731,13 @@ fn receive<H: HashKind>(
     if updating || ordinary && boundary.changed() {
         boundary.exclude_complete(store)?;
     }
+    // A shallow client's filter may rely on its existing cut. Compare it
+    // under lock before installing, but never rewrite it just to fetch objects.
+    let guard = if partial_pack && (ordinary || updating) && !boundary.original.is_empty() {
+        Some(crate::effects::shallow::guard(&boundary)?)
+    } else {
+        None
+    };
     let prepared = if !ordinary && !updating && (depth.is_some() || !boundary.original.is_empty()) {
         Some(crate::effects::shallow::prepare(&boundary)?)
     } else {
@@ -781,9 +787,14 @@ fn receive<H: HashKind>(
         prepared.commit(store)?;
         return Ok(Receipt::Success(installed));
     }
-    if ordinary && boundary.changed() {
+    if let Some(lock) = guard {
+        lock.unlock()?;
+    }
+    // Rejected shallow updates apply to mapped refs, not fetch-pack's
+    // advertisement receipts. Without --update-shallow it writes no refs or cut.
+    if ordinary && plumbing.is_none() && boundary.changed() {
         let mut rejected = Vec::new();
-        for id in wants {
+        for &id in &wants {
             if !boundary.connected(store, id, &haves)? {
                 rejected.push(id);
             }
@@ -792,7 +803,17 @@ fn receive<H: HashKind>(
             return Ok(Receipt::Shallow(installed, rejected));
         }
     }
-    if (updating || accept_boundary && depth.is_none() && boundary.original.is_empty())
+    if updating && let Some(request) = plumbing {
+        if boundary.changed() {
+            // Only IDs supplied by the caller and verified in this response count.
+            let tips = wants.into_iter().filter(|id| request.shallow_tips.contains(id));
+            let filtered_parents = options.filtered_plumbing.is_some_and(|policy| policy.parents);
+            boundary.retain_requested(store, tips, filtered_parents)?;
+            if boundary.changed() {
+                crate::effects::shallow::prepare(&boundary)?.commit(store)?;
+            }
+        }
+    } else if (updating || accept_boundary && depth.is_none() && boundary.original.is_empty())
         && let Some(prepared) = boundary.prepare_clone(store)?
     {
         prepared.commit(store)?;

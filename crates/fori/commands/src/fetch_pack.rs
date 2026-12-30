@@ -202,9 +202,14 @@ fn fetch<'a, H: HashKind>(
         options.promisor(marker);
     }
     let mut selected = Vec::new();
+    let mut shallow_tips = HashSet::new();
     for (name, id) in listing.advertised() {
         let implicit = opts.all && (opts.depth.is_none() || !name.starts_with(b"refs/tags/"));
-        if sought.remove(name).is_some() || implicit {
+        let request = sought.remove(name);
+        if opts.update_shallow && request.flatten().and_then(Id::from_hex) == Some(id) {
+            shallow_tips.insert(id);
+        }
+        if request.is_some() || implicit {
             selected.push((name, id));
         }
     }
@@ -224,13 +229,16 @@ fn fetch<'a, H: HashKind>(
                 failed = true;
                 continue;
             }
+            if opts.update_shallow {
+                shallow_tips.insert(id);
+            }
             selected.push((name, id));
         } else {
             eprintln!("error: no such remote ref {}", transfer::refspec::diagnostic_name(name));
             failed = true;
         }
     }
-    let request = receive::Plumbing { selected: &selected, listing: &listing, verbose: opts.verbose };
+    let request = receive::Plumbing { selected: &selected, listing: &listing, verbose: opts.verbose, shallow_tips };
     let (pack, accepted) = receive::fetch_pack(&options, session, opts.depth, &*refs, &store, request)?;
     let report_pack = !opts.report_lock && !options.strict();
     let connected = options.connectivity.is_some_and(|result| result.get());

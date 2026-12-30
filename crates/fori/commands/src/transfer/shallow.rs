@@ -194,6 +194,44 @@ impl<H: HashKind> Boundary<H> {
         added.extend(incoming);
         Ok(())
     }
+    // A server may report boundaries for branches outside the requested history.
+    // Walk all requested tips together, stopping at both old and proposed cuts.
+    pub(super) fn retain_requested(
+        &mut self,
+        store: &ObjectStore<H>,
+        tips: impl Iterator<Item = Id<H>>,
+        filtered_parents: bool,
+    ) -> Result<()> {
+        use fori_history::{Peel, peel};
+        let mut history = History::new(store, Default::default());
+        let mut pending = Vec::new();
+        for tip in tips {
+            let (commit, kind) = peel(store, tip, Peel::Tags, &mut Vec::new())?;
+            if kind == ObjectKind::Commit {
+                pending.push(history.position(commit)?);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut keep: BTreeSet<_> = self.original.iter().copied().collect();
+        while let Some(pos) = pending.pop() {
+            if !seen.insert(pos) {
+                continue;
+            }
+            let id = history.id(pos)?;
+            // A type filter may omit a path or the root itself. Neither
+            // supplies evidence for publishing a new shallow commit.
+            if filtered_parents && !store.stored(&id)? {
+                continue;
+            }
+            if self.current.contains(&id) {
+                keep.insert(id);
+            } else {
+                pending.extend_from_slice(history.get(pos)?.parents);
+            }
+        }
+        self.current = keep;
+        Ok(())
+    }
     pub(super) fn connected(&self, store: &ObjectStore<H>, tip: Id<H>, haves: &[Id<H>]) -> Result<bool> {
         reachable(store, tip, &self.original, haves, Some(&self.current))
     }
