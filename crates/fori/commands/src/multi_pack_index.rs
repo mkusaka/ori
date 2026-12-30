@@ -370,7 +370,7 @@ fn layer_bitmap<H: HashKind>(
     rows: &[usize],
     cache: bool,
 ) -> Result<Option<Vec<u8>>> {
-    let Some(maps) = maps else { return Ok(None) };
+    let Some(mut maps) = maps else { return Ok(None) };
     let path = dir.join(format!("multi-pack-index-{sum}.bitmap"));
     use fori_odb::BitmapEncoding::{Full, Layer, SingleBaseLayer};
     let bytes = maps.encode_layer(sum, rows, Layer, cache)?;
@@ -378,9 +378,27 @@ fn layer_bitmap<H: HashKind>(
     if matches_layer_file(&path, stamp, &bytes)? {
         return Ok(Some(bytes));
     }
+    // Derive the lookup size from our own encoding, not the peer header.
+    let hashes = bytes.get(7).is_some_and(|flags| flags & 4 != 0);
+    drop(bytes);
+    if let Some(count) = maps.lookup_rows() {
+        let tail = H::LEN + if hashes { rows.len() * 4 } else { 0 };
+        let offsets = lookup_offsets(&path, stamp, count, tail)?;
+        if maps.reorder_ties(&offsets)? {
+            let reordered = maps.encode_layer(sum, rows, Layer, cache)?;
+            if matches_layer_file(&path, stamp, &reordered)? {
+                return Ok(Some(reordered));
+            }
+        }
+    }
     // Only regenerate earlier layouts from the verified graph. Never use
     // the peer's claimed XOR bases or membership as evidence of closure.
-    drop(bytes);
+    if maps.use_legacy_order() {
+        let prior = maps.encode_layer(sum, rows, Layer, cache)?;
+        if matches_layer_file(&path, stamp, &prior)? {
+            return Ok(Some(prior));
+        }
+    }
     let single = maps.encode_layer(sum, rows, SingleBaseLayer, cache)?;
     if matches_layer_file(&path, stamp, &single)? {
         return Ok(Some(single));
@@ -465,15 +483,40 @@ fn verify_layer_file(path: &Path, stamp: Stamp, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn matches_layer_file(path: &Path, stamp: Stamp, data: &[u8]) -> Result<bool> {
+fn lookup_offsets(path: &Path, stamp: Stamp, count: usize, tail: usize) -> Result<HashMap<u32, u64>> {
+    use std::io::{Seek, SeekFrom};
+    let mut offsets = HashMap::new();
+    let Some(start) = stamp.len.checked_sub((tail + count * 16) as u64) else { return Ok(offsets) };
+    let mut file = open_layer_file(path, stamp)?;
+    let io = |e| Error::io("read MIDX bitmap lookup", path, e);
+    file.seek(SeekFrom::Start(start)).map_err(io)?;
+    let mut reader = io::BufReader::new(file);
+    for _ in 0..count {
+        let mut row = [0; 4];
+        let mut offset = [0; 8];
+        reader.read_exact(&mut row).map_err(io)?;
+        reader.read_exact(&mut offset).map_err(io)?;
+        reader.read_exact(&mut [0; 4]).map_err(io)?;
+        offsets.insert(u32::from_be_bytes(row), u64::from_be_bytes(offset));
+    }
+    Ok(offsets)
+}
+
+fn open_layer_file(path: &Path, stamp: Stamp) -> Result<fs::File> {
     use rustix::fs::{Mode, OFlags, open};
     let io = |e| Error::io("read MIDX layer", path, e);
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let mut file = fs::File::from(open(path, flags, Mode::empty()).map_err(|e| io(e.into()))?);
-    let mut buf = [0; 32768];
+    let file = fs::File::from(open(path, flags, Mode::empty()).map_err(|e| io(e.into()))?);
     if Stamp::from_metadata(&file.metadata().map_err(io)?) != stamp {
         return Err(Error::invalid("MIDX layer changed"));
     }
+    Ok(file)
+}
+
+fn matches_layer_file(path: &Path, stamp: Stamp, data: &[u8]) -> Result<bool> {
+    let io = |e| Error::io("read MIDX layer", path, e);
+    let mut file = open_layer_file(path, stamp)?;
+    let mut buf = [0; 32768];
     if stamp.len != data.len() as u64 {
         return Ok(false);
     }

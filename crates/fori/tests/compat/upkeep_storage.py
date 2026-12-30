@@ -3173,6 +3173,66 @@ def check_incremental_midx(repo, tool):
     assert not status and body == repo.setup('cat-file', 'commit', tip) and b'warning:' in err, err
 
 
+def check_layer_dates(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    base = git('rev-parse', 'HEAD').strip().decode()
+    write = ['multi-pack-index', 'write', '--incremental', '--bitmap']
+    if case != 'layer-dates-first':
+        git('repack', '-adn')
+        git(*write)
+    # Three independent chains. Cross the first two sampling windows without
+    # relying on filesystem times or spawning a process for each commit.
+    count = 108 if case in ('layer-dates-window', 'layer-dates-permutation') else 6
+    data = bytearray()
+    for i in range(count):
+        date = 1700000090 if case == 'layer-dates-skew' and i == 3 else 1700000100
+        if case == 'layer-dates-window':
+            # The first two-row sample window has a tie but emits only one row.
+            date += i if i != 6 else 5
+        elif case == 'layer-dates-permutation':
+            # The platform sort may permute tied samples in an existing layer.
+            date += max(0, i - 8)
+        parent = base if i < 3 else f':{i-2}'
+        data.extend((f'commit refs/heads/side{i%3}\nmark :{i+1}\ncommitter A <a@b> {date} +0000\n'
+                     f'data 3\n{i:03}\nfrom {parent}\n\n').encode())
+    git('fast-import', '--quiet', data=data)
+    if case == 'layer-dates-merge':
+        tip = git('commit-tree', 'HEAD^{tree}', '-p', 'side2', '-p', 'side0', '-m', 'merge')
+        git('update-ref', 'refs/heads/merged', tip.strip().decode())
+    git('repack', '-dn')
+    git('config', 'pack.writeBitmapLookupTable', 'true')
+    if case == 'layer-dates-snapshot':
+        repo.write('snapshot', git('rev-parse', 'side2', 'side0', 'side1'))
+        write.append('--refs-snapshot=snapshot')
+    if case == 'layer-dates-outside':
+        git('checkout', '-q', 'side1')
+        git('commit', '--allow-empty', '-qm', 'outside')
+    directory = repo.root / '.git/objects/pack/multi-pack-index.d'
+    chain = directory / 'multi-pack-index-chain'
+    before = chain.read_bytes() if chain.exists() else b''
+    detached = [*write, '--no-write-chain-file']
+    name = git(*detached)
+    bitmap = directory / f'multi-pack-index-{name.strip().decode()}.bitmap'
+    raw = bitmap.read_bytes()
+    expected = 103 if count == 108 else 6 + (case in ('layer-dates-first', 'layer-dates-merge'))
+    assert int.from_bytes(raw[8:12], 'big') == expected
+    if case in ('layer-dates-first', 'layer-dates-window'):
+        bitmap.unlink()
+    status, out, err = repo.call(tool, detached)
+    assert not status and out == name and bitmap.read_bytes() == raw, (status, out, err)
+    assert (chain.read_bytes() if chain.exists() else b'') == before
+    candidate(repo, tool, *write)
+    assert chain.read_bytes() == before + name and bitmap.read_bytes() == raw
+    git('multi-pack-index', 'verify')
+    for tip in ('side0', 'side2'):
+        git('rev-list', '--test-bitmap', tip)
+    args = ['rev-list', '--objects', '--count', '--all']
+    status, out, err = repo.call(tool, [*args, '--use-bitmap-index'])
+    assert not status and out == git(*args), (status, out, err)
+    git('fsck', '--strict', '--full')
+
+
 def check_layer_xor(repo, tool, case):
     git = repo.setup
     seed(repo)
@@ -5076,6 +5136,14 @@ def main():
                   'live-outside',
                   'live-detached',
                   'live-tag',
+                  'layer-dates-first',
+                  'layer-dates-append',
+                  'layer-dates-snapshot',
+                  'layer-dates-skew',
+                  'layer-dates-merge',
+                  'layer-dates-outside',
+                  'layer-dates-window',
+                  'layer-dates-permutation',
                   'layer-xor-append',
                   'layer-xor-fresh',
                   'layer-xor-limit',
@@ -5461,6 +5529,8 @@ def main():
                 check_named_bitmap(repo, args.fori.resolve())
             elif case in ('live-flat', 'live-first', 'live-append', 'live-outside', 'live-detached', 'live-tag'):
                 check_live_bitmap(repo, args.fori.resolve(), case)
+            elif case.startswith('layer-dates-'):
+                check_layer_dates(repo, args.fori.resolve(), case)
             elif case in ('layer-xor-append', 'layer-xor-fresh', 'layer-xor-limit', 'layer-xor-outside'):
                 check_layer_xor(repo, args.fori.resolve(), case)
             elif case in ('detached-bitmap-fresh', 'detached-bitmap-adopt', 'detached-bitmap-lookup',
