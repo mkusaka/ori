@@ -3501,6 +3501,85 @@ def clone_implicit_suffix(r):
     yield step('-C', '../copy', 'remote', 'get-url', 'origin')
 
 
+def clone_selection(r, *flags, version='2', extra=False, local=False, ssh=False, detached=False):
+    clone_source(r)
+    r.setup('branch', 'topic')
+    r.setup('tag', '-am', 'base', 'base')
+    r.setup('update-ref', 'refs/snap/base', 'HEAD')
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    r.setup('tag', '-am', 'tip', 'tip')
+    r.setup('tag', 'light')
+    if detached:
+        r.setup('checkout', '-q', '--detach')
+        r.setup('commit', '--allow-empty', '-qm', 'detached')
+    mirror = '--mirror' in flags
+    bare = mirror or '--bare' in flags
+    single = '--single-branch' in flags or '--depth=1' in flags
+    branch = next((flag.split('=', 1)[1] for flag in flags if flag.startswith('--branch=')), None)
+    source = '.' if local else r.root.as_uri()
+    if ssh:
+        ssh_script(r)
+        source = 'fixture:' + str(r.root)
+    duplicate = mirror and branch and (not single or branch == 'base')
+    dest = '../selected/.git' if bare and branch != 'missing' and not duplicate else '../selected'
+    mapping = '+refs/heads/*:refs/other/*'
+    config = ['-c', 'remote.origin.fetch=' + mapping] if extra else []
+    packets = yield from fetch_packets(r, '-c', 'protocol.version=' + version, 'clone', '-q',
+                                       *flags, *config, source, dest)
+    if branch == 'missing' or duplicate:
+        assert not (r.base/'selected').exists()
+        if branch == 'missing':
+            assert b'> want ' not in packets
+        return
+
+    def get(*args):
+        return r.setup('-C', dest, *args).strip()
+    assert get('rev-parse', 'HEAD') == r.setup('rev-parse', (branch or 'HEAD') + '^{commit}').strip()
+    names = get('for-each-ref', '--format=%(refname)').splitlines()
+    if branch == 'main' and single and not bare:
+        assert (b'refs/remotes/origin/HEAD' in names) == (version != '2'), names
+    if mirror:
+        assert get('config', 'remote.origin.mirror') == b'true'
+        assert get('config', 'remote.origin.fetch') == b'+refs/*:refs/*'
+        if single:
+            assert names == ([] if detached else [b'refs/heads/' + (branch or 'main').encode()]), names
+        else:
+            assert names == r.setup('for-each-ref', '--format=%(refname)').splitlines()
+    if extra:
+        if not detached and not branch:
+            assert get('symbolic-ref', 'refs/remotes/origin/HEAD') == b'refs/other/main'
+        other = [name for name in names if name.startswith(b'refs/other/')]
+        assert other == ([] if detached else [b'refs/other/' + (branch or 'main').encode()]), other
+        assert mapping.encode() in get('config', '--get-all', 'remote.origin.fetch').splitlines()
+    if '--no-tags' in flags or mirror:
+        assert get('config', 'remote.origin.tagOpt') == b'--no-tags'
+    tags = [name for name in names if name.startswith(b'refs/tags/')]
+    if not mirror:
+        if not single:
+            assert tags == [b'refs/tags/base', b'refs/tags/light', b'refs/tags/tip']
+        elif branch == 'base':
+            assert tags == [b'refs/tags/base']
+        elif '--no-tags' in flags:
+            assert not tags
+        elif branch == 'topic' and not local:
+            assert tags == [b'refs/tags/base']
+    if not local:
+        requests = [line.split(b'> ', 1)[1] for line in packets.splitlines() if b'> ' in line]
+        if version == '2':
+            prefixes = [line[11:] for line in requests if line.startswith(b'ref-prefix ')]
+            assert (b'HEAD' in prefixes) == (not single or not branch), prefixes
+            assert prefixes.count(b'refs/heads/') == int(not mirror) + int(extra), prefixes
+            assert (b'refs/' in prefixes) == mirror
+            assert (b'include-tag' in requests) == single
+        elif single:
+            assert any(line.startswith(b'want ') and b' include-tag' in line for line in requests)
+        if single and branch != 'base':
+            objects = get('cat-file', '--batch-all-objects', '--batch-check=%(objecttype)').splitlines()
+            assert objects.count(b'tag') == (1 if branch == 'topic' or '--depth=1' in flags else 2), objects
+    get('fsck', '--full', '--strict')
+
+
 def clone_detached_source(r):
     seed(r)
     r.setup('branch', 'aaa')
@@ -7800,6 +7879,32 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'clone.source-suffix': lambda r: clone_source_name(r, 'suffix'),
          'clone.source-spaces': lambda r: clone_source_name(r, 'spaces'),
          'clone.source-worktree': lambda r: clone_source_name(r, 'worktree'),
+         'clone.select-mirror': lambda r: clone_selection(r, '--mirror'),
+         'clone.select-mirror-one': lambda r: clone_selection(r, '--mirror', '--single-branch'),
+         'clone.select-mirror-shallow': lambda r: clone_selection(r, '--mirror', '--depth=1'),
+         'clone.select-mirror-topic': lambda r: clone_selection(r, '--mirror', '--single-branch', '--branch=topic'),
+         'clone.select-mirror-local': lambda r: clone_selection(r, '--mirror', '--single-branch', local=True),
+         'clone.select-mirror-detached': lambda r: clone_selection(r, '--mirror', '--single-branch', detached=True),
+         'clone.select-mirror-missing': lambda r: clone_selection(r, '--mirror', '--single-branch', '--branch=missing'),
+         'clone.select-extra': lambda r: clone_selection(r, '--single-branch', extra=True),
+         'clone.select-extra-topic': lambda r: clone_selection(r, '--single-branch', '--branch=topic', extra=True),
+         'clone.select-extra-local': lambda r: clone_selection(r, '--single-branch', '--branch=topic', extra=True, local=True),
+         'clone.select-extra-detached': lambda r: clone_selection(r, '--single-branch', extra=True, detached=True),
+         'clone.select-extra-missing': lambda r: clone_selection(r, '--single-branch', '--branch=missing', extra=True),
+         'clone.select-tag': lambda r: clone_selection(r, '--single-branch', '--branch=base', '--no-tags'),
+         'clone.select-bare': lambda r: clone_selection(r, '--bare', '--single-branch', '--branch=base'),
+         'clone.select-branch-tags': lambda r: clone_selection(r, '--branch=topic', '--no-tags'),
+         'clone.select-tag-tags': lambda r: clone_selection(r, '--branch=base', '--no-tags'),
+         'clone.select-no-tags': lambda r: clone_selection(r, '--single-branch', '--no-tags'),
+         'clone.select-ssh': lambda r: clone_selection(r, '--single-branch', '--branch=topic', ssh=True),
+         'clone.select-legacy': lambda r: clone_selection(r, '--single-branch', '--branch=topic', version='0'),
+         'clone.select-main': lambda r: clone_selection(r, '--single-branch', '--branch=main'),
+         'clone.select-main-local': lambda r: clone_selection(r, '--single-branch', '--branch=main', local=True),
+         'clone.select-main-v0': lambda r: clone_selection(r, '--single-branch', '--branch=main', version='0'),
+         'clone.select-main-v1-local': lambda r: clone_selection(r, '--single-branch', '--branch=main', version='1', local=True),
+         'clone.select-duplicate': lambda r: clone_selection(r, '--mirror', '--branch=topic'),
+         'clone.select-duplicate-tag': lambda r: clone_selection(r, '--mirror', '--single-branch', '--branch=base'),
+         'clone.select-v1': lambda r: clone_selection(r, '--single-branch', '--no-tags', version='1'),
          'clone.inferred': clone_detached_source, 'clone.shared': clone_shared, 'clone.attributes': clone_attributes, 'clone.blob-limit': blob_limit,
          'fetch.filter-promisor': filter_promisor,
          'fetch.lazy-default': lazy_default,

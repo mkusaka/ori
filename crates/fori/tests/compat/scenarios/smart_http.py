@@ -466,6 +466,21 @@ def filtered_peer(r):
     r.requests = []
 
 
+def optional_tag(r):
+    filtered_peer(r)
+    r.setup('tag', '-am', 'optional', 'annotated')
+    r.setup('tag', 'light')
+    r.setup('push', '-q', '../peer/.git', '--tags')
+    # The server can omit an optional annotated tag despite include-tag.
+    r.thin = r.setup('pack-objects', '--stdout', '--revs', data=b'HEAD\n')
+    with backend(r) as url:
+        yield step('-c', 'protocol.version=2', 'clone', '-q', '--single-branch', url, '../copy')
+        wants = [req for req in r.requests if b'want ' in req]
+        assert r.thin is None and len(wants) == 1 and b'include-tag' in wants[0]
+        assert r.setup('-C', '../copy', 'tag', '--list') == b'light\n'
+        r.setup('-C', '../copy', 'fsck', '--strict')
+
+
 def checkout_tree(r):
     filtered_peer(r)
     tip = r.setup('rev-parse', 'HEAD')
@@ -664,6 +679,7 @@ cases = {'http.smart': smart, 'http.login': login, 'http.cookies': cookies, 'htt
          'http.archive-zip': lambda r: archive(r, 'zip'),
          'http.archive-redirect': lambda r: archive(r, 'redirect'),
          'http.archive-error': lambda r: archive(r, 'error'),
+         'http.optional-tag': optional_tag,
          'http.checkout-tree': checkout_tree,
          'http.tagged-blob': tagged_blob,
          'http.tagged-bare': lambda r: tagged_blob(r, '--bare'),

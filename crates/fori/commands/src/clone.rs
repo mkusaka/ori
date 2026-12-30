@@ -503,9 +503,6 @@ fn prepare<'a>(
     {
         return Err(Error::unsupported("combined sparse clone options or external index/worktree"));
     }
-    if opts.mirror && opts.single {
-        return Err(Error::unsupported("single branch mirror"));
-    }
     if dest.is_symlink()
         || dest.exists()
             && (!dest.is_dir() || fs::read_dir(&dest).map_err(|e| Error::io("inspect", &dest, e))?.next().is_some())
@@ -840,6 +837,7 @@ enum Source {
 
 struct Selection<H: HashKind> {
     listing: Listing<H>,
+    single: Option<Listing<H>>,
     session: Option<transfer::source::Download<H>>,
     branch: Option<Vec<u8>>,
     revision: Option<Vec<u8>>,
@@ -860,8 +858,14 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
                 let raw = Id::<H>::from_hex(spec.source).is_some();
                 transfer::server::fetch_prefixes::<H>(&mut peer, &[spec], &[], &[], false, raw)
                     .map_err(transfer::transport_error)?;
-            } else if !opts.mirror && remote.field(config, b".fetch")?.is_empty() {
-                transfer::server::clone_prefixes(&mut peer, opts.branch, !opts.no_tags)
+            } else {
+                let configured =
+                    remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
+                if !configured.is_empty() {
+                    transfer::server::fetch_prefixes::<H>(&mut peer, &configured, &[], &[], false, false)
+                        .map_err(transfer::transport_error)?;
+                }
+                transfer::server::clone_prefixes(&mut peer, opts.branch, !opts.no_tags, opts.mirror, opts.single)
                     .map_err(transfer::transport_error)?;
             }
             let (listing, session) = Listing::<H>::read(*peer)?;
@@ -921,6 +925,7 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
         listing.head = None;
         return Ok(Selection {
             listing,
+            single: None,
             session,
             branch: None,
             revision,
@@ -974,7 +979,18 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
         let suffix = if opts.single { short } else { Some(b"*".as_slice()) };
         suffix.map(|name| [b"+refs/heads/".as_slice(), name, b":", &prefix, name].concat())
     };
-    Ok(Selection { listing, session, branch, revision: None, head, prefix, mapping })
+    // Local copying bypasses ls-refs. A v2 explicit single branch would
+    // not advertise HEAD, unlike v0/v1 even when selecting the same branch.
+    if session.is_none()
+        && opts.single
+        && opts.branch.is_some()
+        && matches!(transfer::version(config)?, fori_net::process::Version::V2)
+    {
+        listing.head = None;
+    }
+    // The initial selection can be narrower than the persistent mirror refspec.
+    let single = opts.single.then(|| listing.only(branch.as_deref().or(tag.as_deref())));
+    Ok(Selection { listing, single, session, branch, revision: None, head, prefix, mapping })
 }
 
 // Release the download and publication frames before entering checkout.
@@ -1033,7 +1049,8 @@ fn download<'a, H: HashKind>(
     peer: Source,
     out: &'a mut dyn Write,
 ) -> Result<Option<Box<Checkout<'a, H>>>> {
-    let Selection { listing, mut session, branch, revision, head, prefix, mapping } = select::<H>(&request, peer)?;
+    let Selection { listing, single, mut session, branch, revision, head, prefix, mapping } =
+        select::<H>(&request, peer)?;
     let Request { cwd, config, dest, local, opts, remote, original, overrides, mut seed } = request;
     if opts.bundle_uri.is_none()
         && opts.depth.is_none()
@@ -1059,18 +1076,25 @@ fn download<'a, H: HashKind>(
     let bare = opts.init.bare;
     let empty = listing.advertised().next().is_none();
     let short = branch.as_deref().and_then(|n| n.strip_prefix(b"refs/heads/"));
-    let tags = if opts.no_tags || opts.single { Tags::None } else { Tags::All };
-    let mut selections = Vec::new();
-    if let Some(spec) = &mapping {
-        selections.push(Spec::fetch(spec)?);
+    let selected = single.as_ref().unwrap_or(&listing);
+    let tags = if !opts.single && (!opts.no_tags || opts.branch.is_some()) { Tags::All } else { Tags::None };
+    if opts.mirror
+        && opts.branch.is_some()
+        && let Some((name, _)) = selected.advertised().find(|(name, _)| name.starts_with(b"refs/tags/"))
+    {
+        return Err(Error::invalid(format!(
+            "multiple updates for ref '{}' not allowed",
+            String::from_utf8_lossy(name)
+        )));
     }
-    for spec in remote.field(config, b".fetch")? {
+    let mut selections = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
+    if let Some(spec) = &mapping {
         selections.push(Spec::fetch(spec)?);
     }
     let plan = if empty || selections.is_empty() {
         Plan::default()
     } else {
-        Plan::select(&listing, &remote, &[], &selections, tags, None)?
+        Plan::select(selected, &remote, &[], &selections, tags, None)?
     };
     let origin = init::Origin {
         name: remote.name,
@@ -1082,7 +1106,11 @@ fn download<'a, H: HashKind>(
     };
     let sticky = !opts.active.is_empty() && config.boolean("submodule.stickyrecursiveclone", false)?;
     let init = init::Options { hash: Some(H::FORMAT), branch: short, origin: Some(origin), ..opts.init };
-    let tips: Vec<_> = head.into_iter().chain(plan.rows.iter().map(|row| row.id)).collect();
+    // An explicit checkout branch need not be the server's HEAD. Fetch HEAD
+    // first when requested, then the mapped tips in advertisement order.
+    let wants_head = revision.is_none() && (!opts.single || opts.branch.is_none());
+    let remote_head = listing.advertised().find_map(|(name, id)| (wants_head && name == b"HEAD").then_some(id));
+    let tips: Vec<_> = remote_head.into_iter().chain(plan.rows.iter().map(|row| row.id)).chain(head).collect();
     // A pre-existing bare directory cannot be removed by the clone cleanup guard.
     if bare
         && dest.exists()
@@ -1090,7 +1118,7 @@ fn download<'a, H: HashKind>(
     {
         connectivity::check(&fori_odb::ObjectStore::<H>::open(src, &Default::default())?, &tips)?;
     }
-    let (git, _, pending) = init.create(cwd, &dest, config)?;
+    let (git, _, mut pending) = init.create(cwd, &dest, config)?;
     if !opts.settings.is_empty()
         && let Some(origin) = &init.origin
     {
@@ -1211,7 +1239,7 @@ fn download<'a, H: HashKind>(
         let mut names: std::collections::HashSet<_> = plan.rows.iter().map(|row| row.source).collect();
         if let (Some(name), Some(id)) = (&revision, head) {
             receive::report_want(&store, name, &id)?;
-        } else if !opts.single || opts.branch.is_none() {
+        } else if wants_head {
             names.insert(b"HEAD");
         }
         for (name, id) in listing.advertised() {
@@ -1250,11 +1278,9 @@ fn download<'a, H: HashKind>(
         if let (Some(name), Some(id)) = (&revision, head) {
             record(name, id);
         } else {
+            let mapped: HashSet<_> = plan.rows.iter().map(|row| row.source).collect();
             for (name, id) in listing.advertised() {
-                if selections.iter().any(|spec| spec.matches(name))
-                    || name == b"HEAD" && (!opts.single || opts.branch.is_none())
-                    || tags == Tags::All && name.starts_with(b"refs/tags/")
-                {
+                if mapped.contains(name) || name == b"HEAD" && wants_head {
                     record(name, id);
                 }
             }
@@ -1279,7 +1305,6 @@ fn download<'a, H: HashKind>(
     } else {
         let mut session = session.ok_or_else(|| Error::invalid("missing clone service"))?;
         if opts.single
-            && !opts.no_tags
             && let transfer::source::Download::Wire(wire) = &mut session
         {
             wire.request_tags();
@@ -1315,29 +1340,43 @@ fn download<'a, H: HashKind>(
     if opts.filter.is_some() {
         options.promisor(Vec::new());
     }
-    let extra = if opts.single && !opts.no_tags { plan.backfill(&listing, &[], &store)? } else { Plan::default() };
     let reconnect = |depth| {
         let peer = transfer::open_at_depth(config, cwd, &remote.url, opts.upload, opts.family, depth)?;
         let peer = transfer::server::Options::select(config, remote.name, &opts.server)?.apply(peer)?;
         peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)
     };
-    let extra_pack = if !extra.rows.is_empty() && local.is_none() {
-        receive::fetch(&options, reconnect(None)?, None, &*refs, &store, extra.rows.iter().map(|r| r.id))?
-    } else {
-        None
-    };
     let mut edits = Vec::new();
-    for selections in [&plan, &extra] {
-        for row in &selections.rows {
-            let dst =
-                row.destination(&selections.destinations).ok_or_else(|| Error::invalid("missing clone destination"))?;
-            edits.push(Edit {
-                name: RefName::qualified(dst)?,
-                change: Change::Set(row.id),
-                expected: Expected::Missing,
-                follow: Follow::NoDeref,
-                message: b"",
-            });
+    for row in &plan.rows {
+        let dst = row.destination(&plan.destinations).ok_or_else(|| Error::invalid("missing clone destination"))?;
+        edits.push(Edit {
+            name: RefName::qualified(dst)?,
+            change: Change::Set(row.id),
+            expected: Expected::Missing,
+            follow: Follow::NoDeref,
+            message: b"",
+        });
+    }
+    // builtin/clone.c:write_followtags checks the tag object itself, not
+    // its peeled target. Unlike fetch it never reconnects to backfill tags.
+    if opts.single && !opts.no_tags {
+        let mapped: HashSet<_> = edits.iter().map(|edit| edit.name.as_bytes()).collect();
+        let tags: Vec<_> = listing
+            .advertised()
+            .filter(|(name, _)| name.starts_with(b"refs/tags/") && !mapped.contains(name))
+            .collect();
+        let ids: Vec<_> = tags.iter().map(|&(_, id)| id).collect();
+        let mut present = Vec::new();
+        store.probe(&ids, &mut present)?;
+        for ((name, id), found) in tags.into_iter().zip(present) {
+            if found {
+                edits.push(Edit {
+                    name: RefName::qualified(name)?,
+                    change: Change::Set(id),
+                    expected: Expected::Missing,
+                    follow: Follow::NoDeref,
+                    message: b"",
+                });
+            }
         }
     }
     let checkout = if let Some(tip) = head {
@@ -1351,6 +1390,10 @@ fn download<'a, H: HashKind>(
             if tip != id {
                 eprintln!("warning: {name} {tip} is not a commit!");
             }
+        } else if tip != id
+            && let Some(tag) = opts.branch
+        {
+            eprintln!("warning: refs/tags/{} {tip} is not a commit!", String::from_utf8_lossy(tag));
         }
         if kind != ObjectKind::Commit {
             return Err(Error::invalid("clone HEAD is not a commit"));
@@ -1388,9 +1431,10 @@ fn download<'a, H: HashKind>(
         // Authorize only the missing link from a stored tag, never a peer's peeled hint.
         let mut data = Vec::new();
         let mut targets = Vec::new();
-        for row in plan.rows.iter().chain(&extra.rows).filter(|row| row.source.starts_with(b"refs/tags/")) {
+        for edit in edits.iter().filter(|edit| edit.name.as_bytes().starts_with(b"refs/tags/")) {
+            let Change::Set(id) = edit.change else { continue };
             data.clear();
-            if let Err(error) = fori_history::peel_for_cache(&store, row.id, &mut data) {
+            if let Err(error) = fori_history::peel_for_cache(&store, id, &mut data) {
                 if !matches!(error.reason(), fori_core::Reason::Missing(_)) || data.is_empty() {
                     return Err(error);
                 }
@@ -1446,7 +1490,7 @@ fn download<'a, H: HashKind>(
             fill(blobs)?;
         }
     }
-    let publish = || -> Result<()> {
+    let mut publish = || -> Result<()> {
         let (initial, followed) =
             edits.split_at_checked(plan.rows.len()).ok_or_else(|| Error::invalid("incomplete clone mapping"))?;
         // Reftable records the bundle transaction before the advertised
@@ -1455,9 +1499,9 @@ fn download<'a, H: HashKind>(
         if seed_first {
             bundles::publish(&ctx, &*refs, &seeds, Default::default())?;
         }
-        // A revision has a remote tip but no destination. Git still writes the
+        // A detached tip can have no destination. Git still writes the
         // files backend's packed-refs header before publishing detached HEAD.
-        if !initial.is_empty() || (revision.is_some() && !seed_first) {
+        if !initial.is_empty() || (head.is_some() && !seed_first) {
             refs::initialize_refs(&ctx, &*refs, initial, &store)?;
         }
         if !seed_first {
@@ -1465,17 +1509,24 @@ fn download<'a, H: HashKind>(
         }
         let message = [b"clone: from ".as_slice(), transfer::anonymize(recorded_url).as_ref()].concat();
         for edit in followed {
-            refs::publish(
-                &ctx,
-                &*refs,
-                &[Edit { message: &message, expected: Expected::Any, follow: Follow::Dereference, ..*edit }],
-                false,
-            )?;
+            if let Err(error) = refs::publish(&ctx, &*refs, &[Edit { message: &message, ..*edit }], false) {
+                // A peer can create this tag after the initial transaction.
+                // Do not delete its ref with the failed clone's directory.
+                if !matches!(refs.read(edit.name), Ok(None)) {
+                    for directory in pending.drain(..) {
+                        directory.keep();
+                    }
+                }
+                return Err(error);
+            }
         }
-        if !bare && let Some(target) = listing.head.as_deref().and_then(|n| n.strip_prefix(b"refs/heads/")) {
+        if !bare
+            && let Some(source) = listing.head.as_deref()
+            && let Some(target) =
+                plan.rows.iter().find(|row| row.source == source).and_then(|row| row.destination(&plan.destinations))
+        {
             let name = [prefix.as_slice(), b"HEAD"].concat();
-            let target = [prefix.as_slice(), target].concat();
-            let target = RefName::qualified(&target)?;
+            let target = RefName::qualified(target)?;
             if refs.read(target)?.is_some() {
                 let edit = Edit {
                     name: RefName::qualified(&name)?,
@@ -1529,7 +1580,7 @@ fn download<'a, H: HashKind>(
     publish()?;
     // Git builtin/clone.c releases transport keeps after refs protect the
     // pack but before post-index-change and post-checkout can observe it.
-    drop((installed, extra_pack, checkout_packs, options));
+    drop((installed, checkout_packs, options));
     // Git's dissociating repack also updates the public ref and pack listings.
     if opts.borrowed && ctx.repo.config.boolean("repack.updateserverinfo", true)? {
         crate::update_server_info::run(&mut ctx, &[])?;

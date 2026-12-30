@@ -61,17 +61,26 @@ pub(crate) fn fetch_prefixes<H: HashKind>(
     Ok(())
 }
 
-pub(crate) fn clone_prefixes(peer: &mut Peer, branch: Option<&[u8]>, tags: bool) -> std::io::Result<()> {
+pub(crate) fn clone_prefixes(
+    peer: &mut Peer,
+    branch: Option<&[u8]>,
+    tags: bool,
+    mirror: bool,
+    single: bool,
+) -> std::io::Result<()> {
     let Peer::Wire(wire) = peer else { return Ok(()) };
     if !wire.is_v2() {
         return Ok(());
     }
-    wire.ref_prefix(b"refs/heads/")?;
+    wire.ref_prefix(if mirror { b"refs/" } else { b"refs/heads/" })?;
     if tags || branch.is_some() {
         wire.ref_prefix(b"refs/tags/")?;
     }
     if let Some(name) = branch {
         expand(wire, name)?;
+        if single {
+            return Ok(());
+        }
     }
     wire.ref_prefix(b"HEAD")
 }
