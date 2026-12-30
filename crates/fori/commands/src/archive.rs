@@ -102,7 +102,7 @@ fn extra_metadata(ctx: &Context<'_>, file: &[u8]) -> Result<std::fs::Metadata> {
 
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if remote::requested(args) {
-        return remote::run(&ctx.config, &ctx.cwd, &ctx.cwd, ctx.out, args);
+        return remote::run(&ctx.config, None, &ctx.cwd, ctx.out, args);
     }
     if matches!(args,[s] if s=="--list"||s=="-l") {
         formats::Formats::read(&ctx.config)?.list(ctx.out)
@@ -112,8 +112,7 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if remote::requested(args) {
-        let root = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.cwd);
-        return remote::run(&ctx.repo.config, root, &ctx.cwd, ctx.out, args);
+        return remote::run(&ctx.repo.config, Some(&ctx.repo), &ctx.cwd, ctx.out, args);
     }
     let formats = formats::Formats::read(&ctx.repo.config)?;
     let mut opts = Options {

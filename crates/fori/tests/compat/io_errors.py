@@ -1687,12 +1687,18 @@ def effects(opts, trial):
                     raise RuntimeError('missing initial or advanced sequencer todo')
                 required = {
                     'archive': ('close', 'out/head.tar'),
-                    'archive-remote': ('close', 'out/head.tar'),
+                    'archive-remote': ('close', 'out/head.tar') if opts.fori == opts.upstream else ('link', 'out/head.tar'),
                     'gc-full': ('fsync', '.git/objects/info/commit-graph.lock'),
                     'write-tree': ('write', '.git/index.lock'),
                 }.get(writer)
                 if required and not any((op, path) == required for op, _, path in candidate):
                     raise RuntimeError(('missing mandatory publication site', required))
+                staged_archive = writer == 'archive-remote' and opts.fori != opts.upstream
+                if staged_archive:
+                    output = [(op, path) for op, _, path in candidate if path in ('out/tmp', 'out/head.tar')]
+                    if (output[-2:] != [('close', 'out/tmp'), ('link', 'out/head.tar')]
+                            or ('write', 'out/tmp') not in output or ('write', 'out/head.tar') in output):
+                        raise RuntimeError(('missing staged remote archive write, close or exclusive link', output))
                 if writer == 'rerere-record' and opts.fori != opts.upstream:
                     operations = {op for op, _, path in candidate if rerere_record_site(writer, op, path)}
                     if operations != {'write', 'close', 'rename'}:
@@ -1761,8 +1767,9 @@ def effects(opts, trial):
                         am_index = writer == 'am-apply' and path in ('.git/index', '.git/index.lock')
                         compacting = (op, nth, path) in final
                         filter_phase = filters.get((op, nth, path))
-                        compare_image = (op == 'write' or staged_mail or retirement or reset_table or checkout_table or publication
-                                         or resets or filter_phase or compacting or tool_output or record or absorb or guard
+                        compare_image = (op == 'write' or staged_mail or staged_archive or retirement or reset_table
+                                         or checkout_table or publication or resets or filter_phase or compacting
+                                         or tool_output or record or absorb or guard
                                          or (opts.fori != opts.upstream and module_retirement.selected(writer, op, path))
                                          or writer == 'diagnose' or am_index or (writer == 'push' and op == 'close'))
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
@@ -1772,6 +1779,8 @@ def effects(opts, trial):
                                                   reset_phase=resets.get((op, nth, path)))
                         if resets and (not code or retry_error):
                             raise RuntimeError(('ignored hard reset failure or failed recovery', code, retry_error))
+                        if staged_archive and (not code or retry_error):
+                            raise RuntimeError(('ignored remote archive error or failed retry', code, retry_error))
                         if staged_mail and retry_error:
                             raise RuntimeError(('staged mail retry failed', retry_error))
                         if (writer == 'merge-driver' and opts.fori != opts.upstream and op == 'rename'
