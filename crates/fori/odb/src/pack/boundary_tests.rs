@@ -28,9 +28,16 @@ fn only_checked_pack_frames_seed_the_first_window() -> Test {
         hash.update(&raw);
         raw.extend_from_slice(hash.finish().as_bytes());
         let index = Index::<H>::parse("test.pack".into(), raw)?;
-        for (pos, end, retained) in
-            [(12, 13, 1), (12, 4108, 4096), (12, 5000, 4096), (903, 5000, 0), (904, 5000, 4096), (4999, 5000, 1)]
-        {
+        for (pos, end, retained) in [
+            (12, 13, 1),
+            (12, 4108, 4096),
+            (12, 4109, 4096),
+            (12, 5000, 4096),
+            (12, 65548, 4096),
+            (903, 5000, 0),
+            (904, 5000, 4096),
+            (4999, 5000, 1),
+        ] {
             let copy = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
             let file = copy.file();
             let mut bytes = b"PACK\0\0\0\x03\0\0\0\x01".to_vec();
@@ -55,8 +62,24 @@ fn only_checked_pack_frames_seed_the_first_window() -> Test {
             let expected = &bytes[pos as usize..end as usize];
             assert_eq!(cursor.current_span(), &expected[..retained]);
             let mut body = Vec::new();
+            let mut reads = decode_work::Refills::default();
+            cursor.refills = Some(&mut reads);
             cursor.read_to_end(&mut body)?;
             assert_eq!(body, expected);
+            if pos == 12 {
+                // The seeded page has already had the pack header removed.
+                // Appending must not shift its offsets or include the trailer.
+                let remaining = expected.len() - retained;
+                assert_eq!((reads.calls, reads.bytes), (u64::from(remaining != 0), remaining as u64));
+                let mut again = window.cursor(index.checksum(), Region { file, pos, end });
+                assert_eq!(again.current_span(), expected);
+                let mut crossing = [0; 2];
+                if remaining != 0 {
+                    again.consume(retained - 1);
+                    again.read_exact(&mut crossing)?;
+                    assert_eq!(crossing, expected[retained - 1..=retained]);
+                }
+            }
             assert!(window.opening(Region { file, pos: 12, end }).is_none());
             let other = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
             window.bind(&other.file().metadata()?.into());

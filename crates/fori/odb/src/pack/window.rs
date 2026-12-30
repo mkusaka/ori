@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod continuation;
 use super::Region;
 use fori_core::{HashKind, Id};
 use std::io::{self, BufRead, Read};
@@ -133,6 +135,39 @@ fn overlap(bytes: &mut Vec<u8>, old: u64, start: u64, pos: u64, len: usize) -> (
     (0, 0)
 }
 
+// Keep the allocation policy separate from the read limit: a reused scan
+// buffer can extend beyond both a random probe and the pinned payload end.
+fn refill(
+    region: Region<'_>,
+    bytes: &mut Vec<u8>,
+    capacity: usize,
+    retained: usize,
+    suffix: usize,
+) -> io::Result<usize> {
+    let available = usize::try_from(region.end - region.pos).unwrap_or(usize::MAX);
+    let limit = capacity.min(retained.saturating_add(available));
+    if suffix == 0 {
+        if bytes.capacity() < capacity {
+            bytes.reserve_exact(capacity - bytes.len());
+        }
+        if bytes.capacity() == limit {
+            bytes.truncate(retained);
+            rustix::io::pread(region.file, rustix::buffer::spare_capacity(bytes), region.pos)
+                .inspect_err(|_| bytes.clear())?;
+            return Ok(0);
+        }
+    }
+    bytes.resize(limit, 0);
+    let stop = limit - suffix;
+    let n = rustix::io::pread(region.file, &mut bytes[retained..stop], region.pos).inspect_err(|_| bytes.clear())?;
+    // Never splice a cached suffix across a short read.
+    if retained + n != stop {
+        bytes.truncate(retained + n);
+        return Ok(0);
+    }
+    Ok(suffix)
+}
+
 impl<H: HashKind> Cursor<'_, H> {
     // Limit hits to this cursor's region without changing either span.
     pub(super) fn current_span(&self) -> &[u8] {
@@ -212,7 +247,17 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         // A jump between disjoint promoted spans can alternate indefinitely.
         // Reuse the second slot unless it already serves a distant scan.
         let keep_jump = scan && promoted && !sequential && !backward && !distant_scan;
-        if backward && small_tail {
+        if sequential
+            && w.start == 12
+            && w.previous.is_none()
+            && pos - w.start == used as u64
+            && self.region.end - w.start <= SCAN as u64
+        {
+            // The entire continuation fits beside the first page. Keep it
+            // for backward probes, without pulling in a gap or another slot.
+            retained = used;
+            capacity = (self.region.end - w.start) as usize;
+        } else if backward && small_tail {
             // The whole pack fits. Keep the tail and read only its missing prefix.
             capacity = w.start as usize;
             w.previous = Some((w.start, std::mem::take(&mut w.bytes)));
@@ -289,25 +334,8 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         }
         loop {
             let clock = self.refills.as_ref().map(|_| std::time::Instant::now());
-            if retained != 0 || suffix != 0 || w.bytes.capacity() > capacity {
-                // spare_capacity would read the full allocation, even for one random header.
-                w.bytes.resize(capacity, 0);
-                let stop = capacity - suffix;
-                let n = rustix::io::pread(self.region.file, &mut w.bytes[retained..stop], start)
-                    .inspect_err(|_| w.bytes.clear())?;
-                // Never splice a cached suffix across a short read.
-                if retained + n != stop {
-                    suffix = 0;
-                    w.bytes.truncate(retained + n);
-                }
-            } else {
-                w.bytes.clear();
-                w.bytes.reserve_exact(capacity);
-                rustix::io::pread(self.region.file, rustix::buffer::spare_capacity(&mut w.bytes), start)?;
-            }
-            // Never expose trailer bytes or growth past the pinned end.
+            suffix = refill(Region { pos: start, ..self.region }, &mut w.bytes, capacity, retained, suffix)?;
             w.start = start - retained as u64;
-            w.bytes.truncate(usize::try_from(self.region.end - w.start).unwrap_or(usize::MAX));
             let loaded = w.bytes.len() - retained - suffix;
             if let (Some(work), Some(clock)) = (&mut self.refills, clock) {
                 work.calls += 1;
