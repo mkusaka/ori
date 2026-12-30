@@ -1,7 +1,7 @@
 use crate::History;
 use fori_core::{Error, HashKind, Id, Result};
 use fori_diff::{DIRECTORY, Item};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::ops::Range;
 
 // A node number identifies the entire prefix, not just its last component.
@@ -12,7 +12,18 @@ struct Edge {
 }
 
 #[derive(Default)]
-pub(super) struct Trie<H: HashKind> {
+pub(super) enum Trie<H: HashKind> {
+    #[default]
+    Empty,
+    Literal {
+        path: Vec<u8>,
+        items: HashMap<(Id<H>, usize), Option<Item<H>>>,
+    },
+    Shared(Shared<H>),
+}
+
+#[derive(Default)]
+pub(super) struct Shared<H: HashKind> {
     names: Vec<u8>,
     edges: Vec<Edge>,
     routes: Vec<Range<usize>>,
@@ -21,9 +32,27 @@ pub(super) struct Trie<H: HashKind> {
     items: HashMap<(Id<H>, usize), Item<H>>,
 }
 
+#[cfg(test)]
+mod tests;
+
+fn validate(name: &[u8]) -> Result<()> {
+    if matches!(name, b"" | b"." | b"..") || name.contains(&0) {
+        return Err(Error::invalid("expected a literal repository path"));
+    }
+    Ok(())
+}
+
 impl<H: HashKind> Trie<H> {
     pub(super) fn compile(paths: &[Vec<u8>]) -> Result<Self> {
-        let mut trie = Self::default();
+        if let [path] = paths
+            && !path.is_empty()
+        {
+            for name in path.split(|&c| c == b'/') {
+                validate(name)?;
+            }
+            return Ok(Self::Literal { path: path.clone(), items: HashMap::new() });
+        }
+        let mut trie = Shared::default();
         // Borrow component bytes from the pathspecs while interning. Only the
         // compact table of distinct names survives into the walk.
         let mut known = HashMap::new();
@@ -35,9 +64,7 @@ impl<H: HashKind> Trie<H> {
             }
             let mut parent = 0;
             for name in path.split(|&c| c == b'/') {
-                if matches!(name, b"" | b"." | b"..") || name.contains(&0) {
-                    return Err(Error::invalid("expected a literal repository path"));
-                }
+                validate(name)?;
                 let child = *known.entry((parent, name)).or_insert_with(|| {
                     let pos = trie.names.len();
                     trie.names.extend_from_slice(name);
@@ -51,7 +78,7 @@ impl<H: HashKind> Trie<H> {
             trie.routes.push(start..trie.nodes.len());
         }
         trie.edges.sort_unstable_by_key(|e| (e.parent, trie.names.get(e.name.clone())));
-        Ok(trie)
+        Ok(Self::Shared(trie))
     }
 
     pub(super) fn item(
@@ -60,6 +87,42 @@ impl<H: HashKind> Trie<H> {
         mut tree: Id<H>,
         path: usize,
     ) -> Result<Option<Item<H>>> {
+        let (literal, items) = match self {
+            Self::Shared(trie) => return trie.item(history, tree, path),
+            Self::Literal { path: literal, items } if path == 0 => (literal, items),
+            _ => return Err(Error::invalid("missing path route")),
+        };
+        // A single route has one wanted name per depth. Cache absence in the
+        // same slot as a hit, but only after validating the entire tree.
+        let mut start = 0;
+        for end in memchr::memchr_iter(b'/', literal).chain(std::iter::once(literal.len())) {
+            let found = match items.entry((tree, start)) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let name = literal.get(start..end).ok_or_else(|| Error::invalid("missing path route"))?;
+                    let mut found = None;
+                    for item in history.tree_entries(tree)? {
+                        let item = item?;
+                        if item.name == name {
+                            found = Some(item.item);
+                        }
+                    }
+                    *entry.insert(found)
+                }
+            };
+            if end == literal.len() {
+                return Ok(found);
+            }
+            let Some(item) = found.filter(|item| item.mode == DIRECTORY) else { return Ok(None) };
+            tree = item.id;
+            start = end + 1;
+        }
+        Ok(None)
+    }
+}
+
+impl<H: HashKind> Shared<H> {
+    fn item(&mut self, history: &mut History<'_, H>, mut tree: Id<H>, path: usize) -> Result<Option<Item<H>>> {
         let route = self
             .routes
             .get(path)

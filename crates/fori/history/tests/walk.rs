@@ -334,6 +334,71 @@ fn portable_changed_paths() -> Test {
 }
 
 #[test]
+fn literal_route_cache_distinguishes_the_same_tree_at_different_depths() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::init::<H>()?;
+        let mut input = String::new();
+        // The first root becomes the second commit's subtree. A miss for
+        // 'dir' in that root cannot answer a lookup for 'file' below 'dir'.
+        for (i, path) in ["file", "dir/file", "dir", "dir/other", "dir/file", "file"].iter().enumerate() {
+            writeln!(
+                input,
+                "commit refs/heads/main\ncommitter A <a@b> 170000000{i} +0000\ndata 1\nx\ndeleteall\nM 100644 inline {path}\ndata 1\na\n"
+            )?;
+        }
+        repo.git(&["fast-import", "--quiet"], &input)?;
+        let roots = repo.list::<H>(&["rev-parse", "HEAD^{tree}", "HEAD~1:dir", "HEAD~5^{tree}"])?;
+        assert_eq!(roots[0], roots[1]);
+        assert_eq!(roots[0], roots[2]);
+        let tips = repo.list::<H>(&["rev-parse", "HEAD"])?;
+        let store = repo.store::<H>()?;
+        for path in ["dir/file", "dir", "dir/missing", "file", "never"] {
+            let expected = repo.list::<H>(&["rev-list", "HEAD", "--", path])?;
+            let mut reads = Vec::new();
+            for copies in [1, 2] {
+                let mut history = History::new(&store, Overrides::default());
+                let options = Options { paths: vec![path.as_bytes().to_vec(); copies], ..Default::default() };
+                let actual = history.walk(&tips, options)?.collect::<fori_core::Result<Vec<_>>>()?;
+                assert_eq!(actual, expected, "{path} x {copies}");
+                reads.push(history.object_reads());
+            }
+            assert_eq!(reads[0], reads[1]);
+            // Six commits, four distinct roots, and two distinct subtrees.
+            assert_eq!(reads[0], if path.contains('/') { 12 } else { 10 });
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
+fn literal_match_never_hides_a_malformed_tree_tail() -> Test {
+    use fori_core::ObjectKind;
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::init::<H>()?;
+        let store = repo.store::<H>()?;
+        let blob = store.write(ObjectKind::Blob, b"contents")?;
+        let mut body = b"100644 file\0".to_vec();
+        body.extend_from_slice(blob.as_bytes());
+        body.extend_from_slice(b"100644 truncated\0");
+        let tree = store.write(ObjectKind::Tree, &body)?;
+        let commit = store
+            .write(ObjectKind::Commit, format!("tree {tree}\ncommitter A <a@b> 1700000000 +0000\n\nx").as_bytes())?;
+        for copies in [1, 2] {
+            let mut history = History::new(&store, Overrides::default());
+            let options = Options { paths: vec![b"file".to_vec(); copies], ..Default::default() };
+            let mut walk = history.walk(&[commit], options)?;
+            let err = walk.next().ok_or("missing tree error")?.expect_err("truncated tree");
+            assert!(matches!(err.reason(), fori_core::Reason::Corrupt(_)));
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn path_pages_keep_parent_bodies() -> Test {
     let repo = Repo::init::<Sha1>()?;
     let mut input = String::new();
