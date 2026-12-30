@@ -308,6 +308,10 @@ class StoppedClients(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.release = self.root / 'fori-work/fori'
         self.dynamic = self.root / 'crates/fori/target-dynamic/native/release/fori'
+        helper = self.root / 'crates/fori/ci/archive.sh'
+        helper.parent.mkdir(parents=True)
+        shutil.copy(Path(__file__).resolve().parents[2] / 'ci/archive.sh', helper)
+        self.output = self.root / 'producer-output'
         for path, content in ((self.release, 'release'), (self.dynamic, 'dynamic'),
                               (self.root / 'rustc', '#!/bin/sh\necho host: native\n')):
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -331,7 +335,9 @@ Path(args[-1]).write_text(Path(args[6]).read_text())
         self.log.parent.mkdir()
 
     def step(self, script, client, *, system='Linux', success=True):
+        digest = self.output.read_text().removeprefix('client=').strip() if self.output.exists() else ''
         env = dict(os.environ, HOME=str(self.root), FORI=str(client), FORI_GIT='pinned Git',
+                   GITHUB_OUTPUT=str(self.output), FORI_CLIENT_SHA256=digest,
                    PATH=str(self.root) + os.pathsep + os.environ['PATH'], RUNNER_OS=system, SUITE=str(self.root))
         result = subprocess.run(['bash', '-eo', 'pipefail', '-c', script], cwd=self.root, env=env,
                                 capture_output=True)
@@ -366,6 +372,22 @@ Path(args[-1]).write_text(Path(args[6]).read_text())
         self.step(self.pack, self.dynamic, success=False)
         self.assertFalse((self.root / 'stopped.tar').exists())
 
+    def test_stopped_requires_its_own_producer_before_creating_the_restore_directory(self):
+        self.step(self.pack, self.dynamic)
+        digest = hashlib.sha256((self.root / 'stopped.tar').read_bytes()).hexdigest()
+        self.assertEqual(self.output.read_text(), 'client=' + digest + '\n')
+        self.output.unlink()
+        self.step(self.probe, self.release, success=False)
+        self.output.write_text('client=' + digest + '\n')
+        fake = self.root / 'fori'
+        fake.write_text('other dynamic client')
+        fake.chmod(0o755)
+        subprocess.run(['tar', '-cf', 'stopped.tar', 'fori'], cwd=self.root, check=True)
+        self.step(self.probe, self.release, success=False)
+        self.assertFalse((self.root / 'fori-work/stopped').exists())
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.release.read_text(), 'release')
+
     def test_archive_with_symlink_or_non_executable_is_not_used(self):
         fake = self.root / 'fori'
         for link in (True, False):
@@ -374,6 +396,9 @@ Path(args[-1]).write_text(Path(args[6]).read_text())
             else:
                 fake.write_text('bad')
             subprocess.run(['tar', '-cf', 'stopped.tar', 'fori'], cwd=self.root, check=True)
+            # Keep testing the executable guard after a successful hash check.
+            digest = hashlib.sha256((self.root / 'stopped.tar').read_bytes()).hexdigest()
+            self.output.write_text('client=' + digest + '\n')
             self.step(self.probe, self.release, success=False)
             self.assertFalse(self.log.exists())
             shutil.rmtree(self.root / 'fori-work/stopped')

@@ -30,6 +30,15 @@ class Transfers(unittest.TestCase):
             self.assertEqual(stage(name), 'artifacts')
         self.assertEqual(stage('Restore a repository'), 'other')
 
+    def test_compat_transfers_do_not_reclassify_benchmarks_or_stopped_probes(self):
+        command = 'Run bash crates/fori/ci/compat_clients.sh '
+        for suffix in ('', '-dynamic'):
+            self.assertEqual(stage(command + 'pack' + suffix), 'artifacts')
+            self.assertEqual(stage(command + 'restore' + suffix), 'setup')
+        self.assertEqual(stage(command + 'restore-bench'), 'other')
+        self.assertEqual(stage('Pack only the interposable executable'), 'artifacts')
+        self.assertEqual(stage('Verify stopped stash for seed 2002'), 'checks')
+
     def test_io_compile_and_volume_checks_are_not_restore_time(self):
         self.assertEqual(stage('Run # Direct Linux syscalls and static binaries bypass LD_PRELOAD.'), 'build')
         self.assertEqual(stage('Check both loaders before publishing the I/O clients'), 'checks')

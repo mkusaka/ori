@@ -48,12 +48,17 @@ def stage(name):
     if name in ('Run bash crates/fori/ci/transfer.sh restore-sequence clients.tar',
                 'Run bash crates/fori/ci/transfer.sh restore upstream.tar',
                 'Run bash crates/fori/ci/compat_clients.sh restore-static',
+                'Run bash crates/fori/ci/compat_clients.sh restore',
+                'Run bash crates/fori/ci/compat_clients.sh restore-dynamic',
                 'Restore static clients and install runtime dependencies',
                 'Restore interposable clients and install runtime dependencies',
                 'Restore the release client and install runtime dependencies',
                 'Restore native clients and install runtime dependencies'):
         return 'setup'
-    if name in ('Pack the regular release for timed races and interruptions',
+    if name in ('Run bash crates/fori/ci/compat_clients.sh pack',
+                'Run bash crates/fori/ci/compat_clients.sh pack-dynamic',
+                'Pack only the interposable executable',
+                'Pack the regular release for timed races and interruptions',
                 'Pack the interposable client and its HTTP sibling',
                 'Preserve the resolved executable path used by work counts',
                 'Run cli=$(realpath "$FORI")'):

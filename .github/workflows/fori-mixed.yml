@@ -126,19 +126,22 @@ jobs:
     if: contains(needs.plan.outputs.races_x64, 'sha256-reftable')
     runs-on: *x64
     timeout-minutes: 45
+    outputs: &stopped-output
+      stopped: ${{ steps.package.outputs.client }}
     steps: &stopped-build
       - *checkout
       - uses: ./crates/fori/ci
         with:
           mode: interpose
       - name: Pack only the interposable executable
+        id: package
         shell: bash
         run: |
           test "$RUNNER_OS" = Linux
           host=$(rustc -vV | awk '/^host:/ {print $2}')
           [[ -n $host && -f $FORI && -x $FORI && ! -L $FORI ]] || exit 1
           test "$FORI" -ef "crates/fori/target-dynamic/$host/release/fori"
-          tar -cf stopped.tar -C "${FORI%/*}" fori
+          bash crates/fori/ci/archive.sh pack stopped.tar client -C "${FORI%/*}" fori
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: stopped-tools-${{ runner.os }}-${{ runner.arch }}
@@ -149,6 +152,7 @@ jobs:
     if: contains(needs.plan.outputs.races_arm, 'sha256-reftable')
     runs-on: *arm
     timeout-minutes: 45
+    outputs: *stopped-output
     steps: *stopped-build
   races:
     needs: [plan, writer-x64-tools, stopped-x64-tools]
@@ -199,11 +203,14 @@ jobs:
           name: stopped-tools-${{ runner.os }}-${{ runner.arch }}
       - if: matrix.kind == 'sha256-reftable'
         name: Verify stopped stash for seed 2002
+        env:
+          FORI_CLIENT_SHA256: ${{ join(needs.*.outputs.stopped, '') }}
         timeout-minutes: 5
         shell: bash
         run: |
           stopped="$FORI"
           if [[ $RUNNER_OS == Linux ]]; then
+            bash crates/fori/ci/archive.sh verify stopped.tar "$FORI_CLIENT_SHA256"
             dir="$HOME/fori-work/stopped"
             mkdir "$dir"
             tar -xkf stopped.tar -C "$dir" fori

@@ -399,19 +399,30 @@ architecture and tool script hash. A failed-only rerun skips a successful
 planning job, so it cannot warm a missing cache. Check for a compatible
 entry from another plan before retrying those shares.
 
-For mixed and static-tool jobs, `transfer.sh` hashes the finished tar and
-publishes its SHA-256 as a job output. Compare the `Transfer SHA-256:` lines
-on both machines. The consumer requires the output from its direct producer
-before inspecting the tar. A missing or different value fails the restore;
-do not fill it in from the downloaded archive. Effects builds in the plan
-job alone. Other mixed jobs get a digest from one platform build, not from
-the plan, a stopped-stash build or a volume trial. Combining two digests
-also fails. The standalone volume builds locally without this transfer.
+For shared functional builds, `archive.sh` hashes the finished tar and
+publishes its SHA-256 as a step output. Compare the `Transfer SHA-256:`
+lines for the **same filename** on both machines. The consumer requires the
+corresponding job output from its direct producer before opening the tar
+for extraction. A missing, different or concatenated value fails the
+restore. Do not fill it in from the downloaded archive.
 
-This binds the whole tar, including `client-origin` and Git, not a separately
-downloaded client archive such as `fori.tar`. It is not a signature, a check
-on the producer itself or a claim about test results. Compare exact run,
-head and job identities separately. Earlier runs lack these transfer lines.
+| Job output | Archive | Consumer |
+|---|---|---|
+| `transfer` | Mixed clients with Git, or `upstream.tar` | Mixed shards or static jobs |
+| `release` | `compat-clients.tar` or `fori.tar` | Comparisons, overlap or static jobs |
+| `dynamic` | `overlap-clients.tar` | Linux overlap only |
+| `stopped` | `stopped.tar` | Linux stopped stash only |
+
+Each job can receive multiple archives but only one of each role. Hosted
+x64 overlap needs separate hashes for Git, the static CLI and interposable
+clients. The optional stopped build cannot supply the ordinary race client.
+Effects packs in the plan job alone. The standalone volume builds locally.
+Timing jobs still use the ordered executable manifest described above.
+
+A tar digest covers all members, including `client-origin` and Git when
+present. It is not the Actions ZIP digest, a signature, a check on the
+producer itself or a claim about test results. Compare exact run, head and
+job identities separately. Earlier runs lack some or all transfer lines.
 
 `transfer.sh` records the producer's OS,
 architecture and a hash of its home directory in `client-origin`. If the

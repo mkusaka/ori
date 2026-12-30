@@ -346,7 +346,7 @@ class CompatibilityClients(unittest.TestCase):
         rustc.write_text('#!/bin/sh\necho "host: $HOST_TRIPLE"\n')
         rustc.chmod(0o755)
 
-    def transfer(self, mode, host='native', success=True, *, system='macOS', cli=None, arch='X64'):
+    def transfer(self, mode, host='native', success=True, *, system='macOS', cli=None, arch='X64', expected=None):
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'],
                    HOST_TRIPLE=host, RUNNER_OS=system, RUNNER_ARCH=arch, FORI=str(cli or self.cli),
                    GITHUB_ENV=str(self.root / 'exports'), GITHUB_OUTPUT=str(self.root / 'outputs'))
@@ -356,8 +356,24 @@ class CompatibilityClients(unittest.TestCase):
             output.unlink(missing_ok=True)
         elif mode.startswith('restore-bench') and output.exists():
             env['FORI_CLIENT_DIGEST'] = output.read_text().removeprefix('digest=').rstrip('\n')
+        if 'bench' not in mode:
+            output = self.root / ('producer' + mode.partition('-')[2])
+            env['GITHUB_OUTPUT'] = str(output)
+            if mode.startswith('pack'):
+                output.unlink(missing_ok=True)
+            elif expected is None and output.exists():
+                expected = output.read_text().removeprefix('client=').rstrip('\n')
+            env['FORI_CLIENT_SHA256'] = expected or ''
         result = subprocess.run(['bash', SCRIPT, mode], env=env, cwd=self.root, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stderr)
+        if mode.startswith('pack') and 'bench' not in mode:
+            if success:
+                name = {'pack': 'compat-clients.tar', 'pack-dynamic': 'overlap-clients.tar',
+                        'pack-static': 'fori.tar'}[mode]
+                digest = hashlib.sha256((self.root / name).read_bytes()).hexdigest()
+                self.assertEqual(output.read_text(), f'client={digest}\n')
+            else:
+                self.assertFalse(output.exists())
         return result.stdout
 
     def test_missing_or_invalid_output_stops_before_extraction(self):
@@ -600,6 +616,73 @@ echo BIND_NOW
             self.assertTrue(os.access(folder / helper, os.X_OK))
             self.assertFalse(self.cli.resolve().with_name(helper).exists())
 
+    def test_client_outputs_are_selected_by_role_not_dependency_order(self):
+        workflows = SCRIPT.parents[3] / '.github/workflows'
+        checks = (workflows / 'fori.yml').read_text()
+        mixed = (workflows / 'fori-mixed.yml').read_text()
+        for workflow, key, count in ((checks, 'release', 2), (checks, 'dynamic', 1), (mixed, 'stopped', 1)):
+            self.assertEqual(workflow.count(key + ': ${{ steps.package.outputs.client }}'), count)
+            source = "FORI_CLIENT_SHA256: ${{ join(needs.*.outputs." + key + ", '') }}"
+            self.assertEqual(workflow.count(source), count)
+        self.assertIn('outputs: *stopped-output', mixed)
+        self.assertIn('outputs: *release-output', checks)
+        self.assertIn('outputs: *dynamic-output', checks)
+        static = checks.split('env: &upstream-transfer', 1)[1].split('\n      - ', 1)[0]
+        self.assertIn('needs.*.outputs.release', static)
+        self.assertIn('needs.*.outputs.transfer', static)
+        self.assertIn('restore-dynamic\n        env:\n          FORI_CLIENT_SHA256: '
+                      "${{ join(needs.*.outputs.dynamic, '') }}", checks)
+        self.assertIn('restore\n        env: *release-input', checks)
+
+    def test_same_host_replacement_is_rejected_before_restore(self):
+        for suffix, system, name in [('', 'macOS', 'compat-clients.tar'),
+                                     ('-dynamic', 'Linux', 'overlap-clients.tar')]:
+            with self.subTest(suffix=suffix):
+                target = self.target.with_name('target-dynamic') if suffix else self.target
+                folder = target / 'native/release'
+                if suffix:
+                    shutil.copytree(self.target, target, symlinks=True)
+                cli = folder / 'fori' if suffix else self.cli
+                self.transfer('pack' + suffix, system=system, cli=cli)
+                archive = self.root / name
+                original = hashlib.sha256(archive.read_bytes()).hexdigest()
+                archive.unlink()
+                (folder / 'fori-http').write_text('different executable')
+                self.transfer('pack' + suffix, system=system, cli=cli)
+                saved = self.root / 'saved'
+                target.rename(saved)
+                for value in ('', original, original + original):
+                    self.transfer('restore' + suffix, system=system, expected=value, success=False)
+                    self.assertFalse(target.exists())
+                    self.assertFalse((self.root / 'exports').exists())
+                (saved / 'native/release/fori-http').write_text('fori-http')
+                saved.rename(target)
+
+    def test_overlapping_static_and_dynamic_producers_cannot_swap_outputs(self):
+        host = self.static_fixture()
+        self.transfer('pack-static', system='Linux')
+        dynamic = self.target.with_name('target-dynamic')
+        folder = dynamic / host / 'release'
+        shutil.copytree(self.target / host / 'release', folder)
+        (self.root / 'rustc').write_text('#!/bin/sh\necho "host: $HOST_TRIPLE"\n')
+        self.transfer('pack-dynamic', host, system='Linux', cli=folder / 'fori')
+        shutil.rmtree(self.target)
+        shutil.rmtree(dynamic)
+        for mode, sibling in [('restore-static', 'overlap-clients.tar'), ('restore-dynamic', 'fori.tar')]:
+            other = hashlib.sha256((self.root / sibling).read_bytes()).hexdigest()
+            self.transfer(mode, host, system='Linux', success=False, expected=other)
+            self.assertFalse(self.target.exists())
+            self.assertFalse(dynamic.exists())
+            self.assertFalse((self.root / 'exports').exists())
+
+    def test_failed_repack_does_not_republish_an_old_client(self):
+        self.transfer('pack')
+        archive = self.root / 'compat-clients.tar'
+        original = archive.read_bytes()
+        self.cli.write_text('another release')
+        self.transfer('pack', success=False)
+        self.assertEqual(archive.read_bytes(), original)
+
     def test_restores_resolved_cli_and_both_executable_helpers(self):
         self.transfer('pack')
         shutil.rmtree(self.target)
@@ -630,8 +713,10 @@ echo BIND_NOW
         shutil.rmtree(self.target)
         for mode, host in [('restore', ''), ('restore-dynamic', 'native')]:
             with self.subTest(mode=mode):
+                output = self.root / ('producer' + mode.partition('-')[2])
                 env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'],
                            HOST_TRIPLE=host, RUNNER_OS='macOS', FORI=str(self.cli),
+                           FORI_CLIENT_SHA256=output.read_text().removeprefix('client=').strip(),
                            GITHUB_ENV=str(self.root / 'exports'))
                 result = subprocess.run(['/bin/bash', SCRIPT, mode], cwd=self.root, env=env, capture_output=True)
                 self.assertEqual(result.returncode, 1, result.stderr)
