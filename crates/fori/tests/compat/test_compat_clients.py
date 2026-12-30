@@ -1,8 +1,10 @@
 """Check the compatibility job handoff without building native binaries."""
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+from textwrap import dedent
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -145,6 +147,61 @@ fi
         self.assertFalse(self.calls.exists())
 
 
+class ProfileClients(unittest.TestCase):
+    def setUp(self):
+        self.workflow = (SCRIPT.parents[3] / '.github/workflows/fori-profile.yml').read_text()
+
+    def job(self, name):
+        body = self.workflow.split(f'\n  {name}:\n', 1)[1]
+        return re.split(r'^  [a-z][-a-z]+:', body, maxsplit=1, flags=re.M)[0]
+
+    def test_release_producer_covers_exactly_the_native_arm_matrices(self):
+        build = self.job('profile-tools')
+        triggers = re.findall(r"startsWith\(github.ref_name, '([^']+)'\)", build.split('runs-on:')[0])
+        consumers = dict.fromkeys(['history-graph', 'sequence', 'http'], 5)
+        consumers.update({'checkout': 2, 'repack-phases': 2, 'transfer': 3})
+        self.assertEqual(self.workflow.count('needs: profile-tools\n'), len(consumers))
+        self.assertIn('runs-on: ubuntu-24.04-arm', build)
+        self.assertIn("'fori-ci/profile-http-') && 'bench-http' || 'bench'", build)
+        self.assertEqual(build.count('--features plain-http --bin fori-http'), 1)
+        for name, replicas in consumers.items():
+            body = self.job(name)
+            triggers.remove(re.search(r"if: startsWith\(github.ref_name, '([^']+)'\)", body)[1])
+            self.assertIn('needs: profile-tools', body)
+            self.assertIn('runs-on: ubuntu-24.04-arm', body)
+            self.assertIn('fail-fast: false', body)
+            self.assertEqual(len(re.search(r'(?:repeat|size|replica): \[([^]]+)\]', body)[1].split(',')), replicas)
+            positions = [body.index('profile-' + step) for step in ('checkout', 'controls', 'download', 'restore')]
+            self.assertEqual(positions, sorted(positions))
+            self.assertNotIn('cargo build', body)
+        self.assertEqual(triggers, [])
+
+    def test_http_trials_run_both_checks_after_a_valid_restore_and_keep_failures(self):
+        body = self.job('http').split('Validate truncated responses and bundle downloads', 1)[1]
+        self.assertIn("!cancelled() && steps.client.outcome == 'success' && matrix.replica != 5", body)
+        script = dedent(body.split('run: |\n', 1)[1].split('\n      - ', 1)[0])
+        stub = '''python3() {
+  echo "$*"
+  case "$2" in
+    */http_failures.py) return "$FAILURES" ;;
+    */http_bundles.py) return "$BUNDLES" ;;
+    *) exit 2 ;;
+  esac
+}
+'''
+        kinds = ['sha1-files', 'sha1-reftable', 'sha256-files', 'sha256-reftable']
+        for i, kind in enumerate(kinds, 1):
+            for failures, bundles in [('0', '0'), ('1', '0'), ('0', '1'), ('1', '1')]:
+                env = dict(os.environ, FORI_GIT='oracle', REPLICA=str(i), FAILURES=failures, BUNDLES=bundles)
+                result = subprocess.run(['bash', '-eo', 'pipefail', '-c', stub + script], env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, int('1' in (failures, bundles)), result.stderr)
+                args = f'--upstream oracle --fori crates/fori/target/release/fori --kind {kind}'
+                self.assertEqual(result.stdout.splitlines(), [
+                    f'-B crates/fori/tests/compat/http_failures.py {args} --every-byte',
+                    f'-B crates/fori/tests/compat/http_bundles.py {args}'])
+
+
 class CompatibilityClients(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -192,6 +249,37 @@ class CompatibilityClients(unittest.TestCase):
         self.assertEqual(self.cli.read_text(), 'preserve')
         shutil.rmtree(self.target)
         self.transfer('restore-bench', 'aarch64-unknown-linux-gnu', system='Linux', arch='ARM64', success=False)
+
+    def test_http_profile_restores_only_the_plain_helper_with_the_measured_cli(self):
+        host = self.static_fixture('aarch64-unknown-linux-gnu')
+        (self.root / 'rustc').write_text('#!/bin/sh\necho "host: $HOST_TRIPLE"\n')
+        folder = self.cli.resolve().parent
+        helper = folder / 'fori-http'
+        helper.unlink()
+        self.transfer('pack-bench-http', host, success=False, arch='ARM64', system='Linux')
+        helper.symlink_to(folder / 'fori-tls')
+        self.transfer('pack-bench-http', host, success=False, arch='ARM64', system='Linux')
+        self.assertFalse((self.root / 'bench-client.tar').exists())
+        helper.unlink()
+        helper.write_text('plain-http')
+        helper.chmod(0o755)
+        digests = self.transfer('pack-bench-http', host, arch='ARM64', system='Linux').splitlines()
+        self.assertEqual(len(digests), 2)
+        self.assertTrue(digests[0].endswith(b'/fori'))
+        self.assertTrue(digests[1].endswith(b'/fori-http'))
+        shutil.rmtree(self.target)
+        restored = self.transfer('restore-bench-http', host, arch='ARM64', system='Linux')
+        self.assertEqual(restored.splitlines()[:2], digests)
+        self.assertEqual(helper.read_text(), 'plain-http')
+        self.assertTrue(os.access(helper, os.X_OK))
+        self.assertFalse((folder / 'fori-tls').exists())
+        self.assertEqual(self.cli.resolve(), folder / 'fori')
+
+    def test_http_profile_rejects_the_cli_only_archive(self):
+        self.transfer('pack-bench')
+        shutil.rmtree(self.target)
+        self.transfer('restore-bench-http', success=False)
+        self.assertFalse((self.root / 'exports').exists())
 
     def test_bench_rejects_unexpected_symlink_and_empty_host(self):
         self.cli.unlink()

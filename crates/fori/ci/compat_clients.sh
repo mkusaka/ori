@@ -11,7 +11,7 @@ case ${1:-} in
     archive=fori.tar
     files=(target/release/fori)
     ;;
-  pack-bench|restore-bench)
+  pack-bench|restore-bench|pack-bench-http|restore-bench-http)
     target=target
     archive=bench-client.tar
     files=(target/release/fori)
@@ -35,9 +35,11 @@ if [[ $1 != *-static ]]; then
 fi
 bin="$target/$host/release"
 clients=("$bin/fori")
-if [[ $1 != *-static && $1 != *-bench ]]; then
-  clients+=("$bin/fori-http" "$bin/fori-tls")
-fi
+case $1 in
+  *-bench-http) clients+=("$bin/fori-http") ;;
+  *-static|*-bench) ;;
+  *) clients+=("$bin/fori-http" "$bin/fori-tls") ;;
+esac
 files+=("${clients[@]}")
 if [[ $1 == restore* ]]; then
   # Some tar implementations silently skip existing files with -k.
@@ -53,13 +55,13 @@ if [[ $1 == restore-dynamic ]]; then
   echo "FORI=$PWD/crates/fori/$bin/fori" >> "$GITHUB_ENV"
   exit 0
 fi
-if [[ $1 == *-static || $1 == *-bench ]]; then
+if [[ $1 == *-static || $1 == *-bench* ]]; then
   test "$(readlink "$FORI")" = "../$host/release/fori"
 fi
 test "$FORI" -ef "crates/fori/$bin/fori"
-if [[ $1 == *-bench ]]; then
-  # Identify the exact release measured by each independent sample.
-  shasum -a 256 "$FORI"
+if [[ $1 == *-bench* ]]; then
+  # Identify the exact executables measured by each independent sample.
+  (cd crates/fori && shasum -a 256 "${clients[@]}")
 fi
 if [[ $1 == pack* ]]; then
   tar -cf "$archive" -C crates/fori "${files[@]}"
