@@ -24,6 +24,7 @@ pub(crate) struct Options<'a, 'out> {
     pub(crate) connectivity: Option<std::cell::Cell<bool>>,
     pub(crate) borrowed: bool,
     pub(crate) refetch: bool,
+    pub(crate) warn_no_common: bool,
     pub(crate) deepen_backfill: bool,
     pub(crate) existing_promises: bool,
     pub(crate) checkout_commit: Option<&'a [u8]>,
@@ -213,7 +214,6 @@ pub(crate) fn options<'a, 'out, H: HashKind>(ctx: &'a Context<'out>, keep: bool)
     let limit = config.integer("fetch.unpacklimit", -1)?;
     let limit = if limit < 0 { config.integer("transfer.unpacklimit", 100)? } else { limit };
     let unpack_limit = u32::try_from(limit).unwrap_or(100);
-    let keep = if keep { Keep::Always } else { Keep::Threshold(unpack_limit) };
     Ok(Options {
         dir: &ctx.repo.layout.common_dir,
         ctx,
@@ -231,7 +231,8 @@ pub(crate) fn options<'a, 'out, H: HashKind>(ctx: &'a Context<'out>, keep: bool)
         deepen_backfill: false,
         existing_promises: false,
         checkout_commit: None,
-        keep,
+        warn_no_common: !keep,
+        keep: if keep { Keep::Always } else { Keep::Threshold(unpack_limit) },
         unpack_limit,
         source: Source::Fetch,
     })
@@ -740,9 +741,10 @@ fn receive<H: HashKind>(
         negotiate::prepend_common(store, known, &mut offers, options.algorithm, boundary.current())?;
     }
     let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
-    // Filters constrain the pack, not the v2 history walk. Raw hydration
+    // Filters constrain the pack, not the history walk. Raw hydration
     // requests have no walk and clones use their own reference window.
-    let rounds = session.supports_rounds() && matches!(options.source, Source::Fetch | Source::UpdateShallow);
+    let rounds = (session.supports_rounds() || session.stateful_rounds() && include.fits_legacy_batch())
+        && matches!(options.source, Source::Fetch | Source::UpdateShallow);
     let direct = !rounds
         && (filtered
             || depth.is_some()
@@ -811,6 +813,9 @@ fn receive<H: HashKind>(
             change,
         )?
     };
+    if options.warn_no_common && stream.no_common() {
+        eprintln!("warning: no common commits");
+    }
     if named {
         // fetch-pack prints the advertisement but verifies the resolved pack tips.
         for &(name, _) in advertised {

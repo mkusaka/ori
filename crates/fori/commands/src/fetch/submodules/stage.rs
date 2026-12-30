@@ -192,6 +192,8 @@ pub(super) fn prepare<H: HashKind>(
     }
     let prune_widths = super::super::prune_widths(ctx, &store, &opts, &stale, &rows)?;
     let mut options = receive::options::<H>(ctx, true)?;
+    // Pinning the private pack is not a user request for --keep.
+    options.warn_no_common = !opts.keep;
     options.refetch = opts.refetch;
     options.existing_promises = opts.existing_promises;
     if let Some(filter) = opts.filter {

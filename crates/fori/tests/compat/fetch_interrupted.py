@@ -943,6 +943,81 @@ def protected_shallow_parents(base, cli, trace, table):
     print(algo, 'protected local history stops at missing and stored parents PASS', flush=True)
 
 
+def interrupted_legacy_depth(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.env.update(GIT_DEFAULT_HASH=algo, GIT_DEFAULT_REF_FORMAT='reftable' if table else 'files')
+    c = ['-C', '../client']
+    r.git('init -qb local ../client')
+    r.git([*c, 'fetch', '-q', '--depth=1', '--no-write-fetch-head', '../repo', 'main:refs/heads/base'])
+    stream = b''.join((f'commit refs/heads/local\ncommitter A <a@example.org> {1750000001+i} +0000\n'
+                       'data 1\nx\n'+('from refs/heads/base\n' if not i else '')+'\n').encode() for i in range(17))
+    r.git([*c, 'fast-import', '--quiet'], data=stream)
+    r.git([*c, 'branch', '-D', 'base'])
+    tip = r.commit('three').encode()
+    dot = base/'client/.git'
+    cut = dot/'shallow'
+    before = cut.read_bytes(), cut.stat().st_ino
+    receipt = dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    refs = r.git([*c, 'for-each-ref'])
+    config = (dot/'config').read_bytes()
+    inventory = [*c, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)']
+    objects = r.git(inventory)
+    packs = set((dot/'objects/pack').iterdir())
+    # Offer to remove the original cut, acknowledge the first flush with a
+    # NAK, then disconnect immediately after the short tail and done.
+    gate = base/'gate'
+    gate.write_text(r'''#!/usr/bin/env python3
+import subprocess, sys
+from pathlib import Path
+subprocess.run(['git', 'upload-pack', '--stateless-rpc', '--advertise-refs', *sys.argv[1:]], check=True)
+reader, writer = sys.stdin.buffer, sys.stdout.buffer
+
+def batch():
+    lines = []
+    while True:
+        size = int(reader.read(4), 16)
+        if not size:
+            return lines, 'flush'
+        line = reader.read(size-4).rstrip(b'\n')
+        if line == b'done':
+            return lines, 'done'
+        lines.append(line)
+
+request, end = batch()
+assert end == 'flush' and b'deepen 3' in request
+root, = [line.split()[1] for line in request if line.startswith(b'shallow ')]
+reply = b'unshallow '+root+b'\n'
+writer.write(b'%04x' % (len(reply)+4)+reply+b'0000')
+writer.flush()
+first, end = batch()
+assert end == 'flush' and len(first) == 16
+writer.write(b'0008NAK\n')
+writer.flush()
+tail, end = batch()
+assert end == 'done' and len(tail) == 2 and tail[-1] == b'have '+root
+Path('../tail').write_bytes(b'\n'.join(first+tail))
+''')
+    gate.chmod(0o755)
+    args = [*c, '-c', 'protocol.version=0', 'fetch-pack', '--no-progress', '--depth=3']
+    target = ['../repo', 'refs/heads/main']
+    result = r.run([*args, '--upload-pack=../gate', *target], exe=cli)
+    assert result.returncode == 128 and not result.stdout and (base/'tail').exists(), result
+    assert (base/'tail').read_bytes().splitlines() == [b'have '+oid for oid in r.git([*c, 'rev-list', 'local']).splitlines()]
+    assert (cut.read_bytes(), cut.stat().st_ino) == before and r.git(inventory) == objects
+    assert set((dot/'objects/pack').iterdir()) == packs and not list(dot.rglob('*.lock'))
+    assert (dot/'config').read_bytes() == config and receipt.read_bytes() == b'previous\n'
+    assert r.git([*c, 'for-each-ref']) == refs
+    retry = r.run([*args, *target], exe=cli)
+    assert retry.returncode == 0 and retry.stdout == tip+b' refs/heads/main\n', retry
+    assert cut.read_bytes() == r.a.encode()+b'\n' and not list(dot.rglob('*.lock'))
+    assert (dot/'config').read_bytes() == config and receipt.read_bytes() == b'previous\n'
+    assert r.git([*c, 'for-each-ref']) == refs
+    r.git([*c, 'fsck', '--full', '--strict'])
+    print(algo, 'legacy depth proposal, disconnected tail and verified retry PASS', flush=True)
+
+
 def interrupted_shallow_round(base, cli, trace, table, deepen=False):
     algo = 'sha256' if table else 'sha1'
     r = overlap.Repo(base, cli, trace, table, algorithm=algo)
@@ -1441,6 +1516,7 @@ def check(base, cli):
         blocked_parent_marker(repo, cli)
         filtered_pack_retry(base/('filter-retry'+str(table)), cli, trace, table)
         protected_shallow_parents(base/('protected-shallow'+str(table)), cli, trace, table)
+        interrupted_legacy_depth(base/('legacy-depth'+str(table)), cli, trace, table)
         interrupted_shallow_round(base/('depth-round'+str(table)), cli, trace, table, deepen=True)
         interrupted_shallow_round(base/('shallow-round'+str(table)), cli, trace, table)
         filtered_cut_retry(base/('filtered-cut'+str(table)), cli, trace, table)

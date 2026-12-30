@@ -794,19 +794,23 @@ pub(super) fn order_legacy<H: HashKind>(
     Ok(())
 }
 
-fn from_tips<'a, H: HashKind>(
-    store: &'a ObjectStore<H>,
-    tips: &[Id<H>],
-    shallow: &[Id<H>],
-    algorithm: Algorithm,
-    include: &Offers<H>,
-) -> Result<(History<'a, H>, Queue)> {
-    // Stop both offers and ACK propagation at the same cut, even if an
-    // alternate or an earlier transfer still holds the hidden parents.
+// Stop both offers and ACK propagation at the same cut, even if an
+// alternate or an earlier transfer still holds the hidden parents.
+fn walk_cut<H: HashKind>(shallow: &[Id<H>]) -> fori_history::Overrides<H> {
     let mut overrides = fori_history::Overrides::default();
     for &id in shallow {
         overrides.shallow(id);
     }
+    overrides
+}
+
+fn from_tips<'a, H: HashKind>(
+    store: &'a ObjectStore<H>,
+    tips: &[Id<H>],
+    overrides: fori_history::Overrides<H>,
+    algorithm: Algorithm,
+    include: &Offers<H>,
+) -> Result<(History<'a, H>, Queue)> {
     let mut history = History::new(store, overrides);
     let mut queue = Queue::default();
     for &tip in tips {
@@ -832,7 +836,7 @@ pub(super) fn initial_window<H: HashKind>(
     shallow: &[Id<H>],
     include: &Offers<H>,
 ) -> Result<()> {
-    let (mut history, mut queue) = from_tips(store, tips, shallow, algorithm, include)?;
+    let (mut history, mut queue) = from_tips(store, tips, walk_cut(shallow), algorithm, include)?;
     tips.clear();
     while tips.len() < INITIAL_FLUSH.saturating_sub(include.ids.len()) {
         let Some(id) = queue.next(&mut history, algorithm, known)? else { break };
@@ -847,11 +851,26 @@ fn stateful<H: HashKind>(
     mut session: Session<H>,
     store: &ObjectStore<H>,
     algorithm: Algorithm,
-    wants: &[Id<H>],
+    Request { wants, shallow, depth, filter }: Request<'_, H>,
     tips: &[Id<H>],
     include: &Offers<H>,
+    mut change: impl FnMut(Id<H>, bool) -> std::io::Result<()>,
 ) -> Result<Pack> {
-    let (mut history, mut queue) = from_tips(store, tips, &[], algorithm, include)?;
+    let mut cut = walk_cut(shallow);
+    if let Some(depth) = depth {
+        // Legacy upload-pack replies before the first have. Newly shallow
+        // commits stop the walk; unshallowed parents are not received yet.
+        session
+            .stateful_begin(wants, shallow, depth.clone(), filter, |id, add| {
+                change(id, add)?;
+                if add {
+                    cut.shallow(id);
+                }
+                Ok(())
+            })
+            .map_err(transport_error)?;
+    }
+    let (mut history, mut queue) = from_tips(store, tips, cut, algorithm, include)?;
     let negotiation = fori_core::trace::region("fetch-pack", "negotiation_v0_v1");
     let mut haves: Vec<_> = include.iter().collect();
     let mut reply = Vec::new();
@@ -867,7 +886,7 @@ fn stateful<H: HashKind>(
         let limit = if rounds < 2 { first } else { PIPE_SAFE };
         let before = haves.len();
         while haves.len() < limit {
-            let Some(id) = queue.next(&mut history, algorithm, Some(&session))? else { break };
+            let Some(id) = queue.next(&mut history, algorithm, depth.is_none().then_some(&session))? else { break };
             if !include.contains(&id) && store.stored(&id)? {
                 haves.push(id);
             }
@@ -886,8 +905,12 @@ fn stateful<H: HashKind>(
         fori_core::trace::number("negotiation_v0_v1", "haves_added", added);
         fori_core::trace::number("negotiation_v0_v1", "in_vain", unanswered);
         let pending = reply.len();
-        let request = if rounds == 1 { wants } else { &[] };
-        let next_ready = session.stateful_batch(request, &haves, &mut reply).map_err(transport_error)?;
+        let next_ready = if rounds == 1 && depth.is_none() {
+            session.stateful_batch_with(wants, &haves, &mut reply, (shallow, None), filter, &mut change)
+        } else {
+            session.stateful_batch(&[], &haves, &mut reply)
+        }
+        .map_err(transport_error)?;
         haves.clear();
         let end = if pipelined { pending } else { reply.len() };
         if ready || !pipelined && next_ready {
@@ -906,8 +929,8 @@ fn stateful<H: HashKind>(
     }
     drop(negotiation);
     fori_core::trace::number("negotiation_v0_v1", "total_rounds", rounds);
-    if rounds == 0 {
-        return session.fetch(wants, &haves).map_err(transport_error);
+    if rounds == 0 && depth.is_none() {
+        return session.fetch_with(wants, &haves, shallow, None, filter, change).map_err(transport_error);
     }
     session.stateful_finish(&haves, &reply).map_err(transport_error)
 }
@@ -924,19 +947,19 @@ pub(super) fn start_with<H: HashKind>(
     mut session: Session<H>,
     store: &ObjectStore<H>,
     algorithm: Algorithm,
-    Request { wants, shallow, depth, filter }: Request<'_, H>,
+    request: Request<'_, H>,
     tips: &[Id<H>],
     include: &Offers<H>,
     mut change: impl FnMut(Id<H>, bool) -> std::io::Result<()>,
 ) -> Result<Pack> {
+    let tips = if algorithm == Algorithm::Noop { &[][..] } else { tips };
+    if session.stateful_rounds() && include.fits_legacy_batch() {
+        return stateful(session, store, algorithm, request, tips, include, change);
+    }
+    let Request { wants, shallow, depth, filter } = request;
     let finish = |session: Session<H>, haves: &[Id<H>], change| {
         session.fetch_with(wants, haves, shallow, depth.cloned(), filter, change).map_err(transport_error)
     };
-    let tips = if algorithm == Algorithm::Noop { &[][..] } else { tips };
-    let plain = shallow.is_empty() && depth.is_none() && filter.is_none();
-    if plain && session.stateful_rounds() && include.fits_legacy_batch() {
-        return stateful(session, store, algorithm, wants, tips, include);
-    }
     if !session.supports_rounds() {
         if include.is_empty() {
             return finish(session, tips, change);
@@ -944,7 +967,7 @@ pub(super) fn start_with<H: HashKind>(
         let offers: Vec<_> = include.iter().chain(tips.iter().filter(|id| !include.contains(id)).copied()).collect();
         return finish(session, &offers, change);
     }
-    let (mut history, mut queue) = from_tips(store, tips, shallow, algorithm, include)?;
+    let (mut history, mut queue) = from_tips(store, tips, walk_cut(shallow), algorithm, include)?;
     let mut haves = Vec::new();
     let mut reply = Vec::new();
     let mut common = Offers::default();
