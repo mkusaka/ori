@@ -1279,6 +1279,90 @@ def interactive_clean(r):
     assert not (r.root/'dir/drop').exists()
 
 
+def listed_stashes(r):
+    seed(r)
+    for n, message in enumerate(('first', 'other', 'last')):
+        r.env['GIT_COMMITTER_DATE'] = f'{1700000000 + 60 * n} +0000'
+        r.write('a', b'edit ' + message.encode() + b'\n')
+        r.setup('stash', 'push', '-q', '-m', message)
+    assert r.setup('stash', 'list', '--format=%gd') == b'stash@{0}\nstash@{1}\nstash@{2}\n'
+
+
+def stash_list_formats(r):
+    listed_stashes(r)
+    yield step('stash', 'list', '--format=%gd %gD %gs %gn <%ge> %h %s')
+    yield step('stash', 'list', '--format=%H %T %P %an %ct', '-1')
+    yield step('stash', 'list', '--abbrev=10', '--oneline')
+    yield step('stash', 'list', '--pretty=oneline')
+    yield step('stash', 'list', '--pretty=medium', '-n1')
+    yield step('stash', 'list', '--format=short', '-1')
+    yield step('stash', 'list', '--format=%gd', '--pretty=%H', '--format=%gs')
+    r.setup('config', 'pretty.receipt', 'format:%gd%x09%H')
+    yield step('stash', 'list', '--pretty=receipt')
+    yield step('stash', 'list', '--format=receipt', '-z')
+    yield step('stash', 'list', '--pretty', '-1')
+
+
+def stash_list_records(r):
+    listed_stashes(r)
+    yield step('stash', 'list', '-z')
+    yield step('stash', 'list', '--format=%gd%x00%gs', '-z')
+    yield step('stash', 'list', '--format=format:%h %gd', '-z')
+    yield step('stash', 'list', '--pretty=format:%gd', '--format=tformat:%gd')
+    yield step('stash', 'list', '--pretty=tformat:%H', '--format=format:%gs')
+    yield step('stash', 'list', '-z', '--pretty=short')
+    yield step('stash', 'list', '-z', '--oneline')
+    yield step('stash', 'list', '--format=')
+    yield step('stash', 'list', '--format=%b', '-z')
+    yield step('stash', 'list', '--format=format:')
+    yield step('log', '-g', '--format=format:%gd%x09%gD', '-z', 'refs/stash')
+    yield step('reflog', 'show', '-z', '--format=tformat:%gd:%gs', 'refs/stash')
+
+
+def stash_list_selection(r):
+    listed_stashes(r)
+    yield step('stash', 'list', '--skip=1', '-n', '1')
+    yield step('stash', 'list', '--grep-reflog=first', '--format=%gd %gs')
+    yield step('stash', 'list', '--grep-reflog', 'OTHER', '-i')
+    yield step('stash', 'list', '--grep=last', '--format=%H')
+    yield step('stash', 'list', '--since=@1700000060', '--date=unix')
+    yield step('stash', 'list', '--until=@1700000060', '--date=iso-strict', '--format=%gd %gD')
+    yield step('stash', 'list', '--no-merges')
+    yield step('stash', 'list', '--merges', '--max-count', '1')
+    yield step('stash', 'list', '--first-parent', '--')
+    yield step('stash', 'list', '--reverse')
+
+
+def stash_list_patches(r):
+    listed_stashes(r)
+    r.write('new', b'extra\n')
+    r.setup('stash', 'push', '-u', '-q', '-m', 'untracked')
+    r.write('a', b'index\n')
+    r.setup('add', 'a')
+    r.setup('stash', 'push', '-q', '-m', 'staged')
+    yield step('stash', 'list', '-p')
+    yield step('stash', 'list', '--format=%gd', '--cc')
+    yield step('stash', 'list', '--format=%gd', '--cc', '-1')
+    yield step('stash', 'list', '-z', '-p', '--format=tformat:%gd')
+    yield step('stash', 'list', '-z', '--cc', '--pretty=tformat:%gd')
+
+
+def stash_list_names(r):
+    seed(r)
+    yield step('stash', 'list', '-h')
+    yield step('stash', 'list', '--unknown')
+    r.write('a', b'saved\n')
+    r.setup('stash', 'push', '-q', '-m', 'saved')
+    r.setup('branch', 'stash')
+    r.setup('tag', 'stash')
+    yield step('stash', 'list', '--format=%gd %gD %H')
+    r.setup('update-ref', 'stash', 'HEAD')
+    yield step('stash', 'list')
+    yield step('stash', 'list', '--format=%gd %gD %H')
+    yield step('log', '-g', '--format=%gd %gD %H', 'refs/stash')
+    yield step('stash', 'list', '--format=%gd', '-p')
+
+
 def stash_show(r):
     seed(r)
     r.write('a', b'tracked change\n')
@@ -1729,6 +1813,11 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.replacement-child': replacement_child,
          'ordinary.edit-replacement': edit_replacement,
          'ordinary.quilt': quilt, 'ordinary.pack-redundant': redundant,
+         'ordinary.stash-list-formats': stash_list_formats,
+         'ordinary.stash-list-records': stash_list_records,
+         'ordinary.stash-list-selection': stash_list_selection,
+         'ordinary.stash-list-names': stash_list_names,
+         'ordinary.stash-list-patches': stash_list_patches,
          'ordinary.stash-cleanup-order': stash_cleanup_order,
          'ordinary.stash-show': stash_show, 'ordinary.clean': interactive_clean,
          'ordinary.clone-reference': clone_reference, 'ordinary.reset-unborn': unborn,

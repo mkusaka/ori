@@ -10,7 +10,13 @@
 -a --all|include ignored files too
 --only-untracked|show only untracked files
 --index --no-index|restore staged changes when applying
---format=%gd --max-count=<n>|show selectors or limit the stash list
+--format=<format> --pretty=<format> --oneline|format stash list entries, including %gd and %gs
+-z|terminate custom stash list records with NUL
+-n <n> --max-count=<n> --skip=<n>|limit or skip stash list entries
+--date=<format> --since=<date> --until=<date>|show or filter stash list dates
+--grep=<pattern> --grep-reflog=<pattern>|filter saved commits or reflog messages
+--first-parent|compare stash patches with the original HEAD (default)
+--reverse|incompatible with the stash list reflog walk
 --cc|show a combined diff
 --print --to-ref <ref>|select the export destination
 -q --quiet|suppress progress messages

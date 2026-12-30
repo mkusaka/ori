@@ -84,23 +84,18 @@ pub(crate) fn show<H: HashKind>(
     let mut parents = false;
     let mut count = false;
     let mut shown = 0;
-    let mut template: Option<&[u8]> = None;
-    let mut multiline = None;
+    let mut style = pretty::Format::default();
     let mut patch = false;
     let mut abbreviate = !rev_list;
     let mut rev_style = None;
     let mut header = true;
     let mut colour = None;
     let mut date = b"".as_slice();
-    let separator = args
-        .iter()
-        .rev()
-        .map(|s| s.as_bytes())
-        .find(|s| s.starts_with(b"--pretty=") || s.starts_with(b"--format=") || *s == b"--oneline")
-        .is_some_and(|s| s.starts_with(b"--pretty=format:"));
+    let mut end = b"\n".as_slice();
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(value) = args.next() {
         match value {
+            b"-z" if !rev_list => end = b"\0",
             b"--no-color" | b"--color=never" => colour = Some(false),
             b"--color" | b"--color=always" if rev_list => colour = Some(true),
             b"-g" | b"--walk-reflogs" if rev_list => (),
@@ -127,21 +122,11 @@ pub(crate) fn show<H: HashKind>(
                 let pattern = args.next().ok_or_else(|| Error::invalid("missing reflog pattern"))?;
                 messages.terms.push((super::search::Field::Message, pattern));
             }
-            b"--oneline" | b"--pretty=oneline" | b"--format=oneline" => {
-                multiline = None;
-                template = None;
-                if value == b"--oneline" {
-                    abbreviate = true;
-                }
+            b"--oneline" => {
+                abbreviate = true;
+                style.select(&ctx.repo.config, b"oneline")?;
             }
-            b"--pretty=medium" | b"--format=medium" | b"--pretty=short" | b"--format=short" => {
-                multiline = value.split(|&b| b == b'=').nth(1);
-                template = Some(b"Reflog: %gD (%gn <%ge>)%nReflog message: %gs%n");
-            }
-            b"--pretty=reference" | b"--format=reference" => {
-                multiline = None;
-                template = Some(b"%h (%s, %as)");
-            }
+            b"--pretty" if !rev_list => style.select(&ctx.repo.config, b"medium")?,
             b"--no-abbrev" | b"--no-abbrev-commit" => abbreviate = false,
             b"--all" => all = true,
             b"--branches" => branches.push(fori_repo::Pattern::new(b"*", false, false)),
@@ -154,17 +139,8 @@ pub(crate) fn show<H: HashKind>(
             _ if let Some(n) = value.strip_prefix(b"--abbrev=") => {
                 abbrev = Some(revision::number(n)?.clamp(4, H::LEN * 2))
             }
-            _ if let Some(spec) = value.strip_prefix(b"--pretty=format:") => {
-                multiline = None;
-                template = Some(spec);
-            }
-            _ if let Some(spec) =
-                value.strip_prefix(b"--format=").or_else(|| value.strip_prefix(b"--pretty=tformat:")).or_else(
-                    || value.strip_prefix(b"--pretty=").filter(|s| s.contains(&b'%') && !s.starts_with(b"format:")),
-                ) =>
-            {
-                multiline = None;
-                template = Some(spec);
+            _ if let Some(spec) = value.strip_prefix(b"--format=").or_else(|| value.strip_prefix(b"--pretty=")) => {
+                style.select(&ctx.repo.config, spec)?;
             }
             _ if value.starts_with(b"--date=") => date = value.strip_prefix(b"--date=").unwrap_or_default(),
             _ if value.starts_with(b"-") => return Err(Error::unsupported("reflog show option")),
@@ -174,6 +150,14 @@ pub(crate) fn show<H: HashKind>(
     if rev_list && targets.is_empty() && !all && branches.is_empty() {
         return crate::help::usage_error(b"rev-list");
     }
+    let (multiline, template) = match style.style.as_slice() {
+        b"" | b"oneline" => (None, None),
+        format @ (b"medium" | b"short") => {
+            (Some(format), Some(b"Reflog: %gD (%gn <%ge>)%nReflog message: %gs%n".as_slice()))
+        }
+        b"reference" => (None, Some(b"%h (%s, %as)".as_slice())),
+        _ => (None, Some(style.custom().ok_or_else(|| Error::unsupported("reflog display format"))?)),
+    };
     let oneline = template.is_none();
     let template = template.unwrap_or(b" %gD: %gs");
     if !date.is_empty() {
@@ -329,6 +313,13 @@ pub(crate) fn show<H: HashKind>(
     if logs.is_empty() && !count {
         return Ok(ExitStatus::Success);
     }
+    let stash = if fields.iter().any(|f| matches!(f, Field::Log(b'd')))
+        && logs.iter().any(|(full, ..)| full == b"refs/stash")
+    {
+        Some(crate::stash::list_name(refs)?)
+    } else {
+        None
+    };
     let store = ctx.display_objects::<H>()?;
     let minimum = match abbrev {
         Some(n) => n,
@@ -496,7 +487,9 @@ pub(crate) fn show<H: HashKind>(
                 Field::Log(b'n') => line.extend_from_slice(who.name),
                 Field::Log(b'e') => line.extend_from_slice(who.email),
                 Field::Log(key) => {
-                    let name = if *key == b'd' {
+                    let name = if *key == b'd' && full == b"refs/stash" {
+                        stash.unwrap_or(label)
+                    } else if *key == b'd' {
                         full.strip_prefix(b"refs/heads/")
                             .or_else(|| full.strip_prefix(b"refs/remotes/"))
                             .or_else(|| full.strip_prefix(b"refs/tags/"))
@@ -543,7 +536,7 @@ pub(crate) fn show<H: HashKind>(
             }
             let (heading, rest) = body.split_at(body.iter().position(|&c| c == b'\n').map_or(body.len(), |i| i + 1));
             if !first {
-                ctx.line(b"")?;
+                ctx.out.write_all(end).map_err(crate::output_error)?;
             }
             first = false;
             ctx.out
@@ -551,14 +544,17 @@ pub(crate) fn show<H: HashKind>(
                 .and_then(|()| ctx.out.write_all(&line))
                 .and_then(|()| ctx.out.write_all(rest))
                 .map_err(crate::output_error)?;
-        } else if separator {
-            if !first {
-                ctx.line(b"")?;
+        } else if oneline {
+            ctx.line(&line)?;
+        } else {
+            if style.separator && !first {
+                ctx.out.write_all(end).map_err(crate::output_error)?;
             }
             first = false;
+            if !style.separator && !template.is_empty() {
+                line.extend_from_slice(end);
+            }
             ctx.out.write_all(&line).map_err(crate::output_error)?;
-        } else {
-            ctx.line(&line)?;
         }
     }
     if count {
