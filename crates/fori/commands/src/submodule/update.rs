@@ -48,6 +48,17 @@ struct Options {
 }
 
 impl Options {
+    fn relative_pools(&self) -> bool {
+        self.recursive && self.references.paths.iter().any(|p| p.is_relative())
+    }
+
+    fn bind_pools<H: HashKind>(&self, ctx: &Context<'_>, plans: &mut [Fresh<H>]) -> Result<()> {
+        if self.relative_pools() {
+            Fresh::bind_pools(plans, ctx, ctx.root()?, self.clone, &self.references)?;
+        }
+        Ok(())
+    }
+
     fn listing(&self) -> super::status::Listing {
         super::status::Listing { quiet: self.quiet, super_prefix: self.super_prefix.clone(), ..Default::default() }
     }
@@ -688,10 +699,7 @@ impl<H: HashKind> Initial<H> {
         if staged > 32 {
             return Err(Error::unsupported("too many staged submodules"));
         }
-        if children.any(|child| !child.retained()) {
-            if opts.recursive && opts.references.paths.iter().any(|p| p.is_relative()) {
-                return Err(Error::unsupported("relative reference for recursive submodule update"));
-            }
+        if !opts.relative_pools() && children.any(|child| !child.retained()) {
             opts.references.check(ctx, opts.clone)?;
         }
         Ok(staged)
@@ -1059,6 +1067,7 @@ impl<H: HashKind> Plan<H> {
                 self.opts.clone.depth,
                 (!self.opts.ignore_shallow).then_some(&cfg),
             )?;
+            self.opts.bind_pools(ctx, &mut initial.clones)?;
         }
         if depth == 1 && initial.needed() || depth == 0 && !self.nested.is_empty() {
             initial.inputs = Some((image, cfg));

@@ -2028,6 +2028,50 @@ def initial_peer(base, trace, table, seed, staged, case):
     r.git((offline if phase == 'admin' else '-C sub ') + 'fsck --full --strict')
 
 
+def recursive_pool_peer(base, trace, table, seed, staged, locked, change):
+    r = Repo(base, FORI, trace, table, seed=seed)
+    r.git('clone -q ../repo ../pool')
+    r.git('clone -q ../repo ../other')
+    pool = base/'pool'
+    link = base/'reference'
+    link.symlink_to('pool')
+    command = '-c protocol.file.allow=always submodule update --init --recursive --reference ../reference '
+    if staged:
+        command += '--single-branch '
+    admin = r.dot/'modules/sub'
+    point = 'after-create modules/sub/index.lock' if locked else 'after-rename /.git/config'
+    saved = []
+
+    def state():
+        return (os.readlink(link), (pool/'.git/objects').stat().st_ino, (r.dot/'index').read_bytes())
+
+    def edit():
+        check(admin.exists() == locked and not (r.root/'sub/one').exists(), 'wrong recursive clone boundary')
+        if change == 'redirect':
+            link.unlink()
+            link.symlink_to('other')
+        elif change == 'replace':
+            (pool/'.git/objects').rename(base/'saved')
+            shutil.copytree(base/'saved', pool/'.git/objects')
+        else:
+            r.git('-C ../pool branch unrelated HEAD')
+        saved.append(state())
+
+    ok = change == 'unrelated'
+    result = r.overlap(command + 'sub', point, 'rev-parse :sub', pause_candidate=True, receipt=edit,
+                       held=['modules/sub/index.lock'] if locked else [], success=(ok, True))
+    check(result == (0 if ok else 128, 0) and not r.errors and saved == [state()], (change, result, r.errors))
+    check(not list(r.root.rglob('*.lock')), 'recursive reference lock')
+    if ok:
+        check(r.git('-C sub rev-parse HEAD') == r.git('rev-parse :sub'), 'missing pin')
+        check(r.git('-C ../pool rev-parse unrelated') == r.git('rev-parse HEAD'), 'lost pool branch')
+    else:
+        check(admin.exists() == locked and not (admin/'index').exists() and not (r.root/'sub/one').exists(),
+              'published after reference change')
+    r.git('fsck --full --strict')
+    r.git('-C ../pool fsck --full --strict')
+
+
 def initial_peers(base, trace, table):
     seed = Repo(base/'seed', FORI, trace, table)
     seed.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
@@ -2037,6 +2081,9 @@ def initial_peers(base, trace, table):
     seed.git('add .gitmodules')
     seed.git('update-index --add --cacheinfo 160000,' + seed.b + ',sub')
     seed.git('commit -qm register')
+    for staged, locked in ((False, False), (True, False), (True, True)):
+        for change in ('redirect', 'replace', 'unrelated'):
+            recursive_pool_peer(base/'pools'/str(staged)/str(locked)/change, trace, table, seed, staged, locked, change)
     for change in ('introduce', 'replace', 'rewrite'):
         initial_peer(base/'admin'/change, trace, table, seed, True, 'admin-' + change)
 

@@ -7451,6 +7451,78 @@ def module_borrowed_pin(r):
     r.setup(*child, 'fsck', '--full', '--strict')
 
 
+def module_relative_pools(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('init', '-q', '../outer')
+    r.setup('-C', '../outer', *permit, 'submodule', 'add', '-q', '--name', 'parent', '../repo', 'deep/middle')
+    r.setup('-C', '../outer', 'commit', '-qm', 'outer')
+    r.setup('clone', '-q', '../repo', '../common pool')
+    for dest, cmd, flags in [('ordinary', 'submodule', []), ('single', 'submodule--helper', ['--single-branch']),
+                             ('independent', 'submodule', ['--single-branch', '--dissociate'])]:
+        root = r.base/dest
+        r.setup('clone', '-q', '../outer', '../' + dest)
+        r.setup('init', '--bare', '-q', '../' + dest + '/deep/common pool')
+        (root/'inside').mkdir()
+        yield step('-C', '../' + dest + '/inside', *permit, cmd, 'update', '-q', '--init', '--recursive',
+                   '--reference=./../common pool', *flags, '../deep/middle')
+        admin = root/'.git/modules/parent'
+        for gitdir, pool in [(admin, r.base/'common pool/.git'), (admin/'modules/sub', root/'deep/common pool')]:
+            alt = gitdir/'objects/info/alternates'
+            if '--dissociate' in flags:
+                assert not alt.exists()
+            else:
+                assert alt.read_text().splitlines() == [str(pool/'objects')]
+        for path, source in [('deep/middle', '.'), ('deep/middle/sub', '../child')]:
+            child = ('-C', '../' + dest + '/' + path)
+            assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('-C', source, 'rev-parse', 'HEAD')
+            r.setup(*child, 'fsck', '--full', '--strict')
+
+
+def module_sibling_pools(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('init', '-q', '../outer')
+    for side in ('left', 'right'):
+        r.setup('-C', '../outer', *permit, 'submodule', 'add', '-q', '../repo', side + '/middle')
+        r.setup('clone', '-q', '../child', '../outer/' + side + '/pool')
+    r.setup('-C', '../outer', 'commit', '-qm', 'parents')
+    # Neither populated parent should need a reference relative to the outer checkout.
+    assert not (r.base/'pool').exists()
+    yield step('-C', '../outer', *permit, 'submodule--helper', 'update', '--init', '--recursive', '-q',
+               '--single-branch', '--reference', '../pool', '--reference', str(r.base/'child'))
+    for side in ('left', 'right'):
+        admin = r.base/'outer/.git/modules'/side/'middle'
+        assert not (admin/'objects/info/alternates').exists()
+        alt = admin/'modules/sub/objects/info/alternates'
+        assert alt.read_text().splitlines() == [str(r.base/'outer'/side/'pool/.git/objects'),
+                                                 str(r.base/'child/.git/objects')]
+        child = ('-C', '../outer/' + side + '/middle/sub')
+        assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+        r.setup(*child, 'fsck', '--full', '--strict')
+
+
+def module_incoming_pool(r):
+    module_source(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('-C', '../child', 'commit', '--allow-empty', '-qm', 'leaf')
+    r.setup('commit', '--allow-empty', '-qm', 'before')
+    r.setup('init', '-q', '../outer')
+    r.setup('-C', '../outer', *permit, 'submodule', 'add', '-q', '../repo', 'middle')
+    r.setup('-C', '../outer', 'commit', '-qm', 'parent')
+    r.setup(*permit, 'submodule', 'add', '-q', '../child', 'sub')
+    r.setup('commit', '-qm', 'add leaf')
+    r.setup('-C', '../outer/middle', 'fetch', '-q', '--no-recurse-submodules', 'origin')
+    pin = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('-C', '../outer', 'update-index', '--cacheinfo', '160000', pin, 'middle')
+    r.setup('clone', '-q', '../child', '../outer/pool')
+    yield step('-C', '../outer', *permit, 'submodule', 'update', '-q', '--init', '--recursive', '--reference=../pool')
+    alt = r.base/'outer/.git/modules/middle/modules/sub/objects/info/alternates'
+    assert alt.read_text().splitlines() == [str(r.base/'outer/pool/.git/objects')]
+    assert r.setup('-C', '../outer/middle/sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+    r.setup('-C', '../outer/middle/sub', 'fsck', '--full', '--strict')
+
+
 def module_nested_single_reference(r):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always')
@@ -9062,6 +9134,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.single-reference': module_single_reference,
          'submodule.prefix-reference': module_prefix_reference,
          'submodule.nested-single-reference': module_nested_single_reference,
+         'submodule.relative-pools': module_relative_pools,
+         'submodule.sibling-pools': module_sibling_pools,
+         'submodule.incoming-pool': module_incoming_pool,
          'submodule.borrowed-pin': module_borrowed_pin,
          'submodule.add-reference': module_add_reference,
          'submodule.push-embedded': module_push_embedded,

@@ -10,7 +10,8 @@ use std::{
     ffi::{OsStr, OsString},
     fs, io,
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 mod publish;
@@ -31,8 +32,53 @@ pub(super) struct Fresh<H: HashKind> {
     admin: PathBuf,
     target: Id<H>,
     recommended: bool,
+    pools: Option<Arc<Pools>>,
     nested: Vec<Self>,
     config: Config,
+}
+
+// Recursive update passes the original argv to each child, not the outer clone's resolved paths.
+struct Pools {
+    references: clone::modules::References,
+    stores: Vec<(PathBuf, (u64, u64))>,
+}
+
+impl Pools {
+    fn anchor(root: &Path, path: &Path) -> PathBuf {
+        if path.is_absolute() || path.as_os_str().is_empty() {
+            return path.to_owned();
+        }
+        // The planned checkout may not exist yet. Only cancel leading parents against
+        // its validated directory chain; preserve symlinks followed by .. in the operand.
+        let mut base = root;
+        let mut parts = path.components();
+        while let Some(first) = parts.clone().next() {
+            match first {
+                Component::CurDir => (),
+                Component::ParentDir => base = base.parent().unwrap_or(base),
+                _ => break,
+            }
+            parts.next();
+        }
+        base.join(parts.as_path())
+    }
+
+    fn store(path: &Path) -> Result<(PathBuf, (u64, u64))> {
+        let git = Repository::resolve_git_dir(path, &path.join(".git"))?.unwrap_or_else(|| path.to_owned());
+        let admin = git.canonicalize().map_err(|e| Error::io("resolve", &git, e))?;
+        let objects = admin.join("objects");
+        let identity = reconnect::identity(&objects)?;
+        Ok((objects, identity))
+    }
+
+    fn check(&self) -> Result<()> {
+        for (path, expected) in self.references.paths.iter().zip(&self.stores) {
+            if Self::store(path)? != *expected {
+                return Err(Error::invalid("submodule reference changed during recursive update"));
+            }
+        }
+        Ok(())
+    }
 }
 
 // A staged clone or a sibling checkout can run hooks. Watch a constant
@@ -464,6 +510,7 @@ impl<H: HashKind> Fresh<H> {
                     admin,
                     target: request.target,
                     recommended: false,
+                    pools: None,
                     nested: Vec::new(),
                     config: Config::standalone(input.cwd, input.overrides)?,
                 });
@@ -648,6 +695,7 @@ impl<H: HashKind> Fresh<H> {
             admin,
             target,
             recommended,
+            pools: None,
             nested,
             config,
         })
@@ -687,6 +735,30 @@ impl<H: HashKind> Fresh<H> {
         !self.retained() && (self.recommended || policy.depth.is_some() || single == Some(true))
     }
 
+    pub(super) fn bind_pools(
+        plans: &mut [Self],
+        ctx: &Context<'_>,
+        root: &Path,
+        policy: clone::modules::Policy,
+        raw: &clone::modules::References,
+    ) -> Result<()> {
+        if plans.iter().all(Self::retained) {
+            return Ok(());
+        }
+        let references = clone::modules::References {
+            paths: raw.paths.iter().map(|path| Pools::anchor(root, path)).collect(),
+            dissociate: raw.dissociate,
+        };
+        references.check(ctx, policy)?;
+        let stores = references.paths.iter().map(|path| Pools::store(path)).collect::<Result<_>>()?;
+        let pools = Arc::new(Pools { references, stores });
+        for plan in plans.iter_mut().filter(|p| !p.retained()) {
+            plan.pools = Some(Arc::clone(&pools));
+            Self::bind_pools(&mut plan.nested, ctx, &plan.dir, policy, raw)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn check_staging(
         &self,
         policy: clone::modules::Policy,
@@ -723,6 +795,12 @@ impl<H: HashKind> Fresh<H> {
             return Ok(());
         }
         let Source::Clone(source) = &self.source else { return Err(Error::invalid("already staged submodule")) };
+        let references = if let Some(pools) = &self.pools {
+            pools.check()?;
+            &pools.references
+        } else {
+            references
+        };
         use std::os::unix::fs::MetadataExt;
         let staging = claim::Claimed::scratch(Some(ctx.root()?))?;
         let device = |path: &Path| path.metadata().map(|m| m.dev()).map_err(|e| Error::io("stat", path, e));
@@ -845,6 +923,9 @@ impl<H: HashKind> Fresh<H> {
         references: &clone::modules::References,
     ) -> Result<()> {
         let quiet = listing.quiet;
+        if let Some(pools) = &self.pools {
+            pools.check()?;
+        }
         let mut child = match self.source {
             Source::Clone(source) => {
                 if destination(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
@@ -865,7 +946,7 @@ impl<H: HashKind> Fresh<H> {
                     quiet,
                     checkout.then_some(self.target),
                     policy,
-                    references,
+                    self.pools.as_ref().map_or(references, |p| &p.references),
                 )?
             }
             Source::Staged(staging, checkout) => {
@@ -889,9 +970,13 @@ impl<H: HashKind> Fresh<H> {
                 let mut child = super::children::context(repo, cwd, &ctx.overrides, ctx.out);
                 let hex = self.target.hex();
                 let target = switch::Reconnected::Staged(hex.as_bytes());
-                if switch::checkout_reconnected(&mut child, target, &|repo| checkout.check(repo))?
-                    != ExitStatus::Success
-                {
+                let verify = |repo: &Repository| {
+                    if let Some(pools) = &self.pools {
+                        pools.check()?;
+                    }
+                    checkout.check(repo)
+                };
+                if switch::checkout_reconnected(&mut child, target, &verify)? != ExitStatus::Success {
                     return Err(Error::invalid("staged submodule checkout failed"));
                 }
                 child

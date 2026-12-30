@@ -16,7 +16,7 @@ pub(super) struct Retained<H: HashKind> {
     fetch: Option<Box<PreparedUpdate<H>>>,
 }
 
-fn identity(admin: &Path) -> Result<(u64, u64)> {
+pub(super) fn identity(admin: &Path) -> Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let meta = admin.symlink_metadata().map_err(|e| Error::io("inspect", admin, e))?;
     if !meta.is_dir() {

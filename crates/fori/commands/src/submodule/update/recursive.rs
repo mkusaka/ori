@@ -131,8 +131,9 @@ pub(super) fn plan<H: HashKind>(
     }
     let requests =
         requests.iter().map(|&(path, name, ref source, target)| Request { path, name, source, target }).collect();
-    let fresh =
+    let mut fresh =
         Fresh::batch(ctx, requests, true, options.no_fetch, 1, None, (!options.ignore_shallow).then_some(&cfg))?;
+    options.bind_pools(ctx, &mut fresh)?;
     if changed && fresh.iter().any(Fresh::retained) {
         return Err(Error::unsupported("changing retained nested layout"));
     }
