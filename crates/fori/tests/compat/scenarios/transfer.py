@@ -154,6 +154,91 @@ def listing_peeled_replace(r):
     yield step('ls-remote', '--refs', '--tags', '--sort=*objecttype', '.')
 
 
+def message_refs(r):
+    seed(r)
+    for name, message in [
+            ('one', b'\n\nTitle 10\nsecond... line!\n\nZulu\n\nReviewed-by: B\nNote: two\n'),
+            ('two', b'Title 2\r\nother\r\n\r\nAlpha\r\n'),
+            ('three', b'!Title 2\n\nAlpha\n\nReviewed-by: A\n continuation\nNote: ten\n'),
+            ('four', b'Title 2\n\nAlpha\n\n-----BEGIN SSH SIGNATURE-----\ntext\n'),
+            ('five', b'Title 2\n\nAlpha\n\n-----BEGIN PGP SIGNATURE-----\ntext\n'),
+            ('six', b'-----BEGIN PGP MESSAGE-----\nexample\n-----BEGIN SIGNED MESSAGE-----\nz\n'),
+            ('seven', b'Subject\n\nReviewed-by: A\nNote: last\n'),
+            ('eight', b'Subject\n\nReviewed-by: A\nNote: first\n')]:
+        oid = r.setup('commit-tree', 'HEAD:', '-p', 'HEAD', data=message).strip()
+        r.setup('branch', name, oid)
+        r.setup('tag', '-a', '--cleanup=verbatim', '-F', '-', 'tag-'+name, oid, data=message)
+    empty = r.setup('commit-tree', 'HEAD:', data=b'').strip()
+    r.setup('branch', 'empty', empty)
+    r.setup('tag', '-am', 'Nested', 'outer', 'tag-two')
+    r.setup('tag', 'light')
+    r.setup('tag', 'tree', 'HEAD:')
+    r.setup('tag', 'blob', 'HEAD:a')
+
+
+def listing_messages(r):
+    message_refs(r)
+    for key in ('subject', 'subject:sanitize', '-v:subject', 'body', 'body:', 'contents', 'contents:subject',
+                'contents:body', 'contents:signature', '-contents:size', 'v:contents:size',
+                'contents:lines=0', 'contents:lines=1', 'contents:lines=3', 'contents:lines=99'):
+        yield step('ls-remote', '--sort=-refname', '--sort='+key, '.')
+    yield step('ls-remote', '--sort=contents:body', '--sort=subject', '--sort=contents:size', '.')
+
+
+def listing_peeled_messages(r):
+    message_refs(r)
+    r.setup('-c', 'pack.threads=1', 'repack', '-ad')
+    r.setup('replace', 'one', 'three')
+    for key in ('*subject', '*body', '*body:', '-*contents:body', '*contents:signature', '*contents:size',
+                'v:*subject:sanitize', '*contents:lines=2', '*contents', '*raw'):
+        yield step('ls-remote', '--refs', '--sort=tag', '--sort='+key, '.')
+    r.env['GIT_NO_REPLACE_OBJECTS'] = '1'
+    yield step('ls-remote', '--sort=*parent:short', '--sort=subject', '--sort=*subject', '.')
+    yield step('ls-remote', '--sort=raw', '--sort=*raw', '--sort=authorname', '.')
+    yield step('ls-remote', '--sort=raw', '--sort=*contents:lines=2', '--sort=*author', '--sort=*parent', '.')
+
+
+def listing_raw(r):
+    seed(r)
+    for name, data in [('z', b'a\0first'), ('a', b'a\0last'), ('x', b'a\0'), ('b', b'a'),
+                       ('zero', b''), ('two', b'v2'), ('ten', b'v10'), ('high', b'\xff\x01')]:
+        oid = r.setup('hash-object', '-w', '--stdin', data=data).strip()
+        r.setup('tag', name, oid)
+        r.setup('tag', '-am', name, 'wrap-'+name, oid)
+    r.setup('tag', 'tree', 'HEAD:')
+    for key in ('raw', '-raw', 'v:raw', '*raw', '-v:*raw', 'raw:size', '*raw:size'):
+        yield step('ls-remote', '--tags', '--refs', '--sort=-refname', '--sort='+key, '.')
+    r.setup('replace', 'a', 'z')
+    yield step('ls-remote', '--sort=raw', '--sort=*raw', '.')
+
+
+def listing_trailers(r):
+    message_refs(r)
+    for key in ('trailers', 'contents:trailers', 'trailers:key=Reviewed-by,valueonly,unfold',
+                'trailers:keyonly', 'trailers:key=Note', '*contents:trailers:key=Note,valueonly',
+                'trailers:separator=%x2c,key_value_separator=%x3d', '-v:*trailers:only',
+                'trailers:separator', 'trailers:key_value_separator', 'trailers:only=bad,unfold',
+                'trailers:separator=%x00', 'contents:trailers:only,key=Note,separator=%x00'):
+        yield step('ls-remote', '--sort=-refname', '--sort='+key, '.')
+
+
+def listing_message_errors(r):
+    seed(r)
+    r.setup('tag', 'one')
+    for key in ('subject:bad', '*body:bad', 'contents:bad', '*contents:lines=-1', 'contents:lines=',
+                'contents:lines=4294967296', '*raw:bad', 'trailers:bad', 'contents:trailers:key',
+                'trailers:only=bad', 'trailers:only=bad,wat', 'trailers:only,,unfold'):
+        yield step('ls-remote', '--show-object-format', '--sort='+key, '.')
+    yield step('ls-remote', '--sort=subject:bad', '--no-sort', '.')
+    yield step('ls-remote', '--sort=contents:lines=-1', '--get-url', '.')
+    r.setup('init', '-q', '--object-format='+r.algo, '../empty')
+    cmd = ('-C', '../empty', 'ls-remote', '--show-object-format')
+    yield step(*cmd, '--sort=subject', '../repo', 'one')
+    for key in ('subject', '*contents:body', 'raw', 'trailers'):
+        yield step(*cmd, '--sort='+key, '--sort=refname', '../repo')
+    assert not r.setup('-C', '../empty', 'cat-file', '--batch-all-objects', '--batch-check')
+
+
 def linked_refs(r):
     seed(r)
     r.setup('branch', 'root')
@@ -6946,6 +7031,11 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.upload-selection': upload_selection,
          'fetch.upload-missing': upload_missing,
          'fetch.upload-lazy': upload_lazy,
+         'ls-remote.messages': listing_messages,
+         'ls-remote.peeled-messages': listing_peeled_messages,
+         'ls-remote.raw': listing_raw,
+         'ls-remote.trailers': listing_trailers,
+         'ls-remote.message-errors': listing_message_errors,
          'ls-remote.links': listing_links,
          'ls-remote.tag-links': listing_tag_links,
          'ls-remote.link-overrides': listing_link_overrides,

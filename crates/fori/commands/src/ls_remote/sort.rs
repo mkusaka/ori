@@ -1,5 +1,6 @@
-//! Sort advertisements locally. Only peeling, links and identities need object bodies.
+//! Sort advertisements locally, loading object data only for requested keys.
 mod identity;
+mod message;
 use super::Row;
 use crate::revision;
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
@@ -27,6 +28,9 @@ enum Field {
     Target,
     TargetKind,
     Identity(Identity),
+    Message(message::Part, usize),
+    ContentSize,
+    Raw,
     Head,
     Empty,
 }
@@ -127,6 +131,11 @@ impl Key {
             b"objectsize" if arg.is_empty() => Field::Size,
             b"objectsize" if arg == b"disk" => Field::Disk,
             b"raw" if arg == b"size" => Field::Size,
+            b"raw" if arg.is_empty() => Field::Raw,
+            b"contents" if arg == b"size" => Field::ContentSize,
+            // grab_sub_body_contents matches the whole spelling for legacy body.
+            b"body" if arg.is_empty() && field.ends_with(b":") => Field::Message(message::Part::Empty, 0),
+            b"subject" | b"body" | b"contents" | b"trailers" => Field::Message(message::Part::parse(atom, arg)?, 0),
             b"objectsize" | b"raw" if !arg.is_empty() => {
                 return Err(Error::invalid(format!(
                     "unrecognized %({}) argument: {}",
@@ -152,12 +161,20 @@ impl Key {
         if deref && !repository {
             return Err(Error::unsupported("ls-remote sort key"));
         }
-        let arg =
-            if kind.tag_link() || matches!(kind, Field::ParentCount | Field::Size | Field::Disk | Field::Identity(_)) {
-                &[][..]
-            } else {
-                arg
-            };
+        let arg = if kind.tag_link()
+            || matches!(
+                kind,
+                Field::ParentCount
+                    | Field::Size
+                    | Field::Disk
+                    | Field::Identity(_)
+                    | Field::Message(..)
+                    | Field::ContentSize
+            ) {
+            &[][..]
+        } else {
+            arg
+        };
         let short = if matches!(kind, Field::Empty) {
             None
         } else if arg == b"short" {
@@ -381,19 +398,23 @@ struct Metadata<H: HashKind> {
     peeled: Option<Id<H>>,
     width: usize,
     people: [Box<[identity::Value]>; 2],
+    message: Option<Box<message::Cache>>,
     links: Option<Box<Links<H>>>,
 }
 
 #[derive(Default)]
 struct Body<'a> {
     people: Vec<&'a Identity>,
+    messages: Vec<&'a message::Part>,
+    content_size: bool,
+    raw: bool,
     commit: bool,
     tag: bool,
 }
 
 impl Body<'_> {
     fn needed(&self) -> bool {
-        self.commit || self.tag || !self.people.is_empty()
+        self.commit || self.tag || self.raw || self.content_size || !self.people.is_empty() || !self.messages.is_empty()
     }
 }
 
@@ -447,8 +468,20 @@ impl<H: HashKind> Objects<H> {
             None
         };
         let (disk, base) = if self.storage { self.store.storage(&physical)? } else { (0, Id::null()) };
-        self.cache
-            .insert(id, Metadata { kind, size, disk, base, peeled, width: 0, people: Default::default(), links: None });
+        self.cache.insert(
+            id,
+            Metadata {
+                kind,
+                size,
+                disk,
+                base,
+                peeled,
+                width: 0,
+                people: Default::default(),
+                message: None,
+                links: None,
+            },
+        );
         Ok(())
     }
 
@@ -461,27 +494,39 @@ impl<H: HashKind> Objects<H> {
                 continue;
             }
             let info = self.cache.get_mut(&target).ok_or_else(|| Error::invalid("missing sort target"))?;
-            let Some(kind @ (ObjectKind::Commit | ObjectKind::Tag)) = info.kind else { continue };
+            let Some(kind) = info.kind else { continue };
+            let text = matches!(kind, ObjectKind::Commit | ObjectKind::Tag);
             // ref-filter parses the commit even for an inapplicable tag atom.
             if kind == ObjectKind::Commit && !self.ancestry {
                 crate::ranges::read_ancestry(ctx, &mut self.replacements)?;
                 self.ancestry = true;
             }
-            let links = info.links.is_none() && if kind == ObjectKind::Commit { fields.commit } else { fields.tag };
-            let people = !fields.people.is_empty() && info.people[view].is_empty();
-            if !links && !people {
+            let links =
+                text && info.links.is_none() && if kind == ObjectKind::Commit { fields.commit } else { fields.tag };
+            let people = text && !fields.people.is_empty() && info.people[view].is_empty();
+            let cached = info.message.as_deref();
+            let messages = text
+                && ((!fields.messages.is_empty() && cached.is_none_or(|m| m.parts[view].is_empty()))
+                    || (fields.content_size && cached.is_none_or(|m| m.size.is_none())));
+            let raw = fields.raw && cached.is_none_or(|m| m.raw.is_none());
+            if !links && !people && !messages && !raw {
                 continue;
             }
-            let physical = self.replacements.resolve(target)?;
-            if self.loaded != Some(physical) {
-                if self.store.read(&physical, &mut self.scratch)? != kind {
-                    return Err(Error::corrupt("object type changed during sort"));
+            let data = if let Some(bytes) = cached.and_then(|m| m.raw.as_deref()) {
+                bytes
+            } else {
+                let physical = self.replacements.resolve(target)?;
+                if self.loaded != Some(physical) {
+                    if self.store.read(&physical, &mut self.scratch)? != kind {
+                        return Err(Error::corrupt("object type changed during sort"));
+                    }
+                    self.loaded = Some(physical);
                 }
-                self.loaded = Some(physical);
-            }
+                &self.scratch
+            };
             if links {
                 info.links = Some(Box::new(if kind == ObjectKind::Commit {
-                    let commit = fori_history::Commit::<H>::parse(&self.scratch)?;
+                    let commit = fori_history::Commit::<H>::parse(data)?;
                     let link = |id| LinkedId { id, width: 0 };
                     let parents = match self.replacements.parents(target) {
                         Some(ids) => ids.iter().copied().map(link).collect(),
@@ -490,18 +535,24 @@ impl<H: HashKind> Objects<H> {
                     Links::Commit { tree: link(commit.tree), parents }
                 } else {
                     // %(object) is the immediate declared target, not the peeled object.
-                    let tag = fori_history::Tag::<H>::parse(&self.scratch)?;
+                    let tag = fori_history::Tag::<H>::parse(data)?;
                     Links::Tag { name: tag.name.to_vec(), target: tag.target, kind: tag.kind }
                 }));
             }
-            if !people {
-                continue;
+            if people {
+                info.people[view] = fields
+                    .people
+                    .iter()
+                    .map(|field| field.render(kind, data, ctx, &mut self.mailmap))
+                    .collect::<Result<_>>()?;
             }
-            info.people[view] = fields
-                .people
-                .iter()
-                .map(|field| field.render(kind, &self.scratch, ctx, &mut self.mailmap))
-                .collect::<Result<_>>()?;
+            if messages {
+                info.message.get_or_insert_default().populate(view, &fields.messages, &self.scratch);
+            }
+            if raw {
+                info.message.get_or_insert_default().raw = Some(std::mem::take(&mut self.scratch).into_boxed_slice());
+                self.loaded = None;
+            }
         }
         Ok(())
     }
@@ -549,8 +600,12 @@ fn sort_objects<H: HashKind>(
         let view = &mut fields[usize::from(key.deref)];
         view.commit |= key.field.commit_link();
         view.tag |= key.field.tag_link();
-        if let Field::Identity(person) = &key.field {
-            view.people.push(person);
+        match &key.field {
+            Field::Identity(person) => view.people.push(person),
+            Field::Message(part, _) => view.messages.push(part),
+            Field::Raw => view.raw = true,
+            Field::ContentSize => view.content_size = true,
+            _ => (),
         }
     }
     let bodies = fields.iter().any(Body::needed);
@@ -656,13 +711,17 @@ pub(super) fn apply<H: HashKind>(
             abbreviate(layout, keys, rows)?;
         }
     }
-    let mut slots = [0, 0];
+    let mut people = [0, 0];
+    let mut messages = [0, 0];
     for key in keys.iter_mut() {
-        if let Field::Identity(person) = &mut key.field {
-            let slot = &mut slots[usize::from(key.deref)];
-            person.slot = *slot;
-            *slot += 1;
-        }
+        let (slot, counts) = match &mut key.field {
+            Field::Identity(person) => (&mut person.slot, &mut people),
+            Field::Message(_, slot) => (slot, &mut messages),
+            _ => continue,
+        };
+        let next = &mut counts[usize::from(key.deref)];
+        *slot = *next;
+        *next += 1;
     }
     let empty_person = identity::Value::default();
     let mut date_initialized = false;
@@ -682,6 +741,21 @@ pub(super) fn apply<H: HashKind>(
             let target = |row: &Row<H>| if key.deref { cache[&row.id].peeled } else { Some(row.id) };
             let metadata = |row: &Row<H>| target(row).map(|id| &cache[&id]);
             let order = match key.field {
+                Field::Raw => {
+                    let raw = |row| {
+                        let value = metadata(row).and_then(|m| m.message.as_ref()?.raw.as_deref()).unwrap_or_default();
+                        if key.version { value.split(|&b| b == 0).next().unwrap_or_default() } else { value }
+                    };
+                    bytes(raw(a), raw(b))
+                }
+                Field::Message(_, slot) => {
+                    let value = |row| {
+                        metadata(row)
+                            .and_then(|m| m.message.as_ref()?.parts[usize::from(key.deref)].get(slot))
+                            .map_or(&[][..], Vec::as_slice)
+                    };
+                    bytes(value(a), value(b))
+                }
                 Field::Identity(ref person) => {
                     let value = |row| {
                         metadata(row)
@@ -712,11 +786,12 @@ pub(super) fn apply<H: HashKind>(
                     }
                     bytes(&rendered.0, &rendered.1)
                 }
-                Field::Size | Field::Disk | Field::ParentCount => {
+                Field::Size | Field::Disk | Field::ParentCount | Field::ContentSize => {
                     let size = |row| {
                         let m = metadata(row)?;
                         match key.field {
                             Field::Disk => Some(m.disk),
+                            Field::ContentSize => m.message.as_ref()?.size,
                             Field::ParentCount => match m.links.as_deref()? {
                                 Links::Commit { parents, .. } => Some(parents.len() as u64),
                                 _ => None,
@@ -771,7 +846,17 @@ pub(super) fn apply<H: HashKind>(
             k.deref
                 || k.field.commit_link()
                 || k.field.tag_link()
-                || matches!(k.field, Field::Kind | Field::Size | Field::Disk | Field::Base | Field::Identity(_))
+                || matches!(
+                    k.field,
+                    Field::Kind
+                        | Field::Size
+                        | Field::Disk
+                        | Field::Base
+                        | Field::Identity(_)
+                        | Field::Message(..)
+                        | Field::ContentSize
+                        | Field::Raw
+                )
         })
     {
         return sort_objects(ctx, keys, rows, arena, compare);
