@@ -416,7 +416,7 @@ impl<H: HashKind> Files<H> {
     fn read_loose(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
         let path = self.path(name, false)?;
         let (_, bare) = name.split_scope();
-        if !bare.as_bytes().starts_with(b"refs/") && bare.as_bytes().contains(&b'/') {
+        if !bare.as_bytes().starts_with(b"refs/") && (bare.as_bytes().contains(&b'/') || !bare.as_bytes().is_ascii()) {
             crate::publish::check_path(&path, bare, false)?;
             match path.symlink_metadata() {
                 Ok(m) if m.is_symlink() => return Err(Error::invalid("symlink in literal reference path")),
