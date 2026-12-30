@@ -3123,6 +3123,32 @@ row cut from the enclosing writer. The regression writes after a prefix,
 checks IEOT against output offsets and hashes the expected headers. A
 second token and dirty map of the same wire size leave EOIE unchanged.
 
+### F121 — generate IEOT pairs across splice runs (F60 root)
+
+`compat/verify/splice_records.rs` calls production `offsets/block.rs::width`
+and `offsets/records.rs::run` on the same valid output plan as F117.
+Changed entries offer one row. Raw pieces can be clipped at any positive
+length before a run, so the proof does not require old and new restart
+positions to agree. The returned length drives the next output ordinal.
+
+`chain` partitions the record bytes into eight-byte pairs. The offset
+comes from the supplied output position at the start of the block. The
+count covers the whole block or the remaining rows, whichever is smaller.
+While a piece ends inside a block, `boundary` tracks the end already
+promised by its pair. More runs in that block append nothing. At the end
+of the plan the pairs cover exactly the output count. Zero or one entry,
+or at most one requested block, produces no table.
+
+F120's supplied-byte case remains separate. In the generated case the
+harness checks the payload size before framing and proves the chain on
+the bytes after the IEOT version field. Only a generated payload exceeding
+`u32` can take the size refusal. The proof assumes a `u32` row count and
+one supplied `u32` offset per output row. It does not derive those offsets
+from the entry encoder, verify the capturing run callbacks or prove the
+reader accepts the resulting table. The regression checks all four pairs
+and reopens ten rows after a deletion, an insertion and two replacement
+stages move a former v4 restart into a block interior.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

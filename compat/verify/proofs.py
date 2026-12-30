@@ -1486,6 +1486,9 @@ PROOFS = [
         ("write", INDEX_RECORDS, "checked_add(4)", "checked_add(8)", "postcondition not satisfied"),
         ("scan", INDEX_EOIE, "tail.split_at_checked(size as usize)", "tail.split_at_checked(0)", "assertion failed"),
         ("append", "compat/verify/splice_offsets.rs", "eoie::write(out, 0, cut, digest)", "eoie::write(out, 0, 0, digest)", "postcondition not satisfied"),
+        ("run", INDEX_RECORDS, "block::rows(width, entries, first)", "block::rows(n, entries, first)", "postcondition not satisfied"),
+        ("run", INDEX_RECORDS, "block::run(width, first, len)", "block::run(width, 0, len)", "postcondition not satisfied"),
+        ("piece", "compat/verify/splice_records.rs", "let offset = offsets[at]", "let offset = offsets[first]", "precondition not satisfied"),
     ]),
     ("F62", "verus", "compat/verify/fori_fsmn.rs", set(), [
         ("header", INDEX_FSMN, "match version {", "match version & 3 {", "postcondition not satisfied"),

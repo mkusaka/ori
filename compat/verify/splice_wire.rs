@@ -1,5 +1,5 @@
 //! F118: read a splice's actual FSMN bytes using the output count.
-use super::{splice_table, expand, frame, fsmn, membership, monitor, plan, slot, splice_monitor, stream, unique};
+use super::{expand, frame, fsmn, membership, monitor, plan, slot, splice_monitor, splice_records, splice_table, stream, unique};
 use plan::Piece;
 use splice_monitor::{expected, placed, ready};
 use vstd::prelude::*;
@@ -72,13 +72,34 @@ proof fn restored(input: Seq<u64>, dirty: Seq<u64>, decoded: Seq<u64>, p: Piece<
     }
 }
 
+// Keep F120's arbitrary-byte framing case independent of pair generation.
+enum Table<'a> {
+    Supplied(&'a [u8]),
+    Generate { offsets: &'a [u32], caps: &'a [usize], requested: usize },
+}
+
+spec fn admissible(table: Table, pieces: Seq<Piece<bool>>, count: usize, at_cut: bool) -> bool {
+    match table {
+        Table::Supplied(data) => data.len() + 4 <= u32::MAX && (data.len() == 0 || at_cut),
+        Table::Generate { offsets, caps, .. } => at_cut && splice_records::inputs(pieces, count, offsets@, caps@),
+    }
+}
+
+spec fn oversized(table: Table, records: Seq<u8>) -> bool {
+    match table {
+        Table::Generate { offsets, requested, .. } =>
+            splice_records::complete(offsets@, requested, records) && records.len() + 4 > u32::MAX,
+        _ => false,
+    }
+}
+
 fn persist(pieces: &[Piece<bool>], count: u32, input: &[u64], mut out: Vec<u8>, token: &[u8],
-    around: splice_table::Around, records: &[u8],
+    around: splice_table::Around, table: Table,
     field: impl Fn(u32) -> [u8; 4] + Copy, bytes: impl Fn(u64) -> [u8; 8],
     find: impl Fn(&[u8]) -> Option<usize>, trailer: impl Fn([u8; 4]) -> u32,
-    read: impl Fn(&[u8]) -> Option<u64>) -> (rows: Vec<u64>)
+    read: impl Fn(&[u8]) -> Option<u64>) -> (result: Result<Vec<u64>, Vec<u8>>)
     requires plan::valid(pieces@, count as usize), splice_table::valid(out@, around),
-        records.len() + 4 <= u32::MAX, records.len() > 0 ==> around.cut == out.len(),
+        admissible(table, pieces@, count as usize, around.cut == out.len()),
         token.len() <= 65535, forall|i: int| 0 <= i < token.len() ==> #[trigger] token@[i] != 0,
         forall|w: u64| #[trigger] bytes.requires((w,)),
         forall|w: u64, b: [u8; 8]| #[trigger] bytes.ensures((w,), b) ==> expand::value(b@) == w,
@@ -87,14 +108,29 @@ fn persist(pieces: &[Piece<bool>], count: u32, input: &[u64], mut out: Vec<u8>, 
         forall|b: [u8; 4]| #[trigger] trailer.requires((b,)),
         forall|b: [u8; 4], n: u32| #[trigger] trailer.ensures((b,), n) ==> frame::be(b@, 0) == n,
         forall|s: &[u8]| s@.len() == 8 ==> #[trigger] read.requires((s,)), expand::exact(read), fsmn::search(find),
-    ensures forall|j: int| 0 <= j < pieces.len() ==> #[trigger] placed(input@, rows@, pieces@[j]),
-        forall|q: usize| q >= count ==> !#[trigger] slot::present(rows@, q),
-        rows.len() == 0 || rows@.last() != 0,
-        stream::bits(rows@) <= count, minimal(rows@),
+    ensures match result {
+        Err(data) => oversized(table, data@),
+        Ok(rows) => {
+            &&& forall|j: int| 0 <= j < pieces.len() ==> #[trigger] placed(input@, rows@, pieces@[j])
+            &&& forall|q: usize| q >= count ==> !#[trigger] slot::present(rows@, q)
+            &&& rows.len() == 0 || rows@.last() != 0
+            &&& stream::bits(rows@) <= count && minimal(rows@)
+        },
+    },
 {
     let dirty = splice_monitor::remap(pieces, count as usize, input);
     bounded(&dirty, count);
-    super::splice_offsets::blocks(&mut out, records, around);
+    match table {
+        Table::Supplied(data) => super::splice_offsets::blocks(&mut out, data, around),
+        Table::Generate { offsets, caps, requested } => {
+            let data = splice_records::build(pieces, count as usize, offsets, caps, requested);
+            if data.len() > (u32::MAX - 4) as usize { return Err(data); }
+            super::splice_offsets::blocks(&mut out, &data, around);
+            if !data.is_empty() {
+                assert(splice_records::complete(offsets@, requested, out@.skip(around.cut + 12)));
+            }
+        },
+    }
     let decoded = monitor(out, token, &dirty, count as usize, around, field, bytes, find, trailer, read);
     proof {
         assert forall|j: int| 0 <= j < pieces.len() implies #[trigger] placed(input@, decoded@, pieces@[j]) by {
@@ -104,6 +140,6 @@ fn persist(pieces: &[Piece<bool>], count: u32, input: &[u64], mut out: Vec<u8>, 
             membership(dirty@, decoded@, q);
         }
     }
-    decoded
+    Ok(decoded)
 }
 }

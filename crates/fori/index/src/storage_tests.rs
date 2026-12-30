@@ -2470,6 +2470,48 @@ fn offset_records_count_across_pieces_and_reject_partial_pairs() -> Result<()> {
 }
 
 #[test]
+fn splice_records_count_across_changed_stages_and_shifted_raw_restarts() -> Result<()> {
+    let paths = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    let rows = paths.map(|path| (path.as_bytes(), 0));
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let mut bytes = Vec::new();
+    entries(4, &rows)?.splice(&[], &options)?.with_acceleration(true, 3).write(None, &mut bytes)?;
+    let image = Image::<Sha1>::open(bytes, Timestamp::default(), false)?;
+    let d = image.entry(image.slot(3).ok_or_else(bad)?)?;
+    let edits = [
+        Edit::Remove(b"a"),
+        Edit::Put(Entry { path: b"bb", ..d }),
+        Edit::Put(Entry { stage: 1, ..d }),
+        Edit::Put(Entry { stage: 3, ..d }),
+    ];
+    let mut update = image.monitor_update(Some(b"new"))?;
+    for slot in image.slots() {
+        if slot.index() != 6 {
+            update.checked(slot)?;
+        }
+    }
+    let plan = image.splice(&edits, &options)?.with_monitor(&update)?.with_acceleration(true, 4);
+    let mut out = Vec::new();
+    let offsets = plan.write_with_offsets(None, &mut out)?;
+    let index = Index::<Sha1>::parse(out)?;
+    index.verify_checksum()?;
+    // Block two starts at stage 1 and spans stage 3 and e. Block three
+    // starts at f; the old restart g is now inside it, not a fifth pair.
+    assert_eq!(index.blocks()?, [0, 3, 6, 9]);
+    assert_eq!(offsets.len(), 10);
+    let table = [1, offsets[0], 3, offsets[3], 3, offsets[6], 3, offsets[9], 1].map(u32::to_be_bytes);
+    assert_eq!(index.extension(b"IEOT"), Some(table.as_flattened()));
+    for (i, offset) in offsets.into_iter().enumerate() {
+        assert_eq!(offset as usize, index.offset(i)?);
+        let row = index.row(i)?;
+        let expected = plan.entry(i)?;
+        assert_eq!((row.path, row.stage), (expected.path, expected.stage));
+        assert_eq!(row.flags.fsmonitor_valid, !matches!(i, 1 | 3 | 4 | 7));
+    }
+    Ok(())
+}
+
+#[test]
 fn shifted_v4_blocks_rewrite_old_and_new_boundaries() -> Result<()> {
     let rows: &[(&[u8], u8)] = &[
         (b"dir/a", 0),
