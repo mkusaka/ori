@@ -76,7 +76,13 @@ fn display<H: HashKind>(
     let mut shown = 0;
     let mut style = pretty::Format::default();
     let mut mailmap = None;
-    let mut notes = super::notes::Selection::default();
+    let mut notes = super::notes::Options::default();
+    let mut encoding = ctx
+        .repo
+        .config
+        .get("i18n.logoutputencoding")
+        .or_else(|| ctx.repo.config.get("i18n.commitencoding"))
+        .unwrap_or(b"UTF-8");
     let mut verify = !rev_list && ctx.repo.config.boolean("log.showsignature", false)?;
     let mut diff_args = Vec::new();
     let mut renames = Vec::new();
@@ -101,8 +107,11 @@ fn display<H: HashKind>(
             b"--color=auto" => colour = None,
             b"--mailmap" | b"--use-mailmap" if !rev_list => mailmap = Some(true),
             b"--no-mailmap" | b"--no-use-mailmap" if !rev_list => mailmap = Some(false),
-            b"--no-notes" if !rev_list => notes.enabled = Some(false),
-            b"--notes" | b"--show-notes" if !rev_list => notes.enabled = Some(true),
+            _ if !rev_list && notes.parse(value) => (),
+            b"--encoding" if !rev_list => {
+                encoding = args.next().ok_or_else(|| Error::invalid("Option '--encoding' requires a value"))?;
+            }
+            _ if !rev_list && let Some(label) = value.strip_prefix(b"--encoding=") => encoding = label,
             b"-g" | b"--walk-reflogs" if rev_list || walk == Walk::Log => (),
             b"--parents" => parents = true,
             b"--show-signature" | b"--no-show-signature" => verify = !rev_list && value == b"--show-signature",
@@ -221,6 +230,11 @@ fn display<H: HashKind>(
     if rev_list && targets.is_empty() && !all && branches.is_empty() {
         return crate::rev_list::usage_error();
     }
+    // Only an implicit format enables notes by default, including for message grep.
+    let notes = if rev_list { super::notes::Selection::default() } else { notes.finish(&mut style) };
+    if walk == Walk::Log && style.style.is_empty() {
+        style.select(&ctx.repo.config, b"medium")?;
+    }
     let (multiline, template) = match style.style.as_slice() {
         b"" | b"oneline" => (None, None),
         format @ (b"email" | b"mboxrd") => (Some(format), Some(b"".as_slice())),
@@ -309,11 +323,9 @@ fn display<H: HashKind>(
     } else {
         Default::default()
     };
-    standard.notes_disabled = rev_list || notes.enabled == Some(false);
-    notes.enabled.get_or_insert_with(|| !rev_list && standard.requests(|s| s.starts_with(b"N")));
+    standard.notes_disabled = rev_list || style.notes_disabled;
     let mut notes = notes.resolve_with(ctx, &store, refs)?;
-    let mut note = Vec::new();
-    let mut note_buf = Vec::new();
+    let mut note_buf = super::notes::Buffer::default();
     // Git revision.c:add_pending_object_with_path validates named tips, but only
     // direct commits start logs. Missing historical records are skipped instead.
     let is_commit = |id, tip: Option<&[u8]>| match store.header(&id) {
@@ -478,12 +490,6 @@ fn display<H: HashKind>(
     };
     let mut line = Vec::new();
     let mut raw = Vec::new();
-    let encoding = ctx
-        .repo
-        .config
-        .get("i18n.logoutputencoding")
-        .or_else(|| ctx.repo.config.get("i18n.commitencoding"))
-        .unwrap_or(b"UTF-8");
     super::mail_options(ctx, &mut standard, encoding, None)?;
     let output_encoding = super::Encoding::parse(encoding)?;
     let mut converted = Vec::new();
@@ -540,11 +546,14 @@ fn display<H: HashKind>(
         let encoding = original.encoding();
         let bytes = output_encoding.convert(encoding, &raw, &mut converted)?;
         let commit = if std::ptr::eq(bytes, raw.as_slice()) { original } else { fori_history::Commit::parse(bytes)? };
-        if let Some(filter) = &filter
-            && (!filter.matches_reflog(record.message)?
-                || !filter.matches(bytes, commit.message(), &standard, &mut identity)?)
-        {
-            continue;
+        if let Some(filter) = &filter {
+            if !filter.matches_reflog(record.message)? {
+                continue;
+            }
+            let message = note_buf.render(&store, &mut notes, id, &output_encoding, true, commit.message())?;
+            if !filter.matches(bytes, message, &standard, &mut identity)? {
+                continue;
+            }
         }
         if let Some(spec) = &paths {
             // Reflog order is not ancestry: compare each target with its
@@ -613,10 +622,7 @@ fn display<H: HashKind>(
                 line.extend_from_slice(standard.colour.reset());
             }
         }
-        note.clear();
-        for source in &mut notes {
-            source.append(&store, id, standard.custom().is_some(), &mut note_buf, &mut note)?;
-        }
+        let note = note_buf.render(&store, &mut notes, id, &output_encoding, standard.custom().is_some(), b"")?;
         let entry = pretty::Entry {
             encoding,
             width: None,
@@ -626,7 +632,7 @@ fn display<H: HashKind>(
             store: &store,
             minimum,
             refs: labels.get(&id).map(Vec::as_slice).unwrap_or_default(),
-            notes: &note,
+            notes: note,
         };
         if !first && (style.separator || multiline.is_some()) {
             ctx.out.write_all(end).map_err(crate::output_error)?;
@@ -680,7 +686,7 @@ fn display<H: HashKind>(
         if multiline.is_some() {
             body.clear();
             entry.render(&standard, &mut body)?;
-            super::finish_notes(&standard.style, &note, &mut body);
+            super::finish_notes(&standard.style, note, &mut body);
             heading_end = body.iter().position(|&c| c == b'\n').map_or(body.len(), |i| i + 1);
             if verify && let Err(error) = super::signatures::show(ctx, &standard.colour, id, &raw, &mut line) {
                 ctx.out
@@ -714,7 +720,7 @@ fn display<H: HashKind>(
                 )?;
                 // --summary opens a section even for a content-only change.
                 if (!changes.is_empty() || changed) && !oneline && has_heading {
-                    separator = super::patch_separator(diff, &standard.style, &note);
+                    separator = super::patch_separator(diff, &standard.style, note);
                 }
             }
         }

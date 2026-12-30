@@ -86,6 +86,14 @@ impl Encoding {
         Ok(Self { label: value.to_vec(), codec: Codec::named(value) })
     }
 
+    pub(super) fn note<'a>(&self, raw: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+        if matches!(self.codec, Codec::Original | Codec::Utf8) {
+            return None;
+        }
+        let bytes = raw.split(|&b| b == 0).next()?;
+        self.codec.encode(std::str::from_utf8(bytes).ok()?)
+    }
+
     pub(crate) fn convert<'a>(&self, source: Option<&[u8]>, raw: &'a [u8], buf: &'a mut Vec<u8>) -> Result<&'a [u8]> {
         if matches!(self.codec, Codec::Original) || source.is_none() && matches!(self.codec, Codec::Utf8) {
             return Ok(raw);

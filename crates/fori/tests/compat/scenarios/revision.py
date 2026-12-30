@@ -1571,16 +1571,110 @@ def pretty_notes_fields(r):
         yield step(*cmd, '--no-notes', '--format=%gD|%N|%+N', 'HEAD')
 
 
-def reflog_notes_fanout(r):
+def note_fanout(r):
     seed(r)
     oid = r.setup('rev-parse', 'HEAD').strip()
     data = b'commit refs/notes/commits\ncommitter A <a@example.org> 1234 +0000\ndata 1\nx\n'
     for path, text in ((oid, b'last'), (oid[:2] + b'/' + oid[2:], b'first')):
         data += b'M 100644 inline ' + path + b'\ndata <<END\n' + text + b'\nEND\n'
     r.setup('fast-import', '--quiet', data=data + b'\n')
+
+
+def reflog_notes_fanout(r):
+    note_fanout(r)
     for fmt in ('%%N', '%+N'):
         yield step('log', '-g', '--format=%gD|' + fmt, 'HEAD')
         yield step('cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
+
+
+def notes_repeated(r):
+    note_fanout(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('reset', '--hard', '-q', 'HEAD^')
+    for cmd in (('log', '-g'), ('reflog', 'show')):
+        yield step(*cmd, '--grep=^last$', '--format=%gd|%N', 'HEAD')
+        yield step('cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
+
+
+def display_notes(r):
+    seed(r)
+    for ref, text in [('commits', 'primary'), ('extra', 'second'), ('more/detail', 'third')]:
+        r.setup('notes', '--ref=' + ref, 'add', '-m', text)
+    r.setup('config', 'notes.displayRef', 'refs/notes/more/*')
+
+
+def notes_reset(r):
+    display_notes(r)
+    for cmd in (('log',), ('show', '-s'), ('log', '-g'), ('reflog', 'show')):
+        for flag in ('--show-notes=extra', '--notes=extra'):
+            yield step(*cmd, '--format=%N', '--notes=more/detail', '--no-notes', flag, 'HEAD')
+
+
+def notes_standard(r):
+    display_notes(r)
+    for flags in [('--no-standard-notes',), ('--standard-notes',), ('--notes', '--no-standard-notes'),
+                  ('--no-standard-notes', '--show-notes-by-default'), ('--no-notes', '--show-notes-by-default')]:
+        yield step('log', '--format=%N|%+N', *flags, 'HEAD')
+        yield step('log', '-g', '--format=%N|%+N', *flags, 'HEAD')
+
+
+def notes_patterns(r):
+    display_notes(r)
+    for cmd in (('log', '-g'), ('reflog', 'show')):
+        for flags in [('--notes=more/*',), ('--notes=*', '--notes', '--notes=extra'),
+                      ('--no-standard-notes', '--show-notes=extra'), ('--notes=notes/extra', '--notes=refs/notes/extra')]:
+            yield step(*cmd, '--format=medium', *flags, 'HEAD')
+
+
+def notes_config(r):
+    display_notes(r)
+    r.setup('config', '--unset-all', 'notes.displayRef')
+    for ref in ('notes/extra', 'notes/*', 'notes/commits', 'refs/notes/extra^0', 'missing', ''):
+        yield step('-c', 'notes.displayRef=' + ref, 'log', '-g', '--notes', 'HEAD')
+    yield step('-c', 'notes.displayRef', 'log', '-0', '--notes')
+    yield step('-c', 'notes.displayRef', 'log', '--notes=extra', '--format=%N', 'HEAD')
+
+
+def notes_unknown(r):
+    seed(r)
+    for cmd in (('log',), ('reflog', 'show')):
+        for name in ('absent', '', 'absent*'):
+            yield step(*cmd, '--format=%s|%N', '--notes=' + name, 'HEAD')
+
+
+def notes_implicit(r):
+    display_notes(r)
+    for cmd in (('log', '-g'), ('reflog', 'show')):
+        yield step(*cmd, 'HEAD')
+        for flags in [(), ('--pretty=medium',), ('--no-notes',), ('--notes=extra',)]:
+            yield step(*cmd, '--grep=third', *flags, 'HEAD')
+
+
+def notes_search(r):
+    display_notes(r)
+    for cmd in (('log',), ('show', '-s'), ('log', '-g'), ('reflog', 'show')):
+        for pattern in ('^primary$', '^    primary', 'Notes:', '^third$'):
+            yield step(*cmd, '--format=%s', '--notes', '--grep=' + pattern, 'HEAD')
+        yield step(*cmd, '--format=%s', '--notes=extra', '--grep=first', '--grep=second', '--all-match', 'HEAD')
+
+
+def notes_bytes(r):
+    seed(r)
+    for data in [b'one   \n \ntwo\t\n\n', b'\n', b'a\0b\nc\n', b'no newline']:
+        blob = r.setup('hash-object', '-w', '--stdin', data=data).strip().decode()
+        r.setup('notes', 'add', '-f', '-C', blob)
+        yield step('log', '--format=medium', '--notes', 'HEAD')
+        yield step('log', '-g', '--format=%N', 'HEAD')
+        yield step('reflog', 'show', '--format=email', '--notes', 'HEAD')
+
+
+def notes_encoding(r):
+    seed(r)
+    r.setup('notes', 'add', '-m', 'caf\u00e9')
+    for cmd in (('log',), ('show', '-s'), ('log', '-g'), ('reflog', 'show')):
+        yield step(*cmd, '--encoding=ISO-8859-1', '--format=%N', 'HEAD')
+        yield step(*cmd, '--encoding', 'ascii', '--format=medium', '--notes', 'HEAD')
+        yield step('-c', 'i18n.logOutputEncoding=ISO-8859-1', *cmd, '--notes', '--format=raw', 'HEAD')
 
 
 def pretty_notes_mail(r):
@@ -3891,6 +3985,16 @@ cases = {
     'revision.pretty-notes-fields': pretty_notes_fields,
     'revision.pretty-notes-mail': pretty_notes_mail,
     'revision.reflog-notes-fanout': reflog_notes_fanout,
+    'revision.notes-repeated': notes_repeated,
+    'revision.notes-reset': notes_reset,
+    'revision.notes-standard': notes_standard,
+    'revision.notes-patterns': notes_patterns,
+    'revision.notes-unknown': notes_unknown,
+    'revision.notes-config': notes_config,
+    'revision.notes-implicit': notes_implicit,
+    'revision.notes-search': notes_search,
+    'revision.notes-bytes': notes_bytes,
+    'revision.notes-encoding': notes_encoding,
     'revision.pretty-unknown-fields': pretty_unknown_fields,
     'revision.rev-list-pretty-fields': revision_pretty_fields,
     'revision.reflog-formats': reflog_formats,

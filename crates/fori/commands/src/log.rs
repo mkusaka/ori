@@ -70,7 +70,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         operand = matches!(
             arg.as_bytes(),
-            b"-S" | b"-G" | b"--find-object" | b"--line-prefix" | b"--grep" | b"--author" | b"--committer"
+            b"-S"
+                | b"-G"
+                | b"--find-object"
+                | b"--line-prefix"
+                | b"--grep"
+                | b"--author"
+                | b"--committer"
+                | b"--encoding"
         );
         matches!(arg.as_bytes(), b"-g" | b"--walk-reflogs")
     }) {
@@ -89,12 +96,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             paths |= s == "--";
             paths || !matches!(s.as_bytes(), b"--graph" | b"--no-graph")
         });
-        // Unlike `reflog show`, log defaults to medium with full object IDs.
-        if !options.iter().take_while(|s| *s != "--").any(|s| {
-            s.as_bytes().starts_with(b"--format=") || s.as_bytes().starts_with(b"--pretty=") || s == "--oneline"
-        }) {
-            options.insert(0, "--pretty=medium".into());
-        }
         if !ctx.repo.config.boolean("log.abbrevcommit", false)? {
             options.insert(0, "--no-abbrev-commit".into());
         }
@@ -289,9 +290,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         .or_else(|| ctx.repo.config.get("i18n.commitencoding"))
         .unwrap_or(b"UTF-8");
     let mut minimum = None;
-    let mut notes = notes::Selection::default();
-    let mut standard_notes = None;
-    let mut notes_by_default = false;
+    let mut notes = notes::Options::default();
     let mut full_diff = false;
     if let Some(value) = ctx.repo.config.get("log.diffmerges")
         && !matches!(
@@ -537,25 +536,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 )));
             }
             b"--full-diff" => full_diff = true,
-            b"--notes" | b"--show-notes" => {
-                notes.enabled = Some(true);
-                standard_notes = Some(true);
-            }
-            b"--show-notes-by-default" => notes_by_default = true,
-            b"--standard-notes" => {
-                notes.enabled.get_or_insert(false);
-                standard_notes = Some(true);
-            }
-            b"--no-standard-notes" => standard_notes = Some(false),
-            b"--no-notes" => {
-                standard_notes = Some(false);
-                notes = notes::Selection { enabled: Some(false), ..Default::default() };
-            }
-            _ if let Some(name) = arg.strip_prefix(b"--show-notes=") => {
-                standard_notes.get_or_insert(true);
-                notes.add(name);
-            }
-            _ if arg.starts_with(b"--notes=") => notes.add(arg.strip_prefix(b"--notes=").unwrap_or_default()),
+            _ if notes.parse(arg) => (),
             b"--mailmap" | b"--use-mailmap" => fmt.use_map = true,
             b"--no-mailmap" | b"--no-use-mailmap" => fmt.use_map = false,
             b"--no-color" | b"--color=never" | b"--color=auto" | b"--color" | b"--color=always" => {
@@ -1011,15 +992,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     } else {
         None
     };
-    notes.defaults = standard_notes.unwrap_or(false);
-    if standard_notes == Some(false) && notes.extra.is_empty() {
-        notes.enabled = Some(false);
-    }
-    if notes_by_default {
-        notes.enabled.get_or_insert(true);
-    }
-    fmt.notes_disabled = notes.enabled == Some(false);
-    notes.enabled.get_or_insert_with(|| fmt.style.is_empty() || fmt.requests(|s| s.starts_with(b"N")));
+    let notes = notes.finish(&mut fmt);
     let opts = Options {
         destination,
         line_specs,
@@ -1401,7 +1374,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         history.simplify_by_decoration(names.keys().copied());
     }
     let mut notes = opts.notes.resolve_with(ctx, &store, &*refs)?;
-    let mut note_buf = Vec::new();
+    let mut note_buf = notes::Buffer::default();
 
     let mut description = if let Some(pattern) = opts.fmt.custom() {
         crate::describe::Description::prepare(ctx, &store, pattern)?.map(Box::new)
@@ -1689,7 +1662,6 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let mut limit = 1;
     let mut out = Vec::new();
     let mut patch = Vec::new();
-    let mut note = Vec::new();
     let mut converted = Vec::new();
     let mut highlighted = Vec::new();
     let mut grep_line = Vec::new();
@@ -1834,15 +1806,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 }
             }
             if let Some(filter) = &opts.filter {
-                let mut message = commit.message();
-                if !notes.is_empty() {
-                    note.clear();
-                    note.extend_from_slice(message);
-                    for source in &mut notes {
-                        source.append(&store, id, false, &mut note_buf, &mut note)?;
-                    }
-                    message = &note;
-                }
+                let message = note_buf.render(&store, &mut notes, id, &opts.encoding, true, commit.message())?;
                 if !filter.matches(raw, message, &opts.fmt, &mut grep_line)? {
                     continue;
                 }
@@ -2010,10 +1974,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 None
             };
             let start = out.len();
-            note.clear();
-            for source in &mut notes {
-                source.append(&store, id, opts.fmt.custom().is_some(), &mut note_buf, &mut note)?;
-            }
+            let note = note_buf.render(&store, &mut notes, id, &opts.encoding, opts.fmt.custom().is_some(), b"")?;
             if let Some(description) = &mut description {
                 description.render(&store, id, opts.fmt.description.get_or_insert_with(Vec::new))?;
             }
@@ -2026,7 +1987,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 store: &store,
                 minimum,
                 refs: names.get(&id).map(Vec::as_slice).unwrap_or_default(),
-                notes: &note,
+                notes: note,
             };
             let mut emitted_prefix = start;
             let mut render_title = |out: &mut Vec<u8>| -> Result<usize> {
@@ -2043,9 +2004,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                     {
                         highlighted.clear();
                         entry.render_with_parents(&opts.fmt, &mut highlighted, display_parents)?;
-                        if let Some(header) = highlighted.strip_suffix(note.as_slice()) {
+                        if let Some(header) = highlighted.strip_suffix(note) {
                             filter.highlight(header, out)?;
-                            out.extend_from_slice(&note);
+                            out.extend_from_slice(note);
                         } else {
                             filter.highlight(&highlighted, out)?;
                         }
@@ -2053,7 +2014,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                         let mut fields = signatures::Fields::new(ctx, signed_bytes);
                         entry.render_fields(&opts.fmt, out, display_parents, Some(&mut fields), None)?;
                     }
-                    finish_notes(&opts.fmt.style, &note, out);
+                    finish_notes(&opts.fmt.style, note, out);
                     if !opts.fmt.multiline() && !opts.fmt.separator {
                         out.push(opts.term);
                     }
@@ -2177,7 +2138,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                     any = true;
                     if heading && (!patch.is_empty() || preselect && !opts.no_patch) && opts.fmt.style != b"oneline" {
                         out.extend_from_slice(prefix);
-                        out.extend_from_slice(patch_separator(diff, &opts.fmt.style, &note));
+                        out.extend_from_slice(patch_separator(diff, &opts.fmt.style, note));
                     }
                     out.extend_from_slice(&patch);
                 }
@@ -2209,7 +2170,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                         if combined {
                             out.push(opts.term);
                         } else {
-                            out.extend_from_slice(patch_separator(diff, &opts.fmt.style, &note));
+                            out.extend_from_slice(patch_separator(diff, &opts.fmt.style, note));
                         }
                     }
                     out.extend_from_slice(&patch);

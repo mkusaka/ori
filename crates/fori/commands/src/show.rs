@@ -143,7 +143,7 @@ pub(crate) fn note<H: HashKind>(
     root: Id<H>,
     id: Id<H>,
     out: &mut Vec<u8>,
-    combined: &mut Vec<Vec<u8>>,
+    mut combined: impl FnMut(Id<H>, &[u8]),
 ) -> Result<bool> {
     // A single target can be present at several fanout levels. In tree
     // order the directory precedes the flat name, so visit deepest first.
@@ -206,7 +206,7 @@ pub(crate) fn note<H: HashKind>(
         out.push(b'\n');
         out.extend_from_slice(&suffix);
         current = fori_core::hash_object(ObjectKind::Blob, out)?;
-        combined.push(out.clone());
+        combined(current, out);
     }
     Ok(true)
 }
