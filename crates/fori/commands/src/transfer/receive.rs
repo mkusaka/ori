@@ -246,7 +246,20 @@ pub(crate) fn fetch_with_haves<H: HashKind>(
     tips: impl Iterator<Item = Id<H>>,
     haves: &Haves<H>,
 ) -> Result<Option<ReceivedPack<H>>> {
-    receive(options, session, depth, refs, store, (tips.collect(), Vec::new()), haves)?.into_pack()
+    receive(options, session, depth, refs, store, (tips.collect(), Sources::Ids), haves)?.into_pack()
+}
+
+pub(crate) fn fetch_pack<H: HashKind>(
+    options: &Options<'_, '_>,
+    session: Download<H>,
+    depth: Option<Depth>,
+    refs: &dyn RefStore<H>,
+    store: &ObjectStore<H>,
+    advertised: &[(&[u8], Id<H>)],
+) -> Result<Option<ReceivedPack<H>>> {
+    let haves = Haves { seeds: Vec::new(), restricted: None, include: Default::default() };
+    let tips = advertised.iter().map(|(_, id)| *id).collect();
+    receive(options, session, depth, refs, store, (tips, Sources::Advertised(advertised)), &haves)?.into_pack()
 }
 
 pub(crate) enum Installation<H: HashKind> {
@@ -305,7 +318,7 @@ pub(crate) fn try_fetch<H: HashKind>(
     // Keep the selected names through want-ref negotiation: an unchanged alias
     // of a wanted object is not itself a request to follow that alias.
     let tips = wanted.chunk_by(|a, b| a.source == b.source).map(|group| group[0].new).collect();
-    receive(options, session, depth, refs, store, (tips, wanted), haves)
+    receive(options, session, depth, refs, store, (tips, Sources::Mapped(wanted)), haves)
 }
 
 pub(crate) struct Haves<H: HashKind> {
@@ -346,19 +359,30 @@ impl<H: HashKind> Haves<H> {
     }
 }
 
+enum Sources<'a, 'b, H: HashKind> {
+    Ids,
+    Advertised(&'a [(&'b [u8], Id<H>)]),
+    Mapped(Vec<&'a mut super::updates::Mapped<'b, H>>),
+}
+
 fn receive<H: HashKind>(
     options: &Options<'_, '_>,
     session: Download<H>,
     depth: Option<Depth>,
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
-    (mut wants, rows): (Vec<Id<H>>, Vec<&mut super::updates::Mapped<'_, H>>),
+    (mut wants, sources): (Vec<Id<H>>, Sources<'_, '_, H>),
     Haves { seeds, restricted, include }: &Haves<H>,
 ) -> Result<Receipt<H>> {
+    let (rows, advertised) = match sources {
+        Sources::Ids => (Vec::new(), &[][..]),
+        Sources::Mapped(rows) => (rows, &[][..]),
+        Sources::Advertised(names) => (Vec::new(), names),
+    };
     // Git fetch-pack.c sorts the advertised refs by name, not OID.
     // A clone already provides them in that order (HEAD first). Changing
     // the order by hash also changes the server's pack traversal.
-    if !rows.is_empty() || matches!(options.source, Source::Clone | Source::RejectShallow) {
+    if !rows.is_empty() || !advertised.is_empty() || matches!(options.source, Source::Clone | Source::RejectShallow) {
         // fetch-pack sends one want per distinct source on a full wire refresh.
         if !options.refetch || !matches!(session, Download::Wire(_)) {
             let mut seen = std::collections::HashSet::with_capacity(wants.len());
@@ -500,17 +524,18 @@ fn receive<H: HashKind>(
             return Ok(Receipt::Success(Installation::InstalledPack(installed)));
         }
     };
-    let named = session.supports_want_ref() && !rows.is_empty();
+    let named = session.supports_want_ref() && !(rows.is_empty() && advertised.is_empty());
     if named {
         // A name and a literal ID may refer to the same advertised tip. Keep
         // the literal want even if the server resolves that name differently.
         let mut literal = std::collections::HashSet::new();
         let requested: std::collections::HashSet<_> = wants.iter().copied().collect();
-        for row in rows.iter().filter(|row| requested.contains(&row.new)) {
-            if row.source.starts_with(b"refs/") {
-                session.want_ref(row.source).map_err(transport_error)?;
+        let mapped = rows.iter().map(|row| (row.source, row.new));
+        for (name, id) in mapped.chain(advertised.iter().copied()).filter(|(_, id)| requested.contains(id)) {
+            if name == b"HEAD" || name.starts_with(b"refs/") {
+                session.want_ref(name).map_err(transport_error)?;
             } else {
-                literal.insert(row.new);
+                literal.insert(id);
             }
         }
         wants.retain(|id| literal.remove(id));
@@ -598,6 +623,12 @@ fn receive<H: HashKind>(
         })?
     };
     if named {
+        // fetch-pack prints the advertisement but verifies the resolved pack tips.
+        for &(name, _) in advertised {
+            if let Some(hex) = stream.wanted(name) {
+                wants.push(Id::parse(hex)?);
+            }
+        }
         for row in rows {
             if let Some(hex) = stream.wanted(row.source) {
                 row.new = Id::parse(hex)?;

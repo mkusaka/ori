@@ -188,10 +188,6 @@ pub(crate) fn open_push(
     })
 }
 
-pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Peer> {
-    open_upload(config, cwd, url, None, None)
-}
-
 // RUN_SETUP changes directory only inside the discovered worktree. Keep the
 // original cwd for bare repositories and explicit out-of-tree invocations.
 pub(crate) fn setup_dir<'a>(layout: &'a fori_repo::Layout, cwd: &'a Path) -> &'a Path {

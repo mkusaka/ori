@@ -10,7 +10,7 @@ use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_net::protocol::Depth;
 use std::{
     collections::BTreeSet,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, Read},
     os::unix::ffi::OsStrExt,
 };
@@ -18,6 +18,7 @@ use std::{
 #[derive(Default)]
 struct Options<'a> {
     all: bool,
+    include_tag: bool,
     verbose: bool,
     quiet: bool,
     no_progress: bool,
@@ -34,13 +35,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut opts = Options::default();
     let mut stdin = false;
     let mut diagnostic = false;
+    let mut upload = None;
     let mut args = args.iter().map(|s| s.as_bytes()).peekable();
     while let Some(arg) = args.next_if(|a| a.starts_with(b"-")) {
         match arg {
             b"--" => break,
             b"--all" => opts.all = true,
+            b"--include-tag" => opts.include_tag = true,
             b"-v" => opts.verbose = true,
             b"--no-filter" => opts.filter = None,
+            _ if let Some(value) = arg.strip_prefix(b"--upload-pack=").or_else(|| arg.strip_prefix(b"--exec=")) => {
+                if value.is_empty() {
+                    return Err(Error::invalid("empty upload service"));
+                }
+                upload = Some(OsStr::from_bytes(value));
+            }
             _ if let Some(value) = arg.strip_prefix(b"--filter=") => {
                 let filter = receive::blob_filter(value)?;
                 if !value.starts_with(b"blob:") || opts.filter.is_some() {
@@ -80,7 +89,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         opts.refs.extend(data.split(|&b| b == b'\n').filter(|line| !line.is_empty()));
     }
-    let mut peer = transfer::open(&ctx.repo.config, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), url)?;
+    let cwd = transfer::setup_dir(&ctx.repo.layout, &ctx.cwd);
+    let mut peer = transfer::open_upload(&ctx.repo.config, cwd, url, upload, None)?;
     // Unlike porcelain, fetch-pack requests server counters even with redirected stderr.
     if let Peer::Wire(wire) = &mut peer {
         wire.set_progress(!opts.no_progress, opts.quiet);
@@ -142,7 +152,12 @@ fn diagnose(ctx: &mut Context<'_>, url: &[u8]) -> Result<ExitStatus> {
 }
 
 fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Peer) -> Result<ExitStatus> {
-    let (listing, session) = Listing::<H>::read(peer)?;
+    let (listing, mut session) = Listing::<H>::read(peer)?;
+    if opts.include_tag
+        && let transfer::source::Download::Wire(wire) = &mut session
+    {
+        wire.request_tags();
+    }
     let store = ctx.objects::<H>()?;
     let refs = refs::store::<H>(ctx)?;
     let mut options = receive::options::<H>(ctx, opts.keep)?;
@@ -187,7 +202,7 @@ fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Peer) 
             receive::report_want(&store, name, id)?;
         }
     }
-    let pack = receive::fetch(&options, session, opts.depth, &*refs, &store, selected.iter().map(|(_, id)| *id))?;
+    let pack = receive::fetch_pack(&options, session, opts.depth, &*refs, &store, &selected)?;
     // Plumbing transfers ownership of the keep to the caller, whereas
     // fetch releases it before publishing its own references.
     if let Some(pack) = pack {
