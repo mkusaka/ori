@@ -16,6 +16,60 @@ fn incoming<H: HashKind>() -> Result<Vec<u8>> {
 }
 
 #[test]
+fn only_checked_pack_frames_seed_the_first_window() -> Test {
+    fn check<H: HashKind>() -> Test {
+        // Framing only: a one-row v1 index and a patterned payload so a
+        // misplaced header, trailer or offset is visible in the cached span.
+        let mut raw = 1u32.to_be_bytes().repeat(256);
+        raw.extend_from_slice(&12u32.to_be_bytes());
+        raw.extend_from_slice(Id::<H>::null().as_bytes());
+        raw.extend_from_slice(&vec![0xab; H::LEN]);
+        let mut hash = H::File::default();
+        hash.update(&raw);
+        raw.extend_from_slice(hash.finish().as_bytes());
+        let index = Index::<H>::parse("test.pack".into(), raw)?;
+        for (pos, end, retained) in
+            [(12, 13, 1), (12, 4108, 4096), (12, 5000, 4096), (903, 5000, 0), (904, 5000, 4096), (4999, 5000, 1)]
+        {
+            let copy = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+            let file = copy.file();
+            let mut bytes = b"PACK\0\0\0\x03\0\0\0\x01".to_vec();
+            bytes.extend((12..end).map(|i| (i % 251) as u8));
+            bytes.extend_from_slice(index.checksum().as_bytes());
+            let region = Region { file, pos, end };
+            let mut window = window::Window::<H>::default();
+            // Short speculative reads must leave the window empty.
+            assert!(window.opening(Region { file, pos, end }).is_none());
+            for damage in [0, 7, 11, end as usize, bytes.len() - 1] {
+                bytes[damage] ^= 0x80;
+                file.write_all_at(&bytes, 0)?;
+                assert!(pack_end(file, &index, None).is_err());
+                assert!(pack_end(file, &index, Some((pos, &mut window))).is_err());
+                bytes[damage] ^= 0x80;
+            }
+            file.write_all_at(&bytes, 0)?;
+            let (limit, stamp) = pack_end(file, &index, Some((pos, &mut window)))?;
+            assert_eq!(limit, end);
+            window.bind(&stamp);
+            let mut cursor = window.cursor(index.checksum(), region);
+            let expected = &bytes[pos as usize..end as usize];
+            assert_eq!(cursor.current_span(), &expected[..retained]);
+            let mut body = Vec::new();
+            cursor.read_to_end(&mut body)?;
+            assert_eq!(body, expected);
+            assert!(window.opening(Region { file, pos: 12, end }).is_none());
+            let other = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+            window.bind(&other.file().metadata()?.into());
+            let moved = window.cursor(index.checksum(), Region { file: other.file(), pos, end });
+            assert!(moved.current_span().is_empty());
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn verified_body_reuses_one_lookup_without_reordering_packs() -> Test {
     use std::sync::atomic::Ordering;
 

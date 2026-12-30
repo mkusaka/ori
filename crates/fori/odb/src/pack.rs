@@ -383,7 +383,7 @@ impl<H: HashKind> ObjectStore<H> {
             }
             let Some(first_offset) = index.find(first)? else { continue };
             let file = File::open(&index.path).map_err(|e| Error::io("open pack", &index.path, e))?;
-            let (end, stamp) = pack_end(&file, index)?;
+            let (end, stamp) = pack_end(&file, index, None)?;
             let mut offsets = Vec::with_capacity(ids.len());
             offsets.push(first_offset);
             let Some((rows, hits)) = index.boundary_offsets(rest, &mut offsets)? else { return Ok(None) };
@@ -654,12 +654,25 @@ fn delta_size(input: impl BufRead, size: u64, state: &mut Option<zlib_rs::Inflat
     Ok(delta::sizes(&mut &prefix[..n])?.1)
 }
 
-fn pack_end<H: HashKind>(file: &File, index: &Index<H>) -> Result<(u64, PackStamp)> {
+fn pack_end<H: HashKind>(
+    file: &File,
+    index: &Index<H>,
+    first: Option<(u64, &mut window::Window<H>)>,
+) -> Result<(u64, PackStamp)> {
     let metadata = file.metadata().map_err(|e| Error::io("stat", &index.path, e))?;
     let len = metadata.len();
     let end = len.checked_sub(H::LEN as u64).filter(|&n| n >= 12).ok_or_else(invalid)?;
+    let mut page = first.and_then(|(pos, window)| {
+        let bytes = window.opening(Region { file, pos, end })?;
+        Some((pos, window, bytes))
+    });
     let mut header = [0; 12];
-    file.read_exact_at(&mut header, 0).map_err(|_| invalid())?;
+    if let Some((12, _, bytes)) = &mut page {
+        header.copy_from_slice(bytes.get(..12).ok_or_else(invalid)?);
+        bytes.drain(..12);
+    } else {
+        file.read_exact_at(&mut header, 0).map_err(|_| invalid())?;
+    }
     let [b'P', b'A', b'C', b'K', 0, 0, 0, 2 | 3, a, b, c, d] = header else { return Err(invalid()) };
     if u32::from_be_bytes([a, b, c, d]) as usize != index.count {
         return Err(Error::corrupt(format!(
@@ -668,11 +681,23 @@ fn pack_end<H: HashKind>(file: &File, index: &Index<H>) -> Result<(u64, PackStam
         )));
     }
     let mut trailer = H::Bytes::default();
-    file.read_exact_at(trailer.as_mut(), end).map_err(|_| invalid())?;
+    if let Some((pos, _, bytes)) = &mut page
+        && bytes.len() as u64 == len - *pos
+    {
+        let body = bytes.len().checked_sub(H::LEN).ok_or_else(invalid)?;
+        trailer.as_mut().copy_from_slice(bytes.get(body..).ok_or_else(invalid)?);
+        bytes.truncate(body);
+    } else {
+        file.read_exact_at(trailer.as_mut(), end).map_err(|_| invalid())?;
+    }
     if trailer.as_ref() != index.checksum.as_bytes() {
         return Err(invalid());
     }
-    Ok((end, metadata.into()))
+    let stamp = metadata.into();
+    if let Some((pos, window, bytes)) = page {
+        window.seed(index.checksum, &stamp, pos, bytes);
+    }
+    Ok((end, stamp))
 }
 
 impl<H: HashKind> Reader<'_, H> {
@@ -802,7 +827,12 @@ impl<H: HashKind> Reader<'_, H> {
                     }
                     Err(e) => return Err(Error::io("open", &idx.path, e)),
                 };
-                let (end, stamp) = match pack_end(&file, idx) {
+                let first = if self.pin && i < PINNED {
+                    Some((offset, window::slot(&mut self.scratch.windows, slot)?))
+                } else {
+                    None
+                };
+                let (end, stamp) = match pack_end(&file, idx, first) {
                     Ok(info) => info,
                     Err(err) => {
                         if let Some(report) = self.store.packs.report
@@ -890,10 +920,7 @@ impl<H: HashKind> ObjectStore<H> {
         prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<()>,
         scratch: &mut Scratch<H>,
     ) -> Result<(ObjectKind, u64)> {
-        if scratch.windows.len() <= slot {
-            scratch.windows.resize_with(slot + 1, Default::default);
-        }
-        let window = scratch.windows.get_mut(slot).ok_or_else(invalid)?;
+        let window = window::slot(&mut scratch.windows, slot)?;
         window.bind(&opened.stamp);
         let file = &opened.file;
         let end = opened.end;

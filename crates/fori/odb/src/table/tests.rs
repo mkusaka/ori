@@ -16,7 +16,7 @@ fn compare_bucket(width: usize, padding: usize) -> Result<()> {
     }
     names.sort();
     let mut limits = Box::new([1; 257]);
-    limits.get_mut(129..).ok_or_else(bad)?.fill(names.len() + 1);
+    limits.get_mut(129..).ok_or_else(bad)?.fill(u32::try_from(names.len() + 1).map_err(|_| bad())?);
     let fan = Fanout(limits);
     let mut raw = vec![0x42; 3 + width + padding];
     for name in &names {
@@ -37,6 +37,25 @@ fn compare_bucket(width: usize, padding: usize) -> Result<()> {
         check(&miss)?;
     }
     assert!(fan.search(&table, &key, 4 + padding, width + padding).is_err());
+    Ok(())
+}
+
+#[test]
+fn fanout_keeps_unsigned_counts_until_checked_offset_arithmetic() -> Result<()> {
+    let mut raw = 0x7fff_ffffu32.to_be_bytes().repeat(128);
+    raw.extend_from_slice(&0x8000_0000u32.to_be_bytes());
+    raw.extend_from_slice(&u32::MAX.to_be_bytes().repeat(127));
+    let fan = Fanout::parse(&raw)?;
+    assert_eq!(std::mem::size_of_val(&*fan.0), 257 * 4);
+    assert_eq!(fan.count(), u32::MAX as usize);
+    assert_eq!(fan.buckets().nth(128), Some((128, 0x8000_0000)));
+    let table = Table::memory(Vec::new());
+    assert_eq!(fan.search(&table, &[255; 20], 0, 20)?, (u32::MAX as usize, false));
+    assert!(fan.search(&table, &[128; 20], 0, 20).is_err());
+    assert!(fan.search(&table, &[129; 32], 1, usize::MAX).is_err());
+    raw[128 * 4] = 0;
+    assert!(Fanout::parse(&raw).is_err());
+    assert!(Fanout::parse(&raw[..1023]).is_err());
     Ok(())
 }
 

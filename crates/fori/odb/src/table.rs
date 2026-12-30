@@ -200,14 +200,15 @@ impl Table {
 }
 
 // Indexes move through several Result and Option layers during discovery.
-// Keep the 2 KiB table out of every caller's stack frame.
-pub(super) struct Fanout(Box<[usize; 257]>);
+// Keep cumulative counts at their wire width. Only widen the selected
+// bucket for checked byte arithmetic, not every row on every pack open.
+pub(super) struct Fanout(Box<[u32; 257]>);
 impl Fanout {
     pub(super) fn parse(data: &[u8]) -> Result<Self> {
         let bytes = data.first_chunk::<1024>().ok_or_else(bad)?;
         let mut limits = Box::new([0; 257]);
         for (slot, word) in limits.iter_mut().skip(1).zip(bytes.as_chunks::<4>().0) {
-            *slot = u32::from_be_bytes(*word) as usize;
+            *slot = u32::from_be_bytes(*word);
         }
         if !limits.is_sorted() {
             return Err(bad());
@@ -215,10 +216,10 @@ impl Fanout {
         Ok(Self(limits))
     }
     pub(super) fn count(&self) -> usize {
-        self.0[256]
+        self.0[256] as usize
     }
     pub(super) fn buckets(&self) -> impl Iterator<Item = (u8, usize)> + '_ {
-        (0..=u8::MAX).zip(self.0.iter().skip(1).copied())
+        (0..=u8::MAX).zip(self.0.iter().skip(1).map(|&n| n as usize))
     }
     /// Skip the initial page reads only if the batch will cross the normal
     /// promotion threshold. Cap speculation at one cache worth of data, so
@@ -247,6 +248,7 @@ impl Fanout {
     pub(super) fn search(&self, data: &Table, key: &[u8], first: usize, stride: usize) -> Result<(usize, bool)> {
         let bucket = usize::from(*key.first().ok_or_else(bad)?);
         let &[lo, hi] = self.0.get(bucket..).and_then(|tail| tail.first_chunk::<2>()).ok_or_else(bad)?;
+        let (lo, hi) = (lo as usize, hi as usize);
         if lo == hi {
             return Ok((lo, false));
         }

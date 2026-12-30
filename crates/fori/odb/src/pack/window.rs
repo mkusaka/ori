@@ -1,6 +1,7 @@
 use super::Region;
 use fori_core::{HashKind, Id};
 use std::io::{self, BufRead, Read};
+use std::os::unix::fs::FileExt;
 use zlib_rs::Inflate;
 
 /// The window belongs to one reader, not to the file descriptor. A nearby
@@ -24,7 +25,63 @@ pub(super) struct Scratch<H: HashKind> {
     pub(super) chain: Vec<(u64, u64, u64)>,
     pub(super) seen: super::offsets::Offsets,
 }
+const PAGE: usize = 4096;
+
+pub(super) fn slot<H: HashKind>(windows: &mut Vec<Window<H>>, slot: usize) -> fori_core::Result<&mut Window<H>> {
+    if windows.len() <= slot {
+        windows.resize_with(slot + 1, Default::default);
+    }
+    windows.get_mut(slot).ok_or_else(super::invalid)
+}
+
+// Join only contiguous reads: the requested first page and one or both
+// framing checks. Don't bridge a gap to a random object in the middle.
+fn opening_range<H: HashKind>(pos: u64, end: u64) -> Option<std::ops::Range<u64>> {
+    if !(12..end).contains(&pos) {
+        return None;
+    }
+    let first = pos == 12;
+    let last = end - pos <= PAGE as u64;
+    if first || last {
+        let start = if first { 0 } else { pos };
+        let stop = if last { end.checked_add(H::LEN as u64)? } else { pos + PAGE as u64 };
+        Some(start..stop)
+    } else {
+        None
+    }
+}
+
 impl<H: HashKind> Window<H> {
+    pub(super) fn opening(&self, region: Region<'_>) -> Option<Vec<u8>> {
+        // Never displace a warmed window on a refresh or an unpinned reopen.
+        if self.pack.is_some() {
+            return None;
+        }
+        let range = opening_range::<H>(region.pos, region.end)?;
+        let mut bytes = vec![0; (range.end - range.start) as usize];
+        // A speculative payload failure must not turn a readable header
+        // into a pack error. Fall back to the original independent reads.
+        region.file.read_exact_at(&mut bytes, range.start).ok()?;
+        Some(bytes)
+    }
+
+    pub(super) fn seed(&mut self, pack: Id<H>, stamp: &crate::index::PackStamp, pos: u64, bytes: Vec<u8>) {
+        self.bind(stamp);
+        self.pack = Some(pack);
+        self.start = pos;
+        self.bytes = bytes;
+        self.previous = None;
+        self.trace(pos, self.bytes.len());
+    }
+
+    fn trace(&self, start: u64, loaded: usize) {
+        if super::trace_ranges()
+            && let Some(pack) = self.pack
+        {
+            fori_core::trace::number("odb", "pack_window", format_args!("{pack} {start} {loaded}"));
+        }
+    }
+
     // A new descriptor can have the same trailer but different contents.
     pub(super) fn bind(&mut self, stamp: &crate::index::PackStamp) {
         if self.stamp.as_ref() != Some(stamp) {
@@ -80,7 +137,6 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         let w = &mut self.window;
         // Consecutive reads are a scan or a large object. A jump is often
         // a tree followed by its parent just before it in the same page.
-        const PAGE: usize = 4096;
         const SCAN: usize = 65536;
         // A miss just beyond the other span can continue that stream.
         if pos.abs_diff(w.start) > (2 * SCAN) as u64
@@ -200,11 +256,7 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
                 work.bytes += loaded as u64;
                 work.elapsed += clock.elapsed();
             }
-            if super::trace_ranges()
-                && let Some(pack) = w.pack
-            {
-                fori_core::trace::number("odb", "pack_window", format_args!("{pack} {start} {loaded}"));
-            }
+            w.trace(start, loaded);
             let offset = (pos - start) as usize;
             if offset == 0 || offset < loaded {
                 return Ok(&w.bytes[retained + offset..]);
@@ -217,6 +269,38 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         self.region.pos = self.region.pos.saturating_add(n as u64);
     }
 }
+#[test]
+fn opening_only_joins_the_requested_page_to_adjacent_frames() {
+    fn check<H: HashKind>() {
+        let hash = H::LEN as u64;
+        let page = PAGE as u64;
+        let range = opening_range::<H>;
+        assert_eq!(range(12, 12), None);
+        assert_eq!(range(11, 13), None);
+        assert_eq!(range(12, 13), Some(0..13 + hash));
+        assert_eq!(range(12, 12 + page), Some(0..12 + page + hash));
+        assert_eq!(range(12, 13 + page), Some(0..12 + page));
+        assert_eq!(range(13, 13 + page), Some(13..13 + page + hash));
+        assert_eq!(range(13, 14 + page), None);
+        assert_eq!(range(u64::MAX - 1, u64::MAX), None);
+        assert_eq!(range(12, u64::MAX - hash), Some(0..12 + page));
+        for end in [13, 12 + page, 13 + page, 3 * page] {
+            for pos in 0..=end + 1 {
+                let Some(span) = range(pos, end) else {
+                    assert!(!(12..end).contains(&pos) || pos != 12 && end - pos > page);
+                    continue;
+                };
+                let from = span.start.max(12);
+                let to = span.end.min(end);
+                assert_eq!(from..to, pos..end.min(pos + page));
+                assert!(span.start == 0 || span.end == end + hash);
+            }
+        }
+    }
+    check::<fori_core::Sha1>();
+    check::<fori_core::Sha256>();
+}
+
 #[test]
 fn measuring_the_current_span_never_loads_or_switches_windows() -> io::Result<()> {
     use fori_core::Sha1;
