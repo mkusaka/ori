@@ -556,6 +556,17 @@ path it cannot borrow a worker's discarded buffer for incidental bases.
 Compare base reads and total scan bytes as well as wall time. Range probes
 report ordered reads by chunk, not in physical completion order.
 
+Range boundaries need not divide the rows equally. Each header gets a
+fixed weight equivalent to 2 KiB of reading, plus the gap from its previous
+neighbor. Gaps over 16 KiB start a fresh probe and count only 128 bytes;
+the first row gets the average weight. Each cut can shift by at most one
+eighth of an equal chunk. Within eight rows of the weighted split, the
+scanner prefers a natural break or the widest remaining gap. This is a
+planning estimate, not a byte counter. Unknown delta placement, short
+reads and scheduling can still make a smaller range finish last. Compare
+`range_max_ns`, `range_scope_ns`, reads and total parse time together;
+a smaller maximum at the expense of a longer scope is not a win.
+
 For parallel scans `range_sum_ns` and `range_max_ns` are the sum and
 maximum of worker elapsed times. They include the caller's chunk but not
 the subsequent chain traversal. The maximum fits within `parse_us`; the

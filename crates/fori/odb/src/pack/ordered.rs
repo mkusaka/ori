@@ -19,13 +19,55 @@ pub(super) enum Link {
 
 const SPAN: usize = 65536;
 const PREFIX: usize = 128;
+const MAX_GAP: u64 = 16384;
+const MAX_WORKERS: usize = 4;
 
 pub(super) fn workers(rows: usize) -> usize {
     // Bound both thread startup and the temporary table of parsed headers.
     if !(8192..=65536).contains(&rows) {
         return 1;
     }
-    fori_core::threads(4)
+    fori_core::threads(MAX_WORKERS)
+}
+
+// Keep the row count close to equal: delta prefixes aren't known until we
+// parse them. Within that bound, share the bytes between nearby headers too.
+fn range_ends(offsets: &[u64], workers: usize) -> [usize; MAX_WORKERS] {
+    let size = offsets.len().div_ceil(workers);
+    let mut ends = std::array::from_fn(|i| ((i + 1) * size).min(offsets.len()));
+    if size < 64 || workers == 1 {
+        return ends;
+    }
+    // About two KiB of read work per header in the clocked parallel scan.
+    // A gap beyond the read-ahead limit starts a new, short probe instead.
+    const HEADER: u64 = 2048;
+    let gap = |i: usize| offsets[i] - offsets[i - 1];
+    let cost = |i| {
+        let bytes = gap(i);
+        HEADER + if bytes > MAX_GAP { PREFIX as u64 } else { bytes }
+    };
+    // The first row has no preceding gap. Give it the average weight so
+    // uniform spacing still produces equal ranges.
+    let tail = (1..offsets.len()).map(cost).sum::<u64>();
+    let mut spent = tail / (offsets.len() - 1) as u64;
+    let total = spent + tail;
+    let mut row = 1;
+    for (i, cut) in ends[..workers - 1].iter_mut().enumerate() {
+        let goal = total * (i + 1) as u64 / workers as u64;
+        while spent < goal {
+            spent += cost(row);
+            row += 1;
+        }
+        let lo = *cut - size / 8;
+        let hi = *cut + size / 8;
+        let split = row.clamp(lo, hi);
+        // Prefer a nearby natural break so two workers don't read separate
+        // prefixes in the same cluster. Break ties by proximity to the split.
+        *cut = ((split - 8).max(lo)..=(split + 8).min(hi))
+            .max_by_key(|&at| (gap(at).min(MAX_GAP + 1), std::cmp::Reverse(at.abs_diff(split))))
+            .unwrap_or(split);
+    }
+    ends
 }
 
 // The prefix decoder may refill the same scan while its timer is running.
@@ -126,13 +168,23 @@ impl<'a> Scan<'a> {
             });
             Ok((calls, bytes, deferred, interval))
         };
-        let size = offsets.len().div_ceil(workers);
+        if offsets.is_empty() || !(1..=MAX_WORKERS).contains(&workers) {
+            return Err(invalid());
+        }
+        let ends = range_ends(offsets, workers);
         let mut entries = vec![Link::Whole(ObjectKind::Tree); offsets.len()];
         std::thread::scope(|scope| -> fori_core::Result<()> {
-            let mut chunks = offsets.chunks(size).zip(entries.chunks_mut(size));
-            let first = chunks.next().ok_or_else(invalid)?;
-            let mut handles = Vec::new();
-            for chunk in chunks {
+            let (local, mut remaining) = entries.split_at_mut(ends[0]);
+            let first = (&offsets[..ends[0]], local);
+            let mut handles = Vec::with_capacity(workers - 1);
+            for pair in ends[..workers].windows(2) {
+                let positions = &offsets[pair[0]..pair[1]];
+                if positions.is_empty() {
+                    break;
+                }
+                let (output, rest) = remaining.split_at_mut(positions.len());
+                remaining = rest;
+                let chunk = (positions, output);
                 handles.push(
                     std::thread::Builder::new()
                         .spawn_scoped(scope, move || run(chunk))
@@ -189,7 +241,7 @@ impl<'a> Scan<'a> {
             self.last = pos;
             for &next in following {
                 // Skip large intervening objects rather than copying them.
-                if next - pos > (SPAN - PREFIX) as u64 || next - self.last > 16384 {
+                if next - pos > (SPAN - PREFIX) as u64 || next - self.last > MAX_GAP {
                     break;
                 }
                 self.last = next;
@@ -327,6 +379,9 @@ impl Sources {
         }
     }
 }
+
+#[cfg(test)]
+mod ranges;
 
 #[cfg(test)]
 mod tests {
