@@ -2404,6 +2404,33 @@ This assumes successful allocation and the supplied extension boundaries.
 It does not locate those boundaries by decoding rows, validate extension
 contents, or check the checksum or enclosing split-index callbacks.
 
+### F96 — recover the extension boundary from expanded rows (F70 root)
+
+F94 supplies a finished body with ghost endpoints for each row. F96 passes
+that body and an arbitrary trailer through production `envelope::read`.
+`compat/verify/expanded_rows.rs::scan` starts with the returned post-header
+slice, uses the decoded count and version, and passes the actual remaining
+slice from one row to the next. For NUL-free supplied paths the final slice
+is exactly F38's retained extension bytes, including when there are no rows.
+This is the slice whose reparse F95 checks separately.
+
+`advance` uses F70's `recover` to check the production header decoder against
+the supplied entry. F70's plain and v4 name checks now return the cursor from
+`layout/uncompressed.rs::read` or `layout/compressed.rs::read`. Their expected
+field and following bytes are ghost arguments. The readers do not get the
+expected row endpoint. Each returned slice starts at the next ghost endpoint,
+including saturated lengths, repeated paths, extended flags and v2 promotion.
+The proof assumes the same exact big-endian decoder and first-NUL finder as
+F70, valid stages, the supplied ID widths and successful allocation.
+
+This is a cursor theorem, not proof that the complete layout accepts the
+image. The harness supplies the preceding merged path as the v4 history and
+uses a maximal local budget. Even a length-budget error after a well-formed
+v4 field leaves the cursor after its NUL. Actual cumulative arena admission,
+path and order validation, input selection, callbacks and checksum checking
+are outside this result. F94's framing checks still apply without the NUL-free
+path assumption.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

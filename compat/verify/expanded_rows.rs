@@ -147,12 +147,15 @@ proof fn retained(rows: Seq<Entry>, ends: Seq<int>, old: Seq<u8>, body: Seq<u8>,
     span(old, body, name, end);
 }
 
-fn recover_body(mut body: Vec<u8>, trailer: &[u8], v: u32, count: usize)
-    requires body@.len() >= 12, body@.take(4) == seq![b'D', b'I', b'R', b'C'],
-        2 <= v <= 4, stat_words::be(body@, 4) == v, stat_words::be(body@, 8) == count,
+fn recover_body<'a>(buffer: &'a mut Vec<u8>, trailer: &[u8], v: u32, count: usize) -> (r: envelope::Envelope<'a>)
+    requires old(buffer)@.len() >= 12, old(buffer)@.take(4) == seq![b'D', b'I', b'R', b'C'],
+        2 <= v <= 4, stat_words::be(old(buffer)@, 4) == v, stat_words::be(old(buffer)@, 8) == count,
+    ensures r.body@ == old(buffer)@, r.rows@ == old(buffer)@.skip(12), r.version == v, r.count == count,
+        r.trailer@ == trailer@,
 {
-    let ghost original = body@;
-    body.extend_from_slice(trailer);
+    let ghost original = buffer@;
+    buffer.extend_from_slice(trailer);
+    let body = buffer.as_slice();
     proof {
         assert(body@.take(original.len() as int) =~= original);
         assert(body@.skip(original.len() as int) =~= trailer@);
@@ -161,21 +164,102 @@ fn recover_body(mut body: Vec<u8>, trailer: &[u8], v: u32, count: usize)
         assert(envelope::be(body@, 4) == v);
         assert(envelope::be(body@, 8) == count);
     }
-    let result = envelope::read(&body, trailer.len());
+    let result = envelope::read(body, trailer.len());
     assert(result is Ok);
     let decoded = result.ok().unwrap();
     assert(decoded.version == v && decoded.count == count);
     assert(decoded.body@ == original && decoded.trailer@ == trailer@);
     assert(decoded.rows@ =~= original.skip(12));
+    decoded
+}
+
+spec fn clean(rows: Seq<Entry>) -> bool {
+    forall|i: int, j: int| 0 <= i < rows.len() && 0 <= j < rows[i].path@.len() ==>
+        #[trigger] rows[i].path@[j] != 0
+}
+
+// Only the reader's cursor advances. Neither the row end nor the extension offset
+// is passed to a production decoder.
+fn advance<'a>(disk: &'a [u8], e: &Entry, prev: &[u8], compressed: bool,
+    bytes: Ghost<Seq<u8>>, start: Ghost<int>, end: Ghost<int>,
+    decode: impl Fn([u8; 4]) -> u32, find: impl Fn(&[u8]) -> Option<usize>) -> (rest: &'a [u8])
+    requires field(bytes@, start@, end@, *e, prev, compressed), disk@ == bytes@.skip(start@),
+        e.stage <= 3, forall|j: int| 0 <= j < e.path@.len() ==> e.path@[j] != 0,
+        forall|a: [u8; 4]| #[trigger] decode.requires((a,)),
+        forall|a: [u8; 4], n: u32| #[trigger] decode.ensures((a,), n) ==> n == stat_words::be(a@, 0),
+        forall|s: &[u8]| #[trigger] find.requires((s,)),
+        forall|s: &[u8], n: Option<usize>| #[trigger] find.ensures((s,), n) ==> super::compressed::first(s@, n),
+    ensures rest@ == bytes@.skip(end@), 0 <= start@ < end@ <= bytes@.len(),
+{
+    reveal(field);
+    let _ = disk.len();
+    let width = 42 + e.id.len() + if e.flags.skip_worktree || e.flags.intent_to_add { 2 } else { 0 };
+    let (header, suffix) = disk.split_at(width);
+    let ghost name = start@ + width;
+    assert(header@ =~= bytes@.subrange(start@, name));
+    assert(disk@ =~= header@ + suffix@);
+    let (tail, expected) = super::recover(disk, header, suffix, e.stat, e.id, e.flags, e.stage, e.path.len(), false, decode);
+    let ghost encoded = bytes@.subrange(name, end@);
+    let ghost following = bytes@.skip(end@);
+    assert(tail@ =~= encoded + following);
+    if compressed {
+        super::compressed_name(tail, Ghost(encoded), Ghost(following), expected, e.path, prev, false, prev, usize::MAX, find)
+    } else {
+        super::plain_name(tail, Ghost(encoded), Ghost(following), width, expected, e.path, find)
+    }
+}
+
+fn scan<'a>(decoded: envelope::Envelope<'a>, rows: &[Entry], ends: Ghost<Seq<int>>, empty: &[u8],
+    decode: impl Fn([u8; 4]) -> u32 + Copy, find: impl Fn(&[u8]) -> Option<usize> + Copy) -> (rest: &'a [u8])
+    requires decoded.rows@ == decoded.body@.skip(12), decoded.count == rows.len(), clean(rows@),
+        ends@.len() == rows.len()+1, ends@[0] == 12, ends@.last() <= decoded.body.len(),
+        forall|i: int| 0 <= i < rows.len() ==> #[trigger] rows@[i].stage <= 3,
+        forall|i: int| 0 <= i < rows.len() ==> field(decoded.body@, #[trigger] ends@[i], ends@[i+1],
+            rows@[i], previous(rows@, i, empty), decoded.version == 4),
+        forall|a: [u8; 4]| #[trigger] decode.requires((a,)),
+        forall|a: [u8; 4], n: u32| #[trigger] decode.ensures((a,), n) ==> n == stat_words::be(a@, 0),
+        forall|s: &[u8]| #[trigger] find.requires((s,)),
+        forall|s: &[u8], n: Option<usize>| #[trigger] find.ensures((s,), n) ==> super::compressed::first(s@, n),
+    ensures rest@ == decoded.body@.skip(ends@.last()),
+{
+    let mut cursor = decoded.rows;
+    let mut prev = empty;
+    let mut i = 0usize;
+    while i < decoded.count
+        invariant i <= decoded.count == rows.len(), clean(rows@), ends@.len() == rows.len()+1,
+            prev == previous(rows@, i as int, empty), cursor@ == decoded.body@.skip(ends@[i as int]),
+            forall|j: int| 0 <= j < rows.len() ==> #[trigger] rows@[j].stage <= 3,
+            forall|j: int| 0 <= j < rows.len() ==> field(decoded.body@, #[trigger] ends@[j], ends@[j+1],
+                rows@[j], previous(rows@, j, empty), decoded.version == 4),
+            forall|a: [u8; 4]| #[trigger] decode.requires((a,)),
+            forall|a: [u8; 4], n: u32| #[trigger] decode.ensures((a,), n) ==> n == stat_words::be(a@, 0),
+            forall|s: &[u8]| #[trigger] find.requires((s,)),
+            forall|s: &[u8], n: Option<usize>| #[trigger] find.ensures((s,), n) ==> super::compressed::first(s@, n),
+        decreases decoded.count - i,
+    {
+        let e = &rows[i];
+        cursor = advance(cursor, e, prev, decoded.version == 4, Ghost(decoded.body@),
+            Ghost(ends@[i as int]), Ghost(ends@[i+1]), decode, find);
+        prev = e.path;
+        i += 1;
+    }
+    cursor
 }
 
 fn complete(rows: &[Entry], v: u32, source: &[u8], start: usize, end: usize,
-    consumed: usize, expected: usize, trailer: &[u8])
+    consumed: usize, expected: usize, trailer: &[u8], scan_rows: bool,
+    decode: impl Fn([u8; 4]) -> u32 + Copy, find: impl Fn(&[u8]) -> Option<usize> + Copy)
     requires 2 <= v <= 4, start <= end <= source.len(),
+        scan_rows ==> clean(rows@),
+        forall|a: [u8; 4]| #[trigger] decode.requires((a,)),
+        forall|a: [u8; 4], n: u32| #[trigger] decode.ensures((a,), n) ==> n == stat_words::be(a@, 0),
+        forall|s: &[u8]| #[trigger] find.requires((s,)),
+        forall|s: &[u8], n: Option<usize>| #[trigger] find.ensures((s,), n) ==> super::compressed::first(s@, n),
         forall|i: int| 0 <= i < rows.len() ==> #[trigger] rows@[i].stage <= 3,
 {
     let Ok(ext) = sections::read(&source[start..end], end) else { return; };
     let builder = expand::start(v);
+    let empty = builder.previous;
     let Ok(mut out) = stream(rows, builder) else { return; };
     let ghost prior = out.bytes@;
     let ok = expand::finish(&mut out, consumed, expected, &ext, source);
@@ -184,9 +268,9 @@ fn complete(rows: &[Entry], v: u32, source: &[u8], start: usize, end: usize,
         assert(out.bytes@ == prior);
         return;
     }
+    let ghost ends = choose|ends: Seq<int>| ends.len() == rows.len() + 1 &&
+        #[trigger] image(rows@, ends, prior, builder.bytes@, builder.previous, v);
     proof {
-        let ends = choose|ends: Seq<int>| ends.len() == rows.len() + 1 &&
-            #[trigger] image(rows@, ends, prior, builder.bytes@, builder.previous, v);
         assert(ends[0] == 12 && ends.last() == prior.len());
         assert forall|i: int| 0 <= i < rows.len() implies
             field(out.bytes@, #[trigger] ends[i], ends[i+1], rows@[i], previous(rows@, i, builder.previous), v == 4) by {
@@ -197,6 +281,10 @@ fn complete(rows: &[Entry], v: u32, source: &[u8], start: usize, end: usize,
         assert(out.bytes@.take(4) == seq![b'D', b'I', b'R', b'C']);
         assert(out.version == version(rows@, rows.len() as int, v));
     }
-    recover_body(out.bytes, trailer, out.version, rows.len());
+    let decoded = recover_body(&mut out.bytes, trailer, out.version, rows.len());
+    if scan_rows {
+        let rest = scan(decoded, rows, Ghost(ends), empty, decode, find);
+        assert(rest@ == forward::kept(ext@, source@, ext@.len() as int, true));
+    }
 }
 }

@@ -91,6 +91,7 @@ INDEX_PLAIN = "crates/fori/index/src/plain.rs"
 INDEX_UNCOMPRESSED = "crates/fori/index/src/layout/uncompressed.rs"
 INDEX_ROW = "crates/fori/index/src/row.rs"
 SPLIT_EXPAND = "crates/fori/index/src/split/expand.rs"
+EXPANDED_ROWS = "compat/verify/expanded_rows.rs"
 INDEX_HEADER = "crates/fori/index/src/layout/header.rs"
 INDEX_ARENA = "crates/fori/index/src/layout/arena.rs"
 LAYOUT_SCAN = "crates/fori/index/src/layout/scan.rs"
@@ -1638,6 +1639,16 @@ PROOFS = [
         ("finish", SPLIT_EXPAND, "bytes(out.count)", "bytes(out.version)", "postcondition not satisfied"),
         ("finish", SPLIT_EXPAND, "forward::copy::<true>", "forward::copy::<false>", "postcondition not satisfied"),
         ("finish", SPLIT_EXPAND, "forward::copy::<true>(rows, source, &mut out.bytes)", "Some(())", "postcondition not satisfied"),
+        ("read", INDEX_ENVELOPE, "word(body, 8) as usize", "word(body, 4) as usize", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "*data = rest;", "*data = &[];", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "*data = name::next(input, header, len)?;", "*data = &[];", "postcondition not satisfied"),
+        ("scan", EXPANDED_ROWS, "let mut cursor = decoded.rows;", "let mut cursor = decoded.body;", "invariant not satisfied before loop"),
+        ("scan", EXPANDED_ROWS, "while i < decoded.count", "while i < decoded.count && i == 0", "postcondition not satisfied"),
+        ("scan", EXPANDED_ROWS, "prev = e.path;", "prev = empty;", "invariant not satisfied at end of loop body"),
+        ("scan", EXPANDED_ROWS, "cursor = advance(cursor, e, prev,", "cursor = advance(cursor, e, empty,", "precondition not satisfied"),
+        ("scan", EXPANDED_ROWS, "cursor = advance(cursor, e, prev,", "cursor = advance(decoded.rows, e, prev,", "precondition not satisfied"),
+        ("scan", EXPANDED_ROWS, "prev, decoded.version == 4, Ghost", "prev, decoded.version == 3, Ghost", "precondition not satisfied"),
+        ("scan", EXPANDED_ROWS, "    cursor\n}", "    decoded.rows\n}", "postcondition not satisfied"),
     ]),
     ("F75", "verus", "compat/verify/fori_arena.rs", set(), [
         ("expand", INDEX_ARENA, "let start = names.len();", "let start = 0usize;", "postcondition not satisfied"),

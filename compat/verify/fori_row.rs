@@ -80,13 +80,14 @@ fn recover<'a>(disk: &'a [u8], header: &[u8], suffix: &[u8], stat: (StatData, u3
     (tail, expected)
 }
 
-fn plain_name(tail: &[u8], field: &[u8], following: &[u8], header: usize, expected: usize, path: &[u8],
-    find: impl Fn(&[u8]) -> Option<usize>)
+fn plain_name<'a>(tail: &'a [u8], field: Ghost<Seq<u8>>, following: Ghost<Seq<u8>>, header: usize, expected: usize, path: &[u8],
+    find: impl Fn(&[u8]) -> Option<usize>) -> (rest: &'a [u8])
     requires tail@ == field@ + following@, header + tail@.len() <= usize::MAX,
         row::name(field@, header as int, path@, None),
         expected == if path@.len() < 4095 { path@.len() } else { 4095nat },
         forall|s: &[u8]| #[trigger] find.requires((s,)),
         forall|s: &[u8], n: Option<usize>| #[trigger] find.ensures((s,), n) ==> compressed::first(s@, n),
+    ensures (forall|i: int| 0 <= i < path@.len() ==> path@[i] != 0) ==> rest@ == following@,
 {
     let mut cursor = tail;
     let result = uncompressed::read(&mut cursor, expected, header, || -> (n: Option<usize>)
@@ -114,17 +115,20 @@ fn plain_name(tail: &[u8], field: &[u8], following: &[u8], header: usize, expect
         let borrowed = name::path(tail, 0, n).unwrap();
         assert(n == len ==> borrowed@ == path@);
     }
+    cursor
 }
 
 // The reader gets only the header's remaining bytes and decoded length.
-fn compressed_name(tail: &[u8], field: &[u8], following: &[u8], expected: usize, path: &[u8],
+fn compressed_name<'a>(tail: &'a [u8], field: Ghost<Seq<u8>>, following: Ghost<Seq<u8>>, expected: usize, path: &[u8],
     previous: &[u8], restart: bool, arena: &[u8], limit: usize,
-    find: impl Fn(&[u8]) -> Option<usize>)
+    find: impl Fn(&[u8]) -> Option<usize>) -> (remaining: &'a [u8])
     requires tail@ == field@ + following@,
         row::name(field@, 0, path@, Some((previous, restart))),
         expected == if path@.len() < 4095 { path@.len() } else { 4095nat },
         forall|s: &[u8]| #[trigger] find.requires((s,)),
         forall|s: &[u8], n: Option<usize>| #[trigger] find.ensures((s,), n) ==> compressed::first(s@, n),
+    ensures previous.len() <= arena.len() <= limit &&
+        (forall|i: int| 0 <= i < path@.len() ==> path@[i] != 0) ==> remaining@ == following@,
 {
     let ghost n = choose|n: int| #[trigger] compress::shared(previous@, path@, restart, n) &&
         field@ == (varint::encoded(previous@.len() - n, 0) + path@.skip(n)).push(0);
@@ -133,7 +137,7 @@ fn compressed_name(tail: &[u8], field: &[u8], following: &[u8], expected: usize,
         if restart { assert(field@ =~= (varint::encoded(previous@.len() as int, 0) + path@).push(0)); }
     }
     let used = arena.len();
-    if previous.len() > used || used > limit { return; }
+    if previous.len() > used || used > limit { return tail; }
     let mut cursor = tail;
     let result = compressed::read(&mut cursor, used, previous.len(), limit, expected, find);
     let _ = path.len();
@@ -166,6 +170,7 @@ fn compressed_name(tail: &[u8], field: &[u8], following: &[u8], expected: usize,
             }
         }
     }
+    cursor
 }
 
 fn check(mut out: Vec<u8>, stat: (stat::StatData, u32), id: &[u8], flags: flags::Flags,
@@ -194,14 +199,14 @@ fn check(mut out: Vec<u8>, stat: (stat::StatData, u32), id: &[u8], flags: flags:
     assert(name@ =~= written.skip(start + width));
     if let Some((previous, restart)) = v4 {
         assert(tail@ =~= name@ + following@);
-        compressed_name(tail, name, following, expected, path, previous, restart, arena, limit, find);
+        compressed_name(tail, Ghost(name@), Ghost(following@), expected, path, previous, restart, arena, limit, find);
     } else {
         assert((end - start) % 8 == 0);
         assert(1 <= name.len() - path.len() <= 8);
         assert(name@[path.len() as int] == 0);
         let consumed = disk.len() - tail.len();
         assert(tail@ =~= name@ + following@);
-        plain_name(tail, name, following, consumed, expected, path, find);
+        plain_name(tail, Ghost(name@), Ghost(following@), consumed, expected, path, find);
     }
 }
 }

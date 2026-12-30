@@ -948,6 +948,50 @@ fn split_expansion_patches_the_merged_count_before_forwarding_extensions() -> Re
 }
 
 #[test]
+fn expanded_split_rows_stop_before_extensions_after_saturated_stage_names() -> Result<()> {
+    let long = [b'x'; 4096];
+    let path = &long[..4095];
+    let mut wire = b"DIRC\0\0\0\x03\0\0\0\x02".to_vec();
+    for stage in [1, 3] {
+        let entry = Entry::<Sha1> {
+            path,
+            stage,
+            mode: 0o100644,
+            id: Id::from_bytes(&[stage; 20]).ok_or_else(bad)?,
+            flags: Flags { skip_worktree: stage == 1, ..Default::default() },
+            stat: StatData::default(),
+        };
+        encode::entry(&mut wire, entry, false, b"")?;
+    }
+    encode::finish::<Sha1>(&mut wire, 0, false)?;
+    let base = Index::<Sha1>::parse(wire)?;
+    for version in 2..=4 {
+        let mut bytes = encoded(version, &[(path, 2), (&long, 0)])?;
+        bytes.truncate(bytes.len() - Sha1::LEN);
+        bytes.extend_from_slice(b"link\0\0\0\x14");
+        bytes.extend_from_slice(base.checksum().as_bytes());
+        bytes.extend_from_slice(b"REUC\0\0\0\x04\0end");
+        encode::finish::<Sha1>(&mut bytes, 0, false)?;
+        let expanded = Index::<Sha1>::parse(bytes)?.expand_split(&base)?;
+        // Plain rows each pad to 4160. V4 emits two empty suffixes, then one byte.
+        let end = 12 + if version == 4 { 64 + 3 * 62 + 4097 + 2 + 2 + 3 } else { 4 * 4160 };
+        assert_eq!(expanded.version(), version.max(3));
+        assert_eq!(expanded.len(), 4);
+        assert_eq!(expanded.end, end);
+        assert_eq!(expanded.extensions[0].payload, end + 8..end + 12);
+        assert_eq!(expanded.extension(b"REUC"), Some(b"\0end".as_slice()));
+        for (i, stage) in [1, 2, 3, 0].into_iter().enumerate() {
+            let row = expanded.row(i)?;
+            assert_eq!(row.stage, stage);
+            assert_eq!(row.flags.skip_worktree, i == 0);
+            assert_eq!(row.path, if i == 3 { &long[..] } else { path });
+        }
+        expanded.verify_checksum()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn split_base_scan_keeps_additions_pending_across_deleted_slots() -> Result<()> {
     let base = Index::<Sha1>::parse(encoded(4, &[(b"b", 0), (b"d", 0), (b"f", 0), (b"h", 0)])?)?;
     let additions = [b"a", b"c", b"e", b"g", b"i"];
