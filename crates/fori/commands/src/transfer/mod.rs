@@ -107,16 +107,21 @@ fn git_proxy(config: &Config, host: &[u8]) -> Result<std::ffi::OsString> {
     Ok(std::ffi::OsString::new())
 }
 
-pub(crate) fn connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
-    let mut endpoint = Endpoint::parse_user(url)?;
+pub(crate) fn authorized_endpoint(config: &Config, url: &[u8]) -> Result<Endpoint> {
+    let endpoint = Endpoint::parse_user(url)?;
     if let Endpoint::Helper { name, .. } = &endpoint {
         helper::authorize(config, name)?;
     }
     if !allowed(config, endpoint.protocol(), true)? {
         return Err(Error::invalid(format!("transport '{}' not allowed", endpoint.protocol())));
     }
+    Ok(endpoint)
+}
+
+pub(crate) fn connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
+    let mut endpoint = authorized_endpoint(config, url)?;
     if matches!(endpoint, Endpoint::Http | Endpoint::Https) {
-        http::settings(config, url)?;
+        http::settings(config, url, None)?;
     }
     match &mut endpoint {
         Endpoint::Git(git) => {

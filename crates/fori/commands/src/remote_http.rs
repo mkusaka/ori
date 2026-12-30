@@ -25,15 +25,9 @@ fn normal_ref(name: &[u8]) -> bool {
 }
 
 fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
-    let (url, named) = match args {
-        [url] => (url, false),
-        [name, url] => {
-            let proxy = [b"remote.".as_slice(), name.as_bytes(), b".proxy"].concat();
-            if config.entries().any(|(_, key, _)| key == proxy) {
-                return Err(Error::unsupported("remote-specific HTTP proxy"));
-            }
-            (url, true)
-        }
+    let (url, remote) = match args {
+        [url] => (url, None),
+        [name, url] => (url, Some(name.as_bytes())),
         [] => {
             eprintln!("error: remote-curl: usage: git remote-curl <remote> [<url>]");
             return Ok(ExitStatus::Failure);
@@ -44,7 +38,16 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
     if !(url.starts_with(b"http://") || url.starts_with(b"https://")) || url.iter().any(u8::is_ascii_whitespace) {
         return Err(Error::unsupported("remote-http URL"));
     }
-    transfer::check_url(config, url)?;
+    transfer::authorized_endpoint(config, url)?;
+    let named = remote.is_some();
+    // Validate only the effective route at startup; do not prompt until an operation needs it.
+    let settings = || transfer::http::settings(config, url, remote);
+    let mut initial = Some(settings()?);
+    let mut authenticated = |family| {
+        let mut options = initial.take().map_or_else(settings, Ok)?;
+        options.family = family;
+        transfer::http::with_credentials(config, cwd, url, options)
+    };
     let mut input = io::stdin().lock();
     let mut line = Vec::new();
     let mut refs: Option<(bool, fori_net::session::HttpRefs)> = None;
@@ -125,8 +128,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             let listing = if let Some((_, listing)) = refs.take() {
                 listing
             } else {
-                let mut settings = transfer::http::authenticated(config, cwd, url)?;
-                settings.family = family;
+                let settings = authenticated(family)?;
                 let target = transfer::anonymize(url);
                 if push {
                     settings.list_for_push(cwd, &target, version, normal_ref)
@@ -161,8 +163,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 listing.finish().map_err(transfer::transport_error)?;
             }
             let file = cwd.join(OsStr::from_bytes(name));
-            let mut options = transfer::http::authenticated(config, cwd, url)?;
-            options.family = family;
+            let options = authenticated(family)?;
             crate::effects::download::Download::get(options, cwd, url, &file)?;
             out.write_all(b"\n").map_err(output_error)?;
         }

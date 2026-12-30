@@ -38,7 +38,7 @@ pub(crate) fn validate_proxy(proxy: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
+pub(crate) fn settings(config: &Config, url: &[u8], remote: Option<&[u8]>) -> Result<Settings> {
     let target = Target::parse(url).ok_or_else(|| Error::invalid("invalid HTTP URL"))?;
     if let Some(user) = target.user
         && let Some((auth, rest)) = std::str::from_utf8(url)
@@ -71,6 +71,21 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
     let mut tls = fori_net::http_settings::Tls::default();
     let mut best = HashMap::new();
     let mut proxy = None;
+    let remote_value = |suffix: &[u8]| -> Result<Option<&[u8]>> {
+        let Some(remote) = remote else { return Ok(None) };
+        let mut selected = None;
+        for (name, value) in config.remote_fields(suffix) {
+            if name == remote {
+                selected = Some(value.ok_or_else(|| Error::invalid("remote proxy setting needs a value"))?);
+            }
+        }
+        Ok(selected)
+    };
+    let remote_proxy = remote_value(b".proxy")?;
+    let remote_method = remote_value(b".proxyauthmethod")?;
+    if remote_method.is_some_and(|v| !v.eq_ignore_ascii_case(b"basic")) {
+        return Err(Error::unsupported("HTTP proxy authentication method"));
+    }
     let mut wildcard = None;
     let mut agent = None;
     for (_, key, value) in config.entries() {
@@ -148,8 +163,8 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
             }
             b"emptyauth" if !config_boolean(value)? => (),
             b"curloptresolve" => resolve(&target, required()?, &mut prefs.resolve, &mut wildcard)?,
-            b"proxy" => proxy = Some(required()?.to_vec()),
-            b"proxyauthmethod" if required()?.eq_ignore_ascii_case(b"basic") => (),
+            b"proxy" => proxy = Some(required()?),
+            b"proxyauthmethod" if required()?.eq_ignore_ascii_case(b"basic") || remote_method.is_some() => (),
             b"version" if value == Some(b"HTTP/1.1") => tls.http2 = false,
             b"version" if value == Some(b"HTTP/2") && target.secure => tls.http2 = true,
             b"receivepack" | b"uploadpack" | b"getanyfile" | b"maxrequestbuffer" => (),
@@ -203,8 +218,9 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
             prefs.tls = Some(tls);
         }
     }
+    // Git http_init applies the named remote after URL matching. Empty means direct.
     if !target.bypass() {
-        prefs.proxy = proxy.or_else(|| target.proxy_env()).unwrap_or_default();
+        prefs.proxy = remote_proxy.or(proxy).map(<[u8]>::to_vec).or_else(|| target.proxy_env()).unwrap_or_default();
         if !prefs.proxy.is_empty() {
             validate_proxy(&prefs.proxy)?;
             if !prefs.proxy.windows(3).any(|w| w == b"://") {
@@ -289,7 +305,15 @@ pub(super) fn open(
 }
 
 pub(crate) fn authenticated(config: &Config, cwd: &std::path::Path, url: &[u8]) -> Result<Settings> {
-    let mut options = settings(config, url)?;
+    with_credentials(config, cwd, url, settings(config, url, None)?)
+}
+
+pub(crate) fn with_credentials(
+    config: &Config,
+    cwd: &std::path::Path,
+    url: &[u8],
+    mut options: Settings,
+) -> Result<Settings> {
     options.credentials = Some(crate::credential::http_login(config, cwd, url)?);
     if options.proxy.contains(&b'@') {
         let mut proxy = crate::credential::http_login(config, cwd, &options.proxy)?;
