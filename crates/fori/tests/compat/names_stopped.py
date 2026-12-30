@@ -1255,6 +1255,70 @@ def replaced_table(base, trace, target):
     r.git('fsck --full --strict')
 
 
+def writer_generation(base, trace, algorithm, operation, phase):
+    r = Repo(base, FORI, trace, True, algorithm=algorithm)
+    if FORI == r.upstream and phase != 'clean':
+        return  # Native draft boundary and displaced-input refusals.
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('branch topic')
+    r.git('config branch.topic.description keep')
+    directory = r.dot / 'reftable'
+    listing = directory / 'tables.list'
+    member = directory / listing.read_text().splitlines()[0]
+    command, data = {
+        'update': ('update-ref --stdin', f'start\nupdate refs/heads/topic {r.a} {r.b}\nprepare\ncommit\n'.encode()),
+        'rename': ('branch -m topic moved', b''),
+        'copy': ('branch -c topic moved', b''),
+        'log': (f'reflog write refs/heads/topic {r.a} {r.b} receipt', b''),
+    }[operation]
+    hook = r.dot / 'hooks/reference-transaction'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_bytes(b'#!/bin/sh\nset -e\ncat >/dev/null\necho "$1" >>../phases\n'
+                     b'if test "$1" = prepared && test -n "$REPLACE_LIST"; then mv ../peer "$REPLACE_LIST"; fi\n')
+    hook.chmod(0o755)
+
+    def image():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+
+    expected = image()
+    config = (r.dot / 'config').read_bytes()
+    peer = base / 'peer'
+    if phase != 'clean':
+        path = listing if phase == 'prepared' else member
+        stamp = path.stat()
+        peer.write_bytes(path.read_bytes())
+        os.utime(peer, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        expected[path] = (peer.stat().st_ino, peer.read_bytes())
+    if phase == 'staged':
+        status = r.overlap(command, 'after-link ref', 'rev-parse HEAD', pause_candidate=True, stdin=data,
+                           held=('reftable/tables.list.lock',), receipt=lambda: peer.replace(member), success=(False, True))
+        check(status[0] != 0 and not r.errors, (status, r.errors, r.gated_stderr))
+    else:
+        if phase == 'prepared':
+            r.env['REPLACE_LIST'] = str(listing)
+        result = r.run(command, data=data, exe=FORI)
+        if phase == 'prepared':
+            check(result.returncode == 128 and result.stdout == (b'start: ok\n' if data else b''), result)
+        else:
+            result.check_returncode()
+            if operation in ('rename', 'copy'):
+                check(r.oid('moved') == r.b and r.git('config branch.moved.description') == b'keep', operation)
+                check(bool(r.git('for-each-ref refs/heads/topic')) == (operation == 'copy'), operation)
+            elif operation == 'log':
+                check(r.git('reflog show -1 --format=%gs topic') == b'receipt', operation)
+            else:
+                check(r.oid('topic') == r.a and result.stdout == b'start: ok\nprepare: ok\ncommit: ok\n', result)
+    if phase != 'clean':
+        check(image() == expected and (r.dot / 'config').read_bytes() == config, (operation, phase))
+        check(r.oid('topic') == r.b and not r.git('for-each-ref refs/heads/moved'), operation)
+    if operation in ('update', 'log'):
+        end = {'clean': [b'committed'], 'prepared': [b'aborted'], 'staged': []}[phase]
+        check((base / 'phases').read_bytes().splitlines() == [b'preparing', b'prepared'] + end, (operation, phase))
+    writers.check_locks(r)
+    writers.check_listed_tables(r)
+    r.git('fsck --full --strict')
+
+
 def changed_stack(base, trace, command, *, adopt=False):
     r = Repo(base, FORI, trace, True)
     r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
@@ -2420,6 +2484,11 @@ if __name__ == '__main__':
         changed_stack(root / 'append-peer', trace, update)
         changed_stack(root / 'adopt-peer', trace, update, adopt=True)
         changed_stack(root / 'compact-peer', trace, 'pack-refs --all')
+        for algo in ('sha1', 'sha256'):
+            for op in ('update', 'log', 'copy', 'rename'):
+                phases = ('clean', 'prepared', 'staged') if op in ('update', 'log') else ('clean', 'staged')
+                for phase in phases:
+                    writer_generation(root / 'writer-generation' / algo / op / phase, trace, algo, op, phase)
         for algo in ('sha1', 'sha256'):
             for adopt in (False, True):
                 grown_stack(root / f'grown-{algo}-{adopt}', trace, algo, adopt)

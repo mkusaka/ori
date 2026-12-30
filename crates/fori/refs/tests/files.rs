@@ -1008,28 +1008,59 @@ fn verification_rejects_a_cached_member_replaced_under_the_same_name() -> Test {
     fs::write(&list, &original)?;
     let current = repo.git(&["rev-parse", "side"]);
     assert_ne!(old, Id::parse(current.trim_ascii())?);
-    let edits =
-        [Edit { name, expected: Expected::Id(old), change: Change::Verify, follow: Follow::NoDeref, message: b"" }];
-    let mut hook = Recorder::default();
-    let result = store.prepare(Transaction {
-        edits: &edits,
-        committer: b"Test <test@example.org> 1700000000 +0000",
-        logs: LogPolicy::Normal,
-        hook: Some(&mut hook),
-    });
-    assert!(result.is_err());
-    drop(result);
-    assert!(!hook.0.split(|&b| b == b'\n').any(|s| s == b"prepared"));
-    assert!(!dir.join("tables.list.lock").exists());
+    for change in [Change::Verify, Change::Delete] {
+        let edits = [Edit { name, expected: Expected::Id(old), change, follow: Follow::NoDeref, message: b"" }];
+        let mut hook = Recorder::default();
+        let result = store.prepare(Transaction {
+            edits: &edits,
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Normal,
+            hook: Some(&mut hook),
+        });
+        assert!(result.is_err(), "accepted stale {change:?}");
+        drop(result);
+        assert!(!hook.0.split(|&b| b == b'\n').any(|s| s == b"prepared"));
+        assert!(!dir.join("tables.list.lock").exists());
+    }
     assert_eq!(repo.git(&["rev-parse", "side"]), current);
     repo.git(&["fsck", "--full", "--strict"]);
     Ok(())
 }
 
 #[cfg(unix)]
+fn replace_table_input(path: &std::path::Path, peer: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let stamp = path.metadata()?;
+    fs::copy(path, peer)?;
+    fs::File::open(peer)?.set_modified(stamp.modified()?)?;
+    fs::rename(peer, path)?;
+    let replaced = path.metadata()?;
+    assert_ne!(replaced.ino(), stamp.ino());
+    assert_eq!(replaced.modified()?, stamp.modified()?);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn table_image(
+    roots: &[&std::path::Path],
+    peer_lock: Option<&std::path::Path>,
+) -> std::io::Result<std::collections::BTreeMap<PathBuf, (u64, Vec<u8>)>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut files = std::collections::BTreeMap::new();
+    for root in roots {
+        for entry in fs::read_dir(root)? {
+            let path = entry?.path();
+            if !path.ends_with("tables.list.lock") || peer_lock == Some(&path) {
+                files.insert(path.clone(), (path.metadata()?.ino(), fs::read(path)?));
+            }
+        }
+    }
+    Ok(files)
+}
+
+#[cfg(unix)]
 #[test]
 fn prepared_verification_keeps_its_locked_stack() -> Test {
-    use std::os::unix::fs::MetadataExt;
     let names = ["refs/heads/candidate", "refs/bisect/candidate"];
     for change in ["append", "list", "member", "lock", "edit", "unchanged"] {
         for targets in [&names[..0], &names[..1], &names[1..], &names[..]] {
@@ -1076,25 +1107,10 @@ fn prepared_verification_keeps_its_locked_stack() -> Test {
                         "list" => &list,
                         _ => &member,
                     };
-                    let m = path.metadata()?;
-                    fs::copy(path, &saved)?;
-                    fs::File::open(&saved)?.set_modified(m.modified()?)?;
-                    fs::rename(&saved, path)?;
-                    assert_ne!(path.metadata()?.ino(), m.ino());
+                    replace_table_input(path, &saved)?;
                 }
             }
-            let image = || -> std::io::Result<_> {
-                let mut files = std::collections::BTreeMap::new();
-                for root in [&dir, &common.join("reftable")] {
-                    for entry in fs::read_dir(root)? {
-                        let path = entry?.path();
-                        if !path.ends_with("tables.list.lock") || change == "lock" && path == guard {
-                            files.insert(path.clone(), (path.metadata()?.ino(), fs::read(path)?));
-                        }
-                    }
-                }
-                Ok(files)
-            };
+            let image = || table_image(&[&dir, &common.join("reftable")], (change == "lock").then_some(&guard));
             let before = image()?;
             let result = prepared.commit();
             assert_eq!(result.is_ok(), change == "unchanged", "{change} {targets:?}: {result:?}");
@@ -1108,6 +1124,73 @@ fn prepared_verification_keeps_its_locked_stack() -> Test {
             }
             assert_eq!(guard.exists(), change == "lock");
             assert!(!common.join("reftable/tables.list.lock").exists());
+            repo.git(&["fsck", "--full", "--strict"]);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn prepared_writers_recheck_inputs_before_installing_a_table() -> Test {
+    for operation in ["update", "rename", "copy", "transfer", "log"] {
+        for replace in ["member", "list", "none"] {
+            let repo = fixture("sha1", true, "write-generation")?;
+            let git = repo.0.join(".git");
+            let dir = git.join("reftable");
+            let list = dir.join("tables.list");
+            let store = fori_refs::Reftable::<Sha1>::new(&git);
+            let old = RefName::new(b"refs/heads/side")?;
+            let new = RefName::new(b"refs/heads/moved")?;
+            let id = store.resolve(old)?.id.ok_or("missing side")?;
+            let source = Edit {
+                name: old,
+                expected: Expected::Id(id),
+                change: if operation == "copy" { Change::Verify } else { Change::Delete },
+                follow: Follow::NoDeref,
+                message: b"move",
+            };
+            let edits = [source, Edit { name: new, expected: Expected::Missing, change: Change::Set(id), ..source }];
+            let mut hook = Recorder::default();
+            let tx = Transaction {
+                edits: if operation == "log" { &[] } else { &edits },
+                committer: b"Test <test@example.org> 1700000000 +0000",
+                logs: LogPolicy::Normal,
+                hook: Some(&mut hook),
+            };
+            let prepared = match operation {
+                "update" => store.prepare(tx)?,
+                "log" => store.prepare_log(tx, old, id, id, b"message")?,
+                "transfer" => store.prepare_relocation(tx, fori_refs::Relocation::Transaction)?,
+                _ => store.prepare_relocation(tx, fori_refs::Relocation::Branch)?,
+            };
+            if replace != "none" {
+                let path = if replace == "list" {
+                    list.clone()
+                } else {
+                    dir.join(fs::read_to_string(&list)?.lines().next().ok_or("no table")?)
+                };
+                replace_table_input(&path, &repo.0.join("peer"))?;
+            }
+            let image = || table_image(&[&dir], None);
+            let before = image()?;
+            let result = prepared.commit();
+            let success = replace == "none";
+            assert_eq!(result.is_ok(), success, "{operation} {replace}: {result:?}");
+            assert!(!dir.join("tables.list.lock").exists());
+            if !success {
+                assert_eq!(image()?, before);
+            }
+            if matches!(operation, "copy" | "rename") {
+                assert!(hook.0.is_empty());
+            } else {
+                assert_eq!(hook.0.split(|&b| b == b'\n').any(|s| s == b"committed"), success);
+            }
+            assert_eq!(store.resolve(old)?.id, (!success || matches!(operation, "copy" | "log")).then_some(id));
+            assert_eq!(store.resolve(new)?.id, (success && operation != "log").then_some(id));
+            if operation == "log" && success {
+                assert_eq!(repo.git(&["reflog", "show", "-1", "--format=%gs", "side"]).trim_ascii(), b"message");
+            }
             repo.git(&["fsck", "--full", "--strict"]);
         }
     }

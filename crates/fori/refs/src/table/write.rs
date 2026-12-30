@@ -30,7 +30,7 @@ enum Pending {
     Verify(Lock),
     Write { dir: PathBuf, list: Lock, prefix: Vec<u8>, min: u64, index: u64, bytes: Vec<u8> },
 }
-// A verified stack can gate a publication in a different worktree stack.
+// A write can depend on a cached old value, even without an explicit verify edit.
 // Keep the generations, not a descriptor per immutable table.
 #[derive(Default)]
 struct Verification {
@@ -39,12 +39,7 @@ struct Verification {
 }
 
 impl Verification {
-    fn capture<H: HashKind>(&mut self, pending: &Pending, snapshot: &Snapshot<H>, verify: bool) -> Result<()> {
-        let lock = match pending {
-            Pending::Verify(lock) => lock,
-            Pending::Write { list, .. } if verify => list,
-            Pending::Write { .. } => return Ok(()),
-        };
+    fn capture<H: HashKind>(&mut self, lock: &Lock, snapshot: &Snapshot<H>) -> Result<()> {
         let path = lock.path().with_file_name("tables.list");
         let stamp = path.symlink_metadata().map_err(|e| Error::io("inspect tables.list", &path, e))?;
         fori_core::verify_file(&path, &stamp, &snapshot.list)?;
@@ -307,6 +302,18 @@ impl TablePrepared<'_> {
     pub fn abort(self) {
         drop(self);
     }
+    fn finish_prepare(mut self) -> Result<Self> {
+        self.bases = pair::Bases::capture(&self.publications)?;
+        // Never offer a displaced cached member to the prepared hook.
+        if self.hook.is_some() {
+            self.verified.check()?;
+            notify(&mut self.hook, Phase::Prepared, &self.lines)?;
+        }
+        // A caller may publish other effects as soon as prepare succeeds.
+        self.check_bases()?;
+        Ok(self)
+    }
+
     fn check_bases(&self) -> Result<()> {
         if let Some(bases) = &self.bases {
             bases.check(&self.publications)?;
@@ -850,6 +857,8 @@ impl<H: HashKind> Reftable<H> {
                 }
             }
         }
+        let mut verified = Verification::default();
+        verified.capture(&list, &snapshot)?;
         let pending = Pending::Write {
             dir: backend.dir.clone(),
             list,
@@ -858,17 +867,16 @@ impl<H: HashKind> Reftable<H> {
             index: max,
             bytes: delta.encode(min, max, self.settings)?,
         };
-        let mut prepared = TablePrepared {
+        TablePrepared {
             publications: vec![pending],
-            verified: Verification::default(),
+            verified,
             bases: None,
             settings: self.settings,
             auto_compact: super::compact::auto::<H>,
             hook: tx.hook,
             lines,
-        };
-        notify(&mut prepared.hook, Phase::Prepared, &prepared.lines)?;
-        Ok(prepared)
+        }
+        .finish_prepare()
     }
 
     pub fn prepare_log<'a>(
@@ -900,9 +908,9 @@ impl<H: HashKind> Reftable<H> {
         let line = crate::transaction::limited_record(old, new, tx.committer, message, self.settings.block_size / 2);
         let mut delta = Delta::<H>::default();
         delta.logs.insert((name.as_bytes().to_vec(), Reverse(index)), Some(line));
+        prepared.verified.capture(&list, &snapshot)?;
         prepared.publications.push(backend.pending(list, &snapshot, index, &delta, self.settings)?);
-        notify(&mut prepared.hook, Phase::Prepared, &[])?;
-        Ok(prepared)
+        prepared.finish_prepare()
     }
 
     pub fn prepare<'a>(&self, tx: Transaction<'a, H>) -> Result<TablePrepared<'a>> {
@@ -926,7 +934,7 @@ impl<H: HashKind> Reftable<H> {
         // An empty streamed transaction still brackets the hook phases but
         // has no stack addition to reserve while it waits for commit.
         if tx.edits.is_empty() {
-            let mut prepared = TablePrepared {
+            return TablePrepared {
                 publications: Vec::new(),
                 verified: Verification::default(),
                 bases: None,
@@ -934,9 +942,8 @@ impl<H: HashKind> Reftable<H> {
                 auto_compact: super::compact::auto::<H>,
                 hook: tx.hook,
                 lines: input,
-            };
-            notify(&mut prepared.hook, Phase::Prepared, &prepared.lines)?;
-            return Ok(prepared);
+            }
+            .finish_prepare();
         }
         let shared = self.common.as_deref().unwrap_or(self);
         let linked = self.common.is_some();
@@ -962,7 +969,6 @@ impl<H: HashKind> Reftable<H> {
         let (mut delta, lines) = view.plan(&mut tx, index, self.settings, None, rejected)?;
         let mut publications = Vec::new();
         let mut verified = Verification::default();
-        let verify = tx.edits.iter().any(|edit| edit.change == Change::Verify);
         if let Some(lock) = current_lock {
             let local_index = current.max.checked_add(1).ok_or_else(overflow)?;
             let mut private = Delta::<H>::default();
@@ -973,21 +979,19 @@ impl<H: HashKind> Reftable<H> {
                 let key = if line.is_some() { Reverse(local_index) } else { rev };
                 private.logs.insert((name, key), line);
             }
-            let pending = self.pending(lock, current, local_index, &private, self.settings)?;
-            verified.capture(&pending, current, verify)?;
-            publications.push(pending);
+            verified.capture(&lock, current)?;
+            publications.push(self.pending(lock, current, local_index, &private, self.settings)?);
         }
         if let Some(list) = list {
-            let pending = shared.pending(list, &snapshot, index, &delta, self.settings)?;
-            verified.capture(&pending, &snapshot, verify)?;
-            publications.push(pending);
+            verified.capture(&list, &snapshot)?;
+            publications.push(shared.pending(list, &snapshot, index, &delta, self.settings)?);
         } else if !delta.refs.is_empty() || !delta.logs.is_empty() {
             return Err(Error::invalid("unlocked shared reference update"));
         }
         if tx.edits.first().is_some_and(|edit| !local(edit.name.as_bytes())) {
             publications.reverse();
         }
-        let mut prepared = TablePrepared {
+        TablePrepared {
             bases: None,
             publications,
             verified,
@@ -995,13 +999,7 @@ impl<H: HashKind> Reftable<H> {
             auto_compact: super::compact::auto::<H>,
             hook: tx.hook,
             lines,
-        };
-        prepared.bases = pair::Bases::capture(&prepared.publications)?;
-        // Never offer a displaced cached member to the prepared hook.
-        prepared.verified.check()?;
-        notify(&mut prepared.hook, Phase::Prepared, &prepared.lines)?;
-        // Do not acknowledge prepare or release the caller to publish other effects after a hook changed a base.
-        prepared.check_bases()?;
-        Ok(prepared)
+        }
+        .finish_prepare()
     }
 }
