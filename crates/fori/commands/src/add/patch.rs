@@ -21,8 +21,8 @@ pub(crate) enum Mode {
 
 #[derive(Default, Clone, Copy, PartialEq)]
 pub(crate) struct Settings {
-    context: Option<usize>,
-    inter_hunk: Option<usize>,
+    pub(super) context: Option<usize>,
+    pub(super) inter_hunk: Option<usize>,
     pub(super) manual: bool,
 }
 impl Settings {

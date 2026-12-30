@@ -1495,6 +1495,176 @@ def rm_recursive_match(r):
     yield step('ls-files', '-z')
 
 
+def add_clusters(r):
+    stash_operands(r)
+    (r.root / 'b').unlink()
+    r.write('extra', b'new\n')
+    yield step('add', '-nvu')
+    yield step('stage', 'extra', '-vnA')
+    assert not r.setup('diff', '--cached', '--name-only')
+    yield step('add', '-vu')
+    assert r.setup('diff', '--cached', '--name-status') == b'M\ta\nD\tb\n'
+    yield step('stage', '-vA')
+    yield step('ls-files', '--stage', '-z')
+
+
+def add_long_prefixes(r):
+    stash_operands(r)
+    r.write('other', b'new\n')
+    yield step('add', '--dry', '--ver', '--upd')
+    yield step('stage', 'a', '--verbose', '--no-ver', '--up')
+    assert r.setup('show', ':a') == b'worktree edit\n'
+    yield step('add', '--al', '--no-al', '--no-ignore-rem', '--dry', 'other')
+    yield step('add', '--upd', '--no-u', '--al', 'other')
+    yield step('diff', '--cached', '--name-status')
+
+
+def add_negations(r):
+    stash_operands(r)
+    r.write('extra', b'new\n')
+    yield step('add', '-nv', '--no-dry-run', '--no-verbose', 'a')
+    assert r.setup('show', ':a') == b'worktree edit\n'
+    yield step('add', '-N', '--no-intent-to-add', '--renormalize', '--no-renormalize',
+               '--refresh', '--no-refresh', '--sparse', '--no-sparse', 'extra')
+    assert r.setup('show', ':extra') == b'new\n'
+    r.write('b', b'edit\n')
+    yield step('add', '-pie', '--no-patch', '--no-edit', '--no-interactive', '-nv', 'b')
+    assert r.setup('show', ':b') == b'base\n'
+    yield step('add', '--resolved', '--no-resolved', '--ignore-missing', '--no-ignore-missing', 'b')
+    yield step('diff', '--cached', '--name-only')
+
+
+def add_removal_order(r):
+    stash_operands(r)
+    (r.root / 'b').unlink()
+    yield step('add', '-A', '--ignore-removal', 'a', 'b')
+    assert r.setup('show', ':b') == b'base\n'
+    yield step('add', '--no-all', '--no-ignore-removal', '-n')
+    yield step('stage', '-u', '--no-all')
+    yield step('diff', '--cached', '--name-status')
+
+
+def add_force_order(r):
+    seed(r)
+    r.write('.git/info/exclude', b'*.tmp\n')
+    r.write('file.tmp', b'ignored\n')
+    yield step('add', '-fnv', 'file.tmp')
+    yield step('add', '-f', '--no-fo', '--dry', '--ignore-miss', 'file.tmp')
+    assert not r.setup('ls-files', 'file.tmp')
+    yield step('stage', '--no-force', '-fv', 'file.tmp')
+    assert r.setup('show', ':file.tmp') == b'ignored\n'
+
+
+def add_chmod_order(r):
+    seed(r)
+    r.write('a', b'edit\n')
+    yield step('add', '--chmod=invalid', '--no-chmod', 'a')
+    yield step('add', '--chmod', '+x', 'a')
+    assert r.setup('ls-files', '-s', 'a').startswith(b'100755 ')
+    yield step('stage', '--ch=+x', '--ch', '-x', 'a')
+    assert r.setup('ls-files', '-s', 'a').startswith(b'100644 ')
+    yield step('add', '--ch=bad', '--chmod=+x', 'a')
+    yield step('ls-files', '--stage')
+
+
+def add_dash_operands(r):
+    stash_operands(r)
+    for name in ('-', '-u', '--help', '--no-dry-run', '--'):
+        r.write(name, b'literal\n')
+    yield step('add', '-vn', '-', '--', '-u', '--no-dry-run')
+    assert not r.setup('diff', '--cached', '--name-only')
+    yield step('add', '-', '--end-of-options', '-u', '--help', '--no-dry-run', '--')
+    assert r.setup('show', ':a') == b'base\n'
+    yield step('diff', '--cached', '--name-only', '-z')
+
+
+def add_path_aliases(r):
+    stash_operands(r)
+    r.write('b', b'second\n')
+    r.write('line\nname', b'newline\n')
+    yield step('add', '--pathspec-fr=-', '--no-pathspec-fr', '--pathspec-fi', data=b'a\0line\nname\0')
+    assert r.setup('show', ':b') == b'base\n'
+    assert r.setup('show', ':line\nname') == b'newline\n'
+    r.write('-n', b'"b"\n')
+    yield step('stage', '--pathspec-from-file=absent', '--pathspec-fro', '-n', '--pathspec-fi', '--no-pathspec-fi')
+    assert r.setup('show', ':b') == b'second\n'
+    yield step('ls-files', '-z')
+
+
+def add_option_values(r):
+    stash_operands(r)
+    for flag in ('--chmod', '--unified', '--inter-hunk-context', '--pathspec-fr', '-nvU', '--chmod=bad',
+                 '--chmod=', '--no-chmod=+x', '--no-pathspec-fr=-', '--no-verbose=0', '--dry=1', '--force=1',
+                 '--pathspec-fi=1', '--no-ignore-rem=bad', '--refresh=1', '--ignore-errors=1'):
+        yield step('add', flag)
+    assert not r.setup('diff', '--cached', '--name-only')
+
+
+def add_option_conflicts(r):
+    stash_operands(r)
+    for args in (('-uA',), ('-u', '--no-ignore-removal'), ('-nA', '--resolved'), ('--upd', '--res'),
+                 ('-uA', '--resolved'), ('-pn',), ('-ni',), ('--patch', '--dry-run', '--pathspec-fr=absent'),
+                 ('--pathspec-fr=absent', '-uA'), ('--pathspec-fr=absent', '--chmod=x'),
+                 ('--pathspec-fr=absent', '--ignore-missing'), ('--pathspec-fr=-', 'a'), ('--pathspec-fi',)):
+        yield step('add', *args)
+    assert not r.setup('diff', '--cached', '--name-only')
+
+
+def add_option_context(r):
+    stash_operands(r)
+    for flag in ('-nU', '-nUoops', '-nU-2', '--un=', '--un=0x10', '--inter-h=2k', '--inter-h=-2',
+                 '--no-auto-advance', '--un=0'):
+        yield step('add', flag)
+    yield step('add', '-nU-2', '-U-1', '--inter-h=-1', 'a')
+    yield step('add', '-pU1', '--inter-h=0', '--', 'a', data=b'y\n')
+    assert r.setup('show', ':a') == b'worktree edit\n'
+
+
+def add_option_ambiguity(r):
+    stash_operands(r)
+    for flag in ('--i', '--in', '--inter', '--no-in', '--no-a', '--u', '--no-un', '--re', '--pathspec-f',
+                 '--p=1', '--n', '--no-', '-nvz', '--unknown=bad'):
+        yield step('add', flag)
+    assert not r.setup('diff', '--cached', '--name-only')
+
+
+def add_option_help(r):
+    stash_operands(r)
+    yield step('add', 'a', '-vh')
+    yield step('stage', '--dry', '--help')
+    yield step('add', '--chmod=bad', '--help-all')
+    yield step('add', '--chmod', '--help', 'a')
+    yield step('add', '-vU', '--help', 'a')
+    assert not r.setup('diff', '--cached', '--name-only')
+
+
+def add_help_options(repo, args, stdout):
+    # Compare the synopsis and supported switches, not translated descriptions or column widths.
+    synopsis, options = stdout.split(b'\n\n', 1)
+    for name in (b'dry-run', b'verbose', b'interactive', b'patch', b'auto-advance', b'edit', b'force', b'update',
+                 b'renormalize', b'intent-to-add', b'all', b'ignore-removal', b'refresh', b'ignore-errors',
+                 b'ignore-missing', b'sparse', b'chmod', b'pathspec-from-file', b'pathspec-file-nul'):
+        assert b'--[no-]' + name in options or (b'--' + name in options and b'--no-' + name in options), name
+    for flag in (b'--unified', b'--inter-hunk-context', b'-U', b'-A', b'-N'):
+        assert flag in options, flag
+    if '--help-all' in args:
+        assert b'warn-embedded-repo' in options
+    return synopsis
+
+
+add_option_help.observe = add_help_options
+
+
+def add_option_strict(r):
+    stash_operands(r)
+    r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = '1'
+    for flag in ('--dry', '--upd', '--no-u', '--pathspec-fr=-', '--ch=+x', '--inte', '--no-a'):
+        yield step('add', flag)
+    assert not r.setup('diff', '--cached', '--name-only')
+    yield step('stage', '--no-verbose', '--update', '--', 'a')
+    yield step('diff', '--cached', '--name-only')
+
+
 def add_attributes(r):
     r.write('.gitattributes', b'*.sel pick kind=text\n*.bin -pick\n')
     r.write('sub/.gitattributes', b'local.sel kind=local\n')
@@ -3487,6 +3657,20 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.rm-recursive-match': rm_recursive_match,
          'ordinary.rm-cwd-replacement': rm_cwd_replacement,
          'ordinary.rm-attribute-dirty': rm_attribute_dirty,
+         'ordinary.add-clusters': add_clusters,
+         'ordinary.add-long-prefixes': add_long_prefixes,
+         'ordinary.add-negations': add_negations,
+         'ordinary.add-removal-order': add_removal_order,
+         'ordinary.add-force-order': add_force_order,
+         'ordinary.add-chmod-order': add_chmod_order,
+         'ordinary.add-dash-operands': add_dash_operands,
+         'ordinary.add-path-aliases': add_path_aliases,
+         'ordinary.add-option-values': add_option_values,
+         'ordinary.add-option-conflicts': add_option_conflicts,
+         'ordinary.add-option-context': add_option_context,
+         'ordinary.add-option-ambiguity': add_option_ambiguity,
+         'ordinary.add-option-help': add_option_help,
+         'ordinary.add-option-strict': add_option_strict,
          'ordinary.add-attributes': add_attributes,
          'ordinary.add-attribute-directories': add_attribute_directories,
          'ordinary.add-attribute-exclusions': add_attribute_exclusions,

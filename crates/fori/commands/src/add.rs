@@ -8,7 +8,9 @@ pub(super) mod interactive;
 pub(super) mod patch;
 mod sparse;
 use crate::{
-    Context, ExitStatus, output_error,
+    Context, ExitStatus,
+    options::{Argument, Flags, long_option},
+    output_error,
     stage::Snapshot,
     working::{self, Action, Updates},
 };
@@ -90,61 +92,183 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             .boolean("add.ignoreerrors", ctx.repo.config.boolean("add.ignore-errors", false)?)?,
         ..Default::default()
     };
-    let mut mode = None;
+    // Context options are not negatable. Keep the remaining names in Git's
+    // option-table order so ambiguous prefixes report the same candidates.
+    const NAMES: &[&[u8]] = &[
+        b"dry-run",
+        b"verbose",
+        b"interactive",
+        b"patch",
+        b"auto-advance",
+        b"unified",
+        b"inter-hunk-context",
+        b"edit",
+        b"force",
+        b"update",
+        b"renormalize",
+        b"resolved",
+        b"intent-to-add",
+        b"all",
+        b"ignore-removal",
+        b"refresh",
+        b"ignore-errors",
+        b"ignore-missing",
+        b"sparse",
+        b"chmod",
+        b"warn-embedded-repo",
+        b"pathspec-from-file",
+        b"pathspec-file-nul",
+    ];
+    let (mut menu, mut patch, mut edit, mut resolved) = (false, false, false, false);
+    let (mut context, mut inter_hunk) = (-1, -1);
     let mut settings = patch::Settings::default();
-    let mut literal = false;
-    let mut from_file = None;
+    let (mut from_file, mut chmod) = (None, None);
     let mut nul = false;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_bytes() {
-            path if literal => opts.paths.push(path),
-            b"--" => literal = true,
-            b"-A" | b"--all" | b"--no-ignore-removal" => {
-                opts.all = true;
-                opts.ignore_removal = false;
+    let mut negatable = None;
+    let mut args = Flags::with_dash_operand(args);
+    while let Some(arg) = args.next_with_end_of_options() {
+        let (flag, positive, inline) = match arg {
+            Argument::Operand(path) => {
+                opts.paths.push(path.as_bytes());
+                continue;
             }
-            b"--no-all" | b"--ignore-removal" => {
-                opts.all = false;
-                opts.ignore_removal = true;
+            Argument::Flag(b"h" | b"--help" | b"--help-all") => return crate::help::usage(ctx.out, b"add"),
+            Argument::Flag([b'-', b'-', long @ ..]) => {
+                let names = if long.starts_with(b"no-") || matches!(long, b"n" | b"no") {
+                    negatable
+                        .get_or_insert_with(|| {
+                            NAMES
+                                .iter()
+                                .copied()
+                                .filter(|n| !matches!(*n, b"unified" | b"inter-hunk-context"))
+                                .collect::<Vec<_>>()
+                        })
+                        .as_slice()
+                } else {
+                    NAMES
+                };
+                let Some((name, positive)) = long_option(long, names)? else { return crate::help::usage_error(b"add") };
+                (name, positive, long.splitn(2, |&b| b == b'=').nth(1))
             }
-            b"-u" | b"--update" => opts.update = true,
-            b"-n" | b"--dry-run" => opts.dry = true,
-            b"-v" | b"--verbose" => opts.verbose = true,
-            b"--ignore-errors" | b"--no-ignore-errors" => opts.ignore_errors = arg == "--ignore-errors",
-            b"--interactive" | b"-i" | b"--patch" | b"-p" if opts.dry => {
-                return Err(Error::invalid("options '--dry-run' and '--interactive' cannot be used together"));
+            Argument::Flag(short) => (short, true, None),
+        };
+        let label = || {
+            let name = String::from_utf8_lossy(flag);
+            if flag.len() == 1 {
+                format!("switch `{name}'")
+            } else if positive {
+                format!("option `{name}'")
+            } else {
+                format!("option `no-{name}'")
             }
-            b"-i" | b"--interactive" => {
-                mode.get_or_insert(patch::Mode::Menu);
+        };
+        match flag {
+            b"U" | b"unified" | b"inter-hunk-context" | b"chmod" | b"pathspec-from-file" if positive => {
+                let Some(value) = inline.or_else(|| args.value()) else {
+                    eprintln!("error: {} requires a value", label());
+                    return Ok(ExitStatus::Usage);
+                };
+                if flag == b"chmod" {
+                    chmod = Some(value);
+                } else if flag == b"pathspec-from-file" {
+                    from_file = Some(OsStr::from_bytes(value));
+                } else if let Some(n) = fori_repo::config_integer(value).ok().and_then(|n| i32::try_from(n).ok()) {
+                    if flag == b"inter-hunk-context" { inter_hunk = n } else { context = n }
+                } else {
+                    let expected = if value.is_empty() {
+                        "a numerical value"
+                    } else {
+                        "an integer value with an optional k/m/g suffix"
+                    };
+                    eprintln!("error: {} expects {expected}", label());
+                    return Ok(ExitStatus::Usage);
+                }
             }
-            b"-p" | b"--patch" => mode = Some(patch::Mode::Patch),
-            b"--no-auto-advance" | b"--auto-advance" => settings.manual = arg == "--no-auto-advance",
-            b"-e" | b"--edit" => mode = Some(patch::Mode::Edit),
-            b"-N" | b"--intent-to-add" => opts.intent = true,
-            b"-f" | b"--force" => opts.force = true,
-            b"--refresh" => opts.refresh = true,
-            b"--sparse" | b"--no-sparse" => opts.sparse = arg == "--sparse",
-            b"--no-warn-embedded-repo" => opts.no_warn_embedded = true,
-            b"--warn-embedded-repo" => opts.no_warn_embedded = false,
-            b"--ignore-missing" => opts.ignore_missing = true,
-            b"--renormalize" => opts.renormalize = true,
-            b"--chmod=+x" => opts.chmod = Some(true),
-            b"--chmod=-x" => opts.chmod = Some(false),
-            b"--pathspec-file-nul" => nul = true,
-            b"--pathspec-from-file" => {
-                let Some(file) = args.next() else { return Ok(ExitStatus::Usage) };
-                from_file = Some(file.as_os_str());
+            _ if inline.is_some() => {
+                eprintln!("error: {} takes no value", label());
+                return Ok(ExitStatus::Usage);
             }
-            bytes if bytes.starts_with(b"--pathspec-from-file=") => {
-                from_file = bytes.strip_prefix(b"--pathspec-from-file=").map(OsStr::from_bytes);
+            b"A" | b"all" | b"ignore-removal" => {
+                opts.all = positive != (flag == b"ignore-removal");
+                opts.ignore_removal = !opts.all;
             }
-            option if settings.option(option, &mut args)? => (),
-            option if option.starts_with(b"-") => return Err(Error::unsupported("add option")),
-            path => opts.paths.push(path),
+            b"u" | b"update" => opts.update = positive,
+            b"n" | b"dry-run" => opts.dry = positive,
+            b"v" | b"verbose" => opts.verbose = positive,
+            b"i" | b"interactive" => menu = positive,
+            b"p" | b"patch" => patch = positive,
+            b"auto-advance" => settings.manual = !positive,
+            b"e" | b"edit" => edit = positive,
+            b"N" | b"intent-to-add" => opts.intent = positive,
+            b"f" | b"force" => opts.force = positive,
+            b"refresh" => opts.refresh = positive,
+            b"sparse" => opts.sparse = positive,
+            b"warn-embedded-repo" => opts.no_warn_embedded = !positive,
+            b"ignore-errors" => opts.ignore_errors = positive,
+            b"ignore-missing" => opts.ignore_missing = positive,
+            b"renormalize" => opts.renormalize = positive,
+            b"resolved" => resolved = positive,
+            b"chmod" => chmod = None,
+            // Negating the filename switch does not discard an earlier source.
+            b"pathspec-from-file" => (),
+            b"pathspec-file-nul" => nul = positive,
+            _ => {
+                eprintln!("error: unknown {}", label());
+                return crate::help::usage_error(b"add");
+            }
         }
     }
-    settings.check(mode == Some(patch::Mode::Patch))?;
+    for (name, value) in [("--unified", context), ("--inter-hunk-context", inter_hunk)] {
+        if value < -1 {
+            return Err(Error::invalid(format!("'{name}' cannot be negative")));
+        }
+    }
+    settings.context = usize::try_from(context).ok();
+    settings.inter_hunk = usize::try_from(inter_hunk).ok();
+    let mode =
+        patch.then_some(patch::Mode::Patch).or(menu.then_some(patch::Mode::Menu)).or(edit.then_some(patch::Mode::Edit));
+    if (patch || menu) && opts.dry {
+        return Err(Error::invalid("options '--dry-run' and '--interactive/--patch' cannot be used together"));
+    }
+    if !patch && !menu {
+        for (name, set) in [
+            ("--unified", context != -1),
+            ("--inter-hunk-context", inter_hunk != -1),
+            ("--no-auto-advance", settings.manual),
+        ] {
+            if set {
+                return Err(Error::invalid(format!("the option '{name}' requires '--interactive/--patch'")));
+            }
+        }
+    }
+    if mode.is_none() {
+        let conflict = match (opts.update, opts.all, resolved) {
+            (true, true, true) => Some("'-u/--update', '-A/--all', and '--resolved'"),
+            (true, true, _) => Some("'-u/--update' and '-A/--all'"),
+            (true, _, true) => Some("'-u/--update' and '--resolved'"),
+            (_, true, true) => Some("'-A/--all' and '--resolved'"),
+            _ => None,
+        };
+        if let Some(pair) = conflict {
+            return Err(Error::invalid(format!("options {pair} cannot be used together")));
+        }
+        if opts.ignore_missing && !opts.dry {
+            return Err(Error::invalid("the option '--ignore-missing' requires '--dry-run'"));
+        }
+    }
+    if resolved {
+        return Err(Error::unsupported("add --resolved"));
+    }
+    opts.chmod = match chmod {
+        Some([sign @ (b'+' | b'-'), b'x']) => Some(*sign == b'+'),
+        Some(value) => {
+            return Err(Error::invalid(format!(
+                "--chmod param '{}' must be either -x or +x",
+                String::from_utf8_lossy(value)
+            )));
+        }
+        None => None,
+    };
     if !opts.sparse {
         opts.rules = crate::sparse_checkout::Rules::open(ctx)?;
     }
@@ -159,6 +283,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::unsupported("interactive sparse staging"));
         }
         if opts.dry
+            || mode == patch::Mode::Menu && settings != patch::Settings::default()
             || opts.intent
             || opts.chmod.is_some()
             || opts.update
@@ -193,14 +318,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let (mut input, mut decoded) = (Vec::new(), Vec::new());
     file_paths(ctx, from_file, nul, &mut input, &mut decoded, &mut opts.paths)?;
-    if opts.ignore_missing && !opts.dry {
-        return Err(Error::invalid("the option '--ignore-missing' requires '--dry-run'"));
-    }
     if opts.refresh && (opts.intent || opts.renormalize || opts.chmod.is_some()) {
         return Err(Error::unsupported("combined add --refresh"));
-    }
-    if opts.update && opts.all {
-        return Err(Error::invalid("options '-u' and '-A' cannot be used together"));
     }
     ctx.root()?;
     working::policy(ctx)?;
