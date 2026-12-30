@@ -172,7 +172,35 @@ pub(super) fn start(
     Err(Error::invalid("too many remote helper capabilities"))
 }
 
+/// Archive starts directly with the argument batch, not upload-pack discovery.
+pub(crate) fn archive(
+    cwd: &Path,
+    name: &str,
+    address: &OsStr,
+    alias: &[u8],
+    version: Version,
+) -> Result<(Upload, bool)> {
+    let mut helper = start(cwd, name, address, alias, None, version)?;
+    helper.standard_options(&Controls::default())?;
+    let unavailable = || Error::invalid("can't connect to subservice git-upload-archive");
+    let request: &[u8] = match helper.connect {
+        Some(Connect::Duplex) => b"connect git-upload-archive\n",
+        Some(Connect::Stateless) => b"stateless-connect git-upload-archive\n",
+        None => return Err(unavailable()),
+    };
+    if !helper.connect_service(request)? {
+        return Err(unavailable());
+    }
+    let stateless = matches!(helper.connect, Some(Connect::Stateless));
+    Ok((helper.into_upload(), stateless))
+}
+
 impl Helper {
+    fn into_upload(mut self) -> Upload {
+        self.upload.output = Box::new(ScopedOutput { output: self.upload.output, _dir: self.dir });
+        self.upload
+    }
+
     pub(super) fn open(mut self, operation: Operation, controls: Controls<'_>) -> Result<Peer> {
         let push = operation == Operation::Push;
         let batch = match operation {
@@ -183,10 +211,9 @@ impl Helper {
         if self.connect.is_some() || batch {
             let accepted = self.standard_options(&controls)?;
             if self.try_connect(operation)? {
-                self.upload.output = Box::new(ScopedOutput { output: self.upload.output, _dir: self.dir });
                 let peer = match self.connect {
-                    Some(Connect::Stateless) => Negotiated::stateless(self.upload),
-                    _ => Negotiated::start(self.upload),
+                    Some(Connect::Stateless) => Negotiated::stateless(self.into_upload()),
+                    _ => Negotiated::start(self.into_upload()),
                 };
                 return peer.map(Peer::Wire).map_err(transport_error);
             }
@@ -205,19 +232,17 @@ impl Helper {
             return self.import().map(Peer::Bundle);
         }
         if push && self.export {
-            self.upload.output = Box::new(ScopedOutput { output: self.upload.output, _dir: self.dir });
             self.upload.input.write_all(b"list for-push\n").map_err(transport_error)?;
             let mut input = BufReader::new(self.upload.output);
             if !line(&mut input)?.is_empty() {
                 return Err(Error::unsupported("helper export requires an empty destination"));
             }
             self.upload.output = Box::new(input);
-            return Ok(Peer::Wire(Negotiated::empty_export(self.upload, export_branch)));
+            return Ok(Peer::Wire(Negotiated::empty_export(self.into_upload(), export_branch)));
         }
         Err(Error::unsupported("remote helper without connect"))
     }
 
-    // transport-helper.c:run_connect. A blank line can share a read with the wire greeting.
     fn try_connect(&mut self, operation: Operation) -> Result<bool> {
         let request: &[u8] = match (self.connect, operation) {
             (None, _) => return Ok(false),
@@ -225,6 +250,11 @@ impl Helper {
             (Some(Connect::Duplex), _) => b"connect git-upload-pack\n",
             (Some(Connect::Stateless), _) => b"stateless-connect git-upload-pack\n",
         };
+        self.connect_service(request)
+    }
+
+    // transport-helper.c:run_connect. A blank line can share a read with the wire greeting.
+    fn connect_service(&mut self, request: &[u8]) -> Result<bool> {
         self.upload.input.write_all(request).map_err(transport_error)?;
         let mut input = BufReader::new(std::mem::replace(&mut self.upload.output, Box::new(io::empty())));
         match line(&mut input)?.as_slice() {

@@ -1,7 +1,7 @@
 //! The remote side is an installed upload-archive server, never a local
 //! archive command. Only pkt-lines cross this process boundary.
-use crate::{ExitStatus, output_error, transfer};
-use fori_core::{Error, Result};
+use crate::{ExitStatus, diff_tree::OutputDirectory, output_error, prune_packed::Stamp, transfer};
+use fori_core::{Error, FileDigest, HashKind, Result, Sha256, TempFile};
 use fori_net::{
     endpoint::Endpoint,
     packet::{self, Band, Packet, Reader},
@@ -10,11 +10,62 @@ use fori_net::{
 use fori_repo::Config;
 use std::{
     ffi::{OsStr, OsString},
-    io::{self, Read, Write},
-    os::unix::ffi::OsStrExt,
+    io::{self, Read, Seek, Write},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
     process::Command,
 };
+
+// A helper can block after sending data. Inode identity alone misses edits during that wait.
+struct Draft {
+    file: TempFile,
+    digest: <Sha256 as HashKind>::File,
+    len: u64,
+}
+
+impl Write for Draft {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(bytes)?;
+        self.digest.update(&bytes[..n]);
+        self.len += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Draft {
+    fn publish(mut self, dir: &OutputDirectory, name: &OsStr) -> Result<()> {
+        self.flush().map_err(output_error)?;
+        let meta = self.file.file().metadata().map_err(output_error)?;
+        let stamp = Stamp::from_metadata(&meta);
+        let mut digest = <Sha256 as HashKind>::File::default();
+        let input = self.file.file_mut();
+        input.rewind().map_err(output_error)?;
+        let mut remaining = self.len;
+        let mut buf = [0; 16384];
+        while remaining != 0 {
+            let n = input.read(&mut buf).map_err(output_error)?;
+            if n == 0 || n as u64 > remaining {
+                break;
+            }
+            remaining -= n as u64;
+            digest.update(&buf[..n]);
+        }
+        if remaining != 0
+            || meta.nlink() != 1
+            || meta.len() != self.len
+            || digest.finish() != self.digest.finish()
+            || !stamp.matches(self.file.path())
+        {
+            self.file.into_closed_path()?;
+            return Err(Error::invalid("archive draft changed during transfer"));
+        }
+        self.file.persist_new(&dir.checked_root()?.join(name))
+    }
+}
 
 pub(super) fn requested(args: &[OsString]) -> bool {
     args.iter().take_while(|s| s.as_bytes() != b"--").any(|s| s == "--remote" || s.as_bytes().starts_with(b"--remote="))
@@ -63,7 +114,6 @@ pub(super) fn run(
     let mut output = None;
     let mut end = false;
     let mut forwarded = Vec::new();
-    let mut format = false;
     let mut local_file = false;
     while let Some(arg) = args.next() {
         let s = arg.as_bytes();
@@ -93,7 +143,7 @@ pub(super) fn run(
                     output = Some(value);
                     continue;
                 }
-                s if s.starts_with(b"--format=") => format = true,
+                s if s.starts_with(b"--format=") => (),
                 b"--" | b"--end-of-options" => end = true,
                 b"--add-file" => {
                     args.next().ok_or_else(|| Error::invalid("missing archive file"))?;
@@ -118,11 +168,18 @@ pub(super) fn run(
         eprintln!("remote: fatal: options '--add-file' and '--remote' cannot be used together");
         return Ok(ExitStatus::Failure);
     }
-    if !format && let Some(path) = output {
-        if path.ends_with(b".zip") {
-            forwarded.insert(0, b"--format=zip");
-        } else if path.ends_with(b".tgz") || path.ends_with(b".tar.gz") {
-            forwarded.insert(0, b"--format=tar.gz");
+    // Git sends the filename hint first, even when a later explicit format overrides it.
+    if let Some(path) = output {
+        for (suffix, option) in [
+            (".tar", "--format=tar"),
+            (".zip", "--format=zip"),
+            (".tgz", "--format=tgz"),
+            (".tar.gz", "--format=tar.gz"),
+        ] {
+            if path.len() > suffix.len() && path.ends_with(suffix.as_bytes()) {
+                forwarded.insert(0, option.as_bytes());
+                break;
+            }
         }
     }
     let name = remote.ok_or_else(|| Error::invalid("missing archive remote"))?;
@@ -140,37 +197,75 @@ pub(super) fn run(
         Packet::Data(&[b"argument ", arg, b"\n"].concat()).encode(&mut request).map_err(output_error)?;
     }
     Packet::Flush.encode(&mut request).map_err(output_error)?;
-    if matches!(endpoint, Endpoint::Http | Endpoint::Https) {
+    if matches!(endpoint, Endpoint::Http | Endpoint::Https | Endpoint::Helper { .. }) {
         if service.is_some_and(|s| s != "git-upload-archive") {
-            return Err(Error::unsupported("custom HTTP archive service"));
+            return Err(Error::unsupported("custom archive helper service"));
         }
-        if !matches!(transfer::version(config)?, Version::V2) {
-            return Err(Error::invalid("can't connect to subservice git-upload-archive"));
-        }
-        let settings = transfer::http::authenticated(config, cwd, url)?;
+        let version = transfer::version(config)?;
         let target = output.map(|name| cwd.join(OsStr::from_bytes(name)));
         // Do not expose a partial archive or overwrite a file created during the transfer.
-        if let Some(path) = &target
-            && path.try_exists().map_err(|e| Error::io("check archive", path, e))?
-        {
-            return Err(Error::invalid("HTTP archive output already exists"));
-        }
+        let destination = if let Some(path) = &target {
+            let parent = path.parent().ok_or_else(|| Error::invalid("missing archive directory"))?;
+            let dir = OutputDirectory::bind(None, parent)?;
+            let name = path.file_name().ok_or_else(|| Error::invalid("missing archive filename"))?;
+            if dir.initially_missing() || !path.as_os_str().as_bytes().ends_with(name.as_bytes()) {
+                return Err(Error::invalid("invalid archive output path"));
+            }
+            match path.symlink_metadata() {
+                Ok(_) => return Err(Error::invalid("archive output already exists")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(Error::io("check archive", path, e)),
+            }
+            Some((dir, name))
+        } else {
+            None
+        };
         let mut staged = None;
-        let status = settings
-            .archive(cwd, &transfer::anonymize(url), &request, |input| {
-                let dest: &mut dyn Write = if let Some(path) = &target {
-                    let dir = path.parent().ok_or_else(|| io::Error::other("missing archive directory"))?;
-                    staged.insert(fori_core::TempFile::new(dir, fori_core::FileMode::Normal).map_err(io::Error::other)?)
-                } else {
-                    out
-                };
-                receive(input, dest, &mut io::stderr().lock())
-            })
-            .map_err(transfer::transport_error)?;
+        let mut consume = |input: &mut dyn Read| {
+            let dest: &mut dyn Write = if let Some((dir, _)) = &destination {
+                let dir = dir.checked_root().map_err(io::Error::other)?;
+                staged.insert(Draft {
+                    file: TempFile::new(dir, fori_core::FileMode::Normal).map_err(io::Error::other)?,
+                    digest: Default::default(),
+                    len: 0,
+                })
+            } else {
+                out
+            };
+            receive(input, dest, &mut io::stderr().lock())
+        };
+        let status = if let Endpoint::Helper { name: helper, address } = endpoint {
+            let (mut child, stateless) = transfer::archive_helper(cwd, &helper, &address, name, version)?;
+            child.input.write_all(&request).map_err(transfer::transport_error)?;
+            // No second request. Close stdin before waiting for the helper to exit.
+            drop(std::mem::replace(&mut child.input, Box::new(io::sink())));
+            let status = consume(&mut child.output).map_err(transfer::transport_error)?;
+            if status == ExitStatus::Failure {
+                return Ok(status);
+            }
+            if stateless
+                && Reader::new(&mut child.output).read_untraced().map_err(transfer::transport_error)?
+                    != Packet::ResponseEnd
+            {
+                return Err(Error::invalid("expected archive response-end packet"));
+            }
+            if child.output.read(&mut [0]).map_err(transfer::transport_error)? != 0 {
+                return Err(Error::invalid("trailing archive helper data"));
+            }
+            child.finish().map_err(transfer::transport_error)?;
+            status
+        } else {
+            if !matches!(version, Version::V2) {
+                return Err(Error::invalid("can't connect to subservice git-upload-archive"));
+            }
+            transfer::http::authenticated(config, cwd, url)?
+                .archive(cwd, &transfer::anonymize(url), &request, consume)
+                .map_err(transfer::transport_error)?
+        };
         if status == ExitStatus::Success
-            && let (Some(file), Some(path)) = (staged, target)
+            && let (Some(file), Some((dir, name))) = (staged, destination)
         {
-            file.persist_new(&path)?;
+            file.publish(&dir, name)?;
         }
         return Ok(status);
     }

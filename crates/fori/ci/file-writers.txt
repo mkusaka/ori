@@ -3,7 +3,7 @@ commands/src/apply/index.rs .persist_new Lock::take TempFile::create lock.commit
 commands/src/apply/tests.rs fs::create_dir fs::remove_dir_all fs::symlink*2
 commands/src/archive.rs File::create file.write_all
 commands/src/archive/formats.rs .persist_new TempFile::new file.write_all
-commands/src/archive/remote.rs .persist_new File::create TempFile::new
+commands/src/archive/remote.rs .persist_new File::create TempFile::new file.write
 commands/src/bugreport.rs File::create_new file.write_all fs::create_dir_all
 commands/src/bundle/create.rs Lock::take lock.commit lock.write_all
 commands/src/cat_file/compat/tests.rs fs::create_dir fs::remove_dir_all fs::write
