@@ -46,14 +46,9 @@ impl Pieces {
                 }
                 let accepted = match &checkout {
                     Some(check) => check.edited(self, &draft)?,
-                    None => self.edited(old, &draft, stage.map(|s| s.path))?,
+                    None => self.edited(old, &draft, stage)?,
                 };
                 if accepted {
-                    if let Some(stage) = stage
-                        && repo.config.get("apply.whitespace").is_some()
-                    {
-                        stage.whitespace(&repo.config, &self.assemble()?, true)?;
-                    }
                     break;
                 }
                 if stage.is_none() && checkout.is_none() {

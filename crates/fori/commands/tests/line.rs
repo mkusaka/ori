@@ -325,7 +325,7 @@ impl Fixture {
         self.write("a", original)?;
         self.setup(&["add", "a"])?;
         let index = fs::read(self.dir.join(".git/index"))?;
-        for (setting, reply) in [("core.commentChar=+", b"e\n"), ("apply.whitespace=error", b"y\n")] {
+        for (setting, reply, status) in [("core.commentChar=+", b"e\n", 128), ("apply.whitespace=error", b"y\n", 0)] {
             self.write("a", b"changed  \n")?;
             let mut child = self
                 .command(true)?
@@ -337,7 +337,10 @@ impl Fixture {
                 .spawn()?;
             child.stdin.take().ok_or("missing patch stdin")?.write_all(reply)?;
             let result = child.wait_with_output()?;
-            assert_eq!(result.status.code(), Some(128), "{setting}: {result:?}");
+            assert_eq!(result.status.code(), Some(status), "{setting}: {result:?}");
+            if status == 0 {
+                assert!(result.stderr.ends_with(b"error: 1 line adds whitespace errors.\nerror: 'git apply' failed\n"));
+            }
             assert!(!self.dir.join("editor-ran").exists());
             assert_eq!(fs::read(self.dir.join(".git/index"))?, index);
             assert_eq!(fs::read(self.dir.join("a"))?, b"changed  \n");

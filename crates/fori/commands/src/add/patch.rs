@@ -4,7 +4,10 @@ mod manual;
 pub(crate) mod paint;
 pub(crate) mod pieces;
 use super::{Context, ExitStatus, Snapshot, working};
-use crate::{apply::space::Style, output_error, revision};
+use crate::{
+    apply::{Whitespace, space::Style},
+    output_error, revision,
+};
 use fori_core::{Error, HashKind, ObjectKind, Result, hash_object};
 use fori_diff::text::{Workspace, is_binary};
 use fori_work::{Cleaner, Untracked};
@@ -279,9 +282,8 @@ pub(crate) fn plan<H: HashKind>(
             patch_labels(&mut header, (!e.flags.intent_to_add).then_some(&a), file.map(|_| b.as_slice()));
         }
         shown = true;
-        let mut chosen = Vec::new();
         let mut new_mode = e.mode;
-        if mode == Mode::Edit {
+        let data = if mode == Mode::Edit {
             header.extend_from_slice(&patch);
             let edited = crate::config::editor::edit(ctx, "ADD_EDIT.patch", &header)?;
             let start = edited
@@ -289,7 +291,13 @@ pub(crate) fn plan<H: HashKind>(
                 .position(|s| s == b"\n@@ ")
                 .map(|n| n.saturating_add(1))
                 .ok_or_else(|| Error::invalid("no patch hunks"))?;
-            chosen.extend_from_slice(edited.get(start..).ok_or_else(|| Error::invalid("edited patch"))?);
+            let chosen = edited.get(start..).ok_or_else(|| Error::invalid("edited patch"))?;
+            if chosen == patch {
+                new.clone()
+            } else {
+                crate::apply::selected(&old, chosen, false, true)?
+                    .ok_or_else(|| Error::invalid("patch does not apply"))?
+            }
         } else {
             let change_mode = (file.is_some() && !e.flags.intent_to_add && work_mode != e.mode)
                 .then(|| format!("old mode {:o}\nnew mode {work_mode:o}\n", e.mode).into_bytes());
@@ -301,6 +309,7 @@ pub(crate) fn plan<H: HashKind>(
                 "Stage this hunk"
             };
             let style = style.resolve(cleaner.indexed_attributes(e.path)?.get(b"whitespace"))?;
+            let stage = Stage::new(&ctx.repo.config, e.path, &header, style)?;
             paint.set_style(style);
             let mut pieces = Pieces::new(&patch, change_mode, prompt, file.is_some() && !patch.is_empty());
             pieces.decorate(ctx, &paint, &mut header)?;
@@ -310,20 +319,18 @@ pub(crate) fn plan<H: HashKind>(
                     return Err(Error::invalid("interactive diff too large"));
                 }
                 pending.push(manual::Pending {
-                    path: e.path,
+                    stage,
                     old: (!e.flags.intent_to_add).then_some(e.id),
                     new: id,
                     mode: e.mode,
                     work_mode,
                     stat,
-                    style,
                     header,
                     pieces,
                 });
                 continue;
             }
             ctx.out.write_all(&header).map_err(output_error)?;
-            let stage = Stage { path: e.path, header: &header, style };
             quit = pieces.interact(&ctx.repo, ctx.out, &mut input, Edit::<H>::Stage(&old, stage))?;
             if patch.is_empty() && (file.is_none() || e.flags.intent_to_add) {
                 ctx.out.write_all(b"\n").map_err(output_error)?;
@@ -332,8 +339,7 @@ pub(crate) fn plan<H: HashKind>(
                 }
                 continue;
             }
-            chosen = pieces.assemble()?;
-            stage.whitespace(&ctx.repo.config, &chosen, false)?;
+            let chosen = pieces.assemble()?;
             if pieces.mode_selected() || e.flags.intent_to_add && !chosen.is_empty() {
                 new_mode = work_mode;
             }
@@ -341,16 +347,12 @@ pub(crate) fn plan<H: HashKind>(
                 crate::stage::needs_merge(ctx.out, &base.index)?;
             }
             ctx.out.write_all(b"\n").map_err(output_error)?;
-        }
-        if chosen.is_empty() && new_mode == e.mode {
-            continue;
-        }
-        let data = if chosen == patch {
-            new.clone()
-        } else if chosen.is_empty() {
-            old.clone()
-        } else {
-            crate::apply::selected(&old, &chosen, false, true)?.ok_or_else(|| Error::invalid("patch does not apply"))?
+            if chosen.is_empty() && new_mode == e.mode {
+                continue;
+            }
+            let full = (chosen == patch).then_some(new.as_slice());
+            let Some(bytes) = stage.apply(&old, &chosen, &pieces, false, full)? else { continue };
+            bytes
         };
         if file.is_none() && data.is_empty() {
             new_mode = 0;
@@ -425,41 +427,64 @@ pub(crate) fn unchanged<H: HashKind>(
 #[derive(Clone, Copy)]
 pub(crate) struct Stage<'a> {
     path: &'a [u8],
-    header: &'a [u8],
+    header_lines: usize,
     style: Style,
+    policy: Option<Whitespace>,
+    all: bool,
 }
 
-impl Stage<'_> {
-    fn whitespace(self, config: &fori_repo::Config, hunks: &[u8], check: bool) -> Result<()> {
+impl<'a> Stage<'a> {
+    fn new(config: &fori_repo::Config, path: &'a [u8], header: &[u8], style: Style) -> Result<Self> {
+        let option = config.get("apply.whitespace");
+        let policy = option.map(crate::apply::whitespace).transpose()?;
+        let header_lines = memchr::memchr_iter(b'\n', header).count();
+        Ok(Self { path, header_lines, style, policy, all: option == Some(b"error-all") })
+    }
+
+    fn apply(
+        self,
+        old: &[u8],
+        hunks: &[u8],
+        pieces: &Pieces,
+        check: bool,
+        full: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        use crate::apply::{Rules, selected_with_rules};
+        use crate::restore::patch::WhitespaceErrors;
         if hunks.is_empty() {
-            return Ok(());
+            return Ok(Some(old.to_vec()));
         }
-        match config.get("apply.whitespace") {
-            Some(b"nowarn") => Ok(()),
-            // An implicit check is quiet, but an explicit warning applies to both passes.
-            None if check => Ok(()),
-            None | Some(b"warn") => crate::restore::patch::warn_whitespace(self.style, self.header, hunks),
-            Some(b"fix" | b"strip" | b"error" | b"error-all") => {
-                // Do not publish a line that the configured policy would change or reject.
-                let mut blank_tail = false;
-                for line in hunks.split_inclusive(|&b| b == b'\n') {
-                    if let Some(data) = line.strip_prefix(b"+") {
-                        if !self.style.describe(data, false).is_empty() {
-                            return Err(Error::unsupported("interactive whitespace correction or rejection"));
-                        }
-                        blank_tail = data.trim_ascii().is_empty();
-                    } else if !line.trim_ascii().is_empty() {
-                        blank_tail = false;
-                    }
-                }
-                // A later nonblank line rules out a new blank at EOF.
-                if self.style.eof() && blank_tail {
-                    return Err(Error::unsupported("interactive trailing blank correction or rejection"));
-                }
-                Ok(())
+        let policy = self.policy.unwrap_or(if check { Whitespace::Ignore } else { Whitespace::Warn });
+        let mut rules = Rules { whitespace: policy, style: self.style, zero: full.is_some(), ..Rules::default() };
+        // Keep the full-image shortcut unless correction or an EOF check needs the applied range.
+        let (bytes, blank) = if let Some(image) = full
+            && policy != Whitespace::Fix
+            && (policy == Whitespace::Ignore
+                || !self.style.eof()
+                || image.split_inclusive(|&b| b == b'\n').next_back().is_none_or(|line| !line.trim_ascii().is_empty()))
+        {
+            (image.to_vec(), false)
+        } else {
+            match selected_with_rules(old, hunks, false, true, &rules)? {
+                Ok(image) => image,
+                Err(_) if check => return Ok(None),
+                Err(_) => return Err(Error::invalid("patch does not apply")),
             }
-            Some(_) => Err(Error::invalid("invalid whitespace option")),
+        };
+        // --check diagnoses EOF even when an earlier line would stop a real write.
+        if check && policy == Whitespace::Error {
+            rules.whitespace = Whitespace::Warn;
         }
+        // The old/new mode lines are part of the applied patch only if selected.
+        let lines = self.header_lines + if pieces.mode_selected() { 2 } else { 0 };
+        let errors = WhitespaceErrors::collect(&rules, lines, hunks, true, blank, self.all)?;
+        errors.report(if check && policy == Whitespace::Fix { Whitespace::Warn } else { policy })?;
+        if policy == Whitespace::Error && errors.count != 0 {
+            let cached = if check { " --cached" } else { "" };
+            writeln!(io::stderr().lock(), "error: 'git apply{cached}' failed").map_err(output_error)?;
+            return Ok(None);
+        }
+        Ok(Some(bytes))
     }
 }
 

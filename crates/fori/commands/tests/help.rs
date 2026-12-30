@@ -86,28 +86,31 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
         };
         for path in sources.split_ascii_whitespace() {
             let source = std::fs::read_to_string(format!("src/{path}.rs"))?;
-            if matches!(path, "add" | "tag/options") {
+            let branch_table = path == "branch";
+            if matches!(path, "add" | "tag/options") || branch_table {
                 let tag = path == "tag/options";
-                let start = if tag { "const FLAGS:" } else { "const NAMES:" };
+                let start = if path == "add" { "const NAMES:" } else { "const FLAGS:" };
                 let (_, parser) = source.split_once(start).ok_or("missing option table")?;
                 let (table, parser) = parser.split_once("];").ok_or("incomplete option table")?;
                 for flag in bare_flag.captures_iter(table) {
                     let key = &flag[1];
                     check(&format!("--{key}"));
-                    let positive_only = if tag {
-                        matches!(key, "list" | "delete" | "verify" | "message" | "with" | "without")
-                    } else {
-                        matches!(key, "unified" | "inter-hunk-context")
+                    let positive_only = match path {
+                        "branch" => matches!(key, "all" | "remotes" | "with" | "without" | "delete-merged" | "forked"),
+                        "tag/options" => matches!(key, "list" | "delete" | "verify" | "message" | "with" | "without"),
+                        _ => matches!(key, "unified" | "inter-hunk-context"),
                     };
                     if !positive_only {
                         check(&format!("--no-{key}"));
                     }
                 }
-                let (_, flags) = parser.split_once("match flag {").ok_or("missing flag dispatch")?;
-                let letters = if tag { &short } else { &bare_flag };
-                for flag in letters.captures_iter(flags.split("_ => {").next().unwrap_or_default()) {
-                    if flag[1].len() == 1 && !(tag && &flag[1] == "h") {
-                        check(&format!("-{}", &flag[1]));
+                if !branch_table {
+                    let (_, flags) = parser.split_once("match flag {").ok_or("missing flag dispatch")?;
+                    let letters = if tag { &short } else { &bare_flag };
+                    for flag in letters.captures_iter(flags.split("_ => {").next().unwrap_or_default()) {
+                        if flag[1].len() == 1 && !(tag && &flag[1] == "h") {
+                            check(&format!("-{}", &flag[1]));
+                        }
                     }
                 }
             }

@@ -10,6 +10,13 @@ alone is not evidence of compatibility. Owners replace pending notes with
 specific refused options as they check each command.
 See [When fori refuses a command](REFUSALS.md) for examples and next steps.
 
+### Whitespace in interactive staging
+
+`add -p` and `stage -p` apply `apply.whitespace` to the selected hunks of each file.
+`fix` and `strip` correct the staged bytes without rewriting the working file.
+`error` and `error-all` reject the offending file but allow other files to be staged.
+The command can still exit successfully. Check `diff --cached` before committing.
+
 ### Deliberate differences
 
 - `prune` and `gc` protect active worktree state, including the tree named by

@@ -306,15 +306,16 @@ impl Pieces {
         }
         Ok(selected)
     }
-    fn edited(&mut self, old: &[u8], draft: &[u8], path: Option<&[u8]>) -> Result<bool> {
+    fn edited(&mut self, old: &[u8], draft: &[u8], stage: Option<super::Stage<'_>>) -> Result<bool> {
         self.edited_with(
             draft,
-            |text, draft| super::edit_hunk(old, text, draft, path),
+            |text, draft| super::edit_hunk(old, text, draft, stage.map(|s| s.path)),
             |pieces| {
-                Ok(pieces
-                    .assemble()
-                    .and_then(|patch| crate::apply::selected(old, &patch, false, true))
-                    .is_ok_and(|image| image.is_some()))
+                let Ok(patch) = pieces.assemble() else { return Ok(false) };
+                if let Some(stage) = stage {
+                    return Ok(stage.apply(old, &patch, pieces, true, None)?.is_some());
+                }
+                Ok(crate::apply::selected(old, &patch, false, true).is_ok_and(|image| image.is_some()))
             },
         )
     }

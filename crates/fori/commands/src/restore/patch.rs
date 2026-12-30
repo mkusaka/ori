@@ -955,20 +955,27 @@ fn collect<H: HashKind>(
 
 // Apply reports positions in the selected plain patch, not in the filtered display.
 #[derive(Default)]
-struct WhitespaceErrors {
+pub(crate) struct WhitespaceErrors {
     details: Vec<u8>,
-    count: usize,
+    pub(crate) count: usize,
     corrected: usize,
 }
 
 impl WhitespaceErrors {
-    fn collect(rules: &Rules, header: &[u8], hunks: &[u8], forward: bool, blank: bool, all: bool) -> Result<Self> {
+    pub(crate) fn collect(
+        rules: &Rules,
+        header_lines: usize,
+        hunks: &[u8],
+        forward: bool,
+        blank: bool,
+        all: bool,
+    ) -> Result<Self> {
         let mut errors = Self::default();
         if rules.whitespace == Whitespace::Ignore {
             return Ok(errors);
         }
         let added = if forward { b'+' } else { b'-' };
-        let first = header.iter().filter(|&&b| b == b'\n').count() + 1;
+        let first = header_lines + 1;
         let mut eof = None;
         let mut crlf = false;
         let mut cr_only = 0;
@@ -1024,7 +1031,7 @@ impl WhitespaceErrors {
         Ok(errors)
     }
 
-    fn report(&self, policy: Whitespace) -> Result<()> {
+    pub(crate) fn report(&self, policy: Whitespace) -> Result<()> {
         let count = self.count;
         if count == 0 {
             return Ok(());
@@ -1053,11 +1060,6 @@ fn worktree_fallback(ctx: &mut Context<'_>, input: &mut impl io::BufRead, manual
         ctx.line(b"")?;
     }
     Ok(false)
-}
-
-pub(crate) fn warn_whitespace(style: Style, header: &[u8], hunks: &[u8]) -> Result<()> {
-    let rules = Rules { style, ..Rules::default() };
-    WhitespaceErrors::collect(&rules, header, hunks, true, false, false)?.report(Whitespace::Warn)
 }
 
 pub(crate) fn index_failure(path: &[u8], position: Option<usize>) -> Result<()> {
@@ -1152,7 +1154,8 @@ impl CheckoutEdit<'_> {
             index_failure(self.path, None)?;
             return Ok(false);
         }
-        let errors = WhitespaceErrors::collect(&self.rules, self.header, &hunks, self.forward, blank, self.all)?;
+        let lines = memchr::memchr_iter(b'\n', self.header).count();
+        let errors = WhitespaceErrors::collect(&self.rules, lines, &hunks, self.forward, blank, self.all)?;
         let policy = self.rules.whitespace;
         errors.report(if policy == Whitespace::Fix { Whitespace::Warn } else { policy })?;
         Ok(policy != Whitespace::Error || errors.count == 0)
@@ -1323,7 +1326,8 @@ fn interact<H: HashKind>(
             let errors = if destination == Destination::Stash {
                 WhitespaceErrors::default()
             } else {
-                WhitespaceErrors::collect(&rules, &header, &hunks, forward, blank, all)?
+                let lines = memchr::memchr_iter(b'\n', &header).count();
+                WhitespaceErrors::collect(&rules, lines, &hunks, forward, blank, all)?
             };
             // Combined mode checks both destinations first; only explicit policies diagnose checks.
             if both && explicit {
