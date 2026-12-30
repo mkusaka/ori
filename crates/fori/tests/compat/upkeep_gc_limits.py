@@ -17,6 +17,10 @@ EPOCH = '@0 +0000'
 # Total, unreachable, action, expected rows on main and cache.
 CASES = {
     'epoch': (EPOCH, EPOCH, GC, 3, 2),
+    'zoned-epoch': ('1970-01-01T00:00:00Z', '1970-01-01 05:45:00 +0545', GC, 3, 2),
+    'zoned-packed': ('1970-01-01T09:00:00+09:00', 'never', TASK + ' --auto', 3, 2),
+    'zoned-next': ('1970-01-01T09:00:01+0900', EPOCH, GC, 3, 0),
+    'zoned-explicit': ('1970-01-01T00:00:00Z', EPOCH, EXPIRE + ' --task=gc', 3, 0),
     'negative-offset': ('@0 -0700', 'never', GC, 3, 2),
     'positive-offset': ('false', '@0 +0930', TASK, 3, 2),
     'task': (EPOCH, EPOCH, TASK, 3, 2),

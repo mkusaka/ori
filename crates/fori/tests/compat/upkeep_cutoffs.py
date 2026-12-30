@@ -144,6 +144,8 @@ def pending(base, seed, table, tool):
         'gc --no-detach --prune=@4102444800',
         '-c gc.pruneExpire=@4102444800 gc --no-detach',
         '-c gc.pruneExpire=@4100000000 gc --no-detach',
+        '-c gc.pruneExpire=2099-12-03T16:53:20Z gc --no-detach --prune=now',
+        '-c gc.pruneExpire=2099-12-03T16:53:20Z maintenance run --no-detach --task=pack-refs',
         '-c gc.pruneExpire=4102444799 gc --no-detach --no-prune',
         '-c gc.worktreePruneExpire=@4100000000 gc --no-detach --no-prune',
         '-c gc.logExpiry=@4100000000 maintenance run --no-detach --task=pack-refs',
@@ -195,7 +197,113 @@ def prune(base, seed, table, tool):
     print('PASS prune cutoff', tool.name, 'early, equal and future', flush=True)
 
 
-def compare(base, kind):
+def zoned_objects(base, seed, table, tool, cmd):
+    r = Repo(base, tool, {}, table, seed=seed)
+    r.env['TZ'] = 'EST5'
+    held = r.dot / 'info/exclude.lock'
+    held.write_bytes(b'other writer')
+    before = locks(r)
+    objects = []
+    for stamp in (1749999999, 1750000000, 1750000001):
+        content = f'pending {stamp}\n'.encode()
+        oid = r.git('hash-object -w --stdin', data=content).decode()
+        loose = r.dot / 'objects' / oid[:2] / oid[2:]
+        os.utime(loose, (stamp, stamp))
+        objects.append((oid, content))
+    p = r.run(cmd, exe=tool)
+    check(not p.returncode and not p.stderr and not p.stdout, ('zoned collection failed', cmd, tool.name, p.returncode))
+    check(locks(r) == before and not (r.dot / 'gc.pid').exists(), 'changed lock during zoned collection')
+    # A surviving blob may now be in a cruft pack. Verify contents, not loose paths.
+    for reader in (GIT, FORI):
+        for oid, _ in objects[:2]:
+            p = r.run(['cat-file', '-e', oid], exe=reader)
+            check(p.returncode == 1, ('kept expired blob', cmd, reader.name, p.returncode))
+        oid, content = objects[-1]
+        p = r.run(['cat-file', 'blob', oid], exe=reader)
+        check(not p.returncode and p.stdout == content, ('lost newer blob', cmd, reader.name))
+    r.git(['update-ref', 'refs/pending', objects[-1][0]])
+    r.git('fsck --strict --full')
+    return r.git('show-ref'), r.git('reflog show --all --format=%H')
+
+
+def zoned_logs(base, seed, table, tool, cmd, expected, names, initial):
+    r = Repo(base, tool, {}, table, seed=seed)
+    r.env['TZ'] = 'JST-9'
+    p = r.run(cmd, exe=tool)
+    check(not p.returncode and not p.stdout and not p.stderr, ('zoned expiry failed', cmd, tool.name, p.returncode))
+    check(not locks(r) and not (r.dot / 'gc.pid').exists(), 'leaked writer during zoned expiry')
+    state = receipts(r, GIT, names)
+    check(state[:2] == initial[:2] and state[3] == initial[3], 'changed reference or object during expiry')
+    rows = r.git('reflog show --format=%gs main').splitlines()
+    check(len(rows) == expected and (not rows or rows[0] == b'commit: future'), ('wrong zoned log cut', cmd, rows))
+    verify(r, names, state)
+    r.git('fsck --strict --full')
+    return state, physical(r, table)
+
+
+def zoned(base, seed, kind, table, names, initial):
+    # These all denote 1750000000, including the next-day local date.
+    for case, cmd in {
+        'prune-z': ['prune', '--expire=2025-06-15T15:06:40Z'],
+        'prune-east': ['prune', '--expire', '2025-06-15 20:51:40 +0545'],
+        'gc-west': ['gc', '--quiet', '--no-detach', '--prune=2025-06-15T11:36:40-03:30'],
+        'gc-east': ['-c', 'gc.pruneExpire=2025-06-16T00:06:40+0900', 'gc', '--quiet', '--no-detach'],
+        'task-z': ['-c', 'gc.pruneExpire=2025-06-15T15:06:40Z', 'maintenance', 'run', '--no-detach', '--task=gc'],
+    }.items():
+        a = zoned_objects(base / (case + '-git'), seed, table, GIT, cmd)
+        b = zoned_objects(base / (case + '-candidate'), seed, table, FORI, cmd)
+        check(a == b, (case, 'different refs after late publication'))
+        print('PASS cutoff', kind, case, flush=True)
+    expire = ['reflog', 'expire', '--expire-unreachable=never', 'main']
+    task = ['maintenance', 'run', '--no-detach', '--task=reflog-expire']
+    for case, (cmd, expected) in {
+        'log-epoch': (expire + ['--expire=1970-01-01T00:00:00Z'], 3),
+        'log-equal': (expire + ['--expire=2025-06-15T11:36:40-03:30'], 3),
+        'log-next': (expire + ['--expire', '2025-06-15 20:51:41 +0545'], 1),
+        'log-future': (expire + ['--expire=2099-12-03T16:53:20Z'], 1),
+        'log-all': (expire + ['--expire=2099-12-03T16:53:21Z'], 0),
+        'log-task': (['-c', 'gc.reflogExpire=2025-06-16T00:06:41+0900', *task], 1),
+        'log-pattern': (['-c', 'gc.refs/heads/main.reflogExpire=2025-06-15T15:06:41Z', *task], 1),
+    }.items():
+        a = zoned_logs(base / (case + '-git'), seed, table, GIT, cmd, expected, names, initial)
+        b = zoned_logs(base / (case + '-candidate'), seed, table, FORI, cmd, expected, names, initial)
+        check(a == b, (case, 'different zoned reflog state'))
+        print('PASS cutoff', kind, case, flush=True)
+
+
+def unsupported_zones(base, seed, table):
+    # Do not guess a destructive cutoff from a normalized or approximate date.
+    r = Repo(base, FORI, {}, table, seed=seed)
+    content = b'pending calendar check\n'
+    oid = r.git('hash-object -w --stdin', data=content).decode()
+    path = r.dot / 'objects' / oid[:2] / oid[2:]
+    os.utime(path, (100000000, 100000000))
+    (r.dot / 'info/exclude.lock').write_bytes(b'other writer')
+    before = {p: private_stamp(p) for p in r.dot.rglob('*') if p.is_file()}
+    count = 0
+    for date in ('2100-01-01T00:00:00+0100', '1970-01-01T00:00:00+0100', '2025-06-15T15:06:40-0001',
+                 '2025-06-15T15:06:40+24:00', '2025-06-15T15:06:40Z\nnow', '2025-02-29T00:00:00Z',
+                 '2025-06-15T15:06:40', '2025-06-15T15:06:40.5Z'):
+        for cmd in (
+            ['prune', '--expire=' + date],
+            ['gc', '--no-detach', '--prune=' + date],
+            ['reflog', 'expire', '--expire=' + date, '--expire=all', 'main'],
+            ['-c', 'gc.reflogExpire=' + date, 'maintenance', 'run', '--no-detach', '--task=gc'],
+        ):
+            p = r.run(cmd, exe=FORI)
+            check(p.returncode == 128 and p.stderr and not p.stdout, ('unsafe calendar cutoff', cmd, p.returncode))
+            check(before == {p: private_stamp(p) for p in r.dot.rglob('*') if p.is_file()},
+                  ('changed generation before calendar validation', cmd))
+            count += 1
+    for reader in (GIT, FORI):
+        p = r.run(['cat-file', 'blob', oid], exe=reader)
+        check(not p.returncode and p.stdout == content, ('lost pending blob', reader.name))
+    r.git(['update-ref', 'refs/pending', oid])
+    r.git('fsck --strict --full')
+    print('PASS zoned cutoff refusals', count, 'and late publication', flush=True)
+
+
+def compare(base, kind, *, native=False):
     table = kind.endswith('reftable')
     seed = Repo(base / 'seed', GIT, {}, table, algorithm=kind.split('-')[0])
     seed.env['GIT_COMMITTER_DATE'] = '@4100000000 +0000'
@@ -203,6 +311,9 @@ def compare(base, kind):
     check(len(seed.git('reflog show --format=%gs main').splitlines()) == 3, 'missing fixture rows')
     names = seed.git('cat-file --batch-all-objects --batch-check=%(objectname)') + b'\n'
     initial = receipts(seed, GIT, names)
+    zoned(base, seed, kind, table, names, initial)
+    if native:
+        unsupported_zones(base / 'unsupported', seed, table)
     for index, tool in enumerate((GIT, FORI)):
         pending(base / f'pending-{index}', seed, table, tool)
         prune(base / f'prune-{index}', seed, table, tool)
@@ -224,5 +335,7 @@ def compare(base, kind):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kind', required=True, choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'])
+    parser.add_argument('--native', action='store_true', help='check conservative calendar refusals')
+    args = parser.parse_args()
     with TemporaryDirectory() as tmp:
-        compare(Path(tmp).resolve(), parser.parse_args().kind)
+        compare(Path(tmp).resolve(), args.kind, native=args.native)
