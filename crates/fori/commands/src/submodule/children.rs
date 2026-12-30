@@ -1,6 +1,6 @@
 //! Read-only recursion: the manifest identifies active children, not repository locations.
 use super::{Selection, foreach, mapping};
-use crate::{Context, stage::Snapshot};
+use crate::{Context, prune_packed::Stamp, stage::Snapshot};
 use fori_core::{Error, HashKind, Result};
 use fori_repo::Repository;
 use std::{
@@ -132,36 +132,107 @@ pub(crate) fn require_unpopulated<H: HashKind>(ctx: &Context<'_>, reason: &'stat
     Ok(())
 }
 
-/// Optional index refresh is safe only for a real embedded gitdir or the
-/// validated, path-mapped gitdir in this superproject's modules directory.
-pub(crate) fn check_refresh(parent: &Repository, child: &Repository, path: &[u8]) -> Result<()> {
-    let root = parent.layout.worktree.as_deref().ok_or_else(|| Error::unsupported("bare submodule refresh"))?;
-    let cwd = mapping::directory(root, path)?;
-    let layout = &child.layout;
-    let dot = cwd.join(".git");
-    if layout.worktree.as_ref() != Some(&cwd) || layout.common_dir != layout.git_dir || dot.is_symlink() {
-        return Err(Error::unsupported("redirected submodule refresh"));
-    }
-    if layout.git_dir != dot {
-        let cfg = mapping::read(root)?.unwrap_or_default();
-        let entries = mapping::by_path(&cfg)?;
-        let name = entries.get(path).map_or(path, |entry| entry.name);
-        let modules = mapping::directory(&parent.layout.git_dir, b"modules")?;
-        if layout.git_dir != mapping::directory(&modules, name)? {
-            return Err(Error::unsupported("external submodule refresh"));
+/// One read-only pass, never retained across hooks or publication. Unlike
+/// Children::active, this includes inactive and unmapped embedded checkouts.
+#[derive(Default)]
+pub(crate) struct WorktreeNames {
+    manifest: Option<(PathBuf, Option<Stamp>)>,
+    names: HashMap<Vec<u8>, Vec<u8>>,
+}
+
+impl WorktreeNames {
+    fn name<'a>(&'a mut self, root: &Path, path: &'a [u8]) -> Result<&'a [u8]> {
+        if let Some((file, _)) = &self.manifest {
+            if file.parent() != Some(root) {
+                return Err(Error::invalid("submodule discovery changed worktrees"));
+            }
+        } else {
+            let file = root.join(".gitmodules");
+            let stamp = Stamp::get(&file)?;
+            let cfg = mapping::read(root)?.unwrap_or_default();
+            self.names = mapping::by_path(&cfg)?.into_iter().map(|(p, m)| (p.to_vec(), m.name.to_vec())).collect();
+            self.manifest = Some((file, stamp));
         }
+        self.check()?;
+        Ok(self.names.get(path).map_or(path, Vec::as_slice))
     }
-    Ok(())
+
+    fn check(&self) -> Result<()> {
+        if let Some((file, stamp)) = &self.manifest
+            && Stamp::get(file)? != *stamp
+        {
+            return Err(Error::invalid("submodule manifest changed during discovery"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<()> {
+        self.check()
+    }
+
+    pub(crate) fn merge_child<'a>(
+        &mut self,
+        ctx: &Context<'_>,
+        path: &[u8],
+        out: &'a mut dyn Write,
+    ) -> Result<Option<Context<'a>>> {
+        open(ctx, path, self.name(ctx.root()?, path)?, out)
+    }
+
+    /// Optional index refresh is safe only for a real embedded gitdir or the
+    /// validated, path-mapped gitdir in this superproject's modules directory.
+    pub(crate) fn check_refresh(&mut self, parent: &Repository, child: &Repository, path: &[u8]) -> Result<()> {
+        let root = parent.layout.worktree.as_deref().ok_or_else(|| Error::unsupported("bare submodule refresh"))?;
+        let cwd = mapping::directory(root, path)?;
+        let layout = &child.layout;
+        let dot = cwd.join(".git");
+        if layout.worktree.as_ref() != Some(&cwd) || layout.common_dir != layout.git_dir || dot.is_symlink() {
+            return Err(Error::unsupported("redirected submodule refresh"));
+        }
+        if layout.git_dir != dot {
+            let name = self.name(root, path)?;
+            let modules = mapping::directory(&parent.layout.git_dir, b"modules")?;
+            if layout.git_dir != mapping::directory(&modules, name)? {
+                return Err(Error::unsupported("external submodule refresh"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn check_refresh(parent: &Repository, child: &Repository, path: &[u8]) -> Result<()> {
+    WorktreeNames::default().check_refresh(parent, child, path)
 }
 
 // Embedded gitlinks can participate in a merge without .gitmodules or
 // activation. A gitfile must still point into this superproject's modules.
 pub(crate) fn merge_child<'a>(ctx: &Context<'_>, path: &[u8], out: &'a mut dyn Write) -> Result<Option<Context<'a>>> {
-    let root = ctx.root()?;
-    let cfg = mapping::read(root)?.unwrap_or_default();
-    let entries = mapping::by_path(&cfg)?;
-    let name = entries.get(path).map_or(path, |entry| entry.name);
-    open(ctx, path, name, out)
+    WorktreeNames::default().merge_child(ctx, path, out)
+}
+
+#[test]
+fn worktree_names_are_scoped_to_one_manifest() -> Result<()> {
+    let dir = crate::effects::claim::Claimed::create(&std::env::temp_dir())?;
+    let root = dir.path();
+    let publish = |bytes: &[u8]| match mapping::contents(root)? {
+        None => crate::effects::bootstrap::write_new(&root.join(".gitmodules"), bytes),
+        Some((old, mode)) => crate::effects::submodule::Manifest::prepare(root, &old, mode, bytes)?.publish(),
+    };
+    let mut absent = WorktreeNames::default();
+    assert_eq!(absent.name(root, b"embedded")?, b"embedded");
+    publish(b"[submodule \"one\"]\npath = a\n[submodule \"two\"]\npath = b\n")?;
+    assert!(absent.name(root, b"a").is_err());
+    let mut pass = WorktreeNames::default();
+    assert_eq!(pass.name(root, b"a")?, b"one");
+    assert_eq!(pass.name(root, b"b")?, b"two");
+    assert_eq!(pass.name(root, b"unmapped")?, b"unmapped");
+    publish(b"[submodule \"two\"]\npath = a\n[submodule \"one\"]\npath = b\n")?;
+    assert!(pass.name(root, b"b").is_err());
+    assert!(pass.finish().is_err());
+    assert_eq!(WorktreeNames::default().name(root, b"b")?, b"one");
+    publish(b"[submodule \"one\"]\npath = a\n[submodule \"two\"]\npath = a\n")?;
+    assert!(WorktreeNames::default().name(root, b"a").is_err());
+    Ok(())
 }
 
 /// A manifest supplies a name and policy, never a fetch destination. Only

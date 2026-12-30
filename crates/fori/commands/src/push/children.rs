@@ -4,7 +4,7 @@
 use super::{
     Context, Decision, Error, ExitStatus, HashKind, Id, ObjectStore, Options, Result, Row, config, ranges, revision,
 };
-use crate::submodule::children::{Check, Child, check_refresh, merge_child};
+use crate::submodule::children::{Check, Child, WorktreeNames, check_refresh};
 use fori_core::ObjectKind;
 use fori_repo::Repository;
 use std::collections::BTreeMap;
@@ -199,10 +199,11 @@ impl<'a, H: HashKind> Plan<'a, H> {
         let name = config::names(&ctx.repo.config).contains(name).then_some(name);
         let specs = if name.is_some() { specs } else { Vec::new() };
         let mut tasks = Vec::new();
+        let mut modules = WorktreeNames::default();
         for (path, mut required) in gitlinks(ctx, objects, ids, name)? {
             let mut sink = std::io::sink();
-            let Some(child) = merge_child(ctx, &path, &mut sink)? else { continue };
-            check_refresh(&ctx.repo, &child.repo, &path)?;
+            let Some(child) = modules.merge_child(ctx, &path, &mut sink)? else { continue };
+            modules.check_refresh(&ctx.repo, &child.repo, &path)?;
             let names = config::names(&child.repo.config);
             if names.is_empty() {
                 continue;
@@ -240,6 +241,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
             }
             tasks.push(Task { path, repo: child.repo, head, required });
         }
+        modules.finish()?;
         let plan = Self { tasks, name, specs, options: options.to_vec(), depth: opts.depth + 1 };
         for task in &plan.tasks {
             plan.run(ctx, task, true, true)?;

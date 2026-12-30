@@ -49,6 +49,8 @@ pub(super) fn plan<H: HashKind>(
     })?;
     let mut requests = Vec::new();
     let mut populated = Vec::new();
+    // The incoming tree is not authoritative for existing gitfiles.
+    let mut current = children::WorktreeNames::default();
     for (path, target) in &links {
         let module = modules.get(path.as_slice()).ok_or_else(|| Error::unsupported("unmapped nested gitlink"))?;
         let name = std::str::from_utf8(module.name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
@@ -80,7 +82,7 @@ pub(super) fn plan<H: HashKind>(
             return Err(Error::unsupported("changing populated nested layout"));
         }
         let repo = fori_repo::Repository::discover_child(&dir, &ctx.overrides)?;
-        children::check_refresh(&ctx.repo, &repo, path)?;
+        current.check_refresh(&ctx.repo, &repo, path)?;
         if repo.layout.format != H::FORMAT
             || children::partial(&repo)
             || repo.config.boolean("submodule.recurse", false)?
@@ -120,6 +122,7 @@ pub(super) fn plan<H: HashKind>(
             });
         }
     }
+    current.finish()?;
     if !requests.is_empty() && !populated.is_empty() {
         return Err(Error::unsupported("mixed nested checkout order"));
     }
