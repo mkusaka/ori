@@ -14,6 +14,7 @@ import module_guard
 import module_retirement
 import reset_faults
 import retry_tables
+import trailer_faults
 import writers
 
 ERRORS = (errno.ENOSPC, errno.EIO)
@@ -98,9 +99,13 @@ def records(log, root):
         yield op, os.path.relpath(path, root) if path.startswith('/') else path
 
 
-def sites(log, root):
+def sites(log, root, writer=None):
     counts = Counter()
     for op, path in records(log, root):
+        if writer == trailer_faults.WRITER:
+            counts[op] += 1
+            yield op, counts[op], trailer_faults.target(op, path)
+            continue
         path = re.sub(r'/tmp_objdir-incoming-\w+/', '/tmp_objdir-incoming/', path)
         path = re.sub(r'tmp_objdir-(?:fori-\d+-\d+|transaction-\w+)', 'tmp_objdir', path)
         path = re.sub(r'(^|/)(?:tmp_fori_\d+_\d+|tmp_(?:graph|obj)_\w+)(?= \(deleted\)$|$)', r'\1tmp', path)
@@ -133,6 +138,16 @@ FULL_DISK = {'clone-local': '../copy/two', 'fetch': '.git/FETCH_HEAD',
              'sparse-dirty': '.git/index.lock', 'push-quiet': 'two', 'pop-quiet': 'extra',
              'pull-auto': 'two', 'rebase-auto': 'two', 'fetch-shallow': '.git/shallow.lock',
              'merge-content': 'two', 'repack-rollup': '.git/objects/pack/multi-pack-index.d/multi-pack-index-chain.lock'}
+
+
+def check_receiver(events, objects):
+    # The local receiver moves each loose object through two quarantine levels.
+    incoming = '../source/.git/objects/tmp_objdir-incoming/'
+    roots = (incoming + 'tmp_objdir/', incoming, './objects/')
+    paths = [path for op, _, path in events if op == 'link' and path.startswith(roots)]
+    expected = [root + oid[:2] + '/' + oid[2:] for root in roots for oid in objects]
+    if Counter(paths) != Counter(expected) or not any(op == 'send' for op, _, _ in events):
+        raise RuntimeError(('incomplete send-pack socket or receiver trace', paths))
 
 
 def run(trace, base, root, args, env, data, site, writer, *, full=False):
@@ -168,9 +183,10 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
         p = module_guard.run(args, data, root, env, hit, live=path == module_guard.LOCK)
     else:
         p = subprocess.run(args, input=data, cwd=root, env=env, capture_output=True, timeout=60)
-    events = list(sites(log, root))
+    events = list(sites(log, root, writer))
     if not site and not p.returncode and 'DYLD_INSERT_LIBRARIES' in trace:
-        if writer == 'push' and not any(op == 'link' and '../source/.git/objects/' in path for op, _, path in events):
+        if writer in ('push', 'send-pack') and not any(
+                op == 'link' and '../source/.git/objects/' in path for op, _, path in events):
             raise RuntimeError('missing receiver object link')
         if writer == 'external-diff' and not any(op == 'write' and 'git-blob-' in path for op, _, path in events):
             raise RuntimeError('missing external diff input write')
@@ -553,6 +569,14 @@ def controls(trace, base):
             (root/path).parent.mkdir(parents=True, exist_ok=True)
         p, baseline = run(trace, root, root, [exe, '0', '0', *PUSH_CLOSE], os.environ, b'', None, None)
         assert not p.returncode and baseline == [('close', 1, path) for path in PUSH_CLOSE]
+        if 'DYLD_INSERT_LIBRARIES' in trace:
+            try:
+                run(trace, root, root, [exe, '0', '0', *PUSH_CLOSE], os.environ, b'', None, 'send-pack')
+            except RuntimeError as exc:
+                if str(exc) != 'missing receiver object link':
+                    raise
+            else:
+                raise RuntimeError('accepted send-pack without receiver instrumentation')
         for op, nth, path in baseline:
             for error in ERRORS:
                 # Reverse the order, not the target, and require the exact injected errno.
@@ -1769,6 +1793,7 @@ def effects(opts, trial):
                         filter_phase = filters.get((op, nth, path))
                         compare_image = (op == 'write' or staged_mail or staged_archive or retirement or reset_table
                                          or checkout_table or publication or resets or filter_phase or compacting
+                                         or writer == trailer_faults.WRITER
                                          or tool_output or record or absorb or guard
                                          or (opts.fori != opts.upstream and module_retirement.selected(writer, op, path))
                                          or writer == 'diagnose' or am_index or (writer == 'push' and op == 'close'))
@@ -1781,6 +1806,8 @@ def effects(opts, trial):
                             raise RuntimeError(('ignored hard reset failure or failed recovery', code, retry_error))
                         if staged_archive and (not code or retry_error):
                             raise RuntimeError(('ignored remote archive error or failed retry', code, retry_error))
+                        if writer == trailer_faults.WRITER and (code != 128 or retry_error):
+                            raise RuntimeError(('trailer failure or retry not verified', code, retry_error))
                         if staged_mail and retry_error:
                             raise RuntimeError(('staged mail retry failed', retry_error))
                         if (writer == 'merge-driver' and opts.fori != opts.upstream and op == 'rename'

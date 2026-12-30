@@ -2,6 +2,8 @@
 from contextlib import contextmanager
 import os
 
+import trailer_faults
+
 # Interruption checks protect 'one' and the original tip.
 PATH_WRITERS = {
     'difftool-writeback': 'difftool -d --no-symlinks -t mixed',
@@ -154,6 +156,7 @@ IO_COMMANDS = {
     'checkout-topic': 'checkout topic',
     'checkout-detach': 'checkout --detach topic',
     'merge-file-linked': OUTPUT_WRITERS['merge-file'],
+    trailer_faults.WRITER: trailer_faults.COMMAND,
 }
 IO_WRITERS = WRITERS + tuple(IO_COMMANDS)
 
@@ -162,6 +165,7 @@ UNLINK_ONLY = {'module-rm-populated', 'module-rm-embedded', 'apply-delete', 'spa
 
 # Only the client's own file effects are in scope, not output to a pipe,
 # cache-daemon IPC or arbitrary commands invoked by hooks and helpers.
+# The default interpret-trailers writes stdout; its in-place mode is in IO_COMMANDS.
 NO_FILE_EFFECT = set('''
 annotate blame cat-file check-attr check-ignore check-mailmap check-ref-format cherry column count-objects
 credential credential-cache credential-cache--daemon describe diff-files diff-index diff-pairs diff-tree
@@ -1242,7 +1246,9 @@ def prepare(r, name):
             (r.root/path).write_bytes(content)
         return IO_COMMANDS[name], data
     if name in IO_COMMANDS and not name.startswith('module-'):
-        if name == 'archive-remote':
+        if name == trailer_faults.WRITER:
+            trailer_faults.prepare(r.root)
+        elif name == 'archive-remote':
             (r.root/'out').mkdir()
         elif name in LOCAL_WRITERS:
             if name in STASH_PUSH + STASH_POP:
