@@ -238,7 +238,7 @@ fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, names: Nam
             packs.push(replacements.swap_remove(slot));
             continue;
         }
-        let bytes = fs::read(&idx).map_err(|e| Error::io("read", &idx, e))?;
+        let bytes = fori_odb::read_pack_index(&idx).map_err(|e| Error::io("read", &idx, e))?;
         let catalog = PackIndex::<H>::parse(path.clone(), bytes)?;
         catalog.verify_checksum()?;
         if !matches!(names, Names::IndexWrite) && name != Some(catalog.checksum().hex().as_str().as_bytes()) {

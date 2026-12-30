@@ -228,7 +228,7 @@ impl<H: HashKind> PackIndex<H> {
 // Ordinary catalog lookups check the reverse order, not its file digest.
 fn verify_reverse<H: HashKind>(index: &PackIndex<H>) -> Result<()> {
     let path = index.path.with_extension("rev");
-    let data = match std::fs::read(&path) {
+    let data = match crate::read_pack_index(&path) {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("read", path, e)),

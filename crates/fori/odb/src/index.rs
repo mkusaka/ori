@@ -192,7 +192,16 @@ impl<H: HashKind> Index<H> {
     pub(super) fn open_duplicate(pack: PathBuf, path: &Path) -> Result<Option<Self>> {
         use fori_core::Reason;
         use std::io::Write;
-        let Some(bytes) = Table::open(path)? else { return Ok(None) };
+        let bytes = match Table::open(path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(None),
+            Err(err) if matches!(err.reason(), Reason::Io { source, .. } if source.kind() == std::io::ErrorKind::IsADirectory) =>
+            {
+                let _ = writeln!(std::io::stderr().lock(), "error: ignoring index '{}': {err}", path.display());
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
         match Self::from_table(pack, bytes) {
             Ok(index) => Ok(Some(index)),
             Err(err) if matches!(err.reason(), Reason::Corrupt(_) | Reason::Unsupported(_)) => {

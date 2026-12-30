@@ -105,7 +105,7 @@ pub(super) fn write<H: HashKind>(
             }
             if let Some(maps) = &maps {
                 let idx = path.with_extension("idx");
-                let bytes = std::fs::read(&idx).map_err(|e| Error::io("read", &idx, e))?;
+                let bytes = fori_odb::read_pack_index(&idx).map_err(|e| Error::io("read", &idx, e))?;
                 let index = fori_odb::PackIndex::<H>::parse(path, bytes)?;
                 index.verify_checksum()?;
                 if index.checksum() != checksum || index.count() != ids.len() {

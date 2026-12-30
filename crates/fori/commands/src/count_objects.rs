@@ -149,7 +149,7 @@ impl Counts<'_> {
                 indexes.push(Index::Short { path: path.to_owned(), local });
                 continue;
             }
-            let Ok(data) = fs::read(idx) else { continue };
+            let Ok(data) = fori_odb::read_pack_index(idx) else { continue };
             let len = data.len();
             let index = match PackIndex::<H>::parse(pack.clone(), data) {
                 Ok(index) => index,

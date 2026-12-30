@@ -486,7 +486,7 @@ impl<H: HashKind> Inventory<H> {
                     }
                     if !opts.full {
                         if pack.with_extension("rev").try_exists().map_err(|e| Error::io("stat", &pack, e))? {
-                            let data = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
+                            let data = fori_odb::read_pack_index(&path).map_err(|e| Error::io("read", &path, e))?;
                             if let Err(err) =
                                 PackIndex::<H>::parse(pack, data).and_then(|idx| idx.verify_reverse_index())
                             {

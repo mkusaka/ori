@@ -3565,6 +3565,102 @@ def verification_image(repo):
     return {p: (p.stat().st_ino, p.read_bytes()) for p in repo.root.rglob('*') if p.is_file()}
 
 
+def check_sidecar_input(repo, tool, case):
+    mode = case.removeprefix('sidecar-input-')
+    seed(repo)
+    git = repo.setup
+    head = git('rev-parse', 'HEAD')
+    tree = git('rev-parse', 'HEAD^{tree}')
+    git('repack', '-adbn')
+    directory = repo.root / '.git/objects/pack'
+    pack, = directory.glob('*.pack')
+    sidecar = pack.with_suffix('.idx')
+    args = ['verify-pack', '-v', str(pack)]
+    failure = 1
+    if mode == 'duplicate':
+        for ext in ('.idx', '.pack'):
+            shutil.copyfile(pack.with_suffix(ext), repo.root / ('second' + ext))
+        args[-1] = 'second.idx'
+    elif mode in ('strict', 'connected'):
+        repo.write('commit.pack', git('pack-objects', '--stdout', data=head))
+        git('index-pack', 'commit.pack')
+        peer = git('pack-objects', '.git/objects/pack/pack', data=tree).strip().decode()
+        os.utime(directory / ('pack-' + peer + '.pack'), (1600000000, 1600000000))
+        os.utime(pack, (1650000000, 1650000000))
+        flag = '--strict' if mode == 'strict' else '--check-self-contained-and-connected'
+        args = ['index-pack', '--verify', flag, 'commit.pack']
+        failure = 128
+    elif mode.startswith('direct'):
+        args = ['index-pack', '--verify', str(pack)]
+        failure = 128
+    elif mode.startswith('fsck'):
+        args = ['fsck', '--no-full' if mode == 'fsck-quick' else '--full']
+        failure = {'fsck-idx': 11, 'fsck-quick': 128}.get(mode, 1)
+    elif mode in ('flat', 'chain', 'layer'):
+        args = ['multi-pack-index', 'verify']
+        if mode == 'flat':
+            git('multi-pack-index', 'write')
+            sidecar = directory / 'multi-pack-index'
+        else:
+            git('multi-pack-index', 'write', '--incremental')
+            layers = directory / 'multi-pack-index.d'
+            if mode == 'layer':
+                sidecar, = layers.glob('*.midx')
+            else:
+                sidecar = layers / 'multi-pack-index-chain'
+    elif mode == 'cat':
+        args = ['cat-file', '-p', 'HEAD']
+        failure = 128
+    if mode.endswith('-rev'):
+        sidecar = pack.with_suffix('.rev')
+    elif mode.endswith('-bitmap'):
+        sidecar = pack.with_suffix('.bitmap')
+    baseline = repo.call(repo.git, args)[:2]
+    assert baseline[0] == {'connected': 1, 'fsck-quick': 2}.get(mode, 0), (mode, baseline)
+    saved = repo.root / 'saved'
+    sidecar.rename(saved)
+    sidecar.symlink_to(saved)
+    before = verification_image(repo)
+    assert repo.call(tool, args)[:2] == baseline, mode
+    assert verification_image(repo) == before and sidecar.is_symlink()
+    sidecar.unlink()
+    if mode in ('duplicate', 'strict', 'connected', 'explicit', 'direct', 'verify-rev', 'direct-rev'):
+        sidecar.mkdir()
+        before = verification_image(repo)
+        if mode in ('explicit', 'direct', 'verify-rev', 'direct-rev'):
+            code, _, err = repo.call(tool, args)
+            assert code == failure and err, (mode, code, err)
+        # Git rejects a small directory at its size check, before trying to map it.
+        elif tool != repo.git or sidecar.stat().st_size < 1024 + len(head.strip()):
+            code, out, err = repo.call(tool, args)
+            assert (code, out) == baseline and os.fsencode(sidecar.name) in err, (mode, code, err)
+        if mode == 'duplicate' and tool != repo.git:
+            code, out, err = repo.call(tool, ['index-pack', '--stdin'], data=pack.read_bytes())
+            assert code == 128 and not out and b'non-regular' in err, (code, out, err)
+        assert verification_image(repo) == before
+        sidecar.rmdir()
+    if tool != repo.git:
+        # Never send Git a pipe with no writer. Native opens must finish without a peer.
+        pipe = repo.root / 'pipe'
+        os.mkfifo(pipe)
+        for linked in (False, True):
+            if linked:
+                sidecar.symlink_to(pipe)
+            else:
+                os.link(pipe, sidecar)
+            inode = sidecar.lstat().st_ino
+            before = verification_image(repo)
+            result = subprocess.run([tool, *args], cwd=repo.root, env=repo.env, input=b'', capture_output=True, timeout=10)
+            assert result.returncode == failure, (mode, linked, result.returncode, result.stderr[:180])
+            assert b'non-regular' in result.stderr, (mode, result.stderr[:220])
+            assert verification_image(repo) == before and sidecar.lstat().st_ino == inode
+            sidecar.unlink()
+        pipe.unlink()
+    saved.rename(sidecar)
+    assert repo.call(tool, args)[:2] == baseline, mode
+    git('fsck', '--strict', '--full')
+
+
 def check_verify_links(repo, tool, case):
     mode = case.removeprefix('verify-links-')
     seed(repo)
@@ -9036,6 +9132,21 @@ def main():
                   'rollup-limit-config',
                   'rollup-limit-config-bitmap',
                   'rollup-limit-fit',
+                  'sidecar-input-duplicate',
+                  'sidecar-input-strict',
+                  'sidecar-input-connected',
+                  'sidecar-input-explicit',
+                  'sidecar-input-direct',
+                  'sidecar-input-verify-rev',
+                  'sidecar-input-direct-rev',
+                  'sidecar-input-fsck-idx',
+                  'sidecar-input-fsck-rev',
+                  'sidecar-input-fsck-bitmap',
+                  'sidecar-input-fsck-quick',
+                  'sidecar-input-flat',
+                  'sidecar-input-chain',
+                  'sidecar-input-layer',
+                  'sidecar-input-cat',
                   'verify-links-packed',
                   'verify-links-alternate',
                   'verify-links-loose',
@@ -9486,6 +9597,8 @@ def main():
                 check_rollup_bases(repo, args.fori.resolve(), case.removeprefix('rollup-'))
             elif case.startswith('rollup-limit-'):
                 check_rollup_limit(repo, args.fori.resolve(), case)
+            elif case.startswith('sidecar-input-'):
+                check_sidecar_input(repo, args.fori.resolve(), case)
             elif case.startswith('verify-links-'):
                 check_verify_links(repo, args.fori.resolve(), case)
             elif case.startswith(('verify-duplicate-', 'verify-catalog-')):

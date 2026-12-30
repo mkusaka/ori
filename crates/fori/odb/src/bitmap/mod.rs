@@ -3,7 +3,6 @@
 mod anchor;
 mod write;
 use fori_core::{Error, FileDigest, HashKind, Id, Result};
-use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 pub use write::{
@@ -15,13 +14,12 @@ pub use write::{
 /// validate the header and its binding to the exact pack or MIDX.
 pub fn verify_checksum<H: HashKind>(path: &Path) -> Result<()> {
     let io = |e| Error::io("read bitmap", path, e);
-    let mut file = match File::open(path) {
-        Ok(file) => file,
+    let (mut file, len) = match crate::table::open_sidecar(path) {
+        Ok(opened) => opened,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(io(err)),
     };
     let mut digest = H::File::default();
-    let len = file.metadata().map_err(io)?.len();
     let body = len.checked_sub(H::LEN as u64).ok_or_else(|| Error::corrupt("short bitmap"))?;
     let mut input = file.by_ref().take(body);
     let mut buf = [0; 32768];

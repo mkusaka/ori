@@ -34,12 +34,28 @@ fn fixture<H: HashKind>(count: u32, wide: bool) -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 #[test]
+fn only_duplicate_probes_can_skip_an_index_directory() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let path = std::env::temp_dir();
+        let pack = path.join("example.pack");
+        assert!(Index::<H>::open_duplicate(pack.clone(), &path)?.is_none());
+        assert!(Index::<H>::open(pack, &path).is_err());
+        assert!(crate::read_pack_index(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::IsADirectory));
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn paged_physical_search_reads_each_neighbour_at_most_once() -> Test {
     fn check<H: HashKind>(wide: bool) -> Test {
         const N: usize = 2560;
         let (raw, rev) = fixture::<H>(N as u32, wide)?;
         let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
         fs::write(file.path(), &raw)?;
+        assert_eq!(crate::read_pack_index(file.path())?, raw);
+        assert!(Index::<H>::open_duplicate("example.pack".into(), &file.path().join("child")).is_err());
         let index = Index::<H>::open("example.pack".into(), file.path())?.ok_or("missing index")?;
         assert!(!index.resident());
         assert!(index.rev.set(Some(Table::memory(rev))).is_ok());

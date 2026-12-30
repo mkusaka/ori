@@ -151,7 +151,7 @@ fn verify<H: HashKind>(location: Location<'_, '_>, options: Options, known_forma
 
 pub(super) fn index<H: HashKind>(pack: &Path) -> Result<PackIndex<H>> {
     let idx = pack.with_extension("idx");
-    let bytes = std::fs::read(&idx).map_err(|e| Error::io("read", &idx, e))?;
+    let bytes = fori_odb::read_pack_index(&idx).map_err(|e| Error::io("read", &idx, e))?;
     PackIndex::parse(pack.to_owned(), bytes)
 }
 
