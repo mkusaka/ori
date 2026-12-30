@@ -1480,9 +1480,14 @@ def sparse_inputs(base, trace, kind):
 
 
 def conflict_inputs(base, trace, kind):
-    table = kind in ('undo', 'driver', 'symlink')
+    undo = kind in ('undo', 'undo-style')
+    table = undo or kind in ('driver', 'symlink')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     cmd = 'checkout -m -- one two' if table else 'restore --conflict=diff3 -- one two'
+    if kind == 'undo-style':
+        cmd = 'restore --conflict=diff3 --no-merge -qWm -- one two'
+    elif kind == 'side':
+        cmd = 'checkout -q23 -- one two'
     if kind == 'symlink':
         cmd = 'restore -- one two'
         # Stage a dangling link without putting it in the seed copied by Repo.
@@ -1492,7 +1497,7 @@ def conflict_inputs(base, trace, kind):
         a, b = seed.oid(':one'), seed.oid(':two')
         seed.git('update-index --force-remove one')
         seed.git('update-index --index-info', f'100644 {a} 2\tone\n100644 {b} 3\tone\n'.encode())
-    if kind == 'undo':
+    if undo:
         (seed.root/'one').write_bytes(b'staged resolution\n')
         seed.git('add one')
         check(seed.git('ls-files --resolve-undo'), kind)
@@ -1508,7 +1513,7 @@ def conflict_inputs(base, trace, kind):
         one, two = r.root/'one', r.root/'two'
         one.write_bytes(b'unsaved resolution\n')
         two.unlink()
-        if kind == 'undo':
+        if undo:
             os.link(one, two)
         elif kind == 'link-input':
             two.symlink_to('one')
@@ -1528,8 +1533,12 @@ def conflict_inputs(base, trace, kind):
         check(expected == ['tracked-target', b'two\n'], expected)
     elif kind == 'driver':
         check(expected == [b'custom\n', b'two\n'], expected)
+    elif kind == 'side':
+        check(expected == [b'two\n', b'two\n'] and control.git('ls-files -u') == seed.git('ls-files -u'), expected)
     else:
         check(b'<<<<<<<' in expected[0] and expected[1].lower() == b'two\n', expected)
+        if kind == 'undo-style':
+            check(b'||||||| base' in expected[0] and control.git('ls-files -u'), expected)
     for i, (op, target) in enumerate((('rename', '1'), ('write', 'two'), ('close', 'two'), ('rename', '.git/index'))):
         site = next(s for s in sites if s[0] == op and s[2] == target)
         r, files = prepare(str(i))
@@ -2908,7 +2917,7 @@ if __name__ == '__main__':
         print('Sparse publication preserved hook edits after index installation')
         sparse_move(root/'sparse-move', trace)
         print('Sparse moves protected incoming destinations and preserved peer changes')
-        for kind in ('undo', 'driver', 'smudge', 'link-input', 'symlink'):
+        for kind in ('undo', 'driver', 'smudge', 'link-input', 'symlink', 'undo-style', 'side'):
             conflict_inputs(root/f'conflict-{kind}', trace, kind)
         print('Conflict checkout protected resolutions, links and driver output through index publication')
         for filtered in (False, True):

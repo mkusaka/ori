@@ -2296,6 +2296,82 @@ def restore_smudge(r):
     yield step('ls-files', '--stage', '--resolve-undo')
 
 
+def conflict_options(r, cmd, case):
+    conflict(r)
+    args, expected = {
+        'last': (['--theirs', '--ours'], 'ours'),
+        'repeat': (['--ours', '--ours'], 'ours'),
+        'cluster': (['-23'], 'theirs'),
+        'reverse': (['-32'], 'ours'),
+        'quiet': (['-q3'], 'theirs'),
+        'implicit': (['-2q'], 'ours'),
+        'merge': (['-qm'], 'merge'),
+        'resume': (['--conflict=diff3', '--no-merge', '-m'], 'diff3'),
+        'detached': (['--conflict', 'diff3', '--no-merge', '-mq'], 'diff3'),
+        'override': (['--no-merge', '--conflict=diff3'], 'diff3'),
+        'cancel': (['--conflict=diff3', '--no-merge'], 'reject'),
+        'cancel-style': (['--no-merge', '--conflict=diff3', '--no-conflict'], 'reject'),
+        'explicit': (['--conflict=diff3', '-m', '--no-conflict'], 'merge'),
+        'side': (['--conflict=diff3', '-2', '--no-merge'], 'ours'),
+        'incompatible': (['--merge', '-3'], 'reject'),
+        'style-side': (['--ours', '--conflict=diff3'], 'reject'),
+        'ignore-side': (['--ignore-unmerged', '--ours'], 'ours'),
+        'ignore-quiet': (['--ignore-unmerged', '-q2'], 'ours'),
+        'cancel-ignore': (['--ignore-unmerged', '--no-ignore-unmerged'], 'reject'),
+        'work': (['--no-staged', '-Wq2'], 'ours'),
+        'work-merge': (['-mW'], 'merge'),
+        'staged': (['-S2'], 'reject'),
+        'staged-merge': (['-SWm'], 'reject'),
+        'tree': (['-sHEAD', '--theirs'], 'reject'),
+        'tree-merge': (['--source=HEAD', '--merge'], 'reject'),
+    }[case]
+    a = r.write('a', b'unsaved resolution\n')
+    original = a.stat()
+    index = r.root/'.git/index'
+    before = index.read_bytes()
+    stages = r.setup('ls-files', '-u')
+    head = r.setup('reflog', '--format=%H', 'HEAD')
+    with a.open('rb'):
+        yield step(cmd, *args, *([] if case == 'implicit' else ['--']), 'a')
+        assert r.setup('reflog', '--format=%H', 'HEAD') == head
+        assert r.setup('ls-files', '-u') == stages and not (r.root/'.git/index.lock').exists()
+        if expected == 'reject':
+            assert index.read_bytes() == before
+            assert os.path.samestat(original, a.stat()) and a.read_bytes() == b'unsaved resolution\n'
+        elif expected in ('ours', 'theirs'):
+            assert a.read_bytes() == expected.encode()
+        else:
+            assert b'<<<<<<<' in a.read_bytes() and b'>>>>>>>' in a.read_bytes()
+            assert (b'||||||| base' in a.read_bytes()) == (expected == 'diff3')
+
+
+def branch_merge_options(r, cmd, case):
+    seed(r)
+    r.setup('switch', '-qc', 'other')
+    r.write('a', b'other branch\n')
+    r.setup('commit', '-qam', 'other')
+    r.setup('switch', '-q', 'main')
+    a = r.write('a', b'unsaved changes\n')
+    original = a.stat()
+    flags = {
+        'resume': ['--conflict=diff3', '--no-merge', '-m'],
+        'override': ['--no-merge', '--conflict=diff3'],
+        'cancel': ['--conflict=diff3', '--no-merge'],
+        'clear': ['--conflict=diff3', '--no-merge', '-m', '--no-conflict'],
+    }[case]
+    with a.open('rb'):
+        yield step(cmd, *flags, 'other')
+        if case == 'cancel':
+            assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+            assert os.path.samestat(original, a.stat()) and a.read_bytes() == b'unsaved changes\n'
+            assert not r.setup('ls-files', '-u')
+        else:
+            assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/other\n'
+            assert r.setup('ls-files', '-u') and b'<<<<<<<' in a.read_bytes()
+            assert (b'||||||| main' in a.read_bytes()) == (case != 'clear')
+    yield step('stash', 'list')
+
+
 def restore_recreate(r):
     conflict(r)
     r.write('a', b'mistake')
@@ -6937,6 +7013,14 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.advice': checkout_advice,
          'restore.incompatible': restore_incompatible,
          'restore.recreate': restore_recreate,
+         **{f'{cmd}.conflict-options-{case}': lambda r, cmd=cmd, case=case: conflict_options(r, cmd, case)
+            for cmd in ('restore', 'checkout')
+            for case in ('last', 'repeat', 'cluster', 'reverse', 'quiet', 'implicit', 'merge', 'resume', 'detached',
+                         'override', 'cancel', 'cancel-style', 'explicit', 'side', 'incompatible', 'style-side') +
+                        (('ignore-side', 'ignore-quiet', 'cancel-ignore', 'work', 'work-merge', 'staged',
+                          'staged-merge', 'tree', 'tree-merge') if cmd == 'restore' else ())},
+         **{f'{cmd}.merge-options-{case}': lambda r, cmd=cmd, case=case: branch_merge_options(r, cmd, case)
+            for cmd in ('checkout', 'switch') for case in ('resume', 'override', 'cancel', 'clear')},
          'restore.resolution-links': restore_resolution_links,
          'checkout.resolution-driver': checkout_resolution_driver,
          'restore.mixed-links': restore_mixed_links,

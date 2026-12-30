@@ -5,11 +5,18 @@ use fori_diff::text::merge::{Merger, Settings, Style};
 use fori_odb::ObjectStore;
 use fori_repo::Attribute;
 
-pub(crate) fn option(value: &[u8], args: &mut std::slice::Iter<'_, OsString>) -> Option<Style> {
+pub(crate) fn option(
+    value: &[u8],
+    args: &mut std::slice::Iter<'_, OsString>,
+    merge: &mut Option<bool>,
+) -> Option<Style> {
     let value = value.strip_prefix(b"--conflict=").or_else(|| args.next().map(|s| s.as_bytes()))?;
     let parsed = style(value);
     if parsed.is_none() {
         eprintln!("error: unknown conflict style '{}'", String::from_utf8_lossy(value));
+    } else if *merge == Some(false) {
+        // A new style overrides --no-merge, but --no-conflict can still cancel the implied merge.
+        *merge = None;
     }
     parsed
 }

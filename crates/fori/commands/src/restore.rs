@@ -124,8 +124,7 @@ fn selection_option(flag: &[u8]) -> Option<&[u8]> {
         let name = name.strip_prefix(b"no-").unwrap_or(name);
         return matches!(name, [b's' | b'w' | b'q', ..]).then_some(flag);
     }
-    let short = flag.strip_prefix(b"-").unwrap_or(flag);
-    matches!(short, [b'S' | b'W' | b's' | b'q', ..]).then_some(short)
+    matches!(flag, b"S" | b"W" | b"s" | b"q").then_some(flag)
 }
 
 impl<'a> Selection<'a> {
@@ -154,22 +153,18 @@ impl<'a> Selection<'a> {
                 }
             }
         } else {
-            for (i, c) in flag.iter().enumerate() {
-                match c {
-                    b'S' => self.staged = Some(true),
-                    b'W' => self.work = Some(true),
-                    b'q' => self.quiet = true,
-                    b's' => {
-                        let tail = &flag[i + 1..];
-                        self.source = if tail.is_empty() { next() } else { Some(tail) };
-                        if self.source.is_none() {
-                            eprintln!("error: switch `s' requires a value");
-                            return Ok(Some(ExitStatus::Usage));
-                        }
-                        break;
+            match flag {
+                b"S" => self.staged = Some(true),
+                b"W" => self.work = Some(true),
+                b"q" => self.quiet = true,
+                b"s" => {
+                    self.source = next();
+                    if self.source.is_none() {
+                        eprintln!("error: switch `s' requires a value");
+                        return Ok(Some(ExitStatus::Usage));
                     }
-                    _ => return Err(Error::unsupported("restore option")),
                 }
+                _ => return Err(Error::unsupported("restore option")),
             }
         }
         Ok(None)
@@ -230,6 +225,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         ..Options::default()
     };
     let mut selection = Selection::default();
+    let mut merge = None;
     let mut input = crate::reset::PathInput::default();
     let mut incompatible = None;
     let mut args = args.iter();
@@ -246,8 +242,27 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
                 }
             }
             flag if checkout && let Some(option) = crate::switch::detach_option(flag) => incompatible = Some(option),
+            [b'-', c, ..] if *c != b'-' => {
+                use crate::options::{Argument, Flags};
+                let mut flags = Flags::new(std::slice::from_ref(arg));
+                while let Some(Argument::Flag(flag)) = flags.next() {
+                    match flag {
+                        b"2" => opts.stage = 2,
+                        b"3" => opts.stage = 3,
+                        b"m" => merge = Some(true),
+                        b"q" if checkout => (opts.quiet, opts.count) = (true, false),
+                        _ if !checkout => {
+                            let next = || flags.value().or_else(|| args.next().map(|a| a.as_bytes()));
+                            if let Some(status) = selection.option(flag, next)? {
+                                return Ok(status);
+                            }
+                        }
+                        _ => return Err(Error::unsupported("path checkout option")),
+                    }
+                }
+            }
             raw if !checkout
-                && raw.starts_with(b"-")
+                && raw.starts_with(b"--")
                 && let Some(flag) = selection_option(raw) =>
             {
                 if let Some(status) = selection.option(flag, || args.next().map(|a| a.as_bytes()))? {
@@ -255,20 +270,18 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
                 }
             }
             flag if let Some(overlay) = overlay_option(flag) => opts.overlay = overlay,
-            b"--ours" | b"-2" if checkout || opts.stage == 0 => opts.stage = 2,
-            b"--theirs" | b"-3" if checkout || opts.stage == 0 => opts.stage = 3,
-            b"--quiet" | b"-q" if checkout => (opts.quiet, opts.count) = (true, false),
+            b"--ours" => opts.stage = 2,
+            b"--theirs" => opts.stage = 3,
+            b"--quiet" if checkout => (opts.quiet, opts.count) = (true, false),
             b"--ignore-unmerged" if !checkout => opts.ignore_unmerged = true,
+            b"--no-ignore-unmerged" if !checkout => opts.ignore_unmerged = false,
             b"--ignore-skip-worktree-bits" => opts.ignore_skip = true,
             b"--no-progress" if checkout => (),
-            b"--merge" | b"-m" => opts.merge = true,
-            b"--no-merge" if checkout => {
-                opts.merge = false;
-                opts.style = None;
-            }
-            b"--no-conflict" if checkout => opts.style = None,
+            b"--merge" => merge = Some(true),
+            b"--no-merge" => merge = Some(false),
+            b"--no-conflict" => opts.style = None,
             value if value == b"--conflict" || value.starts_with(b"--conflict=") => {
-                let Some(style) = conflict::option(value, &mut args) else {
+                let Some(style) = conflict::option(value, &mut args, &mut merge) else {
                     return Ok(ExitStatus::Usage);
                 };
                 opts.style = Some(style);
@@ -288,9 +301,28 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         opts.source = selection.source;
         opts.quiet = selection.quiet;
     }
-    opts.merge |= opts.style.is_some();
-    if (opts.stage != 0 || opts.merge) && (opts.staged || opts.source.is_some()) || opts.merge && opts.stage != 0 {
-        return Err(Error::invalid("merge options cannot be used with a stage or tree source"));
+    opts.merge = merge.unwrap_or(opts.style.is_some());
+    if opts.merge && opts.stage != 0 {
+        return Err(Error::invalid(
+            "git checkout: --ours/--theirs, --force and --merge are incompatible when\nchecking out of the index.",
+        ));
+    }
+    if opts.merge && opts.ignore_unmerged {
+        return Err(Error::invalid("options '--ignore-unmerged' and '-m' cannot be used together"));
+    }
+    if opts.stage != 0 || opts.merge {
+        if !checkout && opts.staged {
+            return Err(Error::invalid(if opts.merge {
+                "'--merge' or '--conflict' cannot be used with --staged"
+            } else {
+                "'--ours' or '--theirs' cannot be used with --staged"
+            }));
+        }
+        if opts.source.is_some() {
+            return Err(Error::invalid(
+                "'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree",
+            ));
+        }
     }
     if opts.ignore_skip && (opts.staged || opts.merge || opts.stage != 0 || opts.recurse) {
         return Err(Error::unsupported("ignore skip bits with staged, conflicted or recursive checkout"));
@@ -300,9 +332,6 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         opts.source = Some(b"HEAD");
     }
     if opts.merge {
-        if opts.ignore_unmerged {
-            return Err(Error::invalid("options '--ignore-unmerged' and '-m' cannot be used together"));
-        }
         opts.stage = 2;
     }
     // Parse the entire input before selecting the index or starting checkout.
@@ -545,11 +574,13 @@ fn select<'a, H: HashKind>(
             return Err(Error::unsupported("restore null object id"));
         }
         if opts.source.is_none() && !opts.staged {
-            if conflict && opts.ignore_unmerged && opts.stage == 0 {
+            if conflict && opts.ignore_unmerged {
                 if !opts.quiet {
                     eprintln!("warning: path '{}' is unmerged", String::from_utf8_lossy(path));
                 }
-                continue;
+                if opts.stage == 0 {
+                    continue;
+                }
             }
             // Merge selects stage two as its target, but needs both sides before fetching blobs.
             if opts.merge && conflict && (cached.is_none() || !theirs) {

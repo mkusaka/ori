@@ -123,20 +123,17 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
                     || crate::restore::overlay_option(arg.as_bytes()).is_some()
                     || matches!(
                         arg.as_bytes(),
-                        b"-q"
-                            | b"--quiet"
+                        b"--quiet"
                             | b"--no-progress"
                             | b"--ours"
                             | b"--theirs"
-                            | b"-2"
-                            | b"-3"
                             | b"--recurse-submodules"
                             | b"--no-recurse-submodules"
-                            | b"-m"
                             | b"--merge"
                             | b"--no-merge"
                             | b"--no-conflict"
                     )
+                    || matches!(arg.as_bytes(), [b'-', flags @ ..] if !flags.is_empty() && flags.iter().all(|c| matches!(c, b'q' | b'm' | b'2' | b'3')))
                     || arg.as_bytes().starts_with(b"--conflict=")
             })
             .count();
@@ -212,6 +209,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     // implicit-HEAD shortcut; even an extra -q makes checkout write.
     let plain_create = !checkout || matches!(args, [flag, _] if flag == "-b");
     let mut opts = Options { checkout, plain_create, ..Options::default() };
+    let mut merge = None;
     let mut recurse = ctx.repo.config.boolean("submodule.recurse", false)?;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -248,19 +246,16 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
                 opts.orphan = &value[..at] == b"--orphan";
                 opts.replace = &value[..at] == b"--force-create";
             }
-            b"--no-merge" => {
-                opts.merge = false;
-                opts.style = None;
-            }
+            b"--no-merge" => merge = Some(false),
             b"--no-conflict" => opts.style = None,
             value if value == b"--conflict" || value.starts_with(b"--conflict=") => {
-                let Some(style) = crate::restore::conflict::option(value, &mut args) else {
+                let Some(style) = crate::restore::conflict::option(value, &mut args, &mut merge) else {
                     return Ok(ExitStatus::Usage);
                 };
                 opts.style = Some(style);
             }
             b"--merge" | b"-m" | b"-qm" | b"-mq" => {
-                opts.merge = true;
+                merge = Some(true);
                 opts.quiet |= matches!(arg.as_bytes(), b"-qm" | b"-mq");
             }
             b"--discard-changes" if !checkout => opts.discard = true,
@@ -302,7 +297,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     if opts.create_log && (opts.orphan || opts.create.is_none()) {
         return Err(Error::unsupported("checkout reflog without branch creation"));
     }
-    opts.merge |= opts.style.is_some();
+    opts.merge = merge.unwrap_or(opts.style.is_some());
     if opts.merge && (opts.discard || opts.orphan) {
         return Err(Error::invalid("incompatible checkout merge options"));
     }
