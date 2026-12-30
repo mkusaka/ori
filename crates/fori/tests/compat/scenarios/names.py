@@ -937,6 +937,75 @@ def branch_switch_values(r):
         yield step('branch', '--' + option + '=x')
 
 
+def branch_prefixes(r):
+    seed(r)
+    r.setup('branch', 'other')
+    r.setup('branch', '--track', 'topic', 'main')
+    r.setup('update-ref', 'refs/remotes/team/tip', 'HEAD')
+    for args in [('--sho',), ('--li', '--sor=-refname', '--form=%(refname)'),
+                 ('--rem', '--verb', '--abb=5'), ('--al', '--colo=always', '--colu=row'),
+                 ('--cont', 'HEAD', '--ig', 'TO*'), ('--no-cont=HEAD',), ('--mer', 'HEAD'),
+                 ('--no-mer=HEAD',), ('--with', 'HEAD'), ('--witho', 'HEAD'), ('--fork=main',),
+                 ('--po', 'HEAD', '--no-po', '--li'), ('--form=x', '--no-form'),
+                 ('--sor=bad', '--no-so'), ('--sh', '--no-sh'), ('--ve', '--no-v'),
+                 ('--no-colu', '--no-colo'), ('--tra=inherit', '--no-t'), ('--no-re',),
+                 ('--no-de', '--no-mov', '--no-cop', '--no-dr'), ('--no-ed', '--no-uns', '--no-set-upstream-t')]:
+        yield step('branch', *args)
+
+
+def branch_ambiguous(r):
+    seed(r)
+    r.setup('branch', 'side')
+    for opt in ('del', 'd', 'de=side', 'c', 'co', 'col', 'a', 'm', 'fo', 'for', 're', 'w', 's', 'set-up',
+                'no', 'no-', 'no-c', 'no-co', 'no-f', 'no-d', 'no-m', 'no-se', 'no-s', 'no-w', 'no-rem',
+                'no-delete-m', 'no-fo', 'no-no-merged', 'unknown'):
+        yield step('branch', '--' + opt, '-D', 'side')
+    yield step('show-ref', '--verify', 'refs/heads/side')
+    for opt in ('delete=x', 'mo=x', 'cop=x', 'no-li=x', 'no-tr=x', 'no-colu=x', 'no-p=x', 'v=x', 'no-u=x',
+                'form', 'sor', 'fork', 'delete-m', 'set-upstream-t', 'tra=bad'):
+        yield step('branch', '--' + opt)
+    for opt in ('-mov', '-lis', '-delete', '-quiet', '-no-list', '-abbrev', '-Z', '-co', '-format=x'):
+        yield step('branch', opt)
+
+
+def branch_prefix_values(r):
+    seed(r)
+    r.setup('branch', 'side')
+    for value in ('--mov', '--del', '--fo', '--unknown', '-D', '--', '--end-of-options'):
+        yield step('branch', '--li', '--form', value)
+    for marker in ('--', '--end-of-options'):
+        yield step('branch', '--li', marker, '--del', '--mov', 'side')
+    yield step('branch', '--tra=bad', '--fo')
+    yield step('branch', '-tD', '--mov', 'side')
+    yield step('branch', '--tra=direct', 'tracked', 'main')
+    yield step('branch', '-quside', 'tracked')
+    yield step('branch', '-qu', 'main', 'tracked')
+    yield step('branch', '--set-upstream-t=side', 'tracked')
+    yield step('branch', '--uns', 'tracked')
+    yield step('branch', '--cre', '--no-cre', 'created')
+    yield step('branch', '--cop', 'side', 'copied')
+    yield step('branch', '--mov', 'copied', 'moved')
+    yield step('branch', '--qui', '--no-qu', '--delete', 'moved')
+    yield step('branch', '--dr', '--delete-m=main')
+    yield step('branch', '--li', '--form=%(refname) %(upstream)')
+    yield step('show-ref', '--verify', 'refs/heads/side')
+
+
+def branch_force_resets(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', 'target')
+    yield step('branch', '--forc', '--no-forc', 'side', 'HEAD')
+    yield step('show-ref', '--verify', 'refs/heads/side')
+    yield step('branch', '-f', '--no-force', '-m', 'side', 'target')
+    yield step('branch', '-C', '--no-force', 'side', 'target')
+    yield step('show-ref', '--verify', 'refs/heads/target')
+    yield step('branch', '--no-force', '-M', 'target', 'side')
+    yield step('branch', '-D', '--no-forc', 'side')
+    yield step('branch', '--li')
+
+
 def branch_tracking_switches(r):
     seed(r)
     r.setup('branch', '--track', 'side', 'main')
@@ -2979,6 +3048,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.branch-display-options': branch_display_options,
          'names.branch-filter-resets': branch_filter_resets,
          'names.branch-switch-values': branch_switch_values,
+         'names.branch-prefixes': branch_prefixes, 'names.branch-ambiguous': branch_ambiguous,
+         'names.branch-prefix-values': branch_prefix_values, 'names.branch-force-resets': branch_force_resets,
          'names.branch-tracking-switches': branch_tracking_switches,
          'names.branch-action-errors': branch_action_errors,
          'names.branch-option-boundaries': branch_option_boundaries,

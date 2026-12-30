@@ -255,22 +255,67 @@ fn usage_error() -> Result<ExitStatus> {
     Ok(ExitStatus::Usage)
 }
 
-fn column_option(arg: &[u8]) -> Option<&[u8]> {
-    let long = arg.strip_prefix(b"--")?;
-    let key = long.split(|&b| b == b'=').next()?;
-    let name = key.strip_prefix(b"no-").unwrap_or(key);
-    // Shorter prefixes also match --color.
-    (name.starts_with(b"colu") && b"column".starts_with(name)).then_some(long)
+// Git reports the last two matching options in declaration order.
+const FLAGS: &[&[u8]] = &[
+    b"verbose",
+    b"quiet",
+    b"track",
+    b"set-upstream",
+    b"set-upstream-to",
+    b"unset-upstream",
+    b"color",
+    b"remotes",
+    b"contains",
+    b"with",
+    b"without",
+    b"abbrev",
+    b"all",
+    b"delete",
+    b"move",
+    b"omit-empty",
+    b"copy",
+    b"list",
+    b"show-current",
+    b"create-reflog",
+    b"edit-description",
+    b"delete-merged",
+    b"dry-run",
+    b"force",
+    b"merged",
+    b"forked",
+    b"column",
+    b"sort",
+    b"points-at",
+    b"ignore-case",
+    b"recurse-submodules",
+    b"format",
+];
+
+fn negatable(key: &[u8]) -> bool {
+    !matches!(key, b"remotes" | b"all" | b"with" | b"without" | b"delete-merged" | b"forked")
 }
 
-fn set_column(columns: &mut crate::refs::Columns, long: &[u8]) -> Result<bool> {
-    let Some((_, enabled)) = crate::options::long_option(long, &[b"column"])? else { return Ok(false) };
-    let value = long.splitn(2, |&b| b == b'=').nth(1);
-    if !enabled && value.is_some() {
-        eprintln!("error: option `no-column' takes no value");
-        return Ok(false);
+fn long_option(long: &[u8]) -> Result<Option<(&'static [u8], bool)>> {
+    let key = long.split(|&c| c == b'=').next().unwrap_or_default();
+    let negative = key.strip_prefix(b"no-");
+    let prefix = negative.unwrap_or(key);
+    // Exact matches such as --delete take priority over longer names.
+    if let Some(&name) = FLAGS.iter().find(|&&name| name == prefix && (negative.is_none() || negatable(name))) {
+        return Ok(Some((name, negative.is_none())));
     }
-    Ok(columns.option(if enabled { value.unwrap_or(b"always") } else { b"never" }))
+    if negative.is_some() {
+        let names: Vec<_> = FLAGS.iter().copied().filter(|name| negatable(name)).collect();
+        return crate::options::long_option(long, &names);
+    }
+    crate::options::long_option(long, FLAGS)
+}
+
+fn column_option(arg: &[u8]) -> Option<&[u8]> {
+    match arg {
+        b"--column" => Some(b"always"),
+        b"--no-column" => Some(b"never"),
+        _ => arg.strip_prefix(b"--column="),
+    }
 }
 
 pub(super) fn colour_slot(slot: &[u8]) -> bool {
@@ -302,9 +347,115 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => crate::refs::default_entry(ctx, index, source, key, value)?,
         }
     }
-    if change::handles(args) {
-        return change::run(ctx, args, columns);
+    // Resolve prefixes before routing. Values can themselves spell writer switches.
+    let mut args = std::borrow::Cow::Borrowed(args);
+    let mut positional = false;
+    let mut listing = false;
+    let mut action = false;
+    let mut skip = false;
+    for index in 0..args.len() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let arg = args[index].as_bytes();
+        if matches!(arg, b"--" | b"--end-of-options") {
+            positional |= index + 1 < args.len();
+            break;
+        }
+        let Some(long) = arg.strip_prefix(b"--") else {
+            if let Some(flags) = arg.strip_prefix(b"-") {
+                if flags.len() >= 3
+                    && !matches!(flags[0], b't' | b'u')
+                    && (flags.starts_with(b"no-") || FLAGS.iter().any(|name| name.starts_with(flags)))
+                {
+                    eprintln!("error: did you mean `--{}` (with two dashes)?", String::from_utf8_lossy(flags));
+                    return Ok(ExitStatus::Usage);
+                }
+                for (i, &flag) in flags.iter().enumerate() {
+                    match flag {
+                        b'h' => return usage(ctx.out),
+                        b'u' => {
+                            action = true;
+                            skip = i + 1 == flags.len();
+                            break;
+                        }
+                        b't' => {
+                            if change::short_track(&flags[i + 1..]).is_none() {
+                                return change::invalid_track();
+                            }
+                            break;
+                        }
+                        b'd' | b'D' | b'm' | b'M' | b'c' | b'C' => action = true,
+                        b'l' | b'a' | b'r' => listing = true,
+                        b'v' | b'q' | b'f' | b'i' => (),
+                        _ => {
+                            eprintln!("error: unknown switch `{}'", char::from(flag));
+                            return usage_error();
+                        }
+                    }
+                }
+            } else {
+                positional = true;
+            }
+            continue;
+        };
+        let Some((name, enabled)) = long_option(long)? else { return usage_error() };
+        let mut parts = long.splitn(2, |&c| c == b'=');
+        let key = parts.next().unwrap_or_default();
+        let value = parts.next();
+        let takes_word = matches!(name, b"contains" | b"merged")
+            || enabled
+                && matches!(
+                    name,
+                    b"with"
+                        | b"without"
+                        | b"set-upstream-to"
+                        | b"forked"
+                        | b"delete-merged"
+                        | b"format"
+                        | b"sort"
+                        | b"points-at"
+                );
+        skip = takes_word && value.is_none();
+        match name {
+            b"delete"
+            | b"move"
+            | b"copy"
+            | b"edit-description"
+            | b"unset-upstream"
+            | b"set-upstream-to"
+            | b"delete-merged"
+            | b"dry-run"
+            | b"recurse-submodules" => action |= enabled,
+            b"quiet" | b"verbose" | b"track" | b"force" | b"create-reflog" | b"set-upstream" | b"column" => (),
+            _ => listing = true,
+        }
+        let neg = if enabled { "" } else { "no-" };
+        if value.is_some() && !takes_word && !(enabled && matches!(name, b"track" | b"color" | b"abbrev" | b"column")) {
+            eprintln!("error: option `{neg}{}' takes no value", String::from_utf8_lossy(name));
+            return Ok(ExitStatus::Usage);
+        }
+        if name == b"track" && value.is_some_and(|v| !matches!(v, b"direct" | b"inherit")) {
+            return change::invalid_track();
+        }
+        if key.len() != name.len() + neg.len() {
+            let expanded = [b"--".as_slice(), neg.as_bytes(), name, &long[key.len()..]].concat();
+            args.to_mut()[index] = std::os::unix::ffi::OsStringExt::from_vec(expanded);
+        }
     }
+    if action || positional && !listing {
+        return change::run(ctx, &args, columns);
+    }
+    list(ctx, &args, columns, forwarded)
+}
+
+fn list(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    mut columns: crate::refs::Columns,
+    mut forwarded: Vec<OsString>,
+) -> Result<ExitStatus> {
     let mut opts = List { colour: ctx.colour("branch")?, ..Default::default() };
     let mut forks = Vec::new();
     let mut patterns = Vec::new();
@@ -320,45 +471,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         let mut parts = bytes.splitn(2, |&b| b == b'=');
         let key = parts.next().unwrap_or_default();
         let value = parts.next();
-        if value.is_some()
-            && matches!(
-                key,
-                b"--all"
-                    | b"--remotes"
-                    | b"--list"
-                    | b"--no-list"
-                    | b"--show-current"
-                    | b"--no-show-current"
-                    | b"--verbose"
-                    | b"--no-verbose"
-                    | b"--quiet"
-                    | b"--no-quiet"
-                    | b"--ignore-case"
-                    | b"--no-ignore-case"
-                    | b"--omit-empty"
-                    | b"--no-omit-empty"
-                    | b"--no-format"
-                    | b"--no-sort"
-                    | b"--no-points-at"
-                    | b"--no-color"
-                    | b"--no-abbrev"
-                    | b"--no-column"
-                    | b"--no-track"
-                    | b"--force"
-                    | b"--no-force"
-                    | b"--create-reflog"
-                    | b"--no-create-reflog"
-            )
-        {
-            eprintln!(
-                "error: option `{}' takes no value",
-                String::from_utf8_lossy(key.strip_prefix(b"--").unwrap_or(key))
-            );
-            return Ok(ExitStatus::Usage);
-        }
         match bytes {
             b"--" | b"--end-of-options" => options = false,
-            b"-h" => return usage(ctx.out),
             b"--show-current" | b"--no-show-current" => opts.current = bytes == b"--show-current",
             b"--list" | b"--no-list" => opts.list = bytes == b"--list",
             b"--no-sort" | b"--no-points-at" | b"--omit-empty" | b"--no-omit-empty" => forwarded.push(arg.clone()),
@@ -367,19 +481,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 forwarded.push(arg.clone());
             }
             b"--ignore-case" | b"--no-ignore-case" => ignore_case = bytes == b"--ignore-case",
-            _ if matches!(
-                key.strip_prefix(b"--"),
-                Some(
-                    b"no-with" | b"no-without" | b"no-forked" | b"no-all" | b"no-remotes" | b"man" | b"html" | b"info"
-                )
-            ) =>
-            {
-                eprintln!(
-                    "error: unknown option `{}'",
-                    String::from_utf8_lossy(bytes.strip_prefix(b"--").unwrap_or(bytes))
-                );
-                return usage_error();
-            }
             b"--quiet"
             | b"--track"
             | b"--no-track"
@@ -390,11 +491,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             | b"--set-upstream"
             | b"--no-quiet"
             | b"--no-force"
-            | b"--no-create-reflog" => (),
+            | b"--no-create-reflog"
+            | b"--no-recurse-submodules"
+            | b"--no-dry-run"
+            | b"--no-delete"
+            | b"--no-move"
+            | b"--no-copy"
+            | b"--no-edit-description"
+            | b"--no-set-upstream-to"
+            | b"--no-set-upstream"
+            | b"--no-unset-upstream" => (),
             b"--abbrev" => opts.abbrev = None,
             b"--no-abbrev" => opts.abbrev = Some(usize::MAX),
-            _ if let Some(long) = column_option(bytes) => {
-                if !set_column(&mut columns, long)? {
+            _ if let Some(style) = column_option(bytes) => {
+                if !columns.option(style) {
                     return Ok(ExitStatus::Usage);
                 }
             }
@@ -456,16 +566,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 forwarded.push(std::ffi::OsStr::from_bytes(value).to_owned());
             }
             [b'-', flags @ ..] if !flags.is_empty() => {
-                let mut flags = flags.iter();
-                while let Some(flag) = flags.next() {
+                for flag in flags {
                     match flag {
-                        b'h' => return usage(ctx.out),
-                        b't' => {
-                            if change::short_track(flags.as_slice()).is_none() {
-                                return change::invalid_track();
-                            }
-                            break;
-                        }
+                        b't' => break,
                         b'a' => opts.scope = Scope::Both,
                         b'r' => opts.scope = Scope::Remote,
                         b'v' => opts.verbose = opts.verbose.saturating_add(1),

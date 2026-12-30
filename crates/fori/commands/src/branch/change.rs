@@ -28,54 +28,6 @@ fn branch_name(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-pub(super) fn handles(args: &[OsString]) -> bool {
-    let mut positional = false;
-    let mut list = false;
-    let mut args = args.iter().map(|s| s.as_bytes());
-    while let Some(arg) = args.next() {
-        match arg {
-            b"--" | b"--end-of-options" => {
-                positional |= args.next().is_some();
-                break;
-            }
-            // A listing argument can itself spell a mutation switch.
-            b"--format" | b"--sort" | b"--forked" | b"--points-at" | b"--contains" | b"--no-contains" | b"--merged"
-            | b"--no-merged" | b"--with" | b"--without" => {
-                args.next();
-                list = true;
-            }
-            b"--quiet" | b"--track" | b"--no-track" | b"--track=direct" | b"--track=inherit" | b"--force"
-            | b"--create-reflog" | b"--set-upstream" => (),
-            b"--recurse-submodules"
-            | b"--no-recurse-submodules"
-            | b"--delete"
-            | b"--dry-run"
-            | b"--delete-merged"
-            | b"--move"
-            | b"--copy"
-            | b"--edit-description"
-            | b"--unset-upstream" => return true,
-            opt if opt.starts_with(b"--set-upstream-to")
-                || opt.starts_with(b"--track=")
-                || opt.starts_with(b"--delete-merged=") =>
-            {
-                return true;
-            }
-            opt if super::column_option(opt).is_some() => (),
-            opt if opt.starts_with(b"--") => list = true,
-            [b'-', flags @ ..] => {
-                let flags = flags.split(|&c| c == b't').next().unwrap_or_default();
-                if flags.iter().any(|c| b"dDmMcCu".contains(c)) {
-                    return true;
-                }
-                list |= flags.iter().any(|c| b"lar".contains(c));
-            }
-            _ => positional = true,
-        }
-    }
-    positional && !list
-}
-
 // -t consumes the rest of its cluster, never the following word.
 pub(super) fn short_track(value: &[u8]) -> Option<Mode> {
     match value {
@@ -112,6 +64,7 @@ struct Options<'a> {
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut columns: crate::refs::Columns) -> Result<ExitStatus> {
     let mut opts = Options::default();
     let mut verbose = false;
+    let mut forced_action = false;
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(arg) = args.next() {
         match arg {
@@ -156,28 +109,27 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut columns: crate::
             _ if let Some(pattern) = arg.strip_prefix(b"--delete-merged=") => opts.merged.push(pattern),
             b"--copy" => opts.copy = true,
             b"--move" => opts.rename = true,
-            b"--force" => opts.force = true,
-            b"--create-reflog" => opts.log = true,
+            b"--force" | b"--no-force" => opts.force = arg == b"--force",
+            b"--create-reflog" | b"--no-create-reflog" => opts.log = arg == b"--create-reflog",
+            b"--no-dry-run" => opts.dry = false,
             b"--no-track" => opts.track = Mode::None,
             b"--track" | b"--track=direct" => opts.track = Mode::Direct,
             b"--track=inherit" => opts.track = Mode::Inherit,
             _ if arg.starts_with(b"--track=") => return invalid_track(),
             b"--unset-upstream" => opts.unset = true,
             b"--edit-description" => opts.describe = true,
-            b"--set-upstream-to" | b"-u" => {
+            b"--set-upstream-to" => {
                 let Some(target) = args.next() else {
-                    let option = if arg == b"-u" { "switch `u'" } else { "option `set-upstream-to'" };
-                    eprintln!("error: {option} requires a value");
+                    eprintln!("error: option `set-upstream-to' requires a value");
                     return Ok(ExitStatus::Usage);
                 };
                 opts.upstream = Some(target);
             }
-            [b'-', b'u', target @ ..] => opts.upstream = Some(target),
             arg if arg.starts_with(b"--set-upstream-to=") => opts.upstream = arg.strip_prefix(b"--set-upstream-to="),
-            b"--quiet" => opts.quiet = true,
+            b"--quiet" | b"--no-quiet" => opts.quiet = arg == b"--quiet",
             b"--verbose" | b"--no-verbose" => verbose = arg == b"--verbose",
-            _ if let Some(long) = super::column_option(arg) => {
-                if !super::set_column(&mut columns, long)? {
+            _ if let Some(style) = super::column_option(arg) => {
+                if !columns.option(style) {
                     return Ok(ExitStatus::Usage);
                 }
             }
@@ -190,17 +142,26 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut columns: crate::
                         b'r' => opts.remote = true,
                         b'm' | b'M' => {
                             opts.rename = true;
-                            opts.force |= flag == b'M';
+                            forced_action |= flag == b'M';
                         }
                         b'c' | b'C' => {
                             opts.copy = true;
-                            opts.force |= flag == b'C';
+                            forced_action |= flag == b'C';
                         }
                         b'D' => {
-                            opts.force = true;
+                            forced_action = true;
                             opts.delete = true;
                         }
                         b'f' => opts.force = true,
+                        b'u' => {
+                            let target = if flags.as_slice().is_empty() { args.next() } else { Some(flags.as_slice()) };
+                            let Some(target) = target else {
+                                eprintln!("error: switch `u' requires a value");
+                                return Ok(ExitStatus::Usage);
+                            };
+                            opts.upstream = Some(target);
+                            break;
+                        }
                         b't' => {
                             let Some(mode) = short_track(flags.as_slice()) else { return invalid_track() };
                             opts.track = mode;
@@ -215,6 +176,8 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut columns: crate::
             _ => opts.names.push(arg),
         }
     }
+    // --no-force clears -f, not the force bit carried by -D, -M or -C.
+    opts.force |= forced_action;
     // Repeated switches for one action are allowed, but distinct actions conflict.
     let actions = [
         opts.delete,
@@ -341,18 +304,20 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
     if rest.len() > 1 {
         return super::usage_error();
     }
-    let full = local_name(ctx, &*store, short)?;
+    let input = *short;
+    let full = local_name(ctx, &*store, input)?;
+    let short = full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch"))?;
     let name = RefName::new(&full)?;
     let before = match store.read(name)? {
-        Some(_) if !opts.force => return Err(Error::invalid("a branch with that name already exists")),
+        Some(_) if !opts.force => {
+            return Err(Error::invalid(format!("a branch named '{}' already exists", String::from_utf8_lossy(short))));
+        }
         Some(first) => Some(protected::Reset::read(ctx, &*store, name, first)?),
         None => None,
     };
     let existing = before.is_some();
-    let input = *short;
     let head = store.resolve(RefName::new(b"HEAD")?)?;
     let start = rest.first().copied().unwrap_or_else(|| head.name.strip_prefix(b"refs/heads/").unwrap_or(b"HEAD"));
-    let short = full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch"))?;
     let objects = ctx.objects::<H>()?;
     let (id, tracking) = if let Some(pos) = start.windows(3).position(|part| part == b"...") {
         if matches!(opts.track, Mode::Direct | Mode::Inherit) {

@@ -1,15 +1,16 @@
 -l --list --no-list|list branches matching patterns
 --show-current --no-show-current|print the current branch name
 -r --remotes -a --all|include remote-tracking branches
--d --delete -D|delete a branch, optionally by force
---delete-merged[=<pattern>] --dry-run|select merged branches or preview deletion
--m --move -M|rename a branch
--c --copy -C|copy a branch and its configuration
+-d --delete --no-delete -D|delete a branch, optionally by force
+--delete-merged[=<pattern>] --dry-run --no-dry-run|select merged branches or preview deletion
+-m --move --no-move -M|rename a branch
+-c --copy --no-copy -C|copy a branch and its configuration
 -f --force --no-force|control forced replacement
 --create-reflog --no-create-reflog|control reflog recording
---edit-description|edit the branch description
+--edit-description --no-edit-description|edit the branch description
 -t --track[=<mode>] --no-track|control upstream tracking
--u --set-upstream-to=<ref> --unset-upstream|change or remove the upstream
+-u --set-upstream-to=<ref> --no-set-upstream-to --unset-upstream --no-unset-upstream|change or remove the upstream
+--no-set-upstream|disable legacy upstream selection
 --recurse-submodules --no-recurse-submodules|control child branch creation
 --contains [<commit>] --no-contains [<commit>]|filter by ancestor
 --with [<commit>] --without [<commit>]|aliases for containment filters
