@@ -71,11 +71,19 @@ pub(super) fn run<H: HashKind>(
     for row in &tracking {
         let full = [b"refs/heads/".as_slice(), row.branch].concat();
         let Some(target) = store.read(RefName::new(&full)?)? else { continue };
+        // Stacked-base protection consults surviving branches even outside the name filter.
+        for key in &row.dangling {
+            for_each_ref::tracking::warn_dangling(key);
+        }
         if let Some(base) = row.target.strip_prefix(b"refs/heads/") {
             bases.insert(row.branch, base);
         }
         let Target::Direct(tip, _) = target else { continue };
-        if !filter.accepts(&full) || row.target.is_empty() || occupied.get(&full)?.is_some() {
+        if !filter.accepts(&full)
+            || row.target.is_empty()
+            || row.dangling.contains(&row.target)
+            || occupied.get(&full)?.is_some()
+        {
             continue;
         }
         let Some(upstream) = for_each_ref::tracking::target_id(store, &row.target)? else { continue };
@@ -128,6 +136,7 @@ pub(super) fn run<H: HashKind>(
                         || occupied.get(name)?.is_some()
                         || !matches!(store.read(RefName::new(name)?)?, Some(Target::Direct(id, _)) if id == *tip)
                         || row.target != *target
+                        || row.dangling.contains(&row.target)
                         || for_each_ref::tracking::target_id(store, &row.target)? != Some(*upstream)
                     {
                         return Err(Error::invalid("branch or upstream changed during merged branch deletion"));

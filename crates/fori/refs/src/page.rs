@@ -37,11 +37,12 @@ pub struct RefPage<H: HashKind> {
     bytes: Vec<u8>,
     slots: Vec<Slot<H>>,
     broken: Vec<Range<usize>>,
+    dangling: Vec<Range<usize>>,
     limit: usize,
 }
 impl<H: HashKind> Default for RefPage<H> {
     fn default() -> Self {
-        Self { bytes: Vec::new(), slots: Vec::new(), broken: Vec::new(), limit: 0 }
+        Self { bytes: Vec::new(), slots: Vec::new(), broken: Vec::new(), dangling: Vec::new(), limit: 0 }
     }
 }
 impl<H: HashKind> RefPage<H> {
@@ -68,6 +69,14 @@ impl<H: HashKind> RefPage<H> {
     pub fn broken(&self) -> impl Iterator<Item = &[u8]> {
         self.broken.iter().filter_map(|span| self.bytes.get(span.clone()))
     }
+    /// Unresolved symbolic names are silent during enumeration but matter to DWIM diagnostics.
+    pub fn dangling(&self) -> impl Iterator<Item = &[u8]> {
+        self.dangling.iter().filter_map(|span| self.bytes.get(span.clone()))
+    }
+    pub(crate) fn report_dangling(&mut self, key: &[u8]) {
+        let saved = self.save(key);
+        self.dangling.push(saved);
+    }
     pub(crate) fn report_broken(&mut self, key: &[u8]) {
         let saved = self.save(key);
         self.broken.push(saved);
@@ -78,6 +87,7 @@ impl<H: HashKind> RefPage<H> {
             Query::Prefix { .. } => 512,
         };
         self.broken.clear();
+        self.dangling.clear();
         self.bytes.clear();
         self.slots.clear();
     }
@@ -106,6 +116,7 @@ impl<H: HashKind> RefPage<H> {
                         None => break,
                     }
                 }
+                self.report_dangling(name);
                 Ok(Next::Done)
             }
         }

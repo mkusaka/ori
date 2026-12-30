@@ -918,6 +918,86 @@ def display_worktree_alias(r):
     yield step('for-each-ref', fmt, 'refs/heads/alias')
 
 
+def dangling_fields(r):
+    seed(r)
+    r.setup('branch', 'child')
+    r.setup('symbolic-ref', 'refs/heads/link', 'refs/heads/missing')
+    r.setup('config', 'branch.child.remote', '.')
+    r.setup('config', 'branch.child.merge', 'refs/heads/link')
+    fields = '--format=%(upstream)|%(upstream:short)|%(upstream:track)|%(upstream:remoteref)'
+    yield step('branch')
+    yield step('branch', '-vv')
+    yield step('branch', '-vv', '--list', 'main')
+    yield step('for-each-ref', fields, 'refs/heads/main')
+    yield step('for-each-ref', '--sort=upstream', fields, 'refs/heads')
+    yield step('for-each-ref', '--format=%(push:remotename)', 'refs/heads/child')
+    yield step('refs', 'list', '--format=%(upstream:remotename)', 'refs/heads/child')
+    yield step('for-each-ref', '--start-after=refs/heads/child', fields)
+    yield step('-c', 'remote...fetch=refs/heads/link:refs/heads/link', 'branch', '-vv')
+    r.setup('branch', 'missing')
+    yield step('branch', '-vv')
+    yield step('for-each-ref', fields, 'refs/heads/child')
+
+
+def cyclic_fields(r):
+    seed(r)
+    r.setup('branch', 'child')
+    r.setup('symbolic-ref', 'refs/heads/loop', 'refs/heads/loop')
+    r.setup('config', 'branch.child.remote', '.')
+    r.setup('config', 'branch.absent.remote', '.')
+    r.setup('config', 'branch.absent.merge', 'loop')
+    yield step('branch')
+    yield step('for-each-ref', '--format=%(refname)')
+    for merge in ('loop', 'refs/heads/loop'):
+        r.setup('config', 'branch.child.merge', merge)
+        yield step('branch', '-vv')
+        yield step('branch', '--list', '-vv', 'main')
+        yield step('for-each-ref', '--format=%(upstream:track)', 'refs/heads/main')
+        yield step('for-each-ref', '--format=%(upstream)|%(upstream:track)|%(upstream:trackshort)')
+        yield step('branch', '--forked=main')
+        yield step('branch', '--forked=main', 'main')
+        yield step('branch', '--dry-run', '--delete-merged=*')
+    r.setup('update-ref', '--no-deref', '-d', 'refs/heads/loop')
+    yield step('branch', '-vv')
+
+
+def dangling_forks(r):
+    seed(r)
+    r.setup('branch', 'child')
+    r.setup('branch', 'twin')
+    r.setup('branch', '--track', 'eligible', 'main')
+    r.setup('symbolic-ref', 'refs/heads/link', 'refs/heads/missing')
+    for name in ('child', 'twin', 'absent'):
+        r.setup('config', f'branch.{name}.remote', '.')
+        r.setup('config', f'branch.{name}.merge', 'refs/heads/link')
+    yield step('branch', '-vv', '--forked=l*')
+    yield step('branch', '--forked=main', 'child')
+    yield step('branch', '--forked=main', 'eligible')
+    yield step('branch', '--forked=main')
+    yield step('branch', '--dry-run', '--delete-merged=main', 'eligible')
+    yield step('branch', '--delete-merged=*')
+    yield step('show-ref', '--heads')
+    yield step('config', '--get-regexp', '^branch\\.')
+    r.setup('update-ref', '--no-deref', '-d', 'refs/heads/link')
+    yield step('branch', '-vv')
+
+
+def dangling_precedence(r):
+    seed(r)
+    r.setup('branch', 'child')
+    r.setup('config', 'branch.child.remote', '.')
+    r.setup('config', 'branch.child.merge', 'base')
+    r.setup('symbolic-ref', 'refs/heads/base', 'refs/heads/missing')
+    r.setup('tag', 'base')
+    r.setup('pack-refs', '--all')
+    for opts in ((), ('-c', 'core.warnAmbiguousRefs=false')):
+        yield step(*opts, 'for-each-ref', '--format=%(upstream):%(upstream:trackshort)', 'refs/heads/child')
+        yield step(*opts, 'branch', '-vv', '--list', 'child')
+        yield step(*opts, 'branch', '--forked=refs/tags/*')
+    r.setup('update-ref', '--no-deref', '-d', 'refs/heads/base')
+    yield step('branch', '-vv')
+
+
 def display_alias_depth(r):
     seed(r)
     target = 'refs/heads/main'
@@ -4105,6 +4185,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.format-conditions': format_conditions,
          'names.format-alignment': format_alignment,
          'names.display-referents': display_referents,
+         'names.dangling-fields': dangling_fields, 'names.cyclic-fields': cyclic_fields,
+         'names.dangling-forks': dangling_forks, 'names.dangling-precedence': dangling_precedence,
          'names.display-alias-depth': display_alias_depth,
          'names.display-worktree-alias': display_worktree_alias,
          'names.list-prefixes': list_prefixes,

@@ -164,6 +164,21 @@ fn alias_pages<H: HashKind>(algo: &str, tables: bool) -> Test {
     repo.git(&["update-ref", "--no-deref", "-d", middle]);
     assert_eq!(store.read_batch(query, &mut page)?, Next::Done);
     assert!(page.rows().next().is_none() && page.display_rows().next().is_none());
+    assert!(page.dangling().eq([alias.as_bytes(), other.as_bytes()]));
+    assert_eq!(store.read_batch(Query::Candidates(&names), &mut page)?, Next::Done);
+    assert!(page.dangling().eq(names.iter().map(|n| n.as_bytes())));
+    repo.git(&["symbolic-ref", middle, middle]);
+    assert_eq!(store.read_batch(query, &mut page)?, Next::Done);
+    assert!(page.dangling().eq([alias.as_bytes(), other.as_bytes()]));
+    if !tables {
+        assert!(page.broken().eq([alias.as_bytes(), other.as_bytes()]));
+    }
+    repo.git(&["symbolic-ref", middle, end]);
+    assert!(page.dangling().eq([alias.as_bytes(), other.as_bytes()]));
+    assert_eq!(store.read_batch(query, &mut page)?, Next::Done);
+    assert!(page.dangling().next().is_none() && page.broken().next().is_none());
+    assert_eq!(page.rows().count(), 2);
+    repo.git(&["fsck", "--full", "--strict"]);
     Ok(())
 }
 

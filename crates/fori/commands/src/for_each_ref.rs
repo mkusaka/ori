@@ -643,6 +643,7 @@ struct Reader<'a, H: HashKind> {
     signature_message: bool,
     repo: &'a fori_repo::Repository,
     tracking: &'a [tracking::Tracking<'a>],
+    warned: std::collections::BTreeSet<Vec<u8>>,
     push: Option<push::Push<'a>>,
     history: Option<fori_history::History<'a, H>>,
     bases: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
@@ -901,13 +902,13 @@ fn list<H: HashKind>(
     }
     let objects = Objects { store: &store, minimum, mailmap, raw: Vec::new(), loaded: None };
     let fields = || q.format.atoms().chain(q.sorts.iter().map(|s| s.atom));
-    let needs_tracking =
-        fields().any(|a| a.key == b"upstream" || a.key == b"push" && !matches!(a.arg, b"remotename" | b"remoteref"));
+    let dangling: std::collections::BTreeSet<_> = pages.iter().flat_map(RefPage::dangling).collect();
+    let needs_tracking = fields().any(|a| matches!(a.key, b"upstream" | b"push"));
     let counts = fields().any(|a| {
         matches!(a.key, b"upstream" | b"push") && matches!(a.arg, b"track" | b"trackshort" | b"track,nobracket")
     });
     let tracking = if needs_tracking {
-        let listed = (prefix.is_empty() || prefix == b"refs/").then_some(names.as_slice());
+        let listed = (prefix.is_empty() || prefix == b"refs/").then_some((names.as_slice(), &dangling));
         tracking::resolve_local(&ctx.repo.config, &*refs, listed)?
     } else {
         Vec::new()
@@ -957,6 +958,7 @@ fn list<H: HashKind>(
             .any(|a| a.key == b"signature" && a.arg.is_empty()),
         repo: &ctx.repo,
         tracking: &tracking,
+        warned: Default::default(),
         push: None,
         history: None,
         bases: Default::default(),
@@ -995,7 +997,8 @@ fn list<H: HashKind>(
     // The backend reports names encountered during prefix enumeration, before
     // ref-filter applies the remainder of each wildcard expression.
     for name in pages.iter().flat_map(RefPage::broken) {
-        if branches.is_some_and(|b| !b.accepts(name))
+        if dangling.contains(name)
+            || branches.is_some_and(|b| !b.accepts(name))
             || q.tags.is_some() && !name.starts_with(b"refs/tags/")
             || !q.patterns.is_empty()
                 && !q.patterns.iter().any(|(p, _)| {
@@ -1026,6 +1029,14 @@ fn list<H: HashKind>(
         let name = reference.name;
         if q.start_after.is_some_and(|after| name <= after) {
             continue;
+        }
+        if let Some(short) = name.strip_prefix(b"refs/heads/")
+            && let Some(warnings) = branches.and_then(|b| b.fork_warnings(short))
+            && reader.warned.insert(short.to_vec())
+        {
+            for key in warnings {
+                tracking::warn_dangling(key);
+            }
         }
         if branches.is_some_and(|b| !b.accepts(name)) && !name.starts_with(b"(") {
             continue;

@@ -19,6 +19,7 @@ pub(crate) struct Tracking<'a> {
     pub(crate) merge: &'a [u8],
     pub(crate) target: Vec<u8>,
     local_fallback: bool,
+    pub(crate) dangling: Vec<Vec<u8>>,
 }
 
 // Unlike a fetch, tracking lookup preserves shorthand destinations verbatim.
@@ -157,7 +158,15 @@ fn read_matching<'a>(config: &'a Config, only: Option<&[u8]>) -> Result<Vec<Trac
         } else {
             mapped.unwrap_or_default()
         };
-        records.push(Tracking { branch, owner: branch, remote, merge, target, local_fallback: local });
+        records.push(Tracking {
+            branch,
+            owner: branch,
+            remote,
+            merge,
+            target,
+            local_fallback: local,
+            dangling: Vec::new(),
+        });
     }
     Ok(records)
 }
@@ -238,11 +247,15 @@ pub(crate) fn dwim_target<H: HashKind>(
     expand_target(config, store, merge, Expansion::Strict)
 }
 
-#[derive(PartialEq)]
-enum Expansion {
+enum Expansion<'a> {
     Strict,
     Mark,
     Replay,
+    Collect(&'a mut Vec<Vec<u8>>),
+}
+
+pub(crate) fn warn_dangling(key: &[u8]) {
+    eprintln!("warning: ignoring dangling symref {}", String::from_utf8_lossy(key));
 }
 
 // Mark expansion diagnoses dangling links only on the initial pass.
@@ -250,7 +263,7 @@ fn expand_target<H: HashKind>(
     config: &Config,
     store: &dyn RefStore<H>,
     merge: &[u8],
-    mode: Expansion,
+    mut mode: Expansion<'_>,
 ) -> Result<Option<Vec<u8>>> {
     let warn = config.boolean("core.warnambiguousrefs", true)?;
     let mut found = None;
@@ -265,15 +278,20 @@ fn expand_target<H: HashKind>(
             }
             continue;
         };
-        let dangling = || {
-            if mode == Expansion::Mark && key != b"HEAD" {
-                eprintln!("warning: ignoring dangling symref {}", String::from_utf8_lossy(&key));
+        let strict = matches!(mode, Expansion::Strict);
+        let mut dangling = || {
+            if key != b"HEAD" {
+                match &mut mode {
+                    Expansion::Mark => warn_dangling(&key),
+                    Expansion::Collect(names) => names.push(key.clone()),
+                    _ => (),
+                }
             }
         };
         let resolved = match store.resolve(name) {
             Ok(resolved) => resolved,
             Err(e)
-                if mode != Expansion::Strict
+                if !strict
                     && matches!(e.reason(), fori_core::Reason::Corrupt(msg) if msg == "too many symbolic reference levels") =>
             {
                 dangling();
@@ -283,7 +301,7 @@ fn expand_target<H: HashKind>(
         };
         if resolved.id.is_some() {
             if found.replace(resolved.name).is_some() {
-                if mode != Expansion::Mark {
+                if matches!(mode, Expansion::Strict | Expansion::Replay) {
                     return Ok(None);
                 }
                 ambiguous = true;
@@ -388,20 +406,22 @@ pub(crate) fn read_for<'a, H: HashKind>(
     Ok(records)
 }
 
+type Listed<'a, H> = (&'a [RefRow<'a, H>], &'a BTreeSet<&'a [u8]>);
+
 // set_merge applies all DWIM rules even to refs/... unless a fetch mapping won.
 // Reuse the listing's terminal names, or read the distinct candidates in one batch
 // so a fork filter does not reopen packed-refs for every configured upstream.
 pub(super) fn resolve_local<'a, H: HashKind>(
     config: &'a Config,
     store: &dyn RefStore<H>,
-    listed: Option<&[RefRow<'_, H>]>,
+    listed: Option<Listed<'_, H>>,
 ) -> Result<Vec<Tracking<'a>>> {
     use crate::revision::REF_RULES;
     let mut records = read(config)?;
     let mut targets = BTreeMap::new();
     for record in &records {
         if record.needs_lookup() {
-            targets.entry(record.merge).or_insert(None);
+            targets.entry(record.merge).or_insert((None, Vec::new()));
         }
     }
     if targets.is_empty() {
@@ -409,7 +429,8 @@ pub(super) fn resolve_local<'a, H: HashKind>(
     }
     let mut page = RefPage::default();
     let rows;
-    let names = if let Some(listed) = listed {
+    let unresolved;
+    let (names, dangling) = if let Some(listed) = listed {
         listed
     } else {
         let mut keys = BTreeSet::new();
@@ -423,25 +444,32 @@ pub(super) fn resolve_local<'a, H: HashKind>(
             store.read_batch(Query::Candidates(&keys), &mut page)?;
         }
         rows = page.display_rows().collect::<Vec<_>>();
-        &rows
+        unresolved = page.dangling().collect();
+        (rows.as_slice(), &unresolved)
     };
     let strict = config.boolean("core.warnambiguousrefs", true)?;
     let mut key = Vec::new();
-    for (&merge, target) in &mut targets {
+    for (&merge, (target, warnings)) in &mut targets {
         if !merge.starts_with(b"refs/") {
             // A shorthand can also name a root ref outside the enumerated namespaces.
-            *target = Some(local_target(config, store, merge)?);
+            *target = expand_target(config, store, merge, Expansion::Collect(warnings))?;
             continue;
         }
+        let mut ambiguous = false;
         for &(prefix, suffix) in REF_RULES {
             key.clear();
             key.extend_from_slice(prefix);
             key.extend_from_slice(merge);
             key.extend_from_slice(suffix);
-            let Ok(index) = names.binary_search_by(|r| r.name.cmp(&key)) else { continue };
+            let Ok(index) = names.binary_search_by(|r| r.name.cmp(&key)) else {
+                if dangling.contains(key.as_slice()) {
+                    warnings.push(key.clone());
+                }
+                continue;
+            };
             if target.is_some() {
-                *target = None;
-                break;
+                ambiguous = true;
+                continue;
             }
             let row = &names[index];
             *target = Some(row.symbolic.unwrap_or(row.name).to_vec());
@@ -449,10 +477,16 @@ pub(super) fn resolve_local<'a, H: HashKind>(
                 break;
             }
         }
+        if ambiguous {
+            *target = None;
+        }
     }
     for record in &mut records {
-        if record.needs_lookup() {
-            let target = targets.get(record.merge).and_then(Option::as_deref).unwrap_or(record.merge);
+        if record.needs_lookup()
+            && let Some((target, warnings)) = targets.get(record.merge)
+        {
+            record.dangling.clone_from(warnings);
+            let target = target.as_deref().unwrap_or(record.merge);
             if record.target != target {
                 record.target.clear();
                 record.target.extend_from_slice(target);
@@ -535,6 +569,14 @@ impl<H: HashKind> Reader<'_, H> {
         let Some(branch) = name.strip_prefix(b"refs/heads/") else { return Ok(()) };
         let arg = atom.arg;
         let upstream = find(self.tracking, branch).filter(|t| !t.target.is_empty());
+        if let Some(t) = upstream
+            && !t.dangling.is_empty()
+            && self.warned.insert(t.owner.to_vec())
+        {
+            for key in &t.dangling {
+                warn_dangling(key);
+            }
+        }
         let pushed;
         let target = if atom.key == b"push" {
             let push = match &mut self.push {

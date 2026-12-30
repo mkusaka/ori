@@ -26,6 +26,7 @@ pub(crate) struct List {
     custom: bool,
     abbrev: Option<usize>,
     forked: Option<std::collections::BTreeSet<Vec<u8>>>,
+    fork_warnings: std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
     pub(crate) columns: Option<crate::column::Mode>,
 }
 
@@ -64,6 +65,13 @@ impl List {
         self.patterns.is_empty() || self.patterns.iter().any(|p| p.matches(short))
     }
 
+    // Git applies name patterns before it asks for the branch's upstream.
+    pub(crate) fn fork_warnings(&self, short: &[u8]) -> Option<&[Vec<u8>]> {
+        let warnings = self.fork_warnings.get(short)?;
+        (self.scope != Scope::Remote && (self.patterns.is_empty() || self.patterns.iter().any(|p| p.matches(short))))
+            .then_some(warnings)
+    }
+
     pub(crate) fn needs_commit(&self) -> bool {
         self.verbose != 0
     }
@@ -75,6 +83,9 @@ impl List {
     fn fork(&mut self, forks: &Forks<'_>, tracking: &[for_each_ref::tracking::Tracking<'_>]) {
         let allowed = self.forked.get_or_insert_default();
         for t in tracking {
+            if !t.dangling.is_empty() {
+                self.fork_warnings.insert(t.branch.to_vec(), t.dangling.clone());
+            }
             let short = t
                 .target
                 .strip_prefix(b"refs/remotes/")

@@ -9,6 +9,7 @@ enum Pending<H: HashKind> {
     Packed,
     Alias { first: Vec<u8>, terminal: Option<Vec<u8>>, value: Option<(Id<H>, Peel<H>)> },
     Broken,
+    Unresolved,
 }
 impl<H: HashKind> Pending<H> {
     fn emit(self, key: &[u8], packed: &PackedRefs<'_, H>, page: &mut RefPage<H>) -> Result<Next> {
@@ -27,8 +28,17 @@ impl<H: HashKind> Pending<H> {
                 };
                 match result {
                     Some((id, peel)) => page.resolved(key, Some((&first, last)), id, peel, value.is_none()),
-                    None => Ok(Next::Done),
+                    None => {
+                        page.report_dangling(key);
+                        Ok(Next::Done)
+                    }
                 }
+            }
+            Self::Unresolved => {
+                // Retain the broken-name signal for integrity and publication checks.
+                page.report_dangling(key);
+                page.report_broken(key);
+                Ok(Next::Done)
             }
             Self::Broken => {
                 page.report_broken(key);
@@ -86,10 +96,10 @@ impl<H: HashKind> Files<H> {
                 None if name.split_scope().0 == Scope::Shared => {
                     return Ok(Pending::Alias { first, terminal, value: None });
                 }
-                None => return Ok(Pending::Broken),
+                None => return Ok(Pending::Unresolved),
             }
         }
-        Ok(Pending::Broken)
+        Ok(Pending::Unresolved)
     }
     pub(super) fn batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
         self.observe(query, page, || self.packed())
