@@ -1,5 +1,8 @@
 """Physical retry expectations for interrupted reftable writers."""
+import os
+import re
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -258,6 +261,94 @@ def check_publication(r, writer, initial, clean, algorithm, result, site, events
         del required['marks']
     check_maintenance(r, writer, required, algorithm, before, split)
     print('verified exact published transaction and pending compaction', writer, site, flush=True)
+
+
+def filter_phases(events):
+    # The backup is a separate transaction. A later backup can itself compact a failed rewrite.
+    root = '.git/reftable/'
+    moves = [i for i, (op, _, path) in enumerate(events) if (op, path) == ('rename', root+'tables.list')]
+    if len(moves) != 3:
+        raise RuntimeError(('missing filter publication', moves))
+    phases = {}
+    start = 0
+    for end, phase, (low, high) in zip(moves, ('rewrite', 'compact', 'backup'), ((6, 6), (1, 6), (7, 7)), strict=True):
+        batch = events[start:end+1]
+        links = [p for op, _, p in batch if op == 'link' and p.startswith(root)]
+        if (links != [f'{root}0x{low:012x}-0x{high:012x}-#.ref']
+                or not any(op == 'write' and p == root+'tmp' for op, _, p in batch)):
+            raise RuntimeError(('wrong filter draft', phase, batch))
+        for event in batch:
+            if event[2].startswith((root, '.git/.fori-stage-#/')):
+                phases[event] = phase
+        start = end + 1
+    tail = [e for e in events[start:] if e[2].startswith(root)]
+    if len(tail) != 1 or tail[0][::2] != ('close', root+'tables.list.lock'):
+        raise RuntimeError(('wrong final filter guard', tail))
+    phases[tail[0]] = 'guard'
+    return phases
+
+
+def check_filter(r, initial, clean, algorithm, result, site, phase, full, events):
+    writers.check_listed_tables(r)
+    before = writers.retry_state(r, algorithm)
+    topic = b'refs/heads/topic'
+    backup = b'refs/original/' + topic
+    old = initial['references'][topic][1]
+    new = initial['references'][b'HEAD'][1]
+    if (old == new or backup in initial['references'] or result.returncode != 128
+            or b'fatal: ' not in result.stderr):
+        raise RuntimeError(('unexpected filter failure', site, result.returncode, result.stderr[:200]))
+    if phase == 'rewrite':
+        if before != initial:
+            raise RuntimeError('failed filter preparation changed the original image')
+        return
+    if phase in ('compact', 'guard'):
+        compaction_diagnostic(result, 'filter-branch', site)
+    base, keep = parts(initial)
+    merged, saved = parts(clean)
+    rewrite = ('log', topic, 6)
+    log = merged[rewrite]
+    refs = initial['references'] | {topic: (b'', new, b'')}
+    if (base['range'] != (1, 4) or keep['range'] != (5, 5) or merged['range'] != (1, 6)
+            or log[:2] != (old.decode(), new.decode()) or log[-1] != b'filter-branch: rewrite\n'
+            or merged['ref', topic] != (5, 1, (new.decode(),))
+            or clean['references'] != refs | {backup: (b'', old, b'')}):
+        raise RuntimeError('wrong uninterrupted filter rewrite')
+    header = {k: base[k] for k in ('version', 'width')}
+    if saved != header | {'range': (7, 7), ('ref', backup): (0, 1, (old.decode(),))}:
+        raise RuntimeError('wrong filter backup generation')
+    if not full:
+        # The one-shot failure must not mask a missing backup, extra update or abandoned recovery file.
+        if before != clean:
+            raise RuntimeError(('incomplete filter backup after transient error', phase, site))
+        print('verified filter backup before retry', phase, site, old.decode(), flush=True)
+        return
+
+    # Persistent ENOSPC also stops the create-only backup attempt. Preserve the original, not its parent.
+    if events[site[1]:] != [('write', site[1]+1, '.git/reftable/tmp')]:
+        raise RuntimeError(('missing failed filter backup attempt', site, events))
+    stage, = r.dot.glob('.fori-stage-*')
+    path = stage/'filter-branch-original'
+    directory = stage.lstat()
+    if (not re.fullmatch(r'\.fori-stage-\d+-\d+', stage.name) or directory.st_mode != (stat.S_IFDIR | 0o700)
+            or directory.st_uid != os.geteuid()):
+        raise RuntimeError(('unverified filter staging directory', site))
+    file = path.lstat()
+    notice = b'Original ' + topic + b': ' + old + b' (saved in ' + os.fsencode(path) + b')'
+    if (not stat.S_ISREG(file.st_mode) or file.st_nlink != 1 or file.st_uid != os.geteuid()
+            or result.stderr.splitlines().count(notice) != 1
+            or b'Could not recover backup:' not in result.stderr):
+        raise RuntimeError(('unverified filter recovery location', site))
+    original = members(initial)
+    expected = {k: v for k, v in initial.items() if k not in original}
+    expected['references'] = refs
+    expected[str(stage.relative_to(r.base))] = directory.st_mode
+    expected[str(path.relative_to(r.base))] = file.st_mode, old + b' ' + topic + b'\n'
+    split = header | {'range': (6, 6), ('ref', topic): (0, 1, (new.decode(),)), rewrite: log}
+    stack = [base, keep, split] if phase == 'compact' else [merged]
+    if before != expected | assemble(initial, stack):
+        raise RuntimeError(('wrong filter recovery image', phase, site))
+    print('verified filter original before retry', phase, site, old.decode(), flush=True)
 
 
 def final_compaction(writer, events):

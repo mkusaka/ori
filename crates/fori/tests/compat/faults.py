@@ -476,7 +476,8 @@ def trace_failed_removal(opts, writer, env):
 
 
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
-                 full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False):
+                 full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False,
+                 filter_phase=None):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -532,6 +533,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         work = (r.root / 'one').read_bytes()
         lock = r.dot / 'info/exclude.lock'
         lock.parent.mkdir(exist_ok=True)
+        if filter_phase:
+            # Compare complete images outside the lifetime of the fixture's foreign lock.
+            writers.check_listed_tables(r)
+            initial_stack = writers.retry_state(r, opts.kind.split('-')[0])
         lock.write_bytes(b'held')
         inode = lock.stat()
         log = r.base / 'trace'
@@ -637,7 +642,13 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 from full_volume import run_full
                 p = run_full(base, r.root, args, env, data)
             else:
+                again = None
+                if full and filter_phase in ('compact', 'backup'):
+                    again = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()/'backup-failed'
+                    env['OV_IO_AGAIN'] = str(again)
                 p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
+                if again and not again.is_dir():
+                    raise RuntimeError(('missed persistent filter backup failure', io_site))
             if absorb:
                 if (not p.returncode or not os.path.samestat(embedded[0], admin.lstat())
                         or not os.path.samestat(embedded[1], config.lstat()) or config.read_bytes() != embedded[2]
@@ -795,6 +806,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     writers.check_driver_install(r, tip, p, io_site, diagnostics)
                 if branch and phase == 'before':
                     writers.unpublished(r, writer, p, branch, raw, tip, baseline)
+                if filter_phase and phase == 'before':
+                    retry_tables.check_filter(r, initial_stack, baseline, opts.kind.split('-')[0], p, io_site,
+                                              filter_phase, full, events)
                 if compacting and phase == 'before':
                     retry_tables.check_final(r, writer, initial_stack, baseline, opts.kind.split('-')[0],
                                              p, io_site, tip, original_index)
