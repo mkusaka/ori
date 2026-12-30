@@ -312,6 +312,171 @@ fn geometric_compaction_keeps_locked_base_and_combines_free_suffix() -> Test {
 }
 
 #[test]
+fn initial_packed_rechecks_loose_peers_after_prepared() -> Test {
+    struct Peer<'a>(&'a Repo, usize);
+    impl TransactionHook for Peer<'_> {
+        fn run(&mut self, phase: Phase, _: &[u8]) -> fori_core::Result<()> {
+            if phase == Phase::Prepared {
+                self.1 += 1;
+                if self.1 == 2 {
+                    let dir = self.0.0.join(".git");
+                    assert!(dir.join("packed-refs.lock").exists());
+                    assert!(dir.join("packed-refs.new").exists());
+                    self.0.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+                }
+            }
+            Ok(())
+        }
+    }
+    for algo in ["sha1", "sha256"] {
+        let repo = Repo(std::env::temp_dir().join(format!("fori-initial-peer-{algo}-{}", std::process::id())));
+        fs::create_dir(&repo.0)?;
+        repo.git(&["init", &format!("--object-format={algo}"), "--ref-format=files", "-b", "main"]);
+        repo.git(&["commit", "--allow-empty", "-m", "first"]);
+        repo.git(&["commit", "--allow-empty", "-m", "second"]);
+        let old = repo.git(&["rev-parse", "HEAD^"]);
+        let tip = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["checkout", "--detach"]);
+        repo.git(&["branch", "-D", "main"]);
+        let dir = repo.0.join(".git");
+        let mut peer = Peer(&repo, 0);
+        let result = if algo == "sha1" {
+            initial::<Sha1>(&dir, &old, &mut peer)
+        } else {
+            initial::<Sha256>(&dir, &old, &mut peer)
+        };
+        assert_eq!(peer.1, 2);
+        assert_eq!(fs::read(dir.join("refs/remotes/origin/main"))?, tip);
+        assert!(!dir.join("packed-refs").exists(), "packed a hidden stale tip under the peer");
+        assert_eq!(result.unwrap_err().to_string(), "initial reference store is not empty");
+        assert!(!dir.join("packed-refs.lock").exists());
+        assert!(!dir.join("packed-refs.new").exists());
+        repo.git(&["fsck", "--full", "--strict"]);
+    }
+    Ok(())
+}
+
+fn initial<H: HashKind>(dir: &std::path::Path, hex: &[u8], hook: &mut dyn TransactionHook) -> fori_core::Result<()> {
+    let files = Files::<H>::new(dir, dir);
+    let edits = [Edit {
+        name: RefName::new(b"refs/remotes/origin/main")?,
+        change: Change::Set(Id::parse(hex.trim_ascii())?),
+        expected: Expected::Missing,
+        follow: Follow::NoDeref,
+        message: b"",
+    }];
+    let tx = Transaction {
+        edits: &edits,
+        committer: b"Test <test@example.org> 1 +0000",
+        logs: LogPolicy::Existing,
+        hook: Some(hook),
+    };
+    files.initialize_packed(tx, |_| Ok(None))
+}
+
+#[cfg(unix)]
+#[test]
+fn initial_packed_checks_raw_occupants_before_staging() -> Test {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    struct Probe(Vec<Phase>);
+    impl TransactionHook for Probe {
+        fn run(&mut self, phase: Phase, _: &[u8]) -> fori_core::Result<()> {
+            self.0.push(phase);
+            Ok(())
+        }
+    }
+    let repo = Repo(std::env::temp_dir().join(format!("fori-initial-raw-{}", std::process::id())));
+    let dir = &repo.0;
+    fs::create_dir(dir)?;
+    let files = Files::<Sha1>::new(dir, dir);
+    assert!(!files.initial_refs_present()?);
+    fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n")?;
+    fs::create_dir_all(dir.join("refs/heads/empty"))?;
+    fs::write(dir.join("refs/heads/.keep"), b"")?;
+    assert!(!files.initial_refs_present()?);
+    let id = b"1111111111111111111111111111111111111111";
+    for (name, content) in [
+        ("refs/heads/other", id.as_slice()),
+        ("refs/heads/broken", b"bad"),
+        ("refs/heads/dangling", b"ref: refs/heads/unborn\n"),
+        ("refs/heads/active.lock", b""),
+        ("refs/heads/link", b""),
+        ("packed-refs", b"# pack-refs with: sorted\n"),
+    ] {
+        let path = dir.join(name);
+        let link = name.ends_with("/link");
+        if link {
+            symlink("refs/heads/unborn", &path)?;
+        } else {
+            fs::write(&path, content)?;
+        }
+        let before = path.symlink_metadata()?;
+        assert!(files.initial_refs_present()?, "{name}");
+        let mut probe = Probe(Vec::new());
+        let err = initial::<Sha1>(dir, id, &mut probe).unwrap_err();
+        assert_eq!(err.to_string(), "initial reference store is not empty");
+        assert_eq!(probe.0, [Phase::Preparing, Phase::Prepared]);
+        assert!(!dir.join("packed-refs.lock").exists());
+        assert!(!dir.join("packed-refs.new").exists());
+        assert_eq!(dir.join("packed-refs").exists(), name == "packed-refs");
+        assert_eq!(path.symlink_metadata()?.ino(), before.ino());
+        if link {
+            assert_eq!(path.read_link()?, PathBuf::from("refs/heads/unborn"));
+        } else {
+            assert_eq!(fs::read(&path)?, content);
+        }
+        fs::remove_file(path)?;
+        assert!(!files.initial_refs_present()?);
+    }
+    let mut probe = Probe(Vec::new());
+    initial::<Sha1>(dir, id, &mut probe)?;
+    assert_eq!(probe.0, [Phase::Preparing, Phase::Prepared, Phase::Preparing, Phase::Prepared]);
+    assert_eq!(files.resolve(RefName::new(b"refs/remotes/origin/main")?)?.id, Some(Id::parse(id)?));
+    assert!(files.initial_refs_present()?);
+    assert!(!dir.join("packed-refs.lock").exists());
+    assert!(!dir.join("packed-refs.new").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn initial_packed_reports_displaced_guards_after_failure() -> Test {
+    use std::os::unix::fs::MetadataExt;
+    struct Replace {
+        path: PathBuf,
+        inode: Option<u64>,
+    }
+    impl TransactionHook for Replace {
+        fn run(&mut self, phase: Phase, _: &[u8]) -> fori_core::Result<()> {
+            if phase == Phase::Prepared && self.path.with_extension("new").exists() {
+                let peer = self.path.with_extension("peer");
+                fs::copy(&self.path, &peer).expect("copy draft");
+                self.inode = Some(peer.metadata().expect("stat peer").ino());
+                fs::rename(peer, &self.path).expect("replace draft");
+            }
+            Ok(())
+        }
+    }
+    let repo = Repo(std::env::temp_dir().join(format!("fori-initial-guard-{}", std::process::id())));
+    let dir = &repo.0;
+    fs::create_dir(dir)?;
+    let files = Files::<Sha1>::new(dir, dir);
+    for (name, other) in [("packed-refs.lock", "packed-refs.new"), ("packed-refs.new", "packed-refs.lock")] {
+        let path = dir.join(name);
+        let mut peer = Replace { path: path.clone(), inode: None };
+        let result = initial::<Sha1>(dir, &[b'1'; 40], &mut peer);
+        assert!(result.is_err());
+        assert!(files.initial_refs_present()?);
+        assert!(!dir.join("packed-refs").exists());
+        assert!(!dir.join(other).exists());
+        assert_eq!(Some(path.metadata()?.ino()), peer.inode);
+        fs::remove_file(path)?;
+        assert!(!files.initial_refs_present()?);
+    }
+    Ok(())
+}
+
+#[test]
 fn initial_packed_veto_leaves_no_loose_or_packed_references() -> Test {
     struct Probe<'a> {
         dir: &'a std::path::Path,
@@ -361,6 +526,7 @@ fn initial_packed_veto_leaves_no_loose_or_packed_references() -> Test {
         assert!(!dir.join("packed-refs.lock").exists());
         assert!(!dir.join("refs/remotes").exists());
         assert_eq!(files.resolve(name)?.id, (!veto).then_some(id));
+        assert_eq!(files.initial_refs_present()?, !veto);
     }
     Ok(())
 }
