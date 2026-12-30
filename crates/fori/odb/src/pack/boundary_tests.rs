@@ -16,6 +16,68 @@ fn incoming<H: HashKind>() -> Result<Vec<u8>> {
 }
 
 #[test]
+fn verified_body_reuses_one_lookup_without_reordering_packs() -> Test {
+    use std::sync::atomic::Ordering;
+
+    fn check<H: HashKind>() -> Test {
+        let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+        let root = guard.path().with_extension("objects");
+        fs::create_dir(&root)?;
+        let store = ObjectStore::<H>::open(&root, &Default::default())?;
+        let mut trees = Vec::new();
+        for data in [b"one", b"two"] {
+            let mut pack = store.open_pack(&Default::default(), 1024)?;
+            let blob = pack.append(ObjectKind::Blob, data)?;
+            let body = [b"100644 file\0".as_slice(), blob.as_bytes()].concat();
+            let tree = pack.append(ObjectKind::Tree, &body)?;
+            pack.finish(&Default::default())?;
+            trees.push((tree, body, blob));
+        }
+        // Use the actual search order, including on a coarse directory clock.
+        let catalog = store.indexes(true)?;
+        let mut indexes = catalog.iter();
+        let first = indexes.next().ok_or("missing first pack")?;
+        let second = indexes.next().ok_or("missing second pack")?;
+        if first.find(&trees[0].0)?.is_some() {
+            trees.reverse();
+        }
+        let (id, expected, blob) = &trees[0];
+        let counts = || (first.searches.load(Ordering::Relaxed), second.searches.load(Ordering::Relaxed));
+        let mut reader = store.reader();
+        let mut bytes = Vec::new();
+        assert_eq!(reader.stored_header(id)?.0, ObjectKind::Tree);
+        assert_eq!(reader.last, Some(1));
+        let (a, b) = counts();
+        assert_eq!(reader.read(id, &mut bytes)?, ObjectKind::Tree);
+        assert_eq!(&bytes, expected);
+        // A verified read must still check the earlier pack. Only the exact
+        // successful lookup is redundant, not the earlier miss.
+        assert_eq!(counts(), (a + 1, b));
+        assert_eq!(reader.reused_lookups(), 1);
+        reader.read(id, &mut bytes)?;
+        assert_eq!(counts(), (a + 2, b + 1));
+
+        reader.stored_header(id)?;
+        reader.read(&trees[1].0, &mut bytes)?;
+        assert_eq!(bytes, trees[1].1);
+        assert!(reader.next_body.is_none());
+        reader.stored_header(blob)?;
+        assert!(reader.next_body.is_none());
+        reader.stored_header(id)?;
+        assert!(reader.next_body.is_some());
+        reader.catalog = None;
+        reader.read(id, &mut bytes)?;
+        assert_eq!(&bytes, expected);
+        assert!(reader.next_body.is_none());
+        assert_eq!(reader.reused_lookups(), 1);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn loose_install_starts_one_fresh_boundary_snapshot() -> Test {
     fn check<H: HashKind>(retire: bool) -> Test {
         let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;

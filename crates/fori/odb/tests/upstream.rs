@@ -276,6 +276,49 @@ fn staging_pack_is_readable_but_not_a_stored_copy() -> Test {
 }
 
 #[test]
+fn packed_tree_header_never_authorizes_the_body() -> Test {
+    use fori_core::FileDigest;
+
+    fn check<H: HashKind>(version: u8) -> Test {
+        let repo = Repo::new::<H>(&format!("tree-location-{version}"))?;
+        let blob = repo.git(&["hash-object", "-w", "--stdin"], b"contents");
+        let entry = format!("100644 blob {}\tfile\n", std::str::from_utf8(&blob)?.trim());
+        let tree = repo.git(&["mktree"], entry.as_bytes());
+        let pack = repo.git(&["pack-objects", &format!("--index-version={version}"), ".git/objects/pack/pack"], &tree);
+        repo.git(&["prune-packed"], &[]);
+        let path = repo.objects().join(format!("pack/pack-{}.idx", std::str::from_utf8(&pack)?.trim()));
+        let mut bytes = fs::read(&path)?;
+        // A valid index checksum and unchanged fanout do not prove that the
+        // object at this offset hashes to the name in the index.
+        let start = if version == 1 { 1028 } else { 1032 };
+        let name = &mut bytes[start..start + H::LEN];
+        assert_eq!(name, Id::<H>::parse(tree.trim_ascii())?.as_bytes());
+        name[H::LEN - 1] ^= 1;
+        let wrong = Id::<H>::from_bytes(name).ok_or("bad name")?;
+        bytes.truncate(bytes.len() - H::LEN);
+        let mut digest = H::File::default();
+        digest.update(&bytes);
+        bytes.extend_from_slice(digest.finish().as_bytes());
+        fs::remove_file(&path)?;
+        fs::write(path, bytes)?;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let mut reader = store.reader();
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            assert_eq!(reader.stored_header(&wrong)?.0, ObjectKind::Tree);
+            assert!(reader.read(&wrong, &mut out).is_err());
+            assert!(out.is_empty());
+        }
+        Ok(())
+    }
+    for version in [1, 2] {
+        check::<Sha1>(version)?;
+        check::<Sha256>(version)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn pinned_header_marks_do_not_cross_catalog_refresh() -> Test {
     fn check<H: HashKind>() -> Test {
         let repo = Repo::new::<H>("header-refresh")?;

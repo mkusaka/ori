@@ -76,7 +76,9 @@ follow each run in shard order (kernel then Go, replicas 1–5).
 For fetch rows with exactly one nested service in every arm, the comparison
 also prints the mean paired fori minus Git differences before, during and
 after service. Unlike separate medians these add up to the mean wall gap
-(before rounding). The median of `fori wall − Git wall / 0.95` computed
+(before rounding). Compare the median and maximum paired after-service
+gaps to spot a long tail without dropping any pairs from the mean or ratio.
+The median of `fori wall − Git wall / 0.95` computed
 within pairs estimates the typical reduction needed at fixed Git time.
 It is not the threshold test, a confidence bound or removable CPU time.
 
@@ -240,6 +242,12 @@ These regions can repeat; a failed fast path still costs work. They omit
 streaming, ref and receipt updates and other command overhead. Trace2 itself
 costs time. Do not subtract them from a service gap, infer a missing phase
 cost zero, or compare them to untraced Git durations.
+
+`closure_reused_lookups` counts resident pack-index searches skipped on
+verified non-blob reads after an exact header lookup, one count per successful
+`closure_objects` walk. This excludes the negative-parent witness and the
+separate batched blob scan. A skipped search is not a skipped body, hash,
+pack read or syscall. Zero means no reuse; older probes omit this field.
 
 `collision_index_bytes` lists index lengths for early bulk reads during
 incoming collision checks. Such a read requires more than 48 distinct

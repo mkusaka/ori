@@ -17,6 +17,8 @@ pub struct Index<H: HashKind> {
     pub(super) repack: OnceLock<RepackSource>,
     pub(super) repack_complete: OnceLock<()>,
     bytes: Table,
+    #[cfg(test)]
+    pub(super) searches: std::sync::atomic::AtomicUsize,
     fan: Fanout,
     first: usize,
     stride: usize,
@@ -62,6 +64,9 @@ impl<H: HashKind> Index<H> {
     }
     pub fn checksum(&self) -> Id<H> {
         self.checksum
+    }
+    pub(super) fn resident(&self) -> bool {
+        self.bytes.resident()
     }
     pub(super) fn bulk(&self) -> Result<()> {
         self.bytes.all().map(|_| ())
@@ -132,6 +137,8 @@ impl<H: HashKind> Index<H> {
         Ok(Self {
             path,
             bytes,
+            #[cfg(test)]
+            searches: Default::default(),
             fan,
             count,
             first: start + skip,
@@ -190,6 +197,8 @@ impl<H: HashKind> Index<H> {
         Ok(self.repack_kind(id)? == Some(ObjectKind::Blob))
     }
     pub fn find(&self, id: &Id<H>) -> Result<Option<u64>> {
+        #[cfg(test)]
+        self.searches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (i, found) = self.lower_bound(id)?;
         if found { self.offset(i).map(Some) } else { Ok(None) }
     }
