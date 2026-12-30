@@ -84,7 +84,7 @@ pub(super) enum Signing {
 
 impl Options {
     pub(super) fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Option<Self>> {
-        let (mut path_file, mut nul) = (None, false);
+        let mut path_file = crate::add::PathFile::default();
         let mut opts =
             Self { verify: true, include_status: ctx.repo.config.boolean("commit.status", true)?, ..Self::default() };
         let mut cleanup = ctx.repo.config.get("commit.cleanup").unwrap_or(b"default");
@@ -96,20 +96,36 @@ impl Options {
         while let Some(arg) = iter.next() {
             let mut flag = arg.as_bytes();
             match flag {
-                b"--all" => opts.all = true,
+                b"--all" | b"--no-all" => opts.all = flag == b"--all",
                 b"--interactive" => opts.interactive = true,
                 b"--patch" => opts.patch = true,
                 option if opts.patch_settings.option(option, &mut iter)? => (),
-                b"--pathspec-file-nul" => nul = true,
+                b"--pathspec-file-nul" | b"--no-pathspec-file-nul" => path_file.nul = flag == b"--pathspec-file-nul",
+                // Negating OPTION_FILENAME keeps a previous source; an empty value clears it.
+                b"--no-pathspec-from-file" => (),
                 b"--pathspec-from-file" => {
-                    let Some(value) = iter.next() else { return Ok(None) };
-                    path_file = Some(value.as_os_str());
+                    let Some(value) = iter.next() else {
+                        eprintln!("error: option `pathspec-from-file' requires a value");
+                        return Ok(None);
+                    };
+                    path_file.source(ctx, value.as_bytes())?;
                 }
-                value if value.starts_with(b"--pathspec-from-file=") => {
-                    path_file = value.strip_prefix(b"--pathspec-from-file=").map(OsStr::from_bytes)
+                value if let Some(file) = value.strip_prefix(b"--pathspec-from-file=") => {
+                    path_file.source(ctx, file)?
                 }
-                b"--only" => only = true,
-                b"--include" => opts.include = true,
+                value
+                    if let Some(name) = value.strip_prefix(b"--")
+                        && let Some(end) = name.iter().position(|&b| b == b'=')
+                        && matches!(
+                            &name[..end],
+                            b"pathspec-file-nul" | b"no-pathspec-file-nul" | b"no-pathspec-from-file"
+                        ) =>
+                {
+                    crate::options::no_value(&name[..end], true)?;
+                    return Ok(None);
+                }
+                b"--only" | b"--no-only" => only = flag == b"--only",
+                b"--include" | b"--no-include" => opts.include = flag == b"--include",
                 b"--dry-run" => opts.dry = true,
                 b"--status" | b"--no-status" => opts.include_status = flag == b"--status",
                 b"--cleanup" => {
@@ -260,24 +276,13 @@ impl Options {
             }
         }
         opts.patch_settings.check(opts.patch)?;
-        if path_file.is_some() {
-            if opts.interactive || opts.patch || opts.all {
-                let other = if opts.interactive || opts.patch { "--interactive/--patch" } else { "-a" };
-                return Err(Error::invalid(format!(
-                    "options '--pathspec-from-file' and '{other}' cannot be used together"
-                )));
-            }
-            if !opts.paths.is_empty() {
-                return Err(Error::invalid("'--pathspec-from-file' and pathspec arguments cannot be used together"));
-            }
+        let conflict =
+            if opts.interactive || opts.patch { Some("--interactive/--patch") } else { opts.all.then_some("-a") };
+        if let Some(paths) = path_file.read(ctx, &opts.paths, conflict)? {
+            opts.paths = paths;
         }
         if (opts.interactive || opts.patch) && (only || opts.include || opts.all || opts.dry) {
             return Err(Error::unsupported("combined interactive commit"));
-        }
-        if path_file.is_some() || nul {
-            let (mut input, mut decoded, mut paths) = (Vec::new(), Vec::new(), Vec::new());
-            crate::add::file_paths(ctx, path_file, nul, &mut input, &mut decoded, &mut paths)?;
-            opts.paths.extend(paths.into_iter().map(|p| OsStr::from_bytes(p).to_owned()));
         }
         if let Some((kind @ (Autosquash::Reword | Autosquash::Amend), _)) = &opts.autosquash {
             let reword = *kind == Autosquash::Reword;

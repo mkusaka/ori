@@ -33,12 +33,22 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
+fn check_partial(merge: bool, pick: bool) -> Result<()> {
+    if merge {
+        return Err(Error::invalid("cannot do a partial commit during a merge."));
+    }
+    if pick {
+        return Err(Error::invalid("cannot do a partial commit during a cherry-pick."));
+    }
+    Ok(())
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     editor::warn_auto(ctx);
     let Some(mut opts) = Options::parse(ctx, args)? else { return Ok(ExitStatus::Usage) };
     ctx.root()?;
     if opts.dry {
-        if !opts.paths.is_empty() {
+        if !opts.paths.is_empty() || (opts.amend_only && !opts.amend) {
             return status::partial_preview(ctx, &opts.status, &opts.paths, opts.include);
         }
         return status::preview(ctx, &opts.status, opts.all, opts.amend);
@@ -191,7 +201,7 @@ fn partial<H: HashKind>(
 ) -> Result<Option<PartialCandidate<H>>> {
     let base = Snapshot::read(&ctx.repo.layout.index_file)?;
     Selection::new(ctx, objects, base, head, &opts.paths, opts.include)?
-        .map(|plan| plan.prepare(ctx, objects, opts.amend_only))
+        .map(|plan| plan.prepare(ctx, objects))
         .transpose()
 }
 
@@ -304,6 +314,13 @@ impl<H: HashKind> Selection<H> {
     }
 
     pub(super) fn projected(&self, ctx: &Context<'_>) -> Result<Snapshot<H>> {
+        if !self.include {
+            let merge = ctx.repo.layout.git_dir.join("MERGE_HEAD");
+            check_partial(
+                merge.try_exists().map_err(|e| Error::io("stat", &merge, e))?,
+                revision::refs::<H>(&ctx.repo.layout)?.resolve(RefName::new(b"CHERRY_PICK_HEAD")?)?.id.is_some(),
+            )?;
+        }
         if !self.removed.is_empty() {
             return Err(Error::unsupported("partial preview of staged deletion"));
         }
@@ -314,9 +331,9 @@ impl<H: HashKind> Selection<H> {
         self.specs.iter().any(|spec| add::matches(spec, path))
     }
 
-    fn stage(self, ctx: &mut Context<'_>, objects: &ObjectStore<H>, amend_only: bool) -> Result<StagedPaths<H>> {
+    fn stage(self, ctx: &mut Context<'_>, objects: &ObjectStore<H>) -> Result<StagedPaths<H>> {
         let Self { base, specs, removed, undo, has_head, include } = self;
-        let (locked, updates) = if amend_only {
+        let (locked, updates) = if specs.is_empty() {
             // An empty --only selects nothing, unlike an empty add pathspec.
             let updates = working::Updates::for_image(&base);
             (working::LockedIndex::after_preflight(ctx, base)?, updates)
@@ -331,12 +348,12 @@ impl<H: HashKind> Selection<H> {
     }
 
     pub(super) fn preview(self, ctx: &mut Context<'_>, objects: &ObjectStore<H>) -> Result<()> {
-        let StagedPaths { checked, undo, has_head, .. } = self.stage(ctx, objects, false)?;
+        let StagedPaths { checked, undo, has_head, .. } = self.stage(ctx, objects)?;
         if let Some(undo) = undo { checked.preview_partial(ctx, undo, has_head) } else { checked.close(ctx)?.discard() }
     }
 
-    fn prepare(self, ctx: &mut Context<'_>, objects: &ObjectStore<H>, amend_only: bool) -> Result<PartialCandidate<H>> {
-        let StagedPaths { checked, staged, undo, has_head } = self.stage(ctx, objects, amend_only)?;
+    fn prepare(self, ctx: &mut Context<'_>, objects: &ObjectStore<H>) -> Result<PartialCandidate<H>> {
+        let StagedPaths { checked, staged, undo, has_head } = self.stage(ctx, objects)?;
         let (tree, held, temporary) = if let Some(undo) = undo {
             let (tree, held, temp) = checked.partial(ctx, objects, undo, has_head)?;
             (tree, held, Some(temp))
@@ -402,6 +419,9 @@ fn record<H: HashKind>(
     }
     if merge.is_some() && (replay.is_some() || head.id.is_none()) {
         return Err(Error::unsupported("overlapping merge state"));
+    }
+    if opts.amend_only || (!opts.include && !opts.paths.is_empty()) {
+        check_partial(merge.is_some(), matches!(replay, Some(state::Replay::Pick(_))))?;
     }
     if merge.is_some() && opts.edit {
         return crate::sequence::continue_merge(ctx, &*refs, upkeep, opts.quiet);

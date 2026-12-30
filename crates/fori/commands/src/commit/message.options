@@ -1,10 +1,10 @@
--a --all|include tracked changes
--i --include|stage named paths before committing
--o --only|commit only named paths
+-a --all --no-all|include tracked changes
+-i --include --no-include|stage named paths before committing
+-o --only --no-only|commit only named paths
 -p --patch --interactive|select changes interactively
 -U --unified=<n> --inter-hunk-context=<n>|control patch context and hunk separation
---pathspec-from-file=<file>|read pathspecs from file or stdin
---pathspec-file-nul|read NUL-separated pathspecs
+--pathspec-from-file=<file> --no-pathspec-from-file|read pathspecs from file or stdin
+--pathspec-file-nul --no-pathspec-file-nul|read NUL-separated pathspecs
 -m --message <text>|append a message paragraph
 -F --file <file>|read the commit message
 -C --reuse-message <commit>|reuse message and authorship

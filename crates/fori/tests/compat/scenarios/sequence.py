@@ -606,6 +606,124 @@ def replay_gitlink(action, advice):
     return run
 
 
+def commit_scope(r):
+    import os
+    # Keep the original stat entries older than the index on both sides.
+    for name in ('one', 'two', 'three'):
+        os.utime(r.write(name, b'base\n'), (1000000000, 1000000000))
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    os.utime(r.write('one', b'index\n'), (1000000001, 1000000001))
+    r.setup('add', 'one')
+    r.write('one', b'work\n')
+    r.write('two', b'work\n')
+    r.write('.git/list', b'two\n')
+    r.write('.git/empty', b'')
+    r.write('.git/nul', b'two\0')
+
+
+def commit_source(mode):
+    def run(r):
+        commit_scope(r)
+        source = '--pathspec-from-file='
+        missing = source+':(optional).git/gone'
+        present = source+':(optional).git/list'
+        first = source+'.git/list'
+        clear = source
+        negate = '--no-pathspec-from-file'
+        nul = '--pathspec-file-nul'
+        # Distinguish committing the staged version, selecting worktree paths,
+        # and selecting nothing even though an unrelated change is staged.
+        args, one, two = {
+            'missing': ([missing], 'index', 'base'),
+            'clear': ([first, clear], 'index', 'base'),
+            'clear-missing': ([source+'.git/gone', clear], 'index', 'base'),
+            'empty': ([source+':(optional).git/empty'], 'index', 'base'),
+            'negated': ([negate], 'index', 'base'),
+            'present': ([present], 'base', 'work'),
+            'separate': (['--pathspec-from-file', ':(optional).git/list'], 'base', 'work'),
+            'retain': ([first, missing], 'base', 'work'),
+            'retain-negated': ([first, negate], 'base', 'work'),
+            'replace': ([source+'.git/gone', present], 'base', 'work'),
+            'nul': ([nul, source+':(optional).git/nul'], 'base', 'work'),
+            'cancel-nul': ([first, nul, '--no-pathspec-file-nul'], 'base', 'work'),
+            'explicit': ([missing, '--', 'one'], 'work', 'base'),
+            'include': (['-i', present], 'index', 'work'),
+            'cancel-include': (['-i', present, '--no-include'], 'base', 'work'),
+            'cancel-only': (['-o', missing, '--no-only'], 'index', 'base'),
+            'all': (['-a', missing], 'work', 'work'),
+            'cancel-all': (['-a', '--no-all', present], 'base', 'work'),
+            'amend': (['--amend', '-o', missing], 'base', 'base'),
+            'allow-empty': (['--allow-empty', '-o', missing], 'base', 'base'),
+            'stdin': ([source+'-', missing], 'base', 'work'),
+            'optional-stdin': ([source+':(optional)-'], 'index', 'base'),
+        }[mode]
+        before = r.setup('rev-parse', 'HEAD')
+        yield step('commit', '-m', 'selected', *args, data=b'two\n')
+        assert r.setup('rev-parse', 'HEAD') != before
+        assert r.setup('show', 'HEAD:one') == (one+'\n').encode()
+        assert r.setup('show', 'HEAD:two') == (two+'\n').encode()
+        assert r.setup('show', ':one') == (b'work\n' if one == 'work' else b'index\n')
+        assert r.setup('show', ':two') == (two+'\n').encode()
+        assert r.setup('show', 'HEAD:three') == b'base\n'
+        assert all((r.root/name).read_bytes() == b'work\n' for name in ('one', 'two'))
+    return run
+
+
+def commit_source_errors(r):
+    commit_scope(r)
+    source = '--pathspec-from-file='
+    missing = source+':(optional).git/gone'
+    present = source+':(optional).git/list'
+    r.write('.git/hooks/pre-commit', b'#!/bin/sh\ntouch ran\n').chmod(0o755)
+    before = r.state(raw=True)
+    for args in ([missing, '--include'], [missing, '--only'], [missing, '--pathspec-file-nul'],
+                 [present, '-a'], [present, '--patch'], [present, '--interactive'], [present, '--', 'one'],
+                 [present, '--no-pathspec-from-file', 'one'], [source+':(optional).git/empty', '-a'],
+                 ['--pathspec-file-nul=x'], ['--no-pathspec-file-nul=x'], ['--no-pathspec-from-file=x'],
+                 ['--pathspec-from-file']):
+        yield step('commit', '-m', 'reject', *args)
+        assert r.state(raw=True) == before
+
+
+def commit_source_preview(mode):
+    def run(r):
+        commit_scope(r)
+        before = r.setup('rev-parse', 'HEAD')
+        missing = '--pathspec-from-file=:(optional).git/gone'
+        args = {'only': ['--allow-empty', '-o', missing], 'staged': [missing],
+                'selected': ['--pathspec-from-file=:(optional).git/list'],
+                'cleared': ['--pathspec-from-file=.git/list', '--pathspec-from-file=']}[mode]
+        yield step('commit', '--short', *args)
+        assert r.setup('rev-parse', 'HEAD') == before
+        assert r.setup('show', ':one') == b'index\n' and r.setup('show', ':two') == b'base\n'
+        assert not (r.root/'.git/index.lock').exists()
+    return run
+
+
+def commit_partial_pending(op):
+    def run(r):
+        divergence(r, True)
+        assert r.call(r.git, (op, 'topic'))[0] == 1
+        r.write('file', b'resolved\n')
+        r.setup('add', 'file')
+        hook = r.write('.git/hooks/pre-commit', b'#!/bin/sh\ntouch ran\n')
+        hook.chmod(0o755)
+        before = r.state(raw=True)
+        empty = ['--only', '--allow-empty']
+        missing = '--pathspec-from-file=:(optional).git/gone'
+        for args in ([*empty, '-m', 'reject'], [*empty, missing, '-m', 'reject'],
+                     [*empty, '--no-edit'], [*empty, '--short'], [*empty, missing, '--dry-run'],
+                     ['--only', '-m', 'reject', 'file'], ['--short', 'file']):
+            yield step('commit', *args)
+            assert r.state(raw=True) == before
+        hook.unlink()
+        yield step('commit', '-m', 'resolved')
+        assert r.setup('show', 'HEAD:file') == b'resolved\n'
+        assert not (r.root/'.git/MERGE_MSG').exists()
+    return run
+
+
 def commit_pathspec_errors(r):
     divergence(r, False)
     r.write('list', b'file\n')
@@ -6126,6 +6244,13 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-gitlink-quiet-advice': replay_gitlink('rebase', False),
          'sequence.pick-gitlink': replay_gitlink('cherry-pick', True),
          'sequence.commit-pathspec-errors': commit_pathspec_errors,
+         **{'sequence.commit-source-'+k: commit_source(k) for k in ('missing', 'clear', 'clear-missing', 'empty',
+             'negated', 'present', 'separate', 'retain', 'retain-negated', 'replace', 'nul', 'cancel-nul', 'explicit',
+             'include', 'cancel-include', 'cancel-only', 'all', 'cancel-all', 'amend', 'allow-empty', 'stdin', 'optional-stdin')},
+         'sequence.commit-source-errors': commit_source_errors,
+         **{'sequence.commit-source-preview-'+k: commit_source_preview(k) for k in ('only', 'staged', 'selected', 'cleared')},
+         'sequence.commit-partial-merge': commit_partial_pending('merge'),
+         'sequence.commit-partial-pick': commit_partial_pending('cherry-pick'),
          'sequence.replay-missing-mode': replay_missing_mode,
          'sequence.promised-series-pick': promised_series('cherry-pick', 'clean'),
          'sequence.promised-series-revert': promised_series('revert', 'clean'),
