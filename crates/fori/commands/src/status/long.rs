@@ -353,7 +353,7 @@ pub(super) fn display<H: HashKind>(
                 .map_err(output_error)?;
         }
         let colour = opts.colours.slot("ignored", b"\x1b[31m");
-        opts.columns.list(out, opts, colour, scan.ignored.iter().copied())?;
+        opts.columns.list(out, opts, colour, scan.ignored.iter())?;
         out.write_all(b"\n").map_err(output_error)?;
     }
     if scan.elapsed > 2000 {

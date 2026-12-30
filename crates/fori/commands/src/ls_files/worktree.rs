@@ -85,7 +85,7 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
     let mut dirty = Vec::new();
     if opts.others {
         let listing = fori_work::Listing {
-            ignored: opts.ignored,
+            ignored: opts.ignored.then_some(fori_work::Ignored::Listed),
             directory: opts.directory,
             include_empty: !opts.no_empty_directory,
             paths: (!opts.paths.is_empty()).then_some(&output.paths),

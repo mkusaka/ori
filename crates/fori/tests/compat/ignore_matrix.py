@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Differential check-ignore, status and negative attribute pattern probes."""
 import argparse
+import os
 from pathlib import Path
 import tempfile
 
@@ -14,6 +15,46 @@ def compare(repo, tool, args, data=b'', diagnostic=False):
     delta = difference(*outputs)
     if delta:
         raise AssertionError((repo.cwd.relative_to(repo.root), args, data, delta))
+
+
+def ignored_cache(r, tool):
+    # UNTR includes the absolute worktree name. Compare the complete image in place.
+    r.write('a', b'tracked\n')
+    os.utime(r.root / 'a', (1600000000, 1600000000))
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'base')
+    r.write('.git/info/exclude', b'*.tmp\ncache/\n')
+    r.write('cache/file', b'ignored\n')
+    r.write('mixed/file.tmp', b'ignored\n')
+    visible = r.write('mixed/file', b'visible\n')
+    index = r.root / '.git/index'
+    cold = index.read_bytes()
+    r.setup('config', 'core.untrackedCache', 'true')
+    r.setup('status', '-uno')
+    empty = index.read_bytes()
+    r.setup('status', '--porcelain')
+    warm = index.read_bytes()
+    assert b'UNTR' not in cold and b'UNTR' in empty and len(warm) > len(empty)
+    visible.unlink()
+    r.write('new', b'new\n')
+    for directory in (r.root, visible.parent):
+        os.utime(directory, (1600000000, 1600000000))
+    for start, expected in ((cold, empty), (warm, warm)):
+        for mode in ('matching', 'traditional'):
+            args = ['status', '--porcelain=v2', '--ignored=' + mode]
+            outputs = []
+            for client in (r.git, tool):
+                index.write_bytes(start)
+                outputs.append(r.call(client, args))
+                assert index.read_bytes() == expected, (mode, len(start), len(expected), len(index.read_bytes()))
+            assert outputs[0] == outputs[1] and outputs[0][0] == 0, outputs
+            assert b'? new\n' in outputs[0][1] and b'? mixed/' not in outputs[0][1]
+    for client in (r.git, tool):
+        index.write_bytes(warm)
+        assert r.call(client, ['status', '--porcelain'])[0] == 0 and index.read_bytes() != warm
+        assert r.call(client, ['-c', 'core.untrackedCache=false', 'status', '--ignored'])[0] == 0
+        assert index.read_bytes() == cold
+    r.setup('fsck', '--strict')
 
 
 def matrix(r, tool):
@@ -112,4 +153,5 @@ if __name__ == '__main__':
     for kind in [opts.kind] if opts.kind else KINDS:
         with tempfile.TemporaryDirectory() as tmp:
             matrix(Repo(Path(tmp).resolve(), opts.upstream, kind), opts.fori)
+            ignored_cache(Repo(Path(tmp).resolve() / 'ignored-cache', opts.upstream, kind), opts.fori)
         print(kind, 'ignore and attribute probes equal', flush=True)

@@ -13,7 +13,7 @@ use crate::{
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
 use fori_diff::{Item, quote_path};
 use fori_index::Comparison;
-use fori_work::{Cleaner, Untracked, scan};
+use fori_work::{Cleaner, Ignored, Untracked, scan};
 use std::{ffi::OsString, io::Write, ops::Range, os::unix::ffi::OsStrExt};
 use submodules::Ignore;
 
@@ -23,7 +23,7 @@ struct Options {
     v2: bool,
     long: bool,
     hints: bool,
-    ignored: bool,
+    ignored: Option<Ignored>,
     ignore: Option<Ignore>,
     preview: bool,
     draft: bool,
@@ -153,7 +153,7 @@ fn report(
         v2: false,
         long: false,
         hints: true,
-        ignored: false,
+        ignored: None,
         ignore: None,
         colours: Default::default(),
         columns: Default::default(),
@@ -275,12 +275,12 @@ fn report(
         opts.untracked = untracked(value)?;
     }
     opts.ignored = match ignored {
-        None | Some(b"no") => false,
-        Some(b"traditional") => true,
+        None | Some(b"no") => None,
+        Some(b"traditional") => Some(Ignored::Traditional),
         Some(b"matching") if opts.untracked == Untracked::No => {
             return Err(Error::invalid("Unsupported combination of ignored and untracked-files arguments"));
         }
-        Some(b"matching") => return Err(Error::unsupported("matching ignored files")),
+        Some(b"matching") => Some(Ignored::Matching),
         Some(mode) => return Err(Error::invalid(format!("Invalid ignored mode '{}'", String::from_utf8_lossy(mode)))),
     };
     if let Some(value) = ignore {
@@ -438,15 +438,20 @@ fn collect<H: HashKind>(
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     let had_monitor = base.index.monitor().is_some();
     let mut temporary = false;
-    watch.reuse &= !opts.ignored && opts.paths.is_none();
+    watch.reuse &= opts.ignored.is_none() && opts.paths.is_none();
     let requested =
         if opts.paths.is_some() && opts.untracked == Untracked::Normal { Untracked::All } else { opts.untracked };
     let timed = opts.long && opts.untracked != Untracked::No && advice(&ctx.repo.config, "advice.statusuoption")?;
     let started = timed.then(std::time::Instant::now);
     let status_scan = |base: &Snapshot<H>| {
-        fori_work::CacheUpdate::scan(&ctx.repo, &base.index, requested, base.timestamp(), &|id, data| {
-            crate::merge::read_blob(&store, id, data)
-        })
+        fori_work::CacheUpdate::scan_status(
+            &ctx.repo,
+            &base.index,
+            requested,
+            base.timestamp(),
+            opts.ignored.is_some(),
+            &|id, data| crate::merge::read_blob(&store, id, data),
+        )
     };
     let monitored = watch.active;
     let mut elapsed = 0;
@@ -657,8 +662,6 @@ fn collect<H: HashKind>(
         observed.untracked = fresh.untracked;
         updates.cache = cache;
     }
-    let all;
-    let visible;
     let summaries = submodules::summaries(ctx, &base.index, opts, &records, &names)?;
     // Git wt-status.c:uf_was_slow permits a deterministic delay override.
     if timed && std::env::var_os("GIT_TEST_UF_DELAY_WARNING").is_some() {
@@ -688,7 +691,7 @@ fn collect<H: HashKind>(
     let mut listing = Listing {
         untracked: &observed.untracked,
         selected: None,
-        ignored: Vec::new(),
+        ignored: fori_work::Paths::default(),
         summaries,
         elapsed,
         monitored,
@@ -700,54 +703,24 @@ fn collect<H: HashKind>(
             if !spec.matches(path, None)? {
                 continue;
             }
-            let name = collapse(opts, &base, spec, path)?;
-            if selected.last() != Some(&name) {
+            if let Some(name) = collapse(opts, &base, spec, path)?
+                && selected.last() != Some(&name)
+            {
                 selected.push(name);
             }
         }
         listing.selected = Some(selected);
     }
-    if opts.ignored && opts.untracked != Untracked::No {
-        all = scan(&ctx.repo, &base.index, Untracked::Unfiltered)?;
-        let ordinary = if requested == Untracked::All {
-            &observed
-        } else {
-            visible = scan(&ctx.repo, &base.index, Untracked::All)?;
-            &visible
+    if opts.ignored.is_some() && opts.untracked != Untracked::No {
+        let options = fori_work::Listing {
+            paths: opts.paths.as_ref(),
+            ignored: opts.ignored,
+            directory: opts.ignored == Some(Ignored::Traditional) && opts.untracked == Untracked::Normal,
+            include_empty: false,
         };
-        // Collapse only subtrees with neither tracked nor visible entries.
-        let keep: Vec<_> = ordinary.untracked.iter().collect();
-        for mut path in all.untracked.iter() {
-            if keep.binary_search(&path).is_ok() {
-                continue;
-            }
-            if let Some(spec) = &opts.paths
-                && !spec.matches(path, None)?
-            {
-                continue;
-            }
-            if opts.untracked == Untracked::Normal {
-                for (i, &byte) in path.iter().enumerate() {
-                    if byte != b'/' {
-                        continue;
-                    }
-                    let Some(dir) = path.get(..=i) else { continue };
-                    let next = keep.partition_point(|&candidate| candidate < dir);
-                    if let Some(spec) = &opts.paths
-                        && !spec.matches(dir, None)?
-                    {
-                        continue;
-                    }
-                    if base.index.directory(dir).is_empty() && !keep.get(next).is_some_and(|p| p.starts_with(dir)) {
-                        path = dir;
-                        break;
-                    }
-                }
-            }
-            if listing.ignored.last() != Some(&path) {
-                listing.ignored.push(path);
-            }
-        }
+        listing.ignored =
+            fori_work::scan_listing(&ctx.repo, &base.index, fori_repo::Ignore::open(&ctx.repo)?, true, options)?
+                .untracked;
     }
     let mut header = Vec::new();
     if opts.long {
@@ -1119,7 +1092,7 @@ fn collapse<'a, H: HashKind>(
     base: &Snapshot<H>,
     spec: &fori_repo::Pathspec,
     path: &'a [u8],
-) -> Result<&'a [u8]> {
+) -> Result<Option<&'a [u8]>> {
     if opts.untracked == Untracked::Normal {
         for (i, &c) in path.iter().enumerate() {
             if c == b'/'
@@ -1127,11 +1100,19 @@ fn collapse<'a, H: HashKind>(
                 && base.index.directory(dir).is_empty()
                 && spec.matches(dir, None)?
             {
-                return Ok(dir);
+                // The index may still contain a file (or conflict) at this name.
+                let mut cursor = base.index.cursor();
+                let last = if base.index.conflicts().len() == 0 { 0 } else { 3 };
+                for stage in 0..=last {
+                    if cursor.get(&path[..i], stage)?.is_some() {
+                        return Ok(None);
+                    }
+                }
+                return Ok(Some(dir));
             }
         }
     }
-    Ok(path)
+    Ok(Some(path))
 }
 
 struct Listing<'a> {
@@ -1141,7 +1122,7 @@ struct Listing<'a> {
     summaries: Vec<u8>,
     patch: Vec<u8>,
     untracked: &'a fori_work::Paths,
-    ignored: Vec<&'a [u8]>,
+    ignored: fori_work::Paths,
 }
 
 impl Listing<'_> {
@@ -1262,7 +1243,7 @@ fn display<H: HashKind>(
     }
     let ignored = opts.colours.slot("ignored", b"\x1b[31m");
     for (name, colour, marker) in
-        scan.names().map(|p| (p, unknown, b"??")).chain(scan.ignored.iter().map(|&p| (p, ignored, b"!!")))
+        scan.names().map(|p| (p, unknown, b"??")).chain(scan.ignored.iter().map(|p| (p, ignored, b"!!")))
     {
         buf.clear();
         paint(

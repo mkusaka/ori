@@ -155,10 +155,18 @@ struct Group<'a, 'image> {
     slots: &'a mut [Option<FileStat>],
     start: usize,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ignored {
+    /// `ls-files --ignored` uses its own directory and empty-directory flags.
+    Listed,
+    Traditional,
+    Matching,
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Listing<'a> {
     pub paths: Option<&'a fori_repo::Pathspec>,
-    pub ignored: bool,
+    pub ignored: Option<Ignored>,
     pub directory: bool,
     pub include_empty: bool,
 }
@@ -324,10 +332,13 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 (fd.as_fd(), found)
             }
         };
+        let status_ignored = matches!(self.listing.ignored, Some(Ignored::Matching | Ignored::Traditional));
         if visit.is_none()
             && !collapse
             && has_rules
             && self.mode != Untracked::Unfiltered
+            // Rules below an excluded directory cannot re-include its descendants.
+            && !(status_ignored && len != 0 && self.ignore.check(&self.prefix, true).is_some_and(|m| m.ignored))
             && let Some(data) = read_rules(fd, &mut self.local_rules)?
         {
             self.ignore.push(&self.prefix, path(&self.prefix).join(".gitignore"), &data);
@@ -340,8 +351,9 @@ impl<H: HashKind> Walk<'_, '_, H> {
         self.children(fd, Group { dirs: &mut tracked.children, slots, start: tracked.start }, depth + 1, budget)?;
         // A collapsed directory was already checked before descent. Its own
         // rules cannot exclude it, only paths below it.
+        let show_ignored = self.listing.ignored.is_some();
         if mark < self.candidates.len()
-            && (self.listing.ignored
+            && (show_ignored
                 || collapse
                 || len == 0
                 || !self.ignore.check(&self.prefix[..len], true).is_some_and(|m| m.ignored))
@@ -353,25 +365,51 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 let (range, directory, indexed) = self.candidates[i].clone();
                 self.prefix.extend_from_slice(&self.pending[range]);
                 // list stops at the first visible leaf; replayed names still need checking.
-                let checked = collapse && !self.listing.ignored && !directory && !visit.as_ref().is_some_and(|v| v.hit);
+                let checked = collapse && !show_ignored && !directory && !visit.as_ref().is_some_and(|v| v.hit);
                 let ignored = !checked
-                    && if self.listing.ignored {
+                    && if show_ignored {
                         self.ignore.check(&self.prefix, directory)
                     } else {
                         self.ignore.direct(&self.prefix, directory)
                     }
                     .is_some_and(|m| m.ignored);
-                if self.listing.ignored && !directory && !ignored {
+                if status_ignored {
+                    if let Some(paths) = self.listing.paths {
+                        let selected = if directory {
+                            self.prefix.push(b'/');
+                            let possible = paths.may_match_directory(&self.prefix, ignored);
+                            self.prefix.pop();
+                            possible
+                        } else {
+                            paths.matches(&self.prefix, None)?
+                        };
+                        if !selected {
+                            self.prefix.truncate(base);
+                            continue;
+                        }
+                    }
+                    // An explicitly ignored directory is a match even when empty.
+                    // Tracked descendants were visited separately by children().
+                    if directory && ignored && self.listing.ignored == Some(Ignored::Matching) {
+                        if !indexed {
+                            self.paths.push(&self.prefix, true);
+                        }
+                        self.prefix.truncate(base);
+                        continue;
+                    }
+                }
+                if show_ignored && !directory && !ignored {
                     self.visible = true;
                 }
-                if ignored == self.listing.ignored || directory && self.listing.ignored {
+                if ignored == show_ignored || directory && show_ignored {
                     let visible = if directory {
                         if let Some(dir) = child(fd, &self.prefix[base..])? {
                             self.untracked_dir(dir, depth + 1, indexed, ignored)?
                         } else {
                             false
                         }
-                    } else if self.listing.directory
+                    } else if !status_ignored
+                        && self.listing.directory
                         && !self.listing.include_empty
                         && let Some(paths) = self.listing.paths
                         && !paths.needs_attributes()
@@ -508,13 +546,16 @@ impl<H: HashKind> Walk<'_, '_, H> {
     }
     fn untracked_dir(&mut self, fd: OwnedFd, depth: usize, indexed: bool, ignored: bool) -> Result<bool> {
         let nested = nested_repo(&fd, &self.layout.git_dir)?;
-        if nested && (indexed || ignored != self.listing.ignored) {
+        let show_ignored = self.listing.ignored.is_some();
+        if nested && (indexed || ignored != show_ignored) {
             self.visible |= !ignored;
             return Ok(false);
         }
         let before = self.paths.len();
+        let traditional = self.listing.ignored == Some(Ignored::Traditional);
         let directory = self.listing.directory
             && match self.listing.paths {
+                _ if traditional && ignored => true,
                 Some(paths) => {
                     // ls-files --directory matches the emitted name, including the slash.
                     self.prefix.push(b'/');
@@ -522,27 +563,30 @@ impl<H: HashKind> Walk<'_, '_, H> {
                     self.prefix.pop();
                     selected?
                 }
-                None => self.prefix.starts_with(&self.layout.prefix),
+                None => traditional || self.prefix.starts_with(&self.layout.prefix),
             };
-        let show = directory && self.listing.include_empty && ignored == self.listing.ignored;
+        let show = directory && self.listing.include_empty && ignored == show_ignored;
         let previous = std::mem::take(&mut self.visible);
         if !nested && !show {
             self.visit(fd, &mut Directory::default(), &mut [], depth, 1)?
         }
         let listed = before != self.paths.len();
-        let only_ignored = self.listing.ignored && !ignored && !self.visible && listed;
+        let only_ignored = show_ignored && !ignored && !self.visible && listed;
         self.visible |= previous || !listed && !ignored && self.listing.include_empty;
         // With empty directories enabled Git emits an all-ignored parent
         // alongside its matching leaves, not in place of them.
         if directory && only_ignored && self.listing.include_empty {
-            self.paths.push(&self.prefix, true);
+            if !indexed {
+                self.paths.push(&self.prefix, true);
+            }
             return Ok(true);
         }
-        if nested
-            || show
-            || listed && (self.collapse() || directory && (ignored == self.listing.ignored || only_ignored))
-        {
+        if nested || show || listed && (self.collapse() || directory && (ignored == show_ignored || only_ignored)) {
             self.paths.truncate(before);
+            // A collapsed directory cannot be an "other" if its name is indexed.
+            if indexed {
+                return Ok(false);
+            }
             self.paths.push(&self.prefix, true);
             return Ok(true);
         }
