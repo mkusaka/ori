@@ -15,6 +15,41 @@ use std::{
 
 type Occupant = (PathBuf, bool);
 
+// A force update follows symbolic refs. Neither an equal terminal ID nor an
+// unchanged first hop proves that we are still updating the same branch.
+#[derive(PartialEq)]
+pub(super) struct Reset<H: HashKind> {
+    chain: Vec<Vec<u8>>,
+    tip: Option<fori_core::Id<H>>,
+}
+
+impl<H: HashKind> Reset<H> {
+    pub(super) fn read(
+        ctx: &Context<'_>,
+        store: &dyn RefStore<H>,
+        name: RefName<'_>,
+        first: Target<H>,
+    ) -> Result<Self> {
+        let mut chain = vec![name.as_bytes().to_vec()];
+        let resolved = fori_refs::Resolved::follow(name, Some(first), |next| {
+            chain.push(next.as_bytes().to_vec());
+            store.read(next)
+        })?;
+        let occupied = Protected::read(ctx, store, None)?;
+        for slot in &chain {
+            if let Some((path, _)) = occupied.get(slot)? {
+                let short = slot.strip_prefix(b"refs/heads/").unwrap_or(slot);
+                return Err(Error::invalid(format!(
+                    "cannot force update the branch '{}' used by worktree at '{}'",
+                    String::from_utf8_lossy(short),
+                    path.display()
+                )));
+            }
+        }
+        Ok(Self { chain, tip: resolved.id })
+    }
+}
+
 // One check phase only. Never reuse a discovery snapshot after taking the branch locks.
 pub(super) struct Protected {
     root: Option<PathBuf>,

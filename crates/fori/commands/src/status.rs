@@ -1352,19 +1352,9 @@ fn tracking_info<'a, H: HashKind>(
     refs: &dyn fori_refs::RefStore<H>,
     target: &'a [u8],
 ) -> Result<(&'a [u8], Option<Id<H>>)> {
-    use crate::for_each_ref::tracking::target_id;
+    use crate::for_each_ref::tracking::{short_name, target_id};
     let id = target_id(refs, target)?;
-    // Non-strict shortening: only higher-priority spellings can shadow this one.
-    'rules: for (i, &(prefix, suffix)) in revision::REF_RULES.iter().enumerate().rev() {
-        let Some(short) = target.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) else { continue };
-        for &(before, after) in &revision::REF_RULES[..i] {
-            if target_id(refs, &[before, short, after].concat())?.is_some() {
-                continue 'rules;
-            }
-        }
-        return Ok((short, id));
-    }
-    Ok((target, id))
+    Ok((short_name(refs, target)?, id))
 }
 
 fn branch<H: HashKind>(

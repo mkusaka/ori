@@ -909,6 +909,77 @@ def occupied_aliases(base, trace, table):
     r.git('fsck --full --strict')
 
 
+def overwrite_races(base, trace, table, algorithm):
+    for case, command, peer in (
+        ('checkout', 'branch -f topic HEAD~', 'checkout -q topic'),
+        ('advance', 'branch -f topic HEAD~', 'update-ref -m advance refs/heads/topic HEAD'),
+        ('removed', 'branch -f topic HEAD~', 'branch -D topic'),
+        ('redirect', 'branch -f topic HEAD~', 'symbolic-ref refs/heads/topic refs/heads/main'),
+        ('chain', 'branch -f topic HEAD~', 'symbolic-ref refs/heads/mid refs/heads/other'),
+        ('holder', 'branch -f topic HEAD~', 'checkout -q dest'),
+        ('dangling', 'branch topic HEAD~', 'symbolic-ref refs/heads/topic refs/heads/absent'),
+        ('mark-reset', 'branch -f main@{u} HEAD~', 'tag topic'),
+        ('mark-delete', 'branch -D main@{u}', 'tag topic'),
+        ('tag-reset', 'tag -f topic HEAD~', 'symbolic-ref refs/tags/topic refs/heads/main'),
+        ('tag-drop', 'tag -d topic twin', 'update-ref -m moved refs/tags/topic HEAD~'),
+        ('tag-alias', 'tag -d topic twin', 'symbolic-ref refs/tags/topic refs/heads/main'),
+        ('child-checkout', 'branch --recurse-submodules -f topic HEAD', '-C sub checkout -q topic'),
+        ('child-alias', 'branch --recurse-submodules -f topic HEAD',
+         '-C sub symbolic-ref refs/heads/topic refs/heads/other'),
+    ):
+        r = Repo(base / case, FORI, trace, table, algorithm=algorithm)
+        child = case.startswith('child-')
+        tag = case.startswith('tag-')
+        if child:
+            r.git('-c protocol.file.allow=always submodule add -q ./ sub')
+            r.git('commit -qm register')
+            r.git('config submodule.propagateBranches true')
+            r.git('-C sub branch topic HEAD~')
+            r.git('-C sub branch other HEAD~')
+            r.git('branch topic HEAD~')
+        elif tag:
+            for name in ('topic', 'twin'):
+                r.git('tag --create-reflog ' + name)
+        elif case in ('chain', 'holder'):
+            r.git('branch other')
+            r.git('branch dest')
+            r.git('symbolic-ref refs/heads/mid refs/heads/dest')
+            r.git('symbolic-ref refs/heads/topic refs/heads/mid')
+        elif case != 'dangling':
+            r.git('branch topic HEAD~' if case == 'advance' else 'branch topic')
+            if case.startswith('mark-'):
+                r.git('config branch.main.remote .')
+                r.git('config branch.main.merge refs/heads/topic')
+        slot = 'refs/tags/topic' if tag else 'refs/heads/topic'
+        gate = 'create ' + ('tables.list.lock' if table else slot + '.lock')
+
+        def state():
+            if case == 'dangling':
+                # The peer deliberately leaves a missing referent. Compare its exact diagnostic too.
+                report = r.run('fsck --full --strict')
+                check(report.returncode == 2 and b'refs/heads/topic' in report.stderr, report.stderr)
+                return (r.git('symbolic-ref --no-recurse ' + slot), r.git('show-ref'),
+                        r.git('reflog show --all --format=%gD:%H:%gs'), report.stdout, report.stderr)
+            result = [r.snapshot(), (r.dot / 'config').read_bytes()]
+            if child:
+                result.append(r.snapshot(r.root / 'sub'))
+            result.append({p.relative_to(r.dot): p.read_bytes()
+                           for directory in ('logs', 'refs', 'reftable', 'modules/sub/logs', 'modules/sub/refs')
+                           for p in (r.dot / directory).rglob('*') if p.is_file() and not p.name.endswith('.lock')})
+            return result
+
+        saved = []
+        r.overlap(command, gate, peer, pause_candidate=True, success=(False, True),
+                  receipt=lambda: saved.append(state()), expected_stdout=b'')
+        after = state()
+        check(not r.errors and saved == [after], (case, r.errors))
+        if case == 'dangling':
+            check(after[0] == b'refs/heads/absent', case)
+            r.git('update-ref refs/heads/absent HEAD')
+            r.git('fsck --full --strict')
+        check(not list(r.dot.rglob('*.lock')), case)
+
+
 def branch_races(base, trace, table, algorithm):
     gate = 'create ' + ('tables.list.lock' if table else 'refs/heads/topic.lock')
     for name, command, peer in (
@@ -1087,4 +1158,5 @@ if __name__ == '__main__':
             pop_close(root / f'pop-{algo}', injection, algo)
             for tables in (False, True):
                 branch_races(root / f'{algo}-{tables}', trace, tables, algo)
+                overwrite_races(root / f'overwrite-{algo}-{tables}', trace, tables, algo)
         print('Stopped branch changes passed in all four formats')
