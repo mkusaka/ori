@@ -6,6 +6,8 @@ import tempfile
 
 LOCK = '.git/modules/sub/refs/remotes/origin/HEAD.lock'
 TARGET = b'refs/remotes/origin/main'
+# Git's child gitdir ends in '/.'. The kernel descriptor path does not.
+CHILD_LOCK = '.git/modules/sub/./refs/remotes/origin/HEAD.lock'
 
 
 def selected(writer, op, path):
@@ -69,16 +71,20 @@ def run(args, data, root, env, hit, *, live):
 
 def evidence(streams, lock, hit, *, live=False, report=False):
     opened = re.compile(r'open(?:at2?)?\(.*?\b(O_\w+(?:\|O_\w+)*)[,}].*\)\s+= (\d+)<' + re.escape(lock) + '>')
-    cwd = r'(?:AT_FDCWD(?:<[^>]+>)?, )?'
-    unlinked = re.compile(r'unlink(?:at)?\(' + cwd + '"' + re.escape(lock) + r'"(?:, 0)?\)\s+= 0$')
+    # Never normalize arbitrary paths or infer unlink from a successful close.
+    dotted = lock.removesuffix(LOCK) + CHILD_LOCK
+    at = r'AT_FDCWD(?:<[^>]+>)?, '
+    source = re.compile(r'(?:open\(|openat2?\(' + at + r')"([^"]+)", ')
+    unlinked = re.compile(r'(?:unlink\("([^"]+)"|unlinkat\(' + at + r'"([^"]+)", 0)\)\s+= (.*)$')
     parent, name = lock.rsplit('/', 1)
     relative = re.compile(r'unlinkat\(\d+<' + re.escape(parent) + '>, "' + re.escape(name) + r'", 0\)\s+= 0$')
-    marker = re.compile(r'mkdir(?:at)?\(' + cwd + '"' + re.escape(hit) + r'", 0700\)\s+= 0$')
+    marker = re.compile(r'(?:mkdir\(|mkdirat\(' + at + r')"' + re.escape(hit) + r'", 0700\)\s+= 0$')
     target = re.compile(r'(\d+)<' + re.escape(lock) + r'(?: \(deleted\))?>')
     # strace 6.8 prints the deletion flag after the closing angle bracket.
     suffix = '>' if live else r'(?: \(deleted\)>|>\(deleted\))'
     closed = re.compile(r'close\(\d+<' + re.escape(lock) + suffix + r'\)\s+= 0')
     owner = fd = flags = None
+    spelling = lock
     order = []
     writes = total = 0
     for tid, lines in streams.items():
@@ -87,9 +93,20 @@ def evidence(streams, lock, hit, *, live=False, report=False):
                 if owner is not None:
                     raise RuntimeError('reopened child lock')
                 flags, fd = match.groups()
+                if live:
+                    raw = source.match(line)
+                    if not raw or raw[1] not in (lock, dotted):
+                        raise RuntimeError(('unexpected child lock open path', line))
+                    spelling = raw[1]
                 owner = tid
                 order.append('open')
-            elif unlinked.fullmatch(line) or relative.fullmatch(line):
+            elif (remove := unlinked.fullmatch(line)) and (remove[1] or remove[2]) in (lock, dotted):
+                if (remove[1] or remove[2]) != spelling or remove[3] != '0':
+                    raise RuntimeError(('unexpected child lock unlink', line))
+                order.append('unlink')
+            elif relative.fullmatch(line):
+                if live:
+                    raise RuntimeError(('unexpected relative child lock unlink', line))
                 order.append('unlink')
             elif marker.fullmatch(line):
                 order.append('hit')
@@ -119,6 +136,8 @@ def evidence(streams, lock, hit, *, live=False, report=False):
             if tid != owner:
                 raise RuntimeError('child lock events crossed trace streams')
     if report:
+        if live:
+            print('module-fetch kernel open spelling', 'child-dot' if spelling == dotted else 'canonical', flush=True)
         print('module-fetch kernel guard', 'tid', owner, 'fd', fd, 'flags', flags,
               'writes', writes, 'bytes', total, 'order', order, flush=True)
     # Git's delete_tempfile closes first; native Drop unlinks before closing the empty guard.
@@ -138,7 +157,26 @@ def controls():
     end = f'close(7<{lock} (deleted)>) = 0'
     live = f'close(7<{lock}>) = 0'
     evidence({1: [start, mark, live, remove]}, lock, 'hit', live=True)
-    for bad in ([start, mark, live], [start, mark, end, remove], [start, remove, mark, live],
+    dotted = 'repo/' + CHILD_LOCK
+    child = start.replace(lock, dotted, 1)
+    discard = f'unlink("{dotted}") = 0'
+    evidence({1: [child, mark, live, discard]}, lock, 'hit', live=True)
+    evidence({1: [child.replace('openat(AT_FDCWD, ', 'open('), mark, live,
+                  f'unlinkat(AT_FDCWD<repo>, "{dotted}", 0) = 0']}, lock, 'hit', live=True)
+    try:
+        evidence({1: [child, mark, live], 2: [discard]}, lock, 'hit', live=True)
+    except RuntimeError:
+        print('PASS child lock spelling controls: matching dotted paths, foreign unlink rejected')
+    else:
+        raise RuntimeError('accepted foreign child unlink')
+    for bad in ([child, mark, live, remove], [start, mark, live, discard], [child, mark, live, discard, discard],
+                [child, mark, live, discard.replace(' = 0', ' = -1 EIO')], [child, discard, mark, live],
+                [child, mark, live, discard.replace(' = 0', ' = -1 EIO'), discard],
+                [child, mark, live, f'unlinkat(9<{lock.rsplit("/", 1)[0]}>, "HEAD.lock", 0) = 0'],
+                [child, mark, live.replace('7<', '8<'), discard], [child, mark, live, child, discard],
+                [child.replace('/./', '/../sub/'), mark, live, discard.replace('/./', '/../sub/')],
+                [child.replace('repo/', 'other/', 1), mark, live, discard],
+                [start, mark, live], [start, mark, end, remove], [start, remove, mark, live],
                 [start, f'write(7<{lock}>, "x", 1) = 1', mark, live, remove], [start, live, mark, remove]):
         try:
             evidence({1: bad}, lock, 'hit', live=True)
