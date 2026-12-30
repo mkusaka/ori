@@ -6,6 +6,7 @@ pub(super) struct Layer<H: HashKind> {
     pub sum: Id<H>,
     pub bytes: Vec<u8>,
     pub bitmap: Option<Vec<u8>>,
+    pub order: Vec<usize>,
 }
 
 pub(super) fn prepare<H: HashKind>(
@@ -61,14 +62,14 @@ pub(super) fn prepare<H: HashKind>(
         .get(bytes.len().saturating_sub(H::LEN)..)
         .and_then(Id::<H>::from_bytes)
         .ok_or_else(|| Error::invalid("missing layer checksum"))?;
-    let bitmap = match sidecar {
+    let (bitmap, order) = match sidecar {
         Some(([], rows)) => {
             let maps = Bitmaps::for_midx(ctx, store, &ids, packs, options.snapshot)?
                 .ok_or_else(|| Error::invalid("could not write multi-pack bitmap"))?;
-            Some(maps.encode(sum, rows.into_iter())?)
+            (Some(maps.encode(sum, rows.iter().copied())?), rows)
         }
-        Some((order, rows)) => Some(Bitmaps::layer(ctx, store, sum, order, &ids, &rows, options.snapshot)?),
-        None => None,
+        Some((order, rows)) => (Some(Bitmaps::layer(ctx, store, sum, order, &ids, &rows, options.snapshot)?), rows),
+        None => (None, Vec::new()),
     };
-    Ok(Some(Layer { sum, bytes, bitmap }))
+    Ok(Some(Layer { sum, bytes, bitmap, order }))
 }

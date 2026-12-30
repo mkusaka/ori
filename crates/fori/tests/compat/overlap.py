@@ -957,6 +957,87 @@ def tip_compact(r):
     r.git('rev-list --test-bitmap HEAD')
 
 
+@case('layer-append-written-reverse')
+@case('layer-append-reverse')
+@case('layer-append-source')
+@case('layer-append-index')
+@case('layer-append-bitmap')
+@case('layer-detached-index')
+@case('layer-detached-pack')
+@case('layer-split-reverse')
+@case('layer-split-base')
+@case('layer-split-tip')
+def layer_publication(r):
+    split = r.name.startswith('layer-split-')
+    detached = r.name.startswith('layer-detached-')
+    r.git('repack -adn')
+    write = 'multi-pack-index write --bitmap'
+    r.git(write if split else write + ' --incremental')
+    flat = r.packs / 'multi-pack-index'
+    directory = r.packs / 'multi-pack-index.d'
+    chain = directory / 'multi-pack-index-chain'
+    entry = flat if split else chain
+    before = (entry.stat().st_ino, entry.read_bytes())
+    original = set(directory.glob('*.midx'))
+    first, = r.packs.glob('*.idx')
+    r.commit('third')
+    r.git('repack -dn')
+    cmd = write + ' --incremental' + (' --no-write-chain-file' if detached else '')
+    if r.name == 'layer-append-written-reverse':
+        r.env['GIT_TEST_MIDX_WRITE_REV'] = '1'
+    control = r.exe == GIT
+    receipts = {}
+
+    def peer():
+        if control:
+            r.git('multi-pack-index verify')
+            return
+        if r.name == 'layer-split-reverse':
+            base = before[1][-len(r.a)//2:].hex()
+            path = directory / f'multi-pack-index-{base}.rev'
+            check(not path.exists(), 'unexpected base reverse index')
+        elif split:
+            lower, upper = chain.read_text().splitlines()
+            name = lower if r.name.endswith('-base') else upper
+            path = directory / f'multi-pack-index-{name}.midx'
+        elif r.name.endswith('-pack'):
+            path = first
+        elif r.name.endswith('-source'):
+            path, = original
+        else:
+            path, = set(directory.glob('*.midx')) - original
+            if r.name.endswith('-bitmap'):
+                path = path.with_suffix('.bitmap')
+            elif r.name.endswith('-reverse'):
+                path = path.with_suffix('.rev')
+                check(path.exists() == (r.name == 'layer-append-written-reverse'), 'wrong reverse index state')
+        tmp = r.base / 'replacement'
+        # Leave valid bytes at every advertised path. Unadvertised output can
+        # instead be occupied by a conflicting writer before the chain commit.
+        conflict = r.name == 'layer-split-reverse' or (not split and path.parent == directory and path not in original)
+        tmp.write_bytes(b'peer' if conflict else path.read_bytes())
+        tmp.replace(path)
+        receipts[path] = (path.stat().st_ino, path.read_bytes())
+
+    if split and (control or r.name != 'layer-split-reverse'):
+        point = 'after-rename multi-pack-index-chain'
+    elif control:
+        point = 'rename bitmap' if detached else 'rename multi-pack-index-chain'
+    else:
+        point = 'after-link bitmap'
+    status, _ = r.overlap(cmd, point, 'branch peer', pause_candidate=True, receipt=peer, success=(control, True))
+    if not control:
+        check(status == 128, ('accepted changed MIDX inputs or outputs', status, entry.exists(),
+                              chain.read_bytes() if chain.exists() else None))
+        check((entry.stat().st_ino, entry.read_bytes()) == before, 'lost original index')
+        if r.name == 'layer-split-reverse':
+            check(not chain.exists(), 'advertised conflicting base reverse index')
+        check(receipts and all((p.stat().st_ino, p.read_bytes()) == state for p, state in receipts.items()),
+              'lost competing layer')
+    r.git('multi-pack-index verify')
+    r.git('rev-list --test-bitmap HEAD~1')
+
+
 @case('flat-compact-collision')
 @case('flat-compact-installed')
 @case('flat-compact-edited')

@@ -1,7 +1,7 @@
 //! Collapse a contiguous range without changing the pack selected for any row.
 use super::{
     Bitmaps, Context, Error, ExitStatus, FileMode, HashKind, HashMap, HashSet, Lock, ObjectStore, PackIndex, Path,
-    Result, Stamp, Write, fs, index_inputs, install_layer,
+    Result, Stamp, Write, capture_layer, check_files, fs, index_inputs, publish_layer,
 };
 use fori_core::Id;
 use std::path::PathBuf;
@@ -75,17 +75,10 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
     }
     let mut pinned = Vec::new();
     for sum in &names {
-        for ext in ["midx", "bitmap", "rev"] {
-            let path = layers.join(format!("multi-pack-index-{sum}.{ext}"));
-            let stamp = Stamp::get(&path)?;
-            if ext == "midx" && stamp.is_none() {
-                return Err(changed());
-            }
-            pinned.push((path, stamp));
-        }
+        capture_layer(&layers, *sum, &mut pinned)?;
     }
     let mut packs = index_inputs::<H>(&dir)?;
-    let Some(super::chain::Layer { sum, bytes, bitmap }) =
+    let Some(super::chain::Layer { sum, bytes, bitmap, order }) =
         prepare(ctx, &store, root, &names, &mut packs, from..=to, &range)?
     else {
         eprintln!("error: could not write multi-pack bitmap");
@@ -102,34 +95,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
     let _flat = Lock::take(&flat, FileMode::Normal)?.close()?;
     check(&pinned, None)?;
     let old_count = pinned.len();
-    let target = if range.incremental { &layers } else { &dir }.join(format!("multi-pack-index-{sum}.midx"));
-    let mut missing = Vec::new();
-    let layer = range.incremental.then_some(("midx", Some(bytes.as_slice())));
-    for (ext, content) in layer.into_iter().chain([("rev", None), ("bitmap", bitmap.as_deref())]) {
-        let path = target.with_extension(ext);
-        let stamp = Stamp::get(&path)?;
-        if stamp.is_none()
-            && let Some(content) = content
-        {
-            missing.push((path, content));
-            continue;
-        } else if stamp.is_some() {
-            let data = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
-            if content != Some(data.as_slice()) {
-                return Err(Error::invalid("conflicting compacted MIDX layer"));
-            }
-        }
-        pinned.push((path, stamp));
-    }
-    check(&pinned, None)?;
-    for (path, content) in missing {
-        install_layer(&path, content, sync)?;
-        let stamp = Stamp::get(&path)?.ok_or_else(changed)?;
-        if fs::read(&path).map_err(|e| Error::io("read", &path, e))? != content {
-            return Err(changed());
-        }
-        pinned.push((path, Some(stamp)));
-    }
+    let target = if range.incremental { &layers } else { &dir };
+    let index = range.incremental.then_some(bytes.as_slice());
+    let reverse = super::layer_reverse(target, sum, order)?;
+    let output =
+        publish_layer(target, sum, index, bitmap.as_deref(), reverse.as_deref(), sync, || check(&pinned, None))?;
+    pinned.extend(output);
     if !range.incremental {
         // Publish without clobbering a competing flat index. Keep both locks
         // through removal of the captured chain and only its named files.
@@ -151,7 +122,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
         let mut output = pinned.split_off(old_count);
         output.push((flat, Some(installed)));
         let old = pinned.into_iter().filter_map(|(path, stamp)| stamp.map(|s| (path, s)));
-        super::retire_index(std::iter::once((chain, prior)).chain(old), || check_files(&output))?;
+        super::retire_index(std::iter::once((chain, prior)).chain(old), |_| check_files(&output))?;
     } else if range.detached {
         let _guard = lock.close()?;
         check(&pinned, None)?;
@@ -168,15 +139,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
         lock.commit()?;
     }
     Ok(ExitStatus::Success)
-}
-
-fn check_files(files: &[(PathBuf, Option<Stamp>)]) -> Result<()> {
-    for (path, stamp) in files {
-        if Stamp::get(path)? != *stamp {
-            return Err(changed());
-        }
-    }
-    Ok(())
 }
 
 fn prepare<H: HashKind>(
@@ -276,10 +238,10 @@ fn prepare<H: HashKind>(
         } else {
             // A flat range cannot borrow closure or cache entries from omitted layers.
             let Some(maps) = Bitmaps::for_midx(ctx, store, &ids, &[], None)? else { return Ok(None) };
-            Some(maps.encode(sum, inverse.into_iter())?)
+            Some(maps.encode(sum, inverse.iter().copied())?)
         }
     } else {
         None
     };
-    Ok(Some(super::chain::Layer { sum, bytes, bitmap }))
+    Ok(Some(super::chain::Layer { sum, bytes, bitmap, order: inverse }))
 }
