@@ -89,22 +89,33 @@ def walk_summary(row, detail, timed):
             if not probe.get(key) or probe[key] != row.get(key):
                 raise ValueError(f'walk probe changed {key}')
     durations = [us for name, us in timed['fetch_phases_us'] if name == 'walk_objects']
-    fields = (*bench.WALK_FIELDS, *bench.TREE_FIELDS)
-    if len(durations) != 1 or any(len(timed.get(k, [])) != 1 for k in fields):
+    if len(durations) != 1 or any(len(timed.get(k, [])) != 1 for k in bench.WORK_FIELDS):
         raise ValueError('expected one timed walk')
     sizes = detail.get('buffered_tree_bytes', [])
-    work = {key: timed[key][0] for key in fields}
+    work = {key: timed[key][0] for key in bench.WORK_FIELDS}
     work.update(walk_us=durations[0], buffered=len(sizes), buffered_bytes=sum(sizes),
                 below_260=sum(n < 260 for n in sizes))
-    check_walk(work, row['closure_objects'])
+    check_walk(work, row['closure_objects'], row['boundary_blob_edges'])
     return work
 
 
-def check_walk(work, visits):
+def check_walk(work, visits, blob_edges=()):
     fields = {*bench.WALK_FIELDS, 'walk_us', 'buffered', 'buffered_bytes', 'below_260'}
-    if (not isinstance(work, dict) or set(work) not in (fields, fields.union(bench.TREE_FIELDS)) or len(visits) != 1
+    nested = fields.union(bench.TREE_FIELDS)
+    if (not isinstance(work, dict) or set(work) not in (fields, nested, nested.union(bench.WITNESS_FIELDS))
+            or len(visits) != 1
             or any(type(n) is not int or n < 0 for n in work.values())):
         raise ValueError('invalid walk work')
+    if 'walk_seed_trees' in work:
+        seeds, edges, inherited = (work[k] for k in bench.WITNESS_FIELDS)
+        # An inherited visit needs a previously verified seed and a tree
+        # edge. Repeated children and stops need not cause another visit.
+        # Every outgoing tree or blob entry contains at least a SHA-1 ID.
+        if (not isinstance(blob_edges, (list, tuple)) or len(blob_edges) > 1
+                or any(type(n) is not int or n <= 0 for n in blob_edges)
+                or inherited > edges or (edges or blob_edges) and (not seeds or inherited >= work['walk_trees'])
+                or (edges + sum(blob_edges)) * 20 > work['walk_tree_bytes']):
+            raise ValueError('inconsistent tree witness work')
     # These three timers are nested in body, not additional walk phases.
     if 'tree_count' in work:
         measured = sum(work[k] for k in bench.TREE_FIELDS if k.endswith('_ns'))

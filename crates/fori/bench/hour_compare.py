@@ -342,9 +342,10 @@ def transfer(root):
                 if 'walk_work' in row:
                     if 'pack_overlap' not in row:
                         raise ValueError('missing pack probe for walk work')
-                    transfer_profile.check_walk(row['walk_work'], row.get('closure_objects', []))
+                    transfer_profile.check_walk(row['walk_work'], row.get('closure_objects', []),
+                                                row.get('boundary_blob_edges', []))
                 overlaps.add(('pack_overlap' in row, 'walk_work' in row, 'sources' in row.get('pack_overlap', {}),
-                              'tree_count' in row.get('walk_work', {})))
+                              'tree_count' in row.get('walk_work', {}), 'walk_seed_trees' in row.get('walk_work', {})))
             elif 'pack_overlap' in row or 'walk_work' in row:
                 raise ValueError('unexpected pack overlap probe')
             if row['op'].startswith('fetch-'):
@@ -493,6 +494,9 @@ def compare_transfer(before, after, *, counts_only=False):
                 w = row['walk_work']
                 print(f"{side} {name} verified trees/B {w['walk_trees']}/{w['walk_tree_bytes']}, "
                       f"buffered whole/B {w['buffered']}/{w['buffered_bytes']}, under 260 B {w['below_260']}")
+                if 'walk_seed_trees' in w:
+                    print(f"  witness seeds/child edges/inherited trees {w['walk_seed_trees']}/"
+                          f"{w['walk_negative_edges']}/{w['walk_inherited_trees']}")
                 if 'tree_count' in w:
                     print(f"  buffered tree compressed B {w['tree_compressed']}")
                 if not counts_only:

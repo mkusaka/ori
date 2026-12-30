@@ -98,8 +98,10 @@ def boundary(root, cli):
             trace = client / 'events'
             dest = 'refs/remotes/test/main'
             depth = ['--depth=1'] if case == 'depth' else []
+            env = dict(os.environ, GIT_TRACE2_EVENT=str(trace))
+            env.pop('FORI_TRACE_FETCH_WORK', None)
             result = subprocess.run([tool, 'fetch', '--no-tags', upload, *depth, '../server', 'main:' + dest],
-                                    cwd=client, capture_output=True, env=dict(os.environ, GIT_TRACE2_EVENT=str(trace)))
+                                    cwd=client, capture_output=True, env=env)
             assert result.returncode == int(missing is not None), (case, name, result)
             actual = git(client, 'for-each-ref', '--format=%(objectname)', dest).strip()
             receipt = (client / '.git/FETCH_HEAD').read_bytes()
@@ -112,6 +114,8 @@ def boundary(root, cli):
                 git(client, 'fsck', '--strict', '--no-dangling')
                 if name == 'candidate' and not os.path.samefile(reference, cli):
                     events = [e for e in map(json.loads, trace.read_bytes().splitlines()) if e.get('category') == 'fetch']
+                    assert not any(e.get('key') in ('walk_seed_trees', 'walk_negative_edges', 'walk_inherited_trees')
+                                   for e in events), 'unexpected detailed walk probe'
                     counts = {e['key']: int(e['value']) for e in events if e.get('key') in
                               ('closure_objects', 'boundary_blob_edges', 'boundary_headers',
                                'boundary_scan_reads', 'boundary_scan_bytes')}
@@ -148,22 +152,33 @@ def packed_boundary(root, cli):
     body = entry(b'100644', b'leaf', leaf)
     wrong = obj('tree', body)
     sub = obj('tree', entry(b'100644', b'file', wrong))
-    directory = entry(b'40000', b'd', sub)
-    old_root = obj('tree', directory)
-    old = commit(old_root)
     change = obj('blob', b'change')
-    new_root = obj('tree', entry(b'100644', b'a', change) + directory)
-    tip = commit(new_root, b'parent ' + old + b'\n')
-    git(source, 'update-ref', 'refs/heads/main', tip)
-    (source / '.git/next.pack').write_bytes(pack(tip, new_root, change))
+
+    def advance(tree):
+        directory = entry(b'40000', b'd', tree)
+        old_root = obj('tree', directory)
+        old = commit(old_root)
+        new_root = obj('tree', entry(b'100644', b'a', change) + directory)
+        tip = commit(new_root, b'parent ' + old + b'\n')
+        git(source, 'update-ref', 'refs/heads/main', tip)
+        (source / '.git/next.pack').write_bytes(pack(tip, new_root, change))
+        return old_root, old, tip
+
     hook = source / '.git/send'
     hook.write_text('#!/bin/sh\ncat >/dev/null\ncat next.pack\n')
     hook.chmod(0o755)
     algo = git(source, 'rev-parse', '--show-object-format').strip().decode()
     width = len(leaf) // 2
     dest = 'refs/remotes/test/main'
-    for layout in ('whole', 'ref', 'ofs'):
-        if layout == 'whole':
+    # Only d is an initial witness. Descendants must still reject a
+    # tree in a blob slot after inheriting that marker twice.
+    nested = obj('tree', entry(b'40000', b'sub', sub))
+    fixed = obj('tree', entry(b'40000', b'nested', nested))
+    for layout in ('whole', 'ref', 'ofs', 'deep'):
+        old_root, old, tip = advance(fixed if layout == 'deep' else sub)
+        if layout == 'deep':
+            local = pack(old, old_root, fixed, nested, sub, wrong, leaf)
+        elif layout == 'whole':
             local = pack(old, old_root, sub, wrong, leaf)
         else:
             # Append a literal delta to a one-entry pack, so the base is
@@ -202,18 +217,51 @@ def packed_boundary(root, cli):
                 assert not actual and (not receipt.exists() or not receipt.read_bytes())
                 print(layout, name, 'wrong blob kind: exit 128, no publication')
 
+    # A shared subtree can first be reached below the excluded parent or
+    # through a changed directory. Exercise both LIFO orders and duplicate
+    # child edges without making the sibling's new blob a boundary object.
+    shared = obj('tree', entry(b'100644', b'file', leaf))
+    repeated = obj('tree', entry(b'40000', b'left', shared) + entry(b'40000', b'right', shared))
+    anchor = obj('blob', b'anchor')
+    fixed = obj('tree', entry(b'100644', b'anchor', anchor) + entry(b'40000', b'nested', repeated))
+    directory = entry(b'40000', b'd', fixed)
+    old_root = obj('tree', directory)
+    old = commit(old_root)
+    local = pack(old, old_root, fixed, repeated, shared, anchor, leaf)
+    changed = obj('tree', entry(b'100644', b'new', change) + entry(b'40000', b'shared', shared))
+    for sibling, inherited, blobs in [(b'a', 2, 2), (b'z', 1, 1)]:
+        new_root = obj('tree', b''.join(sorted([directory, entry(b'40000', sibling, changed)])))
+        tip = commit(new_root, b'parent ' + old + b'\n')
+        git(source, 'update-ref', 'refs/heads/main', tip)
+        (source / '.git/next.pack').write_bytes(pack(tip, new_root, changed, change))
+        client = root / ('shared-' + sibling.decode())
+        git(root, 'init', '-q', '-b', 'unborn', client)
+        git(client, 'index-pack', '--strict', '--stdin', data=local)
+        git(client, 'update-ref', 'refs/remotes/prior/main', old)
+        trace = client / 'trace'
+        subprocess.run([cli, '-c', 'fetch.unpackLimit=100', 'fetch', '--no-tags',
+                        '--upload-pack=git -c uploadpack.packObjectsHook=./send upload-pack', '../damaged',
+                        'main:' + dest], cwd=client, capture_output=True, check=True,
+                       env=dict(os.environ, GIT_TRACE2_EVENT=str(trace), FORI_TRACE_FETCH_WORK='1'))
+        assert git(client, 'rev-parse', dest).strip() == tip
+        assert (client / '.git/FETCH_HEAD').read_bytes().startswith(tip)
+        git(client, 'fsck', '--strict', '--no-dangling')
+        if not os.path.samefile(cli, reference):
+            expected = dict(walk_seed_trees=2, walk_negative_edges=3, walk_inherited_trees=inherited,
+                            walk_trees=5, boundary_blob_edges=blobs, boundary_headers=blobs,
+                            closure_objects=9 - blobs)
+            events = [e for e in map(json.loads, trace.read_bytes().splitlines())
+                      if '/' not in e['sid'] and e.get('category') == 'fetch' and e.get('key') in expected]
+            actual = {e['key']: int(e['value']) for e in events}
+            assert len(events) == len(expected) and actual == expected, (sibling, actual)
+            print('shared', sibling.decode(), actual)
+
     # A requested whole blob starts the scan. Two unrequested bases lie
     # between it and their respective OFS and REF targets, all in one read.
     left, right = obj('blob', b'left'), obj('blob', b'right')
     first, second = obj('blob', b'first'), obj('blob', b'second')
     sub = obj('tree', entry(b'100644', b'a', leaf) + entry(b'100644', b'b', first) + entry(b'100644', b'c', second))
-    directory = entry(b'40000', b'd', sub)
-    old_root = obj('tree', directory)
-    old = commit(old_root)
-    new_root = obj('tree', entry(b'100644', b'a', change) + directory)
-    tip = commit(new_root, b'parent ' + old + b'\n')
-    git(source, 'update-ref', 'refs/heads/main', tip)
-    (source / '.git/next.pack').write_bytes(pack(tip, new_root, change))
+    old_root, old, tip = advance(sub)
     anchor = pack(leaf)
     data = anchor[:8] + (8).to_bytes(4, 'big') + anchor[12:-width]
     base = pack(left)[12:-width]
