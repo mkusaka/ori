@@ -392,17 +392,23 @@ fn scale(unit: &[u8]) -> Option<u64> {
     fori_repo::unit_seconds(word.strip_suffix(b"s").unwrap_or(word))
 }
 
-pub(super) fn fixed_units(raw: &[u8]) -> bool {
-    raw.eq_ignore_ascii_case(b"yesterday") || age_words(raw).nth(1).and_then(scale).is_some()
-}
-
-fn named_quantity(word: &[u8]) -> Option<u64> {
+fn age_quantity(word: &[u8]) -> Result<u64> {
+    if word.iter().all(u8::is_ascii_digit) {
+        if word.len() > 2 && word.starts_with(b"0") {
+            return Err(Error::unsupported("padded expiry quantity"));
+        }
+        return expiry_quantity(word);
+    }
     const NAMES: [&[u8]; 10] =
         [b"one", b"two", b"three", b"four", b"five", b"six", b"seven", b"eight", b"nine", b"ten"];
     if word.eq_ignore_ascii_case(b"last") {
-        return Some(1);
+        return Ok(1);
     }
-    NAMES.iter().position(|name| word.eq_ignore_ascii_case(name)).map(|i| i as u64 + 1)
+    NAMES
+        .iter()
+        .position(|name| word.eq_ignore_ascii_case(name))
+        .map(|i| i as u64 + 1)
+        .ok_or_else(|| Error::unsupported("expiry quantity"))
 }
 
 // Git uses its test clock only in approxidate, not for default log retention or absolute dates.
@@ -440,14 +446,11 @@ pub(super) fn fixed_age(raw: &[u8], option: Option<&str>) -> Result<u64> {
             }
             break;
         }
-        let decimal = word.iter().all(u8::is_ascii_digit);
-        if decimal && word.len() > 2 && word.starts_with(b"0") {
-            return Err(unsupported());
-        }
-        if decimal
-            && fields != 0
+        if fields != 0
             && let Some(option) = option
             && word.len() >= 10
+            && !word.starts_with(b"0")
+            && word.iter().all(u8::is_ascii_digit)
             && std::str::from_utf8(word).ok().and_then(|s| s.parse::<i32>().ok()).is_none()
         {
             return Err(Error::invalid(format!(
@@ -455,7 +458,7 @@ pub(super) fn fixed_age(raw: &[u8], option: Option<&str>) -> Result<u64> {
                 String::from_utf8_lossy(raw)
             )));
         }
-        let n = if decimal { expiry_quantity(word)? } else { named_quantity(word).ok_or_else(unsupported)? };
+        let n = age_quantity(word)?;
         let scale = words.next().and_then(scale).ok_or_else(unsupported)?;
         age = age.checked_add(n * scale).ok_or_else(unsupported)?;
         fields += 1;
@@ -468,13 +471,65 @@ pub(super) fn fixed_age(raw: &[u8], option: Option<&str>) -> Result<u64> {
     Ok(age)
 }
 
+fn calendar_cutoff(now: u64, months: u64) -> Result<u64> {
+    let invalid = || Error::unsupported("calendar expiry");
+    let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
+    let stamp = jiff::Timestamp::from_second(i64::try_from(now).map_err(|_| invalid())?).map_err(|_| invalid())?;
+    let local = stamp.to_zoned_datetime(zone.clone()).datetime();
+    // Normalize excess days like mktime: March 31 minus one month can land in March.
+    let span = jiff::Span::new().try_months(i64::try_from(months).map_err(|_| invalid())?).map_err(|_| invalid())?;
+    let then = local
+        .with()
+        .day(1)
+        .build()
+        .and_then(|first| first.checked_sub(span))
+        .and_then(|first| first.checked_add(jiff::Span::new().days(local.day() - 1)))
+        .map_err(|_| invalid())?;
+    // Git carries tm_isdst from the starting clock. Only infer an ordinary one-hour
+    // seasonal change; refuse gaps, folds and changes to the standard offset.
+    let target = zone.to_ambiguous_timestamp(then).unambiguous().map_err(|_| invalid())?;
+    let source = zone.to_offset_info(stamp);
+    let dest = zone.to_offset_info(target);
+    let standard =
+        |info: &jiff::tz::TimeZoneOffsetInfo<'_>| info.offset().seconds() - 3600 * i32::from(info.dst().is_dst());
+    if standard(&source) != standard(&dest) {
+        return Err(invalid());
+    }
+    let cutoff = source.offset().to_timestamp(then).map_err(|_| invalid())?;
+    u64::try_from(cutoff.as_second()).map_err(|_| invalid())
+}
+
+pub(super) fn relative_cutoff(
+    raw: &[u8],
+    now: impl FnOnce() -> Result<u64>,
+    option: Option<&str>,
+) -> Result<Option<u64>> {
+    let mut words = age_words(raw);
+    let amount = words.next().unwrap_or_default();
+    let unit = words.next().unwrap_or_default();
+    if raw.eq_ignore_ascii_case(b"yesterday") || scale(unit).is_some() {
+        let age = fixed_age(raw, option)?;
+        return now()?.checked_sub(age).map(Some).ok_or_else(|| Error::unsupported("relative expiry date"));
+    }
+    let multiplier = if unit.eq_ignore_ascii_case(b"month") || unit.eq_ignore_ascii_case(b"months") {
+        1
+    } else if unit.eq_ignore_ascii_case(b"year") || unit.eq_ignore_ascii_case(b"years") {
+        12
+    } else {
+        return Ok(None);
+    };
+    if words.next().is_some_and(|word| !word.eq_ignore_ascii_case(b"ago")) || words.next().is_some() {
+        return Err(Error::unsupported("compound calendar expiry"));
+    }
+    calendar_cutoff(now()?, age_quantity(amount)? * multiplier).map(Some)
+}
+
 // Do not extend the shared worktree or index cleanup grammar with compound ages.
 pub(super) fn collection_cutoff(value: &[u8]) -> Result<u64> {
-    if fixed_units(value) {
-        let age = fixed_age(value, None)?;
-        return relative_now()?.checked_sub(age).ok_or_else(|| Error::unsupported("relative expiry date"));
+    match relative_cutoff(value, relative_now, None)? {
+        Some(stamp) => Ok(stamp),
+        None => cutoff(value),
     }
-    cutoff(value)
 }
 
 // Other consumers (including shared-index cleanup) have separate config rules.

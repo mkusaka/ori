@@ -46,8 +46,7 @@ fn date(raw: &[u8], now: impl FnOnce() -> Result<u64>, option: Option<&str>) -> 
         return Ok(stamp);
     }
     let raw = raw.strip_prefix(b"@").unwrap_or(raw);
-    let age = prune::fixed_age(raw, option)?;
-    now()?.checked_sub(age).ok_or_else(|| Error::unsupported("reflog expiry date"))
+    prune::relative_cutoff(raw, now, option)?.ok_or_else(|| Error::unsupported("reflog expiry date"))
 }
 
 impl<'a, H: HashKind> Policy<'a, H> {

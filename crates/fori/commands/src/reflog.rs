@@ -262,9 +262,8 @@ fn delete_date(value: &[u8]) -> Result<u64> {
         }
         return crate::prune::expiry_timestamp(raw)?.ok_or_else(unsupported);
     }
-    if crate::prune::fixed_units(value) {
-        let age = crate::prune::fixed_age(value, None)?;
-        return crate::prune::relative_now()?.checked_sub(age).ok_or_else(unsupported);
+    if let Some(stamp) = crate::prune::relative_cutoff(value, crate::prune::relative_now, None)? {
+        return Ok(stamp);
     }
     absolute_date(value)
 }
