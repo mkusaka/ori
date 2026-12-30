@@ -39,8 +39,12 @@ impl<'a, H: HashKind> Description<'a, H> {
             pattern = after;
         }
         let Some(spec) = selected else { return Ok(None) };
+        Self::from_args(ctx, store, spec.strip_prefix(b":").unwrap_or_default()).map(Some)
+    }
+
+    pub(crate) fn from_args(ctx: &Context<'_>, store: &'a ObjectStore<H>, args: &[u8]) -> Result<Self> {
         let mut options = Options { candidates: 10, ..Default::default() };
-        for arg in spec.strip_prefix(b":").unwrap_or_default().split(|&c| c == b',') {
+        for arg in args.split(|&c| c == b',') {
             match arg {
                 b"" => (),
                 b"tags" => options.tags = true,
@@ -59,7 +63,7 @@ impl<'a, H: HashKind> Description<'a, H> {
         };
         let names = names(ctx, &options, store)?;
         let history = ranges::history(ctx, store)?;
-        Ok(Some(Self { options, names, history, width }))
+        Ok(Self { options, names, history, width })
     }
 
     pub(crate) fn render(&mut self, store: &ObjectStore<H>, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {

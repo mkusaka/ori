@@ -551,7 +551,7 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], listing: Listi
     list(ctx, store, query, branches)
 }
 
-fn comparison_base<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg: &[u8]) -> Result<Id<H>> {
+pub(crate) fn comparison_base<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg: &[u8]) -> Result<Id<H>> {
     base::resolve(ctx, store, arg).map_err(|e| match e.reason() {
         fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_) => {
             Error::invalid(format!("failed to find '{}'", String::from_utf8_lossy(arg)))

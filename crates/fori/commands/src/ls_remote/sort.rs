@@ -34,6 +34,8 @@ enum Field {
     Raw,
     Head,
     Remote(tracking::Remote),
+    Describe(usize),
+    Comparison(Vec<u8>),
     Empty,
 }
 
@@ -51,7 +53,34 @@ impl Field {
     }
 }
 
-pub(super) struct Key {
+type Patterns = BTreeMap<Vec<u8>, (usize, bool)>;
+
+#[derive(Default)]
+pub(super) struct Keys {
+    parsed: Vec<Key>,
+    patterns: Patterns,
+    error: Option<Error>,
+}
+
+impl Keys {
+    pub(super) fn parse(sorts: Vec<&[u8]>, repository: bool) -> Result<Self> {
+        let mut keys = Self::default();
+        for raw in sorts {
+            match Key::parse(raw, repository, &mut keys.patterns) {
+                Ok(key) => keys.parsed.push(key),
+                Err(e) if matches!(e.reason(), Reason::Unsupported(_)) => return Err(e),
+                Err(e) => {
+                    // Resolve earlier comparison bases before reporting a later bad atom.
+                    keys.error = Some(e);
+                    break;
+                }
+            }
+        }
+        Ok(keys)
+    }
+}
+
+struct Key {
     field: Field,
     deref: bool,
     reverse: bool,
@@ -90,7 +119,7 @@ fn align(arg: &[u8]) -> Result<()> {
 }
 
 impl Key {
-    pub(super) fn parse(raw: &[u8], repository: bool) -> Result<Self> {
+    fn parse(raw: &[u8], repository: bool, patterns: &mut Patterns) -> Result<Self> {
         let key = raw.strip_prefix(b"-").unwrap_or(raw);
         let version = key.strip_prefix(b"version:").or_else(|| key.strip_prefix(b"v:"));
         let field = version.unwrap_or(key);
@@ -202,6 +231,19 @@ impl Key {
                 arg = modifier;
                 Field::Remote(remote)
             }
+            b"describe" | b"ahead-behind" | b"is-base" => {
+                crate::for_each_ref::Sort::parse(raw)?;
+                let value = if atom == b"describe" {
+                    let next = patterns.len();
+                    let (slot, direct) = patterns.entry(describe_args(arg)).or_insert((next, false));
+                    *direct |= !field.starts_with(b"*");
+                    Field::Describe(*slot)
+                } else {
+                    Field::Comparison(arg.to_vec())
+                };
+                arg = b"";
+                value
+            }
             b"upstream" | b"push" | b"HEAD" => return Err(Error::unsupported("ls-remote sort key")),
             _ if identity => Field::Identity(Identity::parse(field, version.is_some())?),
             _ if object => return Err(Error::unsupported("ls-remote sort key")),
@@ -281,7 +323,8 @@ impl Key {
             Field::Remote(field) => {
                 local.tracking.get(&(&arena[row.name.clone()], field)).map_or(&[][..], Vec::as_slice)
             }
-            Field::Empty => return b"",
+            // ls-remote never populates the local branch comparison arrays.
+            Field::Empty | Field::Comparison(_) => return b"",
             _ => &arena[row.name.clone()],
         };
         if self.short.is_some() {
@@ -633,15 +676,49 @@ fn visit_pairs<T>(rows: &[T], visit: &mut impl FnMut(&T) -> Result<()>) -> Resul
     }
 }
 
+// ref-filter accepts signed decimal abbreviation widths, unlike pretty placeholders.
+fn describe_args(args: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for option in args.split(|&c| c == b',') {
+        if !out.is_empty() {
+            out.push(b',');
+        }
+        if let Some(value) = option.strip_prefix(b"abbrev=") {
+            let value = value.trim_ascii_start();
+            out.extend_from_slice(b"abbrev=");
+            out.extend_from_slice(value.strip_prefix(b"+").or_else(|| value.strip_prefix(b"-")).unwrap_or(value));
+        } else {
+            out.extend_from_slice(option);
+        }
+    }
+    out
+}
+
+fn validate_bases<H: HashKind>(ctx: &crate::Context<'_>, keys: &[Key]) -> Result<()> {
+    let store = ctx.display_objects::<H>()?;
+    let mut checked = HashSet::new();
+    for key in keys {
+        if let Field::Comparison(arg) = &key.field
+            && checked.insert(arg)
+        {
+            crate::for_each_ref::comparison_base(ctx, &store, arg)?;
+        }
+    }
+    Ok(())
+}
+
+type Descriptions<H> = [HashMap<Id<H>, Vec<u8>>];
+
 // ref-filter populates all requested atoms on first comparison, even secondary keys.
 fn sort_objects<H: HashKind>(
     ctx: &crate::Context<'_>,
     keys: &[Key],
+    patterns: Patterns,
     rows: &mut [Row<H>],
     arena: &[u8],
-    mut compare: impl FnMut(&Row<H>, &Row<H>, &HashMap<Id<H>, Metadata<H>>) -> Ordering,
+    mut compare: impl FnMut(&Row<H>, &Row<H>, &HashMap<Id<H>, Metadata<H>>, &Descriptions<H>) -> Ordering,
 ) -> Result<()> {
-    let deref = keys.iter().any(|k| k.deref);
+    let deref = !patterns.is_empty() || keys.iter().any(|k| k.deref);
     let missing = |row: &Row<H>| {
         Error::invalid(format!("missing object {} for {}", row.id, String::from_utf8_lossy(&arena[row.name.clone()])))
     };
@@ -686,8 +763,24 @@ fn sort_objects<H: HashKind>(
     let short =
         |field| keys.iter().any(|k| k.field == field && k.short.is_some() && (k.deref || field != Field::Object));
     let (peeled, trees, parents) = (short(Field::Object), short(Field::Tree), short(Field::Parent));
-    if peeled || trees || parents {
+    if peeled || trees || parents || !patterns.is_empty() {
         visit_pairs(rows, &mut |row| read(&mut objects, row))?;
+    }
+    // Compile each local tag selection once. Aliases and peeled advertisements
+    // share the commit's description; no ancestry walks in the comparator.
+    let mut descriptions = vec![HashMap::new(); patterns.len()];
+    for (args, (index, direct)) in patterns {
+        let mut description = crate::describe::Description::from_args(ctx, &objects.store, &args)?;
+        for row in rows.iter() {
+            let Some(id) = objects.cache[&row.id].peeled.or_else(|| direct.then_some(row.id)) else { continue };
+            if objects.cache[&id].kind == Some(ObjectKind::Commit)
+                && let std::collections::hash_map::Entry::Vacant(slot) = descriptions[index].entry(id)
+            {
+                description.render(&objects.store, id, slot.insert(Vec::new()))?;
+            }
+        }
+    }
+    if peeled || trees || parents {
         let min = keys.iter().filter(|k| k.field.oid()).filter_map(|k| k.short).min().unwrap_or(4);
         let targets: HashSet<_> = objects.cache.values().filter_map(|m| m.peeled).collect();
         // Keep lookup order independent of the cache's hash seed and batch
@@ -723,18 +816,30 @@ fn sort_objects<H: HashKind>(
     merge(rows, &mut Vec::with_capacity(rows.len() / 2), &mut |a, b| {
         read(&mut objects, a)?;
         read(&mut objects, b)?;
-        Ok(compare(a, b, &objects.cache))
+        Ok(compare(a, b, &objects.cache, &descriptions))
     })
 }
 
 pub(super) fn apply<H: HashKind>(
     config: &Config,
     ctx: Option<&crate::Context<'_>>,
-    keys: &mut [Key],
+    mut sort: Keys,
     rows: &mut [Row<H>],
     arena: &[u8],
     requested: Option<&[u8]>,
 ) -> Result<()> {
+    let keys = &mut sort.parsed;
+    if let Some(ctx) = ctx
+        && keys.iter().any(|key| matches!(key.field, Field::Comparison(_)))
+    {
+        match ctx.repo.layout.format {
+            Format::Sha1 => validate_bases::<Sha1>(ctx, keys)?,
+            Format::Sha256 => validate_bases::<Sha256>(ctx, keys)?,
+        }
+    }
+    if let Some(error) = sort.error {
+        return Err(error);
+    }
     if keys.is_empty() || rows.len() < 2 {
         return Ok(());
     }
@@ -798,7 +903,7 @@ pub(super) fn apply<H: HashKind>(
     let mut date_initialized = false;
     let mut suffixes = None;
     let mut rendered = (Vec::new(), Vec::new());
-    let mut compare = |a: &Row<H>, b: &Row<H>, cache: &HashMap<Id<H>, Metadata<H>>| {
+    let mut compare = |a: &Row<H>, b: &Row<H>, cache: &HashMap<Id<H>, Metadata<H>>, descriptions: &Descriptions<H>| {
         // ref-filter.c: the last key is primary. Reverse only that key, not ties.
         for (priority, key) in keys.iter().rev().enumerate() {
             let mut bytes = |left: &[u8], right: &[u8]| {
@@ -812,6 +917,13 @@ pub(super) fn apply<H: HashKind>(
             let target = |row: &Row<H>| if key.deref { cache[&row.id].peeled } else { Some(row.id) };
             let metadata = |row: &Row<H>| target(row).map(|id| &cache[&id]);
             let order = match key.field {
+                Field::Describe(slot) => {
+                    let value = |row: &Row<H>| {
+                        let id = cache[&row.id].peeled.or_else(|| (!key.deref).then_some(row.id));
+                        id.and_then(|id| descriptions[slot].get(&id)).map_or(&[][..], Vec::as_slice)
+                    };
+                    bytes(value(a), value(b))
+                }
                 Field::Raw => {
                     let raw = |row| {
                         let value = metadata(row).and_then(|m| m.message.as_ref()?.raw.as_deref()).unwrap_or_default();
@@ -923,6 +1035,7 @@ pub(super) fn apply<H: HashKind>(
                         | Field::Size
                         | Field::Disk
                         | Field::Base
+                        | Field::Describe(_)
                         | Field::Identity(_)
                         | Field::Message(..)
                         | Field::ContentSize
@@ -930,15 +1043,15 @@ pub(super) fn apply<H: HashKind>(
                 )
         })
     {
-        return sort_objects(ctx, keys, rows, arena, compare);
+        return sort_objects(ctx, keys, sort.patterns, rows, arena, compare);
     }
     let empty = HashMap::new();
     if keys.iter().any(|key| key.version)
         && (config.raw("versionsort.suffix").is_some() || config.raw("versionsort.prereleasesuffix").is_some())
     {
-        merge(rows, &mut Vec::with_capacity(rows.len() / 2), &mut |a, b| Ok(compare(a, b, &empty)))?;
+        merge(rows, &mut Vec::with_capacity(rows.len() / 2), &mut |a, b| Ok(compare(a, b, &empty, &[])))?;
     } else {
-        rows.sort_unstable_by(|a, b| compare(a, b, &empty));
+        rows.sort_unstable_by(|a, b| compare(a, b, &empty, &[]));
     }
     Ok(())
 }

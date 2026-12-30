@@ -181,6 +181,91 @@ def listing_metadata(r):
     yield step('ls-remote', '--tags', '--sort=objectsize', '.')
 
 
+def listing_describe(r, mode):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('tag', '-am', 'release', 'v2')
+    r.setup('branch', 'second')
+    r.setup('commit', '--allow-empty', '-qm', 'third')
+    r.setup('tag', 'v10')
+    r.setup('branch', 'third')
+    r.setup('commit', '--allow-empty', '-qm', 'fourth')
+    r.setup('tag', '-am', 'release', 'z)final')
+    r.setup('branch', 'fourth')
+    r.setup('commit', '--allow-empty', '-qm', 'unreleased')
+    r.setup('tag', '-am', 'tree', 'tree', 'HEAD:')
+    r.setup('tag', 'blob', 'HEAD:a')
+    r.setup('clone', '-q', '--bare', '.', '../peer')
+    r.setup('-C', '../peer', 'remote', 'set-url', 'origin', '../repo')
+    args = ('ls-remote', '--sort=-refname')
+    if mode == 'patterns':
+        for key in ('describe', 'describe:tags', 'v:describe:tags', '-describe:tags=on,abbrev=0',
+                    'describe:match=*)final', 'describe:match=v*,exclude=v2', 'describe:exclude=*)final',
+                    'describe:match=v2,match=z*,abbrev=+5', 'describe:tags=false,abbrev= 6'):
+            yield step(*args, '--sort='+key, '../peer')
+        yield step(*args, '--sort=describe:tags', '--sort=describe:match=v*', '../peer')
+    elif mode == 'peeled':
+        r.setup('tag', '-am', 'nested', 'outer', 'v2')
+        for key in ('*describe', '-v:*describe:tags', '*describe:abbrev=0', '*describe:match=z*'):
+            yield step(*args, '--refs', '--sort='+key, '.')
+        yield step(*args, '--sort=describe:tags', '--sort=*describe:tags', '--sort=tree:short', '.')
+        yield step(*args, '--sort=*describe:tags', '--sort=describe:tags', '--sort=subject', '.')
+    else:
+        # Describe the advertised commits with local tags, not the peer's tag names.
+        r.setup('tag', '-d', 'v2', 'v10', 'z)final', 'tree', 'blob')
+        yield step(*args, '--sort=describe:tags', '../peer')
+        r.setup('tag', '-am', 'local', 'local', 'third')
+        r.setup('tag', 'other', 'second')
+        r.setup('pack-refs', '--all')
+        for key in ('describe', 'describe:tags', '*describe:tags'):
+            yield step(*args, '--sort='+key, '../peer')
+
+
+def listing_comparisons(r):
+    seed(r)
+    r.setup('branch', 'before')
+    r.setup('tag', '-am', 'release', 'v1')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('tag', 'light')
+    for atom in ('ahead-behind', 'is-base'):
+        for base in ('HEAD', 'HEAD^', 'v1', 'light', '@'):
+            yield step('ls-remote', '--sort=-refname', '--sort='+atom+':'+base, '.')
+        yield step('ls-remote', '--sort=version:*'+atom+':HEAD', '.')
+    yield step('ls-remote', '--sort=-refname', '--sort=is-base:HEAD', '--sort=ahead-behind:v1', '.')
+
+
+def listing_description_errors(r):
+    seed(r)
+    r.setup('branch', 'side')
+    for key in ('describe:abbrev', '*describe:abbrev=', 'describe:abbrev=-2', 'describe:abbrev=3x,tags',
+                'describe:match', 'describe:tags,exclude=', 'describe:tags=bad', 'describe:tags,,',
+                'describe:unknown', 'ahead-behind:', 'is-base', 'is-base:HEAD^{tree}', 'ahead-behind:missing'):
+        yield step('ls-remote', '--show-object-format', '--sort='+key, '.')
+    yield step('ls-remote', '--sort=is-base:gone', '--sort=describe:bad', '.')
+    yield step('ls-remote', '--sort=ahead-behind:gone', '.', 'main')
+    yield step('ls-remote', '--sort=is-base:gone', '.', 'absent')
+    yield step('ls-remote', '--sort=describe:bad', '--no-sort', '.')
+    yield step('ls-remote', '--sort=is-base:gone', '--get-url', '.')
+
+
+def listing_description_missing(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('tag', '-am', 'remote', 'remote')
+    client = ('-C', '../fresh')
+    r.setup('init', '-q', '--object-format='+r.algo, '../fresh')
+    r.setup(*client, 'commit', '--allow-empty', '-qm', 'different')
+    before = r.setup(*client, 'cat-file', '--batch-all-objects', '--batch-check')
+    for key in ('describe', '*describe:tags', 'ahead-behind:HEAD', 'is-base:HEAD', '*is-base:HEAD'):
+        yield step(*client, 'ls-remote', '--sort=-refname', '--sort='+key, '../repo')
+    yield step(*client, 'ls-remote', '--sort=describe', '../repo', 'main')
+    assert r.setup(*client, 'cat-file', '--batch-all-objects', '--batch-check') == before
+    r.env['GIT_CEILING_DIRECTORIES'] = str(r.base.parent)
+    for key in ('describe', '*describe:tags', 'ahead-behind:HEAD', 'is-base:HEAD'):
+        yield step('-C', '..', 'ls-remote', '--sort='+key, 'repo')
+
+
 def listing_peeled(r):
     seed(r)
     r.setup('tag', 'light')
@@ -12703,6 +12788,12 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'ls-remote.reset': listing_reset,
          'ls-remote.sort': listing_sort,
          'ls-remote.metadata': listing_metadata,
+         'ls-remote.describe': lambda r: listing_describe(r, 'patterns'),
+         'ls-remote.describe-peeled': lambda r: listing_describe(r, 'peeled'),
+         'ls-remote.describe-local': lambda r: listing_describe(r, 'local'),
+         'ls-remote.describe-errors': listing_description_errors,
+         'ls-remote.describe-missing': listing_description_missing,
+         'ls-remote.comparisons': listing_comparisons,
          'ls-remote.peeled': listing_peeled,
          'ls-remote.peeled-names': listing_peeled_names,
          'ls-remote.peeled-missing': listing_peeled_missing,

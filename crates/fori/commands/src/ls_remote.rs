@@ -119,7 +119,7 @@ fn list<H: HashKind>(
     peer: Peer,
     opts: &Options,
     mut location: Location<'_, '_>,
-    keys: Result<Vec<sort::Key>>,
+    keys: sort::Keys,
     requested: Option<&[u8]>,
 ) -> io::Result<bool> {
     let mut arena = Vec::new();
@@ -150,12 +150,11 @@ fn list<H: HashKind>(
     if opts.format {
         writeln!(location.out(), "object-format: {}", H::FORMAT.name())?;
     }
-    let mut keys = keys.map_err(io::Error::other)?;
     let (config, ctx) = match &location {
         Location::Repository(ctx) => (&ctx.repo.config, Some(&**ctx)),
         Location::Standalone(ctx) => (&ctx.config, None),
     };
-    sort::apply(config, ctx, &mut keys, &mut rows, &arena, requested).map_err(io::Error::other)?;
+    sort::apply(config, ctx, keys, &mut rows, &arena, requested).map_err(io::Error::other)?;
     let out = location.out();
     for row in &rows {
         let name = &arena[row.name.clone()];
@@ -342,11 +341,7 @@ fn execute(mut location: Location<'_, '_>, args: &[OsString]) -> Result<ExitStat
     }
     // Git validates the final sort list after --get-url and the format header.
     // Reject unimplemented keys before starting any transport or helper.
-    let keys = sorts.into_iter().map(|key| sort::Key::parse(key, layout.is_some())).collect::<Result<Vec<_>>>();
-    let keys = match keys {
-        Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_)) => return Err(e),
-        other => other,
-    };
+    let keys = sort::Keys::parse(sorts, layout.is_some())?;
     opts.patterns = args.map(|arg| Pattern::new(&[b"*/", arg].concat(), false, false)).collect();
     let server = transfer::server::Options::select(config, remote.name, &server)?;
     let upload = match upload {
