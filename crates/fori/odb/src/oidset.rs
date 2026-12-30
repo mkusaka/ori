@@ -31,8 +31,8 @@ impl OidSetOrder {
     }
 
     /// Yield each occupied row once, in ascending slot order.
-    pub fn rows(self) -> impl Iterator<Item = usize> {
-        self.slots.into_iter().flatten().map(|link| link.index as usize)
+    pub fn rows(&self) -> impl Iterator<Item = usize> {
+        self.slots.iter().flatten().map(|link| link.index as usize)
     }
 
     // Bound work on untrusted inputs. Equal prefixes need not mean equal IDs.

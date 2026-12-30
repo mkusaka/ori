@@ -437,7 +437,7 @@ pub(crate) struct Haves<H: HashKind> {
     // Only verified first-pack seeds can also bound the tag backfill walk.
     seeds: Vec<Id<H>>,
     restricted: Option<Vec<Id<H>>>,
-    include: std::collections::BTreeSet<Id<H>>,
+    include: negotiate::Offers<H>,
 }
 
 impl<H: HashKind> Haves<H> {
@@ -451,7 +451,7 @@ impl<H: HashKind> Haves<H> {
             .then(|| negotiate::resolve(ctx, store, restrict.iter().map(Vec::as_slice), false))
             .transpose()?;
         let include = negotiate::resolve(ctx, store, include.iter().map(Vec::as_slice), true)?;
-        Ok(Self { seeds: Vec::new(), restricted, include: include.into_iter().collect() })
+        Ok(Self { seeds: Vec::new(), restricted, include: negotiate::Offers::includes(include)? })
     }
 
     pub(crate) fn backfill(
@@ -464,7 +464,7 @@ impl<H: HashKind> Haves<H> {
         for row in rows {
             if !row.virtual_tree(empty) && store.header(&row.new)?.0 == fori_core::ObjectKind::Commit {
                 self.seeds.push(row.new);
-                self.include.insert(row.new);
+                self.include.insert(row.new)?;
             }
         }
         Ok(())
@@ -735,7 +735,7 @@ fn receive<H: HashKind>(
     let filter = filtered.then_some(options.filter);
     if !include.is_empty() && (unfiltered || direct) {
         offers.retain(|id| !include.contains(id));
-        offers.extend(include);
+        offers.splice(..0, include.iter());
     }
     let date_order = session.http_legacy() && offers.len() >= 16;
     if date_order {

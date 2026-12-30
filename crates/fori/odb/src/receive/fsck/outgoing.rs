@@ -73,7 +73,7 @@ impl Order {
         children.is_empty().then_some(())
     }
 
-    pub(super) fn rows(self) -> impl Iterator<Item = usize> {
+    pub(super) fn rows(&self) -> impl Iterator<Item = usize> {
         self.order.rows()
     }
 }

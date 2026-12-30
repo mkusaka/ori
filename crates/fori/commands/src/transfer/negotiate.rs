@@ -137,6 +137,19 @@ impl Queue {
         }
         Ok(None)
     }
+    fn include<H: HashKind>(&mut self, history: &mut History<'_, H>, extra: &Offers<H>) -> Result<()> {
+        // An unseen include must not suppress an independently restricted parent.
+        for id in extra.iter() {
+            let pos = history.position(id)?;
+            if let Entry::Vacant(slot) = self.seen.entry(pos) {
+                slot.insert(State { common: true, ..State::default() });
+            } else {
+                self.acknowledge(history, id)?;
+            }
+        }
+        Ok(())
+    }
+
     fn acknowledge<H: HashKind>(&mut self, history: &mut History<'_, H>, id: Id<H>) -> Result<()> {
         self.parents.push(history.position(id)?);
         while let Some(pos) = self.parents.pop() {
@@ -153,9 +166,72 @@ impl Queue {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Offers<H: HashKind> {
+    rows: HashMap<Id<H>, usize>,
+    ids: Vec<Id<H>>,
+    order: fori_odb::OidSetOrder,
+}
+
+impl<H: HashKind> Offers<H> {
+    pub(super) fn insert(&mut self, id: Id<H>) -> Result<bool> {
+        let next = self.ids.len();
+        let row = *self.rows.entry(id).or_insert(next);
+        // Even a duplicate ACK can resize Git's oidset before lookup.
+        self.order = std::mem::take(&mut self.order)
+            .insert(row, id.as_bytes())
+            .ok_or_else(|| Error::invalid("negotiation object set exceeded placement limit"))?;
+        if row == next {
+            self.ids.push(id);
+        }
+        Ok(row == next)
+    }
+
+    pub(super) fn includes(ids: Vec<Id<H>>) -> Result<Self> {
+        let mut set = Self::default();
+        for id in ids {
+            set.insert(id)?;
+        }
+        Ok(set)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = Id<H>> {
+        self.order.rows().map(|row| self.ids[row])
+    }
+
+    pub(super) fn contains(&self, id: &Id<H>) -> bool {
+        self.rows.contains_key(id)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+}
+
+#[test]
+fn repeated_ack_at_capacity_reorders_unique_rows() -> Result<()> {
+    use fori_core::Sha1;
+    let id = |prefix: u32, suffix| {
+        let mut bytes = [suffix; 20];
+        bytes[..4].copy_from_slice(&prefix.to_ne_bytes());
+        Id::<Sha1>::from_bytes(&bytes).expect("full ID")
+    };
+    let (a, b, c) = (id(2, 0), id(2, 1), id(3, 2));
+    let mut common = Offers::includes(vec![a, b, c])?;
+    assert_eq!(common.iter().collect::<Vec<_>>(), [c, a, b]);
+    assert!(!common.insert(a)?);
+    assert_eq!(common.iter().collect::<Vec<_>>(), [b, c, a]);
+    let mut crowded = Offers::default();
+    for i in 0..64 {
+        assert!(crowded.insert(id(0, i))?);
+    }
+    assert!(crowded.insert(id(0, 64)).is_err());
+    Ok(())
+}
+
 enum Probe<H: HashKind> {
     Unavailable(&'static str),
-    Common(BTreeSet<Id<H>>),
+    Common(Offers<H>),
 }
 
 // A probe can stop when every restricted tip reaches an actual ACK. The
@@ -266,7 +342,7 @@ pub(crate) fn only<H: HashKind>(
         }
     };
     let mut output = Vec::new();
-    for id in common {
+    for id in common.iter() {
         output.extend_from_slice(id.hex().as_bytes());
         output.push(b'\n');
     }
@@ -341,7 +417,7 @@ pub(crate) fn probe<H: HashKind>(
         let options = super::server::Options::select(config, remote.name, &[])?;
         options.apply(super::open_remote(config, cwd, remote)?)
     })? {
-        Probe::Common(ids) => Ok(ids),
+        Probe::Common(ids) => Ok(ids.ids.into_iter().collect()),
         Probe::Unavailable(reason) => Err(Error::invalid(reason)),
     }
 }
@@ -372,17 +448,8 @@ fn probe_with<H: HashKind>(
         queue.enqueue(&mut history, pos, State::default())?;
         coverage.tips.push(pos);
     }
-    let extra: BTreeSet<_> = resolve(ctx, &store, include.iter().copied(), true)?.into_iter().collect();
-    // have_sent marks an unseen include without walking its parents. An
-    // independent restriction may still need to offer one of those parents.
-    for &id in &extra {
-        let pos = history.position(id)?;
-        if let Entry::Vacant(slot) = queue.seen.entry(pos) {
-            slot.insert(State { common: true, ..State::default() });
-        } else {
-            queue.acknowledge(&mut history, id)?;
-        }
-    }
+    let extra = Offers::includes(resolve(ctx, &store, include.iter().copied(), true)?)?;
+    queue.include(&mut history, &extra)?;
     let peer = open()?;
     let super::source::Peer::Wire(peer) = peer else { return Err(Error::unsupported("negotiation with bundle")) };
     if !peer.is_v2() {
@@ -392,7 +459,7 @@ fn probe_with<H: HashKind>(
     if !session.supports_probe() {
         return Ok(Probe::Unavailable("server does not support wait-for-done"));
     }
-    let mut common = BTreeSet::new();
+    let mut common = Offers::default();
     let mut haves = Vec::new();
     let mut reply = Vec::new();
     let mut batch = 16usize;
@@ -410,7 +477,7 @@ fn probe_with<H: HashKind>(
         );
         haves.clear();
         // Includes are unconditional offers, not roots for a walk through their parents.
-        haves.extend(extra.iter().copied());
+        haves.extend(extra.iter());
         for _ in 0..batch {
             let Some(id) = queue.next(&mut history, algorithm, &session)? else { break };
             if store.stored(&id)? {
@@ -418,7 +485,7 @@ fn probe_with<H: HashKind>(
             }
         }
         // Even the last (possibly empty) request needs a valid response.
-        let added = haves.len() - extra.len();
+        let added = haves.len() - extra.ids.len();
         unanswered = unanswered.saturating_add(added);
         let last = added == 0 || !common.is_empty() && unanswered >= 256;
         fori_core::trace::number("negotiate_using_fetch", "haves_added", added);
@@ -426,7 +493,7 @@ fn probe_with<H: HashKind>(
         session.probe(&haves, &mut reply).map_err(transport_error)?;
         for &id in &reply {
             unanswered = 0;
-            if common.insert(id) {
+            if common.insert(id)? {
                 queue.acknowledge(&mut history, id)?;
                 if !single_walk {
                     coverage.mark(history.position(id)?);
@@ -661,7 +728,7 @@ pub(super) fn start_with<H: HashKind>(
     algorithm: Algorithm,
     Request { wants, shallow, depth, filter }: Request<'_, H>,
     tips: &[Id<H>],
-    include: &BTreeSet<Id<H>>,
+    include: &Offers<H>,
     mut change: impl FnMut(Id<H>, bool) -> std::io::Result<()>,
 ) -> Result<Pack> {
     let finish = |session: Session<H>, haves: &[Id<H>], change| {
@@ -673,19 +740,19 @@ pub(super) fn start_with<H: HashKind>(
         if include.is_empty() {
             return finish(session, tips, change);
         }
-        let offers: Vec<_> = include.iter().chain(tips.iter().filter(|id| !include.contains(id))).copied().collect();
+        let offers: Vec<_> = include.iter().chain(tips.iter().filter(|id| !include.contains(id)).copied()).collect();
         return finish(session, &offers, change);
     }
     let (mut history, mut queue) = from_tips(store, tips, shallow)?;
     let mut haves = Vec::new();
-    let mut common = Vec::new();
+    let mut reply = Vec::new();
     if stateful {
         // Git pipelines two 16-have requests before consuming the first stateful ACKs.
         let mut request = wants;
         loop {
             haves.clear();
             if !request.is_empty() {
-                haves.extend(include);
+                haves.extend(include.iter());
             }
             for _ in 0..32 {
                 let Some(id) = queue.next(&mut history, algorithm, &session)? else { break };
@@ -696,16 +763,20 @@ pub(super) fn start_with<H: HashKind>(
             if haves.is_empty() && !request.is_empty() {
                 return finish(session, &[], change);
             }
-            let previous = common.len();
-            if haves.is_empty() || session.stateful_batch(request, &haves, &mut common).map_err(transport_error)? {
-                return session.stateful_done(&common).map_err(transport_error);
+            let previous = reply.len();
+            if haves.is_empty() || session.stateful_batch(request, &haves, &mut reply).map_err(transport_error)? {
+                return session.stateful_done(&reply).map_err(transport_error);
             }
-            for &id in common.iter().skip(previous) {
+            for &id in reply.iter().skip(previous) {
                 queue.acknowledge(&mut history, id)?;
             }
             request = &[];
         }
     }
+    if algorithm == Algorithm::Consecutive {
+        queue.include(&mut history, include)?;
+    }
+    let mut common = Offers::default();
     let mut batch = 16usize;
     let mut unanswered = 0usize;
     let mut rounds = 0usize;
@@ -715,9 +786,9 @@ pub(super) fn start_with<H: HashKind>(
         let _round =
             fori_core::trace::region_detail("negotiation_v2", "round", Some(fori_core::trace::Detail::Number(rounds)));
         haves.clear();
-        haves.extend_from_slice(&common);
-        // Includes are offers in each request, not roots for the history walk.
-        haves.extend(include.iter().filter(|id| !common.contains(id)));
+        // Git sends both sets independently, even when an include was ACKed.
+        haves.extend(common.iter());
+        haves.extend(include.iter());
         let before = haves.len();
         for _ in 0..batch {
             let Some(id) = queue.next(&mut history, algorithm, &session)? else { break };
@@ -735,19 +806,18 @@ pub(super) fn start_with<H: HashKind>(
         if added == 0 || !common.is_empty() && unanswered >= 256 {
             break finish(session, &haves, change)?;
         }
-        let previous = common.len();
         session = match session
-            .negotiate_depth_with(wants, &haves, &mut common, (shallow, depth.cloned()), filter, &mut change)
+            .negotiate_depth_with(wants, &haves, &mut reply, (shallow, depth.cloned()), filter, &mut change)
             .map_err(transport_error)?
         {
             Progress::Ready(pack) => break pack,
             Progress::Continue(next) => next,
         };
-        for &id in &common {
-            queue.acknowledge(&mut history, id)?;
-        }
-        if common.len() > previous {
+        for &id in &reply {
             unanswered = 0;
+            if common.insert(id)? {
+                queue.acknowledge(&mut history, id)?;
+            }
         }
         batch = next_batch(batch);
     };

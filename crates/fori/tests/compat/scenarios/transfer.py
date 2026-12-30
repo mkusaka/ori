@@ -3087,6 +3087,71 @@ def fetch_packets(r, *args):
             del r.env['GIT_TRACE_PACKET']
 
 
+def negotiation_order(r, mode):
+    from tempfile import NamedTemporaryFile
+    tree = r.setup('mktree').strip().decode()
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+
+    def root(i, *prefix):
+        ident = f'x <x@example.org> {1700000000+i} +0000'
+        body = f'tree {tree}\nauthor {ident}\ncommitter {ident}\n\nx\n'.encode()
+        oid = r.setup(*prefix, 'hash-object', '-w', '-t', 'commit', '--stdin', data=body).strip()
+        r.setup(*prefix, 'update-ref', f'refs/heads/t{i}', oid.decode())
+        return oid
+
+    def packets(data, prefix):
+        return [line.split(prefix)[1] for line in data.splitlines() if prefix in line]
+
+    r.setup('symbolic-ref', 'HEAD', 'refs/heads/t0')
+    fetch = ('-c', 'protocol.version=2', 'fetch')
+    ids = []
+    if mode == 'tips':
+        for i in range(16):
+            ids.append(root(i))
+            if len(ids) in (3, 4, 6, 7, 12, 13, 16):
+                trace = yield from fetch_packets(r, *fetch, '--negotiate-only', '--negotiation-tip=refs/heads/*', '.')
+                assert packets(trace, b'fetch> have ') == ids[::-1]
+                assert packets(trace, b'fetch< ACK ') == ids[::-1]
+        assert receipt.read_bytes() == b'previous\n'
+        return
+
+    # Six hits a resize boundary; sixteen overlapping includes must not
+    # consume the whole walk window before it reaches the oldest local tip.
+    count = 16 if mode == 'window' else 6
+    ids = [root(i) for i in range(count)]
+    r.setup('clone', '-q', '--bare', '--no-local', '.', '../peer')
+    r.setup('-C', '../peer', 'remote', 'set-url', 'origin', '../repo')
+    local = root(-1)
+    wanted = root(count, '-C', '../peer')
+    include = [f'--negotiation-include=t{i}' for i in range(count)]
+    if mode == 'duplicate':
+        include.append(include[0])
+    # A single probe supplies the host's oidset order for both sets, without
+    # assuming the byte order of the object hash or modifying the fixture.
+    with NamedTemporaryFile() as oracle:
+        r.env['GIT_TRACE_PACKET'] = oracle.name
+        try:
+            common = r.setup(*fetch, '--negotiate-only', '--negotiation-tip=t0', *include, '../peer').splitlines()
+        finally:
+            del r.env['GIT_TRACE_PACKET']
+        offers = packets(oracle.read(), b'fetch> have ')
+    assert sorted(offers) == sorted(common) == sorted(ids)
+    tip = 'refs/heads/*' if mode == 'window' else 't-1'
+    args = ('--negotiation-tip='+tip, *include, '../peer')
+    if mode in ('fetch', 'window'):
+        trace = yield from fetch_packets(r, *fetch, '--no-tags', *args, f'refs/heads/t{count}')
+        assert packets(trace, b'fetch> have ') == [*offers, local, *common, *offers]
+        assert packets(trace, b'fetch< ACK ') == offers
+        assert receipt.read_bytes().startswith(wanted+b'\t')
+        yield step('fsck', '--full', '--strict', '--no-dangling')
+    else:
+        trace = yield from fetch_packets(r, *fetch, '--negotiate-only', *args)
+        assert packets(trace, b'fetch> have ') == [*offers, local, *offers]
+        assert packets(trace, b'fetch< ACK ') == offers*2
+        assert receipt.read_bytes() == b'previous\n'
+        assert b'fetch> want ' not in trace
+
+
 def negotiation_probe(r):
     seed(r)
     r.write('.git/FETCH_HEAD', b'previous\n')
@@ -12897,6 +12962,11 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.family-staged': lambda r: family_multiple(r, True),
          'fetch.family-child': lambda r: family_recursive(r, False),
          'fetch.family-by-id': lambda r: family_recursive(r, True),
+         'fetch.negotiation-order': lambda r: negotiation_order(r, 'tips'),
+         'fetch.negotiation-order-repeat': lambda r: negotiation_order(r, 'repeat'),
+         'fetch.negotiation-order-duplicate': lambda r: negotiation_order(r, 'duplicate'),
+         'fetch.negotiation-order-fetch': lambda r: negotiation_order(r, 'fetch'),
+         'fetch.negotiation-order-window': lambda r: negotiation_order(r, 'window'),
          'fetch.negotiation-probe': negotiation_probe,
          'fetch.negotiation-probe-selection': negotiation_probe_selection,
          'fetch.probe-publication': lambda r: negotiation_probe_options(r, 'publication'),
