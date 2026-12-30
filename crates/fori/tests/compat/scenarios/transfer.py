@@ -12872,7 +12872,7 @@ echo "$GIT_PUSH_OPTION_COUNT:$GIT_PUSH_OPTION_0:$GIT_PUSH_OPTION_1" >>options
     r.setup('-C', '../peer', 'fsck', '--full', '--strict')
 
 
-def push_rewrites(r, ssh=False):
+def rewrite_peer(r, ssh=False, mode='multi'):
     seed(r)
     first = r.setup('rev-parse', 'HEAD').strip()
     r.setup('commit', '-qm', 'next', '--allow-empty')
@@ -12894,15 +12894,123 @@ def send(*lines):
     writer.flush()
 list(receive())
 send(b'version=1')
-command, = receive()
-old, new, name = command.strip().split()
-send(b'ok ' + name, b'option refname refs/heads/first', b'option new-oid '''+first+b'''',
-     b'ok ' + name, b'option refname refs/heads/second', b'option old-oid '''+first+b'''', b'option forced-update')
+commands = list(receive())
+mode = '''+repr(mode).encode()+b'''
+if mode == 'reverse':
+    reports = []
+    for command in reversed(commands):
+        old, new, name = command.strip().split()
+        reports.extend([b'ok ' + name, b'option refname refs/heads/' + name.split(b'/')[-1], b'option new-oid ' + new])
+    send(*reports)
+else:
+    command, = commands
+    old, new, name = command.strip().split()
+    if mode == 'multi':
+        send(b'ok ' + name, b'option refname refs/heads/first', b'option new-oid '''+first+b'''',
+             b'ok ' + name, b'option refname refs/heads/second', b'option old-oid '''+first+b'''', b'option forced-update')
+    elif mode == 'reject':
+        send(b'ng ' + name + b' denied by hook')
+    else:
+        options = {'plain': [], 'old': [b'old-oid '+old], 'new': [b'new-oid '+new],
+                   'forced': [b'forced-update'], 'name': [b'refname refs/heads/out'],
+                   'collision': [b'refname refs/heads/keep'],
+                   'all': [b'forced-update', b'new-oid '+new, b'old-oid '+old, b'refname refs/heads/out']}
+        send(b'ok ' + name, *(b'option '+field for field in options[mode]))
 ''').chmod(0o755)
+    return first
+
+
+def push_rewrites(r, ssh=False):
+    first = rewrite_peer(r, ssh)
     yield step('push', '--porcelain', 'origin', 'HEAD:refs/for/main')
     assert r.setup('rev-parse', 'origin/first').strip() == first
     assert r.setup('rev-parse', 'origin/second') == r.setup('rev-parse', 'HEAD')
     r.setup('-C', '../peer', 'fsck', '--full', '--strict')
+
+
+def send_rewrites(r, case):
+    ssh = case == 'ssh'
+    mode = case if case in ('plain', 'old', 'new', 'forced', 'name', 'all', 'collision', 'reverse', 'reject') else 'multi'
+    first = rewrite_peer(r, ssh, mode)
+    head = r.setup('rev-parse', 'HEAD').strip()
+    peer = '../peer'
+    url = 'fixture:../peer' if ssh else peer
+    flags = ['--helper-status']
+    if case != 'untracked':
+        flags.append('--remote=origin')
+    specs = ['HEAD:refs/for/main']
+    if case in ('collision', 'unmatched', 'same', 'rejected', 'stale', 'atomic', 'reverse'):
+        # A push to the literal URL would also populate origin/keep before the test.
+        r.setup('send-pack', '-q', peer, 'HEAD:refs/heads/keep')
+        assert not r.setup('for-each-ref', 'refs/remotes/origin/')
+    if case in ('same', 'rejected', 'stale', 'atomic', 'reverse'):
+        source = 'HEAD' if case in ('same', 'reverse') else 'HEAD^'
+        specs = [source+':refs/heads/keep', 'HEAD:refs/heads/new', *specs]
+    if case == 'reverse':
+        specs.append('HEAD^:refs/for/topic')
+    if case == 'stale':
+        flags.append('--force-with-lease=keep:')
+    if case in ('atomic', 'dry'):
+        flags.append('--atomic' if case == 'atomic' else '--dry-run')
+    if case == 'ordinary':
+        flags.append('--no-helper-status')
+    if case == 'stdin':
+        yield step('send-pack', *flags, '--stdin', url, data=b'HEAD:refs/for/main\n')
+    else:
+        yield step('send-pack', *flags, url, *specs)
+    if mode == 'multi' and case not in ('atomic', 'dry', 'untracked'):
+        assert r.setup('rev-parse', 'origin/first').strip() == first
+        assert r.setup('rev-parse', 'origin/second').strip() == head
+    elif mode == 'reverse':
+        assert r.setup('rev-parse', 'origin/main').strip() == head
+        assert r.setup('rev-parse', 'origin/topic').strip() == first
+    elif mode in ('name', 'all', 'collision'):
+        target = 'keep' if mode == 'collision' else 'out'
+        assert r.setup('rev-parse', 'origin/'+target).strip() == head
+    else:
+        assert not r.setup('for-each-ref', 'refs/remotes/origin/')
+    if case in ('same', 'rejected', 'stale', 'reverse'):
+        assert r.setup('-C', peer, 'rev-parse', 'new').strip() == head
+        assert r.setup('rev-parse', 'origin/new').strip() == head
+    if case in ('rejected', 'stale', 'atomic', 'collision'):
+        assert r.setup('-C', peer, 'rev-parse', 'keep').strip() == head
+    if case in ('unmatched', 'rejected', 'stale', 'atomic'):
+        assert not r.setup('for-each-ref', 'refs/remotes/origin/keep')
+    if case == 'same':
+        assert r.setup('rev-parse', 'origin/keep').strip() == head
+    if case == 'atomic':
+        assert not r.setup('-C', peer, 'for-each-ref', 'refs/heads/new')
+    assert not r.setup('-C', peer, 'for-each-ref', 'refs/for/')
+    r.setup('-C', peer, 'fsck', '--full', '--strict')
+
+
+def send_partial_report(r, mode):
+    upstream_peer(r)
+    # Filter actual receive-pack packets after publication, not the updates.
+    r.write('../peer/hooks/receive-report', b'''#!/usr/bin/env python3
+import sys
+mode = '''+repr(mode).encode()+b'''
+reader, writer = sys.stdin.buffer, sys.stdout.buffer
+while True:
+    header = reader.read(4)
+    size = int(header, 16)
+    if not size:
+        writer.write(header)
+        break
+    packet = reader.read(size-4)
+    if packet.startswith(b'ok ') and (mode == 'both' or packet.strip().endswith(b'/'+mode.encode())):
+        continue
+    writer.write(header+packet)
+sys.exit(mode == 'veto')
+''').chmod(0o755)
+    yield step('send-pack', '--helper-status', '--remote=origin', '../peer', 'main:first', 'main:second')
+    for branch in ('first', 'second'):
+        assert r.setup('-C', '../peer', 'rev-parse', branch) == r.setup('rev-parse', 'HEAD')
+        if mode in ('both', 'veto', branch):
+            assert not r.setup('for-each-ref', 'refs/remotes/origin/'+branch)
+        else:
+            assert r.setup('rev-parse', 'origin/'+branch) == r.setup('rev-parse', 'HEAD')
+    r.setup('-C', '../peer', 'fsck', '--strict')
 
 
 def push_rewrite_upstream(r):
@@ -14297,6 +14405,31 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.invalid-tracking': push_invalid_tracking,
          'push.symbolic-source': push_symbolic_source,
          'push.rewrite-upstream': push_rewrite_upstream,
+         'send-pack.report-multi': lambda r: send_rewrites(r, 'multi'),
+         'send-pack.report-ssh': lambda r: send_rewrites(r, 'ssh'),
+         'send-pack.report-stdin': lambda r: send_rewrites(r, 'stdin'),
+         'send-pack.report-ordinary': lambda r: send_rewrites(r, 'ordinary'),
+         'send-pack.report-untracked': lambda r: send_rewrites(r, 'untracked'),
+         'send-pack.report-plain': lambda r: send_rewrites(r, 'plain'),
+         'send-pack.report-old': lambda r: send_rewrites(r, 'old'),
+         'send-pack.report-new': lambda r: send_rewrites(r, 'new'),
+         'send-pack.report-forced': lambda r: send_rewrites(r, 'forced'),
+         'send-pack.report-name': lambda r: send_rewrites(r, 'name'),
+         'send-pack.report-all': lambda r: send_rewrites(r, 'all'),
+         'send-pack.report-collision': lambda r: send_rewrites(r, 'collision'),
+         'send-pack.report-reverse': lambda r: send_rewrites(r, 'reverse'),
+         'send-pack.report-reject': lambda r: send_rewrites(r, 'reject'),
+         'send-pack.report-rejected': lambda r: send_rewrites(r, 'rejected'),
+         'send-pack.report-stale': lambda r: send_rewrites(r, 'stale'),
+         'send-pack.report-atomic': lambda r: send_rewrites(r, 'atomic'),
+         'send-pack.report-dry': lambda r: send_rewrites(r, 'dry'),
+         'send-pack.report-unmatched': lambda r: send_rewrites(r, 'unmatched'),
+         'send-pack.report-same': lambda r: send_rewrites(r, 'same'),
+         'send-pack.report-drop-first': lambda r: send_partial_report(r, 'first'),
+         'send-pack.report-drop-second': lambda r: send_partial_report(r, 'second'),
+         'send-pack.report-drop-both': lambda r: send_partial_report(r, 'both'),
+         'send-pack.report-passthrough': lambda r: send_partial_report(r, 'pass'),
+         'send-pack.report-veto': lambda r: send_partial_report(r, 'veto'),
          'pull.rebase-verify': pull_rebase_verify,
          'pull.config-guard': pull_config_guard,
          'pull.ff-guard': pull_ff_guard,

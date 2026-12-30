@@ -1506,14 +1506,24 @@ fn push_url<H: HashKind>(
         session.finish().map_err(transfer::transport_error)?;
     }
     let branches = setup.then(|| upstream::branches(&rows, head, &plan));
+    // Helpers need the submitted command, not its tracking destinations. Stage
+    // the receipt until rewritten() has validated every reported name.
+    let mut helper_output = Vec::new();
+    let helper = opts
+        .helper_status
+        .then(|| helper_status(destinations().map(|(name, _)| name), &rows, rewrites, &mut helper_output));
     if let Some(rewrites) = rewrites {
         rows = rewritten(rows, rewrites)?;
     }
     let out = &mut receipts.output;
     // A local lock failure cannot undo a remote receipt. Keep the status
     // rows, but withhold Done until local bookkeeping succeeds.
-    let result = if opts.helper_status {
-        let status = helper_status(destinations().map(|(name, _)| name), &rows, out);
+    let result = if let Some(status) = helper {
+        if out.is_empty() {
+            *out = helper_output;
+        } else {
+            out.append(&mut helper_output);
+        }
         Ok(if exit_failed { ExitStatus::Failure } else { status })
     } else {
         report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out, exit_failed)
@@ -1684,16 +1694,36 @@ fn promised_tree_failure_is_not_a_fatal_command_error() {
 fn helper_status<'a, H: HashKind>(
     destinations: impl Iterator<Item = &'a [u8]>,
     rows: &[Row<'_, H>],
+    rewrites: Option<&HashMap<usize, Vec<Rewrite<H>>>>,
     out: &mut Vec<u8>,
 ) -> ExitStatus {
     let mut remaining: HashMap<_, _> = rows.iter().map(|r| (r.change.name, r)).collect();
     let mut failure = false;
+    // Rows are in advertisement order followed by new destinations. Only
+    // commands actually sent occupy slots in the receiver's report table.
+    let mut sent = 0;
     let mut emit = |name: &[u8], row: Option<&Row<'_, H>>| {
         let (ok, message): (bool, &[u8]) = match row {
             None => (false, b"no match"),
             Some(row) => {
+                if row.decision.send() {
+                    let reports = rewrites.and_then(|table| table.get(&sent));
+                    sent += 1;
+                    if row.refusal.is_none()
+                        && let Some(reports) = reports
+                        && !reports.is_empty()
+                    {
+                        for report in reports {
+                            helper_report(out, name, report);
+                        }
+                        return;
+                    }
+                }
                 let result = match (&row.refusal, row.decision) {
+                    (Some(Refusal::Missing), _) => (false, b"expecting report".as_slice()),
                     (Some(reason), _) => (false, reason.message()),
+                    // The locally rejected command carries the error, not its unsent siblings.
+                    (_, Decision::Reject(b"atomic push failed")) => return,
                     (_, Decision::Reject(b"non-fast-forward")) => (false, b"non-fast forward".as_slice()),
                     (_, Decision::Reject(reason)) => (false, reason),
                     (_, Decision::Same) => (true, b"up to date".as_slice()),
@@ -1720,6 +1750,27 @@ fn helper_status<'a, H: HashKind>(
         }
     }
     if failure { ExitStatus::Failure } else { ExitStatus::Success }
+}
+
+fn helper_report<H: HashKind>(out: &mut Vec<u8>, command: &[u8], report: &Rewrite<H>) {
+    let mut line = |prefix: &[u8], value: &[u8]| {
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(value);
+        out.push(b'\n');
+    };
+    line(b"ok ", command);
+    if let Some(name) = &report.name {
+        line(b"option refname ", name);
+    }
+    if let Some(old) = report.old {
+        line(b"option old-oid ", old.hex().as_bytes());
+    }
+    if let Some(new) = report.new {
+        line(b"option new-oid ", new.hex().as_bytes());
+    }
+    if report.forced {
+        out.extend_from_slice(b"option forced-update\n");
+    }
 }
 
 fn pretty(name: &[u8]) -> &[u8] {
