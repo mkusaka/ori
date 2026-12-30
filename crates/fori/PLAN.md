@@ -24,7 +24,7 @@ In the next mixed run, separate attempted writers from acknowledged changes and 
 
 Test `am --abort` separately after an outside-cone file appears. At the first index lock, change the sparse rules, tracked file, index or HEAD. Each refusal must preserve the peer change and the mail journal. Check promised checkout batches with the remote offline before measuring fetch counts online.
 
-Stop checkout after it creates the index lock and edit a destination. Replace the packed reference file or its lock during publication. Check the exact peer bytes, not just the exit status. After injected push failures compare both the remote tip and local reflogs with an uninterrupted run.
+Stop checkout after it creates the index lock and edit a destination. Replace the packed reference file or its lock during publication. Check the exact peer bytes, not just the exit status. After injected push failures, distinguish a rejected remote update from a successful one followed by a local tracking error. For a rejection, compare the log prefix and the retry with independently faulted Git. For a tracking error, check that the retry preserves both acknowledged receiver files. Verify the receiver maintenance close separately.
 
 ## Now
 

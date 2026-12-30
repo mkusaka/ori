@@ -103,6 +103,12 @@ For each files format, `faults.py --io-errors --effects filter-branch` needs 25 
 
 With `FORI_GIT` and `FORI` set, run `python3 -B filter_files_controls.py` here for independent checks against Git's two reference updates. Per hash expect 8 normal, 14 always-log, 12 existing-log and 8 packed recoveries. These checks include persistent log writes and rollback closes; they do not contribute to ordinary totals. Setting both executables to Git checks the clean update oracle and damage controls only. Reftable publication has a different schedule and recovery contract.
 
+## Audit saved push faults
+
+Run `python3 -B push_results.py RUN_DIRECTORY ubuntu-24.04-arm` from this directory after checking the archive digests and ordinary `io_delta.py` results. Use `ubuntu-24.04` or `macos-26` for a complete run on that platform. Run the reader at the tested revision: the numbered assignments and the tracking schedule belong to that revision.
+
+Require four results, one per format. Each needs two `rejection` and two `maintenance` checks in addition to the tracking counts below. The reader matches the ordered receipts to the next ordinary pass, including the initial and retry statuses for persistent tracking writes. A failed receiver close is not a local tracking failure. Matching compaction retries cannot replace the two receiver rejections. The logs cannot repeat the live checks of the held files or prove that an unrelated writer passed.
+
 ## Check push rejection at the receiver
 
 Run `faults.py --io-errors --effects push` with the client and format arguments above. For each format require ENOSPC and EIO at the external receiver's `../source/.git/logs/refs/heads/published` close. Check `push receiver counterpart`, `PASS retry state push`, `verified push receiver retry` and `verified site push` together for each fault. Neither a sender close nor a successful retry by itself covers this boundary.
