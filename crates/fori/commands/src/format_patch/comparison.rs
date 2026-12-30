@@ -174,6 +174,7 @@ pub(super) fn prepare<H: HashKind>(
     ids: &[Id<H>],
     base: Option<Id<H>>,
     minimum: usize,
+    mut diff: LogDiff,
 ) -> Result<bool> {
     let spec = &opts.comparison;
     let Some(&tip) = ids.first() else { return Ok(false) };
@@ -202,9 +203,8 @@ pub(super) fn prepare<H: HashKind>(
             let before = crate::ranges::commit(ctx, &store, prior)?;
             let tree = revision::tree(&store, tip, &mut Vec::new())?;
             let mut patch = Vec::new();
-            let mut flags = vec!["-p".into(), "--no-color".into(), "--".into()];
-            flags.extend_from_slice(opts.paths);
-            LogDiff::mail(ctx, &flags, !opts.no_binary)?.render(&store, minimum, Some(before), tree, &mut patch)?;
+            diff.mail_comparison(false);
+            diff.render(&store, minimum, Some(before), tree, &mut patch)?;
             for line in patch.split_inclusive(|&c| c == b'\n') {
                 if !cover {
                     comment.extend_from_slice(b"  ");
@@ -331,12 +331,7 @@ pub(super) fn prepare<H: HashKind>(
         }
     }
     if let Some(base) = base {
-        let mut flags = vec!["--stat".into(), "--no-color".into()];
-        flags.extend(opts.diff.iter().filter(|a| *a == "--no-renames" || *a == "-M").cloned());
-        flags.extend_from_slice(&opts.widths);
-        flags.push("--".into());
-        flags.extend_from_slice(opts.paths);
-        let diff = LogDiff::parse(ctx, &flags)?.with_merge_summary();
+        diff.mail_comparison(true);
         let mut scratch = Vec::new();
         diff.render(
             &store,

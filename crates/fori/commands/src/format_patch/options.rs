@@ -72,6 +72,23 @@ pub(super) fn complete(out: &mut dyn Write) -> Result<ExitStatus> {
     Ok(ExitStatus::Success)
 }
 
+pub(super) fn diff_value(word: &[u8]) -> bool {
+    matches!(word, b"-I" | b"-O")
+        || matches!(
+            word.split(|&b| b == b'=').next(),
+            Some(
+                b"--inter-hunk-context"
+                    | b"--diff-algorithm"
+                    | b"--anchored"
+                    | b"--ignore-matching-lines"
+                    | b"--stat-width"
+                    | b"--stat-count"
+                    | b"--stat-name-width"
+                    | b"--stat-graph-width"
+            )
+        )
+}
+
 pub(super) fn typo(word: &[u8]) -> bool {
     word.len() >= 3
         && !matches!(word.first(), Some(b'o' | b'v'))

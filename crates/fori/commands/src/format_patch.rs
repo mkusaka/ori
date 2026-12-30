@@ -56,7 +56,6 @@ struct Mail<'a> {
     graph: bool,
     no_binary: bool,
     per_parent: bool,
-    widths: Vec<OsString>,
     keep: bool,
     zero: bool,
     dir: Option<&'a [u8]>,
@@ -169,11 +168,17 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         graph: false,
         no_binary: false,
         per_parent: false,
-        widths: vec!["--stat-width=72".into(), "--stat-name-width=0".into(), "--stat-graph-width=0".into()],
         keep: false,
         zero: false,
         dir: None,
-        diff: vec!["-p".into(), "--no-color".into(), "--no-textconv".into()],
+        diff: vec![
+            "-p".into(),
+            "--no-color".into(),
+            "--no-textconv".into(),
+            "--stat-width=0".into(),
+            "--stat-name-width=0".into(),
+            "--stat-graph-width=0".into(),
+        ],
         revs: Vec::new(),
     };
     opts.comparison.configure(ctx, &mut opts.headers)?;
@@ -435,7 +440,10 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                 return Err(Error::invalid(format!("{} does not make sense", arg.to_string_lossy())));
             }
             b"--numstat" => {
-                opts.stat = false;
+                // Numstat suppresses the implicit stat, not an explicit one.
+                if opts.summary {
+                    opts.stat = false;
+                }
                 opts.diff.push(arg.clone());
             }
             b"--right-only" => opts.right_only = true,
@@ -454,7 +462,26 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             }
             v if let Some(label) = v.strip_prefix(b"--encoding=") => opts.encoding = label,
             v if let Some(pattern) = v.strip_prefix(b"--grep=") => opts.grep.push(pattern),
-            [b'-', b'U', n @ ..] if !n.is_empty() => opts.diff.push(arg.clone()),
+            b"--unified" => opts.diff.push("-U".into()),
+            [b'-', b'U', ..] | [b'-', b'I' | b'O', _, ..] => opts.diff.push(arg.clone()),
+            v if v.starts_with(b"--unified=") => opts.diff.push(arg.clone()),
+            b"-W"
+            | b"--function-context"
+            | b"--no-function-context"
+            | b"-a"
+            | b"--text"
+            | b"-w"
+            | b"--ignore-all-space"
+            | b"-b"
+            | b"--ignore-space-change"
+            | b"--ignore-space-at-eol"
+            | b"--ignore-cr-at-eol"
+            | b"--ignore-blank-lines"
+            | b"--minimal"
+            | b"--patience"
+            | b"--histogram"
+            | b"--indent-heuristic"
+            | b"--no-indent-heuristic" => opts.diff.push(arg.clone()),
             b"--always" => (),
             b"--encode-email-headers" | b"--no-encode-email-headers" => opts.encode = arg == "--encode-email-headers",
             b"--root" => opts.root = true,
@@ -471,27 +498,23 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             }
             // The diff switch does not suppress format-patch's default stat like -p does.
             b"--patch" => (),
-            b"--stat" => {
-                opts.stat = true;
-                opts.summary = false;
-            }
             b"--graph" | b"--no-graph" => opts.graph = arg == "--graph",
-            v if v.starts_with(b"--stat=") || v.starts_with(b"--stat-") => {
-                opts.widths.push(arg.clone());
-                opts.stat = true;
+            v if v == b"--stat" || v.starts_with(b"--stat=") || options::diff_value(v) => {
+                if v.starts_with(b"--stat") {
+                    opts.stat = true;
+                    opts.summary = false;
+                }
+                opts.diff.push(arg.clone());
+                // Reserve the operand here; the shared diff parser binds it and diagnoses missing values.
+                if v != b"--stat"
+                    && !v.contains(&b'=')
+                    && let Some(value) = iter.next()
+                {
+                    opts.diff.push(value.clone());
+                }
             }
             b"--no-renames" | b"--full-index" | b"-M" | b"-C" | b"--no-color" | b"--no-prefix"
             | b"--default-prefix" => opts.diff.push(arg.clone()),
-            [b'-', b'O', path @ ..] => {
-                opts.diff.push(arg.clone());
-                if path.is_empty() {
-                    let Some(order) = iter.next() else {
-                        eprintln!("error: switch `O' requires a value");
-                        return Ok(ExitStatus::Usage);
-                    };
-                    opts.diff.push(order.clone());
-                }
-            }
             b"--pretty=mboxrd" => opts.comparison.mboxrd = true,
             b"--relative" | b"--no-relative" | b"--ignore-submodules" => opts.diff.push(arg.clone()),
             v if v.starts_with(b"--ignore-submodules=") => opts.diff.push(arg.clone()),
@@ -557,10 +580,6 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     }
     // Reserve the terminating NUL and keep at least the four-digit serial.
     opts.filename_max = opts.filename_max.saturating_sub(opts.suffix.len().saturating_add(1)).max(4);
-    if opts.stat {
-        opts.diff.push("--stat".into());
-        opts.diff.extend_from_slice(&opts.widths);
-    }
     if explicit_signature {
         signature_file = None;
     } else {
@@ -636,7 +655,10 @@ fn series<H: HashKind>(
         range.tips.push(ranges::commit(ctx, &store, b"HEAD")?);
     }
     let minimum = revision::minimum(&ctx.repo.config, &store)?;
-    let diff = LogDiff::mail(ctx, &opts.diff, !opts.no_binary)?;
+    let diff = match LogDiff::mail(ctx, &opts.diff, !opts.no_binary, opts.stat) {
+        Ok(diff) => diff,
+        Err(error) => return crate::diff_tree::option_error(error),
+    };
     let diff = if opts.stat && opts.summary { diff.with_merge_summary() } else { diff };
     let mut upstream = if opts.ignore_upstream || opts.cherry_pick {
         let ([head], [base]) = (range.tips.as_slice(), range.negative.as_slice()) else {
@@ -874,7 +896,7 @@ fn series<H: HashKind>(
     }
     // A pruned series with several boundaries has no single cover diffstat.
     let cover_base = base.filter(|_| opts.paths.is_empty() || contiguous);
-    let cover = comparison::prepare(ctx, opts, &mut series, &ids, cover_base, minimum)?;
+    let cover = comparison::prepare(ctx, opts, &mut series, &ids, cover_base, minimum, diff)?;
     if let Some(name) = opts.base
         && let Some((_, _, content)) = series.last_mut()
     {

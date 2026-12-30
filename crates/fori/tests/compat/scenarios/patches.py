@@ -1925,6 +1925,95 @@ def mail_progress(r):
     yield step('format-patch', '--output', '--progress', 'series', '-1', '--cover-letter')
 
 
+def diff_series(r):
+    for n in range(3):
+        value = str(n).encode()
+        r.write('p', b'foo()\n    ' + value + b'\na\nb\nc\nd\n    ' + value + b'\nz\n')
+        r.write('q', b'a' + b' ' * n + b'b\n')
+        r.write('t', b'x' + b' ' * n + b'\n')
+        r.write('b', b'bin\0' + value + b'\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', f'edit {n}')
+
+
+def mail_context(r):
+    diff_series(r)
+    for args in (('-U',), ('--unified',), ('--unified=0',), ('-U0', '--inter-hunk-context', '5'),
+                 ('--inter-hunk-context=4', '-U0'), ('-W', '-U0'), ('--function-context', '--no-function-context', '-U0')):
+        yield step('format-patch', '--stdout', '-1', *args)
+
+
+def mail_algorithms(r):
+    diff_series(r)
+    for args in (('--minimal',), ('--patience',), ('--histogram',), ('--diff-algorithm', 'patience'),
+                 ('--diff-algorithm=myers', '--no-indent-heuristic'), ('--anchored', 'a', '--anchored=d'),
+                 ('--anchored=a', '--histogram', '--indent-heuristic')):
+        yield step('format-patch', '--stdout', '-1', *args)
+
+
+def mail_whitespace(r):
+    diff_series(r)
+    for args in (('-w',), ('-b',), ('--ignore-all-space',), ('--ignore-space-change',), ('--ignore-space-at-eol',),
+                 ('--ignore-cr-at-eol',), ('--ignore-blank-lines',), ('-I', '^a'), ('-I^a', '-I^x'),
+                 ('--ignore-matching-lines=^a',), ('--ignore-matching-lines', '^x')):
+        yield step('format-patch', '--stdout', '-1', *args)
+
+
+def mail_cover_diff(r):
+    diff_series(r)
+    r.write('order', b't\np\n')
+    for args in (('-w',), ('-a',), ('-I', '^a'), ('--stat-count=1',), ('--no-stat', '--stat-width=40'),
+                 ('--numstat',), ('-O', 'order'), ('--text', '--no-binary')):
+        yield step('format-patch', '--stdout', '--cover-letter', '-2', *args)
+
+
+def mail_interdiff_options(r):
+    diff_series(r)
+    for args in (('-U0',), ('--no-stat', '-U0'), ('--numstat', '-U0'), ('--no-prefix',), ('--full-index',),
+                 ('-a',), ('-I', '^a'), ('--cover-letter', '--unified=0'), ('--cover-letter', '-w')):
+        yield step('format-patch', '--stdout', '--interdiff=HEAD~2', '-1', *args)
+
+
+def mail_stat_values(r):
+    output_series(r)
+    r.write('added', b'one\ntwo\n')
+    r.setup('add', 'added')
+    r.setup('commit', '-qm', 'add file')
+    for args in (('--stat-width', '36'), ('--stat-count', '1'), ('--stat-name-width', '5'),
+                 ('--stat-graph-width', '10'), ('--stat=40',), ('--no-stat', '--stat-width=40'),
+                 ('--stat', '--numstat'), ('--numstat', '--stat-count=1')):
+        yield step('format-patch', '--stdout', '-1', *args)
+
+
+def mail_stat_default(r):
+    output_series(r)
+    r.write('f', b'line\n' * 120)
+    r.setup('commit', '-qam', 'long graph')
+    r.env['COLUMNS'] = '80'
+    for args in (('--stat-width', '0'), ('--stat=0',), ('--stat-width=40', '--stat-width=0'), ('--stat-width=-1',)):
+        yield step('format-patch', '--stdout', '-1', '--cover-letter', *args)
+    yield step('diff', '--stat-width=-1', 'HEAD^', 'HEAD')
+    yield step('diff', '--stat=0', 'HEAD^', 'HEAD')
+
+
+def mail_diff_errors(r):
+    output_series(r)
+    for flag in ('--diff-algorithm', '--anchored', '--ignore-matching-lines', '-I', '--inter-hunk-context',
+                 '--stat-width', '--stat-name-width', '--stat-graph-width', '--stat-count', '--stat-width=bad',
+                 '--diff-algorithm=bad', '--inter-hunk-context=-1', '--unified=x', '--ignore-matching-lines=['):
+        yield step('format-patch', '-o', 'missing', '-1', flag)
+
+
+def mail_diff_operands(r):
+    output_series(r)
+    r.write('peer', b'original\n')
+    for option in ('--anchored', '-I', '--ignore-matching-lines'):
+        yield step('format-patch', '--stdout', '-1', option, '--output=peer')
+    yield step('format-patch', '-1', '--anchored', 'change', '--output', 'letters')
+    yield step('format-patch', '--stdout', '-1', '--diff-algorithm', '--no-signature', 'minimal')
+    yield step('format-patch', '--stdout', '-1', '--stat-count', '--', 'f')
+
+
 def mail_output_nested(r):
     output_series(r)
     yield step('format-patch', '-o', 'new/empty', 'HEAD..HEAD')
@@ -3912,6 +4001,15 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-option-typos': mail_option_typos,
          'patches.mail-completion': mail_completion,
          'patches.mail-progress': mail_progress,
+         'patches.mail-context': mail_context,
+         'patches.mail-algorithms': mail_algorithms,
+         'patches.mail-whitespace': mail_whitespace,
+         'patches.mail-cover-diff': mail_cover_diff,
+         'patches.mail-interdiff-options': mail_interdiff_options,
+         'patches.mail-stat-values': mail_stat_values,
+         'patches.mail-stat-default': mail_stat_default,
+         'patches.mail-diff-errors': mail_diff_errors,
+         'patches.mail-diff-operands': mail_diff_operands,
          'patches.mail-output-nested': mail_output_nested,
          'patches.mail-output-config': mail_output_config,
          'patches.am-messages': am_messages,

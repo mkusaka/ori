@@ -1250,12 +1250,26 @@ impl LogDiff {
         self.opts.stat && self.opts.patch
     }
 
-    pub(crate) fn mail(ctx: &Context<'_>, args: &[OsString], binary: bool) -> Result<Self> {
-        let mut diff = Self::parse(ctx, args)?;
-        if binary {
+    pub(crate) fn mail(ctx: &Context<'_>, args: &[OsString], binary: bool, stat: bool) -> Result<Self> {
+        let args = options::arguments(args, false)?;
+        let mut diff = Self::parse(ctx, &args)?;
+        // Mail sets widths even when only the cover letter needs stats.
+        diff.opts.stat = stat;
+        if diff.opts.stat_width == 0 {
+            diff.opts.stat_width = 72;
+        }
+        if binary && !diff.opts.unified.force_text {
             diff.opts.binary_level = Some(options::binary_level(&ctx.repo.config)?);
         }
         Ok(diff)
+    }
+
+    // Reuse the same path selection, order file and diff rules for the whole series.
+    pub(crate) fn mail_comparison(&mut self, cover_stat: bool) {
+        self.opts.patch = !cover_stat;
+        self.opts.stat = cover_stat;
+        self.opts.merge_summary = cover_stat.then_some(self.high);
+        self.opts.numstat = false;
     }
 
     pub(crate) fn with_merge_summary(mut self) -> Self {

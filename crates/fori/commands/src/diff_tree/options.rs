@@ -914,7 +914,8 @@ impl Options {
                             let invalid = || Error::invalid(format!("invalid --stat value: {}", value.escape_ascii()));
                             let field = |n: &[u8]| decimal(n).ok_or_else(invalid);
                             if let Some(n) = fields.next() {
-                                options.stat_width = field(n)?.max(0) as usize;
+                                // Keep zero distinct: mail substitutes its own default only for zero.
+                                options.stat_width = usize::try_from(field(n)?).unwrap_or(80);
                                 options.explicit_width = true;
                             }
                             if let Some(n) = fields.next() {
@@ -937,7 +938,7 @@ impl Options {
                                 b"--stat-count" => options.stat_count = row_limit(parsed),
                                 b"--stat-width" => {
                                     options.explicit_width = true;
-                                    options.stat_width = n;
+                                    options.stat_width = usize::try_from(parsed).unwrap_or(80);
                                 }
                                 b"--stat-name-width" => options.stat_name = n,
                                 _ => options.stat_graph = n,
