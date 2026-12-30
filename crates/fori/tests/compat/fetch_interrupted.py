@@ -581,6 +581,140 @@ def promisor_receipts(base, cli, trace, table):
     assert r.git('-C ../local rev-parse HEAD') == tip
     r.git('-C ../local fsck --full --strict')
     print('reftable' if table else 'files', 'six promisor receipts, adopted pins and local closure PASS', flush=True)
+    r.git('commit --allow-empty -qm fourth')
+    protected_parents(r, cli)
+    return r
+
+
+def protected_parents(r, cli):
+    # Protection packs are compressed locally. Compare their exact membership,
+    # not a checksum that depends on the local compressor or a keep's writer PID.
+    tip, *parents = r.git('rev-list HEAD').splitlines()
+    assert len(parents) == 3
+    objects = set(r.git('rev-list --objects --no-object-names HEAD').splitlines())
+    blobs = set(r.git('ls-tree -r --format=%(objectname) HEAD').splitlines())
+    for mode in ('loose', 'new-tip', 'new-blob', 'filtered', 'tree', 'strict', 'pin', 'plain', 'fresh'):
+        client = ['-C', '../parents-'+mode]
+        r.git(['init', '-qb', 'main', client[1]])
+        dot = r.base/('parents-'+mode)/'.git'
+        packs = dot/'objects/pack'
+        if mode != 'fresh':
+            r.git([*client, 'fetch-pack', '--no-progress', '../repo', 'HEAD'])
+        assert not list(packs.iterdir()) and not r.git([*client, 'for-each-ref'])
+        if mode in ('new-tip', 'new-blob'):
+            remove = [tip] if mode == 'new-tip' else blobs
+            for oid in remove:
+                (dot/'objects'/oid[:2].decode()/oid[2:].decode()).unlink()
+        flags = ['--from-promisor']
+        incoming = objects
+        protected = set(parents)
+        if mode == 'filtered':
+            flags.append('--filter=blob:none')
+            incoming = objects - blobs
+        elif mode == 'tree':
+            flags.append('--filter=tree:0')
+            incoming = {tip, *parents}
+            protected = objects - {tip}
+        elif mode == 'strict':
+            flags.append('--check-self-contained-and-connected')
+        elif mode == 'pin':
+            flags.extend(['-k', '--lock-pack'])
+        elif mode == 'plain':
+            flags = ['-k']
+        config = (dot/'config').read_bytes()
+        pins = []
+        for repeat in range(2):
+            result = r.run([*client, 'fetch-pack', '--no-progress', *flags, '../repo', 'HEAD'], exe=cli)
+            assert result.returncode == 0, result
+            groups = {}
+            for idx in packs.glob('*.idx'):
+                r.git([*client, 'verify-pack', str(idx)])
+                rows = r.git([*client, 'show-index'], data=idx.read_bytes()).splitlines()
+                ids = {row.split()[1] for row in rows}
+                assert len(ids) == len(rows)
+                key = 'incoming' if tip in ids else 'protected'
+                assert key not in groups and ids == (incoming if tip in ids else protected), (mode, key, ids)
+                groups[key] = idx
+            assert len(groups) == (1 if mode in ('plain', 'fresh') else 2), (mode, groups)
+            main = groups['incoming']
+            assert set(packs.glob('*.pack')) == {idx.with_suffix('.pack') for idx in groups.values()}
+            markers = set() if mode == 'plain' else {idx.with_suffix('.promisor') for idx in groups.values()}
+            assert set(packs.glob('*.promisor')) == markers
+            keep = main.with_suffix('.keep')
+            assert set(packs.glob('*.keep')) == ({keep} if mode in ('pin', 'plain') else set())
+            receipt = tip+b' HEAD\n'
+            if mode == 'strict':
+                receipt = b'connectivity-ok\n'+receipt
+            if mode == 'pin':
+                if not repeat:
+                    receipt = b'lock '+str(keep.relative_to(dot.parent)).encode()+b'\n'+receipt
+            else:
+                label = b'keep' if mode == 'plain' and not repeat else b'pack'
+                receipt = label+b'\t'+main.stem.removeprefix('pack-').encode()+b'\n'+receipt
+            if not repeat:
+                for marker in markers:
+                    expected = b'0'*len(tip)+b' HEAD\n' if mode == 'pin' and marker.stem == main.stem else b''
+                    assert marker.read_bytes() == expected
+                if mode == 'pin':
+                    for path in (keep, *markers):
+                        path.write_bytes(b'accepted by peer\n')
+                        pins.append((path, path.stat().st_ino))
+            assert result.stdout == receipt, (mode, repeat, result.stdout, receipt)
+            assert all(path.stat().st_ino == ino and path.read_bytes() == b'accepted by peer\n' for path, ino in pins)
+            assert (dot/'config').read_bytes() == config and not (dot/'FETCH_HEAD').exists()
+            assert not r.git([*client, 'for-each-ref']) and not list(dot.rglob('*.lock'))
+            r.git([*client, 'fsck', '--full', '--strict'])
+    print('three protected parents, filtered closure, peer pins and retries PASS', flush=True)
+
+
+def blocked_parent_marker(r, cli):
+    # Reuse the locally generated protection name, independent of compression.
+    parents = set(r.git('rev-list HEAD^').splitlines())
+    source = r.base/'parents-loose/.git/objects/pack'
+    protection, = [idx for idx in source.glob('*.idx')
+                   if {row.split()[1] for row in r.git('show-index', idx.read_bytes()).splitlines()} == parents]
+    blocked = [protection.with_suffix('.promisor').name]
+    for name in ('alternate', 'blocked'):
+        client = ['-C', '../'+name]
+        r.git(['init', '-qb', 'main', client[1]])
+        r.git([*client, 'fetch-pack', '--no-progress', '../repo', 'HEAD'])
+        dot = r.base/name/'.git'
+        packs = dot/'objects/pack'
+        receipt = dot/'FETCH_HEAD'
+        receipt.write_bytes(b'previous\n')
+        pins = {}
+        for leaf in blocked:
+            path = packs/leaf
+            path.symlink_to(receipt)
+            pins[path] = path.lstat().st_ino
+        args = [*client, 'fetch-pack', '--no-progress', '--from-promisor', '-k', '--lock-pack', '../repo', 'HEAD']
+        result = r.run(args, exe=cli)
+        # The first conflict permits re-encoding. With both names taken the
+        # receiver must stop before publishing either pack or reporting a keep.
+        if name == 'blocked':
+            assert result.returncode == 128 and not result.stdout and b'destination already exists' in result.stderr, result
+            assert set(packs.iterdir()) == set(pins) and not list(dot.rglob('*.lock'))
+            assert all(p.is_symlink() and p.lstat().st_ino == ino for p, ino in pins.items())
+            assert receipt.read_bytes() == b'previous\n' and not r.git([*client, 'for-each-ref'])
+            alternate = packs/blocked[-1]
+            alternate.unlink()
+            del pins[alternate]
+            result = r.run(args, exe=cli)
+        keep, = packs.glob('*.keep')
+        assert result.returncode == 0 and result.stdout == (
+            b'lock '+str(keep.relative_to(dot.parent)).encode()+b'\n'+r.git('rev-parse HEAD')+b' HEAD\n'), result
+        idx, = [p for p in packs.glob('*.idx') if p.stem != keep.stem]
+        marker = idx.with_suffix('.promisor')
+        assert marker.read_bytes() == b'' and not marker.is_symlink()
+        assert {row.split()[1] for row in r.git('show-index', idx.read_bytes()).splitlines()} == parents
+        assert all(p.is_symlink() and p.lstat().st_ino == ino for p, ino in pins.items())
+        assert receipt.read_bytes() == b'previous\n' and not list(dot.rglob('*.lock'))
+        if name == 'alternate':
+            blocked.append(marker.name)
+        else:
+            assert marker.name == blocked[-1]
+        r.git([*client, 'fsck', '--full', '--strict'])
+    print('blocked parent marker refused before keep handoff; retry PASS', flush=True)
 
 
 def pack_receipts(base, cli, trace, table):
@@ -789,7 +923,8 @@ def check(base, cli):
     for table in (False, True):
         competing_head(base/('head'+str(table)), cli, trace, table)
         pack_receipts(base/('pack-receipts'+str(table)), cli, trace, table)
-        promisor_receipts(base/('promisor-receipts'+str(table)), cli, trace, table)
+        repo = promisor_receipts(base/('promisor-receipts'+str(table)), cli, trace, table)
+        blocked_parent_marker(repo, cli)
         filtered_pack_retry(base/('filter-retry'+str(table)), cli, trace, table)
         competing_pack_depth(base/('pack-depth'+str(table)), cli, trace, table)
         competing_pack_depth(base/('stage-depth'+str(table)), cli, trace, table, staged=True)

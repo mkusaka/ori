@@ -8,9 +8,8 @@ pub(super) enum LocalMode {
     Plumbing,
 }
 
-// index-pack's repack_local_links starts at stored edges leaving the incoming
-// pack, not at all advertised alternate tips. The receiver resolves internal
-// edges itself and checks the type of every external edge through this hook.
+// index-pack protects external dependencies and verified pre-existing internal
+// targets. Borrowed clones need only the closure outside the incoming pack.
 pub(super) struct LocalLinks<'a, H: HashKind, C> {
     links: &'a mut C,
     mode: LocalMode,
@@ -21,6 +20,12 @@ pub(super) struct LocalLinks<'a, H: HashKind, C> {
 impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for LocalLinks<'_, H, C> {
     fn received(&mut self, _: Id<H>, kind: ObjectKind, _: Option<&[u8]>) {
         self.tag = kind == ObjectKind::Tag;
+    }
+
+    fn local_link(&mut self, id: &Id<H>) {
+        if matches!(self.mode, LocalMode::Plumbing) {
+            self.roots.insert(*id);
+        }
     }
 
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
@@ -39,6 +44,29 @@ impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for LocalLinks<'_, H, C> {
             Err(e) => Err(e),
         }
     }
+}
+
+#[test]
+fn internal_copies_are_plumbing_only() -> Result<()> {
+    use fori_core::Sha1;
+    struct Store;
+    impl Connectivity<Sha1> for Store {
+        fn check(&mut self, _: &Id<Sha1>, _: ObjectKind) -> Result<()> {
+            panic!("verified internal copies must not be treated as external links")
+        }
+    }
+    let id = Id::<Sha1>::parse(b"1111111111111111111111111111111111111111")?;
+    for mode in [LocalMode::Plumbing, LocalMode::Borrowed { filtered: true }, LocalMode::Borrowed { filtered: false }] {
+        let plumbing = matches!(mode, LocalMode::Plumbing);
+        let mut store = Store;
+        let mut local = LocalLinks::new(&mut store, mode);
+        let mut filtered = super::filter::FilterLinks::new(&mut local, Default::default());
+        filtered.local_link(&id);
+        filtered.local_link(&id);
+        assert_eq!(local.roots.len(), usize::from(plumbing));
+        assert_eq!(local.roots.contains(&id), plumbing);
+    }
+    Ok(())
 }
 
 impl<'a, H: HashKind, C> LocalLinks<'a, H, C> {

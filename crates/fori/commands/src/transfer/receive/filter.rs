@@ -126,6 +126,10 @@ impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for FilterLinks<'_, C, H> 
         }
     }
 
+    fn local_link(&mut self, id: &Id<H>) {
+        self.links.local_link(id);
+    }
+
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
         match self.links.check(id, expected) {
             Err(e) if matches!(e.reason(), Reason::Missing(_)) => (),

@@ -4072,6 +4072,33 @@ def pack_local_selection(r, mode):
     r.setup(*client, 'fsck', '--full', '--strict')
 
 
+def pack_empty_link(r):
+    clone_source(r)
+    tree = r.setup('mktree', data=b'').strip()
+    tip = r.setup('commit-tree', tree.decode(), '-m', 'empty').strip()
+    r.setup('update-ref', 'refs/heads/main', tip.decode())
+    client = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    dot = r.base/'client/.git'
+    packs = dot/'objects/pack'
+    r.setup(*client, 'fetch-pack', '--no-progress', '../repo', 'HEAD')
+    assert (dot/'objects'/tree[:2].decode()/tree[2:].decode()).is_file()
+    assert not list(packs.iterdir()) and not r.setup(*client, 'for-each-ref')
+    before = (dot/'config').read_bytes()
+    for _ in range(2):
+        yield step(*client, 'fetch-pack', '--no-progress', '--from-promisor', '../repo', 'HEAD')
+        groups = []
+        for idx in packs.glob('*.idx'):
+            assert idx.with_suffix('.promisor').read_bytes() == b''
+            r.setup(*client, 'verify-pack', str(idx))
+            groups.append({line.split()[1] for line in r.setup(*client, 'show-index', data=idx.read_bytes()).splitlines()})
+        assert {tip, tree} in groups and {tree} in groups and len(groups) == 2, groups
+        assert not list(packs.glob('*.keep')) and not list(dot.rglob('*.lock'))
+        assert not (dot/'FETCH_HEAD').exists() and not r.setup(*client, 'for-each-ref')
+        assert (dot/'config').read_bytes() == before
+        r.setup(*client, 'fsck', '--full', '--strict')
+
+
 def pack_refetch(r):
     seed(r)
     r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
@@ -10355,6 +10382,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch-pack.local-orphan': lambda r: pack_local_selection(r, 'orphan'),
          'fetch-pack.local-marked': lambda r: pack_local_selection(r, 'marked'),
          'fetch-pack.local-detached': lambda r: pack_local_selection(r, 'detached'),
+         'fetch-pack.links-empty': pack_empty_link,
          'fetch-pack.local-alternate': lambda r: pack_local_selection(r, 'alternate'),
          'fetch-pack.local-mixed': lambda r: pack_local_selection(r, 'mixed'),
          'fetch-pack.local-tags': lambda r: pack_local_selection(r, 'tags'),
