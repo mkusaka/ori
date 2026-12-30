@@ -139,6 +139,7 @@ fn tracked<H: HashKind>(child: &Context<'_>, required: &[Id<H>]) -> Result<bool>
 
 struct Command<H: HashKind> {
     source: Vec<u8>,
+    rejected: bool,
     old: Id<H>,
     new: Id<H>,
 }
@@ -171,19 +172,30 @@ impl<H: HashKind> Preview<H> {
             self.selections.push_back(
                 rows.iter()
                     .map(|row| {
-                        let command = Command { source: row.source.to_vec(), old: row.change.old, new: row.change.new };
+                        let command = Command {
+                            source: row.source.to_vec(),
+                            rejected: matches!(row.decision, Decision::Reject(_)),
+                            old: row.change.old,
+                            new: row.change.new,
+                        };
                         (row.change.name.to_vec(), command)
                     })
                     .collect(),
             );
             return Ok(());
         }
-        let changed = || Error::invalid("submodule push selection changed after preflight");
+        let message = if self.required.is_empty() {
+            "recursive push selection changed after preflight"
+        } else {
+            "submodule push selection changed after preflight"
+        };
+        let changed = || Error::invalid(message);
         let mut expected = self.selections.pop_front().ok_or_else(changed)?;
         for row in rows {
             let cmd = expected.remove(row.change.name).ok_or_else(changed)?;
             if cmd.source != row.source
                 || cmd.new != row.change.new
+                || cmd.rejected != matches!(row.decision, Decision::Reject(_))
                 || (cmd.old != row.change.old && row.change.old != cmd.new)
             {
                 return Err(changed());
@@ -205,6 +217,10 @@ impl<H: HashKind> Preview<H> {
         preview: bool,
     ) -> Result<()> {
         self.selection(rows, advertised, preview)?;
+        // Top-level URLs may have mixed results. Only child pushes owe coverage to a parent.
+        if self.required.is_empty() {
+            return Ok(());
+        }
         let mut tips = bases.to_vec();
         for row in rows {
             if matches!(row.decision, Decision::Reject(_)) {
@@ -224,7 +240,7 @@ struct Task<H: HashKind> {
     repo: Repository,
     head: Option<fori_refs::Resolved<H>>,
     preview: Preview<H>,
-    urls: Vec<super::Check>,
+    urls: Vec<super::Check<H>>,
 }
 
 impl<H: HashKind> Task<H> {

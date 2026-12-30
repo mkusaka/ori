@@ -31,6 +31,10 @@ fn recursive_selection_binds_each_destination_to_its_preview() -> Result<(), Box
         preview.selection(&[row(topic, main, old, new)], &refs, true)?;
         assert!(preview.selection(&changed, &refs, false).is_err());
     }
+    let mut rejected = row(topic, main, old, new);
+    rejected.decision = Decision::Reject(b"stale info");
+    preview.selection(&[rejected], &refs, true)?;
+    assert!(preview.selection(&[row(topic, main, old, new)], &refs, false).is_err());
     preview.selection(&[row(b"", topic, old, Id::null())], &refs, true)?;
     assert!(preview.selection(&[row(b"", topic, peer, Id::null())], &refs, false).is_err());
     // Distinct URL advertisements and reordered rows, followed by a duplicate URL.
@@ -39,6 +43,39 @@ fn recursive_selection_binds_each_destination_to_its_preview() -> Result<(), Box
     preview.selection(&[row(main, topic, peer, new), row(topic, main, old, new)], &refs, false)?;
     preview.selection(&[row(topic, main, new, new)], &refs, false)?;
     assert!(preview.selection(&[], &refs, false).is_err());
+    Ok(())
+}
+
+#[test]
+fn recursive_urls_keep_separate_previews_across_failed_targets() -> Result<(), Box<dyn std::error::Error>> {
+    use super::super::{ExitStatus, Options, Receipts, push_many};
+    let mut receipts = Receipts::default();
+    let mut checks = Vec::new();
+    let mut sent = Vec::new();
+    let opts = Options::<Sha1> { recursion: super::Recursion::Demand, ..Options::default() };
+    let targets = [b"first".as_slice(), b"failed", b"last"];
+    let id = Id::parse("ab".repeat(20).as_bytes())?;
+    let result = push_many(opts, targets.into_iter(), &mut receipts, &mut checks, false, |url, opts, _, saved| {
+        let preview = saved.recursive.as_deref_mut().expect("recursive URL preview");
+        if url == b"failed" {
+            assert!(opts.preview);
+            return Ok(ExitStatus::Failure);
+        }
+        let row = Row {
+            source: b"refs/heads/main",
+            change: Update { name: b"refs/heads/main", old: Id::null(), new: id },
+            decision: if url == b"first" { Decision::Reject(b"stale info") } else { Decision::Force },
+            refusal: None,
+        };
+        preview.selection(&[row], &HashMap::new(), opts.preview)?;
+        if !opts.preview {
+            sent.push(url);
+        }
+        Ok(ExitStatus::Success)
+    })?;
+    assert_eq!(result, ExitStatus::Failure);
+    assert_eq!(sent, [targets[0], targets[2]]);
+    assert!(checks.is_empty());
     Ok(())
 }
 
@@ -102,7 +139,7 @@ fn child_consumes_the_original_url_check_before_contact() -> Result<(), Box<dyn 
         urls: vec![super::super::Check {
             name: b"../original".to_vec(),
             status: Ok(super::ExitStatus::Success),
-            nested: Vec::new(),
+            nested: super::super::Preflight { targets: Vec::new(), recursive: None },
         }],
     };
     let request =

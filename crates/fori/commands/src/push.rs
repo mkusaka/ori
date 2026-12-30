@@ -325,7 +325,7 @@ fn push_targets<'a, H: HashKind>(
     specs: Vec<&[u8]>,
     out: &mut Receipts,
     groups: &mut Vec<&'a [u8]>,
-    checks: &mut Vec<Check>,
+    checks: &mut Vec<Check<H>>,
 ) -> Result<ExitStatus> {
     let mut targets = Vec::new();
     if !opts.plumbing
@@ -380,7 +380,7 @@ fn push_targets<'a, H: HashKind>(
     }
     groups.push(group);
     let status = push_many(opts, targets.iter().copied(), out, checks, true, |name, opts, out, nested| {
-        push_targets::<H>(ctx, opts, Some(name), specs.clone(), out, groups, nested)
+        push_targets::<H>(ctx, opts, Some(name), specs.clone(), out, groups, &mut nested.targets)
     });
     groups.pop();
     status
@@ -388,23 +388,32 @@ fn push_targets<'a, H: HashKind>(
 
 // Keep nested previews: re-running them after an earlier push could retry a
 // failed receiver or authorize a different URL from a changed legacy file.
-struct Check {
+struct Check<H: HashKind> {
     name: Vec<u8>,
     status: Result<ExitStatus>,
-    nested: Vec<Check>,
+    nested: Preflight<H>,
+}
+
+struct Preflight<H: HashKind> {
+    targets: Vec<Check<H>>,
+    // Keep each recursive URL's plan with its own result, even if a sibling fails.
+    recursive: Option<Box<children::Preview<H>>>,
 }
 
 fn push_many<'a, 'b, H: HashKind>(
     opts: Options<'a, H>,
     targets: impl Iterator<Item = &'b [u8]> + Clone,
     out: &mut Receipts,
-    checks: &mut Vec<Check>,
+    checks: &mut Vec<Check<H>>,
     group: bool,
-    mut send: impl FnMut(&'b [u8], Options<'a, H>, &mut Receipts, &mut Vec<Check>) -> Result<ExitStatus>,
+    mut send: impl FnMut(&'b [u8], Options<'a, H>, &mut Receipts, &mut Preflight<H>) -> Result<ExitStatus>,
 ) -> Result<ExitStatus> {
     if opts.preview || !opts.multiple {
         for name in targets.clone() {
-            let mut nested = Vec::new();
+            let mut nested = Preflight {
+                targets: Vec::new(),
+                recursive: (!group && opts.depth == 0 && opts.recursion != Recursion::No).then(Box::default),
+            };
             let status = send(name, Options { preview: true, multiple: true, ..opts.clone() }, out, &mut nested);
             if let Err(e) = &status
                 && matches!(e.reason(), fori_core::Reason::Unsupported(_))
@@ -630,7 +639,7 @@ fn push<'a, H: HashKind>(
     specs: Vec<&'a [u8]>,
     out: &mut Receipts,
     mut child: Option<&mut children::Preview<H>>,
-    checks: &mut Vec<Check>,
+    checks: &mut Vec<Check<H>>,
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
@@ -676,8 +685,9 @@ fn push<'a, H: HashKind>(
         return Err(Error::invalid("no push URL"));
     }
     // Keep the named remote's refspecs and tracking rules for every URL.
-    push_many(opts, urls.iter().map(Vec::as_slice), out, checks, false, |url, opts, out, _| {
-        push_url(ctx, opts, (&remote, url), &head, specs.clone(), out, child.as_deref_mut())
+    push_many(opts, urls.iter().map(Vec::as_slice), out, checks, false, |url, opts, out, nested| {
+        let preview = child.as_deref_mut().or(nested.recursive.as_deref_mut());
+        push_url(ctx, opts, (&remote, url), &head, specs.clone(), out, preview)
     })
 }
 
@@ -688,7 +698,7 @@ fn push_url<H: HashKind>(
     selected: &fori_refs::Resolved<H>,
     mut specs: Vec<&[u8]>,
     receipts: &mut Receipts,
-    mut child: Option<&mut children::Preview<H>>,
+    mut preview: Option<&mut children::Preview<H>>,
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
@@ -1028,7 +1038,7 @@ fn push_url<H: HashKind>(
     }
     // An unchanged tip needs neither pack bases nor an ancestry walk. Still
     // run lease resolution, child checks, pre-push and tracking updates.
-    let unchanged = child.is_none()
+    let unchanged = opts.depth == 0
         && matches!(plan.rows.as_slice(), [row] if !row.id.is_null()
             && advertised.get(plan.name(&row.dest)?) == Some(&row.id));
     if !unchanged {
@@ -1116,8 +1126,8 @@ fn push_url<H: HashKind>(
         wire.check_push(opts.atomic, rows.iter().any(|r| r.decision.send() && r.change.new.is_null()))
             .map_err(transfer::transport_error)?;
     }
-    if let Some(child) = child.as_deref_mut() {
-        session = checked(session, child.verify(ctx, &rows, &bases, &advertised, opts.preview))?;
+    if let Some(saved) = preview.as_deref_mut() {
+        session = checked(session, saved.verify(ctx, &rows, &bases, &advertised, opts.preview))?;
     }
     let check_partial = partial && opts.preview;
     if check_partial || (child_specs.is_some() && (opts.preview || opts.dry || opts.recursion == Recursion::Only)) {
@@ -1145,8 +1155,8 @@ fn push_url<H: HashKind>(
                 .collect();
             children::Plan::prepare(ctx, &store, &inspect, &opts, remote.name, specs, push_options)
         };
-        let plan = match child {
-            Some(child) => child.descendants(opts.preview, prepare),
+        let plan = match preview {
+            Some(saved) => saved.descendants(opts.preview, prepare),
             None => prepare().map(Some),
         };
         match plan {

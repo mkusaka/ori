@@ -8529,6 +8529,101 @@ def push_child_sibling(r):
     assert r.setup('rev-parse', 'origin/main') == before
 
 
+def push_recursive_targets(r, case, group=False):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    peers = ['../parent.git', '../next.git']
+    r.setup('init', '--bare', '-qb', 'main', peers[1])
+    r.setup('push', '-q', peers[1], 'main^:refs/heads/main')
+    for path in ('.', 'sub'):
+        r.setup('-C', path, 'branch', 'topic')
+    if group:
+        r.setup('remote', 'add', 'next', peers[1])
+        r.setup('-C', 'sub', 'remote', 'add', 'next', '../../child.git')
+        r.setup('config', 'remotes.both', 'origin next')
+    else:
+        for peer in peers:
+            r.setup('config', '--add', 'remote.origin.pushurl', peer)
+    flags = ['--dry-run'] if case == 'dry' else []
+    mode = 'only' if case == 'only' else 'on-demand'
+    if case == 'check':
+        mode = 'check'
+        r.setup('-C', 'sub', 'update-ref', 'refs/remotes/origin/proof', 'main')
+    veto = case in ('veto', 'restore', 'packed', 'covered', 'unrelated') or (not group and case != 'check')
+    action = {
+        'restore': 'git -C sub branch -f topic main^ && git -C sub branch -f topic main',
+        'packed': 'git -C sub pack-refs --all',
+        'covered': 'git -C sub update-ref refs/remotes/origin/proof main',
+        'unrelated': 'git -C sub branch extra',
+    }.get(case, ':')
+    hook = ('#!/bin/sh\ncat >>seen\necho "$1 $2" >>runs\n'
+            'if ! test -e first; then touch first; '+action+' || exit 13; exit '+str(int(veto))+'; fi\n')
+    r.write('.git/hooks/pre-push', hook.encode()).chmod(0o755)
+    r.write('sub/.git/hooks/pre-push', b'#!/bin/sh\ncat >>seen\necho "$1 $2" >>runs\n').chmod(0o755)
+    for peer in [*peers, '../child.git']:
+        r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >sent\n').chmod(0o755)
+    yield step('push', '--porcelain', *flags, '--recurse-submodules='+mode,
+               'both' if group else 'origin', 'topic:main')
+    names = ['origin', 'next' if group else 'origin']
+    assert (r.root/'runs').read_text().splitlines() == [name+' '+peer for name, peer in zip(names, peers)]
+    for index, peer in enumerate(peers):
+        sent = case not in ('only', 'dry') and (index == 1 or not veto)
+        assert (r.root/peer/'sent').exists() == sent
+        assert r.setup('-C', peer, 'rev-parse', 'main') == r.setup('rev-parse', 'main' if sent else 'main^')
+    child_sent = case not in ('covered', 'dry', 'check')
+    assert (r.root/'../child.git/sent').exists() == child_sent
+    assert r.setup('-C', '../child.git', 'rev-parse', 'main') == r.setup(
+        '-C', 'sub', 'rev-parse', 'main' if child_sent else 'main^')
+    assert not r.setup('-C', '../child.git', 'for-each-ref', 'refs/heads/extra')
+    runs = r.root/'sub/runs'
+    if case in ('covered', 'check'):
+        assert not runs.exists()
+    else:
+        expected = names[int(veto):] if case == 'dry' else [names[int(veto)]]
+        assert runs.read_text().splitlines() == [name+' ../../child.git' for name in expected]
+
+
+def push_recursive_group_rows(r, rejected, dry=False):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    r.setup('init', '--bare', '-qb', 'main', '../next.git')
+    r.setup('remote', 'add', 'next', '../next.git')
+    r.setup('-C', 'sub', 'remote', 'add', 'next', '../../child.git')
+    r.setup('config', 'remotes.both', 'origin next')
+    for path in ('.', 'sub'):
+        r.setup('-C', path, 'branch', 'older', 'main^')
+    peers = {'origin': '../parent.git', 'next': '../next.git'}
+    r.setup('push', '-q', rejected, 'main:refs/heads/older')
+    r.setup('update-ref', '-d', 'refs/remotes/'+rejected+'/older')
+    for peer in peers.values():
+        r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >sent\n').chmod(0o755)
+    flags = ['--dry-run'] if dry else []
+    yield step('push', '--porcelain', *flags, '--recurse-submodules=on-demand', 'both', 'main', 'older')
+    for name, peer in peers.items():
+        sent = r.root/peer/'sent'
+        if dry:
+            assert not sent.exists()
+            assert not r.setup('for-each-ref', 'refs/remotes/'+name+'/older')
+            assert r.setup('-C', peer, 'for-each-ref', '--format=%(objectname)', 'refs/heads/main') == (
+                r.setup('rev-parse', 'main^') if name == 'origin' else b'')
+            assert r.setup('-C', peer, 'for-each-ref', '--format=%(objectname)', 'refs/heads/older') == (
+                r.setup('rev-parse', 'main') if name == rejected else b'')
+            continue
+        expected = [b'refs/heads/main']
+        if name != rejected:
+            expected.append(b'refs/heads/older')
+            assert r.setup('rev-parse', name+'/older') == r.setup('rev-parse', 'older')
+        else:
+            assert not r.setup('for-each-ref', 'refs/remotes/'+name+'/older')
+        assert sorted(line.split()[2] for line in sent.read_bytes().splitlines()) == expected
+        assert r.setup('rev-parse', name+'/main') == r.setup('rev-parse', 'main')
+        assert r.setup('-C', peer, 'rev-parse', 'main') == r.setup('rev-parse', 'main')
+        assert r.setup('-C', peer, 'rev-parse', 'older') == r.setup(
+            'rev-parse', 'main' if name == rejected else 'older')
+    assert r.setup('-C', '../child.git', 'rev-parse', 'main') == r.setup(
+        '-C', 'sub', 'rev-parse', 'main^' if dry else 'main')
+
+
 def push_child_mixed(r, mode, flag=None):
     from .nested import recursive_push
     next(recursive_push(r))
@@ -11270,6 +11365,24 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.child-source-duplicate': lambda r: push_child_source(r, 'duplicate'),
          'push.child-source-only': lambda r: push_child_source(r, 'only'),
          'push.child-source-dry': lambda r: push_child_source(r, 'dry'),
+         'push.recursive-urls-check': lambda r: push_recursive_targets(r, 'check'),
+         'push.recursive-urls-veto': lambda r: push_recursive_targets(r, 'veto'),
+         'push.recursive-urls-restore': lambda r: push_recursive_targets(r, 'restore'),
+         'push.recursive-urls-packed': lambda r: push_recursive_targets(r, 'packed'),
+         'push.recursive-urls-covered': lambda r: push_recursive_targets(r, 'covered'),
+         'push.recursive-urls-unrelated': lambda r: push_recursive_targets(r, 'unrelated'),
+         'push.recursive-urls-veto-dry': lambda r: push_recursive_targets(r, 'dry'),
+         'push.recursive-urls-veto-only': lambda r: push_recursive_targets(r, 'only'),
+         'push.recursive-group': lambda r: push_recursive_targets(r, 'stable', True),
+         'push.recursive-group-veto': lambda r: push_recursive_targets(r, 'veto', True),
+         'push.recursive-group-restore': lambda r: push_recursive_targets(r, 'restore', True),
+         'push.recursive-group-packed': lambda r: push_recursive_targets(r, 'packed', True),
+         'push.recursive-group-covered': lambda r: push_recursive_targets(r, 'covered', True),
+         'push.recursive-group-dry': lambda r: push_recursive_targets(r, 'dry', True),
+         'push.recursive-group-only': lambda r: push_recursive_targets(r, 'only', True),
+         'push.recursive-group-reject-first': lambda r: push_recursive_group_rows(r, 'origin'),
+         'push.recursive-group-reject-last': lambda r: push_recursive_group_rows(r, 'next'),
+         'push.recursive-group-reject-dry': lambda r: push_recursive_group_rows(r, 'origin', True),
          'push.child-mixed': lambda r: push_child_mixed(r, 'on-demand'),
          'push.child-mixed-atomic': lambda r: push_child_mixed(r, 'on-demand', '--atomic'),
          'push.child-mixed-dry': lambda r: push_child_mixed(r, 'on-demand', '--dry-run'),
