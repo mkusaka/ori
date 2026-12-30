@@ -639,6 +639,31 @@ def graph_layer_spelling(r):
     yield step('rev-list', '--parents', 'HEAD')
 
 
+def bisect_stale(r):
+    seed(r)
+    r.write('a', b'changed\n')
+    r.setup('commit', '-qam', 'second')
+    for name, rev in (('bad-1', 'HEAD'), ('go', 'HEAD^'), ('skip-old', 'HEAD^')):
+        r.setup('update-ref', 'refs/bisect/' + name, rev)
+    yield step('bisect', 'start', '--term-old=known', '--term-new=curious')
+    yield step('bisect', 'terms')
+    yield step('bisect', 'log')
+    yield step('for-each-ref', 'refs/bisect/')
+    r.setup('update-ref', 'refs/bisect/curious-1', 'HEAD')
+    r.setup('update-ref', 'refs/bisect/known-1', 'HEAD^')
+    yield step('rev-parse', '--symbolic', '--bisect')
+
+
+def bisect_stale_paths(r):
+    seed(r)
+    r.setup('update-ref', 'refs/bisect/bad', 'HEAD')
+    r.setup('update-ref', 'refs/bisect/good-old', 'HEAD')
+    yield step('bisect', 'start', '--first-parent', '--reset-when-found=original', '--', 'a', 'two words')
+    yield step('bisect', 'log')
+    yield step('bisect', 'bad', 'HEAD')
+    yield step('bisect', 'reset')
+
+
 def bisect_paths(r):
     for n in range(9):
         r.write('dir/a' if n % 2 else 'b', f'{n}\n'.encode())
@@ -1673,6 +1698,8 @@ cases = {
     'revision.shared-graph': shared_graph,
     'revision.current-graph': current_graph,
     'revision.graph-layer-spelling': graph_layer_spelling,
+    'revision.bisect-stale': bisect_stale,
+    'revision.bisect-stale-paths': bisect_stale_paths,
     'revision.bisect-paths': bisect_paths,
     'revision.gitlink-heading': gitlink_heading,
     'rev-parse.prefix': parse_prefix,

@@ -266,7 +266,13 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
     }
     let mut old = BTreeMap::new();
     ranges::ref_pages(&*refs, b"refs/bisect/", |page| {
+        if start && !restart && page.broken().next().is_some() {
+            return Err(unsupported());
+        }
         for row in page.rows() {
+            if start && !restart && row.symbolic.is_some() {
+                return Err(unsupported());
+            }
             old.insert(row.name.to_vec(), row.id);
         }
         Ok(())
@@ -317,13 +323,11 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
         return incompatible_reset();
     }
     let previous_names = file(ctx, "BISECT_NAMES")?;
-    if start
-        && !restart
-        && (!old.is_empty()
-            || !terms.is_empty()
-            || first_parent
-            || !saved_reset.is_empty()
-            || !previous_names.trim_ascii().is_empty())
+    let stale = start && !restart && !old.is_empty();
+    if stale && (!checkout || !session.revisions.is_empty() || !matches!(mode, SessionStep::Manual))
+        || start
+            && !restart
+            && (!terms.is_empty() || first_parent || !saved_reset.is_empty() || !previous_names.trim_ascii().is_empty())
         || start && head.is_some() && (!restart || checkout)
         || restart && replaying
     {
@@ -332,7 +336,7 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
     let mut bad = None;
     let mut good = Vec::new();
     let mut skipped = BTreeSet::new();
-    for (name, &id) in old.iter().filter(|_| !restart) {
+    for (name, &id) in old.iter().filter(|_| !start) {
         if name == &bad_ref {
             bad = Some(id);
         } else if name.starts_with(b"refs/bisect/skip-") {
@@ -599,14 +603,28 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
         let mut start_name =
             current.name.strip_prefix(b"refs/heads/").map_or_else(|| id.hex().as_bytes().to_vec(), <[u8]>::to_vec);
         start_name.push(b'\n');
-        sequence::state(ctx, "BISECT_START", &start_name)?;
+        let mut files: Vec<(&str, &[u8])> = vec![("BISECT_START", &start_name)];
         if session.first_parent {
-            sequence::state(ctx, "BISECT_FIRST_PARENT", b"\n")?;
+            files.push(("BISECT_FIRST_PARENT", b"\n"));
         }
         if let Some(auto) = auto {
-            sequence::state(ctx, "BISECT_RESET_WHEN_FOUND", auto.contents())?;
+            files.push(("BISECT_RESET_WHEN_FOUND", auto.contents()));
         }
-        sequence::state(ctx, "BISECT_NAMES", &names)?;
+        files.push(("BISECT_NAMES", &names));
+        if stale {
+            let terms = format!("{bad_term}\n{good_term}\n");
+            if session.write_terms {
+                files.push(("BISECT_TERMS", terms.as_bytes()));
+            }
+            files.push(("BISECT_LOG", &log));
+            // No new marks or checkout: guard every state file before removing stale refs.
+            sequence::fresh_bisect(ctx, &files, || clear_stale(ctx, &*refs, &old))?;
+            ctx.out.write_all(&out).map_err(output_error)?;
+            return Ok(result);
+        }
+        for (name, data) in files {
+            sequence::state(ctx, name, data)?;
+        }
         if !checkout {
             sequence::operation_head(ctx, &*refs, b"BISECT_HEAD", Some(id))?;
         }
@@ -671,6 +689,46 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
     }
     Ok(result)
 }
+fn clear_stale<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn fori_refs::RefStore<H>,
+    old: &BTreeMap<Vec<u8>, Id<H>>,
+) -> Result<()> {
+    let mut edits = Vec::new();
+    for (name, &id) in old {
+        edits.push(Edit {
+            name: RefName::new(name)?,
+            expected: Expected::Direct(id),
+            change: Change::Delete,
+            follow: Follow::NoDeref,
+            message: b"bisect: remove",
+        });
+    }
+    for name in [b"BISECT_HEAD".as_slice(), b"BISECT_EXPECTED_REV"] {
+        edits.push(Edit {
+            name: RefName::new(name)?,
+            expected: Expected::Missing,
+            change: Change::Verify,
+            follow: Follow::NoDeref,
+            message: b"",
+        });
+    }
+    refs::publish(ctx, refs, &edits, false)?;
+    // A committed hook can add marks; never adopt them into the new session.
+    let current = refs::store::<H>(ctx)?;
+    for name in [b"BISECT_HEAD".as_slice(), b"BISECT_EXPECTED_REV"] {
+        if current.read(RefName::new(name)?)?.is_some() {
+            return Err(Error::invalid("bisect references changed during start"));
+        }
+    }
+    ranges::ref_pages(&*current, b"refs/bisect/", |page| {
+        if page.rows().next().is_some() || page.broken().next().is_some() {
+            return Err(Error::invalid("bisect references changed during start"));
+        }
+        Ok(())
+    })
+}
+
 fn reset<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn fori_refs::RefStore<H>,

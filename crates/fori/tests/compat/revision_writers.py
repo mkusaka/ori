@@ -183,6 +183,95 @@ def output_peers(git, fori, kind):
             print(kind, args, 'preserved edit, replacement, creation and parent; refused symlink before stdin')
 
 
+def stale_bisect(git, fori, kind):
+    from run import Repo
+    from scenarios import seed
+
+    with tempfile.TemporaryDirectory() as directory:
+        r = Repo(Path(directory), git, kind)
+        seed(r)
+        admin = r.root / '.git'
+        name = 'refs/bisect/bad-1'
+        r.setup('update-ref', name, 'HEAD')
+        r.setup('update-ref', 'refs/bisect/go', 'HEAD')
+        old = r.setup('for-each-ref', 'refs/bisect/')
+        args = ['bisect', 'start', '--term-old=known', '--term-new=curious']
+
+        def refused(*extra):
+            code, out, err = r.call(fori, [*args, *extra])
+            assert code == 128 and not out, (code, out, err)
+            assert not (admin / 'BISECT_START').exists()
+
+        for key in ('BISECT_RUN', 'BISECT_LOG', 'BISECT_TERMS', 'BISECT_NAMES.lock', 'BISECT_START.lock'):
+            path = admin / key
+            if key == 'BISECT_LOG':
+                path.symlink_to('absent')
+            else:
+                path.write_bytes(b'peer\n')
+            before = snapshot(path)
+            refused()
+            assert snapshot(path) == before and r.setup('for-each-ref', 'refs/bisect/') == old
+            path.unlink()
+        for key in ('BISECT_HEAD', 'BISECT_EXPECTED_REV'):
+            r.setup('update-ref', key, 'HEAD')
+            refused()
+            assert r.setup('rev-parse', key) == r.setup('rev-parse', 'HEAD')
+            assert r.setup('for-each-ref', 'refs/bisect/') == old
+            r.setup('update-ref', '-d', key)
+        refused('--no-checkout')
+        refused('HEAD')
+        assert r.setup('for-each-ref', 'refs/bisect/') == old
+
+        hook = admin / 'hooks/reference-transaction'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('#!/bin/sh\ncat >/dev/null\ntest "$1" != prepared\n')
+        hook.chmod(0o755)
+        refused()
+        assert r.setup('for-each-ref', 'refs/bisect/') == old
+        assert not list(admin.glob('BISECT_*'))
+        # Change only the slot type between enumeration and the locked check.
+        r.env['CLIENT'] = str(fori)
+        hook.write_text('#!/bin/sh\ncat >/dev/null\nif test "$1" = preparing; then\n'
+                        f'  "$CLIENT" -c core.hooksPath="$HOME/no-hooks" symbolic-ref {name} refs/heads/main\nfi\n')
+        refused()
+        assert r.setup('symbolic-ref', name).strip() == b'refs/heads/main'
+        assert r.setup('for-each-ref', 'refs/bisect/') == old
+        hook.unlink()
+        refused()
+        r.setup('update-ref', '--no-deref', name, 'HEAD')
+        # A new mark created by a committed hook belongs to the peer, not this session.
+        hook.write_text('#!/bin/sh\ncat >/dev/null\nif test "$1" = committed; then\n'
+                        '  "$CLIENT" -c core.hooksPath="$HOME/no-hooks" update-ref refs/bisect/peer HEAD\nfi\n')
+        hook.chmod(0o755)
+        refused()
+        assert r.setup('for-each-ref', '--format=%(refname)', 'refs/bisect/').strip() == b'refs/bisect/peer'
+        assert not list(admin.glob('BISECT_*'))
+        hook.unlink()
+        r.setup('update-ref', '-d', 'refs/bisect/peer')
+        # A prediction is a root ref, outside the refs/bisect/ enumeration.
+        r.setup('update-ref', name, 'HEAD')
+        hook.write_text('#!/bin/sh\ncat >/dev/null\nif test "$1" = committed; then\n'
+                        '  "$CLIENT" -c core.hooksPath="$HOME/no-hooks" update-ref BISECT_EXPECTED_REV HEAD\nfi\n')
+        hook.chmod(0o755)
+        refused()
+        assert r.setup('rev-parse', 'BISECT_EXPECTED_REV') == r.setup('rev-parse', 'HEAD')
+        assert not r.setup('for-each-ref', 'refs/bisect/')
+        hook.unlink()
+        r.setup('update-ref', '-d', 'BISECT_EXPECTED_REV')
+        r.setup('update-ref', name, 'HEAD')
+        # A committed hook runs after the ref transaction. Never reset or overwrite its file.
+        hook.write_text('#!/bin/sh\ncat >/dev/null\nif test "$1" = committed; then\n'
+                        '  echo peer >.git/BISECT_LOG\nfi\n')
+        hook.chmod(0o755)
+        refused()
+        assert not r.setup('for-each-ref', 'refs/bisect/')
+        assert (admin / 'BISECT_LOG').read_bytes() == b'peer\n'
+        assert not list(admin.glob('BISECT_*.lock'))
+        hook.unlink()
+        r.setup('fsck', '--strict')
+        print(kind, 'stale bisect preserved peer files, locks, refs, veto and committed hook state')
+
+
 def filter_peers(git, fori, kind):
     from run import Repo
     from scenarios import seed
@@ -297,6 +386,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     selected = [args.kind] if args.kind else kinds
     for kind in selected:
+        stale_bisect(args.upstream.resolve(), args.fori.resolve(), kind)
         output_peers(args.upstream.resolve(), args.fori.resolve(), kind)
         promisor_preflight(args.upstream.resolve(), args.fori.resolve(), kind)
         filter_peers(args.upstream.resolve(), args.fori.resolve(), kind)
