@@ -88,21 +88,9 @@ pub(super) fn run<H: HashKind>(
     if super::too_many_revisions(args) {
         return Ok(ExitStatus::Fatal);
     }
-    let id = match selector {
-        Some(name @ (b"stash" | b"refs/stash")) => {
-            let Some(tip) = store.resolve(fori_refs::RefName::new(super::STASH)?)?.id else {
-                eprintln!("error: {} is not a valid reference", String::from_utf8_lossy(name));
-                return Ok(ExitStatus::Fatal);
-            };
-            tip
-        }
-        _ => {
-            let Some((id, _)) = super::select(ctx, store, selector, false)? else { return Ok(ExitStatus::Fatal) };
-            id
-        }
-    };
+    let Some(selected) = super::select(ctx, store, selector, b"show")? else { return Ok(ExitStatus::Fatal) };
     let objects = ctx.objects::<H>()?;
-    let commit = super::validate(&objects, id, Some(selector.unwrap_or(b"0")))?;
+    let commit = super::validate(&objects, selected.id, Some(selector.unwrap_or(b"0")))?;
     if options.is_empty() {
         if ctx.repo.config.boolean("stash.showstat", true)? {
             options.push("--stat".into());

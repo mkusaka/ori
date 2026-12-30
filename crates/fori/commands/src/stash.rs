@@ -243,27 +243,112 @@ fn too_many_revisions(args: &[OsString]) -> bool {
 
 // Keep the original entry across the merge and its hooks. A concurrent
 // push changes reverse positions; the backend verifies the cut under lock.
-type Selection<H> = (Id<H>, Option<(usize, fori_refs::LogCut<H>)>);
+struct Selection<H: HashKind> {
+    id: Id<H>,
+    position: Option<(usize, fori_refs::LogCut<H>)>,
+    bare: bool,
+}
+
+// A name can be ambiguous even if only one candidate has a reflog. Git
+// warns about log lookups only for competing logs, but rejects both cases.
+fn ambiguous<H: HashKind>(
+    store: &dyn RefStore<H>,
+    label: &[u8],
+    log: bool,
+    verb: &[u8],
+    selector: &[u8],
+) -> Result<bool> {
+    let mut conflict = false;
+    for &(prefix, suffix) in revision::REF_RULES {
+        let candidate = [prefix, label, suffix].concat();
+        if candidate == STASH {
+            continue;
+        }
+        if let Some(name) = revision::ref_candidate(&candidate)
+            && store.resolve(name)?.id.is_some()
+        {
+            conflict = true;
+            if !log || store.reflog_exists(name)? {
+                // get_stash_info resolves the revision, four required fields and ^3:.
+                for _ in 0..6 {
+                    eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(label));
+                }
+                break;
+            }
+        }
+    }
+    if conflict && matches!(verb, b"drop" | b"pop") {
+        eprintln!("error: '{}' is not a stash reference", selector_label(selector));
+    }
+    Ok(conflict)
+}
 
 fn select<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
     argument: Option<&[u8]>,
-    remove: bool,
+    verb: &[u8],
 ) -> Result<Option<Selection<H>>> {
+    let remove = matches!(verb, b"drop" | b"pop" | b"branch");
     let selector = argument.unwrap_or(b"0");
-    let short = selector.strip_prefix(b"refs/").unwrap_or(selector);
-    let digits = match short {
-        b"stash" => b"0".as_slice(),
-        _ => short.strip_prefix(b"stash@{").and_then(|s| s.strip_suffix(b"}")).unwrap_or(selector),
+    let expanded;
+    let revision = if selector.iter().all(u8::is_ascii_digit) {
+        expanded = [b"refs/stash@{".as_slice(), selector, b"}"].concat();
+        expanded.as_slice()
+    } else {
+        selector
     };
-    if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
-        let n = revision::number(digits)?;
+    let (label, suffix) = match revision.iter().position(|&b| b == b'@') {
+        Some(at) => revision.split_at(at),
+        None => (revision, b"".as_slice()),
+    };
+    let spec = suffix.strip_prefix(b"@{").and_then(|v| v.strip_suffix(b"}"));
+    if matches!(label, b"stash" | STASH) && (suffix.is_empty() || spec.is_some()) {
         let name = RefName::new(STASH)?;
-        let exists = store.resolve(name)?.id.is_some();
-        if exists && store.reflog_exists(name)? {
-            let log = store.reflog(name)?;
-            if let Some(entry) = log.entries().rev().nth(n) {
+        let resolved = store.resolve(name)?;
+        let warn = ctx.repo.config.boolean("core.warnambiguousrefs", true)?;
+        // With warnings off Git stops at the first matching rule. A literal
+        // one-level ref precedes refs/stash and cannot authorize its deletion.
+        let shadowed = !warn && label == b"stash" && store.resolve(RefName::new(label)?)?.id.is_some();
+        if let Some(id) = resolved.id.filter(|_| !shadowed) {
+            if warn && ambiguous(store, label, spec.is_some(), verb, selector)? {
+                return Ok(None);
+            }
+            if remove && resolved.name != STASH {
+                return Err(Error::invalid("refusing to remove a symbolic stash"));
+            }
+            let Some(spec) = spec else {
+                return Ok(Some(Selection { id, position: None, bare: true }));
+            };
+            let number = (!spec.is_empty() && spec.iter().all(u8::is_ascii_digit))
+                .then(|| revision::number(spec))
+                .transpose()?;
+            // Large decimal selectors name a time for lookup but an ordinal
+            // for deletion. Do not replay and then remove a different entry.
+            if number.is_some_and(|n| n >= 100_000_000) && remove {
+                return Err(Error::unsupported("removing an epoch-numbered stash"));
+            }
+            let now = remove && spec.eq_ignore_ascii_case(b"now");
+            if let Some(n) = number.filter(|&n| n < 100_000_000).or(now.then_some(0))
+                && store.reflog_exists(name)?
+            {
+                let log = store.reflog(name)?;
+                if now {
+                    let cutoff = crate::for_each_ref::object::date_now();
+                    if log.entries().any(|entry| i128::from(entry.timestamp) >= i128::from(cutoff)) {
+                        return Err(Error::unsupported("stash removal at a reflog timestamp boundary"));
+                    }
+                }
+                let Some(entry) = log.entries().rev().nth(n) else {
+                    let label = String::from_utf8_lossy(label);
+                    return Err(Error::invalid(format!(
+                        "log for '{label}' only has {} entries",
+                        log.entries().count()
+                    )));
+                };
+                if remove && log.entries().next_back().is_none_or(|tip| tip.new != id) {
+                    return Err(Error::invalid("stash tip changed before selection"));
+                }
                 let mut cut = log.stash_cut(n)?;
                 if remove
                     && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable
@@ -273,20 +358,17 @@ fn select<H: HashKind>(
                 {
                     selected.cache_peel(next.new, target);
                 }
-                return Ok(Some((entry.new, Some((n, cut)))));
+                return Ok(Some(Selection { id: entry.new, position: Some((n, cut)), bare: false }));
             }
-            let label = if selector.starts_with(b"stash@{") { "stash" } else { "refs/stash" };
-            return Err(Error::invalid(format!("log for '{label}' only has {} entries", log.entries().count())));
-        } else if !exists && argument.is_none() {
+        } else if argument.is_none() {
             eprintln!("No stash entries found.");
             return Ok(None);
         }
-    } else if !selector.is_empty() {
-        match revision::resolve::<H>(ctx, selector) {
-            Ok(object) => return Ok(Some((object.id, None))),
-            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => {}
-            Err(e) => return Err(e),
-        }
+    }
+    if !selector.is_empty()
+        && let Some(id) = exchange::resolve::<H>(ctx, revision)?
+    {
+        return Ok(Some(Selection { id, position: None, bare: false }));
     }
     eprintln!("error: {} is not a valid reference", selector_label(selector));
     Ok(None)

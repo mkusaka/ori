@@ -2375,6 +2375,96 @@ def stash_show_changes(r):
     r.setup('stash', 'push', '-uq', '-m', 'both')
 
 
+def stash_bare_drop(r):
+    listed_stashes(r)
+    for name in ('stash', 'refs/stash'):
+        yield step('stash', 'drop', name)
+        yield step('stash', 'drop', '-q', name)
+        yield step('stash', 'list', '--format=%gd %H')
+    yield step('stash', 'drop', '0001')
+    yield step('stash', 'drop', 'stash@{00}')
+    yield step('stash', 'list', '--format=%gd %H')
+
+
+def stash_bare_replay(r):
+    listed_stashes(r)
+    for action, name in (('pop', 'stash'), ('pop', 'refs/stash'), ('apply', 'stash')):
+        yield step('stash', action, '-q', name)
+        yield step('stash', 'list', '--format=%gd %H')
+        r.setup('reset', '--hard', '-q')
+    yield step('stash', 'branch', 'restored', 'refs/stash')
+    yield step('stash', 'list', '--format=%gd %H')
+
+
+def stash_ambiguous_branch(r):
+    listed_stashes(r)
+    r.setup('branch', 'stash')
+    for name in ('stash', 'stash@{0}', 'stash@{1}'):
+        for action in ('show', 'apply', 'drop', 'pop'):
+            yield step('stash', action, name)
+    yield step('stash', 'show', '--name-only', '0')
+    yield step('stash', 'show', '--name-only', 'refs/stash')
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'stash', 'show', 'stash')
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'stash', 'drop', 'stash@{0}')
+    yield step('stash', 'list', '--format=%gd %H')
+
+
+def stash_ambiguous_tag(r):
+    listed_stashes(r)
+    r.setup('tag', 'stash', 'HEAD')
+    for name in ('stash', 'stash@{0}', 'stash@{now}'):
+        yield step('stash', 'show', name)
+        yield step('stash', 'drop', '-q', name)
+        yield step('stash', 'pop', '-q', name)
+    yield step('stash', 'drop', 'refs/stash@{1}')
+    yield step('stash', 'list', '--format=%gd %H')
+
+
+def stash_ambiguous_full(r):
+    listed_stashes(r)
+    r.setup('branch', 'refs/stash')
+    for args in ((), ('0',), ('refs/stash',), ('refs/stash@{1}',)):
+        yield step('stash', 'show', *args)
+        yield step('stash', 'drop', *args)
+    yield step('stash', 'show', '--name-only', 'stash')
+    yield step('stash', 'drop', 'stash@{0}')
+
+
+def stash_literal_shadow(r):
+    listed_stashes(r)
+    r.setup('update-ref', '--create-reflog', 'stash', 'refs/stash@{1}')
+    for name in ('stash', 'stash@{0}'):
+        for args in (('show', '-p'), ('pop', '-q'), ('drop',)):
+            yield step('-c', 'core.warnAmbiguousRefs=false', 'stash', *args, name)
+    yield step('stash', 'list', '--format=%gd %H')
+
+
+def stash_other_reference(r):
+    listed_stashes(r)
+    tip = r.setup('rev-parse', 'refs/stash').strip().decode()
+    r.setup('branch', 'stash', tip)
+    r.setup('stash', 'clear')
+    for name in ('stash', 'stash@{0}', tip, 'refs/heads/stash'):
+        yield step('stash', 'show', '--name-only', name)
+        yield step('stash', 'drop', name)
+        yield step('stash', 'pop', name)
+    yield step('stash', 'show')
+    yield step('rev-parse', 'refs/heads/stash')
+
+
+def stash_time_selectors(r):
+    listed_stashes(r)
+    r.env['GIT_TEST_DATE_NOW'] = '1700000500'
+    for name in ('1700000000', '1700000059', '1700000060', '1700000999', 'refs/stash@{1700000060}',
+                 'stash@{1700000120}', 'stash@{now}'):
+        yield step('stash', 'show', '-p', name)
+    yield step('stash', 'apply', '-q', '1700000060')
+    r.setup('reset', '--hard', '-q')
+    yield step('stash', 'drop', 'stash@{now}')
+    yield step('stash', 'pop', '-q', 'refs/stash@{now}')
+    yield step('stash', 'list', '--format=%gd %H')
+
+
 def tagged_stash(r):
     stash_show_changes(r)
     r.setup('tag', '-am', 'entry', 'entry', 'refs/stash')
@@ -2905,6 +2995,18 @@ def sourced_blobs(r):
         yield step('--attr-source=' + rev, 'diff', '--exit-code', 'HEAD:sub/A.java', 'HEAD:sub/B.java')
 
 
+def path_file_errors(r):
+    seed(r)
+    r.write('a', b'pending\n')
+    r.write('paths', b'a\r\n"unterminated\r\n')
+    for cmd in (('stash', 'push'), ('add',), ('rm', '-n'), ('reset', 'HEAD'), ('commit', '-m', 'message')):
+        yield step(*cmd, '--pathspec-from-file=-', data=b'a\n"bad\\q"\n')
+        yield step(*cmd, '--pathspec-from-file=paths')
+        yield step(*cmd, '--pathspec-from-file=-', data=b'a\n""\n')
+        yield step(*cmd, '--pathspec-from-file=-', '--pathspec-file-nul', data=b'a\0\0')
+    yield step('status', '--short')
+
+
 def file_selection(r):
     seed(r)
     for path in ('a', 'tab\tname', 'other'):
@@ -2929,6 +3031,7 @@ def file_selection(r):
 cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.sourced-blobs': sourced_blobs,
          'ordinary.file-selection': file_selection,
+         'ordinary.path-file-errors': path_file_errors,
          'ordinary.tree-depth': tree_depth,
          'ordinary.revision-groups': revision_groups,
          'ordinary.resolved-filter-branch': resolved_filter_branch,
@@ -3080,6 +3183,14 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.stash-option-values': stash_option_values,
          'ordinary.stash-patch-options': stash_patch_options,
          'ordinary.stash-cleanup-order': stash_cleanup_order,
+         'ordinary.stash-bare-drop': stash_bare_drop,
+         'ordinary.stash-bare-replay': stash_bare_replay,
+         'ordinary.stash-ambiguous-branch': stash_ambiguous_branch,
+         'ordinary.stash-ambiguous-tag': stash_ambiguous_tag,
+         'ordinary.stash-ambiguous-full': stash_ambiguous_full,
+         'ordinary.stash-literal-shadow': stash_literal_shadow,
+         'ordinary.stash-other-reference': stash_other_reference,
+         'ordinary.stash-time-selectors': stash_time_selectors,
          'ordinary.stash-show-tags': stash_show_tags,
          'ordinary.stash-store-tags': stash_store_tags,
          'ordinary.stash-list-tags': stash_list_tags,

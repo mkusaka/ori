@@ -478,6 +478,63 @@ def stash_cut_peer(base, trace):
         r.git('fsck --strict')
 
 
+def stash_selector_guards(base, table, trace):
+    r = Repo(base, FORI, trace, table)
+    for msg in ('first', 'second'):
+        (r.root/'two').write_text(msg + '\n')
+        r.git('stash push -qm ' + msg)
+    tip = r.oid('refs/stash')
+    r.git('branch peer ' + tip)
+    hooks = r.dot/'hooks'
+    hooks.mkdir(exist_ok=True)
+    for name in ('reference-transaction', 'post-index-change', 'post-checkout'):
+        hook = hooks/name
+        hook.write_text('#!/bin/sh\ntouch unexpected\n')
+        hook.chmod(0o755)
+
+    def unchanged(selector, message):
+        def image():
+            return {p: (p.stat().st_ino, p.read_bytes()) for p in r.root.rglob('*') if p.is_file()}
+        before = image()
+        for action in ('drop', 'pop', 'branch restored'):
+            result = r.run('stash ' + action + ' ' + selector, exe=FORI)
+            check(result.returncode == 128 and message in result.stderr, (action, selector, result.stderr))
+            check(image() == before, (action, selector, 'changed repository before refusal'))
+
+    lock = r.dot/'index.lock'
+    lock.write_bytes(b'peer')
+    result = r.run('stash pop -q stash', exe=FORI)
+    check(result.returncode == 128 and tip.encode() in result.stderr, result.stderr)
+    check(r.oid('refs/stash') == tip and lock.read_bytes() == b'peer', 'bare pop lost saved tip or peer lock')
+    lock.unlink()
+    r.env['GIT_TEST_DATE_NOW'] = '1750000000'
+    unchanged('stash@{now}', b'timestamp boundary')
+    unchanged('1750000000', b'epoch-numbered stash')
+    if not table:
+        ref = r.dot/'refs/stash'
+        ref.write_text(r.oid('stash@{1}') + '\n')
+        try:
+            unchanged('0', b'tip changed')
+        finally:
+            ref.write_text(tip + '\n')
+    r.git('-c core.hooksPath=/dev/null symbolic-ref refs/stash refs/heads/peer')
+    unchanged('0', b'symbolic stash')
+    check(r.oid('refs/heads/peer') == tip, 'changed redirected stash')
+    r.git('fsck --strict')
+
+    r = Repo(base/'pop', FORI, trace, table)
+    for msg in ('peer', 'selected'):
+        (r.root/'two').write_text(msg + '\n')
+        r.git('stash push -qm ' + msg)
+    selected, peer = r.oid('refs/stash'), r.oid('stash@{1}')
+    status = r.overlap('stash pop -q stash', 'create index.lock', 'stash store ' + peer,
+                       pause_candidate=True, success=(False, True))
+    check(status == (128, 0) and not r.errors and selected.encode() in r.gated_stderr, (status, r.gated_stderr))
+    check(r.oid('refs/stash') == peer and r.oid('stash@{1}') == selected, 'bare pop removed a stash')
+    check((r.root/'two').read_bytes() == b'selected\n' and not list(r.dot.rglob('*.lock')), 'bare pop replay')
+    r.git('fsck --strict')
+
+
 def stash_slot_peers(base, trace):
     for table in (False, True):
         for case in ('store', 'clear', 'push', 'missing', 'changed', 'committed', 'interactive'):
@@ -558,6 +615,7 @@ fi
                 check(r.oid('refs/heads/peer') == old, (case, 'changed peer target'))
             r.git('fsck --strict')
         stash_exchange_peers(base/str(table)/'exchange', table)
+        stash_selector_guards(base/str(table)/'selectors', table, trace)
     stash_cut_peer(base/'cut', trace)
     print('PASS stash publication retained peer slots and hook observations', flush=True)
 

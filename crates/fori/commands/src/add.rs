@@ -210,6 +210,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
+const EMPTY_PATHSPEC: &str =
+    "empty string is not a valid pathspec. please use . instead if you meant to match all paths";
+
 pub(super) fn file_paths<'a>(
     ctx: &Context<'_>,
     from_file: Option<&OsStr>,
@@ -241,7 +244,9 @@ pub(super) fn file_paths<'a>(
                 for raw in input.strip_suffix(b"\n").unwrap_or(input).split(|&c| c == b'\n') {
                     let path = raw.strip_suffix(b"\r").unwrap_or(raw);
                     let start = decoded.len();
-                    crate::update_index::decode(path, false, decoded)?;
+                    crate::update_index::decode(path, false, decoded).map_err(|_| {
+                        Error::invalid(format!("line is badly quoted: {}", String::from_utf8_lossy(path)))
+                    })?;
                     if decoded.get(start..).is_none_or(|s| s.contains(&0)) {
                         return Err(Error::invalid("NUL in pathspec"));
                     }
@@ -251,7 +256,7 @@ pub(super) fn file_paths<'a>(
             };
             for path in paths.strip_suffix(&[0]).unwrap_or(paths).split(|&c| c == 0) {
                 if path.is_empty() {
-                    return Err(Error::invalid("empty pathspec"));
+                    return Err(Error::invalid(EMPTY_PATHSPEC));
                 }
                 specs.push(path);
             }
@@ -321,9 +326,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let mut specs = Vec::with_capacity(opts.paths.len());
     for &path in &opts.paths {
         if path.is_empty() {
-            return Err(Error::invalid(
-                "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
-            ));
+            return Err(Error::invalid(EMPTY_PATHSPEC));
         }
         if path.starts_with(b"/") {
             let root = root.as_os_str().as_bytes();

@@ -126,20 +126,21 @@ pub(super) fn run<H: HashKind>(
         }
     }
     let name = RefName::new(STASH)?;
-    let Some((id, position)) = super::select(ctx, store, selector, verb != b"apply")? else {
+    let Some(super::Selection { id, position, bare }) = super::select(ctx, store, selector, verb)? else {
         return Ok(ExitStatus::Fatal);
     };
     let selector = selector.unwrap_or(b"0");
     let remove = verb != b"apply" && position.is_some();
+    let bare_recovery = (bare && verb == b"pop").then(|| super::Recovery::new("refs/stash (entry kept)", id));
     let recovery = position
         .as_ref()
         .filter(|_| verb == b"pop")
         .map(|(n, _)| super::Recovery::new(&format!("stash@{{{n}}} (entry kept)"), id));
     let objects = ctx.objects::<H>()?;
     let commit = validate(&objects, id, Some(selector))?;
-    if matches!(verb, b"pop" | b"drop") && position.is_none() {
-        eprintln!("error: '{}' is not a stash reference", String::from_utf8_lossy(selector));
-        return Ok(ExitStatus::Failure);
+    if matches!(verb, b"pop" | b"drop") && !bare && position.is_none() {
+        eprintln!("error: '{}' is not a stash reference", super::selector_label(selector));
+        return Ok(ExitStatus::Fatal);
     }
     if verb != b"drop" {
         let super::Validated { parent, base, staged, extra, .. } = commit;
@@ -280,6 +281,13 @@ pub(super) fn run<H: HashKind>(
                 return Ok(status);
             }
         }
+        if matches!(outcome, ExitStatus::Success | ExitStatus::Failure)
+            && let Some(saved) = bare_recovery
+            && let Ok(current) = super::refs::store::<H>(ctx)
+            && super::store::tip(&*current).is_ok_and(|tip| tip == Some(id))
+        {
+            saved.done();
+        }
         if outcome != ExitStatus::Success {
             if verb == b"pop" {
                 ctx.line(b"The stash entry is kept in case you need it again.")?;
@@ -295,6 +303,12 @@ pub(super) fn run<H: HashKind>(
             }
             return Ok(outcome);
         }
+    }
+    // A bare ref can supply the replay, but reflog deletion requires @{...}.
+    if bare && verb != b"apply" {
+        let label = String::from_utf8_lossy(selector);
+        eprintln!("error: not a reflog: {label}\nerror: {label}: Could not drop stash entry");
+        return Ok(ExitStatus::Fatal);
     }
     if remove {
         let (n, cut) = position.ok_or_else(|| Error::invalid("missing stash position"))?;
@@ -320,11 +334,7 @@ pub(super) fn run<H: HashKind>(
             saved.done();
         }
         if !quiet {
-            let label = if selector.iter().all(u8::is_ascii_digit) {
-                format!("refs/stash@{{{n}}}")
-            } else {
-                String::from_utf8_lossy(selector).into_owned()
-            };
+            let label = super::selector_label(selector);
             ctx.line(format!("Dropped {label} ({})", id.hex().as_str()).as_bytes())?;
         }
     }

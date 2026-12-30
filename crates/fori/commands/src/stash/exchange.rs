@@ -138,7 +138,7 @@ pub(super) fn run<H: HashKind>(
     export_chain(ctx, store, target, revisions)
 }
 
-fn resolve<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Option<Id<H>>> {
+pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Option<Id<H>>> {
     match revision::resolve::<H>(ctx, name) {
         Ok(rev) => Ok(Some(rev.id)),
         Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(_)) => Ok(None),
