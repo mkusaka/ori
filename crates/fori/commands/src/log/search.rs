@@ -1,13 +1,14 @@
 use crate::{
     Context,
     colour::Palette,
-    grep::pattern::{Pattern, Settings, Syntax},
+    grep::pattern::{Origin, Pattern, Settings, Syntax},
 };
 use fori_core::{Error, Result};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Field {
     Message,
+    Reflog,
     Author,
     Committer,
 }
@@ -23,6 +24,7 @@ pub(crate) struct Query<'a> {
 
 pub(crate) struct Filter {
     message: Vec<Pattern>,
+    reflog: Vec<Pattern>,
     author: Vec<Pattern>,
     committer: Vec<Pattern>,
     all: bool,
@@ -68,13 +70,18 @@ impl<'a> Query<'a> {
         };
         let settings = Settings { syntax, fold: self.fold, ..Settings::default() };
         let mut message = Vec::new();
+        let mut reflog = Vec::new();
         let mut author = Vec::new();
         let mut committer = Vec::new();
-        for (field, raw) in self.terms {
-            let group = match field {
-                Field::Message => &mut message,
-                Field::Author => &mut author,
-                Field::Committer => &mut committer,
+        // grep.c compiles headers before regular patterns, in input order within each group.
+        let headers = self.terms.iter().filter(|(field, _)| *field != Field::Message);
+        let messages = self.terms.iter().filter(|(field, _)| *field == Field::Message);
+        for &(field, raw) in headers.chain(messages) {
+            let (group, origin) = match field {
+                Field::Message => (&mut message, Origin::Command),
+                Field::Reflog => (&mut reflog, Origin::Header),
+                Field::Author => (&mut author, Origin::Header),
+                Field::Committer => (&mut committer, Origin::Header),
             };
             for term in raw.split(|&b| b == b'\n') {
                 // In a boolean search, leading .* and trailing empty Perl
@@ -93,12 +100,12 @@ impl<'a> Query<'a> {
                 {
                     group.push(Pattern::compile(literal, Settings { syntax: Syntax::Fixed, ..settings })?);
                 } else {
-                    group.push(Pattern::compile(term, settings)?);
+                    group.push(origin.compile(term, settings)?);
                 }
             }
         }
         let colours = if colour && !self.invert { Some(ctx.colour("grep")?.force(true)) } else { None };
-        Ok(Some(Filter { message, author, committer, invert: self.invert, all: self.all, colours }))
+        Ok(Some(Filter { message, reflog, author, committer, invert: self.invert, all: self.all, colours }))
     }
 }
 
@@ -161,27 +168,32 @@ impl Filter {
         self.matches_message(message)
     }
 
+    fn found(patterns: &[Pattern], message: &[u8]) -> Result<bool> {
+        for line in message.split_inclusive(|&b| b == b'\n') {
+            if Self::hit(patterns, line.strip_suffix(b"\n").unwrap_or(line))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn matches_reflog(&self, message: &[u8]) -> Result<bool> {
+        Ok(self.reflog.is_empty() || Self::found(&self.reflog, message)?)
+    }
+
     pub(crate) fn matches_message(&self, message: &[u8]) -> Result<bool> {
         if self.message.is_empty() {
             return Ok(true);
         }
-        let found = |patterns: &[Pattern]| -> Result<bool> {
-            for line in message.split_inclusive(|&b| b == b'\n') {
-                if Self::hit(patterns, line.strip_suffix(b"\n").unwrap_or(line))? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        };
         if self.all {
             for pattern in &self.message {
-                if !found(std::slice::from_ref(pattern))? {
+                if !Self::found(std::slice::from_ref(pattern), message)? {
                     return Ok(self.invert);
                 }
             }
             Ok(!self.invert)
         } else {
-            Ok(found(&self.message)? != self.invert)
+            Ok(Self::found(&self.message, message)? != self.invert)
         }
     }
 

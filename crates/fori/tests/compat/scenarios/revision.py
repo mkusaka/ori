@@ -967,6 +967,63 @@ def tree_attributes(r):
     yield step('grep', '-l', 'first', 'HEAD', '--', ':(attr:label)')
 
 
+def search_origins(r):
+    seed(r)
+    for field in ('author', 'committer', 'grep'):
+        for cmd in ('log', 'rev-list'):
+            yield step(cmd, '--' + field + '=[', 'HEAD')
+    yield step('log', '--grep=m[', '--committer=c[', '--author=a[')
+    yield step('log', '--grep=first\nx[')
+    yield step('log', '-g', '--grep-reflog=[')
+    yield step('format-patch', '--stdout', '--root', '--grep=[')
+
+
+def search_reflog(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    yield step('log', '-g', '--author=a[', '--grep-reflog=r[')
+    yield step('log', '-g', '--grep-reflog=r[', '--committer=c[')
+    yield step('log', '-g', '--grep=m[', '--grep-reflog=r[')
+    yield step('log', '-g', '--format=%gs', '--grep-reflog=first', '--grep=first')
+    yield step('log', '-g', '--format=%gs', '--grep-reflog=first', '--grep=second', '--invert-grep')
+    yield step('log', '-g', '--format=%gs', '--grep-reflog=first', '--grep-reflog=second', '--all-match')
+
+
+def grep_origins(r):
+    seed(r)
+    r.write('patterns', b'first\n\nx[\n')
+    yield step('grep', '[')
+    yield step('grep', '-e', 'first', '-e', 'x[')
+    yield step('grep', '-f', 'patterns')
+    yield step('grep', '-f', '-', data=b'first\n\nx[\n')
+    yield step('grep', '-f', '-', data=b'first\r\n')
+    yield step('grep', '-F', '-e', '[', '-e', 'first')
+
+
+def search_errors(r):
+    seed(r)
+    for expr in ('[a', '[^', '[]', '[[:bogus:]]', '[z-a]', 'x\\', r'\('):
+        yield step('log', '--author=' + expr)
+        yield step('grep', '-e', expr)
+    yield step('rev-list', '-E', '--grep=(', 'HEAD')
+    yield step('log', '-E', '--grep=(first|other')
+    yield step('grep', '-E', '*a')
+    yield step('log', '-F', '--grep=[')
+
+
+def search_brackets(r):
+    seed(r)
+    r.write('a', b'[first]\nstar*\nplain\n&|~\n')
+    r.setup('commit', '-qam', '[second]')
+    for expr in ('[[]', '[]]', '[^]]', '[]a]', '[a[b]', '[&|~]', '[[]second[]]'):
+        yield step('grep', '-n', expr, '--', 'a')
+        yield step('log', '--format=%s', '--grep=' + expr)
+    for expr in ('[]-z]', '[a-z-]', '[[:alpha:]-]', '[a--b]', '[a-z-A]', '[a&&b]'):
+        yield step('grep', '-E', expr, '--', 'a')
+    yield step('grep', '-G', '*')
+    yield step('grep', '-E', 'a)')
+
+
 def grep_sources(r):
     seed(r)
     r.write('b', b'second\n')
@@ -2058,6 +2115,11 @@ cases = {
     'revision.historical-lines': historical_lines,
     'revision.mixed-show': mixed_show,
     'revision.history-selection': history_selection,
+    'revision.search-origins': search_origins,
+    'revision.search-reflog': search_reflog,
+    'revision.grep-origins': grep_origins,
+    'revision.search-errors': search_errors,
+    'revision.search-brackets': search_brackets,
     'revision.grep-sources': grep_sources,
     'revision.grep-standalone-attributes': grep_standalone_attributes,
     'revision.grep-directory-attributes': grep_directory_attributes,

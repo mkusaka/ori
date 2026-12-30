@@ -1,4 +1,4 @@
-use super::pattern::{Pattern, Settings, Syntax};
+use super::pattern::{Origin, Pattern, Settings, Syntax};
 use crate::revision::number;
 use fori_core::{Error, Result};
 use std::ffi::{OsStr, OsString};
@@ -74,27 +74,27 @@ pub(super) enum Term {
     Nested(Groups),
 }
 
-enum Input {
-    Pattern(Vec<u8>),
+enum Input<'a> {
+    Pattern(Vec<u8>, Origin<'a>),
     Open,
     Close,
 }
 
 #[derive(Default)]
-struct Parser {
+struct Parser<'a> {
     opts: Options,
     settings: Settings,
-    atoms: Vec<(bool, bool, Input)>,
+    atoms: Vec<(bool, bool, Input<'a>)>,
     depth: usize,
     and: bool,
     not: bool,
     pending: bool,
 }
 
-impl Parser {
-    fn atom(&mut self, bytes: &[u8]) {
+impl<'a> Parser<'a> {
+    fn atom(&mut self, bytes: &[u8], origin: Origin<'a>) {
         for part in bytes.split(|&b| b == b'\n') {
-            self.atoms.push((self.and, self.not, Input::Pattern(part.to_vec())));
+            self.atoms.push((self.and, self.not, Input::Pattern(part.to_vec(), origin)));
             self.and = false;
             self.not = false;
             self.pending = false;
@@ -123,7 +123,7 @@ impl Parser {
         Ok(())
     }
 
-    fn file(&mut self, cwd: &Path, bytes: &[u8]) -> Result<()> {
+    fn file(&mut self, cwd: &Path, bytes: &'a [u8]) -> Result<()> {
         let content = if bytes == b"-" {
             let mut content = Vec::new();
             std::io::stdin().lock().read_to_end(&mut content).map_err(|e| Error::io("read patterns", "stdin", e))?;
@@ -132,8 +132,14 @@ impl Parser {
             let path = cwd.join(OsStr::from_bytes(bytes));
             std::fs::read(&path).map_err(|e| Error::io("read patterns", path, e))?
         };
-        for line in content.split(|&b| b == b'\n').filter(|v| !v.is_empty()) {
-            self.atom(line);
+        // Git numbers nonempty patterns, not physical lines (builtin/grep.c:file_callback).
+        for (i, line) in content
+            .split_inclusive(|&b| b == b'\n')
+            .map(|s| s.strip_suffix(b"\r\n").or_else(|| s.strip_suffix(b"\n")).unwrap_or(s))
+            .filter(|s| !s.is_empty())
+            .enumerate()
+        {
+            self.atom(line, Origin::File(bytes, i.saturating_add(1)));
         }
         Ok(())
     }
@@ -232,9 +238,9 @@ impl Parser {
         Ok(())
     }
 
-    fn value(&mut self, cwd: &Path, key: &[u8], value: &[u8]) -> Result<()> {
+    fn value(&mut self, cwd: &Path, key: &[u8], value: &'a [u8]) -> Result<()> {
         match key {
-            b"e" => self.atom(value),
+            b"e" => self.atom(value, Origin::Option),
             b"f" => self.file(cwd, value)?,
             b"A" | b"--after-context" => self.opts.after = number(value)?,
             b"B" | b"--before-context" => self.opts.before = number(value)?,
@@ -257,7 +263,7 @@ impl Parser {
         if self.atoms.is_empty()
             && let Some((arg, tail)) = rest.split_first()
         {
-            self.atom(arg.as_bytes());
+            self.atom(arg.as_bytes(), Origin::Command);
             rest = tail;
         }
         if self.depth != 0 {
@@ -269,7 +275,7 @@ impl Parser {
         // Keep the original grouping rather than distributing AND over OR:
         // distribution can grow exponentially and changes --all-match.
         if let Some(open) = &mut self.opts.open
-            && let [(_, false, Input::Pattern(bytes))] = self.atoms.as_slice()
+            && let [(_, false, Input::Pattern(bytes, _))] = self.atoms.as_slice()
         {
             open.fold = self.settings.fold;
             open.jump = Some(bytes.clone());
@@ -278,9 +284,9 @@ impl Parser {
         let mut groups = Groups::new();
         for (and, not, input) in self.atoms {
             let (and, not, term) = match input {
-                Input::Pattern(bytes) => {
+                Input::Pattern(bytes, origin) => {
                     let id = self.opts.patterns.len();
-                    self.opts.patterns.push(Pattern::compile(&bytes, self.settings)?);
+                    self.opts.patterns.push(origin.compile(&bytes, self.settings)?);
                     (and, not, Term::Leaf(id))
                 }
                 Input::Open => {

@@ -115,7 +115,6 @@ fn display<H: HashKind>(
     let mut abbrev = None;
     let mut diff_abbrev = None;
     let mut grep = super::search::Query::default();
-    let mut messages = super::search::Query::default();
     let mut all = false;
     let mut branches = Vec::new();
     let mut limits = fori_history::Options::default();
@@ -207,11 +206,11 @@ fn display<H: HashKind>(
             }
             _ if grep.option(value) => (),
             _ if let Some(pattern) = value.strip_prefix(b"--grep-reflog=") => {
-                messages.terms.push((super::search::Field::Message, pattern));
+                grep.terms.push((super::search::Field::Reflog, pattern));
             }
             b"--grep-reflog" => {
                 let pattern = args.next().ok_or_else(|| Error::invalid("missing reflog pattern"))?;
-                messages.terms.push((super::search::Field::Message, pattern));
+                grep.terms.push((super::search::Field::Reflog, pattern));
             }
             b"--oneline" => {
                 abbreviate = true;
@@ -288,10 +287,6 @@ fn display<H: HashKind>(
         None
     };
     let root = diff.is_some() && ctx.repo.config.boolean("log.showroot", true)?;
-    // Reflog patterns form a separate header group, not commit message terms.
-    messages.syntax = grep.syntax;
-    messages.fold = grep.fold;
-    let reflog_filter = messages.compile(ctx, false)?;
     let filter = grep.compile(ctx, false)?;
     let mut identity = Vec::new();
     let commit_date =
@@ -513,13 +508,9 @@ fn display<H: HashKind>(
         let encoding = original.encoding();
         let bytes = output_encoding.convert(encoding, &raw, &mut converted)?;
         let commit = if std::ptr::eq(bytes, raw.as_slice()) { original } else { fori_history::Commit::parse(bytes)? };
-        if let Some(filter) = &reflog_filter
-            && !filter.matches_message(record.message)?
-        {
-            continue;
-        }
         if let Some(filter) = &filter
-            && !filter.matches(bytes, commit.message(), &standard, &mut identity)?
+            && (!filter.matches_reflog(record.message)?
+                || !filter.matches(bytes, commit.message(), &standard, &mut identity)?)
         {
             continue;
         }

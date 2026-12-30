@@ -20,6 +20,34 @@ pub(crate) struct Settings {
     pub utf: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Origin<'a> {
+    Command,
+    Header,
+    Option,
+    File(&'a [u8], usize),
+}
+
+impl Origin<'_> {
+    pub(crate) fn compile(self, bytes: &[u8], settings: Settings) -> Result<Pattern> {
+        Pattern::compile(bytes, settings).map_err(|err| {
+            let fori_core::Reason::Invalid(detail) = err.reason() else { return err };
+            if !matches!(settings.syntax, Syntax::Basic | Syntax::Extended) || bytes.contains(&0) {
+                return err;
+            }
+            // Diagnostic layout from Git grep.c:compile_regexp_failed.
+            let pattern = String::from_utf8_lossy(bytes);
+            let source = match self {
+                Self::Command => "command line",
+                Self::Header => "header",
+                Self::Option => "-e option",
+                Self::File(path, n) => &format!("In '{}' at {n}", String::from_utf8_lossy(path)),
+            };
+            Error::invalid(format!("{source}, '{pattern}': {detail}"))
+        })
+    }
+}
+
 pub(crate) struct Pattern {
     engine: Engine,
     word: bool,
@@ -326,6 +354,15 @@ pub(crate) fn message_expression(text: &str) -> Result<String> {
     translate_posix(text, Syntax::Extended, true)
 }
 
+// regerror wording differs between Darwin and GNU (Git compat/regex/regcomp.c).
+fn posix_error(darwin: &str, gnu: &str) -> Error {
+    Error::invalid(if cfg!(target_os = "macos") { darwin } else { gnu })
+}
+
+fn parentheses() -> Error {
+    posix_error("parentheses not balanced", r"Unmatched ( or \(")
+}
+
 fn translate_posix(text: &str, syntax: Syntax, message: bool) -> Result<String> {
     if !message && !text.is_ascii() {
         return Err(Error::unsupported("locale-dependent regular expression"));
@@ -334,15 +371,25 @@ fn translate_posix(text: &str, syntax: Syntax, message: bool) -> Result<String> 
     let mut out = String::new();
     let mut chars = text.chars().peekable();
     let mut repeated = false;
+    let mut depth = 0usize;
     while let Some(c) = chars.next() {
-        let quantifier = !basic && matches!(c, '*' | '+' | '?');
-        if cfg!(target_os = "macos") && repeated && quantifier {
-            return Err(Error::invalid("repetition-operator operand invalid"));
+        if basic && c == '*' && (out.is_empty() || out == "^") {
+            out.push_str(r"\*");
+            continue;
+        }
+        let quantifier = c == '*' || !basic && matches!(c, '+' | '?');
+        if quantifier && (out.is_empty() || cfg!(target_os = "macos") && repeated) {
+            return Err(posix_error("repetition-operator operand invalid", "Invalid preceding regular expression"));
         }
         repeated = quantifier;
         match c {
             '\\' => {
-                let next = chars.next().ok_or_else(|| Error::invalid("trailing backslash"))?;
+                let next = chars.next().ok_or_else(|| posix_error(r"trailing backslash (\)", "Trailing backslash"))?;
+                if basic && next == '(' {
+                    depth = depth.saturating_add(1);
+                } else if basic && next == ')' {
+                    depth = depth.checked_sub(1).ok_or_else(parentheses)?;
+                }
                 if basic && "+?|(){}".contains(next) || !basic && matches!(next, 'p' | 'P') {
                     out.push(next);
                 } else if ".*+?()[]{}\\^$|".contains(next) {
@@ -365,11 +412,37 @@ fn translate_posix(text: &str, syntax: Syntax, message: bool) -> Result<String> 
             }
             '[' => {
                 out.push(c);
-                while let Some(inner) = chars.next() {
+                if chars.next_if_eq(&'^').is_some() {
+                    out.push('^');
+                }
+                let mut first = true;
+                let mut previous = None;
+                let mut range = None;
+                let invalid_range = || posix_error("invalid character range", "Invalid range end");
+                loop {
+                    let Some(inner) = chars.next() else {
+                        let gnu = if first { "Invalid regular expression" } else { "Unmatched [ or [^" };
+                        return Err(posix_error("brackets ([ ]) not balanced", gnu));
+                    };
+                    // A leading ] or - and a trailing - are literal members.
+                    if !first && inner == ']' {
+                        out.push(inner);
+                        break;
+                    }
+                    if !first && inner == '-' && range.is_none() && chars.peek() != Some(&']') {
+                        range = Some(previous.take().ok_or_else(invalid_range)?);
+                        out.push('-');
+                        continue;
+                    }
+                    first = false;
                     if inner == '[' && chars.next_if_eq(&':').is_some() {
+                        if range.is_some() {
+                            return Err(invalid_range());
+                        }
+                        previous = None;
                         let name = chars.by_ref().take_while(|&c| c != ':').collect::<String>();
-                        if chars.next() != Some(']') || matches!(chars.peek(), Some('-')) || out.ends_with('-') {
-                            return Err(Error::unsupported("bracket class range"));
+                        if chars.next() != Some(']') {
+                            return Err(Error::unsupported("unfinished bracket class"));
                         }
                         // Expand in the C locale (or on ASCII-only input).
                         // In particular POSIX space includes vertical tab.
@@ -386,22 +459,33 @@ fn translate_posix(text: &str, syntax: Syntax, message: bool) -> Result<String> 
                             "space" => "\t-\r ",
                             "upper" => "A-Z",
                             "xdigit" => "A-Fa-f0-9",
-                            _ => return Err(Error::unsupported("unknown bracket class")),
+                            "<" | ">" => return Err(Error::unsupported("word boundary bracket class")),
+                            _ => return Err(posix_error("invalid character class", "Invalid character class name")),
                         });
-                    } else if inner == '\\'
-                        && chars.peek().is_some_and(char::is_ascii_alphanumeric)
-                        && !out.ends_with('-')
+                        continue;
+                    }
+                    if inner == '[' && matches!(chars.peek(), Some('.' | '='))
+                        || inner == '\\' && (range.is_some() || !chars.peek().is_some_and(char::is_ascii_alphanumeric))
                     {
-                        // POSIX bracket expressions include the backslash as
-                        // a member. Rust would interpret e.g. \d as digits.
-                        out.push_str(r"\\");
-                    } else if "[\\&~|".contains(inner) {
                         return Err(Error::unsupported("complex bracket expression"));
-                    } else {
-                        out.push(inner);
-                        if inner == ']' {
-                            break;
+                    }
+                    if let Some(start) = range.take() {
+                        if start > inner {
+                            return Err(invalid_range());
                         }
+                    } else {
+                        previous = Some(inner);
+                    }
+                    // Quote members that would start nested sets, set operators or escapes in Rust.
+                    match inner {
+                        '[' => out.push_str(r"\x5b"),
+                        ']' => out.push_str(r"\x5d"),
+                        '-' => out.push_str(r"\x2d"),
+                        '\\' => out.push_str(r"\x5c"),
+                        '&' => out.push_str(r"\x26"),
+                        '~' => out.push_str(r"\x7e"),
+                        '|' => out.push_str(r"\x7c"),
+                        _ => out.push(inner),
                     }
                 }
             }
@@ -413,6 +497,17 @@ fn translate_posix(text: &str, syntax: Syntax, message: bool) -> Result<String> 
                 out.push_str(r"\{");
             }
             '(' if message && chars.peek() == Some(&'?') => return Err(Error::invalid("invalid ERE group")),
+            '(' if !basic => {
+                depth = depth.saturating_add(1);
+                out.push(c);
+            }
+            ')' if !basic => {
+                if depth == 0 {
+                    out.push('\\');
+                }
+                depth = depth.saturating_sub(1);
+                out.push(c);
+            }
             '^' if !message && !out.is_empty() => return Err(Error::unsupported("embedded anchor")),
             '$' if !message && chars.peek().is_some() => return Err(Error::unsupported("embedded anchor")),
             '+' | '?' | '(' | ')' | '{' | '}' | '|' if basic => {
@@ -421,6 +516,9 @@ fn translate_posix(text: &str, syntax: Syntax, message: bool) -> Result<String> 
             }
             _ => out.push(c),
         }
+    }
+    if depth != 0 {
+        return Err(parentheses());
     }
     Ok(out)
 }
@@ -499,7 +597,7 @@ fn branches(text: &str, fold: bool, utf: bool) -> Result<Vec<Branch>> {
             '\\' => escaped = true,
             '[' => class = true,
             '(' => depth = depth.saturating_add(1),
-            ')' => depth = depth.checked_sub(1).ok_or_else(|| Error::invalid("unmatched parenthesis"))?,
+            ')' => depth = depth.checked_sub(1).ok_or_else(parentheses)?,
             '*' | '+' | '?' | '{' => {
                 if text.get(..at).is_some_and(|p| p.ends_with('(')) {
                     return Err(Error::unsupported("ambiguous regular expression"));
