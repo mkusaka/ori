@@ -1766,6 +1766,97 @@ def mail_auto_number(r):
     yield step('-c', 'format.numbered=true', 'format-patch', '--stdout', '-k', '-2')
 
 
+def cover_branches(r):
+    for i in range(5):
+        r.write('f', f'{i}\n'.encode())
+        r.setup('add', 'f')
+        r.setup('commit', '-qm', f'edit  {i}')
+    current = r.setup('branch', '--show-current').strip().decode()
+    r.setup('branch', 'topic', 'HEAD^')
+    r.setup('branch', 'parallel')
+    for name in (current, 'topic', 'parallel'):
+        r.setup('config', f'branch.{name}.description', f'{name} series\n\nDetails for {name}')
+
+
+def mail_cover_branches(r):
+    cover_branches(r)
+    for tip in ('HEAD', '@', 'topic', 'refs/heads/topic', 'heads/topic', 'parallel', 'topic~0'):
+        yield step('format-patch', '--stdout', '--cover-letter', '-2', '--skip=1', tip)
+    yield step('format-patch', '--stdout', '--cover-letter', '--grep=edit  2', '-1', 'topic')
+    yield step('format-patch', '--stdout', '--cover-letter', '--reverse', '-2', 'topic')
+
+
+def mail_cover_ranges(r):
+    cover_branches(r)
+    for args in (('topic', '^HEAD~3'), ('^HEAD~3', 'topic'), ('HEAD~3..topic',), ('HEAD~3..',),
+                 ('HEAD~3..HEAD',), ('topic', 'parallel'), ('HEAD', 'parallel'), ('topic', 'HEAD')):
+        yield step('format-patch', '--stdout', '--cover-letter', '-2', '--skip=1', *args)
+    yield step('format-patch', '--stdout', '--cover-letter', '--skip=1', 'HEAD~3')
+    yield step('format-patch', '--stdout', '--cover-letter', '--root', '--skip=1', 'topic')
+
+
+def mail_cover_paragraphs(r):
+    output_series(r)
+    for description in (b'title', b'one  \n two \t\n \t\n\n  body  \nnext\t\n', b'title\n\nbody\n\n\n',
+                        b'\nfirst\n\nrest\n', b'  \t\n', b'title\n\n\n\nbody', b'one\n \nbody'):
+        r.write('desc', description)
+        for mode in ('message', 'subject', 'auto'):
+            yield step('format-patch', '--stdout', '--cover-letter', '--description-file=desc',
+                       '--cover-from-description=' + mode, '-2')
+
+
+def mail_cover_files(r):
+    cover_branches(r)
+    r.write('-', b'file called dash\n\nBody\n')
+    r.write('crlf', b'one\r\ntwo\r\n\r\nbody\r\n\r\n')
+    for name in ('-', 'crlf'):
+        for mode in ('subject', 'message', 'auto', 'none'):
+            yield step('format-patch', '--stdout', '--cover-letter', '--description-file', name,
+                       '--cover-from-description=' + mode, '-2')
+    yield step('format-patch', '--cover-letter', '--description-file=crlf', '--cover-from-description=subject',
+               '-o', 'series', '-2')
+
+
+def mail_cover_auto(r):
+    output_series(r)
+    for n in (100, 101):
+        r.write('desc', (('word ' * 19 + 'x' * (n - 95)) + '\n\nBody\n').encode())
+        yield step('format-patch', '--stdout', '--cover-letter', '--description-file=desc',
+                   '--cover-from-description=auto', '-2')
+        yield step('-c', 'format.coverFromDescription=auto', 'format-patch', '--stdout', '--cover-letter',
+                   '--description-file=desc', '-2')
+
+
+def mail_list_tabs(r):
+    output_series(r)
+    for title in ('word\tword', 'abc ' * 16 + 'a\tb', 'a \t  b', '[PATCH foo]    x\ty', '界' * 34 + ' b'):
+        r.write('f', title.encode())
+        r.setup('commit', '-qam', title)
+    for fmt in ('shortlog', 'modern', 'log:%w(72)%s'):
+        yield step('format-patch', '--stdout', '--commit-list-format=' + fmt, '-5')
+    yield step('format-patch', '--stdout', '--reverse', '--cover-letter', '-5')
+
+
+def mail_list_decorations(r):
+    cover_branches(r)
+    r.setup('tag', 'v1', 'HEAD~2')
+    r.setup('tag', '-am', 'release', 'release', 'HEAD')
+    r.setup('update-ref', 'refs/remotes/origin/main', 'HEAD')
+    for fmt in ('%d %s', '%D', '%(decorate)', '%(decorate:prefix=[,suffix=],separator=;)', '%h%d %s',
+                'log:%(count) %D %s', '%+d %s', '%%d %d', '%<(15)%D', '%S %N %d'):
+        yield step('format-patch', '--stdout', '--commit-list-format=' + fmt, '-3')
+    yield step('-c', 'log.decorate=full', '-c', 'log.excludeDecoration=refs/tags/*',
+               'format-patch', '--stdout', '--commit-list-format=%D', '-3')
+
+
+def mail_cover_detached(r):
+    cover_branches(r)
+    r.setup('checkout', '--detach', '-q', 'HEAD')
+    for fmt in ('shortlog', 'modern', 'log:%D %s', '%d'):
+        yield step('format-patch', '--stdout', '--commit-list-format=' + fmt, '-3')
+    yield step('format-patch', '--stdout', '--cover-letter', '-2', 'topic', '--skip=1')
+
+
 def mail_list_counts(r):
     for i in range(11):
         r.write('f', f'{i}\n'.encode())
@@ -4557,6 +4648,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-serial-resets': mail_serial_resets,
          'patches.mail-auto-number': mail_auto_number,
          'patches.mail-cover-list-reset': mail_cover_list_reset,
+         'patches.mail-cover-branches': mail_cover_branches,
+         'patches.mail-cover-ranges': mail_cover_ranges,
+         'patches.mail-cover-paragraphs': mail_cover_paragraphs,
+         'patches.mail-cover-files': mail_cover_files,
+         'patches.mail-cover-auto': mail_cover_auto,
+         'patches.mail-list-tabs': mail_list_tabs,
+         'patches.mail-list-decorations': mail_list_decorations,
+         'patches.mail-cover-detached': mail_cover_detached,
          'patches.mail-list-counts': mail_list_counts,
          'patches.mail-list-fields': mail_list_fields,
          'patches.mail-list-map': mail_list_map,

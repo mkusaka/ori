@@ -1,6 +1,6 @@
 //! Choose cover text before publishing any member of the series.
 use super::{Context, HashKind, Mail, revision};
-use fori_core::{Error, Id, Result};
+use fori_core::{Error, Result};
 use std::os::unix::ffi::OsStrExt;
 
 /// Cover lists have two per-row fields instead of a revision source and log notes.
@@ -61,35 +61,53 @@ impl Mode {
     }
 }
 
-fn description<H: HashKind>(ctx: &Context<'_>, opts: &Mail<'_>, tip: Id<H>) -> Result<Vec<u8>> {
+// The description belongs to the requested branch, not the first commit left after filtering.
+fn branch_name<'a>(opts: &Mail<'a>) -> Option<&'a [u8]> {
+    let mut positive = opts.revs.iter().copied().filter(|rev| !rev.starts_with(b"^"));
+    let Some(name) = positive.next() else { return Some(b"HEAD") };
+    if positive.next().is_some() {
+        return None;
+    }
+    if let Some(at) = name.windows(2).position(|w| w == b"..") {
+        let right = name.get(at.saturating_add(2)..)?;
+        return if right.is_empty() { Some(b"HEAD") } else { Some(right) };
+    }
+    // A lone revision without a limit is a base for implicit HEAD.
+    if !opts.root && opts.walk.max_count.is_none() && opts.revs.len() == 1 {
+        return Some(b"HEAD");
+    }
+    Some(name)
+}
+
+fn description<H: HashKind>(ctx: &Context<'_>, opts: &Mail<'_>) -> Result<Vec<u8>> {
     if let Some(file) = opts.comparison.description_file.filter(|s| !s.is_empty()) {
-        if file == b"-" {
-            return Err(Error::unsupported("cover description from stdin"));
-        }
-        return crate::bounded::Budget::new(1 << 20).file(&ctx.cwd.join(std::ffi::OsStr::from_bytes(file)));
+        // Unlike mailsplit, --description-file treats '-' as a literal filename.
+        let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(file));
+        return crate::bounded::Budget::new(1 << 20).file(&path).map_err(|err| {
+            let fori_core::Reason::Io { source, .. } = err.reason() else { return err };
+            let message = source.to_string();
+            let detail = message.split_once(" (os error ").map_or(message.as_str(), |(text, _)| text);
+            Error::invalid(format!(
+                "unable to read branch description file '{}': {detail}",
+                String::from_utf8_lossy(file)
+            ))
+        });
     }
-    let head = revision::head::<H>(&ctx.repo.layout)?;
-    let mut branch = head.name.strip_prefix(b"refs/heads/").filter(|_| head.id == Some(tip));
-    // A single revision without a limit is the base, not the branch
-    // whose description should be used for the implicitly selected HEAD.
-    if let Some(&last) = opts.revs.last() {
-        let named = last
-            .windows(2)
-            .position(|w| w == b"..")
-            .and_then(|i| last.get(i.saturating_add(2)..))
-            .or_else(|| (opts.walk.max_count.is_some() || opts.revs.len() > 1 || opts.root).then_some(last));
-        if let Some(name) = named.filter(|n| !matches!(*n, b"" | b"HEAD") && !n.starts_with(b"^")) {
-            let short = name.strip_prefix(b"refs/heads/").unwrap_or(name);
-            let full = [b"refs/heads/".as_slice(), short].concat();
-            branch = None;
-            if let Ok(reference) = fori_refs::RefName::new(&full)
-                && revision::refs::<H>(&ctx.repo.layout)?.resolve(reference)?.id == Some(tip)
-            {
-                branch = Some(short);
-            }
-        }
+    let Some(name) = branch_name(opts) else { return Ok(Vec::new()) };
+    if !ctx.repo.config.entries().any(|(_, key, _)| key.starts_with(b"branch.") && key.ends_with(b".description")) {
+        return Ok(Vec::new());
     }
-    let Some(branch) = branch else { return Ok(Vec::new()) };
+    let resolved = if matches!(name, b"HEAD" | b"@") {
+        revision::head::<H>(&ctx.repo.layout)?.name
+    } else {
+        // A revision expression such as topic~0 does not name a branch for this purpose.
+        if fori_refs::RefName::new(&[b"refs/heads/".as_slice(), name].concat()).is_err() {
+            return Ok(Vec::new());
+        }
+        let Some(full) = revision::resolve::<H>(ctx, name)?.name else { return Ok(Vec::new()) };
+        full
+    };
+    let Some(branch) = resolved.strip_prefix(b"refs/heads/") else { return Ok(Vec::new()) };
     let key = [b"branch.".as_slice(), branch, b".description"].concat();
     Ok(ctx
         .repo
@@ -102,29 +120,40 @@ fn description<H: HashKind>(ctx: &Context<'_>, opts: &Mail<'_>, tip: Id<H>) -> R
         .to_vec())
 }
 
-pub(super) fn text<H: HashKind>(ctx: &Context<'_>, opts: &Mail<'_>, tip: Id<H>) -> Result<(Vec<u8>, Vec<u8>)> {
+pub(super) fn text<H: HashKind>(ctx: &Context<'_>, opts: &Mail<'_>) -> Result<(Vec<u8>, Vec<u8>)> {
     let mode = &opts.comparison.description;
-    let raw = if *mode == Mode::None { Vec::new() } else { description(ctx, opts, tip)? };
-    if raw.contains(&0) || raw.contains(&b'\r') || std::str::from_utf8(&raw).is_err() {
+    let raw = if *mode == Mode::None { Vec::new() } else { description::<H>(ctx, opts)? };
+    if raw.contains(&0)
+        || raw.ends_with(b"\r")
+        || raw.windows(2).any(|w| w.starts_with(b"\r") && w != b"\r\n")
+        || std::str::from_utf8(&raw).is_err()
+    {
         return Err(Error::unsupported("non-UTF-8 or malformed cover description"));
     }
     let mut title = b"*** SUBJECT HERE ***".to_vec();
-    let mut body = if raw.is_empty() { b"*** BLURB HERE ***".as_slice() } else { raw.as_slice() };
+    let body = if raw.is_empty() { b"*** BLURB HERE ***".as_slice() } else { raw.as_slice() };
+    let mut lines = body.split_inclusive(|&b| b == b'\n').map(<[u8]>::trim_ascii_end);
     if !raw.is_empty() && matches!(mode, Mode::Auto | Mode::Subject) {
+        // format_subject stops at the first blank, even when it is the first line.
         let mut subject = Vec::new();
-        crate::pretty::commit_subject(&raw, &mut subject);
+        let mut rest = lines.clone();
+        for line in rest.by_ref().take_while(|line| !line.is_empty()) {
+            if !subject.is_empty() {
+                subject.push(b' ');
+            }
+            subject.extend_from_slice(line);
+        }
         if *mode == Mode::Subject || subject.len() <= 100 {
             title = subject;
-            body = raw
-                .windows(2)
-                .position(|p| p == b"\n\n")
-                .and_then(|n| raw.get(n.saturating_add(2)..))
-                .unwrap_or_default();
+            lines = rest;
         }
     }
-    let mut content = body.trim_ascii_end().to_vec();
-    if !content.is_empty() {
-        content.extend_from_slice(b"\n\n");
+    // pp_remainder skips leading blanks but keeps all subsequent line boundaries.
+    let mut content = Vec::new();
+    for line in lines.skip_while(|line| line.is_empty()) {
+        content.extend_from_slice(line);
+        content.push(b'\n');
     }
+    content.push(b'\n');
     Ok((title, content))
 }

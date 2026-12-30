@@ -253,7 +253,7 @@ pub(super) fn prepare<H: HashKind>(
     // An overridden cover sender supplies an identity without a timestamp.
     let date = if matches!(spec.sender, super::headers::Sender::Author) { person.date } else { b"0 +0000" };
     date_value(date, b"rfc", &mut header)?;
-    let (cover_title, mut content) = super::cover::text(ctx, opts, tip)?;
+    let (cover_title, mut content) = super::cover::text::<H>(ctx, opts)?;
     if let Some(format) = spec.list.as_deref().filter(|v| *v != b"shortlog") {
         let format = match format {
             b"modern" => b"%w(72)[%(count)/%(total)] %s".as_slice(),
@@ -267,6 +267,8 @@ pub(super) fn prepare<H: HashKind>(
             }
         };
         let mut fmt = super::cover::list_format(ctx, format)?;
+        // Cover placeholders use plain short labels, independently of log decoration settings.
+        let labels = if fmt.decorations() { crate::log::bisect_labels(ctx, &store)? } else { Default::default() };
         let total = ids.len().to_string();
         let digits = total.len();
         let mut raw = Vec::new();
@@ -287,7 +289,7 @@ pub(super) fn prepare<H: HashKind>(
                 // The cover's pretty context has no log abbreviation limit.
                 minimum: usize::MAX,
                 width: None,
-                refs: b"",
+                refs: labels.get(&id).map_or(&[], Vec::as_slice),
                 notes: total.as_bytes(),
             }
             .render(&fmt, &mut line)?;
@@ -310,27 +312,12 @@ pub(super) fn prepare<H: HashKind>(
                 .map_or(title.as_slice(), <[u8]>::trim_ascii_start);
             authors.entry(author.name).or_default().push(subject);
         }
+        let wrap = crate::shortlog::wrap::Wrap { width: 72, first: 2, later: 4 };
         for (author, titles) in authors {
             content.extend_from_slice(author);
             writeln!(content, " ({}):", titles.len()).map_err(output_error)?;
             for title in titles {
-                if !title.is_empty() {
-                    content.extend_from_slice(b"  ");
-                }
-                let utf8 = std::str::from_utf8(title).is_ok();
-                let mut width = 2usize;
-                for word in title.split(u8::is_ascii_whitespace) {
-                    let columns = crate::shortlog::columns(word, utf8);
-                    if width > 2 && width.saturating_add(columns) >= 72 {
-                        content.extend_from_slice(b"\n    ");
-                        width = 4;
-                    } else if width > 2 {
-                        content.push(b' ');
-                        width = width.saturating_add(1);
-                    }
-                    content.extend_from_slice(word);
-                    width = width.saturating_add(columns);
-                }
+                wrap.write(&mut content, title).map_err(output_error)?;
                 content.push(b'\n');
             }
             content.push(b'\n');
