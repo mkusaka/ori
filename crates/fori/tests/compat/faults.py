@@ -22,6 +22,7 @@ import diagnostic_zip
 import filter_files
 import gc_faults
 import io_errors
+import late_retry
 import module_guard
 import module_retirement
 import push_faults
@@ -484,7 +485,8 @@ def trace_failed_removal(opts, writer, env):
 
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
                  full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False,
-                 filter_phase=None, staged_mail=False, reset_phase=None, expiry=None, clone_tracking=None, push_phase=None):
+                 filter_phase=None, staged_mail=False, reset_phase=None, expiry=None, clone_tracking=None, push_phase=None,
+                 late=None, counterpart=False):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -593,6 +595,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         if io:
             script = writer in ('module-add', 'module-deinit', 'module-absorb', 'quiltimport', 'filter-branch', 'mergetool')
             git_writer = r.exe == opts.upstream
+            if counterpart and writer == 'gc-full':
+                env['OV_IO_SERVER_INFO'] = '1'
+            if counterpart and writer == 'import-checkpoint' and full:
+                env['OV_IO_MARKS'] = str(r.base/'marks.lock')
             if git_writer and script and sys.platform == 'darwin':
                 # System sh drops DYLD variables. Keep Git's script, reinject only its Git children.
                 helpers = r.git('--exec-path').decode()
@@ -723,7 +729,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     raise RuntimeError(('Git baseline', p.returncode, p.stderr[:160]))
                 if script and not events:
                     raise RuntimeError('no interposed Git helper sites')
-                if baseline is None:
+                if baseline is None and not counterpart:
                     return events
         elif mac and fault:
             p = mac_migration_error(r, args, fault[1])
@@ -732,6 +738,15 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         if not os.path.samestat(inode, lock.stat()) or lock.read_bytes() != b'held':
             raise RuntimeError('foreign lock changed')
         lock.unlink()
+        if counterpart:
+            algorithm = opts.kind.split('-')[0]
+            if not io_site:
+                return events, late_retry.state(r, algorithm)
+            if writer == 'import-checkpoint' and full:
+                if (not any(path == '../marks.lock' for _, _, path in events)
+                        or (r.base/'marks').exists() or b'unable to write file' not in p.stderr):
+                    raise RuntimeError(('missed buffered marks failure', events, p.stderr[:200]))
+            return late_retry.counterpart(r, algorithm, p, args, data, env)
         if loose_filter:
             if io_site:
                 loose_filter.failed(p, io_site, events)
@@ -898,6 +913,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             r.git('fsck --full --strict')
             if phase == 'before':
                 paired_stack = None
+                if late:
+                    algorithm = opts.kind.split('-')[0]
+                    first = late_retry.state(r, algorithm)
+                    recovered = late_retry.maintenance(r, algorithm, first)
                 if interrupted_io:
                     writers.check_peer(r, writer, tip, interrupted)
                 if committed_checkout:
@@ -1004,6 +1023,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     writers.check_listed_tables(r)
                 if filter_phase and retry_error:
                     retry_error = retry_tables.check_filter_refusal(r, filter_image, baseline, opts.kind.split('-')[0], retry)
+                if late and retry_error:
+                    raise RuntimeError(('failed late retry', writer, io_site, retry_error))
                 if baseline is not None and not retry_error:
                     if writer in writers.STASH_PUSH + ('gc-full', 'bisect-start', 'filter-branch') and opts.kind.endswith('-reftable'):
                         writers.check_listed_tables(r)
@@ -1021,9 +1042,20 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     else:
                         if paired_stack:
                             retry_tables.verify(r, writer, baseline, image, paired_stack)
-                        # Keep the extra GC markers visible as a clean-image failure.
+                        if late:
+                            reference, peer = late
+                            if peer is None:
+                                raise RuntimeError(('no equivalent Git fault', writer, io_site))
+                            git_site = (*peer, io_site[3])
+                            git = effect_trial(opts, writer, io_site=git_site, full=full, oracle=True, counterpart=True)
+                            native = late_retry.Outcome(p.returncode, first, recovered, retry.returncode,
+                                                        late_retry.state(r, algorithm))
+                            print('late counterpart', writer, io_site, 'Git', git_site, 'full', full, flush=True)
+                            baseline = late_retry.compare(writer, baseline, reference, git, native, io_site)
                         if not paired_stack or writer != 'bisect-start':
                             writers.compare_retry(baseline, image, r, writer, io_site)
+                            if late:
+                                print('verified late Git retry', writer, io_site, 'Git', git_site, 'full', full, flush=True)
                 r.git('status --porcelain=v2')
                 r.git('branch continued keep-tip')
         if r.oid('continued') != tip:

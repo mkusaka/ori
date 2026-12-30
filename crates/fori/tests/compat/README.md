@@ -53,6 +53,14 @@ After checking archive digests and shard assignments, run `python3 -B clone_resu
 
 Between publication of `refs/heads/main` and checkout, require the writable config probe, lock write, lock close and config rename, twice before batching and once after. For the recursive clone check the child separately, before relocation writes its own config lock. Each batch has nine fault trials: ENOSPC and EIO at all four sites, plus persistent ENOSPC at the write. New logs need both `verified clone tracking` and ordinary `verified site` evidence. A failed update must leave no destination or private stage. Retry must publish the exact upstream settings, not just a checkout at the correct commit.
 
+## Compare late reftable retries
+
+For native `--io-errors --effects` trials, check `late retry counts` separately from `verified site`. The selected commands are `gc-full`, `commit-amend`, `import-checkpoint`, `merge-pending`, `merge-driver`, `pull`, `revert` and `push`. Count only trials with a `verified late Git retry` and an ordinary pass for the same fault. The extra checks apply to late sites, not to every failure or to a push that needs no compaction.
+
+`late counterpart` identifies both real injections, with the same errno and persistence. Match the installed range and the operation within that transaction. Multiple native list writes can correspond to one Git write, and a table link can correspond to a rename. For GC, also match the output being written after expiry. A missing counterpart is a failure, not evidence from a nearby write.
+
+Compare first and retry statuses, references, ordered reflogs and complete table records. Require strict fsck and successful `pack-refs --auto` on separate copies of the interrupted repositories. Only a matching Git retry that itself differs from clean Git can replace the uninterrupted reference and table expectations. Every unrelated native field still uses its clean baseline. These disposable retries do not recommend repeating a published command.
+
 ## Check GC expiry before retry
 
 Run `python3 -B faults.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-reftable --io-errors --effects gc-full` here and repeat with `sha256-reftable`. In native runs, `verified GC expiry prefix` checks the first attempt, not recovery. The current fixture has 189 trials per hash: 13 startup, two pack-refs, 60 append, two idle guard, 52 compaction and 60 object maintenance. Each must still pass its ordinary retry checks.

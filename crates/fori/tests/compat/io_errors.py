@@ -12,6 +12,7 @@ import tempfile
 
 import clone_faults
 import gc_faults
+import late_retry
 import module_guard
 import module_retirement
 import push_faults
@@ -109,6 +110,9 @@ def sites(log, root, writer=None):
             counts[op] += 1
             yield op, counts[op], trailer_faults.target(op, path)
             continue
+        if writer == 'gc-full':
+            path = re.sub(r'^(\.git/(?:objects/pack/tmp_(?:pack|idx|rev)|info/refs|objects/info/packs)_)\w{6}$',
+                          r'\1#', path)
         path = re.sub(r'/tmp_objdir-incoming-\w+/', '/tmp_objdir-incoming/', path)
         path = re.sub(r'tmp_objdir-(?:fori-\d+-\d+|transaction-\w+)', 'tmp_objdir', path)
         path = re.sub(r'(^|/)(?:tmp_fori_\d+_\d+|tmp_(?:graph|obj)_\w+)(?= \(deleted\)$|$)', r'\1tmp', path)
@@ -1705,6 +1709,10 @@ def effects(opts, trial):
                         retry_tables.check_split_push(candidate, baseline)
                     elif writer in retry_tables.FINAL or writer in ('merge-pending', 'merge-driver', 'pull'):
                         final = retry_tables.final_compaction(writer, candidate)
+                late = {}
+                if final or expiry:
+                    git_events, reference = trial(opts, writer, oracle=True, counterpart=True)
+                    late = late_retry.plan(writer, candidate, git_events, final)
                 push = {}
                 if writer == 'push' and opts.fori != opts.upstream:
                     push = push_faults.phases(candidate, refs == 'reftable', final)
@@ -1786,7 +1794,9 @@ def effects(opts, trial):
             upstream = None
             guard_image = {} if writer == 'module-fetch' else None
             retries = Counter()
+            late_counts = Counter()
             for (op, nth, path), purpose, full in trials:
+                paired = (reference, late[op, nth, path]) if (op, nth, path) in late else None
                 for error in ((errno.ENOSPC,) if full else ERRORS):
                     planned += 1
                     site = (op, nth, path, error)
@@ -1810,7 +1820,7 @@ def effects(opts, trial):
                         filter_phase = filters.get((op, nth, path))
                         clone_tracking = tracking.get((op, nth, path))
                         push_phase = push.get((op, nth, path))
-                        compare_image = (op == 'write' or clone_tracking or push_phase or staged_mail or staged_archive
+                        compare_image = (op == 'write' or paired or clone_tracking or push_phase or staged_mail or staged_archive
                                          or retirement or reset_table
                                          or checkout_table or publication or resets or filter_phase or compacting
                                          or writer == trailer_faults.WRITER
@@ -1824,7 +1834,8 @@ def effects(opts, trial):
                                                   filter_phase=filter_phase, staged_mail=staged_mail,
                                                   reset_phase=resets.get((op, nth, path)),
                                                   expiry=(baseline, expiry[op, nth, path]) if expiry else None,
-                                                  clone_tracking=clone_tracking, push_phase=push_phase)
+                                                  clone_tracking=clone_tracking, push_phase=push_phase,
+                                                  late=paired)
                         if resets and (not code or retry_error):
                             raise RuntimeError(('ignored hard reset failure or failed recovery', code, retry_error))
                         if staged_archive and (not code or retry_error):
@@ -1942,9 +1953,15 @@ def effects(opts, trial):
                         passed += 1
                     except Exception as exc:
                         failures += 1
+                        if paired:
+                            late_counts['failed'] += 1
                         print('FAIL', writer, label, site, repr(exc), flush=True)
                     else:
+                        if paired:
+                            late_counts['verified'] += 1
                         print('verified site', writer, label, site)
+            if late:
+                print(writer, 'late retry counts', dict(late_counts), flush=True)
             if retries:
                 print(writer, 'retry counts', dict(retries), flush=True)
     print('I/O writers', len(opts.effects), 'planned', planned, 'passed', passed, 'failures', failures)

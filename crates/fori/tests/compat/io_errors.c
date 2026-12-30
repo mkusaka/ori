@@ -94,12 +94,37 @@ static int descriptor(const char *op, int fd) {
     if (n < 0 || n == sizeof path) _exit(125);
     path[n] = 0;
 #endif
+    if (!strcmp(op,"server-info") || !strcmp(op,"marks")) {
+        if (!strcmp(op,"marks") ? strcmp(path,getenv("OV_IO_MARKS")) :
+            (!strstr(path,"/.git/info/refs_") && !strstr(path,"/.git/objects/info/packs_"))) {
+            errno = saved;
+            return 0;
+        }
+        op = "write";
+    }
     if (!strcmp(op,"close") && getenv("OV_INDEX_CLOSE")) gate("index-close",path);
     /* The driver rewrites the same temporary the parent just prepared. */
     const char *output = getenv("OV_IO_DRIVER_OUTPUT");
     errno = saved;
     return event(op,output && !strcmp(output,path) ? "driver-output" : path);
 }
+
+/* Git server-info.c uses buffered output; libc's flush bypasses write interposition. */
+WRAP(vfprintf)(FILE *stream, const char *format, va_list args) {
+    if (getenv("OV_IO_SERVER_INFO") && descriptor("server-info",fileno(stream))) return -1;
+    return REAL(vfprintf)(stream,format,args);
+} RECORD(vfprintf)
+
+/* Persistent ENOSPC also reaches fast-import's buffered marks flush. */
+WRAP(fclose)(FILE *stream) {
+    if (getenv("OV_IO_MARKS") && descriptor("marks",fileno(stream))) {
+        int saved = errno;
+        REAL(fclose)(stream);
+        errno = saved;
+        return EOF;
+    }
+    return REAL(fclose)(stream);
+} RECORD(fclose)
 
 #ifdef __APPLE__
 #define BYTES(f) static ssize_t watch_##f
