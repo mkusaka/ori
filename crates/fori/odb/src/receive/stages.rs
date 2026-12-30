@@ -58,7 +58,28 @@ impl<'a, H: HashKind> Received<'a, H> {
     }
     /// Offer unresolved REF_DELTA bases once, only after exhausting the pack and local store.
     pub fn verify_with_bases(
+        self,
+        links: &mut impl Connectivity<H>,
+        tips: Option<&[fori_core::Id<H>]>,
+        recover: impl FnOnce(&mut dyn Iterator<Item = fori_core::Id<H>>) -> Result<Option<ObjectStore<H>>>,
+    ) -> Result<Verified<'a, H>> {
+        self.verify_inner(false, links, tips, recover)
+    }
+
+    /// Read-only pack inspection may skip structurally unusable duplicate packs.
+    /// Keep the receipt borrowed: publication requires normal verification.
+    pub fn inspect<T>(
+        self,
+        links: &mut impl Connectivity<H>,
+        tips: Option<&[fori_core::Id<H>]>,
+        report: impl FnOnce(&Verified<'a, H>) -> Result<T>,
+    ) -> Result<T> {
+        report(&self.verify_inner(true, links, tips, |_| Ok(None))?)
+    }
+
+    fn verify_inner(
         mut self,
+        inspect: bool,
         links: &mut impl Connectivity<H>,
         tips: Option<&[fori_core::Id<H>]>,
         recover: impl FnOnce(&mut dyn Iterator<Item = fori_core::Id<H>>) -> Result<Option<ObjectStore<H>>>,
@@ -118,7 +139,7 @@ impl<'a, H: HashKind> Received<'a, H> {
             }
         }
         let source = matches!(self.source, Source::Existing(_)).then_some(self.batch.checksum);
-        let mut local = resolver.check_existing(self.store, items, source, self.options.promisor.is_some())?;
+        let mut local = resolver.check_existing(self.store, items, source, self.options.promisor.is_some(), inspect)?;
         let check_links = tips.is_some() || self.options.promisor.is_some();
         if check_links || self.options.strict || self.options.fsck_objects {
             resolver.strict(items, links, &self.options, self.store, check_links, &mut local)?;

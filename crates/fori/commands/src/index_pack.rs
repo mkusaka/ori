@@ -489,15 +489,10 @@ fn receive<H: HashKind>(
         // Signal the parent after the trailer, before delta resolution.
         io::Write::write_all(&mut io::stderr().lock(), b"\0").map_err(output_error)?;
     }
-    let verified = if let Some(boundary) = boundary {
-        received.verify(&mut boundary.links(&store))?
-    } else if mode.connected {
-        received.verify_tips(&mut links, &[])?
-    } else {
-        received.verify(&mut links)?
-    };
-    let status = if mode.connected && links.external { ExitStatus::Failure } else { ExitStatus::Success };
-    if mode.verbose {
+    let progress = |verified: &fori_odb::Verified<'_, H>| -> Result<()> {
+        if !mode.verbose {
+            return Ok(());
+        }
         use std::io::Write;
         let stats = verified.stats()?;
         let count = stats.len();
@@ -507,20 +502,36 @@ fn receive<H: HashKind>(
         if deltas != 0 {
             let _ = writeln!(io::stderr().lock(), "Resolving deltas: 100% ({deltas}/{deltas}), done.");
         }
-    }
+        Ok(())
+    };
+    let status = |external| if mode.connected && external { ExitStatus::Failure } else { ExitStatus::Success };
     if let Some(verify) = mode.verify {
-        let path = opts.pack_path.as_deref().ok_or_else(|| Error::invalid("missing pack path"))?;
-        let index = crate::verify_pack::index::<H>(path)?;
-        // --rev-index verifies a sidecar if present; it does not require one.
-        if mode.reverse && std::fs::metadata(path.with_extension("rev")).is_ok_and(|m| !m.is_file()) {
-            return Err(Error::invalid("reverse index validation error"));
-        }
-        let rows = verified.verify_index(&index).map_err(|e| Error::invalid(format!("index validation error: {e}")))?;
-        if !matches!(verify, Verify::Quiet) {
-            crate::verify_pack::report(&mut out, &rows, matches!(verify, Verify::Summary)).map_err(output_error)?;
-        }
-        return Ok(status);
+        received.inspect(&mut links, mode.connected.then_some(&[]), |verified| {
+            progress(verified)?;
+            let path = opts.pack_path.as_deref().ok_or_else(|| Error::invalid("missing pack path"))?;
+            let index = crate::verify_pack::index::<H>(path)?;
+            // --rev-index verifies a sidecar if present; it does not require one.
+            if mode.reverse && std::fs::metadata(path.with_extension("rev")).is_ok_and(|m| !m.is_file()) {
+                return Err(Error::invalid("reverse index validation error"));
+            }
+            let rows =
+                verified.verify_index(&index).map_err(|e| Error::invalid(format!("index validation error: {e}")))?;
+            if !matches!(verify, Verify::Quiet) {
+                crate::verify_pack::report(&mut out, &rows, matches!(verify, Verify::Summary)).map_err(output_error)?;
+            }
+            Ok(())
+        })?;
+        return Ok(status(links.external));
     }
+    let verified = if let Some(boundary) = boundary {
+        received.verify(&mut boundary.links(&store))?
+    } else if mode.connected {
+        received.verify_tips(&mut links, &[])?
+    } else {
+        received.verify(&mut links)?
+    };
+    progress(&verified)?;
+    let status = status(links.external);
     let _protection = if links.cut.is_empty() {
         protect_links(&store, verified.ids(), links.local, &opts, mode.midx)?
     } else {

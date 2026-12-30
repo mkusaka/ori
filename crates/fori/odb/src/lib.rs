@@ -230,6 +230,10 @@ impl<H: HashKind> Reader<'_, H> {
             if let Some(err) = failure {
                 return Err(err);
             }
+            // Don't rebuild an unchanged catalog for every row of a rejected duplicate pack.
+            if self.rejected_frame() && !self.catalog_moved() {
+                break;
+            }
         }
         Err(Reason::Missing(id.to_string()).into())
     }

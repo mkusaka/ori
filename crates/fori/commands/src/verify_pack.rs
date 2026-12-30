@@ -88,11 +88,19 @@ fn verify<H: HashKind>(location: Location<'_, '_>, options: Options, known_forma
         let result = if known_format {
             let path = cwd.join(&pack);
             let show = options.verbose || options.stats;
-            if let Some(store) = &store {
-                check(store, &path, &mut diagnostic, show)
-            } else {
-                index(&path).and_then(|idx| PackStat::<H>::verify_file(&idx, show.then_some(&mut diagnostic)))
-            }
+            index(&path).and_then(|idx| match &store {
+                Some(store) => {
+                    let options = ReceiveOptions { pack_path: Some(path), ..Default::default() };
+                    store.receive_file(&options)?.inspect(&mut &*store, None, |verified| {
+                        let result = verified.verify_index(&idx);
+                        if show && result.is_err() {
+                            diagnostic = verified.stats().ok();
+                        }
+                        result
+                    })
+                }
+                None => PackStat::<H>::verify_file(&idx, show.then_some(&mut diagnostic)),
+            })
         } else {
             Err(Error::invalid("unknown hash algorithm"))
         };
@@ -150,21 +158,6 @@ pub(super) fn index<H: HashKind>(pack: &Path) -> Result<PackIndex<H>> {
 pub(super) fn scan<'a, H: HashKind>(store: &'a ObjectStore<H>, pack: &Path) -> Result<fori_odb::Verified<'a, H>> {
     let options = ReceiveOptions { pack_path: Some(pack.to_owned()), ..Default::default() };
     store.receive_file(&options)?.verify(&mut &*store)
-}
-
-fn check<H: HashKind>(
-    store: &ObjectStore<H>,
-    pack: &Path,
-    diagnostic: &mut Option<Vec<PackStat<H>>>,
-    show_stats: bool,
-) -> Result<Vec<PackStat<H>>> {
-    let index = index(pack)?;
-    let verified = scan(store, pack)?;
-    let result = verified.verify_index(&index);
-    if show_stats && result.is_err() {
-        *diagnostic = verified.stats().ok();
-    }
-    result
 }
 
 pub(super) fn report<H: HashKind>(out: &mut impl Write, stats: &[PackStat<H>], only: bool) -> std::io::Result<()> {

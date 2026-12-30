@@ -33,9 +33,23 @@ impl<R: Read> Write for Compare<R> {
         Ok(())
     }
 }
-fn check<H: HashKind>(store: &ObjectStore<H>, id: &Id<H>, kind: ObjectKind, input: impl Read) -> Result<()> {
+fn check<H: HashKind>(
+    store: &ObjectStore<H>,
+    id: &Id<H>,
+    kind: ObjectKind,
+    input: impl Read,
+    inspect: bool,
+) -> Result<()> {
     let mut compare = Compare { input, differs: false };
-    let actual = store.stream(id, &mut compare);
+    let actual = if inspect {
+        match store.inspect_duplicate(id, &mut compare) {
+            Ok(None) => return Ok(()),
+            Ok(Some(kind)) => Ok(kind),
+            Err(err) => Err(err),
+        }
+    } else {
+        store.stream(id, &mut compare)
+    };
     // Distinguish a mismatch at the same name from a decoder or disk error.
     if compare.differs || actual? != kind || compare.input.read(&mut [0]).map_err(|_| invalid())? != 0 {
         return Err(Error::invalid(format!("SHA1 COLLISION FOUND WITH {id} !")));
@@ -50,6 +64,7 @@ impl<H: HashKind> Resolver<'_, H> {
         items: &[Item<H>],
         source: Option<Id<H>>,
         promisor: bool,
+        inspect: bool,
     ) -> Result<Vec<CopyState>> {
         let indexes = store.indexes(true)?;
         // An empty receiver has no fanout directories. Avoid one failed stat per incoming object.
@@ -102,10 +117,10 @@ impl<H: HashKind> Resolver<'_, H> {
             }
             if matches!(item.entry, Entry::Whole(_)) {
                 let bytes = Region { file: self.file, pos: item.start, end: item.end };
-                check(store, &id, kind, Decoder::new(BufReader::new(bytes)))?;
+                check(store, &id, kind, Decoder::new(BufReader::new(bytes)), inspect)?;
             } else {
                 let bytes = self.reconstruct(items, key)?;
-                check(store, &id, kind, bytes.as_slice())?;
+                check(store, &id, kind, bytes.as_slice(), inspect)?;
             }
         }
         Ok(local)

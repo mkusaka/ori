@@ -414,7 +414,7 @@ impl<H: HashKind> ObjectStore<H> {
             }
             let Some(first_offset) = index.find(first)? else { continue };
             let file = File::open(&index.path).map_err(|e| Error::io("open pack", &index.path, e))?;
-            let (end, stamp) = pack_end(&file, index, None)?;
+            let (end, stamp) = pack_end(&file, index, None, &Frames::Required)?;
             let mut offsets = Vec::with_capacity(ids.len());
             offsets.push(first_offset);
             let Some((rows, hits)) = index.boundary_offsets(rest, &mut offsets)? else { return Ok(None) };
@@ -541,6 +541,7 @@ impl<H: HashKind> ObjectStore<H> {
             scratch: Scratch::default(),
             headers: Default::default(),
             pin: true,
+            frames: Frames::Required,
         }
     }
     pub(super) fn with_reader<T>(&self, f: impl FnOnce(&mut Reader<'_, H>) -> Result<T>) -> Result<T> {
@@ -562,6 +563,24 @@ pub struct Reader<'a, H: HashKind> {
     scratch: Scratch<H>,
     headers: headers::Headers,
     pin: bool,
+    frames: Frames,
+}
+
+// Only read-only duplicate probes can skip a pack that fails its opening checks.
+enum Frames {
+    Required,
+    Inspect,
+    Rejected,
+}
+
+impl Frames {
+    fn read(&self, file: &File, path: &std::path::Path, bytes: &mut [u8], pos: u64) -> Result<()> {
+        // Keep ordinary corruption recovery, but never discard a duplicate on a failed read.
+        file.read_exact_at(bytes, pos).map_err(|e| match self {
+            Self::Required => invalid(),
+            Self::Inspect | Self::Rejected => Error::io("read pack frame", path, e),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -738,6 +757,7 @@ fn pack_end<H: HashKind>(
     file: &File,
     index: &Index<H>,
     first: Option<(u64, &mut window::Window<H>)>,
+    frames: &Frames,
 ) -> Result<(u64, PackStamp)> {
     let metadata = file.metadata().map_err(|e| Error::io("stat", &index.path, e))?;
     let len = metadata.len();
@@ -751,7 +771,7 @@ fn pack_end<H: HashKind>(
         header.copy_from_slice(bytes.get(..12).ok_or_else(invalid)?);
         bytes.drain(..12);
     } else {
-        file.read_exact_at(&mut header, 0).map_err(|_| invalid())?;
+        frames.read(file, &index.path, &mut header, 0)?;
     }
     let [b'P', b'A', b'C', b'K', 0, 0, 0, 2 | 3, a, b, c, d] = header else { return Err(invalid()) };
     if u32::from_be_bytes([a, b, c, d]) as usize != index.count {
@@ -768,7 +788,7 @@ fn pack_end<H: HashKind>(
         trailer.as_mut().copy_from_slice(bytes.get(body..).ok_or_else(invalid)?);
         bytes.truncate(body);
     } else {
-        file.read_exact_at(trailer.as_mut(), end).map_err(|_| invalid())?;
+        frames.read(file, &index.path, trailer.as_mut(), end)?;
     }
     if trailer.as_ref() != index.checksum.as_bytes() {
         return Err(invalid());
@@ -819,6 +839,10 @@ impl<H: HashKind> Reader<'_, H> {
     /// Index searches skipped by verified reads after an exact header lookup.
     pub fn reused_lookups(&self) -> usize {
         self.reused_lookups
+    }
+
+    pub(super) fn rejected_frame(&self) -> bool {
+        matches!(self.frames, Frames::Rejected)
     }
 
     pub(super) fn catalog_moved(&self) -> bool {
@@ -909,8 +933,16 @@ impl<H: HashKind> Reader<'_, H> {
                 };
                 let first =
                     if self.pin && i < PINNED { Some((offset, self.scratch.windows.slot(slot)?)) } else { None };
-                let (end, stamp) = match pack_end(&file, idx, first) {
+                let (end, stamp) = match pack_end(&file, idx, first, &self.frames) {
                     Ok(info) => info,
+                    Err(err)
+                        if !matches!(self.frames, Frames::Required)
+                            && matches!(err.reason(), fori_core::Reason::Corrupt(_)) =>
+                    {
+                        let _ = writeln!(io::stderr().lock(), "error: packfile {}: {err}", idx.path.display());
+                        self.frames = Frames::Rejected;
+                        continue;
+                    }
                     Err(err) => {
                         if let Some(report) = self.store.packs.report
                             && let fori_core::Reason::Corrupt(reason) = err.reason()
@@ -983,6 +1015,18 @@ impl<H: HashKind> Reader<'_, H> {
     }
 }
 impl<H: HashKind> ObjectStore<H> {
+    pub(super) fn inspect_duplicate(&self, id: &Id<H>, out: &mut impl Write) -> Result<Option<ObjectKind>> {
+        self.with_reader(|reader| {
+            reader.frames = Frames::Inspect;
+            match reader.stream(id, out) {
+                Err(err) if reader.rejected_frame() && matches!(err.reason(), fori_core::Reason::Missing(_)) => {
+                    Ok(None)
+                }
+                result => result.map(Some),
+            }
+        })
+    }
+
     fn other_pack(&self, base: &Id<H>, damaged: &Index<H>, bytes: &mut Vec<u8>) -> Result<Option<(ObjectKind, u64)>> {
         bytes.clear();
         self.reader().packed_except::<true, _>(base, false, Some(&damaged.path), Some(bytes), |_, _, _| Ok(()))
