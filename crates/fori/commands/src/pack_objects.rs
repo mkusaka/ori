@@ -1135,6 +1135,7 @@ pub(super) fn local_dependencies<H: HashKind>(
     mut roots: Vec<Id<H>>,
     midx: bool,
     cut: &std::collections::BTreeSet<Id<H>>,
+    fresh: &mut BTreeMap<Id<H>, ObjectKind>,
 ) -> Result<Option<Vec<Id<H>>>> {
     let incoming: HashSet<_> = incoming.collect();
     let pending = roots.iter().copied().filter(|id| incoming.contains(id)).collect();
@@ -1172,8 +1173,11 @@ pub(super) fn local_dependencies<H: HashKind>(
             endpoints.remove(id);
         }
         let empty_tree = fori_core::hash_object(ObjectKind::Tree, b"")?;
-        for (id, kind) in endpoints {
-            if kind.is_some_and(|kind| kind != ObjectKind::Tree || id == empty_tree) {
+        for (id, endpoint) in endpoints {
+            if endpoint.kind != ObjectKind::Tree || id == empty_tree {
+                if endpoint.fresh {
+                    fresh.insert(id, endpoint.kind);
+                }
                 copies.push(id);
             }
         }
@@ -1185,9 +1189,14 @@ pub(super) fn local_dependencies<H: HashKind>(
     Ok((!copies.is_empty() || (tree_root && !skip_empty)).then_some(copies))
 }
 
+struct Endpoint {
+    kind: ObjectKind,
+    fresh: bool,
+}
+
 enum Walk<'a, H: HashKind> {
     Required,
-    BestEffort { marked: &'a HashSet<Id<H>>, endpoints: Option<&'a mut BTreeMap<Id<H>, Option<ObjectKind>>> },
+    BestEffort { marked: &'a HashSet<Id<H>>, endpoints: Option<&'a mut BTreeMap<Id<H>, Endpoint>> },
     Filtered(&'a Filters),
     Unpacked,
     Sparse,
@@ -1199,7 +1208,7 @@ enum Walk<'a, H: HashKind> {
 impl<H: HashKind> Walk<'_, H> {
     // A local dependency can lead back to an incoming object. Git emits the
     // parent itself (not its parents) and direct blobs of traversed trees.
-    // Only copy verified local endpoints; never expand the unpublished pack.
+    // Missing endpoints must be supplied by the verified pack, never expanded.
     fn endpoint(&mut self, reader: &mut fori_odb::Reader<'_, H>, id: Id<H>, expected: ObjectKind) -> Result<()> {
         use std::collections::btree_map::Entry;
         // Existing markers exclude roots, not endpoints of an unmarked root.
@@ -1207,14 +1216,16 @@ impl<H: HashKind> Walk<'_, H> {
             return Ok(());
         };
         let actual = match endpoints.entry(id) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => *entry.insert(match reader.stored_header(&id) {
-                Ok((kind, _)) => Some(kind),
-                Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => None,
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(match reader.stored_header(&id) {
+                Ok((kind, _)) => Endpoint { kind, fresh: false },
+                Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
+                    Endpoint { kind: expected, fresh: true }
+                }
                 Err(e) => return Err(e),
             }),
         };
-        if actual.is_some_and(|kind| kind != expected) {
+        if actual.kind != expected {
             return Err(Error::corrupt("object link type mismatch"));
         }
         Ok(())

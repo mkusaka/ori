@@ -1124,11 +1124,13 @@ def check_outside_errors(repo, tool, case):
     check_duplicate_receipts(repo, tool, case, data, entries, incoming, set(entries[2:-1]))
 
 
-def check_crossing_parent_type(repo, tool):
+def check_crossing_parent_type(repo, tool, case):
     git = repo.setup
     directory = repo.root / '.git/objects'
     blob = git('hash-object', '-w', '--stdin', data=b'obj').strip()
-    tree = git('mktree', data=b'100644 blob ' + blob + b'\tf\n').strip()
+    # An empty tree leaves only the parent's declared kind to compare
+    # with the verified incoming object. A second link cannot catch it.
+    tree = git('mktree', data=b'' if case.endswith('-only') else b'100644 blob ' + blob + b'\tf\n').strip()
     who = b'Test <test@example.org> 1700000000 +0000\n'
     # Only the external commit is malformed. Even if the blob was already
     # selected via its tree it must not satisfy a parent edge.
@@ -1138,6 +1140,8 @@ def check_crossing_parent_type(repo, tool):
     data = git('pack-objects', '--stdout', '--window=0', data=tip + b'\n' + blob + b'\n')
     digest = data[-hashlib.new(repo.algo).digest_size:].hex()
     donors = [directory / oid[:2].decode() / oid[2:].decode() for oid in (parent, tree, blob)]
+    if case.endswith(('-fresh', '-only')):
+        donors.pop().unlink()
     saved = {p: (p.stat().st_ino, p.read_bytes()) for p in donors}
     code, out, err = repo.call(tool, ['index-pack', '--stdin', '--promisor=original'], data)
     assert code == 128, (code, out, err)
@@ -1171,6 +1175,12 @@ def check_index_crossing(repo, tool, case):
         'index-crossing-roots': ([1, 2], [4], [0, 1, 2]),
         'index-crossing-combined': ([1, 3], [], [0, 1, 2, 3, 4]),
         'index-crossing-deep': ([1, 3, 4], [], [0, 1, 2, 3, 4]),
+        'index-crossing-fresh-leaf': ([1], [0], [0, 1, 2, 3, 4]),
+        'index-crossing-fresh-refresh': ([1], [0, 4], [0, 1, 2]),
+        'index-crossing-fresh-root': ([3], [2], [2, 3, 4]),
+        'index-crossing-fresh-parent': ([4], [3], [2, 3, 4]),
+        'index-crossing-fresh-both': ([1, 3], [0, 2], [0, 1, 2, 3, 4]),
+        'index-crossing-fresh-deep': ([1, 3, 4], [0, 2], [0, 1, 2, 3, 4]),
     }[case]
     incoming = [oid for i, oid in enumerate(entries) if i not in omitted]
     data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(reversed(incoming)) + b'\n')
@@ -1186,6 +1196,45 @@ def check_index_crossing(repo, tool, case):
         (directory / name[:2] / name[2:]).unlink()
     assert objects(repo) == set(entries) - {entries[i] for i in missing}
     check_duplicate_receipts(repo, tool, case, data, entries, incoming, {entries[i] for i in expected})
+
+
+def check_fresh_delta(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects'
+    # Only the delta is needed by the local tree or parent. Its base must
+    # not be pulled into the protection pack, even for a forward reference.
+    if '-blob-' in case:
+        kind = 'blob'
+        base, target = [git('hash-object', '-w', '--stdin', data=body).strip()
+                        for body in (b'base' * 100, b'new content' * 100)]
+        tree = git('mktree', data=b'100644 blob ' + target + b'\tf\n').strip()
+        tip = git('commit-tree', tree.decode(), '-m', 'tip').strip()
+        entries = [base, target, tip, tree]
+        expected = {tree, target}
+    else:
+        kind = 'commit'
+        blob, tree, target, parent, tip = mixed_chain(repo, 3)
+        base = tip
+        entries = [base, target, tree, blob, parent]
+        expected = {parent, target}
+    order = list(range(len(entries) - 1))
+    if case.endswith('-forward'):
+        order[:2] = [1, 0]
+    offsets = {1} if case.endswith('-ofs') else set()
+    data = literal_delta_pack(repo, entries, order, {1: 0}, offsets, kind)
+    for oid in (base, target):
+        name = oid.decode()
+        (directory / name[:2] / name[2:]).unlink()
+    incoming = entries[:-1]
+    assert objects(repo) == set(entries) - {base, target}
+    check_duplicate_receipts(repo, tool, case, data, entries, incoming, expected)
+    digest = data[-len(base)//2:].hex()
+    index = directory / 'pack' / f'pack-{digest}.idx'
+    rows = git('verify-pack', '-v', str(index)).splitlines()
+    assert [line.split()[6] for line in rows if line.startswith(target + b' ')] == [base]
+    for oid in (base, target):
+        name = oid.decode()
+        assert not (directory / name[:2] / name[2:]).exists()
 
 
 def check_crossing_blob(repo, tool, case):
@@ -1492,7 +1541,7 @@ def check_zero_collision(repo, tool, case):
         git('fsck', '--strict', '--full')
 
 
-def commit_delta_pack(repo, entries, order, bases, offsets):
+def literal_delta_pack(repo, entries, order, bases, offsets, kind='commit'):
     # Literal deltas make the dependency graph independent of the packer's
     # compression heuristics. Use Git for the complete non-delta entries.
     git = repo.setup
@@ -1513,8 +1562,8 @@ def commit_delta_pack(repo, entries, order, bases, offsets):
             data.extend(whole[12:-width])
             continue
         base = bases[row]
-        source = git('cat-file', 'commit', entries[base].decode())
-        body = git('cat-file', 'commit', entries[row].decode())
+        source = git('cat-file', kind, entries[base].decode())
+        body = git('cat-file', kind, entries[row].decode())
         delta = bytearray(size(len(source)) + size(len(body)))
         for start in range(0, len(body), 127):
             chunk = body[start:start+127]
@@ -1582,7 +1631,7 @@ def check_delta_protection(repo, tool, case):
             missing, expected = 4, [2, 3] if sha1 else [2, 5, 6]
             if case == 'index-delta-empty':
                 missing, expected = 3, [] if sha1 else [2, 4, 5, 6]
-        data = commit_delta_pack(repo, entries, order + [1, 0], bases, offsets)
+        data = literal_delta_pack(repo, entries, order + [1, 0], bases, offsets)
     oid = entries[missing].decode()
     (directory / oid[:2] / oid[2:]).unlink()
     assert objects(repo) == set(entries) - {entries[missing]}
@@ -2456,7 +2505,8 @@ def check_index_tag_copy(repo, tool, case):
     if case == 'index-tag-return-empty':
         entries.append(git('mktree').strip())
     if case in ('index-tag-commit', 'index-tag-tree', 'index-tag-shared',
-                'index-tag-return-commit', 'index-tag-return-tree'):
+                'index-tag-return-commit', 'index-tag-return-tree',
+                'index-tag-return-fresh-commit', 'index-tag-return-fresh-tree'):
         other = git('hash-object', '-w', '--stdin', data=b'untagged').strip()
         tree = git('mktree', data=b'100644 blob ' + blob + b'\ta\n100644 blob ' + other + b'\tb\n').strip()
         entries.extend([other, tree])
@@ -2575,7 +2625,7 @@ def check_tag_return(repo, tool, case, entries, annotate):
     protected.update(local)
     incoming = [oid for oid in entries if oid not in local]
     data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(reversed(incoming)) + b'\n')
-    if case.endswith('-empty'):
+    if case.endswith('-empty') or case.startswith('index-tag-return-fresh-'):
         name = target.decode()
         (directory.parent / name[:2] / name[2:]).unlink()
     if case.endswith(('-packed', '-marked')):
@@ -6879,6 +6929,20 @@ def main():
                   'index-tag-return-conflict',
                   'index-tag-return-selected',
                   'index-crossing-parent-type',
+                  'index-crossing-parent-type-fresh',
+                  'index-crossing-parent-type-only',
+                  'index-crossing-fresh-leaf',
+                  'index-crossing-fresh-refresh',
+                  'index-crossing-fresh-root',
+                  'index-crossing-fresh-parent',
+                  'index-crossing-fresh-both',
+                  'index-crossing-fresh-deep',
+                  'index-fresh-blob-ref',
+                  'index-fresh-blob-ofs',
+                  'index-fresh-blob-forward',
+                  'index-fresh-commit-ref',
+                  'index-fresh-commit-ofs',
+                  'index-fresh-commit-forward',
                   'index-crossing-older',
                   'index-crossing-newer',
                   'index-crossing-stop',
@@ -6991,6 +7055,11 @@ def main():
                   'index-virtual-tag',
                   'index-tag-return-empty',
                   'index-tag-return-blob',
+                  'index-tag-return-fresh-blob',
+                  'index-tag-return-fresh-commit',
+                  'index-tag-return-fresh-tree',
+                  'index-tag-return-fresh-shared',
+                  'index-tag-return-fresh-deep',
                   'index-tag-return-commit',
                   'index-tag-return-tree',
                   'index-tag-return-nested',
@@ -7120,8 +7189,10 @@ def main():
                 check_auto_temp(repo, args.fori.resolve())
             elif case == 'index-promisor':
                 check_index_promisor(repo, args.fori.resolve())
-            elif case == 'index-crossing-parent-type':
-                check_crossing_parent_type(repo, args.fori.resolve())
+            elif case.startswith('index-fresh-'):
+                check_fresh_delta(repo, args.fori.resolve(), case)
+            elif case.startswith('index-crossing-parent-type'):
+                check_crossing_parent_type(repo, args.fori.resolve(), case)
             elif case.startswith('index-crossing-blob-'):
                 check_crossing_blob(repo, args.fori.resolve(), case)
             elif case.startswith('index-crossing-'):

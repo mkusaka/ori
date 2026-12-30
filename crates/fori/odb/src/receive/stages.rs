@@ -31,6 +31,23 @@ pub struct Received<'a, H: HashKind> {
 }
 pub struct Verified<'a, H: HashKind>(pub(super) Received<'a, H>);
 
+/// Keep the verified source available while selecting dependencies by ID.
+pub struct VerifiedIds<'a, H: HashKind> {
+    source: &'a Verified<'a, H>,
+    items: std::slice::Iter<'a, super::Item<H>>,
+}
+impl<'a, H: HashKind> VerifiedIds<'a, H> {
+    pub fn source(&self) -> &'a Verified<'a, H> {
+        self.source
+    }
+}
+impl<H: HashKind> Iterator for VerifiedIds<'_, H> {
+    type Item = fori_core::Id<H>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.items.find_map(|item| item.resolved.map(|(id, _)| id))
+    }
+}
+
 impl<'a, H: HashKind> Received<'a, H> {
     pub fn verify(self, links: &mut impl Connectivity<H>) -> Result<Verified<'a, H>> {
         self.verify_with_bases(links, None, |_| Ok(None))
@@ -126,17 +143,42 @@ impl<H: HashKind> Verified<'_, H> {
     pub fn contains(&self, id: &fori_core::Id<H>) -> bool {
         self.0.batch.items.iter().any(|item| item.resolved.is_some_and(|(name, _)| name == *id))
     }
-    pub fn ids(&self) -> impl Iterator<Item = fori_core::Id<H>> + '_ {
-        self.0.batch.items.iter().filter_map(|item| item.resolved.map(|(name, _)| name))
+    pub fn ids(&self) -> VerifiedIds<'_, H> {
+        VerifiedIds { source: self, items: self.0.batch.items.iter() }
     }
-    /// Publish small transfers as individual loose objects. Never retain a
-    /// second copy of the incoming pack or publish a partially decoded set.
-    pub fn install_loose(self) -> Result<Vec<u8>> {
-        let _install = fori_core::trace::region("odb", "install_loose");
-        let Received { source, batch, store, options, .. } = self.0;
-        if options.promisor.is_some() || options.keep.is_some() {
-            return Err(Error::invalid("a pack marker requires packed installation"));
+
+    pub(crate) fn visit_selected(
+        &self,
+        selected: &std::collections::BTreeMap<fori_core::Id<H>, fori_core::ObjectKind>,
+        mut visit: impl FnMut(fori_core::Id<H>, fori_core::ObjectKind, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let batch = &self.0.batch;
+        let resolver = self.resolver()?;
+        let mut remaining = selected.len();
+        for (key, item) in batch.items.iter().enumerate() {
+            let (id, kind) = item.resolved.ok_or_else(super::invalid)?;
+            if item.redundant {
+                continue;
+            }
+            let Some(expected) = selected.get(&id) else { continue };
+            if *expected != kind {
+                return Err(Error::corrupt("object link type mismatch"));
+            }
+            let data = resolver.reconstruct(&batch.items, key)?;
+            if fori_core::hash_object(kind, &data)? != id {
+                return Err(super::invalid());
+            }
+            visit(id, kind, &data)?;
+            remaining = remaining.checked_sub(1).ok_or_else(super::invalid)?;
         }
+        if remaining != 0 {
+            return Err(super::invalid());
+        }
+        Ok(())
+    }
+
+    fn resolver(&self) -> Result<Resolver<'_, H>> {
+        let Received { source, batch, store, .. } = &self.0;
         let mut resolver = Resolver {
             file: source.file(),
             offsets: Default::default(),
@@ -151,6 +193,17 @@ impl<H: HashKind> Verified<'_, H> {
                 resolver.ids.insert(id, key);
             }
         }
+        Ok(resolver)
+    }
+    /// Publish small transfers as individual loose objects. Never retain a
+    /// second copy of the incoming pack or publish a partially decoded set.
+    pub fn install_loose(self) -> Result<Vec<u8>> {
+        let _install = fori_core::trace::region("odb", "install_loose");
+        let Received { batch, store, options, .. } = &self.0;
+        if options.promisor.is_some() || options.keep.is_some() {
+            return Err(Error::invalid("a pack marker requires packed installation"));
+        }
+        let resolver = self.resolver()?;
         let mut loose = store.transaction();
         for (key, item) in batch.items.iter().enumerate() {
             let (id, kind) = item.resolved.ok_or_else(super::invalid)?;
@@ -166,6 +219,8 @@ impl<H: HashKind> Verified<'_, H> {
                 return Err(super::invalid());
             }
         }
+        drop(resolver);
+        let Received { source, batch, store, .. } = self.0;
         if let Source::Incoming(temp) = source {
             publish::discard_pack_draft(temp)?;
             // Removal changes the pack directory. Start the post-install walk

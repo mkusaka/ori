@@ -2021,6 +2021,8 @@ def filter_peer(r):
         check(original.exists() and (dest / 'peer').exists(), 'retired after loss of external index')
 
 
+@case('index-fresh-before')
+@case('index-fresh-after')
 @case('index-empty-before')
 @case('index-empty-after')
 @case('index-midx-before')
@@ -2041,7 +2043,17 @@ def index_duplicate(r):
     # The native protection index must become visible before the incoming
     # one, while its own pin is live.
     donors = {}
-    if r.name.startswith('index-empty-'):
+    if r.name.startswith('index-fresh-'):
+        # The local tree points back into the unpublished incoming pack.
+        # Do not make its new leaf loose to construct the dependency pack.
+        blob = r.git('hash-object -w --stdin', b'only incoming')
+        tree = r.git('mktree', b'100644 blob ' + blob + b'\tf\n')
+        tip = r.git(['commit-tree', tree.decode(), '-m', 'tip'])
+        data = r.run('pack-objects --stdout', tip + b'\n' + blob + b'\n')
+        loose = r.dot / 'objects' / blob[:2].decode() / blob[2:].decode()
+        loose.unlink()
+        protected = {tree, blob}
+    elif r.name.startswith('index-empty-'):
         # A marked donor already contains the empty tree, but its in-memory
         # lookup still requires a separate singleton before this receive.
         empty = r.git('mktree')
@@ -2113,6 +2125,11 @@ def index_duplicate(r):
             check(idx != primary and not primary.exists(), 'incoming index visible before protection')
             check(pin.with_suffix('.promisor').read_bytes() == b'', 'missing protection marker')
             check(idx.exists() != before, 'wrong protection publication order')
+            if r.name.startswith('index-fresh-'):
+                check(not loose.exists(), 'fresh leaf published loose before primary')
+                if not before:
+                    r.git(['verify-pack', idx])
+                    check(r.git(['cat-file', 'blob', blob.decode()]) == b'only incoming', 'unreadable fresh leaf')
             pin.rename(r.base / 'old-pin')
         pin.write_bytes(b'peer\n')
         saved.append((pin, pin.stat().st_ino))
@@ -2142,6 +2159,11 @@ def index_duplicate(r):
     check(len(rows) == len(protected) and {row.split()[1] for row in rows} == protected,
           'wrong protected parents')
     check(extra.with_suffix('.promisor').read_bytes() == b'', 'wrong protected marker')
+    if r.name.startswith('index-fresh-'):
+        check(not loose.exists(), 'fresh leaf left loose')
+        r.git(['verify-pack', extra])
+        primary_rows = r.git('show-index', primary.read_bytes()).splitlines()
+        check({row.split()[1] for row in primary_rows} == {tip, blob}, 'local tree in incoming pack')
     if r.name.startswith('index-empty-'):
         r.git(['verify-pack', extra])
         # After a failed first attempt, the replacement pin may still own

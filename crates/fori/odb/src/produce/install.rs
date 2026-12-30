@@ -33,6 +33,24 @@ impl<H: HashKind> ObjectStore<H> {
         self.install_repack_bounded(ids, pack, options, (prior, None), 0, |_| Ok(None))?.ok_or_else(invalid)
     }
 
+    /// Include verified endpoints not yet visible to a repository reader.
+    pub fn install_protection(
+        &self,
+        ids: &[Id<H>],
+        options: &ReceiveOptions,
+        source: &crate::Verified<'_, H>,
+        selected: &std::collections::BTreeMap<Id<H>, fori_core::ObjectKind>,
+    ) -> Result<ReceivedPack<H>> {
+        let pack = PackOptions::default();
+        if selected.is_empty() {
+            return self.install_repack(ids, &pack, options);
+        }
+        let input = super::Input::Received(source, selected);
+        self.install_from(ids, &pack, options, input, 0, |_| Ok(None))?
+            .map(RepackReceipt::into_pack)
+            .ok_or_else(invalid)
+    }
+
     /// Return None before publication when the encoded pack needs splitting.
     /// Like Git, allow a single indivisible object to exceed the limit.
     pub fn install_repack_bounded(
@@ -41,6 +59,18 @@ impl<H: HashKind> ObjectStore<H> {
         pack: &PackOptions,
         options: &ReceiveOptions,
         sources: (&[&PackIndex<H>], Option<&super::RepackBlobs<H>>),
+        limit: u64,
+        ages: impl FnOnce(Id<H>) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Option<RepackReceipt<H>>> {
+        self.install_from(ids, pack, options, super::Input::Indexed(sources.0, sources.1), limit, ages)
+    }
+
+    fn install_from(
+        &self,
+        ids: &[Id<H>],
+        pack: &PackOptions,
+        options: &ReceiveOptions,
+        sources: super::Input<'_, H>,
         limit: u64,
         ages: impl FnOnce(Id<H>) -> Result<Option<Vec<u8>>>,
     ) -> Result<Option<RepackReceipt<H>>> {
@@ -58,11 +88,9 @@ impl<H: HashKind> ObjectStore<H> {
         {
             return Err(Error::invalid("invalid repack installation options"));
         }
-        let (prior, blobs) = sources;
         let mut temp = self.pack_temp()?;
         let sink = BufWriter::with_capacity(65536, &mut temp);
-        let result =
-            self.pack_ids(ids, &[], &Default::default(), pack, sink, Some(super::Input::Indexed(prior, blobs)))?;
+        let result = self.pack_ids(ids, &[], &Default::default(), pack, sink, Some(sources))?;
         let rows = result.rows.filter(|rows| rows.len() == ids.len()).ok_or_else(invalid)?;
         let _phase = fori_core::trace::region("fori-repack", "index-install");
         let count = u32::try_from(rows.len()).map_err(|_| invalid())?;
@@ -91,7 +119,7 @@ impl<H: HashKind> ObjectStore<H> {
                     crate::discard_pack_draft(temp)?;
                     drop(rows);
                     let alternate = PackOptions { version_three: true, ..pack.clone() };
-                    return self.install_repack_bounded(ids, &alternate, options, sources, limit, ages);
+                    return self.install_from(ids, &alternate, options, sources, limit, ages);
                 }
                 Ok(_) => return Err(Error::invalid("promisor pack destination already exists")),
             }

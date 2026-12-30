@@ -97,7 +97,7 @@ impl<H: HashKind> Connectivity<H> for Links<'_, H> {
 // ordinary source pack into a promise or grant permission to retire it.
 pub(crate) fn protect_links<H: HashKind>(
     store: &fori_odb::ObjectStore<H>,
-    incoming: impl Iterator<Item = Id<H>>,
+    incoming: fori_odb::VerifiedIds<'_, H>,
     local: Vec<Id<H>>,
     opts: &ReceiveOptions,
     midx: bool,
@@ -107,7 +107,7 @@ pub(crate) fn protect_links<H: HashKind>(
 
 pub(crate) fn protect_links_at<H: HashKind>(
     store: &fori_odb::ObjectStore<H>,
-    incoming: impl Iterator<Item = Id<H>>,
+    incoming: fori_odb::VerifiedIds<'_, H>,
     local: Vec<Id<H>>,
     opts: &ReceiveOptions,
     midx: bool,
@@ -116,7 +116,9 @@ pub(crate) fn protect_links_at<H: HashKind>(
     if local.is_empty() {
         return Ok(None);
     }
-    let Some(ids) = crate::pack_objects::local_dependencies(store, incoming, local, midx, cut)? else {
+    let source = incoming.source();
+    let mut fresh = std::collections::BTreeMap::new();
+    let Some(ids) = crate::pack_objects::local_dependencies(store, incoming, local, midx, cut, &mut fresh)? else {
         return Ok(None);
     };
     let options = ReceiveOptions {
@@ -129,7 +131,7 @@ pub(crate) fn protect_links_at<H: HashKind>(
         index_v1: opts.index_v1,
         ..Default::default()
     };
-    store.install_repack(&ids, &Default::default(), &options).map(Some)
+    store.install_protection(&ids, &options, source, &fresh).map(Some)
 }
 use std::ffi::{OsStr, OsString};
 use std::io;

@@ -221,6 +221,45 @@ fn compatibility_mapping_checks_both_directions() -> Test {
 }
 
 #[test]
+fn protection_rechecks_the_verified_source_before_publishing() -> Test {
+    fn check<H: HashKind>() -> Test {
+        use fori_odb::ReceiveOptions;
+        use std::collections::BTreeMap;
+        let repo = Repo::new::<H>("protection-source")?;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let source = repo.0.join("source.pack");
+        let encode = |body: &[u8]| -> fori_core::Result<Vec<u8>> {
+            let mut data = Vec::new();
+            store.pack_new(&[(ObjectKind::Blob, body)], &Default::default(), &mut data)?;
+            Ok(data)
+        };
+        let first = encode(b"a")?;
+        let second = encode(b"b")?;
+        assert_eq!(first.len(), second.len());
+        fs::write(&source, &first)?;
+        let input = ReceiveOptions { pack_path: Some(source.clone()), ..Default::default() };
+        let verified = store.receive_file(&input)?.verify(&mut &store)?;
+        let options = ReceiveOptions { keep: Some(Vec::new()), promisor: Some(Vec::new()), ..Default::default() };
+        let id = fori_core::hash_object::<H>(ObjectKind::Blob, b"a")?;
+        let other = fori_core::hash_object::<H>(ObjectKind::Blob, b"b")?;
+        let install =
+            |name, kind| store.install_protection(&[name], &options, &verified, &BTreeMap::from([(name, kind)]));
+        assert!(install(other, ObjectKind::Blob).is_err());
+        assert!(install(id, ObjectKind::Commit).is_err());
+        // Same inode, valid zlib stream, different bytes from the verified row.
+        fs::write(&source, second)?;
+        assert!(install(id, ObjectKind::Blob).is_err());
+        assert_eq!(fs::read_dir(repo.objects().join("pack"))?.count(), 0);
+        fs::write(&source, first)?;
+        let _guard = install(id, ObjectKind::Blob)?;
+        assert_eq!(repo.git(&["cat-file", "blob", &id.to_string()], b""), b"a");
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn staging_pack_is_readable_but_not_a_stored_copy() -> Test {
     fn check<H: HashKind>() -> Test {
         let repo = Repo::new::<H>("staged-pack")?;

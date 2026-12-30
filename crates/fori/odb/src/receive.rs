@@ -16,7 +16,7 @@ mod fsck;
 mod stages;
 mod stats;
 pub use fsck::{Fsck, FsckScope, Inspection};
-pub use stages::{Received, Verified};
+pub use stages::{Received, Verified, VerifiedIds};
 pub use stats::PackStat;
 #[cfg(test)]
 mod mutations;

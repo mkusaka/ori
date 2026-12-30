@@ -41,7 +41,9 @@ impl<H: HashKind> PackStats<H> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Input<'a, H: HashKind> {
+    Received(&'a crate::Verified<'a, H>, &'a std::collections::BTreeMap<Id<H>, ObjectKind>),
     Indexed(&'a [&'a crate::PackIndex<H>], Option<&'a RepackBlobs<H>>),
     Bitmap(&'a HashMap<Id<H>, Id<H>>),
 }
@@ -443,6 +445,7 @@ impl<H: HashKind> ObjectStore<H> {
     ) -> Result<Finished<H>> {
         let (prior, blobs) = match input {
             Some(Input::Indexed(packs, blobs)) => (Some(packs), blobs),
+            Some(Input::Received(..)) => (Some([].as_slice()), None),
             _ => (None, None),
         };
         let indexed = prior.is_some();
@@ -471,6 +474,13 @@ impl<H: HashKind> ObjectStore<H> {
         // every name. The caller holds the input slice until we finish.
         let mut wanted: HashSet<_> = ids.iter().collect();
         let count = wanted.len();
+        if let Some(Input::Received(_, selected)) = input {
+            for id in selected.keys() {
+                if !wanted.remove(id) {
+                    return Err(invalid());
+                }
+            }
+        }
         let mut sources = Vec::new();
         if reuse && let Some(Input::Bitmap(owners)) = input {
             let mut groups = HashMap::<_, HashSet<_>>::new();
@@ -590,6 +600,19 @@ impl<H: HashKind> ObjectStore<H> {
         if indexed || reuse {
             resolved.reuse_objects = false;
             resolved.reuse_deltas = false;
+        }
+        if let Some(Input::Received(source, selected)) = input {
+            // Re-encode each endpoint whole: its delta base need not be selected.
+            let mut z = Deflate::new(options.compression, true, 15);
+            let mut compressed = Vec::new();
+            source.visit_selected(selected, |id, kind, data| {
+                deflate(&mut z, data, &mut compressed)?;
+                let offset = out.pos;
+                out.entry(kind, None, data.len(), &compressed, options)?;
+                out.encoded_row(id, offset, &compressed);
+                out.stats.record(false, false);
+                Ok(())
+            })?;
         }
         let mut fallback = families::Fallbacks::default();
         if !tips.is_empty() {
