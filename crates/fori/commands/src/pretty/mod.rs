@@ -11,6 +11,7 @@ use fori_odb::ObjectStore;
 pub(crate) struct Format {
     pub(crate) style: Vec<u8>,
     pub(crate) source: Vec<u8>,
+    pub(crate) source_disabled: bool,
     pub(crate) graph_margin: usize,
     pub(crate) mark: Option<u8>,
     pub(crate) description: Option<Vec<u8>>,
@@ -77,9 +78,13 @@ impl Format {
         self.style.strip_prefix(b"format:").or_else(|| self.style.strip_prefix(b"tformat:"))
     }
     pub(crate) fn mapped_identities(&self) -> bool {
-        let Some(mut pattern) = self.custom() else {
+        if self.custom().is_none() {
             return self.use_map && !matches!(self.style.as_slice(), b"oneline" | b"raw" | b"reference");
-        };
+        }
+        self.requests(|s| matches!(s, [b'a' | b'c', b'N' | b'E' | b'L', ..]))
+    }
+    pub(crate) fn requests(&self, field: impl Fn(&[u8]) -> bool) -> bool {
+        let Some(mut pattern) = self.custom() else { return false };
         while let Some(at) = memchr::memchr(b'%', pattern) {
             pattern = &pattern[at + 1..];
             if let [b'+' | b'-' | b' ', rest @ ..] = pattern {
@@ -87,23 +92,25 @@ impl Format {
             }
             match pattern {
                 [b'%', rest @ ..] => pattern = rest,
-                [b'a' | b'c', b'N' | b'E' | b'L', ..] => return true,
+                _ if field(pattern) => return true,
                 _ => (),
             }
         }
         false
     }
     pub(crate) fn decorations(&self) -> bool {
-        self.decorate
-            || self.custom().is_some_and(|s| {
-                s.windows(2).any(|p| matches!(p, b"%d" | b"%D"))
-                    || s.windows(3).any(|p| matches!(p, [b'%', b'+' | b'-' | b' ', b'd' | b'D']))
-                    || s.windows(10).any(|p| p == b"%(decorate")
-            })
+        self.decorate || self.requests(|s| matches!(s.first(), Some(b'd' | b'D')) || s.starts_with(b"(decorate"))
     }
     pub(crate) fn multiline(&self) -> bool {
         self.custom().is_none() && !matches!(self.style.as_slice(), b"oneline" | b"reference")
     }
+}
+
+pub(crate) struct Reflog<'a> {
+    pub(crate) pattern: &'a [u8],
+    pub(crate) message: &'a [u8],
+    pub(crate) who: Person<'a>,
+    pub(crate) selector: &'a mut dyn FnMut(bool, &mut Vec<u8>) -> Result<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -289,14 +296,14 @@ impl<H: HashKind> Entry<'_, H> {
         }
         Ok(())
     }
-    fn decorate(&self, colour: Option<&crate::colour::Palette>, out: &mut Vec<u8>) {
-        if !self.refs.is_empty() {
+    fn decorate(refs: &[u8], colour: Option<&crate::colour::Palette>, out: &mut Vec<u8>) {
+        if !refs.is_empty() {
             let paint = colour.map_or(b"".as_slice(), |c| c.slot("commit", b"\x1b[33m"));
             let reset = colour.map_or(b"".as_slice(), |c| c.reset());
             out.extend_from_slice(paint);
             out.extend_from_slice(b" (");
             out.extend_from_slice(reset);
-            out.extend_from_slice(self.refs);
+            out.extend_from_slice(refs);
             out.extend_from_slice(paint);
             out.push(b')');
             out.extend_from_slice(reset);
@@ -312,7 +319,7 @@ impl<H: HashKind> Entry<'_, H> {
         out: &mut Vec<u8>,
         rewritten: Option<&[Id<H>]>,
     ) -> Result<()> {
-        self.render_fields(fmt, out, rewritten, None)
+        self.render_fields(fmt, out, rewritten, None, None)
     }
 
     pub(crate) fn render_fields(
@@ -321,6 +328,7 @@ impl<H: HashKind> Entry<'_, H> {
         out: &mut Vec<u8>,
         rewritten: Option<&[Id<H>]>,
         mut signatures: Option<&mut crate::log::signatures::Fields<'_, '_>>,
+        mut reflog: Option<Reflog<'_>>,
     ) -> Result<()> {
         let parents = || {
             rewritten.into_iter().flatten().copied().chain(self.commit.parents().take(if rewritten.is_some() {
@@ -331,13 +339,29 @@ impl<H: HashKind> Entry<'_, H> {
         };
         let msg = self.commit.message();
         let commit_colour = fmt.colour.slot("commit", b"\x1b[33m");
-        if let Some(mut pattern) = fmt.custom() {
+        if let Some(mut pattern) = reflog.as_ref().map(|log| log.pattern).or_else(|| fmt.custom()) {
             // The caller may batch several records in out, including their separators.
             let entry_start = out.len();
             let author = Person::parse(self.raw, b"author ");
             let committer = Person::parse(self.raw, b"committer ");
             let (title, body) = message(msg);
             let mut auto = false;
+            // One pattern can switch between plain and colored decorations.
+            // Ref names cannot contain ESC, so only renderer-supplied colors are removed.
+            let plain = std::cell::LazyCell::new(|| {
+                let mut names = Vec::new();
+                let mut rest = self.refs;
+                while let Some((&byte, tail)) = rest.split_first() {
+                    if let Some(len) = crate::shortlog::wrap::colour_len(rest) {
+                        rest = &rest[len..];
+                    } else {
+                        names.push(byte);
+                        rest = tail;
+                    }
+                }
+                names
+            });
+            let labels = |auto: bool| if auto || !self.refs.contains(&0x1b) { self.refs } else { plain.as_slice() };
             let mut padding = None;
             let mut wrap = layout::Wrap::default();
             while let Some(i) = pattern.iter().position(|&b| b == b'%') {
@@ -353,7 +377,9 @@ impl<H: HashKind> Entry<'_, H> {
                 };
                 let start = out.len();
                 let Some((&c, tail)) = rest.split_first() else {
-                    out.push(b'%');
+                    if modifier == 0 {
+                        out.push(b'%');
+                    }
                     pattern = b"";
                     break;
                 };
@@ -391,10 +417,18 @@ impl<H: HashKind> Entry<'_, H> {
                         continue;
                     }
                     b'g' if matches!(tail.first(), Some(b'D' | b'd' | b's' | b'n' | b'N' | b'e' | b'E')) => {
-                        // These carry data only during a reflog walk.
-                        pattern = tail.get(1..).unwrap_or_default();
+                        let (&code, next) = tail.split_first().ok_or_else(|| Error::invalid("reflog field"))?;
+                        pattern = next;
+                        if let Some(log) = &mut reflog {
+                            match code {
+                                b'D' | b'd' => (log.selector)(code == b'd', out)?,
+                                b's' => out.extend_from_slice(log.message),
+                                b'N' | b'E' => fmt.map.apply(log.who).field(code, &fmt.date, out)?,
+                                _ => log.who.field(code, &fmt.date, out)?,
+                            }
+                        }
                     }
-                    b'S' => out.extend_from_slice(&fmt.source),
+                    b'S' if !fmt.source_disabled => out.extend_from_slice(&fmt.source),
                     b'%' => out.push(b'%'),
                     b'n' => out.push(b'\n'),
                     b'H' | b'h' => {
@@ -432,11 +466,11 @@ impl<H: HashKind> Entry<'_, H> {
                     }
                     b'(' if tail.starts_with(b"decorate:") => {
                         let (args, next) = layout::arguments(rest)?;
-                        layout::decorations(self.refs, args.strip_prefix(b"decorate:").unwrap_or_default(), out)?;
+                        layout::decorations(labels(auto), args.strip_prefix(b"decorate:").unwrap_or_default(), out)?;
                         pattern = next;
                     }
                     b'(' if tail.starts_with(b"decorate)") => {
-                        self.decorate(auto.then_some(&fmt.colour), out);
+                        Self::decorate(labels(auto), auto.then_some(&fmt.colour), out);
                         pattern = tail.strip_prefix(b"decorate)").unwrap_or_default();
                     }
                     b'C' if tail.starts_with(b"(") && !tail.contains(&b')') => out.extend_from_slice(b"%C"),
@@ -448,7 +482,9 @@ impl<H: HashKind> Entry<'_, H> {
                                 .ok_or_else(|| Error::invalid("color placeholder"))?;
                             let (spec, next) = rest.split_at(end);
                             auto = spec == b"auto";
-                            if !auto && (fmt.colour.enabled() || spec.starts_with(b"always,")) {
+                            if auto && out.len() > entry_start {
+                                out.extend_from_slice(fmt.colour.reset());
+                            } else if !auto && (fmt.colour.enabled() || spec.starts_with(b"always,")) {
                                 let name = spec
                                     .strip_prefix(b"always,")
                                     .or_else(|| spec.strip_prefix(b"auto,"))
@@ -481,12 +517,14 @@ impl<H: HashKind> Entry<'_, H> {
                             } else {
                                 return Err(Error::unsupported("pretty placeholder"));
                             }
-                        } else {
+                        } else if modifier == 0 {
                             out.extend_from_slice(b"%G");
+                        } else {
+                            pattern = rest;
                         }
                     }
-                    b'd' => self.decorate(auto.then_some(&fmt.colour), out),
-                    b'D' => out.extend_from_slice(self.refs),
+                    b'd' => Self::decorate(labels(auto), auto.then_some(&fmt.colour), out),
+                    b'D' => out.extend_from_slice(labels(auto)),
                     b's' => subject(title, out),
                     b'b' => out.extend_from_slice(body),
                     b'B' => out.extend_from_slice(msg),
@@ -502,6 +540,8 @@ impl<H: HashKind> Entry<'_, H> {
                         );
                         pattern = next;
                     }
+                    // An unknown field consumes only the modifier (pretty.c:format_commit_item).
+                    _ if modifier != 0 => pattern = rest,
                     _ => out.extend_from_slice(&[b'%', c]),
                 }
                 if let Some((pad, colour_start)) = padding.take() {
@@ -597,7 +637,7 @@ impl<H: HashKind> Entry<'_, H> {
             }
             out.extend_from_slice(fmt.colour.reset());
             if fmt.decorate {
-                self.decorate(Some(&fmt.colour), out);
+                Self::decorate(self.refs, Some(&fmt.colour), out);
             }
             out.push(if style == b"oneline" { b' ' } else { b'\n' });
         }

@@ -737,9 +737,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 {
                     let mut format = crate::pretty::Format::default();
                     format.select(&ctx.repo.config, style)?;
-                    if format.custom().is_some() && !format.decorations() {
-                        // Unlike log, rev-list leaves the source placeholder literal.
-                        format.source = b"%S".to_vec();
+                    if format.custom().is_some() {
+                        format.source_disabled = true;
+                        format.notes_disabled = true;
                     } else if !matches!(
                         format.style.as_slice(),
                         b"oneline" | b"short" | b"raw" | b"medium" | b"full" | b"fuller" | b"reference"
@@ -1373,6 +1373,18 @@ fn show<H: HashKind>(
     let mut limit = if list.count && !list.unpacked && list.search.is_none() && !gaps { 256 } else { 1 };
     let mut grep_line = Vec::new();
     let mut plain = crate::pretty::Format::default();
+    let mut labels = std::collections::HashMap::new();
+    if !list.count
+        && !list.quiet
+        && let Some(fmt) = &mut list.pretty
+    {
+        if fmt.mapped_identities() {
+            fmt.map.load(ctx)?;
+        }
+        if fmt.decorations() {
+            labels = crate::log::revision_labels(ctx, &store, fmt, true, None)?;
+        }
+    }
     if list.header.is_some() && list.pretty.is_none() {
         // --header is the raw body with a NUL terminator, not --pretty's prefix.
         plain.style = b"raw".to_vec();
@@ -1577,7 +1589,7 @@ fn show<H: HashKind>(
                     store: &store,
                     minimum: short,
                     width: None,
-                    refs: &[],
+                    refs: labels.get(id).map(Vec::as_slice).unwrap_or_default(),
                     notes: &[],
                 };
                 // Format modifiers must not trim the prefix or a preceding record.
@@ -1587,9 +1599,13 @@ fn show<H: HashKind>(
                 if list.children && rewrite {
                     walk.rewritten_parents(*id, &mut rewritten)?;
                 }
-                if let Err(error) =
-                    entry.render_fields(fmt, &mut formatted, rewrite.then_some(rewritten.as_slice()), Some(&mut fields))
-                {
+                if let Err(error) = entry.render_fields(
+                    fmt,
+                    &mut formatted,
+                    rewrite.then_some(rewritten.as_slice()),
+                    Some(&mut fields),
+                    None,
+                ) {
                     // Git emits the commit prefix before verifying the pretty fields.
                     ctx.out.write_all(&bytes).map_err(output_error)?;
                     return Err(error);

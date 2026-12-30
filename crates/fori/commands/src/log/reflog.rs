@@ -1,62 +1,9 @@
-//! Compile the log format once. Only %g fields come from the reflog;
-//! commit fields use the same renderer as log, never reparsing log messages.
+//! Render the whole record in one pretty-format pass. Reflog values are data, not format strings.
 use super::MergeDiff;
 use crate::{Context, ExitStatus, for_each_ref::object::date_value, pretty, revision};
 use fori_core::{Error, HashKind, ObjectKind, Result};
 use fori_refs::{RefName, RefStore};
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
-
-enum Field {
-    Log(u8),
-    Commit(Box<pretty::Format>),
-}
-fn compile(mut input: &[u8], date: &[u8]) -> Result<Vec<Field>> {
-    let mut result = Vec::new();
-    let mut style = b"format:".to_vec();
-    let flush = |style: &mut Vec<u8>, result: &mut Vec<Field>| {
-        if style.len() > 7 {
-            let style = std::mem::replace(style, b"format:".to_vec());
-            result.push(Field::Commit(Box::new(pretty::Format { style, date: date.to_vec(), ..Default::default() })));
-        }
-    };
-    while let Some((&c, tail)) = input.split_first() {
-        input = tail;
-        if c != b'%' {
-            style.push(c);
-            continue;
-        }
-        match input {
-            [b'g', key @ (b'D' | b'd' | b's' | b'n' | b'e'), rest @ ..] => {
-                flush(&mut style, &mut result);
-                result.push(Field::Log(*key));
-                input = rest;
-            }
-            [
-                key @ (b'%' | b'n' | b'h' | b'H' | b't' | b'T' | b'p' | b'P' | b's' | b'b' | b'B' | b'e' | b'f'),
-                rest @ ..,
-            ] => {
-                style.extend_from_slice(&[b'%', *key]);
-                input = rest;
-            }
-            [b'G', rest @ ..] | [b'+' | b'-' | b' ', b'G', rest @ ..] => {
-                style.push(b'%');
-                style.extend_from_slice(&input[..input.len() - rest.len()]);
-                input = rest;
-            }
-            [who @ (b'a' | b'c'), key @ (b'n' | b'e' | b't' | b'i' | b'I' | b's' | b'd' | b'r'), rest @ ..] => {
-                style.extend_from_slice(&[b'%', *who, *key]);
-                input = rest;
-            }
-            [b'x', a, b, rest @ ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => {
-                style.extend_from_slice(&[b'%', b'x', *a, *b]);
-                input = rest;
-            }
-            _ => return Err(Error::unsupported("reflog format atom")),
-        }
-    }
-    flush(&mut style, &mut result);
-    Ok(result)
-}
 
 #[derive(PartialEq)]
 enum Walk {
@@ -128,6 +75,8 @@ fn display<H: HashKind>(
     let mut quiet = false;
     let mut shown = 0;
     let mut style = pretty::Format::default();
+    let mut mailmap = None;
+    let mut notes = super::notes::Selection::default();
     let mut verify = !rev_list && ctx.repo.config.boolean("log.showsignature", false)?;
     let mut diff_args = Vec::new();
     let mut renames = Vec::new();
@@ -148,7 +97,12 @@ fn display<H: HashKind>(
         match value {
             b"-z" if !rev_list => end = b"\0",
             b"--no-color" | b"--color=never" => colour = Some(false),
-            b"--color" | b"--color=always" if rev_list => colour = Some(true),
+            b"--color" | b"--color=always" => colour = Some(true),
+            b"--color=auto" => colour = None,
+            b"--mailmap" | b"--use-mailmap" if !rev_list => mailmap = Some(true),
+            b"--no-mailmap" | b"--no-use-mailmap" if !rev_list => mailmap = Some(false),
+            b"--no-notes" if !rev_list => notes.enabled = Some(false),
+            b"--notes" | b"--show-notes" if !rev_list => notes.enabled = Some(true),
             b"-g" | b"--walk-reflogs" if rev_list || walk == Walk::Log => (),
             b"--parents" => parents = true,
             b"--show-signature" | b"--no-show-signature" => verify = !rev_list && value == b"--show-signature",
@@ -273,12 +227,13 @@ fn display<H: HashKind>(
         format @ (b"medium" | b"short" | b"full" | b"fuller" | b"raw") => {
             (Some(format), Some(b"Reflog: %gD (%gn <%ge>)%nReflog message: %gs%n".as_slice()))
         }
-        b"reference" => (None, Some(b"%h (%s, %as)".as_slice())),
+        b"reference" => (None, Some(b"".as_slice())),
         _ => (None, Some(style.custom().ok_or_else(|| Error::unsupported("reflog display format"))?)),
     };
     let oneline = template.is_none();
     let template = template.unwrap_or(b" %gD: %gs");
-    let has_heading = multiline.is_some() || !template.is_empty();
+    let reference = style.style == b"reference";
+    let has_heading = multiline.is_some() || reference || !template.is_empty();
     if !date.is_empty() {
         date_value(b"1700000000 +0000", date, &mut Vec::new())?;
     }
@@ -313,36 +268,33 @@ fn display<H: HashKind>(
     let root = diff.is_some() && ctx.repo.config.boolean("log.showroot", true)?;
     let filter = grep.compile(ctx, false)?;
     let mut identity = Vec::new();
-    let commit_date =
-        if !rev_list && date.is_empty() { ctx.repo.config.get("log.date").unwrap_or_default() } else { date };
-    let fields = compile(template, commit_date)?;
+    let commit_date = if !rev_list && !reference && date.is_empty() {
+        ctx.repo.config.get("log.date").unwrap_or_default()
+    } else {
+        date
+    };
     let mut standard =
         pretty::Format { abbrev: abbreviate, show_parents: parents, date: commit_date.to_vec(), ..Default::default() };
     if let Some(style) = rev_style {
         standard.select(&ctx.repo.config, style)?;
-        if standard.decorations() || matches!(standard.style.as_slice(), b"email" | b"mboxrd") {
+        if matches!(standard.style.as_slice(), b"email" | b"mboxrd") {
             return Err(Error::unsupported("rev-list reflog format"));
         }
-        if standard.custom().is_some() {
-            standard.source = b"%S".to_vec();
-        }
-        if let Some(enabled) = colour {
-            standard.colour = ctx.colour("diff")?.force(enabled);
-        }
-        if standard.custom().is_some_and(|s| s.windows(3).any(|w| matches!(w, [b'%', b'a' | b'c', b'N' | b'E' | b'L'])))
-        {
-            standard.map.load(ctx)?;
-        }
-    } else if let Some(style) = multiline {
-        standard.style = style.to_vec();
-        if style == b"raw" && !explicit_abbrev {
+    } else {
+        standard.style.clone_from(&style.style);
+        if standard.style == b"raw" && !explicit_abbrev {
             standard.abbrev = false;
         }
     }
-    if (multiline.is_some() || filter.as_ref().is_some_and(super::MessageFilter::identities))
-        && ctx.repo.config.boolean("log.mailmap", true)?
+    if let Some(enabled) = colour {
+        standard.colour = ctx.colour("diff")?.force(enabled);
+    }
+    standard.source_disabled = true;
+    standard.use_map = !rev_list && mailmap.unwrap_or(ctx.repo.config.boolean("log.mailmap", true)?);
+    if standard.mapped_identities()
+        || !rev_list && standard.requests(|s| matches!(s, [b'g', b'N' | b'E', ..]))
+        || standard.use_map && filter.as_ref().is_some_and(super::MessageFilter::identities)
     {
-        standard.use_map = true;
         standard.map.load(ctx)?;
     }
     let mut body = Vec::new();
@@ -350,6 +302,18 @@ fn display<H: HashKind>(
     let mut parent_bytes = Vec::new();
     let mut first = true;
     let store = ctx.display_objects::<H>()?;
+    let labels = if !quiet && !count && standard.decorations() {
+        let head = revision::initial_head(ctx, refs)?;
+        let filter = super::DecorationRefs { all: rev_list, ..Default::default() };
+        super::decorations(ctx, &store, &standard, &filter, (refs, &head), None, None)?
+    } else {
+        Default::default()
+    };
+    standard.notes_disabled = rev_list || notes.enabled == Some(false);
+    notes.enabled.get_or_insert_with(|| !rev_list && standard.requests(|s| s.starts_with(b"N")));
+    let mut notes = notes.resolve_with(ctx, &store, refs)?;
+    let mut note = Vec::new();
+    let mut note_buf = Vec::new();
     // Git revision.c:add_pending_object_with_path validates named tips, but only
     // direct commits start logs. Missing historical records are skipped instead.
     let is_commit = |id, tip: Option<&[u8]>| match store.header(&id) {
@@ -619,6 +583,9 @@ fn display<H: HashKind>(
         }
         line.clear();
         if oneline && (rev_style.is_none() || header && standard.custom().is_some()) {
+            if !rev_list {
+                line.extend_from_slice(standard.colour.slot("commit", b"\x1b[33m"));
+            }
             if rev_style.is_some() {
                 line.extend_from_slice(b"commit ");
             }
@@ -642,7 +609,13 @@ fn display<H: HashKind>(
                     continue;
                 }
                 line.clear();
+            } else {
+                line.extend_from_slice(standard.colour.reset());
             }
+        }
+        note.clear();
+        for source in &mut notes {
+            source.append(&store, id, standard.custom().is_some(), &mut note_buf, &mut note)?;
         }
         let entry = pretty::Entry {
             encoding,
@@ -652,8 +625,8 @@ fn display<H: HashKind>(
             raw: bytes,
             store: &store,
             minimum,
-            refs: b"",
-            notes: b"",
+            refs: labels.get(&id).map(Vec::as_slice).unwrap_or_default(),
+            notes: &note,
         };
         if !first && (style.separator || multiline.is_some()) {
             ctx.out.write_all(end).map_err(crate::output_error)?;
@@ -661,7 +634,7 @@ fn display<H: HashKind>(
         let mut signatures = super::signatures::Fields::new(ctx, &raw);
         if rev_list {
             // rev-list uses the normal commit formatter, without log's %g fields.
-            entry.render_fields(&standard, &mut line, None, Some(&mut signatures))?;
+            entry.render_fields(&standard, &mut line, None, Some(&mut signatures), None)?;
             if !line.is_empty() {
                 ctx.line(&line)?;
             }
@@ -670,45 +643,44 @@ fn display<H: HashKind>(
         if verify && !oneline && multiline.is_none() {
             super::signatures::show(ctx, &standard.colour, id, &raw, &mut line)?;
         }
-        let who = pretty::Person::parse(record.committer, b"");
-        for field in &fields {
-            match field {
-                Field::Commit(fmt) => entry.render_fields(fmt, &mut line, None, Some(&mut signatures))?,
-                Field::Log(b's') => line.extend_from_slice(record.message),
-                Field::Log(b'n') => line.extend_from_slice(who.name),
-                Field::Log(b'e') => line.extend_from_slice(who.email),
-                Field::Log(key) => {
-                    let name = if *key == b'd' {
-                        let slot = short_names.get_mut(pos).ok_or_else(|| Error::invalid("missing reflog"))?;
-                        match *slot {
-                            Some(name) => name,
-                            None => *slot.insert(if full == b"refs/stash" {
-                                crate::stash::list_name(refs)?
-                            } else {
-                                crate::update_ref::shorten(refs, label)?
-                            }),
-                        }
-                    } else {
-                        label
-                    };
-                    line.extend_from_slice(name);
-                    line.extend_from_slice(b"@{");
-                    if start.is_some() || (cutoff.is_none() && date.is_empty()) {
-                        write!(line, "{index}").map_err(crate::output_error)?;
-                    } else {
-                        stamp.clear();
-                        write!(stamp, "{} ", record.timestamp).map_err(crate::output_error)?;
-                        stamp.extend_from_slice(record.timezone);
-                        date_value(&stamp, date, &mut line)?;
+        let log = pretty::Reflog {
+            pattern: template,
+            message: record.message,
+            who: pretty::Person::parse(record.committer, b""),
+            selector: &mut |short, line| {
+                let name = if short {
+                    let slot = short_names.get_mut(pos).ok_or_else(|| Error::invalid("missing reflog"))?;
+                    match *slot {
+                        Some(name) => name,
+                        None => *slot.insert(if full == b"refs/stash" {
+                            crate::stash::list_name(refs)?
+                        } else {
+                            crate::update_ref::shorten(refs, label)?
+                        }),
                     }
-                    line.push(b'}');
+                } else {
+                    label
+                };
+                line.extend_from_slice(name);
+                line.extend_from_slice(b"@{");
+                if start.is_some() || (cutoff.is_none() && date.is_empty()) {
+                    write!(line, "{index}").map_err(crate::output_error)?;
+                } else {
+                    stamp.clear();
+                    write!(stamp, "{} ", record.timestamp).map_err(crate::output_error)?;
+                    stamp.extend_from_slice(record.timezone);
+                    date_value(&stamp, date, line)?;
                 }
-            }
-        }
+                line.push(b'}');
+                Ok(())
+            },
+        };
+        entry.render_fields(&standard, &mut line, None, Some(&mut signatures), (!reference).then_some(log))?;
         let mut heading_end = 0;
         if multiline.is_some() {
             body.clear();
             entry.render(&standard, &mut body)?;
+            super::finish_notes(&standard.style, &note, &mut body);
             heading_end = body.iter().position(|&c| c == b'\n').map_or(body.len(), |i| i + 1);
             if verify && let Err(error) = super::signatures::show(ctx, &standard.colour, id, &raw, &mut line) {
                 ctx.out
@@ -742,7 +714,7 @@ fn display<H: HashKind>(
                 )?;
                 // --summary opens a section even for a content-only change.
                 if (!changes.is_empty() || changed) && !oneline && has_heading {
-                    separator = if diff.stat_patch() { b"---\n" } else { b"\n" };
+                    separator = super::patch_separator(diff, &standard.style, &note);
                 }
             }
         }
@@ -758,7 +730,7 @@ fn display<H: HashKind>(
             ctx.line(&line)?;
         } else {
             first = false;
-            if !style.separator && !template.is_empty() {
+            if !style.separator && has_heading {
                 line.extend_from_slice(end);
             }
             ctx.out.write_all(&line).map_err(crate::output_error)?;
@@ -773,6 +745,9 @@ fn display<H: HashKind>(
     }
     if let Some(diff) = diff {
         diff.report_rename_limit();
+    }
+    for source in notes {
+        source.publish(&store)?;
     }
     Ok(ExitStatus::Success)
 }

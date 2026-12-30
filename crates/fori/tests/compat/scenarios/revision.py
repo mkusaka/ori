@@ -1495,6 +1495,119 @@ def reflog_remote_names(r):
     yield step('log', '-g', '--format=%gD|%gd', 'refs/remotes/origin/main')
 
 
+def formatted_log(r):
+    signed = signed_fixture(r)
+    r.write('.mailmap', b'Writer <writer@example.org> <test@example.org>\n')
+    r.write('calls', b'')
+    r.setup('update-ref', '-m', 'literal %G? %gD %n', 'refs/heads/main', signed)
+
+
+def reflog_mapped(r):
+    formatted_log(r)
+    fmt = '--format=%gn|%gN|%ge|%gE|%aN|%cE|%aL|%cL'
+    for cmd in (('log', '-g'), ('reflog', 'show')):
+        yield step(*cmd, fmt, 'HEAD')
+        yield step(*cmd, '--no-use-mailmap', fmt, 'HEAD')
+        yield step(*cmd, '--no-mailmap', '--format=medium', 'HEAD')
+        yield step(*cmd, '--use-mailmap', '--format=fuller', 'HEAD')
+
+
+def reflog_modifiers(r):
+    formatted_log(r)
+    for fmt in ('%+gs% gn% gE%n%-gN', '%gD%+gE%+cE%+aL', '%%gN|%%%ge|%gX|%gL', '%gd%n%-b% gs'):
+        yield step('log', '-g', '--format=' + fmt, 'HEAD')
+    yield step('hash-object', 'calls')
+
+
+def reflog_layout(r):
+    formatted_log(r)
+    for fmt in ('%<(9,trunc)%gs|%>(13)%gd|%s', '%w(20,2,3)%gs %s %gn %ge %gD',
+                '%h %<|(22)%gd %gN', '%gD%w(14,4,4)%gs %aN %s %gE %h'):
+        yield step('reflog', 'show', '--format=' + fmt, 'HEAD')
+    yield step('hash-object', 'calls')
+
+
+def reflog_values(r):
+    formatted_log(r)
+    for fmt in ('%gs %gD %%GG %s', '%gd|%gN|%gs|%+GG|%gD|%GG', '%gD|%gE|%gs|%G?%x00%GG'):
+        yield step('log', '-g', '--format=' + fmt, 'HEAD')
+        yield step('hash-object', 'calls')
+
+
+def reflog_reference(r):
+    seed(r)
+    for cmd in (('log', '-g'), ('reflog', 'show')):
+        yield step(*cmd, '--format=reference', '--date=iso', 'HEAD')
+        yield step(*cmd, '--format=reference', '--color=always', 'HEAD')
+        yield step(*cmd, '--oneline', '--color=always', 'HEAD')
+
+
+def decorated_log(r):
+    seed(r)
+    r.setup('tag', 'v1')
+    r.setup('update-ref', 'refs/custom/test', 'HEAD')
+
+
+def reflog_labels(r):
+    decorated_log(r)
+    for cmd in (('log', '-g'), ('reflog', 'show'), ('rev-list', '-g')):
+        yield step(*cmd, '--format=%gD|%gd|%D|%d|%m|%S', 'HEAD')
+        yield step(*cmd, '--format=%gd %(decorate:prefix=[,suffix=])', 'HEAD')
+
+
+def pretty_label_colours(r):
+    decorated_log(r)
+    for cmd in (('log',), ('log', '-g'), ('rev-list', '-g')):
+        for fmt in ('%D|%gd %C(auto)%h%d', '%C(auto)%d%Creset%d', '%C(red)%gd%Creset %C(auto)%h%D'):
+            yield step(*cmd, '--color=always', '--format=' + fmt, 'HEAD')
+
+
+def pretty_notes_fields(r):
+    seed(r)
+    r.setup('notes', 'add', '-m', 'annotation')
+    for cmd in (('log',), ('show', '-s'), ('log', '-g'), ('reflog', 'show')):
+        yield step(*cmd, '--format=%+N|%-N|% N', 'HEAD')
+        yield step(*cmd, '--format=%gd:%N|%%N|%s', 'HEAD')
+        yield step(*cmd, '--no-notes', '--format=%gD|%N|%+N', 'HEAD')
+
+
+def reflog_notes_fanout(r):
+    seed(r)
+    oid = r.setup('rev-parse', 'HEAD').strip()
+    data = b'commit refs/notes/commits\ncommitter A <a@example.org> 1234 +0000\ndata 1\nx\n'
+    for path, text in ((oid, b'last'), (oid[:2] + b'/' + oid[2:], b'first')):
+        data += b'M 100644 inline ' + path + b'\ndata <<END\n' + text + b'\nEND\n'
+    r.setup('fast-import', '--quiet', data=data + b'\n')
+    for fmt in ('%%N', '%+N'):
+        yield step('log', '-g', '--format=%gD|' + fmt, 'HEAD')
+        yield step('cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
+
+
+def pretty_notes_mail(r):
+    seed(r)
+    r.setup('notes', 'add', '-m', 'annotation')
+    for cmd in (('log',), ('log', '-g'), ('reflog', 'show')):
+        for fmt in ('email', 'mboxrd'):
+            yield step(*cmd, '--notes', '--format=' + fmt, '--stat', '-p', 'HEAD')
+    yield step('reflog', 'show', '--notes', '--format=raw', 'HEAD')
+
+
+def pretty_unknown_fields(r):
+    formatted_log(r)
+    for cmd in (('log',), ('reflog', 'show'), ('rev-list', '-g')):
+        yield step(*cmd, '--format=%+q|%+gL|%+GZ|%+S|%+', 'HEAD')
+        yield step('hash-object', 'calls')
+
+
+def revision_pretty_fields(r):
+    formatted_log(r)
+    r.setup('tag', 'v1')
+    r.setup('update-ref', 'refs/custom/test', 'HEAD')
+    for fmt in ('%cN|%aE|%aL|%cL', '%D|%d|%gd|%S|%N', '%+N|%-N|% N', '%C(auto)%h%d %gN'):
+        yield step('rev-list', '--color=always', '--format=' + fmt, 'HEAD')
+        yield step('rev-list', '--walk-reflogs', '--format=' + fmt, 'HEAD')
+
+
 def reflog_formats(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'second')
@@ -3768,6 +3881,18 @@ cases = {
     'revision.signature-reflog-mail': signature_reflog_mail,
     'revision.reflog-short-names': reflog_short_names,
     'revision.reflog-remote-names': reflog_remote_names,
+    'revision.reflog-mapped': reflog_mapped,
+    'revision.reflog-modifiers': reflog_modifiers,
+    'revision.reflog-layout': reflog_layout,
+    'revision.reflog-values': reflog_values,
+    'revision.reflog-reference': reflog_reference,
+    'revision.reflog-labels': reflog_labels,
+    'revision.pretty-label-colours': pretty_label_colours,
+    'revision.pretty-notes-fields': pretty_notes_fields,
+    'revision.pretty-notes-mail': pretty_notes_mail,
+    'revision.reflog-notes-fanout': reflog_notes_fanout,
+    'revision.pretty-unknown-fields': pretty_unknown_fields,
+    'revision.rev-list-pretty-fields': revision_pretty_fields,
     'revision.reflog-formats': reflog_formats,
     'revision.history-options': history_options,
     'revision.bisect-mailmap': bisect_mailmap,

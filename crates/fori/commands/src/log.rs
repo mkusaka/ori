@@ -110,6 +110,23 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     dispatch(ctx, args, Mode::Log)
 }
 
+// Built-in styles that return before the normal notes trailer in pretty.
+fn finish_notes(style: &[u8], notes: &[u8], out: &mut Vec<u8>) {
+    match style {
+        b"email" | b"mboxrd" if !notes.is_empty() => {
+            out.extend_from_slice(b"---\n");
+            out.extend_from_slice(notes);
+        }
+        b"raw" | b"oneline" => out.extend_from_slice(notes),
+        _ => (),
+    }
+}
+
+fn patch_separator(diff: &LogDiff, style: &[u8], notes: &[u8]) -> &'static [u8] {
+    // Email notes already opened the patch section (log-tree.c:show_log).
+    if diff.stat_patch() && (notes.is_empty() || !matches!(style, b"email" | b"mboxrd")) { b"---\n" } else { b"\n" }
+}
+
 fn mail_options(ctx: &Context<'_>, fmt: &mut Format, encoding: &[u8], encode_headers: Option<bool>) -> Result<()> {
     if matches!(fmt.style.as_slice(), b"email" | b"mboxrd") {
         let charset = if encoding.eq_ignore_ascii_case(b"none") { b"".as_slice() } else { encoding };
@@ -1002,9 +1019,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         notes.enabled.get_or_insert(true);
     }
     fmt.notes_disabled = notes.enabled == Some(false);
-    notes
-        .enabled
-        .get_or_insert_with(|| fmt.style.is_empty() || fmt.custom().is_some_and(|p| p.windows(2).any(|s| s == b"%N")));
+    notes.enabled.get_or_insert_with(|| fmt.style.is_empty() || fmt.requests(|s| s.starts_with(b"N")));
     let opts = Options {
         destination,
         line_specs,
@@ -1139,7 +1154,7 @@ impl DecorationRefs {
 }
 
 pub(crate) fn bisect_labels<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<HashMap<Id<H>, Vec<u8>>> {
-    plain_labels(ctx, store, None)
+    revision_labels(ctx, store, &Format::default(), false, None)
 }
 
 pub(crate) fn cover_labels<H: HashKind>(
@@ -1147,19 +1162,21 @@ pub(crate) fn cover_labels<H: HashKind>(
     store: &ObjectStore<H>,
     ids: &[Id<H>],
 ) -> Result<HashMap<Id<H>, Vec<u8>>> {
-    plain_labels(ctx, store, Some(&ids.iter().copied().collect()))
+    revision_labels(ctx, store, &Format::default(), true, Some(&ids.iter().copied().collect()))
 }
 
-fn plain_labels<H: HashKind>(
+pub(super) fn revision_labels<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
+    fmt: &Format,
+    all: bool,
     selected: Option<&HashSet<Id<H>>>,
 ) -> Result<HashMap<Id<H>, Vec<u8>>> {
     let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
     let head = revision::initial_head(ctx, &*refs)?;
-    // Cover placeholders load short names without the default log namespace filter.
-    let filter = DecorationRefs { all: selected.is_some(), ..Default::default() };
-    decorations(ctx, store, &Format::default(), &filter, (&*refs, &head), None, selected)
+    // Covers and rev-list load names without the default log namespace filter.
+    let filter = DecorationRefs { all, ..Default::default() };
+    decorations(ctx, store, fmt, &filter, (&*refs, &head), None, selected)
 }
 
 fn decorations<H: HashKind>(
@@ -2034,12 +2051,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                         }
                     } else {
                         let mut fields = signatures::Fields::new(ctx, signed_bytes);
-                        entry.render_fields(&opts.fmt, out, display_parents, Some(&mut fields))?;
+                        entry.render_fields(&opts.fmt, out, display_parents, Some(&mut fields), None)?;
                     }
-                    // Both styles return before the normal notes trailer.
-                    if matches!(opts.fmt.style.as_slice(), b"raw" | b"oneline") {
-                        out.extend_from_slice(&note);
-                    }
+                    finish_notes(&opts.fmt.style, &note, out);
                     if !opts.fmt.multiline() && !opts.fmt.separator {
                         out.push(opts.term);
                     }
@@ -2163,7 +2177,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                     any = true;
                     if heading && (!patch.is_empty() || preselect && !opts.no_patch) && opts.fmt.style != b"oneline" {
                         out.extend_from_slice(prefix);
-                        out.extend_from_slice(if diff.stat_patch() { b"---\n" } else { b"\n" });
+                        out.extend_from_slice(patch_separator(diff, &opts.fmt.style, &note));
                     }
                     out.extend_from_slice(&patch);
                 }
@@ -2194,10 +2208,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                         out.extend_from_slice(prefix);
                         if combined {
                             out.push(opts.term);
-                        } else if diff.stat_patch() {
-                            out.extend_from_slice(b"---\n");
                         } else {
-                            out.push(b'\n');
+                            out.extend_from_slice(patch_separator(diff, &opts.fmt.style, &note));
                         }
                     }
                     out.extend_from_slice(&patch);
