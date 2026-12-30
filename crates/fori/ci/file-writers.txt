@@ -24,7 +24,7 @@ commands/src/effects/bootstrap.rs .create_new .persist_new*3 .set_permissions .w
 commands/src/effects/claim.rs DirBuilder::new File::create_new fs::create_dir*4 fs::remove_dir fs::remove_dir_all fs::rename import:selfas linkat mkdirat renameat renameat_with unlinkat*2
 commands/src/effects/clean.rs .unlink*3 fs::unlinkat
 commands/src/effects/commit_graph.rs .persist_new .set_modified .set_permissions Lock::take*5 TempFile::new fs::create_dir fs::remove_file*2 lock.commit lock.write_all temp.write_all writeln!*2
-commands/src/effects/config.rs .commit_or_rollback .set_permissions*2 Lock::take OFlags::WRONLY fs::create_dir fs::remove_dir_all fs::remove_file*2 fs::rename*2 fs::set_permissions*2 fs::write*3 import:symlink import:unlinkat lock.commit lock.write_all*2 renameat_with*2 symlink*3 unlinkat
+commands/src/effects/config.rs .commit_or_rollback .set_permissions*2 .unlock Lock::take OFlags::WRONLY fs::create_dir fs::remove_dir_all fs::remove_file*2 fs::rename*2 fs::set_permissions*2 fs::write*3 import:symlink import:unlinkat lock.commit lock.write_all*2 renameat_with*2 symlink*3 unlinkat
 commands/src/effects/download.rs .persist_new TempFile::new*2 fs::create_dir_all
 commands/src/effects/driver.rs TempFile::new temp.write_all
 commands/src/effects/fetch_head.rs .append .create .set_len file.write_all
@@ -48,7 +48,7 @@ commands/src/effects/sequence/todo.rs Lock::take lock.commit lock.write_all
 commands/src/effects/shallow.rs Lock::take fs::remove_file fs::write lock.commit writeln!
 commands/src/effects/sparse.rs .set_permissions Lock::take fs::create_dir lock.commit*2 lock.write_all
 commands/src/effects/state.rs fs::remove_file
-commands/src/effects/submodule.rs .set_permissions*5 Lock::take*6 config_lock.commit config_lock.write_all file_lock.commit file_lock.write_all fs::create_dir fs::unlinkat fs::write lock.commit*2 lock.write_all*3
+commands/src/effects/submodule.rs .set_permissions*5 .unlock Lock::take*6 config_lock.commit config_lock.write_all file_lock.commit file_lock.write_all fs::create_dir fs::unlinkat fs::write lock.commit*2 lock.write_all*3
 commands/src/fast_export/marks.rs Lock::take lock.commit
 commands/src/fast_import/marks.rs Lock::take fs::create_dir_all lock.commit
 commands/src/fast_import/marks/spill.rs TempFile::new

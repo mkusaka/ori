@@ -197,7 +197,8 @@ RECORD(renameat)
 #define MOVE(f) WRAP(f)(int x,const char *a,int y,const char *b,unsigned int flags) { \
     if (event("rename",b)) return -1; \
     boundary("rename","rename-before",b); int r = REAL(f)(x,a,y,b,flags); \
-    if (!r) { gate("after-exclusive",b); boundary("rename","rename-after",b); } return r; } RECORD(f)
+    if (!r) { if (!strncmp(b,".migrated-",10)) gate("after-legacy",a); \
+        gate("after-exclusive",b); boundary("rename","rename-after",b); } return r; } RECORD(f)
 MOVE(EXCLUSIVE)
 #define FOPEN(f) STREAM(f)(const char *p, const char *mode) { \
     FILE *file = REAL(f)(p,mode); if (file && *mode == 'a') gate("append",p); return file; } RECORD(f)

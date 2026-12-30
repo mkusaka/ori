@@ -96,36 +96,116 @@ pub(super) fn format_lock(path: &Path, tables: bool, version_one: bool) -> Resul
     Ok(FormatLock { lock: lock.close()?, replacement: bytes.into_owned(), original, metadata, owner })
 }
 
-/// Retire only the file read by the migration, never a replacement at its old name.
-pub(crate) fn retire_legacy(
+/// A successful config rename releases config.lock. Reacquire it and prove the
+/// converted section is still there before retiring the only legacy copy.
+pub(crate) fn migrate_legacy(
+    ctx: &crate::Context<'_>,
+    request: Request<'_>,
+    parent: &Path,
     dir: &std::os::fd::OwnedFd,
     name: &[u8],
     file: &fs::File,
-    original: &fs::Metadata,
+    (original, source): (&fs::Metadata, &[u8]),
 ) -> Result<()> {
-    use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat, unlinkat};
-    use std::os::unix::fs::MetadataExt;
-    let private = format!(".migrated-{}-{}", std::process::id(), original.ino());
-    let io = |e: rustix::io::Errno| Error::io("retire legacy remote", &private, e.into());
-    let unchanged = |path: &[u8]| -> Result<bool> {
-        let named = statat(dir, path, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
-        let now = file.metadata().map_err(|e| Error::io("stat legacy remote", &private, e))?;
-        Ok(named.st_ino == original.ino()
-            && i128::from(named.st_dev) == i128::from(original.dev())
-            && now.nlink() == 1
-            && now.len() == original.len()
-            && now.mtime() == original.mtime()
-            && now.mtime_nsec() == original.mtime_nsec())
+    use rustix::fs::{AtFlags, RenameFlags, fstat, renameat_with, statat, unlinkat};
+    use std::os::unix::fs::FileExt;
+    let Request::AddSection { name: section, fields } = request else {
+        return Err(Error::invalid("expected a legacy remote section"));
     };
-    if !unchanged(name)? {
-        return Err(Error::invalid("legacy remote changed during migration"));
-    }
-    renameat_with(dir, name, dir, private.as_str(), RenameFlags::NOREPLACE).map_err(io)?;
-    if !unchanged(private.as_bytes())? {
-        renameat_with(dir, private.as_str(), dir, name, RenameFlags::NOREPLACE).map_err(io)?;
-        return Err(Error::invalid("legacy remote changed during migration"));
-    }
-    unlinkat(dir, private.as_str(), AtFlags::empty()).map_err(io)
+    let private = format!(".migrated-{}-{}", std::process::id(), original.ino());
+    let saved = parent.join(&private);
+    let io = |e: rustix::io::Errno| Error::io("retire legacy remote", &saved, e.into());
+    let changed = || Error::invalid("legacy remote changed during migration");
+    let pin = fstat(dir).map_err(io)?;
+    let owns = |leaf: &[u8]| -> Result<bool> {
+        let named = statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+        Ok(named.st_ino == original.ino() && i128::from(named.st_dev) == i128::from(original.dev()))
+    };
+    let stamp = |m: &fs::Metadata| (m.ctime(), m.ctime_nsec());
+    let check = |leaf: &[u8], before: &fs::Metadata| -> Result<()> {
+        let current = statat(rustix::fs::CWD, parent, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+        let now = file.metadata().map_err(|e| Error::io("stat legacy remote", parent, e))?;
+        if (current.st_dev, current.st_ino) != (pin.st_dev, pin.st_ino)
+            || now.nlink() != 1
+            || now.len() != original.len()
+            || now.mode() != original.mode()
+            || (now.mtime(), now.mtime_nsec()) != (original.mtime(), original.mtime_nsec())
+            || stamp(&now) != stamp(before)
+            || !owns(leaf)?
+        {
+            return Err(changed());
+        }
+        Ok(())
+    };
+    // Compare with the actual parser input, not a fresh snapshot taken after parsing.
+    let verify_source = |path: &Path| -> Result<()> {
+        if original.len() != source.len() as u64 {
+            return Err(changed());
+        }
+        let mut buffer = [0; 8192];
+        for (i, chunk) in source.chunks(buffer.len()).enumerate() {
+            let offset = (i * buffer.len()) as u64;
+            file.read_exact_at(&mut buffer[..chunk.len()], offset)
+                .map_err(|e| Error::io("verify legacy remote", path, e))?;
+            if chunk != &buffer[..chunk.len()] {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    };
+    verify_source(parent)?;
+    check(name, original)?;
+    let alias = ctx.repo.layout.common_dir.join("config");
+    let timeout = ctx.repo.config.integer("core.configlocktimeout", 1000)?;
+    apply(&alias, request, timeout, alias.strip_prefix(&ctx.cwd).unwrap_or(&alias), None)?;
+    let retire = || {
+        let target = resolve(&alias)?;
+        let lock = fori_refs::LockTimeout::from_millis(timeout)?.take(&target)?;
+        let owner = lock.file().metadata().map_err(|e| Error::io("stat config lock", lock.path(), e))?;
+        let lock = lock.close()?;
+        let (bytes, meta) = image(&target, None)?;
+        let mut expected = fields.iter().flat_map(|(key, values)| values.iter().map(move |v| (*key, v.as_slice())));
+        let missing = || Error::invalid("migrated remote changed in config");
+        fori_repo::parse(&bytes, |key, value| {
+            if let Some(field) = key.strip_prefix(section).and_then(|key| key.strip_prefix(b"."))
+                && !field.contains(&b'.')
+                && Some((field, value.ok_or_else(missing)?)) != expected.next()
+            {
+                return Err(missing());
+            }
+            Ok(())
+        })?;
+        if expected.next().is_some() {
+            return Err(missing());
+        }
+        check(name, original)?;
+        renameat_with(dir, name, dir, private.as_str(), RenameFlags::NOREPLACE).map_err(io)?;
+        let remove = || {
+            // Rename changes ctime. Compare the bytes and check the new stamp across the read.
+            let moved = file.metadata().map_err(|e| Error::io("stat legacy remote", &saved, e))?;
+            verify_source(&saved)?;
+            verify(&target, &alias, &bytes, meta.as_ref())?;
+            verify(lock.path(), lock.path(), &[], Some(&owner))?;
+            match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => (),
+                Err(e) => return Err(io(e)),
+                Ok(_) => return Err(changed()),
+            }
+            check(private.as_bytes(), &moved)?;
+            unlinkat(dir, private.as_str(), AtFlags::empty()).map_err(io)
+        };
+        remove().inspect_err(|_| {
+            if !matches!(owns(private.as_bytes()), Ok(true))
+                || renameat_with(dir, private.as_str(), dir, name, RenameFlags::NOREPLACE).is_err()
+            {
+                eprintln!("warning: inspect legacy remote at '{}'", saved.display());
+            }
+        })?;
+        lock.unlock()
+    };
+    retire().inspect_err(|_| {
+        eprintln!("warning: remote config was published; inspect config and legacy remote before retrying")
+    })
 }
 
 pub(crate) fn apply(

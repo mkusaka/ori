@@ -119,7 +119,11 @@ impl Pending {
         let registration = pin(&dir)?;
         let mut pending = Self { dir, registration, lock: None, link: None, root: None, active: true };
         let lock = pending.dir.join("locked");
-        put(&lock, &[reason, b"\n"].concat())?;
+        if needs_lf(reason) {
+            put(&lock, &[reason, b"\n"].concat())?;
+        } else {
+            put(&lock, reason)?;
+        }
         pending.lock = Some(pin(&lock)?);
         Ok(pending)
     }
@@ -659,6 +663,20 @@ impl Repair {
         Ok(())
     }
 }
+fn needs_lf(reason: &[u8]) -> bool {
+    !reason.is_empty() && !reason.ends_with(b"\n")
+}
+
+#[test]
+fn pending_lock_completes_only_unterminated_lines() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let stage = super::claim::Claimed::scratch(None)?;
+    for (reason, expected) in [("", ""), ("abc", "abc\n"), ("abc\n", "abc\n"), ("abc\n\n", "abc\n\n")] {
+        let pending = Pending::begin(stage.path(), OsStr::new("new"), reason.as_bytes())?;
+        assert_eq!(fs::read(pending.dir.join("locked"))?, expected.as_bytes());
+    }
+    Ok(())
+}
+
 #[test]
 fn a_foreign_lock_pin_stops_both_finish_and_cleanup() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let stage = super::claim::Claimed::scratch(None)?;
@@ -706,7 +724,7 @@ impl Registration {
             }
             let mut file = TempFile::new(&wt.dir, FileMode::Normal)?;
             file.write_all(reason).map_err(|e| Error::io("write worktree lock", &path, e))?;
-            if !reason.is_empty() && !reason.ends_with(b"\n") {
+            if needs_lf(reason) {
                 file.write_all(b"\n").map_err(|e| Error::io("write worktree lock", &path, e))?;
             }
             file.persist_new(&path)?;

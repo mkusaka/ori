@@ -468,14 +468,15 @@ fn migrate_legacy(ctx: &Context<'_>, name: &[u8], new: &[u8]) -> Result<bool> {
         if !original.is_file() || original.nlink() != 1 || original.ino() != entry.st_ino {
             return Err(Error::unsupported("unstable or shared legacy remote"));
         }
-        let Some(remote) = crate::transfer::config::legacy::parse(&file, &path, directory, &ctx.repo.config, name)?
+        let Some((remote, source)) =
+            crate::transfer::config::legacy::parse(&file, &path, directory, &ctx.repo.config, name)?
         else {
             return Err(Error::unsupported("empty legacy remote"));
         };
         let section = [b"remote.", name].concat();
         let fields = [(b"url".as_slice(), remote.urls.as_slice()), (b"push", &remote.push), (b"fetch", &remote.fetch)];
-        config::edit_local(ctx, config::Request::AddSection { name: &section, fields: &fields })?;
-        crate::effects::config::retire_legacy(&dir, name, &file, &original)?;
+        let request = config::Request::AddSection { name: &section, fields: &fields };
+        crate::effects::config::migrate_legacy(ctx, request, &path, &dir, name, &file, (&original, &source))?;
         return Ok(true);
     }
     Ok(false)

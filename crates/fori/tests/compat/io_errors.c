@@ -12,9 +12,14 @@
 static int event(const char *op, const char *path) {
     int saved = errno;
     const char *log = getenv("OV_IO_LOG"), *wanted = getenv("OV_IO_OP");
-    if (!log || (wanted && strcmp(op,wanted))) return 0;
-    const char *leaf = getenv("OV_IO_LEAF");
-    if (leaf && fnmatch(leaf,path,FNM_PATHNAME)) return 0;
+    if (!log) return 0;
+    int follow = wanted && strcmp(op,wanted);
+    if (follow) {
+        const char *next = getenv("OV_IO_FOLLOW"), *again = getenv("OV_IO_AGAIN");
+        if (!next || strcmp(op,next) || !again || access(again,F_OK)) { errno = saved; return 0; }
+    }
+    const char *leaf = getenv(follow ? "OV_IO_FOLLOW_LEAF" : "OV_IO_LEAF");
+    if (leaf && fnmatch(leaf,path,FNM_PATHNAME)) { errno = saved; return 0; }
     const char *worker = getenv("OV_IO_WORKER");
     if (worker) {
         static _Atomic unsigned int next;
@@ -36,6 +41,12 @@ static int event(const char *op, const char *path) {
     if (fd < 0 || REAL(write)(fd,row,sizeof row) != sizeof row) _exit(125);
     off_t end = lseek(fd,0,SEEK_CUR);
     if (REAL(close)(fd) || end <= 0) _exit(125);
+    if (follow) {
+        // A separate operation after failed compensation, not a third rename.
+        if (mkdir(getenv("OV_IO_FOLLOW_HIT"),0700)) _exit(125);
+        errno = atoi(getenv("OV_IO_FOLLOW_ERR"));
+        return 1;
+    }
     if (wanted) {
         unsigned long nth = strtoul(getenv("OV_IO_NTH"),NULL,10);
         unsigned long current = end / sizeof row;
