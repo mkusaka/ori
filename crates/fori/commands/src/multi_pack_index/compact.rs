@@ -84,6 +84,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
         eprintln!("error: could not write multi-pack bitmap");
         return Ok(ExitStatus::Code(255));
     };
+    let target = if range.incremental { &layers } else { &dir };
+    let cache = ctx.repo.config.boolean("pack.writebitmaphashcache", false)?;
+    let bitmap = super::layer_bitmap(target, sum, bitmap, &order, cache)?;
     let check = |files: &[(PathBuf, Option<Stamp>)], installed| -> Result<()> {
         if !prior.matches(&chain) || Stamp::get(&flat)? != installed || !packs.iter().all(|p| p.unchanged()) {
             return Err(changed());
@@ -95,7 +98,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
     let _flat = Lock::take(&flat, FileMode::Normal)?.close()?;
     check(&pinned, None)?;
     let old_count = pinned.len();
-    let target = if range.incremental { &layers } else { &dir };
     let index = range.incremental.then_some(bytes.as_slice());
     let reverse = super::layer_reverse(target, sum, order)?;
     let output =
@@ -234,11 +236,11 @@ fn prepare<H: HashKind>(
             return Err(Error::unsupported("incomplete or reordered MIDX bitmap"));
         }
         if options.incremental {
-            Some(Bitmaps::layer(ctx, store, sum, base, &ids, &inverse, None)?)
+            Some(Bitmaps::layer(ctx, store, base, &ids, None)?)
         } else {
             // A flat range cannot borrow closure or cache entries from omitted layers.
             let Some(maps) = Bitmaps::for_midx(ctx, store, &ids, &[], None)? else { return Ok(None) };
-            Some(maps.encode(sum, inverse.iter().copied())?)
+            Some(maps)
         }
     } else {
         None

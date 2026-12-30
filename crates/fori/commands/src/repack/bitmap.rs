@@ -280,6 +280,7 @@ pub(crate) struct Bitmaps {
     edges: Vec<u32>,
     traversal: Vec<u32>,
     commits: Vec<u32>,
+    midx_commits: Option<Vec<u32>>,
     anchor: Option<Anchor>,
     group_anchor: Option<Anchor>,
     lookup: bool,
@@ -337,17 +338,11 @@ impl Bitmaps {
     pub(crate) fn layer<H: HashKind>(
         ctx: &Context<'_>,
         store: &ObjectStore<H>,
-        sum: Id<H>,
         base: &[Id<H>],
         ids: &[Id<H>],
-        rows: &[usize],
         path: Option<&Path>,
-    ) -> Result<Vec<u8>> {
-        // Prefix positions are already in pseudo-pack order. New commit rows
-        // use the layer's sorted OID table, offset by the full prefix size.
-        let maps = Self::build(ctx, store, ids, Source::Layer(base, path))?.ok_or_else(invalid)?;
-        let order = (0..base.len()).chain(rows.iter().map(|&row| base.len() + row));
-        maps.encode_from(sum, order, base.len())
+    ) -> Result<Self> {
+        Self::build(ctx, store, ids, Source::Layer(base, path))?.ok_or_else(invalid)
     }
 
     fn build<H: HashKind>(
@@ -460,6 +455,7 @@ impl Bitmaps {
             _ => None,
         };
         let mut commits = Vec::new();
+        let mut selected = Vec::new();
         let mut start = 0usize;
         while start < candidates.len() {
             let skip =
@@ -472,6 +468,9 @@ impl Bitmaps {
                 .or_else(|| window.last())
                 .ok_or_else(invalid)?;
             commits.push(chosen.1);
+            if matches!(source, Source::Layer(..) | Source::Multi(..)) {
+                selected.push((chosen.0, chosen.1));
+            }
             start += skip + 1;
         }
         // Selection scans from newest to oldest, but the bitmap stream
@@ -551,14 +550,49 @@ impl Bitmaps {
             fori_core::trace::number("pack-bitmap-write", "num_maximal_commits", maximal);
         }
         let lookup = ctx.repo.config.boolean("pack.writebitmaplookuptable", false)?;
-        Ok(Some(Self { kinds, ends, edges, traversal, commits, anchor, group_anchor, lookup, groups, hashes }))
+        // Git's stable date sort keeps a descendant before its parent on
+        // equal dates. Keep the old order too for already published layers.
+        let midx_commits = if selected.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            for (rank, &pos) in traversal.iter().enumerate() {
+                *incoming.get_mut(pos as usize).ok_or_else(invalid)? = rank;
+            }
+            selected.sort_unstable_by_key(|&(date, pos)| (date, incoming.get(pos as usize).copied()));
+            Some(selected.into_iter().map(|(_, pos)| pos).collect())
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            kinds,
+            ends,
+            edges,
+            traversal,
+            commits,
+            midx_commits,
+            anchor,
+            group_anchor,
+            lookup,
+            groups,
+            hashes,
+        }))
     }
 
     pub(crate) fn encode<H: HashKind>(&self, sum: Id<H>, order: impl Iterator<Item = usize>) -> Result<Vec<u8>> {
-        self.encode_from(sum, order, 0)
+        self.encode_from(sum, order, 0, None)
     }
 
-    fn encode_from<H: HashKind>(&self, sum: Id<H>, order: impl Iterator<Item = usize>, base: usize) -> Result<Vec<u8>> {
+    pub(crate) fn encode_layer<H: HashKind>(&self, sum: Id<H>, rows: &[usize], cache: Option<bool>) -> Result<Vec<u8>> {
+        let base = self.kinds.len().checked_sub(rows.len()).ok_or_else(invalid)?;
+        let order = (0..base).chain(rows.iter().map(|&row| base + row));
+        self.encode_from(sum, order, base, cache)
+    }
+
+    fn encode_from<H: HashKind>(
+        &self,
+        sum: Id<H>,
+        order: impl Iterator<Item = usize>,
+        base: usize,
+        cache: Option<bool>,
+    ) -> Result<Vec<u8>> {
         let _phase = fori_core::trace::region("fori-repack", "bitmap-encode");
         let mut kinds = Vec::with_capacity(self.kinds.len());
         let mut offsets = vec![u32::MAX; self.kinds.len()];
@@ -630,15 +664,28 @@ impl Bitmaps {
             }
             Ok(())
         };
-        let bytes = encode_grouped_bitmap_layer(
-            sum,
-            (base, &groups),
-            kinds.get(base..).ok_or_else(invalid)?,
-            &self.commits,
-            self.lookup,
-            self.hashes.as_deref(),
-            propagate,
-        )?;
+        let kinds = kinds.get(base..).ok_or_else(invalid)?;
+        let bytes = if let Some(cache) = cache {
+            fori_odb::encode_midx_bitmap_layer(
+                sum,
+                (base, &groups),
+                kinds,
+                self.midx_commits.as_ref().unwrap_or(&self.commits),
+                self.lookup,
+                self.hashes.as_deref().filter(|_| cache),
+                propagate,
+            )?
+        } else {
+            encode_grouped_bitmap_layer(
+                sum,
+                (base, &groups),
+                kinds,
+                &self.commits,
+                self.lookup,
+                self.hashes.as_deref(),
+                propagate,
+            )?
+        };
         if !groups.is_empty() {
             fori_core::trace::number("pack-bitmap-write", "building_bitmaps_pseudo_merge_reused", reused);
         }
@@ -682,6 +729,7 @@ mod tests {
             edges: vec![1, 2, 3, 3, 4],
             traversal: (0..5).collect(),
             commits: (0..5).collect(),
+            midx_commits: None,
             anchor: Some(anchor),
             lookup: true,
             groups: Vec::new(),

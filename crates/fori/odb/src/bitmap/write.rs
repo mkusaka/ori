@@ -39,8 +39,26 @@ fn ewah(out: &mut Vec<u8>, count: usize, words: &[u64]) -> Result<()> {
     put(out, last)
 }
 
+// Git sets type bits one by one, but converts reachability from whole
+// words. An empty type has no words; an empty closure has one zero word.
+fn type_row(out: &mut Vec<u8>, words: &[u64]) -> Result<()> {
+    let Some(i) = words.iter().rposition(|&word| word != 0) else { return ewah(out, 0, &[]) };
+    let used = words.get(..=i).ok_or_else(invalid)?;
+    let high = 64 - used.last().ok_or_else(invalid)?.leading_zeros() as usize;
+    ewah(out, i * 64 + high, used)
+}
+
+fn word_bits(words: &[u64]) -> usize {
+    words.iter().rposition(|&word| word != 0).map_or(1, |i| i + 1) * 64
+}
+
+fn closure(out: &mut Vec<u8>, bits: usize, words: &[u64]) -> Result<()> {
+    ewah(out, bits, words.get(..bits.div_ceil(64)).ok_or_else(invalid)?)
+}
+
 fn write_groups(
     out: &mut Vec<u8>,
+    compact: bool,
     kinds: &[ObjectKind],
     groups: &[Vec<u32>],
     masks: &mut [u64],
@@ -74,11 +92,11 @@ fn write_groups(
                 entries.entry(pos).or_default().push(at);
                 *words.get_mut(pos as usize / 64).ok_or_else(invalid)? |= 1 << (pos % 64);
             }
-            ewah(out, total, &words)?;
+            closure(out, if compact { word_bits(&words) } else { total }, &words)?;
             for (word, block) in words.iter_mut().zip(masks.chunks(64)) {
                 *word = block.iter().rev().fold(0u64, |bits, &mask| bits << 1 | ((mask >> i) & 1));
             }
-            ewah(out, total, &words)?;
+            closure(out, if compact { word_bits(&words) } else { total }, &words)?;
         }
     }
     let table = out.len();
@@ -161,6 +179,31 @@ pub fn encode_grouped_bitmap_layer<H: HashKind>(
     commits: &[u32],
     lookup: bool,
     hashes: Option<&[u32]>,
+    propagate: impl FnMut(&[u32], &mut [u64]) -> Result<()>,
+) -> Result<Vec<u8>> {
+    encode_rows(checksum, (base, groups, false), kinds, commits, lookup, hashes, propagate)
+}
+
+/// Encode the physical row lengths used by Git for a detached MIDX bitmap.
+pub fn encode_midx_bitmap_layer<H: HashKind>(
+    checksum: Id<H>,
+    (base, groups): (usize, &[Vec<u32>]),
+    kinds: &[ObjectKind],
+    commits: &[u32],
+    lookup: bool,
+    hashes: Option<&[u32]>,
+    propagate: impl FnMut(&[u32], &mut [u64]) -> Result<()>,
+) -> Result<Vec<u8>> {
+    encode_rows(checksum, (base, groups, true), kinds, commits, lookup, hashes, propagate)
+}
+
+fn encode_rows<H: HashKind>(
+    checksum: Id<H>,
+    (base, groups, compact): (usize, &[Vec<u32>], bool),
+    kinds: &[ObjectKind],
+    commits: &[u32],
+    lookup: bool,
+    hashes: Option<&[u32]>,
     mut propagate: impl FnMut(&[u32], &mut [u64]) -> Result<()>,
 ) -> Result<Vec<u8>> {
     let total = base.checked_add(kinds.len()).ok_or_else(invalid)?;
@@ -187,11 +230,16 @@ pub fn encode_grouped_bitmap_layer<H: HashKind>(
                 *words.get_mut((base + i) / 64).ok_or_else(invalid)? |= 1 << ((base + i) % 64);
             }
         }
-        ewah(&mut out, total, &words)?;
+        if compact {
+            type_row(&mut out, &words)?;
+        } else {
+            ewah(&mut out, total, &words)?;
+        }
     }
     // Keep just one uncompressed predecessor across propagation batches.
     // An XOR row refers to the decoded predecessor, never its encoded delta.
     let mut previous = Vec::new();
+    let mut previous_bits = 0;
     let mut delta = Vec::new();
     let mut encoded = Vec::new();
     let mut masks = vec![0u64; total];
@@ -205,19 +253,21 @@ pub fn encode_grouped_bitmap_layer<H: HashKind>(
             let offset = out.len();
             out.extend_from_slice(&row.to_be_bytes());
             let flags = out.len();
-            out.extend_from_slice(&[0, 1]);
+            out.extend_from_slice(&[0, u8::from(!compact)]);
             let start = out.len();
             words.clear();
             for block in masks.chunks(64) {
                 words.push(block.iter().rev().fold(0u64, |bits, &mask| bits << 1 | ((mask >> i) & 1)));
             }
-            ewah(&mut out, total, &words)?;
+            let bits = if compact { word_bits(&words) } else { total };
+            closure(&mut out, bits, &words)?;
             // Three 32-bit fields and one 64-bit header are the minimum.
             if !previous.is_empty() && out.len() - start > 20 {
                 delta.clear();
                 delta.extend(words.iter().zip(&previous).map(|(&a, &b)| a ^ b));
                 encoded.clear();
-                ewah(&mut encoded, total, &delta)?;
+                // XOR may have to clear bits beyond the end of the new row.
+                closure(&mut encoded, bits.max(previous_bits), &delta)?;
                 if encoded.len() < out.len() - start {
                     *out.get_mut(flags).ok_or_else(invalid)? = 1;
                     out.truncate(start);
@@ -229,11 +279,12 @@ pub fn encode_grouped_bitmap_layer<H: HashKind>(
                 table.push((row, offset, base));
                 prior = Some(row);
             }
+            previous_bits = bits;
             std::mem::swap(&mut previous, &mut words);
         }
     }
     if !groups.is_empty() {
-        write_groups(&mut out, kinds, groups, &mut masks, &mut propagate)?;
+        write_groups(&mut out, compact, kinds, groups, &mut masks, &mut propagate)?;
     }
     // The lookup index is sorted by commit OID position. Its XOR column
     // refers to a table row, not to a file offset or an object position.
@@ -325,6 +376,45 @@ mod tests {
             rows = rest;
         }
         assert_eq!(rows.len(), 20);
+        Ok(())
+    }
+
+    #[test]
+    fn layer_rows_preserve_word_boundaries_and_xor_extent() -> fori_core::Result<()> {
+        use fori_core::{Id, ObjectKind, Sha1};
+        let kinds = [ObjectKind::Commit, ObjectKind::Commit, ObjectKind::Blob];
+        let data = super::encode_midx_bitmap_layer(
+            Id::<Sha1>::null(),
+            (127, &[]),
+            &kinds,
+            &[128, 127],
+            true,
+            None,
+            |_, masks| {
+                masks[0] = 3;
+                masks[64] = 3;
+                masks[127] = 3;
+                masks[128] = 1;
+                Ok(())
+            },
+        )?;
+        let mut rows = Vec::new();
+        super::ewah(&mut rows, 129, &[0, 1 << 63, 1])?;
+        super::ewah(&mut rows, 0, &[])?;
+        super::ewah(&mut rows, 130, &[0, 0, 2])?;
+        super::ewah(&mut rows, 0, &[])?;
+        let first = 32 + rows.len();
+        rows.extend_from_slice(&[0, 0, 0, 128, 0, 0]);
+        super::ewah(&mut rows, 192, &[1, 1 | (1 << 63), 1])?;
+        let second = 32 + rows.len();
+        rows.extend_from_slice(&[0, 0, 0, 127, 1, 0]);
+        super::ewah(&mut rows, 192, &[0, 0, 1])?;
+        for (id, at, xor) in [(127u32, second, 1u32), (128, first, u32::MAX)] {
+            rows.extend_from_slice(&id.to_be_bytes());
+            rows.extend_from_slice(&(at as u64).to_be_bytes());
+            rows.extend_from_slice(&xor.to_be_bytes());
+        }
+        assert_eq!(&data[32..data.len() - 20], rows);
         Ok(())
     }
 

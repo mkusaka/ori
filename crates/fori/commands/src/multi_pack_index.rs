@@ -266,6 +266,7 @@ fn write_layer<H: HashKind>(
     };
     let layer = chain::prepare(ctx, store, &packs, &base, &indexed, order.as_deref(), options)?;
     let Some(chain::Layer { sum, bytes, bitmap, order }) = layer else { return Ok(ExitStatus::Success) };
+    let bitmap = layer_bitmap(&layers, sum, bitmap, &order, true)?;
     let reverse = layer_reverse(&layers, sum, order)?;
     match fs::create_dir(&layers) {
         Ok(()) => (),
@@ -362,6 +363,29 @@ fn check_files(files: &[(PathBuf, Option<Stamp>)]) -> Result<()> {
     Ok(())
 }
 
+fn layer_bitmap<H: HashKind>(
+    dir: &Path,
+    sum: fori_core::Id<H>,
+    maps: Option<Bitmaps>,
+    rows: &[usize],
+    cache: bool,
+) -> Result<Option<Vec<u8>>> {
+    let Some(maps) = maps else { return Ok(None) };
+    let path = dir.join(format!("multi-pack-index-{sum}.bitmap"));
+    let bytes = maps.encode_layer(sum, rows, Some(cache))?;
+    if let Some(stamp) = Stamp::get(&path)?
+        && !matches_layer_file(&path, stamp, &bytes)?
+    {
+        // Older detached layers used full-length rows. Regenerate those
+        // from the verified graph, never trust a peer's claimed closure.
+        drop(bytes);
+        let legacy = maps.encode_layer(sum, rows, None)?;
+        verify_layer_file(&path, stamp, &legacy)?;
+        return Ok(Some(legacy));
+    }
+    Ok(Some(bytes))
+}
+
 fn write_reverse() -> Result<bool> {
     std::env::var_os("GIT_TEST_MIDX_WRITE_REV")
         .map_or(Ok(false), |value| fori_repo::config_boolean(Some(value.as_bytes())))
@@ -430,22 +454,32 @@ fn publish_layer<H: HashKind>(
 }
 
 fn verify_layer_file(path: &Path, stamp: Stamp, data: &[u8]) -> Result<()> {
+    if !matches_layer_file(path, stamp, data)? {
+        return Err(Error::invalid("existing MIDX layer differs"));
+    }
+    Ok(())
+}
+
+fn matches_layer_file(path: &Path, stamp: Stamp, data: &[u8]) -> Result<bool> {
     use rustix::fs::{Mode, OFlags, open};
     let io = |e| Error::io("read MIDX layer", path, e);
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let mut file = fs::File::from(open(path, flags, Mode::empty()).map_err(|e| io(e.into()))?);
     let mut buf = [0; 32768];
-    if stamp.len != data.len() as u64 || Stamp::from_metadata(&file.metadata().map_err(io)?) != stamp {
-        return Err(Error::invalid("MIDX layer differs"));
+    if Stamp::from_metadata(&file.metadata().map_err(io)?) != stamp {
+        return Err(Error::invalid("MIDX layer changed"));
+    }
+    if stamp.len != data.len() as u64 {
+        return Ok(false);
     }
     for expected in data.chunks(buf.len()) {
         let chunk = buf.get_mut(..expected.len()).ok_or_else(|| Error::invalid("invalid layer block"))?;
         file.read_exact(chunk).map_err(io)?;
         if chunk != expected {
-            return Err(Error::invalid("existing MIDX layer differs"));
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 // Both publication locks are held. Retire the old entry point first, then

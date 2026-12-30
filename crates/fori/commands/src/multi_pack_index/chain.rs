@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 pub(super) struct Layer<H: HashKind> {
     pub sum: Id<H>,
     pub bytes: Vec<u8>,
-    pub bitmap: Option<Vec<u8>>,
+    pub bitmap: Option<Bitmaps>,
     pub order: Vec<usize>,
 }
 
@@ -66,9 +66,9 @@ pub(super) fn prepare<H: HashKind>(
         Some(([], rows)) => {
             let maps = Bitmaps::for_midx(ctx, store, &ids, packs, options.snapshot)?
                 .ok_or_else(|| Error::invalid("could not write multi-pack bitmap"))?;
-            (Some(maps.encode(sum, rows.iter().copied())?), rows)
+            (Some(maps), rows)
         }
-        Some((order, rows)) => (Some(Bitmaps::layer(ctx, store, sum, order, &ids, &rows, options.snapshot)?), rows),
+        Some((order, rows)) => (Some(Bitmaps::layer(ctx, store, order, &ids, options.snapshot)?), rows),
         None => (None, Vec::new()),
     };
     Ok(Some(Layer { sum, bytes, bitmap, order }))

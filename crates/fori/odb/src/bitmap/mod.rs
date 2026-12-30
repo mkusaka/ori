@@ -6,7 +6,9 @@ use fori_core::{Error, FileDigest, HashKind, Id, Result};
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
-pub use write::{encode_bitmap, encode_bitmap_layer, encode_grouped_bitmap, encode_grouped_bitmap_layer};
+pub use write::{
+    encode_bitmap, encode_bitmap_layer, encode_grouped_bitmap, encode_grouped_bitmap_layer, encode_midx_bitmap_layer,
+};
 
 /// Only the file checksum is checked by fsck. Readers must additionally
 /// validate the header and its binding to the exact pack or MIDX.
