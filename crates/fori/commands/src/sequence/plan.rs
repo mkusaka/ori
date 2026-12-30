@@ -149,7 +149,7 @@ pub(super) fn parent<H: HashKind>(mainline: Option<usize>, commit: &Commit<'_, H
     }
 }
 
-pub(super) fn inputs<H: HashKind>(
+fn inputs<H: HashKind>(
     machine: &Replay<'_, H>,
     commit: &Commit<'_, H>,
     short: &[u8],

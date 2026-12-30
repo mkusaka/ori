@@ -22,9 +22,10 @@ import time
 import io_errors
 import overlap
 from run import Repo, difference
-from scenarios.sequence import divergence, promised_replay, promised_series, rebase_updates, replay_gitlink
+from scenarios.sequence import (divergence, interrupted, promised_replay, promised_series, range_stop,
+                                rebase_updates, replay_gitlink)
 from sequence_results import KEEPS_TOTAL, check_total, first_done, require
-from state import index as parse_index, snapshot, verified_subtree
+from state import index as parse_index, references, snapshot, verified_subtree
 
 TOOLS = (overlap.GIT, overlap.FORI)
 CASES = (
@@ -1740,11 +1741,75 @@ def check_pick_resolution(base, trace, kind, producer):
                    capture_output=True, timeout=15)
 
 
+def expected_tail(r, base, command, *tail):
+    # Independent history oracle: apply only the rows explicitly retained.
+    root = shutil.copytree(r.root, base/'expected')
+    subprocess.run([r.git, command, *tail], cwd=root, env=r.env, capture_output=True, check=True, timeout=15)
+    return subprocess.check_output([r.git, 'rev-parse', 'HEAD'], cwd=root, env=r.env, timeout=15).strip()
+
+
+def ambiguous_replay(r, trial, command, source, tip, expected, *, manual=False):
+    root = trial/'repo'
+    before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+    p = subprocess.run([TOOLS[1], command, '--continue'], cwd=root, env=r.env, capture_output=True, timeout=15)
+    assert p.returncode == 128 and b'cannot verify the pending pick' in p.stderr, p
+    for choice in (source, b'--skip', b'--continue', b'--abort'):
+        assert b'git '+command.encode()+b' '+choice in p.stderr, p
+    assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
+
+    def git(repo, *args):
+        return subprocess.check_output([r.git, *args], cwd=repo, env=r.env, timeout=15)
+
+    if manual:
+        # A real resolution committed after the cut must still authorize the tail.
+        copy = shutil.copytree(root, trial/'manual')
+        p = subprocess.run([r.git, command, source], cwd=copy, env=r.env, capture_output=True, timeout=15)
+        assert p.returncode == 1 and git(copy, 'ls-files', '-u', 'file'), p
+        (copy/'file').write_bytes(b'manual\n')
+        git(copy, 'add', 'file')
+        git(copy, 'commit', '--no-edit')
+        resolved = git(copy, 'rev-parse', 'HEAD').strip()
+        subprocess.run([TOOLS[1], command, '--continue'], cwd=copy, env=r.env, check=True,
+                       capture_output=True, timeout=15)
+        assert git(copy, 'rev-parse', 'HEAD~1', 'HEAD~2').splitlines() == [resolved, tip]
+        subject = b'third\n' if command == 'cherry-pick' else b'Revert "first"\n'
+        assert git(copy, 'show', '-s', '--format=%s', 'HEAD') == subject
+        assert not (copy/'.git/sequencer').exists() and (copy/'file').read_bytes() == b'manual\n'
+        assert (copy/('three' if command == 'cherry-pick' else 'one')).exists() == (command == 'cherry-pick')
+        git(copy, 'fsck', '--strict')
+
+    # An interrupted checkout can have left an unstaged conflict file.
+    # Preserve it on both paths; it is not authority to overwrite user edits.
+    dirty = git(root, 'diff', '--binary')
+    if manual:
+        assert not dirty
+    abort = shutil.copytree(root, trial/'abort')
+    for dest, action, target in ((abort, '--abort', tip), (root, '--skip', expected)):
+        subprocess.run([TOOLS[1], command, action], cwd=dest, env=r.env, check=True, capture_output=True, timeout=15)
+        assert git(dest, 'rev-parse', 'HEAD', 'main').splitlines() == [target, target]
+        assert git(dest, 'symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+        refs = references(r.git, dest, r.env)
+        assert not refs.keys() & {'error', b'CHERRY_PICK_HEAD', b'REVERT_HEAD'}, refs
+        auto = (b'', git(dest, 'rev-parse', 'HEAD^{tree}').strip(), b'') if action == '--skip' else None
+        assert refs.get(b'AUTO_MERGE') == auto, refs
+        assert not (dest/'.git/sequencer').exists() and not git(dest, 'diff', '--cached')
+        assert git(dest, 'diff', '--binary') == dirty and not git(dest, 'ls-files', '--others')
+        git(dest, 'fsck', '--strict')
+
+
 def check_stale_reset(base, trace, kind, producer, command, mode):
     r = Repo(base/'seed', TOOLS[0], kind)
     args, _ = series(r, command)
     pick = command == 'cherry-pick'
     tip = r.setup('rev-parse', 'HEAD').strip()
+    if mode in ('conflict', 'skip', 'prior'):
+        args = [command, 'topic~1', 'topic' if pick else 'topic~2']
+    if mode in ('skip', 'prior'):
+        expected = expected_tail(r, base, command, args[2])
+    if mode == 'prior':
+        assert r.call(producer, args[:2])[0] == 1 and r.setup('ls-files', '-u', 'file')
+        marker = r.setup('rev-parse', 'AUTO_MERGE').strip()
+        r.setup(command, '--quit')
     # Leave exactly the same reset subject and ORIG_HEAD as a skip, but
     # before this sequencer exists. A stale matching draft is independent.
     if mode == 'draft':
@@ -1752,8 +1817,8 @@ def check_stale_reset(base, trace, kind, producer, command, mode):
         r.write('.git/COMMIT_EDITMSG', b'first\n')
     else:
         r.setup('reset', '--hard', tip.decode())
-    if mode in ('conflict', 'skip'):
-        args = [command, 'topic~1', 'topic' if pick else 'topic~2']
+    if mode == 'prior':
+        assert r.setup('cat-file', '-t', marker) == b'tree\n'
     if mode == 'skip':
         assert r.call(producer, args)[0] == 1 and r.setup('ls-files', '-u', 'file')
         args = [command, '--skip']
@@ -1764,31 +1829,57 @@ def check_stale_reset(base, trace, kind, producer, command, mode):
     events = writes(probe/'io.log', root)
     todo = next(e for e in events if e[1] == '.git/sequencer/todo.lock')
     site = todo if mode == 'skip' else events[todo[0]]
-    if mode != 'skip':
+    if mode == 'prior':
+        assert site[1] == 'file', events
+        assert subprocess.check_output([r.git, 'rev-parse', 'AUTO_MERGE'], cwd=root, env=r.env,
+                                       timeout=15).strip() == marker
+        # Cut one producer at the index publication and the other at checkout.
+        if producer == TOOLS[0]:
+            site = next(e for e in events[todo[0]:] if e[1] == '.git/index.lock')
+    elif mode != 'skip':
         assert site[1].startswith('.git/objects/'), events
     trial = base/'cut'
     root, code, _ = run(trial, trace, r, producer, args, b'', (*site, 'error'))
     assert code == 128, (site, code)
     row = (root/'.git/sequencer/todo').read_bytes().splitlines()[0]
-    source = 'topic~1' if mode in ('conflict', 'skip') else ('topic~2' if pick else 'topic')
+    source = 'topic~1' if mode in ('conflict', 'skip', 'prior') else ('topic~2' if pick else 'topic')
     assert r.setup('rev-parse', source).startswith(row.split()[1]), row
     assert subprocess.check_output([r.git, 'rev-parse', 'HEAD', 'ORIG_HEAD'], cwd=root, env=r.env,
                                    timeout=15).splitlines() == [tip, tip]
     if mode == 'draft':
         assert (root/'.git/COMMIT_EDITMSG').read_bytes() == b'first\n'
+    if mode in ('skip', 'prior'):
+        ambiguous_replay(r, trial, command, r.setup('rev-parse', source).strip(), tip, expected,
+                         manual=mode == 'skip')
+        if mode == 'skip':
+            assert (root/'file').read_bytes() == b'opposing edit\n'
+        assert (root/('three' if pick else 'one')).exists() == pick
+        return
     before = snapshot(r.git, trial, r.env, r.algo, raw=True)
     p = subprocess.run([TOOLS[1], command, '--continue'], cwd=root, env=r.env, capture_output=True, timeout=15)
-    if mode == 'skip':
-        p.check_returncode()
-        assert not (root/'.git/sequencer').exists() and (root/'file').read_bytes() == b'opposing edit\n'
-        assert (root/('three' if pick else 'one')).exists() == pick
-    else:
-        assert p.returncode == 128 and b'cannot verify the pending pick' in p.stderr, (site, p)
-        assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
-        subprocess.run([TOOLS[1], command, '--abort'], cwd=root, env=r.env, check=True,
-                       capture_output=True, timeout=15)
-        assert subprocess.check_output([r.git, 'rev-parse', 'HEAD'], cwd=root, env=r.env, timeout=15).strip() == tip
+    assert p.returncode == 128 and b'cannot verify the pending pick' in p.stderr, (site, p)
+    assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
+    subprocess.run([TOOLS[1], command, '--abort'], cwd=root, env=r.env, check=True,
+                   capture_output=True, timeout=15)
+    assert subprocess.check_output([r.git, 'rev-parse', 'HEAD'], cwd=root, env=r.env, timeout=15).strip() == tip
     subprocess.run([r.git, 'fsck', '--strict'], cwd=root, env=r.env, check=True, capture_output=True, timeout=15)
+
+
+def check_nil_reset(base, kind):
+    # Preserve the ordinary comparison separately. Even the matching -x draft
+    # and resolve-undo records are reusable after a previous empty resolution.
+    trial = base/'cut'
+    r = Repo(trial, TOOLS[0], kind)
+    range_stop(r)
+    r.setup('checkout', 'HEAD', '--', 'file')
+    interrupted(r, 'cherry-pick', '--continue')
+    r.setup('reset')
+    source = r.setup('rev-parse', 'topic~1').strip()
+    assert source in (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    expected = expected_tail(r, base, 'cherry-pick', '-x', 'topic')
+    ambiguous_replay(r, trial, 'cherry-pick', b'-x '+source, tip, expected)
+    assert (r.root/'extra').read_bytes() == b'next\n'
 
 
 def check_empty_reset(base, trace, kind, producer):
@@ -1913,6 +2004,7 @@ def check_modify_delete(base, trace, kind, producer):
     r.setup('commit', '-qam', 'other')
     tip = r.setup('rev-parse', 'HEAD').strip()
     args = ['revert', 'topic~3..topic']
+    expected = expected_tail(r, base, 'revert', 'topic~1', 'topic~2')
     for skip in (False, True):
         work = base/str(skip)
         if skip:
@@ -1936,11 +2028,7 @@ def check_modify_delete(base, trace, kind, producer):
         assert code == 128, (site, code)
         rows = (root/'.git/sequencer/todo').read_bytes().splitlines()
         assert len(rows) == 3 and r.setup('rev-parse', 'topic').startswith(rows[0].split()[1])
-        before = snapshot(r.git, trial, r.env, r.algo, raw=True)
-        p = subprocess.run([TOOLS[1], 'revert', '--continue'], cwd=root, env=r.env, capture_output=True, timeout=15)
-        assert p.returncode == 128 and b'cannot verify the pending pick' in p.stderr, p
-        assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
-        subprocess.run([TOOLS[1], 'revert', '--skip'], cwd=root, env=r.env, check=True, capture_output=True, timeout=15)
+        ambiguous_replay(r, trial, 'revert', r.setup('rev-parse', 'topic').strip(), tip, expected)
         assert not (root/'.git/sequencer').exists() and (root/'third').read_bytes() == b'local\n'
         assert not (root/'first').exists() and not (root/'second').exists()
         assert subprocess.check_output([r.git, 'rev-parse', 'HEAD~2'], cwd=root, env=r.env, timeout=15).strip() == tip
@@ -1948,13 +2036,14 @@ def check_modify_delete(base, trace, kind, producer):
 
 
 def check_replay_progress(base, trace, kind):
+    check_nil_reset(base/'nil-reset', kind)
     for i, producer in enumerate(TOOLS):
         check_modify_delete(base/'modify-delete'/str(i), trace, kind, producer)
         check_resolution_row(base/'manual-row'/str(i), trace, kind, producer)
         check_empty_reset(base/'empty-reset'/str(i), trace, kind, producer)
         check_stale_reset(base/'draft'/str(i), trace, kind, producer, 'cherry-pick', 'draft')
         for command in ('cherry-pick', 'revert'):
-            for mode in ('clean', 'conflict', 'skip'):
+            for mode in ('clean', 'conflict', 'skip', 'prior'):
                 check_stale_reset(base/'reset'/str(i)/command/mode, trace, kind, producer, command, mode)
         for mode in ('same', 'independent', 'rename', 'empty'):
             check_pick_tree(base/'tree'/mode/str(i), trace, kind, producer, mode)
@@ -1967,6 +2056,7 @@ def check_replay_progress(base, trace, kind):
             for first in (False, True):
                 work = base/'local'/str(conflict)/str(first)/str(i)
                 check_pick_overlap(work, trace, kind, producer, conflict, first)
+    print('PASS ambiguous replay refusals', kind, 'cherry-pick revert GF FG', file=sys.stderr, flush=True)
     print('PASS replay evidence', kind, 'reset draft manual modify-delete GF FG', file=sys.stderr, flush=True)
     # The opposing edit makes the pending revert's path differ from both
     # sides. The last revert's attribution belongs to a different source.

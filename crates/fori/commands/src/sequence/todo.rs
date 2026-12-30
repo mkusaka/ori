@@ -574,44 +574,6 @@ fn replay_base<H: HashKind>(parent: Option<Id<H>>, pending: &mut fori_diff::merg
     Ok(empty)
 }
 
-// A same-tip reset and COMMIT_EDITMSG can both predate the sequence. A
-// skipped conflict leaves its marker tree in the object store after reset.
-fn reset_attempt<H: HashKind>(
-    ctx: &Context<'_>,
-    machine: &Replay<'_, H>,
-    id: Id<H>,
-    source: &Commit<'_, H>,
-    tip: Id<H>,
-    ours: Id<H>,
-) -> Result<bool> {
-    let parent = super::plan::parent(machine.opts.mainline, source)?;
-    // Even an empty fast-forward must publish the source commit.
-    if machine.opts.forward && parent == Some(tip) {
-        return Ok(false);
-    }
-    let parent = parent.map(|id| crate::revision::tree(machine.objects, id, &mut Vec::new())).transpose()?;
-    let hex = id.hex();
-    let short = crate::revision::abbreviated(machine.objects, id, &hex, machine.minimum)?;
-    let mut pending = fori_diff::merge::Plan::default();
-    let base = replay_base(parent, &mut pending)?;
-    let (trees, ancestor, incoming) = super::plan::inputs(machine, source, short, base, ours);
-    let labels: [&[u8]; 3] = [&ancestor, b"HEAD", &incoming];
-    let attrs = fori_index::Image::empty();
-    let mut replay = crate::merge::replay_trees(&ctx.repo, machine.objects, &attrs, ours)?;
-    let merged = replay(trees, &fori_diff::merge::Options { labels, ..machine.strategy }, &pending)?;
-    if merged.plan.clean() {
-        let commits_empty =
-            machine.opts.redundant == super::Redundant::Keep || (base == source.tree && machine.opts.allow_empty);
-        return Ok(merged.root == ours && !commits_empty);
-    }
-    // A modify/delete conflict can reuse HEAD's tree. That leaves no
-    // independent evidence of an attempt; require an explicit --skip.
-    if trees.contains(&merged.root) || !machine.objects.stored(&merged.root)? {
-        return Ok(false);
-    }
-    Ok(machine.objects.stream(&merged.root, &mut std::io::sink())? == fori_core::ObjectKind::Tree)
-}
-
 // Adjacent picks can have identical authors and titles and change the same
 // file. Reconstruct an automatic pick from HEAD's parent, not from HEAD.
 fn completed<H: HashKind>(
@@ -745,25 +707,18 @@ pub(super) fn remaining<H: HashKind>(
             }
             Action::Revert => reverted(machine, first, head.message())?,
         };
-        // Resetting an empty resolution clears the operation ref without
-        // advancing HEAD, but leaves the attempted draft and ORIG_HEAD.
-        let reset = !picked
-            && machine.refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id == Some(tip)
-            && (machine.action == Action::Pick && super::resume::read(&ctx.repo.layout.git_dir, "COMMIT_EDITMSG")?
-                    .is_some_and(|draft| message::subject(&draft) == subject)
-                    // --skip resets to the exact tip before locking the next todo.
-                    || machine.refs.reflog(RefName::new(b"HEAD")?)?.entries().next_back().is_some_and(|entry| {
-                        entry.old == tip && entry.new == tip && entry.message == format!("reset: moving to {tip}").as_bytes()
-                    }));
-        let verified = if reset {
-            reset_attempt(ctx, machine, first, &source, tip, head.tree)?
-        } else {
-            tip != start && picked && completed(ctx, machine, (first, &source), tip, &head, index)?
-        };
-        if !verified {
-            return Err(Error::invalid(
-                "cannot verify the pending pick was committed; save edits and inspect 'git status' before restarting",
-            ));
+        // An earlier conflict followed by --quit and reset can leave the same
+        // marker tree, draft and reflog as an interrupted --skip in this series.
+        if tip == start || !picked || !completed(ctx, machine, (first, &source), tip, &head, index)? {
+            let command = machine.action.command();
+            let origin = if machine.opts.origin { " -x" } else { "" };
+            let mainline = machine.opts.mainline.map(|n| format!(" -m {n}")).unwrap_or_default();
+            return Err(Error::invalid(format!(
+                "cannot verify the pending pick was committed: {} {first}. Save edits and inspect 'git status'.\n\
+                 Use 'git {command} --skip' to omit this row, run 'git {command}{origin}{mainline} {first}' by hand \
+                 then 'git {command} --continue', or use 'git {command} --abort'",
+                machine.action.verb()
+            )));
         }
     }
     steps.remove(0);
