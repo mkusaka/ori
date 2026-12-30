@@ -166,6 +166,120 @@ if __name__ == '__main__':
             self.assertEqual(stale.read_text(), 'old')
 
 
+class RestoredChecks(unittest.TestCase):
+    overlap = WORKFLOW.split('steps: &overlap-steps\n')[1].split('\n  overlap-macos:')[0]
+    faults = WORKFLOW.split('\n  faults:\n')[1].split('\n  count-plan:')[0]
+    counts = WORKFLOW.split('\n  counts:\n')[1]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='restored checks ')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.output = self.root / 'output'
+        self.env = dict(os.environ, RUNNER_TEMP=str(self.root), GITHUB_OUTPUT=str(self.output),
+                        GITHUB_STEP_SUMMARY=str(self.root / 'summary'), FORI='candidate', FORI_GIT='oracle')
+
+    @staticmethod
+    def command(block, name):
+        step = block.split('      - name: ' + name, 1)[1].split('\n      - ', 1)[0]
+        script = step.split('        run: ', 1)[1]
+        return textwrap.dedent(script.removeprefix('|\n'))
+
+    def shell(self, script, **env):
+        return subprocess.run(['bash', '-eo', 'pipefail', '-c', script], cwd=self.root,
+                              env={**self.env, **env}, text=True, capture_output=True, timeout=10)
+
+    def test_checkpoints_require_the_correct_build_not_previous_trial_success(self):
+        setup, trials = self.overlap.split('      - name: Stop writers during', 1)
+        self.assertLess(setup.index('restore-static'), setup.index('id: release'))
+        self.assertLess(setup.index('env: *release-input'), setup.index('id: release'))
+        self.assertLess(setup.index('id: release'), setup.index('restore-dynamic'))
+        self.assertLess(setup.index('restore-dynamic'), setup.index('id: dynamic'))
+        probes, release = trials.split('      - name: Damaged repositories', 1)
+        self.assertIn("if: &checkpoints ${{ !cancelled() && steps.release.outcome == 'success' && "
+                      "(runner.os == 'macOS' || steps.dynamic.outcome == 'success') }}", probes)
+        later = probes.split('      - name: ')[2:]
+        self.assertTrue(later)
+        for step in later:
+            self.assertIn('if: *checkpoints', step, step.splitlines()[0])
+        self.assertIn("if: &release-ready ${{ !cancelled() && steps.release.outcome == 'success' }}", release)
+        self.assertIn('if: *release-ready\n        run: bash crates/fori/ci/metrics.sh', release)
+        self.assertIn('if: *release-ready\n        uses: actions/upload-artifact@', release)
+        self.assertIn('path: *overlap-files', release)
+
+    def test_overlap_rejects_existing_files_and_dangling_links_before_trials(self):
+        script = self.command(self.overlap, 'Check release clients')
+        files = textwrap.dedent(self.overlap.split('FILES: &overlap-files |\n')[1].split('        run:')[0])
+        for name in ('oracle', 'candidate'):
+            self.assertNotEqual(self.shell(script, FILES=files).returncode, 0)
+            (self.root / name).touch(mode=0o755)
+        self.assertEqual(self.shell(script, FILES=files).returncode, 0)
+        for name in files.splitlines():
+            path = self.root / name
+            path.write_text('earlier')
+            self.assertNotEqual(self.shell(script, FILES=files).returncode, 0)
+            self.assertEqual(path.read_text(), 'earlier')
+            path.unlink()
+            path.symlink_to('missing')
+            self.assertNotEqual(self.shell(script, FILES=files).returncode, 0)
+            self.assertTrue(path.is_symlink())
+            path.unlink()
+
+    def test_faults_keep_independent_failures_only_in_reserved_logs(self):
+        self.assertIn("if: &fault-ready ${{ !cancelled() && steps.logs.outcome == 'success' && "
+                      "steps.logs.outputs.dir != '' }}", self.faults)
+        self.assertEqual(self.faults.count('if: *fault-ready'), 4)
+        self.assertEqual(self.faults.count('if-no-files-found: error'), 2)
+        self.assertIn('path: ${{ steps.logs.outputs.dir }}/faults.txt', self.faults)
+        self.assertIn('path: ${{ steps.logs.outputs.dir }}/fori-faults-*.txt', self.faults)
+        (self.root / 'faults.txt').symlink_to('peer')
+        (self.root / 'fori-faults-old.txt').write_text('stale')
+        reserve = self.command(self.faults, 'Reserve fault logs')
+        self.assertNotEqual(self.shell(reserve, RUNNER_TEMP='missing').returncode, 0)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.shell(reserve).returncode, 0)
+        folder = Path(self.output.read_text().removeprefix('dir=').strip())
+        stub = 'python3() { echo "$*"; case "$*" in *"--fori oracle"|*"--command add") return 7;; esac; }\n'
+        for name, status in [('Upstream recovery', 7), ('Recover after killing', 1), ('Inject disk errors', 0)]:
+            result = self.shell(stub + self.command(self.faults, name), LOGS=str(folder))
+            self.assertEqual(result.returncode, status, result.stderr)
+        self.assertFalse((self.root / 'peer').exists())
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ['faults.txt', 'fori-faults-add.txt',
+                         'fori-faults-commit.txt', 'fori-faults-full.txt', 'fori-faults-index-pack.txt'])
+        for op in ('add', 'commit', 'index-pack'):
+            self.assertIn('--trials 8 --command ' + op, (folder / f'fori-faults-{op}.txt').read_text())
+
+    def test_counts_keep_parent_input_and_never_republish_checkout_output(self):
+        self.assertIn("!cancelled() && steps.measure.outputs.report != ''", self.counts)
+        self.assertIn('path: ${{ steps.measure.outputs.report }}', self.counts)
+        stale = self.root / 'counts.json'
+        stale.write_text('stale')
+        parent = self.root / 'previous/panel/counts.json'
+        parent.parent.mkdir(parents=True)
+        script = self.command(self.counts, 'Compare with the first parent')
+        stub = '''python3() {
+  echo "$*"
+  test "$6" = --json
+  if [[ $STATE != empty ]]; then echo measured > "$7"; fi
+  if [[ $STATE == failed ]]; then return 8; fi
+}
+'''
+        for state, status in [('ok', 0), ('failed', 8), ('empty', 1)]:
+            self.output.write_text('')
+            result = self.shell(stub + script, STATE=state, OPS='one two', SHARD='panel')
+            self.assertEqual(result.returncode, status, result.stderr)
+            report = Path(self.output.read_text().removeprefix('report=').strip())
+            self.assertEqual(report.name, 'counts.json')
+            self.assertNotEqual(report, stale)
+            self.assertEqual(stale.read_text(), 'stale')
+            if state != 'empty':
+                self.assertEqual(report.read_text(), 'measured\n')
+            command = (self.root / 'summary').read_text().splitlines()[-1]
+            self.assertIn('--ops one two', command)
+            self.assertEqual('--previous previous/panel/counts.json' in command, parent.exists())
+            parent.write_text('parent')
+
+
 class ControlJobs(unittest.TestCase):
     def test_exactly_one_owner_for_each_selected_test_platform(self):
         # PR controls mirror tests. Only the single primary Linux job owns main controls.

@@ -355,6 +355,24 @@ jobs:
       - if: ${{ !matrix.static }}
         run: bash crates/fori/ci/compat_clients.sh restore
         env: *release-input
+      - name: Check release clients and overlap output paths
+        id: release
+        shell: bash
+        env:
+          FILES: &overlap-files |
+            interrupt.txt
+            overlap.txt
+            path-overlap.txt
+            names-pairs.txt
+            names-stopped.txt
+            damaged.txt
+            damaged.jsonl
+        run: |
+          test -x "$FORI_GIT"
+          test -x "$FORI"
+          while IFS= read -r file; do
+            [[ ! -e $file && ! -L $file ]] || exit 1
+          done <<< "$FILES"
       - if: runner.os == 'Linux'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -363,66 +381,67 @@ jobs:
         run: bash crates/fori/ci/compat_clients.sh restore-dynamic
         env:
           FORI_CLIENT_SHA256: ${{ join(needs.*.outputs.dynamic, '') }}
+        id: dynamic
       - name: Stop writers during directory pruning and expiry
         run: python3 -B crates/fori/refs/tests/stopped.py
       - name: Stop fetch writers
-        if: ${{ !cancelled() }}
+        if: &checkpoints ${{ !cancelled() && steps.release.outcome == 'success' && (runner.os == 'macOS' || steps.dynamic.outcome == 'success') }}
         timeout-minutes: 5
         run: python3 -B crates/fori/tests/compat/fetch_interrupted.py "$FORI"
       - name: Stop branch writers
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 5
         shell: bash
         run: python3 -Bu crates/fori/tests/compat/names_stopped.py 2>&1 | tee names-stopped.txt
       - name: Check names writers against concurrent updates
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 5
         run: python3 -B crates/fori/tests/compat/names_matrix.py
       - name: Stop path writers during submodule removal and moves
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 9
         shell: bash
         run: python3 -Bu crates/fori/tests/compat/path_overlap.py 2>&1 | tee path-overlap.txt
       - name: Compare concurrent writer pairs at file checkpoints
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         shell: bash
         run: python3 -u crates/fori/tests/compat/overlap.py -j 3 2>&1 | tee overlap.txt
       - name: Pause commit and collection during editor refresh
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 5
         run: python3 -Bu crates/fori/tests/compat/names_three.py
       - name: Stop checkouts during destination and editor changes
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 5
         run: python3 -Bu crates/fori/tests/compat/switch_stopped.py
       - name: Verify checkout publication and recovery from failed writes
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 5
         run: python3 -Bu crates/fori/tests/compat/checkout_publication.py
       - name: Verify promised checkout batches and offline refusal
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 5
         run: python3 -Bu crates/fori/tests/compat/checkout_promised.py
       - name: Preserve a peer's staged file while am reads a pipe
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 2
         working-directory: crates/fori
         run: PYTHONPATH=tests/compat python3 -B -m scenarios._patch_am --upstream "$FORI_GIT" --fori "$FORI"
       - name: Preserve sparse files and peer updates during mail abort
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 2
         run: PYTHONPATH=crates/fori/tests/compat python3 -B -m scenarios._patch_rewind
       - name: Check delayed closes before loose object publication
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 5
         working-directory: crates/fori
         run: python3 -Bu tests/compat/storage_closes.py
       - name: Check path and collector stops with and without error injection
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 5
         run: python3 -Bu crates/fori/tests/compat/trace_gates.py
       - name: Recover autostash during pull and rebase
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 8
         shell: bash
         run: |
@@ -433,15 +452,15 @@ jobs:
           done
           exit "$result"
       - name: Check archive helper negotiation against Git itself
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 5
         run: python3 -B crates/fori/net/tls/helper_archive.py "$FORI_GIT"
       - name: Check archive helper negotiation and output publication
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 5
         run: python3 -B crates/fori/net/tls/helper_archive.py "$FORI"
       - name: Interrupt clone, fetch and push before publication
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 8
         shell: bash
         run: |
@@ -462,22 +481,22 @@ jobs:
             exit "$result"
           ) 2>&1 | tee interrupt.txt
       - name: Verify overlap schedules and transport checkpoints
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         run: |
           python3 -B crates/fori/tests/compat/test_overlap_results.py
           python3 -B crates/fori/tests/compat/overlap_results.py .
       - name: Read foreign reftables and interrupt compaction
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 10
         run: python3 -Bu crates/fori/tests/compat/names_tables.py
       - name: Exercise all cross-client reference pairs in both orders
-        if: ${{ !cancelled() }}
+        if: *checkpoints
         timeout-minutes: 20
         # --shard only covers pairs 181 through 340.
         shell: bash
         run: python3 -Bu crates/fori/tests/compat/names_pairs.py 2>&1 | tee names-pairs.txt
       - name: Damaged repositories end in errors, not in crashes
-        if: ${{ !cancelled() }}
+        if: &release-ready ${{ !cancelled() && steps.release.outcome == 'success' }}
         shell: bash
         env:
           SEED: ${{ github.run_number }}
@@ -495,21 +514,14 @@ jobs:
             exit 1
           fi
       # FORI points to the dynamic checkpoint build on Linux. Measure the release CLI.
-      - if: ${{ !cancelled() }}
+      - if: *release-ready
         run: bash crates/fori/ci/metrics.sh "$PWD/crates/fori/target/release/fori" >> "$GITHUB_STEP_SUMMARY"
-      - if: ${{ !cancelled() }}
+      - if: *release-ready
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: overlap-${{ matrix.os }}
           if-no-files-found: error
-          path: |
-            interrupt.txt
-            overlap.txt
-            path-overlap.txt
-            names-pairs.txt
-            names-stopped.txt
-            damaged.txt
-            damaged.jsonl
+          path: *overlap-files
   overlap-macos:
     needs: compat-macos-tools
     if: *full
@@ -613,33 +625,45 @@ jobs:
         name: Restore static clients and install runtime dependencies
         run: *restore-static
         env: *upstream-transfer
+      - name: Reserve fault logs after client verification
+        id: logs
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/faults.XXXXXXXX")
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
       - name: Upstream recovery control
+        if: &fault-ready ${{ !cancelled() && steps.logs.outcome == 'success' && steps.logs.outputs.dir != '' }}
         shell: bash
-        run: python3 crates/fori/tests/compat/faults.py --upstream "$FORI_GIT" --fori "$FORI_GIT" 2>&1 | tee faults.txt
+        env: &fault-logs
+          LOGS: ${{ steps.logs.outputs.dir }}
+        run: python3 crates/fori/tests/compat/faults.py --upstream "$FORI_GIT" --fori "$FORI_GIT" 2>&1 | tee "$LOGS/faults.txt"
       - name: Recover after killing fori at mutation syscalls
-        if: ${{ !cancelled() }}
+        if: *fault-ready
+        env: *fault-logs
         shell: bash
         run: |
           result=0
           for op in add commit index-pack; do
-            python3 crates/fori/tests/compat/faults.py --upstream "$FORI_GIT" --fori "$FORI" --trials 8 --command "$op" 2>&1 | tee "fori-faults-$op.txt" || result=1
+            python3 crates/fori/tests/compat/faults.py --upstream "$FORI_GIT" --fori "$FORI" --trials 8 --command "$op" 2>&1 | tee "$LOGS/fori-faults-$op.txt" || result=1
           done
           exit "$result"
       - name: Inject disk errors at repository writes and check recovery with Git
-        if: ${{ !cancelled() }}
+        if: *fault-ready
+        env: *fault-logs
         shell: bash
         run: |
-          python3 -B crates/fori/tests/compat/platform_full.py --upstream "$FORI_GIT" --fori "$FORI" 2>&1 | tee fori-faults-full.txt
-      - if: ${{ !cancelled() }}
+          python3 -B crates/fori/tests/compat/platform_full.py --upstream "$FORI_GIT" --fori "$FORI" 2>&1 | tee "$LOGS/fori-faults-full.txt"
+      - if: *fault-ready
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: upstream-faults
-          path: faults.txt
-      - if: ${{ !cancelled() }}
+          path: ${{ steps.logs.outputs.dir }}/faults.txt
+          if-no-files-found: error
+      - if: *fault-ready
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: fori-faults
-          path: fori-faults-*.txt
+          path: ${{ steps.logs.outputs.dir }}/fori-faults-*.txt
+          if-no-files-found: error
   count-plan:
     # Only this hosted job needs a token for artifacts from earlier runs.
     if: *counts
@@ -700,19 +724,23 @@ jobs:
           name: first-parent-counts
           path: previous
       - name: Compare with the first parent when available
+        id: measure
         env:
           OPS: ${{ matrix.shard.ops }}
           SHARD: ${{ matrix.shard.id }}
         run: |
+          report=$(mktemp -d "$RUNNER_TEMP/counts.XXXXXXXX")/counts.json
+          echo "report=$report" >> "$GITHUB_OUTPUT"
           flags=()
           if [[ -f previous/$SHARD/counts.json ]]; then
             flags+=(--previous "previous/$SHARD/counts.json")
           fi
           read -ra names <<< "$OPS"
-          python3 crates/fori/bench/count.py --a "$FORI_GIT" --b "$FORI" --ops "${names[@]}" "${flags[@]}" >> "$GITHUB_STEP_SUMMARY"
-      - if: ${{ !cancelled() }}
+          python3 crates/fori/bench/count.py --a "$FORI_GIT" --b "$FORI" --json "$report" --ops "${names[@]}" "${flags[@]}" >> "$GITHUB_STEP_SUMMARY"
+          test -s "$report"
+      - if: ${{ !cancelled() && steps.measure.outputs.report != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ github.event_name == 'workflow_dispatch' && 'manual-' || '' }}counts-${{ matrix.shard.id }}-${{ github.sha }}
-          path: counts.json
+          path: ${{ steps.measure.outputs.report }}
           if-no-files-found: error
