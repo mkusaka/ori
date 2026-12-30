@@ -1,5 +1,5 @@
 //! Explicit third-party helpers. Keep the control reader attached when switching to pack bytes.
-use super::{source::Peer, transport_error};
+use super::{Snapshot, source::Peer, transport_error};
 use crate::{bundle, effects::claim::Claimed};
 mod batch;
 pub(crate) use batch::{Batch, Controls, Operation};
@@ -220,7 +220,7 @@ impl Helper {
         operation: Operation,
         controls: Controls<'_>,
         family: Option<fori_net::process::Family>,
-        single_branch: Option<super::SingleBranch<'_>>,
+        selection: Option<Snapshot<'_>>,
     ) -> Result<Peer> {
         let thin = match operation {
             Operation::Push { thin, .. } => Some(thin),
@@ -228,11 +228,10 @@ impl Helper {
         };
         let batch = match operation {
             Operation::List => self.fetch || self.import,
-            Operation::Clone { .. } | Operation::Fetch { .. } => self.fetch,
+            Operation::Clone | Operation::Fetch { .. } => self.fetch,
             Operation::Push { .. } => self.push,
         };
-        let snapshot =
-            matches!(operation, Operation::Clone { .. } | Operation::Fetch { .. }) && self.import && !self.mapped;
+        let snapshot = matches!(operation, Operation::Clone | Operation::Fetch { .. }) && self.import && !self.mapped;
         let export = thin.is_some() && self.export;
         let negotiate = self.connect.is_some() || batch || family.is_some();
         let accepted = if negotiate || snapshot || export && self.option {
@@ -240,7 +239,7 @@ impl Helper {
         } else {
             true
         };
-        if single_branch.is_some() {
+        if matches!(selection, Some(Snapshot::Single { .. })) {
             self.option("followtags true", false)?;
         }
         if negotiate {
@@ -267,7 +266,7 @@ impl Helper {
             if controls.depth.is_some() {
                 return Err(Error::unsupported("shallow helper snapshot"));
             }
-            return self.list(operation, controls)?.snapshot(single_branch).map(Peer::Bundle);
+            return self.list(operation, controls)?.snapshot(selection).map(Peer::Bundle);
         }
         if export {
             let (helper, format) = self.list(operation, controls)?.empty_export()?;

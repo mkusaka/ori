@@ -50,10 +50,12 @@ def serve(mode):
                     rows.pop()
                 if mode == 'direct':
                     head = base+b' HEAD'
-                if mode in ('tags', 'tag-head', 'extra-tag', 'bad-peel'):
+                if mode in ('tags', 'unknown-tag', 'tag-head', 'extra-tag', 'bad-peel'):
                     tag = (root/'tag').read_bytes().strip()
                     rows.extend([tip+b' refs/tags/new', tag+b' refs/tags/base'])
                     rows.append(base+b' refs/tags/'+(b'new' if mode == 'bad-peel' else b'base')+b'^{}')
+                if mode == 'unknown-tag':
+                    rows.append(b'? refs/tags/unresolved')
                 if mode == 'tag-head':
                     head = b'@refs/tags/base HEAD'
                 if mode == 'last':
@@ -160,8 +162,8 @@ def check(root, client, fmt):
     pair('tags', '--no-tags', '-b', 'main')
     if client == git:
         return
-    for mode in ('absent', 'direct', 'bad-peel', 'tag-head', 'tags', 'mismatch', 'sibling', 'extra-tag', 'cut', 'late'):
-        flags = [] if mode == 'tags' else ['--no-tags']
+    for mode in ('absent', 'direct', 'bad-peel', 'tag-head', 'unknown-tag', 'mismatch', 'sibling', 'extra-tag', 'cut', 'late'):
+        flags = [] if mode == 'unknown-tag' else ['--no-tags']
         if mode == 'tag-head':
             flags.extend(['-b', 'main'])
         result, calls = invoke(client, mode, flags)

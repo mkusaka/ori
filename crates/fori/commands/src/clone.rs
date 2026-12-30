@@ -818,13 +818,14 @@ fn prepare<'a>(
                     depth: opts.depth.as_ref(),
                     atomic: false,
                 },
-                all_branches: !opts.single && opts.revision.is_none() && !opts.init.bare,
-                single_branch: if helper
-                    && opts.single
-                    && !opts.init.bare
-                    && remote.field(config, b".fetch")?.is_empty()
-                {
-                    Some(transfer::SingleBranch { name: opts.branch, no_tags: opts.no_tags })
+                snapshot: if !helper || opts.init.bare || opts.revision.is_some() {
+                    None
+                } else if !opts.single {
+                    Some(transfer::Snapshot::All {
+                        skip_tags: opts.no_tags && opts.branch.is_none() && remote.field(config, b".fetch")?.is_empty(),
+                    })
+                } else if remote.field(config, b".fetch")?.is_empty() {
+                    Some(transfer::Snapshot::Single { name: opts.branch, no_tags: opts.no_tags })
                 } else {
                     None
                 },
@@ -1186,6 +1187,7 @@ fn download<'a, H: HashKind>(
     // checked clone mappings, not by giving the helper access to the destination.
     if let Some(transfer::source::Download::Bundle(source)) = &session
         && source.helper_head.is_some()
+        && !opts.single
         && source.header.refs.len() > 2
     {
         selections.push(Spec::fetch(b"refs/heads/*:refs/heads/*")?);

@@ -253,14 +253,14 @@ pub(crate) fn open_upload(
         .ok_or_else(|| Error::invalid(INITIAL_CONTACT))
 }
 
-pub(super) struct SingleBranch<'a> {
-    pub name: Option<&'a [u8]>,
-    pub no_tags: bool,
+pub(super) enum Snapshot<'a> {
+    All { skip_tags: bool },
+    Single { name: Option<&'a [u8]>, no_tags: bool },
 }
 
 pub(super) enum Request<'a> {
     List,
-    Clone { controls: Controls<'a>, all_branches: bool, single_branch: Option<SingleBranch<'a>> },
+    Clone { controls: Controls<'a>, snapshot: Option<Snapshot<'a>> },
     Fetch(Controls<'a>, bool),
 }
 
@@ -281,11 +281,9 @@ pub(super) fn contact<'a>(
     depth: Option<u8>,
     request: impl Into<Request<'a>>,
 ) -> Result<Option<Peer>> {
-    let (operation, controls, single_branch) = match request.into() {
+    let (operation, controls, snapshot) = match request.into() {
         Request::List => (helper::Operation::List, Controls::default(), None),
-        Request::Clone { controls, all_branches, single_branch } => {
-            (helper::Operation::Clone { all_branches }, controls, single_branch)
-        }
+        Request::Clone { controls, snapshot } => (helper::Operation::Clone, controls, snapshot),
         Request::Fetch(controls, follow_tags) => (helper::Operation::Fetch { follow_tags }, controls, None),
     };
     let vcs = config::vcs_url(config, alias, url)?;
@@ -320,7 +318,7 @@ pub(super) fn contact<'a>(
             return Err(Error::unsupported("custom service or lazy fetch with remote helper"));
         }
         let helper = helper::start(cwd, &name, &address, alias, None, version)?;
-        return match helper.open(operation, controls, family, single_branch)? {
+        return match helper.open(operation, controls, family, snapshot)? {
             Peer::Wire(peer) => wire(peer),
             peer => Ok(Some(peer)),
         };

@@ -1,4 +1,4 @@
-use super::{Helper, line, native, transport_error};
+use super::{Helper, Snapshot, line, native, transport_error};
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_net::{
     process::Family,
@@ -28,7 +28,7 @@ impl Controls<'_> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Operation {
     List,
-    Clone { all_branches: bool },
+    Clone,
     Fetch { follow_tags: bool },
     Push { thin: bool, quote_high: bool },
 }
@@ -244,38 +244,41 @@ impl Batch {
         Ok((self.helper, self.format))
     }
 
-    pub(super) fn snapshot(
-        mut self,
-        single_branch: Option<super::super::SingleBranch<'_>>,
-    ) -> Result<crate::bundle::Source> {
+    pub(super) fn snapshot(mut self, selection: Option<Snapshot<'_>>) -> Result<crate::bundle::Source> {
         let refs = std::mem::take(&mut self.refs);
         let head = refs
             .iter()
             .find(|r| r.name == b"HEAD")
             .and_then(|r| r.symref.as_deref())
             .ok_or_else(|| Error::unsupported("remote import HEAD"))?;
-        let multiple = refs.len() > 2 && single_branch.is_none();
-        if multiple && !matches!(self.operation, Operation::Clone { all_branches: true }) {
+        let single = matches!(selection, Some(Snapshot::Single { .. }));
+        if refs.len() > 2 && selection.is_none() {
             return Err(Error::unsupported("selective multi-branch import"));
         }
         if !head.starts_with(b"refs/heads/") || !refs.iter().any(|r| r.name == head && r.symref.is_none()) {
             return Err(Error::invalid("missing helper HEAD target"));
         }
-        let no_tags = single_branch.as_ref().is_some_and(|s| s.no_tags);
-        let selected =
-            single_branch.as_ref().and_then(|s| s.name).map(|short| [b"refs/heads/".as_slice(), short].concat());
+        let selected = match selection {
+            Some(Snapshot::Single { name: Some(short), .. }) => Some([b"refs/heads/".as_slice(), short].concat()),
+            _ => None,
+        };
+        let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
         let checkout = selected.as_deref().unwrap_or(head);
         let mut expected = HashMap::new();
         let mut request = Vec::new();
         for branch in refs.iter().filter(|r| r.name != b"HEAD") {
-            if no_tags && branch.name.starts_with(b"refs/tags/") {
-                continue;
+            if branch.name.starts_with(b"refs/tags/") {
+                if follow && branch.hex.is_empty() {
+                    return Err(Error::unsupported("unknown helper tag tip"));
+                }
+                if single || matches!(selection, Some(Snapshot::All { skip_tags: true })) {
+                    continue;
+                }
             }
-            if !branch.name.starts_with(b"refs/heads/") || branch.symref.is_some() || multiple && branch.hex.is_empty()
-            {
+            if !branch.name.starts_with(b"refs/heads/") || branch.symref.is_some() {
                 return Err(Error::unsupported("remote import branch"));
             }
-            if single_branch.is_some() && branch.name != checkout {
+            if single && branch.name != checkout {
                 continue;
             }
             expected.insert(branch.name.as_slice(), branch.hex.as_slice());
@@ -289,12 +292,15 @@ impl Batch {
         if expected.is_empty() {
             return Err(Error::invalid("requested helper branch not found"));
         }
+        if expected.len() > 1 && expected.values().any(|tip| tip.is_empty()) {
+            return Err(Error::unsupported("unknown multi-branch helper tip"));
+        }
         request.extend_from_slice(b"\n\n");
         if matches!(self.operation, Operation::Fetch { follow_tags: true }) {
             self.helper.option("followtags true", false)?;
         }
         self.confirm_batch()?;
-        if matches!(self.operation, Operation::Clone { .. }) {
+        if self.operation == Operation::Clone {
             self.helper.option("cloning true", false)?;
         }
         let mut source = self.helper.import(checkout, &request, self.format)?;
@@ -326,6 +332,13 @@ impl Batch {
             // The scratch HEAD is not the remote default, even if both branches share a tip.
             source.header.refs.retain(|(name, _)| name != b"HEAD");
         }
+        if follow {
+            // Advertisement only: clone probes the received tag IDs, never their peeled targets.
+            source
+                .header
+                .refs
+                .extend(refs.into_iter().filter(|r| r.name.starts_with(b"refs/tags/")).map(|r| (r.name, r.hex)));
+        }
         Ok(source)
     }
 
@@ -347,7 +360,7 @@ impl Batch {
         self.helper.upload.finish()
     }
     pub(crate) fn fetch<H: HashKind>(mut self, wants: &[Id<H>]) -> Result<(std::fs::File, Vec<Id<H>>)> {
-        if !matches!(self.operation, Operation::Clone { .. } | Operation::Fetch { .. }) {
+        if !matches!(self.operation, Operation::Clone | Operation::Fetch { .. }) {
             return Err(Error::invalid("helper not opened for fetch"));
         }
         let mut missing: HashSet<_> = wants.iter().copied().collect();
