@@ -694,6 +694,93 @@ def listing(r):
     yield step('refs', 'list', '--format=%(objectname) %(refname)')
 
 
+def show_links(r):
+    seed(r)
+    r.setup('branch', 'z-last')
+    r.setup('pack-refs', '--all')
+    for name, target in (('a-dangling', 'missing'), ('b-loop', 'b-loop'), ('c-alias', 'b-loop'),
+                         ('d-first', 'e-second'), ('e-second', 'd-first'), ('f-valid', 'main')):
+        r.setup('symbolic-ref', 'refs/heads/' + name, 'refs/heads/' + target)
+    r.setup('symbolic-ref', 'refs/tags/loop', 'refs/tags/loop')
+    for args in [(), ('--branches',), ('--tags',), ('--head', 'missing'), ('--quiet', 'b-loop'),
+                 ('--exists', 'refs/heads/b-loop'), ('--verify', 'refs/heads/b-loop'),
+                 ('--verify', '-q', 'refs/heads/c-alias'), ('--verify', 'refs/heads/main', 'refs/heads/d-first'),
+                 ('--verify', 'refs/heads/a-dangling'), ('--verify', 'refs/heads/f-valid', 'refs/heads/f-valid')]:
+        yield step('show-ref', *args)
+    yield step('show-ref', '--exclude-existing', data=b'refs/heads/b-loop\nrefs/heads/f-valid\nrefs/tags/loop\n')
+    yield step('symbolic-ref', '--short', 'HEAD')
+    yield step('symbolic-ref', '--short', 'refs/heads/f-valid')
+    yield step('symbolic-ref', '--short', 'refs/heads/a-dangling')
+    yield step('symbolic-ref', '--no-recurse', 'refs/heads/c-alias')
+    yield step('symbolic-ref', 'refs/heads/b-loop')
+    yield step('symbolic-ref', '-q', 'refs/heads/d-first')
+    r.setup('symbolic-ref', 'HEAD', 'refs/heads/b-loop')
+    yield step('show-ref', '--head')
+    yield step('show-ref', '--head', 'missing')
+    yield step('show-ref', '--verify', '-q', 'HEAD')
+    yield step('symbolic-ref', 'HEAD')
+    yield step('symbolic-ref', '--no-recurse', '--short', 'HEAD')
+    r.setup('symbolic-ref', 'HEAD', 'refs/heads/main')
+    for name in ('a-dangling', 'c-alias', 'b-loop', 'd-first', 'e-second'):
+        r.setup('symbolic-ref', '-d', 'refs/heads/' + name)
+    r.setup('symbolic-ref', '-d', 'refs/tags/loop')
+    yield step('show-ref', '--head')
+
+
+def show_roots(r):
+    seed(r)
+    oid = r.setup('rev-parse', 'HEAD').strip()
+    fetch = r.write('.git/FETCH_HEAD', oid + b'\t\ttopic\n')
+    merge = r.write('.git/MERGE_HEAD', oid + b'\n')
+    for args in [('FETCH_HEAD',), ('-q', 'MERGE_HEAD'), ('HEAD', 'MERGE_HEAD', 'FETCH_HEAD', 'HEAD'),
+                 ('FETCH_HEAD', 'missing'), ('-q', 'FETCH_HEAD', 'refs/heads/missing')]:
+        yield step('show-ref', '--verify', *args)
+    fetch.unlink()
+    merge.unlink()
+    yield step('show-ref', '--verify', 'MERGE_HEAD')
+    for name in ('bad..name', 'refs/heads/bad..name', 'refs/heads/.hidden'):
+        yield step('symbolic-ref', '-q', name)
+        yield step('symbolic-ref', '--no-recurse', name)
+        yield step('symbolic-ref', '-d', name)
+    if not (r.cwd / '.git/reftable').is_dir():
+        for name in ('UPPER_NAME', 'ROOT2_HEAD', 'lower'):
+            root = r.write('.git/' + name, oid + b'\n')
+            yield step('show-ref', '--verify', name)
+            root.unlink()
+        shadow = r.write('.git/refs/tags/main', b'broken\n')
+        yield step('symbolic-ref', '--short', 'HEAD')
+        shadow.unlink()
+        loop = 'refs/heads/a-loop'
+        r.setup('symbolic-ref', loop, loop)
+        for data in (b'broken\n', b'ref: refs/heads/a..b\n'):
+            broken = r.write('.git/refs/heads/z-broken', data)
+            yield step('show-ref', '--verify', 'refs/heads/z-broken')
+            yield step('show-ref', '-q', '--verify', 'refs/heads/z-broken')
+            yield step('symbolic-ref', 'refs/heads/z-broken')
+            yield step('show-ref', 'main')
+            if data == b'broken\n':
+                yield step('show-ref')
+            broken.unlink()
+        r.setup('symbolic-ref', '-d', loop)
+    yield step('show-ref', '--verify', 'HEAD')
+
+
+def show_suffixes(r):
+    seed(r)
+    for name in ('x', 'ax', 'team/x', 'team/ax', 'deep/team/x', 'deep/team/y', 'topic/next'):
+        r.setup('branch', name)
+    r.setup('tag', '-m', 'release', 'team/x')
+    r.setup('pack-refs', '--all')
+    r.setup('symbolic-ref', 'refs/heads/team/link', 'refs/heads/main')
+    r.setup('symbolic-ref', 'refs/heads/team/loop', 'refs/heads/team/loop')
+    padding = [f'absent/{i}' for i in range(9)]
+    for args in [('x', 'team/x', 'x'), ('team/x', 'heads/deep/team/x'), ('ax', 'y', 'link'),
+                 ('refs/heads/x', 'refs/tags/team/x'), ('eam/x', '/x', 'oop'), ('', 'loop', 'next'),
+                 ('--head', 'x'), ('--quiet', 'loop'), ('--tags', '-d', 'team/x')]:
+        yield step('show-ref', *args, *padding)
+    r.setup('symbolic-ref', '-d', 'refs/heads/team/loop')
+
+
 def show_widths(r):
     seed(r)
     r.setup('tag', '-m', 'release', 'release')
@@ -4379,6 +4466,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.stream-incomplete': stream_incomplete,
          'names.stream-symbolic': stream_symbolic,
          'names.ref-option-errors': ref_option_errors,
+         'names.show-links': show_links,
+         'names.show-roots': show_roots,
+         'names.show-suffixes': show_suffixes,
          'names.show-widths': show_widths,
          'names.show-options': show_options,
          'names.show-exclude': show_exclude,

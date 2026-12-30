@@ -7,6 +7,17 @@ use fori_refs::RefName;
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 pub(crate) use verify::verify as verify_stores;
 
+// Read-only callers distinguish an unresolvable name from a store or I/O error.
+pub(super) fn unresolved(error: &Error) -> bool {
+    match error.reason() {
+        fori_core::Reason::Corrupt(msg) => {
+            matches!(msg.as_ref(), "too many symbolic reference levels" | "broken loose reference")
+        }
+        fori_core::Reason::Invalid(msg) => msg == "invalid reference name",
+        _ => false,
+    }
+}
+
 pub(super) fn config_error(ctx: &Context<'_>, index: usize, source: &fori_repo::Source, key: &[u8]) -> Error {
     let key = String::from_utf8_lossy(key);
     if let (Some(file), Some(line)) = (&source.file, ctx.repo.config.entry_line(index)) {

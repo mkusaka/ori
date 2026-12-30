@@ -302,7 +302,14 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         ctx.repo.layout.check_ref_writer()?;
     }
     let refs = crate::effects::refs::store::<H>(ctx)?;
-    let reference = RefName::new(name)?;
+    let lookup_error = |error: Error| {
+        if target.is_none() && crate::refs::unresolved(&error) {
+            Error::invalid(format!("No such ref: {}", String::from_utf8_lossy(name)))
+        } else {
+            error
+        }
+    };
+    let reference = RefName::new(name).map_err(lookup_error)?;
     let (change, observed) = if let Some(target) = target {
         if name == b"HEAD" && !target.starts_with(b"refs/") {
             return Err(Error::invalid("Refusing to point HEAD outside of refs/"));
@@ -317,16 +324,17 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         (Change::Symbolic(target), None)
     } else {
         let dest = if opts.delete || opts.immediate {
-            match refs.read(reference)? {
+            match refs.read(reference).map_err(lookup_error)? {
                 Some(Target::Symbolic(first)) => Some(first),
                 _ => None,
             }
         } else {
             let resolved = if name == b"HEAD" {
-                crate::revision::initial_head(ctx, &*refs)?
+                crate::revision::initial_head(ctx, &*refs)
             } else {
-                refs.resolve_for_display(reference)?
-            };
+                refs.resolve_for_display(reference)
+            }
+            .map_err(lookup_error)?;
             (resolved.name != name).then_some(resolved.name)
         };
         let Some(dest) = dest else {

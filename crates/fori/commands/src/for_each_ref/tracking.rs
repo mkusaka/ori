@@ -351,7 +351,12 @@ pub(crate) fn target_id<H: HashKind>(store: &dyn RefStore<H>, target: &[u8]) -> 
 }
 
 pub(crate) fn short_name<'a, H: HashKind>(refs: &dyn RefStore<H>, target: &'a [u8]) -> Result<&'a [u8]> {
-    shorten(target, false, &mut Vec::new(), |name| Ok(target_id(refs, name)?.is_some()))
+    // Git tests ambiguity with refs_ref_exists, which requires a resolved ID.
+    shorten(target, false, &mut Vec::new(), |name| match target_id(refs, name) {
+        Ok(id) => Ok(id.is_some()),
+        Err(error) if crate::refs::unresolved(&error) => Ok(false),
+        Err(error) => Err(error),
+    })
 }
 
 // Strict shortening also rejects lower-priority spellings of the candidate.

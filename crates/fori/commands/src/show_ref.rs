@@ -1,7 +1,7 @@
 use crate::{Context, ExitStatus, output_error, ranges, revision};
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_odb::ObjectStore;
-use fori_refs::{Peel, RefName};
+use fori_refs::{Peel, RefName, RefStore, Resolved};
 use std::{
     ffi::OsString,
     io::{self, BufRead, Read, Write},
@@ -209,7 +209,13 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
         }
         return Err(Error::invalid(format!("options '{a}' and '{b}' cannot be used together")));
     }
-    let refs = revision::refs::<H>(&ctx.repo.layout)?;
+    // Reuse the generation-checked packed image across listing pages. Keep strict
+    // stack-open errors and exact verification reads on the ordinary store.
+    let refs = if !opts.verify && !opts.exists && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
+        revision::display_refs::<H>(&ctx.repo.layout)?
+    } else {
+        revision::refs::<H>(&ctx.repo.layout)?
+    };
     if let Some(prefix) = opts.exclude {
         return exclude(ctx, &*refs, prefix);
     }
@@ -245,9 +251,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
             return Err(Error::invalid("--verify requires a reference"));
         }
         for &name in &opts.patterns {
-            let reference = RefName::new(name).ok().filter(|n| n.is_root() || name.starts_with(b"refs/"));
-            let resolved = reference.map(|n| refs.resolve(n)).transpose()?;
-            if let Some((id, peel)) = resolved.and_then(|r| r.id.map(|id| (id, r.peel))) {
+            if let Some((id, peel)) = lookup(&*refs, name)? {
                 printer.show(name, id, peel)?;
             } else if opts.quiet {
                 return Ok(ExitStatus::Failure);
@@ -257,11 +261,10 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
         }
         return Ok(ExitStatus::Success);
     }
-    if opts.head {
-        let head = refs.resolve(RefName::new(b"HEAD")?)?;
-        if let Some(id) = head.id {
-            printer.show(b"HEAD", id, head.peel)?;
-        }
+    if opts.head
+        && let Some((id, peel)) = lookup(&*refs, b"HEAD")?
+    {
+        printer.show(b"HEAD", id, peel)?;
     }
     let prefixes: &[&[u8]] = match (opts.branches, opts.tags) {
         (true, true) => &[b"refs/heads/", b"refs/tags/"],
@@ -271,16 +274,16 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
     };
     let mut ids = Vec::new();
     let mut present = Vec::new();
+    let matches = suffix_matcher(&opts.patterns);
     for prefix in prefixes {
         ranges::ref_pages(&*refs, prefix, |page| {
-            let matches = |name: &[u8]| {
-                opts.patterns.is_empty()
-                    || opts
-                        .patterns
-                        .iter()
-                        .any(|&p| name.strip_suffix(p).is_some_and(|s| s.is_empty() || s.ends_with(b"/")))
-            };
-            let broken = page.broken().find(|name| matches(name));
+            // Prefix pages report both lists in name order. Ignore unresolved links,
+            // not genuinely broken direct refs, even when both occur on one page.
+            let mut dangling = page.dangling().peekable();
+            let broken = page.broken().find(|name| {
+                while dangling.next_if(|key| key < name).is_some() {}
+                dangling.peek() != Some(name) && matches(name)
+            });
             // Probe all packed tips against one catalog snapshot per page.
             // Recheck misses individually (including the implicit empty tree)
             // and report errors in output order, not in probe order.
@@ -311,6 +314,65 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
         })?;
     }
     Ok(if printer.found { ExitStatus::Success } else { ExitStatus::Failure })
+}
+
+fn lookup<H: HashKind>(refs: &dyn RefStore<H>, name: &[u8]) -> Result<Option<(Id<H>, Peel<H>)>> {
+    // Outside refs/, Git accepts only uppercase letters and underscores. Keep
+    // the repository's reserved-name checks even on case-folding filesystems.
+    if !name.starts_with(b"refs/") && !name.iter().all(|b| b.is_ascii_uppercase() || *b == b'_') {
+        return Ok(None);
+    }
+    let Some(reference) = revision::ref_candidate(name) else { return Ok(None) };
+    match refs.resolve(reference) {
+        Ok(Resolved { id, peel, .. }) => Ok(id.map(|id| (id, peel))),
+        Err(error) if crate::refs::unresolved(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn suffix_matcher<'a>(patterns: &'a [&'a [u8]]) -> impl Fn(&[u8]) -> bool + 'a {
+    // Reversing turns component suffixes into prefixes. The final slash also
+    // handles a full-name match. Discard covered prefixes before binary search.
+    let mut prefixes = Vec::<Vec<u8>>::new();
+    if patterns.len() > 8 {
+        prefixes.extend(patterns.iter().map(|p| p.iter().rev().copied().chain(*b"/").collect::<Vec<_>>()));
+        prefixes.sort_unstable();
+        prefixes.dedup_by(|next, previous| next.starts_with(previous));
+    }
+    move |name| {
+        if prefixes.is_empty() {
+            return patterns.is_empty()
+                || patterns.iter().any(|&p| name.strip_suffix(p).is_some_and(|s| s.is_empty() || s.ends_with(b"/")));
+        }
+        let key = name.iter().rev().copied().chain(*b"/");
+        prefixes.binary_search_by(|p| p.iter().copied().cmp(key.clone().take(p.len()))).is_ok()
+    }
+}
+
+#[test]
+fn indexed_suffixes_match_literal_component_boundaries() {
+    let patterns: &[&[u8]] =
+        &[b"x", b"x", b"b/x", b"a/b/x", b"refs/tags/x", b"a/y", b"/y", b"ay", b"", b"\xff", b"refs/heads/z"];
+    for count in 0..=patterns.len() {
+        let Some(args) = patterns.get(..count) else { continue };
+        let matches = suffix_matcher(args);
+        for name in [
+            b"refs/heads/z".as_slice(),
+            b"refs/heads/x",
+            b"refs/tags/x",
+            b"refs/heads/a/b/x",
+            b"refs/heads/notx",
+            b"refs/y",
+            b"refs/a/y",
+            b"refs/ba/y",
+            b"refs/ay",
+            b"refs/\xff",
+        ] {
+            let expected =
+                args.is_empty() || args.iter().any(|&p| name == p || name.ends_with(&[b"/".as_slice(), p].concat()));
+            assert_eq!(matches(name), expected, "{name:?} {args:?}");
+        }
+    }
 }
 
 fn bad_ref<H: HashKind>(name: &[u8], id: Id<H>) -> Error {
