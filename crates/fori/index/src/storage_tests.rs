@@ -999,6 +999,41 @@ fn raw_runs_stop_on_the_failing_block_and_convert_shifted_rows() -> Result<()> {
 }
 
 #[test]
+fn splice_ordinals_skip_deleted_smudges_and_keep_both_replacement_stages() -> Result<()> {
+    let image = entries(4, &[(b"a", 0), (b"b", 0), (b"c", 0), (b"d", 0), (b"e", 0)])?;
+    let timestamp = Timestamp { sec: 1, nsec: 0 };
+    let stat = StatData { mtime: timestamp, size: 7, ..Default::default() };
+    let mut bytes = Vec::new();
+    let initial = WriteOptions { allow_null: true, ..Default::default() };
+    image.splice(&[Edit::Stat(b"b", stat), Edit::Stat(b"c", stat)], &initial)?.write(None, &mut bytes)?;
+    let index = Index::<Sha1>::parse(bytes)?;
+    let c = index.row(2)?;
+    let edits = [
+        Edit::Remove(b"b"),
+        Edit::Put(Entry { stage: 1, ..c }),
+        Edit::Put(Entry { stage: 3, ..c }),
+        Edit::Put(Entry { path: b"cc", ..c }),
+    ];
+    let opts = WriteOptions { timestamp, racily_dirty: &[b"b", b"c"], ..initial };
+    let smudged = index.splice(&[], &opts)?;
+    assert_eq!((smudged.entry(1)?.stat.size, smudged.entry(2)?.stat.size), (0, 0));
+    let plan = index.splice(&edits, &opts)?;
+    let mut out = Vec::new();
+    plan.write(None, &mut out)?;
+    let parsed = Index::<Sha1>::parse(out)?;
+    let expected: &[(&[u8], u8)] = &[(b"a", 0), (b"c", 1), (b"c", 3), (b"cc", 0), (b"d", 0), (b"e", 0)];
+    assert_eq!(plan.len(), expected.len());
+    assert_eq!(parsed.len(), expected.len());
+    for (n, &key) in expected.iter().enumerate() {
+        let row = plan.entry(n)?;
+        assert_eq!((row.path, row.stage), key);
+        assert_eq!(parsed.row(n)?, row);
+    }
+    assert!(plan.entry(plan.len()).is_err());
+    Ok(())
+}
+
+#[test]
 fn raw_offsets_follow_reencoded_prefixes_relative_to_the_appended_index() -> Result<()> {
     let options = WriteOptions { allow_null: true, ..Default::default() };
     let rows: &[(&[u8], u8)] =

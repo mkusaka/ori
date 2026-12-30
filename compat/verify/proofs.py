@@ -89,6 +89,7 @@ INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
 INDEX_FIXED = "crates/fori/index/src/fixed.rs"
 INDEX_PLAIN = "crates/fori/index/src/plain.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
+INDEX_PLAN = "crates/fori/index/src/splice/plan.rs"
 INDEX_CONVERT = "crates/fori/index/src/emit/convert.rs"
 INDEX_OUTPUT = "crates/fori/index/src/emit/output.rs"
 INDEX_WALK = "crates/fori/index/src/offsets/walk.rs"
@@ -1198,6 +1199,25 @@ PROOFS = [
         ("rows", INDEX_CONVERT, "i += 1;", "i = end;", "invariant not satisfied at end of loop body"),
         ("rows", INDEX_CONVERT, "i += 1;", "i += 0;", "decreases not satisfied at end of loop"),
         ("rows", INDEX_CONVERT, "    Ok(prior)\n}", "    Ok(previous)\n}", "postcondition not satisfied"),
+    ]),
+    ("F55", "verus", "compat/verify/fori_plan.rs", set(), [
+        ("push", INDEX_PLAN, "range.end - range.start", "range.end", "postcondition not satisfied"),
+        ("push", INDEX_PLAN, "Source::Changed(_) => 1,\n    };", "Source::Changed(_) => 0,\n    };", "postcondition not satisfied"),
+        ("push", INDEX_PLAN, "let first = *count;", "let first = 0usize;", "postcondition not satisfied"),
+        ("push", INDEX_PLAN, "first.checked_add(len)?", "first + len", "possible arithmetic underflow/overflow"),
+        ("push", INDEX_PLAN, "pieces.push(Piece { first, source });", "pieces.push(Piece { first: *count, source });", "postcondition not satisfied"),
+        ("push", INDEX_PLAN, "pieces.push(Piece { first, source });", "pieces.pop();", "postcondition not satisfied"),
+        ("advance", INDEX_PLAN, "if smudge && start < next", "if start < next", "postcondition not satisfied"),
+        ("advance", INDEX_PLAN, "if smudge && start < next", "if smudge && start <= next", "postcondition not satisfied"),
+        ("advance", INDEX_PLAN, "if smudge && start < next", "if smudge && end < next", "postcondition not satisfied"),
+        ("advance", INDEX_PLAN, "Some(next.max(end))", "Some(end)", "postcondition not satisfied"),
+        ("advance", INDEX_PLAN, "Some(next.max(end))", "Some(next.max(start))", "postcondition not satisfied"),
+        ("before", INDEX_PLAN, "    first <= n\n}", "    first < n\n}", "postcondition not satisfied"),
+        ("select", INDEX_PLAN, "split.checked_sub(1)?", "split", "postcondition not satisfied"),
+        ("select", INDEX_PLAN, "split.checked_sub(1)?", "split - 1", "possible arithmetic underflow/overflow"),
+        ("entry", INDEX_PLAN, "row(range.start + (n - piece.first))", "row(n)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("entry", INDEX_PLAN, "row(range.start + (n - piece.first))", "row(range.start)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("entry", INDEX_PLAN, "Source::Changed(e) => Ok(*e)", "Source::Changed(_) => row(n)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
