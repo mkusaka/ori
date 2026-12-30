@@ -8,6 +8,7 @@ from io_assignments import snapshot
 from mixed_jobs import KINDS, sequence_jobs
 from replay_arm_io import interval
 from sequence_interrupt import CASES
+from sequence_results import review
 
 
 RESTORE = 'Run bash crates/fori/ci/transfer.sh restore-sequence clients.tar'
@@ -50,7 +51,33 @@ def trial_times(job, start, end):
     return costs, failed
 
 
-def replay(directory, head):
+def workload(directory, costs, owners):
+    # A fast shard may simply have stopped early. Never normalize a prefix.
+    if (directory / 'artifacts.json').stat().st_size > 8 << 20:
+        raise ValueError('oversized artifact manifest')
+    snapshot(directory, 'artifacts')  # Reject reused artifact IDs as well as repeated trial names.
+    actions, complete = review(directory)
+    if not complete or 'exception' in actions.values():
+        raise ValueError('need all 48 verified traces without site exceptions')
+    sites = {pair: set() for pair in costs}
+    for kind, case, direction, phase, ordinal, target, fault, _ in actions:
+        sites[kind, case].add((direction, phase, ordinal, target, fault))
+    for (kind, case), seconds in costs.items():
+        hash_name, backend = kind.split('-')
+        other = 'sha256' if hash_name == 'sha1' else 'sha1'
+        peer = (f'{other}-{backend}', case)
+        current = sites[kind, case]
+        # Keep each GF/FG pair together, including both fault types. Targets
+        # can differ between hashes even when the two counts happen to match.
+        rate = seconds / len(current)
+        relative = rate / (costs[peer] / len(sites[peer]))
+        print(f'pair job={owners[kind, case]} {kind} {case} seconds={seconds} '
+              f'sites={len(current)} ms/site={1000 * rate:.1f} peer-job={owners[peer]} '
+              f'peer-sites={len(sites[peer])} site-key-delta={len(current ^ sites[peer])} '
+              f'relative-ms/site={relative:.3f}')
+
+
+def replay(directory, head, *, with_workload=False):
     if (directory / 'jobs.json').stat().st_size > 8 << 20:
         raise ValueError('oversized jobs snapshot')
     rows = snapshot(directory, 'jobs')
@@ -66,6 +93,7 @@ def replay(directory, head):
     ready = origin
     machine = failures = 0
     costs = {}
+    owners = {}
     offsets = []
     loads = []
     for name in ['plan', 'sequence-tools', *names]:
@@ -88,6 +116,7 @@ def replay(directory, head):
         if costs.keys() & pairs.keys():
             raise ValueError('duplicate pair across shards')
         costs.update(pairs)
+        owners.update(dict.fromkeys(pairs, job['id']))
         failures += failed
         load = sum(pairs.values())
         loads.append(load)
@@ -101,6 +130,8 @@ def replay(directory, head):
     if (len(pairs) != len(names) or any(len(group) != 4 for group in pairs)
             or {pair for group in pairs for pair in group} != costs.keys()):
         raise ValueError('candidate inventory differs from measured jobs')
+    if with_workload:
+        workload(directory, costs, owners)
     candidate = [sum(costs[pair] for pair in group) for group in pairs]
     print(f'run={directory.name} head={head} starts={len(active)} minutes={machine / 60:.2f} '
           f'failed-steps={failures}/48')
@@ -116,8 +147,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('head')
+    parser.add_argument('--workload', action='store_true',
+                        help='require complete trace ZIPs and compare seconds per injection across hashes')
     args = parser.parse_args()
     try:
-        raise SystemExit(replay(args.directory, args.head))
-    except (KeyError, OSError, TypeError, ValueError) as error:
+        raise SystemExit(replay(args.directory, args.head, with_workload=args.workload))
+    except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
         parser.error(str(error))
