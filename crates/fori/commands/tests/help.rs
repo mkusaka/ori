@@ -38,6 +38,7 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
     ];
     let literal = Regex::new(r#"(?:b|== )"(--[a-zA-Z0-9-]*[a-zA-Z0-9]|-[a-zA-Z0-9])(?:=|")"#)?;
     let short = Regex::new(r"b'([A-Za-z])'")?;
+    let add_flag = Regex::new(r#"b"([A-Za-z][a-z-]*)""#)?;
     let spelling = Regex::new(r"^--?[a-zA-Z0-9-]+")?;
     let mut missing = BTreeSet::new();
     for (name, sources, excluded) in parsers {
@@ -75,6 +76,7 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
                             | "--auto-maintenance"
                             | "--auto-gc"
                     )
+                    | ("add", "--resolved")
                     | ("send-pack", "--stateless-rpc")
                     | ("stash", "--no-only-untracked")
             ) {
@@ -85,6 +87,24 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
         };
         for path in sources.split_ascii_whitespace() {
             let source = std::fs::read_to_string(format!("src/{path}.rs"))?;
+            if path == "add" {
+                // Flags returns bare letters and long_option consumes unprefixed names.
+                let (_, parser) = source.split_once("const NAMES:").ok_or("missing add option table")?;
+                let (table, parser) = parser.split_once("];").ok_or("incomplete add option table")?;
+                for flag in add_flag.captures_iter(table) {
+                    let key = &flag[1];
+                    check(&format!("--{key}"));
+                    if !matches!(key, "unified" | "inter-hunk-context") {
+                        check(&format!("--no-{key}"));
+                    }
+                }
+                let (_, flags) = parser.split_once("match flag {").ok_or("missing add flag dispatch")?;
+                for flag in add_flag.captures_iter(flags.split("_ => {").next().unwrap_or_default()) {
+                    if flag[1].len() == 1 {
+                        check(&format!("-{}", &flag[1]));
+                    }
+                }
+            }
             // Stop before internal argv construction, unrelated commands and test fixtures.
             let end = match path {
                 "pull" => "if interactive {",
