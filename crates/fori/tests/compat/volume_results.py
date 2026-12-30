@@ -28,7 +28,7 @@ def review(kernel, blobs, writers):
     if len(kernel) != len(writers) or not writers:
         raise ValueError('missing or extra kernel trials')
     for writer, row in zip(writers, kernel):
-        if not re.fullmatch(rf'PASS kernel ENOSPC {re.escape(writer)} retry 0 \{{.*\}}', row):
+        if row != f'PASS kernel ENOSPC {writer} retry 0 {{}}':
             raise ValueError(f'expected kernel ENOSPC and successful retry for {writer}')
     lines = iter(blobs)
     totals = {}

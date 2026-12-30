@@ -1,15 +1,22 @@
 """CI only: exhaust a private loop filesystem, never the runner's scratch disk."""
 import argparse
-from collections import Counter
 import errno
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 
-import io_errors
 import overlap
 import writers
+
+
+def kernel_failure(trace):
+    # A quoted syscall argument can contain the same text as an errno result.
+    for row in trace:
+        call, _, result = row.rpartition(b'= -1 ')
+        if call.rstrip().endswith(b')') and result.startswith(b'ENOSPC (') and result.rstrip().endswith(b')'):
+            return True
+    return False
 
 
 def run_full(base, root, args, env, data):
@@ -41,13 +48,29 @@ def run_full(base, root, args, env, data):
             raise RuntimeError('volume did not fill')
         result = subprocess.run(['strace', '-f', '-o', trace.name, '-e', 'status=failed', *args],
                                 env=env, cwd=root, input=data, capture_output=True, timeout=60)
-        if result.returncode <= 0 or b'= -1 ENOSPC ' not in trace.read():
+        if result.returncode <= 0 or not kernel_failure(trace):
             raise RuntimeError(('missing kernel ENOSPC or silent failure', result.returncode, result.stderr[:160]))
     return result
 
 
-def main():
+def recover(opts, writer):
     import faults
+
+    # Unlike interposed faults, a kernel trial requires recovery, not matching refusals.
+    diagnostics = []
+    results = {'candidate': faults.effect_trial(opts, writer, volume=opts.volume, diagnostics=diagnostics)}
+    if writer not in writers.NATIVE_RECOVERY:
+        results['Git'] = faults.effect_trial(opts, writer, volume=opts.volume, oracle=True)
+    if diagnostics:
+        raise RuntimeError(('missing recovery location', diagnostics))
+    failures = {client: (initial, retry) for client, (initial, retry) in results.items()
+                if initial not in (1, 2, 128, 255) or retry != 0}
+    if failures:
+        raise RuntimeError(('failed volume recovery', failures))
+    return results['candidate'][1], failures
+
+
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--volume', type=Path, required=True)
     parser.add_argument('--fori', required=True)
@@ -59,15 +82,8 @@ def main():
         opts.io_seed = overlap.Repo(Path(td)/'seed', opts.upstream, {}, False, algorithm='sha1')
         for writer in (*writers.LOCAL_WRITERS, 'module-absorb'):
             try:
-                diagnostics = []
-                initial, retry = faults.effect_trial(opts, writer, volume=opts.volume, diagnostics=diagnostics)
-                counts = Counter()
-                if writer not in writers.NATIVE_RECOVERY:
-                    oracle = faults.effect_trial(opts, writer, volume=opts.volume, oracle=True)
-                    io_errors.compare(initial, retry, 'volume', oracle, counts)
-                if diagnostics:
-                    raise RuntimeError(('missing recovery location', diagnostics))
-                print('PASS kernel ENOSPC', writer, 'retry', retry and retry[1] or 0, dict(counts))
+                retry, errors = recover(opts, writer)
+                print('PASS kernel ENOSPC', writer, 'retry', retry, errors)
             except Exception as exc:
                 failures.append(writer)
                 print('FAIL volume', writer, repr(exc))

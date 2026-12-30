@@ -43,6 +43,19 @@ class Volume(unittest.TestCase):
         with self.assertRaises(ValueError):
             review(KERNEL, [r.replace("'128', '0'", "'0', '128'") for r in rows], WRITERS)
 
+    def test_kernel_receipts_are_exact(self):
+        for index, row in enumerate(KERNEL):
+            for counters in ("{'both refused': 1}", "{'Git not stopped': 1}", "{'unmatched': 1}",
+                             '{invalid}', '{} {}', '{ }', '{} ', ''):
+                with self.subTest(index=index, counters=counters):
+                    bad = KERNEL.copy()
+                    bad[index] = row.replace('{}', counters)
+                    with self.assertRaisesRegex(ValueError, WRITERS[index]):
+                        review(bad, log(4), WRITERS)
+            for bad in (KERNEL + [row], [row, row], [row]):
+                with self.assertRaises(ValueError):
+                    review(bad, log(4), WRITERS)
+
     def test_kernel_and_archive(self):
         for bad in (KERNEL[:-1], KERNEL[::-1], [KERNEL[0].replace('retry 0', 'retry 128'), KERNEL[1]]):
             with self.assertRaises(ValueError):

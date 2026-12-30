@@ -670,6 +670,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 archive_start = int(time.time())
             if volume is not None:
                 from full_volume import run_full
+                volume_args = args.copy()
                 p = run_full(base, r.root, args, env, data)
             else:
                 p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
@@ -1105,6 +1106,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             writers.check_locks(r)
             if receiver_close and oracle:
                 return initial_stack, rejected, image
+            if volume is not None:
+                # Absence of a retry error is not evidence that the writer ran again.
+                if retry is None or retry.args != volume_args:
+                    raise RuntimeError(('missing or different volume retry', writer))
+                return p.returncode, retry.returncode
             return (p.returncode, retry_error) if interrupted_io else events
         if kind and (foreign / 'HEAD').read_bytes() != b'untouched':
             raise RuntimeError('foreign stage changed')
