@@ -787,7 +787,12 @@ pub(crate) fn stash<H: HashKind>(
     Ok(ExitStatus::Success)
 }
 
-fn binary_change(ctx: &Context<'_>, diff: fori_repo::Attribute<'_>, before: &[u8], after: &[u8]) -> Result<bool> {
+pub(crate) fn binary_change(
+    ctx: &Context<'_>,
+    diff: fori_repo::Attribute<'_>,
+    before: &[u8],
+    after: &[u8],
+) -> Result<bool> {
     use fori_repo::Attribute;
     let configured = match diff {
         Attribute::Set => Some(false),

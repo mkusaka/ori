@@ -3,10 +3,7 @@
 use super::{Context, Snapshot, patch::Settings, working};
 use crate::{output_error, revision, stage};
 use fori_core::{Error, HashKind, Result};
-use fori_diff::{
-    Item,
-    text::{Workspace, is_binary},
-};
+use fori_diff::{Item, text::Workspace};
 use fori_work::{Cleaner, Untracked};
 use std::{
     collections::BTreeMap,
@@ -51,16 +48,25 @@ impl<H: HashKind> Row<H> {
         }
     }
 }
-fn delta(workspace: &mut Workspace, old: &[u8], new: &[u8]) -> String {
-    if is_binary(old) || is_binary(new) {
-        return "binary".into();
+fn delta(
+    ctx: &Context<'_>,
+    workspace: &mut Workspace,
+    diff: fori_repo::Attribute<'_>,
+    old: &[u8],
+    new: &[u8],
+) -> Result<String> {
+    // The menu's diffstat does not load named drivers; the patch command does.
+    use fori_repo::Attribute;
+    let diff = if matches!(diff, Attribute::Value(_)) { Attribute::Unspecified } else { diff };
+    if crate::restore::patch::binary_change(ctx, diff, old, new)? {
+        return Ok("binary".into());
     }
     let (mut plus, mut minus) = (0usize, 0usize);
     for edit in workspace.diff(old, new, Default::default()) {
         plus = plus.saturating_add(edit.new.len());
         minus = minus.saturating_add(edit.old.len());
     }
-    format!("+{plus}/-{minus}")
+    Ok(format!("+{plus}/-{minus}"))
 }
 fn prompt(out: &mut dyn Write, message: &[u8]) -> Result<Option<Vec<u8>>> {
     out.write_all(message).and_then(|()| out.flush()).map_err(output_error)?;
@@ -431,10 +437,9 @@ fn round<H: HashKind>(
                     store.read(&item.id, &mut new)?;
                 }
             }
-            rows.insert(
-                change.path.to_vec(),
-                Row { head: change.before, staged: Some(delta(&mut workspace, &old, &new)), ..Row::empty() },
-            );
+            let diff = attrs.cleaner.indexed_attributes(change.path)?.get(b"diff");
+            let staged = Some(delta(ctx, &mut workspace, diff, &old, &new)?);
+            rows.insert(change.path.to_vec(), Row { head: change.before, staged, ..Row::empty() });
             Ok(())
         })?;
         let policy = working::policy(ctx)?;
@@ -485,7 +490,9 @@ fn round<H: HashKind>(
                     continue;
                 }
             }
-            rows.entry(e.path.to_vec()).or_insert_with(Row::empty).work = Some(delta(&mut workspace, &old, &new));
+            let diff = attrs.cleaner.indexed_attributes(e.path)?.get(b"diff");
+            rows.entry(e.path.to_vec()).or_insert_with(Row::empty).work =
+                Some(delta(ctx, &mut workspace, diff, &old, &new)?);
         }
     }
     let mut untracked = Vec::new();
@@ -533,7 +540,10 @@ fn round<H: HashKind>(
         };
         if action == Choice::Patch {
             let empty = choices.is_empty();
-            choices.retain(|path| rows.get(*path).is_some_and(|row| row.work.as_deref() != Some("binary")));
+            choices.retain(|path| {
+                rows.get(*path)
+                    .is_some_and(|row| row.staged.as_deref() != Some("binary") && row.work.as_deref() != Some("binary"))
+            });
             if choices.is_empty() {
                 let message = if empty { "No changes." } else { "Only binary files changed." };
                 writeln!(std::io::stderr().lock(), "{message}").map_err(output_error)?;

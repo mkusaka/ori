@@ -10,7 +10,7 @@ use crate::{
     output_error, revision,
 };
 use fori_core::{Error, HashKind, ObjectKind, Result, hash_object};
-use fori_diff::text::{Workspace, is_binary};
+use fori_diff::text::Workspace;
 use fori_work::Untracked;
 use pieces::Pieces;
 pub(super) use standalone::edit_paths;
@@ -170,6 +170,8 @@ fn plan_with_draft<H: HashKind>(
     let mut paint = paint::Paint::new(ctx)?;
     let style = Style::parse(ctx.repo.config.get("core.whitespace").unwrap_or_default())?;
     let mut unified = configured(ctx)?;
+    // Classify once below, including explicit text attributes on blobs with NUL bytes.
+    unified.force_text = true;
     if mode == Mode::Edit {
         unified.context = 7;
     }
@@ -275,10 +277,15 @@ fn plan_with_draft<H: HashKind>(
         if old == new && work_mode == e.mode && !addition {
             continue;
         }
-        if old != new && (is_binary(&old) || is_binary(&new)) {
+        let rules = cleaner.indexed_attributes(e.path)?;
+        if old != new && crate::restore::patch::binary_change(ctx, rules.get(b"diff"), &old, &new)? {
             binary = true;
+            if manual {
+                pending.push(None);
+            }
             continue;
         }
+        let style = style.resolve(rules.get(b"whitespace"))?;
         let id = match tip {
             Some(tip) => tip,
             None => hash_object::<H>(ObjectKind::Blob, &new)?,
@@ -325,7 +332,6 @@ fn plan_with_draft<H: HashKind>(
         }
         shown = true;
         let mut new_mode = e.mode;
-        let style = style.resolve(cleaner.indexed_attributes(e.path)?.get(b"whitespace"))?;
         if mode == Mode::Edit {
             batch.push(e, work_mode, style, &header, &patch, change_mode.as_deref())?;
             continue;
@@ -347,7 +353,7 @@ fn plan_with_draft<H: HashKind>(
                 if retained > 128 * 1024 * 1024 {
                     return Err(Error::invalid("interactive diff too large"));
                 }
-                pending.push(manual::Pending {
+                pending.push(Some(manual::Pending {
                     stage,
                     old: (!e.flags.intent_to_add).then_some(e.id),
                     new: id,
@@ -356,7 +362,7 @@ fn plan_with_draft<H: HashKind>(
                     stat,
                     header,
                     pieces,
-                });
+                }));
                 continue;
             }
             ctx.out.write_all(&header).map_err(output_error)?;

@@ -17,14 +17,19 @@ pub(super) struct Pending<'a, H: HashKind> {
 
 pub(super) fn choose<'a, H: HashKind>(
     ctx: &mut Context<'_>,
-    mut files: Vec<Pending<'a, H>>,
+    mut files: Vec<Option<Pending<'a, H>>>,
     input: &mut impl BufRead,
 ) -> Result<Vec<Selection<'a, H>>> {
     let store = ctx.objects::<H>()?;
     let mut old = Vec::new();
     let mut pos = 0usize;
     let count = files.len();
-    while let Some(file) = files.get_mut(pos) {
+    while let Some(slot) = files.get_mut(pos) {
+        // A binary file occupies a navigation slot but has no selectable hunks.
+        let Some(file) = slot else {
+            pos += 1;
+            continue;
+        };
         ctx.out.write_all(&file.header).map_err(output_error)?;
         let stage = file.stage;
         let source = if file.mode == 0o160000 {
@@ -39,7 +44,7 @@ pub(super) fn choose<'a, H: HashKind>(
         pos = next;
     }
     let mut selected = Vec::new();
-    for file in files {
+    for file in files.into_iter().flatten() {
         if !file.pieces.any_selected() {
             continue;
         }
