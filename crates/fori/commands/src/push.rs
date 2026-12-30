@@ -975,7 +975,6 @@ fn push_url<H: HashKind>(
             Decision::Reject(b"stale info")
         } else if includes
             && !old.is_null()
-            && !change.new.is_null()
             && let Some(local) = check
             && !send::includes(&*refs, &store, &mut history, name, local, old)?
         {
@@ -1098,7 +1097,7 @@ fn push_url<H: HashKind>(
             Decision::Reject(b"fetch first") => 5,
             Decision::Reject(b"needs force") => 6,
             Decision::Reject(b"stale info") => 7,
-            Decision::Reject(b"remote ref updated since checkout") => 8,
+            Decision::Reject(b"remote ref updated since checkout") => 9,
             _ => return Err(Error::invalid("unknown push rejection")),
         };
         eprintln!(
