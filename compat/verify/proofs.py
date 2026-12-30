@@ -96,6 +96,7 @@ INDEX_EXPAND = "crates/fori/index/src/bitmap/expand.rs"
 INDEX_FRAME = "crates/fori/index/src/bitmap/frame.rs"
 INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
+INDEX_FORWARD = "crates/fori/index/src/split/forward.rs"
 INDEX_RANK = "crates/fori/index/src/split/rank.rs"
 INDEX_SECTIONS = "crates/fori/index/src/sections.rs"
 INDEX_DISPATCH = "crates/fori/index/src/dispatch.rs"
@@ -866,6 +867,22 @@ PROOFS = [
         ("count", INDEX_RANK, "words[i].count_ones()", "words[0].count_ones()", "invariant not satisfied at end of loop body"),
         ("count", INDEX_RANK, "i += 1;", "return n;", "postcondition not satisfied"),
         ("count", INDEX_RANK, "    n\n}", "    words.len()\n}", "postcondition not satisfied"),
+    ]),
+    ("F38", "verus", "compat/verify/fori_forward.rs", set(), [
+        ("copy", INDEX_FORWARD, "let mut i = 0;", "let mut i = 1;", "invariant not satisfied before loop"),
+        ("copy", INDEX_FORWARD, "while i < rows.len()", "while i <= rows.len()", "precondition not met: index in bounds for this access"),
+        ("copy", INDEX_FORWARD, "let ext = &rows[i];", "let ext = &rows[0];", "invariant not satisfied at end of loop body"),
+        ("copy", INDEX_FORWARD, "[b'E', b'O', b'I', b'E'] | ", "", "invariant not satisfied at end of loop body"),
+        ("copy", INDEX_FORWARD, " | [b'I', b'E', b'O', b'T']", "", "invariant not satisfied at end of loop body"),
+        ("copy", INDEX_FORWARD, "if EXPAND => ()", "if !EXPAND => ()", "invariant not satisfied at end of loop body"),
+        ("copy", INDEX_FORWARD, "[b'l', b'i', b'n', b'k'] if", "[b'F', b'S', b'M', b'N'] if", "invariant not satisfied at end of loop body"),
+        ("copy", INDEX_FORWARD, "checked_sub(8)", "checked_sub(9)", "postcondition not satisfied"),
+        ("copy", INDEX_FORWARD, "checked_sub(8)", "checked_sub(0)", "invariant not satisfied at end of loop body"),
+        ("copy", INDEX_FORWARD, "start..ext.payload.end", "start..ext.payload.start", "invariant not satisfied at end of loop body"),
+        ("copy", INDEX_FORWARD, "start..ext.payload.end", "start..bytes.len()", "invariant not satisfied at end of loop body"),
+        ("copy", INDEX_FORWARD, "out.extend_from_slice", "out.clear(); out.extend_from_slice", "invariant not satisfied at end of loop body"),
+        ("copy", INDEX_FORWARD, "i += 1;", "return Some(());", "postcondition not satisfied"),
+        ("copy", INDEX_FORWARD, "    Some(())\n}", "    None\n}", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

@@ -1,4 +1,5 @@
 //! Materialize a plain index only when the caller supplies the named shared index.
+mod forward;
 mod link;
 mod merge;
 mod rank;
@@ -88,13 +89,7 @@ impl<H: HashKind> Index<H> {
         }
         out.bytes.get_mut(4..8).ok_or_else(bad)?.copy_from_slice(&out.version.to_be_bytes());
         out.bytes.get_mut(8..12).ok_or_else(bad)?.copy_from_slice(&out.count.to_be_bytes());
-        for ext in &self.extensions {
-            if matches!(&ext.tag, b"link" | b"IEOT" | b"EOIE") {
-                continue;
-            }
-            let start = ext.payload.start.checked_sub(8).ok_or_else(bad)?;
-            out.bytes.extend_from_slice(self.bytes.get(start..ext.payload.end).ok_or_else(bad)?);
-        }
+        forward::copy::<true>(&self.extensions, &self.bytes, &mut out.bytes).ok_or_else(bad)?;
         encode::finish::<H>(&mut out.bytes, 0, self.checksum.is_null())?;
         Ok((Self::parse_at(out.bytes, time, nanos)?, deleted))
     }

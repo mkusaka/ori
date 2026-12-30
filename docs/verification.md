@@ -1061,6 +1061,26 @@ overlap, consumes no replacement, or reads the next replacement strictly
 before the additions. This step assumes a successful ordinal reader. It does
 not prove the caller's full merge loop, entry decoding, or output encoding.
 
+### F38 — split index extension forwarding
+
+`compat/verify/fori_forward.rs` imports `crates/fori/index/src/split/forward.rs`
+with the production dispatch, payload and section modules. `Index::expand_at`
+and `Index::encode_split` use the same `copy` loop. Both omit `IEOT` and
+`EOIE`, whose offsets describe the previous layout. Expansion also drops
+`link`. The writer starts with a plain index and has already emitted its new
+link. Given F35 lookup finds no source link, the two filters are equivalent.
+
+For ranges with room for an eight-byte header and an end inside the source,
+the loop terminates successfully, preserving the existing output and appending
+exactly the retained header and payload bytes in order, including duplicates
+and empty payloads. The harness derives the range preconditions from F36 and
+bounds the appended length by the parsed suffix length, excluding the trailer.
+It checks that a skipped record between duplicates cannot remove either copy.
+
+The proof assumes the supplied ranges refer to the same immutable image. It
+does not cover allocation failure, payload semantics, construction of the new
+link or checksum, or the surrounding merge and publication steps.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
