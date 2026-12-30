@@ -477,14 +477,6 @@ fn receive<H: HashKind>(
         store.receive_file(&opts)?
     };
     drop(progress);
-    let mut links = Links {
-        cut,
-        history: fori_history::History::new(&store, Default::default()),
-        external: false,
-        promisor: opts.promisor.is_some(),
-        tag: false,
-        local: Vec::new(),
-    };
     if mode.report_end {
         // Signal the parent after the trailer, before delta resolution.
         io::Write::write_all(&mut io::stderr().lock(), b"\0").map_err(output_error)?;
@@ -506,7 +498,7 @@ fn receive<H: HashKind>(
     };
     let status = |external| if mode.connected && external { ExitStatus::Failure } else { ExitStatus::Success };
     if let Some(verify) = mode.verify {
-        received.inspect(&mut links, mode.connected.then_some(&[]), |verified| {
+        return received.inspect(mode.connected, |verified, external| {
             progress(verified)?;
             let path = opts.pack_path.as_deref().ok_or_else(|| Error::invalid("missing pack path"))?;
             let index = crate::verify_pack::index::<H>(path)?;
@@ -519,10 +511,17 @@ fn receive<H: HashKind>(
             if !matches!(verify, Verify::Quiet) {
                 crate::verify_pack::report(&mut out, &rows, matches!(verify, Verify::Summary)).map_err(output_error)?;
             }
-            Ok(())
-        })?;
-        return Ok(status(links.external));
+            Ok(status(external))
+        });
     }
+    let mut links = Links {
+        cut,
+        history: fori_history::History::new(&store, Default::default()),
+        external: false,
+        promisor: opts.promisor.is_some(),
+        tag: false,
+        local: Vec::new(),
+    };
     let verified = if let Some(boundary) = boundary {
         received.verify(&mut boundary.links(&store))?
     } else if mode.connected {

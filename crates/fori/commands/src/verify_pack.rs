@@ -91,7 +91,7 @@ fn verify<H: HashKind>(location: Location<'_, '_>, options: Options, known_forma
             index(&path).and_then(|idx| match &store {
                 Some(store) => {
                     let options = ReceiveOptions { pack_path: Some(path), ..Default::default() };
-                    store.receive_file(&options)?.inspect(&mut &*store, None, |verified| {
+                    store.receive_file(&options)?.inspect(false, |verified, _| {
                         let result = verified.verify_index(&idx);
                         if show && result.is_err() {
                             diagnostic = verified.stats().ok();

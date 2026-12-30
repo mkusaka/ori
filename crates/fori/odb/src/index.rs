@@ -188,6 +188,20 @@ impl<H: HashKind> Index<H> {
     pub(super) fn open(pack: PathBuf, path: &Path) -> Result<Option<Self>> {
         Table::open(path)?.map(|bytes| Self::from_table(pack, bytes)).transpose()
     }
+    /// A duplicate probe may reject an unusable layout, never an error reading the file.
+    pub(super) fn open_duplicate(pack: PathBuf, path: &Path) -> Result<Option<Self>> {
+        use fori_core::Reason;
+        use std::io::Write;
+        let Some(bytes) = Table::open(path)? else { return Ok(None) };
+        match Self::from_table(pack, bytes) {
+            Ok(index) => Ok(Some(index)),
+            Err(err) if matches!(err.reason(), Reason::Corrupt(_) | Reason::Unsupported(_)) => {
+                let _ = writeln!(std::io::stderr().lock(), "error: ignoring index '{}': {err}", path.display());
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
     fn from_table(path: PathBuf, bytes: Table) -> Result<Self> {
         // Both versions are long enough to read a v2 header, even if the
         // v1 index has zero objects: its two checksums follow the fanout.

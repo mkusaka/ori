@@ -380,7 +380,7 @@ impl<H: HashKind> Snapshot<H> {
         Ok(None)
     }
 }
-type Catalog<H> = Arc<Snapshot<H>>;
+pub(super) type Catalog<H> = Arc<Snapshot<H>>;
 #[derive(Default)]
 pub(super) struct Packs<H: HashKind> {
     midx: super::midx::ReadPolicy,
@@ -488,6 +488,23 @@ impl<H: HashKind> ObjectStore<H> {
         if !refresh && let Some(current) = self.packs.catalog.read().map_err(|_| invalid())?.as_ref() {
             return Ok(current.clone());
         }
+        let catalog = Arc::new(self.discover()?);
+        *self.packs.catalog.write().map_err(|_| invalid())? = Some(catalog.clone());
+        Ok(catalog)
+    }
+
+    // Never cache skipped indexes in a slot that a later writer or strict reader could reuse.
+    pub(super) fn inspection_indexes(&self) -> Result<Catalog<H>> {
+        let catalog = self.discover()?;
+        for slot in &catalog.indexes {
+            let index = Index::open_duplicate(slot.path.clone(), &slot.path.with_extension("idx"))?;
+            slot.index.get_or_init(|| index.map(Box::new));
+        }
+        catalog.complete.get_or_init(|| ());
+        Ok(Arc::new(catalog))
+    }
+
+    fn discover(&self) -> Result<Snapshot<H>> {
         let mut indexes = Vec::new();
         let mut multi = Vec::new();
         let mut slots = super::midx::PackSlots::default();
@@ -520,16 +537,14 @@ impl<H: HashKind> ObjectStore<H> {
             }
         }
         let has_temporary = indexes.iter().any(|index| super::temporary_pack(&index.path));
-        let catalog = Arc::new(Snapshot {
+        Ok(Snapshot {
             indexes,
             has_temporary,
             multi,
             directories,
             report: self.packs.report,
             complete: OnceLock::new(),
-        });
-        *self.packs.catalog.write().map_err(|_| invalid())? = Some(catalog.clone());
-        Ok(catalog)
+        })
     }
     pub fn reader(&self) -> Reader<'_, H> {
         Reader {
@@ -566,7 +581,7 @@ pub struct Reader<'a, H: HashKind> {
     frames: Frames,
 }
 
-// Only read-only duplicate probes can skip a pack that fails its opening checks.
+// Only read-only pack inspection can skip a pack that fails its opening checks.
 enum Frames {
     Required,
     Inspect,
@@ -871,7 +886,10 @@ impl<H: HashKind> Reader<'_, H> {
         // search order, even if the header used a different display hint.
         let location = self.next_body.take();
         let location = if refresh || self.catalog.is_none() {
-            self.catalog = Some(self.store.catalog(refresh)?);
+            self.catalog = Some(match self.frames {
+                Frames::Required => self.store.catalog(refresh)?,
+                Frames::Inspect | Frames::Rejected => self.store.inspection_indexes()?,
+            });
             self.last = None;
             self.headers = Default::default();
             None
@@ -1015,15 +1033,15 @@ impl<H: HashKind> Reader<'_, H> {
     }
 }
 impl<H: HashKind> ObjectStore<H> {
-    pub(super) fn inspect_duplicate(&self, id: &Id<H>, out: &mut impl Write) -> Result<Option<ObjectKind>> {
+    pub(super) fn with_inspection_reader<T>(
+        &self,
+        indexes: &Catalog<H>,
+        read: impl FnOnce(&mut Reader<'_, H>) -> Result<T>,
+    ) -> Result<T> {
         self.with_reader(|reader| {
+            reader.catalog = Some(indexes.clone());
             reader.frames = Frames::Inspect;
-            match reader.stream(id, out) {
-                Err(err) if reader.rejected_frame() && matches!(err.reason(), fori_core::Reason::Missing(_)) => {
-                    Ok(None)
-                }
-                result => result.map(Some),
-            }
+            read(reader)
         })
     }
 

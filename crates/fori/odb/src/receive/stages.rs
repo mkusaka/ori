@@ -1,5 +1,5 @@
 use super::{Batch, Connectivity, ReceiveOptions, ReceivedPack, Resolver, publish, scan, thin};
-use crate::ObjectStore;
+use crate::{ObjectStore, pack::Catalog};
 use fori_core::{Error, FileMode, HashKind, Result, TempFile};
 use std::fs::File;
 use std::io::{self, Read};
@@ -48,6 +48,23 @@ impl<H: HashKind> Iterator for VerifiedIds<'_, H> {
     }
 }
 
+struct InspectionLinks<'a, H: HashKind> {
+    store: &'a ObjectStore<H>,
+    indexes: Catalog<H>,
+    external: bool,
+}
+
+impl<H: HashKind> Connectivity<H> for InspectionLinks<'_, H> {
+    fn check(&mut self, id: &fori_core::Id<H>, expected: fori_core::ObjectKind) -> Result<()> {
+        let (kind, _) = self.store.with_inspection_reader(&self.indexes, |reader| reader.stored_header(id))?;
+        if kind != expected {
+            return Err(Error::corrupt("wrong object type in pack link"));
+        }
+        self.external = true;
+        Ok(())
+    }
+}
+
 impl<'a, H: HashKind> Received<'a, H> {
     pub fn verify(self, links: &mut impl Connectivity<H>) -> Result<Verified<'a, H>> {
         self.verify_with_bases(links, None, |_| Ok(None))
@@ -63,23 +80,21 @@ impl<'a, H: HashKind> Received<'a, H> {
         tips: Option<&[fori_core::Id<H>]>,
         recover: impl FnOnce(&mut dyn Iterator<Item = fori_core::Id<H>>) -> Result<Option<ObjectStore<H>>>,
     ) -> Result<Verified<'a, H>> {
-        self.verify_inner(false, links, tips, recover)
+        self.verify_inner(None, links, tips, recover)
     }
 
     /// Read-only pack inspection may skip structurally unusable duplicate packs.
     /// Keep the receipt borrowed: publication requires normal verification.
-    pub fn inspect<T>(
-        self,
-        links: &mut impl Connectivity<H>,
-        tips: Option<&[fori_core::Id<H>]>,
-        report: impl FnOnce(&Verified<'a, H>) -> Result<T>,
-    ) -> Result<T> {
-        report(&self.verify_inner(true, links, tips, |_| Ok(None))?)
+    pub fn inspect<T>(self, connected: bool, report: impl FnOnce(&Verified<'a, H>, bool) -> Result<T>) -> Result<T> {
+        let indexes = self.store.inspection_indexes()?;
+        let mut links = InspectionLinks { store: self.store, indexes: indexes.clone(), external: false };
+        let verified = self.verify_inner(Some(&indexes), &mut links, connected.then_some(&[]), |_| Ok(None))?;
+        report(&verified, links.external)
     }
 
     fn verify_inner(
         mut self,
-        inspect: bool,
+        inspection: Option<&Catalog<H>>,
         links: &mut impl Connectivity<H>,
         tips: Option<&[fori_core::Id<H>]>,
         recover: impl FnOnce(&mut dyn Iterator<Item = fori_core::Id<H>>) -> Result<Option<ObjectStore<H>>>,
@@ -139,7 +154,8 @@ impl<'a, H: HashKind> Received<'a, H> {
             }
         }
         let source = matches!(self.source, Source::Existing(_)).then_some(self.batch.checksum);
-        let mut local = resolver.check_existing(self.store, items, source, self.options.promisor.is_some(), inspect)?;
+        let mut local =
+            resolver.check_existing(self.store, items, source, self.options.promisor.is_some(), inspection)?;
         let check_links = tips.is_some() || self.options.promisor.is_some();
         if check_links || self.options.strict || self.options.fsck_objects {
             resolver.strict(items, links, &self.options, self.store, check_links, &mut local)?;

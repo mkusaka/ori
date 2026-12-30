@@ -1,5 +1,5 @@
 use super::{Decoder, Entry, Item, Region, Resolver, invalid};
-use crate::{ObjectStore, index::PackStamp};
+use crate::{ObjectStore, index::PackStamp, pack::Catalog};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use std::io::{self, BufReader, Read, Write};
 
@@ -38,15 +38,16 @@ fn check<H: HashKind>(
     id: &Id<H>,
     kind: ObjectKind,
     input: impl Read,
-    inspect: bool,
+    inspection: Option<&Catalog<H>>,
 ) -> Result<()> {
     let mut compare = Compare { input, differs: false };
-    let actual = if inspect {
-        match store.inspect_duplicate(id, &mut compare) {
-            Ok(None) => return Ok(()),
-            Ok(Some(kind)) => Ok(kind),
-            Err(err) => Err(err),
-        }
+    let actual = if let Some(indexes) = inspection {
+        let result = store.with_inspection_reader(indexes, |reader| match reader.stream(id, &mut compare) {
+            Err(err) if reader.rejected_frame() && matches!(err.reason(), fori_core::Reason::Missing(_)) => Ok(None),
+            result => result.map(Some),
+        });
+        let Some(actual) = result.transpose() else { return Ok(()) };
+        actual
     } else {
         store.stream(id, &mut compare)
     };
@@ -64,9 +65,12 @@ impl<H: HashKind> Resolver<'_, H> {
         items: &[Item<H>],
         source: Option<Id<H>>,
         promisor: bool,
-        inspect: bool,
+        inspection: Option<&Catalog<H>>,
     ) -> Result<Vec<CopyState>> {
-        let indexes = store.indexes(true)?;
+        let indexes = match inspection {
+            Some(indexes) => indexes.clone(),
+            None => store.indexes(true)?,
+        };
         // An empty receiver has no fanout directories. Avoid one failed stat per incoming object.
         let fanout = store.fanout()?;
         if let Some(first) = indexes.iter().next() {
@@ -117,10 +121,10 @@ impl<H: HashKind> Resolver<'_, H> {
             }
             if matches!(item.entry, Entry::Whole(_)) {
                 let bytes = Region { file: self.file, pos: item.start, end: item.end };
-                check(store, &id, kind, Decoder::new(BufReader::new(bytes)), inspect)?;
+                check(store, &id, kind, Decoder::new(BufReader::new(bytes)), inspection)?;
             } else {
                 let bytes = self.reconstruct(items, key)?;
-                check(store, &id, kind, bytes.as_slice(), inspect)?;
+                check(store, &id, kind, bytes.as_slice(), inspection)?;
             }
         }
         Ok(local)

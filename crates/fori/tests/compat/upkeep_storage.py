@@ -3561,8 +3561,69 @@ def disconnected_stderr(repo, tool, args, data=b''):
                               stderr=sink, timeout=30)
 
 
+def verification_image(repo):
+    return {p: (p.stat().st_ino, p.read_bytes()) for p in repo.root.rglob('*') if p.is_file()}
+
+
+def check_verify_links(repo, tool, case):
+    mode = case.removeprefix('verify-links-')
+    seed(repo)
+    git = repo.setup
+    head = git('rev-parse', 'HEAD')
+    tree = git('rev-parse', 'HEAD^{tree}').strip()
+    git('repack', '-adn')
+    pack = repo.root / '.git/objects/pack'
+    original, = pack.glob('*.pack')
+    if mode == 'type':
+        blob = git('rev-parse', 'HEAD:a').strip()
+        body = git('cat-file', 'commit', 'HEAD').replace(tree, blob, 1)
+        head = git('hash-object', '-w', '--literally', '-t', 'commit', '--stdin', data=body)
+        tree = blob
+    repo.write('commit.pack', git('pack-objects', '--stdout', data=head))
+    if mode == 'type':
+        name = head.strip().decode()
+        (pack.parent / name[:2] / name[2:]).unlink()
+    git('index-pack', 'commit.pack')
+    if mode == 'loose':
+        body = git('cat-file', 'tree', tree.decode())
+        path = pack.parent / tree[:2].decode() / tree[2:].decode()
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(zlib.compress(b'tree %d\0' % len(body) + body))
+    elif not mode.endswith('missing'):
+        digest = git('pack-objects', '.git/objects/pack/pack', data=tree + b'\n').strip().decode()
+        peer = pack / ('pack-' + digest + '.pack')
+        os.utime(peer, (1600000000, 1600000000))
+        if mode == 'alternate':
+            other = repo.root / 'other/pack'
+            other.mkdir(parents=True)
+            for path in pack.glob(peer.stem + '.*'):
+                path.rename(other / path.name)
+            (pack.parent / 'info/alternates').write_bytes(os.fsencode(other.parent) + b'\n')
+    os.utime(original, (1650000000, 1650000000))
+    victim = original if mode.startswith('frame') else original.with_suffix('.idx')
+    raw = victim.read_bytes()
+    victim.unlink()
+    victim.write_bytes(raw[:7])
+    before = verification_image(repo)
+    for flag, expected in [('--strict', 0), ('--check-self-contained-and-connected', 1)]:
+        args = ['index-pack', '--verify', flag, 'commit.pack']
+        code, out, err = repo.call(tool, args)
+        if mode.endswith('missing') or mode == 'type':
+            expected = 128
+        assert (code, out) == (expected, b''), (mode, flag, code, err)
+        assert verification_image(repo) == before
+    victim.unlink()
+    victim.write_bytes(raw)
+    git('fsck', '--full', '--strict')
+    if mode == 'type':
+        assert repo.call(tool, ['index-pack', '--verify', '--strict', 'commit.pack'])[0] == 128
+    else:
+        candidate(repo, tool, 'index-pack', '--verify', '--strict', 'commit.pack')
+
+
 def check_verify_duplicate(repo, tool, case):
-    mode = case.removeprefix('verify-duplicate-')
+    catalog = case.startswith('verify-catalog-')
+    mode = case.removeprefix('verify-catalog-' if catalog else 'verify-duplicate-')
     seed(repo)
     git = repo.setup
     head = git('rev-parse', 'HEAD').strip().decode()
@@ -3574,6 +3635,9 @@ def check_verify_duplicate(repo, tool, case):
     raw = local.read_bytes()
     for ext in ('.idx', '.pack'):
         shutil.copyfile(local.with_suffix(ext), repo.root / ('second' + ext))
+    if mode.startswith('v1-'):
+        local.with_suffix('.idx').unlink()
+        git('index-pack', '--index-version=1', str(local))
     args = ['verify-pack', '-v', 'second.idx']
     if mode.startswith('index-'):
         flag = {'index-details': '--verify-stat', 'index-summary': '--verify-stat-only'}.get(mode, '--verify')
@@ -3593,6 +3657,11 @@ def check_verify_duplicate(repo, tool, case):
         data = literal_delta_pack(repo, [other, head.encode()], [0, 1], {1: 0}, {1})
         repo.write('second.pack', data)
         (repo.root / 'second.idx').unlink()
+        git('index-pack', 'second.pack')
+    elif mode == 'unrelated':
+        blob = git('hash-object', '-w', '--stdin', data=b'unrelated').strip()
+        (repo.root / 'second.idx').unlink()
+        repo.write('second.pack', git('pack-objects', '--stdout', data=blob + b'\n'))
         git('index-pack', 'second.pack')
     elif mode == 'alternate':
         alternate = repo.root / 'alternate'
@@ -3628,8 +3697,22 @@ def check_verify_duplicate(repo, tool, case):
         'count': raw[:8] + (4).to_bytes(4, 'big') + raw[12:],
         'body': raw[:12] + b'\0' + raw[13:],
     }.get(mode, raw[:-1] + bytes([raw[-1] ^ 1]))
-    local.unlink()
-    local.write_bytes(damaged)
+    victim = local.with_suffix('.idx') if catalog else local
+    original = victim.read_bytes()
+    if catalog:
+        start = 0 if mode.startswith('v1-') else 8
+        assert original.startswith(b'\xfftOc') == bool(start)
+        damaged = {
+            'empty': b'',
+            'version': original[:7] + b'\x03' + original[8:],
+            'signature': b'FAIL' + original[4:],
+            'fanout': original[:start] + b'\xff' * 4 + original[start+4:],
+            'count': original[:start+1020] + b'\xff' * 4 + original[start+1024:],
+            'long': original + b'\0' * 32,
+            'truncated': original[:-1],
+        }.get(mode.removeprefix('v1-'), original[:12])
+    victim.unlink()
+    victim.write_bytes(damaged)
     os.utime(local, (1650000000, 1650000000))
     if mode in ('first', 'last'):
         name = str(local.relative_to(repo.root))
@@ -3637,31 +3720,31 @@ def check_verify_duplicate(repo, tool, case):
         bad = os.fsencode(name) + b': bad\n'
         baseline = bad + baseline if mode == 'first' else baseline + bad
     if mode == 'target':
-        path = repo.root / 'second.pack'
+        path = repo.root / ('second.idx' if catalog else 'second.pack')
         path.unlink()
         path.write_bytes(damaged)
-    def image():
-        return {p: (p.stat().st_ino, p.read_bytes()) for p in repo.root.rglob('*') if p.is_file()}
-    before = image()
+    before = verification_image(repo)
     code, out, err = repo.call(tool, args)
     if mode in ('target', 'body', 'loose', 'fallback-body'):
         assert code == 1 and out.endswith(b'second.pack: bad\n'), (mode, code, out, err[:180])
     else:
         assert (code, out) == (int(mode in ('first', 'last')), baseline), (mode, code, out, err[:180])
-    assert image() == before
-    if mode == 'trailer':
-        assert os.fsencode(local.name) in err, err
+    assert verification_image(repo) == before
+    if mode == ('short' if catalog else 'trailer'):
+        assert os.fsencode(victim.name) in err, err
         closed = disconnected_stderr(repo, tool, args)
         assert (closed.returncode, closed.stdout) == (code, out)
-        assert repo.call(tool, ['fsck', '--full'])[0] == 11
+        if not catalog:
+            assert repo.call(tool, ['fsck', '--full'])[0] == 11
         if tool != repo.git:
             # Reading the external copy is safe; installing it must still check the existing copy.
             for operand, data in [('--stdin', raw), ('second.pack', b'')]:
                 status, stdout, stderr = repo.call(tool, ['index-pack', operand], data)
-                assert (status, stdout) == (128, b'') and b'bad packed object' in stderr, stderr
-                assert image() == before
-    local.unlink()
-    local.write_bytes(raw)
+                reason = b'invalid index range' if catalog else b'bad packed object'
+                assert (status, stdout) == (128, b'') and reason in stderr, stderr
+                assert verification_image(repo) == before
+    victim.unlink()
+    victim.write_bytes(original)
     if mode == 'loose':
         loose.unlink()
     if mode == 'fallback-body':
@@ -3669,7 +3752,7 @@ def check_verify_duplicate(repo, tool, case):
         peer.write_bytes(raw)
     if mode == 'target':
         path.unlink()
-        path.write_bytes(raw)
+        path.write_bytes(original)
     git('fsck', '--full', '--strict')
     candidate(repo, tool, 'verify-pack', 'second.idx')
 
@@ -8953,6 +9036,41 @@ def main():
                   'rollup-limit-config',
                   'rollup-limit-config-bitmap',
                   'rollup-limit-fit',
+                  'verify-links-packed',
+                  'verify-links-alternate',
+                  'verify-links-loose',
+                  'verify-links-type',
+                  'verify-links-frame',
+                  'verify-links-frame-missing',
+                  'verify-links-missing',
+                  'verify-catalog-short',
+                  'verify-catalog-empty',
+                  'verify-catalog-truncated',
+                  'verify-catalog-long',
+                  'verify-catalog-version',
+                  'verify-catalog-signature',
+                  'verify-catalog-count',
+                  'verify-catalog-fanout',
+                  'verify-catalog-v1-fanout',
+                  'verify-catalog-v1-truncated',
+                  'verify-catalog-v1-long',
+                  'verify-catalog-v1-count',
+                  'verify-catalog-index-quiet',
+                  'verify-catalog-index-details',
+                  'verify-catalog-index-summary',
+                  'verify-catalog-index-strict',
+                  'verify-catalog-index-fsck',
+                  'verify-catalog-index-connected',
+                  'verify-catalog-unrelated',
+                  'verify-catalog-midx',
+                  'verify-catalog-alternate',
+                  'verify-catalog-first',
+                  'verify-catalog-last',
+                  'verify-catalog-fallback',
+                  'verify-catalog-fallback-body',
+                  'verify-catalog-target',
+                  'verify-catalog-loose',
+                  'verify-catalog-delta',
                   'verify-duplicate-index-connected',
                   'verify-duplicate-index-quiet',
                   'verify-duplicate-index-details',
@@ -9368,7 +9486,9 @@ def main():
                 check_rollup_bases(repo, args.fori.resolve(), case.removeprefix('rollup-'))
             elif case.startswith('rollup-limit-'):
                 check_rollup_limit(repo, args.fori.resolve(), case)
-            elif case.startswith('verify-duplicate-'):
+            elif case.startswith('verify-links-'):
+                check_verify_links(repo, args.fori.resolve(), case)
+            elif case.startswith(('verify-duplicate-', 'verify-catalog-')):
                 check_verify_duplicate(repo, args.fori.resolve(), case)
             elif case.startswith('inspect-stderr-'):
                 check_inspection_stderr(repo, args.fori.resolve(), case)

@@ -154,8 +154,16 @@ fn catalog_keeps_store_order_and_observes_missing_pack_directories() -> Test {
         assert!(after.has_temporary);
         assert!(!after.changed());
         assert!(after.indexes.iter().all(|s| s.index.get().is_none()));
+        // Inspection rejects these four malformed indexes without populating any shared slot.
+        let inspection = store.inspection_indexes()?;
+        assert_eq!(paths(&inspection), expected);
+        assert_eq!(inspection.iter().count(), 0);
+        assert!(inspection.indexes.iter().all(|slot| matches!(slot.index.get(), Some(None))));
+        assert!(Arc::ptr_eq(&after, &store.catalog(false)?));
+        assert!(after.indexes.iter().all(|s| s.index.get().is_none()));
         // Metadata discovery must not make the malformed index usable.
         assert!(store.indexes(false).is_err());
+        assert!(store.indexes(true).is_err());
         fs::remove_dir_all(root)?;
         Ok(())
     }
