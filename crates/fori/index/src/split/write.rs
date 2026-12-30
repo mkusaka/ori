@@ -1,3 +1,4 @@
+use super::policy;
 use crate::{Entry, Index, bitmap, bitmap::mark, decode::bad, encode};
 use fori_core::{Error, HashKind, Result};
 
@@ -81,22 +82,23 @@ impl<H: HashKind> Index<H> {
     }
 
     fn encode_split(&self, base: Option<&Self>, removed: &[u64], percent: u8) -> Result<SplitWrite<H>> {
-        if percent > 100 || self.shared_id()?.is_some() || self.extension(b"sdir").is_some() {
+        if percent > 100 || !policy::plain(self.shared_id()?.is_some(), || self.extension(b"sdir").is_some(), || false)
+        {
             return Err(Error::invalid("invalid split index input"));
         }
         let mut changes = Changes::default();
         let mut fresh = None;
-        let id = if let Some(base) = base
-            && percent != 0
-        {
-            if base.shared_id()?.is_some() || base.extension(b"sdir").is_some() || base.checksum.is_null() {
+        let id = policy::select(base, self.len(), percent, |base| {
+            if !policy::plain(
+                base.shared_id()?.is_some(),
+                || base.extension(b"sdir").is_some(),
+                || base.checksum.is_null(),
+            ) {
                 return Err(Error::corrupt("invalid shared index"));
             }
             changes = Changes::compare(base, self, removed)?;
-            (u64::from(changes.added) * 100 <= self.len() as u64 * u64::from(percent)).then_some(base.checksum)
-        } else {
-            None
-        };
+            Ok((base.checksum, changes.added))
+        })?;
         let id = match id {
             Some(id) => id,
             None => {
