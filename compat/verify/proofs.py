@@ -109,6 +109,7 @@ MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
 INDEX_EXPAND = "crates/fori/index/src/bitmap/expand.rs"
+INDEX_EWAH_READ = "crates/fori/index/src/bitmap/decode.rs"
 INDEX_EWAH = "crates/fori/index/src/bitmap/encode.rs"
 INDEX_STREAM = "crates/fori/index/src/bitmap/stream.rs"
 INDEX_FRAME = "crates/fori/index/src/bitmap/frame.rs"
@@ -1317,6 +1318,19 @@ PROOFS = [
         ("write", INDEX_EWAH, "&[a, b, c, d, 0, 0, 0, 0]", "&[d, c, b, a, 0, 0, 0, 0]", "assertion failed"),
         ("write", INDEX_EWAH, "let length = field(count);", "let length = field(last);", "assertion failed"),
         ("write", INDEX_EWAH, "let trailer = field(last);", "let trailer = field(count);", "assertion failed"),
+        # F61: the combined reader must return the exact vector and advance one frame.
+        ("bitmap", INDEX_EWAH_READ, "frame::read(data, limit)?", "frame::read(data, usize::MAX)?", "postcondition not satisfied"),
+        ("bitmap", INDEX_EWAH_READ, "frame::read(data, limit)?", "frame::read(data, 0)?", "postcondition not satisfied"),
+        ("bitmap", INDEX_EWAH_READ, "trailer(last) as usize", "0usize", "assertion failed"),
+        ("bitmap", INDEX_EWAH_READ, "trailer(last) as usize", "trailer([last[3], last[2], last[1], last[0]]) as usize", "assertion failed"),
+        ("bitmap", INDEX_EWAH_READ, "encoded, words, bits, position, read", "encoded, words, limit, position, read", "postcondition not satisfied"),
+        ("bitmap", INDEX_EWAH_READ, "encoded, words, bits, position, read", "encoded, words, bits, words, read", "postcondition not satisfied"),
+        ("bitmap", INDEX_EWAH_READ, "encoded, words, bits, position, read", "*data, words, bits, position, read", "precondition not satisfied"),
+        ("bitmap", INDEX_EWAH_READ, "    Some(out)", "    Some(Vec::new())", "postcondition not satisfied"),
+        ("bitmap", INDEX_EWAH_READ, "    Some(out)", "    if out.is_empty() { return None; } Some(out)", "postcondition not satisfied"),
+        ("bitmap", INDEX_EWAH_READ, "    Some(out)", "    *data = &[]; Some(out)", "postcondition not satisfied"),
+        ("bitmap", INDEX_EWAH_READ, "    Some(out)", "    let mut v = out; v.push(0); Some(v)", "postcondition not satisfied"),
+        ("bitmap", INDEX_EWAH_READ, "    Some(out)", "    let mut v = out; if v.len() > 1 { v[1] = v[0]; } Some(v)", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

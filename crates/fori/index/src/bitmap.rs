@@ -2,6 +2,7 @@
 use super::decode::{bad, take, word};
 use fori_core::{Error, Result};
 
+mod decode;
 mod dirty;
 mod encode;
 pub(super) mod evidence;
@@ -17,11 +18,8 @@ fn long(data: &mut &[u8]) -> Result<u64> {
 }
 
 pub(super) fn bitmap(data: &mut &[u8], limit: usize) -> Result<Vec<u64>> {
-    let frame::Frame { bits, words, encoded, last } = frame::read(data, limit).ok_or_else(bad)?;
-    expand::expand(encoded, words, bits, u32::from_be_bytes(last) as usize, |bytes| {
-        Some(u64::from_be_bytes(bytes.try_into().ok()?))
-    })
-    .ok_or_else(bad)
+    decode::bitmap(data, limit, u32::from_be_bytes, |bytes| Some(u64::from_be_bytes(bytes.try_into().ok()?)))
+        .ok_or_else(bad)
 }
 
 pub(super) fn mark(words: &mut Vec<u64>, pos: usize) -> Result<()> {
@@ -217,6 +215,31 @@ mod tests {
             assert_eq!(bitmap(&mut data, bits as usize)?, words[..kept]);
             assert_eq!(data, b"next");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bitmap_reader_preserves_explicit_clean_words_and_stops_at_the_trailer() -> Result<()> {
+        // Literal zero and all-ones words need not be encoded as fills.
+        let mut bytes = 320u32.to_be_bytes().to_vec();
+        bytes.extend_from_slice(&5u32.to_be_bytes());
+        for word in [(3u64 << 33) | 3, 0, u64::MAX, 0x0123_4567_89ab_cdef, 2] {
+            bytes.extend_from_slice(&word.to_be_bytes());
+        }
+        bytes.extend_from_slice(&4u32.to_be_bytes());
+        let end = bytes.len();
+        write(&mut bytes, &[7])?;
+        let mut data = bytes.as_slice();
+        assert_eq!(bitmap(&mut data, 320)?, [u64::MAX, 0, u64::MAX, 0x0123_4567_89ab_cdef, 0]);
+        assert_eq!(data, &bytes[end..]);
+        assert!(bitmap(&mut data, 2).is_err());
+        assert_eq!(data, &bytes[end + 8..]);
+
+        bytes[end - 1] = 3; // A literal cannot be the final marker.
+        let mut data = bytes.as_slice();
+        assert!(bitmap(&mut data, 320).is_err());
+        assert_eq!(bitmap(&mut data, 3)?, [7]);
+        assert!(data.is_empty());
         Ok(())
     }
 

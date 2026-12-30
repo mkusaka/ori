@@ -1563,6 +1563,29 @@ expanding each group reconstructs the corresponding trimmed prefix, and the
 last position and padding match. This is not a proof of the native conversion
 implementations, allocation, enclosing extension lengths or file publication.
 
+### F61 — exact bitmap recovery and round trip (F60 runner)
+
+`compat/verify/fori_ewah.rs` also imports `index/src/bitmap/decode.rs`.
+The production reader `decode::bitmap` calls F32's frame reader and F33's
+expansion loop. Given exact big-endian conversions, it succeeds exactly
+when the frame and F34's `fits` checks pass. The contract specifies the
+remaining bytes even on error. An excessive bit count stops after the two
+header fields; a malformed group in a complete frame consumes that frame,
+not a following bitmap.
+
+For every accepted frame, the returned vector equals `unpack` of its body,
+including explicit clean words. The proof works backwards through F33's
+consumed groups: the output so far followed by expansion of the unread
+bytes equals expansion of the original body. This also covers noncanonical
+encodings that the writer would not produce.
+
+`round_trip` calls both production functions with arbitrary conversions
+satisfying the numerical contracts. Writing and reading succeeds exactly
+when the trimmed bit count fits both the wire field and the supplied limit.
+The result is the unique F59 trimmed prefix of the input, and any bytes
+appended after the frame remain unread. Allocation must succeed. This does
+not verify the native conversions or the enclosing split and monitor parsers.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
