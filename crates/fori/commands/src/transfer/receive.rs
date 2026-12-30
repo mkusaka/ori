@@ -607,7 +607,15 @@ fn receive<H: HashKind>(
             && (plumbing.is_some() || matches!(session, Download::Wire(_)))
             && (verbose || present.contains(&true) && (plumbing.is_some() || present.contains(&false)))
         {
-            common = Some(negotiate::complete(options.ctx, store, refs, listing, &wants, &mut present, verbose)?);
+            common = Some(negotiate::complete(
+                options.ctx,
+                store,
+                refs,
+                listing,
+                (&wants, &mut present),
+                verbose,
+                options.algorithm,
+            )?);
         }
         if options.borrowed && !check_objects {
             // No incoming pack can vouch for a tip satisfied entirely by the cache.
@@ -727,19 +735,20 @@ fn receive<H: HashKind>(
     // Defer peeling and alternate enumeration until there is something to transfer.
     let mut offers =
         if negotiate { negotiate::offers(options.ctx, store, refs, restricted.as_deref(), seeds)? } else { Vec::new() };
-    if negotiate
+    let mut known = if negotiate
         && depth.is_none()
         && let Some(listing) = listing
     {
-        let known = match common {
+        match common {
             Some(ids) => ids,
             None if restricted.is_some() => {
-                negotiate::complete(options.ctx, store, refs, listing, &[], &mut [], false)?
+                negotiate::complete(options.ctx, store, refs, listing, (&[], &mut []), false, options.algorithm)?
             }
-            None => negotiate::common_tips(options.ctx, store, listing, &offers)?,
-        };
-        negotiate::prepend_common(store, known, &mut offers, options.algorithm, boundary.current())?;
-    }
+            None => negotiate::common_tips(options.ctx, store, listing, &offers, options.algorithm)?,
+        }
+    } else {
+        negotiate::Known::default()
+    };
     let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
     // Filters constrain the pack, not the history walk. Raw hydration
     // requests have no walk and clones use their own reference window.
@@ -750,6 +759,15 @@ fn receive<H: HashKind>(
             || depth.is_some()
             || !boundary.original.is_empty()
             || accept_boundary && session.supports_depth());
+    if unfiltered || !rounds {
+        negotiate::prepend_common(
+            store,
+            std::mem::take(&mut known).tips,
+            &mut offers,
+            options.algorithm,
+            boundary.current(),
+        )?;
+    }
     // Advertise grafts in object order without disturbing the original file
     // order used for the publication check. Never echo a server addition.
     let shallow: Vec<_> = boundary.current().iter().copied().collect();
@@ -807,7 +825,7 @@ fn receive<H: HashKind>(
             session,
             store,
             options.algorithm,
-            negotiate::Request { wants: &wants, shallow: &shallow, depth: depth.as_ref(), filter },
+            negotiate::Request { wants: &wants, known, shallow: &shallow, depth: depth.as_ref(), filter },
             &offers,
             include,
             change,

@@ -61,12 +61,15 @@ struct State {
     remaining: u32,
     sent: bool,
     common: bool,
+    advertised: bool,
+    ancestors_marked: bool,
+    parsed: bool,
 }
 
 impl State {
-    fn parent(self, algorithm: Algorithm) -> Self {
+    fn parent(self, consecutive: bool) -> Self {
         // Git negotiator/skipping.c increases the interval by half plus one.
-        let (interval, remaining) = if algorithm != Algorithm::Skipping {
+        let (interval, remaining) = if consecutive {
             (0, 0)
         } else if self.remaining != 0 {
             (self.interval, self.remaining - 1)
@@ -79,73 +82,88 @@ impl State {
 }
 
 #[derive(Default)]
-struct Queue {
+struct Queue<H: HashKind> {
+    parsed: HashSet<Id<H>>,
     order: BinaryHeap<(u64, Reverse<usize>, Position)>,
     seen: HashMap<Position, State>,
+    pending: usize,
+    consecutive: bool,
+    marking: Vec<Position>,
     parents: Vec<Position>,
 }
 
-impl Queue {
-    fn enqueue<H: HashKind>(&mut self, history: &mut History<'_, H>, pos: Position, state: State) -> Result<bool> {
+impl<H: HashKind> Queue<H> {
+    fn enqueue(&mut self, history: &mut History<'_, H>, pos: Position, mut state: State, tip: bool) -> Result<bool> {
         // Ties follow insertion order, not discovery by a separate history walk.
         let order = self.seen.len();
         match self.seen.entry(pos) {
             Entry::Vacant(slot) => {
-                let time = history.get(pos)?.time;
+                // skipping.c queues newly discovered parents before parsing
+                // their dates. Still check readability before offering them.
+                let parsed = history.get(pos)?;
+                state.parsed = tip || self.consecutive || self.parsed.contains(&parsed.id);
+                let time = if state.parsed { parsed.time } else { 0 };
+                self.pending += usize::from(!state.common);
                 self.order.push((time, Reverse(order), pos));
                 slot.insert(state);
             }
             Entry::Occupied(mut slot) => {
-                if slot.get().sent || slot.get().common {
+                if slot.get().sent {
                     return Ok(false);
                 }
                 if state.interval > slot.get().interval {
-                    slot.insert(state);
+                    slot.get_mut().interval = state.interval;
+                    slot.get_mut().remaining = state.remaining;
                 }
             }
         }
         Ok(true)
     }
-    fn next<H: HashKind>(
-        &mut self,
-        history: &mut History<'_, H>,
-        algorithm: Algorithm,
-        known: Option<&Session<H>>,
-    ) -> Result<Option<Id<H>>> {
-        while let Some((_, _, pos)) = self.order.pop() {
-            let state = self.seen.get_mut(&pos).ok_or_else(|| Error::invalid("unknown negotiation position"))?;
-            if state.common {
-                continue;
+    fn parent(&mut self, history: &mut History<'_, H>, pos: Position, state: State) -> Result<bool> {
+        match self.enqueue(history, pos, state, false) {
+            // A missing hint is neither a have nor evidence of connectivity.
+            Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
+                eprintln!("error: Could not read {}", history.id(pos)?);
+                Ok(false)
             }
+            result => result,
+        }
+    }
+
+    fn next(&mut self, history: &mut History<'_, H>, known: Option<&Session<H>>) -> Result<Option<Id<H>>> {
+        // Common entries advance the frontier only while offers remain.
+        while self.pending != 0 {
+            let Some((_, _, pos)) = self.order.pop() else { break };
+            let state = self.seen.get_mut(&pos).ok_or_else(|| Error::invalid("unknown negotiation position"))?;
             state.sent = true;
-            let send = state.remaining == 0;
-            let next = state.parent(algorithm);
+            state.parsed = true;
+            let state = *state;
+            self.pending -= usize::from(!state.common);
+            let next = state.parent(self.consecutive);
             let commit = history.get(pos)?;
             let id = commit.id;
-            if known.is_some_and(|session| session.advertised(&id)) {
-                self.acknowledge(history, id)?;
-                return Ok(Some(id));
-            }
+            let stop = state.common || state.advertised || known.is_some_and(|session| session.advertised(&id));
             self.parents.extend(commit.parents.iter().rev());
             let mut queued = false;
             while let Some(parent) = self.parents.pop() {
-                match self.enqueue(history, parent, next) {
-                    Ok(added) => queued |= added,
-                    // A missing hint can be supplied by this very transfer.
-                    // It is neither a have nor evidence of connectivity.
-                    Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
-                        eprintln!("error: Could not read {}", history.id(parent)?);
-                    }
-                    Err(e) => return Err(e),
+                if !stop {
+                    queued |= self.parent(history, parent, next)?;
+                } else if self.consecutive {
+                    // default.c:get_rev keeps an already queued parent
+                    // eligible, marking only its ancestors in that case.
+                    self.mark(history, parent, self.seen.contains_key(&parent))?;
+                } else if self.parent(history, parent, State::default())? {
+                    self.mark(history, parent, false)?;
+                    queued = true;
                 }
             }
-            if send || !queued {
+            if !state.common && (state.remaining == 0 || !queued) {
                 return Ok(Some(id));
             }
         }
         Ok(None)
     }
-    fn include<H: HashKind>(&mut self, history: &mut History<'_, H>, extra: &Offers<H>) -> Result<()> {
+    fn include(&mut self, history: &mut History<'_, H>, extra: &Offers<H>) -> Result<()> {
         // An unseen include must not suppress an independently restricted parent.
         for id in extra.iter() {
             let pos = history.position(id)?;
@@ -158,17 +176,33 @@ impl Queue {
         Ok(())
     }
 
-    fn acknowledge<H: HashKind>(&mut self, history: &mut History<'_, H>, id: Id<H>) -> Result<()> {
-        self.parents.push(history.position(id)?);
-        while let Some(pos) = self.parents.pop() {
-            let Some(state) = self.seen.get_mut(&pos) else { continue };
+    fn acknowledge(&mut self, history: &mut History<'_, H>, id: Id<H>) -> Result<()> {
+        let pos = history.position(id)?;
+        self.mark(history, pos, false)
+    }
+
+    fn mark(&mut self, history: &mut History<'_, H>, root: Position, ancestors_only: bool) -> Result<()> {
+        self.marking.push(root);
+        while let Some(pos) = self.marking.pop() {
+            let Some(state) = self.seen.get_mut(&pos) else {
+                // default.c queues the first unseen generation. Skipping
+                // follows only seen edges until the common entry is popped.
+                if self.consecutive {
+                    self.parent(history, pos, State { common: true, ..State::default() })?;
+                }
+                continue;
+            };
             if state.common {
                 continue;
             }
-            state.common = true;
-            // enqueue already parsed every seen commit. Like skipping.c:mark_common,
-            // follow those edges even through a tagged parent still in the queue.
-            self.parents.extend_from_slice(history.get(pos)?.parents);
+            if !ancestors_only || pos != root {
+                state.common = true;
+                self.pending -= usize::from(!state.sent);
+            }
+            if state.parsed && !state.ancestors_marked {
+                state.ancestors_marked = true;
+                self.marking.extend_from_slice(history.get(pos)?.parents);
+            }
         }
         Ok(())
     }
@@ -453,12 +487,12 @@ fn probe_with<H: HashKind>(
     }
     let store = ctx.objects::<H>()?;
     let mut history = History::new(&store, overrides);
-    let mut queue = Queue::default();
+    let mut queue = Queue { consecutive: algorithm == Algorithm::Consecutive, ..Queue::default() };
     let mut coverage = Coverage::default();
     let restricted = resolve(ctx, &store, tips.iter().copied(), false)?;
     for &id in outgoing.iter().chain(&restricted) {
         let pos = history.position(id)?;
-        queue.enqueue(&mut history, pos, State::default())?;
+        queue.enqueue(&mut history, pos, State::default(), true)?;
         coverage.tips.push(pos);
     }
     let extra = Offers::includes(resolve(ctx, &store, include.iter().copied(), true)?)?;
@@ -492,7 +526,7 @@ fn probe_with<H: HashKind>(
         // Includes are unconditional offers, not roots for a walk through their parents.
         haves.extend(extra.iter());
         for _ in 0..batch {
-            let Some(id) = queue.next(&mut history, algorithm, None)? else { break };
+            let Some(id) = queue.next(&mut history, None)? else { break };
             if store.stored(&id)? {
                 haves.push(id);
             }
@@ -557,6 +591,28 @@ fn tips<H: HashKind>(
     Ok(tips)
 }
 
+#[derive(Default)]
+pub(super) struct Known<H: HashKind> {
+    pub tips: Vec<Id<H>>,
+    // Skipping prioritizes parents whose dates were parsed while marking COMPLETE.
+    parsed: HashSet<Id<H>>,
+}
+
+impl<H: HashKind> Known<H> {
+    fn select(mut remote: Vec<Id<H>>, mut complete: HashSet<Id<H>>, skipping: bool) -> Self {
+        // Even an incomplete advertised commit was parsed for the cutoff.
+        // Keep its date for skipping, but never make it a common seed.
+        remote.retain(|id| {
+            let known = complete.contains(id);
+            if skipping && !known {
+                complete.insert(*id);
+            }
+            known
+        });
+        Self { tips: remote, parsed: if skipping { complete } else { HashSet::new() } }
+    }
+}
+
 // Git fetch-pack.c:mark_complete_and_common_ref. Only local refs and their
 // recent ancestry mark commits complete. Presence alone is not a wire stop.
 pub(super) fn complete<H: HashKind>(
@@ -564,14 +620,14 @@ pub(super) fn complete<H: HashKind>(
     store: &ObjectStore<H>,
     refs: &dyn fori_refs::RefStore<H>,
     listing: &super::map::Listing<H>,
-    wants: &[Id<H>],
-    present: &mut [bool],
+    (wants, present): (&[Id<H>], &mut [bool]),
     verbose: bool,
-) -> Result<Vec<Id<H>>> {
+    algorithm: Algorithm,
+) -> Result<Known<H>> {
     use fori_core::{ObjectKind, Reason};
-    let mut remote = advertised_commits(store, listing)?;
+    let remote = advertised_commits(store, listing)?;
     if remote.is_empty() && wants.is_empty() {
-        return Ok(remote);
+        return Ok(Known::default());
     }
     let mut complete = HashSet::new();
     let mut roots = Vec::new();
@@ -595,14 +651,17 @@ pub(super) fn complete<H: HashKind>(
             roots.push(target);
         }
     }
-    if !roots.is_empty() && (verbose || wants.iter().chain(&remote).any(|id| !complete.contains(id))) {
+    let skipping = algorithm == Algorithm::Skipping;
+    if !roots.is_empty()
+        && !remote.is_empty()
+        && (skipping || verbose || wants.iter().chain(&remote).any(|id| !complete.contains(id)))
+    {
         mark_recent(ctx, store, &roots, &remote, &mut complete, verbose)?;
     }
     for (id, found) in wants.iter().zip(present) {
         *found &= complete.contains(id);
     }
-    remote.retain(|id| complete.contains(id));
-    Ok(remote)
+    Ok(Known::select(remote, complete, skipping))
 }
 
 fn advertised_commits<H: HashKind>(store: &ObjectStore<H>, listing: &super::map::Listing<H>) -> Result<Vec<Id<H>>> {
@@ -684,19 +743,21 @@ pub(super) fn common_tips<H: HashKind>(
     store: &ObjectStore<H>,
     listing: &super::map::Listing<H>,
     roots: &[Id<H>],
-) -> Result<Vec<Id<H>>> {
+    algorithm: Algorithm,
+) -> Result<Known<H>> {
     if roots.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Known::default());
     }
-    let mut remote = advertised_commits(store, listing)?;
-    if !remote.is_empty() {
-        let mut complete = roots.iter().copied().collect::<HashSet<_>>();
-        if remote.iter().any(|id| !complete.contains(id)) {
-            mark_recent(ctx, store, roots, &remote, &mut complete, false)?;
-            remote.retain(|id| complete.contains(id));
-        }
+    let remote = advertised_commits(store, listing)?;
+    if remote.is_empty() {
+        return Ok(Known::default());
     }
-    Ok(remote)
+    let skipping = algorithm == Algorithm::Skipping;
+    let mut complete = roots.iter().copied().collect::<HashSet<_>>();
+    if skipping || remote.iter().any(|id| !complete.contains(id)) {
+        mark_recent(ctx, store, roots, &remote, &mut complete, false)?;
+    }
+    Ok(Known::select(remote, complete, skipping))
 }
 
 // default.c:known_common marks parents before add_tip, even if a parent
@@ -807,15 +868,26 @@ fn walk_cut<H: HashKind>(shallow: &[Id<H>]) -> fori_history::Overrides<H> {
 fn from_tips<'a, H: HashKind>(
     store: &'a ObjectStore<H>,
     tips: &[Id<H>],
+    known: Known<H>,
     overrides: fori_history::Overrides<H>,
     algorithm: Algorithm,
     include: &Offers<H>,
-) -> Result<(History<'a, H>, Queue)> {
+) -> Result<(History<'a, H>, Queue<H>)> {
     let mut history = History::new(store, overrides);
-    let mut queue = Queue::default();
+    let mut queue =
+        Queue { parsed: known.parsed, consecutive: algorithm == Algorithm::Consecutive, ..Queue::default() };
+    for id in known.tips {
+        let pos = history.position(id)?;
+        if !queue.seen.contains_key(&pos) {
+            queue.enqueue(&mut history, pos, State { advertised: true, ..State::default() }, true)?;
+            if queue.consecutive {
+                queue.mark(&mut history, pos, true)?;
+            }
+        }
+    }
     for &tip in tips {
         let pos = history.position(tip)?;
-        queue.enqueue(&mut history, pos, State::default())?;
+        queue.enqueue(&mut history, pos, State::default(), true)?;
     }
     if algorithm == Algorithm::Consecutive {
         queue.include(&mut history, include)?;
@@ -836,10 +908,10 @@ pub(super) fn initial_window<H: HashKind>(
     shallow: &[Id<H>],
     include: &Offers<H>,
 ) -> Result<()> {
-    let (mut history, mut queue) = from_tips(store, tips, walk_cut(shallow), algorithm, include)?;
+    let (mut history, mut queue) = from_tips(store, tips, Known::default(), walk_cut(shallow), algorithm, include)?;
     tips.clear();
     while tips.len() < INITIAL_FLUSH.saturating_sub(include.ids.len()) {
-        let Some(id) = queue.next(&mut history, algorithm, known)? else { break };
+        let Some(id) = queue.next(&mut history, known)? else { break };
         if !include.contains(&id) && store.stored(&id)? {
             tips.push(id);
         }
@@ -851,7 +923,7 @@ fn stateful<H: HashKind>(
     mut session: Session<H>,
     store: &ObjectStore<H>,
     algorithm: Algorithm,
-    Request { wants, shallow, depth, filter }: Request<'_, H>,
+    Request { wants, shallow, depth, filter, known }: Request<'_, H>,
     tips: &[Id<H>],
     include: &Offers<H>,
     mut change: impl FnMut(Id<H>, bool) -> std::io::Result<()>,
@@ -870,7 +942,7 @@ fn stateful<H: HashKind>(
             })
             .map_err(transport_error)?;
     }
-    let (mut history, mut queue) = from_tips(store, tips, cut, algorithm, include)?;
+    let (mut history, mut queue) = from_tips(store, tips, known, cut, algorithm, include)?;
     let negotiation = fori_core::trace::region("fetch-pack", "negotiation_v0_v1");
     let mut haves: Vec<_> = include.iter().collect();
     let mut reply = Vec::new();
@@ -886,7 +958,7 @@ fn stateful<H: HashKind>(
         let limit = if rounds < 2 { first } else { PIPE_SAFE };
         let before = haves.len();
         while haves.len() < limit {
-            let Some(id) = queue.next(&mut history, algorithm, depth.is_none().then_some(&session))? else { break };
+            let Some(id) = queue.next(&mut history, None)? else { break };
             if !include.contains(&id) && store.stored(&id)? {
                 haves.push(id);
             }
@@ -938,6 +1010,7 @@ fn stateful<H: HashKind>(
 // Repeat the client's original request, not the server's proposed roots.
 pub(super) struct Request<'a, H: HashKind> {
     pub wants: &'a [Id<H>],
+    pub known: Known<H>,
     pub shallow: &'a [Id<H>],
     pub depth: Option<&'a Depth>,
     pub filter: Option<BlobFilter>,
@@ -956,7 +1029,7 @@ pub(super) fn start_with<H: HashKind>(
     if session.stateful_rounds() && include.fits_legacy_batch() {
         return stateful(session, store, algorithm, request, tips, include, change);
     }
-    let Request { wants, shallow, depth, filter } = request;
+    let Request { wants, shallow, depth, filter, known } = request;
     let finish = |session: Session<H>, haves: &[Id<H>], change| {
         session.fetch_with(wants, haves, shallow, depth.cloned(), filter, change).map_err(transport_error)
     };
@@ -967,7 +1040,7 @@ pub(super) fn start_with<H: HashKind>(
         let offers: Vec<_> = include.iter().chain(tips.iter().filter(|id| !include.contains(id)).copied()).collect();
         return finish(session, &offers, change);
     }
-    let (mut history, mut queue) = from_tips(store, tips, walk_cut(shallow), algorithm, include)?;
+    let (mut history, mut queue) = from_tips(store, tips, known, walk_cut(shallow), algorithm, include)?;
     let mut haves = Vec::new();
     let mut reply = Vec::new();
     let mut common = Offers::default();
@@ -985,7 +1058,7 @@ pub(super) fn start_with<H: HashKind>(
         haves.extend(include.iter());
         let before = haves.len();
         for _ in 0..batch {
-            let Some(id) = queue.next(&mut history, algorithm, depth.is_none().then_some(&session))? else { break };
+            let Some(id) = queue.next(&mut history, None)? else { break };
             // Parents may have been read from a still-private repack.
             if !include.contains(&id) && store.stored(&id)? {
                 haves.push(id);

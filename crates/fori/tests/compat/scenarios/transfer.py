@@ -3240,6 +3240,72 @@ def negotiation_common(r, mode):
     r.setup(*c, '--no-lazy-fetch', 'fsck', '--full', '--strict')
 
 
+def common_frontier(r, mode, version='2'):
+    clone_source(r)
+    tree = r.setup('rev-parse', 'HEAD:').strip().decode()
+    c = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    chain = []
+    for i in range(7):
+        r.env['GIT_COMMITTER_DATE'] = str(1700000000+i)+' +0000'
+        parents = ['-p', chain[-1]] if chain else []
+        chain.append(r.setup('commit-tree', tree, '-m', str(i), *parents).strip().decode())
+    r.setup('update-ref', 'refs/heads/main', chain[6])
+    r.setup(*c, 'fetch', '-q', '--no-tags', '../repo', 'main')
+    r.setup('branch', 'shared', chain[6])
+    r.env['GIT_COMMITTER_DATE'] = '1700000010 +0000'
+    wanted = r.setup('commit-tree', tree, '-m', 'want', '-p', chain[6]).strip().decode()
+    r.setup('update-ref', 'refs/heads/main', wanted)
+    # Only 6 is advertised as common. A queued ancestor can remain an
+    # offer even though the common frontier suppresses its own parents.
+    tips = [6, 0]
+    expected = [6, 0]
+    flags = []
+    if mode == 'bridge':
+        tips = expected = [6, 4, 2, 0]
+    elif mode == 'all':
+        tips = range(7)
+        expected = [6, 4]
+    elif mode == 'gap':
+        tips = expected = [6, 3]
+    elif mode == 'include':
+        flags.append('--negotiation-include='+chain[4])
+        expected = [4, 6, 0]
+    elif mode in ('early', 'late', 'cut', 'skip-early', 'skip-late', 'stored', 'skip-stored'):
+        early = mode.endswith('early')
+        r.env['GIT_COMMITTER_DATE'] = '1700000009 +0000' if early else '1700000001 +0000'
+        local = r.setup(*c, 'commit-tree', tree, '-p', chain[3], '-m', 'local').strip().decode()
+        chain.append(local)
+        r.setup(*c, 'branch', 'local', local)
+        expected = [7, 6, 3, 0] if early else [6, 7, 0]
+        if mode in ('cut', 'stored', 'skip-stored'):
+            (r.base/'client/.git/shallow').write_text(chain[4]+'\n')
+            expected = [6, 7, 3, 2, 1, 0]
+            if mode != 'cut':
+                # Stored and advertised, but outside the recent COMPLETE walk.
+                r.setup('branch', 'older', chain[2])
+                if mode == 'skip-stored':
+                    expected = [6, 7, 0, 2, 1]
+        if mode.startswith('skip-'):
+            r.setup(*c, 'config', 'fetch.negotiationAlgorithm', 'skipping')
+            if early:
+                # Parsed dates win over newly discovered parents. A popped
+                # parent cannot suppress a later offer via a second path.
+                expected = [7, 6, 0, 2, 1]
+    for i in tips:
+        r.setup(*c, 'branch', 't'+str(i), chain[i])
+    trace = yield from fetch_packets(r, *c, '-c', 'protocol.version='+version, 'fetch', '-q', '--no-tags',
+                                     '--no-auto-maintenance', *flags, '../repo', '+refs/heads/*:refs/remotes/up/*')
+    sent = [line.split(b'fetch> ')[1] for line in trace.splitlines() if b'fetch> ' in line]
+    if version == '2':
+        sent = sent[:sent.index(b'0000', sent.index(b'command=fetch'))]
+    actual = [chain.index(line.split()[1].decode()) for line in sent if line.startswith(b'have ')]
+    assert actual == expected, (mode, actual, expected)
+    assert r.setup(*c, 'rev-parse', 'up/main', 'up/shared').decode().splitlines() == [wanted, chain[6]]
+    assert not list((r.base/'client/.git').rglob('*.lock'))
+    r.setup(*c, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
 def negotiation_aliases(r, version, depth=False):
     clone_source(r)
     r.setup('branch', 'first')
@@ -14375,6 +14441,17 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.family-staged': lambda r: family_multiple(r, True),
          'fetch.family-child': lambda r: family_recursive(r, False),
          'fetch.family-by-id': lambda r: family_recursive(r, True),
+         'fetch.common-frontier-bridge': lambda r: common_frontier(r, 'bridge'),
+         'fetch.common-frontier-all': lambda r: common_frontier(r, 'all'),
+         'fetch.common-frontier-gap': lambda r: common_frontier(r, 'gap', '1'),
+         'fetch.common-frontier-early': lambda r: common_frontier(r, 'early'),
+         'fetch.common-frontier-late': lambda r: common_frontier(r, 'late', '0'),
+         'fetch.common-frontier-cut': lambda r: common_frontier(r, 'cut'),
+         'fetch.common-frontier-stored': lambda r: common_frontier(r, 'stored'),
+         'fetch.common-frontier-skip-stored': lambda r: common_frontier(r, 'skip-stored'),
+         'fetch.common-frontier-include': lambda r: common_frontier(r, 'include'),
+         'fetch.common-frontier-skip-early': lambda r: common_frontier(r, 'skip-early'),
+         'fetch.common-frontier-skip-late': lambda r: common_frontier(r, 'skip-late', '1'),
          'fetch.common-aliases': lambda r: negotiation_aliases(r, '2'),
          'fetch.common-aliases-v0': lambda r: negotiation_aliases(r, '0'),
          'fetch.common-aliases-v1': lambda r: negotiation_aliases(r, '1'),
