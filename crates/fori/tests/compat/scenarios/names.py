@@ -995,6 +995,30 @@ def tag_upstream(r):
         yield step('show-ref', '--verify', '--quiet', 'refs/heads/victim')
 
 
+def literal_collision(r, label):
+    seed(r)
+    r.setup('update-ref', label, 'HEAD')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', 'victim')
+    for name in ('main', 'victim'):
+        r.setup('config', f'branch.{name}.remote', '.')
+        r.setup('config', f'branch.{name}.merge', label)
+    yield step('branch', '-d', 'victim')
+    r.setup('branch', label)
+    for warn in ('true', 'false'):
+        r.setup('config', 'core.warnAmbiguousRefs', warn)
+        yield step('for-each-ref', '--format=%(refname:short)|%(upstream)|%(upstream:track)|%(upstream:trackshort)')
+        yield step('status', '--porcelain=v2', '--branch')
+        yield step('branch', '--forked', 'refs/heads/' + label, '--format=%(refname)')
+        yield step('branch', '--delete-merged=refs/heads/' + label)
+        yield step('branch', '-d', 'victim')
+        yield step('show-ref', '--verify', 'refs/heads/victim')
+        yield step('reflog', 'show', '--format=%H:%gs', 'refs/heads/victim')
+    # Advance the literal itself: the branch is now merged into both targets.
+    r.setup('update-ref', label, 'HEAD')
+    yield step('branch', '-d', 'victim')
+
+
 def nested_upstream(r):
     seed(r)
     r.setup('update-ref', 'area/base', 'HEAD')
@@ -2035,6 +2059,11 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.tag-upstream': tag_upstream,
          'names.short-collisions': short_collisions,
          'names.nested-upstream': nested_upstream,
+         'names.unicode-upstream': lambda r: literal_collision(r, 'résumé'),
+         'names.unicode-directory': lambda r: literal_collision(r, '\u5730\u57df/base'),
+         'names.dotted-directory': lambda r: literal_collision(r, 'area./base'),
+         'names.at-directory': lambda r: literal_collision(r, '@/base'),
+         'names.symbol-upstream': lambda r: literal_collision(r, '\U0001f332'),
          'names.literal-upstream': literal_upstream,
          'names.pack-configured': pack_configured,
          'names.pack-hooks': pack_hooks,

@@ -1394,6 +1394,83 @@ def current_reservations(base, table, algorithm):
         r.git('fsck --full --strict')
 
 
+def literal_upstream_races(base, trace, table, algorithm):
+    branch = 'refs/heads/victim'
+    gate = 'create ' + ('tables.list.lock' if table else branch + '.lock')
+
+    def fixture(case, label):
+        r = Repo(base / case, FORI, trace, table, algorithm=algorithm)
+        r.git('branch victim')
+        r.git(['branch', label])
+        r.git('config branch.victim.remote .')
+        r.git(['config', 'branch.victim.merge', label])
+        r.git('config core.warnAmbiguousRefs false')
+        return r
+
+    def state(r):
+        return (r.git('show-ref --head'), r.git('reflog show --format=%H:%gs ' + branch),
+                (r.dot / 'config').read_bytes())
+
+    # The branch alone justifies deletion at planning time. A new higher-priority
+    # literal must invalidate both ordinary and bulk plans before publication.
+    for kind, label in [('root', 'résumé'), ('nested', '\u5730\u57df/base'), ('dot', 'area./base'),
+                        ('at', '@/base'), ('symbol', '\U0001f332')]:
+        for bulk in (False, True):
+            r = fixture(f'{kind}-{bulk}', label)
+            before = state(r)
+            cmd = ['branch', '--delete-merged=refs/heads/' + label] if bulk else ['branch', '-d', 'victim']
+            status = r.overlap(cmd, gate, ['update-ref', label, 'HEAD~'], pause_candidate=True, success=(False, True))
+            check(status == (128, 0) and not r.errors, (kind, bulk, status, r.errors))
+            check(state(r) == before and r.oid(label) == r.a, (kind, bulk, 'lost peer or victim'))
+            check(not list(r.dot.rglob('*.lock')), (kind, bulk, 'leftover lock'))
+            r.git('fsck --full --strict')
+
+    # The selected name itself can remain unchanged while its raw tip moves.
+    for warn in ('true', 'false'):
+        label = 'café'
+        r = fixture('move-' + warn, label)
+        r.git(['update-ref', label, 'HEAD'])
+        r.git(['config', 'core.warnAmbiguousRefs', warn])
+        before = state(r)
+        status = r.overlap('branch -d victim', gate, ['update-ref', label, 'HEAD~', 'HEAD'],
+                           pause_candidate=True, success=(False, True))
+        check(status == (128, 0) and not r.errors, (warn, status, r.errors))
+        check(state(r) == before and r.oid(label) == r.a, (warn, 'changed upstream accepted'))
+        check(not list(r.dot.rglob('*.lock')), warn)
+        r.git('fsck --full --strict')
+
+    # A spelling excluded from literal lookup cannot fall through to a branch
+    # at HEAD. The ordinary form refuses and bulk selection must skip it.
+    for i, label in enumerate(('con\u200cfig', 'config.é', 'pac\u212aed-refs')):
+        r = fixture(f'reserved-{i}', label)
+        before = state(r)
+        for cmd, code in ((['branch', '-d', 'victim'], 128),
+                          (['branch', '--delete-merged=refs/heads/' + label], 0)):
+            result = r.run(cmd, exe=FORI)
+            check(result.returncode == code and state(r) == before, (label, result))
+        check(not list(r.dot.rglob('*.lock')), label)
+
+    if not table:
+        for kind, label in [('root', 'résumé'), ('parent', '\u5730\u57df/base'), ('leaf', 'area./base')]:
+            r = fixture('redirect-' + kind, label)
+            peer = r.base / 'peer'
+            peer.mkdir()
+            target = peer / 'base'
+            target.write_text(r.b + '\n')
+            path = r.dot / label
+            if kind == 'parent':
+                path = path.parent
+                path.symlink_to(peer)
+            else:
+                path.parent.mkdir(exist_ok=True)
+                path.symlink_to(target)
+            before = state(r)
+            result = r.run('branch -d victim', exe=FORI)
+            check(result.returncode == 128 and b'symlink' in result.stderr, (kind, result))
+            check(state(r) == before and path.is_symlink() and target.read_text() == r.b + '\n', kind)
+            check(not list(r.dot.rglob('*.lock')), kind)
+
+
 def head_branch_races(base, trace, table, algorithm):
     branch = 'refs/heads/HEAD'
     gate = 'create ' + ('tables.list.lock' if table else branch + '.lock')
@@ -1662,6 +1739,7 @@ if __name__ == '__main__':
             for tables in (False, True):
                 deletion_config(root / f'delete-config-{algo}-{tables}', trace, tables, algo)
                 current_reservations(root / f'reserve-{algo}-{tables}', tables, algo)
+                literal_upstream_races(root / f'literal-{algo}-{tables}', trace, tables, algo)
                 head_branch_races(root / f'head-{algo}-{tables}', trace, tables, algo)
                 branch_races(root / f'{algo}-{tables}', trace, tables, algo)
                 overwrite_races(root / f'overwrite-{algo}-{tables}', trace, tables, algo)

@@ -153,16 +153,66 @@ pub(crate) fn local_target<H: HashKind>(config: &Config, store: &dyn RefStore<H>
     Ok(dwim_target(config, store, merge)?.unwrap_or_else(|| merge.to_vec()))
 }
 
-// A configured upstream may be a literal like area/base. Never treat a
-// repository metadata directory or a worktree qualifier as a slot.
+// Apply the writer's ASCII metadata exclusions to a read-only literal, never
+// to the bytes used to look it up. Only the whole ref forbids @ or a trailing dot.
+fn literal_component(first: &[u8]) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    let shape;
+    let key = if first.is_ascii() {
+        first
+    } else {
+        let Ok(text) = std::str::from_utf8(first) else { return false };
+        // Ignore HFS-ignorable characters in reserved spellings. Mark other
+        // non-ASCII characters so a symbol-only name is still a candidate.
+        shape = text
+            .nfkc()
+            .filter_map(|c| {
+                if c.is_ascii() {
+                    Some(c as u8)
+                } else {
+                    (!fori_core::hfs_alias(c.encode_utf8(&mut [0; 4]).as_bytes(), b"")).then_some(b'+')
+                }
+            })
+            .collect::<Vec<_>>();
+        &shape
+    };
+    let stem = key.strip_suffix(b".").unwrap_or(key);
+    stem == b"@"
+        || !stem.eq_ignore_ascii_case(b"main-worktree") && RefName::new(stem).is_ok_and(RefName::is_branch_slot)
+}
+
 pub(crate) fn candidate(bytes: &[u8]) -> Option<RefName<'_>> {
     crate::revision::ref_candidate(bytes).or_else(|| {
-        let first = bytes.get(..bytes.iter().position(|&b| b == b'/')?)?;
-        if first.eq_ignore_ascii_case(b"main-worktree") || !RefName::new(first).ok()?.is_branch_slot() {
-            return None;
-        }
-        RefName::new(bytes).ok()
+        let name = RefName::new(bytes).ok()?;
+        let first = bytes.split(|&b| b == b'/').next()?;
+        literal_component(first).then_some(name)
     })
+}
+
+#[test]
+fn literal_candidates_preserve_spelling_and_exclude_metadata() {
+    for label in
+        ["résumé", "re\u{301}sume\u{301}", "\u{1f332}", "area./base", "@/base", "\u{5730}\u{57df}/base", "A\u{200c}B"]
+    {
+        assert_eq!(candidate(label.as_bytes()).map(RefName::as_bytes), Some(label.as_bytes()));
+    }
+    for label in [
+        "config",
+        "config.é",
+        "con\u{200c}fig",
+        "conf\u{ff49}g",
+        "pac\u{212a}ed-refs",
+        "OBJECTS./base",
+        "@",
+        "area.",
+        "work\u{feff}trees/id/base",
+        "main-\u{200d}worktree/base",
+        "ar\u{200e}ea.LOCK/base",
+        "é/../base",
+    ] {
+        assert!(candidate(label.as_bytes()).is_none(), "{label}");
+    }
+    assert!(candidate(b"\xff/base").is_none());
 }
 
 pub(crate) fn dwim_target<H: HashKind>(
@@ -174,7 +224,14 @@ pub(crate) fn dwim_target<H: HashKind>(
     let mut found = None;
     for &(prefix, suffix) in crate::revision::REF_RULES {
         let key = [prefix, merge, suffix].concat();
-        let Some(name) = candidate(&key) else { continue };
+        let Some(name) = candidate(&key) else {
+            // A lower-priority branch cannot prove a merge if the literal
+            // could not be inspected. Keep the unsupported spelling instead.
+            if prefix.is_empty() && !merge.is_ascii() {
+                return Ok(None);
+            }
+            continue;
+        };
         let resolved = store.resolve(name)?;
         if resolved.id.is_some() {
             if found.replace(resolved.name).is_some() {
