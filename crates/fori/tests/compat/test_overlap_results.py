@@ -126,6 +126,10 @@ def references():
 def stopped():
     return ['linked draft controls sha1 damage 16 replacement 8 obstruction 3',
             'linked draft controls sha256 damage 16 replacement 8 obstruction 3',
+            'occupied aliases sha1 files distinct names',
+            'occupied aliases sha1 reftable distinct names',
+            'occupied aliases sha256 files distinct names',
+            'occupied aliases sha256 reftable distinct names',
             'Stopped branch changes passed in all four formats']
 
 
@@ -184,7 +188,15 @@ class Evidence(unittest.TestCase):
 
     def test_stopped_branch_controls(self):
         rows = stopped()
-        stopped_branches(rows)
+        self.assertIn('sha1 files distinct names', stopped_branches(rows))
+        folded = [line.replace('files distinct names', 'files folding protected') for line in rows]
+        for algorithm in ('sha1', 'sha256'):
+            self.assertIn(f'{algorithm} files folding protected', stopped_branches(folded))
+        for i in range(2, 6):
+            for replacement in ([], [rows[i]] * 2, [rows[i - 1]], [rows[i] + ' extra'],
+                                [rows[i].replace('distinct names', 'folding protected' if i % 2 else 'folding')]):
+                with self.assertRaises(AssertionError):
+                    stopped_branches(rows[:i] + replacement + rows[i + 1:])
         for bad in ([], rows[1:], rows[:-1], [rows[1], *rows[1:]], rows[:2][::-1] + rows[2:],
                     rows + ['cleanup failed'], rows + rows[-1:]):
             with self.assertRaises(AssertionError):

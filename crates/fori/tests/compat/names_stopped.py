@@ -1567,6 +1567,55 @@ def compaction_input(base, trace, target):
     r.git('fsck --full --strict')
 
 
+def deep_stack_display(base, algorithm):
+    import resource
+
+    r = Repo(base, FORI, {}, True, algorithm=algorithm)
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('worktree add --detach -q ../linked HEAD')
+    # Interleave more than one page of names across many small layers.
+    updates = []
+    for layer in range(56):
+        updates.append('start')
+        for i in range(layer, 601, 56):
+            updates.append(f'create refs/heads/p{i:03} {r.a}')
+        updates.append('commit')
+    r.git('update-ref --stdin', ('\n'.join(updates) + '\n').encode())
+    r.git('update-ref refs/heads/p511 HEAD')
+    r.git('update-ref -d refs/heads/p512')
+    r.git('symbolic-ref refs/heads/alias refs/heads/p511')
+    r.git(f'reflog write refs/heads/p511 {r.a} {r.b} receipt')
+    for i in range(12):
+        r.git(f'-C ../linked update-ref refs/worktree/local{i:02} HEAD')
+    r.git('-C ../linked update-ref -d refs/worktree/local00')
+    r.git('update-ref refs/worktree/local00 HEAD')
+    check(len((r.dot / 'reftable/tables.list').read_text().splitlines()) > 40, algorithm)
+    commands = ['for-each-ref --format=%(refname):%(objectname):%(symref)',
+                '-C ../linked for-each-ref --format=%(refname):%(objectname):%(symref)',
+                '-C ../linked for-each-ref --format=%(refname) refs/heads/p51*']
+    expected = [r.run(command) for command in commands]
+    for result in expected:
+        result.check_returncode()
+    main, linked = (result.stdout for result in expected[:2])
+    check(main.count(b'refs/heads/p') >= 600 and b'refs/heads/p512' not in main, algorithm)
+    check(f'refs/heads/alias:{r.b}:refs/heads/p511'.encode() in main, algorithm)
+    check(b'refs/worktree/local00' in main and b'refs/worktree/local00' not in linked, algorithm)
+    check(b'refs/worktree/local11' in linked and b'refs/worktree/local11' not in main, algorithm)
+    limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(40, limit[1]) if limit[1] != resource.RLIM_INFINITY else 40,
+                                                    limit[1]))
+        for command, reference in zip(commands, expected):
+            result = r.run(command, exe=FORI)
+            check((result.returncode, result.stdout, result.stderr) == (0, reference.stdout, reference.stderr),
+                  (algorithm, command, result.returncode, len(result.stdout), result.stderr[:300]))
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, limit)
+    writers.check_locks(r)
+    writers.check_listed_tables(r)
+    r.git('fsck --full --strict')
+
+
 def compaction_generation(base, trace, algorithm, case):
     r = Repo(base, FORI, trace, True, algorithm=algorithm)
     r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
@@ -1968,10 +2017,12 @@ def cleanup_error(base, trace):
     check(b'but expected' in result.stderr and r.oid() == r.b, 'lost original failure or tip')
 
 
-def occupied_aliases(base, trace, table):
-    r = Repo(base, FORI, trace, table)
+def occupied_aliases(base, trace, table, algorithm):
+    r = Repo(base, FORI, trace, table, algorithm=algorithm)
     heads = r.dot / 'refs/heads'
     folding = not table and (heads / 'MAIN').exists()
+    if folding:
+        check((heads / 'MAIN').samefile(heads / 'main'), 'unexpected second loose branch')
     r.git('config core.ignoreCase ' + ('false' if folding else 'true'))
     if not folding:
         # Tables and case-sensitive files may store both spellings, even with ignoreCase set.
@@ -1987,6 +2038,7 @@ def occupied_aliases(base, trace, table):
         r.run('update-ref --stdin', b'delete refs/heads/free\ndelete refs/heads/MAIN\n', exe=FORI).check_returncode()
         check(r.oid() == r.b and not r.git('for-each-ref refs/heads/MAIN refs/heads/free'), 'wrong batch result')
         r.git('fsck --full --strict')
+        print('occupied aliases', algorithm, 'reftable' if table else 'files', 'distinct names', flush=True)
         return
 
     log = r.dot / 'logs/refs/heads/main'
@@ -2036,6 +2088,7 @@ def occupied_aliases(base, trace, table):
     check(r.git('symbolic-ref HEAD') == b'refs/heads/MAIN' and r.oid() == r.b, 'case-only move')
     check(not list(r.dot.rglob('*.lock')), 'stale branch locks')
     r.git('fsck --full --strict')
+    print('occupied aliases', algorithm, 'files folding protected', flush=True)
 
 
 def overwrite_races(base, trace, table, algorithm):
@@ -2591,8 +2644,9 @@ if __name__ == '__main__':
             prune_generation(root / 'prune-generation' / algo, trace, algo)
             prune_hook_peer(root / 'prune-hook' / algo, trace, algo)
         require_dynamic(FORI, trace, root)
-        for tables in (False, True):
-            occupied_aliases(root / f'occupied-{tables}', trace, tables)
+        for algo in ('sha1', 'sha256'):
+            for tables in (False, True):
+                occupied_aliases(root / f'occupied-{tables}' / algo, trace, tables, algo)
         for cmd in ('pack-refs --all', 'update-ref -d refs/heads/topic'):
             for target in ('packed-refs', 'packed-refs.lock', 'packed-refs.new', 'redirect'):
                 packed_peer(root / cmd / target, trace, cmd, target)
@@ -2620,6 +2674,7 @@ if __name__ == '__main__':
         for target in ('member', 'lock'):
             compaction_input(root / 'input' / target, trace, target)
         for algo in ('sha1', 'sha256'):
+            deep_stack_display(root / 'deep-stack' / algo, algo)
             for case in ('selected-first', 'selected-last', 'relocked-list', 'prefix', 'suffix'):
                 compaction_generation(root / 'generation' / algo / case, trace, algo, case)
         for duplicate in (False, True, 'alias'):

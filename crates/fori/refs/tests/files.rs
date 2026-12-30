@@ -311,6 +311,52 @@ fn failed_stack_open_is_empty_only_for_display() -> Test {
 
 #[cfg(unix)]
 #[test]
+fn pinned_display_keeps_indexed_layers_after_compaction() -> Test {
+    use std::{io::Write, process::Stdio};
+    let repo = fixture("sha256", true, "pinned-display")?;
+    let root = repo.0.join(".git");
+    let dir = root.join("reftable");
+    let list = dir.join("tables.list");
+    let id = repo.git(&["rev-parse", "main"]);
+    let tip = std::str::from_utf8(id.trim_ascii())?;
+    let mut child = repo
+        .command(&["-c", "reftable.blockSize=256", "update-ref", "--stdin"])
+        .env("GIT_TEST_REFTABLE_AUTOCOMPACTION", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or("missing transaction input")?;
+    for i in 0..10 {
+        writeln!(input, "start\ncreate refs/heads/seed{i} {tip}\ncommit")?;
+    }
+    writeln!(input, "start")?;
+    for i in 0..130 {
+        writeln!(input, "create refs/heads/topic-{i:03} {tip}")?;
+    }
+    writeln!(input, "commit")?;
+    drop(input);
+    assert!(child.wait()?.success());
+    let stack = fs::read_to_string(&list)?;
+    assert!(stack.lines().count() > 10);
+    let table = fs::read(dir.join(stack.lines().last().ok_or("missing indexed layer")?))?;
+    let footer = table.last_chunk::<44>().ok_or("short footer")?;
+    assert_ne!(footer.first_chunk::<8>(), Some(&[0; 8]));
+    let display = fori_refs::Reftable::<Sha256>::new(&root).for_display()?;
+    let expected = repo.git(&["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"]);
+    assert_eq!(listing(&display, b"refs/heads/", true)?, expected);
+    repo.git(&["update-ref", "-d", "refs/heads/topic-129"]);
+    repo.git(&["pack-refs", "--all"]);
+    assert!(stack.lines().all(|name| !dir.join(name).exists()));
+    assert_eq!(listing(&display, b"refs/heads/", true)?, expected);
+    let last = RefName::new(b"refs/heads/topic-129")?;
+    assert_eq!(display.resolve(last)?.id, Some(Id::parse(tip.as_bytes())?));
+    assert!(fori_refs::Reftable::<Sha256>::new(&root).read(last)?.is_none());
+    repo.git(&["fsck", "--full", "--strict"]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn reftable_readers_and_compaction_reject_redirected_inputs() -> Test {
     use std::os::unix::fs::symlink;
     let repo = fixture("sha1", true, "redirected-stack")?;

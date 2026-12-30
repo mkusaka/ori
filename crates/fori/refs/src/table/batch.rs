@@ -1,10 +1,10 @@
 use super::{
     Reftable,
-    decode::seek::{Cursor, Table},
+    decode::seek::{Cursor, Pins, Table},
 };
 use crate::{Next, Query, RefName, RefPage, RefStore, Scope, name::local};
 use fori_core::{Error, HashKind, Result};
-use std::path::Path;
+use std::{cmp::Reverse, collections::BinaryHeap, path::Path};
 
 struct Member {
     table: Table,
@@ -16,7 +16,8 @@ fn pin<H: HashKind>(dir: &Path, local: Option<bool>, tables: &mut Vec<Member>) -
     super::reload(|| {
         tables.truncate(start);
         let (list, _) = super::read_list(&path)?;
-        for name in super::list_names(&list, false)? {
+        let mut pins = Pins::default();
+        for (index, name) in super::list_names(&list, false)?.enumerate() {
             let file = dir.join(name);
             let (fd, stamp) = match fori_core::open_regular(&file) {
                 Ok(opened) => opened,
@@ -28,7 +29,9 @@ fn pin<H: HashKind>(dir: &Path, local: Option<bool>, tables: &mut Vec<Member>) -
                 }
                 Err(e) => return Err(Error::io("open reftable", file, e)),
             };
-            tables.push(Member { table: Table::open::<H>(file, fd, stamp.len())?, local });
+            // Keep the older, usually larger tables on disk. Bound descriptors per stack.
+            let overflow = (index >= 8).then_some(&mut pins);
+            tables.push(Member { table: Table::open::<H>(file, fd, stamp.len(), overflow)?, local });
         }
         Ok(Some(()))
     })
@@ -87,24 +90,34 @@ impl<H: HashKind> Reftable<H> {
             Query::Prefix { prefix, after } => (prefix, after),
         };
         let start = after.map_or(prefix, |a| a.max(prefix));
-        let mut active = Vec::new();
+        let mut rows = Vec::with_capacity(tables.len());
+        let mut active = BinaryHeap::with_capacity(tables.len());
         for member in tables {
             let mut row = Cursor::<H>::default();
             if row.seek(&member.table, start, false)? {
-                active.push((member, row));
+                active.push((Reverse(std::mem::take(&mut row.key)), rows.len()));
+                rows.push((member, row));
             }
         }
-        // The most recent record wins, even when it is a tombstone.
-        let mut advance = Vec::with_capacity(active.len());
-        while let Some((_, first)) = active.iter().min_by(|a, b| a.1.key.cmp(&b.1.key)) {
-            if !first.key.starts_with(prefix) {
+        // Smallest key first, newest table first on ties. A tombstone wins too.
+        let mut advance = Vec::new();
+        while let Some(first) = active.pop() {
+            let (Reverse(key), _) = &first;
+            let key = key.as_slice();
+            if !key.starts_with(prefix) {
                 break;
             }
-            let key = first.key.as_slice();
+            while active.peek().is_some_and(|next| next.0 == first.0)
+                && let Some(next) = active.pop()
+            {
+                advance.push(next);
+            }
             if (key.starts_with(b"refs/") || prefix.is_empty() && RefName::new(key).is_ok_and(RefName::is_root))
                 && after != Some(key)
-                && let Some((_, row)) =
-                    active.iter().rev().find(|(m, r)| r.key == key && m.local.is_none_or(|here| here == local(key)))
+                && let Some((_, row)) = std::iter::once(&first)
+                    .chain(&advance)
+                    .filter_map(|(_, i)| rows.get(*i))
+                    .find(|(m, _)| m.local.is_none_or(|here| here == local(key)))
                 && let Some(target) = &row.target
             {
                 if RefName::new(key).is_err() {
@@ -115,14 +128,13 @@ impl<H: HashKind> Reftable<H> {
                     return Ok(Next::More);
                 }
             }
-            advance.clear();
-            advance.extend(active.iter().map(|(_, row)| row.key == key));
-            for ((member, row), &consume) in active.iter_mut().zip(&advance) {
-                if consume && !row.advance(&member.table)? {
-                    row.key.clear();
+            for (Reverse(key), index) in std::iter::once(first).chain(advance.drain(..)) {
+                let (member, row) = rows.get_mut(index).ok_or_else(|| Error::corrupt("invalid reftable cursor"))?;
+                row.key = key;
+                if row.advance(&member.table)? {
+                    active.push((Reverse(std::mem::take(&mut row.key)), index));
                 }
             }
-            active.retain(|(_, row)| !row.key.is_empty());
         }
         Ok(Next::Done)
     }

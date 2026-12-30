@@ -1,12 +1,15 @@
 //! A pinned table and a lending cursor. A lookup never inflates the log section.
 pub(super) mod block;
+mod pin;
 use super::{Input, Peel, RefName, Target, bad};
 use fori_core::{Error, HashKind, Result};
-use std::{fs::File, os::unix::fs::FileExt, path::PathBuf};
+pub(in crate::table) use pin::Pins;
+use pin::Source;
+use std::{fs::File, path::PathBuf};
 
 pub(in crate::table) struct Table {
     path: PathBuf,
-    file: File,
+    file: Source,
     header: usize,
     end: u64,
     size: u64,
@@ -18,8 +21,13 @@ impl Table {
     fn read(&self, pos: u64, out: &mut [u8]) -> Result<()> {
         self.file.read_exact_at(out, pos).map_err(|e| Error::io("read reftable block", &self.path, e))
     }
-    pub(in crate::table) fn open<H: HashKind>(path: PathBuf, file: File, len: u64) -> Result<Self> {
-        let mut table = Self { path, file, header: 0, end: len, size: 0, index: 0, min: 0, max: 0 };
+    pub(in crate::table) fn open<H: HashKind>(
+        path: PathBuf,
+        file: File,
+        len: u64,
+        pins: Option<&mut Pins>,
+    ) -> Result<Self> {
+        let mut table = Self { path, file: Source::File(file), header: 0, end: len, size: 0, index: 0, min: 0, max: 0 };
         let mut head = [0; 28];
         table.read(0, &mut head)?;
         let mut data = Input(&head);
@@ -51,6 +59,29 @@ impl Table {
         table.index = u64::from_be_bytes(fields.array()?);
         if table.index >= table.end {
             return Err(bad());
+        }
+        if let Some(pins) = pins
+            && let Source::File(file) = &table.file
+        {
+            let objects = u64::from_be_bytes(fields.array()?) >> 5;
+            let _object_index = fields.array::<8>()?;
+            let logs = u64::from_be_bytes(fields.array()?);
+            // Keep the type byte that terminates the ref scan, not the object and log payloads.
+            let mut limit = table.end;
+            for offset in [objects, logs] {
+                if offset != 0 && offset < limit {
+                    limit = offset + 1;
+                }
+            }
+            let mut kind = [0];
+            table.read(table.header as u64, &mut kind)?;
+            if kind == *b"g" && table.index == 0 {
+                limit = table.header as u64 + 4;
+            }
+            // A missing scratch directory is not a missing table (display tolerates the latter).
+            table.file = pins.copy(file, &table.path, limit).map_err(|e| {
+                if e.is_not_found() { Error::invalid(format!("cannot buffer reftable: {e}")) } else { e }
+            })?;
         }
         Ok(table)
     }

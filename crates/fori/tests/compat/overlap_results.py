@@ -42,9 +42,17 @@ def reference_pairs(lines):
 def stopped_branches(lines):
     expected = [f'linked draft controls {algorithm} damage 16 replacement 8 obstruction 3'
                 for algorithm in ('sha1', 'sha256')]
-    expected.append('Stopped branch changes passed in all four formats')
-    check(lines == expected, 'missing or unexpected stopped branch controls')
-    return 'linked draft controls for both hashes, stopped branches in four formats'
+    check(len(lines) == 7 and lines[:2] == expected, 'missing or unexpected stopped branch controls')
+    aliases = []
+    for i, algorithm in enumerate(('sha1', 'sha256')):
+        files, tables = lines[2 + 2*i:4 + 2*i]
+        prefix = f'occupied aliases {algorithm} '
+        check(files in (prefix + 'files folding protected', prefix + 'files distinct names'),
+              f'missing {algorithm} files alias control')
+        check(tables == prefix + 'reftable distinct names', f'missing {algorithm} reftable alias control')
+        aliases.append(files.removeprefix('occupied aliases '))
+    check(lines[-1] == 'Stopped branch changes passed in all four formats', 'missing stopped branch verdict')
+    return 'linked draft controls for both hashes, stopped branches in four formats; ' + '; '.join(aliases)
 
 
 def trace_controls(lines):
