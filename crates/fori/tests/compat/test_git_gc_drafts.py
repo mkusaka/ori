@@ -73,6 +73,45 @@ class GitDrafts(unittest.TestCase):
                 self.install(name, data)
             gc_faults.check_git_retry(self.repo, self.pack, drafts)
 
+    def test_persistent_expiry_cut_identifies_the_later_pack_body(self):
+        name = self.names[0]
+        draft = self.install(Path(name).name, b'')
+        result = SimpleNamespace(returncode=128, stdout=b'', stderr=(
+            b"error: failed to run reflog\nfatal: sha1 file '"+name.encode()+b"' write error. Out of diskspace\n"))
+        body = next(row for row in self.rows if row[1] == name)
+        for nth in (5, 7, 8, 10, 11, 13, 14, 16):
+            index = 6 if nth < 11 else 7
+            low = 5 if nth in (8, 10, 14, 16) else index
+            path = gc_faults.table((low, index)).replace('#.ref', 'abcdef12.temp.ABC123')
+            target = gc_faults.LOCK if nth in (7, 10, 13, 16) else path
+            rows = [('write', 'other')]*(nth-1)+[('write', target)]
+            site = (*self.trace(rows)[-1], errno.ENOSPC)
+            if nth < 11:
+                next_index = 6 if nth <= 7 else 7
+                rows.append(('write', gc_faults.table((next_index, next_index)).replace('#.ref', '12345678.temp.123abc')))
+
+            def check(trace):
+                return gc_faults.git_drafts(self.repo, 'sha256', self.trace(trace), self.pack, site, expiry_failure=result)
+
+            with self.subTest(nth=nth):
+                saved = check(rows+[body])
+                self.assertEqual(list(saved), [Path(draft.name)])
+                for bad in (rows, rows+[body, body], rows[:-1]+[body], rows+[('write:32', name)],
+                            rows+[(body[0], name[:-1]+'x')]):
+                    with self.assertRaises(RuntimeError):
+                        check(bad)
+        draft.chmod(0o644)
+        draft.write_bytes(b'partial')
+        draft.chmod(0o444)
+        with self.assertRaisesRegex(RuntimeError, 'wrong interrupted Git GC drafts'):
+            check(rows+[body])
+        draft.rename(self.repo.base/'saved')
+        self.install(draft.name, b'')
+        for filename, (_, data) in self.pack.items():
+            self.install(filename, data)
+        with self.assertRaisesRegex(RuntimeError, 'changed Git GC draft'):
+            gc_faults.check_git_retry(self.repo, self.pack, saved)
+
     def test_same_normalized_target_does_not_authorize_another_write(self):
         for nth in (18, 20, 22):
             rows, site = self.cut(nth)

@@ -545,7 +545,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         work = (r.root / 'one').read_bytes()
         lock = r.dot / 'info/exclude.lock'
         lock.parent.mkdir(exist_ok=True)
-        gc_inputs = gc_faults.Expiry(r, stack, io_site) if expiry else None
+        gc_inputs = gc_faults.Expiry(r, stack) if expiry else None
         loose_filter = None
         if (io and writer == 'filter-branch' and r.exe != opts.upstream and opts.kind.endswith('-files')
                 and volume is None):
@@ -725,7 +725,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if git_writer and git_pack is not None and (io_site or not p.returncode):
                     if not io_site:
                         git_pack.update(gc_faults.pack_image(r))
-                    git_drafts = gc_faults.git_drafts(r, opts.kind.split('-')[0], events, git_pack, io_site)
+                    expiry_failure = (counterpart and full and io_site and io_site[0] == 'write'
+                                      and io_site[2].startswith(gc_faults.ROOT))
+                    git_drafts = gc_faults.git_drafts(r, opts.kind.split('-')[0], events, git_pack, io_site,
+                                                      expiry_failure=p if expiry_failure else None)
                 if writer == 'push' and (io_site or not p.returncode):
                     io_errors.push_closes(opts.push_closes, r.exe, events, io_site)
                     if io_site and io_site[::2] == ('close', push_faults.LOCK):
@@ -1048,7 +1051,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         peer = r.run(cmd, data, cwd=copy)
                     if writer == 'diagnose':
                         archive_start = int(time.time())
-                    if gc_inputs and io_site[0] != 'write':
+                    if gc_inputs:
                         gc_faults.check_source(gc_inputs.interrupted, r.root)
                     if staged_close:
                         late_retry.staged_unchanged(r.root, staged_files)
@@ -1077,10 +1080,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                             print('volume refusal', writer, 'Git' if oracle else 'candidate',
                                   'initial', p.returncode, first_volume, 'retry', retry.returncode,
                                   last_volume, 'names target', b'three' in retry.stderr, flush=True)
-                    if gc_inputs and not retry.returncode:
-                        gc_faults.check_retried(r, expiry[0], gc_pack)
-                    if gc_inputs and io_site[0] != 'write':
+                    if gc_inputs:
                         gc_inputs.check_retry(r, opts.kind.split('-')[0], expiry, retry)
+                        gc_faults.check_retried(r, expiry[0], gc_pack)
                     if git_drafts is not None and not retry.returncode:
                         gc_faults.check_git_retry(r, git_pack, git_drafts)
                     if push_phase:

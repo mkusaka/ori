@@ -76,6 +76,18 @@ class Drafts(unittest.TestCase):
                 filtered = filtered[:nth]
             gc_faults.check_drafts(self.repo, filtered, self.pack, (*event, 5))
 
+    def test_server_write_requires_all_prior_pack_lengths(self):
+        rows = [row for row in self.rows if row[0].startswith('write')]+[('write', '.git/info/tmp_fori_123_4')]
+        events = self.trace(rows, 'write')
+        site = (*events[-1], errno.EIO)
+        gc_faults.check_drafts(self.repo, events, self.pack, site)
+        for i in range(5):
+            bad = rows.copy()
+            bad[i] = 'write:99', rows[i][1]
+            self.assertEqual(events, self.trace(bad, 'write'))
+            with self.assertRaisesRegex(RuntimeError, 'wrong GC draft length'):
+                gc_faults.check_drafts(self.repo, events, self.pack, site)
+
     def unwound(self, nth):
         return [(tag if i <= nth else tag.replace('close:', 'close:unlinked:'), path)
                 for i, (tag, path) in enumerate(self.rows[4:9:2], 20)]

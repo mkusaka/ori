@@ -123,8 +123,7 @@ class Expiry(unittest.TestCase):
         with TemporaryDirectory() as td, ExitStack() as stack:
             r = Repo(Path(td).resolve()/'trial', GIT, {}, True, algorithm='sha1')
             r.git('branch keep-tip')
-            site = ('close', 1, '.git/gc.pid.lock', errno.EIO)
-            state = gc.Expiry(r, stack, site)
+            state = gc.Expiry(r, stack)
             clean = writers.retry_state(r, 'sha1')
             expected = clean, ('start', gc.BASE), ({}, 0)
             result = SimpleNamespace(returncode=0, stdout=b'', stderr=b'')
@@ -153,7 +152,7 @@ class Expiry(unittest.TestCase):
             control.run(cmd, data).check_returncode()
             clean = writers.retry_state(control, 'sha1')
             site = ('close', 1, '.git/gc.pid.lock', errno.EIO)
-            state = gc.Expiry(r, stack, site)
+            state = gc.Expiry(r, stack)
             expected = clean, ('start', gc.BASE), ({}, 0)
             error = io_errors.file_error(b'close', r.root/site[2], errno.EIO)
             failure = SimpleNamespace(returncode=128, stdout=b'', stderr=b'fatal: '+error+b'\n')
@@ -169,6 +168,68 @@ class Expiry(unittest.TestCase):
             saved.replace(live)
             gc.check_source(state.interrupted, r.root)
             state.check_retry(r, 'sha1', expected, r.run(cmd, data))
+
+    def test_writes_stop_on_the_selected_operation_and_draft(self):
+        pack = '.git/objects/pack/tmp'
+        paths = ['.git/gc.pid.lock']*3
+        for n in range(5):
+            paths.extend([gc.TMP+f'_fori_42_{n}'] + [gc.LOCK]*3)
+        paths.extend(pack+f'_fori_42_{n}' for n in (5, 6, 7, 8, 8))
+        paths.extend(['.git/info/tmp_fori_42_9', '.git/objects/info/tmp_fori_42_10', '.git/objects/info/commit-graph.lock'])
+        rows = [('write:42' if path.startswith(pack) else 'write', path) for path in paths]
+        end = ('write', 31, paths[-1], errno.EIO)
+        gc.check_writes(rows, end)
+        for i, row in [(1, rows[3]), (5, ('close', gc.LOCK)), (7, rows[3]), (27, rows[25]),
+                       (28, ('write', paths[28].replace('42', '43'))), (29, rows[28])]:
+            with self.subTest(i=i), self.assertRaises(RuntimeError):
+                gc.check_writes(rows[:i]+[row]+rows[i+1:], end)
+        cut = ('write', 24, pack, errno.ENOSPC)
+        for tail in ([], [rows[23]]):
+            gc.check_writes(rows[:24]+tail, cut)
+        for tail in ([rows[24]], [rows[23]]*2, [('write:41', paths[23])]):
+            with self.assertRaisesRegex(RuntimeError, 'after GC failure'):
+                gc.check_writes(rows[:24]+tail, cut)
+        with self.assertRaisesRegex(RuntimeError, 'after GC failure'):
+            gc.check_writes(rows[:26], ('write', 25, pack, errno.EIO))
+        with self.assertRaisesRegex(RuntimeError, 'wrong GC write cut'):
+            gc.check_writes(rows[:-1], end)
+
+    def test_gc_write_diagnostic_matches_the_failed_output(self):
+        root = Path('repo')
+        cases = [(1, '.git/gc.pid.lock', b'write gc.pid', root/'.git/gc.pid'),
+                 (24, '.git/objects/pack/tmp', b'write pack', 'output'),
+                 (25, '.git/objects/pack/tmp', b'receive pack', 'pack'),
+                 (28, '.git/objects/pack/tmp', b'receive pack', 'pack'),
+                 (29, '.git/info/tmp', b'write server info', root/'.git/info/refs'),
+                 (30, '.git/objects/info/tmp', b'write server info', root/'.git/objects/info/packs'),
+                 (31, '.git/objects/info/commit-graph.lock', b'write graph', root/'.git/objects/info/commit-graph')]
+        for nth, target, action, name in cases:
+            site = ('write', nth, target, errno.ENOSPC)
+            error = b'fatal: '+io_errors.file_error(action, name, errno.ENOSPC)+b'\n'
+            phase = 'start' if nth == 1 else 'objects'
+            result = SimpleNamespace(returncode=128, stdout=b'', stderr=error)
+            gc.check_stop(root, result, site, target, phase, gc.BASE)
+            for change in [dict(returncode=1), dict(stdout=b'out'), dict(stderr=error+b'warning\n'),
+                           dict(stderr=error.replace(action, b'write')), dict(stderr=error.replace(b'28', b'5'))]:
+                with self.subTest(site=site, change=change), self.assertRaisesRegex(RuntimeError, 'wrong GC stop'):
+                    gc.check_stop(root, SimpleNamespace(**(vars(result) | change)), site, target, phase, gc.BASE)
+
+    def test_failed_gc_write_names_the_planned_member_not_the_previous_append(self):
+        root = Path('repo')
+        ranges = gc.BASE+((5, 5), (6, 6))
+        site = ('write', 12, gc.TMP, errno.EIO)
+        name = gc.table((5, 6)).replace('#', 'abcd0123')
+        error = (tables.compaction_notice(root)
+                 + b"warning: reflog edit 2 of 3 for 'refs/heads/keep-tip' was published; inspect the logs before retrying\n"
+                 + b'error: gc: preflight and pack-refs completed; reflog expiry failed; repack and prune not run\n'
+                 + b'fatal: '+io_errors.file_error(b'write reftable', root/name, errno.EIO)+b'\n')
+        result = SimpleNamespace(returncode=128, stdout=b'', stderr=error)
+        gc.check_stop(root, result, site, gc.TMP, 'compact', ranges)
+        for old, new in [(b'005-', b'006-'), (b'006-', b'007-'), (b'abcd0123', b'abcd'), (b'repo/', b'peer/'),
+                         (b'was published', b'failed'), (b'keep-tip', b'main')]:
+            result.stderr = error.replace(old, new)
+            with self.subTest(old=old), self.assertRaises(RuntimeError):
+                gc.check_stop(root, result, site, gc.TMP, 'compact', ranges)
 
     def test_failed_close_names_the_actual_draft_not_an_equivalent_leaf(self):
         root = Path('repo')
@@ -502,7 +563,8 @@ class Expiry(unittest.TestCase):
 
     def test_equal_bytes_do_not_prove_ownership(self):
         with TemporaryDirectory() as td, ExitStack() as stack:
-            r = SimpleNamespace(dot=Path(td).resolve(), packs=Path(td).resolve()/'objects/pack')
+            root = Path(td).resolve()
+            r = SimpleNamespace(base=root, root=root/'repo', dot=root/'repo/.git', packs=root/'repo/.git/objects/pack')
             r.packs.mkdir(parents=True)
             loose = r.dot/'objects/ab/cd'
             loose.parent.mkdir()
@@ -513,7 +575,10 @@ class Expiry(unittest.TestCase):
             (folder/'tables.list').write_text(name+'\n')
             (folder/name).write_bytes(b'original')
             clean = self.clean | {'repo/.git/'+path: (420, b'published') for path in gc.ADS}
-            args = (r, 'sha1', (clean, ('start', gc.BASE), ({}, 0)), SimpleNamespace(stderr=b''),
+            (r.base/'io.log').write_bytes(b'write .git/gc.pid.lock'.ljust(1024, b'\0'))
+            error = io_errors.file_error(b'write gc.pid', r.dot/'gc.pid', errno.EIO)
+            result = SimpleNamespace(returncode=128, stdout=b'', stderr=b'fatal: '+error+b'\n')
+            args = (r, 'sha1', (clean, ('start', gc.BASE), ({}, 0)), result,
                     ('write', 1, '.git/gc.pid.lock', errno.EIO))
             for path in (folder/name, folder/'tables.list'):
                 state = gc.Expiry(r, stack)

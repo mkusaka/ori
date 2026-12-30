@@ -181,7 +181,8 @@ def check_drafts(repo, events, pack, site):
     # A failed pack or reverse-index close leaves the remaining drafts open.
     # They must be unlinked before close, not published or silently dropped.
     from io_errors import records
-    if site and site[2] != '.git/objects/pack/tmp':
+    after_pack = site and site[0] == 'write' and site[1] > 28
+    if site and not after_pack and site[2] != '.git/objects/pack/tmp':
         return
     sizes = {name.rsplit('.', 1)[1]: len(data) for name, (_, data) in pack.items()}
     roles = ('pack', 'rev', 'idx')
@@ -194,6 +195,8 @@ def check_drafts(repo, events, pack, site):
     unwind = draft_unwind(site)
     if site:
         last = 22 if unwind else site[1]
+        if after_pack:
+            last = 28
         expected = [row for row in expected if row[0] == site[0] and row[1] <= last]
     names = {}
     pid = None
@@ -226,12 +229,34 @@ def check_drafts(repo, events, pack, site):
         raise RuntimeError(('incomplete GC draft trace', site, seen))
 
 
-def git_drafts(repo, algorithm, events, pack, site):
+def git_pack_cut(events, site, result):
+    # A persistent write fault can reach the pack writer after expiry. Its
+    # first body write is then earlier than in the uninterrupted Git trace.
+    _, nth, _, code = site
+    tail = []
+    if nth in (5, 7, 8, 10):
+        index = 6 if nth in (5, 7) else 7
+        tail.append(table((index, index)).removesuffix('.ref')+'.temp')
+    elif nth not in (11, 13, 14, 16):
+        raise RuntimeError(('unexpected Git expiry cut', site))
+    tail.append('.git/objects/pack/tmp_pack_#')
+    expected = [('write', n, path) for n, path in enumerate(tail, nth+1)]
+    if (events[nth-1:] != [site[:3], *expected] or result.returncode != 128 or result.stdout
+            or not result.stderr.startswith(b'error: failed to run reflog\n')):
+        raise RuntimeError(('wrong Git post-expiry write sequence', site, events[nth-1:], result.returncode))
+    return (*expected[-1], code)
+
+
+def git_drafts(repo, algorithm, events, pack, site, *, expiry_failure=None):
     # Each Git component has two writes to the same path. The checksum is
     # a separate cut, not another chance to inject the first body write.
     from io_errors import records
     directory = '.git/objects/pack/'
-    if site and not site[2].startswith(directory+'tmp_'):
+    first = 17
+    if expiry_failure is not None:
+        site = git_pack_cut(events, site, expiry_failure)
+        first = site[1]
+    elif site and not site[2].startswith(directory+'tmp_'):
         return None
     width = hashlib.new(algorithm).digest_size
     stem = next((name[:-5] for name in pack if name.endswith('.pack')), '')
@@ -244,7 +269,7 @@ def git_drafts(repo, algorithm, events, pack, site):
         if not body or hashlib.new(algorithm, body).digest() != data[-width:]:
             raise RuntimeError(('wrong Git GC checksum', role))
         target = directory+'tmp_'+role+'_#'
-        for op, nth, length, before in [('write', 17+2*i, len(body), b''), ('write', 18+2*i, width, body),
+        for op, nth, length, before in [('write', first+2*i, len(body), b''), ('write', first+1+2*i, width, body),
                                         ('fsync', 1+i, len(data), data), ('close', 19+i, len(data), data)]:
             if not site or op == site[0]:
                 expected.append(((op, nth, target), f'{op}:{length}', mode, before, data))
@@ -265,6 +290,10 @@ def git_drafts(repo, algorithm, events, pack, site):
         if site and event == site[:3]:
             if event[0] != 'write':
                 return None
+            if expiry_failure is not None:
+                fatal = b"fatal: sha1 file '"+os.fsencode(path)+b"' write error. Out of diskspace"
+                if expiry_failure.stderr.splitlines()[1:2] != [fatal]:
+                    raise RuntimeError(('wrong Git post-expiry pack error', site, path))
             prefix[leaf] = mode, 1, before
             actual = physical(repo.packs)
             if {k: v[2:] for k, v in actual.items()} != prefix:
@@ -353,12 +382,77 @@ def check_retried(repo, clean, pack):
             raise RuntimeError(('wrong GC output after retry', name))
 
 
+def check_writes(rows, site):
+    # The injected trace selects writes only. A clean trace also includes
+    # barriers and publication calls, so its row numbers are not write ordinals.
+    _, nth, target, _ = site
+    pack = '.git/objects/pack/tmp'
+    plan = (['.git/gc.pid.lock']*3 + [TMP, LOCK, LOCK, LOCK]*5 + [pack]*5
+            + ['.git/info/tmp', '.git/objects/info/tmp', '.git/objects/info/commit-graph.lock'])
+    if not 1 <= nth <= len(plan) or plan[nth-1] != target or len(rows) < nth:
+        raise RuntimeError(('wrong GC write cut', site, len(rows)))
+    pid = None
+    drafts = set()
+    for n, (tag, path) in enumerate(rows[:nth], 1):
+        expected = plan[n-1]
+        if expected.endswith('/tmp'):
+            match = re.fullmatch(re.escape(expected)+r'_fori_([1-9][0-9]*)_([0-9]+)', path)
+            if not match or (pid and pid != match[1]):
+                raise RuntimeError(('wrong GC write draft', n, path))
+            pid = match[1]
+            # Only the keep message and its newline share a draft.
+            if (match[2] in drafts) != (n == 28) or (n == 28 and rows[n-2][1] != path):
+                raise RuntimeError(('reused or split GC write draft', n, path))
+            drafts.add(match[2])
+        elif path != expected:
+            raise RuntimeError(('shifted GC write', n, path))
+        valid = re.fullmatch(r'write:[1-9][0-9]*', tag) if expected == pack else tag == 'write'
+        if not valid:
+            raise RuntimeError(('wrong GC write operation', n, tag))
+    # A buffered pack flush can be repeated once on drop, never redirected.
+    if rows[nth:]:
+        if nth != 24 or rows[nth:] != [rows[nth-1]]:
+            raise RuntimeError(('unexpected writes after GC failure', site, rows[nth:nth+2]))
+        print('repeated private GC pack write after failure', site, flush=True)
+
+
+def write_error(root, result, site, phase, ranges):
+    from io_errors import file_error
+    from state import TABLE
+    _, nth, target, code = site
+    if phase == 'start':
+        action, path = b'write gc.pid', root/'.git/gc.pid'
+    elif target == TMP:
+        # The failed write names the intended member, not its temporary file.
+        high = ranges[-1][1] + (phase == 'append')
+        low = 5 if phase == 'compact' else high
+        name = result.stderr.rpartition(b'/reftable/')[2].partition(b"'")[0]
+        match = TABLE.fullmatch(name)
+        if not match or match[1] != f'0x{low:012x}-0x{high:012x}-'.encode():
+            raise RuntimeError(('wrong GC write range', site, name))
+        action, path = b'write reftable', root/ROOT/os.fsdecode(name)
+    elif target == LOCK:
+        action, path = b'write tables.list', root/LOCK
+    elif nth == 24:
+        action, path = b'write pack', 'output'
+    elif nth <= 28:
+        action, path = b'receive pack', 'pack'
+    else:
+        action = b'write graph' if nth == 31 else b'write server info'
+        path = root/'.git'/ADS[nth-29]
+    return file_error(action, path, code)
+
+
 def check_stop(root, result, site, path, phase, ranges):
     from io_errors import file_error
     op, _, target, code = site
-    action = {'fsync': b'sync', 'close': b'close', 'rename': b'rename to', 'link': b'link'}[op]
-    if op == 'fsync' and target == '.git/objects/info/commit-graph.lock':
-        action, path = b'sync graph', path.removesuffix('.lock')
+    if op == 'write':
+        error = write_error(root, result, site, phase, ranges)
+    else:
+        action = {'fsync': b'sync', 'close': b'close', 'rename': b'rename to', 'link': b'link'}[op]
+        if op == 'fsync' and target == '.git/objects/info/commit-graph.lock':
+            action, path = b'sync graph', path.removesuffix('.lock')
+        error = file_error(action, root/path, code)
     published = phase in ('compact', 'idle')
     expected = tables.compaction_notice(root) if published else b''
     if published or phase == 'append':
@@ -372,7 +466,7 @@ def check_stop(root, result, site, path, phase, ranges):
         expected += b'error: gc: preflight and pack-refs completed; reflog expiry failed; repack and prune not run\n'
     elif phase == 'pack-refs':
         expected += b'error: gc: preflight completed; pack-refs failed; reflog expiry, repack and prune not run\n'
-    expected += b'fatal: '+file_error(action, root/path, code)+b'\n'
+    expected += b'fatal: '+error+b'\n'
     if result.returncode != 128 or result.stdout or result.stderr != expected:
         raise RuntimeError(('wrong GC stop', site, phase, result.returncode, result.stderr[:500]))
 
@@ -398,11 +492,10 @@ def retained(image):
 
 
 class Expiry:
-    def __init__(self, r, stack, site=None):
+    def __init__(self, r, stack):
         from upkeep_late_gc import loose_inputs
         self.loose = loose_inputs(r)
-        if site and site[0] != 'write':
-            self.original = retained(physical(r.root))
+        self.original = retained(physical(r.root))
         writers.check_listed_tables(r)
         self.manifest = r.dot/'reftable/tables.list'
         name, = self.manifest.read_text().splitlines()
@@ -434,15 +527,14 @@ class Expiry:
             if (result.returncode != 128 or result.stderr.splitlines().count(b'error: gc: '+stage) != 1
                     or os.strerror(site[3]).encode() not in result.stderr):
                 raise RuntimeError(('wrong GC failure stage', phase, site, result.returncode, result.stderr[:500]))
-        if site[0] != 'write':
-            from io_errors import records
-            # io_errors.run already verified the normalized hit. Require its actual
-            # random leaf, not just another diagnostic with the same errno.
-            _, path = list(records(r.base/'io.log', r.root))[site[1]-1]
-            check_stop(r.root, result, site, path, phase, ranges)
-            self.interrupted = physical(r.root)
-            if retained(self.interrupted) != self.original:
-                raise RuntimeError(('changed retained GC input', site))
+        from io_errors import records
+        rows = list(records(r.base/'io.log', r.root))
+        if site[0] == 'write':
+            check_writes(rows, site)
+        check_stop(r.root, result, site, rows[site[1]-1][1], phase, ranges)
+        self.interrupted = physical(r.root)
+        if retained(self.interrupted) != self.original:
+            raise RuntimeError(('changed retained GC input', site))
         print('verified GC expiry prefix', phase, ranges, site, flush=True)
 
     def check_retry(self, r, algorithm, expectation, retry):
