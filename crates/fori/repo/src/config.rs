@@ -63,6 +63,10 @@ impl Config {
     pub fn pathspec(&self, prefix: &[u8], args: &[std::ffi::OsString]) -> fori_core::Result<crate::Pathspec> {
         crate::Pathspec::parse_with(prefix, args, self.pathspec_defaults)
     }
+    /// Filesystem comparisons have no worktree root or attribute source.
+    pub fn pathspec_no_repository(&self, args: &[std::ffi::OsString]) -> Result<crate::Pathspec> {
+        crate::Pathspec::parse_args(None, args, self.pathspec_defaults)
+    }
     pub(crate) fn append(&mut self, other: Self) {
         if self.entries.is_empty() {
             *self = other;

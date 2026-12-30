@@ -354,69 +354,6 @@ impl<H: HashKind> Comparison<H> {
     }
 }
 
-fn pathspec(config: &Config, paths: &[OsString]) -> Result<Pathspec> {
-    let literal = config.pathspec_defaults.resolved()?.literal == Some(true);
-    for path in paths {
-        let raw = path.as_bytes();
-        let mut pattern = raw;
-        // Filesystem comparisons have neither a repository root nor attributes.
-        if !literal && let Some(magic) = raw.strip_prefix(b":") {
-            let (top, attr) = if let Some(long) = magic.strip_prefix(b"(") {
-                let (mut top, mut attr) = (false, false);
-                let mut start = 0;
-                let mut bytes = long.iter().enumerate();
-                while let Some((i, &byte)) = bytes.next() {
-                    match byte {
-                        b'\\' => {
-                            bytes.next();
-                        }
-                        b',' | b')' => {
-                            let word = &long[start..i];
-                            top |= word == b"top";
-                            attr |= word.starts_with(b"attr:");
-                            start = i + 1;
-                            if byte == b')' {
-                                pattern = &long[start..];
-                                break;
-                            }
-                        }
-                        _ => (),
-                    }
-                }
-                (top, attr)
-            } else {
-                let n = magic.iter().take_while(|b| matches!(b, b'/' | b'!' | b'^')).count();
-                let (short, rest) = magic.split_at(n);
-                pattern = rest.strip_prefix(b":").unwrap_or(rest);
-                (short.contains(&b'/'), false)
-            };
-            let unsupported = match (top, attr) {
-                (true, true) => "'top' (mnemonic: '/'), 'attr'",
-                (true, false) => "'top' (mnemonic: '/')",
-                (false, true) => "'attr'",
-                _ => "",
-            };
-            if !unsupported.is_empty() {
-                return Err(Error::invalid(format!(
-                    "{}: pathspec magic not supported by this command: {unsupported}",
-                    path.to_string_lossy()
-                )));
-            }
-        }
-        let pattern = Path::new(OsStr::from_bytes(pattern));
-        let mut depth = 0usize;
-        for part in pattern.components() {
-            match part {
-                std::path::Component::CurDir => (),
-                std::path::Component::Normal(_) => depth += 1,
-                std::path::Component::ParentDir if depth > 0 => depth -= 1,
-                _ => return Err(Error::invalid(format!("'{}' is outside the directory tree", pattern.display()))),
-            }
-        }
-    }
-    config.pathspec(b"", paths)
-}
-
 fn run<H: HashKind>(
     cwd: &Path,
     config: &Config,
@@ -441,12 +378,9 @@ fn run<H: HashKind>(
         eprintln!("warning: Limiting comparison with pathspecs is only supported if both paths are directories.");
         return Ok(usage());
     }
-    let spec = pathspec(config, rest)?;
+    let spec = config.pathspec_no_repository(rest)?;
     if left.kind == Kind::Stdin && right.kind == Kind::Stdin {
         return Ok(ExitStatus::Success);
-    }
-    if spec.needs_attributes() {
-        return Err(Error::unsupported("attribute no-index pathspec"));
     }
     if (left.kind == Kind::Tree) != (right.kind == Kind::Tree) {
         let (dir, file) = if left.kind == Kind::Tree { (&mut left, &right) } else { (&mut right, &left) };

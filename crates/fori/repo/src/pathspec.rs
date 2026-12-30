@@ -10,6 +10,8 @@ struct Magic {
     icase: bool,
     exclude: bool,
     prefix: Option<usize>,
+    bare_attr: bool,
+    attr_clause: bool,
     requirements: Vec<Requirement>,
 }
 struct Requirement {
@@ -57,7 +59,7 @@ impl Requirement {
             }
         };
         if !crate::attributes::valid(name) {
-            return Err(invalid());
+            return Err(Error::invalid(format!("invalid attribute name {}", String::from_utf8_lossy(name))));
         }
         Ok(Self { name: name.into(), kind })
     }
@@ -72,7 +74,7 @@ impl Requirement {
     }
 }
 impl Magic {
-    fn word(&mut self, word: &[u8]) -> Result<()> {
+    fn word(&mut self, word: &[u8], arg: &[u8]) -> Result<()> {
         match word {
             b"" => (),
             b"top" => self.top = true,
@@ -80,25 +82,33 @@ impl Magic {
             b"glob" => self.glob = true,
             b"icase" => self.icase = true,
             b"exclude" => self.exclude = true,
-            _ if word.starts_with(b"prefix:") => {
+            _ if let Some(value) = word.strip_prefix(b"prefix:") => {
                 self.prefix = Some(
-                    std::str::from_utf8(word.strip_prefix(b"prefix:").ok_or_else(invalid)?)
-                        .map_err(|_| invalid())?
-                        .parse()
-                        .map_err(|_| invalid())?,
-                )
+                    std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|n| n.parse().ok())
+                        .ok_or_else(|| Error::invalid("invalid parameter for pathspec magic 'prefix'"))?,
+                );
             }
-            _ => {
-                let req = word.strip_prefix(b"attr:").ok_or_else(invalid)?;
-                if !self.requirements.is_empty() {
+            b"attr" => self.bare_attr = true,
+            _ if let Some(req) = word.strip_prefix(b"attr:") => {
+                if self.attr_clause {
                     return Err(Error::invalid("Only one 'attr:' specification is allowed."));
+                }
+                self.attr_clause = true;
+                if req.is_empty() {
+                    return Err(Error::invalid("attr spec must not be empty"));
                 }
                 for w in req.split(|b| *b == b' ').filter(|w| !w.is_empty()) {
                     self.requirements.push(Requirement::parse(w)?)
                 }
-                if self.requirements.is_empty() {
-                    return Err(invalid());
-                }
+            }
+            _ => {
+                return Err(Error::invalid(format!(
+                    "Invalid pathspec magic '{}' in '{}'",
+                    String::from_utf8_lossy(word),
+                    String::from_utf8_lossy(arg)
+                )));
             }
         }
         Ok(())
@@ -118,14 +128,18 @@ impl Magic {
                     continue;
                 }
                 if matches!(c, b',' | b')') {
-                    self.word(words.get(from..i).ok_or_else(invalid)?)?;
+                    self.word(words.get(from..i).ok_or_else(invalid)?, arg)?;
                     from = i + 1;
                     if c == b')' {
                         return words.get(from..).ok_or_else(invalid);
                     }
                 }
             }
-            return Err(invalid());
+            self.word(words.get(from..).ok_or_else(invalid)?, arg)?;
+            return Err(Error::invalid(format!(
+                "Missing ')' at the end of pathspec magic in '{}'",
+                String::from_utf8_lossy(arg)
+            )));
         }
         while let Some((&c, r)) = rest.split_first() {
             match c {
@@ -133,7 +147,13 @@ impl Magic {
                 b'!' | b'^' => self.exclude = true,
                 b':' => return Ok(r),
                 b'"' | b'#' | b'%' | b'&' | b'\'' | b')' | b',' | b'-' | b';' | b'<' | b'=' | b'>' | b'@' | b'_'
-                | b'`' | b'~' => return Err(invalid()),
+                | b'`' | b'~' => {
+                    return Err(Error::invalid(format!(
+                        "Unimplemented pathspec magic '{}' in '{}'",
+                        char::from(c),
+                        String::from_utf8_lossy(arg)
+                    )));
+                }
                 _ => break,
             }
             rest = r
@@ -148,10 +168,24 @@ struct Item {
     exact: usize,
 }
 impl Item {
-    fn new(prefix: &[u8], raw: &[u8], magic: Magic) -> Result<Self> {
-        if raw.starts_with(b"/") || raw.contains(&0) || magic.literal && magic.glob {
+    fn new(prefix: Option<&[u8]>, raw: &[u8], magic: Magic) -> Result<Self> {
+        let outside = || match prefix {
+            Some(_) => invalid(),
+            None => Error::invalid(format!("'{}' is outside the directory tree", String::from_utf8_lossy(raw))),
+        };
+        if raw.contains(&0) {
             return Err(invalid());
         }
+        // An explicit prefix describes an already prepared match string, never an operand to open.
+        if prefix.is_none()
+            && let Some(n) = magic.prefix
+        {
+            return Self::compile(magic, raw.to_vec(), n);
+        }
+        if raw.starts_with(b"/") {
+            return Err(outside());
+        }
+        let prefix = prefix.unwrap_or_default();
         let mut text = Vec::new();
         let mut exact = 0;
         for (is_prefix, bytes) in
@@ -162,7 +196,7 @@ impl Item {
                     b"" | b"." => continue,
                     b".." => {
                         if text.is_empty() {
-                            return Err(invalid());
+                            return Err(outside());
                         }
                         text.truncate(memchr::memrchr(b'/', &text).unwrap_or(0));
                         exact = exact.min(text.len());
@@ -189,12 +223,10 @@ impl Item {
         {
             text.push(b'/')
         }
-        if let Some(n) = magic.prefix {
-            if n > text.len() {
-                return Err(invalid());
-            }
-            exact = n
-        }
+        let exact = magic.prefix.unwrap_or(exact);
+        Self::compile(magic, text, exact)
+    }
+    fn compile(magic: Magic, text: Vec<u8>, exact: usize) -> Result<Self> {
         let tail = text.get(exact..).ok_or_else(invalid)?;
         // Git dir.c:git_fnmatch removes the fixed part before wildmatch.
         // In particular the ** in foo** then starts a fresh pattern.
@@ -257,6 +289,34 @@ impl Item {
     }
 }
 #[test]
+fn filesystem_magic_diagnostics() -> Result<()> {
+    let mut config = crate::Config::default();
+    config.pathspec_defaults.literal = Some(false);
+    for (arg, names) in [
+        (":!/a", "'top' (mnemonic: '/')"),
+        (":(top)../a", "'top' (mnemonic: '/')"),
+        (r":(attr:key=x\,top)a", "'attr'"),
+        (r":(attr:key=x\,y,top)a", "'top' (mnemonic: '/'), 'attr'"),
+    ] {
+        let err = config.pathspec_no_repository(&["a".into(), arg.into(), "/".into()]).err().ok_or_else(invalid)?;
+        assert_eq!(err.to_string(), format!("{arg}: pathspec magic not supported by this command: {names}"));
+    }
+    for arg in [":(icase)d/../../a", ":(attr:key)d/../../a"] {
+        let err = config.pathspec_no_repository(&[arg.into()]).err().ok_or_else(invalid)?;
+        assert_eq!(err.to_string(), "'d/../../a' is outside the directory tree");
+    }
+    assert!(config.pathspec(b"", &[":(top,attr:key)a".into()])?.needs_attributes());
+    let spec = config.pathspec_no_repository(&[":(glob)d/../*.txt".into(), ":!skip.txt".into()])?;
+    assert!(spec.matches(b"file.txt", None)?);
+    assert!(!spec.matches(b"skip.txt", None)?);
+    config.pathspec_defaults.literal = Some(true);
+    let spec = config.pathspec_no_repository(&[":/a".into()])?;
+    assert!(spec.matches(b":/a", None)?);
+    assert!(!spec.matches(b"a", None)?);
+    Ok(())
+}
+
+#[test]
 fn collapsed_directory_prefix() -> Result<()> {
     for (arg, expand) in [("folder", false), ("folder1", false), ("folder1/a", true), ("folder*/a", true)] {
         let spec = Pathspec::parse(b"", &[arg.into()])?;
@@ -297,7 +357,7 @@ fn double_star_at_start_of_wildcard_part() -> Result<()> {
         (b"foo*", false, false),
         (b"foo**arr", false, false),
     ] {
-        let item = Item::new(b"dir/", pattern, Magic { glob: true, icase, ..Magic::default() })?;
+        let item = Item::new(Some(b"dir/"), pattern, Magic { glob: true, icase, ..Magic::default() })?;
         assert_eq!(item.matches(b"dir/foo/bba/arr"), matched);
         assert!(!item.matches(b"DIR/foo/bba/arr"));
     }
@@ -355,6 +415,10 @@ impl Pathspec {
         Self::parse_with(prefix, args, PathspecDefaults::default())
     }
     pub fn parse_with(prefix: &[u8], args: &[OsString], defaults: PathspecDefaults) -> Result<Self> {
+        Self::parse_args(Some(prefix), args, defaults)
+    }
+    // None means a filesystem comparison, not a worktree-root prefix.
+    pub(crate) fn parse_args(prefix: Option<&[u8]>, args: &[OsString], defaults: PathspecDefaults) -> Result<Self> {
         let PathspecDefaults { literal, glob, noglob, icase } = defaults.resolved()?;
         let literal = literal == Some(true);
         let mut items = Vec::new();
@@ -362,13 +426,42 @@ impl Pathspec {
         let mut only_negative = true;
         for arg in args {
             if arg.is_empty() {
-                return Err(invalid());
+                return Err(Error::invalid(
+                    "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
+                ));
             }
             let mut magic = Magic::default();
             let raw = if literal { arg.as_bytes() } else { magic.parse(arg.as_bytes())? };
             magic.literal |= literal || noglob && !magic.glob;
             magic.glob |= glob && !magic.literal;
             magic.icase |= icase;
+            if magic.literal && magic.glob {
+                return Err(Error::invalid(format!(
+                    "{}: 'literal' and 'glob' are incompatible",
+                    arg.to_string_lossy()
+                )));
+            }
+            let attr = magic.bare_attr || magic.attr_clause;
+            if prefix.is_none() && (magic.top || attr) {
+                let unsupported = match (magic.top, attr) {
+                    (true, true) => "'top' (mnemonic: '/'), 'attr'",
+                    (true, false) => "'top' (mnemonic: '/')",
+                    _ => {
+                        // A non-rooted path must normalize before Git checks the magic mask.
+                        if magic.prefix.is_none() {
+                            Item::new(None, raw, magic)?;
+                        }
+                        "'attr'"
+                    }
+                };
+                return Err(Error::invalid(format!(
+                    "{}: pathspec magic not supported by this command: {unsupported}",
+                    arg.to_string_lossy()
+                )));
+            }
+            if magic.bare_attr || magic.attr_clause && magic.requirements.is_empty() {
+                return Err(invalid());
+            }
             needs_attrs |= !magic.requirements.is_empty();
             only_negative &= magic.exclude;
             items.push(Item::new(prefix, raw, magic)?)
