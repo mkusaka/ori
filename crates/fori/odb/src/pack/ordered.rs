@@ -20,15 +20,19 @@ impl<'a> Scan<'a> {
         BufReader::with_capacity(SPAN, Self { region, last: 0, calls: 0, bytes: 0 })
     }
 
+    pub(super) fn buffered_at(input: &BufReader<Self>, pos: u64) -> &[u8] {
+        let bytes = input.buffer();
+        let start = input.get_ref().region.pos - bytes.len() as u64;
+        let skip = pos.wrapping_sub(start);
+        if skip < bytes.len() as u64 { &bytes[skip as usize..] } else { &[] }
+    }
+
     pub(super) fn position(input: &mut BufReader<Self>, pos: u64, following: &[u64]) {
-        let remaining = input.buffer().len();
-        let end = input.get_ref().region.pos;
-        let skip = pos.wrapping_sub(end - remaining as u64);
-        if skip < remaining as u64 {
-            input.consume(skip as usize);
+        let available = Self::buffered_at(input, pos).len();
+        input.consume(input.buffer().len() - available);
+        if available != 0 {
             return;
         }
-        input.consume(remaining);
         let scan = input.get_mut();
         scan.region.pos = pos;
         // Keep the plan across short reads so each offset is considered once.
@@ -51,6 +55,10 @@ impl Read for Scan<'_> {
         let limit = if self.region.pos <= self.last { (self.last - self.region.pos) as usize + PREFIX } else { 4096 };
         let len = buf.len().min(limit);
         let n = self.region.read(&mut buf[..len])?;
+        if super::trace_ranges() {
+            let start = self.region.pos - n as u64;
+            fori_core::trace::number("odb", "pack_ordered", format_args!("{start} {n}"));
+        }
         self.calls += 1;
         self.bytes += n as u64;
         Ok(n)
@@ -98,6 +106,32 @@ mod tests {
         assert_eq!(scan.get_ref().calls, 3);
         assert!(scan.get_ref().bytes <= end - 12);
         assert!(scan.fill_buf()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn forward_base_borrows_only_unconsumed_bytes_and_continues_at_their_end() -> io::Result<()> {
+        use super::super::window::Window;
+        use fori_core::{Id, Sha1};
+
+        let file = File::open(std::env::current_exe()?)?;
+        let end = 10_000;
+        let mut scan = Scan::buffered(&file, end);
+        Scan::position(&mut scan, 500, &[]);
+        scan.read_exact(&mut [0; 20])?;
+        let mut bases = Window::<Sha1>::default();
+        for (pos, available) in [(520, 108), (627, 1), (628, 0), (519, 0), (0, 0), (9000, 0)] {
+            let prefix = Scan::buffered_at(&scan, pos);
+            assert_eq!(prefix.len(), available);
+            let mut expected = [0; 40];
+            file.read_exact_at(&mut expected, pos)?;
+            let mut actual = [0; 40];
+            let tail = bases.cursor(Id::null(), Region { file: &file, pos: pos + prefix.len() as u64, end });
+            prefix.chain(tail).read_exact(&mut actual)?;
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(scan.buffer().len(), 108);
+        assert_eq!(scan.get_ref().calls, 1);
         Ok(())
     }
 

@@ -14,6 +14,12 @@ use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use window::Scratch;
 
+// Detailed ranges are for a separate diagnostic fetch, never the phase timings.
+fn trace_ranges() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FORI_TRACE_PACK_RANGES").is_some())
+}
+
 pub(super) enum Entry<H: HashKind> {
     Whole(ObjectKind),
     Ofs(u64),
@@ -413,6 +419,9 @@ fn blob_headers<H: HashKind>(
     end: u64,
     offsets: Vec<u64>,
 ) -> Result<Option<(usize, u64, u64)>> {
+    if trace_ranges() {
+        fori_core::trace::number("odb", "boundary_pack", index.checksum);
+    }
     let mut scan = ordered::Scan::buffered(file, end);
     let mut bases = window::Window::default();
     // Requested offsets already have dense slots. Only unrequested bases need a map.
@@ -448,8 +457,12 @@ fn blob_headers<H: HashKind>(
                 ordered::Scan::position(&mut scan, pos, &offsets[row + 1..]);
                 boundary_entry::<H>(&mut scan, pos, true, &mut state)?
             } else {
-                let input = bases.cursor(index.checksum, Region { file, pos, end });
-                boundary_entry::<H>(input, pos, target.is_some(), &mut state)?
+                // A forward REF can already be in the ordered buffer. Borrow
+                // its suffix without moving the scan, even for a split header.
+                let prefix = ordered::Scan::buffered_at(&scan, pos);
+                let next = pos + prefix.len() as u64;
+                let tail = bases.cursor(index.checksum, Region { file, pos: next, end });
+                boundary_entry::<H>(prefix.chain(tail), pos, target.is_some(), &mut state)?
             };
             let base = match entry {
                 Entry::Whole(ObjectKind::Blob) => break,

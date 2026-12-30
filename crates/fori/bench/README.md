@@ -236,7 +236,10 @@ proof that the client performed a batched type check.
 
 `fetch_phases_us` records the client's main-thread Trace2 regions in the
 separate restored fetch probe, not in a native pair. `hour_compare.py`
-prints individual probes in execution order. With `--by-cpu` no phase
+prints individual probes in execution order. For each matched CPU, the
+warm hour comparison also ranks median phase durations for one-commit SSH
+fetches when every job has the same seven loose-install phases. A retry,
+missing trace or different path suppresses that ranking. With `--by-cpu` no phase
 durations are printed for unmatched jobs. Look for these labels:
 
 - `verify_received` drains pending work, resolves deltas and checks existing
@@ -269,12 +272,33 @@ fewer large prefix reads. Ordinary promotions do not emit this event.
 `boundary_scan_reads` and `boundary_scan_bytes` report successful reads and
 returned bytes from the ordered header stream of each completed batch. They
 include continuation reads for long delta prefixes. Out-of-order base lookups
-use a separate window, even when they reach a requested header first. These
-counters exclude that window, ordinary walks, pack framing and index reads.
+can borrow unconsumed bytes already in this buffer without moving the scan.
+A separate window handles misses and continues split headers and prefixes.
+These counters exclude that window, ordinary walks, framing and index reads.
 Compare them with the receiver totals below, not by subtracting across probes.
 Older rows omit both fields. The read planner groups offsets within 64 KiB,
 skips gaps over 16 KiB and asks for 128 bytes past the last offset. That
 allowance is not a validation limit; a slow-to-inflate prefix can need more.
+
+For `fetch-ssh-little`, `transfer_profile.py` restores the fori receiver
+again for a separate `FORI_TRACE_PACK_RANGES=1` Trace2 probe. It checks the
+new tip, the ordinary and batched counts and ordered read totals against
+the normal probe. Per-read events would distort phase times, so the detailed
+probe supplies **only** `pack_overlap`, not durations. Legacy rows omit it.
+
+- `walk` covers pack windows during the ordinary object walk, including its
+  delta bases. `ordered` covers the sorted boundary stream, and `base` covers
+  that stream's separate window for out-of-order delta bases.
+- `streams` counts calls and usable bytes, clipped to the pinned pack end.
+  `coverage` partitions distinct bytes by the exact set of streams touching
+  them, separately per pack checksum. Only aggregate counts enter the report.
+  `walk+ordered` excludes bytes also in `base`. For total repeated bytes add
+  each stream's internal repeats, each two-way bucket once and the three-way
+  bucket twice. A missing bucket in a recorded probe means zero.
+- This is not process-wide `pread64` accounting. It excludes the parent
+  witness, pack framing, index reads and other phases. A cross-stream overlap
+  is not necessarily removable: widely separated reads might need different
+  pinned snapshots or more memory to share a window.
 
 For one-commit SSH fetches the Git arm also restores the old tracking ref
 with an expected-tip check in the disposable receiver, keeping the new

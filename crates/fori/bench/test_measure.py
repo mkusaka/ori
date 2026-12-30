@@ -322,6 +322,17 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
                 hour_compare.load(None, 'transfer')
             del git['receiver_pread']
+            sample = next(r for r in data['go'] if r['op'] == 'fetch-ssh-little' and r['client'] == 'fori')
+            probe = dict(closure_objects=[2], boundary_blob_edges=[1], boundary_headers=[1],
+                         boundary_scan_reads=[1], boundary_scan_bytes=[4], pack_overlap=dict(
+                             streams=dict(walk=dict(calls=0, bytes=0), ordered=dict(calls=1, bytes=4),
+                                          base=dict(calls=0, bytes=0)), coverage={'ordered': 4}))
+            for target, reason in [(sample, 'inconsistent receiver evidence'), (git, 'unexpected pack overlap')]:
+                target.update(probe)
+                with self.assertRaisesRegex(ValueError, reason):
+                    hour_compare.load(None, 'transfer')
+                for key in probe:
+                    del target[key]
             new = copy.deepcopy(old)
             name = 'go/fetch-ssh-little'
             new[name]['fori'] = (2, dict(calls={'pread64': 6}, closure_objects=[0, 5], receiver_pread={
@@ -934,6 +945,81 @@ class Measurement(unittest.TestCase):
             for left, right in zip(mixed[::2], mixed[1::2]):
                 self.assertGreater(offsets[right[0]] - offsets[left[0]], 2 * 65536)
 
+    def test_pack_probe_regions(self):
+        import transfer_profile as tp
+        import hour_compare as hc
+
+        pack = 'a' * 40
+        root = dict(sid='root', thread='main')
+        walk = dict(root, event='region_enter', category='fetch', label='walk_objects')
+        parse = dict(walk, label='boundary_parse')
+        window = dict(root, event='data', category='odb', key='pack_window', value=f'{pack} 10 8')
+        events = [dict(root, event='cmd_name', name='fetch'), window, walk, window,
+                  dict(window, thread='worker'), dict(window, sid='root/server'),
+                  dict(walk, event='region_leave', t_rel=.01), parse,
+                  dict(window, key='boundary_pack', value=pack),
+                  dict(window, key='pack_ordered', value='14 8'), dict(window, value=f'{pack} 16 8'),
+                  dict(parse, event='region_leave', t_rel=.02), dict(root, event='exit', code=0)]
+        probe = dict(boundary_scan_reads=[1], boundary_scan_bytes=[8])
+        ranges = []
+        bench.fetch_visits(map(json.dumps, events), probe, ranges)
+        self.assertEqual(len(ranges), 4)
+        detail = tp.pack_overlap(ranges, probe)
+        self.assertEqual(detail['coverage'], {'walk': 4, 'walk+ordered': 2, 'walk+ordered+base': 2,
+                                              'ordered+base': 4, 'base': 2})
+        row = dict(probe, pack_overlap=detail, closure_objects=[1], boundary_headers=[1], boundary_blob_edges=[1])
+        self.assertIn('walk+ordered+base 2', hc.overlap_report(row))
+        for coverage in ({'walk': 8}, {'ordered': 9}, {'other': 1}, {'walk': True}, None):
+            with self.assertRaisesRegex(ValueError, 'pack'):
+                hc.receiver(dict(row, pack_overlap=dict(detail, coverage=coverage)))
+        with self.assertRaisesRegex(ValueError, 'disagrees'):
+            hc.receiver(dict(row, boundary_scan_bytes=[7]))
+        for change in ({'boundary_scan_reads': [2]}, {'boundary_scan_bytes': [9]},
+                       {'fetch_phases_us': probe['fetch_phases_us'] + [['boundary_retry', 0]]}):
+            with self.assertRaises(ValueError):
+                tp.pack_overlap(ranges, dict(probe, **change))
+        for bad in (ranges[2:], ranges + ranges[1:2], ranges[:-1] + [('boundary_parse', 'pack_window', 'b' * 40 + ' 1 2')]):
+            with self.assertRaises(ValueError):
+                tp.pack_overlap(bad, probe)
+        for value in ('-1 1', '0 0', '2 65537', '3 2 1', f'{1 << 64} 4'):
+            with self.assertRaisesRegex(ValueError, 'pack range'):
+                tp.pack_overlap(ranges + [('boundary_parse', 'pack_ordered', value)], probe)
+
+    def test_pack_overlap_matches_byte_sets(self):
+        import collections
+        import random
+        import transfer_profile as tp
+        import hour_compare as hc
+
+        rng = random.Random(41)
+        for width in (40, 64):
+            pack = 'a' * width
+            for _ in range(32):
+                events = []
+                covered = collections.defaultdict(set)
+                ordered = []
+                for name in ('walk', 'ordered', 'base'):
+                    phase = 'walk_objects' if name == 'walk' else 'boundary_parse'
+                    if name == 'ordered':
+                        events.append((phase, 'boundary_pack', pack))
+                    for _ in range(rng.randrange(int(name == 'ordered'), 8)):
+                        start, size = rng.randrange(32), rng.randrange(1, 16)
+                        source = 'b' * width if name == 'walk' and rng.randrange(2) else pack
+                        for pos in range(start, start + size):
+                            covered[source, pos].add(name)
+                        if name == 'ordered':
+                            ordered.append(size)
+                            events.append((phase, 'pack_ordered', f'{start} {size}'))
+                        else:
+                            events.append((phase, 'pack_window', f'{source} {start} {size}'))
+                probe = dict(fetch_phases_us=[['walk_objects', 0], ['boundary_parse', 0]],
+                             boundary_scan_reads=[len(ordered)], boundary_scan_bytes=[sum(ordered)])
+                expected = collections.Counter('+'.join(k for k in ('walk', 'ordered', 'base') if k in names)
+                                               for names in covered.values())
+                detail = tp.pack_overlap(events, probe)
+                self.assertEqual(detail['coverage'], dict(expected))
+                hc.overlap_report(dict(probe, pack_overlap=detail))
+
     def test_fetch_receiver_reads(self):
         import transfer_profile
 
@@ -1156,6 +1242,30 @@ class Measurement(unittest.TestCase):
             hc.receiver(dict(closure_reused_lookups=[1]))
         with self.assertRaisesRegex(ValueError, 'closure_reused_lookups'):
             bench.fetch_visits(map(json.dumps, [start, dict(reused, value=-1), done]), {})
+
+    def test_fetch_phase_ranking_requires_matched_paths(self):
+        import hour_compare as hc
+
+        name = 'go/fetch-ssh-little/plain'
+        labels = ('verify_received', 'install_loose', 'negative_trees', 'walk_objects',
+                  'boundary_lookup', 'boundary_sort', 'boundary_parse')
+        jobs = [{name: dict(host=dict(cpu='N2'), fetch_phases_us=list(zip(labels, [0, 1, 3, n, 20, 5, 8])))}
+                for n in (6, 10, 800)]
+
+        def output():
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                hc.rank_fetch_phases(jobs)
+            return out.getvalue()
+
+        self.assertIn('boundary_lookup 20, walk_objects 10, boundary_parse 8', output())
+        self.assertIn('verify_received 0', output())
+        jobs[0][name]['fetch_phases_us'].append(('boundary_retry', 100))
+        self.assertIn('no phase ranking', output())
+        del jobs[0][name]['fetch_phases_us']
+        self.assertIn('no phase ranking', output())
+        for job in jobs:
+            job[name].pop('fetch_phases_us', None)
+        self.assertEqual(output(), '')
 
     def test_fetch_phase_trace(self):
         import hour_compare as hc

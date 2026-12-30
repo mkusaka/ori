@@ -80,6 +80,58 @@ def repeated_bytes(ranges):
     return repeated
 
 
+def pack_overlap(events, probe):
+    # Count each covered byte in exactly one bucket, even across three streams
+    # or repeated visits by the same stream. Never combine different packs.
+    phases = [name for name, _ in probe.get('fetch_phases_us', [])]
+    if [p for p in phases if p in ('walk_objects', 'boundary_parse', 'boundary_retry')] != [
+            'walk_objects', 'boundary_parse']:
+        raise ValueError('expected one ordinary walk and one boundary scan')
+    streams = {key: dict(calls=0, bytes=0) for key in ('walk', 'ordered', 'base')}
+    points = collections.defaultdict(list)
+    boundary = None
+    for phase, key, value in events:
+        if not isinstance(value, str):
+            raise ValueError('invalid pack range event')
+        if key == 'boundary_pack':
+            if phase != 'boundary_parse' or boundary is not None or not re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', value):
+                raise ValueError('invalid boundary pack')
+            boundary = value
+            continue
+        if key == 'pack_ordered':
+            if phase != 'boundary_parse' or boundary is None:
+                raise ValueError('ordered read outside boundary pack')
+            stream, pack = 'ordered', boundary
+        else:
+            pack, _, value = value.partition(' ')
+            stream = 'walk' if phase == 'walk_objects' else 'base'
+            if not re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', pack) or (stream == 'base' and pack != boundary):
+                raise ValueError('invalid window pack')
+        if not re.fullmatch('[0-9]+ [0-9]+', value):
+            raise ValueError('invalid pack range')
+        start, size = map(int, value.split())
+        if not 0 < size <= 65536 or start + size >= 1 << 64:
+            raise ValueError('invalid pack range')
+        streams[stream]['calls'] += 1
+        streams[stream]['bytes'] += size
+        points[pack].extend(((start, stream, 1), (start + size, stream, -1)))
+    scan = streams['ordered']
+    if (not scan['calls'] or probe.get('boundary_scan_reads') != [scan['calls']]
+            or probe.get('boundary_scan_bytes') != [scan['bytes']]):
+        raise ValueError('ordered trace does not match completed scan')
+    coverage = collections.Counter()
+    for changes in points.values():
+        active = collections.Counter()
+        last = 0
+        for pos, stream, delta in sorted(changes):
+            if pos > last and sum(active.values()):
+                group = '+'.join(k for k in streams if active[k])
+                coverage[group] += pos - last
+            active[stream] += delta
+            last = pos
+    return dict(streams=streams, coverage=dict(coverage))
+
+
 def fetch_reads(lines, receiver):
     # A server pack can have the same basename. Count only the receiver's descriptors.
     reads = (line.lstrip() for line in lines if ' pread64(' in line or '<... pread64 resumed>' in line)
@@ -258,6 +310,19 @@ def profile(args, root):
                                  for line in probe.stderr.decode(errors='replace').splitlines()
                                  if line.startswith('receive: objects=')]
                 print(label, 'queues', row['queues'])
+                if label == 'fetch-ssh-little':
+                    # Per-read events distort the phase clock. Restore and run separately.
+                    restore()
+                    ranges, detail = [], {}
+                    with data.open('rb') as stream:
+                        bench.fetch_probe(cmd, stream, root, detail, ranges=ranges).check_returncode()
+                    cases.check_edit(bench.git, label, cmd)
+                    for key in ('closure_objects', 'closure_reused_lookups', 'boundary_headers', 'boundary_blob_edges',
+                                'boundary_scan_reads', 'boundary_scan_bytes'):
+                        if not detail.get(key) or detail[key] != row.get(key):
+                            raise ValueError(f'pack probe changed {key}')
+                    row['pack_overlap'] = pack_overlap(ranges, detail)
+                    print(label, 'pack coverage', row['pack_overlap'])
             if client == bench.A:
                 restore()
                 if label == 'fetch-ssh-little':
