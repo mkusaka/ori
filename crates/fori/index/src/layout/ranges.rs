@@ -62,7 +62,7 @@ verus! {
         let w = walk(tail@, start as int, old(active)@.len() as int, 0);
         &&& ret is Ok <==> w is Ok
         &&& ret is Err ==> w == Err(ret->Err_0)
-        &&& ret is Ok ==> w->Ok_0.1 == final(active)@.len()
+        &&& ret is Ok ==> w->Ok_0.1 == final(active)@.len() <= 128
         &&& ret is Ok ==> w->Ok_0.0 == (if final(active)@.len() == old(active)@.len() {
             start as int
         } else { final(dirs)@.last().len as int })

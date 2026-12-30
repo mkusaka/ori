@@ -228,7 +228,16 @@ fn new_ranges_use_absolute_lengths_after_a_partial_stack_close() -> Result<()> {
         .into_iter()
         .enumerate()
     {
+        let old = active.clone();
         directories(&mut dirs, &mut active, prev, path, i as u32, 5)?;
+        let lengths: Vec<_> = active.iter().map(|&j| dirs[j].len as usize).collect();
+        let expected: Vec<_> = memchr::memchr_iter(b'/', path).map(|j| j + 1).collect();
+        assert_eq!(lengths, expected);
+        for j in old {
+            let shared = path.starts_with(&prev[..dirs[j].len as usize]);
+            assert_eq!(active.contains(&j), shared);
+            assert_eq!(dirs[j].end, if shared { 5 } else { i as u32 });
+        }
         if i == 3 {
             assert_eq!(active, [0, 2, 4, 5]);
         }

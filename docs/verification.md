@@ -2111,6 +2111,30 @@ Failure can leave partial local records; the caller discards the failed
 layout. Global directory ordering, final range membership and binary search
 are separate obligations.
 
+### F84 — active directories across rows (F83 root)
+
+`compat/verify/ancestors.rs` composes the production F27 `stack::close`
+and F83 `ranges::scan` calls from `layout::directories`. Starting with an
+empty table and stack, each successful row leaves exactly one active table
+index per slash in its path, in increasing prefix-length order. Every active
+index is in bounds, its record still ends at the provisional row count and
+the depth stays at most 128. This holds for arbitrary successive paths of
+representable length and count, without assuming consecutive table indexes.
+
+The `retained` lemma proves that the surviving stack covers the shared
+prefix through the last retained slash. The `extended` lemma joins those
+records to the new suffix records. Each previously active record keeps its
+index, position on the stack and contents if its entire prefix matches.
+Otherwise its exclusive end becomes the current row ordinal, even when a
+new directory opens at the same byte length. A shorter next path cannot
+share a prefix longer than itself.
+
+The harness supplies a verified bytewise comparison in place of native
+slice equality, which must give the same answer at these in-bounds previous
+prefixes. It stops on the first failed component scan. This checks the
+stack transition, not full row decoding, global path ordering, the absence
+of later re-entry into a closed directory, or binary search of the table.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

@@ -145,6 +145,7 @@ INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
 INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
 INDEX_COMPONENTS = "crates/fori/index/src/layout/components.rs"
 INDEX_RANGES = "crates/fori/index/src/layout/ranges.rs"
+ANCESTORS = "compat/verify/ancestors.rs"
 INDEX_STACK = "crates/fori/index/src/layout/stack.rs"
 INDEX_VALIDATE = "crates/fori/index/src/layout/validate.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
@@ -1690,6 +1691,18 @@ PROOFS = [
         ("scan", INDEX_RANGES, "    Ok(())", "    Err(Failure::Depth)", "postcondition not satisfied"),
         ("check", "compat/verify/fori_ranges.rs", "components::scan(tail, start, depth, find)", "components::scan(tail, start, 0, find)", "assertion failed"),
         ("check", "compat/verify/fori_ranges.rs", "&mut active, tail, start, pos, count", "&mut active, tail, 0, pos, count", "assertion failed"),
+        ("close", INDEX_STACK, "let n = d.len as usize;", "let n = d.end as usize;", "postcondition not satisfied"),
+        ("close", INDEX_STACK, "if shared(n)", "if shared(0)", "postcondition not satisfied"),
+        ("close", INDEX_STACK, "d.end = pos;", "d.end = 0;", "invariant not satisfied at end of loop body"),
+        ("open", INDEX_STACK, "active.push(dirs.len());", "active.push(len as usize);", "postcondition not satisfied"),
+        ("scan", INDEX_RANGES, "pos, count, component as u32);", "pos, count, (component - start) as u32);", "invariant not satisfied at end of loop body"),
+        ("same", ANCESTORS, "n > prev.len() || n > path.len()", "n > prev.len() || n >= path.len()", "postcondition not satisfied"),
+        ("same", ANCESTORS, "if prev[i] != path[i]", "if prev[i] == path[i]", "assertion failed"),
+        ("step", ANCESTORS, "same(prev, path, n)", "same(prev, prev, n)", "unable to prove post-condition of closure"),
+        ("step", ANCESTORS, "dirs.as_mut_slice(), active, pos, matches", "dirs.as_mut_slice(), active, count, matches", "precondition not satisfied"),
+        ("step", ANCESTORS, "path.split_at(start)", "path.split_at(0)", "precondition not satisfied"),
+        ("step", ANCESTORS, "ranges::scan(dirs, active, tail, start, pos, count)", "ranges::scan(dirs, active, tail, start, pos, pos)", "precondition not satisfied"),
+        ("rows", ANCESTORS, "prev = path;", "prev = &[];", "invariant not satisfied at end of loop body"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
