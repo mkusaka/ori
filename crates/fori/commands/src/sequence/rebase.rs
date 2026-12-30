@@ -698,13 +698,15 @@ fn check_observers(ctx: &Context<'_>) -> Result<()> {
     }
     Ok(())
 }
-fn tracking(ctx: &mut Context<'_>, branch: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+fn tracking<H: HashKind>(
+    ctx: &mut Context<'_>,
+    refs: &dyn RefStore<H>,
+    branch: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>> {
     if let Some(short) = branch
-        && let Some(record) = crate::for_each_ref::tracking::read(&ctx.repo.config)?
-            .into_iter()
-            .find(|t| t.branch == short && !t.target.is_empty())
+        && let Some(target) = crate::for_each_ref::tracking::branch_target(&ctx.repo.config, refs, short)?
     {
-        return Ok(Some(record.target));
+        return Ok(Some(target));
     }
     // Git builtin/rebase.c:error_on_missing_default_upstream prints on stdout.
     ctx.line(if branch.is_some() {
@@ -947,10 +949,13 @@ fn start<H: HashKind>(
     };
     let short = branch.strip_prefix(b"refs/heads/").unwrap_or(b"HEAD");
     let tracked;
-    if !request.root && request.upstream.is_empty() {
-        let Some(name) = tracking(ctx, branch.strip_prefix(b"refs/heads/"))? else { return Ok(ExitStatus::Failure) };
+    let implicit = !request.root && request.upstream.is_empty();
+    if implicit {
+        let Some(name) = tracking(ctx, &*refs, branch.strip_prefix(b"refs/heads/"))? else {
+            return Ok(ExitStatus::Failure);
+        };
         tracked = name;
-        if refs.resolve(RefName::new(&tracked)?)?.id.is_none() {
+        if tracked.starts_with(b"refs/") && refs.resolve(RefName::new(&tracked)?)?.id.is_none() {
             return Err(Error::invalid(format!("invalid upstream '{}'", String::from_utf8_lossy(&tracked))));
         }
         request.upstream = &tracked;
@@ -966,7 +971,13 @@ fn start<H: HashKind>(
             ranges::commit(ctx, &objects, arg)
         }
     };
-    let upstream = (!request.root).then(|| resolve(request.upstream)).transpose()?;
+    let upstream = (!request.root).then(|| resolve(request.upstream)).transpose().map_err(|e| {
+        if implicit && matches!(e.reason(), fori_core::Reason::Invalid(_)) {
+            Error::invalid(format!("invalid upstream '{}'", String::from_utf8_lossy(request.upstream)))
+        } else {
+            e
+        }
+    })?;
     let mut graph = ranges::history(ctx, &objects)?;
     let mut synthetic = None;
     let mut onto = if request.root && request.onto.is_empty() {
@@ -1053,23 +1064,31 @@ fn start<H: HashKind>(
         request.onto = &keep_name;
     }
     let mut restriction = None;
-    if request.fork_point {
-        // Unlike ordinary revision lookup, get_fork_point needs a unique reflog.
+    if (request.fork_point || implicit) && ctx.repo.config.boolean("core.warnambiguousrefs", true)? {
+        // Ordinary lookup warns but accepts the first match; fork-point needs a unique reflog.
         let mut found = false;
         for &(prefix, suffix) in revision::REF_RULES {
             let candidate = [prefix, request.upstream, suffix].concat();
-            if let Ok(name) = RefName::new(&candidate)
+            if let Some(name) = revision::ref_candidate(&candidate)
                 && refs.resolve(name)?.id.is_some()
             {
                 if found {
-                    return Err(Error::invalid(format!(
-                        "Ambiguous refname: '{}'",
-                        String::from_utf8_lossy(request.upstream)
-                    )));
+                    let name = String::from_utf8_lossy(request.upstream);
+                    for arg in [request.upstream, request.onto] {
+                        if arg == request.upstream {
+                            eprintln!("warning: refname '{name}' is ambiguous.");
+                        }
+                    }
+                    if request.fork_point {
+                        return Err(Error::invalid(format!("Ambiguous refname: '{name}'")));
+                    }
+                    break;
                 }
                 found = true;
             }
         }
+    }
+    if request.fork_point {
         let reference = revision::resolve::<H>(ctx, request.upstream)?;
         let name = reference.name.ok_or_else(|| Error::invalid("expected a ref"))?;
         let name = RefName::new(&name)?;

@@ -232,11 +232,24 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
     };
     let mut args = args.iter().map(|arg| arg.as_bytes());
     let mut names = Vec::new();
+    let mut stdin_at = None;
+    let mut walk = None;
+    let mut reverse = false;
     while let Some(arg) = args.next() {
         match arg {
             b"--" => {
                 names.extend(args);
                 break;
+            }
+            b"--stdin" => {
+                if stdin_at.replace(names.len()).is_some() {
+                    return Err(Error::invalid("--stdin given twice?"));
+                }
+            }
+            b"--reverse" => reverse = !reverse,
+            b"--not" => names.push(arg),
+            _ if matches!(arg, b"--max-count" | [b'-', b'0'..=b'9', ..]) || arg.starts_with(b"--max-count=") => {
+                crate::rev_list::walk_limit(walk.get_or_insert_with(Default::default), arg, &mut args)?;
             }
             b"-n" | b"--no-commit" => opts.no_commit = true,
             b"-x" if action == Action::Pick => opts.origin = true,
@@ -309,6 +322,19 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
     }
     opts.allow_empty |= opts.redundant == Redundant::Keep;
     opts.check_forward(action)?;
+    let mut input = Vec::new();
+    if let Some(at) = stdin_at {
+        // The shared reader isolates stdin's --not state from the command line.
+        let inverted = names[..at].iter().filter(|&&name| name == b"--not").count() % 2 != 0;
+        if inverted {
+            input.push(OsString::from("--not"));
+        }
+        let paths = crate::rev_list::input::read(ctx, &mut input)?;
+        if !paths.is_empty() || input.iter().any(|s| s.as_bytes().starts_with(b"-") && s != "--not") {
+            return Err(Error::unsupported("replay stdin paths or revision options"));
+        }
+        names.splice(at..at, input.iter().skip(usize::from(inverted)).map(|s| s.as_bytes()));
+    }
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
     let machine = Replay {
         objects: &objects,
@@ -319,7 +345,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
         minimum: revision::minimum(config, &objects)?,
         rerere: crate::rerere::enabled(ctx)?,
     };
-    let todo = todo::plan(ctx, &machine, &names)?;
+    let todo = todo::plan(ctx, &machine, &names, walk, reverse)?;
     todo::execute(ctx, machine, head, todo)
 }
 

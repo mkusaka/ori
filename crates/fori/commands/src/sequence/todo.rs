@@ -13,37 +13,69 @@ pub(super) struct Todo<H: HashKind> {
     persist: bool,
 }
 
-pub(super) fn plan<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>, names: &[&[u8]]) -> Result<Todo<H>> {
-    let range = names.iter().any(|name| name.windows(2).any(|s| s == b"..") || name.starts_with(b"^"));
+pub(super) fn plan<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    names: &[&[u8]],
+    options: Option<fori_history::Options>,
+    reverse: bool,
+) -> Result<Todo<H>> {
+    let walk = options.is_some() || names.iter().any(|name| name.windows(2).any(|s| s == b".."));
+    let mut persist = walk
+        || names
+            .iter()
+            .any(|name| name.ends_with(b"^!") || name.ends_with(b"^@") || name.windows(2).any(|s| s == b"^-"));
     let mut ids = Vec::new();
     let objects = machine.objects;
-    let mut first_body = None;
-    if range {
+    if persist || names.iter().any(|name| name.starts_with(b"^") || *name == b"--not") {
         let mut graph = ranges::history(ctx, objects)?;
         let mut range = ranges::Range::default();
         for arg in names {
             range.add(ctx, objects, &mut graph, arg)?;
         }
-        let mut walk = graph.excluding(&range.tips, &range.negative, Default::default())?;
-        let mut page = Page::default();
-        while walk.read_page(Need::Ids, 256, &mut page)? {
-            ids.extend_from_slice(page.ids());
+        // A cancelled exclusion or ^@ expands the input without enabling a walk.
+        if !walk && range.negative.is_empty() {
+            ids = range.tips;
+        } else {
+            if options.is_some() && range.tips.len() > 1 {
+                return Err(Error::unsupported("limited replay with multiple tips"));
+            }
+            let mut walk = graph.excluding(&range.tips, &range.negative, options.unwrap_or_default())?;
+            let mut page = Page::default();
+            while walk.read_page(Need::Ids, 256, &mut page)? {
+                ids.extend_from_slice(page.ids());
+            }
+            // Apply the limit before reversing for cherry-pick, but not revert.
+            if (machine.action == Action::Pick) != reverse {
+                ids.reverse();
+            }
+            let first_body = ids.first().and_then(|&id| graph.into_verified_commit(id).map(|body| (id, body)));
+            return Todo::new(ids, first_body, true);
         }
-        if machine.action == Action::Pick {
-            ids.reverse();
-        }
-        first_body = ids.first().and_then(|&id| graph.into_verified_commit(id).map(|body| (id, body)));
     } else {
         for name in names {
             ids.push(ranges::commit(ctx, objects, name)?);
         }
     }
-    if ids.is_empty() {
-        return Err(Error::invalid("empty commit set passed"));
+    if ids.len() > 1 {
+        persist = true;
+        let mut seen = std::collections::HashSet::new();
+        ids.retain(|id| seen.insert(*id));
     }
-    let persist = range || ids.len() > 1;
-    let steps = ids.into_iter().map(|id| (id, 0)).collect();
-    Ok(Todo { steps, first_body, text: Vec::new(), persist })
+    if reverse {
+        ids.reverse();
+    }
+    Todo::new(ids, None, persist)
+}
+
+impl<H: HashKind> Todo<H> {
+    fn new(ids: Vec<Id<H>>, first_body: Option<(Id<H>, Vec<u8>)>, persist: bool) -> Result<Self> {
+        if ids.is_empty() {
+            return Err(Error::invalid("empty commit set passed"));
+        }
+        let steps = ids.into_iter().map(|id| (id, 0)).collect();
+        Ok(Self { steps, first_body, text: Vec::new(), persist })
+    }
 }
 
 /// Only a direct parent edge skips commit creation. Otherwise --ff still

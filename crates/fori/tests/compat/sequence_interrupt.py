@@ -177,6 +177,9 @@ def check_retry(base, trace, kind):
     check_checkout_hook(base/'checkout', kind)
     for event in ('preparing', 'committed', 'lock', 'staged'):
         check_forward_checkout(base/'pick-forward'/event, kind, event)
+    check_replay_input(base/'replay-input', kind)
+    for target in ('HEAD', 'topic'):
+        check_local_upstream(base/('upstream-'+target), kind, target)
     for event in ('editor', 'current', 'forward'):
         check_saved_hook(base/event, kind, 'rebase', event)
     check_apply_receipts(base/'apply', kind)
@@ -295,6 +298,52 @@ def check_changed_checkout(base, kind, backend, event, action='--skip'):
     assert not code and not journal.exists() and r.setup('rev-parse', 'peer') == peer, err
     assert r.setup('rev-parse', 'stash').strip() == saved.strip()
     assert r.setup('show', 'stash:one') == b'private edit\n'
+    r.setup('fsck', '--strict')
+
+
+def check_replay_input(base, kind):
+    r = Repo(base, TOOLS[0], kind)
+    series(r, 'rebase')
+    r.setup('switch', '-q', 'main')
+    r.setup('reset', '--hard', 'topic~3')
+    first = r.setup('rev-parse', 'topic~2')
+    before = r.state(raw=True)
+    for tail in (b'bad\0name\n', b'--tags\n', b'--\nfile\n', b'unknown\n'):
+        code, _, err = r.call(TOOLS[1], ['cherry-pick', '--ff', '--stdin'], first + tail)
+        assert code and r.state(raw=True) == before, (tail, err)
+    r.setup('fsck', '--strict')
+
+
+def check_local_upstream(base, kind, target):
+    r = Repo(base, TOOLS[0], kind)
+    divergence(r, False)
+    r.setup('branch', 'local', target)
+    r.setup('tag', 'local', 'topic')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'local')
+    r.write('file', b'private edit\n')
+    os.utime(r.root/'file', (1700000000, 1700000000))
+    r.setup('add', 'file')
+
+    def peer():
+        name = 'refs/heads/local'
+        return r.setup('rev-parse', name), r.setup('reflog', 'show', '--format=%H %gs', name)
+
+    original = peer()
+    before = r.state(raw=True)
+    code, _, err = r.call(TOOLS[1], ['rebase', '--autostash'])
+    assert code == 128 and b'Ambiguous refname' in err and r.state(raw=True) == before, (target, err)
+    args = ['-c', 'core.warnAmbiguousRefs=false', 'rebase']
+    # Pin the index against Git's optional stat refresh on staged refusal.
+    lock = r.write('.git/index.lock', b'peer')
+    before = r.state(raw=True)
+    code, _, err = r.call(TOOLS[1], args)
+    assert code == 1 and r.state(raw=True) == before, (target, err)
+    assert original[1] and peer() == original
+    lock.unlink()
+    code, _, err = r.call(TOOLS[1], args+['--autostash'])
+    assert code == 0 and r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic'), (target, err)
+    assert (r.root/'file').read_bytes() == b'private edit\n' and peer() == original
     r.setup('fsck', '--strict')
 
 
