@@ -168,8 +168,12 @@ def mac_io_pairs(rows):
     return sorted(pairs, key=lambda row: -(MAC_IO_SECONDS[row['shard']] + MAC_IO_SECONDS[row['peer']['shard']]))
 
 
+# Mixed-io-9 upload gaps project 16 and 15 minutes. Keep both initial
+# reftable failure reproductions (0 and 1) independent of the x64 volume.
+ARM_AFTER_VOLUME = {2, 4, 5}
+
+
 def native_shards(matrices):
-    # Each push matrix waits only for the matching native build.
     if 'series' in matrices:
         groups = {'ubuntu-24.04-arm': 'series_arm', 'ubuntu-24.04': 'series_x64'}
         rows = matrices['series']['include']
@@ -183,7 +187,10 @@ def native_shards(matrices):
         return matrices
     result = {}
     for row in rows:
-        result.setdefault(groups[row['os']], {'include': []})['include'].append(row)
+        group = groups[row['os']]
+        if group == 'io_linux' and row['os'] == 'ubuntu-24.04-arm' and row['shard'] in ARM_AFTER_VOLUME:
+            group = 'io_after_volume'
+        result.setdefault(group, {'include': []})['include'].append(row)
     if 'io_macos' in result:
         mac = result['io_macos']
         mac['include'] = mac_io_pairs(mac['include'])

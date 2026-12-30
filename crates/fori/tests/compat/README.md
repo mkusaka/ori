@@ -57,6 +57,22 @@ To check a writer-site redistribution offline, run `python3 replay_effects.py DI
 
 Pushes to `fori-ci/mixed-series-*` run only series on Linux (170 seeds per kind). The `mixed-effects-*`, `mixed-io-*` and `mixed-sequence-*` branches select writer sites, I/O errors and sequence interruptions respectively. Other `fori-ci/mixed**` pushes run races and kills on Linux and macOS for all four kinds, reftable first. Linux defaults to ARM64. When `FORI_LINUX_X64` is set, races, kills and series run all four kinds on x64 and repeat SHA-256/reftable on ARM64.
 
+The ARM layout reserves two of four concurrent machines for macOS and one
+for ARM writer shards 0, 1 and 3. The fourth runs the standalone x64 volume
+check, then ARM shards 2, 4 and 5. Both ARM queues require a successful
+Linux build. A volume failure stays red but releases its slot; it does not
+suppress the second queue. A delayed volume can delay those three shards.
+Neither ARM queue waits for the other or for macOS.
+
+Run `python3 replay_arm_io.py DIRECTORY` with the saved `jobs.json` from a
+mixed I/O run to compare the two layouts. The observed Linux tail runs from
+ARM build completion through the last ARM writer or x64 volume completion.
+The model keeps the observed volume delay and each writer job duration,
+but assumes no new queue waits. It excludes macOS and is not a prediction
+of total workflow time. Exit 1 means a measured job failed. Exit 2 means
+the sample cannot be timed, including pending or interrupted jobs. Check
+`io_assignments.py` separately for complete artifacts.
+
 The `mixed-io-*` volume check needs Linux x64. When Linux writers use ARM, the volume job builds its own x64 client alongside the native producers. When they use x64, the volume is listed first in the single-slot Linux matrix to avoid waiting behind all six writer shards. Matrix order is a scheduling preference, not proof of pickup. Check actual job starts.
 
 The Mac I/O matrix runs 24 numbered shards in 12 jobs. The planner pairs

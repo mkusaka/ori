@@ -18,6 +18,7 @@ from zipfile import ZipFile
 from io_assignments import assignments
 from mixed_jobs import KINDS, MAC_IO_SECONDS, SEQUENCE_COST, mac_io_pairs, native_shards, plan, series, series_order
 from replay_effects import replay as replay_effects, trials as effect_trials
+from replay_arm_io import replay as replay_arm_io
 from replay_io import replay as replay_io
 from replay_series import replay, timings
 
@@ -267,6 +268,73 @@ def io_rows(matrix):
             yield peer
 
 
+class ArmWriterSchedule(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        names = ['io-linux-tools', 'writer errors ubuntu-24.04 volume']
+        names.extend(f'writer errors ubuntu-24.04-arm {i}' for i in range(6))
+        self.jobs = [dict(id=i, run_id=4, run_attempt=1, head_sha='b' * 40, name=name,
+                          status='completed', conclusion='success', runner_id=9, steps=[],
+                          started_at=f'2026-01-01T00:{max(0, i-1):02}:00Z',
+                          completed_at=f'2026-01-01T00:{max(1, i):02}:00Z')
+                     for i, name in enumerate(names)]
+
+    def report(self):
+        data = dict(total_count=len(self.jobs), jobs=self.jobs[::-1])
+        (self.root / 'jobs.json').write_text(json.dumps(data))
+        with redirect_stdout(StringIO()) as output:
+            code = replay_arm_io(self.root)
+        return code, output.getvalue()
+
+    def test_reuse_only_after_volume_and_preserve_failure(self):
+        code, text = self.report()
+        self.assertEqual(code, 0)
+        self.assertIn('observed Linux tail=360s ARM machine-minutes=6.00', text)
+        self.assertIn('direct=180s after-volume=180s serial=360s split=180s', text)
+        self.jobs[1].update(completed_at='2026-01-01T00:03:00Z', conclusion='failure',
+                            steps=[dict(name='Kernel', conclusion='failure')])
+        code, text = self.report()
+        self.assertEqual(code, 1)
+        self.assertIn('volume-delay=120s', text)
+        self.assertIn('serial=360s split=300s', text)
+        # A very late volume can make the second queue slower, not faster.
+        self.jobs[1]['completed_at'] = '2026-01-01T00:09:00Z'
+        self.assertIn('serial=480s split=660s', self.report()[1])
+
+    def test_observed_peak_includes_volume_but_not_touching_endpoints(self):
+        self.assertIn('consumer-peak=1', self.report()[1])
+        self.jobs[4].update(started_at=self.jobs[2]['started_at'], completed_at=self.jobs[2]['completed_at'])
+        self.assertIn('consumer-peak=2', self.report()[1])
+        self.jobs[1]['completed_at'] = self.jobs[2]['completed_at']
+        with self.assertRaisesRegex(ValueError, 'simultaneous'):
+            self.report()
+
+    def test_cannot_time_incomplete_or_interrupted_work(self):
+        for change in [dict(runner_id=0), dict(conclusion='failure'), dict(status='queued'),
+                       dict(started_at='2026-01-01T00:00:00Z'), dict(run_attempt=2)]:
+            with self.subTest(change=change), patch.dict(self.jobs[-1], change), self.assertRaises(ValueError):
+                self.report()
+        self.jobs.pop()
+        with self.assertRaisesRegex(ValueError, 'six ARM'):
+            self.report()
+
+    def test_only_second_arm_queue_depends_on_volume_completion_not_success(self):
+        workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
+        direct, deferred = workflow.split('\n  io:\n', 1)[1].split('\n  io-macos:', 1)[0].split('\n  io-after-volume:')
+        self.assertIn('needs: [plan, io-linux-tools]', direct)
+        self.assertIn('needs: [plan, io-linux-tools, io-volume]', deferred)
+        self.assertIn("!cancelled() && needs.plan.result == 'success' && needs.io-linux-tools.result == 'success' "
+                      "&& needs.plan.outputs.io_after_volume != '' }}", deferred)
+        self.assertIn('io_after_volume: ${{ steps.plan.outputs.io_after_volume }}', workflow)
+        self.assertIn('steps: *io-shard', deferred)
+        for block, group in [(direct, 'io_linux'), (deferred, 'io_after_volume')]:
+            for line in ('max-parallel: 1', 'fail-fast: false', 'timeout-minutes: 90', 'runs-on: *platform',
+                         'matrix: ${{ fromJSON(needs.plan.outputs.' + group + ') }}'):
+                self.assertIn(line, block)
+
+
 class WriterAssignments(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -400,7 +468,7 @@ class PairedWriterJobs(unittest.TestCase):
 
     def test_failed_shard_and_upload_do_not_gate_the_second_on_job_success(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
-        shared = workflow.split('steps: &io-shard', 1)[1].split('  io-macos:', 1)[0]
+        shared = workflow.split('steps: &io-shard', 1)[1].split('  io-after-volume:', 1)[0]
         self.assertIn("!cancelled() && steps.io-clients.outcome == 'success' && matrix.os == 'macos-26'", shared)
         self.assertIn('id: io-clients', shared)
         self.assertEqual(shared.count('timeout-minutes: 90'), 2)
@@ -500,7 +568,7 @@ if [ "$name" = "$FAIL" ]; then exit 17; fi
 
         commands = [cmd.split()[0] for cmd in COMMANDS]
         workflow = (self.SCRIPT.parents[3] / '.github/workflows/fori-mixed.yml').read_text()
-        shared = workflow.split('steps: &io-shard', 1)[1].split('  io-macos:', 1)[0]
+        shared = workflow.split('steps: &io-shard', 1)[1].split('  io-after-volume:', 1)[0]
         standalone = workflow.split('  io-volume:', 1)[1].split('  series-x64-tools:', 1)[0]
         self.assertIn("if: matrix.shard == 'volume'", shared)
         self.assertIn("!cancelled() && steps.volume.outcome == 'success'", shared)
@@ -777,7 +845,9 @@ class MixedJobs(unittest.TestCase):
                 ref = 'fori-ci/mixed-io-7'
                 pushed = plan('push', '', '', '', 170, ref, x64=x64)
                 groups = workflow_outputs('push', '', ref, x64)
-                expected = {'io_linux', 'io_macos'} if x64 else {'io_linux', 'io_macos', 'io_volume'}
+                expected = {'io_linux', 'io_macos'}
+                if not x64:
+                    expected.update(('io_volume', 'io_after_volume'))
                 self.assertEqual(set(groups), expected)
                 self.assertEqual(len(groups['io_macos']['include']), 12)
                 all_rows = [row for matrix in groups.values() for row in io_rows(matrix)]
@@ -791,6 +861,10 @@ class MixedJobs(unittest.TestCase):
                     self.assertEqual(groups['io_linux']['include'][0], volume[0])
                 else:
                     self.assertEqual(groups['io_volume']['include'], volume)
+                    self.assertEqual([row['shard'] for row in groups['io_linux']['include']], [0, 1, 3])
+                    deferred = groups['io_after_volume']['include']
+                    self.assertEqual([row['shard'] for row in deferred], [2, 4, 5])
+                    self.assertEqual({row['os'] for row in deferred}, {'ubuntu-24.04-arm'})
 
     def test_io_writer_and_durability_coverage_after_rebalancing(self):
         from writers import IO_WRITERS

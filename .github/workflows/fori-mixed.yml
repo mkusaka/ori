@@ -44,6 +44,7 @@ jobs:
       sequence: ${{ steps.plan.outputs.sequence }}
       effects: ${{ steps.plan.outputs.effects }}
       io_linux: ${{ steps.plan.outputs.io_linux }}
+      io_after_volume: ${{ steps.plan.outputs.io_after_volume }}
       io_macos: ${{ steps.plan.outputs.io_macos }}
       io_volume: ${{ steps.plan.outputs.io_volume }}
       series: ${{ steps.plan.outputs.series }}
@@ -574,13 +575,25 @@ jobs:
           name: writer-errors-${{ matrix.os }}-${{ matrix.peer.shard }}
           path: 'paired-logs/*.log'
           if-no-files-found: error
+  io-after-volume:
+    needs: [plan, io-linux-tools, io-volume]
+    # Reuse the x64 volume slot even if that test failed. Only the ARM build supplies clients.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.io-linux-tools.result == 'success' && needs.plan.outputs.io_after_volume != '' }}
+    name: *io-name
+    timeout-minutes: 90
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.io_after_volume) }}
+    runs-on: *platform
+    steps: *io-shard
   io-macos:
     needs: [plan, io-macos-tools]
     if: *has-macos-io
     name: writer errors ${{ matrix.os }} ${{ matrix.shard }} and ${{ matrix.peer.shard }}
     timeout-minutes: 185
     strategy:
-      # Reserve one slot for Linux and another for a standalone x64 volume if needed.
+      # ARM writers reuse the standalone volume slot; x64 writers share one slot with volume.
       max-parallel: ${{ vars.FORI_LINUX_X64 && 3 || 2 }}
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.io_macos) }}
