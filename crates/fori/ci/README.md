@@ -195,6 +195,30 @@ remains there, coordinate a controlled probe with the administrator. Check
 architecture, native build and interposition in `fori-ci/runner-smoke*`.
 Restore only verified pools and confirm the next jobs use the intended labels.
 
+## Verify hosted measurement clients
+
+`fori-bench`, `fori-upkeep` and the shared ARM jobs in `fori-profile` pass
+an expected digest separately from `bench-client.tar`. The producer writes
+its `digest` step output after packing succeeds. The consumer receives that
+job output as `FORI_CLIENT_DIGEST` only during restore. For the split bench
+matrix, `plan` has no digest; the only other direct dependency is the
+matching native producer. Do not make one OS wait for the other.
+
+The digest is SHA-256 of the ordered `shasum -a 256` lines including the
+final newline. Paths are relative to `crates/fori` and include the Rust
+host. The CLI is first, followed by `fori-http` only for HTTP profiles.
+This compares the restored executables, not ZIP metadata or the archive
+transport checksum. Existing link, executable and Linux static checks
+still apply. The digest matches a build in this run, not a trusted release
+signature or a guarantee of reproducibility between builds.
+
+A missing or malformed expected digest stops before extraction. Changed
+bytes or paths fail the restore step before measurement. Treat a failed
+restore as missing evidence, never substitute a locally built executable.
+When reviewing a run, check the producer output, every matching restore
+step and the expected sample inventory separately. A successful download
+alone is not a successful measurement.
+
 ## Check the hosted x64 comparison
 
 When ARM is primary, the additional hosted x64 overlap job needs two x64

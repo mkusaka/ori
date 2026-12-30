@@ -1,4 +1,5 @@
 """Check the compatibility job handoff without building native binaries."""
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -176,6 +177,27 @@ class ProfileClients(unittest.TestCase):
             self.assertNotIn('cargo build', body)
         self.assertEqual(triggers, [])
 
+    def test_samples_take_the_digest_from_their_own_producer(self):
+        workflows = SCRIPT.parents[3] / '.github/workflows'
+        bench = (workflows / 'fori-bench.yml').read_text()
+        upkeep = (workflows / 'fori-upkeep.yml').read_text()
+        for workflow in (bench, upkeep, self.workflow):
+            self.assertEqual(workflow.count('digest: ${{ steps.package.outputs.digest }}'), 1)
+            self.assertEqual(workflow.count('id: package'), 1)
+            self.assertEqual(workflow.count('FORI_CLIENT_DIGEST:'), 1)
+            self.assertLess(workflow.index('id: package'), workflow.index('path: bench-client.tar'))
+            restore = workflow.split('FORI_CLIENT_DIGEST:', 1)[1].split('\n      - ', 1)[0]
+            self.assertIn('compat_clients.sh ', restore)
+            self.assertIn('restore-', restore)
+        self.assertIn('needs.bench-tools.outputs.digest', upkeep)
+        self.assertIn('needs.profile-tools.outputs.digest', self.workflow)
+        self.assertIn('outputs: &client-outputs', bench)
+        self.assertIn('outputs: *client-outputs', bench)
+        self.assertIn('needs: [plan, linux-tools]', bench)
+        self.assertIn('needs: [plan, macos-tools]', bench)
+        self.assertIn("join(needs.*.outputs.digest, '')", bench)
+        self.assertNotIn('digest:', bench.split('\n  plan:\n')[1].split('\n  linux-tools:\n')[0])
+
     def test_http_trials_run_both_checks_after_a_valid_restore_and_keep_failures(self):
         body = self.job('http').split('Validate truncated responses and bundle downloads', 1)[1]
         self.assertIn("!cancelled() && steps.client.outcome == 'success' && matrix.replica != 5", body)
@@ -224,10 +246,87 @@ class CompatibilityClients(unittest.TestCase):
     def transfer(self, mode, host='native', success=True, *, system='macOS', cli=None, arch='X64'):
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'],
                    HOST_TRIPLE=host, RUNNER_OS=system, RUNNER_ARCH=arch, FORI=str(cli or self.cli),
-                   GITHUB_ENV=str(self.root / 'exports'))
+                   GITHUB_ENV=str(self.root / 'exports'), GITHUB_OUTPUT=str(self.root / 'outputs'))
+        output = self.root / 'outputs'
+        env.pop('FORI_CLIENT_DIGEST', None)
+        if mode.startswith('pack-bench'):
+            output.unlink(missing_ok=True)
+        elif mode.startswith('restore-bench') and output.exists():
+            env['FORI_CLIENT_DIGEST'] = output.read_text().removeprefix('digest=').rstrip('\n')
         result = subprocess.run(['bash', SCRIPT, mode], env=env, cwd=self.root, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stderr)
         return result.stdout
+
+    def test_missing_or_invalid_output_stops_before_extraction(self):
+        self.transfer('pack-bench')
+        shutil.rmtree(self.target)
+        output = self.root / 'outputs'
+        output.unlink()
+        self.transfer('restore-bench', success=False)
+        self.assertFalse(self.target.exists())
+        for value in ('', '*', 'a' * 63, 'x' * 64, 'b' * 65):
+            output.write_text('digest=' + value + '\n')
+            self.transfer('restore-bench', success=False)
+            self.assertFalse(self.target.exists())
+
+    def test_bench_rejects_changed_cli_or_helper_even_in_a_valid_archive(self):
+        output = self.root / 'outputs'
+        for variant, changed in [('bench', 'fori'), ('bench-http', 'fori-http')]:
+            with self.subTest(variant=variant):
+                original = self.transfer('pack-' + variant)
+                self.assertEqual(output.read_text(), 'digest=' + hashlib.sha256(original).hexdigest() + '\n')
+                # Simulate a different producer with the same layout and executable modes.
+                (self.folder / changed).write_text('other build')
+                saved = output.read_text()
+                replacement = self.transfer('pack-' + variant)
+                self.assertNotEqual(original, replacement)
+                output.write_text(saved)
+                shutil.rmtree(self.target)
+                self.transfer('restore-' + variant, success=False)
+                self.assertEqual((self.folder / changed).read_text(), 'other build')
+                if variant == 'bench':
+                    helper = self.folder / 'fori-http'
+                    helper.write_text('fori-http')
+                    helper.chmod(0o755)
+
+    def test_bench_same_executable_bytes_under_another_host_do_not_match(self):
+        self.transfer('pack-bench')
+        original = (self.root / 'outputs').read_text()
+        self.folder.parent.rename(self.target / 'other')
+        self.cli.unlink()
+        self.cli.symlink_to('../other/release/fori')
+        self.transfer('pack-bench', 'other')
+        (self.root / 'outputs').write_text(original)
+        shutil.rmtree(self.target)
+        self.transfer('restore-bench', 'other', success=False)
+        self.assertEqual(self.cli.read_bytes(), b'fori')
+
+    def test_http_archive_cannot_silently_be_used_as_a_cli_only_sample(self):
+        self.transfer('pack-bench-http')
+        shutil.rmtree(self.target)
+        self.transfer('restore-bench', success=False)
+        self.assertFalse((self.folder / 'fori-http').exists())
+
+    def test_failed_hash_or_pack_does_not_publish_a_digest(self):
+        for tool in ('shasum', 'tar'):
+            with self.subTest(tool=tool):
+                stub = self.root / tool
+                stub.write_text('#!/bin/sh\nexit 31\n')
+                stub.chmod(0o755)
+                self.transfer('pack-bench', success=False)
+                self.assertFalse((self.root / 'outputs').exists())
+                stub.unlink()
+
+    def test_digest_failure_stops_before_linux_measurement_checks(self):
+        host = self.static_fixture('aarch64-unknown-linux-gnu')
+        (self.root / 'rustc').write_text('#!/bin/sh\necho "host: $HOST_TRIPLE"\n')
+        self.transfer('pack-bench', host, system='Linux', arch='ARM64')
+        shutil.rmtree(self.target)
+        (self.root / 'outputs').write_text('digest=' + '0' * 64 + '\n')
+        (self.root / 'readelf').write_text('#!/bin/sh\ntouch inspected\nexit 1\n')
+        self.transfer('restore-bench', host, system='Linux', arch='ARM64', success=False)
+        self.assertTrue(self.cli.is_file())
+        self.assertFalse((self.root / 'inspected').exists())
 
     def test_bench_preserves_only_the_native_release_and_its_relative_link(self):
         host = 'aarch64-apple-darwin'
