@@ -46,23 +46,72 @@ fn advance<H: HashKind>(
     for name in ["author-script", "final-commit", "original-commit"] {
         state::discard(ctx, &format!("rebase-apply/{name}"))?;
     }
-    let expected = active.map_or(Expected::Missing, Expected::Id);
+    let expected = active.map_or(Expected::Missing, Expected::Direct);
     update(ctx, machine.refs, b"REBASE_HEAD", expected, Change::Delete, b"")?;
     Apply::save(ctx, "abort-safety", format!("{tip}\n").as_bytes())?;
     Apply::save(ctx, "next", format!("{}\n", number.saturating_add(1)).as_bytes())
 }
 
+fn unmapped<H: HashKind>(rewritten: &[u8], source: Id<H>) -> bool {
+    rewritten.split_inclusive(|&b| b == b'\n').all(|row| {
+        let Some(line) = row.strip_suffix(b"\n") else { return false };
+        let mut ids = line.splitn(2, |&b| b == b' ');
+        ids.next().and_then(Id::<H>::from_hex).is_some_and(|old| old != source)
+            && ids.next().and_then(Id::<H>::from_hex).is_some()
+    })
+}
+
+fn pick_log(action: &[u8], text: &[u8]) -> Vec<u8> {
+    [action, b" (pick): ", message::subject(text)].concat()
+}
+
 impl<H: HashKind> Session<'_, H> {
+    // HEAD can land before the rewritten mapping. Only an explicit skip may
+    // finish that pick, and only with both the draft and the actual transition.
+    fn published(
+        &self,
+        objects: &ObjectStore<H>,
+        refs: &dyn RefStore<H>,
+        parent: Id<H>,
+        author: &[u8],
+        text: &[u8],
+        action: &[u8],
+    ) -> Result<bool> {
+        let log = refs.reflog(RefName::new(b"HEAD")?)?;
+        let Some(entry) = log.checked_entries().next_back().transpose()? else {
+            return Ok(false);
+        };
+        let Ready { tip, tree } = self.before;
+        if entry.old != parent || entry.new != tip || entry.message != pick_log(action, text) {
+            return Ok(false);
+        }
+        let mut raw = Vec::new();
+        objects.read(&tip, &mut raw)?;
+        let commit = Commit::<H>::parse(&raw)?;
+        let Some(committer) = commit.headers().find_map(|h| h.value(b"committer")) else {
+            return Ok(false);
+        };
+        Ok(super::identity(committer)?.0 == entry.committer
+            && raw == super::record::encode(tree, &[parent], author, committer, text))
+    }
+
     pub(super) fn resume(
         self,
         ctx: &mut Context<'_>,
         objects: &ObjectStore<H>,
         refs: &dyn RefStore<H>,
-        index: &fori_index::Image<H>,
+        snapshot: crate::stage::Snapshot<H>,
         skip: bool,
     ) -> Result<ExitStatus> {
         let Self { dir, branch, original, onto, ref before, saved } = self;
         let required = |key: &str| read(dir, key)?.ok_or_else(|| Error::corrupt(format!("missing apply state {key}")));
+        let receipts = || {
+            ["next", "last", "abort-safety", "original-commit", "author-script", "final-commit", "rewritten"]
+                .into_iter()
+                .map(|key| crate::prune_packed::Stamp::get(&dir.join(key)))
+                .collect::<Result<Vec<_>>>()
+        };
+        let observed = skip.then(receipts).transpose()?;
         let (Some(next), Some(last)) = (read(dir, "next")?, read(dir, "last")?) else {
             eprintln!("error: incomplete rebase-apply counters; check 'git status' before restarting");
             return Ok(ExitStatus::Failure);
@@ -89,10 +138,16 @@ impl<H: HashKind> Session<'_, H> {
             eprintln!("error: cannot identify the current rebase-apply patch");
             return Ok(ExitStatus::Failure);
         };
-        let active = refs.resolve(RefName::new(b"REBASE_HEAD")?)?.id;
+        let active = match refs.read(RefName::new(b"REBASE_HEAD")?)? {
+            Some(fori_refs::Target::Direct(id, _)) => Some(id),
+            None => None,
+            _ => return Err(Error::invalid("apply rebase head changed")),
+        };
+        let safety = Id::<H>::parse(required("abort-safety")?.trim_ascii())?;
+        let moved = safety != before.tip;
         // am records original-commit before setting REBASE_HEAD. Only skip can use that partial draft.
         if active != Some(source) && (!skip || active.is_some())
-            || Id::<H>::parse(required("abort-safety")?.trim_ascii())? != before.tip
+            || moved && (!skip || active.is_none())
             || envelope(&required(&format!("{next:04}"))?)? != source
         {
             return Err(Error::invalid("apply rebase head changed"));
@@ -117,7 +172,16 @@ impl<H: HashKind> Session<'_, H> {
             return Ok(ExitStatus::Failure);
         }
         let author = parsed.as_deref().unwrap_or(author);
-        let text = if skip { Vec::new() } else { required("final-commit")? };
+        let text = if skip && !moved { Vec::new() } else { required("final-commit")? };
+        let index = &snapshot.index;
+        if moved
+            && (parsed.is_none()
+                || !unmapped(&rewritten, source)
+                || !self.published(objects, refs, safety, author, &text, &action)?
+                || plan::preview_index(ctx, objects, index)?.0 != before.tree)
+        {
+            return Err(Error::invalid("apply rebase head changed"));
+        }
         let (base, mut pending) =
             if skip { (before.tree, Default::default()) } else { plan::preview_index(ctx, objects, index)? };
         if !skip && base == before.tree {
@@ -167,20 +231,60 @@ impl<H: HashKind> Session<'_, H> {
         drop(integrate);
         let mut tip = before.tip;
         if skip {
-            crate::rerere::run(ctx, &["clear".into()])?;
-            if !switch::transition(
-                ctx,
-                objects,
-                None,
-                before.tree,
-                (switch::Operation::DiscardTracked, switch::Ignored::Overwrite),
-                true,
-            )? {
-                return Err(Error::invalid("could not discard worktree changes"));
+            let check_published = || {
+                super::check_checkout(refs, b"HEAD", tip)?;
+                if Some(receipts()?) != observed
+                    || !matches!(refs.read(RefName::new(b"REBASE_HEAD")?)?, Some(fori_refs::Target::Direct(id, _)) if id == source)
+                    || envelope(&required(&format!("{next:04}"))?)? != source
+                {
+                    return Err(Error::invalid("apply rebase state changed"));
+                }
+                Ok(())
+            };
+            if moved {
+                // Refresh the published tree and clear resolve-undo without resetting over late edits.
+                let scan = fori_work::scan(&ctx.repo, index, fori_work::Untracked::No)?;
+                let mut dirty = false;
+                let ((), mut updates) = crate::status::refresh_after(
+                    ctx,
+                    &snapshot,
+                    objects,
+                    &scan,
+                    None,
+                    |_, _, _, _| dirty = true,
+                    || Ok(()),
+                )?;
+                if dirty {
+                    return Err(Error::invalid("apply rebase head changed"));
+                }
+                check_published()?;
+                updates.discard_undo = index.extension(b"REUC").is_some();
+                let lock = crate::working::LockedIndex::after_preflight(ctx, snapshot)?;
+                let mut checked = lock.check(ctx, updates)?;
+                if checked.tree(ctx, objects)? != before.tree {
+                    return Err(Error::invalid("index changed during rebase"));
+                }
+                checked.publish(ctx)?;
+            } else {
+                crate::rerere::run(ctx, &["clear".into()])?;
+                if !switch::transition(
+                    ctx,
+                    objects,
+                    None,
+                    before.tree,
+                    (switch::Operation::DiscardTracked, switch::Ignored::Overwrite),
+                    true,
+                )? {
+                    return Err(Error::invalid("could not discard worktree changes"));
+                }
             }
             // The outer reset and the am child each clear branch state.
             for _ in 0..2 {
                 switch::clear_state(ctx, refs, &ctx.repo.config.reflog_ident()?)?;
+            }
+            // AUTO_MERGE cleanup can run reference hooks before we retire the draft.
+            if moved {
+                check_published()?;
             }
         } else {
             if !quiet {
@@ -264,7 +368,7 @@ fn publish<H: HashKind>(
     text: &[u8],
 ) -> Result<Id<H>> {
     let id = super::write_commit(ctx, machine, tree, &[parent], author, text)?;
-    let log = [action, b" (pick): ", message::subject(text)].concat();
+    let log = pick_log(action, text);
     super::advance_head(ctx, machine.refs, parent, id, &log)?;
     Ok(id)
 }
