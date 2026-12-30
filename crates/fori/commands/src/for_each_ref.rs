@@ -906,7 +906,12 @@ fn list<H: HashKind>(
     let counts = fields().any(|a| {
         matches!(a.key, b"upstream" | b"push") && matches!(a.arg, b"track" | b"trackshort" | b"track,nobracket")
     });
-    let tracking = if needs_tracking { tracking::read_with(&ctx.repo.config, &*refs)? } else { Vec::new() };
+    let tracking = if needs_tracking {
+        let listed = (prefix.is_empty() || prefix == b"refs/").then_some(names.as_slice());
+        tracking::resolve_local(&ctx.repo.config, &*refs, listed)?
+    } else {
+        Vec::new()
+    };
     let mut worktrees = std::collections::BTreeMap::new();
     if branches.is_some() || q.format.has(b"worktreepath") || q.sorts.iter().any(|s| s.atom.key == b"worktreepath") {
         for wt in crate::worktree::registrations(ctx)? {

@@ -2835,6 +2835,41 @@ def branch_races(base, trace, table, algorithm):
         check((r.dot / 'config').read_bytes() == config, name)
         r.git('fsck --full --strict')
 
+    # A qualified local upstream can gain a nested match or move through an alias
+    # without changing the commit ID. Recheck the sibling and the dependent too.
+    for name, command, peer in (
+        ('nested', 'branch -d topic twin', 'tag refs/heads/missing HEAD~'),
+        ('direct', 'branch -d topic twin', 'symbolic-ref refs/heads/link refs/heads/other'),
+        ('fork', 'branch --delete-merged=base', 'symbolic-ref refs/heads/link refs/heads/other'),
+        ('shadow', 'branch --delete-merged=base', 'tag refs/heads/link'),
+        ('stack', 'branch --delete-merged=base topic twin', 'symbolic-ref refs/heads/link refs/heads/topic'),
+    ):
+        r = Repo(base / ('local-' + name), FORI, trace, table, algorithm=algorithm)
+        r.git('branch base')
+        r.git('branch other')
+        r.git('branch --track topic base')
+        r.git('branch --track twin base')
+        r.git('symbolic-ref refs/heads/link refs/heads/base')
+        if name == 'stack':
+            r.git('branch child')
+            r.git('config branch.child.remote .')
+            r.git('config branch.child.merge refs/heads/link')
+        else:
+            r.git('config branch.topic.merge refs/heads/' + ('missing' if name == 'nested' else 'link'))
+        r.git('pack-refs --all')
+
+        def state():
+            return {p.relative_to(r.dot): p.read_bytes() for p in r.dot.rglob('*')
+                    if p.is_file() and not p.name.endswith('.lock')
+                    and p.relative_to(r.dot).parts[0] in ('config', 'HEAD', 'logs', 'refs', 'reftable', 'packed-refs')}
+
+        saved = []
+        status = r.overlap(command, gate, peer, pause_candidate=True, success=(False, True),
+                           receipt=lambda: saved.append(state()), expected_stdout=b'')
+        check(status == (128, 0) and not r.errors and saved == [state()], (name, status, r.errors))
+        check(not list(r.dot.rglob('*.lock')), name)
+        r.git('fsck --full --strict')
+
     # Bulk deletion must revalidate the entire selection, including an unchanged sibling.
     for name, peer in (
         ('checkout', 'checkout -q topic'),

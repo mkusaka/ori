@@ -455,7 +455,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             // Only an eligible tip needs a merge base. Cache local spellings, not
             // resolutions of every configured branch in the repository.
             let base = match tracked {
-                Some(row) if row.shorthand() => {
+                Some(row) if row.needs_lookup() => {
                     use std::collections::btree_map::Entry;
                     let target = match local.entry(row.merge) {
                         Entry::Occupied(slot) => slot.into_mut(),

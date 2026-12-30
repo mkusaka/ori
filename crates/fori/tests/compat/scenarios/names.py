@@ -2718,6 +2718,92 @@ def merged_order(r):
     yield step('branch', '--format=%(refname:short) %(upstream:short)')
 
 
+def stacked_alias(r):
+    seed(r)
+    r.setup('branch', '--track', 'base', 'main')
+    r.setup('config', 'branch.base.description', 'keep')
+    r.setup('branch', '--track', 'sibling', 'main')
+    r.setup('branch', 'child')
+    r.setup('symbolic-ref', 'refs/heads/mid', 'refs/heads/base')
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/mid')
+    r.setup('config', 'branch.child.remote', '.')
+    r.setup('config', 'branch.child.merge', 'refs/heads/alias')
+    r.setup('pack-refs', '--all')
+    yield step('branch', '--dry-run', '--delete-merged=main')
+    yield step('branch', '--delete-merged=main')
+    yield step('show-ref', '--heads')
+    yield step('config', '--get-regexp', '^branch\\.')
+    yield step('reflog', 'show', '--format=%H %gs', 'refs/heads/base')
+    yield step('branch', '--forked=base')
+    yield step('branch', '--forked=alias')
+    yield step('branch', '--forked=b*')
+    yield step('branch', '--forked=a*')
+    yield step('branch', '--delete-merged=base')
+    yield step('show-ref', '--heads')
+
+
+def tracking_alias(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('symbolic-ref', 'refs/heads/mid', 'refs/heads/base')
+    r.setup('symbolic-ref', 'refs/heads/link', 'refs/heads/mid')
+    for name, merge in (('child', 'link'), ('second', 'link'), ('third', 'mid'), ('fourth', 'main')):
+        r.setup('branch', name)
+        r.setup('config', f'branch.{name}.remote', '.')
+        r.setup('config', f'branch.{name}.merge', 'refs/heads/' + merge)
+    fields = '--format=%(refname)|%(upstream)|%(upstream:short)|%(upstream:remoteref)|%(upstream:trackshort)'
+    yield step('branch', '-vv')
+    yield step('branch', '--sort=upstream', fields)
+    yield step('for-each-ref', '--sort=-upstream', fields, 'refs/heads/')
+    yield step('-c', 'push.default=upstream', 'for-each-ref', '--format=%(refname) %(push) %(push:trackshort)')
+    yield step('branch', '--forked=child@{u}')
+    yield step('branch', '--dry-run', '--delete-merged=link')
+    r.setup('config', 'remote...fetch', 'refs/heads/link:refs/heads/mid')
+    yield step('branch', fields)
+    yield step('branch', '--forked=base')
+    yield step('branch', '--forked=mid*')
+    yield step('branch', '--dry-run', '--delete-merged=base')
+    yield step('branch', '--delete-merged=base')
+    yield step('config', '--get-regexp', '^branch\\.')
+
+
+def tracking_collision(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('branch', 'child')
+    r.setup('symbolic-ref', 'refs/heads/link', 'refs/heads/base')
+    r.setup('config', 'branch.child.remote', '.')
+    r.setup('config', 'branch.child.merge', 'refs/heads/link')
+    r.setup('tag', 'refs/heads/link')
+    for opts in ((), ('-c', 'core.warnAmbiguousRefs=false')):
+        yield step(*opts, 'branch', '--forked=base')
+        yield step(*opts, 'branch', '--forked=l*')
+        yield step(*opts, 'for-each-ref', '--format=%(upstream)|%(upstream:remoteref)', 'refs/heads/child')
+        yield step(*opts, 'branch', '--dry-run', '--delete-merged=base')
+    yield step('branch', '--delete-merged=base')
+    yield step('show-ref', '--verify', 'refs/heads/child')
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'branch', '--delete-merged=base')
+    yield step('show-ref', '--heads')
+
+
+def tracking_nested(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('branch', 'child')
+    r.setup('config', 'branch.child.remote', '.')
+    r.setup('config', 'branch.child.merge', 'refs/heads/missing')
+    r.setup('tag', 'refs/heads/missing', 'HEAD~')
+    yield step('branch', '-d', 'child')
+    yield step('show-ref', '--verify', 'refs/heads/child')
+    yield step('branch', '-vv')
+    yield step('for-each-ref', '--format=%(upstream)|%(upstream:remoteref)|%(upstream:track)', 'refs/heads/child')
+    yield step('branch', '--forked=refs/tags/*')
+    yield step('branch', '--dry-run', '--delete-merged=refs/tags/*')
+    r.setup('tag', '-f', 'refs/heads/missing', 'HEAD')
+    yield step('branch', '-d', 'child')
+    yield step('config', '--get-regexp', '^branch\\.')
+
+
 def merged_stack(r):
     seed(r)
     r.setup('branch', '--track', 'lower', 'main')
@@ -4100,6 +4186,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.merged-exclusions': merged_exclusions,
          'names.merged-config-guards': merged_config_guards,
          'names.merged-order': merged_order,
+         'names.stacked-alias': stacked_alias, 'names.tracking-alias': tracking_alias,
+         'names.tracking-collision': tracking_collision, 'names.tracking-nested': tracking_nested,
          'names.merged-stack': merged_stack,
          'names.check-branch-marks': check_branch_marks, 'names.check-branch-push': check_branch_push,
          'names.mark-namespace': mark_namespace, 'names.mark-aliases': mark_aliases,

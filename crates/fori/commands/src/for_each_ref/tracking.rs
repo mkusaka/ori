@@ -4,7 +4,7 @@ use crate::{
     transfer::refspec::{Mode, Spec},
 };
 use fori_core::{Error, HashKind, Id, Result};
-use fori_refs::{RefName, RefStore};
+use fori_refs::{Query, RefName, RefPage, RefRow, RefStore};
 use fori_repo::Config;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -245,8 +245,7 @@ enum Expansion {
     Replay,
 }
 
-// A branch mark follows Git's set_merge even for a fully qualified local
-// name. Other readers retain their strict store errors and existing labels.
+// Mark expansion diagnoses dangling links only on the initial pass.
 fn expand_target<H: HashKind>(
     config: &Config,
     store: &dyn RefStore<H>,
@@ -349,8 +348,12 @@ pub(crate) fn branch_target<H: HashKind>(
 }
 
 impl Tracking<'_> {
+    pub(crate) fn needs_lookup(&self) -> bool {
+        self.local_fallback && !self.merge.is_empty()
+    }
+
     pub(crate) fn shorthand(&self) -> bool {
-        self.local_fallback && !self.merge.starts_with(b"refs/") && !self.merge.is_empty()
+        self.needs_lookup() && !self.merge.starts_with(b"refs/")
     }
 
     pub(crate) fn resolve_mark<H: HashKind>(
@@ -359,7 +362,7 @@ impl Tracking<'_> {
         store: &dyn RefStore<H>,
         warn: bool,
     ) -> Result<()> {
-        if self.local_fallback && !self.merge.is_empty() {
+        if self.needs_lookup() {
             let mode = if warn { Expansion::Mark } else { Expansion::Replay };
             self.target = expand_target(config, store, self.merge, mode)?.unwrap_or_else(|| self.merge.to_vec());
         }
@@ -368,7 +371,7 @@ impl Tracking<'_> {
 }
 
 pub(crate) fn read_with<'a, H: HashKind>(config: &'a Config, store: &dyn RefStore<H>) -> Result<Vec<Tracking<'a>>> {
-    resolve_local(config, store, read(config)?)
+    resolve_local(config, store, None)
 }
 
 // A single branch query must not follow unrelated local shorthand chains.
@@ -385,14 +388,75 @@ pub(crate) fn read_for<'a, H: HashKind>(
     Ok(records)
 }
 
-fn resolve_local<'a, H: HashKind>(
+// set_merge applies all DWIM rules even to refs/... unless a fetch mapping won.
+// Reuse the listing's terminal names, or read the distinct candidates in one batch
+// so a fork filter does not reopen packed-refs for every configured upstream.
+pub(super) fn resolve_local<'a, H: HashKind>(
     config: &'a Config,
     store: &dyn RefStore<H>,
-    mut records: Vec<Tracking<'a>>,
+    listed: Option<&[RefRow<'_, H>]>,
 ) -> Result<Vec<Tracking<'a>>> {
+    use crate::revision::REF_RULES;
+    let mut records = read(config)?;
+    let mut targets = BTreeMap::new();
+    for record in &records {
+        if record.needs_lookup() {
+            targets.entry(record.merge).or_insert(None);
+        }
+    }
+    if targets.is_empty() {
+        return Ok(records);
+    }
+    let mut page = RefPage::default();
+    let rows;
+    let names = if let Some(listed) = listed {
+        listed
+    } else {
+        let mut keys = BTreeSet::new();
+        for &merge in targets.keys().filter(|merge| merge.starts_with(b"refs/")) {
+            for &(prefix, suffix) in REF_RULES {
+                keys.insert([prefix, merge, suffix].concat());
+            }
+        }
+        let keys: Vec<_> = keys.iter().filter_map(|key| candidate(key)).collect();
+        if !keys.is_empty() {
+            store.read_batch(Query::Candidates(&keys), &mut page)?;
+        }
+        rows = page.display_rows().collect::<Vec<_>>();
+        &rows
+    };
+    let strict = config.boolean("core.warnambiguousrefs", true)?;
+    let mut key = Vec::new();
+    for (&merge, target) in &mut targets {
+        if !merge.starts_with(b"refs/") {
+            // A shorthand can also name a root ref outside the enumerated namespaces.
+            *target = Some(local_target(config, store, merge)?);
+            continue;
+        }
+        for &(prefix, suffix) in REF_RULES {
+            key.clear();
+            key.extend_from_slice(prefix);
+            key.extend_from_slice(merge);
+            key.extend_from_slice(suffix);
+            let Ok(index) = names.binary_search_by(|r| r.name.cmp(&key)) else { continue };
+            if target.is_some() {
+                *target = None;
+                break;
+            }
+            let row = &names[index];
+            *target = Some(row.symbolic.unwrap_or(row.name).to_vec());
+            if !strict {
+                break;
+            }
+        }
+    }
     for record in &mut records {
-        if record.shorthand() {
-            record.target = local_target(config, store, record.merge)?;
+        if record.needs_lookup() {
+            let target = targets.get(record.merge).and_then(Option::as_deref).unwrap_or(record.merge);
+            if record.target != target {
+                record.target.clear();
+                record.target.extend_from_slice(target);
+            }
         }
     }
     Ok(records)
