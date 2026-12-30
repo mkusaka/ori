@@ -22,11 +22,15 @@ fn entries(version: u32, rows: &[(&[u8], u8)]) -> Result<Image<Sha1>> {
     Image::open(bytes, Timestamp::default(), false)
 }
 
-#[test]
-fn split_replacements_use_original_slots_across_word_boundaries() -> Result<()> {
+fn two_word_image() -> Result<Image<Sha1>> {
     let names: Vec<_> = (0..66).map(|i| format!("file{i:02}")).collect();
     let rows: Vec<_> = names.iter().map(|name| (name.as_bytes(), 0)).collect();
-    let base = entries(4, &rows)?;
+    entries(4, &rows)
+}
+
+#[test]
+fn split_replacements_use_original_slots_across_word_boundaries() -> Result<()> {
+    let base = two_word_image()?;
     let delta = |removed: u64, second: &[u8]| -> Result<Index<Sha1>> {
         let mut bytes = b"DIRC\0\0\0\x04\0\0\0\x03".to_vec();
         let mut previous: &[u8] = b"";
@@ -57,6 +61,37 @@ fn split_replacements_use_original_slots_across_word_boundaries() -> Result<()> 
     assert!(cursor.advance()?.is_none());
     assert!(delta((1 << 62) | (1 << 63), b"")?.expand_split(&base).is_err());
     assert!(delta(1 << 62, b"file61")?.expand_split(&base).is_err());
+    Ok(())
+}
+
+#[test]
+fn monitor_delta_preserves_omitted_clean_words_and_rejects_foreign_slots() -> Result<()> {
+    let original = two_word_image()?;
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let mut baseline = original.monitor_update(Some(b"before"))?;
+    for slot in original.slots().skip(1) {
+        baseline.checked(slot)?;
+    }
+    let mut bytes = Vec::new();
+    original.splice(&[], &options)?.with_monitor(&baseline)?.write(None, &mut bytes)?;
+    let image = Image::<Sha1>::open(bytes, Timestamp::default(), false)?;
+    let saved = image.monitor().ok_or_else(bad)?;
+    let foreign = original.slot(64).ok_or_else(bad)?;
+    let target = image.slot(64).ok_or_else(bad)?;
+    assert!(saved.valid(target));
+    assert!(!saved.valid(foreign));
+    let coverage = changes::Coverage::reported(b"after".to_vec(), b"file64\0".to_vec());
+    let mut update = image.after_monitor(&coverage, false)?;
+    assert!(update.checked(foreign).is_err());
+    assert!(update.checked(Slot(target.0, 66)).is_err());
+    for slot in image.slots() {
+        assert_eq!(update.valid(slot), !matches!(slot.index(), 0 | 64));
+    }
+    update.checked(target)?;
+    assert!(update.invalidate(foreign).is_err());
+    assert!(update.valid(target));
+    assert!(!update.valid(foreign));
+    assert!(original.splice(&[], &options)?.with_monitor(&update).is_err());
     Ok(())
 }
 

@@ -713,6 +713,30 @@ the word containing the starting destination, so resizing cannot discard earlier
 words. Allocation success, piece construction, monitor freshness, token handling
 and serialized extension integrity are outside this proof.
 
+### F22 — monitor evidence belongs to one index image
+
+`compat/verify/fori_monitor.rs` imports `crates/fori/index/src/bitmap/evidence.rs`
+and F20's `bitmap/slot.rs`. The production predicates used by `Slot::belongs_to`
+and `Splice::with_monitor` require the issuing image and an in-range ordinal for
+a slot, and matching image and row count for a complete update. Equal counts
+alone are not enough, even when two images have identical bytes.
+
+`inherit` copies the common word prefix and clears the remaining destination
+words. Omitted source words therefore read as clean on an incremental answer.
+`update` sets a dirty bit on invalidation or clears it after checking. A missing
+word returns failure without mutation. The harness uses the actual slot reader
+to show that after inheritance, one event and one subsequent check, an arbitrary
+probe is dirty exactly when it was dirty or reported, and was not checked. This
+includes the case where the check and event concern the same slot. Controls
+alter owner and size comparisons, tail clearing, prefix copying, bit indices,
+update direction, neighbor preservation and the return value.
+
+The caller supplies unique image identities, applies the guards, chooses when
+inheritance is allowed and maps events to slots. The low-level update checks
+word availability, not the logical end of the last word. The proof does not
+establish token freshness, event completeness, worktree observations or whether
+a particular slot may be declared checked.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

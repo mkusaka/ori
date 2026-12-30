@@ -3,6 +3,7 @@ use super::decode::{bad, take, word};
 use fori_core::{Error, Result};
 
 mod dirty;
+pub(super) mod evidence;
 mod marker;
 pub(super) mod slot;
 pub(super) use slot::set;
@@ -96,20 +97,13 @@ impl Monitor {
         Ok(Self { version: 2, token: token.to_vec(), dirty })
     }
     pub(super) fn inherit(&mut self, before: &Self) {
-        self.dirty.fill(0);
-        for (to, &from) in self.dirty.iter_mut().zip(&before.dirty) {
-            *to = from;
-        }
+        evidence::inherit(&mut self.dirty, &before.dirty);
     }
     pub(super) fn invalidate(&mut self, pos: usize) -> Result<()> {
-        let word = self.dirty.get_mut(pos / 64).ok_or_else(bad)?;
-        *word |= 1u64 << (pos % 64);
-        Ok(())
+        evidence::update(&mut self.dirty, pos, true).ok_or_else(bad)
     }
     pub(super) fn checked(&mut self, pos: usize) -> Result<()> {
-        let word = self.dirty.get_mut(pos / 64).ok_or_else(bad)?;
-        *word &= !(1u64 << (pos % 64));
-        Ok(())
+        evidence::update(&mut self.dirty, pos, false).ok_or_else(bad)
     }
     pub(super) fn parse(mut data: &[u8], count: usize) -> Result<Self> {
         let version = word(&mut data)?;
