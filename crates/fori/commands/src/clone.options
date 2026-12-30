@@ -12,7 +12,7 @@
 --single-branch --no-single-branch|limit history to one branch
 --no-tags --tags|control automatic tag following
 --depth <n> --no-depth|set or clear the history depth
---shallow-since <date> --shallow-exclude <ref>|select shallow history boundaries
+--shallow-since <date> --shallow-exclude <ref>|combine a date with repeated history exclusions
 --no-shallow-since --no-shallow-exclude|clear shallow history boundaries
 --reject-shallow --no-reject-shallow|control shallow source acceptance
 --filter=<spec> --no-filter|set or clear partial clone filters

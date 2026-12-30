@@ -452,23 +452,17 @@ fn prepare<'a>(
         return Ok(None);
     }
     // Scalar values replace earlier values; exclusions accumulate until explicitly cleared.
-    let shallow = match (depth, since, exclusions.as_slice()) {
-        (None, None, []) => None,
-        (Some(n), None, []) => Some((b"--depth".as_slice(), n)),
-        (None, Some(date), []) => Some((b"--shallow-since".as_slice(), date)),
-        (None, None, [name]) => Some((b"--shallow-exclude".as_slice(), *name)),
-        _ => return Err(Error::unsupported("combined shallow options")),
-    };
-    if let Some((key, value)) = shallow {
+    let by_revision = since.is_some() || !exclusions.is_empty();
+    if depth.is_some() || by_revision {
         if opts.bundle_uri.is_some() {
             return Err(Error::invalid(
                 "options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together",
             ));
         }
-        opts.depth = Some(if key == b"--depth" {
+        opts.depth = Some(if let Some(value) = depth {
             fori_net::protocol::Depth::Absolute(transfer::shallow::number(value)?)
         } else {
-            transfer::shallow::revision(key, value)?
+            transfer::shallow::revisions(since, &exclusions)?
         });
     }
     if opts.auto_filter && (opts.bundle_uri.is_some() || recursive) {
@@ -573,7 +567,6 @@ fn prepare<'a>(
     let rewritten = transfer::config::rewrite(config, original, b".insteadof")?;
     let mut url = rewritten.as_deref().unwrap_or(original).to_vec();
     let mut local = None;
-    let mut ignored_depth = false;
     let server = transfer::server::Options::select(config, name, &opts.server)?;
     let mut direct = None;
     let mut bundle = None;
@@ -678,7 +671,7 @@ fn prepare<'a>(
                     eprintln!("warning: source repository is shallow, ignoring --local");
                 }
             } else {
-                ignored_depth = opts.depth.take().is_some();
+                opts.depth = None;
                 local = Some(layout.objects_dir.clone());
                 if opts.shared {
                     // A shared clone records the user's absolute spelling,
@@ -718,6 +711,9 @@ fn prepare<'a>(
             }
         }
     }
+    if opts.depth.is_some() && depth.is_some() && by_revision {
+        return Err(Error::invalid("deepen and deepen-since (or deepen-not) cannot be used together"));
+    }
     if opts.init.ref_uri.is_some() && direct.is_none() {
         return Err(Error::unsupported("alternate reference clone through a service"));
     }
@@ -735,11 +731,15 @@ fn prepare<'a>(
         );
     }
     if local.is_some() {
-        if opts.filter.is_some() {
-            eprintln!("warning: --filter is ignored in local clones; use file:// instead.");
-        }
-        if ignored_depth {
-            eprintln!("warning: --depth is ignored in local clones; use file:// instead.");
+        for (option, present) in [
+            ("--depth", depth.is_some()),
+            ("--shallow-since", since.is_some()),
+            ("--shallow-exclude", !exclusions.is_empty()),
+            ("--filter", opts.filter.is_some()),
+        ] {
+            if present {
+                eprintln!("warning: {option} is ignored in local clones; use file:// instead.");
+            }
         }
     }
     if fallback {
@@ -881,8 +881,10 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
             listing.head = inferred;
         }
     }
-    if opts.depth.is_some() && !session.as_ref().is_some_and(|s| s.supports_depth()) {
-        return Err(Error::unsupported("server lacks v2 shallow support"));
+    if let Some(depth) = &opts.depth
+        && !session.as_ref().is_some_and(|s| s.supports_depth_request(depth))
+    {
+        return Err(Error::unsupported("server lacks required shallow capabilities"));
     }
     if opts.reject_shallow && session.as_ref().is_some_and(|s| s.shallow()) {
         return Err(Error::invalid("source repository is shallow, reject to clone."));
