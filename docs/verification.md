@@ -1277,6 +1277,29 @@ The caller supplies the width, row start, stat bytes and path length.
 The proof does not verify the stat values, hash type selection, ID conversion,
 null test, allocation or complete layout scan.
 
+### F48 — index stat cache decisions
+
+`compat/verify/fori_stat.rs` imports `crates/fori/index/src/stat.rs`.
+`StatData::stored_size` checks its computed value before returning: only
+zero bytes yield zero. A nonzero multiple of 2³² maps to `0x80000000`;
+other sizes retain their low 32 bits. This is not an injective encoding.
+
+`matches` always checks size and modification seconds. Its contract lists
+which additional fields matter under the stat, device, ctime and nanosecond
+options. Enabling checks cannot turn a mismatch into a match. `compare`
+checks type and owner-execute policy, symlink emulation, gitlink changes,
+smudged zero sizes and the choice between `Clean` and `CheckContent`.
+A regular file with saved size zero and a nonempty blob cannot be `Clean`.
+Gitlinks backed by directories depend on the supplied HEAD comparison.
+
+`is_racy` excludes gitlinks and zero index seconds. Otherwise the saved
+mtime must be at least the index timestamp at the selected precision.
+The harness checks the tie case and combines the regular-file decision
+with this separate guard. A clean stat comparison by itself does not
+exclude a racy timestamp or prove content equality. The proofs assume
+the supplied metadata, modes, policies, timestamps and blob/HEAD facts;
+they do not verify filesystem sampling, object reads or caller decisions.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
