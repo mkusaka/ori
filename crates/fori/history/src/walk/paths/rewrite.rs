@@ -39,6 +39,70 @@ fn postorder<H: HashKind>(
 }
 
 impl<H: HashKind> Paths<H> {
+    // Like rewrite_one, stop at the first visible parent, not its ancestry.
+    pub(in crate::walk) fn rewrite_tip(
+        &mut self,
+        history: &mut History<'_, H>,
+        options: &Options,
+        pos: Position,
+        choice: &super::Choice,
+    ) -> Result<()> {
+        let start = self.edges.len();
+        let mut chain = Vec::new();
+        let mut targets = HashMap::new();
+        for i in choice.follow.clone() {
+            let mut p = *history.get(pos)?.parents.get(i).ok_or_else(|| Error::corrupt("invalid parent range"))?;
+            chain.clear();
+            let target = loop {
+                if !self.bottoms.is_empty() && (self.irrelevant.contains(&p) || self.bottoms.contains(&p))
+                    || self.covered(history, p)?
+                    || history.boundary(p)? != crate::WalkBoundary::Follow
+                {
+                    break Some(p);
+                }
+                if let Some(range) = self.rewritten.get(&p) {
+                    if self.choices.get(&p).is_some_and(|c| c.show) {
+                        break Some(p);
+                    }
+                    break self.edges.get(range.clone()).and_then(|s| s.first().copied());
+                }
+                let parent = self.choose(history, options, p)?;
+                if parent.show || parent.follow.len() > 1 {
+                    break Some(p);
+                }
+                chain.push(p);
+                if chain.len() > self.choices.len() {
+                    return Err(Error::corrupt("cycle in history"));
+                }
+                let Some(&next) = history.get(p)?.parents.get(parent.follow.start) else { break None };
+                p = next;
+            };
+            let index = match target {
+                Some(p) => {
+                    let index = if choice.follow.len() == 1 {
+                        self.edges.push(p);
+                        start
+                    } else {
+                        *targets.entry(p).or_insert_with(|| {
+                            self.edges.push(p);
+                            self.edges.len() - 1
+                        })
+                    };
+                    index..index + 1
+                }
+                None => start..start,
+            };
+            for &hidden in &chain {
+                self.rewritten.insert(hidden, index.clone());
+            }
+        }
+        if options.first_parent {
+            self.edges.extend(history.get(pos)?.parents.iter().skip(1).copied());
+        }
+        self.rewritten.insert(pos, start..self.edges.len());
+        Ok(())
+    }
+
     pub(in crate::walk) fn rewrite(
         &mut self,
         history: &mut History<'_, H>,
@@ -49,6 +113,30 @@ impl<H: HashKind> Paths<H> {
     ) -> Result<()> {
         let rewrite = (options.simplify_merges || options.rewrite_parents)
             && (history.decorated.is_some() || history.tree_filter.is_some() || !options.paths.is_empty());
+        // With promisor stops, follow only selected edges. A negative range
+        // is limited before output; otherwise rewrite visible rows on demand.
+        if history.stops.is_some() && !options.ancestry_path && !options.simplify_merges {
+            if !self.bottoms.is_empty() {
+                let mut stack = Vec::new();
+                for &id in tips.iter().rev() {
+                    stack.push(history.position(id)?);
+                }
+                let mut seen = HashSet::new();
+                while let Some(pos) = stack.pop() {
+                    if excluded.contains(&pos)
+                        || !seen.insert(pos)
+                        || history.boundary(pos)? != crate::WalkBoundary::Follow
+                    {
+                        continue;
+                    }
+                    let follow = self.choose(history, options, pos)?.follow;
+                    let parents =
+                        history.get(pos)?.parents.get(follow).ok_or_else(|| Error::corrupt("invalid parent range"))?;
+                    stack.extend(parents.iter().rev().copied());
+                }
+            }
+            return Ok(());
+        }
         if !rewrite && !options.ancestry_path {
             return Ok(());
         }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
 
 use fori_core::{HashKind, Id, Result};
@@ -12,11 +12,15 @@ pub(super) struct Choice {
     pub follow: Range<usize>,
     pub show: bool,
     pull: bool,
+    simplified: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Paths<H: HashKind> {
     irrelevant: HashSet<Position>,
+    bottoms: HashSet<Position>,
+    covered: HashSet<Id<H>>,
+    pending: BinaryHeap<(u64, Id<H>)>,
     trie: trie::Trie<H>,
     choices: HashMap<Position, Choice>,
     pub skipped: usize,
@@ -39,7 +43,11 @@ impl<H: HashKind> Paths<H> {
             paths.irrelevant.clone_from(excluded);
             // Range endpoints still matter when choosing which parent to simplify to.
             for &id in bottom {
-                paths.irrelevant.remove(&history.position(id)?);
+                let pos = history.position(id)?;
+                paths.irrelevant.remove(&pos);
+                if history.stops.is_some() {
+                    paths.bottoms.insert(pos);
+                }
             }
         }
         Ok(paths)
@@ -153,24 +161,90 @@ impl<H: HashKind> Paths<H> {
         Ok(true)
     }
 
+    // Generation-ordered exploration marks the ancestry of uninteresting
+    // merge parents too. Stay within the graph and stop at the requested
+    // generation instead of reading through a promisor boundary.
+    pub(super) fn cover_merge(&mut self, history: &mut History<'_, H>, pos: Position, choice: &Choice) -> Result<()> {
+        if choice.simplified || !history.graph().is_some_and(crate::Graph::has_generations) {
+            return Ok(());
+        }
+        for i in 0..history.get(pos)?.parents.len() {
+            let Some(&p) = history.get(pos)?.parents.get(i) else { continue };
+            if history.boundary(p)? == super::WalkBoundary::Packed {
+                let id = history.id(p)?;
+                if self.covered.insert(id) {
+                    self.pending.push((history.get(p)?.generation, id));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn covered(&mut self, history: &History<'_, H>, pos: Position) -> Result<bool> {
+        if self.covered.is_empty() {
+            return Ok(false);
+        }
+        let id = history.id(pos)?;
+        let Some(graph) = history.graph() else { return Ok(false) };
+        let Some(row) = graph.find(id)? else { return Ok(false) };
+        while self.pending.peek().is_some_and(|&(level, _)| level >= row.generation) {
+            let Some((_, next)) = self.pending.pop() else { break };
+            let Some(entry) = graph.find(next)? else { continue };
+            for parent in graph.parents(&entry) {
+                let parent = parent.ok_or_else(|| fori_core::Error::corrupt("graph parent"))?;
+                if self.covered.insert(parent)
+                    && let Some(row) = graph.find(parent)?
+                {
+                    self.pending.push((row.generation, parent));
+                }
+            }
+        }
+        Ok(self.covered.contains(&id))
+    }
+
     pub(super) fn choose(&mut self, history: &mut History<'_, H>, options: &Options, pos: Position) -> Result<Choice> {
         if let Some(choice) = self.choices.get(&pos) {
             return Ok(choice.clone());
         }
         let n = history.get(pos)?.parents.len();
         let count = if options.first_parent { n.min(1) } else { n };
-        let mut choice = Choice { follow: 0..count, show: true, pull: false };
+        let mut choice = Choice { follow: 0..count, show: true, pull: false, simplified: false };
         if options.paths.is_empty() && history.tree_filter.is_none() && history.decorated.is_none() {
+            return Ok(choice);
+        }
+        // A sparse, single-parent walk needs the edge but not the parent
+        // tree. In a partial clone the latter may not exist locally.
+        if n == 1 && options.sparse && history.stops.is_some() {
             return Ok(choice);
         }
         if n == 0 {
             choice.show = !self.same(history, &options.paths, pos, None, true)?;
         } else {
-            let mut relevant = false;
+            let mut relevant = 0;
             let mut changed = false;
             let mut other_change = false;
             for i in 0..count {
                 let Some(&parent) = history.get(pos)?.parents.get(i) else { continue };
+                if history.stops.is_some() {
+                    match history.boundary(parent)? {
+                        super::WalkBoundary::Packed => {
+                            // Explicit range bottoms stay relevant even when
+                            // they also belong to an excluded pack.
+                            if !self.bottoms.contains(&parent) {
+                                self.irrelevant.insert(parent);
+                            }
+                        }
+                        super::WalkBoundary::Missing => {
+                            let id = history.id(pos)?;
+                            let missing = history.id(parent)?;
+                            eprintln!("error: Could not read {missing}");
+                            return Err(fori_core::Error::invalid(format!(
+                                "cannot simplify commit {id} (because of {missing})"
+                            )));
+                        }
+                        super::WalkBoundary::Follow => (),
+                    }
+                }
                 let same = self.same(history, &options.paths, pos, Some(parent), i == 0)?;
                 if i == 0 {
                     choice.pull = options.show_pulls && count > 1 && !same;
@@ -179,18 +253,36 @@ impl<H: HashKind> Paths<H> {
                     other_change |= !same;
                     continue;
                 }
-                relevant = true;
+                relevant += 1;
                 if same && !options.full_history {
                     choice.follow = i..i.saturating_add(1);
+                    choice.simplified = true;
                     changed = choice.pull;
                     break;
                 }
                 changed |= !same;
             }
-            choice.show = if relevant { changed } else { other_change };
+            choice.show = if relevant > 0 { changed } else { other_change };
+            // Count relevant merge edges before rewriting: two distinct
+            // parents can simplify to the same ancestor.
+            if history.stops.is_some() && options.rewrite_parents && options.full_history && relevant > 1 {
+                choice.show = true;
+            }
         }
         choice.show |= options.sparse;
-        if options.order != super::Order::Default {
+        if history.stops.is_some() && (!options.rewrite_parents || options.sparse) && n > 1 && choice.simplified {
+            // Sparse output and boundaries without --parents use the selected
+            // merge edge, without bypassing unchanged commits on that edge.
+            let start = self.edges.len();
+            let parents = history.get(pos)?.parents;
+            self.edges.push(
+                *parents.get(choice.follow.start).ok_or_else(|| fori_core::Error::corrupt("invalid parent range"))?,
+            );
+            self.rewritten.insert(pos, start..self.edges.len());
+        }
+        if options.order != super::Order::Default
+            || history.stops.is_some() && (options.rewrite_parents || !self.bottoms.is_empty())
+        {
             self.choices.insert(pos, choice.clone());
         }
         Ok(choice)

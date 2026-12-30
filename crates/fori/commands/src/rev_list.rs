@@ -936,7 +936,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             || incremental
             || list.verify
             || list.unpacked
-            || list.has_paths()
             || list.cherry_pick
             || list.cherry_mark
             || list.only_left.is_some()
@@ -1220,12 +1219,13 @@ fn show<H: HashKind>(
     };
     let reverse_selected = (skip != 0 || remaining != usize::MAX) && std::mem::take(&mut list.walk.reverse);
     let rewrite = list.walk.rewrite_parents;
-    let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
-    if range.negative.is_empty()
+    let mut walk = if range.negative.is_empty()
         && let Some(sorted) = list.no_walk
     {
-        walk.tips_only(sorted)?;
-    }
+        history.tip_walk(&range.tips, list.walk, sorted)?
+    } else {
+        history.excluding(&range.tips, &range.negative, list.walk)?
+    };
     if list.children && !list.count && !list.quiet {
         walk.prepare_children()?;
     }

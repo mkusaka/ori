@@ -252,6 +252,25 @@ impl<'a, H: HashKind> History<'a, H> {
         self.start(tips, negative, options, seen)
     }
 
+    /// A no-walk compares explicit tips before suppressing packed commits.
+    /// Only visible tips need their displayed parent chains simplified.
+    pub fn tip_walk(&mut self, tips: &[Id<H>], options: Options, sorted: bool) -> Result<Walk<'_, 'a, H>> {
+        if self.stops.is_none() || options.paths.is_empty() && self.tree_filter.is_none() {
+            let mut walk = self.walk(tips, options)?;
+            walk.tips_only(sorted)?;
+            return Ok(walk);
+        }
+        let mut walk = self.walk(&[], options)?;
+        for &id in tips {
+            let pos = walk.history.position(id)?;
+            if walk.seen.insert(pos) {
+                walk.queue.push((walk.history.get(pos)?.time, Reverse(walk.seen.len()), pos));
+            }
+        }
+        walk.tips_only(sorted)?;
+        Ok(walk)
+    }
+
     fn exclusions(&mut self, tips: &[Id<H>], negative: &[Id<H>], first_parent: bool) -> Result<HashSet<Position>> {
         if self.stops.is_some() {
             // An explicitly named packed tip starts an uninteresting closure.
@@ -395,7 +414,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
         out.clear();
         let pos = self.history.position(id)?;
         let Some(range) = self.paths.rewritten.get(&pos) else {
-            if !self.options.rewrite_parents {
+            if !self.options.rewrite_parents && self.history.stops.is_none() {
                 return Ok(false);
             }
             for i in 0..self.history.get(pos)?.parents.len() {
@@ -543,6 +562,10 @@ impl<H: HashKind> Walk<'_, '_, H> {
         Ok(())
     }
 
+    fn promisor_paths(&self) -> bool {
+        self.history.stops.is_some() && (!self.options.paths.is_empty() || self.history.tree_filter.is_some())
+    }
+
     fn prepare_order(&mut self) -> Result<()> {
         let mut tips = Vec::new();
         while let Some((_, _, pos)) = self.queue.pop() {
@@ -550,6 +573,11 @@ impl<H: HashKind> Walk<'_, '_, H> {
         }
         let mut cutoff = u64::MAX;
         for &pos in &tips {
+            // Check initial path comparisons in queue order before the
+            // generation heap can reorder equal-generation failures.
+            if self.promisor_paths() {
+                self.paths.choose(self.history, &self.options, pos)?;
+            }
             self.children.insert(pos, 0);
             let generation = self.history.get(pos)?.generation;
             cutoff = cutoff.min(generation);
@@ -650,7 +678,22 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 let id = self.history.id(pos)?;
                 self.saved_id = self.history.take_body(id, &mut self.saved).then_some(id);
             }
+            let promisor_paths = self.promisor_paths();
+            if promisor_paths && self.paths.covered(self.history, pos)? {
+                continue;
+            }
             let choice = self.paths.choose(self.history, &self.options, pos)?;
+            if promisor_paths {
+                if self.tips_only && self.history.boundary(pos)? != WalkBoundary::Follow {
+                    continue;
+                }
+                if count > 1 && self.options.order != Order::Default && self.child_edges.is_none() {
+                    self.paths.cover_merge(self.history, pos, &choice)?;
+                }
+                if choice.show && self.options.rewrite_parents && !self.options.sparse {
+                    self.paths.rewrite_tip(self.history, &self.options, pos, &choice)?;
+                }
+            }
             if let Some(edges) = &mut self.child_edges {
                 // First-parent limits traversal, not the edges of a merge
                 // whose other parents are also reached from explicit tips.
