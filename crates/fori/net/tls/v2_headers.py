@@ -11,7 +11,25 @@ def packet(body):
     return b'%04x' % (len(body)+4) + body
 
 
+PROGRESS = {
+    'keepalive': [b'', b'progress\n'],
+    'empty': [b'', b''],
+    'split': [b'first ', b'', b'part', b'\nsecond\n'],
+    'boundary': [b'cross ', b'section\n'],
+    'marker': [b'at delimiter'],
+    'updates': [b'one\rtwo\r\n\n'],
+    'control': [b'warning: a\x07b\x1b[2K\n'],
+    'colour': [b'warning: activity\n'],
+    'allowed': [b'cursor \x1b[2K\n'],
+}
+
+
 def response(data, fault):
+    if fault in ('boundary', 'marker'):
+        header = packet(b'\x01shallow-info\n')
+        assert data.startswith(header), data[:24]
+        parts = PROGRESS[fault]
+        return packet(b'\x02'+parts[0]) + header + b''.join(packet(b'\x02'+p) for p in parts[1:]) + data[len(header):]
     assert data.startswith(packet(b'\x01packfile\n')), data[:16]
     if fault == 'plain':
         return packet(b'packfile\n') + data[len(packet(b'\x01packfile\n')):]
@@ -23,8 +41,14 @@ def response(data, fault):
         return packet(b'\x04unexpected') + data
     if fault == 'cut':
         return data[:7]
-    if fault == 'keepalive':
-        return packet(b'\x02') + packet(b'\x02progress\n') + data
+    if fault in PROGRESS:
+        return b''.join(packet(b'\x02'+part) for part in PROGRESS[fault]) + data
+    if fault == 'private':
+        return packet(b'\x02location https:/') + packet(b'\x02/private.invalid/path\nnormal\n') + data
+    if fault == 'overflow':
+        return packet(b'\x02'+b'x'*40000)*2 + packet(b'\x02discard\nnormal\n') + data
+    if fault == 'message-fatal':
+        return packet(b'\x02before failure\n') + packet(b'\x03private-failure\n') + data
     return data
 
 
@@ -102,6 +126,10 @@ def check(root, client):
     def run(tool, case, mode, dest, fault=''):
         capture = root/(dest+fault+'.jsonl')
         args = [tool, '-c', 'protocol.version=2']
+        if fault == 'colour':
+            args.extend(['-c', 'color.remote=always'])
+        if fault == 'allowed':
+            args.extend(['-c', 'sideband.allowControlCharacters=erase'])
         if case == 'sid':
             args.extend(['-c', 'transfer.advertiseSID=true'])
         if case == 'bundle':
@@ -123,8 +151,15 @@ def check(root, client):
         args.append('origin' if case == 'deepen' else (root/source).as_uri())
         if case not in ('list', 'deepen'):
             args.append(dest)
-        result = sp.run(args, env=dict(env, CAPTURE=str(capture), OFFER=mode, FAULT=fault), cwd=root,
-                        timeout=25, capture_output=True)
+        child = dict(env, CAPTURE=str(capture), OFFER=mode, FAULT=fault)
+        trace = root/(dest+'.packets')
+        if fault in ('private', 'overflow', 'message-fatal'):
+            child['GIT_TRACE_PACKET'] = str(trace)
+        result = sp.run(args, env=child, cwd=root, timeout=25, capture_output=True)
+        if 'GIT_TRACE_PACKET' in child:
+            packets = trace.read_bytes()
+            assert b'command=fetch' in packets
+            assert not any(value in packets for value in (b'private.invalid', b'private-failure', b'discard'))
         rows = [json.loads(line) for line in capture.read_text().splitlines()]
         if mode in ('banded', 'plain'):
             requests = Path(str(capture)+'.args').read_text().splitlines()
@@ -134,8 +169,13 @@ def check(root, client):
             assert not any(field.startswith('packfile-uris') for field in fields), fields
             if fault:
                 assert Path(str(capture)+'.injected').read_text() == fault
-            if fault and fault != 'keepalive':
+            if fault in ('private', 'overflow'):
+                assert result.stderr == b'remote: <redacted>        \nremote: normal        \n', result.stderr[:100]
+            elif fault and fault not in PROGRESS:
                 assert result.returncode == 128 and not (root/dest).exists(), (fault, result)
+                if fault == 'message-fatal':
+                    assert result.stderr.startswith(b'remote: before failure        \n')
+                    assert b'private-failure' not in result.stderr
                 return
             # Compare option bytes exactly; duplicate wants are a separate planner decision.
             first = next(i for i, field in enumerate(fields) if field.startswith('want '))
@@ -166,7 +206,7 @@ def check(root, client):
             if case == 'filter':
                 ids = setup('-C', dest, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
                 assert blob not in ids.splitlines()
-        return rows, result.stdout
+        return rows, result.stdout, result.stderr if fault in PROGRESS else b''
 
     for fmt in ('sha1', 'sha256'):
         source = 'src-'+fmt
@@ -198,10 +238,18 @@ def check(root, client):
                 got = run(client, case, mode, name)
                 assert got == want, (name, got, want)
                 print(name, 'paired', got[0][-1], flush=True)
+        if fmt == 'sha1':
+            for fault in PROGRESS:
+                case = 'depth' if fault in ('boundary', 'marker') else 'clone'
+                want = run(git, case, 'banded', 'git-live-'+fault, fault)
+                got = run(client, case, 'banded', 'live-'+fault, fault)
+                assert got == want, (fault, got, want)
+                print('progress', fault, 'paired', repr(got[-1]), flush=True)
         if client != git and fmt == 'sha1':
-            run(client, 'clone', 'banded', 'live', 'keepalive')
-            print('banded keepalive and progress passed')
-            for fault in ('plain', 'uri', 'fatal', 'band', 'cut'):
+            for fault in ('private', 'overflow'):
+                run(client, 'clone', 'banded', 'live-'+fault, fault)
+                print(fault, 'redacted, next line intact')
+            for fault in ('plain', 'uri', 'fatal', 'band', 'cut', 'message-fatal'):
                 name = 'retry-'+fault
                 run(client, 'clone', 'banded', name, fault)
                 run(client, 'clone', 'banded', name)

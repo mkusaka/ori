@@ -1,5 +1,6 @@
 //! A pack reader borrows no command buffers. The receiver must check finish
 //! after resolution: a good trailer alone says nothing about the final status.
+mod metadata;
 use super::{Channel, Session, line};
 use crate::{
     invalid,
@@ -8,6 +9,7 @@ use crate::{
     unsupported,
 };
 use fori_core::{HashKind, Id};
+use metadata::Metadata;
 use std::{
     collections::HashSet,
     io::{self, Read},
@@ -22,7 +24,7 @@ fn response<'a, H: HashKind>(section: &mut Section, packet: Packet<'a>) -> io::R
 }
 
 // Git fetch-pack.c:process_section_header. Only report recognized protocol names, never raw peer data.
-fn section_header<H: HashKind>(reader: &mut Reader<impl Read>, expected: &str) -> io::Result<Section> {
+fn section_header<H: HashKind>(reader: &mut Metadata<'_, impl Read>, expected: &str) -> io::Result<Section> {
     let packet = reader.read()?;
     if !matches!(packet, Packet::Data(_)) {
         return Err(io::Error::new(
@@ -78,7 +80,7 @@ fn packfile_uri_origin_and_sideband() -> io::Result<()> {
             ..Default::default()
         };
         let result =
-            Session::<fori_core::Sha1>::pack_section(&mut Reader::new(&input[..]), &mut options, |_, _| Ok(()));
+            Session::<fori_core::Sha1>::pack_section(&mut Metadata::new(&input[..], None), &mut options, |_, _| Ok(()));
         assert_eq!(result.is_ok(), allowed);
         assert_eq!(options.uris.len(), usize::from(allowed));
     }
@@ -353,13 +355,13 @@ impl<H: HashKind> Session<H> {
         let header = self.caps.header(super::Command::Fetch)?;
         let request = protocol::fetch_with(header, wants, haves, Round::Done, (shallow, depth), filter, &self.pack)?;
         self.upload.request(&request)?;
-        let mut reader = Reader::new(&mut self.upload);
+        let mut reader = Metadata::new(&mut self.upload, Some(&self.caps.diagnostics));
         Self::pack_section(&mut reader, &mut self.pack, change)?;
         self.into_pack()
     }
 
     fn pack_section(
-        reader: &mut Reader<impl Read>,
+        reader: &mut Metadata<'_, impl Read>,
         options: &mut protocol::PackOptions,
         mut change: impl FnMut(Id<H>, bool) -> io::Result<()>,
     ) -> io::Result<()> {
@@ -499,7 +501,7 @@ impl<H: HashKind> Session<H> {
         }
         Packet::Flush.encode(&mut request)?;
         self.upload.request(&request)?;
-        let mut reader = Reader::new(&mut self.upload);
+        let mut reader = Metadata::new(&mut self.upload, None);
         if Self::acknowledgments(&mut reader, haves, common)? {
             common.clear();
             return Err(invalid("unexpected ready in negotiation-only response"));
@@ -539,7 +541,7 @@ impl<H: HashKind> Session<H> {
         let header = self.caps.header(super::Command::Fetch)?;
         let request = protocol::fetch_with(header, wants, haves, Round::Negotiate, (&[], None), filter, &self.pack)?;
         self.upload.request(&request)?;
-        let mut reader = Reader::new(&mut self.upload);
+        let mut reader = Metadata::new(&mut self.upload, Some(&self.caps.diagnostics));
         reader.banded = self.pack.sideband_all;
         if !Self::acknowledgments(&mut reader, haves, common)? {
             self.end_round(common)?;
@@ -553,7 +555,11 @@ impl<H: HashKind> Session<H> {
         self.upload.end_response().inspect_err(|_| common.clear())
     }
 
-    fn acknowledgments(reader: &mut Reader<impl Read>, haves: &[Id<H>], common: &mut Vec<Id<H>>) -> io::Result<bool> {
+    fn acknowledgments(
+        reader: &mut Metadata<'_, impl Read>,
+        haves: &[Id<H>],
+        common: &mut Vec<Id<H>>,
+    ) -> io::Result<bool> {
         // Reuse the previous round's buffer, but never expose a partial or stale ACK list on failure.
         let mut confirmed = std::mem::take(common);
         confirmed.clear();
@@ -999,8 +1005,11 @@ mod tests {
             }
             Packet::Delimiter.encode(&mut input)?;
             Packet::Data(b"packfile\n").encode(&mut input)?;
-            let result =
-                Session::<Sha256>::pack_section(&mut Reader::new(input.as_slice()), &mut options, |_, _| Ok(()));
+            let result = Session::<Sha256>::pack_section(
+                &mut Metadata::new(input.as_slice(), None),
+                &mut options,
+                |_, _| Ok(()),
+            );
             assert_eq!(result.is_ok(), valid, "{lines:?}");
             if valid {
                 assert_eq!(options.wanted[b"HEAD".as_slice()], id.as_bytes());
@@ -1016,7 +1025,7 @@ mod tests {
                 let mut input = Vec::new();
                 let prefix = if banded { "\x01" } else { "" };
                 Packet::Data(format!("{prefix}{name}\n").as_bytes()).encode(&mut input)?;
-                let mut reader = Reader::new(input.as_slice());
+                let mut reader = Metadata::new(input.as_slice(), None);
                 reader.banded = banded;
                 let mut common = vec![Id::null()];
                 let err = Session::<Sha1>::acknowledgments(&mut reader, &[], &mut common).unwrap_err();
@@ -1028,8 +1037,8 @@ mod tests {
         }
         let mut input = Vec::new();
         Packet::Data(b"unknown private-value\n").encode(&mut input)?;
-        let err =
-            Session::<Sha1>::acknowledgments(&mut Reader::new(input.as_slice()), &[], &mut Vec::new()).unwrap_err();
+        let err = Session::<Sha1>::acknowledgments(&mut Metadata::new(input.as_slice(), None), &[], &mut Vec::new())
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert!(!err.to_string().contains("private-value"));
         Ok(())
@@ -1043,7 +1052,7 @@ mod tests {
             Packet::Delimiter.encode(&mut input)?;
             Packet::Data(wrong.as_bytes()).encode(&mut input)?;
             let err = Session::<Sha256>::pack_section(
-                &mut Reader::new(input.as_slice()),
+                &mut Metadata::new(input.as_slice(), None),
                 &mut protocol::PackOptions::default(),
                 |_, _| Ok(()),
             )
@@ -1063,11 +1072,12 @@ mod tests {
         }
         Packet::Flush.encode(&mut input)?;
         let mut common = Vec::new();
-        assert!(!Session::acknowledgments(&mut Reader::new(input.as_slice()), &haves, &mut common)?);
+        assert!(!Session::acknowledgments(&mut Metadata::new(input.as_slice(), None), &haves, &mut common)?);
         assert!(common.iter().eq(haves.iter().rev()));
         let mut changed = haves;
         changed[0] = Id::null();
-        let err = Session::acknowledgments(&mut Reader::new(input.as_slice()), &changed, &mut common).unwrap_err();
+        let err =
+            Session::acknowledgments(&mut Metadata::new(input.as_slice(), None), &changed, &mut common).unwrap_err();
         assert_eq!(err.to_string(), "unexpected acknowledgment");
         assert!(common.is_empty());
         Ok(())
@@ -1098,7 +1108,7 @@ mod tests {
             Packet::Data(b"\x02").encode(&mut bytes)?;
             Packet::Data(b"\x01packfile\n").encode(&mut bytes)?;
             Packet::Data(b"\x01PACK").encode(&mut bytes)?;
-            let mut reader = Reader::new(bytes.as_slice());
+            let mut reader = Metadata::new(bytes.as_slice(), None);
             reader.banded = true;
             let mut common = vec![Id::null()];
             let result = Session::acknowledgments(&mut reader, &[tip], &mut common);
@@ -1107,7 +1117,7 @@ mod tests {
                 assert_eq!(common, [tip]);
                 let mut options = protocol::PackOptions { sideband_all: true, ..Default::default() };
                 Session::<Sha1>::pack_section(&mut reader, &mut options, |_, _| Ok(()))?;
-                assert_eq!(reader.into_inner(), b"0009\x01PACK");
+                assert_eq!(reader.packets.into_inner(), b"0009\x01PACK");
             } else {
                 assert!(result.is_err(), "{tail:?}");
                 assert!(common.is_empty());
@@ -1139,7 +1149,7 @@ mod tests {
             }
             marker.encode(&mut input)?;
             let mut common = vec![Id::null()];
-            let result = Session::acknowledgments(&mut Reader::new(input.as_slice()), &[tip], &mut common);
+            let result = Session::acknowledgments(&mut Metadata::new(input.as_slice(), None), &[tip], &mut common);
             assert_eq!(result.ok(), expected, "{rows:?} {marker:?}");
             if expected.is_some() && rows.contains(&ack) {
                 assert_eq!(common, [tip]);

@@ -106,34 +106,42 @@ fn read_part(input: &mut impl Read, mut remaining: &mut [u8], header: bool) -> i
 pub struct Reader<R> {
     input: R,
     storage: Vec<u8>,
-    pub(crate) banded: bool,
 }
 impl<R: Read> Reader<R> {
     pub fn new(input: R) -> Self {
-        Self { input, storage: vec![0; MAX_DATA], banded: false }
+        Self { input, storage: vec![0; MAX_DATA] }
     }
     pub fn into_inner(self) -> R {
         self.input
     }
     pub fn read(&mut self) -> io::Result<Packet<'_>> {
-        self.read_packet(true)
+        self.read_packet(true, None::<fn(&[u8])>)
     }
 
     /// Archive arguments and sidebands can contain arbitrary private file contents.
     pub fn read_untraced(&mut self) -> io::Result<Packet<'_>> {
-        self.read_packet(false)
+        self.read_packet(false, None::<fn(&[u8])>)
     }
 
-    fn read_packet(&mut self, trace: bool) -> io::Result<Packet<'_>> {
+    pub(crate) fn read_banded(&mut self, progress: impl FnMut(&[u8])) -> io::Result<Packet<'_>> {
+        self.read_packet(true, Some(progress))
+    }
+
+    fn read_packet(&mut self, trace: bool, mut progress: Option<impl FnMut(&[u8])>) -> io::Result<Packet<'_>> {
         let n = loop {
             let mut prefix = [0; 4];
             read_part(&mut self.input, &mut prefix, true)?;
             let n = header(&prefix)?;
             let body = self.storage.get_mut(..n.saturating_sub(4)).ok_or_else(short)?;
             read_part(&mut self.input, body, false)?;
-            if self.banded && n >= 4 {
+            if let Some(report) = &mut progress
+                && n >= 4
+            {
                 match sideband(body)? {
-                    Band::Progress(_) => continue,
+                    Band::Progress(bytes) => {
+                        report(bytes);
+                        continue;
+                    }
                     Band::Fatal(_) => return Err(invalid("remote fetch failed")),
                     Band::Pack(_) => (),
                 }
@@ -141,7 +149,7 @@ impl<R: Read> Reader<R> {
             break n;
         };
         let body = &self.storage[..n.saturating_sub(4)];
-        if self.banded && n >= 4 {
+        if progress.is_some() && n >= 4 {
             // URI data is traced only after origin validation and path redaction.
             if trace
                 && !body.windows(3).any(|w| w == b"://")
