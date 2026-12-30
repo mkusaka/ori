@@ -806,8 +806,24 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     // resolution distinct so that reparenting doesn't rewrite that label.
     let placeholder =
         if !skip && tree != base && ids.iter().any(|s| s.mode == super::fold::Mode::Merge) { Id::null() } else { tip };
-    let mut chain =
-        prepare(ctx, &machine, &request, Ready { tip: placeholder, tree: base }, pending, (&ids, &journal), base)?;
+    // An amendment replaces HEAD rather than descending from it. Use the same
+    // parent as Resolution::prepare when finding bases for subsequent joins.
+    let ancestor = if placeholder.is_null() && amend.is_some() {
+        let mut raw = Vec::new();
+        objects.read(&tip, &mut raw)?;
+        fori_history::Commit::<H>::parse(&raw)?.parents().next().unwrap_or_else(Id::null)
+    } else {
+        tip
+    };
+    let mut chain = prepare(
+        ctx,
+        &machine,
+        &request,
+        Ready { tip: placeholder, tree: base },
+        pending,
+        (&ids, &journal),
+        Ready { tip: ancestor, tree: base },
+    )?;
     if fixups.is_none()
         && ids.first().is_some_and(|s| s.mode.edits_fold())
         && ids.get(1).is_some_and(|s| {

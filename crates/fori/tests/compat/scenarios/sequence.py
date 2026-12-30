@@ -5102,6 +5102,141 @@ ln "$1" .git/prepared
     return args
 
 
+def amend_before_join(r, content=b'base\n'):
+    direct_rebase_draft(r, 'merge-series')
+    r.setup('branch', 'first')
+    r.env['GIT_SEQUENCE_EDITOR'] = 'echo edit start >"$1"; echo merge -C first first >>"$1"; :'
+    yield step('rebase', '-i', '-r', 'start~')
+    r.write('new', b'new\n')
+    r.write('file', content)
+    r.setup('add', 'new', 'file')
+    yield step('rebase', '--continue')
+    # The amended parent discarded the original main change. The merge restores it.
+    assert r.setup('show', 'HEAD^:file') == b'base\n'
+    assert r.setup('show', 'HEAD:file') == b'main\n'
+    assert r.setup('show', 'HEAD:new') == b'new\n'
+    assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'first')
+    assert r.setup('rev-parse', 'HEAD~2') == r.setup('rev-parse', 'start~')
+
+
+def private_joins(mode):
+    def run(r):
+        args = direct_rebase_draft(r, 'merge-series')
+        r.setup('branch', 'first')
+        # The first planned commit must not already be readable by its object id.
+        if mode != 'hook-stored':
+            r.env['GIT_COMMITTER_DATE'] = '1700001000 +0000'
+        rows = ['merge -C first topic', 'merge -C saved other']
+        left, right = 'topic', 'other'
+        if mode == 'swap':
+            r.setup('reset', '-q', '--hard', 'saved')
+            args.remove('-f')
+            rows = ['merge -C first other', 'merge -C saved topic']
+            left, right = right, left
+        elif mode == 'descendant':
+            rows = ['merge -C first first']
+        elif mode in ('delete', 'modify', 'third'):
+            r.setup('switch', '-qc', 'side', 'topic')
+            if mode == 'modify':
+                r.write('topic', b'advanced\n')
+            else:
+                r.setup('rm', '-q', 'topic')
+            r.setup('commit', '-qam', 'advance')
+            r.setup('switch', '-q', 'main')
+            if mode == 'third':
+                rows.append('merge -C first side')
+            else:
+                rows[1] = 'merge -C saved side'
+                right = 'side'
+        elif mode in ('pick', 'hook-pick'):
+            rows[0] = 'pick topic'
+        elif mode == 'tail':
+            r.setup('commit', '--allow-empty', '-qm', 'tail')
+            rows.append('pick main')
+        elif mode in ('break', 'abort'):
+            rows.insert(1, 'break')
+        elif mode in ('resolve', 'skip'):
+            r.setup('switch', '-qc', 'clash', 'topic^')
+            r.write('file', b'clash\n')
+            r.setup('commit', '-qam', 'clash')
+            r.setup('switch', '-q', 'main')
+            rows.insert(0, 'pick clash # clash')
+        elif mode == 'edit':
+            rows[0] = 'merge -c first topic'
+            r.env['GIT_EDITOR'] = 'echo edited >>"$1"; :'
+        if mode in ('hook-tail', 'hook-edit', 'hook-both'):
+            if mode == 'hook-tail':
+                rows[1] = 'pick other'
+            else:
+                rows[0] = 'merge -c first topic'
+            if mode == 'hook-both':
+                rows[1] = 'merge -c saved other'
+            # The hook changes the first id; a no-op amendment keeps that id.
+            r.write('.git/hooks/prepare-commit-msg', b'''#!/bin/sh
+echo "$2" >>.git/events
+if ! test -e .git/hit; then echo kept >>"$1"; touch .git/hit; fi
+''').chmod(0o755)
+        elif mode.startswith('hook'):
+            r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\necho hook >>"$1"\n').chmod(0o755)
+        r.env['GIT_SEQUENCE_EDITOR'] = 'printf "%s\\n" ' + ' '.join("'"+row+"'" for row in rows) + ' >"$1"; :'
+        def rev(name):
+            return r.setup('rev-parse', name)
+        yield step(*args)
+        if mode in ('break', 'abort'):
+            assert rev('HEAD^2') == rev('topic') and rev('HEAD') != rev('first')
+            if mode == 'abort':
+                yield step('rebase', '--abort')
+                assert rev('HEAD') == rev('first') and not r.setup('status', '--porcelain')
+                return
+            yield step('rebase', '--continue')
+        if mode in ('resolve', 'skip'):
+            assert r.setup('ls-files', '-u')
+            if mode == 'resolve':
+                r.write('file', b'fixed\n')
+                r.setup('add', 'file')
+            yield step('rebase', '--continue' if mode == 'resolve' else '--skip')
+        assert not (r.root/'.git/rebase-merge').exists()
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+        if mode == 'descendant':
+            assert rev('HEAD^') == rev('start') and rev('HEAD^2') == rev('first')
+            return
+        if mode == 'hook-tail':
+            assert rev('HEAD^^') == rev('start') and rev('HEAD^^2') == rev('topic')
+            assert r.setup('log', '-1', '--format=%B', 'HEAD^') == b'join\nkept\n\n'
+            assert rev('HEAD^{tree}') == rev('saved^{tree}')
+            return
+        join = 'HEAD~' if mode in ('tail', 'third') else 'HEAD'
+        assert rev(join+'^2') == rev(right)
+        if mode == 'skip':
+            # Git resumes without -f and can fast-forward both original joins.
+            assert rev('HEAD') == rev('saved') and rev('HEAD^') == rev('first')
+        else:
+            assert rev(join+'^') != rev('first')
+        if mode in ('pick', 'hook-pick'):
+            assert len(r.setup('log', '-1', '--format=%P', join+'^').split()) == 1
+        else:
+            assert rev(join+'^^2') == rev(left)
+        assert rev(join+'~2'+('~' if mode == 'resolve' else '')) == rev('start')
+        assert r.setup('show', 'HEAD:file') == (b'fixed\n' if mode == 'resolve' else b'main\n')
+        if mode in ('hook-edit', 'hook-both'):
+            assert r.setup('log', '-1', '--format=%B', 'HEAD^') == b'join\nkept\n\n'
+            events = b'message\ncommit\nmessage\n' + (b'commit\n' if mode == 'hook-both' else b'')
+            assert (r.root/'.git/events').read_bytes() == events
+        elif mode.startswith('hook'):
+            assert r.setup('log', '--first-parent', '-2', '--format=%B').count(b'hook') == 2
+        if mode == 'edit':
+            assert b'edited' in r.setup('log', '-1', '--format=%B', 'HEAD^')
+        if mode in ('delete', 'third'):
+            assert not (r.root/'topic').exists() and not r.setup('ls-files', 'topic')
+        if mode == 'modify':
+            assert r.setup('show', 'HEAD:topic') == b'advanced\n'
+        if mode == 'third':
+            assert rev('HEAD^2') == rev('side')
+        if mode == 'tail':
+            assert r.setup('log', '-1', '--format=%s') == b'tail\n'
+    return run
+
+
 def rebase_atomic_draft(mode):
     def run(r):
         args = direct_rebase_draft(r, mode)
@@ -6495,6 +6630,10 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.replay-unborn': replay_unborn,
          'sequence.rebase-external-reset': rebase_external_reset,
          'sequence.rebase-merge-spine': rebase_merge_spine,
+         'sequence.rebase-private-amend': amend_before_join,
+         **{'sequence.rebase-private-'+k: private_joins(k) for k in (
+             'date', 'swap', 'descendant', 'delete', 'modify', 'third', 'pick', 'tail', 'edit', 'hook-stored',
+             'hook-date', 'hook-pick', 'hook-tail', 'hook-edit', 'hook-both', 'break', 'abort', 'resolve', 'skip')},
          'sequence.am-nul-subject': am_nul_subject,
          'sequence.am-nul-body': am_nul_body,
          'sequence.apply-auto-obstruction': apply_auto_obstruction,

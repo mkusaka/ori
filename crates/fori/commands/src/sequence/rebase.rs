@@ -504,7 +504,7 @@ fn prepare<H: HashKind>(
     start: Ready<H>,
     mut pending: fori_diff::merge::Plan<H>,
     program: (&[fold::Step<H>], &Journal),
-    disk: Id<H>,
+    basis: Ready<H>,
 ) -> Result<Chain<H>> {
     let (ids, journal) = program;
     if ids.iter().any(|s| s.mode.edits_fold() || s.mode == fold::Mode::Reword) || journal.edits_merge() {
@@ -520,7 +520,16 @@ fn prepare<H: HashKind>(
             .ok_or_else(|| Error::corrupt("missing label tip"))
     };
     let attr_index = fori_index::Image::empty();
-    let mut integrate = merge::replay_with_children(&ctx.repo, machine.objects, &attr_index, disk, Some(ctx))?;
+    let mut integrate = merge::replay_with_children(&ctx.repo, machine.objects, &attr_index, basis.tree, Some(ctx))?;
+    // A private pick adds no stored ancestors. A direct join adds its side tip.
+    let mut parents = Vec::new();
+    if matches!(links.last().and_then(|l| l.merge.as_ref()), Some(topology::Join::Revision(_))) {
+        let ancestor = if start.tip.is_null() { basis.tip } else { start.tip };
+        if ancestor.is_null() {
+            return Err(Error::unsupported("direct rebase merge after a root amendment"));
+        }
+        parents.push(ancestor);
+    }
     let mut scratch = Vec::new();
     let mut picks = Vec::new();
     let mut tree = start.tree;
@@ -538,6 +547,11 @@ fn prepare<H: HashKind>(
     for (pos, &fold::Step { id: source, mode }) in ids.iter().enumerate() {
         let link = links.get(pos);
         if let Some(link) = link {
+            // Once a planned id is already stored, it subsumes the entire private prefix.
+            if !parents.is_empty() && pos != 0 && machine.objects.stored(&tip)? {
+                parents.clear();
+                parents.push(tip);
+            }
             slots.push(Some(Ready { tip, tree }));
             if let Some(key) = link.external {
                 tip = ranges::commit(ctx, machine.objects, key)?;
@@ -558,24 +572,29 @@ fn prepare<H: HashKind>(
         }
         if mode == fold::Mode::Merge {
             let target = link.and_then(|l| l.merge.as_ref()).ok_or_else(|| Error::invalid("missing merge target"))?;
-            let stored_join = |parent| {
-                let bases = ranges::history(ctx, machine.objects)?.merge_bases(tip, &[parent])?;
-                let [base] = bases.as_slice() else {
-                    return Err(Error::unsupported("non-unique rebase merge base"));
-                };
-                if *base == parent || *base == tip {
-                    return Err(Error::unsupported("redundant rebase merge"));
-                }
-                let tree = |id| revision::tree(machine.objects, id, &mut Vec::new());
-                Ok((tree(*base)?, parent, tree(parent)?))
-            };
             let (base_tree, parent, side) = match target {
                 topology::Join::Slots { base, other } => {
                     let (_, base_tree) = slot(&slots, *base)?;
                     let (parent, side) = slot(&slots, *other)?;
                     (base_tree, parent, side)
                 }
-                topology::Join::Revision(name) => stored_join(ranges::commit(ctx, machine.objects, name)?)?,
+                topology::Join::Revision(name) => {
+                    let parent = ranges::commit(ctx, machine.objects, name)?;
+                    // Bound the width of hypothetical merges, not the length of a stored spine.
+                    if parents.len() > 64 {
+                        return Err(Error::unsupported("more than 64 private rebase joins"));
+                    }
+                    let bases = ranges::history(ctx, machine.objects)?.merge_bases(parent, &parents)?;
+                    let [base] = bases.as_slice() else {
+                        return Err(Error::unsupported("non-unique rebase merge base"));
+                    };
+                    if *base == parent {
+                        return Err(Error::unsupported("redundant rebase merge"));
+                    }
+                    parents.push(parent);
+                    let tree = |id| revision::tree(machine.objects, id, &mut Vec::new());
+                    (tree(*base)?, parent, tree(parent)?)
+                }
                 topology::Join::Cousin { fork, other } => {
                     let base = ranges::commit(ctx, machine.objects, fork)?;
                     if !ranges::history(ctx, machine.objects)?.is_ancestor(base, tip)? {
@@ -1358,7 +1377,8 @@ fn start<H: HashKind>(
     if let Some(inputs) = &inputs {
         machine.objects = &inputs.objects;
     }
-    let mut chain = prepare(ctx, &machine, &request, start, pending, (&steps, &journal), old)?;
+    let disk = || Ready { tip: current, tree: old };
+    let mut chain = prepare(ctx, &machine, &request, start, pending, (&steps, &journal), disk())?;
     let transaction = has_hook(ctx, "reference-transaction")?;
     if (transaction || has_hook(ctx, "post-index-change")?)
         && chain.picks.iter().any(|p| p.mode != fold::Mode::Pick || !matches!(p.commit, Outcome::Commit(..)))
@@ -1538,7 +1558,7 @@ fn start<H: HashKind>(
                 if let Some((empty, _)) = &synthetic {
                     pending.trees.insert(*empty, Vec::new());
                 }
-                chain = prepare(ctx, &machine, &request, Ready { tip: onto, tree }, pending, (&order, &next), old)?;
+                chain = prepare(ctx, &machine, &request, Ready { tip: onto, tree }, pending, (&order, &next), disk())?;
                 merge::preflight::target(ctx, &objects, old, chain.end.tree, Some(&chain.pending))?;
             }
             Ok(edit::Edited::Ready(next))
@@ -2275,6 +2295,12 @@ impl<H: HashKind> Chain<H> {
                 _ => {}
             }
             let mut pick = picks.next().ok_or_else(|| Error::corrupt("missing rebase pick"))?;
+            if pick.mode == fold::Mode::Merge
+                && let Outcome::Commit(_, body) = &pick.commit
+                && Commit::<H>::parse(body)?.parents().next() != Some(head)
+            {
+                return Err(Error::invalid("planned rebase merge no longer follows HEAD"));
+            }
             let next_folds = starts_fold(&journal, number)?;
             let mut planned = None;
             let mut prepared = transaction;
@@ -2474,7 +2500,8 @@ impl<H: HashKind> Chain<H> {
                 // A staging pre-commit hook changes the base of every remaining pick.
                 reload_from = match edited {
                     Some(id) if reword && revision::tree(objects, id, &mut Vec::new())? != visible => Some(head),
-                    _ if pick.mode == fold::Mode::Merge => Some(head),
+                    // Even a no-op editor may follow a prepare hook that changed the planned parent.
+                    _ if pick.mode == fold::Mode::Merge => Some(planned.unwrap_or(head)),
                     _ => edited,
                 };
                 Ok::<_, Error>(edited)
@@ -2664,6 +2691,7 @@ impl<H: HashKind> Chain<H> {
                 advance_head(ctx, refs, head, id, &log)?;
                 if request.commit_hook {
                     ctx.hook(Hook::PostCommit)?;
+                    check_checkout(refs, b"HEAD", id)?;
                 }
                 state::finish_merge(ctx, refs)?;
                 if strategy_merge && !request.quiet {
@@ -2674,6 +2702,8 @@ impl<H: HashKind> Chain<H> {
                     let Some(edited) = amend(ctx, head, None)? else { return Ok(ExitStatus::Failure) };
                     head = edited;
                     Self::relink(picks.as_mut_slice(), head)?;
+                } else if !picks.as_slice().is_empty() {
+                    reload_from = planned;
                 }
                 mapped(ctx, &mut rewritten, head)?;
                 continue;

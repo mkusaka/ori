@@ -26,30 +26,35 @@ pub(super) struct Link<'a> {
     pub merge: Option<Join<'a>>,
 }
 
-/// A hand-written todo may merge a real revision directly into HEAD.
-/// If it is the first commit-producing operation, both parents exist in
-/// the store. No virtual ancestry or labels are needed for its linear tail.
-fn initial_joins(journal: &Journal) -> Result<Vec<Link<'_>>> {
+/// A hand-written todo may merge stored revisions into a linear series of picks.
+/// Leave labels and resets to the graph planner and folds to the linear tail.
+fn direct_joins(journal: &Journal) -> Result<Vec<Link<'_>>> {
     let mut links = Vec::new();
-    let mut linear = false;
+    let mut tail = false;
+    let mut through = 0;
     for i in journal.completed..journal.count() {
         let mut words = journal.line(i)?.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
         match words.next() {
-            Some(b"noop" | b"exec" | b"x" | b"drop" | b"d") => continue,
-            Some(b"merge" | b"m") if !linear => {
+            Some(b"noop" | b"exec" | b"x" | b"drop" | b"d" | b"break" | b"b" | b"update-ref" | b"u") => continue,
+            Some(b"pick" | b"p") if !tail => {
+                links.push(Link { parent: links.len(), external: None, merge: None });
+            }
+            Some(b"merge" | b"m") if !tail => {
                 if !matches!(words.next(), Some(b"-C" | b"-c")) || words.next().is_none() {
                     return Ok(Vec::new());
                 }
                 let Some(target) = words.next() else { return Ok(Vec::new()) };
                 links.push(Link { parent: links.len(), external: None, merge: Some(Join::Revision(target)) });
+                through = links.len();
                 if words.next().is_some_and(|s| s != b"#") {
                     return Err(Error::unsupported("octopus rebase"));
                 }
             }
             Some(b"label" | b"l" | b"reset" | b"t" | b"merge" | b"m") => return Ok(Vec::new()),
-            _ => linear = true,
+            _ => tail = true,
         }
     }
+    links.truncate(through);
     Ok(links)
 }
 
@@ -65,7 +70,7 @@ pub(super) fn links<'a, H: HashKind>(
     }
     let (done, _) = journal.split(journal.completed)?;
     if !done.split(|&b| b == b'\n').any(|s| s.starts_with(b"label ") || s.starts_with(b"l ")) {
-        let direct = initial_joins(journal)?;
+        let direct = direct_joins(journal)?;
         if !direct.is_empty() {
             return Ok(direct);
         }

@@ -296,6 +296,7 @@ def check_retry(base, trace, kind):
         check_template_draft(base/'template', trace, kind)
         check_resume_draft(base/'resume-draft', trace, kind)
         check_direct_rebase_draft(base/'direct-draft', trace, kind)
+        check_private_joins(base/'private-joins', kind)
         check_step_draft(base/'step-draft', kind)
     check_replay_input(base/'replay-input', kind)
     for target in ('HEAD', 'topic'):
@@ -1345,6 +1346,72 @@ echo %s >.git/%s/autostash
     assert code and original in err and r.setup('rev-parse', 'stash').strip() == original, err
     assert (journal/'autostash').read_bytes().strip() == peer and r.setup('show', 'stash:one') == b'private edit\n'
     r.setup('fsck', '--strict')
+
+
+def check_private_joins(base, kind):
+    from scenarios.sequence import amend_before_join
+    r = Repo(base/'amend-conflict', TOOLS[0], kind)
+    steps = amend_before_join(r, b'stage\n')
+    r.setup(*next(steps)[0])
+    args = next(steps)[0]
+    before = r.state(raw=True)
+    code, _, err = r.call(TOOLS[1], args)
+    assert code == 128 and b'conflicting rebase merge' in err, err
+    assert r.state(raw=True) == before and r.setup('show', ':file') == b'stage\n'
+    r.setup('fsck', '--strict')
+    for event in ('ambiguous', 'reset', 'redirect', 'peer', 'lock'):
+        r = Repo(base/event, TOOLS[0], kind)
+        args = direct_rebase_draft(r, 'merge-series')
+        git = r.root/'.git'
+        journal = git/'rebase-merge'
+        draft = git/'COMMIT_EDITMSG'
+        lock = draft.with_suffix('.lock')
+        r.env['GIT_COMMITTER_DATE'] = '1700001000 +0000'
+        main = r.setup('rev-parse', 'main')
+        if event == 'ambiguous':
+            # Both stored parents of the private first join are best common ancestors.
+            r.setup('switch', '-qc', 'both', 'topic')
+            r.setup('merge', '-qm', 'opposite', 'start')
+            r.setup('switch', '-q', 'main')
+            r.env['GIT_SEQUENCE_EDITOR'] = r.env['GIT_SEQUENCE_EDITOR'].replace('saved other', 'saved both')
+            old = draft.read_bytes()
+            code, _, err = r.call(TOOLS[1], args)
+            assert code == 128 and b'non-unique rebase merge base' in err, err
+            assert not journal.exists() and draft.read_bytes() == old
+            assert r.setup('rev-parse', 'HEAD') == main and not r.setup('status', '--porcelain')
+            assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+            r.setup('fsck', '--strict')
+            continue
+        r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\necho hook >>"$1"\necho ran >>.git/prepared\n').chmod(0o755)
+        action = {'reset': 'git reset -q --hard start',
+                  'redirect': 'git update-ref refs/heads/side HEAD && git symbolic-ref HEAD refs/heads/side',
+                  'peer': 'echo peer >.git/COMMIT_EDITMSG', 'lock': 'echo held >.git/COMMIT_EDITMSG.lock'}[event]
+        r.write('.git/hooks/post-commit', ('#!/bin/sh\n'+action+'\n').encode()).chmod(0o755)
+        code, _, err = r.call(TOOLS[1], args)
+        assert code == 128 and journal.is_dir() and r.setup('rev-parse', 'main') == main, err
+        assert (git/'prepared').read_bytes() == b'ran\n'
+        assert draft.read_bytes() == (b'peer\n' if event == 'peer' else b'join\nhook\n')
+        if event in ('reset', 'redirect'):
+            assert b'HEAD changed during rebase' in err and not r.setup('status', '--porcelain'), err
+            assert not (r.root/'next').exists()
+            assert (journal/'done').read_bytes() == b'merge -C '+main.strip()+b' topic\n'
+            assert (journal/'git-rebase-todo').read_bytes() == b'merge -C '+r.setup('rev-parse', 'saved').strip()+b' other\n'
+            if event == 'reset':
+                assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'start')
+            else:
+                assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/side\n'
+                assert r.setup('log', '-1', '--format=%B') == b'join\nhook\n\n'
+        else:
+            assert r.setup('show', ':next') == b'next\n'
+            assert r.setup('log', '-1', '--format=%B') == b'join\nhook\n\n'
+            if event == 'lock':
+                assert lock.read_bytes() == b'held\n' and b'COMMIT_EDITMSG.lock' in err
+                lock.unlink()
+            else:
+                assert not lock.exists() and b'commit message changed before saving draft' in err
+            assert r.call(TOOLS[1], ['rebase', '--abort'])[0] == 0
+            assert r.setup('rev-parse', 'HEAD') == main and not r.setup('status', '--porcelain')
+        r.setup('fsck', '--strict')
 
 
 def check_direct_rebase_draft(base, trace, kind):

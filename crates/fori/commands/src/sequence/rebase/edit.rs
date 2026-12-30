@@ -95,7 +95,7 @@ pub(super) fn reload<H: HashKind>(
         super::Ready { tip: head, tree },
         Default::default(),
         (&steps, &journal),
-        tree,
+        super::Ready { tip: head, tree },
     )?;
     // The edited HEAD, not a pick in the remaining todo, starts this fold group.
     if steps.first().is_some_and(|s| s.mode.edits_fold()) && super::starts_fold(&journal, completed.saturating_add(1))?
