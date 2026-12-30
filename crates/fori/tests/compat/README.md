@@ -35,6 +35,10 @@ Scenarios are paired generators. Each `scenarios/*.py` module whose name does no
 
 ## Compare writer I/O failures
 
+For runs that emit `site targets`, use `python3 -B io_delta.py BEFORE AFTER --require-targets` at the later revision. The flag rejects a missing target inventory in AFTER, including a log with every target line removed. Without the flag, logs containing target lines are still checked, but older logs without them remain readable.
+
+Each target list records the uninterrupted operation, ordinal and destination before replay. Expect a persistent full disk at each write, then one ENOSPC and one EIO per target in trace order. The reader checks leaf-specific ordinals, operation counts, fault receipts and totals. A missing or shifted positive site from BEFORE is a `lost receipt` if the writer still has a baseline, otherwise a `lost baseline`. Both require review. A new plan may legitimately move a site; do not infer damage or repair from the count alone.
+
 Save each `fori-ci/mixed-io-*` run's `writer-errors-*.zip` artifacts in a separate directory. Verify the revision, digests and expected archive inventory first. From this directory run `python3 -B io_delta.py BEFORE AFTER`. A nonzero exit reports later failures, unresolved earlier failures or malformed evidence. A zero exit covers only the supplied writer logs. The tool does not verify the volume trials, durability matrix, workflow status or missing shards.
 
 A baseline describes one writer in one format. A site also identifies the platform, fault mode, operation, ordinal, exact path and errno. Full-disk writes stay separate from one-shot ENOSPC. A changed ordinal or path may describe the same purpose, but is not evidence that the old trial passed. `now passed` requires a positive receipt after the live trial and its recovery checks. It means the trial met its policy, not necessarily that the interrupted command or retry returned zero.

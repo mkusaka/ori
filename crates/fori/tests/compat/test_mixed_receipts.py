@@ -13,18 +13,32 @@ from mixed_receipts import audit, check_kills, check_stopped, review
 
 class InterruptLog(unittest.TestCase):
     def test_reference_pair_failure_keeps_stderr_and_status(self):
+        self.check_reference_log('Exercise all cross-client reference pairs', 'pairs')
+
+    def test_stopped_branch_failure_keeps_stderr_and_status(self):
+        self.check_reference_log('Stop branch writers', 'stopped')
+
+    def check_reference_log(self, title, suite):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
-        step = workflow.split('- name: Exercise all cross-client reference pairs')[1].split('- name:')[0]
+        step = workflow.split('- name: ' + title)[1].split('- name:')[0]
         self.assertIn('shell: bash', step)
-        self.assertIn('\n            names-pairs.txt\n', workflow)
+        self.assertIn(f'names-{suite}.txt', [line.strip() for line in workflow.splitlines()])
         script = step.split('run: ')[1]
         stub = 'python3() { echo "$2"; echo "failed pair" >&2; return 128; }\n'
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run(['bash', '-eo', 'pipefail', '-c', stub + script], cwd=tmp,
                                     capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 128)
-            self.assertEqual(result.stdout, b'crates/fori/tests/compat/names_pairs.py\nfailed pair\n')
-            self.assertEqual((Path(tmp)/'names-pairs.txt').read_bytes(), result.stdout)
+            self.assertEqual(result.stdout, f'crates/fori/tests/compat/names_{suite}.py\nfailed pair\n'.encode())
+            self.assertEqual((Path(tmp)/f'names-{suite}.txt').read_bytes(), result.stdout)
+
+    def test_archive_helper_runs_both_clients_independently(self):
+        workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
+        steps = [step for step in workflow.split('- name: ') if 'net/tls/helper_archive.py' in step]
+        self.assertEqual(len(steps), 2)
+        for step, client in zip(steps, ('FORI_GIT', 'FORI')):
+            self.assertRegex(step, r'if: (?:\$\{\{ !cancelled\(\) \}\}|\*checkpoints)\n')
+            self.assertIn(f'run: python3 -B crates/fori/net/tls/helper_archive.py "${client}"\n', step)
 
     def test_failure_keeps_later_schemes_and_stderr(self):
         workflow = Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml'
