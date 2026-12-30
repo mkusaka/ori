@@ -82,6 +82,13 @@ fn packfile_uri_origin_and_sideband() -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Raw,
+    Sideband,
+    Sideband64k,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AckMode {
     Single,
@@ -130,7 +137,11 @@ fn legacy<H: HashKind>(
                 AckMode::Multi => buf.extend_from_slice(b" multi_ack"),
                 AckMode::Single => (),
             }
-            buf.extend_from_slice(b" side-band-64k");
+            match session.framing() {
+                Framing::Sideband64k => buf.extend_from_slice(b" side-band-64k"),
+                Framing::Sideband => buf.extend_from_slice(b" side-band"),
+                Framing::Raw => (),
+            }
             if matches!(depth, Some(protocol::Depth::Relative(_))) {
                 buf.extend_from_slice(b" deepen-relative");
             }
@@ -227,13 +238,24 @@ impl<H: HashKind> Session<H> {
         Ok(())
     }
 
-    fn into_pack(self) -> Pack {
-        let mut pack = Pack::new(self.upload);
+    fn framing(&self) -> Framing {
+        if !self.legacy || self.caps.sideband {
+            Framing::Sideband64k
+        } else if self.caps.small_sideband {
+            Framing::Sideband
+        } else {
+            Framing::Raw
+        }
+    }
+
+    fn into_pack(self) -> io::Result<Pack> {
+        let framing = self.framing();
+        let mut pack = Pack::new(self.upload, framing)?;
         pack.local_progress = self.caps.local_progress;
         pack.wanted = self.pack.wanted;
         pack.uris = self.pack.uris;
         pack.diagnostics = self.caps.diagnostics;
-        pack
+        Ok(pack)
     }
 
     pub fn request_thin(&mut self) {
@@ -246,7 +268,7 @@ impl<H: HashKind> Session<H> {
     }
 
     pub fn supports_depth(&self) -> bool {
-        self.caps.depth && (!self.legacy || self.http_legacy() || self.shallow.is_empty() && self.caps.sideband)
+        self.caps.depth && (!self.legacy || self.http_legacy() || self.shallow.is_empty())
     }
 
     pub fn supports_depth_request(&self, depth: &protocol::Depth) -> bool {
@@ -256,18 +278,17 @@ impl<H: HashKind> Session<H> {
         if !self.legacy {
             return true;
         }
-        self.caps.sideband
-            && match depth {
-                protocol::Depth::Relative(_) => self.caps.relative,
-                protocol::Depth::Revisions { since, exclude } => {
-                    (since.is_none() || self.caps.since) && (exclude.is_empty() || self.caps.exclude)
-                }
-                _ => true,
+        match depth {
+            protocol::Depth::Relative(_) => self.caps.relative,
+            protocol::Depth::Revisions { since, exclude } => {
+                (since.is_none() || self.caps.since) && (exclude.is_empty() || self.caps.exclude)
             }
+            _ => true,
+        }
     }
 
     pub fn supports_filter(&self) -> bool {
-        self.caps.filter && (!self.legacy || self.caps.sideband && self.shallow.is_empty() || self.http_legacy())
+        self.caps.filter && (!self.legacy || self.shallow.is_empty() || self.http_legacy())
     }
 
     pub fn fetch_with(
@@ -289,7 +310,7 @@ impl<H: HashKind> Session<H> {
             return Err(unsupported("server lacks v2 shallow support"));
         }
         if self.legacy {
-            if !self.caps.sideband || depth.as_ref().is_some_and(|d| !self.supports_depth_request(d)) {
+            if depth.as_ref().is_some_and(|d| !self.supports_depth_request(d)) {
                 return Err(unsupported("server lacks required legacy fetch capabilities"));
             }
             // A full initial batch can start the pack in the same HTTP
@@ -302,7 +323,7 @@ impl<H: HashKind> Session<H> {
                     ready_pack(&mut self.upload, batch, depth.is_some(), &mut change)
                 })?;
                 if ready {
-                    return Ok(self.into_pack());
+                    return self.into_pack();
                 }
             }
             // Limit duplex offers to one small batch, or one base for single-ACK peers.
@@ -324,13 +345,13 @@ impl<H: HashKind> Session<H> {
             }
             let mut reader = Reader::new(&mut self.upload);
             final_ack(&mut reader, haves, mode)?;
-            return Ok(self.into_pack());
+            return self.into_pack();
         }
         let request = protocol::fetch_with(wants, haves, Round::Done, shallow, depth, filter, &self.pack)?;
         self.caps.request(&mut self.upload, request)?;
         let mut reader = Reader::new(&mut self.upload);
         Self::pack_section(&mut reader, &mut self.pack, change)?;
-        Ok(self.into_pack())
+        self.into_pack()
     }
 
     fn pack_section(
@@ -406,7 +427,7 @@ impl<H: HashKind> Session<H> {
     }
 
     pub fn stateful_rounds(&self) -> bool {
-        self.legacy && !self.http_legacy() && self.caps.detailed && self.caps.sideband && self.shallow.is_empty()
+        self.legacy && !self.http_legacy() && self.caps.detailed && self.shallow.is_empty()
     }
 
     pub fn advertised(&self, id: &Id<H>) -> bool {
@@ -449,7 +470,7 @@ impl<H: HashKind> Session<H> {
         self.upload.request(b"0009done\n")?;
         let mut reader = Reader::new(&mut self.upload);
         ack(line(&mut reader)?.ok_or_else(|| invalid("missing final acknowledgment"))?, common)?;
-        Ok(self.into_pack())
+        self.into_pack()
     }
 
     pub fn supports_rounds(&self) -> bool {
@@ -522,7 +543,7 @@ impl<H: HashKind> Session<H> {
             return Ok(Progress::Continue(self));
         }
         Self::pack_section(&mut reader, &mut self.pack, change)?;
-        Ok(Progress::Ready(self.into_pack()))
+        Ok(Progress::Ready(self.into_pack()?))
     }
 
     fn end_round(&mut self, common: &mut Vec<Id<H>>) -> io::Result<()> {
@@ -697,6 +718,7 @@ pub struct Pack {
     diagnostics: super::push::Diagnostics,
     wanted: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     storage: Vec<u8>,
+    raw: bool,
     pending: Range<usize>,
     continued: bool,
     finished: bool,
@@ -707,22 +729,47 @@ impl Pack {
         self.wanted.get(name).map(Vec::as_slice)
     }
 
-    fn new(upload: Channel) -> Self {
-        Self {
+    fn new(upload: Channel, framing: Framing) -> io::Result<Self> {
+        // Git send_sideband counts the four header bytes in DEFAULT_PACKET_MAX.
+        let capacity = if framing == Framing::Sideband { 1000 - 4 } else { packet::MAX_DATA };
+        let mut pack = Self {
             diagnostics: Default::default(),
             local_progress: false,
             wanted: Default::default(),
             uris: Vec::new(),
             upload: upload.streaming_pack(),
-            storage: vec![0; packet::MAX_DATA],
+            storage: vec![0; capacity],
+            raw: framing == Framing::Raw,
             pending: 0..0,
             continued: false,
             finished: false,
+        };
+        if pack.raw {
+            // Raw upload-pack ends at EOF, not a pkt-line flush. No more requests
+            // follow done; a duplex service may wait for stdin to close before exit.
+            if let Channel::Stream(child) = &mut pack.upload {
+                child.input = Box::new(io::sink());
+            }
+            let signature = &mut pack.storage[..4];
+            pack.upload.read_exact(signature)?;
+            if signature != b"PACK" {
+                return Err(invalid("expected raw pack"));
+            }
+            fori_core::trace::pack(signature);
+            pack.pending = 0..4;
         }
+        Ok(pack)
     }
 
     fn advance(&mut self) -> io::Result<()> {
         while self.pending.is_empty() && !self.finished {
+            if self.raw {
+                let n = self.upload.read(&mut self.storage)?;
+                self.finished = n == 0;
+                self.pending = 0..n;
+                fori_core::trace::pack(&self.storage[..n]);
+                break;
+            }
             let mut prefix = [0; 4];
             self.upload.read_exact(&mut prefix)?;
             let len = packet::header(&prefix)?;
@@ -1059,7 +1106,22 @@ mod tests {
     fn fixture(tail: &str, code: u8) -> io::Result<Pack> {
         let mut helper = Command::new("/bin/sh");
         helper.arg("-c").arg(format!(r"printf '0009\001PACK0006\002.{tail}'; exit {code}"));
-        Ok(Pack::new(Channel::Stream(crate::process::Upload::local(helper, Path::new("."))?)))
+        Pack::new(Channel::Stream(crate::process::Upload::local(helper, Path::new("."))?), Framing::Sideband64k)
+    }
+
+    #[test]
+    fn raw_completion_requires_eof_and_success() -> io::Result<()> {
+        for (tail, code, success) in [("", 0, true), ("0000", 0, false), ("", 1, false)] {
+            let mut helper = Command::new("/bin/sh");
+            helper.arg("-c").arg(format!("printf 'PACK{tail}'; exit {code}"));
+            let child = crate::process::Upload::local(helper, Path::new("."))?;
+            let mut pack = Pack::new(Channel::Stream(child), Framing::Raw)?;
+            let mut signature = [0; 4];
+            pack.read_exact(&mut signature)?;
+            assert_eq!(&signature, b"PACK");
+            assert_eq!(pack.finish().is_ok(), success);
+        }
+        Ok(())
     }
 
     #[test]
