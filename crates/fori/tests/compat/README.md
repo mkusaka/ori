@@ -247,6 +247,12 @@ For each files format, `faults.py --io-errors --effects filter-branch` needs 25 
 
 With `FORI_GIT` and `FORI` set, run `python3 -B filter_files_controls.py` here for independent checks against Git's two reference updates. Per hash expect 8 normal, 14 always-log, 12 existing-log and 8 packed recoveries. These checks include persistent log writes and rollback closes; they do not contribute to ordinary totals. Setting both executables to Git checks the clean update oracle and damage controls only. Reftable publication has a different schedule and recovery contract.
 
+## Check direct push refusals
+
+Use `run.py --filter '^(push|send-pack)\.refused-'` with both Git and the candidate. The receiver records its input before running the normal protocol. Missing required capabilities must leave the input empty, not `0000`, even during a dry run or when a wrapper masks the receiver exit. A local hook veto still sends `0000`. A failed child closes the parent connection, while a parent veto skips the child. A fatal URL stops its remaining URLs, not independent members of a remote group.
+
+In recursive failures, the child receiver’s EOF diagnostic can arrive before or after the parent reports the failed submodule. Inspect the two raw stderr files from `--keep` alongside the recorded input, hook feeds, exit status and tips.
+
 ## Check late receiver exits
 
 From `crates/fori`, run `python3 -B tests/compat/push_exit.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `--kind sha256-reftable`. A wrapper exits 42 after a real receive-pack. Both clients must keep the accepted receipt and update tracking for a creation, advance, up-to-date branch or deletion. A separate candidate check changes the tracking ref before the wrapper exits. The local conflict must take precedence without losing the receipt, retrying the command or overwriting the competing edit.

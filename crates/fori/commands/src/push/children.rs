@@ -422,14 +422,25 @@ impl<H: HashKind> Plan<H> {
             task.preview.sole_child = true;
         }
         for task in &mut plan.tasks {
-            plan.request.run(ctx, task, true, true)?;
+            if plan.request.run(ctx, task, true, true)? != ExitStatus::Success {
+                return Err(Error::invalid(format!(
+                    "failed to push submodule '{}'",
+                    String::from_utf8_lossy(&task.path)
+                )));
+            }
         }
         Ok(Self::Ready(plan))
     }
 }
 
 impl Request {
-    fn run<H: HashKind>(&self, parent: &Context<'_>, task: &mut Task<H>, dry: bool, preview: bool) -> Result<()> {
+    fn run<H: HashKind>(
+        &self,
+        parent: &Context<'_>,
+        task: &mut Task<H>,
+        dry: bool,
+        preview: bool,
+    ) -> Result<ExitStatus> {
         let cwd = task.repo.layout.worktree.clone().ok_or_else(|| Error::invalid("no submodule worktree"))?;
         let mut sink = std::io::sink();
         let child = task.open(parent)?.context(cwd, &mut sink);
@@ -438,7 +449,7 @@ impl Request {
                 if let Some(message) = task.preview.capability_error {
                     return Err(Error::invalid(message));
                 }
-                return Ok(());
+                return Ok(ExitStatus::Success);
             }
             // An excluded ref can be created by the parent hook without changing the preview.
             super::send::check_child_exclusions::<H>(&child.repo.layout, &self.specs)?;
@@ -454,7 +465,7 @@ impl Request {
         if !self.options.is_empty() {
             opts.push_options = self.options.iter().map(Vec::as_slice).collect();
         }
-        if super::push::<H>(
+        super::push::<H>(
             &child,
             opts,
             self.name.as_deref(),
@@ -462,16 +473,12 @@ impl Request {
             &mut super::Receipts::default(),
             Some(&mut task.preview),
             &mut task.urls,
-        )? != ExitStatus::Success
-        {
-            return Err(Error::invalid(format!("failed to push submodule '{}'", String::from_utf8_lossy(&task.path))));
-        }
-        Ok(())
+        )
     }
 }
 
 impl<H: HashKind> Prepared<H> {
-    pub(super) fn publish(&mut self, ctx: &Context<'_>, dry: bool) -> Result<()> {
+    pub(super) fn publish(&mut self, ctx: &Context<'_>, dry: bool) -> Result<ExitStatus> {
         // Git checks tracking history after pre-push, even for --dry-run --check.
         for task in &self.checks {
             task.check(ctx)?;
@@ -482,14 +489,17 @@ impl<H: HashKind> Prepared<H> {
             super::send::check_child_exclusions::<H>(&child.repo.layout, &self.request.specs)?;
         }
         for task in &mut self.tasks {
-            self.request.run(ctx, task, dry, false)?;
+            if self.request.run(ctx, task, dry, false)? != ExitStatus::Success {
+                eprintln!("Unable to push submodule '{}'", String::from_utf8_lossy(&task.path));
+                return Ok(ExitStatus::Fatal);
+            }
         }
         // A sibling hook can invalidate earlier evidence. An accepted child
         // update also need not have a matching local tracking refspec.
         if !dry && !self.tasks.is_empty() {
             self.check_coverage(ctx)?;
         }
-        Ok(())
+        Ok(ExitStatus::Success)
     }
 
     pub(super) fn check_coverage(&self, ctx: &Context<'_>) -> Result<()> {

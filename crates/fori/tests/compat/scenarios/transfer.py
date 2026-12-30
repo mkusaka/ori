@@ -10716,6 +10716,31 @@ def push_urls_option(r, veto=False):
     assert not r.setup('-C', '../second', 'for-each-ref')
 
 
+def push_refused_series(r, group, dry=False):
+    push_series(r, ('first', 'second'))
+    r.setup('remote', 'add', 'last', '../publish')
+    r.setup('config', 'remotes.all', 'pair last')
+    for peer in ('second', 'publish'):
+        r.setup('-C', '../'+peer, 'config', 'receive.advertisePushOptions', 'true')
+    args = ['push', '--porcelain', '-o', 'review']
+    if dry:
+        args.append('--dry-run')
+    yield step(*args, 'all' if group else 'pair', 'main')
+    expected = b'pair ../first\n'
+    if group:
+        expected += b'last ../publish\n'
+    assert (r.root/'seen').read_bytes() == expected
+    assert not r.setup('for-each-ref', 'refs/remotes/pair')
+    for peer in ('first', 'second', 'publish'):
+        if peer == 'publish' and group and not dry:
+            tip = r.setup('rev-parse', 'main')
+            assert r.setup('-C', '../publish', 'rev-parse', 'main') == tip
+            assert r.setup('rev-parse', 'last/main') == tip
+        else:
+            assert not r.setup('-C', '../'+peer, 'for-each-ref')
+        r.setup('-C', '../'+peer, 'fsck', '--strict')
+
+
 def push_child_tracking(r, case):
     from .nested import recursive_push
     next(recursive_push(r))
@@ -12795,6 +12820,64 @@ def send_match_failure(r, case):
     r.setup('-C', peer, 'fsck', '--strict')
 
 
+def record_push_input(r, status=None):
+    script = b'#!/bin/sh\necho call >>calls\ntee received | git receive-pack "$@"\n'
+    if status is not None:
+        script += f'exit {status}\n'.encode()
+    r.write('receiver', script).chmod(0o755)
+
+
+def refused_push_exchange(r, command, feature, case):
+    upstream_peer(r)
+    peer = '../peer'
+    if case == 'same':
+        r.setup('send-pack', peer, 'main')
+    if case == 'ssh':
+        ssh_script(r)
+    before = r.setup('-C', peer, 'for-each-ref')
+    record_push_input(r, {'masked': 0, 'exit': 42}.get(case))
+    hook = b'#!/bin/sh\ncat >seen\n'
+    if case == 'veto':
+        hook += b'exit 1\n'
+    r.write('.git/hooks/pre-push', hook).chmod(0o755)
+    r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ncat >input\nexit 1\n').chmod(0o755)
+    r.write('decline', b'#!/bin/sh\ntouch signed\nexit 1\n').chmod(0o755)
+    r.setup('config', 'user.signingKey', 'fixture')
+    r.setup('config', 'gpg.program', './decline')
+    flags = ['--exec=./receiver']
+    if feature in ('signed', 'both'):
+        flags.append('--signed')
+    if feature in ('option', 'both'):
+        flags.append('--push-option=review')
+    if case == 'status':
+        flags.append('--helper-status' if command == 'send-pack' else '--porcelain')
+    if case in ('dry-run', 'no-verify'):
+        flags.append('--'+case)
+    yield step(command, *flags, 'fixture:../peer' if case == 'ssh' else peer, 'main')
+    assert (r.root/'calls').read_bytes() == b'call\n'
+    assert (r.root/'received').read_bytes() == (b'0000' if case == 'veto' else b'')
+    if command == 'send-pack' or case == 'no-verify':
+        assert not (r.root/'seen').exists()
+    elif case == 'same':
+        assert (r.root/'seen').read_bytes() == b''
+    else:
+        tip = r.setup('rev-parse', 'main').strip()
+        assert (r.root/'seen').read_bytes().split() == [b'refs/heads/main', tip, b'refs/heads/main', b'0'*len(tip)]
+    assert not (r.root/'signed').exists() and not (r.root/peer/'input').exists()
+    assert before == r.setup('-C', peer, 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes/')
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
+def refused_parent_exchange(r, feature, case):
+    for command in push_child_capability(r, feature, case):
+        r.setup('config', 'remote.origin.receivepack', './receiver')
+        record_push_input(r)
+        yield command
+    assert (r.root/'calls').read_bytes() == b'call\n'
+    assert (r.root/'received').read_bytes() == (b'0000' if case == 'parent-veto' else b'')
+
+
 def empty_push_exchange(r, command, case):
     upstream_peer(r)
     peer = '../peer'
@@ -12824,10 +12907,7 @@ def empty_push_exchange(r, command, case):
         hook += b'exit 1\n'
     r.write('.git/hooks/pre-push', hook).chmod(0o755)
     r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ncat >input\nexit 1\n').chmod(0o755)
-    receiver = b'#!/bin/sh\necho call >>calls\ntee received | git receive-pack "$@"\n'
-    if case.startswith('masked'):
-        receiver += b'exit 0\n'
-    r.write('receiver', receiver).chmod(0o755)
+    record_push_input(r, 0 if case.startswith('masked') else None)
     yield step(command, *flags, 'fixture:../peer' if case == 'ssh' else peer, *specs)
     assert (r.root/'calls').read_bytes() == b'call\n'
     flush = case in ('same', 'unmatched', 'only', 'veto')
@@ -14044,6 +14124,32 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'send-pack.invalid-option': lambda r: send_invalid_status(r, 'option'),
          'send-pack.invalid-quiet': lambda r: send_invalid_status(r, 'quiet', helper=False),
          'send-pack.invalid-verbose': lambda r: send_invalid_status(r, 'verbose', helper=False),
+         'send-pack.refused-signed': lambda r: refused_push_exchange(r, 'send-pack', 'signed', 'normal'),
+         'send-pack.refused-option': lambda r: refused_push_exchange(r, 'send-pack', 'option', 'normal'),
+         'send-pack.refused-both': lambda r: refused_push_exchange(r, 'send-pack', 'both', 'normal'),
+         'send-pack.refused-same': lambda r: refused_push_exchange(r, 'send-pack', 'signed', 'same'),
+         'send-pack.refused-dry': lambda r: refused_push_exchange(r, 'send-pack', 'option', 'dry-run'),
+         'send-pack.refused-status': lambda r: refused_push_exchange(r, 'send-pack', 'signed', 'status'),
+         'send-pack.refused-masked': lambda r: refused_push_exchange(r, 'send-pack', 'option', 'masked'),
+         'send-pack.refused-exit': lambda r: refused_push_exchange(r, 'send-pack', 'signed', 'exit'),
+         'send-pack.refused-ssh': lambda r: refused_push_exchange(r, 'send-pack', 'option', 'ssh'),
+         'push.refused-signed': lambda r: refused_push_exchange(r, 'push', 'signed', 'normal'),
+         'push.refused-option': lambda r: refused_push_exchange(r, 'push', 'option', 'normal'),
+         'push.refused-both': lambda r: refused_push_exchange(r, 'push', 'both', 'normal'),
+         'push.refused-same': lambda r: refused_push_exchange(r, 'push', 'option', 'same'),
+         'push.refused-dry': lambda r: refused_push_exchange(r, 'push', 'signed', 'dry-run'),
+         'push.refused-status': lambda r: refused_push_exchange(r, 'push', 'option', 'status'),
+         'push.refused-masked': lambda r: refused_push_exchange(r, 'push', 'signed', 'masked'),
+         'push.refused-exit': lambda r: refused_push_exchange(r, 'push', 'option', 'exit'),
+         'push.refused-ssh': lambda r: refused_push_exchange(r, 'push', 'signed', 'ssh'),
+         'push.refused-veto': lambda r: refused_push_exchange(r, 'push', 'option', 'veto'),
+         'push.refused-no-verify': lambda r: refused_push_exchange(r, 'push', 'signed', 'no-verify'),
+         'push.refused-parent-sign': lambda r: refused_parent_exchange(r, 'signed', 'normal'),
+         'push.refused-parent-option': lambda r: refused_parent_exchange(r, 'option', 'config'),
+         'push.refused-parent-only': lambda r: refused_parent_exchange(r, 'both', 'only'),
+         'push.refused-parent-dry': lambda r: refused_parent_exchange(r, 'option', 'dry-run'),
+         'push.refused-parent-veto': lambda r: refused_parent_exchange(r, 'signed', 'parent-veto'),
+         'push.refused-child-veto': lambda r: refused_parent_exchange(r, 'option', 'child-veto'),
          'send-pack.empty-status': lambda r: empty_push_exchange(r, 'send-pack', 'status'),
          'send-pack.empty-ssh': lambda r: empty_push_exchange(r, 'send-pack', 'ssh'),
          'send-pack.empty-masked': lambda r: empty_push_exchange(r, 'send-pack', 'masked'),
@@ -15404,6 +15510,9 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.legacy-fatal': push_legacy_fatal,
          'push.group-url-failure': push_group_url_failure,
          'push.group-nested-failure': push_group_nested_failure,
+         'push.refused-urls': lambda r: push_refused_series(r, False),
+         'push.refused-group': lambda r: push_refused_series(r, True),
+         'push.refused-group-dry': lambda r: push_refused_series(r, True, dry=True),
          'push.urls-option': push_urls_option,
          'push.urls-option-veto': lambda r: push_urls_option(r, veto=True),
          'push.urls-signed': push_urls_signed,

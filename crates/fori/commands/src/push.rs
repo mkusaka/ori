@@ -502,7 +502,7 @@ fn push_many<'a, 'b, H: HashKind>(
         // isolates a fatal error so the next group member can run.
         match status {
             Ok(ExitStatus::Success) => continue,
-            Err(e) if !group => return Err(e),
+            Ok(ExitStatus::Fatal) | Err(_) if !group => return status,
             Err(e) => eprintln!("fatal: {e}"),
             Ok(_) => (),
         }
@@ -512,6 +512,37 @@ fn push_many<'a, 'b, H: HashKind>(
         result = ExitStatus::Failure;
     }
     Ok(result)
+}
+
+#[test]
+fn fatal_receiver_exit_stops_urls_but_not_independent_remotes() -> Result<()> {
+    for group in [false, true] {
+        let mut sent = Vec::new();
+        let status = push_many(
+            Options::<Sha1>::default(),
+            [b"one".as_slice(), b"two"].into_iter(),
+            &mut Receipts::default(),
+            &mut Vec::new(),
+            group,
+            |target, opts, _, _| {
+                if !opts.preview {
+                    sent.push(target);
+                    if target == b"one" {
+                        return Ok(ExitStatus::Fatal);
+                    }
+                }
+                Ok(ExitStatus::Success)
+            },
+        )?;
+        if group {
+            assert_eq!(status, ExitStatus::Failure);
+            assert_eq!(sent, [b"one", b"two"]);
+        } else {
+            assert_eq!(status, ExitStatus::Fatal);
+            assert_eq!(sent, [b"one"]);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -1169,6 +1200,20 @@ fn push_url<H: HashKind>(
         }
         Ok(u8::try_from(fori_core::child::exit_code(status)).unwrap_or(128))
     };
+    // Git dies before sending a flush. Keep the fatal result even when the
+    // receiver reports the EOF as a nonzero exit, but surface real wait errors.
+    let fatal = |session: Download<H>, message: &'static str| {
+        if direct()?
+            && let Download::Wire(wire) = session
+        {
+            eprintln!("fatal: {message}");
+            receiver_code(wire.abort_push())?;
+            Ok(ExitStatus::Fatal)
+        } else {
+            session.finish().map_err(transfer::transport_error)?;
+            Err(Error::invalid(message))
+        }
+    };
     if order.len() != plan.rows.len() || !plan.errors.is_empty() {
         for message in &plan.errors {
             eprintln!("error: {message}");
@@ -1396,8 +1441,7 @@ fn push_url<H: HashKind>(
     if (!empty || opts.depth != 0)
         && let Some(message) = capability_error
     {
-        session.finish().map_err(transfer::transport_error)?;
-        return Err(Error::invalid(message));
+        return fatal(session, message);
     }
     if !empty && nonce.is_none() && opts.signed == Signing::IfAsked {
         eprintln!("warning: not sending a push certificate since the receiving end does not support --signed push");
@@ -1495,7 +1539,12 @@ fn push_url<H: HashKind>(
     // A rejected sibling must not let an accepted parent bypass its gitlinks.
     if let Some(plan) = &mut child_plan {
         session = before_send(session)?;
-        session = checked(session, plan.publish(ctx, opts.dry))?;
+        let published = match plan.publish(ctx, opts.dry) {
+            Ok(ExitStatus::Success) => Ok(()),
+            Ok(_) => return fatal(session, "failed to push all needed submodules"),
+            Err(error) => Err(error),
+        };
+        session = checked(session, published)?;
         if opts.recursion == Recursion::Only {
             // Keep real rejections and up-to-date rows for the normal porcelain trailer.
             rows.retain(|row| !row.decision.send());
