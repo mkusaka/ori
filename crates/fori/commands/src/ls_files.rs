@@ -562,6 +562,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     let gitlinks = gitlink_paths(prefix, &base, path_args)?;
     let path_args = gitlinks.as_ref();
     let paths = ctx.repo.config.pathspec(prefix, path_args)?;
+    let read = |id: &fori_core::Id<H>, data: &mut Vec<u8>| store.read(id, data);
     let attributes = if opts.eol
         || paths.needs_attributes()
         || opts.format.iter().flatten().any(|f| matches!(f, format::Field::Eol(_)))
@@ -572,9 +573,13 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
         if ctx.repo.layout.worktree.is_none() {
             return Err(Error::unsupported("bare ls-files attribute pathspec"));
         }
-        Some(crate::check_attr::PathAttributes::new(&ctx.repo, &ctx.overrides, &base.index, |id, data| {
-            crate::merge::read_blob(&store, *id, data)
-        })?)
+        let cleaner = fori_work::Cleaner::for_query(
+            &ctx.repo,
+            &base.index,
+            |id, data| crate::merge::read_blob(&store, *id, data),
+            &read,
+        )?;
+        Some(crate::check_attr::PathAttributes::with_cleaner(&ctx.repo, &ctx.overrides, &base.index, cleaner))
     } else {
         None
     };
