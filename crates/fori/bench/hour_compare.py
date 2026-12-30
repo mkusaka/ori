@@ -69,7 +69,19 @@ def candidate(rows):
     return digests.pop() or 'not recorded'
 
 
-def load(root, platform):
+def pilot_receipt(path, run, job):
+    # A manifest checksum alone does not bind the measured executable.
+    raw = join.read_archive(path, 'samples.json')
+    client, digest = client_receipt.read_receipt(
+        join.read_archive(path, 'client.json'), path.stem, str(run[0]), run[1], hashlib.sha256(raw).hexdigest())
+    client_receipt.check_candidates(raw, digest)
+    measured = candidate(job.values())
+    if (client != 'target/aarch64-unknown-linux-gnu/release/fori' or measured == 'not recorded'
+            or digest != measured):
+        raise ValueError('pilot needs the measured Linux ARM candidate in every row')
+
+
+def load(root, platform, *, pilot=False):
     if platform == 'transfer':
         return transfer(root)
     expected = {}
@@ -85,6 +97,8 @@ def load(root, platform):
         if job.keys() != schedule.keys():
             raise ValueError('unexpected operation set')
         model(job.values())
+        if pilot:
+            pilot_receipt(path, run, job)
         for name, row in job.items():
             if '/fetch-ssh-little/' in name:
                 # Keep the verified source even after splitting jobs by CPU.
@@ -859,9 +873,9 @@ def by_cpu(before, after, transfer):
         compare_transfer({k: before[k] for k in unmatched}, after, counts_only=True)
 
 
-def schedule(root, panel, run):
-    """Check the hosted job snapshot separately from the measured samples."""
-    snapshot = json.loads((root / 'jobs.json').read_bytes())
+def schedule(root, panel, run, *, source=None, pool_label=None):
+    """Check the runner assignment independently of the sample's source field."""
+    snapshot = json.loads((root / 'jobs.json').read_bytes(), object_pairs_hook=client_receipt.unique_fields)
     jobs = snapshot['jobs']
     if not jobs or len(jobs) != snapshot['total_count']:
         raise ValueError('incomplete job snapshot')
@@ -895,6 +909,25 @@ def schedule(root, panel, run):
             raise ValueError('wrong platform matrix')
     if len({j['id'] for j in samples + tools}) != len(samples + tools):
         raise ValueError('repeated job ID')
+    if source:
+        preview = [j for j in jobs if j['name'] == 'hour-linux']
+        if len(tools) != 1 or len(preview) != 1 or preview[0]['conclusion'] != 'success':
+            raise ValueError('pilot needs a producer and successful Linux preview')
+        if any(j['status'] != 'completed' for j in jobs):
+            raise ValueError('unfinished pilot job snapshot')
+        selected = tools + samples + preview
+        branches = {j['head_branch'] for j in selected}
+        if len(branches) != 1 or not branches.pop().startswith(f'fori-ci/bench-hour-pilot-{source}-'):
+            raise ValueError('wrong pilot branch')
+        if (len({j['run_attempt'] for j in selected}) != 1 or len({j['id'] for j in jobs}) != len(jobs)
+                or any(type(j[k]) is not int or j[k] <= 0 for j in selected for k in ('id', 'runner_id', 'run_attempt'))):
+            raise ValueError('invalid pilot job assignment or mixed attempts')
+        if source == 'pool':
+            groups = {j['runner_group_id'] for j in samples}
+            if (not pool_label or pool_label == system or len(groups) != 1
+                    or any(type(j['runner_group_id']) is not int or j['runner_group_id'] <= 0
+                           or j['labels'] != [pool_label] for j in samples)):
+                raise ValueError('expected the configured ARM pool for every sample')
     waits, setup, uploads = [], [], []
 
     def clock(value):
@@ -903,9 +936,13 @@ def schedule(root, panel, run):
 
     start = min(clock(j['created_at']) for j in jobs)
     for j in tools + samples:
+        # The pilot moves only samples. The binary producer stays hosted.
+        hosted = source != 'pool' or j['name'] == producer
         if (j['status'] != 'completed' or j['conclusion'] != 'success'
-                or j['labels'] != [system] or j['runner_group_id'] != 0):
-            raise ValueError(f"not a successful hosted {system} job: {j['id']}")
+                or (hosted and (j['labels'] != [system] or type(j['runner_group_id']) is not int
+                                or j['runner_group_id'] != 0))):
+            placement = f'hosted {system}' if hosted else 'configured ARM pool'
+            raise ValueError(f"not a successful {placement} job: {j['id']}")
         created, started, ended = (clock(j[k]) for k in ('created_at', 'started_at', 'completed_at'))
         if not created <= started <= ended:
             raise ValueError('invalid job timestamps')
@@ -927,10 +964,23 @@ def schedule(root, panel, run):
         done = clock(upload['completed_at'])
         if not started <= a <= b <= done <= ended:
             raise ValueError('invalid step timestamps')
+        if source:
+            [receipt] = [s for s in steps if s['name'] == 'Bind returned samples to the restored client']
+            [restore] = restores
+            if (receipt['conclusion'] != 'success'
+                    or restore['name'] != 'Run bash crates/fori/ci/compat_clients.sh restore-bench'):
+                raise ValueError('missing successful pilot restore or client binding')
+            previous = controls
+            for step in (restore, receipt, upload):
+                if (step['number'] <= previous['number']
+                        or not clock(previous['completed_at']) <= clock(step['started_at']) <= clock(step['completed_at'])):
+                    raise ValueError('invalid pilot restore, client binding or upload order')
+                previous = step
         setup.append((b - a).total_seconds())
         uploads.append(done)
     elapsed = (max(uploads) - start).total_seconds()
-    print(f'Run {run[0]}: {len(samples)} hosted {system} jobs, group 0; '
+    placement = 'configured ARM pool' if source == 'pool' else f'hosted {system}'
+    print(f'Run {run[0]}: {len(samples)} {placement} jobs, group {samples[0]["runner_group_id"]}; '
           f'wait median/max {statistics.median(waits):g}/{max(waits):g}s, '
           f'CI action median {statistics.median(setup):g}s, first job creation to last upload {elapsed:g}s')
 
@@ -960,14 +1010,20 @@ def pilot(before, after):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--arm-pilot', action='store_true', help='compare hosted then pool Git/Git controls only')
+    parser.add_argument('--pool-label', help='expected configured ARM runner label for --arm-pilot')
     parser.add_argument('--jobs', action='store_true', help='also check completed hosted jobs.json snapshots')
     parser.add_argument('--by-cpu', action='store_true', help='compare only matching recorded processor models')
     parser.add_argument('panel', choices=['ubuntu-24.04-arm', 'macos-26', 'transfer'])
     parser.add_argument('before', type=Path)
     parser.add_argument('after', type=Path)
     args = parser.parse_args()
-    old, before = load(args.before, args.panel)
-    new, after = load(args.after, args.panel)
+    if args.arm_pilot:
+        if args.panel != 'ubuntu-24.04-arm' or args.by_cpu or args.jobs or not args.pool_label:
+            parser.error('pilot needs Linux hour runs and --pool-label, without --jobs or --by-cpu')
+    elif args.pool_label is not None:
+        parser.error('--pool-label requires --arm-pilot')
+    old, before = load(args.before, args.panel, pilot=args.arm_pilot)
+    new, after = load(args.after, args.panel, pilot=args.arm_pilot)
     if old[0] == new[0]:
         parser.error('supply two independent runs')
     print(f'{args.panel}: {old[0]} ({old[1]}) → {new[0]} ({new[1]})\n')
@@ -975,8 +1031,10 @@ def main():
         schedule(args.before, args.panel, old)
         schedule(args.after, args.panel, new)
     if args.arm_pilot:
-        if args.panel != 'ubuntu-24.04-arm' or args.by_cpu or args.jobs or old[1] != new[1]:
-            parser.error('pilot needs two Linux hour runs at one revision, without hosted scheduling checks')
+        if old[1] != new[1]:
+            parser.error('pilot needs two Linux hour runs at one revision')
+        schedule(args.before, args.panel, old, source='hosted')
+        schedule(args.after, args.panel, new, source='pool', pool_label=args.pool_label)
         return pilot(before, after)
     if args.by_cpu or args.panel == 'transfer' or len({model(j.values()) for j in before + after}) > 1:
         return by_cpu(before, after, args.panel == 'transfer')

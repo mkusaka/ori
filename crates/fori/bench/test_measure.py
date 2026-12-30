@@ -286,6 +286,68 @@ class Measurement(unittest.TestCase):
                           for s in samples[1:]]
                 self.assertIn(f'10 hosted {system} jobs', check(legacy, system))
 
+    def test_pilot_placement(self):
+        import hour_compare as hc
+        system = 'ubuntu-24.04-arm'
+        run = 42, 'c' * 40
+        def job(name, number, pool):
+            def stamp(s):
+                return f'2026-01-01T00:00:{s:02}Z'
+            steps = ['Run ./crates/fori/ci', 'Run bash crates/fori/ci/compat_clients.sh restore-bench',
+                     'Bind returned samples to the restored client', 'Run actions/upload-artifact@version']
+            return dict(id=number, run_id=run[0], head_sha=run[1], name=name, runner_id=number + 100,
+                        head_branch='fori-ci/bench-hour-pilot-pool-1', run_attempt=1,
+                        labels=['configured' if pool else system], runner_group_id=int(pool),
+                        status='completed', conclusion='success', created_at=stamp(0), started_at=stamp(1),
+                        completed_at=stamp(30), steps=[dict(name=step, conclusion='success', number=i + 1,
+                                                           started_at=stamp(i * 3 + 3), completed_at=stamp(i * 3 + 4))
+                                                       for i, step in enumerate(steps)])
+        jobs = [job('linux-tools', 1, False), job('hour-linux', 2, True)]
+        for shard in shards.hour():
+            for i in range(1, 6):
+                name = f"sample ({system}, {i}, 20, {shard['id']}, {shard['size']}, ...)"
+                jobs.append(job(name, len(jobs) + 1, True))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def check(items, source='pool', label='configured'):
+                (root / 'jobs.json').write_text(json.dumps(dict(jobs=items, total_count=len(items))))
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    hc.schedule(root, system, run, source=source, pool_label=label)
+                return out.getvalue()
+            self.assertIn('10 configured ARM pool jobs, group 1', check(jobs[::-1]))
+            hosted = [dict(j, head_branch='fori-ci/bench-hour-pilot-hosted-1', labels=[system], runner_group_id=0)
+                      for j in jobs]
+            self.assertIn('10 hosted ubuntu-24.04-arm jobs', check(hosted, 'hosted'))
+            with self.assertRaises(ValueError):
+                check(hosted)
+            with self.assertRaises(ValueError):
+                check(jobs, label='different')
+            skipped = dict(jobs[0], name='sample-macos', id=99, runner_id=None, conclusion='skipped')
+            self.assertIn('10 configured ARM pool jobs', check([*jobs, skipped]))
+            for broken in (jobs[1:], [jobs[0], *jobs[2:]], jobs[:-1], jobs + jobs[1:2],
+                           [*jobs, dict(skipped, status='queued', conclusion=None)]):
+                with self.assertRaises(ValueError):
+                    check(broken)
+            for step, change in [(1, dict(conclusion='failure')), (1, dict(number=3)),
+                                 (1, dict(name='Run bash crates/fori/ci/compat_clients.sh restore-profile')),
+                                 (2, dict(started_at='2026-01-01T00:00:05Z')), (2, dict(conclusion='failure')),
+                                 (3, dict(started_at='2026-01-01T00:00:08Z'))]:
+                broken = copy.deepcopy(jobs)
+                broken[-1]['steps'][step].update(change)
+                with self.assertRaises(ValueError, msg=change):
+                    check(broken)
+            for index, change in [(0, dict(labels=['configured'], runner_group_id=1)),
+                                  (1, dict(conclusion='failure')), (1, dict(id=1)),
+                                  (2, dict(head_branch='fori-ci/bench-hour-pilot-hosted-1')),
+                                  (2, dict(runner_group_id=0)), (2, dict(runner_group_id=2)),
+                                  (2, dict(labels=[system])), (2, dict(run_attempt=2)),
+                                  (2, dict(runner_id=0)), (2, dict(status='queued')),
+                                  (2, dict(steps=jobs[2]['steps'][:2] + jobs[2]['steps'][3:]))]:
+                broken = jobs.copy()
+                broken[index] = dict(jobs[index], **change)
+                with self.assertRaises(ValueError, msg=change):
+                    check(broken)
+
     def test_status_age_panel_validation(self):
         import hashlib
         import hour_compare as hc
@@ -411,6 +473,63 @@ class Measurement(unittest.TestCase):
             del partial['fetch_first']
             rows[0]['pairs'].pop()
             reject('invalid row')
+
+    def test_pilot_requires_independent_placements_before_comparing(self):
+        import hour_compare as hc
+        args = ['hour_compare.py', '--arm-pilot', '--pool-label', 'configured', 'ubuntu-24.04-arm', 'old', 'new']
+        runs = [((10, 'a' * 40), ['old']), ((11, 'a' * 40), ['new'])]
+        with patch.object(sys, 'argv', args), patch.object(hc, 'load') as load, \
+                patch.object(hc, 'schedule') as schedule, patch.object(hc, 'pilot') as pilot, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            load.side_effect = runs
+            hc.main()
+            self.assertEqual([c.kwargs for c in load.call_args_list], [{'pilot': True}] * 2)
+            self.assertEqual([c.kwargs for c in schedule.call_args_list],
+                             [dict(source='hosted'), dict(source='pool', pool_label='configured')])
+            pilot.assert_called_once_with(['old'], ['new'])
+            pilot.reset_mock()
+            load.side_effect = runs
+            schedule.side_effect = [None, ValueError('wrong runner')]
+            with self.assertRaisesRegex(ValueError, 'wrong runner'):
+                hc.main()
+            for other in [runs[0], ((11, 'b' * 40), ['new'])]:
+                load.side_effect = [runs[0], other]
+                with self.assertRaises(SystemExit):
+                    hc.main()
+            with patch.object(sys, 'argv', args[:2] + args[4:]), self.assertRaises(SystemExit):
+                hc.main()
+            pilot.assert_not_called()
+
+    def test_pilot_archive_binding(self):
+        import hashlib
+        import hour_compare as hc
+        import zipfile
+        run = (42, 'b' * 40)
+        digest = 'c' * 64
+        row = dict(name='operation', host=dict(candidate_sha256=digest))
+        raw = json.dumps([row]).encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'raw-ubuntu-24.04-arm-1-hour-go.zip'
+            receipt = dict(artifact=path.stem, run='42', commit=run[1], samples_sha256=hashlib.sha256(raw).hexdigest(),
+                           client='target/aarch64-unknown-linux-gnu/release/fori', candidate_sha256=digest)
+            def check(changes, data=raw, job=row):
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr('samples.json', data)
+                    if changes is not None:
+                        archive.writestr('client.json', json.dumps({**receipt, **changes}))
+                hc.pilot_receipt(path, run, {'operation': job})
+            check({})
+            for change in [None, dict(artifact='other'), dict(run='43'), dict(commit='a' * 40),
+                           dict(client='target/aarch64-apple-darwin/release/fori'), dict(candidate_sha256='d' * 64)]:
+                with self.assertRaises(ValueError, msg=change):
+                    check(change)
+            with self.assertRaises(ValueError):
+                check({}, raw + b' ')
+            with self.assertRaises(ValueError):
+                check({}, job={})
+            for data in [b'[{"host":{}}]', b'[{"host":{},"host":{}}]']:
+                with self.assertRaises(ValueError):
+                    check(dict(samples_sha256=hashlib.sha256(data).hexdigest()), data, {})
 
     def test_transfer_comparison(self):
         import hour_compare

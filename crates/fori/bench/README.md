@@ -80,10 +80,24 @@ on **both** sides, reversing order every pair. `host.arm_sample` retains
 both wall times in ns, the reference SHA-256, source and logical CPU count
 available to this process (affinity); `host.cpu` records the model.
 
-Run `python3 hour_compare.py --arm-pilot ubuntu-24.04-arm HOSTED POOL`
-from `bench/` with two complete hour caches at the same revision. Verify
-actual runner placement and client handoffs separately. The control needs
-one Git binary digest throughout. Compare corresponding artifact slots,
+From `bench/`, use two complete hour caches at the same revision:
+
+```sh
+python3 hour_compare.py --arm-pilot --pool-label "$FORI_LINUX_ARM" ubuntu-24.04-arm HOSTED POOL
+```
+
+Supply the configured runner label independently, not a value inferred from
+the samples. Each cache needs the trusted artifact manifest, ten raw ZIPs
+including `client.json`, and a complete `jobs.json` snapshot. Refresh stale
+snapshots after `hour-linux` succeeds. Pilot mode checks the branch family,
+job attempt, hosted producer, restoration and receipt steps, sample hashes,
+ARM executable identity and preview. All hosted samples must be in group 0;
+the pool samples must use the supplied label and one positive runner group.
+The `ubuntu-24.04-arm` panel names the artifact schema on **both** sides,
+not the pool's actual placement. `--jobs` remains a hosted-only check, not
+a substitute for pilot mode. Separately corroborate the producer download
+and binary digests with `ci/arm_handoffs.py` and the job logs. The control
+needs one Git binary digest throughout. Compare corresponding artifact slots,
 not pooled machines: print each median ratio and the median and nearest-rank
 p95 of `max(a/b, b/a) - 1`. Keep hosted if either deviation widens in any
 slot, controls are missing, or placement cannot be verified. This conservative
