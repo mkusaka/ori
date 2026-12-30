@@ -1,10 +1,11 @@
 -c --create <branch>|create and switch to a branch
 -C --force-create <branch>|create or reset a branch
 --orphan <branch>|start an unborn branch
--d --detach|check out a commit without a branch
+-d --detach --no-detach|select or cancel detached checkout
 -t --track[=<mode>] --no-track|configure upstream tracking
 --guess --no-guess|infer a branch from remote matches
--f --force --discard-changes|discard local changes
+-f --force --no-force|enable or cancel forced checkout
+--discard-changes|discard local changes independently of force
 -m --merge --no-merge|try to carry local changes across
 --conflict=<style> --no-conflict|choose conflict marker style
 --overwrite-ignore --no-overwrite-ignore|control replacement of ignored files

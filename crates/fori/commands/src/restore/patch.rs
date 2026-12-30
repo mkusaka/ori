@@ -281,6 +281,9 @@ pub(crate) fn requested(target: Target, args: &[OsString]) -> Option<usize> {
             {
                 words.next();
             }
+            b"--conflict" if target != Target::Reset => {
+                words.next();
+            }
             b"--unified" | b"--inter-hunk-context" => {
                 words.next();
             }
@@ -292,7 +295,9 @@ pub(crate) fn requested(target: Target, args: &[OsString]) -> Option<usize> {
                     match c {
                         b'p' => patch = true,
                         b'q' | b'N' if target == Target::Reset => (),
-                        b'S' | b'W' | b'q' if target == Target::Restore => (),
+                        b'q' | b'2' | b'3' | b'm' if target != Target::Reset => (),
+                        b'S' | b'W' if target == Target::Restore => (),
+                        b'f' | b'd' if target == Target::Checkout => (),
                         _ => {
                             if j + 1 == short.len() && (c == b'U' || (c == b's' && target == Target::Restore)) {
                                 words.next();
@@ -345,6 +350,22 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString], end:
                 manual = !advance
             }
             flag if target == Target::Reset && crate::reset::patch_option(flag)? => (),
+            b"q" | b"--quiet" | b"--no-quiet" if target == Target::Checkout => (),
+            b"f" if target == Target::Checkout => selection.conflicts.force = true,
+            b"d" if target == Target::Checkout => selection.conflicts.detach = true,
+            flag if target == Target::Checkout
+                && crate::switch::checkout_option(
+                    flag,
+                    &mut selection.conflicts.force,
+                    &mut selection.conflicts.detach,
+                ) => {}
+            flag if target != Target::Reset
+                && let Some(valid) = selection.conflicts.parse(flag, target == Target::Checkout, || flags.value()) =>
+            {
+                if !valid {
+                    return Ok(ExitStatus::Usage);
+                }
+            }
             flag if target != Target::Reset
                 && let Some(value) = super::overlay_option(flag) =>
             {
@@ -401,15 +422,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString], end:
     if overlay {
         return Err(Error::invalid("options '-p' and '--overlay' cannot be used together"));
     }
-    let source = selection.source;
     let target = match selection.destinations()? {
         (true, true) => Target::RestoreBoth,
         (true, false) => Target::RestoreIndex,
         _ => target,
     };
     match ctx.repo.layout.format {
-        Format::Sha1 => parse::<Sha1>(ctx, target, input, &operands, unified, source, manual),
-        Format::Sha256 => parse::<Sha256>(ctx, target, input, &operands, unified, source, manual),
+        Format::Sha1 => parse::<Sha1>(ctx, target, input, &operands, unified, selection, manual),
+        Format::Sha256 => parse::<Sha256>(ctx, target, input, &operands, unified, selection, manual),
     }
 }
 
@@ -419,9 +439,10 @@ fn parse<'a, H: HashKind>(
     input: crate::reset::PathInput<'_>,
     paths: &'a [OsString],
     unified: Unified<'_>,
-    mut source: Option<&'a [u8]>,
+    selection: super::Selection<'a>,
     manual: bool,
 ) -> Result<ExitStatus> {
+    let mut source = selection.source;
     let mut paths = paths;
     let mut tree = None;
     if target == Target::Reset {
@@ -455,6 +476,13 @@ fn parse<'a, H: HashKind>(
         }
     }
     input.check_patch(ctx, paths, target == Target::Reset)?;
+    if selection.conflicts.detach
+        && let Some(path) = paths.first()
+    {
+        return Err(crate::switch::detach_path(path.as_bytes()));
+    }
+    // A side flag is accepted for worktree patches, but does not change the patch input.
+    selection.conflicts.check(matches!(target, Target::RestoreBoth | Target::RestoreIndex), source.is_some(), true)?;
     if let Some(name) = source {
         let id = if name.windows(3).any(|w| w == b"...") {
             crate::switch::checkout_base::<H>(ctx, name)?
@@ -573,6 +601,17 @@ fn select<H: HashKind>(
         crate::merge::preflight::patch_index(ctx, &snapshot.index)?;
     }
     let snapshot = if expand { crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0 } else { snapshot };
+    let refresh = (destination == Destination::Work && tree.is_none() && snapshot.index.conflicts().len() != 0)
+        .then_some(&snapshot.index);
+    let mut unmerged = false;
+    if let Some(index) = refresh {
+        for slot in index.conflicts() {
+            if spec.matches(index.path(slot)?, None)? {
+                unmerged = true;
+                break;
+            }
+        }
+    }
     let (files, _) = collect(ctx, &objects, &snapshot, work.as_ref(), destination, spec, tree)?;
     if expand
         && let Some(rules) = &rules
@@ -584,8 +623,14 @@ fn select<H: HashKind>(
         return Err(Error::unsupported("multiple or populated excluded worktree patches"));
     }
     let advise = expand && crate::sparse_checkout::advise_expansion(ctx)?;
+    // Git refreshes the entire index, even when the patch pathspec excludes the conflicts.
+    if let Some(index) = refresh {
+        crate::stage::needs_merge(ctx.out, index)?;
+    }
     if files.iter().all(Option::is_none) {
-        ctx.line(if files.is_empty() { b"No changes." } else { b"Only binary files changed." })?;
+        if !unmerged {
+            ctx.line(if files.is_empty() { b"No changes." } else { b"Only binary files changed." })?;
+        }
         return Ok(ExitStatus::Success);
     }
     let paint = Paint::new(ctx)?;
@@ -598,7 +643,8 @@ fn select<H: HashKind>(
             return Err(Error::unsupported("interactive diff filter with binary changes"));
         }
     }
-    let Some(choices) = interact(ctx, &objects, files, destination, unified, manual, paint).map_err(after_input)?
+    let Some(choices) =
+        interact(ctx, &objects, (files, refresh), destination, unified, manual, paint).map_err(after_input)?
     else {
         return Ok(ExitStatus::Failure);
     };
@@ -671,8 +717,8 @@ pub(crate) fn stash<H: HashKind>(
         }
         return Ok(ExitStatus::Success);
     }
-    let Some(choices) =
-        interact(ctx, objects, files, Destination::Stash, unified, manual, Paint::default()).map_err(after_input)?
+    let Some(choices) = interact(ctx, objects, (files, None), Destination::Stash, unified, manual, Paint::default())
+        .map_err(after_input)?
     else {
         return Ok(ExitStatus::Failure);
     };
@@ -827,7 +873,18 @@ fn collect<H: HashKind>(
         if e.is_some() {
             current = cursor.advance()?;
         }
-        if e.is_some_and(|e| e.stage != 0 || e.mode == fori_diff::DIRECTORY) || !spec.matches(name, None)? {
+        if e.is_some_and(|e| e.stage != 0) {
+            // Keep one nonselectable navigation slot per unmerged path, not one per stage.
+            if destination == Destination::Work
+                && tree.is_none()
+                && current.is_none_or(|next| next.path != name)
+                && spec.matches(name, None)?
+            {
+                files.push(None);
+            }
+            continue;
+        }
+        if e.is_some_and(|e| e.mode == fori_diff::DIRECTORY) || !spec.matches(name, None)? {
             continue;
         }
         let index = e.map(|v| Item { mode: v.mode, id: v.id });
@@ -1183,7 +1240,7 @@ impl CheckoutEdit<'_> {
 fn interact<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &ObjectStore<H>,
-    files: Slots<H>,
+    (files, refresh): (Slots<H>, Option<&fori_index::Image<H>>),
     destination: Destination,
     mut unified: Unified<'_>,
     manual: bool,
@@ -1425,6 +1482,9 @@ fn interact<H: HashKind>(
                 allow_same,
                 index_data,
             });
+            if let Some(index) = refresh {
+                crate::stage::needs_merge(ctx.out, index)?;
+            }
         }
         if !manual {
             ctx.line(b"")?;

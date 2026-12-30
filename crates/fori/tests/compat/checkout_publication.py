@@ -32,6 +32,8 @@ def path_inputs(base, trace, kind):
            'patch-list': 'checkout --pathspec-fr -- -p --pathspec-from-file= -- one two',
            'selection-both': 'restore -qSWsabsent --no-source -- one two',
            'patch-selection': 'restore -qSWp --no-st --so HEAD --no-source -- one two',
+           'patch-side': 'checkout -qf2p --no-force -- one two',
+           'patch-style': 'restore --conflict diff3 --no-merge -W3p -- one two',
            'patch-manual': 'checkout -p one --no-auto-advance two',
            'patch-binary': 'restore -p -- one picture two',
            'patch-names': ['checkout', '-p', '--', *names],
@@ -43,6 +45,7 @@ def path_inputs(base, trace, kind):
     args = argv(FORI, cmd)
     answers = {'patch': b'y\ny\n', 'patch-unlock': b'y\ny\n', 'patch-options': b'y\ny\ny\n',
                'patch-binary': b'y\ny\n', 'patch-names': b'y\ny\n', 'patch-list': b'y\ny\n', 'patch-selection': b'y\ny\n',
+               'patch-side': b'y\ny\n', 'patch-style': b'y\ny\n',
                'patch-manual': b'n\n>\ny\n<\ny\nq\n', 'restore-list': b'two\r\n"\\157ne"\n',
                'checkout-list': b'two\0one\0'}.get(kind, b'')
     if kind == 'delete':
@@ -61,6 +64,8 @@ def path_inputs(base, trace, kind):
         extra = 'added'
     if kind == 'patch-selection':
         extra = '--no-st'
+    if kind in ('patch-side', 'patch-style'):
+        extra = '--no-force' if kind == 'patch-side' else 'diff3'
     if extra:
         (seed.root/extra).write_bytes(b'staged addition\n')
         seed.git(f'add -- {extra}')
@@ -98,7 +103,8 @@ def path_inputs(base, trace, kind):
                        for op, name in [('write', names[0]), ('close', names[1])])
     if kind == 'selection-both':
         check([control.git('show :' + name) for name in names] == [b'one', b'two'], cmd)
-    if kind in ('patch', 'patch-options', 'patch-manual', 'patch-binary', 'patch-names', 'patch-list', 'patch-selection'):
+    if kind in ('patch', 'patch-options', 'patch-manual', 'patch-binary', 'patch-names', 'patch-list', 'patch-selection',
+                'patch-side', 'patch-style'):
         # Fully restored files publish refreshed stats; mismatched staged blobs still require checked unlock.
         targets.extend(next(s for s in sites if s[0] == op and s[2] == '.git/index.lock') for op in ('write', 'close'))
         targets.append(next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'))
@@ -645,8 +651,16 @@ def patch_list_preflight(base, trace, table):
     answers.write_bytes(b'y\n' * len(names))
     source = '--pathspec-from-file=-'
     missing = '--pathspec-from-file=:(optional)absent'
+    conflicts = {
+        'checkout': ['-fp', '-qdp', '-2p HEAD', '-p --merge --force', '--force -3p'],
+        'restore': ['-p --ignore-unmerged', '-W2psHEAD', '-S2p', '-SW3p', '-p --ours -sHEAD'],
+        'reset': [],
+    }
     for cmd in ('checkout', 'restore', 'reset'):
-        for args in ([source, missing, '-p'], ['-p', source, '--no-pathspec-fr', '--', 'one'],
+        if cmd != 'reset':
+            conflicts[cmd].extend(['-mp', '-p --conflict diff3', '-2mp', '--conflict=diff3 --no-merge -mp'])
+        rejected = [flags.split() + ['--', 'one'] for flags in conflicts[cmd]]
+        for args in (*rejected, [source, missing, '-p'], ['-p', source, '--no-pathspec-fr', '--', 'one'],
                      ['--pathspec-fr', '--', '-p'], ['--pathspec-from-file', '-p', '--patch'],
                      ['-p', missing], ['-p', source, '--pathspec-fr='],
                      ['-p', '--pathspec-file-nul', missing, '--', 'two']):
@@ -2882,7 +2896,7 @@ if __name__ == '__main__':
         overlay_preflight(root/'overlay-preflight', trace)
         for kind in ('work', 'linked', 'index', 'delete', 'patch', 'restore-list', 'checkout-list',
                      'restore-optional', 'checkout-optional',
-                     'selection-both', 'patch-selection', 'overlay-work', 'overlay-both', 'patch-unlock',
+                     'selection-both', 'patch-selection', 'patch-side', 'patch-style', 'overlay-work', 'overlay-both', 'patch-unlock',
                      'patch-options', 'patch-list', 'patch-manual', 'patch-binary',
                      'patch-names'):
             path_inputs(root/f'paths-{kind}', trace, kind)

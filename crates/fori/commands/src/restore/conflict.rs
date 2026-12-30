@@ -5,12 +5,94 @@ use fori_diff::text::merge::{Merger, Settings, Style};
 use fori_odb::ObjectStore;
 use fori_repo::Attribute;
 
-pub(crate) fn option(
-    value: &[u8],
-    args: &mut std::slice::Iter<'_, OsString>,
+#[derive(Default)]
+pub(super) struct Choice {
+    pub stage: u8,
+    pub ignore: bool,
+    pub force: bool,
+    pub detach: bool,
+    pub style: Option<Style>,
+    merge: Option<bool>,
+}
+
+impl Choice {
+    pub(super) fn merging(&self) -> bool {
+        self.merge.unwrap_or(self.style.is_some())
+    }
+
+    pub(super) fn parse<'a>(
+        &mut self,
+        flag: &'a [u8],
+        checkout: bool,
+        next: impl FnOnce() -> Option<&'a [u8]>,
+    ) -> Option<bool> {
+        match flag {
+            b"2" | b"--ours" => self.stage = 2,
+            b"3" | b"--theirs" => self.stage = 3,
+            b"m" | b"--merge" => self.merge = Some(true),
+            b"--no-merge" => self.merge = Some(false),
+            b"--ignore-unmerged" if !checkout => self.ignore = true,
+            b"--no-ignore-unmerged" if !checkout => self.ignore = false,
+            b"--no-conflict" => self.style = None,
+            value if value == b"--conflict" || value.starts_with(b"--conflict=") => {
+                self.style = option(value, next, &mut self.merge);
+                return Some(self.style.is_some());
+            }
+            _ => return None,
+        }
+        Some(true)
+    }
+
+    pub(super) fn check(&self, staged: bool, source: bool, patch: bool) -> Result<()> {
+        let merge = self.merging();
+        let (force, detach) = (self.force, self.detach);
+        if u8::from(merge) + u8::from(self.stage != 0) + u8::from(force) > 1 {
+            return Err(Error::invalid(
+                "git checkout: --ours/--theirs, --force and --merge are incompatible when\nchecking out of the index.",
+            ));
+        }
+        if patch {
+            if force || self.ignore || detach {
+                let flag = if force {
+                    "--force"
+                } else if self.ignore {
+                    "--ignore-unmerged"
+                } else {
+                    "--detach"
+                };
+                return Err(Error::invalid(format!("'{flag}' cannot be used with updating paths")));
+            }
+            if merge {
+                return Err(Error::invalid("options '--merge' and '--patch' cannot be used together"));
+            }
+        }
+        if merge && self.ignore {
+            return Err(Error::invalid("options '--ignore-unmerged' and '-m' cannot be used together"));
+        }
+        if self.stage != 0 || merge {
+            if staged {
+                return Err(Error::invalid(if merge {
+                    "'--merge' or '--conflict' cannot be used with --staged"
+                } else {
+                    "'--ours' or '--theirs' cannot be used with --staged"
+                }));
+            }
+            if source {
+                return Err(Error::invalid(
+                    "'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn option<'a>(
+    value: &'a [u8],
+    next: impl FnOnce() -> Option<&'a [u8]>,
     merge: &mut Option<bool>,
 ) -> Option<Style> {
-    let value = value.strip_prefix(b"--conflict=").or_else(|| args.next().map(|s| s.as_bytes()))?;
+    let value = value.strip_prefix(b"--conflict=").or_else(next)?;
     let parsed = style(value);
     if parsed.is_none() {
         eprintln!("error: unknown conflict style '{}'", String::from_utf8_lossy(value));

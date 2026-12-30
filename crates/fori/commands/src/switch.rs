@@ -200,7 +200,18 @@ pub(super) fn detach_option(arg: &[u8]) -> Option<&'static str> {
     matches!(arg, b"--detach" | b"-d").then_some("--detach")
 }
 
-fn detach_path(path: &[u8]) -> Error {
+pub(super) fn checkout_option(flag: &[u8], force: &mut bool, detach: &mut bool) -> bool {
+    match flag {
+        b"--force" => *force = true,
+        b"--no-force" => *force = false,
+        b"--detach" => *detach = true,
+        b"--no-detach" => *detach = false,
+        _ => return false,
+    }
+    true
+}
+
+pub(super) fn detach_path(path: &[u8]) -> Error {
     Error::invalid(format!("git checkout: --detach does not take a path argument '{}'", String::from_utf8_lossy(path)))
 }
 
@@ -228,7 +239,8 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             b"--track" | b"--track=direct" | b"-t" => opts.track = tracking::Mode::Direct,
             b"--no-track" => opts.track = tracking::Mode::None,
             b"--track=inherit" => opts.track = tracking::Mode::Inherit,
-            flag if detach_option(flag).is_some() => opts.detach = true,
+            flag if checkout_option(flag, &mut opts.force, &mut opts.detach) => (),
+            b"-d" => opts.detach = true,
             b"--orphan" if opts.create.is_none() => {
                 let Some(branch) = args.next() else { return Ok(ExitStatus::Usage) };
                 opts.create = Some(branch.as_bytes());
@@ -249,7 +261,9 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             b"--no-merge" => merge = Some(false),
             b"--no-conflict" => opts.style = None,
             value if value == b"--conflict" || value.starts_with(b"--conflict=") => {
-                let Some(style) = crate::restore::conflict::option(value, &mut args, &mut merge) else {
+                let Some(style) =
+                    crate::restore::conflict::option(value, || args.next().map(|a| a.as_bytes()), &mut merge)
+                else {
                     return Ok(ExitStatus::Usage);
                 };
                 opts.style = Some(style);
@@ -261,8 +275,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             b"--discard-changes" if !checkout => opts.discard = true,
             b"--no-overwrite-ignore" => opts.preserve_ignored = true,
             b"--overwrite-ignore" => opts.preserve_ignored = false,
-            b"--force" | b"-f" | b"-qf" | b"-fq" => {
-                opts.discard = true;
+            b"-f" | b"-qf" | b"-fq" => {
                 opts.force = true;
                 opts.quiet |= matches!(arg.as_bytes(), b"-qf" | b"-fq");
             }
@@ -297,6 +310,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     if opts.create_log && (opts.orphan || opts.create.is_none()) {
         return Err(Error::unsupported("checkout reflog without branch creation"));
     }
+    opts.discard |= opts.force;
     opts.merge = merge.unwrap_or(opts.style.is_some());
     if opts.merge && (opts.discard || opts.orphan) {
         return Err(Error::invalid("incompatible checkout merge options"));

@@ -112,6 +112,7 @@ struct Selection<'a> {
     work: Option<bool>,
     source: Option<&'a [u8]>,
     quiet: bool,
+    conflicts: conflict::Choice,
 }
 
 const SOURCE: &[u8] = b"source";
@@ -225,7 +226,6 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         ..Options::default()
     };
     let mut selection = Selection::default();
-    let mut merge = None;
     let mut input = crate::reset::PathInput::default();
     let mut incompatible = None;
     let mut args = args.iter();
@@ -247,9 +247,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
                 let mut flags = Flags::new(std::slice::from_ref(arg));
                 while let Some(Argument::Flag(flag)) = flags.next() {
                     match flag {
-                        b"2" => opts.stage = 2,
-                        b"3" => opts.stage = 3,
-                        b"m" => merge = Some(true),
+                        flag if selection.conflicts.parse(flag, checkout, || None).is_some() => (),
                         b"q" if checkout => (opts.quiet, opts.count) = (true, false),
                         _ if !checkout => {
                             let next = || flags.value().or_else(|| args.next().map(|a| a.as_bytes()));
@@ -270,22 +268,17 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
                 }
             }
             flag if let Some(overlay) = overlay_option(flag) => opts.overlay = overlay,
-            b"--ours" => opts.stage = 2,
-            b"--theirs" => opts.stage = 3,
+            flag if flag.starts_with(b"--")
+                && let Some(valid) =
+                    selection.conflicts.parse(flag, checkout, || args.next().map(|a| a.as_bytes())) =>
+            {
+                if !valid {
+                    return Ok(ExitStatus::Usage);
+                }
+            }
             b"--quiet" if checkout => (opts.quiet, opts.count) = (true, false),
-            b"--ignore-unmerged" if !checkout => opts.ignore_unmerged = true,
-            b"--no-ignore-unmerged" if !checkout => opts.ignore_unmerged = false,
             b"--ignore-skip-worktree-bits" => opts.ignore_skip = true,
             b"--no-progress" if checkout => (),
-            b"--merge" => merge = Some(true),
-            b"--no-merge" => merge = Some(false),
-            b"--no-conflict" => opts.style = None,
-            value if value == b"--conflict" || value.starts_with(b"--conflict=") => {
-                let Some(style) = conflict::option(value, &mut args, &mut merge) else {
-                    return Ok(ExitStatus::Usage);
-                };
-                opts.style = Some(style);
-            }
             b"--no-recurse-submodules" => opts.recurse = false,
             b"--recurse-submodules" => opts.recurse = true,
             name if !name.starts_with(b"-") && !checkout => opts.paths.push(arg.clone()),
@@ -301,29 +294,12 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         opts.source = selection.source;
         opts.quiet = selection.quiet;
     }
-    opts.merge = merge.unwrap_or(opts.style.is_some());
-    if opts.merge && opts.stage != 0 {
-        return Err(Error::invalid(
-            "git checkout: --ours/--theirs, --force and --merge are incompatible when\nchecking out of the index.",
-        ));
-    }
-    if opts.merge && opts.ignore_unmerged {
-        return Err(Error::invalid("options '--ignore-unmerged' and '-m' cannot be used together"));
-    }
-    if opts.stage != 0 || opts.merge {
-        if !checkout && opts.staged {
-            return Err(Error::invalid(if opts.merge {
-                "'--merge' or '--conflict' cannot be used with --staged"
-            } else {
-                "'--ours' or '--theirs' cannot be used with --staged"
-            }));
-        }
-        if opts.source.is_some() {
-            return Err(Error::invalid(
-                "'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree",
-            ));
-        }
-    }
+    let choice = selection.conflicts;
+    choice.check(!checkout && opts.staged, opts.source.is_some(), false)?;
+    opts.merge = choice.merging();
+    opts.stage = choice.stage;
+    opts.style = choice.style;
+    opts.ignore_unmerged = choice.ignore;
     if opts.ignore_skip && (opts.staged || opts.merge || opts.stage != 0 || opts.recurse) {
         return Err(Error::unsupported("ignore skip bits with staged, conflicted or recursive checkout"));
     }

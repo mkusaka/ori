@@ -2296,6 +2296,129 @@ def restore_smudge(r):
     yield step('ls-files', '--stage', '--resolve-undo')
 
 
+PATCH_CONFLICT = {
+    'ours': ('-2p', True),
+    'theirs': ('-p3', True),
+    'quiet': ('-q2p', True),
+    'sides': ('-23p', True),
+    'late': ('a --theirs -p', True),
+    'decline': ('--ours -p', False),
+    'merge': ('-mp', False),
+    'merge-late': ('-pm', False),
+    'cancel': ('--merge --no-merge -p', True),
+    'style': ('--conflict=diff3 -p', False),
+    'style-value': ('--conflict diff3 -p', False),
+    'style-clear': ('--conflict diff3 --no-conflict -p', True),
+    'style-disable': ('--conflict=diff3 --no-merge -2p', True),
+    'style-resume': ('--conflict=diff3 --no-merge -mp', False),
+    'style-enable': ('--no-merge --conflict=merge -p', False),
+    'style-explicit': ('-p --conflict=merge -m --no-conflict', False),
+    'style-operand': ('--conflict -p --no-merge -p', False),
+    'style-dash': ('-p --conflict -- -2', False),
+    'incompatible': ('-2mp', False),
+    'overlay': ('-p --overlay -m', False),
+    'list': ('-p --ours --pathspec-from-file=list', False),
+    'context': ('-p --ours -U1', True),
+}
+PATCH_CONFLICT_EXTRA = {
+    'restore': {
+        'work': ('-Wq3p', True),
+        'staged': ('-S2p', False),
+        'both': ('-SW3p', False),
+        'source': ('-W2psHEAD', False),
+        'clear-source': ('--theirs --source=HEAD --no-source -p', True),
+        'ignore': ('-p --ignore-unmerged -m', False),
+        'cancel-ignore': ('--ignore-unmerged --no-ignore-unmerged -p', True),
+    },
+    'checkout': {
+        'quiet-first': ('-qp', True),
+        'quiet-last': ('-pq', True),
+        'tree': ('HEAD -3p', False),
+        'force': ('-fp', False),
+        'force-side': ('--force -2p', False),
+        'force-merge': ('--merge -fp', False),
+        'cancel-force': ('--force --no-force -p', True),
+        'detach': ('-dp', False),
+        'cancel-detach': ('-dp --no-detach', True),
+    },
+}
+
+
+def patch_conflict(cmd, case, flags, accept):
+    @pin_replaced
+    def scenario(r):
+        names = ('a', 'b', '-2p', '--ours')
+        for name in names:
+            os.utime(r.write(name, b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        edits = {name: r.write(name, b'unsaved changes\n').stat() for name in names}
+        r.write('list', b'b\n')
+        index = r.root/'.git/index'
+        before = index.read_bytes()
+        head = r.setup('reflog', '--format=%H', 'HEAD')
+        paths = [] if case == 'late' else ['--', 'a']
+        yield step(cmd, *flags.split(), *paths, data=b'n\n' if case == 'decline' else b'y\ny\n')
+        assert r.setup('reflog', '--format=%H', 'HEAD') == head
+        assert not (r.root/'.git/index.lock').exists()
+        if not accept and case != 'decline':
+            assert index.read_bytes() == before
+        for name, original in edits.items():
+            path = r.root/name
+            assert r.setup('show', ':' + name) == b'base\n'
+            if name == 'a' and accept:
+                assert path.read_bytes() == b'base\n'
+            else:
+                assert os.path.samestat(original, path.stat()) and path.read_bytes() == b'unsaved changes\n'
+    return scenario
+
+
+def patch_unmerged(r, cmd, case):
+    conflict(r)
+    resolution = r.write('a', b'pending resolution\n')
+    original = resolution.stat()
+    sibling = r.write('b', b'base\n')
+    os.utime(sibling, (1577880000,) * 2)
+    r.setup('add', 'b')
+    sibling.write_bytes(b'unsaved changes\n')
+    stages = r.setup('ls-files', '-u')
+    assert len(stages.splitlines()) == 3
+    paths = {'only': ['a'], 'outside': ['b'], 'clean': ['missing']}.get(case, ['a', 'b'])
+    flags = ['-q3p'] if cmd == 'checkout' else ['-W2p']
+    if case == 'manual':
+        flags.append('--no-auto-advance')
+    answers = b'n\n' if case == 'decline' else b'y\nq\n'
+    with resolution.open('rb'), sibling.open('rb'):
+        yield step(cmd, *flags, '--', *paths, data=answers)
+        assert r.setup('ls-files', '-u') == stages and not (r.root/'.git/index.lock').exists()
+        assert os.path.samestat(original, resolution.stat()) and resolution.read_bytes() == b'pending resolution\n'
+        restored = case in ('mixed', 'outside', 'manual')
+        assert sibling.read_bytes() == (b'base\n' if restored else b'unsaved changes\n')
+        assert r.setup('show', ':b') == b'base\n'
+
+
+def branch_toggle(r, cmd, case):
+    seed(r)
+    r.setup('switch', '-qc', 'other')
+    r.write('a', b'other branch\n')
+    r.setup('commit', '-qam', 'other')
+    r.setup('switch', '-q', 'main')
+    path = r.write('a', b'unsaved changes\n')
+    original = path.stat()
+    flags = {'cancel': ['-qf', '--no-force'], 'resume': ['--force', '--no-force', '-f'],
+             'attach': ['-d', '--no-detach', '-f'], 'detach': ['--no-detach', '-d', '-f'],
+             'discard': ['--discard-changes', '--force', '--no-force']}[case]
+    with path.open('rb'):
+        yield step(cmd, *flags, 'other')
+        if case == 'cancel':
+            assert os.path.samestat(original, path.stat()) and path.read_bytes() == b'unsaved changes\n'
+            assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+        else:
+            assert path.read_bytes() == b'other branch\n'
+            assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'other')
+            assert r.setup('branch', '--show-current') == (b'' if case == 'detach' else b'other\n')
+
+
 def conflict_options(r, cmd, case):
     conflict(r)
     args, expected = {
@@ -7079,6 +7202,15 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.advice': checkout_advice,
          'restore.incompatible': restore_incompatible,
          'restore.recreate': restore_recreate,
+         **{f'{cmd}.patch-conflict-{case}': patch_conflict(cmd, case, flags, accept)
+            for cmd, extra in PATCH_CONFLICT_EXTRA.items()
+            for case, (flags, accept) in (PATCH_CONFLICT | extra).items()},
+         **{f'{cmd}.patch-unmerged-{case}': lambda r, cmd=cmd, case=case: patch_unmerged(r, cmd, case)
+            for cmd in ('checkout', 'restore')
+            for case in ('only', 'mixed', 'outside', 'clean', 'decline') + (('manual',) if cmd == 'checkout' else ())},
+         **{f'{cmd}.branch-toggle-{case}': lambda r, cmd=cmd, case=case: branch_toggle(r, cmd, case)
+            for cmd in ('switch', 'checkout')
+            for case in ('cancel', 'resume', 'attach', 'detach') + (('discard',) if cmd == 'switch' else ())},
          **{f'{cmd}.conflict-options-{case}': lambda r, cmd=cmd, case=case: conflict_options(r, cmd, case)
             for cmd in ('restore', 'checkout')
             for case in ('last', 'repeat', 'cluster', 'reverse', 'quiet', 'implicit', 'merge', 'resume', 'detached',
