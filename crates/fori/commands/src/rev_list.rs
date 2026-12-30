@@ -10,6 +10,7 @@ pub(crate) mod input;
 mod missing;
 mod objects;
 mod omitted;
+mod preflight;
 mod promisor;
 use crate::{
     Context, ExitStatus, output_error, ranges,
@@ -616,8 +617,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Err(err) => return crate::diff_tree::option_error(err),
     };
     let args = bound.as_ref();
-    let flags = args.iter().take_while(|a| a.as_bytes() != b"--");
-    if flags.clone().any(|a| matches!(a.as_bytes(), b"-g" | b"--walk-reflogs")) {
+    let flags = preflight::Preflight::scan(args);
+    if flags.reflog {
         return match ctx.repo.layout.format {
             Format::Sha1 => {
                 crate::log::show_reflog(ctx, &*revision::display_refs::<Sha1>(&ctx.repo.layout)?, args, true)
@@ -627,20 +628,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
         };
     }
-    if flags.clone().filter(|arg| *arg == "--graph" || *arg == "--no-graph").last().is_some_and(|arg| arg == "--graph")
-        && flags
-            .clone()
-            .filter(|arg| {
-                matches!(arg.as_bytes(), b"--do-walk" | b"--no-walk" | b"--no-walk=sorted" | b"--no-walk=unsorted")
-            })
-            .last()
-            .is_some_and(|arg| arg != "--do-walk")
-    {
+    if flags.graph && flags.no_walk {
         return Err(Error::invalid("options '--no-walk' and '--graph' cannot be used together"));
     }
     // Share log's graph renderer only for explicit revisions and display flags.
-    if flags.clone().any(|a| a == "--oneline")
-        && flags.clone().any(|a| a == "--graph")
+    if flags.oneline
+        && flags.graph
         && args.iter().any(|a| !a.as_bytes().starts_with(b"-"))
         && args.iter().all(|a| matches!(a.as_bytes(), b"--graph" | b"--oneline") || !a.as_bytes().starts_with(b"-"))
     {
@@ -649,46 +642,40 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         display.extend_from_slice(args);
         return crate::log::run(ctx, &display);
     }
-    if flags.clone().any(|arg| matches!(arg.as_bytes(), b"--bisect" | b"--bisect-all" | b"--bisect-vars")) {
+    if flags.bisect {
         return match ctx.repo.layout.format {
             Format::Sha1 => bisection::run::<Sha1>(ctx, args),
             Format::Sha256 => bisection::run::<Sha256>(ctx, args),
         };
     }
-    let incremental = flags.clone().any(|arg| arg == "--connectivity-check=incremental");
-    if incremental && flags.clone().any(|arg| arg == "--connectivity-check=full") {
+    let incremental = flags.incremental;
+    if incremental && flags.full {
         return Err(Error::unsupported("mixed connectivity modes"));
     }
-    let physical = incremental || flags.clone().any(|arg| arg == "--connectivity-check=full");
-    let checking = physical || flags.clone().any(|arg| arg == "--quiet");
-    let connectivity = flags.clone().any(|arg| arg.as_bytes().starts_with(b"--connectivity-check="))
-        && ["--objects", "--quiet"].iter().all(|key| flags.clone().any(|s| s == key));
-    let exclude_promisor = flags.clone().any(|arg| arg == "--exclude-promisor-objects");
-    if exclude_promisor && !connectivity && flags.clone().any(|a| a == "--stdin") {
+    let physical = incremental || flags.full;
+    let checking = physical || flags.quiet;
+    let exclude_promisor = flags.exclude_promisor;
+    if exclude_promisor && !flags.connectivity && flags.stdin {
         promisor::preflight(ctx, args)?;
     }
-    if connectivity {
+    if flags.connectivity {
         return match ctx.repo.layout.format {
             Format::Sha1 => connectivity::check::<Sha1>(ctx, args),
             Format::Sha256 => connectivity::check::<Sha256>(ctx, args),
         };
     }
-    let bitmap = flags.clone().any(|a| a == "--use-bitmap-index");
-    let test_bitmap = flags.clone().any(|a| a == "--test-bitmap");
-    let mut human = false;
-    for format in flags.clone().filter_map(|a| a.as_bytes().strip_prefix(b"--disk-usage=")) {
-        if format != b"human" {
-            return Err(Error::invalid(format!(
-                "invalid value for '--disk-usage=<format>': '{}', the only allowed format is 'human'",
-                String::from_utf8_lossy(format)
-            )));
-        }
-        human = true;
+    let bitmap = flags.bitmap;
+    let test_bitmap = flags.test_bitmap;
+    if let Some(format) = flags.bad_disk_format {
+        return Err(Error::invalid(format!(
+            "invalid value for '--disk-usage=<format>': '{}', the only allowed format is 'human'",
+            String::from_utf8_lossy(format)
+        )));
     }
-    let disk_usage = human || flags.clone().any(|a| a == "--disk-usage");
+    let disk_usage = flags.disk_usage;
     let mut fallback = None;
     let mut modes = Listing::default();
-    if flags.clone().any(|a| a == "--boundary") && flags.clone().any(|a| a == "--maximal-only") {
+    if flags.boundary && flags.maximal {
         return Err(Error::invalid("options '--boundary' and '--maximal-only' cannot be used together"));
     }
     let mut quiet = false;
@@ -698,7 +685,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut expanded = Vec::new();
     let mut selection = None;
     let mut first_filter = None;
-    for arg in flags.clone() {
+    let options = &args[..flags.end];
+    for arg in if flags.filter { options } else { &[] } {
         if let Some(spec) = arg.as_bytes().strip_prefix(b"--filter=") {
             if selection.is_some() {
                 if let Some(first) = first_filter.take() {
@@ -714,25 +702,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     let filtered = selection.is_some();
-    let filter_provided = flags.clone().any(|a| a == "--filter-provided-objects");
-    let print_omitted = flags.clone().any(|a| a == "--filter-print-omitted");
+    let filter_provided = flags.filter_provided;
+    let print_omitted = flags.print_omitted;
     let mut missing = objects::Missing::Error;
-    let missing_only = flags.clone().any(|s| s == "--missing-only");
-    if missing_only && (disk_usage || flags.clone().any(|s| s == "--count")) {
-        let other = if flags.clone().any(|s| s == "--count") { "--count" } else { "--disk-usage" };
+    let missing_only = flags.missing_only;
+    if missing_only && (disk_usage || flags.count) {
+        let other = if flags.count { "--count" } else { "--disk-usage" };
         return Err(Error::invalid(format!("options '--missing-only' and '{other}' cannot be used together")));
     }
-    if filtered
-        && !flags
-            .clone()
-            .any(|a| matches!(a.as_bytes(), b"--objects" | b"--objects-edge" | b"--objects-edge-aggressive"))
-    {
+    if filtered && !flags.objects && !flags.edges {
         return Err(Error::invalid("object filtering requires --objects"));
     }
-    let header = flags.clone().any(|arg| arg == "--header");
-    let parents = flags.clone().any(|arg| arg == "--parents");
-    let timestamp = flags.clone().any(|arg| arg == "--timestamp");
-    let children = flags.clone().any(|arg| arg == "--children");
+    let header = flags.header;
+    let parents = flags.parents;
+    let timestamp = flags.timestamp;
+    let children = flags.children;
     if children && parents {
         return Err(Error::invalid("options '--parents' and '--children' cannot be used together"));
     }
@@ -741,48 +725,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut colour = None;
     let mut abbrev = None;
     let mut query = crate::log::MessageQuery::default();
-    let special = flags.clone().any(|arg| {
-        let key = arg.as_bytes().split(|&b| b == b'=').next().unwrap_or_default();
-        if matches!(key, b"--oneline" | b"--pretty" | b"--format" | b"--grep" | b"--author" | b"--committer") {
-            return true;
-        }
-        matches!(
-            arg.as_bytes(),
-            b"--default"
-                | b"--show-signature"
-                | b"--no-show-signature"
-                | b"--commit-header"
-                | b"--no-commit-header"
-                | b"-z"
-                | b"--in-commit-order"
-                | b"--verify-objects"
-                | b"--unpacked"
-                | b"--no-kept-objects"
-                | b"--cherry"
-                | b"--cherry-mark"
-                | b"--cherry-pick"
-                | b"--left-only"
-                | b"--right-only"
-                | b"--boundary"
-        )
-    }) || bitmap
-        || test_bitmap
-        || disk_usage
-        || header
-        || flags.clone().any(|a| a.as_bytes().starts_with(b"--abbrev") || a.as_bytes().starts_with(b"--no-abbrev"))
-        || children
-        || parents
-        || timestamp
-        || incremental
-        || missing_only
-        || exclude_promisor
-        || filter_provided
-        || print_omitted
-        || flags.clone().any(|a| a == "--no-filter" || a.as_bytes().starts_with(b"--filter="))
-        || flags.clone().any(|a| a.as_bytes().starts_with(b"--missing="))
-        || flags.clone().any(|a| matches!(a.as_bytes(), b"--stdin" | b"--quiet" | b"--connectivity-check=full"));
-    let args = if special {
-        let mut words = flags.clone();
+    let args = if flags.special {
+        let mut words = options.iter();
         while let Some(arg) = words.next() {
             match arg.as_bytes() {
                 _ if query.option(arg.as_bytes()) => (),
@@ -834,7 +778,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     if stdin {
                         return Err(Error::invalid("duplicate --stdin"));
                     }
-                    if flags.clone().any(|arg| arg == "--ignore-missing") {
+                    if flags.ignore_missing {
                         return Err(Error::refused("rev-list --ignore-missing with stdin traversal"));
                     }
                     stdin = true;
@@ -870,7 +814,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 _ => expanded.push(arg.clone()),
             }
         }
-        expanded.extend(args.iter().skip(flags.count()).cloned());
+        expanded.extend_from_slice(&args[flags.end..]);
         input::append_paths(&mut expanded, &input_paths);
         expanded.as_slice()
     } else {
@@ -969,7 +913,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     list.test_bitmap = test_bitmap;
     list.objects |= test_bitmap;
     list.disk_usage = disk_usage;
-    list.human = human;
+    list.human = flags.human;
     list.bitmap = bitmap
         && list.search.is_none()
         && !print_omitted
