@@ -136,6 +136,8 @@ SPLIT_DELTA = "crates/fori/index/src/split/delta.rs"
 INDEX_POLICY = "crates/fori/index/src/split/policy.rs"
 INDEX_FORWARD = "crates/fori/index/src/split/forward.rs"
 INDEX_ADDITIONS = "crates/fori/index/src/split/additions.rs"
+SURVIVORS = "compat/verify/survivors.rs"
+ADDITION_PROOF = "compat/verify/fori_additions.rs"
 INDEX_BASE = "crates/fori/index/src/split/base.rs"
 INDEX_RANK = "crates/fori/index/src/split/rank.rs"
 INDEX_SECTIONS = "crates/fori/index/src/sections.rs"
@@ -1479,6 +1481,19 @@ PROOFS = [
         ("drain", INDEX_ADDITIONS, "Ok(next) => Some(next),", "Ok(_) => Some(row),", "invariant not satisfied at end of loop body"),
         ("drain", INDEX_ADDITIONS, "state = match push(state, row) {", "state = match push(state, row) { Ok(s) if p.pos == 0 => return Ok(s),", "postcondition not satisfied"),
         ("drain", INDEX_ADDITIONS, "p.row = match read(p.pos) {", "p.row = match read(p.pos) { Err(_) if p.pos == 1 => return Ok(state),", "postcondition not satisfied"),
+        ("addition_first", INDEX_MERGE, "Ordering::Less => Some(true)", "Ordering::Less => None", "postcondition not satisfied"),
+        ("addition_first", INDEX_MERGE, "Ordering::Greater => Some(false)", "Ordering::Greater => None", "postcondition not satisfied"),
+        ("addition_first", INDEX_MERGE, "if added == base => None", "if added >= base => None", "postcondition not satisfied"),
+        ("addition_first", INDEX_MERGE, "Some(added < base)", "Some(added == base)", "postcondition not satisfied"),
+        ("load", INDEX_ADDITIONS, "Ok(Pending { pos, row })", "Ok(Pending { pos: len, row })", "postcondition not satisfied"),
+        ("drain", INDEX_ADDITIONS, "Ok(false) => return Ok(state),", "Ok(false) => { p.row = None; return Ok(state); },", "postcondition not satisfied"),
+        ("drain", INDEX_ADDITIONS, "p.pos += 1;", "p.pos = len;", "postcondition not satisfied"),
+        ("step", ADDITION_PROOF, "merge::addition_first(order, added, stage)", "merge::addition_first(order, stage, added)", "unable to prove post-condition of closure"),
+        ("walk", SURVIVORS, "additions::load(start, len, read)", "additions::load(0, len, read)", "invariant not satisfied before loop"),
+        ("step", ADDITION_PROOF, "return Err(e);", "return Err(len);", "postcondition not satisfied"),
+        ("walk", SURVIVORS, "cuts.push(pending.pos);", "cuts.push(old);", "invariant not satisfied at end of loop body"),
+        ("walk", SURVIVORS, "j += 1;", "j = base.len();", "invariant not satisfied at end of loop body"),
+        ("walk", SURVIVORS, "Ok((all, cuts))", "Ok((cuts, all))", "postcondition not satisfied"),
     ]),
     ("F65", "verus", "compat/verify/fori_compare.rs", set(), [
         ("compare", SPLIT_WALK, "(0, 0);", "(1, 0);", "invariant not satisfied before loop"),

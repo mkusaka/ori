@@ -4,6 +4,7 @@
 mod additions;
 #[path = "../../crates/fori/index/src/split/merge.rs"]
 mod merge;
+mod survivors;
 use std::cmp::Ordering;
 use vstd::prelude::*;
 verus! {
@@ -81,13 +82,23 @@ proof fn duplicate<B: Fn(usize) -> Result<bool, usize>>(start: usize, i: usize,
     assert(before.ensures((i,), Err(e)));
 }
 
-// The comparisons are relative to one surviving base key. On success,
-// resume at the retained row and force the rest through the EOF path.
-fn check(keys: &[Key], start: usize, stage: u8)
-    requires start <= keys.len(),
+fn step(keys: &[Key], stage: u8, pending: &mut additions::Pending<usize>, initial: Rows)
+    -> (result: Result<Rows, usize>)
+    requires additions::ready(*old(pending), keys.len(), read),
+    ensures result is Ok ==> {
+        let end = final(pending).pos;
+        &&& old(pending).pos <= end <= keys.len() && additions::ready(*final(pending), keys.len(), read)
+        &&& (result->Ok_0)@ == initial@ + range(old(pending).pos, end)
+        &&& forall|i: usize| old(pending).pos <= i < end ==> #[trigger] decision(keys@, stage, i) == Ok(true)
+        &&& end < keys.len() ==> decision(keys@, stage, end) == Ok(false)
+    }, result is Err ==> {
+        let e = result->Err_0;
+        &&& old(pending).pos <= e < keys.len() && keys@[e as int] == (Ordering::Equal, stage)
+        &&& forall|i: usize| old(pending).pos <= i < e ==> #[trigger] decision(keys@, stage, i) == Ok(true)
+    },
 {
+    let start = pending.pos;
     let len = keys.len();
-    let mut pending = additions::load(start, len, read).unwrap();
     let before = |i: usize| -> (r: Result<bool, usize>)
         ensures r == decision(keys@, stage, i),
     {
@@ -96,8 +107,7 @@ fn check(keys: &[Key], start: usize, stage: u8)
             merge::addition_first(order, added, stage).ok_or(i)
         }
     };
-    let initial = Vec::new();
-    let result = additions::drain(&mut pending, len, initial, read, before, collect);
+    let result = additions::drain(pending, len, initial, read, before, collect);
     assert(exact(before, keys@, stage));
     let sent = match result {
         Err(e) => {
@@ -107,18 +117,25 @@ fn check(keys: &[Key], start: usize, stage: u8)
                 duplicate(start, i, before, keys@, stage, initial, e);
                 assert(start <= e < len && keys@[e as int] == (Ordering::Equal, stage));
             }
-            return;
+            return Err(e);
         }
         Ok(sent) => sent,
     };
     proof {
         prefix(start, pending.pos, before, keys@, stage, initial, sent);
-        assert(sent@ =~= range(start, pending.pos));
         if pending.pos < len {
             assert(pending.row == Some(pending.pos));
             assert(decision(keys@, stage, pending.pos) == Ok(false));
         }
     }
+    Ok(sent)
+}
+
+fn finish(mut pending: additions::Pending<usize>, len: usize, sent: Rows) -> (out: Rows)
+    requires additions::ready(pending, len, read),
+    ensures out@ == sent@ + range(pending.pos, len),
+{
+    let stage = 0u8;
     let all = |_: usize| -> (r: Result<bool, usize>) ensures r == Ok(true), { Ok(true) };
     let mid = pending.pos;
     let tail = additions::drain(&mut pending, len, sent, read, all, collect);
@@ -134,7 +151,17 @@ fn check(keys: &[Key], start: usize, stage: u8)
         let rows = tail->Ok_0;
         assert(pending.row is None && pending.pos == len);
         prefix(mid, len, all, Seq::empty(), stage, sent, rows);
-        assert(rows@ =~= range(start, len));
     }
+    tail.unwrap()
+}
+
+fn check(keys: &[Key], start: usize, stage: u8)
+    requires start <= keys.len(),
+{
+    let len = keys.len();
+    let mut pending = additions::load(start, len, read).unwrap();
+    let Ok(sent) = step(keys, stage, &mut pending, Vec::new()) else { return; };
+    let rows = finish(pending, len, sent);
+    assert(rows@ =~= range(start, len));
 }
 }

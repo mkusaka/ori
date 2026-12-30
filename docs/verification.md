@@ -1651,8 +1651,8 @@ and stages, the harness uses F31's `addition_first` to prove the exact
 emitted interval. An equal path and stage at the stopping boundary yields
 an error, not a replacement. After a successful stop, draining the tail
 recovers all ordinals from the initial boundary to EOF exactly once. This
-does not prove the supplied path comparisons, the full composition across
-successive base rows, or the bytes written by `Plain::push`.
+does not prove the supplied path comparisons or the bytes written by
+`Plain::push`. F91 composes the drains across successive survivors.
 
 ### F65 — split writer traversal
 
@@ -2282,6 +2282,30 @@ The harness uses separate passes on supplied fields, paths and extension
 payloads. It proves the sparse policy after ordering, not the interleaved
 parser's error precedence, the native prefix comparison, extension lookup,
 shared-base expansion or the contents of the referenced tree.
+
+### F91 — named additions across split-index survivors (F64 root)
+
+`compat/verify/survivors.rs` passes one pending cursor through F64's
+`step` for every surviving base row, then through `finish` at EOF. Both
+call production `split/additions.rs::drain`; `step` uses the production
+`split/merge.rs::addition_first` comparison. The harness records the
+absolute pending ordinal just before emitting each survivor. Equal cuts
+mean the same named addition waited across multiple survivors.
+
+For ordered inputs, success is equivalent to the absence of a cross-stream
+path-and-stage tie. Every named ordinal from the replacement boundary to
+EOF appears once in order. The cuts are nondecreasing and characterize
+**all** comparisons: an addition precedes a survivor exactly when its
+ordinal is below that survivor's cut. On a tie the harness identifies the
+first conflicting survivor and the first equal addition for that row.
+
+`ranks` proves the comparison conditions from strictly increasing key
+streams and supplied comparisons that reflect common path ranks and
+stages. The survivor keys must reflect replacements, not stale base stages.
+The comparison matrix, ordinal reader, cuts and collector are proof-only.
+F58 checks how base slots survive separately. This does not prove native
+path comparison, the enclosing callback wiring, ordering of an arbitrary
+malformed replacement stream, output bytes or final index admission.
 
 ## Properties
 
