@@ -1,3 +1,4 @@
+pub(super) use super::varint::encode as varint;
 use super::{Entry, decode::bad};
 use fori_core::{FileDigest, HashKind, Result};
 
@@ -10,12 +11,6 @@ pub(super) fn finish<H: HashKind>(out: &mut Vec<u8>, start: usize, skip_hash: bo
         out.extend_from_slice(digest.finish().as_bytes());
     }
     Ok(())
-}
-pub(super) fn varint(out: &mut Vec<u8>, n: usize, continuation: u8) {
-    if n >= 128 {
-        varint(out, (n >> 7) - 1, 128);
-    }
-    out.push((n as u8 & 127) | continuation);
 }
 pub(super) fn entry<H: HashKind>(out: &mut Vec<u8>, e: Entry<'_, H>, compressed: bool, previous: &[u8]) -> Result<()> {
     entry_at(out, e, compressed, previous, false)

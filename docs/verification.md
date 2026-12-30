@@ -608,10 +608,37 @@ names in the index image and expanded names in the version 4 arena.
 
 The plain header and remaining input must fit together in the image. The caller
 supplies the resolved name length, a retained length no larger than the previous
-name and an arena already within its limit. Varint and delimiter decoding, the
-actual vector extension, directory ordering and path validity are not proved.
+name and an arena already within its limit. F18 covers the strip-count varint.
+Delimiter decoding, the actual vector extension, directory ordering and path
+validity are not proved here.
 Controls change span selection, prefix arithmetic, capacity and error decisions,
 alignment, zero checking and the returned cursor.
+
+### F18 — index strip counts and untracked-cache integers
+
+`compat/verify/fori_varint.rs` imports the production encoder and decoder from
+`crates/fori/index/src/varint.rs`. Version 4 path compression and the `UNTR`
+extension share these functions. Unlike the delta sizes in F16, these integers
+put the most significant group first. Each continuation adds one to the decoded
+prefix before the next multiplication by 128. For example, `80 00` represents 128.
+
+* `encode` appends exactly the specified groups without disturbing the previous
+  output. Its final flag is zero for a complete integer and 128 for a prefix.
+* `decode` terminates on any input. The loop invariant relates the remaining
+  slice and accumulator to a mathematical parser that checks representability
+  before conversion to `usize`. Truncation exhausts the input; overflow consumes
+  the offending byte but leaves the following bytes untouched.
+* The harness proves both directions. Every `usize` followed by any suffix
+  round-trips with that suffix intact. Conversely, re-encoding any successful
+  result reproduces precisely the nonempty prefix consumed. It also checks
+  unfinished encodings, overflow of the continuation increment and overflow at
+  the next multiplication.
+
+The proof assumes successful vector allocation. It does not prove that a caller
+supplied the right offset, that a strip count fits the previous path or that the
+untracked-cache counts describe a valid tree. Controls change the recursion,
+bias, flags, payload, overflow handling, termination test and cursor update.
+Rust tests check fixed encodings across group boundaries and the error cursor.
 
 ## Properties
 

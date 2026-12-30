@@ -84,6 +84,7 @@ MERGE_REGION = "crates/fori/diff/src/text/merge/region.rs"
 DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
+INDEX_VARINT = "crates/fori/index/src/varint.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -497,6 +498,26 @@ PROOFS = [
         ("next", INDEX_NAME, "if padding[i] != 0", "if padding[i] == 0", "postcondition not satisfied"),
         ("next", INDEX_NAME, "if padding[i] != 0", "if padding[i] > 1", "invariant not satisfied at end of loop body"),
         ("next", INDEX_NAME, "    Some(next)", "    Some(tail)", "postcondition not satisfied"),
+    ]),
+    ("F18", "verus", "compat/verify/fori_varint.rs", set(), [
+        ("encode", INDEX_VARINT, "if n >= 128 {", "if n > 128 {", "postcondition not satisfied"),
+        ("encode", INDEX_VARINT, "encode(out, n / 128 - 1, 128);", "encode(out, n / 128, 128);",
+         "postcondition not satisfied"),
+        ("encode", INDEX_VARINT, "encode(out, n / 128 - 1, 128);", "encode(out, n / 128 - 1, 0);",
+         "postcondition not satisfied"),
+        ("encode", INDEX_VARINT, "let low = (n % 128) as u8;", "let low = (n % 64) as u8;", "postcondition not satisfied"),
+        ("encode", INDEX_VARINT, "out.push(low | continuation);", "out.push(low);", "postcondition not satisfied"),
+        ("encode", INDEX_VARINT, "out.push(low | continuation);", "out.push(low | 128);", "postcondition not satisfied"),
+        ("decode", INDEX_VARINT, "let mut n = 0usize;", "let mut n = 1usize;", "invariant not satisfied before loop"),
+        ("decode", INDEX_VARINT, "*data = rest;", "let _ = rest;", "postcondition not satisfied"),
+        ("decode", INDEX_VARINT, "n.checked_mul(128)?", "n.checked_mul(127)?", "postcondition not satisfied"),
+        ("decode", INDEX_VARINT, "n.checked_mul(128)?", "n.saturating_mul(128)", "postcondition not satisfied"),
+        ("decode", INDEX_VARINT, "usize::from(byte & 127)", "usize::from(byte & 63)", "postcondition not satisfied"),
+        ("decode", INDEX_VARINT, "if byte < 128 {", "if byte <= 128 {", "postcondition not satisfied"),
+        ("decode", INDEX_VARINT, "if byte < 128 {", "if byte < 127 {", "invariant not satisfied at end of loop body"),
+        ("decode", INDEX_VARINT, "return Some(n);", "return None;", "postcondition not satisfied"),
+        ("decode", INDEX_VARINT, "n = n.checked_add(1)?;", "n = n.checked_add(0)?;", "invariant not satisfied at end of loop body"),
+        ("decode", INDEX_VARINT, "n = n.checked_add(1)?;", "n = n.saturating_add(1);", "invariant not satisfied at end of loop body"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
