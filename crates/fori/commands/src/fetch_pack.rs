@@ -28,6 +28,7 @@ struct Options {
     lock: bool,
     report_lock: bool,
     connected: bool,
+    from_promisor: bool,
     cloning: bool,
     depth: Option<Depth>,
     refetch: bool,
@@ -59,7 +60,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             _ if let Some(value) = arg.strip_prefix(b"--filter=") => {
                 let filter = receive::blob_filter(value)?;
-                if !value.starts_with(b"blob:") || opts.filter.is_some() {
+                if !(value.starts_with(b"blob:") || value == b"tree:0") || opts.filter.is_some() {
                     return Err(Error::unsupported("fetch-pack filter combination"));
                 }
                 opts.filter = Some(filter);
@@ -67,6 +68,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--diag-url" => diagnostic = true,
             b"--stdin" => stdin = true,
             b"--cloning" => opts.cloning = true,
+            b"--from-promisor" => opts.from_promisor = true,
             b"--keep" | b"-k" => {
                 opts.lock = opts.keep;
                 opts.keep = true;
@@ -198,7 +200,7 @@ fn fetch<'a, H: HashKind>(
     let refs = refs::store::<H>(ctx)?;
     let mut options = receive::options::<H>(ctx, opts.keep)?;
     options.explicit_keep(opts.keep);
-    options.plumbing_keep(opts.lock);
+    let can_pin = options.plumbing_keep(opts.lock);
     options.connectivity = opts.connected.then(Default::default);
     options.thin(opts.thin);
     options.refetch = opts.refetch;
@@ -224,6 +226,24 @@ fn fetch<'a, H: HashKind>(
             _ => (record, None),
         };
         sought.entry(name).or_insert(hint);
+    }
+    if opts.from_promisor {
+        // A lock receipt describes the sorted requests, not the resolved advertisement.
+        let mut marker = Vec::new();
+        if opts.report_lock && can_pin {
+            for (&name, &hint) in &sought {
+                if name.contains(&b'\n') {
+                    return Err(Error::invalid("newline in promisor request"));
+                }
+                let id = Id::<H>::from_hex(hint.unwrap_or(name)).unwrap_or_else(Id::null);
+                marker.extend_from_slice(id.hex().as_bytes());
+                marker.push(b' ');
+                marker.extend_from_slice(name);
+                marker.push(b'\n');
+            }
+        }
+        options.from_promisor = true;
+        options.promisor(marker);
     }
     let mut selected = Vec::new();
     for (name, id) in listing.advertised() {

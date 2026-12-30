@@ -62,7 +62,7 @@ impl<H: HashKind> Connectivity<H> for Links<'_, H> {
 
 // Protect local dependencies before exposing an incoming promise. Never turn an
 // ordinary source pack into a promise or grant permission to retire it.
-fn protect_links<H: HashKind>(
+pub(crate) fn protect_links<H: HashKind>(
     store: &fori_odb::ObjectStore<H>,
     incoming: impl Iterator<Item = Id<H>>,
     local: Vec<Id<H>>,

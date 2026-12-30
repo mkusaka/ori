@@ -406,6 +406,94 @@ fi
     print('reftable' if table else 'files', 'protected branch prune PASS', flush=True)
 
 
+def promisor_receipts(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.env.update(GIT_DEFAULT_HASH=algo, GIT_DEFAULT_REF_FORMAT='reftable' if table else 'files')
+    r.git('config uploadpack.allowFilter true')
+    r.git('branch alias')
+    tip = r.git('rev-parse HEAD')
+    zero = b'0'*len(tip)
+    head = zero+b' HEAD\n'
+    branch = b' refs/heads/main\n'
+    alias = b' refs/heads/alias\n'
+    # Keeps include the writer PID. Check ownership and contents directly.
+    for mode in ('keep', 'names', 'literal', 'all', 'strict', 'threshold'):
+        client = '../'+mode
+        r.git(['init', '-q', '-b', 'main', client])
+        git = base/mode/'.git'
+        packs = git/'objects/pack'
+        flags = ['-k'] if mode == 'keep' else ['-k', '--lock-pack']
+        names = ['HEAD']
+        marker = head
+        output = tip+b' HEAD\n'
+        if mode == 'keep':
+            marker = b''
+        elif mode == 'names':
+            names = ['refs/heads/main', tip.decode()+' refs/heads/alias', 'HEAD', 'refs/heads/alias']
+            marker += tip+alias+zero+branch
+            output += tip+alias+tip+branch
+        elif mode == 'literal':
+            names = [tip.decode()]
+            output = marker = tip+b' '+tip+b'\n'
+        elif mode == 'all':
+            flags.append('--all')
+            names = []
+            marker = b''
+            output += tip+alias+tip+branch
+        elif mode == 'strict':
+            r.git(['-C', client, 'config', 'fetch.fsckObjects', 'true'])
+        else:
+            r.git(['-C', client, 'config', 'fetch.unpackLimit', '1'])
+            flags = ['--lock-pack']
+        args = ['-C', client, 'fetch-pack', '--no-progress', '--from-promisor', '--filter=blob:none',
+                '--refetch', *flags, '../repo', *names]
+        result = r.run(args, exe=cli)
+        assert result.returncode == 0, result
+        keep, = packs.glob('*.keep')
+        assert keep.read_bytes().startswith(b'fetch-pack ')
+        path = keep.with_suffix('.promisor')
+        assert path.read_bytes() == marker, (mode, path.read_bytes())
+        prefix = b'lock '+str(keep.relative_to(base/mode)).encode()+b'\n'
+        if mode == 'keep':
+            prefix = b'keep\t'+keep.stem.removeprefix('pack-').encode()+b'\n'
+        assert result.stdout == prefix+output, result
+        if mode == 'names':
+            for pin in (path, keep):
+                pin.write_bytes(b'accepted by peer\n')
+            stamps = [(pin.stat().st_ino, pin.read_bytes()) for pin in (path, keep)]
+            again = r.run(args, exe=cli)
+            assert again.returncode == 0 and again.stdout == output, again
+            assert stamps == [(pin.stat().st_ino, pin.read_bytes()) for pin in (path, keep)]
+        assert not (git/'FETCH_HEAD').exists() and not list(git.rglob('*.lock'))
+        assert not r.git(['-C', client, 'for-each-ref'])
+        r.git(['-C', client, 'fsck', '--full', '--strict'])
+    # A locally compressed protection pack has its own checksum. Verify each
+    # pack independently and require the exact object partition, not just a tip.
+    r.git('clone -q --local . ../local')
+    local = set(r.git('rev-list --objects --no-object-names HEAD').splitlines())
+    r.git('commit --allow-empty -qm child')
+    child = r.git('rev-parse HEAD')
+    result = r.run('-C ../local fetch-pack --no-progress --from-promisor --filter=blob:none ../repo HEAD', exe=cli)
+    assert result.returncode == 0, result
+    packs = base/'local/.git/objects/pack'
+    markers = list(packs.glob('*.promisor'))
+    assert len(markers) == 2 and len(list(packs.glob('*.pack'))) == 2
+    assert not list(packs.glob('*.keep')) and not list(packs.glob('*.lock'))
+    contents = []
+    for marker in markers:
+        assert marker.read_bytes() == b''
+        data = r.git(['-C', '../local', 'verify-pack', '-v', str(marker.with_suffix('.idx'))])
+        ids = {line.split()[0] for line in data.splitlines() if len(line.split()[0]) == len(tip)}
+        if child in ids:
+            assert result.stdout == b'pack\t'+marker.stem.removeprefix('pack-').encode()+b'\n'+child+b' HEAD\n'
+        contents.append(ids)
+    assert {child} in contents and local in contents, contents
+    assert r.git('-C ../local rev-parse HEAD') == tip
+    r.git('-C ../local fsck --full --strict')
+    print('reftable' if table else 'files', 'six promisor receipts, adopted pins and local closure PASS', flush=True)
+
+
 def pack_receipts(base, cli, trace, table):
     r = overlap.Repo(base, cli, trace, table)
     r.git('clone -q . ../source')
@@ -545,6 +633,7 @@ def check(base, cli):
     for table in (False, True):
         competing_head(base/('head'+str(table)), cli, trace, table)
         pack_receipts(base/('pack-receipts'+str(table)), cli, trace, table)
+        promisor_receipts(base/('promisor-receipts'+str(table)), cli, trace, table)
         competing_pack_depth(base/('pack-depth'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted-head'+str(table)), cli, trace, table, head=True)

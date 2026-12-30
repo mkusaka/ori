@@ -3,33 +3,50 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Reason, Result};
 use fori_odb::{Connectivity, ObjectStore, PackIndex};
 use std::{collections::HashSet, fs, io::ErrorKind};
 
+pub(super) enum LocalMode {
+    Borrowed { filtered: bool },
+    Plumbing { omitted: Option<ObjectKind> },
+}
+
 // index-pack's repack_local_links starts at stored edges leaving the incoming
 // pack, not at all advertised alternate tips. The receiver resolves internal
 // edges itself and checks the type of every external edge through this hook.
 pub(super) struct LocalLinks<'a, H: HashKind, C> {
     links: &'a mut C,
-    filtered: bool,
+    mode: LocalMode,
+    tag: bool,
     roots: std::collections::BTreeSet<Id<H>>,
 }
 
 impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for LocalLinks<'_, H, C> {
+    fn received(&mut self, _: Id<H>, kind: ObjectKind, _: Option<&[u8]>) {
+        self.tag = kind == ObjectKind::Tag;
+    }
+
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
         match self.links.check(id, expected) {
             Ok(()) => {
-                self.roots.insert(*id);
+                // index-pack protects tag targets but not direct tree-to-blob links.
+                if matches!(self.mode, LocalMode::Borrowed { .. }) || self.tag || expected != ObjectKind::Blob {
+                    self.roots.insert(*id);
+                }
                 Ok(())
             }
-            Err(e) if !self.filtered && matches!(e.reason(), Reason::Missing(_)) => {
-                Err(Error::corrupt("missing object in unfiltered clone"))
-            }
+            Err(e) if matches!(e.reason(), Reason::Missing(_)) => match self.mode {
+                LocalMode::Borrowed { filtered: false } => Err(Error::corrupt("missing object in unfiltered clone")),
+                LocalMode::Borrowed { filtered: true } => Err(e),
+                LocalMode::Plumbing { omitted } if omitted == Some(expected) => Ok(()),
+                // The ODB normally allows absent blobs for any promisor pack.
+                LocalMode::Plumbing { .. } => Err(Error::corrupt(format!("did not receive expected object {id}"))),
+            },
             Err(e) => Err(e),
         }
     }
 }
 
 impl<'a, H: HashKind, C> LocalLinks<'a, H, C> {
-    pub(super) fn new(links: &'a mut C, filtered: bool) -> Self {
-        Self { links, filtered, roots: Default::default() }
+    pub(super) fn new(links: &'a mut C, mode: LocalMode) -> Self {
+        Self { links, mode, tag: false, roots: Default::default() }
     }
 
     pub(super) fn repack(
@@ -39,6 +56,17 @@ impl<'a, H: HashKind, C> LocalLinks<'a, H, C> {
         verified: &fori_odb::Verified<'_, H>,
     ) -> Result<()> {
         if self.roots.is_empty() {
+            return Ok(());
+        }
+        if matches!(self.mode, LocalMode::Plumbing { .. }) {
+            let protection = crate::index_pack::protect_links(
+                store,
+                verified.ids(),
+                self.roots.into_iter().collect(),
+                &options.receive,
+                options.config.boolean("core.multipackindex", true)?,
+            )?;
+            options.pack_guards.borrow_mut().extend(protection.and_then(|pack| pack.guard));
             return Ok(());
         }
         // A borrowed subtree must be complete, even if an incoming tree

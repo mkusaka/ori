@@ -3843,6 +3843,57 @@ def pack_refetch(r):
     r.setup(*client, 'fsck', '--full', '--strict')
 
 
+def pack_promisor(r, mode):
+    clone_source(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    client = ('-C', '../client')
+    r.setup('init', '-q', '-b', 'main', '../client')
+    git = r.base/'client/.git'
+    packs = git/'objects/pack'
+    tip, blob = r.setup('rev-parse', 'HEAD', 'HEAD:a').splitlines()
+    args = ['--from-promisor']
+    if mode in ('tree', 'tree-checked'):
+        args.append('--filter=tree:0')
+    elif mode not in ('plain', 'connected'):
+        args.append('--filter=blob:none')
+    if mode in ('checked', 'connected', 'tree-checked'):
+        args.append('--check-self-contained-and-connected')
+    if mode == 'zero':
+        r.setup(*client, 'config', 'fetch.unpackLimit', '0')
+        args.extend(['--lock-pack', '-k'])
+    if mode == 'strict':
+        r.setup(*client, 'config', 'fetch.fsckObjects', 'true')
+    config = (git/'config').read_bytes()
+    yield step(*client, 'fetch-pack', '--no-progress', *args, '../repo', 'HEAD')
+    assert (git/'config').read_bytes() == config
+    assert not (git/'FETCH_HEAD').exists() and not r.setup(*client, 'for-each-ref')
+    if mode in ('checked', 'tree-checked'):
+        assert not list(packs.glob('pack-*'))
+    else:
+        path, = packs.glob('*.promisor')
+        assert path.read_bytes() == b''
+        assert path.with_suffix('.pack').is_file() and path.with_suffix('.idx').is_file()
+        assert not list(packs.glob('*.keep'))
+        assert r.setup(*client, 'cat-file', '-t', tip.decode()) == b'commit\n'
+        tree = r.setup('rev-parse', 'HEAD^{tree}').strip().decode()
+        assert (r.call(r.git, [*client, 'cat-file', '-e', tree])[0] == 0) == (mode != 'tree')
+        assert (r.call(r.git, [*client, 'cat-file', '-e', blob.decode()])[0] == 0) == (mode in ('plain', 'connected'))
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def pack_tree_filter(r):
+    clone_source(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('init', '-q', '-b', 'main', '../client')
+    client = ('-C', '../client')
+    tip, tree = r.setup('rev-parse', 'HEAD', 'HEAD^{tree}').decode().splitlines()
+    yield step(*client, 'fetch-pack', '--no-progress', '--filter=tree:0', '../repo', 'HEAD')
+    assert r.setup(*client, 'cat-file', '-t', tip) == b'commit\n'
+    assert r.call(r.git, [*client, 'cat-file', '-e', tree])[0] != 0
+    assert not list((r.base/'client/.git/objects/pack').glob('pack-*'))
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
 def pack_connectivity(r, mode):
     clone_source(r)
     client = ('-C', '../client')
@@ -9631,6 +9682,15 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.recursive-missing': recursive_missing,
          'fetch.combined-filters': fetch_filters,
          'fetch.pack-options': fetch_pack_options,
+         'fetch-pack.promisor-plain': lambda r: pack_promisor(r, 'plain'),
+         'fetch-pack.promisor-filter': lambda r: pack_promisor(r, 'filter'),
+         'fetch-pack.promisor-connected': lambda r: pack_promisor(r, 'connected'),
+         'fetch-pack.promisor-checked': lambda r: pack_promisor(r, 'checked'),
+         'fetch-pack.promisor-strict': lambda r: pack_promisor(r, 'strict'),
+         'fetch-pack.promisor-zero': lambda r: pack_promisor(r, 'zero'),
+         'fetch-pack.promisor-tree': lambda r: pack_promisor(r, 'tree'),
+         'fetch-pack.promisor-tree-checked': lambda r: pack_promisor(r, 'tree-checked'),
+         'fetch-pack.tree-filter': pack_tree_filter,
          'fetch-pack.check-full': lambda r: pack_connectivity(r, 'full'),
          'fetch-pack.check-shallow': lambda r: pack_connectivity(r, 'depth'),
          'fetch-pack.check-loose': lambda r: pack_connectivity(r, 'loose'),
