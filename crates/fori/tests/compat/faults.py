@@ -722,7 +722,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     trace = dict(trace, OV_LINKED_PUBLICATIONS=str(filter_dir/'first'))
                 if message_receipt:
                     trace = dict(trace, OV_IO_MESSAGE=str(message_receipt))
-                p, events = io_errors.run(trace, base, r.root, args, env, data, io_site, writer, full=full)
+                inputs = nullcontext()
+                if filter_dir:
+                    action = {None: 'rewrite', 'rewrite': 'unchanged', 'compact': 'append', 'guard': 'rewrite'}[filter_phase]
+                    inputs = retry_tables.filter_inputs(r.root, filter_source, action)
+                with inputs:
+                    p, events = io_errors.run(trace, base, r.root, args, env, data, io_site, writer, full=full)
                 if message_cut:
                     late_retry.message_failure(r.root, prior, events, io_site, p)
                 elif commit and not io_site and not p.returncode:
@@ -1079,7 +1084,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         retry, retry_events = io_errors.run(retry_trace, message_dir, r.root, args, env, data, None, writer)
                         late_retry.message_retry(retry_events)
                     else:
-                        retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
+                        inputs = nullcontext()
+                        if filter_phase:
+                            action = 'rewrite' if filter_phase == 'rewrite' else 'unchanged'
+                            inputs = retry_tables.filter_inputs(r.root, filter_source, action)
+                        with inputs:
+                            retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
                     if volume is not None and transition and not retry.returncode:
                         writers.volume_recovered(r, writer, tip, volume_input, retry)

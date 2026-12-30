@@ -42,6 +42,67 @@ class FilterTables(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'shifted filter fault'):
                     tables.filter_prefix(site, phase, prefix+[event])
 
+    def test_retired_manifest_and_members_must_not_be_damaged(self):
+        def trial(root, action, retire, damage=None, slot=None):
+            folder = root/'.git/reftable'
+            folder.mkdir(parents=True)
+            manifest = folder/'tables.list'
+            ends = (4, 5, 6, 7) if action == 'maintenance' else (4, 5)
+            paths = [manifest]
+            for n in ends:
+                low = 1 if n == 4 else n
+                member = folder/f'0x{low:012x}-0x{n:012x}-12345678.ref'
+                member.write_bytes(f'member {n}'.encode())
+                paths.append(member)
+            manifest.write_text(''.join(path.name+'\n' for path in paths[1:]))
+            source = io_errors.physical_tree(root)
+            with tables.filter_inputs(root, source, action):
+                if damage == 'alias':
+                    os.link(paths[slot], root/'extra')
+                if damage == 'write':
+                    paths[slot].write_bytes(b'damaged')
+                if damage == 'mode':
+                    paths[slot].chmod(paths[slot].stat().st_mode ^ 0o100)
+                if damage == 'replace':
+                    other = root/'other'
+                    other.write_bytes(paths[slot].read_bytes())
+                    other.replace(paths[slot])
+                for path in paths[:retire]:
+                    if damage != 'keep' or path != paths[slot]:
+                        path.unlink()
+
+        for action, retire in [('unchanged', 0), ('append', 1), ('rewrite', 3), ('maintenance', 4)]:
+            with TemporaryDirectory() as td:
+                trial(Path(td), action, retire)
+            for slot in range(5 if action == 'maintenance' else 3):
+                for damage in ('alias', 'write', 'mode', 'keep' if slot < retire else 'replace'):
+                    with self.subTest(action=action, slot=slot, damage=damage), TemporaryDirectory() as td:
+                        with self.assertRaisesRegex(RuntimeError, 'wrong filter input retirement'):
+                            trial(Path(td), action, retire, damage, slot)
+
+    def test_refuse_changed_or_unbounded_inputs_before_starting_filter(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            folder = root/'.git/reftable'
+            folder.mkdir(parents=True)
+            manifest = folder/'tables.list'
+            names = [f'0x{n:012x}-0x{n:012x}-12345678.ref' for n in range(5)]
+            for rows in (names, names[:1], names[:1]*2, [names[0], '../other']):
+                manifest.write_text(''.join(row+'\n' for row in rows))
+                with self.assertRaisesRegex(RuntimeError, 'unexpected filter input manifest'):
+                    with tables.filter_inputs(root, io_errors.physical_tree(root), 'unchanged'):
+                        self.fail('started with wrong inputs')
+            manifest.write_text(''.join(row+'\n' for row in names[:2]))
+            for name in names[:2]:
+                (folder/name).write_bytes(b'table')
+            original = io_errors.physical_tree(root)
+            other = root/'peer'
+            other.write_bytes(b'table')
+            other.replace(folder/names[1])
+            with self.assertRaisesRegex(RuntimeError, 'changed filter input before command'):
+                with tables.filter_inputs(root, original, 'rewrite'):
+                    self.fail('used a replacement member')
+
     def test_maintenance_may_only_replace_the_compacted_prefix(self):
         stack = Path('.git/reftable')
         manifest = stack/'tables.list'
@@ -261,7 +322,24 @@ class FilterTables(unittest.TestCase):
             self.assertEqual(rewrite['ref', b'refs/heads/topic'][0], 0)
             self.assertEqual(merged['ref', b'refs/heads/topic'][0], 5)
             output = result.stdout
-            for bad in (output.replace(b'topic', b'main'), output.replace(r.a.encode(), r.b.encode()),
+            rows, _, summary = output.partition(b'\n')
+            prefixes = [row.split(b' (', 1)[0] for row in rows.split(b'\r')[1:]]
+
+            def progress(samples):
+                lines = [prefix+b' '+sample for prefix, sample in zip(prefixes, samples, strict=True)]
+                return CompletedProcess([], 0, b'\r'+b'\r'.join(lines)+b'\n'+summary, b'')
+
+            first = b'(1/3) (1 seconds passed, remaining 2 predicted)    '
+            second = b'(2/3) (2 seconds passed, remaining 1 predicted)    '
+            last = b'(3/3) (3 seconds passed, remaining 0 predicted)    '
+            for samples in ((first, first, last), (first, second, second)):
+                tables.filter_success(progress(samples), initial)
+            for samples in ((first, second, first), (first, first.replace(b'1 seconds', b'2 seconds'), last)):
+                with self.assertRaisesRegex(RuntimeError, 'unexpected successful filter progress'):
+                    tables.filter_success(progress(samples), initial)
+            for bad in (output.replace(b'seconds passed', b'error: failed'), output.replace(b'/3)', b'/4)'),
+                        output.replace(b'    \r', b'\r'), output.replace(b'predicted', b'predicted!'),
+                        output.replace(b'(1/3)', b'(2/3)'), output.replace(b'topic', b'main'), output.replace(r.a.encode(), r.b.encode()),
                         output+output, output.split(b'\n', 1)[1], b''):
                 with self.assertRaisesRegex(RuntimeError, 'unexpected successful'):
                     tables.filter_success(CompletedProcess([], 0, bad, b''), initial)
@@ -326,6 +404,45 @@ class FilterTables(unittest.TestCase):
                 peer.replace(path)
                 with self.assertRaisesRegex(RuntimeError, 'replaced files'):
                     verify(1, b'', message)
+
+    def test_maintenance_must_be_quiet_even_when_the_stack_matches(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            for code, out, err in ((0, b'extra', b''), (0, b'', b'warning: failed'), (1, b'', b'')):
+                def run(cmd, **kwargs):
+                    self.assertEqual(cmd, 'pack-refs --auto')
+                    return CompletedProcess([], code, out, err)
+                with self.assertRaisesRegex(RuntimeError, 'maintenance failed'):
+                    tables.compact_copy(SimpleNamespace(run=run), root, overlap.GIT)
+
+    @unittest.skipUnless(overlap.GIT.is_file(), 'requires the comparison Git')
+    def test_copy_inspection_cannot_substitute_an_input_before_maintenance(self):
+        with TemporaryDirectory() as td:
+            r = overlap.Repo(Path(td).resolve(), overlap.GIT, {}, True, algorithm='sha1')
+            original = io_errors.physical_tree(r.root)
+            read = writers.retry_state
+            before = read(r, 'sha1')
+            layers = tables.members(before)
+
+            def substitute(repo, algorithm, base):
+                result = read(repo, algorithm, base)
+                path = base/'repo/.git/reftable/tables.list'
+                other = base/'peer'
+                other.write_bytes(path.read_bytes())
+                other.chmod(path.stat().st_mode)
+                other.replace(path)
+                return result
+
+            args = r, 'sha1', before, layers, layers, overlap.GIT
+            with patch.object(tables.shutil, 'copytree') as copy:
+                with self.assertRaisesRegex(RuntimeError, 'filter recovery input before copy'):
+                    tables.maintenance_copy(*args, source={}, label='filter')
+                copy.assert_not_called()
+            with patch.object(writers, 'retry_state', substitute), patch.object(tables, 'compact_copy') as compact:
+                with self.assertRaisesRegex(RuntimeError, 'changed filter copy before maintenance'):
+                    tables.maintenance_copy(*args, source=original, label='filter')
+                compact.assert_not_called()
+            self.assertEqual(io_errors.physical_tree(r.root), original)
 
     @unittest.skipUnless(overlap.GIT.is_file(), 'requires the comparison Git')
     def test_no_work_maintenance_cannot_replace_a_member_with_identical_bytes(self):

@@ -1,4 +1,5 @@
 """Physical retry expectations for interrupted reftable writers."""
+from contextlib import ExitStack, contextmanager
 import os
 import re
 import shutil
@@ -373,6 +374,39 @@ def table_changes(original, actual):
     return {manifest} | {manifest.parent/os.fsdecode(name) for name in names}
 
 
+@contextmanager
+def filter_inputs(root, original, action):
+    # Final publication receipts cannot show damage to files that disappeared.
+    # This fixture has two input members, or four before deferred compaction.
+    from state import TABLE
+    manifest = Path('.git/reftable/tables.list')
+    names = original[manifest][-1].splitlines()
+    if (len(names) not in (2, 4) or len(set(names)) != len(names)
+            or not all(TABLE.fullmatch(name) for name in names)):
+        raise RuntimeError('unexpected filter input manifest')
+    paths = [manifest, *(manifest.with_name(os.fsdecode(name)) for name in names)]
+    retired = {'unchanged': 0, 'append': 1, 'rewrite': 3, 'maintenance': 4}[action]
+    if retired and len(names) != (4 if action == 'maintenance' else 2):
+        raise RuntimeError(('wrong filter input for action', action))
+    with ExitStack() as stack:
+        held = []
+        for path in paths:
+            file = stack.enter_context((root/path).open('rb'))
+            info = os.fstat(file.fileno())
+            if (info.st_nlink != 1 or not os.path.samestat(info, (root/path).lstat())
+                    or (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, file.read()) != original[path]):
+                raise RuntimeError(('changed filter input before command', path))
+            held.append(file)
+        yield
+        for i, (path, file) in enumerate(zip(paths, held, strict=True)):
+            file.seek(0)
+            info = os.fstat(file.fileno())
+            keep = i >= retired
+            if (info.st_nlink != int(keep) or info.st_mode != original[path][2] or file.read() != original[path][-1]
+                    or (keep and not os.path.samestat(info, (root/path).lstat()))):
+                raise RuntimeError(('wrong filter input retirement', action, path))
+
+
 def filter_preserved(original, actual, phase):
     # Compaction consumes the old inputs, never the separate generation 7.
     manifest = Path('.git/reftable/tables.list')
@@ -443,10 +477,19 @@ def filter_success(retry, initial):
     base, _ = parts(initial)
     ids = (*base['log', b'HEAD', 3][:2], initial['references'][b'refs/heads/topic'][1].decode())
     # Timing samples can repeat when a rewrite crosses a clock tick.
-    progress = b''.join(rb'\rRewrite '+oid.encode()+rb' [^\r\n]+' for oid in ids)
-    if (retry.returncode or retry.stderr or not re.fullmatch(
-            progress+rb"\nRef 'refs/heads/topic' was rewritten\n", retry.stdout)):
+    progress, _, summary = retry.stdout.partition(b'\n')
+    rows = progress.split(b'\r')
+    if (retry.returncode or retry.stderr or summary != b"Ref 'refs/heads/topic' was rewritten\n"
+            or len(rows) != len(ids)+1 or rows[0]):
         raise RuntimeError(('unexpected successful filter retry', retry.returncode, retry.stdout[:360], retry.stderr[:200]))
+    previous = None
+    for n, (row, oid) in enumerate(zip(rows[1:], ids, strict=True), 1):
+        prefix = b'Rewrite '+oid.encode()+b' '
+        sample = row[len(prefix):]
+        pattern = rb'\('+str(n).encode()+rb'/3\) \([0-9]+ seconds passed, remaining [0-9]+ predicted\)    '
+        if not row.startswith(prefix) or (sample != previous and not re.fullmatch(pattern, sample)):
+            raise RuntimeError(('unexpected successful filter progress', n, row[:160]))
+        previous = sample
 
 
 def check_filter(r, initial, clean, algorithm, result, site, phase, events, original, *, receipts, trace):
@@ -659,8 +702,8 @@ def compact_copy(r, root, exe):
     index = root/'.git/index'
     raw = index.read_bytes() if index.is_file() else None
     result = r.run('pack-refs --auto', exe=exe, cwd=root)
-    if result.returncode:
-        raise RuntimeError(('maintenance failed', result.returncode, result.stderr[:200]))
+    if result.returncode or result.stdout or result.stderr:
+        raise RuntimeError(('maintenance failed', result.returncode, result.stdout[:200], result.stderr[:200]))
     if (index.read_bytes() if index.is_file() else None) != raw:
         raise RuntimeError('maintenance changed the raw index')
 
@@ -693,20 +736,30 @@ def filter_maintenance(r, root, exe, trace, pending):
 def maintenance_copy(r, algorithm, before, expected, compacted, exe, *, source=None, label='driver', filter_trace=None):
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
+        if source is not None:
+            import io_errors
+            if io_errors.physical_tree(r.root) != source:
+                raise RuntimeError(f'changed or reused {label} recovery input before copy')
         copy = shutil.copytree(r.root, base/'repo', symlinks=True)
         peer = SimpleNamespace(base=base, dot=copy/'.git')
+        if source is not None:
+            copied = io_errors.physical_tree(copy)
+            io_errors.check_recovery_copy(source, copied, label)
         writers.check_listed_tables(peer)
         initial = writers.retry_state(r, algorithm, base)
         if members(initial) != expected or initial['references'] != before['references']:
             raise RuntimeError('changed publication stack in maintenance copy')
         if source is not None:
-            import io_errors
-            copied = io_errors.physical_tree(copy)
-            io_errors.check_recovery_copy(source, copied, label)
+            if io_errors.physical_tree(copy) != copied:
+                raise RuntimeError(f'changed {label} copy before maintenance')
             if io_errors.physical_tree(r.root) != source:
                 raise RuntimeError(f'changed {label} source before maintenance')
         if filter_trace is not None:
-            published = filter_maintenance(r, copy, exe, filter_trace, expected != compacted)
+            if source is None:
+                raise RuntimeError('missing filter maintenance source')
+            pending = expected != compacted
+            with filter_inputs(copy, copied, 'maintenance' if pending else 'unchanged'):
+                published = filter_maintenance(r, copy, exe, filter_trace, pending)
         else:
             compact_copy(r, copy, exe)
         writers.check_locks(peer)
