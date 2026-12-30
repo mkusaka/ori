@@ -201,8 +201,7 @@ pub(super) fn prepare<H: HashKind>(
         backfill = plan.backfill(&list, if specs.is_empty() { &configured } else { &specs }, &store)?;
         let extra = updates::prepare(ctx, &*refs, &backfill, &observed, false, opts.update_head)?;
         if !extra.is_empty() {
-            let peer =
-                transfer::open_remote(&ctx.repo.config, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), remote)?;
+            let peer = super::open_fetch(ctx, remote, &opts.server)?;
             let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
             haves.backfill(&store, &rows, empty)?;
             packs.extend(receive::fetch_with_haves(
@@ -235,7 +234,7 @@ pub(super) fn prepare<H: HashKind>(
         args.push(OsString::from_vec(remote.name.to_vec()));
         args.extend(required.iter().map(|id| OsString::from(id.to_string())));
         fori_core::trace::builtin("fetch", &args);
-        let peer = transfer::open_remote(&ctx.repo.config, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), &remote)?;
+        let peer = super::open_fetch(ctx, &remote, &[])?;
         let (extra, session) = Listing::<H>::read(peer)?;
         if matches!(&session, transfer::source::Download::Wire(s) if !s.allows_unadvertised())
             && crate::fetch::refused_ids(&extra, &store, required.iter().copied(), false)?
