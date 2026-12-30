@@ -8333,6 +8333,138 @@ def push_config_mirror(r):
     yield step('send-pack', '--mirror', '../peer')
 
 
+def mirror_force(r, command, case):
+    seed(r)
+    base = r.setup('rev-parse', 'main').strip()
+    r.setup('commit', '--allow-empty', '-qm', 'advance')
+    tip = r.setup('rev-parse', 'main').strip()
+    r.setup('tag', 'release')
+    r.setup('branch', 'gone')
+    peer = '../peer/.git'
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('init', '-q', '--bare', '-b', 'main', '--object-format='+r.algo, '--ref-format='+refs, peer)
+    r.setup('-C', peer, 'config', 'receive.autogc', 'false')
+    r.setup('push', '-q', peer, 'main', 'gone', 'refs/tags/release')
+    r.setup('branch', '-D', 'gone')
+    r.setup('tag', '-f', 'release', 'main^')
+    r.setup('reset', '-q', '--hard', 'main^')
+    r.setup('branch', 'added')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >rows\n').chmod(0o755)
+    r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >sent\n').chmod(0o755)
+    plumbing = command == 'send-pack'
+    args = [] if plumbing else ['--porcelain']
+    dest = peer
+    specs = []
+    if case == 'config':
+        r.setup('remote', 'add', '--mirror=push', 'backup', peer)
+        dest = 'backup'
+        args.append('--no-force')
+    elif case in ('cancel', 'cancel-both', 'plus', 'restore'):
+        args.append('-f')
+        if case == 'cancel-both':
+            args.append('--mirror')
+        args.append('--no-mirror')
+        if case == 'restore':
+            args.append('--force')
+        specs = ['+main' if case == 'plus' else 'main']
+    else:
+        args.append('--mirror')
+        if not plumbing and case != 'default':
+            args.append('--no-force')
+        if case == 'lease':
+            args.append('--force-with-lease=main:'+tip.decode())
+        elif case == 'stale':
+            args.append('--force-with-lease=gone:')
+        elif case not in ('default', 'plain'):
+            args.append('--'+case)
+    yield step(command, *args, dest, *specs)
+    forced = case in ('force', 'config', 'restore', 'plus') or (case == 'default' and not plumbing)
+    if specs:
+        forced = forced or plumbing
+    rewound = forced or case == 'lease'
+    partial = not specs and case not in ('atomic', 'dry-run')
+    expected = {'refs/heads/main': base if rewound else tip,
+                'refs/tags/release': base if forced and not specs else tip,
+                'refs/heads/gone': None if partial and case != 'stale' else tip,
+                'refs/heads/added': base if partial else None}
+    actual = r.setup('-C', peer, 'for-each-ref', '--format=%(refname) %(objectname)')
+    assert actual.splitlines() == [name.encode()+b' '+oid for name, oid in sorted(expected.items()) if oid]
+    sent = r.root/peer/'sent'
+    updates = {name.encode() for name, oid in expected.items() if oid != (None if name == 'refs/heads/added' else tip)}
+    if updates:
+        assert {line.split()[2] for line in sent.read_bytes().splitlines()} == updates
+    else:
+        assert not sent.exists()
+    rows = r.root/'rows'
+    if plumbing:
+        assert not rows.exists()
+    else:
+        zero = b'0'*len(base)
+        feed = []
+        if not specs and case == 'prune':
+            feed.append([b'(delete)', zero, b'refs/heads/gone', tip])
+        if rewound:
+            feed.append([b'refs/heads/main', base, b'refs/heads/main', tip])
+        if not specs:
+            feed.append([b'refs/tags/release', base, b'refs/tags/release', tip])
+            feed.append([b'refs/heads/added', base, b'refs/heads/added', zero])
+        assert [line.split() for line in rows.read_bytes().splitlines()] == feed
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
+def mirror_deletion(r, veto):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
+    r.setup('push', '-q', '../peer', 'main', 'main:refs/heads/gone')
+    old = r.setup('rev-parse', 'main').strip()
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >rows\nexit '+(b'3' if veto else b'0')+b'\n').chmod(0o755)
+    yield step('push', '--porcelain', '--mirror', '../peer')
+    assert (r.root/'rows').read_bytes() == b''
+    remaining = r.setup('-C', '../peer', 'for-each-ref', '--format=%(objectname)', 'refs/heads/gone')
+    assert remaining.strip() == (old if veto else b'')
+    assert r.setup('-C', '../peer', 'rev-parse', 'main').strip() == old
+
+
+def mirror_urls(r):
+    seed(r)
+    base = r.setup('rev-parse', 'main')
+    r.setup('commit', '--allow-empty', '-qm', 'advance')
+    tip = r.setup('rev-parse', 'main')
+    peers = ('../first', '../last')
+    r.setup('config', 'remote.pair.url', peers[0])
+    for peer in peers:
+        r.setup('init', '-q', '--bare', '--object-format='+r.algo, peer)
+        r.setup('push', '-q', peer, 'main')
+        r.setup('config', '--add', 'remote.pair.pushurl', peer)
+    r.setup('reset', '-q', '--hard', 'main^')
+    r.setup('branch', 'added')
+    yield step('push', '--porcelain', '--mirror', '--no-force', 'pair')
+    for peer in peers:
+        assert r.setup('-C', peer, 'rev-parse', 'main') == tip
+        assert r.setup('-C', peer, 'rev-parse', 'added') == base
+
+
+def mirror_invalid_options(r, command):
+    upstream_peer(r)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch unexpected\n').chmod(0o755)
+    for flag in ('--unknown=value', '--mirror=yes', '--no-mirror=no', '-fnz'):
+        yield step(command, '--mirror', flag, '../peer')
+    assert not (r.root/'unexpected').exists()
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+
+
+def mirror_conflicts(r):
+    seed(r)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch unexpected\n').chmod(0o755)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
+    for options in [('--tags',), ('--all',), ('--branches',), ('--delete',), ('--all', '--tags'),
+                    ('--delete', '--branches'), ('--delete', '--tags', '--all')]:
+        yield step('push', '--mirror', *options, '../peer')
+    yield step('push', '--mirror', '../peer', 'main')
+    assert not (r.root/'unexpected').exists()
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+
+
 def push_mirror(r):
     seed(r)
     r.setup('clone', '-q', '--bare', '.', '../peer/.git')
@@ -11341,6 +11473,33 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'remote.query-policy': remote_query_policy,
          'push.target-hint': push_target_hint,
          'push.config-mirror': push_config_mirror,
+         'push.mirror-conflicts': mirror_conflicts,
+         'push.mirror-invalid': lambda r: mirror_invalid_options(r, 'push'),
+         'send-pack.mirror-invalid': lambda r: mirror_invalid_options(r, 'send-pack'),
+         'push.mirror-deletion': lambda r: mirror_deletion(r, False),
+         'push.mirror-veto': lambda r: mirror_deletion(r, True),
+         'push.mirror-urls': mirror_urls,
+         'push.mirror-default': lambda r: mirror_force(r, 'push', 'default'),
+         'push.mirror-config-force': lambda r: mirror_force(r, 'push', 'config'),
+         'push.mirror-no-force': lambda r: mirror_force(r, 'push', 'plain'),
+         'push.mirror-force-again': lambda r: mirror_force(r, 'push', 'force'),
+         'push.mirror-cancel': lambda r: mirror_force(r, 'push', 'cancel'),
+         'push.mirror-cancel-both': lambda r: mirror_force(r, 'push', 'cancel-both'),
+         'push.mirror-plus': lambda r: mirror_force(r, 'push', 'plus'),
+         'push.mirror-restore': lambda r: mirror_force(r, 'push', 'restore'),
+         'push.mirror-lease': lambda r: mirror_force(r, 'push', 'lease'),
+         'push.mirror-stale': lambda r: mirror_force(r, 'push', 'stale'),
+         'push.mirror-atomic': lambda r: mirror_force(r, 'push', 'atomic'),
+         'push.mirror-dry': lambda r: mirror_force(r, 'push', 'dry-run'),
+         'push.mirror-prune': lambda r: mirror_force(r, 'push', 'prune'),
+         'send-pack.mirror-default': lambda r: mirror_force(r, 'send-pack', 'default'),
+         'send-pack.mirror-force': lambda r: mirror_force(r, 'send-pack', 'force'),
+         'send-pack.mirror-cancel': lambda r: mirror_force(r, 'send-pack', 'cancel'),
+         'send-pack.mirror-lease': lambda r: mirror_force(r, 'send-pack', 'lease'),
+         'send-pack.mirror-stale': lambda r: mirror_force(r, 'send-pack', 'stale'),
+         'send-pack.mirror-atomic': lambda r: mirror_force(r, 'send-pack', 'atomic'),
+         'send-pack.mirror-dry': lambda r: mirror_force(r, 'send-pack', 'dry-run'),
+         'send-pack.mirror-status': lambda r: mirror_force(r, 'send-pack', 'helper-status'),
          'push.receiver': push_receiver,
          'push.receiver-first': push_receiver_first,
          'push.receiver-empty-tail': push_receiver_empty_tail,

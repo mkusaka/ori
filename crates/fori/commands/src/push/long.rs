@@ -5,12 +5,13 @@ use std::os::unix::ffi::OsStrExt;
 type Flag<'a> = (&'a [u8], Option<&'a [u8]>);
 
 pub(super) fn resolve(arg: &[u8], plumbing: bool) -> Result<Option<Flag<'_>>> {
-    if !arg.starts_with(b"--") || matches!(arg, b"--no-ipv4" | b"--no-ipv6") {
+    if !arg.starts_with(b"--") {
         return Ok(Some((arg, None)));
     }
+    let usage = || crate::help::usage_error(if plumbing { b"send-pack" } else { b"push" }).map(|_| None);
     // Git handles help before prefix matching; never turn it into helper-status.
     if arg == b"--help" {
-        return Ok(None);
+        return usage();
     }
     let mut fields = arg.splitn(2, |b| *b == b'=');
     let key = fields.next().unwrap_or_default();
@@ -36,7 +37,10 @@ pub(super) fn resolve(arg: &[u8], plumbing: bool) -> Result<Option<Flag<'_>>> {
             }
         }
     }
-    let Some((name, takes_value)) = found else { return Ok(None) };
+    let Some((name, takes_value)) = found else {
+        eprintln!("error: unknown option `{}'", String::from_utf8_lossy(&arg[2..]));
+        return usage();
+    };
     if key != name
         && let Some(v) = std::env::var_os("GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS")
         && fori_repo::config_boolean(Some(v.as_bytes()))?
@@ -46,7 +50,11 @@ pub(super) fn resolve(arg: &[u8], plumbing: bool) -> Result<Option<Flag<'_>>> {
             String::from_utf8_lossy(&key[2..])
         )));
     }
-    if ambiguous || value.is_some() && !takes_value {
+    if ambiguous {
+        return usage();
+    }
+    if value.is_some() && !takes_value {
+        eprintln!("error: option `{}' takes no value", String::from_utf8_lossy(&name[2..]));
         return Ok(None);
     }
     Ok(Some((if name == b"--no-no-verify" { b"--verify" } else { name }, value)))

@@ -111,7 +111,7 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
             Argument::Flag(arg) => arg,
         };
         let Some((arg, attached)) = long::resolve(arg, plumbing)? else {
-            return crate::help::usage_error(if plumbing { b"send-pack" } else { b"push" });
+            return Ok(ExitStatus::Code(129));
         };
         let mut value = || attached.or_else(|| args.value());
         match arg {
@@ -124,7 +124,13 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
             b"--branches" | b"--no-branches" if !plumbing => opts.all = arg == b"--branches",
             b"u" | b"--set-upstream" if !plumbing => opts.set_upstream = true,
             b"--no-set-upstream" if !plumbing => opts.set_upstream = false,
-            b"--mirror" | b"--no-mirror" => opts.mirror = arg == b"--mirror",
+            b"--mirror" | b"--no-mirror" => {
+                opts.mirror = arg == b"--mirror";
+                // Porcelain toggles both bits in option order; send-pack toggles only selection.
+                if !plumbing {
+                    opts.force = opts.mirror;
+                }
+            }
             b"--no-receive-pack" | b"--no-exec" if !plumbing => opts.receive = None,
             b"--receive-pack" | b"--exec" => {
                 let Some(value) = value() else { return Ok(ExitStatus::Usage) };
@@ -140,10 +146,6 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
                 })?;
             }
             b"--no-signed" => opts.signed = Signing::Off,
-            b"--no-ipv4" | b"--no-ipv6" if !plumbing => {
-                eprintln!("error: unknown option `{}'", String::from_utf8_lossy(&arg[2..]));
-                return Ok(ExitStatus::Code(129));
-            }
             b"--thin" => opts.thin = true,
             b"--no-thin" => opts.thin = false,
             b"--force" | b"f" => opts.force = true,
@@ -181,6 +183,10 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
             b"--push-option" | b"o" if !plumbing || arg == b"--push-option" => {
                 let Some(value) = value() else { return Ok(ExitStatus::Usage) };
                 push_options.push(value);
+            }
+            [flag] if flag.is_ascii_graphic() && !matches!(flag, b'h' | b'4' | b'6') => {
+                eprintln!("error: unknown switch `{}'", char::from(*flag));
+                return crate::help::usage_error(if plumbing { b"send-pack" } else { b"push" });
             }
             _ if plumbing => {
                 if !plumbing::option(&mut opts, arg, value) {
@@ -243,14 +249,20 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
         if requested == Some(b"") {
             return Err(Error::invalid("bad repository ''"));
         }
-        if opts.delete && opts.tags {
-            return Err(Error::invalid("options '--delete' and '--tags' cannot be used together"));
-        }
-        if opts.all && opts.tags {
-            return Err(Error::invalid("options '--tags' and '--all/--branches' cannot be used together"));
-        }
-        if opts.all && opts.delete {
-            return Err(Error::invalid("options '--delete' and '--all/--branches' cannot be used together"));
+        let selections = [
+            (opts.delete, "'--delete'"),
+            (opts.tags, "'--tags'"),
+            (opts.all, "'--all/--branches'"),
+            (opts.mirror, "'--mirror'"),
+        ];
+        let active: Vec<_> = selections.into_iter().filter_map(|(set, name)| set.then_some(name)).collect();
+        if let [first, rest @ .., last] = active.as_slice() {
+            let names = if rest.is_empty() {
+                format!("{first} and {last}")
+            } else {
+                format!("{first}, {}, and {last}", rest.join(", "))
+            };
+            return Err(Error::invalid(format!("options {names} cannot be used together")));
         }
         if opts.delete && specs.is_empty() {
             return Err(Error::invalid("--delete doesn't make sense without any refs"));
@@ -259,8 +271,11 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
             return Err(Error::invalid("--all can't be combined with refspecs"));
         }
     }
-    if opts.mirror && (opts.all || opts.delete || opts.tags || !specs.is_empty() || opts.recursion != Recursion::No) {
-        return Err(Error::unsupported("mirror push with other selections or recursion"));
+    if opts.mirror && !specs.is_empty() {
+        return Err(Error::invalid("--mirror can't be combined with refspecs"));
+    }
+    if opts.mirror && opts.recursion != Recursion::No {
+        return Err(Error::unsupported("recursive mirror push"));
     }
     let mut receipts = Receipts::default();
     let mut checks = Vec::new();
@@ -379,7 +394,9 @@ fn push_targets<'a, H: HashKind>(
         return Err(Error::unsupported("cyclic or excessively nested push group"));
     }
     groups.push(group);
-    let status = push_many(opts, targets.iter().copied(), out, checks, true, |name, opts, out, nested| {
+    let status = push_many(opts, targets.iter().copied(), out, checks, true, |name, mut opts, out, nested| {
+        // Git forwards --mirror as a fresh option to each group member.
+        opts.force |= opts.mirror;
         push_targets::<H>(ctx, opts, Some(name), specs.clone(), out, groups, &mut nested.targets)
     });
     groups.pop();
@@ -726,6 +743,7 @@ fn push_url<H: HashKind>(
             return Err(Error::unsupported("mirror push with other selections or recursion"));
         }
         opts.mirror = true;
+        opts.force = true;
     }
     let follow_tags = !opts.mirror && opts.follow_tags;
     let receive = opts.receive;
@@ -1180,6 +1198,10 @@ fn push_url<H: HashKind>(
             r.decision.send()
                 || matches!(r.decision, Decision::Reject(b"fetch first" | b"already exists" | b"needs force"))
         }) {
+            // An unmatched mirror destination has no peer ref unless --prune supplied one.
+            if row.source.is_empty() && opts.mirror && !opts.prune {
+                continue;
+            }
             let src = if row.source.is_empty() { b"(delete)" } else { row.source };
             for part in [
                 src,
@@ -1666,11 +1688,16 @@ fn report<H: HashKind>(
             if opts.porcelain {
                 data.push(flag);
                 data.push(b'\t');
-                data.extend_from_slice(if row.source.is_empty() && matches!(row.decision, Decision::Reject(_)) {
-                    b"(delete)"
-                } else {
-                    row.source
-                });
+                data.extend_from_slice(
+                    if row.source.is_empty()
+                        && (!opts.mirror || opts.prune)
+                        && matches!(row.decision, Decision::Reject(_))
+                    {
+                        b"(delete)"
+                    } else {
+                        row.source
+                    },
+                );
                 data.push(b':');
                 data.extend_from_slice(row.change.name);
                 data.push(b'\t');

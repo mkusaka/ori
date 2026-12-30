@@ -252,7 +252,7 @@ impl<H: HashKind> Plan<H> {
                 }
                 continue;
             }
-            self.add(b"", dest, Id::null(), mirror)?;
+            self.add(b"", dest, Id::null(), false)?;
             self.absent.insert(dest.to_vec(), source);
         }
         Ok(())
@@ -425,7 +425,7 @@ impl<H: HashKind> Plan<H> {
                     self.tags.push(tag);
                 }
                 if mirror {
-                    self.add(row.name, row.name, row.id, true)?;
+                    self.add(row.name, row.name, row.id, false)?;
                 } else if let Some((mode, matching)) = patterns.mapping(row.name, false, &mut mapped)? {
                     let candidate = self.candidate(row.name, &mapped, row.id, mode == Mode::Force)?;
                     self.pending.push((candidate, matching));
