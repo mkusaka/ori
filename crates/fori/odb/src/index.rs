@@ -61,8 +61,43 @@ impl From<std::fs::Metadata> for PackStamp {
         }
     }
 }
-fn prefix(name: &[u8]) -> usize {
-    name.first_chunk::<2>().map_or(0, |word| usize::from(u16::from_be_bytes(*word)))
+// Exclusive ends in the sorted name table. Zero means an empty bucket.
+struct BoundaryRows {
+    ends: Vec<u16>,
+    shift: u32,
+}
+
+impl BoundaryRows {
+    fn new(count: usize, requests: usize) -> Option<Self> {
+        if !(4096..=u16::MAX as usize).contains(&count) || requests < count.div_ceil(2) {
+            return None;
+        }
+        // Aim for at most half a row per bucket, capped at 128 KiB.
+        let buckets = (count.next_power_of_two() * 2).min(1 << 16);
+        Some(Self { ends: vec![0; buckets], shift: 16 - buckets.trailing_zeros() })
+    }
+
+    fn bucket(&self, name: &[u8]) -> usize {
+        name.first_chunk::<2>().map_or(0, |word| usize::from(u16::from_be_bytes(*word)) >> self.shift)
+    }
+
+    fn record(&mut self, row: usize, name: &[u8]) {
+        let bucket = self.bucket(name);
+        self.ends[bucket] = (row + 1) as u16;
+    }
+
+    fn find(&self, names: &[u8], stride: usize, key: &[u8]) -> Option<usize> {
+        let end = usize::from(self.ends[self.bucket(key)]);
+        // Nearby collisions are contiguous after visit_names. Bound the work
+        // even when every name has the same prefix; fall back on uncertainty.
+        for row in (end.saturating_sub(4)..end).rev() {
+            let name = names.get(row * stride..)?.get(..key.len())?;
+            if name == key {
+                return Some(row);
+            }
+        }
+        None
+    }
 }
 
 fn invalid() -> Error {
@@ -122,29 +157,27 @@ impl<H: HashKind> Index<H> {
     pub(super) fn boundary_offsets(&self, ids: &[Id<H>], offsets: &mut Vec<u64>) -> Result<Option<(usize, usize)>> {
         // A dense walk can touch most names in the pack. Build a short-lived
         // second fanout only when it requires no I/O and at most 128 KiB.
-        let direct = if self.resident() && (4096..=65535).contains(&self.count) && ids.len() >= self.count.div_ceil(2) {
-            let mut rows = vec![u16::MAX; 1 << 16];
+        let direct = if self.resident()
+            && let Some(mut rows) = BoundaryRows::new(self.count, ids.len())
+        {
             // Do not bypass lower_bound on duplicate, unsorted or misplaced
             // names. A failed ordering proof just leaves the normal search.
             let names = self.bytes.all()?;
-            self.visit_names(names, |row, name| rows[prefix(name)] = row as u16).ok().map(|_| (rows, names))
+            self.visit_names(names, |row, name| rows.record(row, name)).ok().map(|_| (rows, &names[self.first..]))
         } else {
             None
         };
         let mut hits = 0;
         for id in ids {
-            if let Some((rows, names)) = &direct {
-                let row = usize::from(rows[prefix(id.as_bytes())]);
-                if row < self.count
-                    && names.get(self.first + row * self.stride..).and_then(|s| s.get(..H::LEN)) == Some(id.as_bytes())
-                {
-                    offsets.push(self.offset(row)?);
-                    hits += 1;
-                    continue;
-                }
+            if let Some((rows, names)) = &direct
+                && let Some(row) = rows.find(names, self.stride, id.as_bytes())
+            {
+                offsets.push(self.offset(row)?);
+                hits += 1;
+            } else {
+                let Some(offset) = self.find(id)? else { return Ok(None) };
+                offsets.push(offset);
             }
-            let Some(offset) = self.find(id)? else { return Ok(None) };
-            offsets.push(offset);
         }
         Ok(Some((if direct.is_some() { self.count } else { 0 }, hits)))
     }

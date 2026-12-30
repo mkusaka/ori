@@ -158,10 +158,12 @@ model before investigating; do not subtract CPU or service to infer idle time.
 #### Group comparisons
 
 The `Hour subset` lines compare geometric means only when every scheduled
-member of the group is present in both panels. Each bootstrap draw combines
-operation ratios from the same job resample. Runs are drawn independently;
-matching the CPU model does not pair machines across runs. The CPU report
-splits by fixture, so it omits groups that span fixtures. Network includes
+member of the group is present in both panels. The CPU report combines
+matching fixtures within each machine type so Looking includes both Go
+status and the four kernel operations. Operations measured together share
+job resamples; different fixtures and runs are drawn independently. Missing
+fixtures never borrow rows from a different machine. The operation table
+shows both runs' intervals and the interval for the change. Network includes
 both SSH little fetch and SSH clone. A strong clone result can lift the
 mean while fetch still misses the floor; the report names every operation
 below 0.95. Asked by tools includes only the short count on this schedule.
@@ -375,11 +377,14 @@ fewer large prefix reads. Ordinary promotions do not emit this event.
 `boundary_direct_rows` and `boundary_direct_hits` cover the selected index
 of each successful boundary batch. The first edge selects a pack normally.
 If its index is already resident, has 4,096 to 65,535 rows and the remaining
-requests number at least half the rows, a temporary 128 KiB table records
-one candidate row per two-byte prefix. Its construction checks strict name
-order and fanout. Only exact full-name matches bypass the binary search;
-collisions fall back to normal lookup. A skipped or rejected table reports
-zero rows and zero hits. Older traces omit both fields.
+requests number at least half the rows, a temporary 16–128 KiB table records
+the exclusive end of each occupied 13–16 bit name prefix. It uses twice the
+row count rounded up to a power of two, capped at 65,536 slots. Construction
+checks strict name order and fanout. Only exact full-name matches in the
+last four rows ending there bypass binary search; other requests fall back
+to normal lookup. Earlier versions tried one candidate per two-byte prefix.
+A skipped or rejected table reports zero rows and zero hits. Older traces
+omit both fields.
 
 `hour_compare.py` shows rows indexed, hits and ordinary searches in the
 selected index. Repeated edges count again; this does not include probes

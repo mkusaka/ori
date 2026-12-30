@@ -195,8 +195,9 @@ fn dense_boundary_lookups_require_full_names_and_preserve_offsets() -> Test {
         ids.push(ids[0]);
         let mut result = vec![7];
         let counts = index.boundary_offsets(&ids, &mut result)?;
-        assert_eq!(counts, Some((N, N / 2 + 1)));
-        assert_eq!(index.searches.load(Ordering::Relaxed), N / 2);
+        // Both members of every colliding pair must bypass binary search.
+        assert_eq!(counts, Some((N, N + 1)));
+        assert_eq!(index.searches.load(Ordering::Relaxed), 0);
         let mut expected = vec![7];
         for id in &ids {
             expected.push(index.find(id)?.ok_or_else(invalid)?);
@@ -204,7 +205,7 @@ fn dense_boundary_lookups_require_full_names_and_preserve_offsets() -> Test {
         assert_eq!(result, expected);
         assert_eq!(result[1], if v2 { 1 << 34 } else { 12 + N as u64 - 1 });
         assert_eq!(index.boundary_offsets(&ids[..N / 2 - 1], &mut Vec::new())?, Some((0, 0)));
-        assert_eq!(index.boundary_offsets(&ids[..N / 2], &mut Vec::new())?, Some((N, N / 4)));
+        assert_eq!(index.boundary_offsets(&ids[..N / 2], &mut Vec::new())?, Some((N, N / 2)));
         eprintln!("{} v{}: {counts:?} for {} requests", H::FORMAT.name(), if v2 { 2 } else { 1 }, ids.len());
 
         let mut missing = ids[0].as_bytes().to_vec();
@@ -228,6 +229,131 @@ fn dense_boundary_lookups_require_full_names_and_preserve_offsets() -> Test {
         let mut found = Vec::new();
         assert_eq!(duplicate.boundary_offsets(&names[..N - 1], &mut found)?, Some((0, 0)));
         assert_eq!(found.last(), Some(&(12 + N as u64 - 2)));
+        Ok(())
+    }
+    for v2 in [false, true] {
+        check::<Sha1>(v2)?;
+        check::<Sha256>(v2)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn boundary_fanout_sizes_follow_the_index_not_the_request_count() -> Test {
+    for count in [0, 4095, 65536, usize::MAX] {
+        assert!(BoundaryRows::new(count, usize::MAX).is_none());
+    }
+    for (count, bits) in [
+        (4096usize, 13),
+        (4097, 14),
+        (8192, 14),
+        (8193, 15),
+        (16384, 15),
+        (16385, 16),
+        (32768, 16),
+        (32769, 16),
+        (65535, 16),
+    ] {
+        let minimum = count.div_ceil(2);
+        assert!(BoundaryRows::new(count, minimum - 1).is_none());
+        let mut rows = BoundaryRows::new(count, minimum).ok_or("missing fanout")?;
+        assert_eq!(rows.ends.len(), 1 << bits);
+        assert_eq!(rows.shift, 16 - bits);
+        assert_eq!(rows.bucket(&[0, 0]), 0);
+        assert_eq!(rows.bucket(&[255, 255]), rows.ends.len() - 1);
+        assert!(rows.ends.iter().all(|&end| end == 0));
+        rows.record(count - 1, &[255, 255]);
+        assert_eq!(rows.ends.last().copied(), Some(u16::try_from(count)?));
+        assert_eq!(BoundaryRows::new(count, usize::MAX).ok_or("missing fanout")?.ends.len(), rows.ends.len());
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_prefixes_never_substitute_for_a_complete_name() -> Test {
+    // Keep the name bytes constant. Only the table width changes which
+    // of these eight adjacent 16-bit prefixes share a candidate range.
+    for count in [4096, 4097, 8193, 16385] {
+        let mut rows = BoundaryRows::new(count, count).ok_or("missing fanout")?;
+        let mut data = Vec::new();
+        for row in 0..8 {
+            let name = [255, 248 + row, 0, 1];
+            rows.record(usize::from(row), &name);
+            data.extend_from_slice(&name);
+            data.extend_from_slice(&[0x55; 4]);
+        }
+        let width = 1usize << rows.shift;
+        for (i, bytes) in data.as_chunks::<8>().0.iter().enumerate() {
+            let name = &bytes[..4];
+            let expected = (width - i % width <= 4).then_some(i);
+            assert_eq!(rows.find(&data, 8, name), expected);
+            for byte in 0..name.len() {
+                let mut absent = name.to_vec();
+                absent[byte] ^= 0x80;
+                assert_eq!(rows.find(&data, 8, &absent), None);
+            }
+        }
+        assert_eq!(rows.find(&data[..59], 8, &data[56..60]), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn dense_boundary_collisions_have_bounded_probes_and_exact_fallback() -> Test {
+    use std::sync::atomic::Ordering;
+    fn check<H: HashKind>(v2: bool) -> Test {
+        // Different run lengths at the first and last keys and across the
+        // fanout byte. In each run only the low bytes distinguish names.
+        let runs = [(0u16, 1), (8, 2), (16, 3), (24, 4), (32, 5), (255, 7), (256, 8), (65535, 4066)];
+        let mut names = Vec::new();
+        let mut fanout = [0u32; 256];
+        let mut direct = 0;
+        for (prefix, count) in runs {
+            direct += count.min(4);
+            fanout[usize::from(prefix >> 8)] += u32::try_from(count)?;
+            for i in 0..count {
+                let mut name = H::Bytes::default();
+                name.as_mut()[..2].copy_from_slice(&prefix.to_be_bytes());
+                name.as_mut()[H::LEN - 2..].copy_from_slice(&u16::try_from(2 * i)?.to_be_bytes());
+                names.push(Id::<H>::from_bytes(name.as_ref()).ok_or_else(invalid)?);
+            }
+        }
+        assert_eq!(names.len(), 4096);
+        let mut raw = Vec::new();
+        if v2 {
+            raw.extend_from_slice(b"\xfftOc\0\0\0\x02");
+        }
+        let mut total = 0u32;
+        for count in fanout {
+            total += count;
+            raw.extend_from_slice(&total.to_be_bytes());
+        }
+        let offset = |i: usize| (12 + (i * 73) % 4096) as u32;
+        for (i, name) in names.iter().enumerate() {
+            if !v2 {
+                raw.extend_from_slice(&offset(i).to_be_bytes());
+            }
+            raw.extend_from_slice(name.as_bytes());
+        }
+        if v2 {
+            raw.resize(raw.len() + 4 * names.len(), 0);
+            raw.extend((0..names.len()).flat_map(|i| offset(i).to_be_bytes()));
+        }
+        checksum::<H>(&mut raw);
+        let index = Index::<H>::parse(PathBuf::new(), raw)?;
+        let mut offsets = Vec::new();
+        assert_eq!(index.boundary_offsets(&names, &mut offsets)?, Some((4096, direct)));
+        assert_eq!(index.searches.load(Ordering::Relaxed), 4096 - direct);
+        assert!(offsets.iter().enumerate().all(|(i, &pos)| pos == u64::from(offset(i))));
+        for row in [0, 1, 5, 14, 21, 22, 30, 4091, 4092, 4095] {
+            let mut missing = names[row].as_bytes().to_vec();
+            missing[H::LEN - 1] |= 1;
+            let mut ids = names.clone();
+            ids[1] = Id::from_bytes(&missing).ok_or_else(invalid)?;
+            let mut partial = Vec::new();
+            assert_eq!(index.boundary_offsets(&ids, &mut partial)?, None);
+            assert_eq!(partial, [12]);
+        }
         Ok(())
     }
     for v2 in [false, true] {

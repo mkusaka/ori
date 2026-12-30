@@ -799,6 +799,31 @@ class Measurement(unittest.TestCase):
             self.assertNotIn('Git ms', out.getvalue())
             self.assertNotIn('Old ×', out.getvalue())
 
+    def test_looking_needs_both_fixtures_on_the_same_cpu(self):
+        import hour_compare as hc
+
+        def job(cpu, size, value):
+            ops = ['status-clean'] if size == 'go' else ['log', 'log-path', 'staged', 'show']
+            arm = dict(wall_ns=100, cpu_s=.001, rss_bytes=1024)
+            pair = dict(a=dict(arm, wall_ns=value * 100), b=arm)
+            return {f'{size}/{op}/plain': dict(host=dict(cpu=cpu), group='Looking', state='ok', pairs=[pair] * 2)
+                    for op in ops}
+
+        go = job('A', 'go', 32)
+        kernel = job('A', 'linux', 1)
+        other = job('B', 'linux', 32)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.by_cpu([kernel, go, other, go], [go, kernel, kernel, other], False)
+        text = out.getvalue()
+        self.assertIn('go jobs: 2 → 1', text)
+        self.assertIn('linux jobs: 1 → 2', text)
+        self.assertEqual(text.count('Hour subset Looking'), 1)
+        self.assertIn('Looking (5 rows): 2.0000 [2.000–2.000] → 2.0000 [2.000–2.000]', text)
+        self.assertNotIn('Hour subset Looking', text.split('## CPU: B')[1])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.by_cpu([kernel, go], [go, other], False)
+        self.assertNotIn('Hour subset Looking', out.getvalue())
+
     def test_hour_group_draws_stay_aligned(self):
         import hour_compare as hc
 
@@ -830,6 +855,7 @@ class Measurement(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             hour_compare.compare(jobs(1_000_000), jobs(2_000_000))
         self.assertIn('|example|1.0000|0.5000|0.500–0.500|0.5000|0.500–0.500|', out.getvalue())
+        self.assertIn('|0.95 and 1.2|1.000–1.000|', out.getvalue())
         self.assertIn('|1.000 → 1.000|1.000 → 2.000|0.95 and 1.2|', out.getvalue())
         self.assertIn('|example|1.000 → 1.000|1.000 → 2.000|1.000 → 1.000|2.000 → 2.000|', out.getvalue())
 

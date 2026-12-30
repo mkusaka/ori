@@ -472,7 +472,7 @@ def hour_groups(old, current):
         for op in shard['ops'].split():
             members.setdefault(groups[op], []).append(f"{shard['size']}/{op}/plain")
     for group, names in members.items():
-        # CPU subsets are split by fixture. Never label half a group as complete.
+        # A CPU may appear in only one fixture. Never label half a group as complete.
         if not all(name in old and name in current for name in names):
             continue
         points, samples = [], []
@@ -495,8 +495,8 @@ def compare(before, after):
     old = dict(estimates(before, rng))
     current = dict(estimates(after, rng))
     print('Git / fori; change = new ratio / old ratio. Independent job and pair resampling.\n')
-    print('|Operation|Old ×|New ×|New 95%|Change ×|Change 95%|Git ms old → new|fori ms old → new|New below|')
-    print('|---|---:|---:|---|---:|---|---:|---:|---|')
+    print('|Operation|Old ×|New ×|New 95%|Change ×|Change 95%|Git ms old → new|fori ms old → new|New below|Old 95%|')
+    print('|---|---:|---:|---|---:|---|---:|---:|---|---|')
     ordered = sorted(current, key=lambda n: current[n][0])
     for name in ordered:
         a, left, first = old[name]
@@ -504,7 +504,7 @@ def compare(before, after):
         interval, _ = join.verdict([y / x for x, y in zip(left, right)])
         times = '|'.join(f'{x:.3f} → {y:.3f}' for x, y in zip(first[:2], last[:2]))
         below = '0.95 and 1.2' if b < .95 else '1.2' if b < 1.2 else '—'
-        print(f'|{name}|{a:.4f}|{b:.4f}|{join.verdict(right)[0]}|{b/a:.4f}|{interval}|{times}|{below}|')
+        print(f'|{name}|{a:.4f}|{b:.4f}|{join.verdict(right)[0]}|{b/a:.4f}|{interval}|{times}|{below}|{join.verdict(left)[0]}|')
 
     print('\n|Operation|Git CPU ms old → new|fori CPU ms old → new|Git peak MiB old → new|fori peak MiB old → new|')
     print('|---|---:|---:|---:|---:|')
@@ -857,6 +857,7 @@ def by_cpu(before, after, transfer):
                 print('No CPU match: ' + ', '.join(sorted(skipped)))
             continue
         sizes = sorted({name.split('/')[0] for job in a + b for name in job})
+        matched_before, matched_after = [], []
         for size in sizes:
             old, new = [[job for job in jobs if next(iter(job)).startswith(size + '/')] for jobs in (a, b)]
             print(f'\n### {size} jobs: {len(old)} → {len(new)}')
@@ -864,8 +865,14 @@ def by_cpu(before, after, transfer):
                 print('No CPU match')
                 status_report(old, new, counts_only=True)
                 continue
-            compare(old, new)
-            for label, jobs in [('Before', old), ('After', new)]:
+            matched_before.extend(old)
+            matched_after.extend(new)
+        if matched_before:
+            # Looking spans both fixtures. Keep each job intact so only rows
+            # measured together share draws, even with unequal replica counts.
+            print('\n### Matched fixtures')
+            compare(matched_before, matched_after)
+            for label, jobs in [('Before', matched_before), ('After', matched_after)]:
                 print(label)
                 join.service_report(jobs)
                 rank_fetch_phases(jobs)
