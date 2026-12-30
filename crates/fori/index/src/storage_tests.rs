@@ -33,16 +33,16 @@ fn parse<H: HashKind>(extensions: &[u8]) -> Result<Index<H>> {
     Index::parse(bytes)
 }
 
+fn delta<H: HashKind>(base: &Index<H>, maps: &[u8]) -> Result<Index<H>> {
+    let mut ext = b"link".to_vec();
+    ext.extend_from_slice(&((H::LEN + maps.len()) as u32).to_be_bytes());
+    ext.extend_from_slice(base.checksum().as_bytes());
+    ext.extend_from_slice(maps);
+    parse(&ext)
+}
+
 #[test]
 fn split_links_require_a_matching_plain_base_and_complete_bitmap_pair() -> Result<()> {
-    fn delta<H: HashKind>(base: &Index<H>, maps: &[u8]) -> Result<Index<H>> {
-        let mut ext = b"link".to_vec();
-        ext.extend_from_slice(&((H::LEN + maps.len()) as u32).to_be_bytes());
-        ext.extend_from_slice(base.checksum().as_bytes());
-        ext.extend_from_slice(maps);
-        parse(&ext)
-    }
-
     fn check<H: HashKind>() -> Result<()> {
         let base = parse::<H>(b"")?;
         let other = parse::<H>(b"TEST\0\0\0\0")?;
@@ -190,6 +190,50 @@ fn two_word_image() -> Result<Image<Sha1>> {
     let names: Vec<_> = (0..66).map(|i| format!("file{i:02}")).collect();
     let rows: Vec<_> = names.iter().map(|name| (name.as_bytes(), 0)).collect();
     entries(4, &rows)
+}
+
+#[test]
+fn split_output_promotes_version_two_only_for_extended_rows() -> Result<()> {
+    let image = entries(3, &[(b"file", 0)])?;
+    let mut row = image.cursor().advance()?.ok_or_else(bad)?;
+    for (intent, skip, version) in [(false, false, 2), (false, true, 3), (true, false, 3)] {
+        row.flags.intent_to_add = intent;
+        row.flags.skip_worktree = skip;
+        let mut bytes = b"DIRC\0\0\0\x03\0\0\0\x01".to_vec();
+        encode::entry(&mut bytes, row, false, b"")?;
+        encode::finish::<Sha1>(&mut bytes, 0, false)?;
+        let base = Index::<Sha1>::parse(bytes)?;
+        let merged = delta(&base, &[])?.expand_split(&base)?;
+        assert_eq!(merged.version(), version);
+        assert_eq!(merged.cursor().advance()?, Some(row));
+    }
+    Ok(())
+}
+
+#[test]
+fn split_additions_interleave_conflict_stages_without_replacing_a_base_key() -> Result<()> {
+    let base = Index::<Sha1>::parse(encoded(4, &[(b"b", 0), (b"dir/file", 2), (b"x", 0)])?)?;
+    let expand = |rows: &[(&[u8], u8)]| -> Result<Index<Sha1>> {
+        let mut bytes = encoded(4, rows)?;
+        bytes.truncate(bytes.len() - Sha1::LEN);
+        bytes.extend_from_slice(b"link\0\0\0\x14");
+        bytes.extend_from_slice(base.checksum().as_bytes());
+        encode::finish::<Sha1>(&mut bytes, 0, false)?;
+        Index::<Sha1>::parse(bytes)?.expand_split(&base)
+    };
+    let merged = expand(&[(b"a", 0), (b"dir/file", 1), (b"dir/file", 3), (b"z", 0)])?;
+    assert_eq!(merged.version(), 4);
+    assert_eq!(merged.len(), 7);
+    let mut cursor = merged.cursor();
+    for (path, stage) in [("a", 0), ("b", 0), ("dir/file", 1), ("dir/file", 2), ("dir/file", 3), ("x", 0), ("z", 0)] {
+        let row = cursor.advance()?.ok_or_else(bad)?;
+        assert_eq!((row.path, row.stage), (path.as_bytes(), stage));
+    }
+    assert!(cursor.advance()?.is_none());
+    assert!(expand(&[(b"a", 0), (b"dir/file", 2)]).is_err());
+    assert!(expand(&[(b"dir/file", 0)]).is_err());
+    assert!(expand(&[(b"x", 0)]).is_err());
+    Ok(())
 }
 
 #[test]

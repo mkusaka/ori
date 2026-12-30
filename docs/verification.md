@@ -911,6 +911,28 @@ trailer does not prove the base contents, freshness or checksum validity. The
 callback contract describes result and remainder flow, not the bitmap decoder,
 its side effects, or the subsequent merge of base rows and additions.
 
+### F31 — split index merge order and output header
+
+`compat/verify/fori_merge.rs` imports `crates/fori/index/src/split/merge.rs`
+and the production predicates in `layout/{bounds,validate}.rs`. For a pending
+addition and a surviving base row, `Index::expand_at` compares paths once.
+`addition_first` selects the lower path, breaks ties by stage and rejects an
+identical key. The harness checks both directions against F25 search order.
+For path ranks preserving byte order and stages 0–3, the chosen key extends a
+strictly ordered prefix and stays below the other head. Equal paths can mix
+nonzero conflict stages. A stage-zero row beside a conflict is not an identical
+key; F26's reader predicate rejects that combination on reparse.
+
+`Plain::push` uses `header` before encoding. Empty names and count overflow
+fail. Each admitted row increments the count once. Intent-to-add or skip-worktree
+promotes version 2 to 3, never downgrading 3 or changing compressed version 4.
+The harness composes two rows. Controls invert ordering, allow duplicates, drop
+flags, change versions, miscount rows or remove the overflow check.
+
+These local transitions assume correct path comparisons, decoded fields and
+ordered input streams. They do not establish cursor progress through the entire
+merge, completeness of replacement maps, byte encoding or final reparse.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

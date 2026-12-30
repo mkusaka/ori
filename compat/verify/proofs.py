@@ -92,6 +92,7 @@ BITMAP_EVIDENCE = "crates/fori/index/src/bitmap/evidence.rs"
 MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
+INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
 INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
 INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
@@ -753,6 +754,23 @@ PROOFS = [
         ("maps", INDEX_LINK, "Ok(Some((deleted, replaced)))", "Ok(Some((replaced, deleted)))", "postcondition not satisfied"),
         ("maps", INDEX_LINK, "Ok(Some((deleted, replaced)))", "Ok(Some((Vec::new(), replaced)))", "postcondition not satisfied"),
         ("maps", INDEX_LINK, "Ok(Some((deleted, replaced)))", "Ok(Some((deleted, Vec::new())))", "postcondition not satisfied"),
+    ]),
+    ("F31", "verus", "compat/verify/fori_merge.rs", set(), [
+        ("addition_first", INDEX_MERGE, "Ordering::Less => Some(true)", "Ordering::Less => Some(false)", "postcondition not satisfied"),
+        ("addition_first", INDEX_MERGE, "Ordering::Greater => Some(false)", "Ordering::Greater => Some(true)", "postcondition not satisfied"),
+        ("addition_first", INDEX_MERGE, "if added == base => None", "if added == base => Some(false)", "postcondition not satisfied"),
+        ("addition_first", INDEX_MERGE, "if added == base => None", "if added == base => Some(true)", "postcondition not satisfied"),
+        ("addition_first", INDEX_MERGE, "if added == base => None", "if added <= base => None", "postcondition not satisfied"),
+        ("addition_first", INDEX_MERGE, "Some(added < base)", "Some(added > base)", "postcondition not satisfied"),
+        ("header", INDEX_MERGE, "if empty {", "if !empty {", "postcondition not satisfied"),
+        ("header", INDEX_MERGE, "let next = if version == 2", "let next = if version == 4", "postcondition not satisfied"),
+        ("header", INDEX_MERGE, "&& (intent || skip) { 3 }", "&& intent { 3 }", "postcondition not satisfied"),
+        ("header", INDEX_MERGE, "&& (intent || skip) { 3 }", "&& skip { 3 }", "postcondition not satisfied"),
+        ("header", INDEX_MERGE, "{ 3 } else { version }", "{ 4 } else { version }", "postcondition not satisfied"),
+        ("header", INDEX_MERGE, "{ 3 } else { version }", "{ 3 } else { 2 }", "postcondition not satisfied"),
+        ("header", INDEX_MERGE, "count.checked_add(1)?", "count.checked_add(2)?", "postcondition not satisfied"),
+        ("header", INDEX_MERGE, "count.checked_add(1)?", "count", "postcondition not satisfied"),
+        ("header", INDEX_MERGE, "count.checked_add(1)?", "count + 1", "possible arithmetic underflow/overflow"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
