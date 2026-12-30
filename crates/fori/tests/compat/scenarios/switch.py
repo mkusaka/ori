@@ -2367,6 +2367,122 @@ def restore_hardlinks(r):
     assert (r.root/'keep').read_bytes() == b'shared edits\n'
 
 
+def overlay_paths(case):
+    @pin_replaced
+    def scenario(r):
+        for path in ('a', 'gone', 'sibling'):
+            os.utime(r.write(path, b'committed\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('rm', '-q', 'gone')
+        for path in ('a', 'added'):
+            os.utime(r.write(path, b'staged\n'), (1577880010,) * 2)
+        r.setup('add', 'a', 'added')
+        a = r.write('a', b'dirty\n')
+        added = r.write('added', b'unsaved addition\n')
+        sibling = r.write('sibling', b'local edits\n')
+        original = added.stat()
+        index = r.root / '.git/index'
+        before = index.read_bytes()
+        args = {
+            'work': ('restore', '--overlay', '-s', 'HEAD', '.'),
+            'index': ('restore', '--overlay', '-S', '.'),
+            'both': ('restore', '-SW', '--overlay', '.'),
+            'implicit': ('checkout', '--overlay', 'a'),
+            'explicit': ('checkout', '--overlay', 'HEAD', '--', '.'),
+            'cached': ('restore', '--overlay', 'a'),
+            'retain': ('restore', '--no-overlay', '--overlay', '-SW', '.'),
+            'remove': ('restore', '--overlay', '--no-overlay', '-SW', '.'),
+            'remove-path': ('checkout', '--overlay', '--no-overlay', 'HEAD', '--', 'added'),
+            'missing': ('restore', '--overlay', '--source=HEAD', 'a', 'added'),
+            'missing-index': ('restore', '--overlay', '-S', 'added'),
+            'missing-path': ('checkout', '--overlay', 'HEAD', 'added'),
+            'file': ('restore', '-SW', '--overlay', '--pathspec-from-file=-'),
+            'checkout-file': ('checkout', '--overlay', '--pathspec-from-file=-', 'HEAD'),
+        }[case]
+        data = b'a\ngone\n' if case in ('file', 'checkout-file') else b''
+        yield step(*args, data=data)
+        if case in ('remove', 'remove-path'):
+            assert not added.exists() and not r.setup('ls-files', '--', 'added')
+        else:
+            assert os.path.samestat(original, added.stat()) and added.read_bytes() == b'unsaved addition\n'
+            assert r.setup('show', ':added') == b'staged\n'
+        if case.startswith('missing') or case == 'remove-path':
+            assert a.read_bytes() == b'dirty\n' and sibling.read_bytes() == b'local edits\n'
+            if case != 'remove-path':
+                assert index.read_bytes() == before
+            return
+        if case in ('cached', 'implicit'):
+            assert a.read_bytes() == b'staged\n' and sibling.read_bytes() == b'local edits\n'
+            return
+        if case == 'work':
+            assert index.read_bytes() == before
+            assert r.setup('show', ':a') == b'staged\n'
+        else:
+            assert r.setup('show', ':a') == r.setup('show', ':gone') == b'committed\n'
+        if case == 'index':
+            assert a.read_bytes() == b'dirty\n' and not (r.root / 'gone').exists()
+        else:
+            assert a.read_bytes() == (r.root / 'gone').read_bytes() == b'committed\n'
+        assert sibling.read_bytes() == (b'local edits\n' if case in ('index', 'file', 'checkout-file') else b'committed\n')
+    return scenario
+
+
+def overlay_list_errors(r, command):
+    seed(r)
+    a = r.write('a', b'unsaved edits\n')
+    index = r.root / '.git/index'
+    original, before = a.stat(), index.read_bytes()
+    source = ('HEAD',) if command == 'checkout' else ('-SW',)
+    for data in (b'a\n"bad\\q"\n', b'a\n\n', b'a\0\0'):
+        flags = ('--pathspec-file-nul',) if b'\0' in data else ()
+        yield step(command, '--overlay', '--pathspec-from-file=-', *flags, *source, data=data)
+        assert os.path.samestat(original, a.stat()) and a.read_bytes() == b'unsaved edits\n'
+        assert index.read_bytes() == before and not (r.root / '.git/index.lock').exists()
+
+
+def overlay_patch(r, command):
+    seed(r)
+    a = r.write('a', b'local edits\n')
+    index = r.root / '.git/index'
+    before = index.read_bytes()
+    for flags in (('-p', '--overlay'), ('--overlay', '--patch')):
+        yield step(command, *flags, '--', 'a', data=b'y\n')
+        assert index.read_bytes() == before and a.read_bytes() == b'local edits\n'
+    yield step(command, '-p', '--overlay', '--no-overlay', '--', 'a', data=b'y\n')
+    assert a.read_bytes() == b'first\n'
+
+
+@pin_replaced
+def overlay_patch_stats(r):
+    base = b''.join(b'%02d\n' % n for n in range(24))
+    for name in ('a', 'b'):
+        os.utime(r.write(name, base), (1577880000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for name in ('a', 'b'):
+        r.write(name, base.replace(b'03', b'first').replace(b'19', b'second'))
+    yield step('restore', '--no-overlay', '-p', '--', 'a', 'b', data=b'y\ny\ny\nn\n')
+    a = r.root / 'a'
+    assert a.read_bytes() == base and (r.root / 'b').read_bytes() == base.replace(b'19', b'second')
+    mtime = b'mtime: %d:%d' % divmod(a.stat().st_mtime_ns, 10**9)
+    assert mtime in r.setup('ls-files', '--debug', 'a')
+    assert b'mtime: 1577880000:0' in r.setup('ls-files', '--debug', 'b')
+
+
+def overlay_side(r, side):
+    seed(r)
+    blob = r.setup('rev-parse', ':a').strip()
+    stage = b'3' if side == '--ours' else b'2'
+    r.setup('update-index', '--index-info', data=b'0 ' + b'0' * len(blob) + b'\ta\n100644 ' + blob + b' ' + stage + b'\ta\n')
+    stages = r.setup('ls-files', '-u')
+    a = r.write('a', b'local edits\n')
+    yield step('restore', '--overlay', side, 'a')
+    assert a.read_bytes() == b'local edits\n' and r.setup('ls-files', '-u') == stages
+    yield step('restore', '--no-overlay', side, 'a')
+    assert not a.exists() and r.setup('ls-files', '-u') == stages
+
+
 def checkout_overlay_shape(r):
     r.write('shape/sub/one', b'one\n')
     r.write('shape/two', b'two\n')
@@ -5480,6 +5596,16 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.dirty': checkout_dirty, 'checkout-index.blocker': checkout_blocker,
          'checkout-index.displaced-tree': index_displaced_tree,
          'checkout.overlay-shape': checkout_overlay_shape,
+         **{f'restore.overlay-{case}': overlay_paths(case)
+            for case in ('work', 'index', 'both', 'implicit', 'explicit', 'cached', 'retain', 'remove', 'remove-path',
+                         'missing', 'missing-index', 'missing-path', 'file', 'checkout-file')},
+         'restore.overlay-list-errors': lambda r: overlay_list_errors(r, 'restore'),
+         'checkout.overlay-list-errors': lambda r: overlay_list_errors(r, 'checkout'),
+         'restore.overlay-patch': lambda r: overlay_patch(r, 'restore'),
+         'checkout.overlay-patch': lambda r: overlay_patch(r, 'checkout'),
+         'restore.overlay-patch-stats': overlay_patch_stats,
+         'restore.overlay-ours': lambda r: overlay_side(r, '--ours'),
+         'restore.overlay-theirs': lambda r: overlay_side(r, '--theirs'),
          'restore.hardlinks': restore_hardlinks,
          'restore.patch-hardlinks': lambda r: patch_hardlinks(r, 'restore'),
          'checkout.patch-hardlinks': lambda r: patch_hardlinks(r, 'checkout'),

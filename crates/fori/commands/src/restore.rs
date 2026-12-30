@@ -98,6 +98,14 @@ pub(super) fn save_displaced<'a, H: HashKind>(
     Ok(())
 }
 
+pub(super) fn overlay_option(arg: &[u8]) -> Option<bool> {
+    match arg {
+        b"--overlay" => Some(true),
+        b"--no-overlay" => Some(false),
+        _ => None,
+    }
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if crate::reset::has_path_file(args) {
         return parse(ctx, args, None, false);
@@ -114,7 +122,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 options.next();
             }
             b"--worktree" | b"--staged" | b"-S" | b"-W" | b"-SW" | b"-WS" => (),
-            name if name.starts_with(b"--source=") => (),
+            name if name.starts_with(b"--source=") || overlay_option(name).is_some() => (),
             _ => break,
         }
     }
@@ -170,7 +178,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
             b"-p" | b"--patch" => incompatible = Some("--patch"),
             flag if checkout && let Some(option) = crate::switch::detach_option(flag) => incompatible = Some(option),
             b"--worktree" | b"-W" if !checkout => opts.work = true,
-            b"--overlay" if !checkout => opts.overlay = true,
+            flag if let Some(overlay) = overlay_option(flag) => opts.overlay = overlay,
             b"--staged" | b"-S" if !checkout => opts.staged = true,
             b"-SW" | b"-WS" if !checkout => (opts.work, opts.staged) = (true, true),
             b"--source" | b"-s" if !checkout => {
@@ -184,7 +192,6 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
             b"--ignore-unmerged" if !checkout => opts.ignore_unmerged = true,
             b"--ignore-skip-worktree-bits" => opts.ignore_skip = true,
             b"--no-progress" if checkout => (),
-            b"--no-overlay" => opts.overlay = false,
             b"--merge" | b"-m" => opts.merge = true,
             b"--no-merge" if checkout => {
                 opts.merge = false;
@@ -214,8 +221,9 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
     if opts.ignore_skip && (opts.staged || opts.merge || opts.stage != 0 || opts.recurse) {
         return Err(Error::unsupported("ignore skip bits with staged, conflicted or recursive checkout"));
     }
-    if !checkout && opts.overlay && (opts.source.is_none() || !opts.staged) {
-        return Err(Error::unsupported("overlay restore without staged source"));
+    if opts.overlay && opts.staged && opts.source.is_none() {
+        // Selection must retain index-only paths just as with explicit --source=HEAD.
+        opts.source = Some(b"HEAD");
     }
     if opts.merge {
         if opts.ignore_unmerged {
@@ -438,8 +446,11 @@ fn select<'a, H: HashKind>(
             return Err(Error::unsupported("restore over submodule directory"));
         }
         if opts.overlay && opts.source.is_some() && target.is_none() {
-            if !opts.staged || !source.conflicts_with_selection(path, &spec)? {
+            if !source.conflicts_with_selection(path, &spec)? {
                 continue;
+            }
+            if !opts.staged {
+                return Err(Error::unsupported("worktree overlay across a file/directory change"));
             }
         } else if !spec.matches(path, None)? {
             continue;
@@ -780,7 +791,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                     Disk::Missing
                 } else if directory
                     && state.target.is_some()
-                    && entry.is_some()
+                    && (entry.is_some() || opts.overlay && !opts.staged)
                     && !old_link
                     && !tree.vacant_after(state.path, |_| false)?
                 {

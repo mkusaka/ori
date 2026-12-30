@@ -11,16 +11,18 @@ from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 
 
 def path_inputs(base, trace, kind):
-    table = kind in ('linked', 'delete', 'checkout-list')
+    table = kind in ('linked', 'delete', 'checkout-list', 'overlay-both')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     cmd = {'work': 'restore --source=HEAD -- one two', 'linked': 'checkout -- one two',
            'index': 'restore .', 'delete': 'restore -SW --source=HEAD^ -- dir',
            'restore-list': 'restore --source=HEAD --pathspec-from-file=-',
+           'overlay-work': 'restore --overlay --source=HEAD .', 'overlay-both': 'restore --overlay -SW .',
            'checkout-list': 'checkout --pathspec-file-nul --pathspec-from-file=-',
-           'patch': 'checkout -p -- one two', 'hard': 'reset --hard HEAD'}[kind]
+           'patch': 'checkout -p -- one two', 'patch-unlock': 'restore -p --source=HEAD -- one two',
+           'hard': 'reset --hard HEAD'}[kind]
     writer = 'reset-hard' if kind == 'hard' else 'restore'
     args = argv(FORI, cmd)
-    answers = {'patch': b'y\ny\n', 'restore-list': b'two\r\n"\\157ne"\n',
+    answers = {'patch': b'y\ny\n', 'patch-unlock': b'y\ny\n', 'restore-list': b'two\r\n"\\157ne"\n',
                'checkout-list': b'two\0one\0'}.get(kind, b'')
     names = ('one', 'two')
     if kind == 'delete':
@@ -32,13 +34,21 @@ def path_inputs(base, trace, kind):
         seed.git('commit -qm additions')
     if kind in ('index', 'hard'):
         (seed.dot/'info/attributes').write_bytes(b'* text eol=crlf\n')
+    if kind == 'patch-unlock':
+        for name in names:
+            (seed.root/name).write_bytes(b'other staged content\n')
+        seed.git('add one two')
+    if kind.startswith('overlay-'):
+        (seed.root/'added').write_bytes(b'staged addition\n')
+        seed.git('add added')
+        (seed.root/'added').write_bytes(b'unsaved addition\n')
 
     def prepare(key):
         r = Repo(base/key, FORI, trace, table, seed=seed)
         a, b = [r.root/n for n in names]
         r.env.update(OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
         a.write_bytes(b'unsaved first\n')
-        if kind in ('linked', 'checkout-list'):
+        if kind in ('linked', 'checkout-list', 'overlay-both'):
             b.unlink()
             os.link(a, b)
         else:
@@ -59,7 +69,11 @@ def path_inputs(base, trace, kind):
     if kind != 'delete':
         targets.extend(next(s for s in sites if s[0] == op and s[2] == name)
                        for op, name in [('write', 'one'), ('close', 'two')])
-    if kind in ('work', 'patch', 'restore-list'):
+    if kind == 'patch':
+        # Fully restored files publish refreshed stats; mismatched staged blobs still require checked unlock.
+        targets.extend(next(s for s in sites if s[0] == op and s[2] == '.git/index.lock') for op in ('write', 'close'))
+        targets.append(next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'))
+    elif kind in ('work', 'patch-unlock', 'restore-list', 'overlay-work'):
         targets.extend(next(s for s in sites if s[0] == op and s[2] == '.git/index.lock') for op in ('close', 'unlink'))
     else:
         targets.append(next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'))
@@ -67,6 +81,8 @@ def path_inputs(base, trace, kind):
         r, paths = prepare(str(i))
         before = (r.dot/'index').read_bytes()
         original = [(path.stat(), path.read_bytes()) for path in paths]
+        retained = r.root/'added'
+        identity = retained.stat() if kind.startswith('overlay-') else None
         full = site[0] == 'write'
         error = errno.ENOSPC if full else errno.EIO
         p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), writer, full=full)
@@ -75,8 +91,13 @@ def path_inputs(base, trace, kind):
             check(os.path.samestat(stat, path.stat()) and stat.st_nlink == path.stat().st_nlink, (cmd, site, path))
             check(path.read_bytes() == data, (cmd, site, path))
         check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), (cmd, site))
+        if identity:
+            check(os.path.samestat(identity, retained.stat()) and retained.read_bytes() == b'unsaved addition\n', site)
         r.run(cmd, answers, exe=FORI).check_returncode()
         check(r.git('ls-files -s') == control.git('ls-files -s'), (cmd, site, 'index retry'))
+        if identity:
+            check(os.path.samestat(identity, retained.stat()) and retained.read_bytes() == b'unsaved addition\n', site)
+            check(r.git('show :added') == b'staged addition', site)
         for path, output in zip(paths, outputs):
             check(path.read_bytes() == output.read_bytes() if output.exists() else not path.exists(), (cmd, site, path))
         r.git('fsck --strict')
@@ -161,6 +182,41 @@ def check_index_stop(r, status, hit, peer_stat):
         # A replaced index must stop publication before the armed rename.
         check(not hit.exists() and b'fatal: index changed while locked' in r.gated_stderr, r.gated_stderr)
         check(os.path.samestat(peer_stat, (r.dot/'index').stat()), 'replaced peer index')
+
+
+def overlay_preflight(base, trace):
+    for kind in ('directory', 'file', 'untracked'):
+        r = Repo(base/kind, FORI, trace, False)
+        shape = r.root/'shape'
+        if kind == 'file':
+            shape.mkdir()
+            (shape/'child').write_bytes(b'committed\n')
+        else:
+            shape.write_bytes(b'committed\n')
+        r.git('add shape')
+        r.git('commit -qm shape')
+        r.git('rm -qr shape')
+        if kind == 'file':
+            path = shape
+        else:
+            shape.mkdir()
+            path = shape/'child'
+        path.write_bytes(b'staged\n')
+        if kind != 'untracked':
+            r.git('add shape')
+        one = r.root/'one'
+        for target in (one, path):
+            target.write_bytes(b'unsaved\n')
+        originals = one.stat(), path.stat()
+        index = r.dot/'index'
+        before = index.read_bytes()
+        p = r.run('restore --source=HEAD --overlay .', exe=FORI)
+        check(p.returncode == 128 and b'not supported' in p.stderr, (kind, p.stderr))
+        check(index.read_bytes() == before and not list(r.dot.glob('.fori-stage-*')), kind)
+        for target, original in zip((one, path), originals):
+            check(os.path.samestat(original, target.stat()) and target.read_bytes() == b'unsaved\n', kind)
+        writers.check_locks(r)
+        r.git('fsck --strict')
 
 
 def path_list_preflight(base, trace):
@@ -2161,7 +2217,9 @@ if __name__ == '__main__':
         require_dynamic(FORI, trace, root)
         directory_blocker(root/'blocker')
         path_list_preflight(root/'path-list-preflight', trace)
-        for kind in ('work', 'linked', 'index', 'delete', 'patch', 'restore-list', 'checkout-list'):
+        overlay_preflight(root/'overlay-preflight', trace)
+        for kind in ('work', 'linked', 'index', 'delete', 'patch', 'restore-list', 'checkout-list',
+                     'overlay-work', 'overlay-both', 'patch-unlock'):
             path_inputs(root/f'paths-{kind}', trace, kind)
         print('Path checkout restored local edits across retirement, write and publication failures')
         path_inputs(root/'paths-hard', trace, 'hard')

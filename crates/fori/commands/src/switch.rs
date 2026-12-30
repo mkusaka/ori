@@ -97,11 +97,11 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         fori_core::trace::mode("patch");
         return crate::restore::patch::run(ctx, crate::restore::patch::Target::Checkout, &args);
     }
-    if let Some((option, rest)) = args.split_first()
+    if let Some(option) = args.iter().find(|arg| crate::restore::overlay_option(arg.as_bytes()).is_none())
         && matches!(option.as_bytes(), b"-p" | b"--patch")
     {
         fori_core::trace::mode("patch");
-        return crate::restore::patch::run(ctx, crate::restore::patch::Target::Checkout, rest);
+        return crate::restore::patch::run(ctx, crate::restore::patch::Target::Checkout, args);
     }
     crate::add::patch::check_standalone(args)?;
     if let Some(pos) = args.iter().position(|arg| arg == "--") {
@@ -130,6 +130,7 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
                 }
                 style_value = *arg == "--conflict";
                 style_value
+                    || crate::restore::overlay_option(arg.as_bytes()).is_some()
                     || matches!(
                         arg.as_bytes(),
                         b"-q"
@@ -139,7 +140,6 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
                             | b"--theirs"
                             | b"-2"
                             | b"-3"
-                            | b"--no-overlay"
                             | b"--recurse-submodules"
                             | b"--no-recurse-submodules"
                             | b"-m"

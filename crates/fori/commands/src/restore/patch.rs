@@ -51,7 +51,7 @@ fn install<H: HashKind>(
     let mut refresh = Vec::new();
     let mut observed = Vec::new();
     let mut missing = Vec::new();
-    let mut rules = (!staged && destination != Destination::Stash && choices.iter().any(|c| c.before.is_none()))
+    let mut rules = (!staged && destination != Destination::Stash && choices.iter().any(|c| c.recipe == (None, None)))
         .then(|| {
             fori_work::Cleaner::with_blobs(
                 &ctx.repo,
@@ -85,7 +85,6 @@ fn install<H: HashKind>(
             };
             updates.push(path.as_bytes(), action);
         } else if let Some(rules) = &mut rules
-            && choice.before.is_none()
             && choice.recipe == (None, None)
             && !choice.data.contains(&b'\r')
             && let Some(item) = target
@@ -94,8 +93,8 @@ fn install<H: HashKind>(
             && !entry.flags.intent_to_add
             && (entry.id, entry.mode) == (item.id, item.mode)
         {
-            // Git refreshes after applying a deletion in reverse. Indexed rules
-            // may become visible once we create the previously missing parent.
+            // Refresh fully restored files, not rejected hunks. Indexed rules
+            // may become visible once we create a previously missing parent.
             use fori_repo::Attribute;
             let attrs = rules.indexed_attributes(path.as_bytes())?;
             if !matches!(attrs.get(b"filter"), Attribute::Value(_))
@@ -257,6 +256,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString]) -> R
     let mut args = args.iter();
     let mut settings = crate::add::patch::Settings::default();
     let mut positional = None;
+    let mut overlay = false;
     let mut source = None;
     let mut staged = false;
     let mut worktree = false;
@@ -264,7 +264,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString]) -> R
         let word = arg.as_bytes();
         match word {
             b"--" => break,
-            b"-p" | b"--patch" if target == Target::Restore => (),
+            b"-p" | b"--patch" if target != Target::Reset => (),
+            flag if target != Target::Reset
+                && let Some(value) = super::overlay_option(flag) =>
+            {
+                overlay = value
+            }
             b"-S" | b"--staged" if target == Target::Restore => staged = true,
             b"-W" | b"--worktree" if target == Target::Restore => worktree = true,
             b"-SW" | b"-WS" if target == Target::Restore => (staged, worktree) = (true, true),
@@ -282,6 +287,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString]) -> R
                 break;
             }
         }
+    }
+    if overlay {
+        return Err(Error::invalid("options '-p' and '--overlay' cannot be used together"));
     }
     settings.apply(&mut unified);
     let target = match (staged, worktree) {
