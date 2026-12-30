@@ -75,7 +75,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, cached: bool,
         b"summary" => return summary::run(ctx, rest, cached, helper),
         b"absorbgitdirs" => return absorb::run(ctx, rest),
         b"deinit" => return deinit::run(ctx, rest, quiet, helper),
-        b"update" => return update::run(ctx, rest, quiet, helper),
+        b"update" => return update::run(ctx, rest, quiet),
         b"foreach" => return foreach::run(ctx, rest, quiet, helper),
         b"init" => Operation::Init,
         b"status" => Operation::Status,
@@ -125,7 +125,7 @@ pub(crate) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     if let [action, rest @ ..] = args
         && action == "update"
     {
-        return update::run(ctx, rest, false, true);
+        return update::direct(ctx, rest);
     }
     if let [action, rest @ ..] = args
         && action == "get-default-remote"

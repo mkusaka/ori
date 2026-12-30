@@ -6589,6 +6589,7 @@ def module_update_rejections(r):
     branch = r.setup('-C', 'sub', 'symbolic-ref', 'HEAD')
     for args in [('--no-dissociate', '--force', 'sub'), ('--force', '--no-quiet', 'sub'),
                  ('-j',), ('--depth',), ('--ref-format',), ('--reference', ''), ('--filter',),
+                 ('--force', '--filter=blob:none', 'sub'),
                  ('--ref-format=unknown',), ('-jbad',), ('--jobs=',), ('--jobs=2g',),
                  ('--depth=bad',), ('--depth=2147483648',), ('--jobs=-1',), ('-h',)]:
         yield step('submodule', 'update', *args)
@@ -6604,6 +6605,52 @@ def module_helper_rejections(r):
     for flags in [('-v',), ('--verbose',), ('--jobs=08', '-j1'), ('--depth=bad', '--depth=0')]:
         yield step('submodule--helper', 'update', *flags, '--force', 'sub')
         assert path.read_bytes() == r.setup('-C', 'sub', 'show', ':local') == b'staged by user\n'
+
+
+def module_helper_options(r):
+    registered_child(r)
+    child = ('-C', 'sub')
+    branch = r.setup(*child, 'symbolic-ref', 'HEAD')
+    path = r.write('sub/a', b'staged by user\n')
+    r.setup(*child, 'add', 'a')
+    path.write_bytes(b'worktree edit\n')
+    helper = ('submodule--helper', 'update')
+    for args in [('sub', '-fq', '--no-force'), ('-f', 'sub', '--no-fo', '-Nj2'),
+                 ('--force', 'sub', '-qjbad'), ('sub', '--force', '--quiet=1'),
+                 ('sub', '-f', '--ref'), ('-f', 'sub', '--jobs'), ('-f', 'sub', '-j'),
+                 ('sub', '-jobs'), ('sub', '-fetch'), ('sub', '-ref-storage'), ('sub', '--f'),
+                 ('sub', '-fh'), ('-f', 'sub', '--help-all'), ('-f', 'sub', '--filter=blob:none'),
+                 ('sub', '--jobs=-1', '-j1', '--depth=1', '--no-depth'),
+                 ('--ref-format=bad', 'sub', '--no-ref-storage-format', '--fetch'),
+                 ('--reference=missing', '--no-reference', '--no-init', 'sub'),
+                 ('--end-of-options', '--force'), ('--', '--help')]:
+        yield step(*helper, *args)
+        assert r.setup(*child, 'symbolic-ref', 'HEAD') == branch
+        assert r.setup(*child, 'show', ':a') == b'staged by user\n'
+        assert path.read_bytes() == b'worktree edit\n'
+    yield step(*helper, 'sub', '-qNfj1', '--merge', '--checkout')
+    assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+    assert r.setup(*child, 'rev-parse', '--abbrev-ref', 'HEAD') == b'HEAD\n'
+    assert path.read_bytes() == r.setup(*child, 'show', ':a') == b'two'
+    r.setup(*child, 'switch', '-qC', 'topic', 'HEAD^')
+    yield step(*helper, '--checkout', 'sub', '-m')
+    assert r.setup(*child, 'symbolic-ref', 'HEAD') == b'refs/heads/topic\n'
+    assert r.setup(*child, 'rev-parse', 'topic') == r.setup('rev-parse', ':sub')
+
+
+def module_helper_clone_options(r):
+    registered_child(r)
+    r.setup('clone', '-q', '../repo', '../copy')
+    pool = r.base / 'child'
+    yield step('-C', '../copy', '-c', 'protocol.file.allow=always', 'submodule--helper', 'update',
+               '--reference=missing', 'sub', '--no-reference', '-qij2', '--reference', str(pool),
+               '--no-dissociate', '--ref-storage-format=bad', '--ref-format=files',
+               '--filter=blob:none', '--no-filter', '--depth=1', '--no-depth')
+    admin = r.base / 'copy/.git/modules/sub'
+    assert (admin / 'objects/info/alternates').read_text().splitlines() == [str(pool / '.git/objects')]
+    assert not (admin / 'shallow').exists()
+    assert r.setup('-C', '../copy/sub', 'rev-parse', '--show-ref-format') == b'files\n'
+    assert r.setup('-C', '../copy/sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
 
 
 def module_update_modes(r):
@@ -7273,6 +7320,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.shallow-pin': module_shallow_pin,
          'submodule.update-rejections': module_update_rejections,
          'submodule.helper-rejections': module_helper_rejections,
+         'submodule.helper-options': module_helper_options,
+         'submodule.helper-clone-options': module_helper_clone_options,
          'submodule.update-modes': module_update_modes,
          'submodule.update-values': module_update_values,
          'submodule.update-verbosity': module_update_verbosity,

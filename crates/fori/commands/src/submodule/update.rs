@@ -81,49 +81,29 @@ struct Plan<H: HashKind> {
     parents: Vec<Vec<u8>>,
 }
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, helper: bool) -> Result<ExitStatus> {
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Result<ExitStatus> {
     let mut opts = Options { quiet, ..Default::default() };
     // git-submodule collects one value per option, then invokes the helper in fixed order.
     let mut storage = b"files".as_slice();
     let (mut refs, mut reference, mut filter, mut depth, mut jobs) = (None, None, None, None, None);
     let mut iter = args.iter();
-    loop {
-        let arg = iter.as_slice().first().filter(|a| a.as_bytes().starts_with(b"-") && *a != "--");
-        // Only the wrapper discards superseded values before the helper parses them.
-        if helper || arg.is_none() {
-            if let Some(value) = depth.take() {
-                let Some(n) = integer("option `depth'", value) else { return Ok(ExitStatus::Usage) };
-                opts.clone.depth = std::num::NonZeroU32::new(
-                    u32::try_from(n).map_err(|_| Error::invalid("depth must be a positive number"))?,
-                );
-            }
-            if let Some((label, value)) = jobs.take() {
-                let Some(n) = integer(label, value) else { return Ok(ExitStatus::Usage) };
-                opts.jobs = Some(usize::try_from(n).map_err(|_| Error::invalid("'--jobs' cannot be negative"))?);
-            }
-        }
-        let Some(arg) = arg else {
-            if iter.as_slice().first().is_some_and(|a| a == "--") {
-                iter.next();
-            }
+    while let Some(arg) = iter.as_slice().first().filter(|a| a.as_bytes().starts_with(b"-")) {
+        if arg == "--" {
+            iter.next();
             break;
-        };
+        }
         match arg.as_bytes() {
             b"--quiet" | b"-q" => opts.quiet = true,
-            b"--verbose" | b"-v" if helper => {
-                eprintln!("error: unknown submodule--helper update option {}", arg.to_string_lossy());
-                return Ok(ExitStatus::Usage);
-            }
             b"--verbose" | b"-v" => opts.quiet = false,
             b"--force" | b"-f" => opts.force = true,
             b"--checkout" => opts.strategy = Some(Strategy::Checkout),
             b"--merge" | b"-m" => {
-                if helper || !matches!(opts.strategy, Some(Strategy::Checkout)) {
+                if !matches!(opts.strategy, Some(Strategy::Checkout)) {
                     opts.strategy = Some(Strategy::Merge);
                 }
             }
             b"--rebase" | b"-r" => {
-                if helper || opts.strategy.is_none() {
+                if opts.strategy.is_none() {
                     opts.strategy = Some(Strategy::Rebase);
                 }
             }
@@ -132,7 +112,6 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, helper:
             b"--init" | b"-i" => opts.init = true,
             b"--recommend-shallow" | b"--no-recommend-shallow" => opts.ignore_shallow = arg == "--no-recommend-shallow",
             b"--dissociate" => opts.references.dissociate = true,
-            b"--no-dissociate" if helper => opts.references.dissociate = false,
             [b'-', b'j', n @ ..] if !n.is_empty() => jobs = Some(("switch `j'", n)),
             b"--progress" | b"--require-init" => return Err(Error::unsupported("submodule update option")),
             b"--remote" => opts.remote = true,
@@ -149,15 +128,9 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, helper:
                     }
                 };
                 match key {
-                    b"--reference" if helper => {
-                        opts.references.paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(value)));
-                    }
                     b"--reference" => reference = Some(value),
                     b"--ref-storage-format" | b"--ref-format" => refs = Some(value),
                     b"--object-storage-format" => storage = value,
-                    b"--filter" if helper && filter.is_some() => {
-                        return Err(Error::unsupported("multiple submodule filters"));
-                    }
                     b"--filter" => filter = Some(value),
                     b"--depth" => depth = Some(value),
                     b"--jobs" | b"-j" => jobs = Some(("option `jobs'", value)),
@@ -170,16 +143,248 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, helper:
     if let Some(path) = reference {
         opts.references.paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(path)));
     }
+    if let Some(value) = depth {
+        let Some(n) = integer("option `depth'", value) else { return Ok(ExitStatus::Usage) };
+        opts.clone.depth =
+            std::num::NonZeroU32::new(u32::try_from(n).map_err(|_| Error::invalid("depth must be a positive number"))?);
+    }
+    if let Some((label, value)) = jobs {
+        let Some(n) = integer(label, value) else { return Ok(ExitStatus::Usage) };
+        opts.jobs = Some(usize::try_from(n).map_err(|_| Error::invalid("'--jobs' cannot be negative"))?);
+    }
     opts.clone.filter = filter.map(crate::transfer::receive::blob_filter).transpose()?;
+    finish(ctx, opts, iter.as_slice(), refs, storage)
+}
+
+const USAGE: &str = "usage: git submodule [--quiet] update [--init [--filter=<filter-spec>]] [--remote] [-N|--no-fetch] [-f|--force] [--checkout|--merge|--rebase] [--[no-]recommend-shallow] [--reference <repository>] [--recursive] [--[no-]single-branch] [--] [<path>...]
+
+    -f, --[no-]force      force checkout updates
+    -i, --[no-]init       initialize uninitialized submodules before update
+    --[no-]remote         use SHA-1 of submodule's remote tracking branch
+    --[no-]recursive      traverse submodules recursively
+    -N, --no-fetch        don't fetch new objects from the remote site
+    --fetch               opposite of --no-fetch
+    --[no-]checkout       use the 'checkout' update strategy (default)
+    -m, --[no-]merge      use the 'merge' update strategy
+    -r, --[no-]rebase     use the 'rebase' update strategy
+    --[no-]reference <repo>
+                          reference repository
+    --[no-]ref-storage-format <format>
+                          specify the reference storage format to use
+    --[no-]object-storage-format <format>
+                          specify the object storage format to use
+    --[no-]dissociate     use --reference only while cloning
+    --[no-]depth <n>      create a shallow clone truncated to the specified number of revisions
+    -j, --[no-]jobs <n>   parallel jobs
+    --[no-]recommend-shallow
+                          whether the initial clone should follow the shallow recommendation
+    -q, --[no-]quiet      don't print cloning progress
+    --[no-]progress       force cloning progress
+    --[no-]require-init   disallow cloning into non-empty directory, implies --init
+    --[no-]single-branch  clone only one branch, HEAD or --branch
+    --[no-]filter <args>  object filtering\n\n";
+
+// Unlike the script, the helper parses each occurrence in order, even after a path.
+pub(super) fn direct(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    use crate::options::{Argument, Flags, long_option, no_value};
+    const NAMES: &[&[u8]] = &[
+        b"super-prefix",
+        b"force",
+        b"init",
+        b"remote",
+        b"recursive",
+        b"fetch",
+        b"checkout",
+        b"merge",
+        b"rebase",
+        b"reference",
+        b"ref-format",
+        b"object-storage-format",
+        b"dissociate",
+        b"depth",
+        b"jobs",
+        b"recommend-shallow",
+        b"quiet",
+        b"progress",
+        b"require-init",
+        b"single-branch",
+        b"filter",
+    ];
+    // Typo suggestions use declared names, except that -j consumes the rest of its word first.
+    let typos: Vec<_> = NAMES
+        .iter()
+        .copied()
+        .filter(|&n| n != b"fetch" && n != b"jobs")
+        .chain([b"no-fetch".as_slice(), b"ref-storage-format"])
+        .collect();
+    let mut flags = Flags::with_dash_operand(args);
+    let mut opts = Options::default();
+    let mut paths = Vec::new();
+    let (mut refs, mut storage, mut jobs, mut depth) = (None, b"files".as_slice(), None, 0);
+    let (mut progress, mut require_init, mut prefix) = (false, false, false);
+    loop {
+        if flags.path_typo(&typos) {
+            return Ok(ExitStatus::Usage);
+        }
+        let arg = match flags.next_with_end_of_options() {
+            None => break,
+            Some(Argument::Operand(path)) => {
+                paths.push(path.clone());
+                continue;
+            }
+            Some(Argument::Flag(arg)) => arg,
+        };
+        let mut attached = None;
+        let (name, on): (&[u8], bool) = match arg {
+            b"h" | b"--help" | b"--help-all" => {
+                if arg == b"--help-all" {
+                    let full = USAGE.replace("    -f,", "    --[no-]super-prefix <prefix>\n                          prefixed path to initial superproject\n    -f,")
+                        .replace("    --[no-]object-storage", "    --[no-]ref-format <format>\n                          alias of --ref-storage-format\n    --[no-]object-storage");
+                    ctx.out.write_all(full.as_bytes()).map_err(output_error)?;
+                } else {
+                    ctx.out.write_all(USAGE.as_bytes()).map_err(output_error)?;
+                }
+                return Ok(ExitStatus::Success);
+            }
+            b"q" => (b"quiet", true),
+            b"f" => (b"force", true),
+            b"i" => (b"init", true),
+            b"N" => (b"fetch", false),
+            b"m" => (b"merge", true),
+            b"r" => (b"rebase", true),
+            b"j" => (b"jobs", true),
+            [b'-', b'-', long @ ..] => {
+                let mut parts = long.splitn(2, |&c| c == b'=');
+                let key = parts.next().unwrap_or_default();
+                attached = parts.next();
+                // Git declares no-fetch, so its positive spelling negates the declared option.
+                if key == b"f"
+                    && !std::env::var_os("GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS")
+                        .map(|v| fori_repo::config_boolean(Some(v.as_bytes())))
+                        .transpose()?
+                        .unwrap_or(false)
+                {
+                    eprint!(
+                        "error: ambiguous option: {} (could be --no-no-fetch or --filter)\n{USAGE}",
+                        String::from_utf8_lossy(long)
+                    );
+                    return Ok(ExitStatus::Usage);
+                }
+                // Count the hidden ref-format alias and its target as a single candidate.
+                let prefix = key.strip_prefix(b"no-").unwrap_or(key);
+                let names: &[&[u8]] = if prefix.starts_with(b"ref-s") {
+                    &[b"ref-storage-format"]
+                } else if prefix.starts_with(b"no-") {
+                    &[b"no-fetch"]
+                } else {
+                    NAMES
+                };
+                let Some(pair) = long_option(long, names)? else {
+                    eprint!("{USAGE}");
+                    return Ok(ExitStatus::Usage);
+                };
+                pair
+            }
+            _ => {
+                eprint!("error: unknown switch `{}'\n{USAGE}", String::from_utf8_lossy(arg));
+                return Ok(ExitStatus::Usage);
+            }
+        };
+        let takes_value = matches!(
+            name,
+            b"super-prefix"
+                | b"reference"
+                | b"ref-format"
+                | b"ref-storage-format"
+                | b"object-storage-format"
+                | b"depth"
+                | b"jobs"
+                | b"filter"
+        );
+        let value = if on && takes_value {
+            let Some(value) = attached.or_else(|| flags.value()) else {
+                if arg == b"j" {
+                    eprintln!("error: switch `j' requires a value");
+                } else {
+                    eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(name));
+                }
+                return Ok(ExitStatus::Usage);
+            };
+            value
+        } else if attached.is_some() {
+            return if name == b"fetch" { no_value(b"no-fetch", !on) } else { no_value(name, on) };
+        } else {
+            b"".as_slice()
+        };
+        match name {
+            b"force" => opts.force = on,
+            b"init" => opts.init = on,
+            b"remote" => opts.remote = on,
+            b"recursive" => opts.recursive = on,
+            b"fetch" => opts.no_fetch = !on,
+            b"no-fetch" => opts.no_fetch = on,
+            b"checkout" => opts.strategy = on.then_some(Strategy::Checkout),
+            b"merge" => opts.strategy = on.then_some(Strategy::Merge),
+            b"rebase" => opts.strategy = on.then_some(Strategy::Rebase),
+            b"reference" if on => opts.references.paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(value))),
+            b"reference" => opts.references.paths.clear(),
+            b"ref-format" | b"ref-storage-format" => refs = on.then_some(value),
+            b"object-storage-format" => storage = if on { value } else { b"files" },
+            b"dissociate" => opts.references.dissociate = on,
+            b"depth" | b"jobs" => {
+                let label = if arg == b"j" {
+                    "switch `j'"
+                } else if name == b"jobs" {
+                    "option `jobs'"
+                } else {
+                    "option `depth'"
+                };
+                let Some(n) = (if on { integer(label, value) } else { Some(0) }) else { return Ok(ExitStatus::Usage) };
+                if name == b"jobs" {
+                    jobs = Some(n);
+                } else {
+                    depth = n;
+                }
+            }
+            b"recommend-shallow" => opts.ignore_shallow = !on,
+            b"quiet" => opts.quiet = on,
+            b"single-branch" => opts.single = Some(on),
+            b"filter" if !on => opts.clone.filter = None,
+            b"filter" if opts.clone.filter.is_some() => return Err(Error::unsupported("multiple submodule filters")),
+            b"filter" => opts.clone.filter = Some(crate::transfer::receive::blob_filter(value)?),
+            b"progress" => progress = on,
+            b"require-init" => require_init = on,
+            b"super-prefix" => prefix = !value.is_empty(),
+            _ => return Err(Error::unsupported("submodule update option")),
+        }
+    }
+    if progress || require_init || prefix {
+        return Err(Error::unsupported("submodule update option"));
+    }
+    if let Some(n) = jobs {
+        opts.jobs = Some(usize::try_from(n).map_err(|_| Error::invalid("'--jobs' cannot be negative"))?);
+    }
+    opts.clone.depth =
+        std::num::NonZeroU32::new(u32::try_from(depth).map_err(|_| Error::invalid("depth must be a positive number"))?);
+    finish(ctx, opts, &paths, refs, storage)
+}
+
+fn finish(
+    ctx: &mut Context<'_>,
+    mut opts: Options,
+    paths: &[OsString],
+    refs: Option<&[u8]>,
+    storage: &[u8],
+) -> Result<ExitStatus> {
     if opts.clone.filter.is_some() && !opts.init {
-        eprintln!("usage: git submodule update --init --filter=<filter-spec> [--] [<path>...]");
+        eprint!("{USAGE}");
         return Ok(ExitStatus::Usage);
     }
     opts.clone.refs = refs.map(super::options::refs).transpose()?;
     super::check_object_storage(storage)?;
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, opts, iter.as_slice()),
-        Format::Sha256 => execute::<Sha256>(ctx, opts, iter.as_slice()),
+        Format::Sha1 => execute::<Sha1>(ctx, opts, paths),
+        Format::Sha256 => execute::<Sha256>(ctx, opts, paths),
     }
 }
 
