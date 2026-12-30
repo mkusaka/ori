@@ -120,7 +120,10 @@ pub(crate) fn upstream_selector(name: &[u8]) -> bool {
 pub(crate) fn ref_candidate(bytes: &[u8]) -> Option<RefName<'_>> {
     let name = RefName::new(bytes).ok()?;
     let (_, local) = name.split_scope();
-    (local.is_root() || local.is_pseudo() || local.as_bytes().starts_with(b"refs/")).then_some(name)
+    // Fast-import also publishes literal one-level names. Use the same
+    // reserved-name check as the writer, without stripping a scope first.
+    (local.is_root() || local.is_pseudo() || local.as_bytes().starts_with(b"refs/") || name.is_branch_slot())
+        .then_some(name)
 }
 
 // Git refs.c:ref_rev_parse_rules, in lookup order.

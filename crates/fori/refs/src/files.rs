@@ -50,6 +50,10 @@ pub fn parse_loose<H: HashKind>(data: &[u8]) -> Result<Target<H>> {
 }
 
 pub(crate) fn loose<H: HashKind>(path: &Path) -> Result<Option<Target<H>>> {
+    Ok(loose_entry(path)?.map(|(value, _)| value))
+}
+
+fn loose_entry<H: HashKind>(path: &Path) -> Result<Option<(Target<H>, fs::Metadata)>> {
     let err = |e| Error::io("read loose reference", path, e);
     for _ in 0..3 {
         let meta = match fs::symlink_metadata(path) {
@@ -68,7 +72,7 @@ pub(crate) fn loose<H: HashKind>(path: &Path) -> Result<Option<Target<H>>> {
             };
             let bytes = dest.as_os_str().as_encoded_bytes();
             if bytes.starts_with(b"refs/") && RefName::qualified(bytes).is_ok() {
-                return Ok(Some(Target::Symbolic(bytes.to_vec())));
+                return Ok(Some((Target::Symbolic(bytes.to_vec()), meta)));
             }
         }
         if !meta.is_file() && !meta.is_symlink() {
@@ -79,7 +83,7 @@ pub(crate) fn loose<H: HashKind>(path: &Path) -> Result<Option<Target<H>>> {
             Err(e) if missing(&e) && !meta.is_symlink() => continue,
             Err(e) => return Err(err(e)),
         };
-        return read_loose(file, path);
+        return Ok(read_loose(file, path)?.map(|target| (target, meta)));
     }
     Err(Error::corrupt("reference changed repeatedly during read"))
 }
@@ -233,6 +237,15 @@ impl<H: HashKind> Files<H> {
         })
     }
     fn visit(&self, prefix: &[u8], current: bool, mut emit: impl FnMut(&[u8], Option<Target<H>>)) -> Result<()> {
+        self.visit_entries(prefix, current, |name, entry| emit(name, entry.map(|(value, _)| value)))
+    }
+
+    pub(crate) fn visit_entries(
+        &self,
+        prefix: &[u8],
+        current: bool,
+        mut emit: impl FnMut(&[u8], Option<(Target<H>, fs::Metadata)>),
+    ) -> Result<()> {
         let root = if current { &self.git } else { &self.common };
         let mut dirs = vec![root.join("refs")];
         while let Some(dir) = dirs.pop() {
@@ -274,7 +287,7 @@ impl<H: HashKind> Files<H> {
                 if self.git != self.common && (name.split_scope().0 == Scope::Current) != current {
                     continue;
                 }
-                match loose(&path) {
+                match loose_entry(&path) {
                     Ok(Some(value)) => {
                         emit(bytes, Some(value));
                     }

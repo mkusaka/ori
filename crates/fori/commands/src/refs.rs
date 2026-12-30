@@ -93,11 +93,21 @@ impl Pack {
         }
         let objects = ctx.objects::<H>()?;
         let mut buf = Vec::new();
-        refs::files::<H>(ctx)?.pack_selected(
-            self.auto,
+        let files = refs::files::<H>(ctx)?;
+        let select = |name: &[u8]| self.selected(name);
+        if self.auto && !files.pack_required(select)? {
+            return Ok(());
+        }
+        // Do not build hook input or rediscover hooks for every prune in an unhooked repository.
+        let hooks = fori_repo::Hooks::new(&ctx.repo)?;
+        let event = "reference-transaction";
+        let active = hooks.configured(event)?.next().is_some() || hooks.find(event).is_some();
+        let mut proposal = refs::Move::<H>::checked(ctx, &[], b"", fori_refs::LogPolicy::Existing)?;
+        files.pack_with_hook(
             !self.keep,
-            |name| self.selected(name),
+            select,
             |id| refs::cached_peel(&objects, id, &mut buf),
+            active.then(|| proposal.pack_hook()),
         )
     }
 }

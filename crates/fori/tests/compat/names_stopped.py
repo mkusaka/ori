@@ -189,6 +189,154 @@ def packed_deletion(base, trace, algorithm):
     r.git('fsck --full --strict')
 
 
+def prune_generation(base, trace, algorithm):
+    for case in ('draft', 'replace', 'advance', 'same-in-place', 'link', 'guard', 'parent', 'root'):
+        r = Repo(base / case, FORI, trace, False, algorithm=algorithm)
+        r.git('branch box/topic')
+        path = r.dot / 'refs/heads/box/topic'
+        lock = path.with_suffix('.lock')
+        log = r.dot / 'logs/refs/heads/box/topic'
+        history = log.read_bytes()
+        peer = r.base / 'peer'
+        saved = r.base / 'saved'
+        peer.mkdir()
+        other = peer / 'topic'
+        other.write_bytes((r.a if case == 'advance' else r.b).encode() + b'\n')
+        captured = []
+
+        def state():
+            return path.lstat().st_ino, path.read_bytes(), log.read_bytes()
+
+        displaced = []
+
+        def replace():
+            if case in ('parent', 'root'):
+                displaced.append(lock.lstat().st_ino)
+            if case == 'guard':
+                lock.rename(saved)
+                lock.write_bytes(b'peer')
+            elif case == 'parent':
+                path.parent.rename(saved)
+                path.parent.symlink_to(peer)
+            elif case == 'root':
+                (r.dot / 'refs').rename(saved)
+                (peer / 'heads/box').mkdir(parents=True)
+                other.rename(peer / 'heads/box/topic')
+                (r.dot / 'refs').symlink_to(peer)
+            elif case == 'link':
+                path.unlink()
+                path.symlink_to(other)
+            elif case == 'same-in-place':
+                path.write_bytes(path.read_bytes() + b'\n')
+            else:
+                other.replace(path)
+            if case in ('parent', 'root'):
+                lock.write_bytes(b'foreign guard')
+            captured.append(state())
+
+        gate = 'after-create ' + ('packed-refs.new' if case == 'draft' else 'refs/heads/box/topic.lock')
+        lost = case in ('parent', 'root', 'guard')
+        result = r.overlap('pack-refs --all', gate, 'rev-parse HEAD', pause_candidate=True,
+                           receipt=replace, success=(not lost, True))
+        check(not r.errors and captured == [state()] and log.read_bytes() == history, (case, result, r.errors))
+        check(r.b.encode() + b' refs/heads/box/topic\n' in (r.dot / 'packed-refs').read_bytes(), case)
+        if case == 'guard':
+            check(lock.read_bytes() == b'peer', case)
+            lock.unlink()
+        elif case in ('parent', 'root'):
+            check(lock.read_bytes() == b'foreign guard', case)
+            directory = path.parent if case == 'parent' else r.dot / 'refs'
+            directory.unlink()
+            saved.rename(directory)
+            # Pinned-parent cleanup can unlink the original guard even after the move.
+            if lock.exists():
+                check(displaced == [lock.lstat().st_ino] and lock.read_bytes() == b'', case)
+                lock.unlink()
+        elif case == 'link':
+            check(path.is_symlink() and path.samefile(other), case)
+            path.unlink()
+        check(r.oid('box/topic') == (r.a if case == 'advance' else r.b), case)
+        check(not list(r.dot.rglob('*.lock')), case)
+        r.git('fsck --full --strict')
+
+    # Reverse pruning can remove the referent before a relative storage link.
+    r = Repo(base / 'relative', FORI, trace, False, algorithm=algorithm)
+    heads = r.dot / 'refs/heads'
+    for name in ('a', 'z'):
+        (heads / name).symlink_to('main')
+    result = r.run('pack-refs --all', exe=FORI)
+    check(result.returncode == 0 and b"unable to resolve reference 'refs/heads/a'" in result.stderr, result)
+    check((heads / 'a').is_symlink() and not (heads / 'z').is_symlink() and not (heads / 'main').exists(), result)
+    (heads / 'a').unlink()
+    check(r.oid('a') == r.oid('z') == r.b, 'missing packed link target')
+    r.git('fsck --full --strict')
+
+
+def prune_hook_peer(base, trace, algorithm):
+    for case in ('replace', 'guard', 'packed'):
+        r = Repo(base / case, FORI, trace, False, algorithm=algorithm)
+        r.git('branch topic')
+        r.git('pack-refs --all')
+        packed = r.dot / 'packed-refs'
+        original = packed.read_bytes()
+        r.git('branch loose')
+        path = r.dot / 'refs/heads/loose'
+        lock = path.with_suffix('.lock')
+        peer = r.root / 'peer'
+        peer.write_bytes({'replace': path.read_bytes(), 'guard': b'peer', 'packed': original}[case])
+        inode = peer.stat().st_ino
+        target = {'replace': path, 'guard': lock, 'packed': packed}[case]
+        hook = r.dot / 'hooks/reference-transaction'
+        hook.write_text('#!/bin/sh\ncat >>trace\nif test "$1" = prepared && test -e .git/refs/heads/loose.lock; '
+                        'then mv peer ' + str(target.relative_to(r.root)) + '; fi\n')
+        hook.chmod(0o755)
+        result = r.run('pack-refs --all', exe=FORI)
+        check(result.returncode == (128 if case == 'guard' else 0), result)
+        check(target.stat().st_ino == inode and path.read_bytes() == r.b.encode() + b'\n', case)
+        if case == 'guard':
+            check(lock.read_bytes() == b'peer', case)
+            lock.unlink()
+        if case == 'packed':
+            check(packed.read_bytes() == original, case)
+        check(not list(r.dot.rglob('*.lock')), case)
+        r.git('fsck --full --strict')
+
+    r = Repo(base / 'referent', FORI, trace, False, algorithm=algorithm)
+    link = r.dot / 'refs/heads/z'
+    link.symlink_to('main')
+    hook = r.dot / 'hooks/reference-transaction'
+    hook.write_text('#!/bin/sh\ncat >/dev/null\nif test "$1" = prepared && test -f .git/refs/heads/z.lock; '
+                    'then echo ' + r.a + ' >.git/refs/heads/main; fi\n')
+    hook.chmod(0o755)
+    r.run('pack-refs --all', exe=FORI).check_returncode()
+    check(link.is_symlink() and r.oid('z') == r.oid('main') == r.a, 'lost changed storage link target')
+    check(not list(r.dot.rglob('*.lock')), 'storage link guard residue')
+    link.unlink()
+    r.git('fsck --full --strict')
+
+    # A committed hook edits the installed file without changing inode, size or mtime.
+    r = Repo(base / 'committed', FORI, trace, False, algorithm=algorithm)
+    r.git('branch topic')
+    hook = r.dot / 'hooks/reference-transaction'
+    hook.write_text('''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+sys.stdin.buffer.read()
+if sys.argv[1] == 'committed' and Path('.git/packed-refs.lock').exists():
+    path = Path('.git/packed-refs')
+    st = path.stat()
+    path.write_bytes(path.read_bytes().replace(b'%s refs/heads/topic', b'%s refs/heads/topic'))
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+''' % (r.b, r.a))
+    hook.chmod(0o755)
+    r.run('pack-refs --all', exe=FORI).check_returncode()
+    check(r.a.encode() + b' refs/heads/topic\n' in (r.dot / 'packed-refs').read_bytes(), 'peer not published')
+    check((r.dot / 'refs/heads/topic').read_bytes() == r.b.encode() + b'\n' and r.oid('topic') == r.b,
+          'pruned against modified packed image')
+    check(not list(r.dot.rglob('*.lock')), 'committed hook residue')
+    r.git('fsck --full --strict')
+
+
 def packed_peer(base, trace, command, target):
     r = Repo(base, FORI, trace, False)
     r.git('branch topic')
@@ -1227,13 +1375,15 @@ def branch_races(base, trace, table, algorithm):
         check(r.run('show-ref --verify --quiet refs/heads/moved').returncode == 1, 'published stale rename')
 
     # The branch tip can stay fixed while the evidence that it was merged changes.
-    for name in ('upstream', 'appears', 'fallback', 'shorthand'):
+    for name in ('upstream', 'appears', 'fallback', 'shorthand', 'literal'):
         r = Repo(base / name, FORI, trace, table, algorithm=algorithm)
         r.git('branch topic')
         r.git('branch sibling')
         remote = 'refs/remotes/team/main'
-        if name == 'shorthand':
-            remote = 'refs/tags/late'
+        if name in ('shorthand', 'literal'):
+            remote = 'refs/tags/late' if name == 'shorthand' else 'late'
+            if name == 'literal':
+                r.git('branch late')
             r.git('config branch.topic.remote .')
             r.git('config branch.topic.merge late')
         elif name != 'fallback':
@@ -1369,6 +1519,9 @@ if __name__ == '__main__':
         for target in ('update', 'table', 'lock', 'rollback'):
             replaced_table(root / 'replacement' / target, injection, target)
         trace = build_trace(root)
+        for algo in ('sha1', 'sha256'):
+            prune_generation(root / 'prune-generation' / algo, trace, algo)
+            prune_hook_peer(root / 'prune-hook' / algo, trace, algo)
         require_dynamic(FORI, trace, root)
         for tables in (False, True):
             occupied_aliases(root / f'occupied-{tables}', trace, tables)

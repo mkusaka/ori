@@ -1,7 +1,8 @@
 use crate::{
-    Files, PackedRefs, Peel, RefName, Scope, Target,
+    Files, PackedRefs, Peel, Phase, RefName, Scope, Target, TransactionHook,
     files::{loose, packed_destination, same_generation},
-    publish::{check_draft, prune},
+    publish::{check_draft, check_path, prune},
+    transaction::notify,
 };
 use fori_core::{ClosedLock, Error, FileMode, HashKind, Id, Reason, Result, TempFile};
 use std::{
@@ -71,6 +72,27 @@ impl PackedGuard {
     }
 }
 
+// A veto releases the draft or loose lock before the aborted hook runs.
+fn phase<T>(hook: &mut Option<&mut dyn TransactionHook>, event: Phase, lines: &[u8], held: T) -> Result<T> {
+    if let Err(error) = notify(hook, event, lines) {
+        drop(held);
+        let _ = notify(hook, Phase::Aborted, lines);
+        return Err(error);
+    }
+    Ok(held)
+}
+
+fn row<H: HashKind>(lines: &mut Vec<u8>, name: RefName<'_>, old: Id<H>, new: Id<H>) {
+    let edit = crate::Edit {
+        name,
+        expected: crate::Expected::Id(old),
+        change: if new.is_null() { crate::Change::Delete } else { crate::Change::Set(new) },
+        follow: crate::Follow::NoDeref,
+        message: b"",
+    };
+    crate::hook_line(lines, &edit, name.as_bytes());
+}
+
 impl<H: HashKind> Files<H> {
     pub(crate) fn lock_packed(&self) -> Result<PackedGuard> {
         self.lock_packed_at(packed_destination(&self.common)?)
@@ -97,7 +119,7 @@ impl<H: HashKind> Files<H> {
         mut tx: crate::Transaction<'_, H>,
         peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
     ) -> Result<()> {
-        use crate::{Change, Expected, Phase, transaction::notify};
+        use crate::{Change, Expected};
         tx.validate()?;
         let mut lines = Vec::new();
         let mut records = BTreeMap::new();
@@ -173,11 +195,21 @@ impl<H: HashKind> Files<H> {
         auto: bool,
         prune_loose: bool,
         selected: impl Fn(&[u8]) -> bool,
-        mut peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
+        peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
     ) -> Result<()> {
         if auto && !self.pack_required(&selected)? {
             return Ok(());
         }
+        self.pack_with_hook(prune_loose, selected, peel, None)
+    }
+
+    pub fn pack_with_hook(
+        &self,
+        prune_loose: bool,
+        selected: impl Fn(&[u8]) -> bool,
+        mut peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
+        mut hook: Option<&mut dyn TransactionHook>,
+    ) -> Result<()> {
         let guard = self.lock_packed()?;
         let path = &guard.path;
         let data = Self::packed_at(path)?;
@@ -187,45 +219,56 @@ impl<H: HashKind> Files<H> {
             records.insert(record.name, (record.id, record.peel));
         }
         let mut refs = BTreeMap::new();
-        self.overlay(b"refs/", false, &mut refs, &mut BTreeSet::new())?;
+        self.visit_entries(b"refs/", false, |name, entry| {
+            if let Some((Target::Direct(id, _), stamp)) = entry {
+                refs.insert(name.to_vec(), (id, stamp));
+            }
+        })?;
         let mut candidates = Vec::new();
-        for (key, target) in &refs {
+        let mut lines = Vec::new();
+        for (key, &(id, ref stamp)) in &refs {
             let name = RefName::new(key)?;
             if name.split_scope().0 != Scope::Shared || !selected(key) {
                 continue;
             }
-            if let Target::Direct(id, _) = target {
-                // Validate before replacing an older packed value or scheduling loose pruning.
-                let state = match peel(*id) {
-                    Ok(Some(target)) => Peel::Peeled(target),
-                    Ok(None) => Peel::NotTag,
-                    Err(e) if matches!(e.reason(), Reason::Missing(hex) if *hex == id.to_string()) => {
-                        eprintln!("error: {} does not point to a valid object!", String::from_utf8_lossy(key));
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-                records.insert(name, (*id, state));
-                if prune_loose {
-                    candidates.push((name, *id));
+            // Validate before replacing an older packed value or scheduling loose pruning.
+            let state = match peel(id) {
+                Ok(Some(target)) => Peel::Peeled(target),
+                Ok(None) => Peel::NotTag,
+                Err(e) if matches!(e.reason(), Reason::Missing(hex) if *hex == id.to_string()) => {
+                    eprintln!("error: {} does not point to a valid object!", String::from_utf8_lossy(key));
+                    continue;
                 }
+                Err(e) => return Err(e),
+            };
+            records.insert(name, (id, state));
+            if hook.is_some() {
+                row(&mut lines, name, Id::null(), id);
+            }
+            if prune_loose {
+                candidates.push((name, id, stamp));
             }
         }
+        phase(&mut hook, Phase::Preparing, &lines, ())?;
         let staged = self.stage_packed(path, records, peel)?;
+        let staged = phase(&mut hook, Phase::Prepared, &lines, staged)?;
         // Pin this generation across rename and pruning so its inode cannot be recycled.
         let pinned = (!candidates.is_empty())
             .then(|| staged.file.file().try_clone())
             .transpose()
             .map_err(|e| Error::io("pin packed references", path, e))?;
         let stamp = guard.install(staged)?;
-        let Some(pinned) = pinned else { return Ok(()) };
-        let installed = pinned.metadata().map_err(|e| Error::io("stat packed references", path, e))?;
+        // Do not adopt edits made by a committed hook as the generation we installed.
+        let installed = pinned.as_ref().map(fs::File::metadata);
+        let _ = notify(&mut hook, Phase::Committed, &lines);
+        let (Some(pinned), Some(installed)) = (pinned, installed) else { return Ok(()) };
+        let installed = installed.map_err(|e| Error::io("stat packed references", path, e))?;
         // Rename changes ctime. Check the draft before using the new generation for pruning.
         check_draft(path, &stamp)?;
         let packing = guard.lock.path().to_owned();
         drop(guard);
         let path = self.common.join("packed-refs");
-        self.prune_packed(candidates, || {
+        self.prune_packed(candidates, hook, || {
             // An in-flight packer could already have sampled an intervening loose value.
             matches!(packing.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
                 && path.metadata().is_ok_and(|m| same_generation(&m, &installed))
@@ -264,18 +307,59 @@ impl<H: HashKind> Files<H> {
         Rewrite::new(tmp)
     }
 
-    fn prune_packed(&self, candidates: Vec<(RefName<'_>, Id<H>)>, still_installed: impl Fn() -> bool) -> Result<()> {
-        // The loose value can change during the rewrite. Never prune a different one.
-        for (name, id) in candidates {
+    fn prune_packed(
+        &self,
+        candidates: Vec<(RefName<'_>, Id<H>, &fs::Metadata)>,
+        mut hook: Option<&mut dyn TransactionHook>,
+        still_installed: impl Fn() -> bool,
+    ) -> Result<()> {
+        let mut lines = Vec::new();
+        // Git prepends each selected reference to its prune list.
+        for (name, id, stamp) in candidates.into_iter().rev() {
             let file = self.path(name, false)?;
+            if hook.is_some() {
+                lines.clear();
+                row(&mut lines, name, id, Id::null());
+                phase(&mut hook, Phase::Preparing, &lines, ())?;
+            }
+            check_path(&file, name, false)?;
             let lock = match self.loose_timeout.take(&file) {
-                Ok(lock) => lock.close()?,
+                Ok(lock) => lock,
                 Err(e) if matches!(e.reason(), Reason::Locked(_)) || e.is_not_found() => continue,
                 Err(e) => return Err(e),
             };
-            if matches!(loose::<H>(&file)?,Some(Target::Direct(current,_)) if current == id) {
+            let owner = lock.file().metadata().map_err(|e| Error::io("inspect prune lock", lock.path(), e))?;
+            let lock = lock.close()?;
+            check_path(&file, name, false)?;
+            unchanged(lock.path(), Some(&owner))?;
+            let matches_tip = || -> Result<bool> {
+                match loose::<H>(&file) {
+                    // A previously pruned referent can leave a relative storage link dangling.
+                    Err(e) if stamp.is_symlink() && e.is_not_found() => {
+                        let name = String::from_utf8_lossy(name.as_bytes());
+                        eprintln!("error: cannot lock ref '{name}': unable to resolve reference '{name}'");
+                        Ok(false)
+                    }
+                    result => Ok(matches!(result?, Some(Target::Direct(current, _)) if current == id)),
+                }
+            };
+            if matches_tip()? {
+                let lock = phase(&mut hook, Phase::Prepared, &lines, lock)?;
+                check_path(&file, name, false)?;
+                unchanged(lock.path(), Some(&owner))?;
+                // The link's own generation says nothing about edits to its referent.
+                if stamp.is_symlink() && !matches_tip()? {
+                    continue;
+                }
                 if !still_installed() {
                     break;
+                }
+                // A same-tip replacement is not the loose file selected for packing.
+                match file.symlink_metadata() {
+                    Ok(now) if same_generation(&now, stamp) => (),
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(Error::io("inspect loose reference", &file, e)),
                 }
                 match fs::remove_file(&file) {
                     Ok(()) => (),
@@ -285,6 +369,7 @@ impl<H: HashKind> Files<H> {
                 crate::published();
                 drop(lock);
                 prune(&file, crate::publish::prune_depth(name));
+                let _ = notify(&mut hook, Phase::Committed, &lines);
             }
         }
         Ok(())
