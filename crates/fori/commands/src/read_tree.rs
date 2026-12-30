@@ -131,7 +131,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     if opts.update {
         use crate::switch::{Operation, transition};
         let op = if opts.reset {
-            Operation::Discard
+            Operation::ForceCheckout
         } else if earlier.is_empty() && config.boolean("core.sparsecheckout", false)? {
             Operation::Reapply
         } else if earlier.is_empty() {

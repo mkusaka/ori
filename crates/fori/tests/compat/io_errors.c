@@ -7,6 +7,12 @@
 #include <pthread.h>
 #endif
 
+/* A signal notifier can call send while another wrapper holds the getenv lock. */
+static volatile sig_atomic_t trace_send;
+__attribute__((constructor)) static void configure_send(void) {
+    trace_send = getenv("OV_IO_SEND") != NULL;
+}
+
 /* One independent O_APPEND description per event. Its offset after write
  * gives a unique ordinal even when several threads or helpers race. */
 static int event(const char *op, const char *path) {
@@ -71,7 +77,7 @@ static int descriptor(const char *op, int fd) {
         errno = saved;
         return 0;
     }
-    if (fd > 2 && getenv("OV_IO_SEND") && !strcmp(op,"write") &&
+    if (fd > 2 && trace_send && !strcmp(op,"write") &&
         (S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode))) return event("send","socket");
     if (!strcmp(op,"fsync") ? !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) :
         (!S_ISREG(st.st_mode) || (fcntl(fd,F_GETFL) & O_ACCMODE) == O_RDONLY)) {
@@ -163,12 +169,12 @@ WRAP(renamex_np)(const char *a,const char *b,unsigned int flags) {
 RECORD(renamex_np)
 #endif
 BYTES(send)(int fd,const void *data,size_t n,int flags) {
-    if (getenv("OV_IO_SEND") && event("send","socket")) return -1;
+    if (trace_send && event("send","socket")) return -1;
     return REAL(send)(fd,data,n,flags);
 }
 RECORD(send)
 BYTES(sendto)(int fd,const void *data,size_t n,int flags,const struct sockaddr *to,socklen_t len) {
-    if (getenv("OV_IO_SEND") && event("send","socket")) return -1;
+    if (trace_send && event("send","socket")) return -1;
     return REAL(sendto)(fd,data,n,flags,to,len);
 }
 RECORD(sendto)

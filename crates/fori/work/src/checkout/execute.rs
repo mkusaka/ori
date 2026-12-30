@@ -444,18 +444,20 @@ impl Worktree {
     /// As for vacant_after, but also visit directories after their children.
     /// A move can plan rmdir without retaining a copy of every file name.
     pub fn inspect_removals(&self, name: RepoPath<'_>, mut removing: impl FnMut(&[u8], bool) -> bool) -> Result<bool> {
+        self.inspect_entries(name, |p, stat| removing(p, stat.mode & 0o170000 == 0o040000))
+    }
+
+    /// Keep the observation that authorized removal, not a later lookup by name.
+    pub fn inspect_entries(
+        &self,
+        name: RepoPath<'_>,
+        mut removing: impl FnMut(&[u8], crate::FileStat) -> bool,
+    ) -> Result<bool> {
         let bytes = name.as_bytes();
         let fd = self
             .at(bytes, |dir, leaf| fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()))
             .map_err(|e| Error::io("inspect directory", path(bytes), e.into()))?;
-        inspect(
-            fd,
-            &mut bytes.to_vec(),
-            &mut |p, stat| removing(p, stat.mode & 0o170000 == 0o040000),
-            None,
-            0,
-            self.precompose,
-        )
+        inspect(fd, &mut bytes.to_vec(), &mut removing, None, 0, self.precompose)
     }
 
     /// Only the planned absorption or gitfile disconnect accounts for the
@@ -484,18 +486,14 @@ impl Worktree {
     /// Enumerate forced D/F replacements before taking the index lock. A
     /// newly appeared file at execution time must not be deleted recursively.
     pub fn displace(&self, name: RepoPath<'_>, out: &mut Vec<(Vec<u8>, crate::FileStat)>) -> Result<()> {
-        let bytes = name.as_bytes();
-        let fd = self
-            .at(bytes, |dir, leaf| fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()))
-            .map_err(|e| Error::io("inspect directory", path(bytes), e.into()))?;
-        let mut collect = |child: &[u8], stat| {
+        let collect = |child: &[u8], stat| {
             if RepoPath::new(child).is_err() {
                 return false;
             }
             out.push((child.to_vec(), stat));
             true
         };
-        if !inspect(fd, &mut bytes.to_vec(), &mut collect, None, 0, self.precompose)? {
+        if !self.inspect_entries(name, collect)? {
             return Err(Error::unsupported("nested repository or nonportable checkout obstruction"));
         }
         Ok(())
