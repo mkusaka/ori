@@ -55,13 +55,25 @@ impl Parent {
         Ok(Self(inputs))
     }
 
-    pub(super) fn check(&self, ctx: &Context<'_>) -> Result<()> {
+    // Init writes the common config. Do not adopt a new index or manifest with it.
+    pub(super) fn registered(&mut self, ctx: &Context<'_>) -> Result<()> {
+        let config = ctx.repo.layout.common_dir.join("config");
+        for (path, stamp) in &mut self.0 {
+            if *path == config {
+                *stamp = Stamp::get(path)?;
+            }
+        }
+        self.check(&ctx.repo)
+    }
+
+    pub(super) fn check(&self, repo: &Repository) -> Result<()> {
         for (path, stamp) in &self.0 {
             if Stamp::get(path)? != *stamp {
                 return Err(Error::invalid("superproject changed during submodule update"));
             }
         }
-        if Repository::resolve_child_git_dir(ctx.root()?)?.as_ref() != Some(&ctx.repo.layout.git_dir) {
+        let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing superproject root"))?;
+        if Repository::resolve_child_git_dir(root)?.as_ref() != Some(&repo.layout.git_dir) {
             return Err(Error::invalid("superproject gitdir changed during submodule update"));
         }
         Ok(())
@@ -790,7 +802,7 @@ impl<H: HashKind> Fresh<H> {
         let parent = (plans.len() > 1).then(|| Parent::capture(ctx)).transpose()?;
         for plan in plans {
             if let Some(parent) = &parent {
-                parent.check(ctx)?;
+                parent.check(&ctx.repo)?;
             }
             plan.install(ctx, quiet, true, top, policy, references)?;
         }

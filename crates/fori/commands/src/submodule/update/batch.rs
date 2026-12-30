@@ -5,8 +5,8 @@ use crate::{prune_packed::Stamp, revision, submodule::children};
 use fori_repo::Repository;
 use std::{io, os::unix::fs::MetadataExt, path::Path};
 
-// Capture every sibling before starting the first transfer. An explicit force
-// applies to the inspected index, not one staged by a peer during the fetch.
+// Force applies to the inspected index, not a peer's new staging while
+// a fetch or an earlier sibling's checkout was running.
 pub(super) struct Checkout {
     name: Vec<u8>,
     index: Option<Stamp>,
@@ -23,15 +23,15 @@ fn directory(path: &Path) -> Result<(u64, u64)> {
 }
 
 impl Checkout {
-    pub(super) fn capture(repo: &Repository, name: Vec<u8>) -> Result<Box<Self>> {
+    pub(super) fn capture(repo: &Repository, name: Vec<u8>) -> Result<Self> {
         let layout = &repo.layout;
         let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
-        Ok(Box::new(Self {
+        Ok(Self {
             name,
             index: Stamp::get(&layout.index_file)?,
             root: directory(root)?,
             admin: directory(&layout.git_dir)?,
-        }))
+        })
     }
 
     pub(super) fn check<H: HashKind>(&self, child: &Context<'_>, head: Option<Id<H>>) -> Result<()> {
@@ -41,7 +41,7 @@ impl Checkout {
             || directory(&layout.git_dir)? != self.admin
             || Repository::resolve_child_git_dir(root)?.as_ref() != Some(&layout.git_dir)
         {
-            return Err(Error::invalid("submodule directory changed during fetch"));
+            return Err(Error::invalid("submodule directory changed during update"));
         }
         let current = Repository::discover_child(root, &child.overrides)?;
         if current.layout.git_dir != layout.git_dir
@@ -50,11 +50,11 @@ impl Checkout {
             || current.layout.index_file != layout.index_file
             || !super::same_config(&current.config, &child.repo.config)
         {
-            return Err(Error::invalid("submodule configuration changed during fetch"));
+            return Err(Error::invalid("submodule configuration changed during update"));
         }
         let resolved = revision::head::<H>(&current.layout)?;
         if resolved.id != head || resolved.name != self.name || Stamp::get(&layout.index_file)? != self.index {
-            return Err(Error::invalid("submodule HEAD or index changed during fetch"));
+            return Err(Error::invalid("submodule HEAD or index changed during update"));
         }
         Ok(())
     }
@@ -63,30 +63,30 @@ impl Checkout {
 pub(super) enum Prepared<H: HashKind> {
     Local(Id<H>),
     Blocked(Id<H>),
-    Fetch(Box<PreparedUpdate<H>>, Box<Checkout>),
+    Fetch(Box<PreparedUpdate<H>>),
 }
 
 impl<H: HashKind> Move<H> {
     fn prepare(self, ctx: &Context<'_>, force: bool, group: bool) -> Result<Move<H, Prepared<H>>> {
-        let Self { repo, dir, head, target, display } = self;
+        let Self { repo, dir, head, checkout, target, display } = self;
         let mut sink = io::sink();
         let mut child = children::context(repo, dir.clone(), &ctx.overrides, &mut sink);
         child.optional_locks = ctx.optional_locks;
         let (id, fetch) = match target {
             Destination::Local(id) => (id, None),
-            Destination::Fetch(request, checkout) => {
+            Destination::Fetch(request) => {
                 if child.repo.config.boolean("submodule.recurse", false)? || head.is_none() {
                     return Err(Error::unsupported("recursive or unborn submodule fetch"));
                 }
                 checkout.check(&child, head)?;
                 let pending = prepare_update(&child, request)?;
-                (pending.target(), Some((pending, checkout)))
+                (pending.target(), Some(pending))
             }
         };
         let mut target = Prepared::Local(id);
         if (group || fetch.is_some()) && (force || head != Some(id)) {
             let before = head.ok_or_else(|| Error::unsupported("submodule update on unborn branch"))?;
-            if let Some((pending, _)) = &fetch {
+            if let Some(pending) = &fetch {
                 child.repo.layout.alternates.push(pending.objects().to_owned());
             }
             let objects = child.objects::<H>()?;
@@ -97,10 +97,10 @@ impl<H: HashKind> Move<H> {
                 target = Prepared::Blocked(id);
             }
         }
-        if let Some((pending, checkout)) = fetch {
-            target = Prepared::Fetch(Box::new(pending), checkout);
+        if let Some(pending) = fetch {
+            target = Prepared::Fetch(Box::new(pending));
         }
-        Ok(Move { repo: child.repo, dir, head, target, display })
+        Ok(Move { repo: child.repo, dir, head, checkout, target, display })
     }
 }
 
