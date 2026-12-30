@@ -87,6 +87,23 @@ impl Table {
     }
 }
 
+const WINDOW: usize = 4096;
+
+// Only spilled reference records can be windowed. Keep decoding and validation in record().
+fn framed<H: HashKind>(bytes: &[u8]) -> bool {
+    let mut input = Input(bytes);
+    let Ok(value) = input.len().and_then(|_| input.len()) else { return false };
+    if input.take(value >> 3).is_err() || input.var().is_err() {
+        return false;
+    }
+    match value & 7 {
+        1 => input.0.len() >= H::LEN,
+        2 => input.0.len() >= 2 * H::LEN,
+        3 => input.string().is_ok(),
+        _ => true,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Record {
     Index,
@@ -97,6 +114,8 @@ enum Record {
 #[derive(Default)]
 pub(in crate::table) struct Cursor<H: HashKind> {
     buf: Vec<u8>,
+    body: u64,
+    window: usize,
     at: usize,
     end: usize,
     next: u64,
@@ -119,9 +138,18 @@ impl<H: HashKind> Cursor<H> {
         if self.next > t.end || len <= base {
             return Err(bad());
         }
-        self.buf.resize(len.checked_sub(base).ok_or_else(bad)?, 0);
-        t.read(pos.checked_add(base as u64).ok_or_else(bad)?, &mut self.buf)?;
-        let (body, count) = self.buf.split_last_chunk::<2>().ok_or_else(bad)?;
+        self.body = pos.checked_add(base as u64).ok_or_else(bad)?;
+        self.window = 0;
+        let len = len.checked_sub(base).ok_or_else(bad)?;
+        let bytes = if let Source::Bytes(bytes) = &t.file {
+            let start = usize::try_from(self.body).map_err(|_| bad())?;
+            bytes.get(start..).and_then(|s| s.get(..len)).ok_or_else(bad)?
+        } else {
+            self.buf.resize(len, 0);
+            t.read(self.body, &mut self.buf)?;
+            &self.buf
+        };
+        let (body, count) = bytes.split_last_chunk::<2>().ok_or_else(bad)?;
         let n = usize::from(u16::from_be_bytes(*count));
         self.end = block::records_end(body.len(), n).ok_or_else(bad)?;
         let mut offsets = Input(body.get(self.end..).ok_or_else(bad)?);
@@ -133,8 +161,46 @@ impl<H: HashKind> Cursor<H> {
         self.at = 0;
         Ok(kind)
     }
+    // A heap entry may wait for every other layer. Don't keep an entire spill block
+    // behind it. The full block and restart trailer were checked at load time.
+    pub(in crate::table) fn park(&mut self, t: &Table) -> Result<()> {
+        if self.at == self.end {
+            self.buf = Vec::new();
+        } else if matches!(t.file, Source::Shared { .. }) && self.buf.capacity() > WINDOW {
+            let skip = self.at.checked_sub(self.window).ok_or_else(bad)?;
+            let tail = self.buf.get(skip..).ok_or_else(bad)?;
+            let n = self.end.checked_sub(self.at).ok_or_else(bad)?.min(WINDOW).min(tail.len());
+            self.buf = tail.get(..n).ok_or_else(bad)?.to_vec();
+            self.window = self.at;
+        }
+        Ok(())
+    }
     fn record(&mut self, t: &Table, kind: Record) -> Result<u64> {
-        let mut input = Input(self.buf.get(self.at..self.end).ok_or_else(bad)?);
+        let remaining = self.end.checked_sub(self.at).ok_or_else(bad)?;
+        let bytes = if let Source::Bytes(bytes) = &t.file {
+            let start = usize::try_from(self.body).map_err(|_| bad())?.checked_add(self.at).ok_or_else(bad)?;
+            bytes.get(start..).and_then(|s| s.get(..remaining)).ok_or_else(bad)?
+        } else {
+            let mut skip = self.at.checked_sub(self.window).ok_or_else(bad)?;
+            if self.buf.len().saturating_sub(skip) < remaining {
+                // Refill only at a record boundary. A long key or symbolic value may
+                // span windows; grow up to the validated block end, never past it.
+                while !framed::<H>(self.buf.get(skip..).ok_or_else(bad)?) {
+                    let available = self.buf.len().checked_sub(skip).ok_or_else(bad)?;
+                    if available == remaining {
+                        return Err(bad());
+                    }
+                    let n = remaining.min(WINDOW.max(available.saturating_mul(2)));
+                    self.buf.resize(n, 0);
+                    t.read(self.body.checked_add(self.at as u64).ok_or_else(bad)?, &mut self.buf)?;
+                    self.window = self.at;
+                    skip = 0;
+                }
+            }
+            let bytes = self.buf.get(skip..).ok_or_else(bad)?;
+            bytes.get(..remaining.min(bytes.len())).ok_or_else(bad)?
+        };
+        let mut input = Input(bytes);
         let prefix = input.len()?;
         let value = input.len()?;
         let suffix = input.take(value >> 3)?;
@@ -166,7 +232,7 @@ impl<H: HashKind> Cursor<H> {
                 _ => return Err(bad()),
             };
         }
-        self.at = self.end.checked_sub(input.0.len()).ok_or_else(bad)?;
+        self.at = self.at.checked_add(bytes.len().checked_sub(input.0.len()).ok_or_else(bad)?).ok_or_else(bad)?;
         Ok(delta)
     }
     pub(in crate::table) fn seek(&mut self, t: &Table, key: &[u8], display_exact: bool) -> Result<bool> {
@@ -179,7 +245,9 @@ impl<H: HashKind> Cursor<H> {
                 _ => return Err(bad()),
             }
             loop {
-                if self.at == self.end {
+                // The highest level may span several adjacent blocks. Keep pos at
+                // its first block so even a later sibling must descend below it.
+                if self.at == self.end && (pos != t.index || !self.next_block(t, b'i')?) {
                     return Ok(false);
                 }
                 let child = self.record(t, Record::Index)?;
@@ -200,26 +268,32 @@ impl<H: HashKind> Cursor<H> {
         self.next_record(t, Record::Reference)
     }
     fn next_record(&mut self, t: &Table, kind: Record) -> Result<bool> {
-        if self.at == self.end {
-            let mut pos = self.next;
+        if self.at == self.end && !self.next_block(t, b'r')? {
+            return Ok(false);
+        }
+        self.record(t, kind)?;
+        Ok(true)
+    }
+    fn next_block(&mut self, t: &Table, expected: u8) -> Result<bool> {
+        let mut pos = self.next;
+        if pos >= t.end {
+            return Ok(false);
+        }
+        let mut kind = [0];
+        t.read(pos, &mut kind)?;
+        if kind == [0] && t.size != 0 {
+            pos = pos.div_ceil(t.size).checked_mul(t.size).ok_or_else(bad)?;
             if pos >= t.end {
                 return Ok(false);
             }
-            let mut kind = [0];
             t.read(pos, &mut kind)?;
-            if kind == [0] && t.size != 0 {
-                pos = pos.div_ceil(t.size).checked_mul(t.size).ok_or_else(bad)?;
-                if pos >= t.end {
-                    return Ok(false);
-                }
-                t.read(pos, &mut kind)?;
-            }
-            if kind != *b"r" {
-                return Ok(false);
-            }
-            self.load(t, pos)?;
         }
-        self.record(t, kind)?;
+        if kind != [expected] {
+            return Ok(false);
+        }
+        if self.load(t, pos)? != expected {
+            return Err(bad());
+        }
         Ok(true)
     }
 }

@@ -79,6 +79,10 @@ impl Pins {
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/support/windows.rs"]
+mod windows;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

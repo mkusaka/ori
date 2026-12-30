@@ -110,7 +110,8 @@ impl<H: HashKind> Reftable<H> {
         let mut active = BinaryHeap::with_capacity(tables.len());
         for member in tables {
             let mut row = Cursor::<H>::default();
-            if row.seek(&member.table, start, false)? {
+            if row.seek(&member.table, start, false)? && row.key.starts_with(prefix) {
+                row.park(&member.table)?;
                 active.push((Reverse(std::mem::take(&mut row.key)), rows.len()));
                 rows.push((member, row));
             }
@@ -120,9 +121,6 @@ impl<H: HashKind> Reftable<H> {
         while let Some(first) = active.pop() {
             let (Reverse(key), _) = &first;
             let key = key.as_slice();
-            if !key.starts_with(prefix) {
-                break;
-            }
             while active.peek().is_some_and(|next| next.0 == first.0)
                 && let Some(next) = active.pop()
             {
@@ -147,8 +145,11 @@ impl<H: HashKind> Reftable<H> {
             for (Reverse(key), index) in std::iter::once(first).chain(advance.drain(..)) {
                 let (member, row) = rows.get_mut(index).ok_or_else(|| Error::corrupt("invalid reftable cursor"))?;
                 row.key = key;
-                if row.advance(&member.table)? {
+                if row.advance(&member.table)? && row.key.starts_with(prefix) {
+                    row.park(&member.table)?;
                     active.push((Reverse(std::mem::take(&mut row.key)), index));
+                } else {
+                    *row = Cursor::default();
                 }
             }
         }

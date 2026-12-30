@@ -140,6 +140,64 @@ fn alias_pages<H: HashKind>(algo: &str, tables: bool) -> Test {
     Ok(())
 }
 
+#[test]
+fn multi_block_root_keeps_late_creates_updates_and_tombstones() -> Test {
+    indexed_tail::<Sha1>("sha1", 0)?;
+    indexed_tail::<Sha256>("sha256", 9)
+}
+
+fn indexed_tail<H: HashKind>(algo: &str, padding: usize) -> Test {
+    use fori_refs::{Next, Query, RefPage};
+    let repo = fixture(algo, true, "indexed-tail")?;
+    let root = repo.0.join(".git");
+    let dir = root.join("reftable");
+    let id = repo.git(&["rev-parse", "main"]);
+    let tip = std::str::from_utf8(id.trim_ascii())?;
+    repo.git(&["branch", "topic-9998", "side"]);
+    repo.git(&["branch", "topic-9999", "side"]);
+    repo.git(&["symbolic-ref", "refs/heads/moved", "refs/heads/topic-9998"]);
+    repo.git(&["pack-refs", "--all"]);
+    let mut child = repo
+        .command(&["-c", "reftable.blockSize=256", "update-ref", "--stdin"])
+        .env("GIT_TEST_REFTABLE_AUTOCOMPACTION", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or("stdin")?;
+    for i in 0..padding {
+        writeln!(input, "start\ncreate refs/heads/pad{i} {tip}\ncommit")?;
+    }
+    writeln!(input, "start")?;
+    for i in 0..360 {
+        writeln!(input, "create refs/heads/topic-{i:04} {tip}")?;
+    }
+    writeln!(input, "update refs/heads/topic-9998 {tip}\ndelete refs/heads/topic-9999\ncommit")?;
+    drop(input);
+    assert!(child.wait()?.success());
+    let list = fs::read_to_string(dir.join("tables.list"))?;
+    assert_eq!(list.lines().count(), padding + 2);
+    let bytes = fs::read(dir.join(list.lines().last().ok_or("layer")?))?;
+    let footer = bytes.last_chunk::<44>().ok_or("footer")?;
+    let pos = usize::try_from(u64::from_be_bytes(*footer.first_chunk::<8>().ok_or("index")?))?;
+    assert_eq!((bytes.get(pos), bytes.get(pos + 256)), (Some(&b'i'), Some(&b'i')));
+    let view = Reftable::<H>::new(&root).for_display()?;
+    let names = ["refs/heads/topic-0359", "refs/heads/topic-9998", "refs/heads/topic-9999", "refs/heads/moved"];
+    let names = names.iter().map(|n| RefName::new(n.as_bytes())).collect::<Result<Vec<_>, _>>()?;
+    let mut page = RefPage::default();
+    assert_eq!(view.read_batch(Query::Candidates(&names), &mut page)?, Next::Done);
+    let expected = Id::<H>::parse(tip.as_bytes())?;
+    assert!(page.rows().map(|r| (r.name, r.id)).eq([0, 1, 3].map(|i| (names[i].as_bytes(), expected))));
+    assert!(view.resolve(names[2])?.id.is_none());
+    assert_eq!(view.resolve(names[3])?.id, Some(expected));
+    assert_eq!(
+        super::listing(&view, b"refs/heads/topic-99", true)?,
+        repo.git(&["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/topic-99*"])
+    );
+    assert!(super::listing(&view, b"refs/heads/z", true)?.is_empty());
+    repo.git(&["fsck", "--full", "--strict"]);
+    Ok(())
+}
+
 fn log_creation<H: HashKind>(algo: &str, tables: bool) -> Test {
     let ours = fixture(algo, tables, "logs")?;
     let git = fixture(algo, tables, "logs-control")?;
