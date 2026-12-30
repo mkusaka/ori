@@ -604,6 +604,7 @@ fn execute<'a, H: HashKind>(
     let mut steps = Vec::new();
     let mut preflight = crate::apply::MailSeries {
         after_skip: opts.action == Action::Skip,
+        interactive: opts.interactive,
         dirty: !dirty.is_empty(),
         ..Default::default()
     };

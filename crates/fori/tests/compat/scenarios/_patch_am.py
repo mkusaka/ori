@@ -97,6 +97,62 @@ def original_peer(repo, client):
                 shutil.rmtree(repo.root / '.git/rebase-apply')
 
 
+def rule_preflight(repo, client):
+    repo.setup('commit', '--allow-empty', '-qm', 'base')
+    repo.write('d/.gitattributes', b'*.txt ident\n')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'rules')
+    repo.write('d/sub/f.txt', b'hello $Id$\n')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'content')
+    series = repo.setup('format-patch', '--stdout', '-2')
+    repo.setup('reset', '--soft', 'HEAD~2')
+    repo.setup('commit', '-qm', 'combined')
+    combined = repo.setup('format-patch', '--stdout', '-1')
+    repo.setup('reset', '--hard', 'HEAD~')
+    repo.setup('config', 'filter.test.clean', 'touch invoked; cat')
+    repo.setup('config', 'filter.test.smudge', 'touch invoked; cat')
+    repo.setup('config', 'merge.test.driver', 'touch invoked')
+
+    def refused(mail, *args):
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['am', *args], mail)
+        assert code == 128 and not out and err and repo.state(raw=True) == before, (args, code, out, err)
+        assert not (repo.root / 'invoked').exists()
+
+    for mail in (series, combined):
+        assert mail.count(b'+*.txt ident\n') == 1
+        for attr in (b'filter=test', b'merge=test', b'working-tree-encoding=unknown', b'conflict-marker-size=999999'):
+            refused(mail.replace(b'+*.txt ident', b'+*.txt ' + attr), '-3')
+        refused(mail.replace(b'+*.txt ident', b'+*.txt filter=test'))
+        refused(mail, '--whitespace=fix')
+    refused(combined.replace(b'+*.txt ident', b'+*.txt working-tree-encoding=UTF-16LE'))
+    repo.write('d/sub/.gitattributes', b'*.txt filter=test\n')
+    refused(series)
+    (repo.root / 'd/sub/.gitattributes').unlink()
+    # Removing a local override exposes an inherited driver to the next letter.
+    repo.write('.gitattributes', b'*.txt filter=test\n')
+    repo.write('d/.gitattributes', b'*.txt !filter\n')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'override')
+    repo.setup('rm', 'd/.gitattributes')
+    repo.setup('commit', '-qm', 'inherit')
+    remove = repo.setup('format-patch', '-1', '--stdout')
+    repo.setup('reset', '--hard', 'HEAD~')
+    refused(remove + series[series.index(b'\nFrom ') + 1:])
+    # A CRLF checkout no longer round-trips if the same letter drops text.
+    repo.setup('rm', '.gitattributes')
+    repo.write('d/.gitattributes', b'*.txt text eol=crlf\n')
+    repo.setup('commit', '-qam', 'old rules')
+    repo.write('d/.gitattributes', b'*.txt ident\n')
+    repo.write('d/f.txt', b'hello $Id$\n')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'file')
+    incompatible = repo.setup('format-patch', '--stdout', '-1')
+    repo.setup('reset', '--hard', 'HEAD~')
+    refused(incompatible)
+
+
 def foreign_mail(repo, client):
     _, head = series(repo)
     patch = b'diff --git a/p b/p\n--- a/p\n+++ b/p\n@@ -1 +1 @@\n-base\n+changed\n'
@@ -759,6 +815,7 @@ if __name__ == '__main__':
         maildir_inputs(Repo(Path(directory) / 'maildir', args.upstream, 'sha1-files'), client)
         empty_dirty(Repo(Path(directory) / 'empty-dirty', args.upstream, 'sha1-files'), client)
         foreign_mail(Repo(Path(directory) / 'foreign', args.upstream, 'sha256-reftable'), client)
+        rule_preflight(Repo(Path(directory) / 'rules', args.upstream, 'sha1-files'), client)
         split_journal(Repo(Path(directory) / 'split-journal', args.upstream, 'sha256-reftable'), client)
         output_guard(Repo(Path(directory) / 'output', args.upstream, 'sha1-files'), client)
         patch_outputs(Repo(Path(directory) / 'format', args.upstream, 'sha256-reftable'), client)
