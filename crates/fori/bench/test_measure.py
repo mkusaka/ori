@@ -333,7 +333,7 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'repeated bytes'), contextlib.redirect_stdout(io.StringIO()):
                 hour_compare.compare_transfer(old, new)
             reads['.pack'].update(bytes=10000, over_4k=dict(calls=2, bytes=9000, repeated_bytes=101))
-            self.assertEqual(hour_compare.receiver(new[name]['fori'][1])[-1], '2/9000/101')
+            self.assertEqual(hour_compare.receiver(new[name]['fori'][1])[-2:], ('2/9000/101', '—'))
             reads['.pack']['over_4k']['repeated_bytes'] = 102
             with self.assertRaisesRegex(ValueError, 'invalid large pack reads'):
                 hour_compare.receiver(new[name]['fori'][1])
@@ -869,7 +869,7 @@ class Measurement(unittest.TestCase):
         ]
         self.assertEqual(transfer_profile.fetch_reads(lines, Path('/client')), {
             '.pack': dict(calls=1, bytes=2, repeated_bytes=0, over_4k=dict(calls=0, bytes=0, repeated_bytes=0)),
-            '.idx': dict(calls=1, bytes=1, repeated_bytes=0),
+            '.idx': dict(calls=1, bytes=1, repeated_bytes=0, prefix_over_64k=dict(calls=0, bytes=0, repeated_bytes=0)),
         })
 
     def test_fetch_receiver_overlap(self):
@@ -886,10 +886,32 @@ class Measurement(unittest.TestCase):
                  pread('b.pack', 0, 8), pread('a.idx', 0, 5), pread('a.idx', 4, 3)]
         self.assertEqual(transfer_profile.fetch_reads(lines, Path('/client')), {
             '.pack': dict(calls=7, bytes=44, repeated_bytes=17, over_4k=dict(calls=0, bytes=0, repeated_bytes=0)),
-            '.idx': dict(calls=2, bytes=8, repeated_bytes=1),
+            '.idx': dict(calls=2, bytes=8, repeated_bytes=1, prefix_over_64k=dict(calls=0, bytes=0, repeated_bytes=0)),
         })
         with self.assertRaises(ValueError):
             transfer_profile.fetch_reads([pread('a.pack', '?', 1)], Path('/client'))
+
+    def test_large_index_prefix_overlap(self):
+        import hour_compare
+        import transfer_profile
+
+        # Count only the returned prefix, not a short read, a large bucket or
+        # a same-size prefix in another file as a repeated promotion.
+        reads = [('a', 0, 65536), ('a', 0, 80000), ('a', 1032, 90000),
+                 ('b', 0, 70000), ('a', 0, 65537), ('a', 0, 80000)]
+        lines = [f'7 0.01 pread64(3</client/.git/objects/pack/{name}.idx>, "...", 100000, {start}) = {size}'
+                 for name, start, size in reads]
+        totals = transfer_profile.fetch_reads(lines, Path('/client'))
+        index = totals['.idx']
+        self.assertEqual(index['calls'], 6)
+        self.assertEqual(index['prefix_over_64k'], dict(calls=4, bytes=295537, repeated_bytes=145537))
+        row = dict(receiver_pread=totals)
+        self.assertEqual(hour_compare.receiver(row)[-1], '4/295537/145537')
+        for change in [dict(calls=7), dict(bytes=4 * 65536), dict(repeated_bytes=index['repeated_bytes'] + 1)]:
+            broken = copy.deepcopy(row)
+            broken['receiver_pread']['.idx']['prefix_over_64k'].update(change)
+            with self.assertRaisesRegex(ValueError, 'invalid large index reads'):
+                hour_compare.receiver(broken)
 
     def test_large_pack_overlap(self):
         import transfer_profile

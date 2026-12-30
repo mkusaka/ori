@@ -222,7 +222,14 @@ It counts a byte read three times as two repeated bytes. The `.pack` field
 `over_4k` repeats the calculation using only calls returning more than
 4,096 bytes. This excludes overlap with smaller calls from that subtotal;
 it is not the difference between all reads and page reads. A clipped scan
-can return less than a page. Missing historical counts appear as dashes
+can return less than a page. For `.idx`, `prefix_over_64k` counts only
+reads starting at offset zero and returning more than 65,536 bytes. Repeated
+prefix bytes can reveal a second bulk copy of an index after loose fetch
+installation. An index promoted in several reads contributes only its first
+read if that read qualifies. Short reads and small resident indexes can give
+zero even when a file was reopened. Compare the subtotal with total index
+traffic and the unchanged receiver object counts, not as a promotion count.
+Missing historical counts appear as dashes
 in the transfer comparison, not zero. This is a measure
 of repeated copy work, not physical I/O or a cache miss count. Paths refer
 to immutable pack names in the disposable receiver. Source reads, alternate

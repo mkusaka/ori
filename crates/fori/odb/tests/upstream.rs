@@ -482,6 +482,18 @@ fn forward_ref_can_return_to_an_earlier_delta() -> Test {
         // even when the REF jump reaches a later requested entry first.
         let requests = [tip, blob(b"abc")?, blob(b"ab")?, tip];
         assert_eq!(store.packed_blob_headers(&requests)?, Some(5));
+        // Cover every split between requested headers and incidental bases.
+        // Each nonempty subset reaches exactly the longest member's chain.
+        let chain = [blob(b"a")?, blob(b"ab")?, blob(b"abc")?, blob(b"abcd")?, tip];
+        let subsets = || {
+            (0..1usize << chain.len()).map(|mask| {
+                let ids = chain.iter().enumerate().rev().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, &id)| id);
+                (ids.collect::<Vec<_>>(), mask.checked_ilog2().map_or(0, |n| n as usize + 1))
+            })
+        };
+        for (ids, count) in subsets() {
+            assert_eq!(store.packed_blob_headers(&ids)?, Some(count));
+        }
         assert_eq!(store.read(&tip, &mut data)?, ObjectKind::Blob);
         assert_eq!(data, b"abcde");
         drop(store);
@@ -505,6 +517,11 @@ fn forward_ref_can_return_to_an_earlier_delta() -> Test {
         fs::write(&path, &pack)?;
         let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
         assert_eq!(store.packed_blob_headers(&requests)?, None);
+        for (ids, count) in subsets() {
+            // A is intact. Every other start cycles, even when all three
+            // cycle members are incidental bases of the only request E.
+            assert_eq!(store.packed_blob_headers(&ids)?, (count <= 1).then_some(count));
+        }
         let mut reader = store.reader();
         for _ in 0..20 {
             assert!(reader.stored_header(&tip).is_err());
