@@ -15,6 +15,7 @@ pub(super) fn prepare<H: HashKind>(
     base: &HashSet<Id<H>>,
     indexed: &HashSet<std::path::PathBuf>,
     bitmap_order: Option<&[Id<H>]>,
+    options: super::WriteOptions<'_>,
 ) -> Result<Option<Layer<H>>> {
     let version = u8::try_from(ctx.repo.config.integer("midx.version", 1)?)
         .map_err(|_| Error::invalid("unknown MIDX version"))?;
@@ -41,15 +42,20 @@ pub(super) fn prepare<H: HashKind>(
         }
         ids.sort_unstable();
         ids.dedup();
-        let preferred = fresh
-            .filter(|p| p.catalog.count() != 0)
-            .min_by_key(|p| p.seconds())
-            .and_then(|p| p.path.file_stem())
+        let preferred = options
+            .preferred
+            .or_else(|| {
+                fresh
+                    .filter(|p| p.catalog.count() != 0)
+                    .min_by_key(|p| p.seconds())
+                    .and_then(|p| p.path.file_stem())
+                    .map(OsStrExt::as_bytes)
+            })
             .ok_or_else(|| Error::invalid("missing preferred pack"))?;
-        let (bytes, rows) = PackIndex::encode_bitmapped_multi_pack_layer(indexes, version, preferred.as_bytes(), base)?;
+        let (bytes, rows) = PackIndex::encode_bitmapped_multi_pack_layer(indexes, version, preferred, base)?;
         (bytes, Some((order, rows)))
     } else {
-        (PackIndex::encode_multi_pack_layer(indexes, version, None, |id| base.contains(&id))?, None)
+        (PackIndex::encode_multi_pack_layer(indexes, version, options.preferred, |id| base.contains(&id))?, None)
     };
     let sum = bytes
         .get(bytes.len().saturating_sub(H::LEN)..)
@@ -57,11 +63,15 @@ pub(super) fn prepare<H: HashKind>(
         .ok_or_else(|| Error::invalid("missing layer checksum"))?;
     let bitmap = match sidecar {
         Some(([], rows)) => {
-            let maps = Bitmaps::for_midx(ctx, store, &ids, packs, None)?
+            let maps = Bitmaps::for_midx(ctx, store, &ids, packs, options.snapshot)?
                 .ok_or_else(|| Error::invalid("could not write multi-pack bitmap"))?;
             Some(maps.encode(sum, rows.into_iter())?)
         }
-        Some((order, rows)) => Some(extend(ctx, store, sum, order, &ids, &rows)?),
+        Some((order, rows)) => Some(if let Some(path) = options.snapshot {
+            Bitmaps::snapshot_layer(ctx, store, sum, order, &ids, &rows, path)?
+        } else {
+            extend(ctx, store, sum, order, &ids, &rows)?
+        }),
         None => None,
     };
     Ok(Some(Layer { sum, bytes, bitmap }))

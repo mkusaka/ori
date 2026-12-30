@@ -90,13 +90,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Some(b"write") if base.is_some() && !detached => {
             return Err(Error::invalid("cannot use --base without --no-write-chain-file"));
         }
-        Some(b"write") if incremental => {
-            if preferred.is_some() || snapshot.is_some() {
-                return Err(Error::unsupported("incremental MIDX selection"));
-            }
-            Action::Layer { bitmap, detached, base, stdin_packs }
+        Some(b"write") => {
+            let options = WriteOptions { preferred, bitmap, stdin_packs, snapshot: snapshot.as_deref() };
+            if incremental { Action::Layer { options, detached, base } } else { Action::Write(options) }
         }
-        Some(b"write") => Action::Write { preferred, bitmap, stdin_packs, snapshot: snapshot.as_deref() },
         Some(b"verify") => Action::Verify,
         Some(b"expire") => Action::Expire,
         Some(b"repack") => Action::Repack(batch),
@@ -136,21 +133,28 @@ fn object_dir(cwd: &Path, value: &OsStr) -> Result<std::path::PathBuf> {
     }
 }
 
+struct WriteOptions<'a> {
+    preferred: Option<&'a [u8]>,
+    bitmap: bool,
+    stdin_packs: bool,
+    snapshot: Option<&'a Path>,
+}
+
 enum Action<'a> {
-    Write { preferred: Option<&'a [u8]>, bitmap: bool, stdin_packs: bool, snapshot: Option<&'a Path> },
-    Layer { bitmap: bool, detached: bool, base: Option<&'a [u8]>, stdin_packs: bool },
+    Write(WriteOptions<'a>),
+    Layer { options: WriteOptions<'a>, detached: bool, base: Option<&'a [u8]> },
     Verify,
     Expire,
     Repack(u64),
 }
 
 fn dispatch<H: HashKind>(ctx: &mut Context<'_>, dir: &Path, action: Action<'_>, progress: bool) -> Result<ExitStatus> {
-    if let Action::Layer { bitmap, detached, base, stdin_packs } = action {
+    if let Action::Layer { options, detached, base } = action {
         let store = ctx.objects::<H>()?;
         if !store.dirs().any(|root| root == dir) {
             return Err(Error::unsupported("unknown MIDX object directory"));
         }
-        return write_layer(ctx, &store, dir, bitmap, detached, base, stdin_packs);
+        return write_layer(ctx, &store, dir, options, detached, base);
     }
     execute::<H>(ctx, dir, action, progress)
 }
@@ -159,10 +163,9 @@ fn write_layer<H: HashKind>(
     ctx: &mut Context<'_>,
     store: &ObjectStore<H>,
     root: &Path,
-    bitmap: bool,
+    mut options: WriteOptions<'_>,
     detached: bool,
     requested: Option<&[u8]>,
-    stdin_packs: bool,
 ) -> Result<ExitStatus> {
     let storage = ctx.storage()?;
     let dir = root.join("pack");
@@ -176,14 +179,14 @@ fn write_layer<H: HashKind>(
     }
     let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
     let mut packs = index_inputs::<H>(&dir)?;
-    if packs.is_empty() && !stdin_packs {
+    if packs.is_empty() && !options.stdin_packs {
         eprintln!("error: no pack files to index.");
         return Ok(ExitStatus::Code(255));
     }
     let mut base = HashSet::new();
     let mut names = Vec::new();
     let mut indexed = HashSet::new();
-    let mut order = bitmap.then(Vec::new);
+    let mut order = options.bitmap.then(Vec::new);
     let through = match requested {
         None | Some(b"none" | b"") => None,
         Some(raw) => Some(fori_core::Id::<H>::parse(raw)?),
@@ -216,8 +219,13 @@ fn write_layer<H: HashKind>(
         return Err(Error::invalid("could not find base MIDX"));
     }
     // Keep the entire verified prefix in the publication checks.
-    select_packs(&mut packs, stdin_packs, |path| indexed.contains(path))?;
-    let layer = chain::prepare(ctx, store, &packs, &base, &indexed, order.as_deref())?;
+    select_packs(&mut packs, options.stdin_packs, |path| indexed.contains(path))?;
+    let fresh = packs.iter().filter(|pack| !indexed.contains(&pack.path));
+    options.preferred = match preferred_pack(ctx, options.preferred, fresh) {
+        Ok(name) => name,
+        Err(status) => return Ok(status),
+    };
+    let layer = chain::prepare(ctx, store, &packs, &base, &indexed, order.as_deref(), options)?;
     match fs::create_dir(&layers) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && layers.symlink_metadata().is_ok_and(|m| m.is_dir()) => (),
@@ -312,7 +320,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
     if matches!(action, Action::Verify) {
         return verify(ctx, &store, dir, progress);
     }
-    let Action::Write { preferred, bitmap, stdin_packs, snapshot } = action else {
+    let Action::Write(WriteOptions { preferred, bitmap, stdin_packs, snapshot }) = action else {
         let writer = Writer::prepare(ctx, dir, false)?;
         if writer.prior.is_none() {
             return Ok(ExitStatus::Success);
@@ -355,29 +363,15 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
     if bitmap && previous.is_none() && writer.capture_bitmap(&store, dir, Some(&packs))? {
         return Ok(ExitStatus::Success);
     }
-    let preferred = preferred.and_then(|raw| {
-        let name = raw.strip_suffix(b".idx").or_else(|| raw.strip_suffix(b".pack")).unwrap_or(raw);
-        if packs.iter().any(|p| p.path.file_stem().is_some_and(|s| s.as_bytes() == name)) {
-            Some(name)
-        } else {
-            eprintln!("warning: unknown preferred pack: '{}'", String::from_utf8_lossy(raw));
-            None
-        }
-    });
+    let preferred = match preferred_pack(ctx, preferred, packs.iter()) {
+        Ok(name) => name,
+        Err(status) => return Ok(status),
+    };
     if packs.is_empty() {
         if writer.prior.is_some() && !stdin_packs {
             return Err(Error::invalid("could not load pack referenced by multi-pack-index"));
         }
         eprintln!("error: no pack files to index.");
-        return Ok(ExitStatus::Code(255));
-    }
-    if let Some(name) = preferred
-        && let Some(pack) = packs.iter().find(|p| p.path.file_stem().is_some_and(|s| s.as_bytes() == name))
-        && pack.catalog.count() == 0
-    {
-        let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
-        let path = pack.path.strip_prefix(base).unwrap_or(&pack.path);
-        eprintln!("error: cannot select preferred pack {} with no objects", path.display());
         return Ok(ExitStatus::Code(255));
     }
     // Git midx-write.c:1614-1622 distinguishes no packs (error) from
@@ -532,6 +526,30 @@ pub(super) fn verify<H: HashKind>(
             }
         },
     }
+}
+
+fn preferred_pack<'a, 'p, H: HashKind>(
+    ctx: &Context<'_>,
+    requested: Option<&'a [u8]>,
+    packs: impl Iterator<Item = &'p Pack<H>>,
+) -> std::result::Result<Option<&'a [u8]>, ExitStatus> {
+    let Some(raw) = requested else { return Ok(None) };
+    let name = raw.strip_suffix(b".idx").or_else(|| raw.strip_suffix(b".pack"));
+    let mut packs = packs.peekable();
+    if packs.peek().is_none() {
+        return Ok(None);
+    }
+    let Some(pack) = packs.find(|p| p.path.file_stem().is_some_and(|s| Some(s.as_bytes()) == name)) else {
+        eprintln!("warning: unknown preferred pack: '{}'", String::from_utf8_lossy(raw));
+        return Ok(None);
+    };
+    if pack.catalog.count() == 0 {
+        let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
+        let path = pack.path.strip_prefix(base).unwrap_or(&pack.path);
+        eprintln!("error: cannot select preferred pack {} with no objects", path.display());
+        return Err(ExitStatus::Code(255));
+    }
+    Ok(name)
 }
 
 fn select_packs<H: HashKind>(

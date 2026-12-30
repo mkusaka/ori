@@ -14,7 +14,8 @@ fn invalid() -> Error {
 fn snapshot<H: HashKind>(
     store: &ObjectStore<H>,
     path: &Path,
-    sorted: &[Id<H>],
+    ids: &[Id<H>],
+    positions: &HashMap<&Id<H>, usize>,
     candidates: &mut Vec<(u64, u32, bool)>,
 ) -> Result<HashSet<u32>> {
     let data = std::fs::read_to_string(path).map_err(|e| Error::io("read refs snapshot", path, e))?;
@@ -28,7 +29,7 @@ fn snapshot<H: HashKind>(
         if kind == ObjectKind::Commit {
             tips.push(id);
             if line.starts_with('+')
-                && let Ok(pos) = sorted.binary_search(&id)
+                && let Some(&pos) = positions.get(&id)
             {
                 preferred.insert(pos as u32);
             }
@@ -41,7 +42,7 @@ fn snapshot<H: HashKind>(
     while walk.read_page(Need::Ids, 64, &mut page)? {
         reached.extend(page.ids());
     }
-    candidates.retain(|&(_, pos, _)| sorted.get(pos as usize).is_some_and(|id| reached.contains(id)));
+    candidates.retain(|&(_, pos, _)| ids.get(pos as usize).is_some_and(|id| reached.contains(id)));
     Ok(preferred)
 }
 
@@ -237,6 +238,7 @@ pub(crate) struct Bitmaps {
 enum Source<'a, H: HashKind> {
     Repack(Option<&'a super::Pack<H>>),
     Multi(&'a [super::Pack<H>], Option<&'a Path>),
+    Layer(&'a [Id<H>], &'a Path),
 }
 
 impl Bitmaps {
@@ -270,6 +272,22 @@ impl Bitmaps {
         Self::build(ctx, store, ids, Source::Multi(packs, snapshot))
     }
 
+    pub(crate) fn snapshot_layer<H: HashKind>(
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        sum: Id<H>,
+        base: &[Id<H>],
+        ids: &[Id<H>],
+        rows: &[usize],
+        path: &Path,
+    ) -> Result<Vec<u8>> {
+        // Prefix positions are already in pseudo-pack order. New commit rows
+        // use the layer's sorted OID table, offset by the full prefix size.
+        let maps = Self::build(ctx, store, ids, Source::Layer(base, path))?.ok_or_else(invalid)?;
+        let order = (0..base.len()).chain(rows.iter().map(|&row| base.len() + row));
+        maps.encode_from(sum, order, base.len())
+    }
+
     fn build<H: HashKind>(
         ctx: &Context<'_>,
         store: &ObjectStore<H>,
@@ -277,15 +295,18 @@ impl Bitmaps {
         source: Source<'_, H>,
     ) -> Result<Option<Self>> {
         let _phase = fori_core::trace::region("fori-repack", "bitmap-build");
-        let mut sorted = ids.to_vec();
-        sorted.sort_unstable();
+        let prefix = if let Source::Layer(prefix, _) = source { prefix } else { &[] };
+        let base = prefix.len();
+        let mut sorted = [prefix, ids].concat();
+        sorted.get_mut(base..).ok_or_else(invalid)?.sort_unstable();
+        let count = sorted.len();
         let positions = sorted.iter().enumerate().map(|(i, id)| (id, i)).collect::<HashMap<_, _>>();
-        if positions.len() != ids.len() || u32::try_from(ids.len()).is_err() {
+        if positions.len() != count || u32::try_from(count).is_err() {
             return Err(invalid());
         }
-        let mut incoming = vec![0usize; ids.len()];
-        let mut ends = Vec::with_capacity(ids.len());
-        let mut kinds = Vec::with_capacity(ids.len());
+        let mut incoming = vec![0usize; count];
+        let mut ends = Vec::with_capacity(count);
+        let mut kinds = Vec::with_capacity(count);
         let mut edges = Vec::new();
         let mut reader = store.reader();
         let mut scratch = Vec::new();
@@ -303,7 +324,7 @@ impl Bitmaps {
                 if reader.read(id, &mut scratch)? != kind {
                     return Err(invalid());
                 }
-                if kind == ObjectKind::Commit {
+                if kind == ObjectKind::Commit && pos >= base {
                     let commit = Commit::<H>::parse(&scratch)?;
                     candidates.push((commit.time, pos as u32, commit.parents().nth(1).is_some()));
                 }
@@ -335,11 +356,13 @@ impl Bitmaps {
         drop(reader);
         drop(scratch);
         let preferred = match source {
-            Source::Multi(_, Some(path)) => snapshot(store, path, &sorted, &mut candidates)?,
+            Source::Multi(_, Some(path)) | Source::Layer(_, path) => {
+                snapshot(store, path, &sorted, &positions, &mut candidates)?
+            }
             _ => preferred(ctx, store, &positions)?,
         };
         candidates.sort_unstable_by_key(|&(time, pos, _)| (std::cmp::Reverse(time), pos));
-        let hashes = if !ctx.repo.config.boolean("pack.writebitmaphashcache", true)? {
+        let hashes = if base != 0 || !ctx.repo.config.boolean("pack.writebitmaphashcache", true)? {
             None
         } else if let Source::Multi(packs, _) = source {
             Some(inherited(packs, &positions)?)
@@ -372,7 +395,8 @@ impl Bitmaps {
         // Selection scans from newest to oldest, but the bitmap stream
         // starts at the oldest selected commit for backward XOR references.
         commits.reverse();
-        let mut groups = pseudo::select(ctx, store, &positions, &candidates, &commits)?;
+        let mut groups =
+            if base == 0 { pseudo::select(ctx, store, &positions, &candidates, &commits)? } else { Vec::new() };
         for group in &mut groups {
             group.sort_unstable();
             group.dedup();
@@ -383,7 +407,7 @@ impl Bitmaps {
                 &pack.path.with_extension("bitmap"),
                 &pack.catalog,
                 |id| positions.get(&id).copied(),
-                ids.len(),
+                count,
                 &groups,
             )
             .map(|(root, members)| Anchor { root, members }),
@@ -393,7 +417,7 @@ impl Bitmaps {
         drop(sorted);
         drop(candidates);
         let mut ready = incoming.iter().enumerate().filter_map(|(i, &n)| (n == 0).then_some(i)).collect::<Vec<_>>();
-        let mut traversal = Vec::with_capacity(ids.len());
+        let mut traversal = Vec::with_capacity(count);
         while let Some(pos) = ready.pop() {
             traversal.push(pos as u32);
             let start = pos.checked_sub(1).and_then(|i| ends.get(i)).copied().unwrap_or_default();
@@ -414,13 +438,13 @@ impl Bitmaps {
                 }
             }
         }
-        if traversal.len() != ids.len() {
+        if traversal.len() != count {
             return Err(invalid());
         }
         if fori_core::trace::wants_metrics() {
             // In the first-parent forest a selected tip or a join of two
             // independent walks starts a new maximal commit mask.
-            let mut paths = vec![0u8; ids.len()];
+            let mut paths = vec![0u8; count];
             for &pos in &commits {
                 *paths.get_mut(pos as usize).ok_or_else(invalid)? = 2;
             }
@@ -447,6 +471,10 @@ impl Bitmaps {
     }
 
     pub(crate) fn encode<H: HashKind>(&self, sum: Id<H>, order: impl Iterator<Item = usize>) -> Result<Vec<u8>> {
+        self.encode_from(sum, order, 0)
+    }
+
+    fn encode_from<H: HashKind>(&self, sum: Id<H>, order: impl Iterator<Item = usize>, base: usize) -> Result<Vec<u8>> {
         let _phase = fori_core::trace::region("fori-repack", "bitmap-encode");
         let mut kinds = Vec::with_capacity(self.kinds.len());
         let mut offsets = vec![u32::MAX; self.kinds.len()];
@@ -469,63 +497,68 @@ impl Bitmaps {
             .collect::<Result<Vec<_>>>()?;
         let mut first_group = 0;
         let mut reused = 0;
-        let bytes = encode_grouped_bitmap(
-            sum,
-            &groups,
-            &kinds,
-            &self.commits,
-            self.lookup,
-            self.hashes.as_deref(),
-            |batch, masks| {
-                for (bit, &row) in batch.iter().enumerate() {
-                    *masks.get_mut(offset(row)?).ok_or_else(invalid)? = 1 << bit;
+        let propagate = |batch: &[u32], masks: &mut [u64]| {
+            for (bit, &row) in batch.iter().enumerate() {
+                *masks.get_mut(offset(row)?).ok_or_else(invalid)? = 1 << bit;
+            }
+            let mut reuse = None;
+            if batch.is_empty() {
+                if let Some(hint) = &self.group_anchor
+                    && let Some(bit) = hint.root.checked_sub(first_group).filter(|&bit| bit < 64)
+                {
+                    reuse = Some((hint, 1u64 << bit));
+                    reused += 1;
                 }
-                let mut reuse = None;
-                if batch.is_empty() {
-                    if let Some(hint) = &self.group_anchor
-                        && let Some(bit) = hint.root.checked_sub(first_group).filter(|&bit| bit < 64)
-                    {
-                        reuse = Some((hint, 1u64 << bit));
-                        reused += 1;
+                first_group += 64;
+            }
+            let mut inherited = 0;
+            for &row in &self.traversal {
+                let pos = row as usize;
+                let slot = masks.get_mut(offset(row)?).ok_or_else(invalid)?;
+                let mut mask = *slot;
+                if let Some((hint, bit)) = reuse {
+                    mask &= !bit;
+                    if hint.members.get(pos) == Some(&3) {
+                        *slot |= bit;
                     }
-                    first_group += 64;
                 }
-                let mut inherited = 0;
-                for &row in &self.traversal {
-                    let pos = row as usize;
-                    let slot = masks.get_mut(offset(row)?).ok_or_else(invalid)?;
-                    let mut mask = *slot;
-                    if let Some((hint, bit)) = reuse {
-                        mask &= !bit;
-                        if hint.members.get(pos) == Some(&3) {
-                            *slot |= bit;
-                        }
-                    }
-                    if let Some(anchor) = &self.anchor {
-                        if pos == anchor.root {
-                            inherited = mask;
-                            continue;
-                        }
-                        // Rows in the old closure follow its root. Inherit the
-                        // root's entire batch at once; only propagate independent
-                        // paths (including tips selected inside that closure).
-                        if inherited != 0 && anchor.members.get(pos) == Some(&3) {
-                            *slot |= inherited;
-                            mask &= !inherited;
-                        }
-                    }
-                    if mask == 0 {
+                if let Some(anchor) = &self.anchor {
+                    if pos == anchor.root {
+                        inherited = mask;
                         continue;
                     }
-                    let start = pos.checked_sub(1).and_then(|i| self.ends.get(i)).copied().unwrap_or_default();
-                    let end = *self.ends.get(pos).ok_or_else(invalid)?;
-                    for &child in self.edges.get(start..end).ok_or_else(invalid)? {
-                        *masks.get_mut(offset(child)?).ok_or_else(invalid)? |= mask;
+                    // Rows in the old closure follow its root. Inherit the
+                    // root's entire batch at once; only propagate independent
+                    // paths (including tips selected inside that closure).
+                    if inherited != 0 && anchor.members.get(pos) == Some(&3) {
+                        *slot |= inherited;
+                        mask &= !inherited;
                     }
                 }
-                Ok(())
-            },
-        )?;
+                if mask == 0 {
+                    continue;
+                }
+                let start = pos.checked_sub(1).and_then(|i| self.ends.get(i)).copied().unwrap_or_default();
+                let end = *self.ends.get(pos).ok_or_else(invalid)?;
+                for &child in self.edges.get(start..end).ok_or_else(invalid)? {
+                    *masks.get_mut(offset(child)?).ok_or_else(invalid)? |= mask;
+                }
+            }
+            Ok(())
+        };
+        let bytes = if base == 0 {
+            encode_grouped_bitmap(sum, &groups, &kinds, &self.commits, self.lookup, self.hashes.as_deref(), propagate)?
+        } else {
+            fori_odb::encode_bitmap_layer(
+                sum,
+                base,
+                kinds.get(base..).ok_or_else(invalid)?,
+                &self.commits,
+                self.lookup,
+                None,
+                propagate,
+            )?
+        };
         if !groups.is_empty() {
             fori_core::trace::number("pack-bitmap-write", "building_bitmaps_pseudo_merge_reused", reused);
         }
