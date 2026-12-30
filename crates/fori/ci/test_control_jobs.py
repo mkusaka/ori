@@ -249,6 +249,75 @@ class RestoredChecks(unittest.TestCase):
         for op in ('add', 'commit', 'index-pack'):
             self.assertIn('--trials 8 --command ' + op, (folder / f'fori-faults-{op}.txt').read_text())
 
+    def test_count_batches_keep_each_comparison_and_publication_independent(self):
+        plan = WORKFLOW.split('\n  count-plan:\n')[1].split('\n  counts:\n')[0]
+        self.assertIn('shards.py counts --count-batches', plan)
+        self.assertIn('SHARDS: ${{ steps.select.outputs.shards }}', plan)
+        self.assertIn('batches: ${{ steps.select.outputs.batches }}', plan)
+        self.assertIn('matrix: ${{ fromJSON(needs.count-plan.outputs.batches) }}', self.counts)
+        setup, *trials = self.counts.split('      - name: Compare work counts ')
+        self.assertEqual(len(trials), 3)
+        self.assertIn('max-parallel: 4', setup)
+        self.assertIn('fail-fast: false', setup)
+        self.assertIn('timeout-minutes: 100', setup)
+        self.assertNotIn('continue-on-error', self.counts)
+        self.assertNotIn('if:', setup)
+        self.assertLess(setup.index('- *restore-tools'), setup.index('- id: parents'))
+        self.assertIn('name: first-parent-counts', setup.split('- id: parents')[1])
+        for i, (step, block) in enumerate(zip(('measure', 'second', 'third'), trials)):
+            panel = f'matrix.panels[{i}]'
+            label = '${{ ' + panel + '.id }}'
+            trial, publish = block.split('      - name: Publish work counts ')
+            self.assertTrue(trial.startswith(label + '\n'))
+            self.assertTrue(publish.startswith(label + '\n'))
+            self.assertIn('id: ' + step + '\n', trial)
+            self.assertIn('timeout-minutes: 25', trial)
+            self.assertIn('SHARD: ' + label, trial)
+            self.assertIn('OPS: ${{ ' + panel + '.ops }}', trial)
+            if i:
+                self.assertIn("if: ${{ !cancelled() && steps.parents.outcome == 'success' && "
+                              + panel + ".id != '' }}", trial)
+                self.assertIn('run: *measure-counts', trial)
+                self.assertIn('uses: *upload-counts', publish)
+            else:
+                self.assertNotIn('if:', trial)
+                self.assertIn('run: &measure-counts |', trial)
+                self.assertIn('uses: &upload-counts actions/upload-artifact@', publish)
+            report = 'steps.' + step + '.outputs.report'
+            self.assertIn("if: ${{ !cancelled() && " + report + " != '' }}", publish)
+            self.assertIn('path: ${{ ' + report + ' }}', publish)
+            self.assertIn("'workflow_dispatch' && 'manual-' || '' }}counts-" + label + '-${{ github.sha }}', publish)
+            self.assertIn('if-no-files-found: error', publish)
+            self.assertIn('timeout-minutes: 5', publish)
+
+    def count_script(self):
+        script = self.command(self.counts, 'Compare work counts')
+        return textwrap.dedent(script.removeprefix('&measure-counts |\n'))
+
+    def test_failed_middle_panel_retains_distinct_reports_and_parent_inputs(self):
+        stub = '''python3() {
+  echo "$*" > "$7"
+  if [[ $SHARD == read-both ]]; then return 7; fi
+}
+'''
+        reports = {}
+        for panel in ('clone-both', 'read-both', 'linked-both'):
+            if panel != 'read-both':
+                parent = self.root / 'previous' / panel / 'counts.json'
+                parent.parent.mkdir(parents=True)
+                parent.write_text(panel)
+            self.output.write_text('')
+            result = self.shell(stub + self.count_script(), OPS=panel + '-op', SHARD=panel)
+            self.assertEqual(result.returncode, 7 if panel == 'read-both' else 0, result.stderr)
+            reports[panel] = Path(self.output.read_text().removeprefix('report=').strip())
+        self.assertEqual(len(set(reports.values())), 3)
+        for panel, report in reports.items():
+            options = report.read_text().strip().split('--ops ')[1]
+            expected = panel + '-op'
+            if panel != 'read-both':
+                expected += ' --previous previous/' + panel + '/counts.json'
+            self.assertEqual(options, expected)
+
     def test_counts_keep_parent_input_and_never_republish_checkout_output(self):
         self.assertIn("!cancelled() && steps.measure.outputs.report != ''", self.counts)
         self.assertIn('path: ${{ steps.measure.outputs.report }}', self.counts)
@@ -256,7 +325,7 @@ class RestoredChecks(unittest.TestCase):
         stale.write_text('stale')
         parent = self.root / 'previous/panel/counts.json'
         parent.parent.mkdir(parents=True)
-        script = self.command(self.counts, 'Compare with the first parent')
+        script = self.count_script()
         stub = '''python3() {
   echo "$*"
   test "$6" = --json

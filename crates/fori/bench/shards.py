@@ -154,6 +154,17 @@ def runners(ref):
     ]
 
 
+def count_batches(rows, selected):
+    # Keep the two long panels independent. Pair shorter panels by measured
+    # comparison and upload time in integrated checks 21–24.
+    groups = (('fetch',), ('parallel',), ('clone', 'read', 'linked'), ('edits', 'original', 'contents'))
+    panels = {row['id']: row for row in rows}
+    expected = {name + '-both' for group in groups for name in group}
+    if selected.strip() or panels.keys() != expected or len(panels) != len(rows):
+        return [[row] for row in rows]
+    return [[panels[name + '-both'] for name in group] for group in groups]
+
+
 def plan(mode, text):
     allowed = file_trace.SHORT if mode == "strace" else bench.LABELS
     labels = text.replace(",", " ").split() or allowed
@@ -203,6 +214,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["bench", "counts", "profile", "strace"])
     parser.add_argument("--runners", action="store_true")
+    parser.add_argument("--count-batches", action="store_true")
     args = parser.parse_args()
     selected = os.getenv("OPS", "")
     selection = bench.HERE / "select.txt"
@@ -237,6 +249,11 @@ if __name__ == "__main__":
         if not rows:
             parser.error("APFS check requires operations with a Linux kernel fixture")
     print("shards=" + json.dumps(rows, separators=(",", ":")))
+    if args.count_batches:
+        if args.mode != 'counts':
+            parser.error('--count-batches requires counts')
+        matrix = {'include': [{'panels': group} for group in count_batches(rows, selected)]}
+        print('batches=' + json.dumps(matrix, separators=(',', ':')))
     if args.runners:
         replicas = runners(ref)
         print("runners=" + json.dumps(replicas, separators=(",", ":")))

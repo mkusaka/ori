@@ -768,6 +768,33 @@ class Measurement(unittest.TestCase):
                          ["fetch-both", "clone-both", "edits-both", "parallel-both"])
         self.assertEqual(shards.plan("counts", "grep status-clean")[0]["id"], "contents-both")
 
+    def test_count_batches_retain_parent_keys_and_exact_operation_lists(self):
+        for selection in ('', 'grep status-clean', ' '.join(bench.LABELS)):
+            output = sp.check_output(
+                [sys.executable, bench.HERE / 'shards.py', 'counts', '--count-batches'],
+                env=dict(os.environ, OPS=selection, GITHUB_REF_NAME='main'), text=True,
+            )
+            plan = dict(line.split('=', 1) for line in output.splitlines())
+            rows = json.loads(plan['shards'])
+            self.assertEqual(rows, shards.plan('counts', selection))
+            groups = [entry['panels'] for entry in json.loads(plan['batches'])['include']]
+            self.assertCountEqual([panel for group in groups for panel in group], rows)
+            if selection:
+                self.assertEqual(groups, [[row] for row in rows])
+            else:
+                self.assertEqual([[row['id'] for row in group] for group in groups], [
+                    ['fetch-both'], ['parallel-both'],
+                    ['clone-both', 'read-both', 'linked-both'],
+                    ['edits-both', 'original-both', 'contents-both'],
+                ])
+                self.assertCountEqual([op for row in rows for op in row['ops'].split()], bench.LABELS)
+
+    def test_changed_count_inventory_never_drops_a_panel(self):
+        rows = shards.plan('counts', '')
+        extra = dict(id='new-both', size='both', ops='new')
+        for changed in (rows[1:], rows + [extra], rows + [rows[0]], rows[1:] + [extra]):
+            self.assertEqual(shards.count_batches(changed, ''), [[row] for row in changed])
+
     def test_edit_panels(self):
         for row in shards.format_panels():
             self.assertTrue(set(row["ops"].split()) <= set(bench.LABELS))
