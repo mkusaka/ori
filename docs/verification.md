@@ -1209,6 +1209,29 @@ absence handling, allocation, or independent decodability of the paths at
 these boundaries. In particular, it does not verify the splice loop's
 search for the next old boundary.
 
+### F45 — raw splice boundaries and offset relocation
+
+`compat/verify/fori_raw.rs` imports `crates/fori/index/src/offsets/raw.rs`,
+F43's `block.rs` and F44's `table.rs`. `Splice::emit` uses `before` to
+partition old block starts at the first ordinal strictly beyond the source
+cursor. Given this partition and F44's adjacent ordering, `clip` recognizes
+an exact restart and stops at the earlier of the piece end and the next old
+boundary. With F43's output run cap, a nonempty piece advances without
+crossing an old boundary. The standard library search itself is assumed.
+
+When the caller requests offsets, `relocate` visits the remaining raw rows
+in order. It preserves the existing vector prefix and appends each source
+offset minus the copied range's start plus the new DIRC-relative base.
+The loop stops at the first negative relative offset or result above
+`u32::MAX`, without appending that row. An empty run needs no representable
+base. The harness checks that distances between relocated rows are unchanged.
+
+The offset projection must be callable for every row. Production reads
+`Span::offset`; the harness instantiates the contract with offset values.
+The proof does not establish the caller's ranges, base, source spans,
+byte copies or rollback. The partial vector on failure is internal to
+`write_with_offsets`, which returns offsets only on success.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

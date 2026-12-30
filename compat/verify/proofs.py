@@ -84,6 +84,7 @@ MERGE_REGION = "crates/fori/diff/src/text/merge/region.rs"
 DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
+INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
 INDEX_TABLE = "crates/fori/index/src/offsets/table.rs"
 INDEX_BLOCK = "crates/fori/index/src/offsets/block.rs"
 INDEX_COMPRESS = "crates/fori/index/src/compress.rs"
@@ -993,6 +994,25 @@ PROOFS = [
         ("read", INDEX_TABLE, "pos = next;", "pos = count;", "invariant not satisfied at end of loop body"),
         ("read", INDEX_TABLE, "if pos != entries {", "if pos > entries {", "postcondition not satisfied"),
         ("read", INDEX_TABLE, "while data.len() >= 8", "while data.len() > 8", "assertion failed"),
+    ]),
+    ("F45", "verus", "compat/verify/fori_raw.rs", set(), [
+        ("before", INDEX_RAW, "    start <= cursor\n}", "    start < cursor\n}", "postcondition not satisfied"),
+        ("clip", INDEX_RAW, "i > 0 && starts.get", "i > 1 && starts.get", "postcondition not satisfied"),
+        ("clip", INDEX_RAW, "starts.get(i - 1)", "starts.get(i)", "postcondition not satisfied"),
+        ("clip", INDEX_RAW, "== Some(&cursor)", "!= Some(&cursor)", "postcondition not satisfied"),
+        ("clip", INDEX_RAW, "end.min(next)", "end.max(next)", "postcondition not satisfied"),
+        ("clip", INDEX_RAW, "None => end,", "None => cursor,", "postcondition not satisfied"),
+        ("shift", INDEX_RAW, "u32::try_from(from).ok()?", "from as u32", "postcondition not satisfied"),
+        ("shift", INDEX_RAW, "offset.checked_sub(u32::try_from(from).ok()?)?", "offset.saturating_sub(u32::try_from(from).ok()?)", "postcondition not satisfied"),
+        ("shift", INDEX_RAW, "u32::try_from(base).ok()?", "(base as u32)", "postcondition not satisfied"),
+        ("shift", INDEX_RAW, "u32::try_from(base).ok()?.checked_add(rel)", "Some(u32::try_from(base).ok()?.saturating_add(rel))", "postcondition not satisfied"),
+        ("relocate", INDEX_RAW, "let mut i = 0;", "let mut i = 1;", "invariant not satisfied before loop"),
+        ("relocate", INDEX_RAW, "while i < rows.len()", "while i <= rows.len()", "precondition not met: index in bounds for this access"),
+        ("relocate", INDEX_RAW, "offset(&rows[i])", "offset(&rows[0])", "assertion failed"),
+        ("relocate", INDEX_RAW, "shift(original, from, base)?", "shift(original, base, from)?", "postcondition not satisfied"),
+        ("relocate", INDEX_RAW, "out.push(value);", "out.push(original);", "invariant not satisfied at end of loop body"),
+        ("relocate", INDEX_RAW, "i += 1;", "i += 2;", "possible arithmetic underflow/overflow"),
+        ("relocate", INDEX_RAW, "    Some(())", "    None", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

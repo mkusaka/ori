@@ -1,5 +1,6 @@
 use super::{
-    HashKind, Index, Splice, UntrackedBuilder, UntrackedCache, decode::bad, encode, splice::Source, undo::Undo,
+    HashKind, Index, Splice, UntrackedBuilder, UntrackedCache, decode::bad, encode, offsets::raw, splice::Source,
+    undo::Undo,
 };
 use fori_core::Result;
 
@@ -66,11 +67,8 @@ impl<H: HashKind> Splice<'_, H> {
                         let mut end = range.end;
                         let mut was_restart = false;
                         if self.compressed && index.version == 4 && !self.old_blocks.is_empty() {
-                            let i = self.old_blocks.partition_point(|&n| n <= cursor);
-                            was_restart = i > 0 && self.old_blocks.get(i - 1) == Some(&cursor);
-                            if let Some(&next) = self.old_blocks.get(i) {
-                                end = end.min(next);
-                            }
+                            let i = self.old_blocks.partition_point(|&n| raw::before(n, cursor));
+                            (end, was_restart) = raw::clip(&self.old_blocks, i, cursor, end);
                         }
                         let (len, restart) = blocks.run(ordinal, end - cursor, out.len() - start)?;
                         let mut first = cursor;
@@ -102,10 +100,8 @@ impl<H: HashKind> Splice<'_, H> {
                         let to = index.offset(cursor)?;
                         if let Some(v) = &mut offsets {
                             let base = out.len() - start;
-                            for span in index.layout.rows.get(first..cursor).ok_or_else(bad)? {
-                                let rel = (span.offset as usize).checked_sub(from).ok_or_else(bad)?;
-                                v.push(u32::try_from(base.checked_add(rel).ok_or_else(bad)?).map_err(|_| bad())?);
-                            }
+                            let rows = index.layout.rows.get(first..cursor).ok_or_else(bad)?;
+                            raw::relocate(rows, |span| span.offset, from, base, v).ok_or_else(bad)?;
                         }
                         out.extend_from_slice(index.bytes.get(from..to).ok_or_else(bad)?);
                     }

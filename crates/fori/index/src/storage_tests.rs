@@ -785,6 +785,44 @@ fn offset_table_requires_exact_row_starts_and_complete_coverage() -> Result<()> 
 }
 
 #[test]
+fn relocated_offsets_stop_at_the_first_unrepresentable_row() {
+    use super::offsets::raw::relocate;
+
+    let mut out = vec![12];
+    let base = u32::MAX as usize - 64;
+    assert_eq!(relocate(&[100, 164, 228], |&n| n, 100, base, &mut out), None);
+    assert_eq!(out, [12, u32::MAX - 64, u32::MAX]);
+    assert_eq!(relocate(&[99], |&n| n, 100, 0, &mut out), None);
+    assert_eq!(relocate::<u32>(&[], |&n| n, usize::MAX, usize::MAX, &mut out), Some(()));
+    assert_eq!(out, [12, u32::MAX - 64, u32::MAX]);
+}
+
+#[test]
+fn raw_offsets_follow_reencoded_prefixes_relative_to_the_appended_index() -> Result<()> {
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let rows: &[(&[u8], u8)] =
+        &[(b"dir/a", 0), (b"dir/b", 0), (b"dir/c", 0), (b"dir/d", 0), (b"dir/e", 0), (b"dir/f", 0), (b"dir/g", 0)];
+    let mut bytes = Vec::new();
+    entries(4, rows)?.splice(&[], &options)?.with_acceleration(true, 3).write(None, &mut bytes)?;
+    let index = Index::<Sha1>::parse(bytes)?;
+    let inserted = Entry { path: b"dir/a-longer-name", ..index.row(0)? };
+    let edits = [Edit::Put(inserted), Edit::Remove(b"dir/f")];
+    let plan = index.splice(&edits, &options)?.with_acceleration(true, 2);
+    let mut out = b"prefix".to_vec();
+    let offsets = plan.write_with_offsets(None, &mut out)?;
+    let result = Index::<Sha1>::parse(out.split_off(6))?;
+    assert_eq!(out, b"prefix");
+    assert_eq!(index.blocks()?, [0, 3, 6]);
+    assert_eq!(result.blocks()?, [0, 4]);
+    assert_eq!(offsets.len(), 7);
+    for (i, offset) in offsets.into_iter().enumerate() {
+        assert_eq!(offset as usize, result.offset(i)?);
+        assert_eq!(result.row(i)?, plan.entry(i)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn shifted_v4_blocks_rewrite_old_and_new_boundaries() -> Result<()> {
     let rows: &[(&[u8], u8)] = &[
         (b"dir/a", 0),
