@@ -579,9 +579,20 @@ def lazy_filter_lock(r):
     receipt = (dot/'FETCH_HEAD').read_bytes()
     lock = dot/'config.lock'
     lock.write_bytes(b'peer\n')
-    yield step(*client, '-c', 'core.configLockTimeout=0', 'cat-file', '-p', ids[0])
-    assert lock.read_bytes() == b'peer\n' and (dot/'config').read_bytes() == before
-    assert r.call(r.git, [*client, '--no-lazy-fetch', 'cat-file', '-e', ids[0]])[0] != 0
+    # Exercise immediate lock failure directly on the fetch that reads the ID.
+    # Keep the normal lock timeout for the parent/child lazy handoff.
+    def unchanged():
+        assert lock.read_bytes() == b'peer\n' and (dot/'config').read_bytes() == before
+        assert (dot/'FETCH_HEAD').read_bytes() == receipt
+        assert r.call(r.git, [*client, '--no-lazy-fetch', 'cat-file', '-e', ids[0]])[0] == 1
+        assert r.setup(*client, '--no-lazy-fetch', 'cat-file', '--batch-check',
+                       data=(ids[0]+'\n').encode()) == (ids[0]+' missing\n').encode()
+    yield step(*client, '-c', 'core.configLockTimeout=0', '-c', 'fetch.negotiationAlgorithm=noop',
+               'fetch', 'origin', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no',
+               '--filter=blob:none', '--stdin', data=(ids[0]+'\n').encode())
+    unchanged()
+    yield step(*client, 'cat-file', '-p', ids[0])
+    unchanged()
     lock.unlink()
     yield step(*client, 'cat-file', '-p', ids[0])
     assert r.setup(*client, 'config', '--get-all', 'remote.origin.partialclonefilter') == b'blob:none\n'
@@ -1337,6 +1348,68 @@ def fetch_description(r):
                'refs/heads/*:refs/crazyheads/*', 'refs/others/*:refs/heads/*')
 
 
+def hidden_head(r, detached=False):
+    seed(r)
+    r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
+    client = ('-C', '../client')
+    r.setup(*client, 'remote', 'set-url', 'origin', '../repo')
+    if detached:
+        r.setup(*client, 'switch', '-q', '--detach')
+    r.setup(*client, 'config', 'fetch.hideRefs', 'refs/')
+    r.setup(*client, 'config', '--add', 'fetch.hideRefs', 'HEAD')
+    oid = r.setup('rev-parse', 'HEAD:a').strip().decode()
+    dot = r.base/'client/.git'
+    path = f'objects/{oid[:2]}/{oid[2:]}'
+    (dot/path).unlink()
+    before = r.setup(*client, 'for-each-ref')
+    dest = 'refs/test/tip'
+    args = (*client, 'fetch', '--no-tags', 'origin', 'main:'+dest)
+    yield step(*args)
+    assert r.setup(*client, 'for-each-ref') == before
+    assert not (dot/'FETCH_HEAD').read_bytes()
+    # A visible HEAD is still an independent negative revision.
+    r.setup(*client, 'config', '--add', 'fetch.hideRefs', '!HEAD')
+    yield step(*args)
+    assert r.setup(*client, 'rev-parse', dest) == r.setup('rev-parse', 'HEAD')
+    assert (dot/'FETCH_HEAD').read_bytes().startswith(r.setup('rev-parse', 'HEAD').strip()+b'\t')
+    (dot/path).write_bytes((r.root/'.git'/path).read_bytes())
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def unrelated_boundary(r):
+    seed(r)
+    r.write('same/sub/leaf', b'unchanged\n')
+    r.setup('add', 'same')
+    r.setup('commit', '-qm', 'base tree')
+    r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
+    client = ('-C', '../client')
+    r.setup(*client, 'remote', 'set-url', 'origin', '../repo')
+    # An unrelated commit with exactly the old tree is not a negative parent.
+    side = r.setup(*client, 'commit-tree', 'HEAD:', '-m', 'unrelated').strip()
+    r.setup(*client, 'update-ref', 'refs/heads/main', side)
+    r.setup(*client, 'symbolic-ref', '--delete', 'refs/remotes/origin/HEAD')
+    r.setup(*client, 'update-ref', '-d', 'refs/remotes/origin/main')
+    oid = r.setup('rev-parse', 'HEAD:same/sub/leaf').strip().decode()
+    path = f'objects/{oid[:2]}/{oid[2:]}'
+    dot = r.base/'client/.git'
+    (dot/path).unlink()
+    r.write('a', b'new\n')
+    r.setup('commit', '-qam', 'new')
+    ids = r.setup('rev-parse', 'HEAD', 'HEAD:', 'HEAD:a')
+    r.write('.git/three.pack', r.setup('pack-objects', '--stdout', data=ids))
+    r.write('.git/send', b'#!/bin/sh\ncat >/dev/null\ncat three.pack\n').chmod(0o755)
+    upload = 'git -c uploadpack.packObjectsHook=./send upload-pack'
+    before = r.setup(*client, 'for-each-ref')
+    yield step(*client, '-c', 'fetch.unpackLimit=1', 'fetch', '--no-tags', '--upload-pack='+upload,
+               'origin', 'main:refs/test/tip')
+    assert before == r.setup(*client, 'for-each-ref') and not (dot/'FETCH_HEAD').read_bytes()
+    assert not (dot/path).exists() and not list(dot.rglob('*.keep'))
+    (dot/path).write_bytes((r.root/'.git'/path).read_bytes())
+    yield step(*client, 'fetch', '--no-tags', 'origin', 'main:refs/test/tip')
+    assert r.setup(*client, 'rev-parse', 'refs/test/tip') == r.setup('rev-parse', 'HEAD')
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
 def incomplete_tip(r):
     seed(r)
     r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
@@ -1488,7 +1561,7 @@ def negotiation_probe(r):
         assert b'fetch> want ' not in packets
     r.setup('config', '--unset', 'remote.up.negotiationInclude')
     packets = yield from fetch_packets(r, 'fetch', '--dry-run', '--negotiate-only', '--negotiation-tip=missing', 'up')
-    assert b'fetch> wait-for-done' in packets and b'fetch> have ' not in packets
+    assert packets.count(b'fetch> wait-for-done') == 1 and b'fetch> have ' not in packets
     assert (r.root/'.git/FETCH_HEAD').read_bytes() == b'previous\n'
     assert not r.setup('for-each-ref', 'refs/remotes')
 
@@ -2678,6 +2751,99 @@ def refspec_config(r):
         r.setup('config', 'remote.frotz.' + key, spec)
         yield step('ls-remote', 'frotz')
         r.setup('config', '--unset-all', 'remote.frotz.' + key)
+
+
+def stdin_prune(r):
+    seed(r)
+    r.setup('branch', 'old')
+    r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
+    client = ('-C', '../client')
+    r.setup(*client, 'remote', 'set-url', 'origin', '../repo')
+    r.setup('branch', '-D', 'old')
+    r.setup('commit', '-qm', 'new', '--allow-empty')
+    before = r.setup(*client, 'for-each-ref', 'refs/remotes')
+    line = r.setup('rev-parse', 'HEAD').strip()+b'\t\t../repo\n'
+    receipt = r.base/'client/.git/FETCH_HEAD'
+    # A blank record requests HEAD. It must not select the configured prune map.
+    for flags, records in [((), 1), (('--atomic',), 2), (('--recurse-submodules',), 1)]:
+        if '--recurse-submodules' in flags:
+            (r.base/'client/.git/modules').mkdir(exist_ok=True)
+        yield step(*client, 'fetch', '--stdin', '--prune', *flags, 'origin', data=b'\n'*records)
+        assert receipt.read_bytes() == line*records
+        assert r.setup(*client, 'for-each-ref', 'refs/remotes') == before
+    yield step(*client, 'fetch', '--stdin', '--prune', 'origin', data=b'')
+    assert not r.setup(*client, 'for-each-ref', 'refs/remotes/origin/old')
+    assert r.setup(*client, 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+
+
+def stdin_records(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('remote', 'add', 'origin', '.')
+    for data in (b'main\n\n', b'\nside', b'main\nside\n', b'main\nside'):
+        yield step('fetch', '--stdin', '--refmap=', 'origin', data=data)
+        assert len((r.root/'.git/FETCH_HEAD').read_bytes().splitlines()) == 2
+    yield step('fetch', '--stdin', '--refmap=', 'origin', 'side', data=b'\nmain')
+    assert len((r.root/'.git/FETCH_HEAD').read_bytes().splitlines()) == 3
+    yield step('fetch', '--stdin', '--no-stdin', 'origin', data=b'invalid..name\n')
+    assert r.setup('rev-parse', 'origin/side') == r.setup('rev-parse', 'side')
+
+
+def stdin_refmap(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', '.')
+    for refmap, data in [('', b'\n\n'), ('main', b'main\n'), ('refs/heads/main', b'main\nmain\n')]:
+        yield step('fetch', '--stdin', '--porcelain', '--refmap='+refmap, 'origin', data=data)
+        assert len((r.root/'.git/FETCH_HEAD').read_bytes().splitlines()) == data.count(b'\n')
+        assert not r.setup('for-each-ref', 'refs/remotes')
+
+
+def stdin_missing_sources(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', '.')
+    r.setup('update-ref', 'refs/remotes/other/stale', 'HEAD')
+    before = r.setup('for-each-ref')
+    (r.root/'.git/modules').mkdir(exist_ok=True)
+    for flags in [('--refmap=', '--prune-tags', '--no-recurse-submodules'),
+                  ('--refmap=refs/heads/*:refs/remotes/other/*', '--recurse-submodules'),
+                  ('--refmap=', '--recurse-submodules', '--append')]:
+        receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+        yield step('fetch', '--stdin', '--prune', *flags, 'origin', data=b'')
+        assert r.setup('for-each-ref') == before
+        assert receipt.read_bytes() == (b'previous\n' if '--append' in flags else b'')
+
+
+def stdin_invalid(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', '.')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    for bad in (b'main\r\n', b'main:refs/test/new\r\n', b'bad..name', b'bad name\n', b'^\n'):
+        yield step('fetch', '--stdin', 'origin', data=b'main:refs/test/first\n'+bad)
+        assert not r.setup('for-each-ref', 'refs/test', 'refs/remotes')
+        assert receipt.read_bytes() == b'previous\n'
+    yield step('fetch', 'origin', 'bad..name')
+    yield step('pull', '--no-stdin', 'origin', 'main')
+    assert receipt.read_bytes() == b'previous\n'
+
+
+def stdin_selection(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', '.')
+    r.setup('remote', 'add', 'unused', '.')
+    r.setup('config', 'remote.unused.skipFetchAll', 'true')
+    yield step('fetch', '--all', '--stdin', '--refmap=', data=b'main\n')
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    yield step('-c', 'fetch.all=true', 'fetch', '--stdin', data=b'main\n')
+    assert r.setup('rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+    r.setup('config', 'remote.unused.skipFetchAll', 'false')
+    r.setup('config', 'remotes.both', 'origin unused')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    yield step('fetch', '--stdin', '--negotiate-only', '--negotiation-tip=HEAD', 'origin', data=b'bad..name\n')
+    assert receipt.read_bytes() == b'previous\n'
+    for flags in [('--all',), ('--multiple', 'origin'), ('both',), ('--all', 'origin'), ('--all', 'origin', 'main')]:
+        yield step('fetch', '--stdin', *flags, data=b'main\n')
+        assert receipt.read_bytes() == b'previous\n'
+        assert not r.setup('for-each-ref', 'refs/remotes/unused')
 
 
 def raw_oid(r, ssh=False):
@@ -4986,6 +5152,12 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.lazy-default': lazy_default,
          'fetch.lazy-filter-race': lazy_filter_race,
          'fetch.lazy-filter-lock': lazy_filter_lock,
+         'fetch.stdin-prune': stdin_prune,
+         'fetch.stdin-records': stdin_records,
+         'fetch.stdin-refmap': stdin_refmap,
+         'fetch.stdin-missing-sources': stdin_missing_sources,
+         'fetch.stdin-invalid': stdin_invalid,
+         'fetch.stdin-selection': stdin_selection,
          'fetch.lazy-pack-default': lazy_pack_default,
          'fetch.existing-promisor': existing_promisor,
          'fetch.backfill-promisors': backfill_promisors,
@@ -5140,6 +5312,9 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.rebase-verify': pull_rebase_verify,
          'pull.options': pull_options,
          'pull.nonlinear': pull_nonlinear,
+         'fetch.hidden-head': hidden_head,
+         'fetch.hidden-detached': lambda r: hidden_head(r, detached=True),
+         'fetch.unrelated-boundary': unrelated_boundary,
          'fetch.incomplete-tip': incomplete_tip, 'fetch.external-tree': external_tree,
          'fetch.external-tree-promisor': lambda r: external_tree(r, partial=True),
          'fetch.depth-external-tree': lambda r: external_tree(r, shallow=True),
