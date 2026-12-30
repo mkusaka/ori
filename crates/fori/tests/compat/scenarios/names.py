@@ -1919,6 +1919,51 @@ esac
     yield step('-c', 'gpg.program=~/repo/sign', 'tag', '-s', '-m', 'home', 'home-signed')
 
 
+def mixed_verification(r):
+    yield from signatures(r)
+    r.write('reject', b'#!/bin/sh\ncat >/dev/null\nexit 1\n').chmod(0o755)
+    # Unsigned payloads bypass buffered output. A new verifier flushes it.
+    for cmd in ('verify-tag', 'tag'):
+        yield step(cmd, '-v', 'one', 'three')
+        yield step(cmd, '-v', 'one', 'two', 'three')
+        yield step(cmd, '-v', 'one', 'three', 'two', 'three')
+        yield step(cmd, '-v', 'three', 'one', 'missing', 'three')
+        yield step(cmd, '-v', '--format=%(tag)%09%(type)', 'one', 'three', 'two', 'three')
+        yield step('-c', 'gpg.program=./reject', cmd, '-v', 'one', 'three')
+        yield step('-c', 'gpg.program=./reject', cmd, '-v', '--format=%(tag)', 'one', 'three')
+    yield step('verify-tag', '--raw', '-v', 'one', 'HEAD', 'three')
+    yield step('verify-tag', '--format=', '-v', 'one', 'three')
+    yield step('verify-tag', '--format=%(tag)', 'one', 'three')
+    r.write('message', b'x' * 17000 + b'\n')
+    yield step('tag', '-s', '-F', 'message', 'large')
+    yield step('verify-tag', '-v', 'large', 'three')
+    yield step('tag', '-v', 'large', 'large', 'three')
+
+
+def verification_options(r):
+    yield from signatures(r)
+    yield step('verify-tag', '-vv', 'one', '--no-v', 'three')
+    yield step('verify-tag', 'one', '--verb', '--ra', '--no-r', 'three')
+    yield step('verify-tag', '--for', '%(tag)', 'one', '--no-f', '-v', 'three')
+    yield step('verify-tag', '--f=%(missing)', '--format=%(tag)', 'one')
+    yield step('verify-tag', '--format=%(missing)', '--no-format', 'one')
+    yield step('verify-tag', '--format', '--verbose', 'one')
+    yield step('verify-tag', '--format')
+    yield step('verify-tag', '--no-format=x', 'one')
+    yield step('verify-commit', '--format=x', 'HEAD')
+    for cmd in ('verify-tag', 'verify-commit'):
+        yield step(cmd)
+        yield step(cmd, '--no')
+        yield step(cmd, '--raw=on', 'HEAD')
+        yield step(cmd, '--no-verbose=off', 'HEAD')
+        yield step(cmd, '-verbose', 'HEAD')
+        yield step(cmd, '-vx', 'HEAD')
+        yield step(cmd, '--end-of-options', '-v')
+        yield step(cmd, '--', '--raw')
+        yield step(cmd, '-')
+        yield step(cmd, '-vv', '--no-verb', '--r', '--no-raw', 'HEAD')
+
+
 def verified_tags(r):
     yield from signatures(r)
     yield step('tag', '-s', '-m', '-----BEGIN PGP MESSAGE-----\nexample\n-----END PGP MESSAGE-----', 'embedded')
@@ -4230,6 +4275,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.tag-option-errors': tag_option_errors,
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,
          'names.relocate': relocate, 'names.long-log': long_log, 'names.merge-start': merge_start,
+         'names.mixed-verification': mixed_verification, 'names.verification-options': verification_options,
          'names.verified-tags': verified_tags, 'names.signatures': signatures, 'names.linked': linked, 'names.operations': operations, 'names.reflogs': reflogs, 'names.config-failures': config_failures, 'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,
          'names.tracking': tracking, 'names.auto-tracking': auto_tracking,
          'names.inherit-multiple': inherit_multiple, 'names.inherit-order': inherit_order,

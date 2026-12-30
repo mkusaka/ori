@@ -85,7 +85,10 @@ fn execute<H: HashKind>(
     }
     if mode == Some(b'v') {
         let mut format = opt.format.map(crate::verify_signature::VerifiedFormat::parse).transpose()?;
-        return verify::<H>(ctx, &opt.names, format.as_mut());
+        let mut output = crate::verify_signature::TagOutput::new(format.is_none(), false);
+        let result = verify::<H>(ctx, &opt.names, format.as_mut(), &mut output);
+        output.finish(ctx.out)?;
+        return result;
     }
     if opt.file.is_some() && !opt.messages.is_empty() {
         return Err(Error::invalid("options '-F' and '-m' cannot be used together"));
@@ -144,6 +147,7 @@ fn verify<H: HashKind>(
     ctx: &mut Context<'_>,
     names: &[&[u8]],
     mut format: Option<&mut crate::verify_signature::VerifiedFormat<'_>>,
+    output: &mut crate::verify_signature::TagOutput,
 ) -> Result<ExitStatus> {
     let mut checked = false;
     let store = revision::refs::<H>(&ctx.repo.layout)?;
@@ -170,7 +174,7 @@ fn verify<H: HashKind>(
         if !checked {
             checked = crate::verify_signature::check_tag_config::<H>(ctx, &raw)?;
         }
-        if !crate::verify_signature::verify_tag(ctx, &raw, format.is_none(), false, name, id, format.as_deref_mut())? {
+        if !crate::verify_signature::verify_tag(ctx, &raw, output, name, id, format.as_deref_mut())? {
             result = ExitStatus::Failure;
         }
     }
