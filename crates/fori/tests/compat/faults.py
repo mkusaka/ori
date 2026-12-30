@@ -632,7 +632,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             publication = native_site and retry_tables.publication_site(writer, io_site[0], io_site[2])
             if branch:
                 raw = writers.publication_files(r, branch)
-            if compacting:
+            if compacting and not publication:
                 original_index = (r.dot/'index').read_bytes()
             if publication or compacting:
                 writers.check_listed_tables(r)
@@ -828,12 +828,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if filter_phase and phase == 'before':
                     filter_image = retry_tables.check_filter(r, initial_stack, baseline, opts.kind.split('-')[0],
                                                              p, io_site, filter_phase, events)
-                if compacting and phase == 'before':
+                if compacting and not publication and phase == 'before':
                     retry_tables.check_final(r, writer, initial_stack, baseline, opts.kind.split('-')[0],
                                              p, io_site, tip, original_index)
                 if publication and phase == 'before':
                     retry_tables.check_publication(r, writer, initial_stack, baseline, opts.kind.split('-')[0],
-                                                   p, io_site, events, full, tip)
+                                                   p, io_site, events, full, tip, compacting)
                 if guard:
                     module_guard.receipts(r, child_target, phase, p if phase == 'before' else retry)
                     if phase == 'before' and not p.returncode and baseline:

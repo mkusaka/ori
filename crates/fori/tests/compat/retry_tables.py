@@ -197,7 +197,7 @@ def split_publication(initial, clean, writer, old, new):
     return assemble(initial, split)
 
 
-def check_publication(r, writer, initial, clean, algorithm, result, site, events, full, tip):
+def check_publication(r, writer, initial, clean, algorithm, result, site, events, full, tip, compacting):
     writers.check_listed_tables(r)
     before = writers.retry_state(r, algorithm)
     name = FINAL[writer]
@@ -209,6 +209,8 @@ def check_publication(r, writer, initial, clean, algorithm, result, site, events
         expected = [f'warning: HEAD was updated to {r.published} (previously {tip}); do not retry'.encode()]
     if not result.returncode or warnings != expected:
         raise RuntimeError(('incorrect publication result', writer, result.returncode, result.stderr[:200]))
+    if compacting and (not committed or before == clean):
+        raise RuntimeError(('expected a published, uncompacted transaction', writer, site))
     if not committed:
         if writer == 'revert' and b'AUTO_MERGE' in before['references']:
             split = split_publication(initial, clean, writer, tip, r.oid('HEAD~^{tree}'))
@@ -251,8 +253,9 @@ def check_publication(r, writer, initial, clean, algorithm, result, site, events
             print('verified complete publication at list guard failure', writer, site, flush=True)
             return
         raise RuntimeError(('unexpected complete image after publication failure', writer, site))
-    if writer in ('push', 'revert'):
-        compaction_diagnostic(result, writer, site)
+    if not compacting:
+        raise RuntimeError(('unexpected pending compaction outside maintenance', writer, site))
+    compaction_diagnostic(result, writer, site, status=status)
     required = clean.copy()
     if missing_marks:
         del required['marks']
@@ -335,19 +338,48 @@ def check_filter_refusal(r, before, clean, algorithm, retry):
     return ('filter refusal', retry.returncode, changed)
 
 
+def check_split_push(events, clean):
+    # A larger base can already satisfy the geometric policy without compaction.
+    root = '.git/reftable/'
+    local = [e[::2] for e in events if e[2].startswith(root)]
+    lock, tmp = root+'tables.list.lock', root+'tmp'
+    expected = [('write', tmp)] + [('write', lock)]*3 + [('close', lock), ('close', tmp),
+                ('link', root+'0x000000000006-0x000000000006-#.ref'), ('rename', root+'tables.list'), ('close', lock)]
+    if [t['range'] for t in parts(clean)] != [(1, 5), (6, 6)] or local != expected:
+        raise RuntimeError('unexpected split tracking update')
+
+
 def final_compaction(writer, events):
     # An injected trace contains only one syscall class. Bound the phase on the clean trace instead.
-    first, last = {'merge-pending': (10, 11), 'merge-driver': (1, 11), 'pull': (1, 7)}[writer]
+    # Input locks run newest first. A retained prefix adds one list write.
+    inputs = {'merge-pending': [(11, 11), (10, 10)],
+              'merge-driver': [(11, 11), (10, 10), (9, 9), (1, 8)],
+              'pull': [(7, 7), (6, 6), (1, 5)], 'revert': [(6, 6), (5, 5)],
+              'commit-amend': [(5, 5), (1, 4)], 'import-checkpoint': [(5, 5), (1, 4)],
+              'push': [(6, 6), (1, 5)], 'update-ref': [(4, 4), (1, 3)]}[writer]
     root = '.git/reftable/'
-    links = [f'{root}0x{n:012x}-0x{last:012x}-#.ref' for n in (last, first)]
-    ranges = [p for op, _, p in events if op == 'link' and p.startswith(root)]
-    moves = [i for i, (op, _, p) in enumerate(events) if (op, p) == ('rename', root+'tables.list')]
-    if ranges[-2:] != links or len(ranges) != len(moves):
-        raise RuntimeError(('missing final transaction or compaction', writer, ranges, moves))
-    phase = events[moves[-2]+1:moves[-1]+1]
-    if not any(op == 'write' and p == root+'tmp' for op, _, p in phase):
-        raise RuntimeError('missing compaction draft')
-    return {event for event in phase if event[2].startswith(root) and event[0] in ('write', 'close', 'link', 'rename')}
+    tmp, lock, manifest = root+'tmp', root+'tables.list.lock', root+'tables.list'
+    def table(low, high):
+        return f'{root}0x{low:012x}-0x{high:012x}-#.ref'
+    first, last = inputs[-1][0], inputs[0][1]
+    moves = [i for i, (op, _, path) in enumerate(events) if (op, path) == ('rename', manifest)]
+    links = [path for op, _, path in events if op == 'link' and path.startswith(root)]
+    if len(moves) < 2 or len(links) != len(moves):
+        raise RuntimeError(('missing final transaction or compaction', writer, links, moves))
+    start = moves[-2] - 1
+    expected = [('link', table(last, last)), ('rename', manifest)]
+    expected += [('close', table(*pair)+'.lock') for pair in inputs]
+    expected += [('close', lock), ('write', tmp)] + [('write', lock)] * (2 if first == 1 else 3)
+    expected += [('close', lock), ('close', tmp), ('link', table(first, last)), ('rename', manifest)]
+    phase = events[start:moves[-1]+1]
+    if [e[::2] for e in phase] != expected:
+        raise RuntimeError(('incomplete compaction sequence', writer, phase))
+    for i, (op, nth, path) in enumerate(phase, start):
+        # Only input lock and temporary closes are numbered per path.
+        local = op == 'close' and path != lock
+        if nth != 1 + sum(o == op and (not local or p == path) for o, _, p in events[:i]):
+            raise RuntimeError(('shifted compaction site', writer, op, nth, path))
+    return set(phase[2:])
 
 
 def compaction_diagnostic(result, writer, site, *, status=128):

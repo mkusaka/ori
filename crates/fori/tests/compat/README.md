@@ -47,6 +47,12 @@ Earlier logs recorded failures without individual passes. `not reported` means t
 
 For a run with a private volume, use `python3 -B volume_results.py writer-errors-ubuntu-24.04-volume.zip` from a checkout with the tested `writers.py` and `full_volume.py`. Require a successful retry for each kernel trial, and exactly one ordered set of blob interruptions for add, commit and stash. Worker counts determine the link offsets. A writer can refuse while the collector succeeds. Check the four workflow steps separately: a ZIP cannot prove the final unmount succeeded.
 
+## Check the reftable publication boundary
+
+Run `python3 -B trace_gates.py` here with dynamic `FORI_GIT` and `FORI` clients. For each hash, require `PASS compaction boundary` from Git (26 late injections) and fori (23). Setting both clients to Git runs the oracle alone. The clients write and install tables differently, so check their own schedules, not matching syscall numbers.
+
+An error moving the first manifest must preserve the initial stack. Holding an input lock lets the ref update succeed but prevents compaction. That gives an independent `[1-3,4]` image, including both reflogs, for every error during automatic compaction. Each such failure must exit 128 with that exact image; only `pack-refs --auto` may then restore the uninterrupted `[1-4]` image. The probes cover ENOSPC and EIO at each late operation plus persistent ENOSPC at each late write. They do not contribute to ordinary writer counts or excuse a failed command retry.
+
 ## Review loose filter-branch publication
 
 For each files format, `faults.py --io-errors --effects filter-branch` needs 25 ordinary trials: five persistent writes and both errors at ten sites. Require topic log write 5 and close 3, backup link 1 and topic rename 1 in that order. The older backup rename and topic rename 2 do not prove this protocol. Each `verified site` needs `verified loose filter unchanged before retry normal` and `PASS retry state` for the same fault. A surviving backup, duplicated log, empty directory or successful retry over a different initial image fails the check.

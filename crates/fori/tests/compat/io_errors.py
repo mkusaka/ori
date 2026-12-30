@@ -376,24 +376,26 @@ def check_retry_tables():
     from types import SimpleNamespace
 
     root = '.git/reftable/'
-    move = ('rename', 4, root+'tables.list')
-    update = ('link', 3, root+'0x00000000000b-0x00000000000b-#.ref')
-    draft = ('write', 12, root+'tmp')
-    compact = ('link', 4, root+'0x00000000000a-0x00000000000b-#.ref')
-    publish = ('rename', 5, root+'tables.list')
-    trace = [('write', 8, root+'tmp'), update, move, draft, compact, publish, ('write', 16, 'three')]
-    if rt.final_compaction('merge-pending', trace) != {draft, compact, publish}:
-        raise RuntimeError('confused merge publication with compaction')
-    for missing in (update, move, draft, compact, publish):
-        try:
-            rt.final_compaction('merge-pending', [e for e in trace if e != missing])
-        except RuntimeError:
-            continue
-        raise RuntimeError(('accepted incomplete compaction trace', missing))
-
     tmp, lock = root+'tmp', root+'tables.list.lock'
     def table(a, b):
         return f'{root}0x{a:012x}-0x{b:012x}-#.ref'
+    append = [('write', 1, tmp), ('link', 1, table(11, 11)), ('rename', 1, root+'tables.list')]
+    late = [('close', 1, table(11, 11)+'.lock'), ('close', 1, table(10, 10)+'.lock'),
+            ('close', 3, lock), ('write', 2, tmp), ('write', 3, lock), ('write', 4, lock),
+            ('write', 5, lock), ('close', 4, lock), ('close', 1, tmp),
+            ('link', 2, table(10, 11)), ('rename', 2, root+'tables.list')]
+    trace = append + late + [('write', 6, 'three')]
+    if rt.final_compaction('merge-pending', trace) != set(late):
+        raise RuntimeError('confused merge publication with compaction')
+    for i in range(1, len(trace)-1):
+        op, n, path = trace[i]
+        for replacement in ([], [trace[i]]*2, [(op, n+1, path)], [(op, n, path+'.wrong')]):
+            try:
+                rt.final_compaction('merge-pending', trace[:i] + replacement + trace[i+1:])
+            except RuntimeError:
+                continue
+            raise RuntimeError(('accepted damaged compaction trace', trace[i], replacement))
+
     trace = [('write', n, tmp if n <= 2 else lock) for n in range(1, 8)]
     trace += [('close', 1, lock), ('close', 1, tmp), ('link', 1, table(6, 6)),
               ('close', 2, tmp), ('link', 2, table(7, 7)), ('rename', 1, root+'tables.list'),
@@ -1689,8 +1691,11 @@ def effects(opts, trial):
                 if writer == 'filter-branch' and refs == 'reftable' and opts.fori != opts.upstream:
                     filters = retry_tables.filter_phases(candidate)
                 final = set()
-                if writer in ('merge-pending', 'merge-driver', 'pull') and refs == 'reftable' and opts.fori != opts.upstream:
-                    final = retry_tables.final_compaction(writer, candidate)
+                if refs == 'reftable' and opts.fori != opts.upstream:
+                    if writer == 'push' and len(retry_tables.parts(baseline)) == 2:
+                        retry_tables.check_split_push(candidate, baseline)
+                    elif writer in retry_tables.FINAL or writer in ('merge-pending', 'merge-driver', 'pull'):
+                        final = retry_tables.final_compaction(writer, candidate)
                 if writer in writers.CHECKOUT_HEAD and refs == 'reftable' and opts.fori != opts.upstream:
                     guard = checkout_guard(candidate)
                     if writer != 'smudge':
