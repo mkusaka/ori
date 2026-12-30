@@ -88,6 +88,7 @@ INDEX_STAT = "crates/fori/index/src/stat.rs"
 INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
 INDEX_FIXED = "crates/fori/index/src/fixed.rs"
 INDEX_PLAIN = "crates/fori/index/src/plain.rs"
+INDEX_ROW = "crates/fori/index/src/row.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
 INDEX_VISIT = "crates/fori/index/src/splice/visit.rs"
 INDEX_CUTS = "crates/fori/index/src/splice/cuts.rs"
@@ -1471,6 +1472,23 @@ PROOFS = [
         ("push", SPLIT_EMIT, "return Ok(None) };", "return Ok(Some(s)) };", "postcondition not satisfied"),
         ("push", SPLIT_EMIT, "State { previous, count, added }", "State { previous, count: added, added: count }", "postcondition not satisfied"),
         ("push", SPLIT_EMIT, "write(true, entry, path, s.previous)?;", "let _ = write(true, entry, path, s.previous);", "postcondition not satisfied"),
+    ]),
+    ("F70", "verus", "compat/verify/fori_row.rs", set(), [
+        ("write", INDEX_ROW, "let start = out.len();", "let start = 0usize;", "assertion failed"),
+        ("write", INDEX_ROW, "prefix(out, stat, id,", "prefix(out, stat, path,", "postcondition not satisfied"),
+        ("write", INDEX_ROW, "prefix(out, stat, id,", "prefix(out, (stat.0, 0), id,", "postcondition not satisfied"),
+        ("write", INDEX_ROW, "flags, stage, path.len());", "flags, 0, path.len());", "postcondition not satisfied"),
+        ("write", INDEX_ROW, "flags, stage, path.len());", "flags, stage, 0);", "postcondition not satisfied"),
+        ("write", INDEX_ROW, "suffix(out, start, path, v4)?;", "suffix(out, start, id, v4)?;", "postcondition not satisfied"),
+        ("write", INDEX_ROW, "suffix(out, start, path, v4)?;", "suffix(out, start, path, None)?;", "postcondition not satisfied"),
+        ("write", INDEX_ROW, "suffix(out, start, path, v4)?;", "suffix(out, start, path, v4)?; out.push(0);", "postcondition not satisfied"),
+        ("prefix", INDEX_ROW, "fixed::write(out, id, bits, extra);", "fixed::write(out, id, bits, 0);", "assertion failed"),
+        ("prefix", INDEX_ROW, "fixed::write(out, id, bits, extra);", "fixed::write(out, id, 0, extra);", "assertion failed"),
+        ("prefix", INDEX_ROW, "flags.encode(stage, len)", "flags.encode(0, len)", "assertion failed"),
+        ("suffix", INDEX_ROW, "compress::write(out, previous, path, restart)?;", "compress::write(out, path, path, restart)?;", "assertion failed"),
+        ("suffix", INDEX_ROW, "compress::write(out, previous, path, restart)?;", "compress::write(out, previous, path, false)?;", "assertion failed"),
+        ("suffix", INDEX_ROW, "plain::write(out, start, path);", "plain::write(out, 0, path);", "postcondition not satisfied"),
+        ("suffix", INDEX_ROW, "plain::write(out, start, path);", "plain::write(out, start, b\"\");", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

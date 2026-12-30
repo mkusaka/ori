@@ -22,14 +22,6 @@ pub(super) fn entry_at<H: HashKind>(
     previous: &[u8],
     restart: bool,
 ) -> Result<()> {
-    let start = out.len();
-    super::stat_words::write(out, e.stat, e.mode);
-    let (flags, extra) = e.flags.encode(e.stage, e.path.len());
-    super::fixed::write(out, e.id.as_bytes(), flags, extra);
-    if compressed {
-        super::compress::write(out, previous, e.path, restart).ok_or_else(bad)?;
-    } else {
-        super::plain::write(out, start, e.path);
-    }
-    Ok(())
+    let v4 = compressed.then_some((previous, restart));
+    super::row::write(out, (e.stat, e.mode), e.id.as_bytes(), e.flags, e.stage, e.path, v4).ok_or_else(bad)
 }

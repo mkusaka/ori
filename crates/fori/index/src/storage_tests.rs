@@ -436,6 +436,45 @@ fn long_names_keep_stage_and_persistent_flags_but_not_monitor_state() -> Result<
 }
 
 #[test]
+fn compressed_rows_keep_the_full_name_length_across_header_changes_and_restart() -> Result<()> {
+    use fori_core::Sha256;
+
+    let mut bytes = b"prefix!DIRC\0\0\0\x04\0\0\0\x03".to_vec();
+    let name = [b'x'; 4096];
+    let mut previous = &[][..];
+    for (i, len) in [4094, 4095, 4096].into_iter().enumerate() {
+        let row = Entry::<Sha256> {
+            path: &name[..len],
+            stage: 2,
+            mode: 0o100755,
+            id: Id::from_bytes(&[i as u8 + 1; 32]).ok_or_else(bad)?,
+            flags: Flags { assume_valid: true, skip_worktree: i == 1, ..Default::default() },
+            stat: StatData { size: len as u32, ..Default::default() },
+        };
+        let start = bytes.len();
+        encode::entry_at(&mut bytes, row, true, previous, i == 2)?;
+        let flags = start + 40 + Sha256::LEN;
+        match i {
+            0 => assert!(bytes[flags..].starts_with(&[0xaf, 0xfe, 0])),
+            1 => assert_eq!(&bytes[flags..], &[0xef, 0xff, 0x40, 0, 0, b'x', 0]),
+            _ => assert!(bytes[flags..].starts_with(&[0xaf, 0xff, 0x9e, 0x7f])),
+        }
+        previous = row.path;
+    }
+    encode::finish::<Sha256>(&mut bytes, 7, false)?;
+    assert_eq!(&bytes[..7], b"prefix!");
+    let index = Index::<Sha256>::parse(bytes.split_off(7))?;
+    for i in 0..3 {
+        let row = index.row(i)?;
+        assert_eq!(row.path, &name[..4094 + i]);
+        assert_eq!(row.id.as_bytes(), &[i as u8 + 1; 32]);
+        assert_eq!(row.stat.size, 4094 + i as u32);
+        assert_eq!((row.mode, row.stage, row.flags.skip_worktree), (0o100755, 2, i == 1));
+    }
+    Ok(())
+}
+
+#[test]
 fn split_output_promotes_version_two_only_for_extended_rows() -> Result<()> {
     let image = entries(3, &[(b"file", 0)])?;
     let mut row = image.cursor().advance()?.ok_or_else(bad)?;

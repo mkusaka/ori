@@ -1763,6 +1763,28 @@ These are callback contracts, not a trace of buffer writes. They do not
 prove the caller's stream selection, the rest of the entry bytes, or a full
 index round trip. A failed comparison discards its scratch buffers.
 
+### F70 — complete index row serialization
+
+`encode::entry_at` passes the entry fields to `index/src/row.rs::write`.
+At any append offset the writer preserves the existing bytes and emits
+F49's ten stat and mode words, the supplied object ID, F41/F47's flags
+and the name. The flags record the **full** path length capped at 4095,
+not the suffix length. The optional second word changes the header width
+by two bytes. In v2/v3, F46 pads relative to this row's start with one
+to eight zero bytes. In v4, F42 emits the biased strip count, unshared
+suffix and one zero. A restart strips the entire predecessor.
+
+`compat/verify/fori_row.rs` appends arbitrary following bytes, splits the
+result at the proved boundaries and runs the production fixed-field readers.
+It recovers the stat data, mode, ID, stage and stored flags, taking monitor
+validity separately. The readers leave the name and all following bytes
+untouched. The harness checks v4 path reconstruction and plain alignment.
+
+This assumes a stage in 0–3, successful allocation and exact big-endian
+conversion as in F49. The caller supplies the field values, ID width,
+format, predecessor and restart decision. This does not verify path validity,
+name parsing, stream selection, checksums or whole-index round trips.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

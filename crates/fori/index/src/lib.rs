@@ -22,6 +22,7 @@ pub use merge::{Edit, WriteOptions};
 mod offsets;
 mod plain;
 mod rewrite;
+mod row;
 mod sections;
 mod sparse;
 pub use sparse::SparseWriter;
