@@ -12,7 +12,7 @@ use std::{
     cmp::Reverse,
     collections::BTreeSet,
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -101,14 +101,7 @@ impl Publication {
         // A failed list write or close must not strand an unlisted immutable table.
         let owner = list.file().metadata().map_err(|e| Error::io("inspect list lock", list.path(), e))?;
         let lock_path = list.path().to_owned();
-        let mut installed = Installed {
-            list: Some(list.close()?),
-            lock_path,
-            list_limit: owner.len().max(original.len() as u64),
-            owner,
-            tables: Vec::new(),
-            pins: None,
-        };
+        let mut installed = Installed { list: Some(list.close()?), lock_path, owner, tables: Vec::new(), pins: None };
         check_draft(&installed.lock_path, &installed.owner)?;
         for draft in std::iter::once(self).chain(second) {
             draft.install(&mut installed.tables)?;
@@ -124,7 +117,6 @@ impl Publication {
 struct Installed {
     list: Option<ClosedLock>,
     lock_path: PathBuf,
-    list_limit: u64,
     owner: fs::Metadata,
     tables: Vec<(PathBuf, fs::Metadata)>,
     pins: Option<pair::Pins>,
@@ -143,32 +135,51 @@ impl Drop for Installed {
 impl Installed {
     // A failed publication can leave a peer's path here. Never follow it,
     // wait for a pipe writer or treat a partial list as authority to unlink.
-    fn current_list(&self) -> Result<Vec<u8>> {
-        use std::io::Read;
+    fn inspect_list<T>(&self, inspect: impl FnOnce(&mut dyn Read, u64, &Path) -> Result<T>) -> Result<T> {
         let path = self.lock_path.with_file_name("tables.list");
         let read = |e| Error::io("inspect live tables.list", &path, e);
         let (file, stamp) = fori_core::open_regular(&path).map_err(read)?;
-        if stamp.len() > self.list_limit {
-            return Err(Error::invalid("tables.list grew beyond the locked transaction"));
-        }
-        let mut current = Vec::new();
-        (&file).take(stamp.len().saturating_add(1)).read_to_end(&mut current).map_err(read)?;
-        if current.len() as u64 != stamp.len()
-            || !crate::files::same_generation(&stamp, &path.symlink_metadata().map_err(read)?)
-        {
+        let mut input = (&file).take(stamp.len().saturating_add(1));
+        let result = inspect(&mut input, stamp.len(), &path)?;
+        if input.limit() != 1 || !crate::files::same_generation(&stamp, &path.symlink_metadata().map_err(read)?) {
             return Err(Error::invalid("tables.list changed during inspection"));
         }
-        if !current.is_empty() && !current.ends_with(b"\n") {
-            return Err(Error::corrupt("unterminated reftable list"));
-        }
-        Ok(current)
+        Ok(result)
+    }
+
+    // A peer can append more than we compacted away. Bound memory by one
+    // component, not by the size of either version of our own manifest.
+    fn listed(&self, path: &Path) -> Result<bool> {
+        let member = path.file_name().ok_or_else(|| Error::invalid("missing table name"))?.as_encoded_bytes();
+        self.inspect_list(|input, _, list| {
+            let mut reader = BufReader::new(input);
+            let mut line = Vec::new();
+            let mut found = false;
+            loop {
+                line.clear();
+                // A partial or implausibly long component is not authority to unlink.
+                reader
+                    .by_ref()
+                    .take(4096)
+                    .read_until(b'\n', &mut line)
+                    .map_err(|e| Error::io("inspect live tables.list", list, e))?;
+                if line.is_empty() {
+                    return Ok(found);
+                }
+                if !line.ends_with(b"\n") {
+                    return Err(Error::corrupt("oversized or unterminated reftable list entry"));
+                }
+                // Readers tolerate blank lines, but padding is not evidence of a valid peer append.
+                let name = super::list_names(&line, false)?.next().ok_or_else(|| Error::corrupt("empty table name"))?;
+                found |= name.as_bytes().eq_ignore_ascii_case(member) || fori_core::hfs_alias(name.as_bytes(), member);
+            }
+        })
     }
 
     fn rollback(&self) -> Result<()> {
         for (path, expected) in &self.tables {
             // Never roll back a link already adopted by another list.
-            let current = self.current_list()?;
-            if super::list_names(&current, false)?.any(|name| path.file_name() == Some(name.as_ref())) {
+            if self.listed(path)? {
                 continue;
             }
             if let Some(pins) = &self.pins {
@@ -186,9 +197,21 @@ impl Installed {
     }
 
     fn check_tables(&self, original: &[u8]) -> Result<()> {
-        if self.current_list()? != original {
-            return Err(Error::invalid("tables.list changed during reference publication"));
-        }
+        self.inspect_list(|input, len, list| {
+            let changed = || Error::invalid("tables.list changed during reference publication");
+            if len != original.len() as u64 {
+                return Err(changed());
+            }
+            let mut current = Vec::with_capacity(original.len());
+            input.read_to_end(&mut current).map_err(|e| Error::io("inspect live tables.list", list, e))?;
+            if !current.is_empty() && !current.ends_with(b"\n") {
+                return Err(Error::corrupt("unterminated reftable list"));
+            }
+            if current != original {
+                return Err(changed());
+            }
+            Ok(())
+        })?;
         for (path, expected) in &self.tables {
             check_draft(path, expected)?;
         }
