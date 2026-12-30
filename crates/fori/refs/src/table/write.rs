@@ -101,7 +101,14 @@ impl Publication {
         // A failed list write or close must not strand an unlisted immutable table.
         let owner = list.file().metadata().map_err(|e| Error::io("inspect list lock", list.path(), e))?;
         let lock_path = list.path().to_owned();
-        let mut installed = Installed { list: Some(list.close()?), lock_path, owner, tables: Vec::new() };
+        let mut installed = Installed {
+            list: Some(list.close()?),
+            lock_path,
+            list_limit: owner.len().max(original.len() as u64),
+            owner,
+            tables: Vec::new(),
+            pins: None,
+        };
         check_draft(&installed.lock_path, &installed.owner)?;
         for draft in std::iter::once(self).chain(second) {
             draft.install(&mut installed.tables)?;
@@ -117,8 +124,10 @@ impl Publication {
 struct Installed {
     list: Option<ClosedLock>,
     lock_path: PathBuf,
+    list_limit: u64,
     owner: fs::Metadata,
     tables: Vec<(PathBuf, fs::Metadata)>,
+    pins: Option<pair::Pins>,
 }
 
 impl Drop for Installed {
@@ -132,14 +141,41 @@ impl Drop for Installed {
 }
 
 impl Installed {
+    // A failed publication can leave a peer's path here. Never follow it,
+    // wait for a pipe writer or treat a partial list as authority to unlink.
+    fn current_list(&self) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let path = self.lock_path.with_file_name("tables.list");
+        let read = |e| Error::io("inspect live tables.list", &path, e);
+        let (file, stamp) = fori_core::open_regular(&path).map_err(read)?;
+        if stamp.len() > self.list_limit {
+            return Err(Error::invalid("tables.list grew beyond the locked transaction"));
+        }
+        let mut current = Vec::new();
+        (&file).take(stamp.len().saturating_add(1)).read_to_end(&mut current).map_err(read)?;
+        if current.len() as u64 != stamp.len()
+            || !crate::files::same_generation(&stamp, &path.symlink_metadata().map_err(read)?)
+        {
+            return Err(Error::invalid("tables.list changed during inspection"));
+        }
+        if !current.is_empty() && !current.ends_with(b"\n") {
+            return Err(Error::corrupt("unterminated reftable list"));
+        }
+        Ok(current)
+    }
+
     fn rollback(&self) -> Result<()> {
         for (path, expected) in &self.tables {
             // Never roll back a link already adopted by another list.
-            let current = super::read_list(&self.lock_path.with_file_name("tables.list"))?;
+            let current = self.current_list()?;
             if super::list_names(&current, false)?.any(|name| path.file_name() == Some(name.as_ref())) {
                 continue;
             }
-            check_draft(&self.lock_path, &self.owner)?;
+            if let Some(pins) = &self.pins {
+                pins.check_lock(self)?;
+            } else {
+                check_draft(&self.lock_path, &self.owner)?;
+            }
             if let Err(error) = check_draft(path, expected) {
                 eprintln!("warning: leaving unpublished table in place: {error}");
                 continue;
@@ -150,7 +186,7 @@ impl Installed {
     }
 
     fn check_tables(&self, original: &[u8]) -> Result<()> {
-        if super::read_list(&self.lock_path.with_file_name("tables.list"))? != original {
+        if self.current_list()? != original {
             return Err(Error::invalid("tables.list changed during reference publication"));
         }
         for (path, expected) in &self.tables {

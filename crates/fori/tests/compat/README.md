@@ -43,6 +43,12 @@ Earlier logs recorded failures without individual passes. `not reported` means t
 
 For a run with a private volume, use `python3 -B volume_results.py writer-errors-ubuntu-24.04-volume.zip` from a checkout with the tested `writers.py` and `full_volume.py`. Require a successful retry for each kernel trial, and exactly one ordered set of blob interruptions for add, commit and stash. Worker counts determine the link offsets. A writer can refuse while the collector succeeds. Check the four workflow steps separately: a ZIP cannot prove the final unmount succeeded.
 
+## Review incremental MIDX closes
+
+After checking the run revision, digests and writer shard inventory, run `python3 -B midx_results.py RUN_DIRECTORY ubuntu-24.04-arm` here and repeat for `macos-26`. Require four complete format selections per platform. Each `repack-rollup` selection needs 14 write, 10 detached and 18 compact receipts, distinct from its ordinary site trials. The reviewer checks the ordered output names, close ordinals, paths and both ENOSPC and EIO. A new layer closes the index; adoption reuses it. Detached output has no chain replacement, and compact also closes the flat index guard.
+
+A missing, failed or duplicate receipt cannot be replaced by a successful retry at another site. A complete selection records that the live checks passed, not the underlying syscalls or an independent comparison of the repository. Check ordinary retries, linked updates, retirement, volume, durability and workflow results separately. Git self-comparisons do not exercise the native close sites.
+
 ## Review durability traces
 
 From this directory run `python3 -B durability_results.py RUN_DIRECTORY ubuntu-24.04-arm` after checking archive digests and assignments at the tested revision. Use `macos-26` separately, or `ubuntu-24.04` for older x64 writer runs. Never fill a missing partition with one from another run or platform.

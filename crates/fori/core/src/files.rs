@@ -13,9 +13,26 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
+/// Open a regular file without following a substituted symlink or waiting for a FIFO writer.
+pub fn open_regular(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    use rustix::fs::{Mode, OFlags, open};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = File::from(open(path, flags, Mode::empty())?);
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a regular file"));
+    }
+    Ok((file, meta))
+}
+
 /// Compare a closed draft with its encoded bytes, without following a replacement or reading past the expected size.
 pub fn verify_file(path: &Path, expected: &fs::Metadata, bytes: &[u8]) -> Result<()> {
-    use rustix::fs::{Mode, OFlags, open};
+    pin_verified_file(path, expected, bytes).map(drop)
+}
+
+/// Keep the verified inode alive across publication so a replacement cannot reuse its number.
+/// The read-only descriptor is positioned at the end of the verified bytes.
+pub fn pin_verified_file(path: &Path, expected: &fs::Metadata, bytes: &[u8]) -> Result<File> {
     use std::io::Read;
 
     let inspect = |e| Error::io("verify draft", path, e);
@@ -23,11 +40,9 @@ pub fn verify_file(path: &Path, expected: &fs::Metadata, bytes: &[u8]) -> Result
     if !expected.is_file() {
         return Err(changed());
     }
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let mut file = File::from(open(path, flags, Mode::empty()).map_err(|e| inspect(e.into()))?);
+    let (mut file, start) = open_regular(path).map_err(inspect)?;
     let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.mode(), m.len(), m.mtime(), m.mtime_nsec());
-    let start = file.metadata().map_err(inspect)?;
-    if !start.is_file() || start.len() != bytes.len() as u64 || stamp(&start) != stamp(expected) {
+    if start.len() != bytes.len() as u64 || stamp(&start) != stamp(expected) {
         return Err(changed());
     }
     let mut buf = [0; 16384];
@@ -42,7 +57,7 @@ pub fn verify_file(path: &Path, expected: &fs::Metadata, bytes: &[u8]) -> Result
     if stamp(&end) != stamp(&start) || (end.ctime(), end.ctime_nsec()) != (start.ctime(), start.ctime_nsec()) {
         return Err(changed());
     }
-    Ok(())
+    Ok(file)
 }
 
 /// Finish the directory read before a migration can publish its next step.

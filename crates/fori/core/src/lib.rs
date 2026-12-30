@@ -13,7 +13,7 @@ pub mod watch;
 
 pub use files::{
     ClosedLock, FileMode, Guard as ClosedTemp, Lock, TempFile, broken_pipe, check_interrupt, directory_names,
-    verify_file,
+    open_regular, pin_verified_file, verify_file,
 };
 pub use path::{RepoPath, hfs_alias, ntfs_alias, unquote_into};
 pub use sync::{FsyncMethod, fsync_with};
