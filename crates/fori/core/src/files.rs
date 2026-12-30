@@ -13,6 +13,38 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
+/// Compare a closed draft with its encoded bytes, without following a replacement or reading past the expected size.
+pub fn verify_file(path: &Path, expected: &fs::Metadata, bytes: &[u8]) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+
+    let inspect = |e| Error::io("verify draft", path, e);
+    let changed = || Error::invalid(format!("{} changed during publication", path.display()));
+    if !expected.is_file() {
+        return Err(changed());
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let mut file = File::from(open(path, flags, Mode::empty()).map_err(|e| inspect(e.into()))?);
+    let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.mode(), m.len(), m.mtime(), m.mtime_nsec());
+    let start = file.metadata().map_err(inspect)?;
+    if !start.is_file() || start.len() != bytes.len() as u64 || stamp(&start) != stamp(expected) {
+        return Err(changed());
+    }
+    let mut buf = [0; 16384];
+    for chunk in bytes.chunks(buf.len()) {
+        file.read_exact(&mut buf[..chunk.len()]).map_err(inspect)?;
+        if &buf[..chunk.len()] != chunk {
+            return Err(changed());
+        }
+    }
+    // Linking or renaming a draft can change ctime before verification, but not during it.
+    let end = path.symlink_metadata().map_err(inspect)?;
+    if stamp(&end) != stamp(&start) || (end.ctime(), end.ctime_nsec()) != (start.ctime(), start.ctime_nsec()) {
+        return Err(changed());
+    }
+    Ok(())
+}
+
 /// Finish the directory read before a migration can publish its next step.
 /// On Linux, ReadDir's destructor asserts on closedir EIO instead of returning it.
 #[cfg(target_os = "linux")]

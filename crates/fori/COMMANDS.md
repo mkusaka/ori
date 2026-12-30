@@ -20,6 +20,30 @@ See [When fori refuses a command](REFUSALS.md) for examples and next steps.
 - Index writes can retain valid cache-tree entries that Git invalidates.
   The cached tree must still describe the same staged entries.
 
+### Interrupted linked reftable updates
+
+Two list replacements are not atomic together. If the warning says a linked
+update may be split, **do not repeat it**. Stop all writers and maintenance in
+all worktrees, preserve the repository and diagnostics, and resolve any disk
+errors. `tables.list.prev` alone does not prove which list is current.
+
+For a failed second replacement followed by a failed restore, the warning
+lists the expected saved list, first live list, second live list and added
+member, in that order. Check each regular file's device, inode and SHA-256
+against the warning on the original filesystem. The first live list must be
+exactly the saved list plus that member's name and newline. Check the two
+stacks, tips and raw logs against the intended update and the prior state.
+Stop on any disagreement, intervening edit, lock or uncertain ownership.
+Never apply this procedure to a failure retiring the backup after both
+stacks were published.
+
+Only for that verified first-stack-only state, with exclusive offline access,
+recheck the four files and atomically rename the saved list over the first
+live list. Keep the now unlisted member for inspection outside the stack.
+Verify the original tips and both logs and run `fsck --full --strict` from
+both worktrees before resuming. This restores the reference lists only;
+check other command effects separately.
+
 ### Platform limits
 
 - `init` and `clone` refuse `init.defaultSubmodulePathConfig=true`.

@@ -1011,6 +1011,22 @@ def linked_prefix(r, original, first, second, phase):
     return additions
 
 
+def linked_receipts(stderr, paths):
+    # Expected generations come from the writer, not a restat after the failed restore.
+    import hashlib
+    lines = stderr.splitlines()
+    if not any(line.startswith(b'warning: linked update may be split; do not retry;') for line in lines):
+        raise RuntimeError(('missing split warning', stderr[:240]))
+    expected = []
+    for path in paths:
+        meta = path.lstat()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        expected.append(b'warning: expected ' + os.fsencode(path) +
+                        f' dev={meta.st_dev} ino={meta.st_ino} sha256={digest}'.encode())
+    if [line for line in lines if line.startswith(b'warning: expected ')] != expected:
+        raise RuntimeError(('wrong linked recovery generations', stderr[:480]))
+
+
 def linked_damage(opts, target, change):
     import overlap
     with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as gates:
@@ -1194,9 +1210,11 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
                 retained = (prev.is_file() and not prev.is_symlink() and prev.read_bytes() == original
                             and os.fsencode(prev) in result.stderr)
                 # Never replay over a visible partial transaction, even with a named backup.
-                linked_prefix(r, physical, Path(restore[2]).parent, Path(site[2]).parent, 'split')
+                member, = linked_prefix(r, physical, Path(restore[2]).parent, Path(site[2]).parent, 'split')
+                linked_receipts(result.stderr, (prev, r.root/restore[2], r.root/site[2], member))
                 raise RuntimeError(('paired rename split', result.returncode, events, 'exact named backup', retained,
-                                    r.oid('linked'), linked_records(current), 'verified first stack only'))
+                                    r.oid('linked'), linked_records(current), 'verified first stack only',
+                                    'four recovery generations verified'))
         elif race:
             move, peer = race
             result, events = linked_peer(r, opts.trace_env, cmd, move, site, peer)
