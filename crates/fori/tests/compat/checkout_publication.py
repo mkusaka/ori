@@ -19,10 +19,12 @@ def path_inputs(base, trace, kind):
            'overlay-work': 'restore --overlay --source=HEAD .', 'overlay-both': 'restore --overlay -SW .',
            'checkout-list': 'checkout --pathspec-file-nul --pathspec-from-file=-',
            'patch': 'checkout -p -- one two', 'patch-unlock': 'restore -p --source=HEAD -- one two',
+           'patch-options': 'checkout -p one -U1 two',
            'hard': 'reset --hard HEAD'}[kind]
     writer = 'reset-hard' if kind == 'hard' else 'restore'
     args = argv(FORI, cmd)
-    answers = {'patch': b'y\ny\n', 'patch-unlock': b'y\ny\n', 'restore-list': b'two\r\n"\\157ne"\n',
+    answers = {'patch': b'y\ny\n', 'patch-unlock': b'y\ny\n', 'patch-options': b'y\ny\ny\n',
+               'restore-list': b'two\r\n"\\157ne"\n',
                'checkout-list': b'two\0one\0'}.get(kind, b'')
     names = ('one', 'two')
     if kind == 'delete':
@@ -34,14 +36,15 @@ def path_inputs(base, trace, kind):
         seed.git('commit -qm additions')
     if kind in ('index', 'hard'):
         (seed.dot/'info/attributes').write_bytes(b'* text eol=crlf\n')
+    extra = '-U1' if kind == 'patch-options' else 'added' if kind.startswith('overlay-') else None
+    if extra:
+        (seed.root/extra).write_bytes(b'staged addition\n')
+        seed.git(f'add -- {extra}')
+        (seed.root/extra).write_bytes(b'unsaved addition\n')
     if kind == 'patch-unlock':
         for name in names:
             (seed.root/name).write_bytes(b'other staged content\n')
         seed.git('add one two')
-    if kind.startswith('overlay-'):
-        (seed.root/'added').write_bytes(b'staged addition\n')
-        seed.git('add added')
-        (seed.root/'added').write_bytes(b'unsaved addition\n')
 
     def prepare(key):
         r = Repo(base/key, FORI, trace, table, seed=seed)
@@ -69,7 +72,7 @@ def path_inputs(base, trace, kind):
     if kind != 'delete':
         targets.extend(next(s for s in sites if s[0] == op and s[2] == name)
                        for op, name in [('write', 'one'), ('close', 'two')])
-    if kind == 'patch':
+    if kind in ('patch', 'patch-options'):
         # Fully restored files publish refreshed stats; mismatched staged blobs still require checked unlock.
         targets.extend(next(s for s in sites if s[0] == op and s[2] == '.git/index.lock') for op in ('write', 'close'))
         targets.append(next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'))
@@ -81,8 +84,8 @@ def path_inputs(base, trace, kind):
         r, paths = prepare(str(i))
         before = (r.dot/'index').read_bytes()
         original = [(path.stat(), path.read_bytes()) for path in paths]
-        retained = r.root/'added'
-        identity = retained.stat() if kind.startswith('overlay-') else None
+        retained = r.root/extra if extra else None
+        identity = retained.stat() if retained else None
         full = site[0] == 'write'
         error = errno.ENOSPC if full else errno.EIO
         p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), writer, full=full)
@@ -97,7 +100,7 @@ def path_inputs(base, trace, kind):
         check(r.git('ls-files -s') == control.git('ls-files -s'), (cmd, site, 'index retry'))
         if identity:
             check(os.path.samestat(identity, retained.stat()) and retained.read_bytes() == b'unsaved addition\n', site)
-            check(r.git('show :added') == b'staged addition', site)
+            check(r.git(f'show :{retained.name}') == b'staged addition', site)
         for path, output in zip(paths, outputs):
             check(path.read_bytes() == output.read_bytes() if output.exists() else not path.exists(), (cmd, site, path))
         r.git('fsck --strict')
@@ -2219,7 +2222,7 @@ if __name__ == '__main__':
         path_list_preflight(root/'path-list-preflight', trace)
         overlay_preflight(root/'overlay-preflight', trace)
         for kind in ('work', 'linked', 'index', 'delete', 'patch', 'restore-list', 'checkout-list',
-                     'overlay-work', 'overlay-both', 'patch-unlock'):
+                     'overlay-work', 'overlay-both', 'patch-unlock', 'patch-options'):
             path_inputs(root/f'paths-{kind}', trace, kind)
         print('Path checkout restored local edits across retirement, write and publication failures')
         path_inputs(root/'paths-hard', trace, 'hard')

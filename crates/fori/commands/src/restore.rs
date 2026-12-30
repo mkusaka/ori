@@ -110,21 +110,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if crate::reset::has_path_file(args) {
         return parse(ctx, args, None, false);
     }
-    // Only inspect leading restore options: a source argument or path can be named -p.
-    let mut options = args.iter();
-    while let Some(option) = options.next() {
-        match option.as_bytes() {
-            b"-p" | b"--patch" => {
-                fori_core::trace::mode("patch");
-                return patch::run(ctx, patch::Target::Restore, args);
-            }
-            b"-s" | b"--source" => {
-                options.next();
-            }
-            b"--worktree" | b"--staged" | b"-S" | b"-W" | b"-SW" | b"-WS" => (),
-            name if name.starts_with(b"--source=") || overlay_option(name).is_some() => (),
-            _ => break,
-        }
+    if patch::requested(args) {
+        return patch::run(ctx, patch::Target::Restore, args);
     }
     crate::add::patch::check_standalone(args)?;
     parse(ctx, args, None, false)

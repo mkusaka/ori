@@ -195,6 +195,84 @@ def pin_replaced(fn, *, name='a'):
     return run
 
 
+def patch_options(command, case):
+    @pin_replaced
+    def scenario(r):
+        names = ('a', 'b', '-p', '-S', '--', '--overlay', '--unknown', '-U1', '--unified=1')
+        for name in names:
+            os.utime(r.write(name, b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        if case in ('stage', 'cluster-stage'):
+            os.utime(r.write('a', b'staged\n'), (1577880010,) * 2)
+            r.setup('add', 'a')
+        for name in names:
+            r.write(name, b'local edits\n')
+        originals = {name: (r.root / name).stat() for name in names}
+        index = r.root / '.git/index'
+        before = index.read_bytes()
+        source = ('HEAD',) if command == 'checkout' else ('-s', 'HEAD')
+        args = {
+            'late': ('a', 'b', '--patch'),
+            'context': ('-p', 'a', '-U1', '--unified=1'),
+            'before': ('--inter-hunk-context', '1', 'a', '-p'),
+            'cluster': ('-pU1', 'a'),
+            'source': (*source, '-U1', '-p', '--', 'a'),
+            'source-after': ('-p', *source, '-U1', '--', 'a'),
+            'default': ('-U0', 'a', '-p', '--unified=-1', '--inter-hunk-context=-1'),
+            'literal': ('-p', '--', '-p', '--overlay', '--'),
+            'overlay': ('-p', 'a', '--overlay'),
+            'bad-option': ('-p', 'a', '--unknown'),
+            'negative': ('-p', 'a', '-U-2'),
+            'multiple': ('-p', 'a', 'b', '--', 'a'),
+            'mixed': ('a', '-p', '--', 'b'),
+            'stage': ('-p', 'a', '-S'),
+            'cluster-stage': ('-Sp', 'a'),
+            'attached': ('-psHEAD', 'a'),
+            'both': ('-SWp', 'a'),
+        }[case]
+        yield step(command, *args, data=b'y\n' * 12)
+        if case in ('overlay', 'bad-option', 'negative', 'multiple'):
+            selected = ()
+            assert index.read_bytes() == before
+        elif case in ('stage', 'cluster-stage'):
+            selected = ()
+            assert r.setup('show', ':a') == b'base\n'
+        elif case == 'literal':
+            selected = ('-p', '--overlay', '--')
+        elif case in ('late', 'mixed'):
+            selected = ('a', 'b')
+        else:
+            selected = ('a',)
+        for name in names:
+            path = r.root / name
+            if name in selected:
+                assert path.read_bytes() == b'base\n'
+            else:
+                assert os.path.samestat(originals[name], path.stat()) and path.read_bytes() == b'local edits\n'
+        assert not (r.root / '.git/index.lock').exists()
+    return scenario
+
+
+@pin_replaced
+def patch_previous(r):
+    for name in ('a', '-'):
+        os.utime(r.write(name, b'base\n'), (1577880000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('checkout', '-qb', 'other')
+    r.write('a', b'previous branch\n')
+    r.setup('commit', '-qam', 'previous')
+    r.setup('checkout', '-q', 'main')
+    dash = r.write('-', b'unsaved dash\n')
+    original = dash.stat()
+    yield step('checkout', '-', '-p', '--', 'a', data=b'y\n')
+    assert (r.root / 'a').read_bytes() == r.setup('show', ':a') == b'previous branch\n'
+    assert os.path.samestat(original, dash.stat()) and dash.read_bytes() == b'unsaved dash\n'
+    yield step('checkout', '-p', '--', '-', data=b'y\n')
+    assert dash.read_bytes() == b'base\n' and r.setup('branch', '--show-current') == b'main\n'
+
+
 def patch_sources(r):
     r.write('dir/file', b'parent\n')
     r.setup('add', '.')
@@ -5660,6 +5738,14 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.patch-hardlinks': lambda r: patch_hardlinks(r, 'checkout'),
          'checkout.patch': lambda r: patch_hunks(r, 'checkout'),
          'checkout.patch-sources': patch_sources, 'checkout.patch-empty': patch_empty,
+         **{f'{cmd}.patch-options-{case}': patch_options(cmd, case)
+            for cmd in ('checkout', 'restore')
+            for case in ('late', 'context', 'before', 'cluster', 'source', 'source-after', 'default', 'literal',
+                         'overlay', 'bad-option', 'negative')},
+         'checkout.patch-options-multiple': patch_options('checkout', 'multiple'),
+         'checkout.patch-options-previous': patch_previous,
+         **{f'restore.patch-options-{case}': patch_options('restore', case)
+            for case in ('mixed', 'stage', 'cluster-stage', 'attached', 'both')},
          'checkout.patch-parent': lambda r: patch_missing_parent(r, 'checkout'),
          'restore.patch-parent': lambda r: patch_missing_parent(r, 'restore'),
          'restore.missing-rules': lambda r: restore_missing_rules(r, False),

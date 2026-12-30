@@ -89,18 +89,7 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
     if crate::reset::has_path_file(args) {
         return crate::restore::checkout_selected(ctx, args, &[], true);
     }
-    if let [source, option, rest @ ..] = args
-        && !source.as_bytes().starts_with(b"-")
-        && matches!(option.as_bytes(), b"-p" | b"--patch")
-    {
-        let args = std::iter::once(source).chain(rest).cloned().collect::<Vec<_>>();
-        fori_core::trace::mode("patch");
-        return crate::restore::patch::run(ctx, crate::restore::patch::Target::Checkout, &args);
-    }
-    if let Some(option) = args.iter().find(|arg| crate::restore::overlay_option(arg.as_bytes()).is_none())
-        && matches!(option.as_bytes(), b"-p" | b"--patch")
-    {
-        fori_core::trace::mode("patch");
+    if crate::restore::patch::requested(args) {
         return crate::restore::patch::run(ctx, crate::restore::patch::Target::Checkout, args);
     }
     crate::add::patch::check_standalone(args)?;
