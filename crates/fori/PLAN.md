@@ -8,6 +8,8 @@ Recheck `MERGE_MSG.lock` after repairing `rebase --skip`. In [run 52617250460](h
 
 For injected errors, compare each ordinary site with the same platform, format, writer, fault mode, operation, ordinal, path and errno. Inspect linked-table damage and failed compensation separately: a successful single-fault retry does not test either failure.
 
+For interrupted maintenance, check both readers before and after retry in each format. Verify rollback at the first temporary table unlink after the final link. Count failed controls and unpaired trials separately from differences against Git. A successful rollback after an I/O error says nothing about a kill at that site.
+
 In the next mixed run, separate attempted writers from acknowledged changes and count overlapping `add` calls. Verify actual publication order with stopped writers: overlapping call intervals alone cannot show that two writes reached the same lock. For `am`, stage an unrelated file while the mail pipe remains open and require refusal with the original HEAD and the peer's exact index bytes.
 
 Test `am --abort` separately after an outside-cone file appears. At the first index lock, change the sparse rules, tracked file, index or HEAD. Each refusal must preserve the peer change and the mail journal. Check promised checkout batches with the remote offline before measuring fetch counts online.
