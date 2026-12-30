@@ -97,6 +97,10 @@ impl<H: HashKind> Queue<H> {
         if opts.pickaxe_all || opts.pickaxe.is_some() && opts.statuses.all_or_none() {
             return;
         }
+        self.filter_status(opts);
+    }
+
+    pub(super) fn filter_status(&mut self, opts: &super::Options) {
         let matches = |p: &Pair<H>| opts.statuses.matches(p.filter_status());
         if opts.statuses.all_or_none() {
             if !self.pairs.iter().any(matches) {

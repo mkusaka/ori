@@ -591,8 +591,8 @@ def empty_markers(repo, client):
 def combined_outputs(repo, client):
     from scenarios.patches import width_merge
     width_merge(repo)
-    for mode in ('-c', '--diff-merges=cc'):
-        args = ['format-patch', '--no-max-parents', mode]
+    for mode in (['-c'], ['--diff-merges=cc'], ['-c', '-Gmerge'], ['--diff-merges=cc', '-Smerge']):
+        args = ['format-patch', '--no-max-parents', *mode]
         expected = repo.setup(*args, '-1', '--stdout')
         assert b'\n@@@ ' in expected
         code, out, err = repo.call(client, [*args, '-1', '-o', 'combined'])
@@ -734,7 +734,8 @@ def patch_outputs(repo, client):
     child = repo.setup('commit-tree', tree, '-p', merge, '-m', 'child').strip().decode()
     for flags, reason in ((['-m', '--attach=part'], b'multipart parent diffs'),
                           (['-c', '--inline=part'], b'multipart parent diffs'),
-                          (['--diff-merges=cc', '-Stext'], b'combined mail with pickaxe'),
+                          (['--diff-merges=cc', '-Stext', '--rotate-to=a'], b'combined mail with rotation'),
+                          (['--diff-merges=cc', '-Gtext', '-C'], b'combined mail with rotation'),
                           (['--diff-merges', 'bad'], b"invalid value for '--diff-merges'"),
                           (['--remerge-diff'], b'--remerge-diff does not make sense')):
         for dest in (['--output=saved-series'], ['-o', 'unsent-merge']):

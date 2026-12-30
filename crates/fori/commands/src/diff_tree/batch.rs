@@ -90,6 +90,19 @@ impl<'a, H: HashKind> Batches<'a, H> {
         Ok(self.minimum)
     }
 
+    // A combined patch intersects selected pairs, not rendered hunks. Keep the
+    // entire parent queue until pickaxe-all and all-or-none status are known.
+    pub(super) fn select(&mut self, q: &mut Queue<H>, opts: &Options) -> Result<()> {
+        let mut selection = Render::default();
+        selection.selecting = true;
+        if !self.pairs(q, &q.pairs, opts, &mut selection, None)? {
+            q.clear();
+        } else if !selection.omitted.is_empty() {
+            q.pairs.retain(|p| !selection.omitted.contains(&p.path.start));
+        }
+        Ok(())
+    }
+
     pub(super) fn render(
         &mut self,
         q: &Queue<H>,
@@ -115,7 +128,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
         let mut changed = false;
         // Probe each loose fanout directory once per queue slice, not once per body page.
         self.widths.clear();
-        if opts.patch && !opts.full_index || opts.names == Names::Raw && !opts.full_raw {
+        if !out.selecting && (opts.patch && !opts.full_index || opts.names == Names::Raw && !opts.full_raw) {
             self.ids.clear();
             for p in pairs {
                 self.ids.extend([p.old.id, p.new.id]);
@@ -189,6 +202,9 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 #[cfg(test)]
                 tests::observe(new);
                 changed |= out.file(opts, File { pair, from, path, old, new, widths, high: self.high }, links)?;
+                if out.selecting && opts.pickaxe_all && changed {
+                    return Ok(true);
+                }
             }
         }
         Ok(changed)

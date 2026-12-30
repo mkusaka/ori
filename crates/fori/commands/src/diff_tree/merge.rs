@@ -21,14 +21,13 @@ pub(super) fn show<H: HashKind>(
     if commit.parents().count() < 2 {
         return compare::<H>(ctx, Command::Tree, &opts, &[name], &paths, capture).map(|status| (status, false));
     }
-    if opts.combined_tree && opts.quiet && capture.is_some() && opts.pickaxe.is_none() {
+    if opts.combined_tree && opts.quiet && capture.is_some() {
         return Ok((ExitStatus::Success, true));
     }
     if opts.check
-        || opts.pickaxe.is_some()
         || opts.words.is_some()
         || opts.reverse
-        || opts.remerge && (opts.colour.enabled() || !opts.line_prefix.is_empty())
+        || opts.remerge && (opts.pickaxe.is_some() || opts.colour.enabled() || !opts.line_prefix.is_empty())
         || opts.quiet
         || opts.exit
     {

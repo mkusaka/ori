@@ -104,7 +104,14 @@ fn occurrences(pattern: &Pattern, data: &[u8]) -> Result<usize> {
 }
 
 impl Search {
-    pub(super) fn matches(&self, workspace: &mut Workspace, old: &[u8], new: &[u8], text: bool) -> Result<bool> {
+    pub(super) fn matches(
+        &self,
+        workspace: &mut Workspace,
+        old: &[u8],
+        new: &[u8],
+        text: bool,
+        binary: Option<bool>,
+    ) -> Result<bool> {
         if old == new {
             return Ok(false);
         }
@@ -114,7 +121,7 @@ impl Search {
             }
             Self::Lines(pattern) => pattern,
         };
-        if !text && (is_binary(old) || is_binary(new)) {
+        if !text && binary.unwrap_or_else(|| is_binary(old) || is_binary(new)) {
             return Ok(false);
         }
         if old.len().max(new.len()) > 1023 * 1024 * 1024 {

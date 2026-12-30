@@ -436,7 +436,6 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
             || opts.cached
             || opts.reverse
             || opts.exit
-            || opts.pickaxe.is_some()
             || opts.words.is_some()
         {
             return Err(Error::unsupported("combined diff options"));
@@ -672,6 +671,17 @@ impl<H: HashKind> Output<'_, H> {
         if !self.render.conflicts.is_empty() {
             self.conflict_headers()?;
         }
+        self.emit()?;
+        self.queue.clear();
+        self.render.raw.clear();
+        self.render.patch.clear();
+        Ok(())
+    }
+
+    // Render an already selected queue. Combined stats still need these pairs
+    // afterwards for the intersection with the remaining parents.
+    fn emit(&mut self) -> Result<()> {
+        let opts = self.opts;
         if opts.order.is_some() {
             let paths = &self.queue.paths;
             self.queue.pairs.sort_by_cached_key(|p| opts.rank(paths.get(p.path.clone()).unwrap_or_default()));
@@ -705,7 +715,6 @@ impl<H: HashKind> Output<'_, H> {
         };
         if self.render.discard(opts) {
             self.render = Render::default();
-            self.queue.clear();
             return Ok(());
         }
         self.render.finish_patch(opts);
@@ -749,9 +758,6 @@ impl<H: HashKind> Output<'_, H> {
                     .map_err(output_error)?;
             }
         }
-        self.queue.clear();
-        self.render.raw.clear();
-        self.render.patch.clear();
         Ok(())
     }
 }
@@ -1320,12 +1326,8 @@ impl LogDiff {
     }
 
     pub(crate) fn mail_combined(&mut self, all_paths: bool) -> Result<()> {
-        if self.opts.pickaxe.is_some()
-            || self.opts.rotate.is_some()
-            || !self.opts.anchors.is_empty()
-            || self.opts.detection == Detection::Copies
-        {
-            return Err(Error::unsupported("combined mail with pickaxe, rotation, anchors or copies"));
+        if self.opts.rotate.is_some() || !self.opts.anchors.is_empty() || self.opts.detection == Detection::Copies {
+            return Err(Error::unsupported("combined mail with rotation, anchors or copies"));
         }
         self.opts.combined_paths = all_paths;
         Ok(())
@@ -1448,6 +1450,30 @@ impl LogDiff {
     ) -> Result<()> {
         self.combined(store, minimum, commit.tree, || commit.parents(), out)
     }
+    fn combined_stats(&self) -> Options {
+        Options {
+            patch: false,
+            names: Names::None,
+            pickaxe: None,
+            pickaxe_all: false,
+            find_objects: self.opts.find_objects.clone(),
+            ignored: self.opts.ignored.clone(),
+            order: self.opts.order.clone(),
+            rotate: self.opts.rotate.clone(),
+            anchors: self.opts.anchors.clone(),
+            relative: self.opts.relative.clone(),
+            line_prefix: self.opts.line_prefix.clone(),
+            drivers: None,
+            words: None,
+            whitespace: None,
+            source: None,
+            destination: None,
+            colour: self.opts.colour.clone(),
+            submodule_prefix: self.opts.submodule_prefix.clone(),
+            walk_limit: self.opts.walk_limit.clone(),
+            ..self.opts
+        }
+    }
     fn combined<H: HashKind, I: Iterator<Item = Id<H>>>(
         &self,
         store: &ObjectStore<H>,
@@ -1459,12 +1485,15 @@ impl LogDiff {
         let mut candidates = Queue::default();
         let mut others = Vec::new();
         let mut data = Vec::new();
-        if self.opts.patch || self.opts.names != Names::None {
+        let paths = self.opts.patch || self.opts.names != Names::None;
+        let search = self.opts.pickaxe.is_some();
+        if paths || search && self.opts.summary() {
+            let mut batches = search.then(|| Batches::new(store, minimum, self.high));
             for (ordinal, parent) in parents().enumerate() {
                 let base = revision::tree(store, parent, &mut data)?;
                 let mut side = Queue::default();
                 self.opts.walk(&stage::Store(store), Some(base), Some(tree), |c| {
-                    if self.paths.matches(c.path, None)? {
+                    if c.path.starts_with(&self.opts.relative) && self.paths.matches(c.path, None)? {
                         side.add(c, false);
                     }
                     Ok(())
@@ -1473,8 +1502,19 @@ impl LogDiff {
                 if self.opts.detection == Detection::Renames {
                     side.detect_configured(store, self.opts.detection, &self.opts)?;
                 }
-                // Status selection applies to each parent before intersecting the paths.
-                side.filter(&self.opts);
+                if let Some(batches) = &mut batches {
+                    batches.select(&mut side, &self.opts)?;
+                }
+                side.filter_status(&self.opts);
+                if search && ordinal == 0 && self.opts.summary() {
+                    let opts = self.combined_stats();
+                    let mut output = Output { opts: &opts, queue: side, ..self.output(store, minimum, out) };
+                    output.emit()?;
+                    side = output.queue;
+                    if !paths {
+                        return Ok(());
+                    }
+                }
                 side.pairs.sort_unstable_by(|a, b| side.paths.get(a.path.clone()).cmp(&side.paths.get(b.path.clone())));
                 if ordinal == 0 {
                     candidates = side;
@@ -1493,28 +1533,8 @@ impl LogDiff {
                 }
             }
         }
-        if self.opts.summary() {
-            let opts = Options {
-                patch: false,
-                names: Names::None,
-                pickaxe: None,
-                find_objects: Default::default(),
-                ignored: self.opts.ignored.clone(),
-                order: self.opts.order.clone(),
-                rotate: self.opts.rotate.clone(),
-                anchors: self.opts.anchors.clone(),
-                relative: self.opts.relative.clone(),
-                line_prefix: self.opts.line_prefix.clone(),
-                drivers: None,
-                words: None,
-                whitespace: None,
-                source: None,
-                destination: None,
-                colour: self.opts.colour.clone(),
-                submodule_prefix: self.opts.submodule_prefix.clone(),
-                walk_limit: self.opts.walk_limit.clone(),
-                ..self.opts
-            };
+        if !search && self.opts.summary() {
+            let opts = self.combined_stats();
             let base = parents().next().map(|id| revision::tree(store, id, &mut data)).transpose()?;
             let mut output = Output { opts: &opts, ..self.output(store, minimum, out) };
             tree_to_tree_with_limit(&stage::Store(store), base, Some(tree), self.opts.max_depth, |c| output.push(c))?;

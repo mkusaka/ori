@@ -190,10 +190,8 @@ impl<H: HashKind> Combined<'_, H> {
                 }
             }
         }
-        if !opts.unified.force_text
-            && binary
-                .unwrap_or_else(|| contents.iter().any(|data| data.len() > opts.big_file_threshold || is_binary(data)))
-        {
+        // -a affects parent selection, not the combined renderer's binary notice.
+        if binary.unwrap_or_else(|| contents.iter().any(|data| is_binary(data))) {
             out.extend_from_slice(b"Binary files differ\n");
             return Ok(());
         }

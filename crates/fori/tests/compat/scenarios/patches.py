@@ -1600,6 +1600,88 @@ def painted_merge(r):
     return merge, *parents
 
 
+def searched_merge(r):
+    def record(files, *parents):
+        r.setup('read-tree', '--empty')
+        for path, data in files.items():
+            r.write(path, data + b'\n')
+            r.setup('add', path)
+        tree = r.setup('write-tree').strip().decode()
+        args = [arg for parent in parents for arg in ('-p', parent)]
+        return r.setup('commit-tree', tree, *args, data=b'version\n').strip().decode()
+
+    left = record(dict(a=b'left', b=b'needle', c=b'common', gone=b'remove', z=b'left\0binary'))
+    right = record(dict(a=b'right', b=b'different', c=b'needle', gone=b'remove', z=b'right\0binary'))
+    merge = record(dict(a=b'needle', b=b'new', c=b'new', added=b'add', z=b'new\0target'), left, right)
+    r.setup('reset', '--hard', merge)
+    return merge, left, right
+
+
+def combined_pickaxe(r):
+    ids = searched_merge(r)
+    # b and c match on different sides. Only a matches both parents.
+    for flags in (('-Sneedle',), ('-G^new',), ('-S^n', '--pickaxe-regex'), ('-Sleft',), ('-Gabsent',)):
+        yield step('diff', '-c', '-p', *flags, *ids)
+        yield step('diff-tree', '--cc', '--raw', '-z', *flags, ids[0])
+
+
+def combined_search_stats(r):
+    ids = searched_merge(r)
+    r.write('order', b'z\nc\nb\n')
+    for flags in (('-Gneedle',), ('-Sleft',), ('-Sleft', '--pickaxe-all'), ('-Snew', '-Oorder'), ('-Sremove',)):
+        yield step('diff', '--cc', '--numstat', '-z', '--line-prefix=|', *flags, *ids)
+        yield step('diff-tree', '-c', '--stat', '-p', *flags, ids[0])
+
+
+def combined_search_all(r):
+    ids = searched_merge(r)
+    for flags in (('-Sneedle',), ('-Sleft',), ('-Gnew', '--diff-filter=A'), ('-Snew', '--diff-filter=A*'),
+                  ('-Gabsent', '--diff-filter=M*'), ('-Sremove', '--diff-filter=d')):
+        yield step('diff', '--cc', '--name-status', '--pickaxe-all', *flags, *ids)
+        yield step('diff-tree', '-c', '--stat', '-p', '--pickaxe-all', *flags, ids[0])
+
+
+def combined_status(r):
+    ids = searched_merge(r)
+    for flags in (('--diff-filter=A',), ('--diff-filter=d',), ('--diff-filter=AM',), ('--diff-filter=M*',),
+                  ('--diff-filter=A*', '-Snew'), ('--diff-filter=A*', '-Gadd')):
+        yield step('diff', '--cc', '--raw', '-p', *flags, *ids)
+        yield step('diff-tree', '-c', '--name-only', *flags, ids[0])
+
+
+def combined_search_binary(r):
+    ids = searched_merge(r)
+    for flags in (('-Starget',), ('-Gtarget',), ('-Gtarget', '-a'), ('-a',)):
+        yield step('diff-tree', '--cc', '--stat', '-p', *flags, ids[0])
+        yield step('diff', '-c', '-p', *flags, *ids)
+    r.write('.gitattributes', b'a -diff\nz diff\n')
+    for flag in ('-Gneedle', '-Sneedle', '-Gtarget'):
+        yield step('diff', '--cc', '--name-status', flag, *ids)
+        yield step('diff', flag, '--name-only', ids[1], ids[0])
+
+
+def combined_object_stats(r):
+    merge, left, right = searched_merge(r)
+    for obj in (left + ':a', right + ':a', merge + ':a', merge + ':b'):
+        for flags in (('--numstat',), ('--stat', '-p')):
+            yield step('diff-tree', '--cc', *flags, '--find-object=' + obj, merge)
+
+
+def separate_pickaxe(r):
+    merge = searched_merge(r)[0]
+    for flags in (('-Sneedle',), ('-Gnew',), ('-Sleft',), ('-Sabsent',), ('-Gneedle', '--pickaxe-all')):
+        yield step('diff-tree', '-m', '--stat', '-p', *flags, merge)
+        yield step('diff-tree', '-m', '--name-status', '-z', *flags, merge)
+
+
+def mail_merge_pickaxe(r):
+    merge = searched_merge(r)[0]
+    for mode in ('-c', '--diff-merges=cc', '-m'):
+        for flags in (('-Sneedle',), ('-Sleft',), ('-Gnew', '--no-stat'), ('-Gabsent',),
+                      ('-Gtarget', '-a'), ('-Snew', '--pickaxe-all', '--diff-filter=A')):
+            yield step('format-patch', '--stdout', '--no-max-parents', '-1', mode, *flags, merge)
+
+
 def combined_colour(r):
     ids = painted_merge(r)
     for flags in ((), ('--line-prefix=>>',), ('--no-prefix',), ('-U1',), ('--stat', '-p'), ('--raw', '-z', '-p')):
@@ -5249,6 +5331,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.apply-sparse-sibling': apply_sparse_sibling,
          'patches.diff-sparse-present': diff_sparse_present,
          'patches.combined-paths': combined_paths,
+         'patches.combined-pickaxe': combined_pickaxe,
+         'patches.combined-search-stats': combined_search_stats,
+         'patches.combined-search-all': combined_search_all,
+         'patches.combined-status': combined_status,
+         'patches.combined-search-binary': combined_search_binary,
+         'patches.combined-object-stats': combined_object_stats,
+         'patches.separate-pickaxe': separate_pickaxe,
+         'patches.mail-merge-pickaxe': mail_merge_pickaxe,
          'patches.combined-colour': combined_colour,
          'patches.combined-palette': combined_palette,
          'patches.combined-renamed': combined_renamed,

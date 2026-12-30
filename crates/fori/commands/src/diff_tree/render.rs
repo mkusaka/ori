@@ -17,6 +17,7 @@ pub(super) struct Render {
     pub clipped: Option<Vec<u8>>,
     pub external_failed: bool,
     pub check_failed: bool,
+    pub(super) selecting: bool,
     picked: bool,
     pub(super) suppressed: bool,
     status_hit: bool,
@@ -217,12 +218,14 @@ impl Render {
             {
                 (unified.diff.algorithm, unified.diff.minimal) = algorithm;
             }
-            if let Some(changed) =
-                choice.external(opts, &file, &mut self.patch).inspect_err(|_| self.external_failed = true)?
+            if !self.selecting
+                && let Some(changed) =
+                    choice.external(opts, &file, &mut self.patch).inspect_err(|_| self.external_failed = true)?
             {
                 return Ok(changed);
             }
-            if (opts.patch || opts.functions)
+            if !self.selecting
+                && (opts.patch || opts.functions)
                 && let Some(driver) = choice.hunk_driver(&mut self.text)?
             {
                 unified.driver = driver;
@@ -250,7 +253,13 @@ impl Render {
             file
         };
         if let Some(search) = &opts.pickaxe {
-            let hit = search.matches(&mut self.text, file.old, file.new, unified.force_text)?;
+            let hit = search.matches(&mut self.text, file.old, file.new, unified.force_text, driver_binary)?;
+            if self.selecting {
+                if !hit && !opts.pickaxe_all {
+                    self.omitted.insert(p.path.start);
+                }
+                return Ok(hit);
+            }
             self.picked |= hit;
             // With --pickaxe-all the search hit and the matching status may be on different paths.
             let mut selected = hit || opts.pickaxe_all;
