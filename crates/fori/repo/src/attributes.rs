@@ -258,10 +258,10 @@ impl Attributes {
                 }
             }
         }
-        Resolved(self)
+        Resolved(self, None)
     }
 }
-pub struct Resolved<'a>(&'a Attributes);
+pub struct Resolved<'a>(&'a Attributes, Option<&'static [u8]>);
 impl<'a> Resolved<'a> {
     /// Cumulative count so a driver can warn once per ignored declaration,
     /// not once per path matching the same attribute snapshot.
@@ -276,8 +276,27 @@ impl<'a> Resolved<'a> {
         let a = &self.0.assignments[index];
         a.text.as_deref().map_or(a.value, Attribute::Value)
     }
+    /// Builtins are computed only on request, never enumerated by --all.
+    pub fn with_object_mode(mut self, mode: Option<u32>) -> Self {
+        self.1 = match mode {
+            Some(0o040000) => Some(b"040000"),
+            Some(0o100644) => Some(b"100644"),
+            Some(0o100755) => Some(b"100755"),
+            Some(0o120000) => Some(b"120000"),
+            Some(0o160000) => Some(b"160000"),
+            _ => None,
+        };
+        self
+    }
     pub fn get(&self, name: &[u8]) -> Attribute<'a> {
-        self.0.names.get(name).map_or(Attribute::Unspecified, |id| self.at(*id))
+        let value = self.0.names.get(name).map_or(Attribute::Unspecified, |id| self.at(*id));
+        if value == Attribute::Unspecified
+            && name == b"builtin_objectmode"
+            && let Some(mode) = self.1
+        {
+            return Attribute::Value(mode);
+        }
+        value
     }
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], Attribute<'a>)> {
         self.0.declared.iter().enumerate().filter_map(|(id, name)| {

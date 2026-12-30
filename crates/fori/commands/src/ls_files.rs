@@ -174,7 +174,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 struct Output<'a, H: HashKind, F> {
-    attributes: Option<fori_work::Cleaner<'a, H, F>>,
+    attributes: Option<crate::check_attr::PathAttributes<'a, H, F>>,
     index: &'a fori_index::Image<H>,
     opts: &'a Options,
     store: &'a ObjectStore<H>,
@@ -198,7 +198,7 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         if self.paths.only_negative() && !path.starts_with(self.prefix) {
             return Ok(false);
         }
-        let attrs = self.attributes.as_mut().map(|source| source.checkout_attributes(path)).transpose()?;
+        let attrs = self.attributes.as_mut().map(|source| source.resolve(&self.paths, path)).transpose()?;
         self.paths.matches(path, attrs.as_ref())
     }
 
@@ -206,7 +206,7 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         let attrs = if self.required.is_empty() {
             None
         } else {
-            self.attributes.as_mut().map(|source| source.checkout_attributes(path)).transpose()?
+            self.attributes.as_mut().map(|source| source.resolve(&self.paths, path)).transpose()?
         };
         self.paths.mark_matches(path, attrs.as_ref(), &mut self.required)?;
         let path = if self.opts.full {
@@ -243,7 +243,8 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
     }
 
     fn endings(&mut self, path: &[u8], blob: Option<&fori_core::Id<H>>) -> Result<[&'static str; 3]> {
-        let source = self.attributes.as_mut().ok_or_else(|| Error::invalid("missing ls-files attribute source"))?;
+        let source =
+            &mut self.attributes.as_mut().ok_or_else(|| Error::invalid("missing ls-files attribute source"))?.cleaner;
         let index = if let Some(id) = blob {
             if self.store.read(id, &mut self.content)? != fori_core::ObjectKind::Blob {
                 return Err(Error::corrupt("non-blob ls-files entry"));
@@ -265,6 +266,13 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
     }
 
     fn other(&mut self, path: &[u8]) -> Result<()> {
+        if self.paths.needs_attributes()
+            && !self.opts.ignored
+            && let Some(source) = &mut self.attributes
+            && !source.reachable(&self.paths, path)?
+        {
+            return Ok(());
+        }
         if !self.selected(path)? {
             return Ok(());
         }
@@ -542,7 +550,9 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
         if ctx.repo.layout.worktree.is_none() {
             return Err(Error::unsupported("bare ls-files attribute pathspec"));
         }
-        Some(fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, data| store.read(id, data).map(|_| ()))?)
+        Some(crate::check_attr::PathAttributes::new(&ctx.repo, &ctx.overrides, &base.index, |id, data| {
+            crate::merge::read_blob(&store, *id, data)
+        })?)
     } else {
         None
     };

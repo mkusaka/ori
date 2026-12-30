@@ -203,10 +203,15 @@ impl Item {
         };
         Ok(Self { magic, text, pattern, exact })
     }
+    fn shares_prefix(&self, path: &[u8]) -> bool {
+        let fixed = self.pattern.as_ref().map_or(self.text.len(), |(n, _)| self.exact + n);
+        let len = fixed.min(path.len());
+        self.text[..len] == path[..len] || self.magic.icase && self.text[..len].eq_ignore_ascii_case(&path[..len])
+    }
     fn applies(&self, path: &[u8], attrs: Option<&Resolved<'_>>) -> Result<bool> {
-        if !self.matches(path) {
-            return Ok(false);
-        }
+        Ok(self.matches(path) && self.attributes_match(attrs)?)
+    }
+    fn attributes_match(&self, attrs: Option<&Resolved<'_>>) -> Result<bool> {
         if self.magic.requirements.is_empty() {
             return Ok(true);
         }
@@ -398,6 +403,40 @@ impl Pathspec {
     pub fn needs_attributes(&self) -> bool {
         self.needs_attrs
     }
+    pub fn needs_object_mode(&self, path: &[u8]) -> bool {
+        let mut negative = false;
+        for item in &self.items {
+            if item.magic.requirements.iter().any(|r| r.name.as_ref() == b"builtin_objectmode") {
+                if !item.magic.exclude {
+                    return true;
+                }
+                negative = true;
+            }
+        }
+        // Git evaluates exclusions only after a positive match. In particular
+        // a missing, unrelated file must not cause a fatal lstat error.
+        negative
+            && (self.only_negative
+                || path.ends_with(b"/")
+                || self.items.iter().any(|item| !item.magic.exclude && item.matches(path)))
+    }
+    /// Git dir.c:dir_match tests attributes on untracked directories before
+    /// descending, even when the pathspec itself names a file further down.
+    pub fn descend_with_attributes(&self, dir: &[u8], attrs: &Resolved<'_>) -> Result<bool> {
+        let mut selected = self.only_negative;
+        for item in &self.items {
+            let leading = !item.magic.exclude
+                && (item.pattern.is_some() || dir.len() < item.text.len())
+                && item.shares_prefix(dir);
+            if (leading || item.matches(dir)) && item.attributes_match(Some(attrs))? {
+                if item.magic.exclude {
+                    return Ok(false);
+                }
+                selected = true;
+            }
+        }
+        Ok(selected)
+    }
     pub fn exclusions(&self) -> Vec<bool> {
         self.items.iter().map(|item| item.magic.exclude).collect()
     }
@@ -419,11 +458,7 @@ impl Pathspec {
             if !ignored && item.magic.exclude && item.matches(path) {
                 return false;
             }
-            let fixed = item.pattern.as_ref().map_or(item.text.len(), |(n, _)| item.exact + n);
-            let len = fixed.min(name.len());
-            if item.text[..len] == name[..len]
-                || item.magic.icase && item.text[..len].eq_ignore_ascii_case(&name[..len])
-            {
+            if item.shares_prefix(name) {
                 possible = true;
             }
         }
