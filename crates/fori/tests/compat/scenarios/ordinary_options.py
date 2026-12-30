@@ -1743,6 +1743,115 @@ def stash_list_patches(r):
     yield step('stash', 'list', '-z', '--cc', '--pretty=tformat:%gd')
 
 
+def stash_diff_entries(r):
+    listed_stashes(r)
+    r.write('nested/a\tb', b'new\n')
+    r.write('binary', b'\0bytes\n')
+    r.setup('add', 'nested', 'binary')
+    r.setup('stash', 'push', '-q', '-m', 'staged additions')
+    r.write('extra', b'untracked only\n')
+    r.setup('stash', 'push', '-uq', '-m', 'extra')
+
+
+def stash_list_stats(r):
+    stash_diff_entries(r)
+    yield step('stash', 'list', '--stat')
+    yield step('stash', 'list', '--shortstat', '--format=%gd')
+    yield step('stash', 'list', '--numstat', '--stat', '-3')
+    yield step('stash', 'list', '--summary', '--format=%gd %gs')
+    yield step('stash', 'list', '--numstat', '-z', '--format=%h%x00%gs')
+    yield step('stash', 'list', '--stat', '--pretty=medium', '-2')
+
+
+def stash_list_files(r):
+    stash_diff_entries(r)
+    yield step('stash', 'list', '--name-only')
+    yield step('stash', 'list', '--name-status', '-z')
+    yield step('stash', 'list', '--raw', '--format=%gd', '--abbrev=10')
+    yield step('stash', 'list', '--raw', '-z', '--format=', '-3')
+    yield step('stash', 'list', '--name-only', '--oneline', '-z')
+    yield step('stash', 'list', '--name-status', '--pretty=format:%gd', '-z')
+
+
+def stash_list_patch_formats(r):
+    stash_diff_entries(r)
+    yield step('stash', 'list', '--patch', '--format=%gd %gD %gs %h %s')
+    yield step('stash', 'list', '-p', '--format=format:%gd', '-z')
+    yield step('stash', 'list', '-p', '--format=', '-3')
+    yield step('stash', 'list', '-p', '--stat', '--format=%gs', '-3')
+    yield step('stash', 'list', '--oneline', '-p', '-2')
+    yield step('stash', 'list', '-p', '--format=%gd%n', '--skip=2', '-1')
+
+
+def stash_list_patch_selection(r):
+    listed_stashes(r)
+    yield step('stash', 'list', '--skip=1', '-n', '1', '-p')
+    yield step('stash', 'list', '--grep-reflog=first', '--stat', '--date=short')
+    yield step('stash', 'list', '--grep=other', '--name-status')
+    yield step('stash', 'list', '--first-parent', '--no-merges', '-p')
+    yield step('stash', 'list', '--merges', '--numstat', '--format=%gd %P', '-n1')
+    yield step('stash', 'list', '--since=@1700000060', '-p', '--format=%gd')
+    yield step('stash', 'list', '--grep-reflog', '--stat', '-p')
+
+
+def stash_list_combined(r):
+    stash_diff_entries(r)
+    yield step('stash', 'list', '--cc', '--format=%gd: %gs')
+    yield step('stash', 'list', '--cc', '--format=', '-3')
+    yield step('stash', 'list', '--cc', '--format=format:%gd', '--skip=2', '-2')
+    yield step('stash', 'list', '--cc', '--oneline', '-z', '--skip=2', '-1')
+    yield step('stash', 'list', '--cc', '-p', '--grep-reflog=other')
+
+
+def stash_list_diff_order(r):
+    listed_stashes(r)
+    yield step('stash', 'list', '--stat', '--no-patch')
+    yield step('stash', 'list', '-s', '--stat')
+    yield step('stash', 'list', '--stat', '-s', '-p', '-1')
+    yield step('stash', 'list', '-p', '--no-patch', '--format=%gd')
+    yield step('stash', 'list', '--name-only', '--name-status')
+    yield step('stash', 'list', '-s', '--name-only')
+    yield step('stash', 'list', '--name-only', '-s')
+    yield step('stash', 'list', '--cc', '--no-patch')
+    yield step('stash', 'list', '-s', '--stat', '--name-only')
+    yield step('stash', 'list', '-s', '--name-only', '-p')
+
+
+def stash_list_combined_files(r):
+    stash_diff_entries(r)
+    # The staged additions contribute to first-parent stats, not combined names.
+    yield step('stash', 'list', '--cc', '--stat')
+    yield step('stash', 'list', '--cc', '--numstat', '-z')
+    yield step('stash', 'list', '--cc', '--name-only')
+    yield step('stash', 'list', '--cc', '--name-status', '-z', '--format=%gd')
+    yield step('stash', 'list', '--cc', '--raw', '--abbrev=11')
+    yield step('stash', 'list', '--cc', '--summary', '--format=')
+
+
+def stash_list_abbrev(r):
+    listed_stashes(r)
+    yield step('stash', 'list', '--raw', '--no-abbrev', '--format=%h')
+    yield step('stash', 'list', '--raw', '--no-abbrev-commit', '--format=%h')
+    yield step('stash', 'list', '--oneline', '--raw', '--no-abbrev', '--abbrev=9')
+    yield step('stash', 'list', '--raw', '--abbrev=12', '--abbrev')
+    yield step('stash', 'list', '--cc', '--format=%h', '--abbrev=11', '-1')
+    yield step('stash', 'list', '--patch', '--format=%h', '--no-abbrev', '-1')
+    yield step('stash', 'list', '--patch', '--raw', '--abbrev=12', '-1')
+
+
+def reflog_patch_widths(r):
+    seed(r)
+    r.write('a', b'next\n')
+    r.setup('commit', '-qam', 'next')
+    yield step('log', '-g', '-p', '-1', '--abbrev=12', '--no-abbrev')
+    yield step('log', '-g', '-p', '-1', '--no-abbrev', '--abbrev-commit')
+    yield step('log', '-g', '-p', '-1', '--abbrev=12', '--abbrev')
+    yield step('log', '-g', '-p', '-1', '--no-abbrev-commit', '--abbrev=10')
+    yield step('log', '-g', '-p', '-1', '--no-abbrev', '--abbrev=10', '--abbrev-commit')
+    yield step('log', '-g', '--format=%gd %h', '--no-abbrev')
+    yield step('reflog', 'show', '--format=%gd %h', '--abbrev=9', '--no-abbrev')
+
+
 def stash_list_names(r):
     seed(r)
     yield step('stash', 'list', '-h')
@@ -2238,6 +2347,15 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.stash-list-selection': stash_list_selection,
          'ordinary.stash-list-names': stash_list_names,
          'ordinary.stash-list-patches': stash_list_patches,
+         'ordinary.stash-list-stats': stash_list_stats,
+         'ordinary.stash-list-files': stash_list_files,
+         'ordinary.stash-list-patch-formats': stash_list_patch_formats,
+         'ordinary.stash-list-patch-selection': stash_list_patch_selection,
+         'ordinary.stash-list-combined': stash_list_combined,
+         'ordinary.stash-list-diff-order': stash_list_diff_order,
+         'ordinary.stash-list-combined-files': stash_list_combined_files,
+         'ordinary.stash-list-abbrev': stash_list_abbrev,
+         'ordinary.reflog-patch-widths': reflog_patch_widths,
          'ordinary.stash-clusters': stash_clusters,
          'ordinary.stash-negations': stash_negations,
          'ordinary.stash-save-options': stash_save_options,

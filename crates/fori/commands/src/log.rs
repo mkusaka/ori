@@ -20,7 +20,7 @@ pub(crate) use encoding::Encoding;
 use fori_core::{Error, HashKind, Id, Result, Sha1, Sha256};
 use fori_history::{Commit, Need, Page, Peel, peel};
 use fori_odb::ObjectStore;
-pub(crate) use reflog::show as show_reflog;
+pub(crate) use reflog::{show as show_reflog, show_stash};
 use std::{collections::HashMap, ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {

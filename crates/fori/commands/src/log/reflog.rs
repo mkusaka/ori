@@ -58,6 +58,24 @@ pub(crate) fn show<H: HashKind>(
     args: &[OsString],
     rev_list: bool,
 ) -> Result<ExitStatus> {
+    display(ctx, refs, args, rev_list, false)
+}
+
+pub(crate) fn show_stash<H: HashKind>(
+    ctx: &mut Context<'_>,
+    refs: &dyn RefStore<H>,
+    args: &[OsString],
+) -> Result<ExitStatus> {
+    display(ctx, refs, args, false, true)
+}
+
+fn display<H: HashKind>(
+    ctx: &mut Context<'_>,
+    refs: &dyn RefStore<H>,
+    args: &[OsString],
+    rev_list: bool,
+    stash_list: bool,
+) -> Result<ExitStatus> {
     let (args, paths) = args.split_at(args.iter().position(|s| s == "--").unwrap_or(args.len()));
     let path_args = paths;
     let paths = if let [_, paths @ ..] = paths
@@ -76,6 +94,7 @@ pub(crate) fn show<H: HashKind>(
     };
     let mut targets = Vec::new();
     let mut abbrev = None;
+    let mut diff_abbrev = None;
     let mut grep = super::search::Query::default();
     let mut messages = super::search::Query::default();
     let mut all = false;
@@ -85,7 +104,9 @@ pub(crate) fn show<H: HashKind>(
     let mut count = false;
     let mut shown = 0;
     let mut style = pretty::Format::default();
-    let mut patch = false;
+    let mut diff_args = Vec::new();
+    let mut combined = false;
+    let mut suppressed = false;
     let mut abbreviate = !rev_list;
     let mut rev_style = None;
     let mut header = true;
@@ -112,8 +133,17 @@ pub(crate) fn show<H: HashKind>(
             {
                 rev_style = Some(style);
             }
-            b"-p" | b"--patch" => patch = true,
-            b"-s" | b"--no-patch" => patch = false,
+            b"-p" | b"--patch" => diff_args.push(OsString::from("-p")),
+            b"-s" | b"--no-patch" => {
+                diff_args.clear();
+                suppressed = true;
+            }
+            b"--cc" if stash_list => combined = true,
+            b"--stat" | b"--shortstat" | b"--numstat" | b"--summary" | b"--name-only" | b"--name-status" | b"--raw"
+                if stash_list =>
+            {
+                diff_args.push(std::ffi::OsStr::from_bytes(value).to_owned())
+            }
             _ if grep.option(value) => (),
             _ if let Some(pattern) = value.strip_prefix(b"--grep-reflog=") => {
                 messages.terms.push((super::search::Field::Message, pattern));
@@ -127,6 +157,10 @@ pub(crate) fn show<H: HashKind>(
                 style.select(&ctx.repo.config, b"oneline")?;
             }
             b"--pretty" if !rev_list => style.select(&ctx.repo.config, b"medium")?,
+            b"--no-abbrev" | b"--abbrev" if !rev_list => {
+                abbrev = (value == b"--no-abbrev").then_some(usize::MAX);
+                diff_abbrev = Some(value);
+            }
             b"--no-abbrev" | b"--no-abbrev-commit" => abbreviate = false,
             b"--all" => all = true,
             b"--branches" => branches.push(fori_repo::Pattern::new(b"*", false, false)),
@@ -137,7 +171,8 @@ pub(crate) fn show<H: HashKind>(
             }
             b"--abbrev-commit" => abbreviate = true,
             _ if let Some(n) = value.strip_prefix(b"--abbrev=") => {
-                abbrev = Some(revision::number(n)?.clamp(4, H::LEN * 2))
+                abbrev = Some(revision::number(n)?.clamp(4, H::LEN * 2));
+                diff_abbrev = Some(value);
             }
             _ if let Some(spec) = value.strip_prefix(b"--format=").or_else(|| value.strip_prefix(b"--pretty=")) => {
                 style.select(&ctx.repo.config, spec)?;
@@ -163,17 +198,41 @@ pub(crate) fn show<H: HashKind>(
     if !date.is_empty() {
         date_value(b"1700000000 +0000", date, &mut Vec::new())?;
     }
-    let diff = if patch {
-        if multiline.is_none() {
+    // Name output conflicts with -s unless another output mode re-enabled the diff.
+    if suppressed && !diff_args.is_empty() && diff_args.iter().all(|arg| arg == "--name-only" || arg == "--name-status")
+    {
+        return Err(Error::invalid(
+            "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",
+        ));
+    }
+    if combined && !suppressed && diff_args.is_empty() {
+        diff_args.push("-p".into());
+    }
+    let raw = diff_args.iter().any(|arg| arg == "--raw");
+    let patch = diff_args.iter().any(|arg| arg == "-p");
+    diff_args.dedup();
+    if combined && diff_args.len() > 1 {
+        return Err(Error::unsupported("multiple combined stash output modes"));
+    }
+    if raw && patch && abbrev == Some(usize::MAX) {
+        return Err(Error::unsupported("full raw names with abbreviated stash patch"));
+    }
+    let diff = if !diff_args.is_empty() {
+        if !stash_list && multiline.is_none() {
             return Err(Error::unsupported("custom reflog patch format"));
         }
-        let mut options = vec![OsString::from("-p")];
-        options.extend_from_slice(path_args);
-        Some(super::LogDiff::parse(ctx, &options)?)
+        if stash_list && end == b"\0" {
+            diff_args.push("-z".into());
+        }
+        if let Some(flag) = diff_abbrev {
+            diff_args.push(std::ffi::OsStr::from_bytes(flag).to_owned());
+        }
+        diff_args.extend_from_slice(path_args);
+        Some(super::LogDiff::parse(ctx, &diff_args)?)
     } else {
         None
     };
-    let root = patch && ctx.repo.config.boolean("log.showroot", true)?;
+    let root = diff.is_some() && ctx.repo.config.boolean("log.showroot", true)?;
     // Reflog patterns form a separate header group, not commit message terms.
     messages.syntax = grep.syntax;
     messages.fold = grep.fold;
@@ -324,6 +383,12 @@ pub(crate) fn show<H: HashKind>(
     let minimum = match abbrev {
         Some(n) => n,
         None => revision::minimum(&ctx.repo.config, &store)?,
+    };
+    // Combined patch headers use the configured default even with --abbrev=N.
+    let diff_minimum = if patch && (combined && abbrev.is_some() || abbrev == Some(usize::MAX)) {
+        revision::minimum(&ctx.repo.config, &store)?
+    } else {
+        minimum
     };
     let mut line = Vec::new();
     let mut raw = Vec::new();
@@ -514,26 +579,35 @@ pub(crate) fn show<H: HashKind>(
         if multiline.is_some() {
             body.clear();
             entry.render(&standard, &mut body)?;
-            if let Some(diff) = &diff {
-                // Each visit compares the commit with its real parent, never the preceding log entry.
-                let mut parents = entry.commit.parents();
-                let parent = parents.next();
-                if parents.next().is_none() && (parent.is_some() || root) {
-                    changes.clear();
-                    diff.render_follow(
-                        Some(ctx),
-                        &crate::show::Trees::new(&store),
-                        minimum,
-                        (parent, entry.commit.tree),
-                        &mut changes,
-                        None,
-                    )?;
-                    if !changes.is_empty() {
-                        body.push(b'\n');
-                        body.extend_from_slice(&changes);
-                    }
+        }
+        changes.clear();
+        let mut separator = b"".as_slice();
+        if let Some(diff) = &diff {
+            // Stash list implies --first-parent. Never compare adjacent reflog entries.
+            let mut parents = entry.commit.parents();
+            let parent = parents.next();
+            let merge = parents.next().is_some();
+            if combined && merge {
+                diff.merge(&store, diff_minimum, &entry.commit, &mut changes)?;
+                if !template.is_empty() {
+                    separator = end;
+                }
+            } else if (stash_list || !merge) && (parent.is_some() || root) {
+                let changed = diff.render_follow(
+                    (!stash_list).then_some(&*ctx),
+                    &crate::show::Trees::new(&store),
+                    diff_minimum,
+                    (parent, entry.commit.tree),
+                    &mut changes,
+                    None,
+                )?;
+                // --summary opens a section even for a content-only change.
+                if (!changes.is_empty() || stash_list && changed) && !oneline && !template.is_empty() {
+                    separator = if diff.stat_patch() { b"---\n" } else { b"\n" };
                 }
             }
+        }
+        if multiline.is_some() {
             let (heading, rest) = body.split_at(body.iter().position(|&c| c == b'\n').map_or(body.len(), |i| i + 1));
             if !first {
                 ctx.out.write_all(end).map_err(crate::output_error)?;
@@ -555,6 +629,9 @@ pub(crate) fn show<H: HashKind>(
                 line.extend_from_slice(end);
             }
             ctx.out.write_all(&line).map_err(crate::output_error)?;
+        }
+        if diff.is_some() {
+            ctx.out.write_all(separator).and_then(|()| ctx.out.write_all(&changes)).map_err(crate::output_error)?;
         }
     }
     if count {
