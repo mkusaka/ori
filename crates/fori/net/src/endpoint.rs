@@ -114,6 +114,22 @@ impl Endpoint {
         }
     }
 
+    fn helper(scheme: &[u8], address: &[u8]) -> Result<Self> {
+        if address.is_empty()
+            || address.starts_with(b"-")
+            || address.iter().any(u8::is_ascii_control)
+            || !scheme.first().is_some_and(u8::is_ascii_lowercase)
+            || !scheme.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+            || matches!(scheme, b"http" | b"https" | b"ftp" | b"ftps" | b"file" | b"ssh" | b"git" | b"fd" | b"ext")
+        {
+            return Err(Error::unsupported("remote helper name or address"));
+        }
+        Ok(Self::Helper {
+            name: String::from_utf8_lossy(scheme).into_owned(),
+            address: OsStr::from_bytes(address).to_owned(),
+        })
+    }
+
     /// Explicit user transports still require a separate protocol permission check.
     pub fn parse_user(url: &[u8]) -> Result<Self> {
         if url.is_empty() || url.contains(&0) {
@@ -128,19 +144,7 @@ impl Endpoint {
         if let Some(address) = tail.strip_prefix(b":")
             && !scheme.contains(&b'[')
         {
-            if address.is_empty()
-                || address.starts_with(b"-")
-                || address.iter().any(u8::is_ascii_control)
-                || !scheme.first().is_some_and(u8::is_ascii_lowercase)
-                || !scheme.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-                || matches!(scheme, b"http" | b"https" | b"ftp" | b"ftps" | b"file" | b"ssh" | b"git" | b"fd")
-            {
-                return Err(Error::unsupported("remote helper name or address"));
-            }
-            return Ok(Self::Helper {
-                name: String::from_utf8_lossy(scheme).into_owned(),
-                address: OsStr::from_bytes(address).to_owned(),
-            });
+            return Self::helper(scheme, address);
         }
         let Some(uri) = tail.strip_prefix(b"//") else {
             let (host, path) = host_part(url)?;
@@ -150,7 +154,9 @@ impl Endpoint {
             b"https" => return Ok(Self::Https),
             b"http" => return Ok(Self::Http),
             b"git" | b"file" | b"ssh" | b"git+ssh" | b"ssh+git" => {}
-            _ => return Err(Error::unsupported("remote URL scheme")),
+            b"rsync" => return Err(Error::unsupported("remote URL scheme")),
+            // Unlike name::address, an external URL is passed verbatim, including the scheme.
+            _ => return Self::helper(scheme, url),
         }
         let slash = uri.iter().position(|&c| c == b'/').ok_or_else(|| Error::invalid("missing repository path"))?;
         let (authority, path) = uri.split_at(slash);
@@ -255,6 +261,29 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_urls_require_user_policy() -> Result<()> {
+        let url = b"sample-2://[::1]/a%2Fb/\xff";
+        let helper = Endpoint::Helper { name: "sample-2".into(), address: OsStr::from_bytes(url).to_owned() };
+        assert_eq!(Endpoint::parse_user(url)?, helper);
+        assert_eq!(Endpoint::parse_user(&[b"sample-2::".as_slice(), url].concat())?, helper);
+        assert!(Endpoint::parse(url).is_err());
+        for url in [
+            b"ext://command".as_slice(),
+            b"fd://1",
+            b"ftp://host",
+            b"ftps://host",
+            b"rsync://host",
+            b"-option://host",
+            b"a_b://host",
+            b"sample://host/\n",
+            b"sample://host/\0",
+        ] {
+            assert!(Endpoint::parse_user(url).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn urls() -> Result<()> {
