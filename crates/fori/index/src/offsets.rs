@@ -1,6 +1,7 @@
 //! IEOT blocks are independently readable, including the first v4 path of
 //! each block. EOIE authenticates the extension headers, not their contents.
 pub(super) mod block;
+mod table;
 use super::{
     Index,
     decode::{bad, take, word},
@@ -9,25 +10,9 @@ use fori_core::{FileDigest, HashKind, Result};
 
 impl<H: HashKind> Index<H> {
     pub(super) fn blocks(&self) -> Result<Vec<usize>> {
-        let Some(mut data) = self.extension(b"IEOT") else { return Ok(Vec::new()) };
-        if word(&mut data)? != 1 || data.is_empty() || !data.len().is_multiple_of(8) {
-            return Err(bad());
-        }
-        let mut blocks = Vec::new();
-        let mut pos = 0usize;
-        while !data.is_empty() {
-            let offset = word(&mut data)? as usize;
-            let n = word(&mut data)? as usize;
-            if n == 0 || offset != self.offset(pos)? {
-                return Err(bad());
-            }
-            blocks.push(pos);
-            pos = pos.checked_add(n).ok_or_else(bad)?;
-        }
-        if pos != self.len() {
-            return Err(bad());
-        }
-        Ok(blocks)
+        let Some(data) = self.extension(b"IEOT") else { return Ok(Vec::new()) };
+        table::read(data, self.len(), |i, offset| self.layout.rows.get(i).is_some_and(|s| s.offset as usize == offset))
+            .ok_or_else(bad)
     }
     pub(super) fn eoie(out: &mut Vec<u8>, start: usize, end: usize) -> Result<()> {
         let mut extensions = out.get(end..).ok_or_else(bad)?;

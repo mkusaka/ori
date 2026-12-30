@@ -84,6 +84,7 @@ MERGE_REGION = "crates/fori/diff/src/text/merge/region.rs"
 DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
+INDEX_TABLE = "crates/fori/index/src/offsets/table.rs"
 INDEX_BLOCK = "crates/fori/index/src/offsets/block.rs"
 INDEX_COMPRESS = "crates/fori/index/src/compress.rs"
 INDEX_VARINT = "crates/fori/index/src/varint.rs"
@@ -971,6 +972,27 @@ PROOFS = [
         ("rewrite", INDEX_BLOCK, "restart != was_restart", "restart && !was_restart", "postcondition not satisfied"),
         ("rewrite", INDEX_BLOCK, "restart != was_restart", "!restart && was_restart", "postcondition not satisfied"),
         ("rewrite", INDEX_BLOCK, "&& first != 0", "&& first == 0", "postcondition not satisfied"),
+    ]),
+    ("F44", "verus", "compat/verify/fori_table.rs", set(), [
+        ("word", INDEX_TABLE, "(s[0] as u32) * 0x1000000", "(s[0] as u32) * 0x10000", "postcondition not satisfied"),
+        ("word", INDEX_TABLE, "s[3] as u32", "s[2] as u32", "postcondition not satisfied"),
+        ("read", INDEX_TABLE, "input.split_at_checked(4)", "input.split_at_checked(5)", "postcondition not satisfied"),
+        ("read", INDEX_TABLE, "word(version) != 1", "word(version) != 2", "postcondition not satisfied"),
+        ("read", INDEX_TABLE, "|| data.is_empty() ||", "||", "invariant not satisfied before loop"),
+        ("read", INDEX_TABLE, "is_multiple_of(8)", "is_multiple_of(16)", "postcondition not satisfied"),
+        ("read", INDEX_TABLE, "let mut pos = 0usize", "let mut pos = 1usize", "invariant not satisfied before loop"),
+        ("read", INDEX_TABLE, "data.split_at_checked(8)", "data.split_at_checked(9)", "postcondition not satisfied"),
+        ("read", INDEX_TABLE, "let offset = word(record)", "let offset = word(&record[4..])", "postcondition not satisfied"),
+        ("read", INDEX_TABLE, "let count = word(&record[4..])", "let count = word(record)", "postcondition not satisfied"),
+        ("read", INDEX_TABLE, "let next = pos + count;", "let next = pos + 1;", "invariant not satisfied at end of loop body"),
+        ("read", INDEX_TABLE, "if count == 0 || count", "if count == 1 || count", "postcondition not satisfied"),
+        ("read", INDEX_TABLE, "count > entries - pos", "count >= entries - pos", "postcondition not satisfied"),
+        ("read", INDEX_TABLE, "!matches(pos, offset)", "!matches(pos, count)", "postcondition not satisfied"),
+        ("read", INDEX_TABLE, "!matches(pos, offset)", "!matches(entries, offset)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("read", INDEX_TABLE, "starts.push(pos);", "starts.push(next);", "invariant not satisfied at end of loop body"),
+        ("read", INDEX_TABLE, "pos = next;", "pos = count;", "invariant not satisfied at end of loop body"),
+        ("read", INDEX_TABLE, "if pos != entries {", "if pos > entries {", "postcondition not satisfied"),
+        ("read", INDEX_TABLE, "while data.len() >= 8", "while data.len() > 8", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
