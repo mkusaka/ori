@@ -116,6 +116,16 @@ fn local_source(src: &Path, overrides: &[OsString]) -> Result<Repository> {
         }
         None => return Err(Error::unsupported("submodule clone source")),
     };
+    // A literal worktree/.git URL names the same repository as its parent.
+    if dot.is_none()
+        && src.file_name() == Some(OsStr::new(".git"))
+        && let Some(root) = src.parent()
+    {
+        let repo = Repository::discover_child(root, overrides)?;
+        if repo.layout.git_dir == src && repo.layout.worktree.as_deref() == Some(root) {
+            return Ok(repo);
+        }
+    }
     let repo = if dot.is_some() {
         Repository::discover_child(src, overrides)?
     } else {

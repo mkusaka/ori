@@ -136,7 +136,7 @@ fn local_source(cwd: &Path, dir: &Path) -> Result<Option<LocalSource>> {
     Ok(file.then(|| LocalSource::Bundle(dir.to_owned())))
 }
 
-fn guess(url: &[u8], bare: bool, bundle: bool) -> Result<PathBuf> {
+pub(crate) fn guess(url: &[u8], bare: bool, bundle: bool) -> Result<PathBuf> {
     // Git dir.c:git_url_basename strips userinfo only in the authority.
     let mut url = url.windows(3).position(|v| v == b"://").and_then(|i| url.get(i + 3..)).unwrap_or(url);
     let authority = url.split(|&b| b == b'/').next().unwrap_or_default();

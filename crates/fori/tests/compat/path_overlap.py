@@ -102,6 +102,14 @@ def trial(base, trace, seed, writer, left, reverse, stop=None, dirty=False):
             check(r.git(child + 'log -1 --format=%s') == b'peer', ('lost commit', head))
             check(r.git(child + 'rev-parse HEAD^') == r.private_tip, 'wrong parent')
         else:
+            if head != r.private_tip:
+                print('unexpected child tip', head, 'expected', r.private_tip, 'admin', admin,
+                      'first', first, proc.returncode, err[:1000], 'second', second, peer.returncode,
+                      peer.stderr[:1000], 'locks', sorted(str(p.relative_to(r.root)) for p in
+                                                         (r.root/admin).rglob('*.lock')), flush=True)
+                for command in ('log -2 --format=%H:%P:%s', 'reflog -2 --format=%H:%gs', 'fsck --full --strict'):
+                    result = r.run(child + command, exe=GIT)
+                    print(command, result.returncode, result.stdout[:1000], result.stderr[:1000], flush=True)
             check(head == r.private_tip, ('unexpected child tip', head))
         r.git(child + 'fsck --full --strict')
         if dirty:
