@@ -43,6 +43,14 @@ Earlier logs recorded failures without individual passes. `not reported` means t
 
 For a run with a private volume, use `python3 -B volume_results.py writer-errors-ubuntu-24.04-volume.zip` from a checkout with the tested `writers.py` and `full_volume.py`. Require a successful retry for each kernel trial, and exactly one ordered set of blob interruptions for add, commit and stash. Worker counts determine the link offsets. A writer can refuse while the collector succeeds. Check the four workflow steps separately: a ZIP cannot prove the final unmount succeeded.
 
+## Review linked reftable updates
+
+After verifying the tested revision, archive digests and shard assignments, run `python3 -B linked_results.py RUN_DIRECTORY ubuntu-24.04-arm` here. Repeat for `macos-26` separately. Use a single native mixed-I/O run. Git self-comparisons supply clean baselines, not native publication faults. Earlier logs without draft checks cannot prove coverage.
+
+Require 64 successful probes per hash. Each target (`HEAD` or `refs/heads/linked`) needs four draft changes, twelve relative-revision sites, five fixed-ID trials and eleven durability and backup sites. The target determines which stack moves first. Both racing writers must contend while that stack is visible. A single failed rename does not cover running out of space again while restoring the original list. A failure removing `tables.list.prev` after both lists moved is a separate no-replay case.
+
+The reviewer checks the printed trial schedule and result counts. The live checks inspect both stacks, reflogs, retained backups and strict `fsck` results. A green linked review does not cover ordinary retries, interrupted maintenance or other writers in the archive.
+
 ## Review retirement probes
 
 From this directory, run `python3 -B retirement_results.py RUN_DIRECTORY ubuntu-24.04-arm` or select `macos-26` separately. Use native mixed-I/O archives from one tested revision. Check job ownership, the planned shards and archive digests first. Do not combine platforms, revisions or reruns to fill gaps. Git self-comparisons do not run the native peer races.
