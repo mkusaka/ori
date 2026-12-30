@@ -157,6 +157,17 @@ class Timings(unittest.TestCase):
         self.assertEqual(stage('Trial writer-errors-macos-26-7'), 'checks')
         self.assertEqual(stage('Publish writer-errors-macos-26-7'), 'artifacts')
 
+    def test_mixed_archive_times_before_and_after_named_steps(self):
+        for name in ('interrupted-macos-26-sha1-files-seed-3001', 'writer-sites-1',
+                     'series-ubuntu-24.04-arm-sha256-reftable-seed-60'):
+            self.assertEqual(stage('Trial ' + name), 'checks')
+            self.assertEqual(stage('Publish ' + name), 'artifacts')
+        for end in (')', ' --seed 3001)'):
+            self.assertEqual(stage('Run args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '
+                                   "'sha1-files'" + end), 'checks')
+        self.assertEqual(stage('Run read -ra names <<< "$WRITERS"'), 'checks')
+        self.assertEqual(stage('Run read -ra names <<< "$OTHER"'), 'other')
+
     def test_seed_trials_and_publications_are_timed_separately(self):
         self.assertEqual(stage('Reserve fresh race evidence directories'), 'setup')
         self.assertEqual(stage('Check shared race controls'), 'checks')

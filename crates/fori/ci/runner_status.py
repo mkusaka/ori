@@ -73,6 +73,11 @@ def stage(name):
         return 'checks'
     if name == 'Run ./crates/fori/ci':
         return 'native'
+    if name.startswith(('Run args=(--upstream "$FORI_GIT" --fori "$FORI" --kind ',
+                        'Run read -ra names <<< "$WRITERS"')):
+        return 'checks'
+    if re.match(r'^(Trial|Publish) (interrupted|writer-sites|series)-', name):
+        return 'checks' if name.startswith('Trial ') else 'artifacts'
     if name.startswith(('Run actions/cache', 'Post Run actions/cache', 'Post Run ./crates/fori/ci')):
         return 'cache/post'
     if name.startswith(('Run actions/download-artifact@', 'Run actions/upload-artifact@',
