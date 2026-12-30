@@ -2656,6 +2656,78 @@ def refetch_changed(r, staged=False):
     assert wants == [r.setup('rev-parse', 'main').strip()], wants
 
 
+def pack_include_tag(r, protocol):
+    seed(r)
+    r.setup('tag', '-a', 'included', '-m', 'included')
+    tag = r.setup('rev-parse', 'included').strip().decode()
+    r.setup('config', 'uploadpack.allowRefInWant', 'true')
+    backend = r.setup('rev-parse', '--show-ref-format').strip().decode()
+    for include in (False, True):
+        path = '../with-tag' if include else '../without-tag'
+        r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '--ref-format='+backend, path)
+        client = ('-C', path)
+        args = ['-c', 'protocol.version='+protocol, 'fetch-pack', '--no-progress']
+        if include:
+            args.append('--include-tag')
+        packets = yield from fetch_packets(r, *client, *args, '../repo', 'HEAD')
+        assert (b'> want-ref HEAD' in packets) == (protocol == '2')
+        assert (r.call(r.git, [*client, 'cat-file', '-e', tag])[0] == 0) == include
+        assert not r.setup(*client, 'for-each-ref')
+        r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def moving_head(r, staged=False, plumbing=False, mixed=False):
+    seed(r)
+    original = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('config', 'uploadpack.allowRefInWant', 'true')
+    r.setup('switch', '-qc', 'next')
+    r.write('a', b'new tip\n')
+    r.setup('commit', '-qam', 'next')
+    moved = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('switch', '-q', 'main')
+    backend = r.setup('rev-parse', '--show-ref-format').strip().decode()
+    r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '--ref-format='+backend, '../client')
+    client = ('-C', '../client')
+    git = r.root/'../client/.git'
+    if staged:
+        (git/'modules').mkdir()
+    # Retarget HEAD without moving its advertised branch or the literal tip.
+    r.write('../client/move', b'''#!/bin/sh
+set -e
+git upload-pack --stateless-rpc --advertise-refs "$@"
+git upload-pack --stateless-rpc "$@"
+git -C "$1" symbolic-ref HEAD refs/heads/next
+exec git upload-pack --stateless-rpc "$@"
+''').chmod(0o755)
+    expected = [b'want-ref HEAD']
+    if plumbing:
+        option = '--exec=./move' if mixed else '--upload-pack=./move'
+        args = ['fetch-pack', '--no-progress', option, '../repo', 'HEAD']
+        if mixed:
+            args.append('refs/heads/main')
+            expected.append(b'want-ref refs/heads/main')
+    else:
+        args = ['fetch', '--upload-pack=./move', '../repo', 'HEAD:refs/remotes/up/default']
+        if mixed:
+            args.extend(['refs/heads/main', original.decode()])
+            expected.extend([b'want-ref refs/heads/main', b'want '+original])
+    packets = yield from fetch_packets(r, *client, *args)
+    wants = [line.split(b'> ', 1)[1] for line in packets.splitlines()
+             if b'> want-ref ' in line or b'> want ' in line]
+    assert wants == expected, wants
+    assert r.setup('rev-parse', 'HEAD').strip() == moved
+    assert r.setup(*client, 'cat-file', 'blob', moved.decode()+':a') == b'new tip\n'
+    if plumbing:
+        assert not (git/'FETCH_HEAD').exists()
+        assert not r.setup(*client, 'for-each-ref')
+    else:
+        assert r.setup(*client, 'rev-parse', 'up/default').strip() == moved
+        tips = [line.split(b'\t')[0] for line in (git/'FETCH_HEAD').read_bytes().splitlines()]
+        assert tips == ([moved, original, original] if mixed else [moved]), tips
+    assert not list((git/'objects/pack').glob('*.keep'))
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
 def refetch_alias(r, staged=False):
     seed(r)
     r.setup('branch', 'stable')
@@ -9224,6 +9296,14 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.refetch-changed': refetch_changed,
          'fetch.refetch-staged-changed': lambda r: refetch_changed(r, True),
          'fetch.refetch-staged-filter': lambda r: refetch(r, staged=True),
+         'fetch.moving-head': moving_head,
+         'fetch.moving-staged': lambda r: moving_head(r, staged=True),
+         'fetch.moving-mixed': lambda r: moving_head(r, mixed=True),
+         'fetch.moving-staged-mixed': lambda r: moving_head(r, staged=True, mixed=True),
+         'fetch-pack.include-tag': lambda r: pack_include_tag(r, '2'),
+         'fetch-pack.include-tag-v0': lambda r: pack_include_tag(r, '0'),
+         'fetch-pack.moving-head': lambda r: moving_head(r, plumbing=True),
+         'fetch-pack.moving-mixed': lambda r: moving_head(r, plumbing=True, mixed=True),
          'fetch.refetch-alias': refetch_alias,
          'fetch.refetch-staged-alias': lambda r: refetch_alias(r, True),
          'fetch.refetch-sources': refetch_sources,

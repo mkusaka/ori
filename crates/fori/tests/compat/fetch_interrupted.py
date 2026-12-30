@@ -269,7 +269,8 @@ def redirected_upstream(base, cli, trace, table):
               'upstream redirects retained; clean retry PASS', flush=True)
 
 
-def competing_wanted_ref(base, cli, trace, table):
+def competing_wanted_ref(base, cli, trace, table, head=False):
+    source = ' HEAD:refs/remotes/origin/main' if head else ''
     for staged in (False, True):
         r = overlap.Repo(base/str(staged), cli, trace, table)
         r.git('clone -q . ../source')
@@ -294,17 +295,18 @@ git -C "$1" update-ref refs/heads/main '''+next_tip+b'''
 exec git upload-pack --stateless-rpc "$@"
 ''')
         peer.chmod(0o755)
-        result = r.run('fetch --refetch --upload-pack=../move origin', exe=cli)
+        result = r.run('fetch --refetch --upload-pack=../move origin'+source, exe=cli)
         assert result.returncode == 128 and b'changed during fetch' in result.stderr, result
         assert (r.base/'accepted').read_bytes().strip() == r.git('rev-parse origin/main') == r.b.encode()
         assert r.git('-C ../source rev-parse HEAD') == next_tip
         assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
         r.git('fsck --full --strict')
-        assert r.run('fetch --refetch origin', exe=cli).returncode == 0
+        assert r.run('fetch --refetch origin'+source, exe=cli).returncode == 0
         assert r.git('rev-parse origin/main') == r.git('rev-parse FETCH_HEAD') == next_tip
         r.git('fsck --full --strict')
         print('reftable' if table else 'files', 'staged' if staged else 'ordinary',
-              'wanted ref retained peer; clean retry PASS', flush=True)
+              'wanted HEAD retained peer; clean retry PASS' if head else 'wanted ref retained peer; clean retry PASS',
+              flush=True)
 
 
 def competing_tracking(base, cli, trace, table, peer):
@@ -479,6 +481,7 @@ def check(base, cli):
     for table in (False, True):
         competing_head(base/('head'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted'+str(table)), cli, trace, table)
+        competing_wanted_ref(base/('wanted-head'+str(table)), cli, trace, table, head=True)
         competing_upstream(base/('upstream'+str(table)), cli, trace, table)
         redirected_upstream(base/('redirect'+str(table)), cli, trace, table)
         protected_prune(base/('protected'+str(table)), cli, trace, table)

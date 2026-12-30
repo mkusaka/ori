@@ -189,7 +189,7 @@ impl<H: HashKind> Session<H> {
 
     pub fn want_ref(&mut self, name: &[u8]) -> io::Result<()> {
         super::check_name(name)?;
-        if !self.supports_want_ref() || !name.starts_with(b"refs/") {
+        if !self.supports_want_ref() || (name != b"HEAD" && !name.starts_with(b"refs/")) {
             return Err(invalid("invalid want-ref"));
         }
         self.pack.wanted.entry(name.to_vec()).or_default();
@@ -761,6 +761,61 @@ mod tests {
         };
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert!(err.to_string().contains("server lacks fetch"));
+        Ok(())
+    }
+
+    #[test]
+    fn want_ref_accepts_only_head_outside_refs() -> io::Result<()> {
+        let mut helper = Command::new("/bin/sh");
+        helper.arg("-c").arg(r"printf '000eversion 2\n0016fetch=ref-in-want\n0000'");
+        let peer = crate::session::Negotiated::start(crate::process::Upload::local(helper, Path::new("."))?)?;
+        let mut session = peer.by_id::<Sha1>()?;
+        for name in ["head", "HEAD/child", "HEAD ", "HEAD\n", "ORIG_HEAD", "main", "refs/heads/a\nb"] {
+            assert!(session.want_ref(name.as_bytes()).is_err(), "{name:?}");
+        }
+        session.want_ref(b"HEAD")?;
+        session.want_ref(b"HEAD")?;
+        session.want_ref(b"refs/heads/main")?;
+        let request = protocol::fetch_with::<Sha1>(&[], &[], Round::Done, &[], None, None, &session.pack)?;
+        let request = String::from_utf8(request).unwrap();
+        assert_eq!(request.matches("want-ref ").count(), 2);
+        assert!(request.contains("want-ref HEAD\n"));
+        assert!(request.contains("want-ref refs/heads/main\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn wanted_head_requires_one_exact_non_null_reply() -> io::Result<()> {
+        let id = "1".repeat(64);
+        let head = format!("{id} HEAD");
+        let branch = format!("{id} refs/heads/main");
+        for (lines, valid) in [
+            (vec![head.clone(), branch.clone()], true),
+            (vec![branch.clone()], false),
+            (vec![head.clone()], false),
+            (vec![head.clone(), head, branch.clone()], false),
+            (vec![format!("{id} head"), branch.clone()], false),
+            (vec![format!("{id} HEAD/child"), branch.clone()], false),
+            (vec![format!("{} HEAD", "0".repeat(64)), branch.clone()], false),
+            (vec![format!("{} HEAD", "1".repeat(40)), branch], false),
+        ] {
+            let mut options = protocol::PackOptions::default();
+            options.wanted.insert(b"HEAD".to_vec(), Vec::new());
+            options.wanted.insert(b"refs/heads/main".to_vec(), Vec::new());
+            let mut input = Vec::new();
+            Packet::Data(b"wanted-refs\n").encode(&mut input)?;
+            for line in &lines {
+                Packet::Data(line.as_bytes()).encode(&mut input)?;
+            }
+            Packet::Delimiter.encode(&mut input)?;
+            Packet::Data(b"packfile\n").encode(&mut input)?;
+            let result =
+                Session::<Sha256>::pack_section(&mut Reader::new(input.as_slice()), &mut options, |_, _| Ok(()));
+            assert_eq!(result.is_ok(), valid, "{lines:?}");
+            if valid {
+                assert_eq!(options.wanted[b"HEAD".as_slice()], id.as_bytes());
+            }
+        }
         Ok(())
     }
 
