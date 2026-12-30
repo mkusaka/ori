@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from runner_status import classify, inspect, job_times, native_times, peak
+from runner_status import classify, delay_for, inspect, job_times, native_times, peak
 
 
 START = '2026-01-01T01:00:00Z'
@@ -78,6 +78,82 @@ class Timings(unittest.TestCase):
             path.write_text(json.dumps(dict(total_count=2, jobs=[JOB, dict(JOB, id=2, run_attempt=2)])))
             with self.assertRaisesRegex(ValueError, 'one run attempt'):
                 inspect([path], timings=True)
+
+
+class Stagger(unittest.TestCase):
+    def test_adjacent_runs_fit_and_internal_gaps_are_available(self):
+        placed = [(0, 5), (7, 10), (11, 12)]
+        self.assertEqual(delay_for(placed, [(5, 7)], 1), 0)
+        self.assertEqual(delay_for(placed, [(1, 3)], 1), 4)
+        # The first wave alone fits at 5; the second would hit the last run.
+        self.assertEqual(delay_for(placed, [(1, 3), (7, 9)], 1), 11)
+        self.assertEqual(delay_for(placed, [(1, 3), (7, 9)], 2), 0)
+
+    def test_first_safe_peak_window_matches_small_exhaustive_timeline(self):
+        from itertools import combinations_with_replacement, product
+        intervals = [(0, 1), (0, 3), (2, 4), (3, 4), (5, 7)]
+        pairs = list(combinations_with_replacement(intervals, 2))
+        for placed, incoming, limit in product(pairs, pairs, (2, 3, 4)):
+            used = [sum(a <= t < b for a, b in placed) for t in range(14)]
+            demand = [sum(a <= t < b for a, b in incoming) for t in range(7)]
+            expected = 0
+            if any(a + b > limit for a, b in zip(used, demand)):
+                start = min(a for a, _ in incoming)
+                end = max(b for _, b in incoming)
+                expected = next(d for d in range(8) if max(used[start+d:end+d]) + max(demand) <= limit)
+            self.assertEqual(delay_for(placed, incoming, limit), expected, (placed, incoming, limit))
+
+    def test_fragmented_history_needs_only_one_sweep_after_a_collision(self):
+        # A pairwise conflict list here would have over ten million entries.
+        jobs = [(i, i + 1) for i in range(0, 10000, 2)]
+        self.assertEqual(delay_for(jobs, jobs, 1), 9999)
+        self.assertEqual(delay_for(jobs, [(a + 1, b + 1) for a, b in jobs], 1), 0)
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.job = dict(JOB, head_sha='a' * 40, conclusion='success', steps=[])
+
+    def snapshot(self, *jobs):
+        path = self.root / f"{jobs[0]['id']}.json"
+        path.write_text(json.dumps(dict(total_count=len(jobs), jobs=jobs)))
+        return path
+
+    def test_delay_preserves_jobs_failed_verdict_and_total_minutes(self):
+        first = self.snapshot(self.job, dict(self.job, id=3, conclusion='skipped'))
+        failed = dict(self.job, id=2, run_id=4, labels=['mac'], conclusion='failure',
+                      steps=[dict(OPEN, completed_at=END, conclusion='failure')])
+        second = self.snapshot(failed)
+        for order, delayed in [([first, second], 4), ([second, first], 2)]:
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(inspect(order, stagger=1), 1)
+            text = output.getvalue()
+            self.assertIn(f"run {delayed} head={'a' * 40} starts=1 delay=180s finish=180s->360s", text)
+            self.assertIn('observed above limit=180s excess machine-minutes=3.00', text)
+            self.assertIn('starts=2 minutes=6.00 peak=2->1 span=180s->360s', text)
+            self.assertIn('failed-step', text)
+
+    def test_reject_ambiguous_incomplete_and_interrupted_inputs(self):
+        for changes in [dict(runner_id=0), dict(status='queued'), dict(completed_at=None),
+                        dict(conclusion='cancelled'), dict(conclusion='failure', steps=[OPEN]),
+                        dict(started_at=END), dict(created_at=END), dict(conclusion='skipped'),
+                        dict(head_sha=None), dict(started_at='2026-01-01T01:00:00+00:00'),
+                        dict(created_at='2025-12-45T01:00:00Z'),
+                        dict(conclusion='failure', steps=[dict(OPEN, completed_at=END, conclusion='failure'), OPEN])]:
+            with self.subTest(changes=changes), redirect_stdout(StringIO()), self.assertRaises(ValueError):
+                inspect([self.snapshot(dict(self.job, **changes))], stagger=1)
+        with redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(ValueError, 'one head SHA'):
+                inspect([self.snapshot(self.job, dict(self.job, id=3, head_sha='b' * 40))], stagger=2)
+            with self.assertRaisesRegex(ValueError, 'one snapshot'):
+                inspect([self.snapshot(self.job), self.snapshot(dict(self.job, id=3))], stagger=2)
+            with self.assertRaisesRegex(ValueError, 'one run attempt'):
+                inspect([self.snapshot(self.job, dict(self.job, id=3, run_attempt=2))], stagger=2)
+            with self.assertRaisesRegex(ValueError, 'positive'):
+                inspect([self.snapshot(self.job)], stagger=0)
+            with self.assertRaisesRegex(ValueError, 'one run alone'):
+                inspect([self.snapshot(self.job, dict(self.job, id=2))], stagger=1)
 
 
 class RunnerStatus(unittest.TestCase):

@@ -65,6 +65,42 @@ number of green jobs. Each report lists closed assigned jobs longest first:
 can predate the creation of downstream jobs. The combined peak sweeps all
 closed intervals together, not the sum of independent pool maxima.
 
+## Replay a machine limit before launching a batch
+
+```sh
+python3 crates/fori/ci/runner_status.py --stagger 40 check/jobs.json upkeep/jobs.json official/jobs.json
+```
+
+Supply complete, finished jobs responses in **priority order**. Put the run
+whose latency matters most first and compare several orders. Include all
+competing pools, even hosted timing jobs. Check each printed head against
+the intended workload revision. A run that has not created all its jobs yet
+can look closed, so verify completion and the planned job IDs separately.
+
+The replay leaves a run in place if its actual overlap fits. Otherwise it
+finds the first window with room for the run's peak throughout its span.
+This conservative window can miss a shorter delay that interleaves waves of
+jobs. Later runs see the shifted jobs, not the reservation. A job can start
+when another ends. Jobs within a run move together: execution
+times, queue waits, gaps, dependencies and the job inventory stay fixed.
+Priority is not launch order; a lower-priority run can fit in an earlier gap.
+This is not a search for the globally shortest schedule.
+
+- `delay` is added to the recorded run, not to the previous run's finish.
+  `finish` and `span` are seconds since the earliest observed job creation.
+- `observed above limit` counts wall seconds over the limit. `excess
+  machine-minutes` counts only occupied slots above it, not potential savings.
+  Total starts and machine-minutes do not change in this model.
+- Skipped jobs never occupied slots. Failed steps still used machines and
+  still require review (exit 1). Missing assignments, open or interrupted
+  jobs, cancellations, mixed attempts or a run that exceeds the limit alone
+  prevent a projection (exit 2). Use `--timings` alone for partial evidence.
+
+No workflows are started, delayed or cancelled. Changing the real launch
+order can change queue waits, cache hits and execution time. Recheck actual
+intervals after the next independent batch; do not treat a modeled peak as
+an enforced quota or a result for workflows absent from the inputs.
+
 ## Move new work to hosted runners
 
 A repository administrator can temporarily **delete** the affected Actions
