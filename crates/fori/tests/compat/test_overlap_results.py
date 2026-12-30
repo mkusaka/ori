@@ -8,9 +8,43 @@ import zipfile
 
 from overlap import Repo, compare
 from names_pairs import PAIRS
-from overlap_results import (CASES, audit, interruptions, pairs, paths, recursive_clone, reference_pairs, stopped_branches,
+from overlap_results import (CASES, audit, folded, helper_exports, helper_imports, interruptions, pairs, paths,
+                             recursive_clone, reference_pairs, stopped_branches,
                              storage_controls, storage_schedule, trace_controls)
 from path_overlap import replay_stops
+
+
+def folded_rows(stopped):
+    if stopped:
+        return ['folded interruption sha1-files directory-to-file SIGKILL PASS original preserved',
+                'folded interruption sha256-reftable file-to-directory SIGKILL PASS original preserved',
+                'folded interruption sha1-files directory-to-file obstruction PASS original preserved',
+                'Stopped checkouts passed in all four formats']
+    return ['folded transition sha1-files directory-to-file PASS recovery and retry',
+            'folded transition sha256-reftable file-to-directory PASS recovery and retry',
+            'files write, close, rename retries passed', 'reftable write, close, rename retries passed']
+
+
+def import_rows():
+    paired = ["known clone b'refs/heads/main' paired", "unknown clone b'refs/heads/main' paired",
+              "reverse clone b'refs/heads/main' paired", "fallback clone b'refs/heads/main' paired",
+              r"known clone b'refs/heads/topic/\xff' paired", r"unknown list b'refs/heads/topic/\xff' paired",
+              "known fetch b'refs/heads/main' paired"]
+    def rows(fmt, count):
+        guards = ['empty stream refused; unrelated helper scratch ref isolated',
+                  'destination mismatch preserved local refs', f'{count} refusals before publication', paired[0]]
+        return [fmt + ' ' + row for row in paired + (guards if count else [])]
+    return rows('sha1', 0) + rows('sha256', 0) + rows('sha1', 4) + rows('sha256', 8)
+
+
+def export_rows(new):
+    paired = ['fallback () paired', 'plain () paired', 'eof () paired', 'reject () paired',
+              "fallback ('--porcelain',) paired"]
+    if new:
+        paired.append("plain ('--no-thin',) paired")
+    native = paired + ['guarded fallback, dry run and push precedence passed',
+                       'five failed exports without replay', paired[0]]
+    return [fmt + ' ' + row for group in (paired, native) for fmt in ('sha1', 'sha256') for row in group]
 
 
 def clone_rows():
@@ -178,6 +212,32 @@ def gates():
 
 
 class Evidence(unittest.TestCase):
+    def test_folded_skips_are_not_passes_and_partial_runs_are_not_complete(self):
+        for stopped in (False, True):
+            rows = folded_rows(stopped)
+            skip = [row.partition(' PASS ')[0] + ' SKIP distinct names' if ' PASS ' in row else row for row in rows]
+            self.assertIn('passed', folded(['unrelated', *rows], stopped=stopped))
+            self.assertIn('skipped', folded(skip, stopped=stopped))
+            for bad in (skip[:1] + rows[1:], rows[:1] + rows, rows[1::-1] + rows[2:]):
+                with self.assertRaises(AssertionError):
+                    folded(bad, stopped=stopped)
+            for i in range(len(rows)):
+                with self.assertRaises(AssertionError):
+                    folded(rows[:i] + rows[i+1:], stopped=stopped)
+
+    def test_helper_receipts_are_bound_to_the_source_and_both_clients(self):
+        for new in (False, True):
+            source = "    pair('plain', '--no-thin')\n" if new else ''
+            with patch.object(Path, 'read_text', return_value=source):
+                with self.assertRaises(AssertionError):
+                    helper_exports(export_rows(not new))
+                for review, rows in ((helper_exports, export_rows(new)), (helper_imports, import_rows())):
+                    self.assertIn('native pairs', review(rows))
+                    for i in range(len(rows)):
+                        for replacement in ([], [rows[i], rows[i]], ['paired']):
+                            with self.assertRaises(AssertionError):
+                                review(rows[:i] + replacement + rows[i+1:])
+
     def test_recursive_clone_requires_every_retry_in_each_backend(self):
         rows = clone_rows()
         self.assertEqual(recursive_clone(rows), '4 paired clones, 22 destination and hook checks with retries')
@@ -443,14 +503,25 @@ class Evidence(unittest.TestCase):
             root = Path(tmp)
             data = {'overlap.txt': registry(), 'path-overlap.txt': schedules(), 'interrupt.txt': transport(),
                     'names-pairs.txt': references(), 'names-stopped.txt': stopped(), 'trace-gates.txt': gates(),
-                    'storage-closes.txt': list(storage_schedule()), 'clone-recursive.txt': clone_rows()}
+                    'storage-closes.txt': list(storage_schedule()), 'clone-recursive.txt': clone_rows(),
+                    'switch-stopped.txt': folded_rows(True), 'checkout-publication.txt': folded_rows(False),
+                    'import-format.txt': import_rows(), 'helper-export.txt': export_rows(False)}
             with zipfile.ZipFile(root/'results.zip', 'w') as archive:
                 for name, rows in data.items():
                     (root/name).write_text('\n'.join(rows))
                     archive.write(root/name, name)
-            audit(root)
-            audit(root/'results.zip')
-            for name in ('names-pairs.txt', 'names-stopped.txt', 'trace-gates.txt', 'storage-closes.txt', 'clone-recursive.txt'):
+            with patch.object(Path, 'read_text', return_value=''):
+                audit(root)
+                audit(root/'results.zip')
+            for name in ('import-format.txt', 'helper-export.txt'):
+                (root/name).unlink()
+            audit(root, 'macOS')
+            with self.assertRaisesRegex(AssertionError, 'import-format.txt: .*helper-export.txt:'):
+                audit(root)
+            with self.assertRaisesRegex(AssertionError, 'unknown runner'):
+                audit(root, 'Darwin')
+            for name in ('names-pairs.txt', 'names-stopped.txt', 'trace-gates.txt', 'storage-closes.txt',
+                         'clone-recursive.txt', 'switch-stopped.txt', 'checkout-publication.txt'):
                 with patch.object(zipfile.ZipFile, 'namelist', return_value=[*data, name]):
                     with self.assertRaisesRegex(AssertionError, f'expected one {name}'):
                         audit(root/'results.zip')

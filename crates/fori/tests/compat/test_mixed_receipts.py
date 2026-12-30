@@ -27,16 +27,22 @@ class InterruptLog(unittest.TestCase):
     def test_recursive_clone_keeps_stderr_and_status(self):
         self.check_reference_log('Check recursive clone destinations', 'recursive', prefix='clone', folder='net/tls')
 
-    def test_audit_follows_all_eight_logs(self):
+    def test_folded_steps_keep_stderr_and_fail_on_script_error(self):
+        self.check_reference_log('Stop checkouts during', 'stopped', prefix='switch')
+        self.check_reference_log('Verify checkout publication', 'publication', prefix='checkout')
+
+    def test_audit_follows_all_checkpoint_logs(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
         steps = workflow.split('steps: &overlap-steps')[1].split('\n  overlap-macos:')[0]
         before, after = steps.split('python3 -B crates/fori/tests/compat/overlap_results.py .')
         inventory = before.split('FILES: &overlap-files |')[1].split('run:')[0].split()
         for name in ('overlap', 'path-overlap', 'interrupt', 'trace-gates', 'names-pairs', 'names-stopped',
-                     'storage-closes', 'clone-recursive'):
+                     'storage-closes', 'clone-recursive', 'switch-stopped', 'checkout-publication',
+                     'import-format', 'helper-export'):
             self.assertIn(f'tee {name}.txt', before)
             self.assertEqual(inventory.count(f'{name}.txt'), 1)
         self.assertIn('if: *checkpoints', before.rsplit('- name:', 1)[1])
+        self.assertTrue(after.startswith(' --runner-os "$RUNNER_OS"'))
         self.assertIn('path: *overlap-files', after)
 
     def check_reference_log(self, title, suite, prefix='names', folder='tests/compat'):

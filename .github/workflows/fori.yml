@@ -393,6 +393,10 @@ jobs:
             trace-gates.txt
             storage-closes.txt
             clone-recursive.txt
+            switch-stopped.txt
+            checkout-publication.txt
+            import-format.txt
+            helper-export.txt
             damaged.txt
             damaged.jsonl
         run: |
@@ -441,11 +445,13 @@ jobs:
       - name: Stop checkouts during destination and editor changes
         if: *checkpoints
         timeout-minutes: 5
-        run: python3 -Bu crates/fori/tests/compat/switch_stopped.py
+        shell: bash
+        run: python3 -Bu crates/fori/tests/compat/switch_stopped.py 2>&1 | tee switch-stopped.txt
       - name: Verify checkout publication and recovery from failed writes
         if: *checkpoints
         timeout-minutes: 5
-        run: python3 -Bu crates/fori/tests/compat/checkout_publication.py
+        shell: bash
+        run: python3 -Bu crates/fori/tests/compat/checkout_publication.py 2>&1 | tee checkout-publication.txt
       - name: Verify promised checkout batches and offline refusal
         if: *checkpoints
         timeout-minutes: 5
@@ -494,8 +500,17 @@ jobs:
         shell: bash
         run: |
           if [[ $RUNNER_OS == Linux ]]; then
-            python3 -Bu crates/fori/net/tls/import_format.py "$FORI_GIT"
-            python3 -Bu crates/fori/net/tls/import_format.py "$FORI"
+            python3 -Bu crates/fori/net/tls/import_format.py "$FORI_GIT" 2>&1 | tee import-format.txt
+            python3 -Bu crates/fori/net/tls/import_format.py "$FORI" 2>&1 | tee -a import-format.txt
+          fi
+      - name: Check helper exports against Git and the native client
+        if: *checkpoints
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            python3 -Bu crates/fori/net/tls/helper_export.py "$FORI_GIT" 2>&1 | tee helper-export.txt
+            python3 -Bu crates/fori/net/tls/helper_export.py "$FORI" 2>&1 | tee -a helper-export.txt
           fi
       - name: Check recursive clone destinations and hook recovery
         if: *checkpoints
@@ -537,7 +552,7 @@ jobs:
         if: *checkpoints
         run: |
           python3 -B crates/fori/tests/compat/test_overlap_results.py
-          python3 -B crates/fori/tests/compat/overlap_results.py .
+          python3 -B crates/fori/tests/compat/overlap_results.py . --runner-os "$RUNNER_OS"
       - name: Damaged repositories end in errors, not in crashes
         if: &release-ready ${{ !cancelled() && steps.release.outcome == 'success' }}
         shell: bash

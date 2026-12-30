@@ -303,11 +303,74 @@ def recursive_clone(lines):
     return '4 paired clones, 22 destination and hook checks with retries'
 
 
-def audit(path):
+def folded(lines, *, stopped):
+    forward = 'sha1-files directory-to-file'
+    reverse = 'sha256-reftable file-to-directory'
+    if stopped:
+        cases = [f'folded interruption {direction} SIGKILL' for direction in (forward, reverse)]
+        cases.append(f'folded interruption {forward} obstruction')
+        success = 'PASS original preserved'
+        end = ['Stopped checkouts passed in all four formats']
+    else:
+        cases = [f'folded transition {direction}' for direction in (forward, reverse)]
+        success = 'PASS recovery and retry'
+        end = [f'{backend} write, close, rename retries passed' for backend in ('files', 'reftable')]
+    check(lines[-len(end):] == end, 'missing checkout completion')
+    markers = [line for line in lines if line.startswith('folded ')]
+    if markers == [case + ' SKIP distinct names' for case in cases]:
+        return f'{len(cases)} folded checks skipped: distinct names'
+    check(markers == [case + ' ' + success for case in cases], 'missing or inconsistent folded checks')
+    return f'{len(cases)} folded checks passed'
+
+
+def helper_imports(lines):
+    expected = []
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            known = f"{fmt} known clone b'refs/heads/main' paired"
+            for mode in ('known', 'unknown', 'reverse', 'fallback'):
+                expected.append(f"{fmt} {mode} clone b'refs/heads/main' paired")
+            expected.extend([fr"{fmt} known clone b'refs/heads/topic/\xff' paired",
+                             fr"{fmt} unknown list b'refs/heads/topic/\xff' paired",
+                             f"{fmt} known fetch b'refs/heads/main' paired"])
+            if native:
+                expected.extend([f'{fmt} empty stream refused; unrelated helper scratch ref isolated',
+                                 f'{fmt} destination mismatch preserved local refs',
+                                 f"{fmt} {4 if fmt == 'sha1' else 8} refusals before publication", known])
+    check(lines == expected, 'missing, reordered or unexpected helper import evidence')
+    return '14 Git and 16 native pairs, 12 refusals, both isolation controls per hash'
+
+
+def helper_exports(lines):
+    producer = Path(__file__).resolve().parents[2] / 'net/tls/helper_export.py'
+    # Select the schedule from the tested source, never from the receipts being checked.
+    no_thin = "    pair('plain', '--no-thin')" in producer.read_text().splitlines()
+    expected = []
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            for mode in ('fallback', 'plain', 'eof', 'reject'):
+                expected.append(f'{fmt} {mode} () paired')
+            expected.append(f"{fmt} fallback ('--porcelain',) paired")
+            if no_thin:
+                expected.append(f"{fmt} plain ('--no-thin',) paired")
+            if native:
+                expected.extend([f'{fmt} guarded fallback, dry run and push precedence passed',
+                                 f'{fmt} five failed exports without replay', f'{fmt} fallback () paired'])
+    check(lines == expected, 'missing, reordered or unexpected helper export evidence')
+    pairs = 12 if no_thin else 10
+    return f'{pairs} Git and {pairs + 2} native pairs, 10 failed exports without replay'
+
+
+def audit(path, runner_os='Linux'):
     reviews = {'overlap.txt': pairs, 'interrupt.txt': interruptions, 'path-overlap.txt': paths,
                'names-stopped.txt': stopped_branches, 'names-pairs.txt': reference_pairs,
                'trace-gates.txt': trace_controls, 'storage-closes.txt': storage_controls,
-               'clone-recursive.txt': recursive_clone}
+               'clone-recursive.txt': recursive_clone,
+               'switch-stopped.txt': lambda lines: folded(lines, stopped=True),
+               'checkout-publication.txt': lambda lines: folded(lines, stopped=False)}
+    check(runner_os in ('Linux', 'macOS'), 'unknown runner OS')
+    if runner_os == 'Linux':
+        reviews.update({'import-format.txt': helper_imports, 'helper-export.txt': helper_exports})
     failures = []
     with (nullcontext(None) if path.is_dir() else zipfile.ZipFile(path)) as archive:
         for name, review in reviews.items():
@@ -329,4 +392,7 @@ def audit(path):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('path', type=Path, help='overlap artifact directory or ZIP')
-    audit(parser.parse_args().path)
+    parser.add_argument('--runner-os', choices=('Linux', 'macOS'), default='Linux',
+                        help='tested runner OS; the helper import and export steps run only on Linux')
+    args = parser.parse_args()
+    audit(args.path, args.runner_os)

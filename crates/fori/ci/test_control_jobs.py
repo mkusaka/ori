@@ -279,15 +279,22 @@ class RestoredChecks(unittest.TestCase):
         self.assertIn('if: *release-ready\n        uses: actions/upload-artifact@', release)
         self.assertIn('path: *overlap-files', release)
 
-    def test_linux_import_checks_both_clients_in_order(self):
-        script = self.command(self.overlap, 'Check helper import formats against Git and the native client')
-        probe = 'python3() { printf "%s\\n" "$@"; }\n' + script
-        result = self.shell(probe, RUNNER_OS='Linux', FORI_GIT='pinned git', FORI='native client')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        args = ['-Bu', 'crates/fori/net/tls/import_format.py']
-        self.assertEqual(result.stdout.splitlines(), [*args, 'pinned git', *args, 'native client'])
-        self.assertNotEqual(self.shell('python3() { return 1; }\n' + script, RUNNER_OS='Linux').returncode, 0)
-        self.assertEqual(self.shell(probe, RUNNER_OS='macOS').stdout, '')
+    def test_linux_helpers_log_both_clients_in_order_and_propagate_each_failure(self):
+        for title, name in (('import formats', 'import_format'), ('exports', 'helper_export')):
+            script = self.command(self.overlap, f'Check helper {title} against Git and the native client')
+            probe = 'python3() { printf "%s\\n" "$@"; }\n' + script
+            log = self.root / (name.replace('_', '-') + '.txt')
+            self.assertEqual(self.shell(probe, RUNNER_OS='macOS').stdout, '')
+            self.assertFalse(log.exists())
+            result = self.shell(probe, RUNNER_OS='Linux', FORI_GIT='pinned git', FORI='native client')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = ['-Bu', f'crates/fori/net/tls/{name}.py']
+            self.assertEqual(result.stdout.splitlines(), [*args, 'pinned git', *args, 'native client'])
+            self.assertEqual(log.read_text(), result.stdout)
+            for client in ('oracle', 'candidate'):
+                fail = 'python3() { echo "$3" >&2; [[ $3 != "$FAIL" ]] || return 128; }\n'
+                self.assertEqual(self.shell(fail + script, RUNNER_OS='Linux', FAIL=client).returncode, 128)
+                self.assertEqual(log.read_text().splitlines(), ['oracle'] if client == 'oracle' else ['oracle', 'candidate'])
 
     def test_overlap_rejects_existing_files_and_dangling_links_before_trials(self):
         script = self.command(self.overlap, 'Check release clients')

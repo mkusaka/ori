@@ -10,6 +10,8 @@ After an interrupted rebase, cherry-pick or revert, save local edits and inspect
 
 [Writer faults at `5fe10be4`](https://github.com/mkusaka/ori/actions/runs/52727690646) exposed another problem on Linux ARM. In the first four shards, `rebase --continue` refused to return to the original branch after seven faults in each of the four formats at `rebase-merge/msgnum` or its lock. The fast-forward had completed the only `noop` but lacked the counter. Both reftable formats still had 44 GC differences each. The separate GC recovery check stopped before its first trial because the trace lacked Git's server information writes.
 
+[Linux ARM at `f05705b6`](https://github.com/mkusaka/ori/actions/runs/52761800335) passed 30,617 of 30,831 writer trials across six shards. All four formats passed 26 in-place trailer trials each. Each reftable format still had 67 GC, 33 filter-branch, three merge-driver, two staged commit and two linked reference failures. The separate durability check verified 236 of 284 rows. Its first shard stopped when a failed sync was followed by a close of an already unlinked index lock; the trace showed `.git/index.lock (deleted)`.
+
 [Linux ARM at `2eefd599`](https://github.com/mkusaka/ori/actions/runs/52749984632) passed all fast-forward rebase trials in the four formats (166 per files format and 249 per reftable format). Both files formats also passed the 26 trailer trials. The remaining reftable trailer shards were cancelled. Each reftable format still had 67 GC failures. The first publication checks covered all 189 sites per hash, and the separate 36 earlier stops and six private trials completed. Those checks do not establish matching storage: 61 ordinary trials differed from Git and six private trials lacked a Git counterpart.
 
 [Private-volume tests at `f05705b6`](https://github.com/mkusaka/ori/actions/runs/52761800335) recorded both clients' statuses. For `reset --keep`, `reset --merge` and the smudge checkout, both initially returned 128. After space was released, fori returned 0 in each case. Git returned 128, 128 and 1 respectively. Those three comparisons still failed. The other ten writer groups passed.
@@ -61,6 +63,8 @@ A local Git 2.98.0 self-comparison reproduced this split. Equal-length clone pat
 The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet the compatibility, safety and speed targets on both systems, with both hashes and reference backends.
 
 ## Command safety checks
+
+At [`b4aaf4d9`](https://github.com/mkusaka/ori/actions/runs/52763673285), each Linux ARM format ran 4,685 scenarios. All four still differed on the two cherry-pick continuations below. All four also printed an extra `|` before the first patch line for `diff-tree --line-prefix=| --format= -p`. The other six differences involved cached timestamps after interactive checkout or restore with intent-to-add entries. Git compared with itself also showed timestamp differences in three formats. The cancelled macOS jobs did not verify case folding.
 
 At [`2eefd599`](https://github.com/mkusaka/ori/actions/runs/52749978076), all four Linux ARM formats differed on `sequence.todo-lock` and `sequence.range-nil-reset`. Git continued to the second commit. Fori returned 128 because it could not verify completion of the first pick. With SHA-256 reftable, `ordinary.batch-move` also differed on cached size (7 versus 0). A controlled same-length edit reproduced both sizes with each client by varying the timestamp. The run did not record those timestamps.
 
