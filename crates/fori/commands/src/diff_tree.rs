@@ -754,12 +754,64 @@ pub(crate) fn status_patch<H: HashKind>(
 
 // A tree-to-tree display can represent duplicate records. Never enable
 // this on the shared staging reader used to construct an index.
-struct DisplayTrees<'a, H: HashKind>(&'a fori_odb::ObjectStore<H>);
-impl<H: HashKind> fori_diff::ReadTrees<H> for DisplayTrees<'_, H> {
-    const DISPLAY_DUPLICATES: bool = true;
+struct DisplayTrees<'a, H: HashKind, const DUPLICATES: bool> {
+    store: &'a fori_odb::ObjectStore<H>,
+    visit_equal: bool,
+}
+impl<H: HashKind, const DUPLICATES: bool> fori_diff::ReadTrees<H> for DisplayTrees<'_, H, DUPLICATES> {
+    const DISPLAY_DUPLICATES: bool = DUPLICATES;
+
+    fn visit_equal_leaves(&self) -> bool {
+        self.visit_equal
+    }
 
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
-        stage::Store(self.0).read_tree(id, out)
+        stage::Store(self.store).read_tree(id, out)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AttrWalk {
+    Index,
+    DiffTree,
+    TwoTrees,
+}
+
+impl AttrWalk {
+    fn rules<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>(
+        self,
+        cleaner: &'a mut fori_work::Cleaner<'_, H, F>,
+        path: &[u8],
+    ) -> Result<fori_repo::Resolved<'a>> {
+        // Only plain two-tree diff stops at the nearest present ancestor.
+        match self {
+            Self::TwoTrees => cleaner.checkout_attributes(path),
+            _ => cleaner.indexed_attributes(path),
+        }
+    }
+
+    fn resolve<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>(
+        self,
+        source: &'a mut crate::check_attr::PathAttributes<'_, H, F>,
+        paths: &Pathspec,
+        path: &[u8],
+    ) -> Result<Option<fori_repo::Resolved<'a>>> {
+        if !paths.needs_attributes() {
+            return Ok(None);
+        }
+        let mode = if paths.has_object_mode() {
+            let rules = (paths.has_exclusions() && !paths.only_negative())
+                .then(|| self.rules(&mut source.cleaner, path))
+                .transpose()?;
+            if paths.diff_needs_object_mode(path, !matches!(self, Self::Index), rules.as_ref())? {
+                source.mode(paths, path)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(Some(self.rules(&mut source.cleaner, path)?.with_object_mode(mode)))
     }
 }
 
@@ -1003,7 +1055,7 @@ fn compare<H: HashKind>(
         header,
         changed: false,
     };
-    output.batches.defer = partial;
+    output.batches.defer = partial || paths.has_object_mode();
     if let Some((left, right)) = blobs {
         let ((from, old), (to, new)) = if opts.reverse { (right, left) } else { (left, right) };
         output.queue.blobs(from, old, to, new);
@@ -1025,7 +1077,14 @@ fn compare<H: HashKind>(
             index,
         )?;
     } else {
-        // Even historical comparisons use checkout attributes with an index fallback.
+        let walk = if index.is_some() {
+            AttrWalk::Index
+        } else if command == Command::Tree {
+            AttrWalk::DiffTree
+        } else {
+            AttrWalk::TwoTrees
+        };
+        let trees = DisplayTrees::<_, true> { store: &store, visit_equal: paths.has_object_mode() };
         let snapshot;
         let mut source = if paths.needs_attributes() {
             let base = if let Some((base, _)) = &index {
@@ -1034,7 +1093,9 @@ fn compare<H: HashKind>(
                 snapshot = crate::ls_files::snapshot::<H>(&ctx.repo)?;
                 &snapshot
             };
-            Some(fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(drop))?)
+            Some(crate::check_attr::PathAttributes::new(&ctx.repo, &ctx.overrides, &base.index, |id, buf| {
+                store.read(id, buf).map(drop)
+            })?)
         } else {
             None
         };
@@ -1044,15 +1105,22 @@ fn compare<H: HashKind>(
             links.check_index(&base.index)?;
         }
         let emit = |c: Change<'_, H>| {
-            let attrs = source.as_mut().map(|s| s.checkout_attributes(c.path)).transpose()?;
+            let attrs = match &mut source {
+                Some(s) => walk.resolve(s, paths, c.path)?,
+                None => None,
+            };
+            if !c.unmerged && c.before == c.after {
+                return Ok(());
+            }
             output.push_with_attrs(c, attrs.as_ref())
         };
         if let Some((base, _)) = &index {
             let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
-            staged(&stage::Store(&store), before, &base.index, intent, emit)?;
+            let strict = DisplayTrees::<_, false> { store: &store, visit_equal: trees.visit_equal };
+            staged(&strict, before, &base.index, intent, emit)?;
         } else if let Some(levels) = opts.tree_levels {
             fori_diff::tree_to_tree_bounded(
-                &DisplayTrees(&store),
+                &trees,
                 before,
                 after,
                 opts.max_depth,
@@ -1060,7 +1128,7 @@ fn compare<H: HashKind>(
                 emit,
             )?;
         } else if opts.recursive {
-            opts.walk(&DisplayTrees(&store), before, after, emit)?;
+            opts.walk(&trees, before, after, emit)?;
         } else {
             top_level(&store, before, after, emit)?;
         }
@@ -1069,7 +1137,10 @@ fn compare<H: HashKind>(
             &store,
             tree,
             |path| {
-                let attrs = source.as_mut().map(|s| s.checkout_attributes(path)).transpose()?;
+                let attrs = match &mut source {
+                    Some(s) => walk.resolve(s, paths, path)?,
+                    None => None,
+                };
                 paths.matches(path, attrs.as_ref())
             },
             opts,

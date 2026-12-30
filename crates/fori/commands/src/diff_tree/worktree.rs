@@ -1,5 +1,5 @@
 use super::{
-    Command, Output,
+    AttrWalk, Command, Output,
     queue::{Queue, name},
 };
 use crate::{stage, working};
@@ -58,7 +58,7 @@ pub(super) fn compare<H: HashKind>(
         links.check_index(&base.index)?;
     }
     let watch = crate::monitor::query(repo, &base)?;
-    if watch.reuse && tree.is_none() {
+    if watch.reuse && tree.is_none() && !output.paths.has_object_mode() {
         return Ok(plans);
     }
     let auto = command == Command::Diff && repo.config.boolean("diff.autorefreshindex", true)?;
@@ -77,7 +77,7 @@ pub(super) fn compare<H: HashKind>(
     }
     let mut changes = delta.pairs.iter().peekable();
     let mut reader = output.store.reader();
-    let mut cleaner = Cleaner::with_blobs(repo, &base.index, |id, buf| {
+    let mut source = crate::check_attr::PathAttributes::new(repo, overrides, &base.index, |id, buf| {
         if reader.read(id, buf)? != ObjectKind::Blob {
             return Err(Error::corrupt("expected blob"));
         }
@@ -132,11 +132,11 @@ pub(super) fn compare<H: HashKind>(
                     break;
                 }
                 // A staged delta without a physical slot can also be a skipped leaf.
-                let attrs = output.paths.needs_attributes().then(|| cleaner.checkout_attributes(key)).transpose()?;
+                let attrs = AttrWalk::Index.resolve(&mut source, output.paths, key)?;
                 output.push_with_attrs(Change { before: old, after, path: key, unmerged: false }, attrs.as_ref())?;
             }
-            let matched = if output.paths.needs_attributes() {
-                output.paths.matches(path, Some(&cleaner.checkout_attributes(path)?))?
+            let matched = if let Some(attrs) = AttrWalk::Index.resolve(&mut source, output.paths, path)? {
+                output.paths.matches(path, Some(&attrs))?
             } else if e.mode == 0o160000 {
                 output.paths.matches_directory(path, false)?
             } else {
@@ -197,7 +197,7 @@ pub(super) fn compare<H: HashKind>(
                                 bytes.push(b'\n');
                                 0o160000
                             } else {
-                                cleaner.read(path, &f, &mut bytes)?;
+                                source.cleaner.read(path, &f, &mut bytes)?;
                                 working::mode(&f, Some(e.mode), policy)?
                             }
                         } else {
@@ -253,7 +253,7 @@ pub(super) fn compare<H: HashKind>(
                             && let Observation::Present(file) = obs
                         {
                             bytes.clear();
-                            cleaner.read(path, &file, &mut bytes)?;
+                            source.cleaner.read(path, &file, &mut bytes)?;
                             item.id = hash_object(ObjectKind::Blob, &bytes)?;
                             if item.id == side.id && item.mode == side.mode {
                                 change.before = Some(*item);
@@ -334,7 +334,7 @@ pub(super) fn compare<H: HashKind>(
                         continue;
                     }
                     bytes.clear();
-                    let read = cleaner.read(path, &f, &mut bytes)?;
+                    let read = source.cleaner.read(path, &f, &mut bytes)?;
                     let id = hash_object::<H>(ObjectKind::Blob, &bytes)?;
                     if refresh && auto && e.stage == 0 && !e.flags.intent_to_add {
                         updates.filter_ran |= read.filter_ran;
@@ -367,7 +367,7 @@ pub(super) fn compare<H: HashKind>(
     })?;
     for p in changes {
         let path = name(&delta.paths, p.path.clone())?;
-        let attrs = output.paths.needs_attributes().then(|| cleaner.checkout_attributes(path)).transpose()?;
+        let attrs = AttrWalk::Index.resolve(&mut source, output.paths, path)?;
         output.push_with_attrs(
             Change {
                 path,
@@ -379,7 +379,7 @@ pub(super) fn compare<H: HashKind>(
         )?;
     }
     let mut includes = |path: &[u8]| {
-        let attrs = output.paths.needs_attributes().then(|| cleaner.checkout_attributes(path)).transpose()?;
+        let attrs = AttrWalk::Index.resolve(&mut source, output.paths, path)?;
         output.paths.matches(path, attrs.as_ref())
     };
     output.queue.unchanged(output.store, tree, &mut includes, output.opts)?;
@@ -408,7 +408,7 @@ pub(super) fn compare<H: HashKind>(
     {
         for (i, slot, file) in candidates {
             bytes.clear();
-            let read = cleaner.read(base.index.path(slot)?, &file, &mut bytes)?;
+            let read = source.cleaner.read(base.index.path(slot)?, &file, &mut bytes)?;
             updates.filter_ran |= read.filter_ran;
             let id = hash_object(ObjectKind::Blob, &bytes)?;
             let pair = output.queue.pairs.get_mut(i).ok_or_else(|| Error::corrupt("missing worktree candidate"))?;
@@ -431,15 +431,15 @@ pub(super) fn compare<H: HashKind>(
     for (slot, file) in outside {
         let entry = base.index.entry(slot)?;
         bytes.clear();
-        if let Ok(read) = cleaner.read(entry.path, &file, &mut bytes) {
+        if let Ok(read) = source.cleaner.read(entry.path, &file, &mut bytes) {
             updates.filter_ran |= read.filter_ran;
             if hash_object::<H>(ObjectKind::Blob, &bytes)? == entry.id {
                 updates.push(entry.path, working::Action::Refresh(read.stat.stat));
             }
         }
     }
-    working::preflight_racy(&base, &mut cleaner)?;
-    drop(cleaner);
+    working::preflight_racy(&base, &mut source.cleaner)?;
+    drop(source);
     plans.parent = Some(Refresh { base, updates });
     Ok(plans)
 }

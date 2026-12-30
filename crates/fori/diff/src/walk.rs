@@ -86,6 +86,7 @@ impl Frame {
         path: &mut Vec<u8>,
         emit: &mut impl FnMut(Change<'_, H>) -> Result<()>,
         display_duplicates: bool,
+        visit_equal: bool,
         show_directories: bool,
         descend: &impl Fn(&[u8]) -> bool,
     ) -> Result<Option<Pair<H>>> {
@@ -100,7 +101,7 @@ impl Frame {
             };
             let before = if order != Ordering::Greater { left.take()? } else { None };
             let after = if order != Ordering::Less { right.take()? } else { None };
-            if before == after {
+            if before == after && (!visit_equal || before.is_some_and(|e| e.item.mode == DIRECTORY)) {
                 continue;
             }
             let entry = before.or(after).ok_or_else(bad)?;
@@ -160,7 +161,7 @@ fn walk_selected<H: HashKind, R: ReadTrees<H>, const DIRECTORIES: bool>(
     pool: &mut Vec<Buffers>,
     descend: impl Fn(&[u8]) -> bool,
 ) -> Result<()> {
-    if old == new {
+    if old == new && (old.is_none() || !path.is_empty() || !store.visit_equal_leaves()) {
         return Ok(());
     }
     let limit = || Error::invalid("exceeded maximum allowed tree depth");
@@ -177,7 +178,7 @@ fn walk_selected<H: HashKind, R: ReadTrees<H>, const DIRECTORIES: bool>(
             stack.push(Frame::load(store, pair, path.len(), pool.pop().unwrap_or_default())?);
         }
         let Some(frame) = stack.last_mut() else { break };
-        next = frame.visit(path, emit, R::DISPLAY_DUPLICATES, DIRECTORIES, &descend)?;
+        next = frame.visit(path, emit, R::DISPLAY_DUPLICATES, store.visit_equal_leaves(), DIRECTORIES, &descend)?;
         if next.is_none() {
             pool.push(stack.pop().ok_or_else(bad)?.buffers);
         }

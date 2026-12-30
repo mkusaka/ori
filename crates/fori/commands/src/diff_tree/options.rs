@@ -1066,9 +1066,6 @@ impl Options {
                 return Err(Error::refused("--max-depth requires a tree comparison with raw or name output"));
             }
         }
-        if paths.has_object_mode() {
-            return Err(Error::unsupported("diff builtin_objectmode pathspec"));
-        }
         if paths.needs_attributes()
             && (command == Command::Log
                 || !options.recursive

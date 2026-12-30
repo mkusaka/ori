@@ -19,6 +19,12 @@ pub trait ReadTrees<H: HashKind> {
     /// Only a display-only comparison may emit repeated changes for a name.
     const DISPLAY_DUPLICATES: bool = false;
 
+    /// Pathspecs that stat the checkout can fail even on an equal leaf.
+    /// Equal subdirectories remain pruned.
+    fn visit_equal_leaves(&self) -> bool {
+        false
+    }
+
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()>;
 }
 
