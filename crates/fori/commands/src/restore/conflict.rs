@@ -27,6 +27,7 @@ impl Choice {
         next: impl FnOnce() -> Option<&'a [u8]>,
     ) -> Option<bool> {
         match flag {
+            flag if checkout && crate::switch::checkout_option(flag, &mut self.force, &mut self.detach) => (),
             b"2" | b"--ours" => self.stage = 2,
             b"3" | b"--theirs" => self.stage = 3,
             b"m" | b"--merge" => self.merge = Some(true),

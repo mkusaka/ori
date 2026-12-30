@@ -227,7 +227,6 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
     };
     let mut selection = Selection::default();
     let mut input = crate::reset::PathInput::default();
-    let mut incompatible = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
@@ -241,7 +240,6 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
                     return Ok(status);
                 }
             }
-            flag if checkout && let Some(option) = crate::switch::detach_option(flag) => incompatible = Some(option),
             [b'-', c, ..] if *c != b'-' => {
                 use crate::options::{Argument, Flags};
                 let mut flags = Flags::new(std::slice::from_ref(arg));
@@ -279,6 +277,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
             b"--quiet" if checkout => (opts.quiet, opts.count) = (true, false),
             b"--no-quiet" if checkout => (opts.quiet, opts.count) = (false, count),
             flag if checkout && crate::switch::guess_option(flag).is_some() => (),
+            flag if checkout && crate::switch::occupancy_option(flag).is_some() => (),
             b"--ignore-skip-worktree-bits" => opts.ignore_skip = true,
             b"--no-progress" if checkout => (),
             b"--no-recurse-submodules" => opts.recurse = false,
@@ -297,11 +296,17 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         opts.quiet = selection.quiet;
     }
     let choice = selection.conflicts;
+    if choice.detach
+        && let Some(path) = opts.paths.first()
+    {
+        return Err(crate::switch::detach_path(path.as_bytes()));
+    }
+    let incompatible = choice.detach.then_some("--detach");
     choice.check(!checkout && opts.staged, opts.source.is_some(), false)?;
     opts.merge = choice.merging();
     opts.stage = choice.stage;
     opts.style = choice.style;
-    opts.ignore_unmerged = choice.ignore;
+    opts.ignore_unmerged = choice.ignore || choice.force;
     if opts.ignore_skip && (opts.staged || opts.merge || opts.stage != 0 || opts.recurse) {
         return Err(Error::unsupported("ignore skip bits with staged, conflicted or recursive checkout"));
     }
@@ -456,7 +461,7 @@ fn select<'a, H: HashKind>(
     checks.resize(opts.paths.len(), false);
     let mut paths = Vec::new();
     let mut failed = false;
-    let mut incomplete = Vec::new();
+    let mut conflicts = Vec::new();
     let mut cursor = index.cursor();
     let mut current = cursor.advance()?;
     let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
@@ -554,7 +559,7 @@ fn select<'a, H: HashKind>(
         if opts.source.is_none() && !opts.staged {
             if conflict && opts.ignore_unmerged {
                 if !opts.quiet {
-                    eprintln!("warning: path '{}' is unmerged", String::from_utf8_lossy(path));
+                    conflicts.push((path, None));
                 }
                 if opts.stage == 0 {
                     continue;
@@ -562,7 +567,7 @@ fn select<'a, H: HashKind>(
             }
             // Merge selects stage two as its target, but needs both sides before fetching blobs.
             if opts.merge && conflict && (cached.is_none() || !theirs) {
-                incomplete.push(path);
+                conflicts.push((path, Some("does not have all necessary versions")));
                 continue;
             }
             if conflict && cached.is_none() && (opts.overlay || opts.stage == 0) {
@@ -571,8 +576,7 @@ fn select<'a, H: HashKind>(
                     3 => "does not have their version",
                     _ => "is unmerged",
                 };
-                eprintln!("error: path '{}' {reason}", String::from_utf8_lossy(path));
-                failed = true;
+                conflicts.push((path, Some(reason)));
                 continue;
             }
             target = cached.map(value);
@@ -601,11 +605,21 @@ fn select<'a, H: HashKind>(
             failed = true;
         }
     }
-    if !failed && !incomplete.is_empty() {
-        for path in incomplete {
-            eprintln!("error: path '{}' does not have all necessary versions", String::from_utf8_lossy(path));
-        }
+    // Unmatched pathspecs abort before Git inspects the selected conflicts.
+    if failed {
         return Ok(None);
+    }
+    if !conflicts.is_empty() {
+        use std::io::Write;
+        let mut stderr = std::io::stderr().lock();
+        for (path, reason) in conflicts {
+            failed |= reason.is_some();
+            let level = if reason.is_some() { "error" } else { "warning" };
+            write!(stderr, "{level}: path '")
+                .and_then(|()| stderr.write_all(path))
+                .and_then(|()| writeln!(stderr, "' {}", reason.unwrap_or("is unmerged")))
+                .map_err(crate::output_error)?;
+        }
     }
     Ok((!failed).then_some(paths))
 }

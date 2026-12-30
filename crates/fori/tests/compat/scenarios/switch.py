@@ -2375,6 +2375,123 @@ def remote_path(r, case):
             assert r.setup('show', ':topic') == b'indexed\n'
 
 
+FORCE_PATHS = {
+    'short': ('-f a', 'a'),
+    'long': ('--force a', 'a'),
+    'late': ('a -f', 'a'),
+    'cluster': ('a -qf b', 'ab'),
+    'repeated': ('-q a --no-quiet b -f', 'ab'),
+    'explicit': ('-f -- a', 'a'),
+    'literal': ('-qf -- --force', '--force'),
+    'cancel': ('a --force --no-force', 'a'),
+    'resume': ('--force --no-force -f -- a', 'a'),
+    'detach': ('-fd -- a', ''),
+    'detach-late': ('a -d', ''),
+    'no-detach': ('-fd --no-detach -- a', 'a'),
+    'no-detach-late': ('a --detach --no-detach', 'a'),
+    'no-guess': ('a --no-guess -f', 'a'),
+    'no-guess-late': ('-f a --guess --no-guess', 'a'),
+    'missing': ('-f missing', ''),
+    'missing-explicit': ('-f -- missing', ''),
+    'missing-mixed': ('-f -- a missing', ''),
+    'missing-occupancy': ('--ignore-other-worktrees -f missing', ''),
+    'side': ('-2f -- a', ''),
+    'merge': ('-f a --merge', ''),
+    'style': ('-f a --conflict diff3', ''),
+    'tree': ('HEAD -f a', 'tree'),
+    'tree-late': ('HEAD a --force', 'tree'),
+    'tree-explicit': ('-f HEAD -- a', 'tree'),
+    'tree-detach': ('HEAD -df -- a', ''),
+    'list': ('-f --pathspec-from-file=list', 'ab'),
+    'no-overlay': ('--no-overlay -f -- a', 'a'),
+}
+
+
+def force_paths(r, case):
+    patch_seed(r)
+    r.write('list', b'a\nb\n')
+    for name in ('a', 'b', '--force', '-f', '-qf', 'diff3'):
+        os.utime(r.write(name, b'staged\n'), (1577880010,) * 2)
+    r.setup('add', '--', 'a', 'b', '--force', '-f', '-qf', 'diff3')
+    args, selected = FORCE_PATHS[case]
+    if 'guess' in case:
+        r.setup('remote', 'add', 'origin', 'nowhere')
+        r.setup('update-ref', 'refs/remotes/origin/a', 'HEAD')
+    before = branch_state(r)
+    with ExitStack() as held:
+        original = {}
+        for name in ('a', 'b', '--force', '-f', '-qf', 'diff3'):
+            path = r.write(name, b'unsaved changes\n')
+            held.enter_context(path.open('rb'))
+            original[name] = path.stat()
+        yield step('checkout', *args.split())
+        assert branch_state(r)[1:] == before[1:]
+        if not selected:
+            assert branch_state(r)[0] == before[0]
+        for name, old in original.items():
+            path = r.root/name
+            if selected == 'tree' and name == 'a':
+                assert path.read_bytes() == r.setup('show', ':a') == b'first\n'
+            elif name == selected or (selected == 'ab' and name in ('a', 'b')):
+                assert path.read_bytes() == b'staged\n'
+            else:
+                assert os.path.samestat(old, path.stat()) and path.read_bytes() == b'unsaved changes\n'
+        assert not (r.root/'.git/index.lock').exists()
+
+
+FORCE_CONFLICT = {
+    'warn': ('-f a', 'keep'),
+    'missing': ('-f -- a missing', 'keep'),
+    'missing-error': ('--no-force a missing', 'keep'),
+    'missing-merge': ('-m -- a missing', 'keep'),
+    'quiet': ('-qf -- a', 'keep'),
+    'mixed': ('a -f b', 'sibling'),
+    'explicit': ('--force -- a b', 'sibling'),
+    'list': ('-f --pathspec-from-file=list', 'sibling'),
+    'cancel': ('-f --no-force -- a b', 'keep'),
+    'resume': ('--force --no-force -f a b', 'sibling'),
+    'side': ('-f3 -- a b', 'keep'),
+    'merge': ('a -fm b', 'keep'),
+    'ours': ('-f --no-force -2 a', 'ours'),
+    'theirs': ('a -3', 'theirs'),
+    'late-style': ('a --conflict diff3 -f', 'keep'),
+    'no-overlay': ('-f --no-overlay -- a b', 'sibling'),
+    'no-detach': ('-df --no-detach -- a b', 'sibling'),
+}
+
+
+def force_conflict(r, case):
+    conflict(r)
+    r.write('list', b'a\nb\n')
+    os.utime(r.write('b', b'staged\n'), (1577880010,) * 2)
+    r.setup('add', 'b')
+    stages = r.setup('ls-files', '-s')
+    assert len(r.setup('ls-files', '-u').splitlines()) == 3
+    a, b = r.write('a', b'unsaved resolution\n'), r.write('b', b'unsaved sibling\n')
+    old_a, old_b = a.stat(), b.stat()
+    args, expected = FORCE_CONFLICT[case]
+    with a.open('rb'), b.open('rb'):
+        yield step('checkout', *args.split())
+        assert r.setup('ls-files', '-s') == stages
+        if expected in ('ours', 'theirs'):
+            assert a.read_bytes() == expected.encode()
+        else:
+            assert os.path.samestat(old_a, a.stat()) and a.read_bytes() == b'unsaved resolution\n'
+        if expected == 'sibling':
+            assert b.read_bytes() == b'staged\n'
+        else:
+            assert os.path.samestat(old_b, b.stat()) and b.read_bytes() == b'unsaved sibling\n'
+
+
+def single_letter_branch(r, command, name):
+    patch_seed(r)
+    r.setup('branch', name)
+    r.write('a', b'local changes\n')
+    yield step(command, name)
+    assert r.setup('symbolic-ref', '--short', 'HEAD').strip() == name.encode()
+    assert (r.root/'a').read_bytes() == b'local changes\n'
+
+
 def checkout_locked_tracking(r):
     seed(r)
     r.setup('remote', 'add', 'origin', 'nowhere')
@@ -7532,6 +7649,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
             for case, params in REMOTE_SELECTION.items()},
          **{f'checkout.remote-path-{case}': lambda r, case=case: remote_path(r, case)
             for case in ('explicit', 'disabled', 'cancel', 'quiet', 'resume', 'force')},
+         **{f'checkout.force-path-{case}': lambda r, case=case: force_paths(r, case) for case in FORCE_PATHS},
+         **{f'checkout.force-conflict-{case}': lambda r, case=case: force_conflict(r, case) for case in FORCE_CONFLICT},
+         **{f'{cmd}.letter-branch-{name}': lambda r, cmd=cmd, name=name: single_letter_branch(r, cmd, name)
+            for cmd in ('checkout', 'switch') for name in ('f', 'd')},
          'checkout.locked-tracking': checkout_locked_tracking, 'checkout.base': checkout_base,
          'checkout.names': checkout_names,
          'checkout.advice': checkout_advice,

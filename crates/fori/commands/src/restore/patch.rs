@@ -351,14 +351,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString], end:
             }
             flag if target == Target::Reset && crate::reset::patch_option(flag)? => (),
             b"q" | b"--quiet" | b"--no-quiet" if target == Target::Checkout => (),
-            b"f" if target == Target::Checkout => selection.conflicts.force = true,
-            b"d" if target == Target::Checkout => selection.conflicts.detach = true,
-            flag if target == Target::Checkout
-                && crate::switch::checkout_option(
-                    flag,
-                    &mut selection.conflicts.force,
-                    &mut selection.conflicts.detach,
-                ) => {}
             flag if target != Target::Reset
                 && let Some(valid) = selection.conflicts.parse(flag, target == Target::Checkout, || flags.value()) =>
             {

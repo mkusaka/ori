@@ -12,7 +12,7 @@ from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 
 
 def path_inputs(base, trace, kind):
-    table = kind in ('linked', 'delete', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both')
+    table = kind in ('linked', 'delete', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both', 'force-tree')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     names = ('one', 'two')
     if kind == 'patch-names':
@@ -31,6 +31,8 @@ def path_inputs(base, trace, kind):
            'patch-options': 'checkout -p one -U1 two',
            'patch-list': 'checkout --pathspec-fr -- -p --pathspec-from-file= -- one two',
            'selection-both': 'restore -qSWsabsent --no-source -- one two',
+           'force-path': 'checkout one -qf two --no-guess',
+           'force-tree': 'checkout HEAD one --force two',
            'patch-selection': 'restore -qSWp --no-st --so HEAD --no-source -- one two',
            'patch-side': 'checkout -qf2p --no-force -- one two',
            'patch-style': 'restore --conflict diff3 --no-merge -W3p -- one two',
@@ -64,13 +66,15 @@ def path_inputs(base, trace, kind):
         extra = 'added'
     if kind == 'patch-selection':
         extra = '--no-st'
+    if kind in ('force-path', 'force-tree'):
+        extra = '-qf' if kind == 'force-path' else '--force'
     if kind in ('patch-side', 'patch-style'):
         extra = '--no-force' if kind == 'patch-side' else 'diff3'
     if extra:
         (seed.root/extra).write_bytes(b'staged addition\n')
         seed.git(f'add -- {extra}')
         (seed.root/extra).write_bytes(b'unsaved addition\n')
-    if kind in ('patch-unlock', 'selection-both'):
+    if kind in ('patch-unlock', 'selection-both', 'force-tree'):
         for name in names:
             (seed.root/name).write_bytes(b'other staged content\n')
         seed.git('add one two')
@@ -80,7 +84,7 @@ def path_inputs(base, trace, kind):
         a, b = [r.root/n for n in names]
         r.env.update(OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
         a.write_bytes(b'unsaved first\n')
-        if kind in ('linked', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both'):
+        if kind in ('linked', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both', 'force-tree'):
             b.unlink()
             os.link(a, b)
         else:
@@ -101,7 +105,7 @@ def path_inputs(base, trace, kind):
     if kind != 'delete':
         targets.extend(next(s for s in sites if s[0] == op and s[2] == name)
                        for op, name in [('write', names[0]), ('close', names[1])])
-    if kind == 'selection-both':
+    if kind in ('selection-both', 'force-tree'):
         check([control.git('show :' + name) for name in names] == [b'one', b'two'], cmd)
     if kind in ('patch', 'patch-options', 'patch-manual', 'patch-binary', 'patch-names', 'patch-list', 'patch-selection',
                 'patch-side', 'patch-style'):
@@ -2919,7 +2923,8 @@ if __name__ == '__main__':
         overlay_preflight(root/'overlay-preflight', trace)
         for kind in ('work', 'linked', 'index', 'delete', 'patch', 'restore-list', 'checkout-list',
                      'restore-optional', 'checkout-optional',
-                     'selection-both', 'patch-selection', 'patch-side', 'patch-style', 'overlay-work', 'overlay-both', 'patch-unlock',
+                     'selection-both', 'force-path', 'force-tree', 'patch-selection', 'patch-side', 'patch-style',
+                     'overlay-work', 'overlay-both', 'patch-unlock',
                      'patch-options', 'patch-list', 'patch-manual', 'patch-binary',
                      'patch-names'):
             path_inputs(root/f'paths-{kind}', trace, kind)

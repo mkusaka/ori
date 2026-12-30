@@ -136,48 +136,14 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         if let Some((_, paths)) = rest.split_first()
             && !paths.is_empty()
         {
-            if before.iter().any(|arg| detach_option(arg.as_bytes()).is_some())
-                && let Some(path) = paths.first()
-            {
-                return Err(detach_path(path.as_bytes()));
-            }
             return crate::restore::checkout_paths(ctx, before, paths);
         }
     }
     if !args.iter().any(|arg| arg == "--") {
-        let mut style_value = false;
-        let n = args
-            .iter()
-            .take_while(|arg| {
-                if std::mem::take(&mut style_value) {
-                    return true;
-                }
-                style_value = *arg == "--conflict";
-                style_value
-                    || guess_option(arg.as_bytes()).is_some()
-                    || crate::restore::overlay_option(arg.as_bytes()).is_some()
-                    || matches!(
-                        arg.as_bytes(),
-                        b"--quiet"
-                            | b"--no-quiet"
-                            | b"--no-progress"
-                            | b"--ours"
-                            | b"--theirs"
-                            | b"--recurse-submodules"
-                            | b"--no-recurse-submodules"
-                            | b"--merge"
-                            | b"--no-merge"
-                            | b"--no-conflict"
-                    )
-                    || matches!(arg.as_bytes(), [b'-', flags @ ..] if !flags.is_empty() && flags.iter().all(|c| matches!(c, b'q' | b'm' | b'2' | b'3')))
-                    || arg.as_bytes().starts_with(b"--conflict=")
-            })
-            .count();
+        let mut ordered = Vec::new();
+        let Some((args, n)) = path_arguments(args, &mut ordered) else { return parse(ctx, args, true) };
         let (before, paths) = args.split_at(n);
-        if let Some(first) = paths.first()
-            && !first.as_bytes().starts_with(b"-")
-            && !paths.iter().any(|arg| arg.as_bytes().starts_with(b"-"))
-        {
+        if let Some(first) = paths.first() {
             return match ctx.repo.layout.format {
                 Format::Sha1 => implicit::<Sha1>(ctx, args, before, paths, first.as_bytes()),
                 Format::Sha256 => implicit::<Sha256>(ctx, args, before, paths, first.as_bytes()),
@@ -185,6 +151,58 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         }
     }
     parse(ctx, args, true)
+}
+
+// Keep branch-only options and their values with the branch parser. Only
+// reorder when an option actually follows a possible path operand.
+fn path_arguments<'a>(args: &'a [OsString], ordered: &'a mut Vec<OsString>) -> Option<(&'a [OsString], usize)> {
+    let mut words = args.iter().enumerate();
+    let mut count = 0;
+    let mut paths = Vec::new();
+    while let Some((i, arg)) = words.next() {
+        let raw = arg.as_bytes();
+        if !raw.starts_with(b"-") {
+            if !ordered.is_empty() {
+                paths.push(arg.clone());
+            }
+            continue;
+        }
+        match raw {
+            b"--quiet"
+            | b"--no-quiet"
+            | b"--no-progress"
+            | b"--ours"
+            | b"--theirs"
+            | b"--recurse-submodules"
+            | b"--no-recurse-submodules"
+            | b"--merge"
+            | b"--no-merge"
+            | b"--no-conflict"
+            | b"--force"
+            | b"--no-force"
+            | b"--detach"
+            | b"--no-detach" => (),
+            flag if occupancy_option(flag).is_some() => (),
+            [b'-', flags @ ..] if !flags.is_empty() && flags.iter().all(|c| b"qm23fd".contains(c)) => (),
+            flag if guess_option(flag).is_some() || crate::restore::overlay_option(flag).is_some() => (),
+            flag if flag == b"--conflict" || flag.starts_with(b"--conflict=") => (),
+            _ => return None,
+        }
+        let end = if raw == b"--conflict" { words.next()?.0 + 1 } else { i + 1 };
+        if i != count {
+            if ordered.is_empty() {
+                ordered.extend_from_slice(&args[..count]);
+                paths.extend_from_slice(&args[count..i]);
+            }
+            ordered.extend_from_slice(&args[i..end]);
+        }
+        count += end - i;
+    }
+    if ordered.is_empty() {
+        return Some((args, count));
+    }
+    ordered.extend(paths);
+    Some((ordered, count))
 }
 
 fn implicit<H: HashKind>(
@@ -238,6 +256,14 @@ fn filename(ctx: &Context<'_>, name: &[u8]) -> Result<bool> {
     }
 }
 
+pub(super) fn occupancy_option(arg: &[u8]) -> Option<bool> {
+    match arg {
+        b"--ignore-other-worktrees" => Some(true),
+        b"--no-ignore-other-worktrees" => Some(false),
+        _ => None,
+    }
+}
+
 pub(super) fn guess_option(arg: &[u8]) -> Option<bool> {
     match arg {
         b"--guess" => Some(true),
@@ -246,15 +272,11 @@ pub(super) fn guess_option(arg: &[u8]) -> Option<bool> {
     }
 }
 
-pub(super) fn detach_option(arg: &[u8]) -> Option<&'static str> {
-    matches!(arg, b"--detach" | b"-d").then_some("--detach")
-}
-
 pub(super) fn checkout_option(flag: &[u8], force: &mut bool, detach: &mut bool) -> bool {
     match flag {
-        b"--force" => *force = true,
+        b"f" | b"--force" => *force = true,
         b"--no-force" => *force = false,
-        b"--detach" => *detach = true,
+        b"d" | b"--detach" => *detach = true,
         b"--no-detach" => *detach = false,
         _ => return false,
     }
@@ -299,8 +321,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             b"--no-quiet" => opts.quiet = false,
             // No progress meter. Branch messages are controlled separately.
             b"--no-progress" if checkout => (),
-            b"--ignore-other-worktrees" => opts.ignore_other_worktrees = true,
-            b"--no-ignore-other-worktrees" => opts.ignore_other_worktrees = false,
+            flag if let Some(ignore) = occupancy_option(flag) => opts.ignore_other_worktrees = ignore,
             flag if let Some(guess) = guess_option(flag) => opts.guess = Some(guess),
             b"--no-recurse-submodules" => recurse = false,
             b"--recurse-submodules" => recurse = true,
@@ -308,7 +329,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             b"--no-track" => opts.track = tracking::Mode::None,
             b"--track=inherit" => opts.track = tracking::Mode::Inherit,
             value if value.starts_with(b"--track=") => return change::invalid_track(),
-            flag if checkout_option(flag, &mut opts.force, &mut opts.detach) => (),
+            flag if flag.starts_with(b"--") && checkout_option(flag, &mut opts.force, &mut opts.detach) => (),
             value
                 if let Some(flag) = value.split(|&b| b == b'=').next()
                     && (flag == b"--orphan" || !checkout && matches!(flag, b"--create" | b"--force-create")) =>
@@ -345,8 +366,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
                 while let Some(Argument::Flag(flag)) = flags.next() {
                     match flag {
                         b"q" => opts.quiet = true,
-                        b"f" => opts.force = true,
-                        b"d" => opts.detach = true,
+                        flag if checkout_option(flag, &mut opts.force, &mut opts.detach) => (),
                         b"m" => merge = Some(true),
                         b"l" if checkout => opts.create_log = true,
                         b"t" => {
@@ -606,7 +626,7 @@ fn guess<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &Options
     }
     let remote = remote_candidate(ctx, store, short, Some(if opts.checkout { "checkout" } else { "switch" }))?;
     if remote.is_some() {
-        // Force and late options can bypass the implicit-path parser, but not this ambiguity check.
+        // A trailing separator selects a branch even when a local path has the same name.
         if opts.checkout && !opts.branch_only && filename(ctx, short)? {
             return Err(Error::invalid(format!(
                 "'{}' could be both a local file and a tracking branch.\nPlease use -- (and optionally --no-guess) to disambiguate",
