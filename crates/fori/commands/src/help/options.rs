@@ -54,6 +54,9 @@ pub(super) fn write(out: &mut dyn Write, name: &[u8]) -> io::Result<()> {
             return writeln!(out, "\n{common}");
         }
         b"diff-pairs" => return no_index(out, false),
+        b"for-each-repo" => {
+            return out.write_all(b"\n    --[no-]config <config>\n                          config key storing a list of repository paths\n    --[no-]keep-going     keep going even if command fails in a repository\n\n");
+        }
         b"var" => {
             return out.write_all(b"\n    -l                    list all variables\n    -z                    terminate entries with NUL\n\n");
         }
