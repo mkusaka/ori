@@ -13,6 +13,7 @@
 -P --prune-tags --no-prune-tags|include tags in pruning
 -u --update-head-ok --no-update-head-ok|allow updates to the current branch
 --depth=<n> --deepen=<n> --unshallow|adjust shallow history depth
+--no-depth --no-deepen|clear absolute or relative depth
 --shallow-since=<date> --shallow-exclude=<ref>|combine a date with repeated history exclusions
 --no-shallow-since --no-shallow-exclude|clear the date or the list of exclusions
 --update-shallow --no-update-shallow|allow changes to shallow boundaries
@@ -23,8 +24,8 @@
 --no-negotiation-tip --no-negotiation-restrict|clear the negotiation restriction list
 --negotiation-include=<ref> --no-negotiation-include|add tips to advertise
 --recurse-submodules[=<mode>] --no-recurse-submodules|fetch child repositories
---recurse-submodules-default=<mode>|set the fallback recursion policy
---submodule-prefix=<path>|prefix submodule progress paths
+--recurse-submodules-default=<mode> --no-recurse-submodules-default|set the fallback recursion policy
+--submodule-prefix=<path> --no-submodule-prefix|prefix submodule progress paths
 -j --jobs=<n> --no-jobs|limit concurrent fetches
 -o --server-option=<value> --no-server-option|pass a protocol option
 --upload-pack=<program> --no-upload-pack|select the upload service
