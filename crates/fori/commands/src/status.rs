@@ -46,19 +46,22 @@ struct Options {
 
 fn untracked(value: &[u8]) -> Result<Untracked> {
     match value {
-        b"no" => Ok(Untracked::No),
         b"normal" => Ok(Untracked::Normal),
         b"all" => Ok(Untracked::All),
-        _ if [b"false".as_slice(), b"off", b"no", b""].iter().any(|v| value.eq_ignore_ascii_case(v)) => {
-            Ok(Untracked::No)
-        }
-        _ if [b"true".as_slice(), b"on", b"yes"].iter().any(|v| value.eq_ignore_ascii_case(v)) => Ok(Untracked::Normal),
-        _ => match std::str::from_utf8(value).ok().and_then(|s| s.parse::<i64>().ok()) {
-            Some(0) => Ok(Untracked::No),
-            Some(_) => Ok(Untracked::Normal),
-            None => Err(Error::invalid("invalid untracked files mode")),
+        _ => match fori_repo::config_boolean(Some(value)) {
+            Ok(false) => Ok(Untracked::No),
+            Ok(true) => Ok(Untracked::Normal),
+            Err(_) => Err(Error::invalid(format!("Invalid untracked files mode '{}'", String::from_utf8_lossy(value)))),
         },
     }
+}
+
+enum Layout {
+    Default,
+    Long,
+    Short,
+    V1,
+    V2,
 }
 
 enum Report {
@@ -124,6 +127,19 @@ fn report(
     let hints = capture.as_ref().is_none_or(|(_, hints)| *hints);
     let draft = capture.map(|(output, _)| output);
     let preview = matches!(mode, Report::Preview);
+    // Git validates each occurrence before applying command-line overrides.
+    let boolean = |key: &str, default| {
+        ctx.repo.config.all(key).try_fold(default, |_, value| {
+            fori_repo::config_boolean(value).map_err(|_| {
+                let raw = String::from_utf8_lossy(value.unwrap_or_default());
+                Error::invalid(format!("bad boolean config value '{raw}' for '{key}'"))
+            })
+        })
+    };
+    let configured_short = boolean("status.short", false)? && !preview;
+    let configured_branch = boolean("status.branch", false)?;
+    let configured_ahead = boolean("status.aheadbehind", true)?;
+    let relative = boolean("status.relativepaths", true)?;
     let mut opts = Options {
         preview,
         draft: draft.is_some() && !hints,
@@ -144,9 +160,13 @@ fn report(
         nul: false,
         branch: false,
         ahead_behind: true,
-        stash: false,
+        stash: boolean("status.showstash", false)?,
         prefix: Vec::new(),
-        untracked: untracked(ctx.repo.config.get("status.showuntrackedfiles").unwrap_or(b"normal"))?,
+        untracked: ctx
+            .repo
+            .config
+            .all("status.showuntrackedfiles")
+            .try_fold(Untracked::Normal, |_, value| untracked(value.unwrap_or(b"normal")))?,
         quote: ctx.repo.config.boolean("core.quotepath", true)?,
         renames: renames::Renames::configured(&ctx.repo.config)?,
     };
@@ -155,11 +175,13 @@ fn report(
             opts.columns.parse(value, false)?;
         }
     }
-    let mut porcelain = false;
+    let mut layout = None;
     let mut rename_score = None;
+    let mut untracked_mode = None;
+    let mut ignored = None;
+    let mut ignore = None;
     let mut branch = None;
     let mut ahead_behind = None;
-    let mut short = !preview && ctx.repo.config.boolean("status.short", false)?;
     let mut paths = Vec::new();
     let mut literal = false;
     for arg in args {
@@ -173,35 +195,19 @@ fn report(
                 paths.push(spec);
             }
             word if literal || !word.starts_with(b"-") || word == b"-" => paths.push(arg.clone()),
-            b"--" => literal = true,
-            b"--porcelain" | b"--porcelain=v1" | b"--porcelain=1" => {
-                porcelain = true;
-                opts.v2 = false;
-            }
-            b"--porcelain=v2" | b"--porcelain=2" => {
-                porcelain = true;
-                opts.v2 = true;
-            }
-            b"-z" => opts.nul = true,
-            b"-s" | b"--short" => short = true,
-            b"--no-short" => short = false,
-            b"-v" | b"--verbose" => opts.verbose = opts.verbose.saturating_add(1),
-            b"-vv" => opts.verbose = 2,
+            b"--" | b"--end-of-options" => literal = true,
+            b"--porcelain" | b"--porcelain=v1" | b"--porcelain=1" => layout = Some(Layout::V1),
+            b"--porcelain=v2" | b"--porcelain=2" => layout = Some(Layout::V2),
+            b"--short" => layout = Some(Layout::Short),
+            b"--long" => layout = Some(Layout::Long),
+            b"--no-short" | b"--no-long" | b"--no-porcelain" => layout = Some(Layout::Default),
+            b"--null" => opts.nul = true,
+            b"--no-null" => opts.nul = false,
+            b"--verbose" => opts.verbose = opts.verbose.saturating_add(1),
             b"--no-verbose" => opts.verbose = 0,
-            b"--long" => {
-                short = false;
-                opts.long = true;
-            }
-            b"-sb" | b"-bs" => {
-                short = true;
-                branch = Some(true);
-            }
-            b"-sz" | b"-zs" => {
-                short = true;
-                opts.nul = true;
-            }
-            b"--ignored" | b"--ignored=traditional" => opts.ignored = true,
-            b"--no-ignored" | b"--ignored=no" => opts.ignored = false,
+            b"--ignored" => ignored = Some(b"traditional".as_slice()),
+            b"--no-ignored" => ignored = None,
+            value if let Some(mode) = value.strip_prefix(b"--ignored=") => ignored = Some(mode),
             b"--column" => opts.columns.parse(b"always", true)?,
             b"--no-column" => opts.columns.parse(b"never", true)?,
             flag if flag.starts_with(b"--column=") => {
@@ -213,27 +219,35 @@ fn report(
             b"--no-ahead-behind" => ahead_behind = Some(false),
             b"--no-renames" => opts.renames.mode = crate::diff_tree::options::Detection::Off,
             b"--renames" => opts.renames.mode = crate::diff_tree::options::Detection::Renames,
-            b"--find-renames" | b"-M" => rename_score = Some(0),
-            flag if flag.starts_with(b"--find-renames=") || flag.starts_with(b"-M") => {
-                let score = flag.strip_prefix(b"--find-renames=").unwrap_or(&flag[2..]);
-                rename_score = Some(crate::diff_tree::options::score(score.strip_prefix(b"=").unwrap_or(score))?);
-            }
-            b"--branch" | b"-b" => branch = Some(true),
+            b"--find-renames" => rename_score = Some(b"".as_slice()),
+            flag if let Some(score) = flag.strip_prefix(b"--find-renames=") => rename_score = Some(score),
+            b"--branch" => branch = Some(true),
             b"--no-branch" => branch = Some(false),
-            [b'-', b's', b'u', mode @ ..] => {
-                short = true;
-                opts.untracked = if mode.is_empty() { Untracked::All } else { untracked(mode)? };
-            }
-            b"--untracked-files" | b"-u" => opts.untracked = Untracked::All,
-            bytes if bytes.starts_with(b"--untracked-files=") => {
-                opts.untracked = untracked(bytes.strip_prefix(b"--untracked-files=").unwrap_or_default())?
-            }
-            bytes if bytes.starts_with(b"-u") => {
-                opts.untracked = untracked(bytes.strip_prefix(b"-u").unwrap_or_default())?
-            }
-            b"--ignore-submodules" => opts.ignore = Some(Ignore::All),
-            value if value.starts_with(b"--ignore-submodules=") => {
-                opts.ignore = Some(Ignore::parse(value.strip_prefix(b"--ignore-submodules=").unwrap_or_default())?)
+            b"--untracked-files" => untracked_mode = Some(b"all".as_slice()),
+            b"--no-untracked-files" => untracked_mode = None,
+            value if let Some(mode) = value.strip_prefix(b"--untracked-files=") => untracked_mode = Some(mode),
+            b"--ignore-submodules" => ignore = Some(b"all".as_slice()),
+            b"--no-ignore-submodules" => ignore = None,
+            value if let Some(mode) = value.strip_prefix(b"--ignore-submodules=") => ignore = Some(mode),
+            [b'-', flags @ ..] if !flags.starts_with(b"-") => {
+                for (i, flag) in flags.iter().enumerate() {
+                    let rest = &flags[i + 1..];
+                    match flag {
+                        b's' => layout = Some(Layout::Short),
+                        b'b' => branch = Some(true),
+                        b'z' => opts.nul = true,
+                        b'v' => opts.verbose = opts.verbose.saturating_add(1),
+                        b'u' => {
+                            untracked_mode = Some(if rest.is_empty() { b"all" } else { rest });
+                            break;
+                        }
+                        b'M' => {
+                            rename_score = Some(rest);
+                            break;
+                        }
+                        _ => return Err(Error::unsupported("status option")),
+                    }
+                }
             }
             value if let Some(version) = value.strip_prefix(b"--porcelain=") => {
                 return Err(Error::invalid(format!(
@@ -244,12 +258,42 @@ fn report(
             _ => return Err(Error::unsupported("status option")),
         }
     }
+    // An explicit negation cancels status.short, but unlike --long it still permits -z.
+    let layout = match layout {
+        Some(Layout::Long) if opts.nul => {
+            return Err(Error::invalid("options '--long' and '-z' cannot be used together"));
+        }
+        None | Some(Layout::Default) if opts.nul => Layout::V1,
+        None if configured_short => Layout::Short,
+        other => other.unwrap_or(Layout::Default),
+    };
+    let porcelain = matches!(layout, Layout::V1 | Layout::V2);
+    opts.v2 = matches!(layout, Layout::V2);
+    opts.long = matches!(layout, Layout::Long | Layout::Default);
+    opts.short_submodules = matches!(layout, Layout::Short);
+    if let Some(value) = untracked_mode {
+        opts.untracked = untracked(value)?;
+    }
+    opts.ignored = match ignored {
+        None | Some(b"no") => false,
+        Some(b"traditional") => true,
+        Some(b"matching") if opts.untracked == Untracked::No => {
+            return Err(Error::invalid("Unsupported combination of ignored and untracked-files arguments"));
+        }
+        Some(b"matching") => return Err(Error::unsupported("matching ignored files")),
+        Some(mode) => return Err(Error::invalid(format!("Invalid ignored mode '{}'", String::from_utf8_lossy(mode)))),
+    };
+    if let Some(value) = ignore {
+        opts.ignore = Some(Ignore::parse(value).map_err(|_| {
+            Error::invalid(format!("bad --ignore-submodules argument: {}", String::from_utf8_lossy(value)))
+        })?);
+    }
     // Git applies -M after --[no-]renames without downgrading copy detection.
     if let Some(score) = rename_score {
         if opts.renames.mode == crate::diff_tree::options::Detection::Off {
             opts.renames.mode = crate::diff_tree::options::Detection::Renames;
         }
-        opts.renames.minimum = score;
+        opts.renames.minimum = renames::score(score.strip_prefix(b"=").unwrap_or(score));
     }
     if !paths.is_empty() {
         let paths = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &paths)?;
@@ -258,27 +302,16 @@ fn report(
         }
         opts.paths = Some(paths);
     }
-    if opts.long && (opts.nul || short || porcelain) {
-        return Err(Error::invalid("incompatible status formats"));
-    }
-    opts.branch = match branch {
-        Some(value) => value,
-        None => !porcelain && !opts.nul && ctx.repo.config.boolean("status.branch", false)?,
-    };
-    opts.ahead_behind = match ahead_behind {
-        Some(value) => value,
-        None => porcelain || opts.nul || ctx.repo.config.boolean("status.aheadbehind", true)?,
-    };
-    opts.long = !short && !porcelain && !opts.nul;
-    opts.short_submodules = short && !porcelain;
+    opts.branch = branch.unwrap_or(!porcelain && !opts.nul && configured_branch);
+    opts.ahead_behind = ahead_behind.unwrap_or(porcelain || opts.nul || configured_ahead);
     if opts.long {
         opts.hints = hints && advice(&ctx.repo.config, "advice.statushints")?;
         opts.progress = progress::Progress::detect(ctx)?;
     }
-    if draft.is_none() && !porcelain && !opts.nul {
+    if draft.is_none() && !porcelain {
         opts.colours = ctx.colour("status")?;
     }
-    if !opts.nul && (opts.v2 || !porcelain) && ctx.repo.config.boolean("status.relativepaths", true)? {
+    if !opts.nul && (opts.v2 || !porcelain) && relative {
         opts.prefix.clone_from(&ctx.repo.layout.prefix);
     }
     match ctx.repo.layout.format {
@@ -728,7 +761,8 @@ fn collect<H: HashKind>(
     }
     let stash = if opts.stash && (opts.v2 || opts.long) {
         let refs = revision::refs::<H>(&ctx.repo.layout)?;
-        refs.reflog(fori_refs::RefName::new(b"refs/stash")?)?.entries().count()
+        let name = fori_refs::RefName::new(b"refs/stash")?;
+        if refs.reflog_exists(name)? { refs.reflog(name)?.entries().count() } else { 0 }
     } else {
         0
     };

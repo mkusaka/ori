@@ -65,6 +65,98 @@ def status_advice(r):
     yield step('status')
 
 
+def status_layout(r):
+    seed(r)
+    r.write('a', b'changed\n')
+    r.write('dir/other file', b'new\n')
+    r.setup('config', 'status.short', 'true')
+    r.setup('config', 'status.branch', 'true')
+    for args in [('--porcelain=v2', '--short'), ('--long', '--porcelain'),
+                 ('--porcelain', '--long'), ('--long', '--short'),
+                 ('--porcelain=v2', '--no-porcelain'), ('--short', '--no-long'),
+                 ('--porcelain', '--no-short'), ('--null',), ('-z', '--no-null'),
+                 ('--long', '-z'), ('--long', '--no-long', '-z'),
+                 ('--long', '--null', '--no-null'), ('-z', '--short', '--porcelain=v2')]:
+        yield step('status', *args)
+    for args in [('-sbz',), ('--short', '--null'), ('--null',), ('-z', '--porcelain=v2'),
+                 ('--porcelain', '-s'), ('--short', '--porcelain')]:
+        yield step('-C', 'dir', '-c', 'color.status=always', 'status', *args)
+
+
+def status_stash_config(r):
+    seed(r)
+    yield step('status', '--show-stash')
+    yield step('status', '--porcelain=v2', '--show-stash')
+    r.setup('config', 'status.showStash', 'true')
+    yield step('status', '--porcelain=v2', '-bz')
+    for i in range(2):
+        r.write('a', str(i).encode())
+        r.setup('stash', 'push', '-q')
+        yield step('status')
+        yield step('status', '--porcelain=v2')
+        yield step('status', '--porcelain=v2', '-bz')
+    yield step('status', '--porcelain=v2', '--no-show-stash')
+    yield step('status', '--porcelain')
+    yield step('status', '-sb')
+    yield step('-c', 'status.showStash=false', 'status', '--show-stash')
+    yield step('-c', 'status.short=true', 'commit', '--dry-run')
+    r.setup('stash', 'clear')
+    yield step('status', '--porcelain=v2')
+
+
+def status_config_preflight(r):
+    seed(r)
+    index = r.root / '.git/index'
+    original = index.read_bytes()
+    hook = r.write('monitor', b'#!/bin/sh\necho ran >.git/observed\nexit 1\n')
+    hook.chmod(0o755)
+    for key, flag in [('branch', '--no-branch'), ('short', '--porcelain'),
+                      ('aheadBehind', '--no-ahead-behind'), ('relativePaths', '-z'),
+                      ('showStash', '--no-show-stash')]:
+        setting = 'status.' + key
+        yield step('-c', 'core.fsmonitor=./monitor', '-c', setting + '=bad',
+                   '-c', setting + '=true', 'status', flag)
+        assert not (r.root / '.git/observed').exists() and index.read_bytes() == original
+    yield step('--no-optional-locks', '-c', 'core.fsmonitor=./monitor', '-c', 'status.branch=true',
+               'status', '--no-branch')
+    assert (r.root / '.git/observed').read_bytes() == b'ran\n' and index.read_bytes() == original
+
+
+def status_clusters(r):
+    seed(r)
+    r.write('a', b'changed\n')
+    for path in ('-', '-sb', '--null', 'dir/child'):
+        r.write(path, b'new\n')
+    for flag in ('-zbsuall', '-ssbbu', '-svvbuall', '-vszuno', '-bsM', '-szbM=50%'):
+        yield step('status', flag)
+    yield step('status', '-sb', '-', '--null')
+    yield step('status', '-s', '--end-of-options', '-sb', '--null')
+    yield step('status', '-s', '--', '-', '-sb')
+    yield step('status', '-su', 'dir')
+    yield step('status', '-sM', 'dir')
+    yield step('status', '-sub')
+
+
+def status_modes(r):
+    seed(r)
+    r.write('dir/child', b'new\n')
+    r.write('.git/info/exclude', b'ignored\n')
+    r.write('ignored', b'excluded\n')
+    for value in ('0x1', '010', '08', '1k', '0M', '-2', '2147483648', '=all'):
+        yield step('status', '-su' + value)
+    yield step('-c', 'status.showUntrackedFiles=0x1', 'status', '-s')
+    yield step('-c', 'status.showUntrackedFiles=no', 'status', '-suall', '--no-untracked-files')
+    yield step('-c', 'status.showUntrackedFiles=all', 'status', '-suno', '--no-untracked-files')
+    yield step('status', '-suinvalid', '--untracked-files=all')
+    yield step('status', '-suall', '--untracked-files=')
+    yield step('status', '-s', '--ignored=invalid', '--ignored')
+    yield step('status', '-s', '--ignored=matching', '--no-ignored')
+    yield step('status', '-s', '--ignored=bad')
+    yield step('status', '-suno', '--ignored=matching')
+    yield step('status', '-s', '--ignore-submodules=bad')
+    yield step('status', '-s', '--ignore-submodules=bad', '--no-ignore-submodules')
+
+
 def status_rename_score(r):
     r.write('original', b'1\n')
     r.setup('add', '.')
@@ -76,6 +168,10 @@ def status_rename_score(r):
         yield step('status', '-M=' + score)
         yield step('status', '--short', '--find-renames=' + score)
     yield step('status', '--short', '-M01%', '--no-renames')
+    for score in ('.5', '.51', '50.01%', '0.500009', '100%tail', '1.0', '000001'):
+        yield step('status', '-sbM' + score)
+        yield step('status', '--porcelain=v2', '--find-renames=' + score)
+    yield step('status', '-sMbad', '-M=100%')
     r.write('copy', b'1\n2\n')
     r.setup('add', 'copy')
     for flag in ('-M=01%', '--find-renames=01%', '-M'):
@@ -118,6 +214,9 @@ def status_conflict_child(r):
     for args in ((), ('-uno',), ('-uno', '--ignore-submodules=none'), ('--ignore-submodules=dirty',)):
         yield step('status', '--porcelain=v2', *args)
     yield step('status', '--short')
+    yield step('status', '--porcelain=v2', '-sz', '--ignore-submodules=all', '--no-ignore-submodules')
+    yield step('-c', 'diff.ignoreSubmodules=all', 'status', '--porcelain=v2',
+               '--ignore-submodules=none', '--no-ignore-submodules')
     r.setup('-C', 'child', 'symbolic-ref', 'HEAD', 'refs/heads/unborn')
     yield step('status', '--porcelain=v2')
     yield step('status', '--porcelain=v2', '--ignore-submodules=dirty')
@@ -1105,6 +1204,11 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.tracking-config': tracking_config,
          'ordinary.merged-tracking': merged_tracking,
          'ordinary.status-advice': status_advice,
+         'ordinary.status-layout': status_layout,
+         'ordinary.status-stash-config': status_stash_config,
+         'ordinary.status-config-preflight': status_config_preflight,
+         'ordinary.status-clusters': status_clusters,
+         'ordinary.status-modes': status_modes,
          'ordinary.status-rename-score': status_rename_score,
          'ordinary.status-conflict-child': status_conflict_child,
          'ordinary.status-monitor-query': status_monitor_query,

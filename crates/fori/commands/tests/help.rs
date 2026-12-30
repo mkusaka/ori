@@ -88,7 +88,7 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
                 let line = line.trim_start();
                 if line.starts_with("[b'-',")
                     || line.starts_with("| [b'-',")
-                    || (matches!(path, "branch" | "branch/change" | "commit/message")
+                    || (matches!(path, "branch" | "branch/change" | "commit/message" | "status")
                         && line.starts_with("b'")
                         && line.contains("=>"))
                     || (path == "tag" && (line.contains("flag @") || line.contains("[b'")))
