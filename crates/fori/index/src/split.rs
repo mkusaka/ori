@@ -3,6 +3,7 @@ mod additions;
 mod base;
 mod delta;
 mod emit;
+mod expand;
 mod forward;
 mod link;
 mod merge;
@@ -15,30 +16,17 @@ mod write;
 pub use write::SplitWrite;
 
 use super::{
-    Entry, Index,
+    Entry, Flags, Index, StatData,
     bitmap::{bitmap, slot},
     decode::bad,
-    encode,
+    encode, row,
 };
+use expand::Plain;
 use fori_core::{Error, HashKind, Id, Result};
 
-struct Plain {
-    bytes: Vec<u8>,
-    previous: Vec<u8>,
-    version: u32,
-    count: u32,
-}
-impl Plain {
-    fn push<H: HashKind>(&mut self, e: Entry<'_, H>) -> Result<()> {
-        (self.version, self.count) =
-            merge::header(self.version, self.count, e.path.is_empty(), e.flags.intent_to_add, e.flags.skip_worktree)
-                .ok_or_else(bad)?;
-        encode::entry(&mut self.bytes, e, self.version == 4, &self.previous)?;
-        if self.version == 4 {
-            self.previous.clear();
-            self.previous.extend_from_slice(e.path);
-        }
-        Ok(())
+impl<'a> Plain<'a> {
+    fn push<H: HashKind>(&mut self, e: Entry<'a, H>) -> Result<()> {
+        expand::append(self, (e.stat, e.mode), e.id.as_bytes(), e.flags, e.stage, e.path).ok_or_else(bad)
     }
 }
 impl<H: HashKind> Index<H> {
@@ -68,8 +56,7 @@ impl<H: HashKind> Index<H> {
         }
         let read = |i| self.row(i);
         let mut next = additions::load(n, len, read)?;
-        let mut out =
-            Plain { bytes: b"DIRC\0\0\0\0\0\0\0\0".to_vec(), previous: Vec::new(), version: self.version, count: 0 };
+        let mut out = Plain { bytes: b"DIRC\0\0\0\0\0\0\0\0".to_vec(), previous: b"", version: self.version, count: 0 };
         let ((), consumed) = base::scan(
             base.len(),
             &deleted,

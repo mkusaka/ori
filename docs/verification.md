@@ -2334,6 +2334,30 @@ population for padded bitmaps). It checks logical origins, not native path
 comparison, callback wiring, object bytes, error precedence across passes,
 `Plain::push` serialization or admission of the resulting index.
 
+### F93 — serialize the expanded split-index rows (F70 root)
+
+`Plain::push` passes each merged entry to `index/src/split/expand.rs::append`.
+The previous name borrows from the immutable base or delta index instead of
+copying every v4 name into a scratch buffer. This is the **merged** sequence:
+base rows, inherited replacement paths and named additions all advance it.
+It differs from the delta writer in F69, where replacements are anonymous.
+
+`compat/verify/fori_row.rs` imports the production expansion helper,
+`split/merge.rs::header` and F70's `row::write`. For valid stages, an empty
+name or exhausted row count leaves the builder unchanged. Each accepted
+entry increments the count once and appends the exact header and name
+fields without disturbing earlier bytes. Version 2 promotes to 3 on the
+first intent-to-add or skip-worktree row. Only version 4 compresses, using
+the immediately preceding merged name and no block restart.
+
+`expanded_rows.rs` checks arbitrary supplied streams starting at count zero
+with an empty predecessor and versions 2–4. Ghost endpoints partition the
+appended bytes into the fields for each row. On failure the ordinal is the
+first empty path or the first row beyond the count limit. The proof assumes
+allocation succeeds and inputs remain available. It does not establish the
+selection of the input stream, validation of path contents, final DIRC
+backpatch, extension forwarding, checksum or reparse.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

@@ -25,6 +25,12 @@ mod name;
 mod compressed;
 #[path = "../../crates/fori/index/src/layout/uncompressed.rs"]
 mod uncompressed;
+#[path = "../../crates/fori/index/src/split/merge.rs"]
+mod merge;
+#[path = "../../crates/fori/index/src/split/expand.rs"]
+mod expand;
+mod expanded_rows;
+use flags::Flags;
 use stat::StatData;
 use vstd::prelude::*;
 verus! {

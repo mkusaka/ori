@@ -90,6 +90,7 @@ INDEX_FIXED = "crates/fori/index/src/fixed.rs"
 INDEX_PLAIN = "crates/fori/index/src/plain.rs"
 INDEX_UNCOMPRESSED = "crates/fori/index/src/layout/uncompressed.rs"
 INDEX_ROW = "crates/fori/index/src/row.rs"
+SPLIT_EXPAND = "crates/fori/index/src/split/expand.rs"
 INDEX_HEADER = "crates/fori/index/src/layout/header.rs"
 INDEX_ARENA = "crates/fori/index/src/layout/arena.rs"
 LAYOUT_SCAN = "crates/fori/index/src/layout/scan.rs"
@@ -1598,6 +1599,19 @@ PROOFS = [
         ("read", INDEX_HEADER, "id: fields.id, bits, extra", "id: fields.id, bits: extra, extra: bits", "postcondition not satisfied"),
         ("read", INDEX_HEADER, "id: fields.id, bits, extra", "id: fields.id, bits, extra: 0", "postcondition not satisfied"),
         ("read", INDEX_HEADER, "id: fields.id, bits, extra", "id: fields.id, bits: bits & 4095, extra", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "out.count, path.is_empty()", "out.count, false", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "out.version, out.count, path", "out.version, 0, path", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "flags.intent_to_add, flags.skip_worktree", "false, flags.skip_worktree", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "flags.intent_to_add, flags.skip_worktree", "flags.intent_to_add, false", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "(version == 4).then_some", "(version == 3).then_some", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "then_some((out.previous, false))", "then_some((path, false))", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "then_some((out.previous, false))", "then_some((out.previous, true))", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "out.bytes, stat, id, flags", "out.bytes, stat, path, flags", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "id, flags, stage, path, v4", "id, flags, 0, path, v4", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "stage, path, v4)?;", "stage, out.previous, v4)?;", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "out.previous = path;", "", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "out.version = version;", "", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "out.count = count;", "", "postcondition not satisfied"),
     ]),
     ("F75", "verus", "compat/verify/fori_arena.rs", set(), [
         ("expand", INDEX_ARENA, "let start = names.len();", "let start = 0usize;", "postcondition not satisfied"),

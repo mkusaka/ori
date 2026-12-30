@@ -823,7 +823,14 @@ fn split_writer_uses_only_named_additions_as_v4_predecessors() -> Result<()> {
         let start = split.offset(i)? + 40 + Sha1::LEN + 2;
         assert_eq!(&split.as_bytes()[start..split.offset(i + 1)?], *name);
     }
-    assert_eq!(split.expand_split(&base)?.as_bytes(), current.as_bytes());
+    let merged = split.expand_split(&base)?;
+    assert_eq!(merged.as_bytes(), current.as_bytes());
+    // Expansion switches between delta, inherited base name, delta, base and delta.
+    let fields: &[&[u8]] = &[b"\0dir/a-long\0", b"\x06b\0", b"\x01c\0", b"\0\0", b"\x01d\0", b"\x01f\0"];
+    for (i, field) in fields.iter().enumerate() {
+        let start = merged.offset(i)? + 40 + Sha1::LEN + 2;
+        assert_eq!(&merged.as_bytes()[start..merged.offset(i + 1)?], *field, "merged row {i}");
+    }
     Ok(())
 }
 
