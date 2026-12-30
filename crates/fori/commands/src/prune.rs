@@ -313,16 +313,60 @@ struct Options<'a> {
     tips: Vec<&'a [u8]>,
 }
 
+// Only an exact object-header date bypasses Git's 1970–2099 calendar conversion.
+// Short numbers go through approxidate, not seconds since the epoch.
+pub(super) fn expiry_timestamp(value: &[u8]) -> Result<Option<u64>> {
+    let invalid = || Error::invalid("invalid expiry timestamp");
+    let raw = value.strip_prefix(b"@").unwrap_or(value);
+    let (digits, zone) = match raw.iter().position(|&c| c == b' ') {
+        Some(i) => match &raw[i + 1..] {
+            [b'+' | b'-', offset @ ..] if offset.len() == 4 && offset.iter().all(u8::is_ascii_digit) => {
+                (&raw[..i], true)
+            }
+            _ => return Ok(None),
+        },
+        None => (raw, false),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return Ok(None);
+    }
+    let stamp = std::str::from_utf8(digits).ok().and_then(|s| s.parse::<u64>().ok()).ok_or_else(invalid)?;
+    match stamp {
+        u64::MAX => Err(invalid()),
+        _ if zone && value.starts_with(b"@") => Ok(Some(stamp)),
+        100_000_000..=4_102_444_799 => Ok(Some(stamp)),
+        0..100_000_000 => Err(Error::unsupported("approximate numeric expiry date")),
+        _ => Err(invalid()),
+    }
+}
+
+pub(super) fn expiry_quantity(word: &[u8]) -> Result<u64> {
+    // A leading timestamp can win over the unit in Git's date parser.
+    match std::str::from_utf8(word).ok().and_then(|s| s.parse::<u64>().ok()) {
+        Some(n @ 0..100_000_000) => Ok(n),
+        _ => Err(Error::unsupported("expiry quantity")),
+    }
+}
+
+// Other consumers (including shared-index cleanup) have separate config rules.
+// Only accept additional timestamp forms at explicit collection boundaries.
+pub(super) fn cutoff(value: &[u8]) -> Result<u64> {
+    match expiry_timestamp(value)? {
+        Some(stamp) => Ok(stamp),
+        None => expiry(value),
+    }
+}
+
 pub(super) fn expiry(value: &[u8]) -> Result<u64> {
     match value {
         b"now" | b"all" => return Ok(u64::MAX),
         b"never" | b"false" => return Ok(0),
         _ => (),
     }
-    let value = std::str::from_utf8(value).map_err(|_| Error::invalid("invalid expiry date"))?;
-    if let Some(epoch) = value.strip_prefix('@') {
-        return epoch.parse().map_err(|_| Error::invalid("invalid expiry date"));
+    if value.starts_with(b"@") && !value.contains(&b' ') {
+        return expiry_timestamp(value)?.ok_or_else(|| Error::invalid("invalid expiry date"));
     }
+    let value = std::str::from_utf8(value).map_err(|_| Error::invalid("invalid expiry date"))?;
     if value.contains('-') {
         let invalid = || Error::unsupported("expiry date");
         let date = jiff::civil::Date::strptime("%m-%d-%Y", value).map_err(|_| invalid())?;
@@ -336,7 +380,7 @@ pub(super) fn expiry(value: &[u8]) -> Result<u64> {
         return u64::try_from(cutoff.timestamp().as_second()).map_err(|_| invalid());
     }
     let mut words = value.split(['.', ' ']).filter(|w| !w.is_empty());
-    let n = words.next().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| Error::unsupported("expiry date"))?;
+    let n = expiry_quantity(words.next().unwrap_or_default().as_bytes())?;
     let unit = words.next().ok_or_else(|| Error::unsupported("expiry date"))?;
     let unit = unit.strip_suffix('s').unwrap_or(unit);
     if words.next().is_some_and(|word| word != "ago") || words.next().is_some() {
@@ -380,10 +424,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     eprintln!("error: option `expire' requires a value");
                     return Ok(ExitStatus::Usage);
                 };
-                opts.expiry = expiry(value.as_bytes())?;
+                opts.expiry = cutoff(value.as_bytes())?;
             }
             value if value.starts_with(b"--expire=") => {
-                opts.expiry = expiry(value.strip_prefix(b"--expire=").unwrap_or_default())?
+                opts.expiry = cutoff(value.strip_prefix(b"--expire=").unwrap_or_default())?
             }
             b"-" => return Ok(ExitStatus::Usage),
             [b'-', flags @ ..] => {

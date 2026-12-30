@@ -28,24 +28,14 @@ fn date(raw: &[u8], now: u64, option: Option<&str>) -> Result<u64> {
         b"never" | b"false" => return Ok(0),
         _ => (),
     }
+    if let Some(stamp) = crate::prune::expiry_timestamp(raw)? {
+        return Ok(stamp);
+    }
     let raw = raw.strip_prefix(b"@").unwrap_or(raw);
     let mut it = raw.split(|c| matches!(c, b'.' | b' ')).filter(|s| !s.is_empty());
     let unsupported = || Error::unsupported("reflog expiry date");
-    let n = it
-        .next()
-        .and_then(|s| std::str::from_utf8(s).ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(unsupported)?;
-    let Some(unit) = it.next() else { return Ok(n) };
-    // Raw Git timestamps already count UTC seconds; the signed offset is display-only.
-    if let [b'+' | b'-', digits @ ..] = unit
-        && digits.len() == 4
-        && digits.iter().all(u8::is_ascii_digit)
-        && it.clone().next().is_none()
-        && (100_000_000..=4_102_444_799).contains(&n)
-    {
-        return Ok(n);
-    }
+    let n = crate::prune::expiry_quantity(it.next().unwrap_or_default())?;
+    let unit = it.next().ok_or_else(unsupported)?;
     let seconds =
         |unit: &[u8]| fori_repo::unit_seconds(unit.strip_suffix(b"s").unwrap_or(unit)).ok_or_else(unsupported);
     let first = n.saturating_mul(seconds(unit)?);
@@ -248,6 +238,29 @@ impl<'a, H: HashKind> Policy<'a, H> {
 mod tests {
     use super::date;
     use fori_core::{Reason, Result};
+
+    #[test]
+    fn numeric_expiry() -> Result<()> {
+        use crate::prune;
+        for (input, expected) in [
+            ("100000000", 100_000_000),
+            ("@4102444799", 4_102_444_799),
+            ("@0 +0000", 0),
+            ("@4102444800 -0700", 4_102_444_800),
+        ] {
+            assert_eq!(date(input.as_bytes(), 100_000, None)?, expected);
+            assert_eq!(prune::cutoff(input.as_bytes())?, expected);
+        }
+        for input in ["@1", "20251231", "@4102444800", "9999999999.days.ago", "@18446744073709551615 +0000"] {
+            assert!(date(input.as_bytes(), 100_000, None).is_err());
+            assert!(prune::cutoff(input.as_bytes()).is_err());
+        }
+        // Collection syntax must not broaden other cleanup policies.
+        assert!(prune::expiry(b"@4102444800 -0700").is_err());
+        assert!(prune::expiry(b"4102444799").is_err());
+        assert_eq!(prune::expiry(b"@1750000000")?, 1_750_000_000);
+        Ok(())
+    }
 
     #[test]
     fn compound_expiry() -> Result<()> {
