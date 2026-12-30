@@ -1346,15 +1346,78 @@ def relative_format_peer(base, trace, table, command, enabled=False):
     r.git('fsck --full --strict')
 
 
+def pending_metadata(base, trace, table, change, phase='committed'):
+    r = Repo(base, FORI, trace, table)
+    root, admin = base/'linked', r.dot/'worktrees/linked'
+    if change == 'config.worktree':
+        r.git('config extensions.worktreeConfig true')
+        r.git('config --worktree example.setting main')
+    if change == 'info/sparse-checkout':
+        r.git('sparse-checkout init --cone')
+    peer_ref = change in ('ORIG_HEAD', 'AUTO_MERGE', 'refs/worktree/peer')
+    expected = r.git('rev-parse HEAD^^{tree}') if change == 'AUTO_MERGE' else r.a.encode()
+    receipt = base/'receipt'
+    r.env.update(ADMIN=str(admin), DEST=str(root), PEER_GIT=str(GIT), RECEIPT=str(receipt),
+                 STATE=change, VALUE=expected.decode(), PHASE=phase)
+    hook = r.dot/'hooks/reference-transaction'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text('''#!/bin/sh
+set -e
+cat >/dev/null
+test "$1" = "$PHASE" && test ! -e "$RECEIPT" || exit 0
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+case "$STATE" in
+ORIG_HEAD|AUTO_MERGE|refs/worktree/peer)
+    "$PEER_GIT" -C "$DEST" -c core.hooksPath=/dev/null update-ref "$STATE" "$VALUE" ;;
+config.worktree)
+    "$PEER_GIT" -C "$DEST" -c core.hooksPath=/dev/null config --worktree example.setting peer ;;
+*)
+    cd "$ADMIN"
+    mkdir -p "$(dirname "$STATE")"
+    echo "$VALUE" >"$STATE" ;;
+esac
+echo done >"$RECEIPT"
+test "$PHASE" != prepared
+''')
+    hook.chmod(0o755)
+    result = r.run('worktree add -q --detach ../linked HEAD', exe=FORI)
+    check(receipt.read_bytes() == b'done\n', ('missed registration peer', change))
+    check(result.returncode == 128 and os.fsencode(admin) in result.stderr and b'retained' in result.stderr,
+          (phase, change, result.returncode, result.stderr))
+    check((admin/'locked').read_bytes() == b'initializing\n', 'unlocked disputed registration')
+    check(list(root.iterdir()) == [root/'.git'] and not (admin/'index').exists(), 'started disputed reset')
+    check(not list(base.glob('.fori-stage-*')), 'leaked checkout stage')
+    if peer_ref:
+        check(r.git('rev-parse ' + change, cwd=root) == expected, 'replaced peer ref')
+    elif change == 'config.worktree':
+        check(r.git('config --worktree example.setting', cwd=root) == b'peer', 'lost peer config')
+    else:
+        check((admin/change).read_bytes() == expected + b'\n', ('lost peer state', change))
+    if phase == 'committed':
+        check(r.git('rev-parse HEAD', cwd=root).decode() == r.b, 'changed linked tip')
+        r.git('fsck --full --strict', cwd=root)
+        r.git('fsck --full --strict')
+
+
 def pending_reset_rejected(base, trace, table, change):
     r = Repo(base, FORI, trace, table)
     root, admin = base/'linked', r.dot/'worktrees/linked'
     hooks = r.dot/'hooks'
     hooks.mkdir(exist_ok=True)
     receipt = base/'receipt'
-    r.env.update(DEST=str(root), RECEIPT=str(receipt), PEER_GIT=str(GIT))
+    r.env.update(DEST=str(root), ADMIN=str(admin), RECEIPT=str(receipt), PEER_GIT=str(GIT))
+    if change in ('inherit', 'config', 'patterns'):
+        r.git('sparse-checkout init --cone')
+        r.git('config --worktree example.setting inherited')
     actions = {'nothing': ':', 'index': 'echo saved >pending; peer add pending; rm pending',
-               'ref': 'peer update-ref refs/worktree/peer HEAD^'}
+               'inherit': 'test -f "$ADMIN/info/sparse-checkout" && test -f "$ADMIN/config.worktree" || exit 1',
+               'config': 'peer config --worktree example.setting peer',
+               'patterns': 'echo /peer/ >"$ADMIN/info/sparse-checkout"',
+               'ref': 'peer update-ref refs/worktree/peer HEAD^',
+               'orig': 'peer update-ref ORIG_HEAD HEAD^',
+               'lock': 'echo draft >"$ADMIN/config.worktree.lock"',
+               'todo': 'mkdir "$ADMIN/sequencer"; echo pick >"$ADMIN/sequencer/todo"',
+               'message': 'echo merge >"$ADMIN/MERGE_MSG"'}
     # Leave the destination empty: only the peer's private metadata proves ownership.
     (hooks/'post-index-change').write_text('''#!/bin/sh
 set -e
@@ -1370,15 +1433,24 @@ if test "$1" = prepared && test -f "$RECEIPT"; then exit 1; fi
         (hooks/name).chmod(0o755)
     result = r.run('worktree add -q --detach ../linked HEAD', exe=FORI)
     check(receipt.read_bytes() == b'done\n' and result.returncode == 128, ('missed reset veto', result.stderr))
-    if change == 'nothing':
+    if change in ('nothing', 'inherit'):
         check(not root.exists() and not admin.exists(), 'ordinary veto left registration')
     else:
         check(os.fsencode(admin) in result.stderr and (admin/'locked').is_file(), ('lost peer', result.stderr))
         check(list(root.iterdir()) == [root/'.git'], 'published vetoed checkout')
         if change == 'index':
             check(r.git('show :pending', cwd=root) == b'saved', 'lost staged peer bytes')
+        elif change in ('ref', 'orig'):
+            name = 'ORIG_HEAD' if change == 'orig' else 'refs/worktree/peer'
+            check(r.git('rev-parse ' + name, cwd=root).decode() == r.a, ('lost private peer tip', name))
+        elif change == 'config':
+            check(r.git('config --worktree example.setting', cwd=root) == b'peer', 'lost peer config')
         else:
-            check(r.git('rev-parse refs/worktree/peer', cwd=root).decode() == r.a, 'lost private peer tip')
+            files = {'patterns': ('info/sparse-checkout', b'/peer/\n'),
+                     'lock': ('config.worktree.lock', b'draft\n'), 'todo': ('sequencer/todo', b'pick\n'),
+                     'message': ('MERGE_MSG', b'merge\n')}
+            path, data = files[change]
+            check((admin/path).read_bytes() == data, ('lost peer draft', change))
         r.git('fsck --full --strict', cwd=root)
     r.git('fsck --full --strict')
 
@@ -1906,7 +1978,15 @@ def retire_refs(base, trace, table):
         destination_peer(base/'move'/change, trace, table, 'move', change)
     for change in ('edit', 'replace', 'export', 'parent', 'registry', 'nested'):
         removal_peer(base/'remove'/change, trace, table, change)
-    for change in ('nothing', 'index', 'ref'):
+    for change in ('MERGE_MSG', 'MERGE_HEAD', 'AUTO_MERGE', 'ORIG_HEAD', 'refs/worktree/peer',
+                   'config.worktree', 'info/sparse-checkout', 'HEAD.lock', 'logs/HEAD.lock', 'refs/worktree/peer.lock'):
+        pending_metadata(base/'state'/change, trace, table, change)
+    if table:
+        pending_metadata(base/'table-lock', trace, table, 'reftable/tables.list.lock')
+        pending_metadata(base/'table-draft', trace, table, 'reftable/peer.ref', 'prepared')
+    for change in ('config.worktree.lock', 'sequencer/todo'):
+        pending_metadata(base/'veto'/change, trace, table, change, 'prepared')
+    for change in ('nothing', 'index', 'ref', 'orig', 'lock', 'todo', 'message', 'inherit', 'config', 'patterns'):
         pending_reset_rejected(base/'reset-veto'/change, trace, table, change)
     pending_rejected(base/'pending'/'rejected', trace, table)
     for event in ('reference-transaction', 'post-index-change'):

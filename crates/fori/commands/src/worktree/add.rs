@@ -111,6 +111,89 @@ fn has_refs<H: HashKind>(store: &dyn RefStore<H>, prefix: &[u8]) -> Result<bool>
     Ok(page.rows().next().is_some())
 }
 
+// HEAD hooks can leave private state that reset --hard would overwrite or clear.
+// Check only the new registration, never the shared refs or another worktree.
+fn check_metadata<H: HashKind>(
+    dir: &Path,
+    refs_dir: &Path,
+    storage: RefStorage,
+    reset: Option<fori_core::Id<H>>,
+    config: Option<&[u8]>,
+    patterns: Option<&[u8]>,
+) -> Result<()> {
+    let table = storage == RefStorage::Reftable;
+    let mut unlisted = std::collections::HashSet::new();
+    let mut dirs = vec![(dir, Path::new(""))];
+    if refs_dir != dir {
+        dirs.push((refs_dir, Path::new("")));
+    }
+    while let Some((base, subdir)) = dirs.pop() {
+        let parent = base.join(subdir);
+        let inspect = |e| Error::io("inspect new worktree metadata", &parent, e);
+        for entry in fs::read_dir(&parent).map_err(inspect)? {
+            let entry = entry.map_err(inspect)?;
+            let kind = entry.file_type().map_err(inspect)?;
+            let name = subdir.join(entry.file_name());
+            let expected = match name.as_os_str().as_bytes() {
+                b"refs" => Some("refs"),
+                b"logs" if base == refs_dir && !table => Some("logs"),
+                b"reftable" if base == refs_dir && table => Some("reftable"),
+                b"info" if base == dir && patterns.is_some() => Some("info"),
+                _ => None,
+            };
+            if let Some(child) = expected
+                && kind.is_dir()
+            {
+                dirs.push((base, Path::new(child)));
+                continue;
+            }
+            if kind.is_file() {
+                let bytes = match name.as_os_str().as_bytes() {
+                    b"commondir" | b"gitdir" | b"locked" if base == dir => continue,
+                    b"HEAD" | b"logs/HEAD" | b"reftable/tables.list" => continue,
+                    b"refs/heads" if table || base != refs_dir => continue,
+                    file if subdir == Path::new("reftable") && file.ends_with(b".ref") => {
+                        unlisted.insert(entry.file_name().as_bytes().to_vec());
+                        continue;
+                    }
+                    b"index" if base == dir && reset.is_some() => continue,
+                    b"ORIG_HEAD" if base == refs_dir && !table && reset.is_some() => continue,
+                    b"config.worktree" if base == dir => config,
+                    b"info/sparse-checkout" => patterns,
+                    _ => None,
+                };
+                if let Some(bytes) = bytes {
+                    fori_core::verify_file(&entry.path(), &entry.metadata().map_err(inspect)?, bytes)?;
+                    continue;
+                }
+            }
+            return Err(Error::invalid(format!("unexpected worktree metadata: {}", entry.path().display())));
+        }
+    }
+    if table {
+        // A single private table may contain a peer's refs as well as HEAD.
+        let local = fori_refs::Reftable::<H>::new(refs_dir);
+        // An unpublished peer table is invisible to the reference query.
+        if !unlisted.is_empty() {
+            local.verify(refs_dir, |name| {
+                unlisted.remove(name);
+            })?;
+            if !unlisted.is_empty() {
+                return Err(Error::invalid("new worktree has unlisted reference tables"));
+            }
+        }
+        let mut page = fori_refs::RefPage::default();
+        let next = local.read_batch(fori_refs::Query::Prefix { prefix: b"", after: None }, &mut page)?;
+        if next == fori_refs::Next::More
+            || page.broken().next().is_some()
+            || page.rows().any(|row| row.name != b"HEAD" && !(row.name == b"ORIG_HEAD" && Some(row.id) == reset))
+        {
+            return Err(Error::invalid("new worktree has private references"));
+        }
+    }
+    Ok(())
+}
+
 // A failed reset may leave only private metadata as evidence of another writer.
 fn check_failed_reset<H: HashKind>(
     store: &dyn RefStore<H>,
@@ -118,6 +201,11 @@ fn check_failed_reset<H: HashKind>(
     id: fori_core::Id<H>,
     path: &Path,
 ) -> Result<()> {
+    if let Some(orig) = store.read(RefName::new(b"ORIG_HEAD")?)?
+        && !matches!(orig, fori_refs::Target::Direct(actual, _) if actual == id)
+    {
+        return Err(Error::invalid("new worktree ORIG_HEAD changed"));
+    }
     for prefix in [b"refs/worktree/".as_slice(), b"refs/bisect/", b"refs/rewritten/"] {
         if has_refs(store, prefix)? {
             return Err(Error::invalid("new worktree has private references"));
@@ -652,11 +740,13 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     let link = root.join(".git");
     let (backlink, target) = links(relative, &root, pending.dir());
     pending.connect(link, &backlink, &target)?;
-    let dir = pending.dir();
+    let dir = pending.dir().to_owned();
     let (_, shared) = ctx.repo.layout.ref_dirs();
     let private = ctx.repo.layout.ref_payload.as_deref().map(|path| pending.alternate(shared, path)).transpose()?;
-    let refs_dir = private.as_deref().unwrap_or(dir);
-    let child_store: Box<dyn RefStore<H>> = match ctx.repo.layout.ref_storage {
+    let refs_dir = private.as_deref().unwrap_or(&dir);
+    let storage = ctx.repo.layout.ref_storage;
+    let initial = || check_metadata::<H>(&dir, refs_dir, storage, None, None, None);
+    let child_store: Box<dyn RefStore<H>> = match storage {
         RefStorage::Files => {
             Box::new(fori_refs::Files::new(refs_dir, shared).with_lock_timeouts(loose, packed).with_fsync_method(sync))
         }
@@ -694,11 +784,15 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             if error.is_ref_published() || child_store.read(edit.name)?.is_some() {
                 return Err(Error::invalid(format!("worktree HEAD published despite failure: {error}")));
             }
-            Ok(())
+            initial()
         })?;
         return Err(error);
     }
-    pending.check_checkout(true, check_head)?;
+    let check_initial = || {
+        check_head()?;
+        initial()
+    };
+    pending.check_checkout(true, check_initial)?;
     if orphan {
         let before =
             fori_refs::Target::Symbolic(branch_name.clone().ok_or_else(|| Error::invalid("missing orphan branch"))?);
@@ -714,13 +808,13 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             eprintln!("error: incomplete worktree retained and locked at {}", root.display());
             return Err(error);
         }
-        pending.check_checkout(true, check_head)?;
+        pending.check_checkout(true, check_initial)?;
     }
-    if let Some(bytes) = patterns {
-        pending.sparse_patterns(&bytes)?;
+    if let Some(bytes) = &patterns {
+        pending.sparse_patterns(bytes)?;
     }
-    if let Some(bytes) = inherited {
-        pending.config(&bytes)?;
+    if let Some(bytes) = &inherited {
+        pending.config(bytes)?;
     }
     if checkout {
         let repo = if let Some(refs_dir) = private.as_deref() {
@@ -776,6 +870,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
                     check_head()?;
                     if !matches!(status, Ok(ExitStatus::Success)) {
                         check_failed_reset(&*child_store, &objects, id, &child.repo.layout.index_file)?;
+                        check_metadata(&dir, refs_dir, storage, Some(id), inherited.as_deref(), patterns.as_deref())?;
                     }
                     Ok(())
                 })?;

@@ -3954,6 +3954,26 @@ def worktree_reuse(r):
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_add_inherit(r):
+    seed(r)
+    r.write('included/file', b'visible\n')
+    r.write('other/file', b'outside\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'paths')
+    r.setup('sparse-checkout', 'set', '--cone', 'included')
+    r.setup('config', '--worktree', 'example.setting', 'inherited')
+    for name, options in [('populated', []), ('empty', ['--no-checkout'])]:
+        yield step('worktree', 'add', '-q', '--detach', *options, '../' + name, 'HEAD')
+        root = r.base / name
+        admin = r.root / '.git/worktrees' / name
+        assert r.setup('-C', '../' + name, 'config', '--worktree', 'example.setting') == b'inherited\n'
+        assert (admin / 'info/sparse-checkout').read_bytes() == (r.root / '.git/info/sparse-checkout').read_bytes()
+        assert (root / 'included/file').exists() == (name == 'populated')
+        assert not (root / 'other').exists()
+        assert not (admin / 'locked').exists()
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
 def worktree_add_post_checkout(r):
     seed(r)
     r.env['PEER_GIT'] = r.git
@@ -6178,6 +6198,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.add-invalid-names': worktree_add_invalid_names,
          'worktree.add-branch-errors': worktree_add_branch_errors,
          'worktree.add-post-checkout': worktree_add_post_checkout,
+         'worktree.add-inherit': worktree_add_inherit,
          **{'worktree.add-peer-' + action: (lambda r, a=action: worktree_add_branch_peer(r, a))
             for action in ('take', 'current', 'delete', 'move', 'reset', 'force')},
          'worktree.add-destination-errors': worktree_add_destination_errors,
