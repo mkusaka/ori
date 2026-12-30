@@ -100,6 +100,7 @@ impl Helper {
     pub(super) fn list(mut self, operation: Operation, controls: Controls<'_>) -> Result<Box<Batch>> {
         let inspect = operation == Operation::List;
         let push = operation == Operation::Push;
+        let allow_unknown = inspect || (!push && !self.fetch && self.import);
         if controls.atomic {
             self.option("atomic true", true)?;
         }
@@ -155,8 +156,8 @@ impl Helper {
                 }
                 fori_refs::RefName::qualified(target)?;
             }
-            // Unknown values are display-only. A literal null object is never a valid offer.
-            let unknown = symref.is_some() || inspect && value == b"?";
+            // Import discovers the tip from the stream. A literal null ID is never a valid offer.
+            let unknown = symref.is_some() || allow_unknown && value == b"?";
             if !unknown {
                 let null = match advertised.unwrap_or(Format::Sha1) {
                     Format::Sha1 => Id::<Sha1>::parse(value)?.is_null(),
@@ -199,7 +200,7 @@ impl Helper {
             if let Some(&index) = names.get(target) {
                 refs[i].hex = refs[index].hex.clone();
             }
-            if !inspect {
+            if !allow_unknown {
                 if refs[i].hex.is_empty() {
                     return Err(Error::invalid("missing helper HEAD target"));
                 }
@@ -224,7 +225,7 @@ impl Batch {
         Ok(())
     }
 
-    pub(super) fn snapshot(mut self, operation: Operation) -> Result<crate::bundle::Source> {
+    pub(super) fn snapshot(mut self) -> Result<crate::bundle::Source> {
         // Import can discover an unknown tip, but never infer mappings or accept additional refs.
         let refs = std::mem::take(&mut self.refs);
         let (head, branch) = match refs.as_slice() {
@@ -232,22 +233,20 @@ impl Batch {
             [branch, head] if head.name == b"HEAD" => (head, branch),
             _ => return Err(Error::unsupported("remote import requires a single branch snapshot")),
         };
-        if self.format != Format::Sha1
-            || !branch.name.starts_with(b"refs/heads/")
+        if !branch.name.starts_with(b"refs/heads/")
             || branch.symref.is_some()
             || head.symref.as_ref() != Some(&branch.name)
         {
-            return Err(Error::unsupported("remote import HEAD or format"));
+            return Err(Error::unsupported("remote import HEAD"));
         }
-        let name = std::str::from_utf8(&branch.name).map_err(|_| Error::unsupported("non-UTF8 import branch"))?;
-        if matches!(operation, Operation::Fetch { follow_tags: true }) {
+        if matches!(self.operation, Operation::Fetch { follow_tags: true }) {
             self.helper.option("followtags true", false)?;
         }
         self.confirm_batch()?;
-        if operation == Operation::Clone {
+        if self.operation == Operation::Clone {
             self.helper.option("cloning true", false)?;
         }
-        self.helper.import(name, &branch.hex)
+        self.helper.import(&branch.name, &branch.hex, self.format)
     }
 
     pub(crate) fn emit<H: HashKind>(&self, mut emit: impl FnMut(Reference<'_, H>) -> io::Result<()>) -> io::Result<()> {

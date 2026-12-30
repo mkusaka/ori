@@ -3,7 +3,7 @@ use super::{source::Peer, transport_error};
 use crate::{bundle, effects::claim::Claimed};
 mod batch;
 pub(crate) use batch::{Batch, Controls, Operation};
-use fori_core::{Error, Result};
+use fori_core::{Error, Format, Result};
 use fori_net::{
     process::{Upload, Version},
     session::Negotiated,
@@ -243,7 +243,7 @@ impl Helper {
             if controls.depth.is_some() {
                 return Err(Error::unsupported("shallow helper snapshot"));
             }
-            return self.list(Operation::List, controls)?.snapshot(operation).map(Peer::Bundle);
+            return self.list(operation, controls)?.snapshot().map(Peer::Bundle);
         }
         if push && self.export {
             self.upload.input.write_all(b"list for-push\n").map_err(transport_error)?;
@@ -284,23 +284,37 @@ impl Helper {
         }
     }
 
-    // A marks-free full snapshot goes through the native importer in a private bare repo.
-    // Never let stream commands name the caller's refs or choose marks paths.
-    fn import(mut self, name: &str, expected: &[u8]) -> Result<bundle::Source> {
-        self.upload.input.write_all(format!("import {name}\n\n\n").as_bytes()).map_err(transport_error)?;
-        let scratch = self.dir;
-        let run = |args: &[&str]| native(&scratch, args, Stdio::null(), |_| Ok(())).map_err(transport_error);
-        run(&["symbolic-ref", "HEAD", name])?;
+    fn import(mut self, name: &[u8], expected: &[u8], format: Format) -> Result<bundle::Source> {
+        // Only the stream may supply the tip, never refs left in the helper's GIT_DIR.
+        let scratch = Claimed::scratch(None)?;
+        // Reftable preserves branch bytes even on filesystems that require UTF-8 paths.
+        let short = name.strip_prefix(b"refs/heads/").ok_or_else(|| Error::unsupported("remote import branch"))?;
+        let args = [
+            b"init".as_slice(),
+            b"--bare",
+            b"-q",
+            b"--ref-format=reftable",
+            b"--object-format",
+            format.name().as_bytes(),
+            b"-b",
+            short,
+            b".",
+        ]
+        .map(OsStr::from_bytes);
+        native(&scratch, &args, Stdio::null(), |_| Ok(())).map_err(transport_error)?;
+        self.upload.input.write_all(&[b"import ".as_slice(), name, b"\n\n\n"].concat()).map_err(transport_error)?;
         native(&scratch, &["fast-import", "--quiet", "--done"], Stdio::null(), |pipe| {
             io::copy(&mut self.upload.output, pipe).map(|_| ())
         })
         .map_err(transport_error)?;
         self.upload.finish().map_err(transport_error)?;
-        run(&["bundle", "create", "snapshot.bundle", "--all"])?;
+        native(&scratch, &["bundle", "create", "snapshot.bundle", "--all"], Stdio::null(), |_| Ok(()))
+            .map_err(transport_error)?;
         let source = bundle::Source::open(&scratch.path().join("snapshot.bundle"))?;
         let refs = &source.header.refs;
-        let branch = refs.iter().find(|(n, _)| n == name.as_bytes());
-        if refs.len() != 2
+        let branch = refs.iter().find(|(n, _)| n == name);
+        if source.header.format != format
+            || refs.len() != 2
             || !branch.is_some_and(|(_, tip)| {
                 (expected.is_empty() || tip.eq_ignore_ascii_case(expected))
                     && refs.iter().any(|(n, id)| n == b"HEAD" && id == tip)
@@ -314,7 +328,7 @@ impl Helper {
 
 fn native(
     dir: &Claimed,
-    args: &[&str],
+    args: &[impl AsRef<OsStr>],
     output: Stdio,
     send: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -337,7 +351,7 @@ fn native(
     let status = fori_core::child::wait(&mut child)?;
     sent?;
     if !status.success() {
-        return Err(io::Error::other(format!("snapshot {} failed", args[0])));
+        return Err(io::Error::other(format!("snapshot {} failed", args[0].as_ref().to_string_lossy())));
     }
     Ok(())
 }
