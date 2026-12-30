@@ -4,6 +4,7 @@ use super::{
     bitmap, fs, plain, prune_packed,
 };
 use crate::effects::bitmap::Sidecar;
+use crate::multi_pack_index::pack_name;
 use fori_core::Lock;
 use fori_odb::PackIndex;
 use std::os::unix::ffi::OsStrExt;
@@ -11,7 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 pub(super) struct Tip<H: HashKind> {
     chain: PathBuf,
     prior: Stamp,
-    base: Option<(Id<H>, usize)>,
+    base: Option<(PathBuf, usize)>,
     members: Vec<Pack<H>>,
     maps: Option<bitmap::Bitmaps>,
     version: u8,
@@ -65,8 +66,8 @@ impl Published {
 }
 
 impl<H: HashKind> Tip<H> {
-    pub(super) fn base(&self) -> Option<Id<H>> {
-        self.base.map(|b| b.0)
+    pub(super) fn base(&self) -> Option<&Path> {
+        self.base.as_ref().map(|b| b.0.as_path())
     }
 
     pub(super) fn capture(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Self> {
@@ -101,27 +102,48 @@ impl<H: HashKind> Tip<H> {
             }
         }
         let mut ends = Vec::new();
-        let indexed = store.visit_multi_pack_base(root, None, None, |_, _| {}, |sum, rows| ends.push((sum, rows)))?;
+        let indexed = store.multi_pack_layout(root, |sum, rows, packs| ends.push((sum, rows, packs)))?;
         if !names.iter().copied().eq(ends.iter().map(|e| e.0)) {
             return Err(changed());
         }
         let base = match ends.as_slice() {
             [_] => None,
-            [(sum, rows), _] => {
-                let prefix = store.visit_multi_pack_base(root, Some(*sum), None, |_, _| {}, |_, _| {})?;
-                let [id] = prefix.as_slice() else { return Err(Error::unsupported("ambiguous MIDX base preference")) };
-                Some((*id, *rows))
+            [(_, rows, 1), _] => {
+                let first = indexed.first().ok_or_else(changed)?;
+                Some((dir.join(pack_name(first)), *rows))
             }
+            [_, _] => return Err(Error::unsupported("ambiguous MIDX base preference")),
             _ => return Err(Error::unsupported("multi-base MIDX compaction")),
         };
         let members = prune_packed::midx_catalogs::<H>(&dir)?;
-        let unique = indexed.iter().copied().collect::<HashSet<_>>();
+        // All paths are in one directory. A checksum may have several names,
+        // but each physical name must occur exactly once across the chain.
+        let unique = indexed.iter().map(|p| pack_name(p)).collect::<HashSet<_>>();
         if indexed.len() != members.len()
             || unique.len() != members.len()
             || indexed.len() < threshold as usize + usize::from(base.is_some())
-            || members.iter().any(|p| !unique.contains(&p.catalog.checksum()) || fori_odb::temporary_pack(&p.path))
+            || members.iter().any(|p| !unique.contains(pack_name(&p.path)) || fori_odb::temporary_pack(&p.path))
         {
             return Err(Error::unsupported("incomplete or below-threshold MIDX tip"));
+        }
+        // Geometry only considers standard names. Do not authorize a new
+        // alias layout if one copy would be invisible to the split.
+        let mut sums = HashSet::new();
+        if members.iter().any(|p| !sums.insert(p.catalog.checksum()))
+            && members.iter().any(|p| {
+                p.path.file_stem().and_then(|s| prune_packed::standard_hash(s.as_bytes()))
+                    != Some(p.catalog.checksum().hex().as_str().as_bytes())
+            })
+        {
+            return Err(Error::unsupported("nonstandard MIDX rollup aliases"));
+        }
+        if let Some((path, _)) = &base {
+            let sum = members.iter().find(|p| &p.path == path).ok_or_else(changed)?.catalog.checksum();
+            if members.iter().any(|p| &p.path != path && p.catalog.checksum() == sum) {
+                // Require a usable preferred-pack order before accepting an aliased base.
+                let mut order = Vec::new();
+                store.visit_multi_pack_prefix_paths(root, names.first().copied(), Some(&mut order), |_, _| {})?;
+            }
         }
         Ok(Self { chain, prior, base, members, version: version as u8, maps: None, proof })
     }
@@ -138,16 +160,14 @@ impl<H: HashKind> Tip<H> {
             return Err(Error::unsupported("no incremental MIDX tip rollup"));
         }
         let count = self.members.len();
-        self.members.retain(|p| {
-            !old.iter().any(|o| o.pack.path == p.path && o.pack.catalog.checksum() == p.catalog.checksum())
-        });
+        let retired = old.iter().map(|o| (pack_name(&o.pack.path), o.pack.catalog.checksum())).collect::<HashSet<_>>();
+        self.members.retain(|p| !retired.contains(&(pack_name(&p.path), p.catalog.checksum())));
         if self.members.len() + old.len() != count {
             return Err(changed());
         }
         let mut rows = ids.len();
-        let base = self.base();
         for p in &mut self.members {
-            if base != Some(p.catalog.checksum()) {
+            if self.base.as_ref().is_none_or(|(path, _)| *path != p.path) {
                 rows = rows.checked_add(p.catalog.count()).ok_or_else(changed)?;
             }
             for ext in ["pack", "idx", "rev", "keep", "mtimes", "promisor", "bitmap"] {
@@ -156,7 +176,7 @@ impl<H: HashKind> Tip<H> {
             p.verify()?;
         }
         let factor = ctx.repo.config.integer("repack.midxsplitfactor", 2)? as usize;
-        if self.base.is_some_and(|(_, n)| rows < n / factor) {
+        if self.base.as_ref().is_some_and(|(_, n)| rows < n / factor) {
             return Err(Error::unsupported("MIDX tip requires an unabsorbed base"));
         }
         if bitmap {
@@ -176,7 +196,7 @@ impl<H: HashKind> Tip<H> {
         let preferred = self
             .members
             .iter()
-            .max_by_key(|p| (Some(p.catalog.checksum()) == self.base(), p.catalog.count()))
+            .max_by_key(|p| (Some(p.path.as_path()) == self.base(), p.catalog.count()))
             .unwrap_or(new);
         let indexes = self.members.iter().chain(packs).map(|p| &p.catalog);
         let (bytes, order) = if self.maps.is_some() {
@@ -239,9 +259,11 @@ impl<H: HashKind> Tip<H> {
         self.proof.check()?;
         lock.commit()?;
         self.proof.stamp = Stamp::get(&self.chain)?.filter(|s| s.published_from(&staged)).ok_or_else(changed)?;
-        let actual = ctx.objects::<H>()?.visit_multi_pack_index(root, |_, _| {})?;
+        let actual = ctx.objects::<H>()?.visit_multi_pack_paths(root, |_, _| {})?;
+        let names = actual.iter().map(|p| pack_name(p)).collect::<HashSet<_>>();
         if actual.len() != self.members.len() + 1
-            || !self.members.iter().chain(packs).all(|p| actual.contains(&p.catalog.checksum()))
+            || names.len() != actual.len()
+            || !self.members.iter().chain(packs).all(|p| names.contains(pack_name(&p.path)))
         {
             return Err(changed());
         }
