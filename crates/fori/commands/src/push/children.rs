@@ -267,6 +267,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
             self.specs.clone(),
             &mut super::Receipts::default(),
             &task.required,
+            &mut Vec::new(),
         )? != ExitStatus::Success
         {
             return Err(Error::invalid(format!("failed to push submodule '{}'", String::from_utf8_lossy(&task.path))));
