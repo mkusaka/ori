@@ -22,10 +22,16 @@ runs:
       run: |
         out="$RUNNER_TEMP/sequence-$KIND-$CASE-$PRODUCER"
         mkdir "$out"
-        python3 -Bu "$SUITE/sequence_interrupt.py" "$KIND" --case "$CASE" --producer "$PRODUCER" | tee "$out/sequence.jsonl"
+        status=0
+        python3 -Bu "$SUITE/sequence_interrupt.py" "$KIND" --case "$CASE" --producer "$PRODUCER" \
+          2>"$out/sequence.stderr" | tee "$out/sequence.jsonl" || status=$?
+        cat "$out/sequence.stderr" >&2
+        exit "$status"
     - if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: sequence-${{ inputs.kind }}-${{ inputs.case }}-${{ inputs.producer }}
-        path: ${{ runner.temp }}/sequence-${{ inputs.kind }}-${{ inputs.case }}-${{ inputs.producer }}/sequence.jsonl
+        path: |
+          ${{ runner.temp }}/sequence-${{ inputs.kind }}-${{ inputs.case }}-${{ inputs.producer }}/sequence.jsonl
+          ${{ runner.temp }}/sequence-${{ inputs.kind }}-${{ inputs.case }}-${{ inputs.producer }}/sequence.stderr
         if-no-files-found: error

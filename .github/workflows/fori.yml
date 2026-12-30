@@ -449,7 +449,8 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 20
         # --shard only covers pairs 181 through 340.
-        run: python3 -Bu crates/fori/tests/compat/names_pairs.py
+        shell: bash
+        run: python3 -Bu crates/fori/tests/compat/names_pairs.py 2>&1 | tee names-pairs.txt
       - name: Damaged repositories end in errors, not in crashes
         if: ${{ !cancelled() }}
         shell: bash
@@ -480,6 +481,7 @@ jobs:
             interrupt.txt
             overlap.txt
             path-overlap.txt
+            names-pairs.txt
             damaged.txt
             damaged.jsonl
   overlap-macos:

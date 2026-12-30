@@ -1521,7 +1521,9 @@ def classifier_controls(state):
         assert not classify(state, stale, bad, 'continue', 1, 1, b'')
         assert not classify(held, state, {**bad, lock: held[lock]}, 'abort', 0, 128, err)
     assert not classify(held, state, state, 'abort', 0, 128, err)
-    journal = next(k for k in held if k.endswith(('/todo', '/git-rebase-todo', '/next')))
+    # The snapshot also contains the abort trial's copy, outside the protected repository.
+    journal, = (k for k in ('repo/.git/sequencer/todo', 'repo/.git/rebase-merge/git-rebase-todo',
+                            'repo/.git/rebase-apply/next') if k in held)
     assert not classify(held, state, {k: v for k, v in held.items() if k != journal}, 'abort', 0, 128, err)
     # An extra, unreferenced tree is harmless; a missing pre-existing one is not.
     oid = b'a' * len(state['references'][b'HEAD'][1])

@@ -860,13 +860,18 @@ class MixedJobs(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='sequence trials ') as tmp:
             root = Path(tmp)
             (root / 'sequence_interrupt.py').write_text(
-                'import sys\nprint(" ".join(sys.argv[1:]))\nsys.exit(1 if sys.argv[-1] == "GF" else 0)\n')
+                'import sys\nprint(" ".join(sys.argv[1:]))\n'
+                'if sys.argv[-1] == "GF":\n    print("trial failed", file=sys.stderr)\n    sys.exit(1)\n')
+            self.assertIn('/sequence.stderr', upload)
             for producer, status in [('GF', 1), ('FG', 0)]:
                 env = dict(os.environ, KIND='sha1-files', CASE='detach', PRODUCER=producer,
                            SUITE=tmp, RUNNER_TEMP=tmp)
                 trial = subprocess.run(['bash', '-eo', 'pipefail', '-c', script], env=env,
-                                       stdout=subprocess.PIPE, text=True)
+                                       capture_output=True, text=True)
                 self.assertEqual(trial.returncode, status)
+                self.assertEqual(trial.stderr, 'trial failed\n' if status else '')
+                diagnostic = root / f'sequence-sha1-files-detach-{producer}' / 'sequence.stderr'
+                self.assertEqual(diagnostic.read_text(), trial.stderr)
             for producer in ('GF', 'FG'):
                 log = root / f'sequence-sha1-files-detach-{producer}' / 'sequence.jsonl'
                 self.assertEqual(log.read_text(), f'sha1-files --case detach --producer {producer}\n')

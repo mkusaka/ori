@@ -12,6 +12,20 @@ from mixed_receipts import audit, check_kills, check_stopped, review
 
 
 class InterruptLog(unittest.TestCase):
+    def test_reference_pair_failure_keeps_stderr_and_status(self):
+        workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
+        step = workflow.split('- name: Exercise all cross-client reference pairs')[1].split('- name:')[0]
+        self.assertIn('shell: bash', step)
+        self.assertIn('\n            names-pairs.txt\n', workflow)
+        script = step.split('run: ')[1]
+        stub = 'python3() { echo "$2"; echo "failed pair" >&2; return 128; }\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(['bash', '-eo', 'pipefail', '-c', stub + script], cwd=tmp,
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 128)
+            self.assertEqual(result.stdout, b'crates/fori/tests/compat/names_pairs.py\nfailed pair\n')
+            self.assertEqual((Path(tmp)/'names-pairs.txt').read_bytes(), result.stdout)
+
     def test_failure_keeps_later_schemes_and_stderr(self):
         workflow = Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml'
         step = workflow.read_text().split('- name: Interrupt clone, fetch and push before publication')[1]
