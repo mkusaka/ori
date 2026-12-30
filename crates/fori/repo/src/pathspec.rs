@@ -203,9 +203,12 @@ impl Item {
         };
         Ok(Self { magic, text, pattern, exact })
     }
+    fn fixed(&self) -> &[u8] {
+        let len = self.pattern.as_ref().map_or(self.text.len(), |(n, _)| self.exact + n);
+        &self.text[..len]
+    }
     fn shares_prefix(&self, path: &[u8]) -> bool {
-        let fixed = self.pattern.as_ref().map_or(self.text.len(), |(n, _)| self.exact + n);
-        let len = fixed.min(path.len());
+        let len = self.fixed().len().min(path.len());
         self.text[..len] == path[..len] || self.magic.icase && self.text[..len].eq_ignore_ascii_case(&path[..len])
     }
     fn applies(&self, path: &[u8], attrs: Option<&Resolved<'_>>) -> Result<bool> {
@@ -436,6 +439,17 @@ impl Pathspec {
             }
         }
         Ok(selected)
+    }
+    /// dir.c:exclude_matches_pathspec includes the fixed part of negative
+    /// arguments, independently of the eventual attribute selection.
+    pub fn fixed_prefixes(&self) -> impl Iterator<Item = &[u8]> {
+        self.items.iter().map(Item::fixed)
+    }
+    /// builtin/add.c accepts an existing path even when its attributes did
+    /// not match. Explicit glob and icase arguments require a real hit.
+    pub fn add_fallback(&self, index: usize) -> Option<&[u8]> {
+        let item = self.items.get(index)?;
+        (item.text.is_empty() || !(item.magic.glob || item.magic.icase)).then_some(&item.text)
     }
     pub fn exclusions(&self) -> Vec<bool> {
         self.items.iter().map(|item| item.magic.exclude).collect()

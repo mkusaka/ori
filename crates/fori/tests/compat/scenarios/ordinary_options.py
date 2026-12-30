@@ -638,6 +638,122 @@ def update_modes(r):
     yield step('add', '-u', ':(attr:builtin_objectmode=100644)')
 
 
+def add_attributes(r):
+    r.write('.gitattributes', b'*.sel pick kind=text\n*.bin -pick\n')
+    r.write('sub/.gitattributes', b'local.sel kind=local\n')
+    for name in ('gone.sel', 'kept.bin', 'sub/old.sel', 'sub/plain'):
+        os.utime(r.write(name, b'base\n'), (1600000000, 1600000000))
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'attribute input')
+    (r.root / 'gone.sel').unlink()
+    (r.root / 'sub/.gitattributes').unlink()
+    for name in ('kept.bin', 'sub/old.sel', 'sub/plain', 'sub/local.sel', 'sub/new.sel', 'file.sel', 'new.bin'):
+        r.write(name, b'changed\n')
+    yield step('add', '-n', '--all', ':(attr:pick)', ':(exclude,attr:kind=local)')
+    yield step('add', '--all', ':(attr:pick kind=text)')
+    yield step('diff', '--cached', '--name-status', '-z')
+    yield step('-C', 'sub', 'add', '.', ':(exclude,attr:kind=local)')
+    yield step('ls-files', '--stage')
+    yield step('add', '--pathspec-from-file=-', '--pathspec-file-nul', data=b':(attr:-pick)\0:(attr:kind=local)\0')
+    yield step('status', '--porcelain=v2', '-z')
+
+
+def add_attribute_directories(r):
+    r.write('.gitattributes', b'*.sel pick\nparent pick\nchild/ pick\n')
+    r.write('tracked/base', b'tracked\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'directory gates')
+    for directory in ('parent', 'parent/child', 'parent/other', 'other', 'tracked'):
+        for name in ('a.sel', 'b'):
+            r.write(directory + '/' + name, b'new\n')
+    yield step('add', '-n', ':(attr:pick)other/a.sel')
+    yield step('add', '-n', ':(attr:pick)other/*.sel')
+    yield step('add', ':(attr:pick)other/a.sel', 'other/b')
+    yield step('ls-files', '-z')
+    yield step('add', '-n', ':(attr:pick)')
+    yield step('add', '-A', ':(attr:pick)')
+    yield step('ls-files', '--stage')
+    yield step('status', '--porcelain=v2', '-uall')
+
+
+def add_attribute_exclusions(r):
+    r.write('.gitattributes', b'a* first\nb* second\n')
+    for name in ('a', 'b', 'sub/a', 'sub/b'):
+        os.utime(r.write(name, b'tracked\n'), (1600000000, 1600000000))
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'negative selection')
+    for name in ('a', 'b', 'sub/a', 'sub/b', 'sub/another', 'sub/blocked'):
+        r.write(name, b'modified\n')
+    yield step('add', '-n', ':(exclude,attr:second)sub/*')
+    yield step('-C', 'sub', 'add', '-n', ':(exclude,attr:second)')
+    yield step('add', '--all', '--pathspec-from-file=-', data=b':(exclude,attr:second)\n')
+    yield step('diff', '--cached', '--name-only', '-z')
+    yield step('status', '--porcelain=v2')
+
+
+def add_attribute_ignored(r):
+    r.write('.gitattributes', b'*.sel pick\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'selection')
+    r.write('.git/info/exclude', b'hide*\n')
+    for path in ('a.sel', 'hide.sel', 'hide.txt', 'hide-dir/file.sel', 'other'):
+        r.write(path, b'new\n')
+    yield step('add', '-n', ':(attr:pick)hide.txt')
+    yield step('add', '-n', ':(attr:pick)hide-dir/file.sel')
+    yield step('add', '-n', ':(attr:pick)hide*')
+    yield step('add', '-n', ':(attr:pick)*', ':(exclude)hide.txt')
+    yield step('add', '-n', ':(attr:pick)', ':(exclude)hide-dir/*', ':(exclude)hide.txt*')
+    yield step('add', '-n', ':(attr:pick)', ':(exclude)absent/file')
+    yield step('add', ':(attr:pick)hide.sel', 'a.sel')
+    yield step('ls-files', '--stage')
+    yield step('add', '-f', ':(attr:pick)')
+    yield step('ls-files', '--stage')
+
+
+def add_attribute_missing(r):
+    seed(r)
+    r.write('.git/info/attributes', b'*.sel pick\n')
+    r.write('new.sel', b'new\n')
+    index = r.root / '.git/index'
+    before = index.read_bytes()
+    for spec in (':(attr:missing)', ':(attr:pick)a', ':(attr:missing)new.sel', ':(attr:pick)missing',
+                 ':(glob,attr:missing)new.sel', ':(icase,attr:missing)new.sel'):
+        yield step('add', '--', spec)
+        assert index.read_bytes() == before
+    yield step('add', '-u', ':(attr:pick)new.sel')
+    yield step('add', '-u', '--ignore-errors', ':(attr:pick)new.sel')
+    yield step('add', '-u', ':(attr:pick)new.sel', 'missing')
+    yield step('add', ':(attr:pick)', 'missing')
+    assert index.read_bytes() == before
+
+
+def add_attribute_modes(r):
+    seed(r)
+    r.write('plain', b'normal\n')
+    r.write('exe', b'executable\n').chmod(0o755)
+    (r.root / 'link').symlink_to('plain')
+    yield step('add', '-n', ':(attr:builtin_objectmode=100755)')
+    yield step('add', '-A', ':(exclude,attr:builtin_objectmode=100644)')
+    yield step('ls-files', '--stage')
+    yield step('add', ':(attr:builtin_objectmode=100644)')
+    yield step('ls-files', '--stage')
+
+
+def add_attribute_filter(r):
+    seed(r)
+    r.write('.git/info/attributes', b'a.sel pick filter=probe\nb.sel pick\nc.sel -pick filter=reject\n')
+    r.setup('config', 'filter.probe.clean', 'echo invoked >>.git/calls; echo "b.sel -pick" >>.git/info/attributes; cat')
+    r.setup('config', 'filter.reject.clean', 'echo rejected >>.git/calls; exit 1')
+    r.setup('config', 'filter.reject.required', 'true')
+    for name in ('a.sel', 'b.sel', 'c.sel'):
+        r.write(name, b'input\n')
+    yield step('add', ':(attr:pick)', 'missing')
+    assert not (r.root / '.git/calls').exists()
+    yield step('add', ':(attr:pick)')
+    assert (r.root / '.git/calls').read_bytes() == b'invoked\n'
+    yield step('ls-files', '--stage')
+
+
 def update_attributes(r):
     r.write('.gitattributes', b'*.txt pick lang=en\n*.bin -pick\n')
     r.write('dir/.gitattributes', b'local.txt lang=fr\n')
@@ -1417,6 +1533,13 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.attribute-modes': attribute_modes,
          'ordinary.attribute-gitlinks': attribute_gitlinks,
          'ordinary.update-modes': update_modes,
+         'ordinary.add-attributes': add_attributes,
+         'ordinary.add-attribute-directories': add_attribute_directories,
+         'ordinary.add-attribute-exclusions': add_attribute_exclusions,
+         'ordinary.add-attribute-ignored': add_attribute_ignored,
+         'ordinary.add-attribute-missing': add_attribute_missing,
+         'ordinary.add-attribute-modes': add_attribute_modes,
+         'ordinary.add-attribute-filter': add_attribute_filter,
          'ordinary.update-attributes': update_attributes,
          'ordinary.interactive-path-file': interactive_path_file,
          'ordinary.collapsed-move': collapsed_move,
