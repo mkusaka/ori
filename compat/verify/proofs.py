@@ -96,6 +96,7 @@ INDEX_EXPAND = "crates/fori/index/src/bitmap/expand.rs"
 INDEX_FRAME = "crates/fori/index/src/bitmap/frame.rs"
 INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
+INDEX_TALLY = "crates/fori/index/src/split/tally.rs"
 INDEX_POLICY = "crates/fori/index/src/split/policy.rs"
 INDEX_FORWARD = "crates/fori/index/src/split/forward.rs"
 INDEX_RANK = "crates/fori/index/src/split/rank.rs"
@@ -900,6 +901,21 @@ PROOFS = [
         ("select", INDEX_POLICY, "added as u64 * 100", "(added * 100) as u64", "possible arithmetic underflow/overflow"),
         ("select", INDEX_POLICY, "rows as u64 * percent as u64", "(rows as u32 * percent as u32) as u64", "possible arithmetic underflow/overflow"),
         ("select", INDEX_POLICY, "Ok((added as u64 * 100 <= rows as u64 * percent as u64).then_some(id))", "Ok(Some(id))", "postcondition not satisfied"),
+    ]),
+    ("F40", "verus", "compat/verify/fori_tally.rs", set(), [
+        ("step", INDEX_TALLY, "if removed {", "if !removed {", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("step", INDEX_TALLY, "return Step::Delete;", "return Step::Match;", "postcondition not satisfied"),
+        ("step", INDEX_TALLY, "order(), stage, base", "order(), base, stage", "postcondition not satisfied"),
+        ("step", INDEX_TALLY, "order(), stage, base", "Ordering::Equal, stage, base", "postcondition not satisfied"),
+        ("step", INDEX_TALLY, "Some(true) => Step::Add", "Some(true) => Step::Delete", "postcondition not satisfied"),
+        ("step", INDEX_TALLY, "Some(false) => Step::Delete", "Some(false) => Step::Match", "postcondition not satisfied"),
+        ("step", INDEX_TALLY, "None => Step::Match", "None => Step::Add", "postcondition not satisfied"),
+        ("increment", INDEX_TALLY, "count.checked_add(1)?", "count", "postcondition not satisfied"),
+        ("increment", INDEX_TALLY, "count.checked_add(1)?", "count + 1", "possible arithmetic underflow/overflow"),
+        ("increment", INDEX_TALLY, "added.checked_add(1)?", "added + 1", "possible arithmetic underflow/overflow"),
+        ("increment", INDEX_TALLY, "if addition { added.checked_add", "if !addition { added.checked_add", "postcondition not satisfied"),
+        ("increment", INDEX_TALLY, "else { added };", "else { count };", "postcondition not satisfied"),
+        ("increment", INDEX_TALLY, "Some((count, added))", "Some((added, count))", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

@@ -1098,9 +1098,29 @@ addition, monotonicity, admission on empty indexes and the default 20% rule.
 
 The caller checks the percentage and supplies the decoded flags, current row
 count and comparison result. The endpoint at 100% assumes additions do not
-exceed current rows. This proof does not establish how `Changes::compare`
-counts additions, checksum integrity, reset of discarded changes, installation
+exceed current rows. F40 checks local row decisions and counters. Neither
+proof establishes checksum integrity, reset of discarded changes, installation
 of a fresh base, or retirement of an old one.
+
+### F40 — split writer row decisions and counts
+
+`compat/verify/fori_tally.rs` imports `crates/fori/index/src/split/tally.rs`
+alongside F31's `merge.rs` and F39's `policy.rs`. `Changes::compare` uses
+`step` while both cursors have a row. A previously deleted slot stays deleted
+without comparing paths, so a recreated key cannot replace its old slot.
+Otherwise the smaller path and stage is an addition on the logical side or
+a deletion on the base side. Only identical keys match. The writer and reader
+share the same ordering decision but handle equal keys differently.
+
+`Changes::add` and the replacement branch use `increment` after encoding.
+Both advance the delta count; only an addition advances the rollover count.
+Overflow returns no pair. For any sequence of encoded row kinds fitting the
+32-bit count, the harness checks that the total partitions into additions
+and replacements. It composes one increment with the F39 threshold decision.
+
+Path comparison and the removed bit are caller inputs. The proof does not
+establish that the surrounding loop supplies every row exactly once, that
+matched entries have identical metadata, or that the emitted bytes are valid.
 
 ## Properties
 

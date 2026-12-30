@@ -298,6 +298,40 @@ fn split_additions_interleave_conflict_stages_without_replacing_a_base_key() -> 
 }
 
 #[test]
+fn split_again_counts_recreated_names_and_interleaved_stages_as_additions() -> Result<()> {
+    let mut bytes = encoded(4, &[(b"a", 1), (b"a", 3), (b"b", 0), (b"c", 0)])?;
+    bytes.truncate(bytes.len() - Sha1::LEN);
+    encode::finish::<Sha1>(&mut bytes, 0, false)?;
+    let base = Index::<Sha1>::parse(bytes)?;
+    let mut maps = Vec::new();
+    bitmap::write(&mut maps, &[1 << 2])?;
+    bitmap::write(&mut maps, &[])?;
+    let previous = delta(&base, &maps)?;
+    let original = Image::<Sha1>::open_with(previous.as_bytes().to_vec(), Timestamp::default(), false, |id| {
+        assert_eq!(id, base.checksum());
+        Ok(base.as_bytes().to_vec())
+    })?;
+    assert_eq!(original.deleted_slots(), &[1 << 2]);
+
+    // The original b slot stays deleted even though its key and value return.
+    let current = Index::<Sha1>::parse(encoded(4, &[(b"a", 1), (b"a", 2), (b"a", 3), (b"b", 0)])?)?;
+    assert!(current.split_again(&original, 49)?.base.is_some());
+    let write = current.split_again(&original, 50)?;
+    assert!(write.base.is_none());
+    let split = Index::<Sha1>::parse(write.delta)?;
+    assert_eq!(split.len(), 2);
+    let mut cursor = split.cursor();
+    for (name, stage) in [(b"a", 2), (b"b", 0)] {
+        let row = cursor.raw_advance()?.ok_or_else(bad)?;
+        assert_eq!((row.path, row.stage), (name.as_slice(), stage));
+    }
+    let (expanded, deleted) = split.expand_at(&base, Timestamp::default(), false)?;
+    assert_eq!(deleted, [0b1100]);
+    assert_eq!(expanded.as_bytes(), current.as_bytes());
+    Ok(())
+}
+
+#[test]
 fn split_rollover_counts_only_added_names_and_keeps_exact_ties() -> Result<()> {
     use fori_core::Reason;
 
