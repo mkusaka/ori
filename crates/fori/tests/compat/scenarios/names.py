@@ -2078,6 +2078,93 @@ def first_local_upstream(r):
     yield step('show-ref', '--verify', 'refs/heads/main')
 
 
+def push_fields(r):
+    seed(r)
+    r.setup('remote', 'add', 'publish', '../publish')
+    r.setup('branch', 'topic')
+    r.setup('update-ref', 'refs/remotes/publish/main', 'HEAD')
+    r.setup('commit', '--allow-empty', '-qm', 'ahead')
+    fmt = '--format=%(refname:short)|%(push)|%(push:short)|%(push:remotename)|%(push:remoteref)'
+    for mode in ('current', 'matching', 'simple', 'upstream', 'nothing'):
+        yield step('-c', 'push.default=' + mode, 'for-each-ref', fmt, 'refs/heads')
+    yield step('-c', 'remote.publish.mirror=true', 'refs', 'list', fmt, 'refs/heads')
+    yield step('-c', 'remote.publish.mirror=true', '-c', 'push.default=nothing', 'branch', fmt)
+    r.setup('config', 'branch.main.remote', 'publish')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    yield step('for-each-ref', '--format=%(push:nobracket,track)', 'refs/heads/main')
+    yield step('branch', '--sort=push:nobracket,track', fmt)
+    yield step('-c', 'push.default=current', 'refs', 'list', '--format=%(push:track)|%(push:trackshort)', 'refs/heads')
+    r.setup('remote', 'add', 'second', '../second')
+    yield step('-c', 'push.default=current', 'branch', fmt)
+    yield step('-c', 'remote.pushDefault=second', 'branch', fmt)
+    yield step('-c', 'remote.pushDefault=second', '-c', 'branch.main.pushRemote=publish', 'branch', fmt)
+
+
+def push_modifiers(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', '../origin')
+    r.setup('update-ref', 'refs/remotes/origin/main', 'HEAD')
+    r.setup('config', 'branch.main.remote', 'origin')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    r.setup('branch', 'side')
+    r.setup('commit', '--allow-empty', '-qm', 'ahead')
+    for arg in ('nobracket', 'track,nobracket,nobracket', 'trackshort,nobracket', 'track,trackshort',
+                'trackshort,track', 'remotename,track', 'remoteref,nobracket,track', 'track,remotename',
+                'remoteref,remotename', 'trackshort,remoteref', 'nobracket,nobracket'):
+        yield step('branch', '--format=%(refname:short)|%(push:' + arg + ')|%(upstream:' + arg + ')')
+    for arg in ('short,track', 'track,', 'strip=1,nobracket', 'nobracket,short'):
+        yield step('for-each-ref', '--format=%(push:' + arg + ')', 'refs/missing')
+        yield step('refs', 'list', '--sort=upstream:' + arg)
+    r.setup('tag', 'keep')
+    yield step('tag', '-d', '--sort=push:track,unknown', 'keep')
+    yield step('show-ref', '--verify', 'refs/tags/keep')
+    yield step('tag', '-d', '--sort=push:trackshort,nobracket', 'keep')
+
+
+def push_mappings(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('remote', 'add', 'origin', '../origin')
+    r.setup('update-ref', 'refs/remotes/origin/main', 'HEAD')
+    fmt = '--format=%(refname:short)|%(push)|%(push:remotename)|%(push:remoteref)|%(push:track)'
+    for spec in (':', 'refs/heads/main', 'refs/heads/*', 'refs/heads/main:short',
+                 '+refs/heads/*:refs/heads/team/*', 'refs/heads/side:refs/heads/main', 'HEAD~:refs/heads/test'):
+        yield step('-c', 'remote.origin.push=' + spec, 'for-each-ref', fmt, 'refs/heads')
+    first = 'refs/heads/main:refs/heads/exact'
+    pattern = 'refs/heads/*:refs/heads/team/*'
+    for a, b in ((first, pattern), (pattern, first), (first, '^refs/heads/main'), (pattern, '^refs/heads/main')):
+        yield step('-c', 'remote.origin.push=' + a, '-c', 'remote.origin.push=' + b, 'branch', '--sort=push', fmt)
+    r.setup('tag', 'mark')
+    for pattern in ('refs/missing', 'refs/tags', 'refs/heads'):
+        yield step('-c', 'remote.origin.push=refs/heads/main:', 'refs', 'list', fmt, pattern)
+    yield step('-c', 'remote.origin.push=refs/heads/*:bad', 'branch', fmt)
+    r.setup('config', 'remote.origin.push', first)
+    yield step('-c', 'push.default=nothing', 'branch', fmt)
+    yield step('-c', 'remote.origin.mirror=true', 'branch', fmt)
+
+
+def push_upstreams(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', '../origin')
+    r.setup('remote', 'add', 'publish', '../publish')
+    r.setup('branch', '--track', 'local', 'main')
+    r.setup('config', 'branch.main.remote', 'origin')
+    r.setup('config', 'branch.main.merge', 'refs/heads/topic')
+    r.setup('update-ref', 'refs/remotes/origin/topic', 'HEAD')
+    fmt = '--format=%(refname:short)|%(push:short)|%(push:remotename)|%(push:trackshort)'
+    for mode in ('simple', 'upstream', 'tracking', 'current', 'nothing'):
+        yield step('-c', 'push.default=' + mode, 'branch', fmt)
+        yield step('-c', 'push.default=' + mode, '-c', 'remote.pushDefault=publish', 'for-each-ref', fmt, 'refs/heads')
+    r.setup('config', 'branch.main.pushRemote', '../publish')
+    yield step('refs', 'list', fmt, 'refs/heads')
+    r.setup('config', 'branch.main.pushRemote', 'origin')
+    r.setup('config', '--unset-all', 'remote.origin.fetch')
+    for src in ('topic', 'main'):
+        r.setup('config', '--add', 'remote.origin.fetch', 'refs/heads/' + src + ':refs/remotes/origin/shared')
+    yield step('branch', fmt)
+    yield step('-c', 'remote.origin.fetch=^refs/heads/main', 'branch', fmt)
+
+
 def fork_shorthand(r):
     seed(r)
     r.setup('branch', '@')
@@ -3128,6 +3215,10 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.reset-hooks': reset_hooks,
          'names.short-metadata': short_metadata,
          'names.reset-alias': reset_alias,
+         'names.push-fields': push_fields,
+         'names.push-modifiers': push_modifiers,
+         'names.push-mappings': push_mappings,
+         'names.push-upstreams': push_upstreams,
          'names.fork-shorthand': fork_shorthand,
          'names.fork-validation': fork_validation,
          'names.branch-writer-scope': branch_writer_scope,

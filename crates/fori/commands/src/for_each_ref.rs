@@ -1,4 +1,5 @@
 mod base;
+mod push;
 mod quote;
 use quote::Quote;
 pub(crate) mod format;
@@ -626,8 +627,9 @@ struct Reader<'a, H: HashKind> {
     scratch: Vec<u8>,
     signatures: std::collections::BTreeMap<Id<H>, crate::log::signatures::Details>,
     signature_message: bool,
+    repo: &'a fori_repo::Repository,
     tracking: &'a [tracking::Tracking<'a>],
-    config: &'a fori_repo::Config,
+    push: Option<push::Push<'a>>,
     history: Option<fori_history::History<'a, H>>,
     bases: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     comparisons: std::collections::BTreeMap<&'a [u8], Id<H>>,
@@ -894,7 +896,12 @@ fn list<H: HashKind>(
         mailmap.load(ctx)?;
     }
     let objects = Objects { store: &store, minimum, mailmap, raw: Vec::new(), loaded: None };
-    let needs_tracking = q.format.has(b"upstream") || q.sorts.iter().any(|s| s.atom.key == b"upstream");
+    let fields = || q.format.atoms().chain(q.sorts.iter().map(|s| s.atom));
+    let needs_tracking =
+        fields().any(|a| a.key == b"upstream" || a.key == b"push" && !matches!(a.arg, b"remotename" | b"remoteref"));
+    let counts = fields().any(|a| {
+        matches!(a.key, b"upstream" | b"push") && matches!(a.arg, b"track" | b"trackshort" | b"track,nobracket")
+    });
     let tracking = if needs_tracking { tracking::read_with(&ctx.repo.config, &*refs)? } else { Vec::new() };
     let mut worktrees = std::collections::BTreeMap::new();
     if branches.is_some() || q.format.has(b"worktreepath") || q.sorts.iter().any(|s| s.atom.key == b"worktreepath") {
@@ -939,8 +946,9 @@ fn list<H: HashKind>(
             .atoms()
             .chain(q.sorts.iter().map(|s| s.atom))
             .any(|a| a.key == b"signature" && a.arg.is_empty()),
+        repo: &ctx.repo,
         tracking: &tracking,
-        config: &ctx.repo.config,
+        push: None,
         history: None,
         bases: Default::default(),
         comparisons: Default::default(),
@@ -949,8 +957,6 @@ fn list<H: HashKind>(
     };
     let points = &q.points;
     let tests = &q.tests;
-    let push_counts =
-        q.format.atoms().chain(q.sorts.iter().map(|s| s.atom)).any(|a| a.key == b"push" && a.arg.starts_with(b"track"));
     let mut base_queries = std::collections::BTreeMap::new();
     // Branch and tag register sort atoms first; for-each-ref verifies the format first.
     let (before, after) = if branches.is_some() || q.tags.is_some() {
@@ -974,7 +980,7 @@ fn list<H: HashKind>(
             _ => (),
         }
     }
-    if needs_tracking || push_counts || !reader.comparisons.is_empty() || !tests.is_empty() {
+    if counts || !reader.comparisons.is_empty() || !tests.is_empty() {
         reader.history = Some(ranges::history(ctx, &store)?);
     }
     // The backend reports names encountered during prefix enumeration, before

@@ -49,6 +49,11 @@ impl<'a> FetchMap<'a> {
 
     pub(crate) fn add(&mut self, raw: Option<&'a [u8]>) -> Result<()> {
         let spec = Spec::fetch(raw.ok_or_else(|| Error::invalid("empty remote fetch refspec"))?)?;
+        self.insert(spec);
+        Ok(())
+    }
+
+    pub(super) fn insert(&mut self, spec: Spec<'a>) {
         match (spec.mode, spec.wildcard()) {
             (Mode::Exclude, true) => self.negatives.push(spec),
             (Mode::Exclude, false) => {
@@ -64,7 +69,6 @@ impl<'a> FetchMap<'a> {
                 }
             }
         }
-        Ok(())
     }
 
     pub(crate) fn lookup(&self, name: &[u8]) -> Option<Vec<u8>> {
@@ -382,51 +386,28 @@ impl<H: HashKind> Reader<'_, H> {
         };
         let Some(branch) = name.strip_prefix(b"refs/heads/") else { return Ok(()) };
         let arg = atom.arg;
+        let upstream = find(self.tracking, branch).filter(|t| !t.target.is_empty());
         let pushed;
         let target = if atom.key == b"push" {
-            if matches!(arg, b"remotename" | b"remoteref") {
-                let setting = |key| self.config.branch_values(branch, key).flatten().next_back();
-                let remote = setting(b".pushremote")
-                    .or_else(|| self.config.get("remote.pushdefault"))
-                    .or_else(|| setting(b".remote"));
-                if arg == b"remotename" {
-                    out.extend_from_slice(remote.unwrap_or_default());
-                    return Ok(());
-                }
-                // A sole remote is implicit for refspec lookup, but not for remotename.
-                let remote = remote.unwrap_or_else(|| {
-                    let mut names = crate::transfer::config::ordered_names(self.config);
-                    match (names.next(), names.next()) {
-                        (Some(name), None) => name,
-                        _ => b"origin",
-                    }
-                });
-                for (key, value) in self.config.remote_fields(b".push") {
-                    if key != remote {
-                        continue;
-                    }
-                    let spec = value.ok_or_else(|| Error::invalid("missing push refspec"))?;
-                    if spec.starts_with(b"^") {
-                        return Err(Error::unsupported("negative push mapping"));
-                    }
-                    let spec = crate::transfer::refspec::Spec::fetch(spec)?;
-                    if let Some(mapped) = expand(spec, name) {
-                        out.extend_from_slice(&mapped);
-                        break;
-                    }
+            let push = match &mut self.push {
+                Some(push) => push,
+                None => self.push.insert(super::push::Push::read(&self.repo.config, &self.repo.layout)?),
+            };
+            let Some(value) = push.field(branch, name, upstream, arg)? else {
+                // A remote selector still requests details when a later count wins.
+                if atom.push_remote && matches!(arg, b"track" | b"track,nobracket") {
+                    write_counts(out, None, false, arg == b"track")?;
                 }
                 return Ok(());
-            }
-            pushed = match crate::revision::push::target(self.config, branch) {
-                Ok(target) => target,
-                Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision") => {
-                    return Ok(());
-                }
-                Err(e) => return Err(e),
             };
+            if matches!(arg, b"remotename" | b"remoteref") {
+                out.extend_from_slice(&value);
+                return Ok(());
+            }
+            pushed = value;
             &pushed
         } else {
-            let Some(t) = find(self.tracking, branch).filter(|t| !t.target.is_empty()) else { return Ok(()) };
+            let Some(t) = upstream else { return Ok(()) };
             match arg {
                 b"remotename" => return self.name(t.remote, b"", out),
                 b"remoteref" => return self.name(t.merge, b"", out),
@@ -435,7 +416,7 @@ impl<H: HashKind> Reader<'_, H> {
         };
         match arg {
             _ if target.is_empty() => {}
-            b"track" | b"track,nobracket" | b"nobracket,track" | b"trackshort" => {
+            b"track" | b"track,nobracket" | b"trackshort" => {
                 let short = arg == b"trackshort";
                 let bracket = arg == b"track";
                 let id = if target.starts_with(b"refs/") {

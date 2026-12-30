@@ -46,6 +46,7 @@ impl<'a> VerifiedFormat<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct Atom<'a> {
     pub peel: bool,
+    pub push_remote: bool,
     pub key: &'a [u8],
     pub arg: &'a [u8],
 }
@@ -104,6 +105,8 @@ impl<'a> Atom<'a> {
                 String::from_utf8_lossy(rest)
             ))
         };
+        let mut push_remote = false;
+        let mut arg = arg;
         let valid = match key {
             b"refname" | b"symref" | b"upstream" | b"push" => {
                 let name = matches!(arg, b"" | b"short")
@@ -111,13 +114,26 @@ impl<'a> Atom<'a> {
                 if name && arg.contains(&b'=') {
                     strip_count(arg)?;
                 }
-                if !name && matches!(key, b"refname" | b"symref") {
-                    return Err(invalid_arg(arg));
+                if !name {
+                    if matches!(key, b"refname" | b"symref") {
+                        return Err(invalid_arg(arg));
+                    }
+                    let mut field = b"".as_slice();
+                    let mut bare = false;
+                    for part in arg.split(|&c| c == b',') {
+                        match part {
+                            b"nobracket" => bare = true,
+                            b"track" | b"trackshort" => field = part,
+                            b"remotename" | b"remoteref" => {
+                                push_remote = key == b"push";
+                                field = part;
+                            }
+                            _ => return Err(invalid_arg(arg)),
+                        }
+                    }
+                    arg = if bare && field == b"track" { b"track,nobracket" } else { field };
                 }
-                name || matches!(
-                    arg,
-                    b"track" | b"trackshort" | b"track,nobracket" | b"nobracket,track" | b"remotename" | b"remoteref"
-                )
+                true
             }
             b"objectname" | b"tree" | b"parent" => matches!(arg, b"" | b"short") || arg.starts_with(b"short="),
             b"signature" => match arg {
@@ -219,7 +235,7 @@ impl<'a> Atom<'a> {
             b"authordate" | b"committerdate" | b"taggerdate" | b"creatordate" => {
                 // Git parses the date mode only when a matching identity exists.
                 let arg = if spec.contains(&b':') { arg } else { b"default" };
-                return Ok(Self { peel, key, arg });
+                return Ok(Self { peel, push_remote, key, arg });
             }
             b"flag" => true,
             b"color" | b"align" | b"if" | b"then" | b"else" | b"end" | b"rest" => false,
@@ -231,7 +247,7 @@ impl<'a> Atom<'a> {
             }
             return Err(Error::unsupported("reference format atom"));
         }
-        Ok(Self { peel, key, arg })
+        Ok(Self { peel, push_remote, key, arg })
     }
 }
 
