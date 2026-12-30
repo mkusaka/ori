@@ -99,12 +99,13 @@ impl Attributes {
         a.push(b"", b"[attr]binary -diff -merge -text");
         a
     }
-    pub fn open(repo: &Repository) -> Result<Self> {
-        let mut a = Self::new(repo.config.boolean("core.ignorecase", false)?);
+    /// Outside a repository only system and user rules participate.
+    pub fn standalone(config: &crate::Config, cwd: &Path) -> Result<Self> {
+        let mut a = Self::new(config.boolean("core.ignorecase", false)?);
         for file in [
             (!crate::discover::env_bool("GIT_ATTR_NOSYSTEM", false)?)
                 .then(|| Path::new("/etc/gitattributes").to_owned()),
-            rules::global(repo, "core.attributesfile", "attributes")?,
+            rules::global_at(config, cwd, "core.attributesfile", "attributes")?,
         ]
         .into_iter()
         .flatten()
@@ -113,6 +114,11 @@ impl Attributes {
                 a.push(b"", &data)
             }
         }
+        Ok(a)
+    }
+    pub fn open(repo: &Repository) -> Result<Self> {
+        let root = repo.layout.worktree.as_ref().unwrap_or(&repo.layout.git_dir);
+        let mut a = Self::standalone(&repo.config, root)?;
         // Git interns names in root, info, then subdirectory order, even
         // though info has highest priority when resolving each path.
         a.pending_info = rules::read(&repo.layout.common_dir.join("info/attributes"), false)?;

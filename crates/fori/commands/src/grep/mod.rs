@@ -98,6 +98,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 struct Search<'a, H: HashKind> {
     repo: &'a Repository,
     root_repo: &'a Repository,
+    overrides: &'a [OsString],
     store: ObjectStore<H>,
     opts: &'a Options,
     paths: &'a Pathspec,
@@ -140,13 +141,14 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
         pager.prepare(&mut opts)?;
     }
     let repo = &ctx.repo;
-    let paths = repo.config.pathspec(&repo.layout.prefix, &opts.paths)?;
+    let paths = Pathspec::grep(Some(&repo.layout.prefix), &opts.paths, repo.config.pathspec_defaults)?;
     if opts.recurse && opts.source == Source::Untracked {
         return Err(Error::invalid("--untracked not supported with --recurse-submodules"));
     }
     let mut search = Search::<H> {
         repo,
         root_repo: repo,
+        overrides: &ctx.overrides,
         store,
         opts: &opts,
         paths: &paths,
@@ -251,7 +253,7 @@ impl<H: HashKind> Search<'_, H> {
             (needs && repo.layout.worktree.is_none()).then(|| fori_repo::Attributes::open(repo)).transpose()?;
         let mut files = (needs && bare.is_none())
             .then(|| {
-                Cleaner::with_blobs(repo, image, |id: &Id<H>, data| {
+                crate::check_attr::PathAttributes::new(repo, self.overrides, image, |id: &Id<H>, data| {
                     if self.store.read(id, data)? != ObjectKind::Blob {
                         return Err(Error::corrupt("expected attribute blob"));
                     }
@@ -261,15 +263,36 @@ impl<H: HashKind> Search<'_, H> {
             .transpose()?;
         Ok(move |path: &[u8], scratch: &mut Vec<u8>| {
             let path = self.full(path, scratch);
-            let relative = path.strip_prefix(self.prefix);
-            if (self.opts.paths.is_empty() || self.paths.only_negative()) && relative.is_none() {
+            if self.paths.only_negative() && !path.starts_with(self.prefix) {
                 return Ok(false);
             }
-            let attrs = match &mut bare {
-                Some(attrs) => Some(attrs.query(path, false)),
-                None => files.as_mut().map(|f| f.checkout_attributes(path)).transpose()?,
+            let attrs = if let Some(files) = &mut files {
+                if self.opts.revisions.is_empty() {
+                    Some(files.resolve(self.paths, path)?)
+                } else {
+                    // A named tree checks the path before asking for the live object mode.
+                    let mode = if self.paths.has_object_mode()
+                        && self.paths.diff_needs_object_mode(
+                            path,
+                            true,
+                            Some(&files.cleaner.checkout_attributes(path)?),
+                        )? {
+                        Some(files.work_mode(path)?)
+                    } else {
+                        None
+                    };
+                    Some(files.cleaner.checkout_attributes(path)?.with_object_mode(mode))
+                }
+            } else {
+                bare.as_mut().map(|attrs| attrs.query(path, false))
             };
-            Ok(self.paths.matches(path, attrs.as_ref())? && self.opts.within_depth(relative.unwrap_or(path))?)
+            if !self.opts.revisions.is_empty()
+                && let Some(depth) = self.opts.depth
+            {
+                self.paths.matches_tree_at_depth(path, attrs.as_ref(), depth, self.prefix)
+            } else {
+                self.paths.matches_at_depth(path, attrs.as_ref(), self.opts.depth, self.prefix)
+            }
         })
     }
 
@@ -480,36 +503,6 @@ impl<H: HashKind> Search<'_, H> {
 }
 
 impl Options {
-    fn within_depth(&self, path: &[u8]) -> Result<bool> {
-        let Some(depth) = self.depth else { return Ok(true) };
-        let shallow = |p: &[u8]| memchr::memchr_iter(b'/', p).count() <= depth;
-        if self.paths.is_empty() {
-            return Ok(shallow(path));
-        }
-        for spec in &self.paths {
-            let raw = spec.as_bytes();
-            if raw.starts_with(b":") || raw.split(|&b| b == b'/').any(|s| s == b"..") {
-                return Err(Error::unsupported("grep depth with magic or parent pathspec"));
-            }
-            if raw.iter().any(|c| b"*?[\\".contains(c)) {
-                if self.paths.len() == 1 {
-                    return Ok(true);
-                }
-                return Err(Error::unsupported("grep depth with mixed wildcard paths"));
-            }
-            let raw = raw.strip_prefix(b"./").unwrap_or(raw);
-            let base = raw.strip_suffix(b"/").unwrap_or(raw);
-            if base.is_empty() || base == b"." {
-                if shallow(path) {
-                    return Ok(true);
-                }
-            } else if base == path || path.strip_prefix(base).and_then(|s| s.strip_prefix(b"/")).is_some_and(shallow) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     fn parallel<T: Sync>(
         &self,
         paths: &[T],
