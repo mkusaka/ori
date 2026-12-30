@@ -865,6 +865,76 @@ def pending_history(r):
     yield step('log', '--cherry-pick', '--format=%s', 'main...topic')
 
 
+def grep_standalone_attributes(r):
+    r.env['GIT_CEILING_DIRECTORIES'] = str(r.base.resolve())
+    r.env['GIT_ATTR_NOSYSTEM'] = '1'
+    r.write('../outside/a', b'needle\n').chmod(0o755)
+    r.write('../outside/b', b'needle\n').chmod(0o644)
+    r.write('../outside/dir/a', b'needle\n')
+    r.write('../outside/.gitattributes', b'a local\ndir other\n')
+    r.write('../outside/dir/.gitattributes', b'a local\n')
+    r.write('../outside/global', b'a pick\nb -pick\n')
+    (r.base / 'outside/alias').symlink_to('dir')
+    for pattern in (':(attr:local)a', ':(attr:!local)a', ':(attr:!local,glob)**/a',
+                    ':(attr:builtin_objectmode=100755)', ':(exclude,attr:!local)b',
+                    ':(glob)../a', ':/a', ':(top)alias/a'):
+        yield step('-C', '../outside', 'grep', '--no-index', '-l', 'needle', '--', pattern)
+    for pattern in (':(attr:pick)', ':(attr:-pick)', ':(attr:pick !local)a'):
+        yield step('-C', '../outside', '-c', 'core.attributesFile=global', '-c', 'grep.fallbackToNoIndex=true',
+                   'grep', '-l', 'needle', '--', pattern)
+
+
+def grep_directory_attributes(r):
+    seed(r)
+    r.write('dir/a', b'first\n')
+    r.write('dir/b', b'first\n')
+    r.write('other/a', b'first\n')
+    r.write('.gitattributes', b'a pick\ndir pick\n')
+    r.write('dir/.gitattributes', b'a pick\nb -pick\n')
+    r.write('other/.gitattributes', b'a pick\n')
+    r.write('.gitignore', b'dir/b\n')
+    for pattern in (':(attr:pick)', ':(attr:pick)other/a', ':(attr:!pick)', ':(exclude,attr:pick)a'):
+        yield step('grep', '--no-index', '-l', 'first', '--', pattern)
+    r.write('.git/info/attributes', b'a -pick\n')
+    yield step('grep', '--no-index', '-l', 'first', '--', ':(attr:pick)')
+    for args in (('../a',), (':/a',), (':(top,attr:-pick)a',), ('../other', 'a')):
+        yield step('-C', 'dir', 'grep', '--no-index', '-l', 'first', '--', *args)
+    yield step('-C', 'dir', 'grep', '--no-index', '--exclude-standard', '--max-depth=0', '-l', 'first')
+
+
+def grep_depth(r):
+    seed(r)
+    for path in ('dir/a', 'dir/b', 'dir/sub/a', 'dir/sub/deep/b', 'other/a'):
+        r.write(path, b'first\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'nested')
+    for mode, tree in (((), ()), (('--cached',), ()), (('--no-index',), ()), ((), ('HEAD',))):
+        for patterns in ((':(icase)DIR',), ('dir', '*/a'), ('dir/sub/..',),
+                         ('dir/', ':(exclude)dir/b'), (':(glob)**/a',), (':(exclude)dir',)):
+            yield step('grep', *mode, '--max-depth=0', '-l', 'first', *tree, '--', *patterns)
+    yield step('-C', 'dir', 'grep', '-l', '--max-depth=0', 'first', '--', '../other', 'sub')
+    yield step('grep', '--max-depth=0', '-l', 'first', 'HEAD', '--', '*/a', 'dir')
+    yield step('grep', '--max-depth=0', '-l', 'first', 'HEAD', '--', 'dir', 'dir/*')
+
+
+def grep_object_modes(r):
+    seed(r)
+    r.write('bin', b'first\n').chmod(0o755)
+    r.write('.gitattributes', b'bin pick\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'executable')
+    for mode, tree in (((), ()), (('--cached',), ()), (('--no-index',), ()), ((), ('HEAD',))):
+        yield step('grep', *mode, '-l', 'first', *tree, '--', ':(attr:builtin_objectmode=100755)')
+    (r.root / 'bin').chmod(0o644)
+    yield step('grep', '--cached', '-l', 'first', '--', ':(attr:builtin_objectmode=100644)bin')
+    (r.root / '.gitattributes').unlink()
+    yield step('grep', '--cached', '-l', 'first', '--', ':(attr:pick)bin')
+    yield step('grep', '--no-index', '-l', 'first', '--', ':(attr:pick)bin')
+    yield step('grep', '-l', 'first', 'HEAD', '--', ':(attr:pick)bin')
+    yield step('grep', '-l', 'first', '--', ':(attr:builtin_objectmode=100644)bin')
+    yield step('grep', '-l', 'first', 'HEAD', '--', ':(attr:builtin_objectmode=100644)bin')
+
+
 def tree_attributes(r):
     seed(r)
     r.write('sub/b', b'first\n')
@@ -1784,6 +1854,10 @@ cases = {
     'revision.mixed-show': mixed_show,
     'revision.history-selection': history_selection,
     'revision.grep-sources': grep_sources,
+    'revision.grep-standalone-attributes': grep_standalone_attributes,
+    'revision.grep-directory-attributes': grep_directory_attributes,
+    'revision.grep-depth': grep_depth,
+    'revision.grep-object-modes': grep_object_modes,
     'revision.partial-readers': partial_readers,
     'revision.offline-objects': offline_objects,
     'revision.promisor-boundary': promisor_boundary,

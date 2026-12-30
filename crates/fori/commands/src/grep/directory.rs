@@ -25,9 +25,24 @@ fn open(fd: &OwnedFd, leaf: &[u8], directory: bool) -> Result<Option<OwnedFd>> {
     }
 }
 
+fn rules(fd: &OwnedFd, name: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Some(file) = open(fd, name, false)? else { return Ok(None) };
+    let file = File::from(file);
+    let leaf = OsStr::from_bytes(name);
+    if !file.metadata().map_err(|e| Error::io("stat", leaf, e))?.is_file() {
+        return Ok(None);
+    }
+    const LIMIT: u64 = 100 * 1024 * 1024;
+    let mut data = Vec::new();
+    file.take(LIMIT).read_to_end(&mut data).map_err(|e| Error::io("read", leaf, e))?;
+    Ok(((data.len() as u64) < LIMIT).then_some(data))
+}
+
 #[derive(Default)]
 struct Listing {
     ignore: Option<fori_repo::Ignore>,
+    attributes: Option<fori_repo::Attributes>,
+    worktree: bool,
     names: Vec<u8>,
     spans: Vec<Range<usize>>,
 }
@@ -40,28 +55,27 @@ impl Listing {
         opts: &Options,
         paths: &Pathspec,
         depth: usize,
-        prefix: usize,
+        prefix: &[u8],
     ) -> Result<()> {
         if depth > 256 {
             return Err(Error::unsupported("deep grep directory"));
         }
         let base = path.len();
+        let dir = path.strip_suffix(b"/").unwrap_or(path);
         let mut pushed = false;
-        if let Some(rules) = &mut self.ignore
-            && let Some(file) = open(fd, b".gitignore", false)?
+        if let Some(ignore) = &mut self.ignore
+            && let Some(data) = rules(fd, b".gitignore")?
         {
-            let file = File::from(file);
-            let origin = OsStr::from_bytes(path).to_owned();
-            if file.metadata().map_err(|e| Error::io("stat .gitignore", &origin, e))?.is_file() {
-                const LIMIT: u64 = 100 * 1024 * 1024;
-                let mut data = Vec::new();
-                file.take(LIMIT).read_to_end(&mut data).map_err(|e| Error::io("read .gitignore", &origin, e))?;
-                if (data.len() as u64) < LIMIT {
-                    let dir = path.strip_suffix(b"/").unwrap_or(path);
-                    rules.push(dir, std::path::Path::new(&origin).join(".gitignore"), &data);
-                    pushed = true;
-                }
-            }
+            ignore.push(dir, std::path::Path::new(OsStr::from_bytes(dir)).join(".gitignore"), &data);
+            pushed = true;
+        }
+        let mut pushed_attrs = false;
+        if self.worktree
+            && let Some(attrs) = &mut self.attributes
+            && let Some(data) = rules(fd, b".gitattributes")?
+        {
+            attrs.push(dir, &data);
+            pushed_attrs = true;
         }
         let entries = Dir::read_from(fd).map_err(|e| Error::io("opendir", OsStr::from_bytes(path), e.into()))?;
         for entry in entries {
@@ -90,25 +104,39 @@ impl Listing {
             }
             match kind {
                 FileType::Directory => {
-                    if opts.paths.is_empty() && opts.depth.is_some_and(|max| depth >= max) {
+                    path.push(b'/');
+                    let dir = path.strip_suffix(b"/").unwrap_or(path);
+                    let attrs = self.attributes.as_mut().map(|a| a.query(dir, true).with_object_mode(Some(0o040000)));
+                    if !paths.matches_at_depth(path, attrs.as_ref(), opts.depth, prefix)? {
                         continue;
                     }
                     let Some(child) = open(fd, name, true)? else { continue };
-                    path.push(b'/');
                     self.walk(&child, path, opts, paths, depth.saturating_add(1), prefix)?;
                 }
-                FileType::RegularFile
-                    if paths.matches(path, None)?
-                        && opts.within_depth(
-                            path.get(prefix..).ok_or_else(|| Error::invalid("invalid grep prefix"))?,
-                        )? =>
-                {
+                FileType::RegularFile => {
+                    let mode = if self.attributes.is_some() && paths.needs_object_mode(path, false) {
+                        let stat = match fs::statat(fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+                            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => stat,
+                            Ok(_) | Err(Errno::NOENT) => continue,
+                            Err(e) => return Err(Error::io("stat", OsStr::from_bytes(path), e.into())),
+                        };
+                        Some(if stat.st_mode & 0o100 == 0 { 0o100644 } else { 0o100755 })
+                    } else {
+                        None
+                    };
+                    let attrs = self.attributes.as_mut().map(|a| a.query(path, false).with_object_mode(mode));
+                    if !paths.matches_at_depth(path, attrs.as_ref(), opts.depth, prefix)? {
+                        continue;
+                    }
                     let start = self.names.len();
                     self.names.extend_from_slice(path);
                     self.spans.push(start..self.names.len());
                 }
                 _ => (),
             }
+        }
+        if pushed_attrs && let Some(attrs) = &mut self.attributes {
+            attrs.pop();
         }
         if pushed && let Some(rules) = &mut self.ignore {
             rules.pop();
@@ -121,16 +149,19 @@ impl Listing {
 // untracked scan would instead return a collapsed "child/" marker.
 impl<H: fori_core::HashKind> super::Search<'_, H> {
     pub(super) fn directory(&self, cwd: &std::path::Path, out: &mut Matches) -> Result<()> {
-        let root =
-            fs::open(cwd, flags() | OFlags::DIRECTORY, Mode::empty()).map_err(|e| Error::io("open", cwd, e.into()))?;
-        let mut listing = Listing::default();
+        let from_root = !self.opts.paths.is_empty() || self.opts.exclude == Some(true);
+        let start = if from_root { self.repo.layout.worktree.as_deref().unwrap_or(cwd) } else { cwd };
+        let root = fs::open(start, flags() | OFlags::DIRECTORY, Mode::empty())
+            .map_err(|e| Error::io("open", start, e.into()))?;
+        let mut listing = Listing { worktree: true, ..Listing::default() };
         if self.opts.exclude == Some(true) {
-            if !self.prefix.is_empty() {
-                return Err(Error::unsupported("grep parent exclusion layers"));
-            }
             listing.ignore = Some(fori_repo::Ignore::open(self.repo)?);
         }
-        listing.walk(&root, &mut self.prefix.to_vec(), self.opts, self.paths, 0, self.prefix.len())?;
+        if self.paths.needs_attributes() {
+            listing.attributes = Some(fori_repo::Attributes::open(self.repo)?);
+        }
+        let mut base = if from_root { Vec::new() } else { self.prefix.to_vec() };
+        listing.walk(&root, &mut base, self.opts, self.paths, 0, self.prefix)?;
         let mut paths: Vec<_> = listing.spans.into_iter().filter_map(|r| listing.names.get(r)).collect();
         paths.sort_unstable();
         let image = fori_index::Image::empty();
@@ -196,10 +227,7 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
     if opts.max == Some(0) {
         return Ok(ExitStatus::Failure);
     }
-    let paths = ctx.config.pathspec(b"", &opts.paths)?;
-    if paths.needs_attributes() {
-        return Err(Error::unsupported("grep attribute pathspec"));
-    }
+    let paths = Pathspec::grep(None, &opts.paths, ctx.config.pathspec_defaults)?;
     let quote = ctx.config.boolean("core.quotepath", true)?;
     let root = fs::open(&ctx.cwd, flags() | OFlags::DIRECTORY, Mode::empty())
         .map_err(|e| Error::io("open", &ctx.cwd, e.into()))?;
@@ -207,7 +235,10 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
     if opts.exclude == Some(true) {
         listing.ignore = Some(fori_repo::Ignore::standalone(&ctx.config, &ctx.cwd)?);
     }
-    listing.walk(&root, &mut Vec::new(), &opts, &paths, 0, 0)?;
+    if paths.needs_attributes() {
+        listing.attributes = Some(fori_repo::Attributes::standalone(&ctx.config, &ctx.cwd)?);
+    }
+    listing.walk(&root, &mut Vec::new(), &opts, &paths, 0, b"")?;
     let mut paths: Vec<_> = listing.spans.into_iter().filter_map(|r| listing.names.get(r)).collect();
     paths.sort_unstable();
     let mut result = Matches::default();

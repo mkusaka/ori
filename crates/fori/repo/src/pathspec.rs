@@ -261,6 +261,13 @@ impl Item {
     fn matches(&self, path: &[u8]) -> bool {
         self.match_kind(path, false).is_some()
     }
+    fn within_depth(&self, path: &[u8], kind: Option<PathMatch>, depth: usize) -> bool {
+        if kind == Some(PathMatch::Wildcard) {
+            return true;
+        }
+        let Some(tail) = path.get(self.text.len()..) else { return true };
+        memchr::memchr_iter(b'/', tail.strip_prefix(b"/").unwrap_or(tail)).count() <= depth
+    }
     fn match_kind(&self, path: &[u8], directory: bool) -> Option<PathMatch> {
         if self.text.is_empty() {
             return Some(PathMatch::Recursive);
@@ -419,6 +426,15 @@ impl Pathspec {
     }
     // None means a filesystem comparison, not a worktree-root prefix.
     pub(crate) fn parse_args(prefix: Option<&[u8]>, args: &[OsString], defaults: PathspecDefaults) -> Result<Self> {
+        Self::compile(prefix, args, defaults, false)
+    }
+
+    /// Unlike a filesystem diff, grep permits top and attribute magic even outside a repository.
+    pub fn grep(prefix: Option<&[u8]>, args: &[OsString], defaults: PathspecDefaults) -> Result<Self> {
+        Self::compile(prefix, args, defaults, true)
+    }
+
+    fn compile(prefix: Option<&[u8]>, args: &[OsString], defaults: PathspecDefaults, grep: bool) -> Result<Self> {
         let PathspecDefaults { literal, glob, noglob, icase } = defaults.resolved()?;
         let literal = literal == Some(true);
         let mut items = Vec::new();
@@ -442,7 +458,7 @@ impl Pathspec {
                 )));
             }
             let attr = magic.bare_attr || magic.attr_clause;
-            if prefix.is_none() && (magic.top || attr) {
+            if !grep && prefix.is_none() && (magic.top || attr) {
                 let unsupported = match (magic.top, attr) {
                     (true, true) => "'top' (mnemonic: '/'), 'attr'",
                     (true, false) => "'top' (mnemonic: '/')",
@@ -464,7 +480,12 @@ impl Pathspec {
             }
             needs_attrs |= !magic.requirements.is_empty();
             only_negative &= magic.exclude;
-            items.push(Item::new(prefix, raw, magic)?)
+            // Rooted grep patterns are match strings, not operands to resolve on disk.
+            items.push(if grep && magic.top {
+                Item::compile(magic, raw.to_vec(), 0)?
+            } else {
+                Item::new(prefix, raw, magic)?
+            })
         }
         Ok(Self { items, needs_attrs, only_negative })
     }
@@ -598,19 +619,7 @@ impl Pathspec {
     /// Git dir.c:dir_match tests attributes on untracked directories before
     /// descending, even when the pathspec itself names a file further down.
     pub fn descend_with_attributes(&self, dir: &[u8], attrs: &Resolved<'_>) -> Result<bool> {
-        let mut selected = self.only_negative;
-        for item in &self.items {
-            let leading = !item.magic.exclude
-                && (item.pattern.is_some() || dir.len() < item.text.len())
-                && item.shares_prefix(dir);
-            if (leading || item.matches(dir)) && item.attributes_match(Some(attrs))? {
-                if item.magic.exclude {
-                    return Ok(false);
-                }
-                selected = true;
-            }
-        }
-        Ok(selected)
+        self.match_path(dir, Some(attrs), None, b"", true)
     }
     /// dir.c:exclude_matches_pathspec includes the fixed part of negative
     /// arguments, independently of the eventual attribute selection.
@@ -731,9 +740,80 @@ impl Pathspec {
         Ok(false)
     }
     pub fn matches(&self, path: &[u8], attrs: Option<&Resolved<'_>>) -> Result<bool> {
-        let mut selected = self.only_negative;
+        self.match_path(path, attrs, None, b"", false)
+    }
+
+    /// Apply depth to each matching item before combining inclusions and exclusions.
+    /// A wildcard match is recursive regardless of the limit (Git dir.c).
+    pub fn matches_at_depth(
+        &self,
+        path: &[u8],
+        attrs: Option<&Resolved<'_>>,
+        depth: Option<usize>,
+        prefix: &[u8],
+    ) -> Result<bool> {
+        self.match_path(path, attrs, depth, prefix, path.ends_with(b"/"))
+    }
+
+    /// Git tree-walk.c considers depth-limited items in reverse spelling order.
+    /// An over-depth directory match stops that search, unlike an index scan.
+    pub fn matches_tree_at_depth(
+        &self,
+        path: &[u8],
+        attrs: Option<&Resolved<'_>>,
+        depth: usize,
+        prefix: &[u8],
+    ) -> Result<bool> {
+        if self.items.len() <= 1 {
+            return self.matches_at_depth(path, attrs, Some(depth), prefix);
+        }
+        let matches = |exclude| -> Result<bool> {
+            let mut best = None;
+            for item in self.items.iter().filter(|item| item.magic.exclude == exclude) {
+                let Some(kind) = item.match_kind(path, false) else { continue };
+                let allowed = item.within_depth(path, Some(kind), depth);
+                if (!allowed || item.attributes_match(attrs)?)
+                    && best.is_none_or(|(name, _)| item.text.as_slice() > name)
+                {
+                    best = Some((item.text.as_slice(), allowed));
+                }
+            }
+            Ok(best.is_some_and(|(_, allowed)| allowed))
+        };
+        let selected = if self.only_negative {
+            path.strip_prefix(prefix).is_some_and(|p| memchr::memchr_iter(b'/', p).count() <= depth)
+        } else {
+            matches(false)?
+        };
+        Ok(selected && !matches(true)?)
+    }
+
+    fn match_path(
+        &self,
+        path: &[u8],
+        attrs: Option<&Resolved<'_>>,
+        depth: Option<usize>,
+        prefix: &[u8],
+        leading: bool,
+    ) -> Result<bool> {
+        let shallow = |tail: &[u8]| depth.is_none_or(|max| memchr::memchr_iter(b'/', tail).count() <= max);
+        let mut selected = self.only_negative
+            && (leading && prefix.starts_with(path) || path.strip_prefix(prefix).is_some_and(shallow));
         for item in &self.items {
-            if !item.applies(path, attrs)? {
+            let kind = item.match_kind(path, false);
+            // A possible wildcard descendant still has to pass the directory depth check.
+            if kind.is_none()
+                && !(leading
+                    && !item.magic.exclude
+                    && (item.pattern.is_some() || path.len() < item.text.len())
+                    && item.shares_prefix(path))
+            {
+                continue;
+            }
+            if depth.is_some_and(|max| !item.within_depth(path, kind, max)) {
+                continue;
+            }
+            if !item.attributes_match(attrs)? {
                 continue;
             }
             if item.magic.exclude {

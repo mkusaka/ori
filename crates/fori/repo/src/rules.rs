@@ -42,7 +42,7 @@ pub(crate) fn relative<'a>(base: &[u8], path: &'a [u8], fold: bool) -> Option<&'
 pub fn global(repo: &Repository, key: &str, default: &str) -> Result<Option<PathBuf>> {
     global_at(&repo.config, repo.layout.worktree.as_ref().unwrap_or(&repo.layout.git_dir), key, default)
 }
-fn global_at(config: &crate::Config, cwd: &Path, key: &str, default: &str) -> Result<Option<PathBuf>> {
+pub(crate) fn global_at(config: &crate::Config, cwd: &Path, key: &str, default: &str) -> Result<Option<PathBuf>> {
     if let Some(p) = config.path(key)? {
         return Ok(Some(cwd.join(p)));
     }
