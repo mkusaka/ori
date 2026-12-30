@@ -239,39 +239,6 @@ fn complete(out: &mut dyn Write, all: bool) -> Result<ExitStatus> {
     Ok(ExitStatus::Success)
 }
 
-fn long_option(arg: &[u8]) -> Result<Option<(&'static [u8], bool)>> {
-    let name = arg.split(|&b| b == b'=').next().unwrap_or_default();
-    let negative = name.starts_with(b"no-") || matches!(arg, b"n" | b"no");
-    let prefix = if negative { name.strip_prefix(b"no-").unwrap_or_default() } else { name };
-    let mut candidates = NAMES.iter().copied().rev().filter(|n| n.starts_with(prefix));
-    let Some(found) = candidates.next() else {
-        eprintln!("error: unknown option `{}'", String::from_utf8_lossy(name));
-        return Ok(None);
-    };
-    if found != prefix {
-        if let Some(flag) = std::env::var_os("GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS")
-            && fori_repo::config_boolean(Some(flag.as_bytes()))?
-        {
-            return Err(Error::invalid(format!(
-                "disallowed abbreviated or ambiguous option '{}'",
-                String::from_utf8_lossy(name)
-            )));
-        }
-        if let Some(other) = candidates.next() {
-            let other = if arg == b"no-" { found } else { other };
-            let neg = if negative { "no-" } else { "" };
-            eprintln!(
-                "error: ambiguous option: {} (could be --{neg}{} or --{neg}{})",
-                String::from_utf8_lossy(name),
-                String::from_utf8_lossy(other),
-                String::from_utf8_lossy(found)
-            );
-            return Ok(None);
-        }
-    }
-    Ok(Some((found, !negative)))
-}
-
 fn execute(mut location: Location<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
     let (config, layout, cwd, out) = match &mut location {
         Location::Repository(ctx) => {
@@ -327,7 +294,9 @@ fn execute(mut location: Location<'_, '_>, args: &[OsString]) -> Result<ExitStat
             }
             continue;
         };
-        let Some((name, enabled)) = long_option(long)? else { return crate::help::usage_error(b"ls-remote") };
+        let Some((name, enabled)) = crate::options::long_option(long, NAMES)? else {
+            return crate::help::usage_error(b"ls-remote");
+        };
         let attached = long.splitn(2, |&b| b == b'=').nth(1);
         if enabled && takes_value(name) {
             let Some(value) = attached.or_else(|| args.next()) else {

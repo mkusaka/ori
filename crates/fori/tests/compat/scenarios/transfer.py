@@ -5425,6 +5425,86 @@ test -f ready && touch concurrent
     assert (r.root / 'concurrent').exists()
 
 
+def hook_arguments(r):
+    r.write('.git/hooks/pre-push', b'''#!/bin/sh
+for arg do printf '<%s>' "$arg"; done >>seen
+printf '\\n' >>seen
+''').chmod(0o755)
+    yield step('hook', 'run', '--end-of-options', 'pre-push', '--', '--jobs=0', '-h', '', 'two words')
+    yield step('hook', 'run', 'pre-push', '--', '--end-of-options', '--', '--to-stdin=absent')
+    yield step('hook', 'run', 'pre-push', '--end-of-options', '--', 'value')
+    yield step('hook', 'run', 'pre-push', '--end-of-options')
+    yield step('hook', 'run', 'pre-push', '--end-of-options', '--jobs=2')
+    yield step('hook', 'run', '--', 'pre-push')
+    yield step('hook', 'run', 'pre-push', 'extra', '--', 'tail')
+    assert (r.root/'seen').read_bytes() == (b'<--jobs=0><-h><><two words>\n'
+                                           b'<--end-of-options><--><--to-stdin=absent>\n<value>\n\n')
+
+
+def hook_option_inputs(r):
+    r.write('data=one', b'first\0line\n')
+    r.write('--', b'second\n')
+    r.write('--end-of-options', b'third\n')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\necho start >>seen\ncat >>seen\n').chmod(0o755)
+    yield step('hook', 'run', '--to=data=one', 'pre-push', '--j=1')
+    yield step('hook', 'run', 'pre-push', '--t', '--', '--jobs', '1')
+    yield step('hook', 'run', '--jo', '1', '--to-stdin', '--end-of-options', 'pre-push')
+    yield step('hook', 'run', '--to=absent', '--no-t', '--jobs=-2', '--no-j', 'pre-push')
+    assert (r.root/'seen').read_bytes() == b'start\nfirst\0line\nstart\nsecond\nstart\nthird\nstart\n'
+
+
+def hook_list_options(r):
+    r.setup('config', 'hook.one.event', 'pre-push')
+    r.setup('config', 'hook.one.command', 'touch called')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch called\n').chmod(0o755)
+    for args in [('--', 'pre-push'), ('--end-of-options', 'pre-push'), ('-zz', '--s', 'pre-push'),
+                 ('pre-push', '--show', '--no-s', '-z'), ('--s', 'pre-push', '--end-of-options'),
+                 ('pre-push', '--', '-z'), ('--', '-'), ('--n', 'pre-push'), ('--show=1', 'pre-push')]:
+        yield step('hook', 'list', *args)
+    assert not (r.root/'called').exists()
+
+
+def hook_option_policy(r):
+    r.write('.git/hooks/custom', b'#!/bin/sh\necho custom >>seen\n').chmod(0o755)
+    yield step('hook', 'run', '--i', 'pre-push')
+    yield step('hook', 'run', '--ignore-missing', '--no-ign', 'pre-push')
+    yield step('hook', 'list', '--a', 'custom')
+    yield step('hook', 'run', '--allow', '--no-a', 'custom')
+    assert not (r.root/'seen').exists()
+    yield step('hook', 'run', 'custom', '--a')
+    r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = '1'
+    for option in ('--a', '--j=1', '--n', '--no-i'):
+        yield step('hook', 'run', '--allow-unknown-hook-name', option, 'custom')
+    yield step('hook', 'list', '--s', 'pre-push')
+    yield step('hook', 'run', '--allow-unknown-hook-name', 'custom', '--', '--j')
+    assert (r.root/'seen').read_bytes() == b'custom\ncustom\n'
+
+
+def hook_bad_options(r):
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch called\n').chmod(0o755)
+    for args in [(), ('unknown',), ('--', 'run', 'pre-push'), ('--end-of-options', 'run', 'pre-push'),
+                 ('list',), ('list', '-x', 'pre-push'), ('run',), ('run', '--'), ('run', '-'),
+                 ('run', '--jobs=-2', 'pre-push', 'extra')]:
+        yield step('hook', *args)
+    for option in ('--no', '--no-', '--no-j=1', '--no-to-stdin=', '--i=false', '--allow=yes',
+                   '--jo=bad', '--jo', '--t', '-x', '--end', '--h', '--git-completion-helper'):
+        yield step('hook', 'run', 'pre-push', option)
+    assert not (r.root/'called').exists()
+
+
+def hook_usage(r):
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch called\n').chmod(0o755)
+    for sub in [(), ('run',), ('list',)]:
+        for option in ('--git-completion-helper', '--git-completion-helper-all'):
+            yield step('hook', *sub, option)
+    for sub in ('run', 'list'):
+        for option in ('-h', '--help', '--help-all'):
+            yield step('hook', sub, 'pre-push', option)
+    yield step('hook', 'list', '-zh')
+    yield step('hook', 'run', '--jobs=-3', '-h')
+    assert not (r.root/'called').exists()
+
+
 def hook_job_options(r):
     r.setup('config', 'hook.check.event', 'pre-push')
     r.setup('config', 'hook.check.command', 'echo ran >>seen')
@@ -8771,6 +8851,12 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'hook.parallel': hook_parallel,
          'hook.config-jobs': hook_config_jobs,
          'hook.job-options': hook_job_options,
+         'hook.arguments': hook_arguments,
+         'hook.option-inputs': hook_option_inputs,
+         'hook.list-options': hook_list_options,
+         'hook.option-policy': hook_option_policy,
+         'hook.bad-options': hook_bad_options,
+         'hook.usage': hook_usage,
          'hook.parallel-disabled': hook_parallel_disabled,
          'hook.exec-failure': hook_exec_failure,
          'hook.subdir-input': hook_subdir_input,
