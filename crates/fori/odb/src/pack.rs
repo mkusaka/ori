@@ -12,6 +12,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use window::Scratch;
 
 // Detailed ranges are for a separate diagnostic fetch, never the phase timings.
@@ -412,6 +413,17 @@ pub struct Reader<'a, H: HashKind> {
     headers: headers::Headers,
     pin: bool,
 }
+
+#[derive(Default)]
+struct TreeWork {
+    count: usize,
+    bytes: u64,
+    compressed: u64,
+    decode: Duration,
+    hash: Duration,
+    output: Duration,
+}
+
 fn blob_headers<H: HashKind>(
     index: &Index<H>,
     file: &File,
@@ -548,6 +560,23 @@ impl<H: HashKind> Reader<'_, H> {
             return Err(fori_core::Reason::Missing(id.to_string()).into());
         }
         Ok(info)
+    }
+
+    /// Time verified whole packed trees in a separate diagnostic walk only.
+    pub fn measure_tree_work(&mut self) {
+        self.scratch.tree_work = Some(Box::default());
+    }
+
+    /// Emit once after the walk so Trace2 formatting stays outside its timers.
+    pub fn report_tree_work(&mut self) {
+        if let Some(work) = self.scratch.tree_work.take() {
+            fori_core::trace::number("fetch", "tree_count", work.count);
+            fori_core::trace::number("fetch", "tree_bytes", work.bytes);
+            fori_core::trace::number("fetch", "tree_compressed", work.compressed);
+            fori_core::trace::number("fetch", "tree_decode_ns", work.decode.as_nanos());
+            fori_core::trace::number("fetch", "tree_hash_ns", work.hash.as_nanos());
+            fori_core::trace::number("fetch", "tree_output_ns", work.output.as_nanos());
+        }
     }
 
     /// Index searches skipped by verified reads after an exact header lookup.
@@ -817,16 +846,30 @@ impl<H: HashKind> ObjectStore<H> {
                         let mut remaining = size;
                         let sink = output.ok_or_else(invalid)?;
                         if size <= buf.len() as u64 {
+                            let timing = scratch.tree_work.as_mut().filter(|_| VERIFY && kind == ObjectKind::Tree);
+                            let start = timing.as_ref().map(|_| Instant::now());
                             let bytes = decoder.body(buf, size as usize).map_err(|_| invalid())?;
+                            let decoded = start.map(|_| Instant::now());
                             if VERIFY && hash_object::<H>(kind, bytes)? != *id {
                                 return Err(invalid());
+                            }
+                            let verified = start.map(|_| Instant::now());
+                            let state = scratch.state.insert(decoder.state());
+                            prefix(sink, kind, size)?;
+                            sink.write_all(bytes).map_err(|e| Error::io("write object", &idx.path, e))?;
+                            if let (Some(work), Some(start), Some(decoded), Some(verified)) =
+                                (timing, start, decoded, verified)
+                            {
+                                work.output += verified.elapsed();
+                                work.decode += decoded - start;
+                                work.hash += verified - decoded;
+                                work.count += 1;
+                                work.bytes = work.bytes.saturating_add(size);
+                                work.compressed = work.compressed.saturating_add(state.total_in());
                             }
                             if VERIFY && kind == ObjectKind::Tree && trace_ranges() {
                                 fori_core::trace::number("odb", "buffered_tree_bytes", size);
                             }
-                            scratch.state = Some(decoder.state());
-                            prefix(sink, kind, size)?;
-                            sink.write_all(bytes).map_err(|e| Error::io("write object", &idx.path, e))?;
                             return Ok((kind, size));
                         }
                         // A streamed answer cannot be retracted on a late checksum

@@ -341,11 +341,20 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
                 hour_compare.load(None, 'transfer')
             other['walk_work'] = work
+            hour_compare.load(None, 'transfer')  # Legacy walks have no nested clocks.
+            nested = dict(work, tree_count=1, tree_bytes=17, tree_compressed=25,
+                          tree_decode_ns=6011, tree_hash_ns=2101, tree_output_ns=205)
+            sample['walk_work'] = nested
+            with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
+                hour_compare.load(None, 'transfer')
+            other['walk_work'] = nested
             _, measured = hour_compare.load(None, 'transfer')
             for counts_only in (False, True):
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     hour_compare.compare_transfer(old, measured, counts_only=counts_only)
                 self.assertIn('verified trees/B 1/17', out.getvalue())
+                self.assertIn('buffered tree compressed B 25', out.getvalue())
+                self.assertEqual('6011/2101/205, other 4028' in out.getvalue(), not counts_only)
                 self.assertEqual('1001/12345/710' in out.getvalue(), not counts_only)
                 self.assertEqual('unattributed 35.9, body 12.3, header 1.0, links 0.7' in out.getvalue(), not counts_only)
             new = copy.deepcopy(old)
@@ -980,10 +989,25 @@ class Measurement(unittest.TestCase):
         timed = row.copy()
         clocks = [dict(root, event='data', category='fetch', key=k, value=str(v))
                   for k, v in zip(bench.WALK_FIELDS, [0, 18000, 1600, 3, 550])]
-        bench.fetch_visits(map(json.dumps, [start, enter, leave, *clocks, dict(clocks[0], thread='worker'), done]), timed)
+        nested = [dict(root, event='data', category='fetch', key=k, value=str(v))
+                  for k, v in zip(bench.TREE_FIELDS, [2, 519, 399, 9000, 8000, 1000])]
+        events = [start, enter, leave, *clocks, *nested, dict(clocks[0], thread='worker'),
+                  dict(nested[0], thread='worker'), dict(nested[1], sid='root/server'), done]
+        bench.fetch_visits(map(json.dumps, events), timed)
         work = tp.walk_summary(row, ranges, timed)
         self.assertEqual((work['buffered_bytes'], work['below_260'], work['walk_header_ns']), (519, 1, 0))
-        for key, bad in [('walk_trees', 5), ('walk_trees', 2), ('buffered', 4), ('buffered_bytes', 259),
+        self.assertEqual((work['tree_count'], work['tree_bytes'], work['tree_compressed']), (2, 519, 399))
+        for field in bench.TREE_FIELDS:
+            partial = work.copy()
+            del partial[field]
+            with self.assertRaises(ValueError):
+                tp.check_walk(partial, [4])
+            for bad in ([], [0, 0]):
+                with self.assertRaises(ValueError):
+                    tp.walk_summary(row, ranges, dict(timed, **{field: bad}))
+        for key, bad in [('tree_count', 3), ('tree_bytes', 518), ('tree_compressed', 1),
+                         ('tree_decode_ns', 9001), ('tree_hash_ns', -1), ('tree_output_ns', True),
+                         ('walk_trees', 5), ('walk_trees', 2), ('buffered', 4), ('buffered_bytes', 259),
                          ('walk_tree_bytes', 518), ('below_260', 2), ('walk_body_ns', 21000),
                          ('walk_links_ns', True), ('walk_header_ns', -1)]:
             with self.assertRaises(ValueError, msg=key):
@@ -994,6 +1018,17 @@ class Measurement(unittest.TestCase):
         for bad in ([], [0, 0]):
             with self.assertRaises(ValueError):
                 tp.walk_summary(row, ranges, dict(timed, walk_header_ns=bad))
+
+    def test_walk_without_buffered_trees(self):
+        import transfer_profile as tp
+
+        work = dict.fromkeys((*bench.WALK_FIELDS, *bench.TREE_FIELDS), 0)
+        work.update(walk_us=4, walk_body_ns=2000, buffered=0, buffered_bytes=0, below_260=0,
+                    walk_trees=1, walk_tree_bytes=25)
+        tp.check_walk(work, [2])
+        for key in bench.TREE_FIELDS:
+            with self.assertRaises(ValueError, msg=key):
+                tp.check_walk(dict(work, **{key: 1}), [2])
 
     def test_pack_probe_regions(self):
         import transfer_profile as tp

@@ -89,10 +89,11 @@ def walk_summary(row, detail, timed):
             if not probe.get(key) or probe[key] != row.get(key):
                 raise ValueError(f'walk probe changed {key}')
     durations = [us for name, us in timed['fetch_phases_us'] if name == 'walk_objects']
-    if len(durations) != 1 or any(len(timed.get(k, [])) != 1 for k in bench.WALK_FIELDS):
+    fields = (*bench.WALK_FIELDS, *bench.TREE_FIELDS)
+    if len(durations) != 1 or any(len(timed.get(k, [])) != 1 for k in fields):
         raise ValueError('expected one timed walk')
     sizes = detail.get('buffered_tree_bytes', [])
-    work = {key: timed[key][0] for key in bench.WALK_FIELDS}
+    work = {key: timed[key][0] for key in fields}
     work.update(walk_us=durations[0], buffered=len(sizes), buffered_bytes=sum(sizes),
                 below_260=sum(n < 260 for n in sizes))
     check_walk(work, row['closure_objects'])
@@ -101,9 +102,16 @@ def walk_summary(row, detail, timed):
 
 def check_walk(work, visits):
     fields = {*bench.WALK_FIELDS, 'walk_us', 'buffered', 'buffered_bytes', 'below_260'}
-    if (not isinstance(work, dict) or set(work) != fields or len(visits) != 1
+    if (not isinstance(work, dict) or set(work) not in (fields, fields.union(bench.TREE_FIELDS)) or len(visits) != 1
             or any(type(n) is not int or n < 0 for n in work.values())):
         raise ValueError('invalid walk work')
+    # These three timers are nested in body, not additional walk phases.
+    if 'tree_count' in work:
+        measured = sum(work[k] for k in bench.TREE_FIELDS if k.endswith('_ns'))
+        if (work['tree_count'] != work['buffered'] or work['tree_bytes'] != work['buffered_bytes']
+                or work['tree_compressed'] < work['tree_count'] or measured > work['walk_body_ns']
+                or not work['tree_count'] and (measured or work['tree_compressed'])):
+            raise ValueError('inconsistent buffered tree work')
     # The enclosing Trace2 duration is rounded to microseconds.
     if sum(work[k] for k in fields if k.endswith('_ns')) > (work['walk_us'] + 1) * 1000:
         raise ValueError('walk timers exceed enclosing phase')

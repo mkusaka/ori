@@ -34,14 +34,6 @@ pub(super) fn compress(z: &mut Deflate, mut bytes: &[u8], out: &mut impl Write) 
     }
 }
 
-fn header(z: &mut Deflate, kind: ObjectKind, size: u64, out: &mut impl Write) -> Result<()> {
-    let mut buf = [0; 32];
-    let mut cursor = io::Cursor::new(buf.as_mut_slice());
-    write!(cursor, "{} {size}\0", kind.name()).map_err(|_| Error::invalid("object header too long"))?;
-    let used = cursor.position() as usize;
-    compress(z, &buf[..used], out)
-}
-
 pub(super) fn shared(path: &Path, setting: i32) -> Result<()> {
     if setting == 0 {
         return Ok(());
@@ -292,7 +284,7 @@ impl<H: HashKind> ObjectStore<H> {
             let z = compressor.get_or_insert_with(|| Deflate::new(level, true, 15));
             let result = (|| {
                 let mut out = io::BufWriter::new(&mut temp);
-                header(z, kind, data.len() as u64, &mut out)?;
+                compress(z, kind.header(data.len() as u64, &mut [0; 32]), &mut out)?;
                 if !data.is_empty() {
                     compress(z, data, &mut out)?;
                 }
@@ -575,7 +567,7 @@ impl<H: HashKind> Transaction<'_, H> {
         let mut temp = TempFile::new(self.private_dir()?, FileMode::ReadOnly)?;
         let mut z = Deflate::new(self.store.options.compression.unwrap_or(1), true, 15);
         let mut out = io::BufWriter::new(&mut temp);
-        header(&mut z, kind, size, &mut out)?;
+        compress(&mut z, kind.header(size, &mut [0; 32]), &mut out)?;
         let mut hash = ObjectHasher::<H>::new(kind, size);
         let mut buf = [0; 32768];
         let mut left = size;

@@ -70,6 +70,25 @@ fn verified_body_reuses_one_lookup_without_reordering_packs() -> Test {
         assert_eq!(&bytes, expected);
         assert!(reader.next_body.is_none());
         assert_eq!(reader.reused_lookups(), 1);
+
+        assert!(reader.scratch.tree_work.is_none());
+        reader.measure_tree_work();
+        reader.read_display(id, &mut bytes)?;
+        reader.read(blob, &mut bytes)?;
+        reader.stored_header(id)?;
+        assert_eq!(reader.scratch.tree_work.as_ref().unwrap().count, 0);
+        reader.read(id, &mut bytes)?;
+        assert_eq!(&bytes, expected);
+        let work = reader.scratch.tree_work.as_ref().unwrap();
+        assert_eq!(work.count, 1);
+        assert_eq!(work.bytes, expected.len() as u64);
+        let compressed = work.compressed;
+        assert!(compressed > 0);
+        reader.read(id, &mut bytes)?;
+        let work = reader.scratch.tree_work.as_ref().unwrap();
+        assert_eq!((work.count, work.compressed), (2, compressed * 2));
+        reader.report_tree_work();
+        assert!(reader.scratch.tree_work.is_none());
         fs::remove_dir_all(root)?;
         Ok(())
     }
