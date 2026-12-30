@@ -1039,6 +1039,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         && (list.sides
             || list.has_paths()
             || list.walk.order != Order::Default
+                && (list.no_walk.is_some()
+                    || list.header.is_some()
+                    || list.search.is_some()
+                    || list.unpacked
+                    || list.in_order
+                    || filtered)
             || !list.objects
                 && (physical || list.cherry_pick || list.cherry_mark || list.only_left.is_some() || list.boundary))
     {
@@ -1370,9 +1376,13 @@ fn show<H: HashKind>(
         (0, usize::MAX)
     };
     let reverse_selected = (skip != 0 || remaining != usize::MAX) && std::mem::take(&mut list.walk.reverse);
-    let mut reverse_missing = list.walk.reverse && list.missing == objects::Missing::Promisor;
+    let collect_gaps = list.missing != objects::Missing::Error && !list.exclude_promisor;
+    let ordered = collect_gaps && list.walk.order != Order::Default;
+    let mut reverse_missing = !ordered && list.walk.reverse && list.missing == objects::Missing::Promisor;
     let rewrite = list.walk.rewrite_parents;
-    let mut walk = if range.negative.is_empty()
+    let mut walk = if ordered {
+        history.ordered_with_gaps(&range.tips, &range.negative, list.walk)?
+    } else if range.negative.is_empty()
         && let Some(sorted) = list.no_walk
     {
         history.tip_walk(&range.tips, list.walk, sorted)?
@@ -1382,8 +1392,17 @@ fn show<H: HashKind>(
     if list.children && !list.count && !list.quiet {
         walk.prepare_children()?;
     }
-    if list.missing != objects::Missing::Error && !list.exclude_promisor {
+    if collect_gaps && !ordered {
         walk.collect_missing_parents()?;
+    }
+    // Git transfers the pre-sort missing set to the report before showing commits.
+    // In print modes selected gaps then appear as ordinary IDs as well.
+    let gaps = ordered && !walk.missing_parents().is_empty();
+    if gaps {
+        let out = objects.as_mut().map_or(&mut report, |o| &mut o.report);
+        for &id in walk.missing_parents() {
+            out.record_tip(id);
+        }
     }
     if let Some(o) = &objects {
         for id in &o.edges {
@@ -1402,7 +1421,7 @@ fn show<H: HashKind>(
     {
         o.packs = std::mem::take(&mut packs);
     }
-    let mut limit = if list.count && !list.unpacked && list.search.is_none() { 256 } else { 1 };
+    let mut limit = if list.count && !list.unpacked && list.search.is_none() && !gaps { 256 } else { 1 };
     let mut grep_line = Vec::new();
     let mut plain = crate::pretty::Format::default();
     if list.header.is_some() && list.pretty.is_none() {
@@ -1421,8 +1440,8 @@ fn show<H: HashKind>(
         _ => revision::minimum(&ctx.repo.config, &store)?,
     };
     let mut rewritten = Vec::new();
-    let verbose = list.header.is_some() || list.timestamp;
-    let need = if list.objects && !graph_rows || verbose || list.search.is_some() {
+    let verbose = list.header.is_some() || list.timestamp && !gaps;
+    let need = if list.objects && !graph_rows && !gaps || verbose || list.search.is_some() {
         fori_history::Need::Bodies
     } else {
         fori_history::Need::Ids
@@ -1448,8 +1467,13 @@ fn show<H: HashKind>(
         }
         Ok(())
     };
-    let mut checked = 0;
+    let mut checked = if ordered { walk.missing_parents().len() } else { 0 };
     while remaining != 0 && walk.read_page(need, limit, &mut page)? {
+        let gap = gaps && page.ids().first().is_some_and(|&id| walk.ordered_gap(id));
+        if gap && matches!(list.missing, objects::Missing::Allow | objects::Missing::Promisor) {
+            parents(&mut objects, &mut report, page.ids())?;
+            continue;
+        }
         // Reverse walks discover absent ancestors before emitting their descendants.
         if std::mem::take(&mut reverse_missing) {
             parents(&mut objects, &mut report, walk.missing_parents())?;
@@ -1480,7 +1504,7 @@ fn show<H: HashKind>(
                 continue;
             }
         }
-        if let Some(o) = &mut objects {
+        if !gap && let Some(o) = &mut objects {
             if need == fori_history::Need::Ids {
                 for &id in page.ids() {
                     o.roots.push(walk.commit_tree(id)?);
@@ -1493,7 +1517,7 @@ fn show<H: HashKind>(
                 o.roots.push(fori_history::Commit::<H>::parse(raw)?.tree);
             }
         }
-        if !list.in_order && !list.unpacked && list.search.is_none() {
+        if !gaps && !list.in_order && !list.unpacked && list.search.is_none() {
             limit = 256;
         }
         let commits = if filtered && let Some(o) = &mut objects {
@@ -1532,14 +1556,19 @@ fn show<H: HashKind>(
                 let (_, raw) =
                     bodies.find(|(oid, _)| oid == id).ok_or_else(|| Error::corrupt("missing rev-list commit body"))?;
                 let commit = fori_history::Commit::<H>::parse(raw)?;
-                if list.timestamp {
-                    bytes.extend_from_slice(commit.time.to_string().as_bytes());
-                    bytes.push(b' ');
-                }
                 Some((raw, commit))
             } else {
                 None
             };
+            if list.timestamp {
+                let time = match &body {
+                    Some((_, commit)) => commit.time,
+                    None if gap => 0,
+                    None => walk.commit_row(*id)?.time,
+                };
+                bytes.extend_from_slice(time.to_string().as_bytes());
+                bytes.push(b' ');
+            }
             if !list.no_commit_header {
                 if list.pretty.is_some() && !oneline {
                     bytes.extend_from_slice(b"commit ");
@@ -1552,7 +1581,7 @@ fn show<H: HashKind>(
                 let width = widths.get(index).copied().unwrap_or(raw.len());
                 bytes.extend_from_slice(raw.get(..width).ok_or_else(|| Error::invalid("invalid abbreviation length"))?);
             }
-            if list.children || list.parents {
+            if !gap && (list.children || list.parents) {
                 if list.children {
                     walk.child_ids(*id, &mut rewritten)?;
                 } else {

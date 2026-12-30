@@ -2115,6 +2115,75 @@ def missing_range(r):
             yield step('rev-list', '--objects', '--missing=allow-any', name)
 
 
+def ordered_fork(r):
+    omission_history(r)
+    side = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD^', '-m', 'side').strip().decode()
+    merge = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-p', side, '-m', 'merge').strip().decode()
+    return side, merge
+
+
+def missing_ordered_limits(r):
+    omission_history(r)
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    with missing_loose(r, 'HEAD~2'):
+        # The pre-sort walk finds the gap even when no commit will be printed.
+        for args in (('-0',), ('-1',), ('--skip=2',), ('--min-parents=1',), ('--max-parents=0',),
+                     ('--since=@1000000000',), ('--reverse', '--count'), ('--missing-only', '-1')):
+            yield step('rev-list', '--topo-order', '--missing=print-info', *args, 'HEAD')
+        yield step('rev-list', '--missing=print-info', '-1', 'HEAD')
+
+
+def missing_ordered_fork(r):
+    side, merge = ordered_fork(r)
+    with missing_loose(r, 'HEAD^'):
+        for order in ('--date-order', '--topo-order'):
+            for args in ((merge,), ('--parents', merge), ('--first-parent', merge), ('--reverse', merge),
+                         ('--abbrev-commit', 'HEAD', side), ('--count', side, 'HEAD')):
+                yield step('rev-list', order, '--missing=print', *args)
+
+
+def missing_ordered_objects(r):
+    _, merge = ordered_fork(r)
+    with missing_loose(r, 'HEAD^'):
+        for action in ('print-info', 'allow-any'):
+            for args in ((), ('--count',), ('--reverse',), ('--no-object-names',), ('--skip=3',)):
+                yield step('rev-list', '--objects', '--date-order', '--missing=' + action, *args, merge)
+        yield step('rev-list', '--objects', '--topo-order', '--missing=print', '--missing-only', merge)
+
+
+def missing_ordered_author(r):
+    side, merge = ordered_fork(r)
+    yield step('rev-list', '--author-date-order', '--missing=print-info', merge)
+    with missing_loose(r, 'HEAD^'):
+        for args in (('HEAD',), ('-0', merge), ('--count', side, 'HEAD'), ('--objects', merge)):
+            yield step('rev-list', '--author-date-order', '--missing=print', *args)
+        yield step('rev-list', '--author-date-order', '--missing=allow-any', '-1', merge)
+
+
+def missing_ordered_promises(r):
+    _, merge = ordered_fork(r)
+    with missing_loose(r, 'HEAD^'):
+        for args in ((), ('-1',), ('--min-parents=1',), ('--reverse',), ('--objects',), ('--count',)):
+            yield step('rev-list', '--topo-order', '--missing=allow-promisor', *args, merge)
+        yield step('rev-list', '--date-order', '--missing=allow-any', '--parents', merge)
+
+
+def missing_ordered_timestamps(r):
+    _, merge = ordered_fork(r)
+    with missing_loose(r, 'HEAD^'):
+        for args in ((), ('--reverse',), ('--parents',), ('--objects',), ('--abbrev-commit',)):
+            yield step('rev-list', '--date-order', '--timestamp', '--missing=print-info', *args, merge)
+        yield step('rev-list', '--topo-order', '--timestamp', '--missing=allow-any', merge)
+
+
+def missing_ordered_siblings(r):
+    side, merge = ordered_fork(r)
+    with missing_loose(r, 'HEAD'), missing_loose(r, side):
+        for order in ('--date-order', '--topo-order'):
+            for args in ((), ('--parents',), ('--reverse',), ('--first-parent',), ('--count', '-1')):
+                yield step('rev-list', order, '--missing=print-info', *args, merge)
+
+
 def missing_commit_walk(r):
     omission_history(r)
     with missing_loose(r, 'HEAD^'):
@@ -3090,6 +3159,13 @@ cases = {
     'revision.missing-groups': missing_groups,
     'revision.missing-tag-target': missing_tag_target,
     'revision.missing-range': missing_range,
+    'revision.missing-ordered-limits': missing_ordered_limits,
+    'revision.missing-ordered-fork': missing_ordered_fork,
+    'revision.missing-ordered-objects': missing_ordered_objects,
+    'revision.missing-ordered-author': missing_ordered_author,
+    'revision.missing-ordered-promises': missing_ordered_promises,
+    'revision.missing-ordered-siblings': missing_ordered_siblings,
+    'revision.missing-ordered-timestamps': missing_ordered_timestamps,
     'revision.missing-commit-walk': missing_commit_walk,
     'revision.missing-commit-limits': missing_commit_limits,
     'revision.missing-tip-ids': missing_tip_ids,
