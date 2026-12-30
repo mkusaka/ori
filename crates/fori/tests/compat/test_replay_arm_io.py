@@ -1,14 +1,17 @@
 """Separate time spent waiting for a free ARM slot from actual idle gaps."""
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
+import hashlib
 from io import StringIO
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile, ZipInfo
 
 from io_assignments import VOLUME_CHECKS
+from mixed_jobs import io_jobs
 from replay_arm_io import replay
 
 
@@ -45,12 +48,114 @@ class SplitQueues(unittest.TestCase):
         self.jobs.append(dict(step(name, start, end), id=len(self.jobs)+1, steps=steps, status='completed',
                               labels=['linux'], runner_id=4, run_id=42, run_attempt=1, head_sha=HEAD))
 
-    def report(self, head=HEAD):
+    def report(self, head=HEAD, *, workload=False):
         data = dict(total_count=len(self.jobs), jobs=self.jobs[::-1])
         (self.root / 'jobs.json').write_text(json.dumps(data))
         with redirect_stdout(StringIO()) as output:
-            status = replay(self.root, split_head=head)
+            status = replay(self.root, split_head=head, with_workload=workload)
         return status, output.getvalue()
+
+    def pack(self, *, offsets=(0, 2, 6), change=None, rows=None):
+        platform = 'ubuntu-24.04-arm'
+        artifacts = []
+        for row in rows if rows is not None else io_jobs(platform):
+            if row['os'] != platform:
+                continue
+            shard = row['shard']
+            trial = self.jobs[2+shard]['steps'][0]
+            start = datetime.strptime(trial['started_at'], '%Y-%m-%dT%H:%M:%SZ')
+            name = f'writer-errors-{platform}-{shard}'
+            path = self.root / (name + '.zip')
+            members = [('durability.log', 'PASS')]
+            for group in row['writers'].splitlines():
+                kind, *writers = group.split()
+                lines = [f'{writer} {kind} baseline {{}}' for writer in writers]
+                lines.append(f'I/O writers {len(writers)} planned 100 passed 100 failures 0')
+                if change and shard == 5:
+                    change(lines)
+                members.append((kind + '.log', '\n'.join(lines) + '\n'))
+            self.assertEqual(len(members), 3)
+            with ZipFile(path, 'w') as archive:
+                # Member order is unrelated to execution order. Use DOS two-second ticks.
+                for (member, text), offset in reversed(list(zip(members, offsets))):
+                    stamp = start + timedelta(seconds=offset)
+                    archive.writestr(ZipInfo(member, stamp.timetuple()[:6]), text)
+            artifacts.append(dict(name=name, id=200+shard, workflow_run=dict(id=42, head_sha=HEAD),
+                                  digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()))
+        self.manifest = self.root / 'artifacts.json'
+        self.manifest.write_text(json.dumps(dict(total_count=6, artifacts=artifacts[::-1])))
+
+    def test_workload_uses_verified_plan_order_and_planned_not_passed(self):
+        self.jobs[-1]['conclusion'] = self.jobs[-1]['steps'][0]['conclusion'] = 'failure'
+
+        def red(lines):
+            lines[-1] = lines[-1].replace('passed 100 failures 0', 'passed 80 failures 20')
+
+        self.pack(change=red)
+        status, text = self.report(workload=True)
+        self.assertEqual(status, 1)
+        self.assertEqual(text.count('format job='), 12)
+        self.assertIn('format job=8 artifact=205 sha256-reftable', text)
+        self.assertIn('approx-seconds=2 planned=100 failures=20 ms/planned=20.0 peer-job=7', text)
+        self.assertIn('approx-seconds=4 planned=100 failures=20 ms/planned=40.0 peer-job=7', text)
+        self.assertEqual(text.count('relative-ms/planned=1.000'), 12)
+
+    def test_workload_requires_all_six_bound_archives_and_split(self):
+        self.pack()
+        self.assertEqual(self.report(workload=True)[0], 0)
+        for fields in (dict(run_attempt=True), dict(run_id=42.0)):
+            with patch.dict(self.jobs[-1], **fields), self.assertRaises(ValueError):
+                self.report(workload=True)
+        with self.assertRaisesRegex(ValueError, 'requires --split'):
+            self.report(None, workload=True)
+        path = self.root / 'writer-errors-ubuntu-24.04-arm-5.zip'
+        path.write_bytes(b'replaced')
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            self.report(workload=True)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, 'no-zip'):
+            self.report(workload=True)
+        self.pack()
+        data = json.loads(self.manifest.read_text())
+        data['artifacts'][0]['workflow_run']['head_sha'] = 'b'*40
+        self.manifest.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, 'wrong run'):
+            self.report(workload=True)
+        self.assertEqual(self.report()[0], 0)
+
+    def test_workload_rejects_unordered_foreign_or_truncated_member_times(self):
+        for offsets in ((-4, 2, 6), (0, 6, 4), (0, 2, 2), (0, 2, 4), (0, 2, 10)):
+            self.pack(offsets=offsets)
+            with self.subTest(offsets=offsets), self.assertRaisesRegex(ValueError, 'timestamp'):
+                self.report(workload=True)
+
+    def test_hash_peer_requires_the_same_writer_order_even_when_counts_match(self):
+        rows = list(io_jobs('ubuntu-24.04-arm'))
+        peer = next(row for row in rows if row['os'] == 'ubuntu-24.04-arm' and row['shard'] == 5)
+        first, second = peer['writers'].splitlines()
+        kind, *writers = second.split()
+        peer['writers'] = first + '\n' + ' '.join([kind, *reversed(writers)])
+        self.pack(rows=rows)
+        with patch('replay_arm_io.io_jobs', return_value=rows):
+            with self.assertRaisesRegex(ValueError, 'identical writer order'):
+                self.report(workload=True)
+
+    def test_no_rates_for_shortcuts_or_lost_verdicts(self):
+        def missed(lines):
+            lines[0] = 'FAIL ' + lines[0].split()[0] + ' baseline missing'
+            lines[-1] = lines[-1].replace('failures 0', 'failures 1')
+
+        def missing(lines):
+            lines[-1] = lines[-1].replace('passed 100', 'passed 99')
+
+        def hidden(lines):
+            lines[-1] = lines[-1].replace('failures 0', 'failures 1')
+
+        for change, reason in [(missed, 'baseline'), (missing, 'outcomes'), (hidden, 'verdict'),
+                               (lambda lines: lines.insert(0, lines.pop()), 'after summary')]:
+            self.pack(change=change)
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                self.report(workload=True)
 
     def test_dependency_delay_is_not_idle_and_matrix_order_is_not_pickup_order(self):
         status, text = self.report()

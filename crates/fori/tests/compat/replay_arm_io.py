@@ -3,9 +3,11 @@ import argparse
 from datetime import datetime
 from pathlib import Path
 import re
+from zipfile import BadZipFile
 
-from io_assignments import VOLUME_CHECKS, owners, snapshot
-from mixed_jobs import ARM_AFTER_VOLUME
+from io_assignments import VOLUME_CHECKS, archives, owners, snapshot, zip_evidence
+from mixed_jobs import ARM_AFTER_VOLUME, io_jobs
+from replay_io import receipts
 
 
 def interval(job):
@@ -65,17 +67,79 @@ def queue_times(label, queue, ready, eligible):
     print(f'{label} delay={delay}s idle={idle}s trials={trials}s publish={uploads}s other={overhead}s tail={tail}s')
 
 
-def replay(directory, *, split_head=None):
+def workload(named, artifacts, files):
+    platform = 'ubuntu-24.04-arm'
+    plan = {f"writer-errors-{platform}-{row['shard']}": row
+            for row in io_jobs(platform) if row['os'] == platform}
+    if plan.keys() != {name for name in named if name.startswith(f'writer-errors-{platform}-')}:
+        raise ValueError('need the tested ARM writer plan')
+    observed = {name for name in artifacts.keys() | files.keys() if name.startswith('writer-errors-ubuntu-')}
+    if observed - plan.keys() - {'writer-errors-ubuntu-24.04-volume'}:
+        raise ValueError('unexpected Linux writer archive')
+    samples = {}
+    for name, row in plan.items():
+        job, _ = named[name]
+        trial = next(step for step in job['steps'] if step['name'] == 'Trial ' + name)
+        start, end = (datetime.strptime(trial[key], '%Y-%m-%dT%H:%M:%SZ')
+                      for key in ('started_at', 'completed_at'))
+        timings = {}
+        if name in files and files[name].stat().st_size > 32 << 20:
+            raise ValueError(f'{name}: oversized ARM archive')
+        with zip_evidence(name, files, artifacts.get(name)) as (state, stream):
+            if stream is None:
+                raise ValueError(f'{name}: {state}')
+            totals = receipts(files[name], row, stream=stream, timings=timings)
+        if totals['baseline_failures'] or (totals['failures'] and trial['conclusion'] != 'failure'):
+            raise ValueError(f'{name}: failed baseline or inconsistent verdict')
+        # ZIP member times are local, rounded down to two seconds. Use only
+        # archives consistent with the UTC trial and the serial producer order.
+        previous = datetime(*timings['durability'])
+        if previous > end or (start - previous).total_seconds() > 2:
+            raise ValueError(f'{name}: durability timestamp outside trial')
+        for group in row['writers'].splitlines():
+            kind, *writers = group.split()
+            stamp, planned, passed, failures = timings[kind]
+            current = datetime(*stamp)
+            duration = int((current - previous).total_seconds())
+            if duration <= 0 or current > end:
+                raise ValueError(f'{name}: inconsistent {kind} timestamp')
+            if planned - passed > failures:
+                raise ValueError(f'{name}: missing trial outcomes')
+            key = kind, tuple(writers)
+            if key in samples:
+                raise ValueError(f'{name}: repeated writer group')
+            samples[key] = job['id'], artifacts[name]['id'], duration, planned, failures
+            previous = current
+        if (end - previous).total_seconds() > 2:
+            raise ValueError(f'{name}: last writer timestamp does not match trial end')
+    lines = []
+    for (kind, writers), (job, artifact, duration, planned, failures) in samples.items():
+        algorithm, backend = kind.split('-')
+        peer = ('sha256' if algorithm == 'sha1' else 'sha1') + '-' + backend
+        if (peer, writers) not in samples:
+            raise ValueError(f'{kind}: no opposite-hash group with identical writer order')
+        other, _, elapsed, count, _ = samples[peer, writers]
+        rate = duration / planned
+        lines.append(f'format job={job} artifact={artifact} {kind} writers={len(writers)} '
+                     f'approx-seconds={duration} planned={planned} failures={failures} ms/planned={1000*rate:.1f} '
+                     f'peer-job={other} peer-planned={count} relative-ms/planned={rate*count/elapsed:.3f}')
+    print('\n'.join(lines))
+
+
+def replay(directory, *, split_head=None, with_workload=False):
+    if with_workload and split_head is None:
+        raise ValueError('--workload requires --split FULL_HEAD_SHA')
     if (directory / 'jobs.json').stat().st_size > 8 << 20:
         raise ValueError('oversized jobs snapshot')
     jobs = snapshot(directory, 'jobs')
     identities = {(job['run_id'], job['run_attempt'], job['head_sha']) for job in jobs}
-    if len(identities) != 1:
+    if len(identities) != 1 or any(type(job['run_attempt']) is not int for job in jobs):
         raise ValueError('need one run, head and attempt')
     run, attempt, head = identities.pop()
     if attempt != 1 or not re.fullmatch('[0-9a-f]{40}', head):
         raise ValueError('need original attempt and exact head')
-    if split_head is not None and (type(run) is not int or run <= 0 or head != split_head or directory.name != str(run)):
+    if split_head is not None and (any(type(job['run_id']) is not int for job in jobs)
+                                   or run <= 0 or head != split_head or directory.name != str(run)):
         raise ValueError('need matching run directory and split checkout')
     builds = [job for job in jobs if job['name'] == 'io-linux-tools']
     if len(builds) != 1 or builds[0]['conclusion'] != 'success':
@@ -132,6 +196,8 @@ def replay(directory, *, split_head=None):
     observed = int((max(finish, released) - ready).total_seconds())
     print(f'observed Linux tail={observed}s ARM machine-minutes={sum(loads) / 60:.2f} consumer-peak={peak}')
     print(f'model direct={loads[0]}s after-volume={loads[1]}s serial={serial}s split={split}s')
+    if with_workload:
+        workload(named, *archives(directory, run, head, jobs))
     return int(failed)
 
 
@@ -140,8 +206,10 @@ if __name__ == '__main__':
     parser.add_argument('directory', type=Path)
     parser.add_argument('--split', metavar='FULL_HEAD_SHA',
                         help='verify the current two-queue layout and report observed gaps by slot')
+    parser.add_argument('--workload', action='store_true',
+                        help='compare approximate per-format costs from all six verified ARM ZIPs')
     args = parser.parse_args()
     try:
-        raise SystemExit(replay(args.directory, split_head=args.split))
-    except (KeyError, OSError, TypeError, ValueError) as error:
+        raise SystemExit(replay(args.directory, split_head=args.split, with_workload=args.workload))
+    except (BadZipFile, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
         parser.error(str(error))

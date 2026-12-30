@@ -92,6 +92,13 @@ def inputs(directory):
     if attempt != 1 or not isinstance(head, str) or not re.fullmatch('[0-9a-f]{40}', head):
         raise ValueError('need original attempt and exact head')
     by_name = owners(jobs)
+    artifacts, files = archives(directory, run, head, jobs)
+    return run, attempt, head, by_name, artifacts, files
+
+
+def archives(directory, run, head, jobs):
+    if (directory / 'artifacts.json').stat().st_size > 8 << 20:
+        raise ValueError('oversized artifact manifest')
     artifacts = {}
     for artifact in snapshot(directory, 'artifacts'):
         name = artifact['name']
@@ -105,7 +112,7 @@ def inputs(directory):
     if (any(job['name'] == MAC_MATRIX and job['conclusion'] == 'cancelled' for job in jobs)
             and any(name.startswith('writer-errors-macos-26-') for name in artifacts.keys() | files.keys())):
         raise ValueError('cancelled Mac matrix also has archive evidence')
-    return run, attempt, head, by_name, artifacts, files
+    return artifacts, files
 
 
 @contextmanager

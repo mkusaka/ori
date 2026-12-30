@@ -32,6 +32,25 @@ later rerun, even when each jobs file contains only one attempt.
   and successful step; `assigned` lacks that evidence. Neither establishes
   current occupancy. One run can mix queued and executing jobs.
 
+For `fori mixed` writer jobs, a newer artifact listing can disagree with
+only part of the job snapshot. If the run has assignments, an explicit
+first attempt and a full head, `--queue` checks open writers against the
+complete `artifacts.json` when present. It uses the same exact shard and
+paired Mac assignments as `io_assignments.py`, not artifact order. It
+checks metadata, not ZIP contents.
+
+- An unassigned writer with even one matching publication cannot still
+  be awaiting its first pickup in that snapshot. `reconcile` excludes
+  just that row from pool counts and oldest queue candidates. Other
+  waiting jobs on the run remain visible.
+- An assigned open writer with all its outputs listed is `published-open`.
+  It may still be cleaning up. A single upload from a paired Mac job leaves
+  the job in its usual assigned state: the other trial may still be running.
+  The diagnostic prints the matching artifact IDs in trial order.
+- Never infer success or a finish time from an upload. Run-level artifacts
+  do not distinguish retries, so missing attempt numbers and later attempts
+  disable this per-writer check. Revisit the job verdict on the next sweep.
+
 These counts cover only the supplied listing, not a synchronized fleet
 sample. Exit 1 flags active runs or inconsistent observations. Exit 0 means
 no open queue to investigate in this view, **not** that tests passed.

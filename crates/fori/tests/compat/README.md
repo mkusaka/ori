@@ -250,6 +250,27 @@ orchestration and assignment latency; they do not establish provider downtime.
 Failed trials with successful publication still count and stay red. Do not
 use split attribution on earlier serial runs or another partition.
 
+To investigate a fast or slow ARM shard, add `--workload` to `--split
+FULL_HEAD_SHA`. Use the writer plan from the tested revision and save
+`artifacts.json` and all six numbered ARM ZIPs alongside `jobs.json`.
+The reader checks the digest, log inventory, ordered writer baselines and
+summary for every format before printing rates. A missing ZIP, failed
+baseline, inconsistent trial or changed selection makes the workload
+comparison unavailable (exit 2). Job timing alone still works without
+these files. Failed injections stay in the denominator and the job verdict
+stays red (exit 1).
+
+`approx-seconds` uses the gaps between final log modifications, starting
+with the end of `durability.log` and following the workflow's serial format
+order, not ZIP member order. ZIP times have two-second resolution and no
+time zone. Use them only when they fit the UTC trial and the last log ends
+within two seconds of trial completion. Gaps include process startup,
+controls and cleanup. `relative-ms/planned` divides the group's time per
+planned trial by that of the opposite hash with the same backend and
+ordered writers. A ratio below one indicates less time per planned trial,
+not fewer failures or a faster CPU. The actual injection sites can differ.
+Use the separate site, durability and retirement reviews for coverage.
+
 If the Mac build was cancelled before fan-out, the jobs response can include
 a single cancelled matrix expression instead of numbered jobs. The readers
 report this unassigned row without giving it any shard or time. ARM review

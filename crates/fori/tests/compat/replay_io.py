@@ -24,7 +24,7 @@ def marker(line, path, kind, assigned, seen, counts):
     counts[kind, writer, fields[0].decode()] += 1
 
 
-def receipts(path, row, *, retirements=None, stream=None):
+def receipts(path, row, *, retirements=None, stream=None, timings=None):
     groups = [line.split() for line in row['writers'].splitlines()]
     expected = [kind + '.log' for kind, *_ in groups]
     if row['shard'] < 6:
@@ -33,8 +33,12 @@ def receipts(path, row, *, retirements=None, stream=None):
     with ZipFile(path if stream is None else stream) as archive:
         if sorted(archive.namelist()) != sorted(expected):
             raise ValueError(f'{path.name}: wrong log inventory, expected {expected}')
-        if row['shard'] < 6 and not archive.getinfo('durability.log').file_size:
-            raise ValueError(f'{path.name}: empty durability evidence')
+        if row['shard'] < 6:
+            durability = archive.getinfo('durability.log')
+            if not durability.file_size:
+                raise ValueError(f'{path.name}: empty durability evidence')
+            if timings is not None:
+                timings['durability'] = durability.date_time
         for kind, *writers in groups:
             member = archive.getinfo(kind + '.log')
             if member.file_size > 128 << 20:
@@ -67,6 +71,8 @@ def receipts(path, row, *, retirements=None, stream=None):
                     match = re.match(rb'^(\S+) (sha\S+) baseline ', line)
                     missed = re.match(rb'^FAIL (\S+) baseline ', line)
                     if match or missed:
+                        if result is not None:
+                            raise ValueError(f'{path.name}: {kind} baseline after summary')
                         writer = (match or missed)[1].decode()
                         if writer != next(remaining, None) or (match and match[2].decode() != kind):
                             raise ValueError(f'{path.name}: {kind} writer baselines differ from the plan')
@@ -85,6 +91,8 @@ def receipts(path, row, *, retirements=None, stream=None):
             if (count != len(writers) or not planned or not len(seen) <= passed <= planned
                     or failures < failed + retirement_failures):
                 raise ValueError(f'{path.name}: invalid {kind} totals')
+            if timings is not None:
+                timings[kind] = member.date_time, planned, passed, failures
             totals.update(writers=count, baseline_failures=failed, planned=planned, passed=passed, failures=failures)
     return totals
 

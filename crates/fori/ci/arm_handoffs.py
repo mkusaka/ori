@@ -1,13 +1,13 @@
 """Check cached hosted ARM producer, restore and publication evidence, not trial verdicts."""
 import argparse
 import hashlib
-import json
 from pathlib import Path
 import re
 import sys
 from zipfile import BadZipFile, ZipFile
 
 from log_spans import full_logs, original_jobs, read_log
+from runner_status import manifest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bench'))
 from client_receipt import check_candidates, client_digest, read_receipt
@@ -45,27 +45,6 @@ def plan(panel):
         trials[f'storage ({kind})'] = RELEASE, f'storage-{kind}'
     trials['random-macos (macos-26, 0)'] = None, 'random-macos-26-0'
     return 'bench-tools', client, trials
-
-
-def manifest(path, run, head):
-    if path.stat().st_size > 8 << 20:
-        raise ValueError('oversized artifact listing')
-    data = json.loads(path.read_bytes())
-    if data['total_count'] != len(data['artifacts']):
-        raise ValueError('incomplete artifact listing')
-    items, ids = {}, set()
-    for item in data['artifacts']:
-        source = item['workflow_run']
-        if (source['id'], source['head_sha']) != (run, head):
-            raise ValueError('wrong artifact run or head')
-        name, number = item['name'], item['id']
-        if not isinstance(name, str) or name in items or number in ids or type(number) is not int or number <= 0:
-            raise ValueError('ambiguous artifact')
-        if not re.fullmatch('sha256:[0-9a-f]{64}', item['digest']):
-            raise ValueError('invalid artifact digest')
-        ids.add(number)
-        items[name] = number, item['digest'][7:]
-    return items
 
 
 # Compare ordered action messages, not arbitrary occurrences of a hash in the log.

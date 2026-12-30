@@ -109,6 +109,105 @@ class Queue(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'artifact run'):
                     self.report([self.job])
 
+    def writer_manifest(self, *names):
+        self.run_info.update(workflowName='fori mixed', headBranch='fori-ci/mixed-io-1', attempt=1)
+        artifacts = [dict(name='writer-errors-' + name, id=i, digest='sha256:' + 'c'*64,
+                          workflow_run=dict(id=2, head_sha=self.run_info['headSha']))
+                     for i, name in enumerate(names, 100)]
+        path = self.source.with_name('artifacts.json')
+        path.write_text(json.dumps(dict(total_count=len(artifacts), artifacts=artifacts)))
+        return path
+
+    def test_writer_publications_do_not_erase_unrelated_waits_or_imply_passes(self):
+        self.writer_manifest('ubuntu-24.04-arm-5', 'ubuntu-24.04-arm-1', 'ubuntu-24.04-arm-4')
+
+        def writer(i, **fields):
+            return dict(self.job, id=i, name=f'writer errors ubuntu-24.04-arm {i}', **fields)
+        running = dict(runner_id=42, status='in_progress', steps=[dict(name='Set up job', conclusion='success')])
+        jobs = [writer(5), writer(3, created_at=END), writer(1, **running), writer(4, **running),
+                dict(self.job, id=9, name='io-macos-tools', labels=['mac'])]
+        code, text = self.report(jobs)
+        self.assertEqual(code, 1)
+        self.assertIn('job=5 open with 1/1 writer artifacts [100]', text)
+        self.assertIn('job=1 open with 1/1 writer artifacts [101]', text)
+        self.assertIn('job=4 open with 1/1 writer artifacts [102]', text)
+        self.assertIn("pool linux {'waiting': 1, 'published-open': 2}", text)
+        self.assertIn(f'oldest-created={END} run=2 job=3', text)
+        self.assertIn("pool mac {'waiting': 1}", text)
+        self.assertIn("'reconcile': 1, 'excluded-open': 1", text)
+        for job in jobs[:4]:
+            job.update(status='completed', conclusion='failure', runner_id=3)
+        _, refreshed = self.report(jobs)
+        self.assertNotIn('pool linux', refreshed)
+        self.assertNotIn('reconcile', refreshed)
+        self.assertIn("pool mac {'waiting': 1}", refreshed)
+
+    def test_partial_mac_publication_is_not_the_end_of_the_second_trial(self):
+        job = dict(self.job, name='writer errors macos-26 12 and 23', labels=['mac'],
+                   runner_id=42, status='in_progress', steps=[
+                       dict(name='Publish writer-errors-macos-26-12', conclusion='success'),
+                       dict(name='Trial writer-errors-macos-26-23', conclusion=None)])
+        self.writer_manifest('macos-26-12')
+        _, text = self.report([job])
+        self.assertIn('open with 1/2 writer artifacts [100]', text)
+        self.assertIn("pool mac {'progress': 1}", text)
+        self.assertNotIn('published-open', text)
+        self.writer_manifest('macos-26-23', 'macos-26-12')
+        _, text = self.report([job])
+        self.assertIn('open with 2/2 writer artifacts [101, 100]', text)
+        self.assertIn("pool mac {'published-open': 1}", text)
+        self.assertNotIn('excluded-open', text)
+
+    def test_even_one_paired_upload_contradicts_no_pickup(self):
+        self.writer_manifest('macos-26-23')
+        job = dict(self.job, name='writer errors macos-26 12 and 23', labels=['mac'])
+        plan = dict(self.job, id=2, name='plan', status='completed', conclusion='success', runner_id=4)
+        _, text = self.report([plan, job])
+        self.assertIn('writer artifacts without pickup 1', text)
+        self.assertNotIn('pool mac', text)
+        self.assertNotIn('oldest-created', text)
+
+    def test_rerun_unknown_attempt_and_other_workflows_keep_their_queue(self):
+        self.writer_manifest('ubuntu-24.04-arm-1')
+        job = dict(self.job, name='writer errors ubuntu-24.04-arm 1')
+        plan = dict(self.job, id=2, name='plan', status='completed', conclusion='success', runner_id=4)
+        for attempt, workflow in ((None, 'fori mixed'), (2, 'fori mixed'), (1, 'other')):
+            run = dict(self.run_info, workflowName=workflow)
+            if attempt is None:
+                del run['attempt']
+            else:
+                run['attempt'] = attempt
+            jobs = [dict(j, run_attempt=attempt or 1) for j in (plan, job)]
+            _, text = self.report(jobs, run)
+            self.assertIn("pool linux {'waiting': 1}", text)
+            self.assertNotIn('writer artifacts', text)
+        with self.assertRaisesRegex(ValueError, 'attempt mismatch'):
+            self.report([plan, job], dict(self.run_info, attempt=True))
+        with self.assertRaisesRegex(ValueError, 'attempt mismatch'):
+            self.report([plan, dict(job, run_attempt=True)])
+
+    def test_writer_reconciliation_requires_unambiguous_names_and_owners(self):
+        job = dict(self.job, name='writer errors ubuntu-24.04-arm 1')
+        plan = dict(self.job, id=2, name='plan', status='completed', conclusion='success', runner_id=4)
+        self.writer_manifest('ubuntu-24.04-arm-10')
+        self.assertIn("pool linux {'waiting': 1}", self.report([plan, job])[1])
+        with self.assertRaisesRegex(ValueError, 'duplicate owner'):
+            self.report([plan, job, dict(job, id=3)])
+        self.writer_manifest('ubuntu-24.04-arm-1', 'ubuntu-24.04-arm-1')
+        with self.assertRaisesRegex(ValueError, 'ambiguous artifact'):
+            self.report([plan, job])
+        path = self.writer_manifest('ubuntu-24.04-arm-1')
+        for field, value in [('workflow_run', dict(id=3, head_sha=job['head_sha'])),
+                             ('workflow_run', dict(id=2, head_sha='b'*40)), ('digest', 'bad')]:
+            data = json.loads(self.writer_manifest('ubuntu-24.04-arm-1').read_text())
+            data['artifacts'][0][field] = value
+            path.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                self.report([plan, job])
+        path.write_text(json.dumps(dict(total_count=1, artifacts=[])))
+        with self.assertRaisesRegex(ValueError, 'incomplete artifact'):
+            self.report([plan, job])
+
     def test_refuse_wrong_snapshot_or_ambiguous_identity(self):
         with self.assertRaisesRegex(ValueError, 'duplicate run'):
             self.report([self.job], self.run_info, self.run_info)

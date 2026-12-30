@@ -5,6 +5,10 @@ from datetime import datetime
 import json
 from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests/compat'))
+from io_assignments import owners
 
 
 def classify(job):
@@ -333,13 +337,52 @@ def listed_jobs(path):
             raise ValueError(f'{number}: missing head or inconsistent run status')
         source = path.parent / str(number) / 'jobs.json'
         jobs = saved_jobs(source, seen_jobs) if source.is_file() else []
-        attempts = {j['run_attempt'] for j in jobs}
+        attempts = [j['run_attempt'] for j in jobs]
         if any(j['run_id'] != number or j['head_sha'] != head for j in jobs):
             raise ValueError(f'{number}: run or head mismatch')
-        if (any(type(n) is not int or n < 1 for n in attempts) or len(attempts) > 1
-                or (attempts and 'attempt' in run and run['attempt'] not in attempts)):
+        if 'attempt' in run:
+            attempts.append(run['attempt'])
+        if any(type(n) is not int or n < 1 for n in attempts) or len(set(attempts)) > 1:
             raise ValueError(f'{number}: attempt mismatch')
         yield run, jobs
+
+
+def artifact_rows(path, run, head):
+    if path.stat().st_size > 8 << 20:
+        raise ValueError('oversized artifact listing')
+    data = json.loads(path.read_bytes())
+    for item in data['artifacts']:
+        source = item['workflow_run']
+        if (source['id'], source['head_sha']) != (run, head):
+            raise ValueError('wrong artifact run or head')
+    return data
+
+
+def manifest(path, run, head):
+    data = artifact_rows(path, run, head)
+    if data['total_count'] != len(data['artifacts']):
+        raise ValueError('incomplete artifact listing')
+    items, ids = {}, set()
+    for item in data['artifacts']:
+        name, number = item['name'], item['id']
+        if (not isinstance(name, str) or not name or name in items
+                or type(number) is not int or number <= 0 or number in ids):
+            raise ValueError('ambiguous artifact')
+        if not re.fullmatch('sha256:[0-9a-f]{64}', item['digest']):
+            raise ValueError('invalid artifact digest')
+        ids.add(number)
+        items[name] = number, item['digest'][7:]
+    return items
+
+
+def writer_publications(jobs, artifacts):
+    # A Mac consumer can still be running its second trial after the first upload.
+    expected = {}
+    for name, (job, _) in owners(jobs).items():
+        if job['status'] != 'completed':
+            expected.setdefault(job['id'], []).append(name)
+    return {number: ([artifacts[name][0] for name in names if name in artifacts], len(names))
+            for number, names in expected.items()}
 
 
 def queue_report(path):
@@ -367,23 +410,36 @@ def queue_report(path):
             totals['no-open-snapshot'] += 1
             print(label, run['status'], 'no open jobs observed', f'jobs={len(jobs)}')
             continue
-        # Artifacts can outlive a rerun. Don't promote them to job verdicts,
-        # but flag an apparently untouched queue when outputs already exist.
-        manifest = path.parent / str(number) / 'artifacts.json'
-        if not any(j.get('runner_id') for j in jobs) and manifest.is_file():
-            artifacts = json.loads(manifest.read_text())['artifacts']
-            if any(a['workflow_run']['id'] != number or a['workflow_run']['head_sha'] != head
-                   for a in artifacts):
-                raise ValueError(f'{number}: artifact run or head mismatch')
+        source = path.parent / str(number) / 'artifacts.json'
+        assigned = any(j.get('runner_id') for j in jobs)
+        # Run-level artifacts do not identify the attempt. Never attribute a
+        # previous upload to a rerun or a listing with an unknown attempt.
+        writers = (run.get('attempt') == 1 and re.fullmatch('[0-9a-f]{40}', head)
+                   and run['workflowName'] == 'fori mixed'
+                   and any(j['name'].startswith('writer errors ') for j in pending))
+        publications = {}
+        if not assigned and source.is_file():
+            artifacts = artifact_rows(source, number, head)['artifacts']
             if artifacts:
                 totals['reconcile'] += 1
                 totals['excluded-open'] += len(pending)
                 print(label, 'reconcile: artifacts without assignments', len(artifacts))
                 continue
+        elif writers and source.is_file():
+            publications = writer_publications(jobs, manifest(source, number, head))
         states = Counter()
+        excluded = 0
         for job in pending:
             pool = ','.join(sorted(job['labels'])) or 'unlabeled'
-            if job.get('runner_id'):
+            ids, count = publications.get(job['id'], ([], 0))
+            if ids:
+                print(f"run {number} job={job['id']} open with {len(ids)}/{count} writer artifacts {ids}")
+                if not job.get('runner_id'):
+                    excluded += 1
+                    continue
+            if ids and len(ids) == count:
+                state = 'published-open'
+            elif job.get('runner_id'):
                 progress = job.get('started_at') and any(s['conclusion'] == 'success' for s in job['steps'])
                 state = 'progress' if progress else 'assigned'
             elif job['status'] == 'queued':
@@ -397,6 +453,10 @@ def queue_report(path):
                 state = 'unassigned'
             states[state] += 1
             pools.setdefault(pool, Counter())[state] += 1
+        if excluded:
+            totals['reconcile'] += 1
+            totals['excluded-open'] += excluded
+            print(label, 'reconcile: writer artifacts without pickup', excluded)
         print(label, run['status'], dict(states))
     for pool, states in sorted(pools.items()):
         detail = ''

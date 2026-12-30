@@ -4,12 +4,14 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import sys
 from zipfile import BadZipFile, ZipFile
 
-from arm_handoffs import manifest
 from fast_main import check_steps
 from log_spans import original_jobs
-from runner_status import seconds
+from runner_status import manifest, seconds
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bench'))
 from client_receipt import unique_fields
 import shards
 
