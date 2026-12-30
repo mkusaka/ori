@@ -49,10 +49,7 @@ impl<H: HashKind> Objects<'_, H> {
         let bytes = match arg {
             b"" => hex.as_bytes(),
             b"short" => revision::abbreviated(self.store, id, &hex, self.minimum)?,
-            _ => {
-                let digits = arg.strip_prefix(b"short=").ok_or_else(|| Error::invalid("object name format"))?;
-                revision::abbreviated(self.store, id, &hex, revision::number(digits)?)?
-            }
+            _ => revision::abbreviated(self.store, id, &hex, super::short_width(arg, self.minimum)?)?,
         };
         out.extend_from_slice(bytes);
         Ok(())
@@ -128,7 +125,7 @@ impl<H: HashKind> Objects<'_, H> {
             (b"subject" | b"body" | b"contents", _) => {
                 let msg = message.strip_suffix(signature).unwrap_or(message);
                 if let Some(count) = arg.strip_prefix(b"lines=") {
-                    message_lines(msg, revision::number(count)?, out);
+                    message_lines(msg, super::format::unsigned(count)?, out);
                     return Ok(());
                 }
                 let start = out.len();

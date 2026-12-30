@@ -50,6 +50,27 @@ pub(super) struct Atom<'a> {
     pub arg: &'a [u8],
 }
 
+pub(super) fn unsigned(value: &[u8]) -> Result<usize> {
+    std::str::from_utf8(value.trim_ascii_start())
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .map(|n| n as usize)
+        .ok_or_else(|| Error::invalid("invalid unsigned field argument"))
+}
+
+pub(super) fn strip_count(arg: &[u8]) -> Result<i32> {
+    let (side, value) = if let Some(value) = arg.strip_prefix(b"rstrip=") {
+        ("rstrip", value)
+    } else if let Some(value) = arg.strip_prefix(b"lstrip=").or_else(|| arg.strip_prefix(b"strip=")) {
+        ("lstrip", value)
+    } else {
+        return Err(Error::unsupported("reference name argument"));
+    };
+    std::str::from_utf8(value.trim_ascii_start()).ok().and_then(|s| s.parse().ok()).ok_or_else(|| {
+        Error::invalid(format!("Integer value expected refname:{side}={}", String::from_utf8_lossy(value)))
+    })
+}
+
 impl<'a> Atom<'a> {
     pub(super) fn parse(spec: &'a [u8]) -> Result<Self> {
         if matches!(spec, b"" | b"*") {
@@ -68,9 +89,13 @@ impl<'a> Atom<'a> {
         };
         if matches!(key, b"objectname" | b"tree" | b"parent")
             && let Some(n) = arg.strip_prefix(b"short=")
-            && crate::revision::number(n)? == 0
+            && !matches!(unsigned(n), Ok(1..))
         {
-            return Err(Error::invalid("object abbreviation must be positive"));
+            return Err(Error::invalid(format!(
+                "positive value expected '{}' in %({})",
+                String::from_utf8_lossy(n),
+                String::from_utf8_lossy(spec)
+            )));
         }
         let invalid_arg = |rest: &[u8]| {
             Error::invalid(format!(
@@ -83,6 +108,9 @@ impl<'a> Atom<'a> {
             b"refname" | b"symref" | b"upstream" | b"push" => {
                 let name = matches!(arg, b"" | b"short")
                     || [b"lstrip=".as_slice(), b"rstrip=", b"strip="].iter().any(|s| arg.starts_with(s));
+                if name && arg.contains(&b'=') {
+                    strip_count(arg)?;
+                }
                 if !name && matches!(key, b"refname" | b"symref") {
                     return Err(invalid_arg(arg));
                 }
@@ -128,14 +156,28 @@ impl<'a> Atom<'a> {
                     let option = options.next().unwrap_or_default();
                     let mut pair = option.splitn(2, |&b| b == b'=');
                     match (pair.next().unwrap_or_default(), pair.next()) {
-                        (b"tags", _) | (b"match" | b"exclude" | b"abbrev", Some(_)) => (),
-                        (b"abbrev", None) => return Err(Error::invalid("argument expected for describe:abbrev")),
-                        (b"match" | b"exclude", None) => {
+                        (b"tags", value) if fori_repo::config_boolean(value).is_ok() => (),
+                        (b"abbrev", None | Some(b"")) => {
+                            return Err(Error::invalid("argument expected for describe:abbrev"));
+                        }
+                        (b"abbrev", Some(value)) => {
+                            let n =
+                                std::str::from_utf8(value.trim_ascii_start()).ok().and_then(|s| s.parse::<i64>().ok());
+                            if !matches!(n, Some(0..)) {
+                                let reason = if n.is_none() { "cannot fully parse" } else { "positive value expected" };
+                                return Err(Error::invalid(format!(
+                                    "{reason} describe:{}",
+                                    String::from_utf8_lossy(rest)
+                                )));
+                            }
+                        }
+                        (b"match" | b"exclude", None | Some(b"")) => {
                             return Err(Error::invalid(format!(
                                 "value expected describe:{}=",
-                                String::from_utf8_lossy(option)
+                                String::from_utf8_lossy(option.strip_suffix(b"=").unwrap_or(option))
                             )));
                         }
+                        (b"match" | b"exclude", Some(_)) => (),
                         _ => return Err(invalid_arg(rest)),
                     }
                     rest = options.next().unwrap_or_default();
@@ -148,7 +190,7 @@ impl<'a> Atom<'a> {
             b"contents" if arg.starts_with(b"trailers") => return Err(invalid_arg(arg)),
             b"contents" => {
                 if let Some(count) = arg.strip_prefix(b"lines=") {
-                    crate::revision::number(count).map_err(|_| {
+                    unsigned(count).map_err(|_| {
                         Error::invalid(format!("positive value expected contents:{}", String::from_utf8_lossy(arg)))
                     })?;
                     true

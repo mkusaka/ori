@@ -1,4 +1,5 @@
-use super::{Context, Error, ExitStatus, Options, OsStrExt, OsString, OsStringExt, Result, for_each_ref};
+use super::{Context, Error, ExitStatus, HashKind, Options, OsStrExt, OsString, Result, for_each_ref, usage_error};
+use for_each_ref::Test;
 use std::io::Write;
 
 const FLAGS: &[&[u8]] = &[
@@ -82,11 +83,6 @@ Tag listing options
     Ok(ExitStatus::Success)
 }
 
-pub(super) fn usage_error() -> Result<ExitStatus> {
-    usage(&mut std::io::stderr().lock(), false)?;
-    Ok(ExitStatus::Usage)
-}
-
 #[derive(Default)]
 struct Mode(Option<(u8, &'static str)>);
 
@@ -100,10 +96,29 @@ impl Mode {
     }
 }
 
-pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opt = Options::default();
+    let config = &ctx.repo.config;
+    for value in config.all("tag.sort") {
+        let Some(value) = value else {
+            eprintln!("error: missing value for 'tag.sort'");
+            if let Some((i, (source, _, _))) =
+                config.entries().enumerate().find(|(_, (_, key, v))| *key == b"tag.sort" && v.is_none())
+                && let (Some(file), Some(line)) = (&source.file, config.entry_line(i))
+            {
+                let file =
+                    ctx.repo.layout.worktree.as_ref().and_then(|root| file.strip_prefix(root).ok()).unwrap_or(file);
+                return Err(Error::invalid(format!(
+                    "bad config variable 'tag.sort' in file '{}' at line {line}",
+                    file.display()
+                )));
+            }
+            return Err(Error::invalid("unable to parse 'tag.sort' from command-line config"));
+        };
+        opt.sorts.push(value.to_vec());
+    }
     let mut mode = Mode::default();
-    let mut only_list = [false; 5];
+    let mut filters = for_each_ref::TagFilters::<H>::default();
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(arg) = args.next() {
         if matches!(arg, b"--" | b"--end-of-options") {
@@ -136,7 +151,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                             return Ok(ExitStatus::Usage);
                         }
                     }
-                    b'i' => opt.ignore_case = true,
+                    b'i' => filters.ignore_case = true,
                     b'a' => opt.annotate = true,
                     b'f' => opt.force = true,
                     b'e' => opt.edit = true,
@@ -191,19 +206,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         };
         let Some((key, enabled)) = crate::options::long_option(long, names)? else { return usage_error() };
         let value = long.splitn(2, |&b| b == b'=').nth(1);
-        let prefix = if enabled { "--" } else { "--no-" };
         let name = String::from_utf8_lossy(key);
         if matches!(key, b"contains" | b"merged" | b"with" | b"without") || (key == b"points-at" && enabled) {
-            let index = match (key, enabled) {
-                (b"with" | b"contains", true) => 0,
-                (b"without" | b"contains", _) => 1,
-                (b"points-at", _) => 2,
-                (b"merged", true) => 3,
-                _ => 4,
+            let test = match (key, enabled) {
+                (b"with" | b"contains", true) => Test::Contains,
+                (b"without" | b"contains", _) => Test::Missing,
+                (b"points-at", _) => Test::Point,
+                (b"merged", true) => Test::Merged,
+                _ => Test::Unmerged,
             };
-            only_list[index] = true;
             let target = value.or_else(|| args.next()).unwrap_or(b"HEAD");
-            opt.filters.push(OsString::from_vec([LIST_FLAGS[index].as_bytes(), b"=", target].concat()));
+            if !filters.add(ctx, test, target)? {
+                return Ok(ExitStatus::Usage);
+            }
             continue;
         }
         if enabled
@@ -220,7 +235,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"cleanup" => opt.cleanup = Some(value),
                 b"local-user" => opt.signing_key = Some(value),
                 b"format" => opt.format = Some(value),
-                _ => opt.filters.push(OsString::from_vec([b"--sort=".as_slice(), value].concat())),
+                _ => opt.sorts.push(value.to_vec()),
             }
             continue;
         }
@@ -245,7 +260,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"force" => opt.force = enabled,
             b"sign" => opt.sign = Some(enabled),
             b"create-reflog" => opt.log = enabled,
-            b"ignore-case" => opt.ignore_case = enabled,
+            b"ignore-case" => filters.ignore_case = enabled,
             b"column" => {
                 let style = if enabled { value.unwrap_or(b"always") } else { b"never" };
                 if crate::column::Mode::listing(&ctx.repo.config, b"tag", Some(style)).is_err() {
@@ -260,26 +275,28 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"local-user" => opt.signing_key = None,
             b"trailer" => opt.trailers.clear(),
             b"format" => opt.format = None,
-            b"points-at" => {
-                only_list[2] = false;
-                opt.filters.push("--no-points-at".into());
+            b"points-at" => filters.points.clear(),
+            b"sort" => opt.sorts.clear(),
+            b"omit-empty" => filters.omit_empty = enabled,
+            b"color" => {
+                let colour = match filters.colour.take() {
+                    Some(colour) => colour,
+                    None => ctx.colour("tag")?,
+                };
+                let value = if enabled { value.unwrap_or(b"always") } else { b"never" };
+                match for_each_ref::colour_option(colour, value) {
+                    Ok(colour) => filters.colour = Some(colour),
+                    Err(message) => {
+                        eprintln!("error: {message}");
+                        return Ok(ExitStatus::Usage);
+                    }
+                }
             }
-            b"color" if enabled => {
-                opt.filters.push(OsString::from_vec([b"--color=".as_slice(), value.unwrap_or(b"always")].concat()))
-            }
-            b"color" | b"sort" | b"omit-empty" => opt.filters.push(format!("{prefix}{name}").into()),
             _ => return usage_error(),
         }
     }
     if opt.signing_key.is_some() {
         opt.sign = Some(true);
     }
-    let flag = if opt.lines.is_some() {
-        Some("-n")
-    } else {
-        LIST_FLAGS.into_iter().zip(only_list).find_map(|(flag, active)| active.then_some(flag))
-    };
-    super::execute(ctx, opt, mode.0.map(|(action, _)| action), flag)
+    super::execute(ctx, opt, mode.0.map(|(action, _)| action), filters)
 }
-
-const LIST_FLAGS: [&str; 5] = ["--contains", "--no-contains", "--points-at", "--merged", "--no-merged"];

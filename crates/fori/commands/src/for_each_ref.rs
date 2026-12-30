@@ -14,15 +14,32 @@ use format::Atom;
 use object::Objects;
 use std::{cmp::Ordering, ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
-struct Sort<'a> {
+pub(super) struct Sort<'a> {
     atom: Atom<'a>,
     reverse: bool,
     numeric: bool,
     version: bool,
 }
 
+impl<'a> Sort<'a> {
+    pub(super) fn parse(spec: &'a [u8]) -> Result<Self> {
+        let reverse = spec.starts_with(b"-");
+        let spec = spec.strip_prefix(b"-").unwrap_or(spec);
+        let version = spec.strip_prefix(b"version:").or_else(|| spec.strip_prefix(b"v:"));
+        let field = version.unwrap_or(spec);
+        let mut atom = Atom::parse(field)?;
+        let numeric = matches!(atom.key, b"objectsize" | b"numparent")
+            || matches!(atom.key, b"contents" | b"raw") && atom.arg == b"size"
+            || atom.key.ends_with(b"date") && !field.contains(&b':');
+        if numeric && version.is_none() && atom.key.ends_with(b"date") {
+            atom.arg = b"unix";
+        }
+        Ok(Self { atom, reverse, numeric, version: version.is_some() })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
-enum Test {
+pub(super) enum Test {
     Point,
     Merged,
     Unmerged,
@@ -273,21 +290,7 @@ impl<'a, H: HashKind> Query<'a, H> {
         if start_after.is_some() && sort_specs.len() + usize::from(default_sort) > 1 {
             return Err(Error::invalid("cannot use --start-after with custom sort options").into());
         }
-        let mut sorts = Vec::with_capacity(sort_specs.len());
-        for spec in sort_specs {
-            let reverse = spec.starts_with(b"-");
-            let spec = spec.strip_prefix(b"-").unwrap_or(spec);
-            let version = spec.strip_prefix(b"version:").or_else(|| spec.strip_prefix(b"v:"));
-            let field = version.unwrap_or(spec);
-            let mut atom = Atom::parse(field)?;
-            let numeric = matches!(atom.key, b"objectsize" | b"numparent")
-                || matches!(atom.key, b"contents" | b"raw") && atom.arg == b"size"
-                || atom.key.ends_with(b"date") && !field.contains(&b':');
-            if numeric && version.is_none() && atom.key.ends_with(b"date") {
-                atom.arg = b"unix";
-            }
-            sorts.push(Sort { atom, reverse, numeric, version: version.is_some() });
-        }
+        let sorts = sort_specs.into_iter().map(Sort::parse).collect::<Result<_>>()?;
         let format = match format {
             Some(format) => format,
             None => parse_format()?,
@@ -362,7 +365,6 @@ pub(super) fn usage(out: &mut dyn Write, name: &str) -> Result<ExitStatus> {
 
 enum Listing<'a> {
     Refs(&'a str),
-    Tags(crate::tag::Listing),
     Branches(&'a crate::branch::List),
 }
 
@@ -370,8 +372,101 @@ pub(crate) fn list_command(ctx: &mut Context<'_>, args: &[OsString], name: &str)
     dispatch(ctx, args, Listing::Refs(name))
 }
 
-pub(crate) fn tags(ctx: &mut Context<'_>, args: &[OsString], tags: crate::tag::Listing) -> Result<ExitStatus> {
-    dispatch(ctx, args, Listing::Tags(tags))
+// Tag actions depend on the predicates left after resets. Resolve once, when the
+// option consumes its argument, rather than passing names through a second parser.
+#[derive(Default)]
+pub(super) struct TagFilters<H: HashKind> {
+    store: Option<ObjectStore<H>>,
+    tests: Vec<(Test, Id<H>)>,
+    pub(super) points: Vec<Id<H>>,
+    pub(super) colour: Option<crate::colour::Palette>,
+    pub(super) omit_empty: bool,
+    pub(super) ignore_case: bool,
+}
+
+impl<H: HashKind> TagFilters<H> {
+    fn objects(&mut self, ctx: &Context<'_>) -> Result<&ObjectStore<H>> {
+        Ok(match self.store {
+            Some(ref store) => store,
+            None => self.store.insert(ctx.display_objects::<H>()?),
+        })
+    }
+
+    pub(super) fn check_action(&mut self, ctx: &Context<'_>, sorts: &[Sort<'_>]) -> Result<()> {
+        // Comparison atoms normally finish validation when the listing opens its object store.
+        for sort in sorts {
+            if matches!(sort.atom.key, b"ahead-behind" | b"is-base") {
+                comparison_base(ctx, self.objects(ctx)?, sort.atom.arg)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn add(&mut self, ctx: &Context<'_>, test: Test, name: &[u8]) -> Result<bool> {
+        let id = match filter_target(ctx, self.objects(ctx)?, test, name) {
+            Ok(id) => id,
+            Err(ParseError::Option(message)) => {
+                eprintln!("error: {message}");
+                return Ok(false);
+            }
+            Err(e) => return Err(e.fatal()),
+        };
+        if test == Test::Point {
+            self.points.push(id);
+        } else {
+            self.tests.push((test, id));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn list_option(&self) -> Option<&'static str> {
+        [
+            (Test::Contains, "--contains"),
+            (Test::Missing, "--no-contains"),
+            (Test::Point, "--points-at"),
+            (Test::Merged, "--merged"),
+            (Test::Unmerged, "--no-merged"),
+        ]
+        .into_iter()
+        .find_map(|(test, flag)| {
+            let active =
+                if test == Test::Point { !self.points.is_empty() } else { self.tests.iter().any(|(t, _)| *t == test) };
+            active.then_some(flag)
+        })
+    }
+
+    pub(super) fn list(
+        self,
+        ctx: &mut Context<'_>,
+        tags: crate::tag::Listing,
+        template: &[u8],
+        sorts: Vec<Sort<'_>>,
+    ) -> Result<ExitStatus> {
+        let colour = match self.colour {
+            Some(colour) => colour,
+            None => ctx.colour("tag")?,
+        };
+        let query = Query {
+            format: format::Format::parse(template, Some(colour.enabled()), None).map_err(ParseError::fatal)?,
+            tags: Some(tags),
+            tests: self.tests,
+            points: self.points,
+            sorts,
+            ignore_case: self.ignore_case,
+            omit_empty: self.omit_empty,
+            count: 0,
+            start_after: None,
+            patterns: Vec::new(),
+            exclude: Vec::new(),
+            roots: false,
+            stdin: false,
+        };
+        let store = match self.store {
+            Some(store) => store,
+            None => ctx.display_objects::<H>()?,
+        };
+        list(ctx, store, query, None)
+    }
 }
 
 pub(crate) fn branches(ctx: &mut Context<'_>, args: &[OsString], opts: &crate::branch::List) -> Result<ExitStatus> {
@@ -389,7 +484,6 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], listing: Listi
     let mut input = Vec::new();
     let colour = match &listing {
         Listing::Refs(_) => ctx.colour("ui")?.auto(),
-        Listing::Tags(_) => ctx.colour("tag")?,
         Listing::Branches(opts) => opts.colour.clone(),
     };
     let mut store = None;
@@ -404,7 +498,6 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], listing: Listi
         Ok(None) => {
             return match listing {
                 Listing::Refs(name) => usage(ctx.out, name),
-                Listing::Tags(_) => crate::tag::usage(ctx.out, false),
                 Listing::Branches(_) => crate::help::usage(ctx.out, b"branch"),
             };
         }
@@ -440,7 +533,6 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], listing: Listi
     let mut branches = None;
     match listing {
         Listing::Refs(_) => (),
-        Listing::Tags(tags) => query.tags = Some(tags),
         Listing::Branches(opts) => {
             if let Some(status) = opts.check_action::<H>(ctx, !query.points.is_empty() || !query.tests.is_empty())? {
                 return Ok(status);
@@ -457,6 +549,15 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], listing: Listi
         None => ctx.display_objects::<H>()?,
     };
     list(ctx, store, query, branches)
+}
+
+fn comparison_base<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg: &[u8]) -> Result<Id<H>> {
+    base::resolve(ctx, store, arg).map_err(|e| match e.reason() {
+        fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_) => {
+            Error::invalid(format!("failed to find '{}'", String::from_utf8_lossy(arg)))
+        }
+        _ => e,
+    })
 }
 
 fn filter_target<H: HashKind>(
@@ -546,13 +647,10 @@ impl<H: HashKind> Reader<'_, H> {
                 }
             })?,
             _ => {
-                let Some(value) = arg.splitn(2, |&b| b == b'=').nth(1) else {
-                    return Err(Error::unsupported("reference name argument"));
-                };
-                let negative = value.starts_with(b"-");
-                let n = revision::number(value.strip_prefix(b"-").unwrap_or(value))?;
+                let count = format::strip_count(arg)?;
+                let n = count.unsigned_abs() as usize;
                 let len = name.split(|&b| b == b'/').count();
-                let strip = if negative { len.saturating_sub(n) } else { n };
+                let strip = if count < 0 { len.saturating_sub(n) } else { n };
                 let mut rest = name;
                 for _ in 0..strip.min(len) {
                     rest = if arg.starts_with(b"r") {
@@ -698,7 +796,7 @@ fn missing_object(error: Error, name: &[u8]) -> Error {
 
 fn short_width(arg: &[u8], default: usize) -> Result<usize> {
     match arg.strip_prefix(b"short=") {
-        Some(n) => Ok(revision::number(n)?.max(4)),
+        Some(n) => Ok(format::unsigned(n)?.max(4)),
         None => Ok(default),
     }
 }
@@ -730,6 +828,15 @@ fn list<H: HashKind>(
     let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
     let prefix = if q.roots {
         b"".as_slice()
+    } else if q.tags.is_some()
+        && !q
+            .format
+            .atoms()
+            .chain(q.sorts.iter().map(|s| s.atom))
+            .any(|atom| matches!(atom.key, b"refname" | b"symref" | b"upstream" | b"push") && atom.arg == b"short")
+    {
+        // Shortening checks collisions outside tags; keep that a batch lookup.
+        b"refs/tags/"
     } else {
         branches.filter(|_| q.sorts.is_empty()).map_or(b"refs/".as_slice(), crate::branch::List::plain_prefix)
     };
@@ -846,13 +953,7 @@ fn list<H: HashKind>(
             b"ahead-behind" | b"is-base" => {
                 let queries = if atom.key == b"is-base" { &mut base_queries } else { &mut reader.comparisons };
                 let std::collections::btree_map::Entry::Vacant(entry) = queries.entry(atom.arg) else { continue };
-                let base = base::resolve(ctx, &store, atom.arg).map_err(|e| match e.reason() {
-                    fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_) => {
-                        Error::invalid(format!("failed to find '{}'", String::from_utf8_lossy(atom.arg)))
-                    }
-                    _ => e,
-                })?;
-                entry.insert(base);
+                entry.insert(comparison_base(ctx, &store, atom.arg)?);
             }
             b"describe" if !reader.descriptions.contains_key(atom.arg) => {
                 let pattern = [b"%(describe:".as_slice(), atom.arg, b")"].concat();

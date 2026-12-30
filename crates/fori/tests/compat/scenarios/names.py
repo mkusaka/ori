@@ -1146,6 +1146,98 @@ done
     yield step('branch', '-m', 'main', 'moved')
 
 
+def tag_filter_order(r):
+    seed(r)
+    r.setup('tag', '--create-reflog', 'keep')
+    for args in [('-d', '--points-at=missing'), ('-v', '--merged=missing'),
+                 ('--contains=missing', '--help-all'), ('--no-merged=missing', '--unknown'),
+                 ('--without=missing', '-l', '-d'), ('--with=missing', '-f'),
+                 ('-d', '--contains=HEAD^{tree}'), ('--no-merged=HEAD^{tree}', '-v'),
+                 ('--points-at=missing', '--no-points-at', '-d'),
+                 ('--points-at=missing', '--no-points-at', '-f'),
+                 ('--points-at=HEAD', '--no-points-at', '--merged=HEAD', '-d'),
+                 ('--sort=bad', '--contains=missing'), ('--contains=missing', '--color=bad'),
+                 ('--color=bad', '--contains=missing'), ('--color=bad', '--help-all'),
+                 ('-d', '--color=bad', '--no-color'), ('-v', '--color=bad'),
+                 ('-l', '--points-at=HEAD', '--no-points-at'),
+                 ('--contains=HEAD', '--points-at=HEAD', '--no-points-at')]:
+        yield step('tag', *args, 'keep')
+    yield step('show-ref', '--verify', 'refs/tags/keep')
+    yield step('reflog', 'show', 'refs/tags/keep')
+
+
+def tag_sort_actions(r):
+    seed(r)
+    r.setup('tag', '--create-reflog', 'keep')
+    for key in ('missing', 'version:missing', 'refname:strip=x', 'refname:rstrip=2147483648',
+                'symref:lstrip=', 'ahead-behind:missing', 'is-base:missing'):
+        yield step('tag', '-d', '--sort=' + key, 'keep')
+    for args in [('-v', 'keep'), ('new',), ('-n-2',), ('-l', '-a'), ('--column', '-n'),
+                 ('--no-sort', '-l'), ('--contains=HEAD', '-d', 'keep')]:
+        yield step('tag', '--sort=bad', *args)
+    yield step('-c', 'tag.sort=bad', 'tag', '-d', 'keep')
+    yield step('-c', 'tag.sort', 'tag', '--no-sort', '-d', 'keep')
+    yield step('-c', 'tag.sort=bad', 'tag', '--no-sort', '--create-reflog', 'reset')
+    yield step('tag', '--sort=bad', '--no-sort', '-d', 'reset')
+    yield step('tag', '--sort=version:refname', 'v2')
+    yield step('tag', '--sort=is-base:HEAD', 'v10')
+    yield step('-c', 'tag.sort=-version:refname', 'tag', '-l', 'v*')
+    yield step('-c', 'tag.sort=-version:refname', 'tag', '--no-sort', '-l', 'v*')
+    yield step('show-ref', '--verify', 'refs/tags/keep')
+
+
+def tag_sort_values(r):
+    seed(r)
+    r.setup('tag', '--create-reflog', 'keep')
+    for key in ('objectname:short=0', 'tree:short=x', 'objectname:short=4294967296',
+                'contents:lines=4294967296', 'contents:lines=-0', 'describe:abbrev=bad,tags',
+                'describe:abbrev=-1', 'describe:abbrev=', 'describe:tags=bad',
+                'describe:match=', 'describe:exclude='):
+        yield step('tag', '--sort=' + key, '-d', 'keep')
+    yield step('show-ref', '--verify', 'refs/tags/keep')
+    yield step('tag', '--sort=describe:tags,match=v*,abbrev=8', 'v1')
+    yield step('tag', '-l', '--format=%(objectname:short=+8) %(tree:short= 8) %(contents:lines=+1)')
+    yield step('tag', '--sort=contents:lines=+2', '-d', 'v1')
+    config = r.cwd / '.git/config'
+    original = config.read_bytes()
+    config.write_bytes(original + b'\n[tag]\n\tsort\n\tsort = refname\n')
+    yield step('tag', '--no-sort', '-d', 'keep')
+    config.write_bytes(original)
+    yield step('reflog', 'show', 'refs/tags/keep')
+
+
+def tag_display_actions(r):
+    seed(r)
+    yield step('tag', '--points-at=HEAD', '--no-points-at', '--create-reflog', 'reset')
+    yield step('tag', '--format=%(unknown)', 'formatted')
+    yield step('tag', '--omit-empty', 'empty')
+    yield step('tag', '--ignore-case', 'Mixed')
+    yield step('tag', '--color=always', '--no-color', 'colored')
+    yield step('tag', '-l', '--format=%(refname) %(objectname)')
+    yield step('tag', '-d', '--ignore-case', 'mixed')
+    yield step('tag', '-d', '--no-color', '-i', 'Mixed')
+    yield step('tag', '--no-points-at', '-d', 'reset')
+    yield step('tag', '-d', '--format=%(unknown)', 'formatted')
+    yield step('tag', '-d', '--omit-empty', '--sort=-refname', 'colored', 'empty')
+    yield step('tag', '-l')
+
+
+def strip_fields(r):
+    seed(r)
+    r.setup('branch', 'same')
+    r.setup('tag', 'same')
+    r.setup('tag', 'box/item')
+    r.setup('symbolic-ref', 'refs/tags/alias', 'refs/heads/same')
+    for cmd in [('for-each-ref',), ('tag', '-l')]:
+        for arg in ('strip=+2', 'lstrip= 2', 'rstrip=-2', 'strip=-0', 'strip=bad', 'rstrip=2147483648'):
+            yield step(*cmd, '--format=%(refname:' + arg + ')')
+        yield step(*cmd, '--format=%(refname:strip=bad)', 'not-present')
+    yield step('tag', '--points-at=HEAD', '--sort=-refname', '--format=%(refname) %(symref) %(objectname)')
+    yield step('tag', '-l', '--sort=refname:short', '--format=%(refname:short) %(symref:short)')
+    yield step('tag', '-l', '--color=always', '--format=%(color:red)%(refname:strip=2)%(color:reset)')
+    yield step('tag', '--no-color', '-l', '--format=%(color:red)%(refname:strip=2)%(color:reset)')
+
+
 def tag_modes(r):
     seed(r)
     r.setup('tag', '--create-reflog', 'keep')
@@ -2697,6 +2789,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.prune-prepared': lambda r: pack_hooks(r, b'prune-prepared'),
          'names.relocation-preparing': lambda r: relocation_veto(r, b'preparing'),
          'names.relocation-prepared': lambda r: relocation_veto(r, b'prepared'),
+         'names.tag-filter-order': tag_filter_order, 'names.tag-sort-actions': tag_sort_actions,
+         'names.tag-display-actions': tag_display_actions, 'names.strip-fields': strip_fields,
+         'names.tag-sort-values': tag_sort_values,
          'names.tag-modes': tag_modes, 'names.tag-display-switches': tag_display_switches,
          'names.tag-option-errors': tag_option_errors,
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,

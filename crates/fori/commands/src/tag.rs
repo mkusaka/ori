@@ -14,7 +14,6 @@ struct Options<'a> {
     names: Vec<&'a [u8]>,
     messages: Vec<&'a [u8]>,
     trailers: Vec<Vec<u8>>,
-    ignore_case: bool,
     file: Option<&'a [u8]>,
     cleanup: Option<&'a [u8]>,
     annotate: bool,
@@ -27,21 +26,32 @@ struct Options<'a> {
     delete: bool,
     lines: Option<i32>,
     column: Option<&'a [u8]>,
-    filters: Vec<OsString>,
+    sorts: Vec<Vec<u8>>,
 }
 
 mod options;
-pub(super) use options::{run, usage};
+pub(super) use options::usage;
 
-fn execute(
+fn usage_error() -> Result<ExitStatus> {
+    usage(&mut std::io::stderr().lock(), false)?;
+    Ok(ExitStatus::Usage)
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    match ctx.repo.layout.format {
+        Format::Sha1 => options::run::<Sha1>(ctx, args),
+        Format::Sha256 => options::run::<Sha256>(ctx, args),
+    }
+}
+
+fn execute<H: HashKind>(
     ctx: &mut Context<'_>,
     mut opt: Options<'_>,
     mode: Option<u8>,
-    only_list: Option<&str>,
+    mut filters: for_each_ref::TagFilters<H>,
 ) -> Result<ExitStatus> {
-    if opt.ignore_case {
-        opt.filters.push(OsString::from("--ignore-case"));
-    }
+    let predicate = filters.list_option();
+    let only_list = opt.lines.map(|_| "-n").or(predicate);
     if !opt.trailers.is_empty() {
         crate::mail::check_commit_trailers(&ctx.repo.config)?;
         opt.annotate = true;
@@ -50,26 +60,35 @@ fn execute(
     opt.annotate |= opt.edit || opt.file.is_some() || !opt.messages.is_empty() || opt.sign == Some(true);
     let listing = mode == Some(b'l') || mode.is_none() && (opt.names.is_empty() || only_list.is_some());
     if (mode.is_some() || listing) && (opt.force || opt.annotate) {
-        return options::usage_error();
+        return usage_error();
     }
+    let columns = if listing { opt.columns(ctx)? } else { None };
+    // Git validates sort keys in every mode, but only after resets and mode conflicts.
+    let sorts = opt.sorts.iter().map(|spec| for_each_ref::Sort::parse(spec)).collect::<Result<Vec<_>>>()?;
     if listing {
-        return list(ctx, opt);
+        if let Some(lines) = opt.lines
+            && lines < 0
+            && opt.format.is_none()
+        {
+            return Err(Error::invalid(format!("positive value expected contents:lines={lines}")));
+        }
+        if opt.format.is_none() && sorts.is_empty() && predicate.is_none() && !filters.ignore_case {
+            return plain::<H>(ctx, &opt, columns);
+        }
+        let mut tags = Listing::new(&opt, filters.ignore_case);
+        tags.columns = columns;
+        return filters.list(ctx, tags, opt.format.unwrap_or(b"%(refname:strip=2)"), sorts);
     }
+    filters.check_action(ctx, &sorts)?;
     if let Some(flag) = only_list {
         return Err(Error::invalid(format!("the '{flag}' option is only allowed in list mode")));
     }
     if mode == Some(b'v') {
         let mut format = opt.format.map(crate::verify_signature::VerifiedFormat::parse).transpose()?;
-        return match ctx.repo.layout.format {
-            Format::Sha1 => verify::<Sha1>(ctx, &opt.names, format.as_mut()),
-            Format::Sha256 => verify::<Sha256>(ctx, &opt.names, format.as_mut()),
-        };
+        return verify::<H>(ctx, &opt.names, format.as_mut());
     }
     if opt.file.is_some() && !opt.messages.is_empty() {
         return Err(Error::invalid("options '-F' and '-m' cannot be used together"));
-    }
-    if !opt.filters.is_empty() || opt.format.is_some() {
-        return options::usage_error();
     }
     opt.delete = mode == Some(b'd');
     if opt.delete && opt.names.is_empty() {
@@ -83,10 +102,7 @@ fn execute(
         );
         opt.annotate |= opt.sign == Some(true);
     }
-    match ctx.repo.layout.format {
-        Format::Sha1 => change::<Sha1>(ctx, &opt),
-        Format::Sha256 => change::<Sha256>(ctx, &opt),
-    }
+    change::<H>(ctx, &opt)
 }
 
 fn verify<H: HashKind>(
@@ -158,31 +174,6 @@ pub(crate) fn contains<H: HashKind>(
     Ok(false)
 }
 
-fn list(ctx: &mut Context<'_>, opt: Options<'_>) -> Result<ExitStatus> {
-    let columns = opt.columns(ctx)?;
-    if let Some(lines) = opt.lines
-        && lines < 0
-        && opt.format.is_none()
-    {
-        return Err(Error::invalid(format!("positive value expected contents:lines={lines}")));
-    }
-    if opt.format.is_none() && opt.filters.is_empty() && ctx.repo.config.get("tag.sort").is_none() {
-        return match ctx.repo.layout.format {
-            Format::Sha1 => plain::<Sha1>(ctx, &opt, columns),
-            Format::Sha256 => plain::<Sha256>(ctx, &opt, columns),
-        };
-    }
-    let mut listing = Listing::new(&opt);
-    listing.columns = columns;
-    let mut args =
-        vec![OsString::from("--format"), OsStr::from_bytes(opt.format.unwrap_or(b"%(refname:strip=2)")).to_owned()];
-    for sort in ctx.repo.config.all("tag.sort").flatten() {
-        args.push(OsString::from_vec([b"--sort=".as_slice(), sort].concat()));
-    }
-    args.extend(opt.filters);
-    for_each_ref::tags(ctx, &args, listing)
-}
-
 // A tag glob matches the whole short name, including slashes. Unlike
 // for-each-ref a literal does not also select the subtree below it.
 pub(crate) struct Listing {
@@ -192,10 +183,10 @@ pub(crate) struct Listing {
     raw: Vec<u8>,
 }
 impl Listing {
-    fn new(opt: &Options<'_>) -> Self {
+    fn new(opt: &Options<'_>, ignore_case: bool) -> Self {
         Self {
             columns: None,
-            patterns: opt.names.iter().map(|p| fori_repo::Pattern::new(p, false, opt.ignore_case)).collect(),
+            patterns: opt.names.iter().map(|p| fori_repo::Pattern::new(p, false, ignore_case)).collect(),
             lines: if opt.format.is_some() { 0 } else { opt.lines.and_then(|n| usize::try_from(n).ok()).unwrap_or(0) },
             raw: Vec::new(),
         }
@@ -249,7 +240,7 @@ fn plain<H: HashKind>(
     let store = revision::refs::<H>(&ctx.repo.layout)?;
     let objects = opt.lines.filter(|&n| n > 0).map(|_| ctx.objects::<H>()).transpose()?;
     let mut columns = Vec::new();
-    let mut listing = Listing::new(opt);
+    let mut listing = Listing::new(opt, false);
     let mut line = Vec::new();
     crate::ranges::ref_pages(&*store, b"refs/tags/", |page| {
         for row in page.rows() {
