@@ -264,28 +264,35 @@ impl Batch {
         };
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
         let checkout = selected.as_deref().unwrap_or(head);
-        let private = self.helper.private.take();
-        let mapping = private.as_deref().map(crate::transfer::refspec::Spec::fetch).transpose()?;
+        let private = std::mem::take(&mut self.helper.private);
+        let mapping = private.first().map(|s| crate::transfer::refspec::Spec::fetch(s)).transpose()?;
+        let tags = private.get(1).map(|s| crate::transfer::refspec::Spec::fetch(s)).transpose()?;
         let mut remaining = 64 * 1024;
         let mut expected = HashMap::new();
         let mut request = Vec::new();
         for branch in refs.iter().filter(|r| r.name != b"HEAD") {
-            if branch.name.starts_with(b"refs/tags/") {
+            let spec = if branch.name.starts_with(b"refs/tags/") {
                 if follow && branch.hex.is_empty() {
                     return Err(Error::unsupported("unknown helper tag tip"));
                 }
                 if single || matches!(selection, Some(Snapshot::All { skip_tags: true })) {
                     continue;
                 }
-            }
-            if !branch.name.starts_with(b"refs/heads/") || branch.symref.is_some() {
-                return Err(Error::unsupported("remote import branch"));
-            }
-            if single && branch.name != checkout {
-                continue;
-            }
-            let destination = if let Some(spec) = mapping {
-                let name = spec.mapped(&branch.name)?.ok_or_else(|| Error::invalid("unmapped helper branch"))?;
+                if tags.is_none() || branch.peeled.is_some() {
+                    return Err(Error::unsupported("remote import tag"));
+                }
+                tags
+            } else {
+                if !branch.name.starts_with(b"refs/heads/") || branch.symref.is_some() {
+                    return Err(Error::unsupported("remote import branch"));
+                }
+                if single && branch.name != checkout {
+                    continue;
+                }
+                mapping
+            };
+            let destination = if let Some(spec) = spec {
+                let name = spec.mapped(&branch.name)?.ok_or_else(|| Error::invalid("unmapped helper ref"))?;
                 if name.len() > remaining {
                     return Err(Error::unsupported("large private helper mapping"));
                 }
@@ -348,7 +355,7 @@ impl Batch {
         if mapping.is_some() {
             // The private namespace leaves the scratch HEAD unborn. Advertise only the verified source tip.
             source.header.refs.push((b"HEAD".to_vec(), target));
-            source.helper_refspec = private;
+            source.helper_refspecs = private;
         }
         if checkout == head {
             source.helper_head = Some(head.to_vec());

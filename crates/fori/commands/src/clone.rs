@@ -1186,12 +1186,14 @@ fn download<'a, H: HashKind>(
     // Publish imported refs with the checked clone mappings, never through the helper's GIT_DIR.
     let private;
     if let Some(transfer::source::Download::Bundle(source)) = &session {
-        if let Some(spec) = &source.helper_refspec {
+        if !source.helper_refspecs.is_empty() {
             if selections.len() != 1 {
                 return Err(Error::unsupported("private helper clone with additional mappings"));
             }
-            private = spec.clone();
-            selections.push(Spec::fetch(&private)?);
+            private = source.helper_refspecs.clone();
+            for spec in &private {
+                selections.push(Spec::fetch(spec)?);
+            }
         } else if source.helper_head.is_some() && !opts.single && source.header.refs.len() > 2 {
             selections.push(Spec::fetch(b"refs/heads/*:refs/heads/*")?);
         }

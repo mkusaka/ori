@@ -45,7 +45,7 @@ pub(super) struct Helper {
     connect: Option<Connect>,
     import: bool,
     mapped: bool,
-    private: Option<Vec<u8>>,
+    private: Vec<Vec<u8>>,
     export: bool,
     fetch: bool,
     push: bool,
@@ -137,7 +137,8 @@ pub(super) fn start(
     let (mut fetch, mut push, mut option) = (false, false, false);
     let mut object_format = false;
     let mut marks = false;
-    let mut private = None;
+    let mut private = Vec::new();
+    let mut bidi = false;
     for _ in 0..128 {
         if input.fill_buf().map_err(transport_error)?.is_empty() {
             return Err(aborted());
@@ -157,7 +158,7 @@ pub(super) fn start(
                     initial_config,
                     import,
                     mapped,
-                    private: if marks { None } else { private },
+                    private: if marks || bidi { Vec::new() } else { private_specs(private) },
                     export: export && no_update && heads && !marks,
                 });
             }
@@ -179,19 +180,38 @@ pub(super) fn start(
             c if let Some(raw) = c.strip_prefix(b"refspec ") => {
                 super::refspec::Spec::fetch(raw).map_err(|_| Error::invalid("invalid remote helper refspec"))?;
                 heads |= raw.starts_with(b"refs/heads/*:refs/") && raw.ends_with(b"/*");
-                private = (!mapped && raw.starts_with(b"refs/heads/*:refs/private/") && raw.ends_with(b"/*"))
-                    .then(|| raw.to_vec());
+                // A third mapping disqualifies snapshot import regardless of later capabilities.
+                if private.len() < 3 {
+                    private.push(raw.to_vec());
+                }
                 mapped = true;
             }
             [b'*', ..] => return Err(Error::unsupported("mandatory remote helper capability")),
             b"bidi-import" => {
                 mapped = true;
-                private = None;
+                bidi = true;
             }
             _ => (),
         }
     }
     Err(Error::invalid("too many remote helper capabilities"))
+}
+
+// Only disjoint wildcard destinations can be validated independently of mapping order.
+fn private_specs(mut specs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    if specs.len() == 2 && specs[0].starts_with(b"refs/tags/*:") {
+        specs.swap(0, 1);
+    }
+    let valid = match specs.as_slice() {
+        [heads] => heads.starts_with(b"refs/heads/*:refs/private/") && heads.ends_with(b"/*"),
+        [heads, tags] if heads.ends_with(b"/*") && tags.ends_with(b"/*") => {
+            let head = heads.strip_prefix(b"refs/heads/*:refs/private/").and_then(|s| s.strip_suffix(b"*"));
+            let tag = tags.strip_prefix(b"refs/tags/*:refs/private/").and_then(|s| s.strip_suffix(b"*"));
+            matches!((head, tag), (Some(h), Some(t)) if !h.starts_with(t) && !t.starts_with(h))
+        }
+        _ => false,
+    };
+    if valid { specs } else { Vec::new() }
 }
 
 /// Archive starts directly with the argument batch, not upload-pack discovery.
@@ -241,7 +261,7 @@ impl Helper {
         };
         let snapshot = matches!(operation, Operation::Clone | Operation::Fetch { .. })
             && self.import
-            && (!self.mapped || selection.is_some() && self.private.is_some());
+            && (!self.mapped || selection.is_some() && !self.private.is_empty());
         let export = thin.is_some() && self.export;
         let negotiate = self.connect.is_some() || batch || family.is_some();
         let accepted = if negotiate || snapshot || export && self.option {
