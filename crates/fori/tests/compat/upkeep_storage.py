@@ -3325,6 +3325,123 @@ def check_named_bitmap(repo, tool):
         repo.setup('rev-list', '--test-bitmap', tip)
 
 
+def check_layer_preference(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    git('repack', '-adn')
+    directory = repo.root / '.git/objects/pack'
+    base, = directory.glob('*.pack')
+    write = ['multi-pack-index', 'write', '--incremental']
+    if case == 'flat-stem-preference':
+        code, out, err = repo.call(tool, ['multi-pack-index', 'write', '--preferred-pack=' + base.stem])
+        assert not code and not out and b'unknown preferred pack' in err, err
+        git('multi-pack-index', 'verify')
+        return
+    git(*write, '--bitmap')
+    layers = directory / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    prior = chain.read_bytes()
+    stem = '.git/objects/pack/pack'
+    if case == 'layer-empty-preference':
+        empty = git('pack-objects', stem, data=b'').strip().decode()
+        before = {p: p.read_bytes() for p in layers.iterdir()}
+        code, out, err = repo.call(tool, [*write, '--preferred-pack=pack-' + empty + '.pack'])
+        assert code == 255 and not out and b'no objects' in err, (code, err)
+        assert before == {p: p.read_bytes() for p in layers.iterdir()}
+        return
+    git('commit', '--allow-empty', '-qm', 'next')
+    commit = git('rev-parse', 'HEAD')
+    digest = git('pack-objects', stem, data=commit).strip().decode()
+    first = directory / f'pack-{digest}.pack'
+    second = pack_alias(first)
+    os.utime(first, (1700000000, 1700000000))
+    os.utime(second, (1700001800, 1700001800))
+    names = [p.with_suffix('.idx').name for p in (first, second)]
+    args = [*write, '--stdin-packs']
+    target = first.name
+    if case == 'layer-bitmap-preference':
+        args.append('--bitmap')
+        target = names[1]
+    elif case == 'layer-base-preference':
+        target = base.name
+    data = ('\n'.join(names) + '\n').encode()
+    code, out, err = repo.call(tool, [*args, '--preferred-pack', target], data=data)
+    assert not code and not out, err
+    assert (b'unknown preferred pack' in err) == (target == base.name), err
+    lines = chain.read_bytes().splitlines()
+    assert len(lines) == 2 and lines[0] == prior.strip()
+    raw = (layers / ('multi-pack-index-' + lines[1].decode() + '.midx')).read_bytes()
+    start = int.from_bytes(raw[raw.index(b'OOFF')+4:][:8], 'big')
+    expected = names[0] if target == first.name else names[1]
+    assert int.from_bytes(raw[start:start+4], 'big') == sorted(names).index(expected)
+    git('multi-pack-index', 'verify')
+    if '--bitmap' in args:
+        git('rev-list', '--test-bitmap', 'HEAD')
+    git('fsck', '--full', '--strict')
+
+
+def check_layer_snapshot(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    git('repack', '-adn')
+    write = ['multi-pack-index', 'write', '--incremental', '--bitmap']
+    layers = repo.root / '.git/objects/pack/multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    first = case == 'layer-snapshot-first'
+    detached = case == 'layer-snapshot-detached'
+    if not first:
+        git(*write)
+    if detached:
+        git('config', 'pack.writeBitmapLookupTable', 'true')
+        repo.write('middle', b'middle')
+        git('add', 'middle')
+        git('commit', '-qm', 'middle')
+        git('repack', '-dn')
+        git(*write)
+    before = {p: p.read_bytes() for p in layers.glob('*')}
+    for i in range(3):
+        git('commit', '--allow-empty', '-qm', str(i))
+    git('repack', '-dn')
+    args = [*write, '--refs-snapshot=snapshot']
+    if case == 'layer-snapshot-errors':
+        for data in (None, b'+bad\n'):
+            if data:
+                repo.write('snapshot', data)
+            code, out, err = repo.call(tool, args)
+            assert code == 128 and not out, (code, err)
+            assert before == {p: p.read_bytes() for p in layers.iterdir()}
+        candidate(repo, tool, *args, '--no-bitmap')
+        git('multi-pack-index', 'verify')
+        return
+    empty = case == 'layer-snapshot-empty'
+    snap = repo.write('snapshot', b'' if empty else b'+' + git('rev-parse', 'HEAD^'))
+    if detached:
+        base = before[chain].splitlines()[-1].decode()
+        code, name, err = repo.call(tool, [*args, '--no-write-chain-file', '--base=' + base])
+        assert not code and name and chain.read_bytes() == before[chain], err
+        path = layers / ('multi-pack-index-' + name.strip().decode() + '.bitmap')
+        stamp = (path.stat().st_ino, path.read_bytes())
+    candidate(repo, tool, *args)
+    lines = chain.read_bytes().splitlines()
+    assert len(lines) == (1 if first else 2 + int(detached))
+    if detached:
+        assert lines[-1] == name.strip() and path.read_bytes() == stamp[1]
+        # Git can republish identical bytes; the native writer adopts the sidecar.
+        if tool != Path(repo.git).resolve():
+            assert path.stat().st_ino == stamp[0]
+    assert all(p.read_bytes() == data for p, data in before.items() if p != chain)
+    git('multi-pack-index', 'verify')
+    for depth in range(4):
+        code, _, err = repo.call(repo.git, ['rev-list', '--test-bitmap', f'HEAD~{depth}'])
+        expected = depth == 3 or (not empty and depth > 0)
+        assert (code == 0) == expected, (depth, code, err)
+    snap.write_bytes(b'+bad\n')
+    prior = chain.read_bytes()
+    candidate(repo, tool, *args)
+    assert chain.read_bytes() == prior
+    git('fsck', '--full', '--strict')
+
+
 def check_snapshot_bitmap(repo, tool):
     seed(repo)
     repo.setup('commit', '--allow-empty', '-qm', 'second')
@@ -4354,6 +4471,16 @@ def main():
     parser.add_argument('--fori', required=True, type=Path)
     cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'auto-retention', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables', 'crc-retirement', 'graph-links', 'server-order']
     cases.extend(['cruft-geometry', 'local-cruft', 'precious', 'filter-options', 'schedules', 'auto-temp', 'local-tag',
+                  'flat-stem-preference',
+                  'layer-snapshot-detached',
+                  'layer-preference',
+                  'layer-bitmap-preference',
+                  'layer-base-preference',
+                  'layer-empty-preference',
+                  'layer-snapshot-first',
+                  'layer-snapshot-append',
+                  'layer-snapshot-empty',
+                  'layer-snapshot-errors',
                   'snapshot-bitmap',
                   'loosen',
                   'bitmap-walk',
@@ -4674,6 +4801,12 @@ def main():
                 check_limited_bitmap(repo, args.fori.resolve())
             elif case == 'named-bitmap':
                 check_named_bitmap(repo, args.fori.resolve())
+            elif case in ('layer-preference', 'layer-bitmap-preference', 'layer-base-preference',
+                          'layer-empty-preference', 'flat-stem-preference'):
+                check_layer_preference(repo, args.fori.resolve(), case)
+            elif case in ('layer-snapshot-first', 'layer-snapshot-append', 'layer-snapshot-empty',
+                          'layer-snapshot-errors', 'layer-snapshot-detached'):
+                check_layer_snapshot(repo, args.fori.resolve(), case)
             elif case == 'snapshot-bitmap':
                 check_snapshot_bitmap(repo, args.fori.resolve())
             elif case == 'loosen':
