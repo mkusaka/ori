@@ -5,18 +5,18 @@ use vstd::prelude::*;
 
 verus! {
 
-spec fn starts(width: usize, i: int) -> bool {
+pub(super) open spec fn starts(width: usize, i: int) -> bool {
     width > 0 && i % (width as int) == 0
 }
 
-spec fn prior(data: Seq<u8>, width: usize, i: int) -> Seq<u8> {
+pub(super) open spec fn prior(data: Seq<u8>, width: usize, i: int) -> Seq<u8> {
     if starts(width, i) { data.take(data.len() - 8) } else { data }
 }
 
 // Keep offsets relative to the start of the appended index, but slice
 // the caller's original buffer at absolute coordinates.
 #[verifier::opaque]
-spec fn history(rows: Seq<Entry>, empty: &[u8], width: usize, base: usize,
+pub(super) open spec fn history(rows: Seq<Entry>, empty: &[u8], width: usize, base: usize,
     bytes: Seq<u8>, end: int, marks: Seq<u32>, data: Seq<u8>) -> bool
     decreases marks.len(),
 {
@@ -33,7 +33,7 @@ spec fn history(rows: Seq<Entry>, empty: &[u8], width: usize, base: usize,
     }
 }
 
-proof fn preserve(rows: Seq<Entry>, empty: &[u8], width: usize, base: usize,
+pub(super) proof fn preserve(rows: Seq<Entry>, empty: &[u8], width: usize, base: usize,
     bytes: Seq<u8>, end: int, marks: Seq<u32>, data: Seq<u8>, longer: Seq<u8>)
     requires history(rows, empty, width, base, bytes, end, marks, data),
         bytes.len() <= longer.len(), longer.take(bytes.len() as int) == bytes,
@@ -74,7 +74,7 @@ proof fn append(rows: Seq<Entry>, empty: &[u8], width: usize, base: usize,
 
 // The decoder gets no executable offset table. It consumes the preceding
 // rows first, then compares its cursor with the recorded position.
-fn replay<'a>(disk: &'a [u8], rows: &[Entry], n: usize, empty: &[u8], base: usize, width: usize,
+pub(super) fn replay<'a>(disk: &'a [u8], rows: &[Entry], n: usize, empty: &[u8], base: usize, width: usize,
     Ghost(end): Ghost<int>, Ghost(marks): Ghost<Seq<u32>>, Ghost(data): Ghost<Seq<u8>>,
     decode: impl Fn([u8; 4]) -> u32 + Copy, find: impl Fn(&[u8]) -> Option<usize> + Copy)
     -> (tail: &'a [u8])
@@ -115,24 +115,24 @@ fn replay<'a>(disk: &'a [u8], rows: &[Entry], n: usize, empty: &[u8], base: usiz
     advance(cursor, e, prev, true, Ghost(disk@), Ghost(start), Ghost(end), decode, find, restart)
 }
 
-fn check(rows: &[Entry], mut out: Vec<u8>, base: usize, requested: usize, extensions: &[u8],
-    decode: impl Fn([u8; 4]) -> u32 + Copy, find: impl Fn(&[u8]) -> Option<usize> + Copy)
-    requires base + 12 == out.len(), rows.len() <= u32::MAX, clean(rows@),
+pub(super) fn check(rows: &[Entry], mut out: Vec<u8>, base: usize, width: usize, empty: &[u8], n: usize)
+    -> (r: Option<(Vec<u8>, Vec<u32>, Vec<u8>)>)
+    requires base + 12 == out.len(), n <= rows.len() <= u32::MAX, empty.len() == 0,
         forall|i: int| 0 <= i < rows.len() ==> #[trigger] rows@[i].stage <= 3,
-        forall|a: [u8; 4]| #[trigger] decode.requires((a,)),
-        forall|a: [u8; 4], v: u32| #[trigger] decode.ensures((a,), v) ==> v == stat_words::be(a@, 0),
-        forall|s: &[u8]| #[trigger] find.requires((s,)),
-        forall|s: &[u8], v: Option<usize>| #[trigger] find.ensures((s,), v) ==> compressed::first(s@, v),
+    ensures r is Some ==> {
+        let (bytes, marks, pairs) = r->Some_0;
+        &&& marks.len() == n
+        &&& out.len() <= bytes.len() && bytes@.take(out.len() as int) == out@
+        &&& history(rows@, empty, width, base, bytes@, bytes.len() as int, marks@, pairs@)
+    },
 {
-    let width = block::width(rows.len(), requested);
-    let empty: &[u8] = &[];
     let mut pairs = Vec::new();
     let mut marks = Vec::new();
     let ghost prefix = out@;
     assert(out@.take(prefix.len() as int) =~= prefix);
     proof { reveal(history); }
-    while marks.len() < rows.len()
-        invariant marks.len() <= rows.len() <= u32::MAX,
+    while marks.len() < n
+        invariant marks.len() <= n <= rows.len() <= u32::MAX,
             base + 12 == prefix.len() <= out.len(), out@.take(prefix.len() as int) == prefix,
             history(rows@, empty, width, base, out@, out.len() as int, marks@, pairs@),
             forall|i: int| 0 <= i < rows.len() ==> #[trigger] rows@[i].stage <= 3,
@@ -145,7 +145,7 @@ fn check(rows: &[Entry], mut out: Vec<u8>, base: usize, requested: usize, extens
         let offset = output::position(base, out.len());
         if output::mark(&mut marks, base, out.len()).is_none() {
             assert(offset > u32::MAX);
-            return;
+            return None;
         }
         let (_, restart) = records::run(&mut pairs, width, rows.len(), i, 1, offset).unwrap();
         let prev = if i == 0 { empty } else { rows[i-1].path };
@@ -158,6 +158,21 @@ fn check(rows: &[Entry], mut out: Vec<u8>, base: usize, requested: usize, extens
             assert(out@.take(prefix.len() as int) =~= prefix);
         }
     }
+    Some((out, marks, pairs))
+}
+
+fn complete(rows: &[Entry], out: Vec<u8>, base: usize, requested: usize, extensions: &[u8],
+    decode: impl Fn([u8; 4]) -> u32 + Copy, find: impl Fn(&[u8]) -> Option<usize> + Copy)
+    requires base + 12 == out.len(), rows.len() <= u32::MAX, clean(rows@),
+        forall|i: int| 0 <= i < rows.len() ==> #[trigger] rows@[i].stage <= 3,
+        forall|a: [u8; 4]| #[trigger] decode.requires((a,)),
+        forall|a: [u8; 4], v: u32| #[trigger] decode.ensures((a,), v) ==> v == stat_words::be(a@, 0),
+        forall|s: &[u8]| #[trigger] find.requires((s,)),
+        forall|s: &[u8], v: Option<usize>| #[trigger] find.ensures((s,), v) ==> compressed::first(s@, v),
+{
+    let width = block::width(rows.len(), requested);
+    let empty: &[u8] = &[];
+    let Some((mut out, marks, pairs)) = check(rows, out, base, width, empty, rows.len()) else { return };
     let ghost end = out.len() as int;
     let ghost bytes = out@;
     out.extend_from_slice(extensions);

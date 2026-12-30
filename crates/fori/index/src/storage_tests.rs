@@ -2765,6 +2765,56 @@ fn raw_restart_rewrites_a_changed_predecessor_and_relocates_the_untouched_tail()
 }
 
 #[test]
+fn raw_range_keeps_the_changed_prefix_and_predecessors_across_windows() -> Result<()> {
+    let rows: &[(&[u8], u8)] = &[
+        (b"dir/a", 0),
+        (b"dir/b", 1),
+        (b"dir/b", 2),
+        (b"dir/b", 3),
+        (b"dir/c", 0),
+        (b"dir/d", 0),
+        (b"dir/e", 0),
+        (b"dir/f", 0),
+        (b"dir/g", 0),
+        (b"dir/h", 0),
+    ];
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let mut bytes = Vec::new();
+    entries(4, rows)?.splice(&[], &options)?.with_acceleration(true, 3).write(None, &mut bytes)?;
+    let original = Index::<Sha1>::parse(bytes)?;
+    assert_eq!(original.blocks()?, [0, 4, 8]);
+    let edits = [
+        Edit::Remove(b"dir/a"),
+        Edit::Put(Entry { path: b"dir/aa", ..original.row(0)? }),
+        Edit::Put(Entry { path: b"dir/ab", ..original.row(0)? }),
+    ];
+    let plan = original.splice(&edits, &options)?.with_acceleration(true, 4);
+    let mut out = Vec::new();
+    let marks = plan.write_with_offsets(None, &mut out)?;
+    let mut expected: Vec<(&[u8], u8)> = vec![(b"dir/aa", 0), (b"dir/ab", 0)];
+    expected.extend_from_slice(&rows[1..]);
+    let mut fresh = Vec::new();
+    entries(3, &expected)?
+        .splice(&[], &options)?
+        .with_version(4)?
+        .with_acceleration(true, 4)
+        .write(None, &mut fresh)?;
+    assert_eq!(out, fresh);
+    let index = Index::<Sha1>::parse(out)?;
+    index.verify_checksum()?;
+    assert_eq!(index.blocks()?, [0, 3, 6, 9]);
+    assert_eq!(marks.len(), expected.len());
+    // Stage one follows the changed path. Stage two restarts; stage three reuses its entire name.
+    for (i, &mark) in marks.iter().enumerate() {
+        assert_eq!(index.offset(i)?, mark as usize);
+        assert_eq!(index.row(i)?, plan.entry(i)?);
+        let name = mark as usize + 40 + Sha1::LEN + 2;
+        assert_eq!(index.as_bytes()[name], [0, 1, 2, 5, 0, 1, 5, 1, 1, 5, 1][i]);
+    }
+    Ok(())
+}
+
+#[test]
 fn raw_restarts_clip_uneven_source_blocks_without_shortening_output_records() -> Result<()> {
     let rows =
         ["dir/a", "dir/b", "dir/c", "dir/d", "dir/e", "dir/f", "dir/g", "dir/h"].map(|name| (name.as_bytes(), 0));

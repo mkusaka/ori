@@ -55,6 +55,7 @@ mod raw_rows;
 mod table;
 mod old_restarts;
 mod raw_selection;
+mod raw_range;
 use flags::Flags;
 use stat::StatData;
 use vstd::prelude::*;

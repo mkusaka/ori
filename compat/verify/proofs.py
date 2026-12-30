@@ -1810,6 +1810,9 @@ PROOFS = [
         ("before", INDEX_RAW, "    start <= cursor\n}", "    start < cursor\n}", "postcondition not satisfied"),
         ("run", INDEX_RECORDS, "block::run(width, first, len)", "block::run(width, 0, len)", "postcondition not satisfied"),
         ("check", "compat/verify/raw_selection.rs", "to, pos, prior, prev, same, was, restart)", "to, pos, prior, prev, same, restart, restart)", "precondition not satisfied"),
+        ("run", INDEX_RECORDS, "block::rows(width, entries, first)", "block::rows(n, entries, first)", "postcondition not satisfied"),
+        ("write", "compat/verify/raw_range.rs", "prev = rows[next-1].path", "prev = rows[pos].path", "invariant not satisfied at end of loop body"),
+        ("write", "compat/verify/raw_range.rs", "let ordinal = first + (pos - from);", "let ordinal = pos - from;", "precondition not satisfied"),
     ]),
     ("F75", "verus", "compat/verify/fori_arena.rs", set(), [
         ("expand", INDEX_ARENA, "let start = names.len();", "let start = 0usize;", "postcondition not satisfied"),

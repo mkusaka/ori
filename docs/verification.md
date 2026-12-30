@@ -3361,6 +3361,33 @@ callbacks pass the right state, or establish rollback. The regression
 rewrites source blocks of lengths 1, 1, 3 and 3 with and without output
 restarts and compares the complete bytes against a source without IEOT.
 
+### F130 — carry v4 state across successive copy windows (F70 root)
+
+`compat/verify/raw_range.rs` checks a whole raw piece. Starting with
+F127's output history, `write` advances through F129 windows until the
+source range is exhausted. The output ordinal counts the preceding rows
+plus the rows consumed from this range. After the first window the last
+source path is also the output predecessor, even across a restart. Only
+the initial path comparison is supplied.
+
+`extend` adds every returned mark and field to the same history. A window
+can add a record only at its first row. A block can span several windows
+or begin in the preceding output. On success the old bytes and marks are
+preserved, the mark count increases by exactly the range length, and the
+history covers the resulting bytes and IEOT pairs. An offset failure in
+this adapter implies the transient output length plus the source row cut
+exceeds the 32-bit limit; this is not an exact size test or rollback proof.
+
+`check` writes a prefix with F127, appends a raw suffix, then runs F127's
+sequential reader over both in one pass. It checks every mark and restart
+record and leaves the supplied extension bytes unread. The output row
+sequence must match the selected source range at the indicated ordinals.
+F129's source conditions and F127's path and reader contracts apply; the
+image begins at zero with a supplied 12-byte header. The checked loop is
+an adapter, not the capturing closure in `emit.rs` or a proof of splice
+planning. The regression compares a shifted staged range after two changed
+rows with a full v3-to-v4 conversion, including the final short block.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
