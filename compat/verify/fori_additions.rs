@@ -4,6 +4,11 @@
 mod additions;
 #[path = "../../crates/fori/index/src/split/merge.rs"]
 mod merge;
+#[path = "../../crates/fori/index/src/bitmap/slot.rs"]
+mod slot;
+#[path = "../../crates/fori/index/src/split/base.rs"]
+mod base;
+mod origins;
 mod survivors;
 use std::cmp::Ordering;
 use vstd::prelude::*;

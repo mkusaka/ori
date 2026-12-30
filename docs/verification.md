@@ -2303,9 +2303,36 @@ first conflicting survivor and the first equal addition for that row.
 streams and supplied comparisons that reflect common path ranks and
 stages. The survivor keys must reflect replacements, not stale base stages.
 The comparison matrix, ordinal reader, cuts and collector are proof-only.
-F58 checks how base slots survive separately. This does not prove native
+F58 checks how base slots survive; F92 connects them to these cuts.
+This does not prove native
 path comparison, the enclosing callback wiring, ordering of an arbitrary
 malformed replacement stream, output bytes or final index admission.
+
+### F92 — split-index output origins (F64 root)
+
+`compat/verify/origins.rs` runs production `split/base.rs::scan` with an
+ordinal reader. Its result contains each undeleted original slot in order,
+paired with the rank of its replacement when marked. Conflicting marks
+in the scanned range prevent success. Every replacement ordinal is below
+the returned count. After checking that count against the delta length,
+`resolve` uses production `bitmap/slot.rs::inherited`: a replacement must
+have an empty name, retains the original path and supplies the new stage.
+The original path comparisons and effective stages feed F91's `walk`,
+starting named additions at the count returned by `scan`.
+
+For a successful merge with representable length, `locate` checks any
+output ordinal. Survivor `j` occupies `j + (cuts[j] - count)`. Between
+survivors the output comes from the named suffix: subtracting the number
+of preceding survivors gives the index into F91's emitted additions. Its
+comparison with every survivor agrees with its position. The proof covers
+empty input, consecutive survivors at the same cut and trailing additions.
+
+The harness materializes the projections separately; production streams
+them through a callback. It assumes F91's comparison conditions on the
+effective keys and uses the scanned replacement count (F58 relates it to
+population for padded bitmaps). It checks logical origins, not native path
+comparison, callback wiring, object bytes, error precedence across passes,
+`Plain::push` serialization or admission of the resulting index.
 
 ## Properties
 

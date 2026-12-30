@@ -4,18 +4,18 @@ use std::cmp::Ordering;
 use vstd::prelude::*;
 verus! {
 
-struct Survivor<'a> {
-    keys: &'a [Key],
-    stage: u8,
+pub(super) struct Survivor<'a> {
+    pub(super) keys: &'a [Key],
+    pub(super) stage: u8,
 }
 
-spec fn compare(s: Survivor, i: usize) -> Result<bool, usize> {
+pub(super) open spec fn compare(s: Survivor, i: usize) -> Result<bool, usize> {
     decision(s.keys@, s.stage, i)
 }
 
 // Only the named suffix participates. A stopped row excludes any smaller
 // successor, and a consumed row stays before the next surviving base key.
-spec fn monotone(base: Seq<Survivor>, start: usize, len: usize) -> bool {
+pub(super) open spec fn monotone(base: Seq<Survivor>, start: usize, len: usize) -> bool {
     &&& forall|j: int| 0 <= j < base.len() ==> #[trigger] base[j].keys@.len() == len
     &&& forall|j: int, i: usize, k: usize| 0 <= j < base.len() && start <= i < k < len
         && #[trigger] compare(base[j], i) == Ok(false) ==> #[trigger] compare(base[j], k) == Ok(false)
@@ -65,18 +65,18 @@ proof fn ranks(base: Seq<Survivor>, kept: Seq<Rank>, added: Seq<Rank>, start: us
     }
 }
 
-spec fn cut(s: Survivor, start: usize, end: usize, len: usize) -> bool {
+pub(super) open spec fn cut(s: Survivor, start: usize, end: usize, len: usize) -> bool {
     start <= end <= len && forall|i: usize| start <= i < len ==>
         #[trigger] compare(s, i) == Ok(i < end)
 }
 
-spec fn layout(base: Seq<Survivor>, cuts: Seq<usize>, start: usize, len: usize) -> bool {
+pub(super) open spec fn layout(base: Seq<Survivor>, cuts: Seq<usize>, start: usize, len: usize) -> bool {
     &&& cuts.len() <= base.len()
     &&& forall|j: int| 0 <= j < cuts.len() ==> cut(base[j], start, #[trigger] cuts[j], len)
     &&& forall|j: int| 0 < j < cuts.len() ==> cuts[j-1] <= #[trigger] cuts[j]
 }
 
-spec fn distinct(base: Seq<Survivor>, start: usize, len: usize) -> bool {
+pub(super) open spec fn distinct(base: Seq<Survivor>, start: usize, len: usize) -> bool {
     forall|j: int, i: usize| 0 <= j < base.len() && start <= i < len ==>
         #[trigger] compare(base[j], i) is Ok
 }
@@ -110,7 +110,7 @@ proof fn complete(base: Seq<Survivor>, cuts: Seq<usize>, start: usize, len: usiz
 
 // cuts[j] is the first addition not emitted before survivor j. Equal cuts
 // are intentional: a pending row can pass several consecutive survivors.
-fn walk(base: &[Survivor], start: usize, len: usize) -> (r: Result<(Rows, Rows), (usize, usize)>)
+pub(super) fn walk(base: &[Survivor], start: usize, len: usize) -> (r: Result<(Rows, Rows), (usize, usize)>)
     requires start <= len, monotone(base@, start, len),
     ensures r is Ok <==> distinct(base@, start, len),
         r is Ok ==> {
@@ -131,8 +131,9 @@ fn walk(base: &[Survivor], start: usize, len: usize) -> (r: Result<(Rows, Rows),
     assert(rows@ =~= range(start, start));
     let mut j = 0usize;
     while j < base.len()
-        invariant start <= pending.pos <= len, additions::ready(pending, len, read),
-            monotone(base@, start, len), j == cuts@.len() <= base@.len(),
+        invariant j == cuts@.len(), j <= base@.len(),
+            start <= pending.pos <= len, additions::ready(pending, len, read),
+            monotone(base@, start, len),
             layout(base@, cuts@, start, len), rows@ == range(start, pending.pos),
             pending.pos == (if j == 0 { start } else { cuts@.last() }),
         decreases base.len() - j,

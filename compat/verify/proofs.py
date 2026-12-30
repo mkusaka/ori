@@ -137,6 +137,7 @@ INDEX_POLICY = "crates/fori/index/src/split/policy.rs"
 INDEX_FORWARD = "crates/fori/index/src/split/forward.rs"
 INDEX_ADDITIONS = "crates/fori/index/src/split/additions.rs"
 SURVIVORS = "compat/verify/survivors.rs"
+SPLIT_ORIGINS = "compat/verify/origins.rs"
 ADDITION_PROOF = "compat/verify/fori_additions.rs"
 INDEX_BASE = "crates/fori/index/src/split/base.rs"
 INDEX_RANK = "crates/fori/index/src/split/rank.rs"
@@ -1494,6 +1495,19 @@ PROOFS = [
         ("walk", SURVIVORS, "cuts.push(pending.pos);", "cuts.push(old);", "invariant not satisfied at end of loop body"),
         ("walk", SURVIVORS, "j += 1;", "j = base.len();", "invariant not satisfied at end of loop body"),
         ("walk", SURVIVORS, "Ok((all, cuts))", "Ok((cuts, all))", "postcondition not satisfied"),
+        ("scan", INDEX_BASE, "slot::action(deleted, replaced, pos)", "slot::action(deleted, deleted, pos)", "assertion failed"),
+        ("scan", INDEX_BASE, "Some(Action::Keep) => None", "Some(Action::Keep) => Some(pos)", "assertion failed"),
+        ("scan", INDEX_BASE, "let index = changes;", "let index = 0;", "assertion failed"),
+        ("scan", INDEX_BASE, "step(state, row, replacement)", "step(state, row, Some(pos))", "assertion failed"),
+        ("inherited", BITMAP_SLOT, "update.is_empty()", "(!update.is_empty())", "postcondition not satisfied"),
+        ("inherited", BITMAP_SLOT, "update.is_empty()", "(update.len() <= 1)", "postcondition not satisfied"),
+        ("record", SPLIT_ORIGINS, "out.push((i, k));", "out.push((i, None));", "postcondition not satisfied"),
+        ("resolve", SPLIT_ORIGINS, "let change = &delta[k];", "let change = &delta[0];", "invariant not satisfied at end of loop body"),
+        ("resolve", SPLIT_ORIGINS, "(path, change.stage)", "(path, b.entry.stage)", "invariant not satisfied at end of loop body"),
+        ("resolve", SPLIT_ORIGINS, "names.push(name);", "names.push(&[]);", "invariant not satisfied at end of loop body"),
+        ("locate", SPLIT_ORIGINS, "Source::Base(rows[j])", "Source::Base(rows[0])", "postcondition not satisfied"),
+        ("locate", SPLIT_ORIGINS, "let i = added[q-j];", "let i = added[0];", "assertion failed"),
+        ("locate", SPLIT_ORIGINS, "Source::Addition(i)\n}", "Source::Addition(start)\n}", "postcondition not satisfied"),
     ]),
     ("F65", "verus", "compat/verify/fori_compare.rs", set(), [
         ("compare", SPLIT_WALK, "(0, 0);", "(1, 0);", "invariant not satisfied before loop"),

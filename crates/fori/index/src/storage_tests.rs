@@ -909,6 +909,8 @@ fn split_round_trip_preserves_extension_bytes_but_not_old_offsets() -> Result<()
 fn split_base_scan_keeps_additions_pending_across_deleted_slots() -> Result<()> {
     let base = Index::<Sha1>::parse(encoded(4, &[(b"b", 0), (b"d", 0), (b"f", 0), (b"h", 0)])?)?;
     let additions = [b"a", b"c", b"e", b"g", b"i"];
+    // A delta row's ID identifies its absolute ordinal, not its base or output slot.
+    let delta_id = |pos: u32| Id::<Sha1>::from_bytes(&[pos as u8 + 1; Sha1::LEN]).ok_or_else(bad);
     for deleted in 0..16u64 {
         for replaced in 0..16u64 {
             if deleted & replaced != 0 {
@@ -916,9 +918,10 @@ fn split_base_scan_keeps_additions_pending_across_deleted_slots() -> Result<()> 
             }
             let mut bytes = b"DIRC\0\0\0\x04".to_vec();
             bytes.extend_from_slice(&(5 + replaced.count_ones()).to_be_bytes());
+            let mut ordinal = 0;
             let mut expected = Vec::new();
             for (i, path) in additions.iter().enumerate() {
-                expected.push((path.as_slice(), 0));
+                expected.push((path.as_slice(), 0, delta_id(replaced.count_ones() + i as u32)?));
                 if i == base.len() || deleted & (1 << i) != 0 {
                     continue;
                 }
@@ -927,13 +930,22 @@ fn split_base_scan_keeps_additions_pending_across_deleted_slots() -> Result<()> 
                 if replaced & (1 << i) != 0 {
                     row.path = b"";
                     row.stat.size = 10 + i as u32;
+                    row.id = delta_id(ordinal)?;
+                    ordinal += 1;
                     encode::entry(&mut bytes, row, true, b"")?;
                 }
-                expected.push((name, row.stat.size));
+                let id = if replaced & (1 << i) != 0 {
+                    delta_id((replaced & ((1 << i) - 1)).count_ones())?
+                } else {
+                    Id::null()
+                };
+                expected.push((name, row.stat.size, id));
             }
             let mut previous = b"".as_slice();
             for path in additions {
-                encode::entry(&mut bytes, Entry { path, ..base.row(0)? }, true, previous)?;
+                let id = delta_id(ordinal)?;
+                ordinal += 1;
+                encode::entry(&mut bytes, Entry { path, id, ..base.row(0)? }, true, previous)?;
                 previous = path;
             }
             let mut link = base.checksum().as_bytes().to_vec();
@@ -947,7 +959,7 @@ fn split_base_scan_keeps_additions_pending_across_deleted_slots() -> Result<()> 
             assert_eq!(merged.len(), expected.len());
             for (i, key) in expected.into_iter().enumerate() {
                 let row = merged.row(i)?;
-                assert_eq!((row.path, row.stat.size), key, "deleted={deleted} replaced={replaced}");
+                assert_eq!((row.path, row.stat.size, row.id), key, "deleted={deleted} replaced={replaced} output={i}");
             }
         }
     }
