@@ -668,6 +668,13 @@ def patch_outputs(repo, client):
         code, out, err = repo.call(client, ['format-patch', '--output=saved-series', '-1', f'--{field}=['])
         assert code == 128 and not out and err.startswith(b'fatal: ') and b'not supported' not in err, (field, err)
         assert repo.state(raw=True) == before, field
+    for option, error in (('--commit-list-format=bad', b"'bad' is not a valid format string"),
+                          ('--from=Name\nCc: extra <a@example.org>', b'invalid From identity'),
+                          ('--from=Name <first@example.org> <second@example.org>', b'complex From identity')):
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['format-patch', '--cover-letter', '--output=saved-series', '-2', option])
+        assert code == 128 and not out and error in err, (option, code, err)
+        assert repo.state(raw=True) == before, option
     # A later conversion failure must not publish the already rendered tip.
     tree = repo.setup('rev-parse', 'HEAD^{tree}').strip().decode()
     wide = repo.setup('commit-tree', tree, '-p', 'HEAD', '-m', '\u96ea').strip().decode()

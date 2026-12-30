@@ -1766,6 +1766,86 @@ def mail_auto_number(r):
     yield step('-c', 'format.numbered=true', 'format-patch', '--stdout', '-k', '-2')
 
 
+def mail_list_counts(r):
+    for i in range(11):
+        r.write('f', f'{i}\n'.encode())
+        r.setup('add', 'f')
+        r.setup('commit', '-qm', f'edit {i}')
+    for fmt in ('modern', '%(count) of %(total) %s', 'log:%<(6)%(count)%>(5)%(total) %s',
+                '%%(count) %%%(total) %(count)', '%+(count) %s% (total)'):
+        yield step('format-patch', '--stdout', '--commit-list-format=' + fmt, '--start-number=9', '-10')
+    yield step('format-patch', '--reverse', '-o', 'series', '--commit-list-format=modern', '-10')
+
+
+def mail_list_fields(r):
+    output_series(r)
+    r.setup('notes', 'add', '-m', 'detail')
+    for fmt in ('%h %p %t', '%H %P %T', '%N %S %s', '%%N %%S %(count) %(total)',
+                'log:%h%n%aI %an', '%h %(count)/%(total) %s'):
+        yield step('-c', 'core.abbrev=5', 'format-patch', '--stdout', '--notes', '--commit-list-format=' + fmt, '-2')
+
+
+def mapped_series(r):
+    for i, title in enumerate(('base', '[PATCH v2] first', '[PATCH] second', 'last')):
+        r.write('f', f'{i}\n'.encode())
+        r.setup('add', 'f')
+        r.setup('commit', '-qm', title, f'--author=Writer {i} <w{i}@example.org>')
+    r.write('.mailmap', b'Group <group@example.org> <w1@example.org>\n'
+                        b'Group <group@example.org> <w2@example.org>\n'
+                        b'Editor <editor@example.org> <test@example.org>\n')
+
+
+def mail_list_map(r):
+    mapped_series(r)
+    for fmt in ('%an %aN', '%ae %aE %aL', '%cn %cN %ce %cE %cL', '%(count) %aN %s', '%%aN %an'):
+        yield step('format-patch', '--stdout', '--commit-list-format=' + fmt, '-3')
+
+
+def mail_list_groups(r):
+    mapped_series(r)
+    yield step('format-patch', '--stdout', '--cover-letter', '-3')
+    yield step('format-patch', '--stdout', '--commit-list-format=shortlog', '--reverse', '-3')
+    yield step('format-patch', '--stdout', '--cover-letter', '--from', '-3')
+    yield step('format-patch', '--stdout', '--cover-letter', '--author=Writer 2', '-1')
+
+
+def mail_list_subjects(r):
+    output_series(r)
+    for title in ('[PATCH] keep  spaces', '[PATCH v3 1/2] ' + 'é' * 36 + ' second word',
+                  '[RFC] retain prefix', '[PATCH unfinished'):
+        r.write('f', title.encode())
+        r.setup('add', 'f')
+        r.setup('commit', '-qm', title)
+    yield step('format-patch', '--stdout', '--cover-letter', '-4')
+    yield step('format-patch', '--stdout', '--cover-letter', '-2')
+
+
+def mail_cover_transfer(r):
+    output_series(r)
+    r.write('f', b'new\n')
+    r.setup('add', 'f')
+    r.setup('commit', '-qm', 'plain\n\nRésumé')
+    for fmt in ('modern', 'shortlog', 'log:literal', '%s %an'):
+        yield step('format-patch', '--stdout', '--commit-list-format=' + fmt, '-2')
+    yield step('format-patch', '--stdout', '--cover-letter', '--grep=change', '-2')
+
+
+def mail_cover_sender(r):
+    output_series(r)
+    for name in ('Dr. Test', 'Writer, Test', 'René'):
+        r.env['GIT_COMMITTER_NAME'] = name
+        for flags in ((), ('--from',), ('--no-encode-email-headers',)):
+            yield step('format-patch', '--stdout', '--cover-letter', '-2', *flags)
+
+
+def mail_sender_phrases(r):
+    output_series(r)
+    for name in ('Ré', 'Writer, Test', 'Dr. Test', 'Name (role)', '"Test"', 'Long ' + 'é' * 40):
+        yield step('format-patch', '--stdout', '--cover-letter', '-2', f'--from={name} <other@example.org>')
+    yield step('-c', 'format.from=Ré <other@example.org>', 'format-patch', '--stdout', '--cover-letter', '-2')
+    yield step('format-patch', '--stdout', '--no-encode-email-headers', '--from=Ré <other@example.org>', '-2')
+
+
 def mail_cover_list_reset(r):
     output_series(r)
     yield step('format-patch', '--stdout', '--commit-list-format', 'modern', '--no-commit-list-format', '-2')
@@ -4290,6 +4370,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-serial-resets': mail_serial_resets,
          'patches.mail-auto-number': mail_auto_number,
          'patches.mail-cover-list-reset': mail_cover_list_reset,
+         'patches.mail-list-counts': mail_list_counts,
+         'patches.mail-list-fields': mail_list_fields,
+         'patches.mail-list-map': mail_list_map,
+         'patches.mail-list-groups': mail_list_groups,
+         'patches.mail-list-subjects': mail_list_subjects,
+         'patches.mail-cover-transfer': mail_cover_transfer,
+         'patches.mail-cover-sender': mail_cover_sender,
+         'patches.mail-sender-phrases': mail_sender_phrases,
          'patches.mail-output-options': mail_output_options,
          'patches.mail-output-binding': mail_output_binding,
          'patches.mail-required-values': mail_required_values,

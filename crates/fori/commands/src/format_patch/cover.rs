@@ -3,6 +3,41 @@ use super::{Context, HashKind, Mail, revision};
 use fori_core::{Error, Id, Result};
 use std::os::unix::ffi::OsStrExt;
 
+/// Cover lists have two per-row fields instead of a revision source and log notes.
+/// Translate once so pretty's padding, wrapping and conditional modifiers apply to the numbers.
+pub(super) fn list_format(ctx: &Context<'_>, format: &[u8]) -> Result<crate::pretty::Format> {
+    let mut fmt = crate::pretty::Format { style: b"format:".to_vec(), ..Default::default() };
+    let mut rest = format;
+    while let Some(at) = rest.iter().position(|&c| c == b'%') {
+        let (literal, tail) = rest.split_at(at + 1);
+        fmt.style.extend_from_slice(literal);
+        rest = tail;
+        if let [modifier @ (b'+' | b'-' | b' '), tail @ ..] = rest {
+            fmt.style.push(*modifier);
+            rest = tail;
+        }
+        if let Some(tail) = rest.strip_prefix(b"(count)") {
+            fmt.style.push(b'S');
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix(b"(total)") {
+            fmt.style.push(b'N');
+            rest = tail;
+        } else if let [code, tail @ ..] = rest {
+            // Literal %S and %N have no source or notes in a cover context.
+            if matches!(*code, b'S' | b'N') {
+                fmt.style.push(b'%');
+            }
+            fmt.style.push(*code);
+            rest = tail;
+        }
+    }
+    fmt.style.extend_from_slice(rest);
+    if fmt.mapped_identities() {
+        fmt.map.load(ctx)?;
+    }
+    Ok(fmt)
+}
+
 #[derive(Default, PartialEq)]
 pub(super) enum Mode {
     #[default]

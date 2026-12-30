@@ -242,7 +242,11 @@ pub(super) fn prepare<H: HashKind>(
     header.extend_from_slice(b" Mon Sep 17 00:00:00 2001\nFrom: ");
     let actor = ctx.repo.config.committer()?;
     let person = Person::parse(&actor, b"");
-    header.extend_from_slice(person.name);
+    if matches!(spec.sender, super::headers::Sender::Author) {
+        super::text::field(&mut header, person.name, true, opts.encode, b"UTF-8")?;
+    } else {
+        header.extend_from_slice(person.name);
+    }
     header.extend_from_slice(b" <");
     header.extend_from_slice(person.email);
     header.extend_from_slice(b">\nDate: ");
@@ -255,35 +259,21 @@ pub(super) fn prepare<H: HashKind>(
             b"modern" => b"%w(72)[%(count)/%(total)] %s".as_slice(),
             value if value.starts_with(b"log:") => value.strip_prefix(b"log:").unwrap_or_default(),
             value if value.contains(&b'%') => value,
-            _ => return Err(Error::invalid("commit list is not a valid format string")),
+            _ => {
+                return Err(Error::invalid(format!(
+                    "'{}' is not a valid format string",
+                    String::from_utf8_lossy(format)
+                )));
+            }
         };
+        let mut fmt = super::cover::list_format(ctx, format)?;
+        let total = ids.len().to_string();
+        let digits = total.len();
         let mut raw = Vec::new();
         let mut line = Vec::new();
         for (n, &id) in ids.iter().rev().enumerate() {
-            let mut fmt = crate::pretty::Format { style: b"format:".to_vec(), ..Default::default() };
-            let mut rest = format;
-            while let Some((&byte, tail)) = rest.split_first() {
-                rest = tail;
-                if byte == b'%'
-                    && let Some(tail) = rest.strip_prefix(b"(count)")
-                {
-                    write!(fmt.style, "{}", n + 1).map_err(output_error)?;
-                    rest = tail;
-                } else if byte == b'%'
-                    && let Some(tail) = rest.strip_prefix(b"(total)")
-                {
-                    write!(fmt.style, "{}", ids.len()).map_err(output_error)?;
-                    rest = tail;
-                } else {
-                    fmt.style.push(byte);
-                    if byte == b'%'
-                        && let Some(tail) = rest.strip_prefix(b"%")
-                    {
-                        fmt.style.push(b'%');
-                        rest = tail;
-                    }
-                }
-            }
+            fmt.source.clear();
+            write!(fmt.source, "{:0digits$}", n + 1).map_err(output_error)?;
             store.read(&id, &mut raw)?;
             let commit = fori_history::Commit::parse(&raw)?;
             let encoding = commit.encoding();
@@ -294,10 +284,11 @@ pub(super) fn prepare<H: HashKind>(
                 raw: &raw,
                 encoding,
                 store: &store,
-                minimum,
+                // The cover's pretty context has no log abbreviation limit.
+                minimum: usize::MAX,
                 width: None,
                 refs: b"",
-                notes: b"",
+                notes: total.as_bytes(),
             }
             .render(&fmt, &mut line)?;
             if content.len().saturating_add(line.len()) > 128 << 20 {
@@ -308,18 +299,29 @@ pub(super) fn prepare<H: HashKind>(
         }
         content.push(b'\n');
     } else {
+        let mut map = crate::pretty::mailmap::Map::default();
+        map.load(ctx)?;
         let mut authors = BTreeMap::<&[u8], Vec<&[u8]>>::new();
         for (head, title, _) in series.iter().rev() {
-            authors.entry(Person::parse(head, b"From: ").name).or_default().push(title);
+            let author = map.apply(Person::parse(head, b"From: "));
+            let subject = title
+                .strip_prefix(b"[PATCH")
+                .and_then(|rest| rest.splitn(2, |&c| c == b']').nth(1))
+                .map_or(title.as_slice(), <[u8]>::trim_ascii_start);
+            authors.entry(author.name).or_default().push(subject);
         }
         for (author, titles) in authors {
             content.extend_from_slice(author);
             writeln!(content, " ({}):", titles.len()).map_err(output_error)?;
             for title in titles {
-                content.extend_from_slice(b"  ");
+                if !title.is_empty() {
+                    content.extend_from_slice(b"  ");
+                }
+                let utf8 = std::str::from_utf8(title).is_ok();
                 let mut width = 2usize;
-                for word in title.split(|c| c.is_ascii_whitespace()).filter(|w| !w.is_empty()) {
-                    if width > 2 && width.saturating_add(word.len()) >= 72 {
+                for word in title.split(u8::is_ascii_whitespace) {
+                    let columns = crate::shortlog::columns(word, utf8);
+                    if width > 2 && width.saturating_add(columns) >= 72 {
                         content.extend_from_slice(b"\n    ");
                         width = 4;
                     } else if width > 2 {
@@ -327,7 +329,7 @@ pub(super) fn prepare<H: HashKind>(
                         width = width.saturating_add(1);
                     }
                     content.extend_from_slice(word);
-                    width = width.saturating_add(word.len());
+                    width = width.saturating_add(columns);
                 }
                 content.push(b'\n');
             }

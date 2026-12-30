@@ -101,8 +101,12 @@ impl Sender {
         {
             return Err(Error::invalid("invalid From identity"));
         }
-        if !value.is_ascii() || person.name.iter().any(|c| b",<>@;:\\\"()[]".contains(c)) {
-            return Err(Error::unsupported("quoted From identity"));
+        if !person.email.is_ascii()
+            || person.email.contains(&b'<')
+            || value.iter().filter(|&&c| c == b'>').count() != 1
+            || value.contains(&0)
+        {
+            return Err(Error::unsupported("complex From identity"));
         }
         Ok(Self::Explicit(value.to_vec()))
     }
@@ -121,7 +125,7 @@ impl Sender {
 }
 
 /// Do this after constructing the shortlog, which groups by original author.
-pub(super) fn sender(header: &mut Vec<u8>, from: &[u8]) -> Result<()> {
+pub(super) fn sender(header: &mut Vec<u8>, from: &[u8], encode: bool, charset: &[u8]) -> Result<()> {
     let marker = b"\nFrom: ";
     let start = header
         .windows(marker.len())
@@ -133,7 +137,14 @@ pub(super) fn sender(header: &mut Vec<u8>, from: &[u8]) -> Result<()> {
         .and_then(|tail| tail.split(|&b| b == b'\n').next())
         .ok_or_else(|| Error::invalid("missing From identity"))?;
     let end = start + original.len();
-    header.splice(start..end, from.iter().copied());
+    let tail = header.split_off(end);
+    header.truncate(start);
+    let person = super::Person::parse(from, b"");
+    super::text::field(header, person.name, true, encode, charset)?;
+    header.extend_from_slice(b" <");
+    header.extend_from_slice(person.email);
+    header.push(b'>');
+    header.extend_from_slice(&tail);
     Ok(())
 }
 

@@ -855,6 +855,7 @@ fn series<H: HashKind>(
     let from = opts.comparison.sender.resolve(ctx)?;
     let mut series = Vec::new();
     let mut message_info = Vec::new();
+    let mut cover_eight_bit = false;
     let mut splits = Vec::new();
     let mut ids = Vec::new();
     let mut base = None;
@@ -876,6 +877,7 @@ fn series<H: HashKind>(
             if remaining == 0 {
                 break 'pages;
             }
+            let original_commit = raw;
             let raw = decoded::<H>(raw, &encoding, charset, &mut converted)?;
             let commit = Commit::<H>::parse(raw)?;
             if !search.matches(id, raw, commit.message())? {
@@ -901,6 +903,7 @@ fn series<H: HashKind>(
                 return Err(Error::invalid("too many patches in series"));
             }
             budget.charge(patch.len())?;
+            cover_eight_bit = cover_eight_bit || !original_commit.is_ascii();
             let person = Person::parse(raw, b"author ");
             let mut header = Vec::new();
             header.extend_from_slice(b"From ");
@@ -1132,7 +1135,8 @@ fn series<H: HashKind>(
     };
     for (index, (header, title, content)) in series.iter_mut().enumerate().rev() {
         if let Some(from) = &from {
-            headers::sender(header, from)?;
+            let label = if cover && index == count { b"UTF-8" } else { charset };
+            headers::sender(header, from, opts.encode, label)?;
         } else if let Some((_, _, span)) = message_info.get(index) {
             let tail = header.split_off(span.end);
             let name = header.split_off(span.start);
@@ -1196,7 +1200,7 @@ fn series<H: HashKind>(
             header.extend_from_slice(b"] ");
         }
         let eight_bit = if is_cover {
-            !title.is_ascii() || !content.is_ascii()
+            cover_eight_bit
         } else {
             message_info.pop().ok_or_else(|| Error::invalid("missing mail metadata"))?.1
         };
