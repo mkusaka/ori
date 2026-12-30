@@ -106,9 +106,44 @@ impl<'a> Patterns<'a> {
     }
 }
 
+pub(crate) struct Source<'a, H: HashKind> {
+    src: &'a [u8],
+    dst: Option<&'a [u8]>,
+    full: Option<Vec<u8>>,
+    id: Id<H>,
+    force: bool,
+}
+
+enum Match<T> {
+    None,
+    One(Vec<u8>, T),
+    Ambiguous,
+}
+
+// remote.c:add_refspec_match. Exact, top-level, head and tag matches
+// outrank both abbreviated remote-tracking spellings.
+fn ref_match<T>(pattern: &[u8], mut lookup: impl FnMut(&[u8]) -> Result<Option<T>>) -> Result<Match<T>> {
+    let mut found = Match::None;
+    for &(prefix, suffix) in revision::REF_RULES {
+        if prefix == b"refs/remotes/" && !matches!(found, Match::None) && suffix.is_empty() {
+            break;
+        }
+        let name = [prefix, pattern, suffix].concat();
+        if let Some(value) = lookup(&name)? {
+            if !matches!(found, Match::None) {
+                return Ok(Match::Ambiguous);
+            }
+            found = Match::One(name, value);
+        }
+    }
+    Ok(found)
+}
+
 #[derive(Default)]
 pub(crate) struct Plan<H: HashKind> {
     names: Vec<u8>,
+    claimed: HashSet<Vec<u8>>,
+    pending: Vec<(Candidate<H>, bool)>,
     // Hooks and status show the submitted name. Branch setup follows its target.
     pub symbolic: HashMap<Vec<u8>, Vec<u8>>,
     pub rows: Vec<Candidate<H>>,
@@ -120,19 +155,24 @@ impl<H: HashKind> Plan<H> {
         self.names.get(range.clone()).ok_or_else(|| Error::invalid("invalid push name"))
     }
 
-    fn add(&mut self, src: &[u8], dst: &[u8], id: Id<H>, force: bool) -> Result<()> {
+    fn candidate(&mut self, src: &[u8], dst: &[u8], id: Id<H>, force: bool) -> Result<Candidate<H>> {
         RefName::qualified(dst)?;
         let start = self.names.len();
         self.names.extend_from_slice(src);
         let split = self.names.len();
         self.names.extend_from_slice(dst);
-        self.rows.push(Candidate { source: start..split, dest: split..self.names.len(), id, force });
+        Ok(Candidate { source: start..split, dest: split..self.names.len(), id, force })
+    }
+
+    fn add(&mut self, src: &[u8], dst: &[u8], id: Id<H>, force: bool) -> Result<()> {
+        let row = self.candidate(src, dst, id, force)?;
+        self.rows.push(row);
         Ok(())
     }
 
     // builtin/push.c:refspec_append_mapped. Explicit source-only names
     // select a single mapping, never all branches matching that wildcard.
-    pub(crate) fn remap(&mut self, index: usize, configured: &[&[u8]], ctx: &Context<'_>) -> Result<()> {
+    fn remap(&mut self, index: usize, configured: &[&[u8]], ctx: &Context<'_>) -> Result<()> {
         let Some(row) = self.rows.get(index) else { return Ok(()) };
         let name = self.name(&row.source)?;
         if !name.starts_with(b"refs/") {
@@ -179,13 +219,9 @@ impl<H: HashKind> Plan<H> {
     pub(crate) fn mirror(&mut self, refs: &dyn RefStore<H>, remote: &HashMap<&[u8], Id<H>>) -> Result<()> {
         let mut stale: std::collections::BTreeSet<_> =
             remote.keys().copied().filter(|name| name.starts_with(b"refs/")).collect();
-        crate::ranges::ref_pages(refs, b"refs/", |page| {
-            for row in page.rows() {
-                stale.remove(row.name);
-                self.add(row.name, row.name, row.id, true)?;
-            }
-            Ok(())
-        })?;
+        for row in &self.rows {
+            stale.remove(self.name(&row.dest)?);
+        }
         // Resolved enumeration can omit broken symbolic refs. Their absence
         // from the page is not permission to delete the remote counterpart.
         for name in stale {
@@ -245,47 +281,83 @@ impl<H: HashKind> Plan<H> {
         Ok(())
     }
 
-    pub(crate) fn source(
+    pub(crate) fn source<'a>(
         &mut self,
         ctx: &Context<'_>,
         refs: &dyn RefStore<H>,
-        src: &[u8],
-    ) -> Result<Option<revision::Revision<H>>> {
-        let mut symbolic = None;
-        if !src.starts_with(b"refs/") && RefName::qualified(&[b"refs/heads/", src].concat()).is_ok() {
-            let mut found = false;
-            for prefix in [b"refs/heads/".as_slice(), b"refs/tags/", b"refs/"] {
-                let name = [prefix, src].concat();
-                if let Some(target) = refs.read(RefName::qualified(&name)?)? {
-                    if matches!(target, fori_refs::Target::Symbolic(_)) {
-                        symbolic = Some(name);
-                    }
-                    if found {
-                        self.errors.push(format!("src refspec {} matches more than one", String::from_utf8_lossy(src)));
-                        return Ok(None);
-                    }
-                    found = true;
+        raw: &'a [u8],
+    ) -> Result<Option<Source<'a, H>>> {
+        let value = raw.strip_prefix(b"+").unwrap_or(raw);
+        // The source revision may itself contain a colon (HEAD:path).
+        let (src, dst) = match value.iter().rposition(|&c| c == b':') {
+            Some(at) => (&value[..at], Some(&value[at + 1..])),
+            None => (value, None),
+        };
+        let src = if src == b"@" { b"HEAD" } else { src };
+        let mut source = Source { src, dst, full: None, id: Id::null(), force: value != raw };
+        if src.is_empty() {
+            return Ok(Some(source));
+        }
+        match ref_match(src, |name| {
+            // get_local_heads requires a multi-component name below refs/.
+            if !name.strip_prefix(b"refs/").is_some_and(|tail| tail.contains(&b'/')) {
+                return Ok(None);
+            }
+            let Ok(reference) = RefName::qualified(name) else { return Ok(None) };
+            let resolved = refs.resolve(reference)?;
+            Ok(resolved.id.map(|id| (id, resolved.name)))
+        })? {
+            Match::One(name, (id, terminal)) => {
+                if name != terminal {
+                    self.symbolic.insert(name.clone(), terminal);
+                }
+                source.full = Some(name);
+                source.id = id;
+            }
+            Match::Ambiguous => {
+                self.errors.push(format!("src refspec {} matches more than one", String::from_utf8_lossy(src)));
+                return Ok(None);
+            }
+            Match::None => match revision::resolve::<H>(ctx, src) {
+                Ok(revision) => {
+                    source.id = revision.id;
+                    source.full = revision.name.map(|terminal| {
+                        if src == b"HEAD" && terminal != src {
+                            self.symbolic.insert(src.to_vec(), terminal);
+                            src.to_vec()
+                        } else {
+                            terminal
+                        }
+                    });
+                }
+                Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
+                    self.errors.push(format!("src refspec {} does not match any", String::from_utf8_lossy(src)));
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            },
+        }
+        Ok(Some(source))
+    }
+
+    // Save only selected local rows. Matching ':' and explicit destination
+    // precedence need the advertisement, not another scan of the local refs.
+    pub(crate) fn select(&mut self, refs: &dyn RefStore<H>, patterns: &Patterns<'_>, mirror: bool) -> Result<()> {
+        if !mirror && patterns.maps.is_empty() && patterns.matching.is_none() {
+            return Ok(());
+        }
+        let mut mapped = Vec::new();
+        crate::ranges::ref_pages(refs, b"refs/", |page| {
+            for row in page.rows() {
+                if mirror {
+                    self.add(row.name, row.name, row.id, true)?;
+                } else if let Some((mode, matching)) = patterns.mapping(row.name, false, &mut mapped)? {
+                    let candidate = self.candidate(row.name, &mapped, row.id, mode == Mode::Force)?;
+                    self.pending.push((candidate, matching));
                 }
             }
-        }
-        match revision::resolve::<H>(ctx, src) {
-            Ok(mut revision) => {
-                if let Some(resolved) = &mut revision.name {
-                    if src.starts_with(b"refs/") && resolved != src && RefName::qualified(src).is_ok() {
-                        symbolic = Some(src.to_vec());
-                    }
-                    if let Some(name) = symbolic {
-                        self.symbolic.insert(name.clone(), std::mem::replace(resolved, name));
-                    }
-                }
-                Ok(Some(revision))
-            }
-            Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
-                self.errors.push(format!("src refspec {} does not match any", String::from_utf8_lossy(src)));
-                Ok(None)
-            }
-            Err(err) => Err(err),
-        }
+            Ok(())
+        })
     }
 
     pub(crate) fn patterns(
@@ -295,30 +367,15 @@ impl<H: HashKind> Plan<H> {
         patterns: &Patterns<'_>,
         prune: bool,
     ) -> Result<()> {
-        // Explicit conflicts are errors even when a later exclusion hides the destination.
-        let mut claimed = HashSet::new();
-        for row in &self.rows {
-            let name = self.name(&row.dest)?;
-            if !claimed.insert(name.to_vec()) {
-                self.errors.push(format!("dst ref {} receives from more than one src", String::from_utf8_lossy(name)));
+        let mut claimed = std::mem::take(&mut self.claimed);
+        for (row, matching) in std::mem::take(&mut self.pending) {
+            let dst = self.name(&row.dest)?;
+            if (!matching || remote.contains_key(dst)) && claimed.insert(dst.to_vec()) {
+                self.rows.push(row);
             }
         }
-        if patterns.maps.is_empty() && patterns.matching.is_none() {
-            return Ok(());
-        }
-        let mut mapped = Vec::new();
-        crate::ranges::ref_pages(refs, b"refs/", |page| {
-            for row in page.rows() {
-                if let Some((mode, matching)) = patterns.mapping(row.name, false, &mut mapped)?
-                    && (!matching || remote.contains_key(mapped.as_slice()))
-                    && claimed.insert(mapped.clone())
-                {
-                    self.add(row.name, &mapped, row.id, mode == Mode::Force)?;
-                }
-            }
-            Ok(())
-        })?;
-        if prune {
+        if prune && (!patterns.maps.is_empty() || patterns.matching.is_some()) {
+            let mut mapped = Vec::new();
             let mut remaining: Vec<_> =
                 remote.keys().copied().filter(|&name| name.starts_with(b"refs/") && !claimed.contains(name)).collect();
             remaining.sort_unstable();
@@ -342,60 +399,58 @@ impl<H: HashKind> Plan<H> {
         ctx: &Context<'_>,
         refs: &dyn RefStore<H>,
         remote: &HashMap<&[u8], Id<H>>,
-        raw: &[u8],
+        input: Source<'_, H>,
+        remap: Option<&[&[u8]]>,
     ) -> Result<()> {
-        let force = raw.starts_with(b"+");
-        let value = raw.strip_prefix(b"+").unwrap_or(raw);
-        // The source revision may itself contain a colon (HEAD:path).
-        let (src, dst) = if let Some(at) = value.iter().rposition(|&c| c == b':') {
-            (&value[..at], Some(&value[at + 1..]))
-        } else {
-            (value, None)
+        let Source { src, dst, full, id, force } = input;
+        let source = full.as_deref().unwrap_or(src);
+        let terminal = self.symbolic.get(source);
+        let base = terminal.map_or(source, Vec::as_slice);
+        // Guessing a destination still needs a live branch or tag. Never
+        // substitute its current object or follow a changed symbolic target.
+        let live = || -> Result<bool> {
+            if full.is_none() {
+                return Ok(false);
+            }
+            let resolved = refs.resolve(RefName::new(source)?)?;
+            Ok(resolved.id.is_some() && resolved.name == base)
         };
-        let (id, full) = if src.is_empty() {
-            (Id::null(), None)
-        } else {
-            let Some(resolved) = self.source(ctx, refs, src)? else { return Ok(()) };
-            (resolved.id, resolved.name)
-        };
-        let name = full.as_deref().unwrap_or(src);
-        let source = if matches!(src, b"HEAD" | b"@") { b"HEAD" } else { name };
-        let terminal = self.symbolic.get(name).cloned();
-        let base = terminal.as_deref().unwrap_or(name);
+        if dst.is_none() && (!live()? || terminal.is_some() && !base.starts_with(b"refs/heads/")) {
+            return Err(Error::invalid(format!("{} cannot be resolved to branch", String::from_utf8_lossy(source))));
+        }
         let dst = dst.unwrap_or(base);
-        if dst.starts_with(b"refs/") {
-            return self.add(source, dst, id, force);
-        }
-        let branch = [b"refs/heads/", dst].concat();
-        let tag = [b"refs/tags/", dst].concat();
-        // Git remote.c:add_refspec_match: heads, tags and names spelled
-        // from the top level win over abbreviated remote-tracking names.
-        let top = [b"refs/", dst].concat();
-        let mut matches = [&branch, &tag, &top].into_iter().filter(|name| remote.contains_key(name.as_slice()));
-        let first = matches.next();
-        if matches.next().is_some() {
-            self.errors.push(format!("dst refspec {} matches more than one", String::from_utf8_lossy(dst)));
-            return Ok(());
-        }
-        if let Some(target) = first {
-            return self.add(source, target, id, force);
-        }
-        let tracking = [b"refs/remotes/", dst].concat();
-        let target = match () {
-            _ if remote.contains_key(tracking.as_slice()) => &tracking,
-            _ if src.is_empty() => {
+        let target = match ref_match(dst, |name| {
+            Ok((remote.contains_key(name) || self.claimed.contains(name)).then_some(()))
+        })? {
+            Match::One(name, ()) => name,
+            Match::Ambiguous => {
+                self.errors.push(format!("dst refspec {} matches more than one", String::from_utf8_lossy(dst)));
+                return Ok(());
+            }
+            Match::None if dst.starts_with(b"refs/") => dst.to_vec(),
+            Match::None if src.is_empty() => {
                 self.errors
                     .push(format!("unable to delete '{}': remote ref does not exist", String::from_utf8_lossy(dst)));
                 return Ok(());
             }
-            _ if base.starts_with(b"refs/tags/") => &tag,
-            _ if base.starts_with(b"refs/heads/") => &branch,
+            _ if base.starts_with(b"refs/tags/") && live()? => [b"refs/tags/", dst].concat(),
+            _ if base.starts_with(b"refs/heads/") && live()? => [b"refs/heads/", dst].concat(),
             _ => {
                 self.errors.push(unqualified(ctx, id, source, dst)?);
                 return Ok(());
             }
         };
-        self.add(source, target, id, force)
+        let index = self.rows.len();
+        self.add(source, &target, id, force)?;
+        if let Some(configured) = remap {
+            self.remap(index, configured, ctx)?;
+        }
+        // A later shorthand can name a destination introduced by this command.
+        let name = &self.names[self.rows[index].dest.clone()];
+        if !self.claimed.insert(name.to_vec()) {
+            self.errors.push(format!("dst ref {} receives from more than one src", String::from_utf8_lossy(name)));
+        }
+        Ok(())
     }
 }
 

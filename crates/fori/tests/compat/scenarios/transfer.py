@@ -6100,6 +6100,117 @@ def push_receiver_late_exit(r):
         assert r.setup('-C', '../'+peer, 'rev-parse', 'out') == r.setup('rev-parse', 'HEAD')
 
 
+def push_source_failure(r):
+    upstream_peer(r)
+    r.setup('branch', 'both')
+    r.setup('tag', 'both')
+    for name in ('missing', 'both'):
+        yield step('push', '--porcelain', '../absent', 'main:ok', name+':topic')
+    r.setup('remote', 'add', 'broken', '../absent')
+    r.setup('config', 'remote.broken.push', 'missing:topic')
+    yield step('push', '--porcelain', 'broken')
+    r.setup('symbolic-ref', 'HEAD', 'refs/heads/unborn')
+    yield step('-c', 'push.default=current', 'push', '--porcelain', '../absent')
+
+
+def push_source_gate(r, change, args, dest, plumbing=False):
+    upstream_peer(r)
+    old = r.setup('rev-parse', 'main').strip()
+    r.setup('branch', 'topic')
+    r.setup('tag', 'mark')
+    if 'pointer:refs/heads/out' in args:
+        r.setup('symbolic-ref', 'refs/heads/pointer', 'refs/heads/topic')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    if '--prune' in args or '--mirror' in args or ':' in args:
+        r.setup('push', '-q', '../peer', 'topic')
+    r.write('gate', ('#!/bin/sh\necho start >>calls\n'+change+' || exit 33\n'
+                     'exec git-receive-pack "$@"\n').encode()).chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >updates\n').chmod(0o755)
+    if plumbing:
+        yield step('send-pack', '--helper-status', '--receive-pack=./gate', '../peer', *args)
+        assert not (r.root / 'updates').exists()
+        expected = r.setup('rev-parse', 'main').strip()
+    else:
+        opts = [a for a in args if a.startswith('--')]
+        specs = [a for a in args if not a.startswith('--')]
+        yield step('push', '--porcelain', '--receive-pack=./gate', *opts, 'origin', *specs)
+        rows = (r.root / 'updates').read_bytes().splitlines()
+        for row in rows:
+            fields = row.split()
+            if fields[2] == dest.encode():
+                assert fields[1] == old
+        assert not r.setup('-C', '../peer', 'for-each-ref', 'refs/heads/late', 'refs/tags/late')
+        expected = old
+    assert (r.root / 'calls').read_bytes() == b'start\n'
+    assert r.setup('-C', '../peer', 'rev-parse', dest).strip() == expected
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
+def push_source_snapshot(r, mode):
+    move = 'git update-ref refs/heads/topic main'
+    remove = 'git update-ref -d refs/heads/topic'
+    change, args, dest = {
+        'move': (move, ['topic:out'], 'refs/heads/out'),
+        'delete': (remove, ['topic:refs/heads/out'], 'refs/heads/out'),
+        'symbolic': ('git symbolic-ref refs/heads/pointer refs/heads/main', ['pointer:refs/heads/out'], 'refs/heads/out'),
+        'tag': ('git update-ref refs/tags/mark main && git tag late', ['--tags'], 'refs/tags/mark'),
+        'all': (move+' && git branch late', ['--all'], 'refs/heads/topic'),
+        'matching': (move, [':'], 'refs/heads/topic'),
+        'prune': (remove, ['--prune', 'refs/heads/*:refs/heads/*'], 'refs/heads/topic'),
+        'mirror': (remove, ['--mirror'], 'refs/heads/topic'),
+        'send': (move, ['topic:refs/heads/out'], 'refs/heads/out'),
+    }[mode]
+    yield from push_source_gate(r, change, args, dest, mode == 'send')
+
+
+def push_source_conflict(r):
+    upstream_peer(r)
+    r.setup('branch', 'topic')
+    r.setup('branch', 'refs/heads/topic')
+    yield step('push', '--porcelain', 'origin', 'refs/heads/topic:out')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    r.setup('tag', 'v1')
+    r.setup('symbolic-ref', 'refs/heads/pointer', 'refs/tags/v1')
+    yield step('push', '--porcelain', 'origin', 'pointer')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    yield step('push', '--porcelain', 'origin', 'pointer:refs/heads/out')
+    assert r.setup('-C', '../peer', 'rev-parse', 'out') == r.setup('rev-parse', 'main')
+
+
+def push_source_head(r):
+    upstream_peer(r)
+    old = r.setup('rev-parse', 'HEAD')
+    r.setup('update-ref', 'refs/tags/HEAD', 'main')
+    r.setup('commit', '--allow-empty', '-qm', 'advance')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >updates\n').chmod(0o755)
+    for src, dest in [('HEAD', 'out'), ('@', 'other')]:
+        yield step('push', '--porcelain', 'origin', src+':refs/heads/'+dest)
+        assert r.setup('-C', '../peer', 'rev-parse', dest) == old
+        assert (r.root / 'updates').read_bytes().split()[:2] == [b'refs/tags/HEAD', old.strip()]
+
+
+def push_destination_claims(r):
+    upstream_peer(r)
+    r.setup('branch', 'topic')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    for name in ('refs/tags/pub', 'refs/remotes/pub/HEAD', 'refs/heads/pub'):
+        yield step('push', '--porcelain', 'origin', 'topic:'+name, 'main:pub')
+        assert not r.setup('-C', '../peer', 'for-each-ref')
+
+
+def push_destination_alias(r, plumbing):
+    upstream_peer(r)
+    dest = 'refs/remotes/nested/pub/HEAD'
+    r.setup('push', '-q', 'origin', 'main:'+dest)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    cmd = ('send-pack', '--helper-status', '../peer') if plumbing else ('push', '--porcelain', 'origin')
+    yield step(*cmd, 'main:nested/pub')
+    assert r.setup('-C', '../peer', 'rev-parse', dest) == r.setup('rev-parse', 'main')
+    assert not r.setup('-C', '../peer', 'for-each-ref', 'refs/heads/nested/pub')
+    yield step(*cmd, ':nested/pub')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+
+
 def push_receiver_sources(r):
     receiver_programs(r)
     r.setup('config', 'remote.pair.receivepack', './a')
@@ -8011,6 +8122,21 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.receiver-urls': push_receiver_urls,
          'push.receiver-preview': push_receiver_preview,
          'push.receiver-sources': push_receiver_sources,
+         'push.source-failure': push_source_failure,
+         'push.source-move': lambda r: push_source_snapshot(r, 'move'),
+         'push.source-delete': lambda r: push_source_snapshot(r, 'delete'),
+         'push.source-symbolic': lambda r: push_source_snapshot(r, 'symbolic'),
+         'push.source-tag': lambda r: push_source_snapshot(r, 'tag'),
+         'push.source-all': lambda r: push_source_snapshot(r, 'all'),
+         'push.source-matching': lambda r: push_source_snapshot(r, 'matching'),
+         'push.source-prune': lambda r: push_source_snapshot(r, 'prune'),
+         'push.source-mirror': lambda r: push_source_snapshot(r, 'mirror'),
+         'push.source-send': lambda r: push_source_snapshot(r, 'send'),
+         'push.source-conflict': push_source_conflict,
+         'push.source-head': push_source_head,
+         'push.destination-claims': push_destination_claims,
+         'push.destination-alias': lambda r: push_destination_alias(r, False),
+         'push.destination-send-alias': lambda r: push_destination_alias(r, True),
          'push.receiver-group-invalid': push_receiver_group_invalid,
          'push.receiver-late-exit': push_receiver_late_exit,
          'push.receiver-group': push_receiver_group,
