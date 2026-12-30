@@ -170,34 +170,88 @@ impl<H: HashKind> Names<H> {
     }
 }
 
-// Counting never refers back to an emitted position. Keep only the pending
-// frontier twice, with the single parent of a linear history inline.
-#[derive(Default)]
-struct CountQueue<H: HashKind> {
-    seen: HashSet<Id<H>>,
-    next: Option<Id<H>>,
-    rest: VecDeque<Id<H>>,
+// In a short count the pending frontier is just a suffix of the seen IDs.
+// Bound linear searches even on histories with many duplicate parents.
+const INLINE_COUNT: usize = 4;
+
+enum CountQueue<H: HashKind> {
+    Short { ids: [Id<H>; INLINE_COUNT], head: usize, len: usize },
+    Long { seen: HashSet<Id<H>>, next: Option<Id<H>>, rest: VecDeque<Id<H>> },
+}
+
+impl<H: HashKind> Default for CountQueue<H> {
+    fn default() -> Self {
+        Self::Short { ids: [Id::null(); INLINE_COUNT], head: 0, len: 0 }
+    }
 }
 
 impl<H: HashKind> CountQueue<H> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Short { len, .. } => *len,
+            Self::Long { seen, .. } => seen.len(),
+        }
+    }
+
     fn push(&mut self, id: Id<H>) -> Result<()> {
-        if self.seen.insert(id) {
-            narrow(self.seen.len() - 1)?;
-            if self.next.is_none() {
-                self.next = Some(id);
-            } else {
-                self.rest.push_back(id);
+        match self {
+            Self::Short { ids, head, len } => {
+                if ids[..*len].contains(&id) {
+                    return Ok(());
+                }
+                if let Some(slot) = ids.get_mut(*len) {
+                    *slot = id;
+                    *len += 1;
+                    return Ok(());
+                }
+                // Retain even drained exclusions, but enqueue only unread names.
+                // Reserve beyond the initial handful to avoid repeated rehashes.
+                let mut seen = HashSet::with_capacity(16);
+                seen.extend(ids.iter().copied().chain([id]));
+                let mut pending = ids[*head..].iter().copied().chain([id]);
+                *self = Self::Long { seen, next: pending.next(), rest: pending.collect() };
+            }
+            Self::Long { seen, next, rest } => {
+                if !seen.insert(id) {
+                    return Ok(());
+                }
+                narrow(seen.len() - 1)?;
+                if next.is_none() {
+                    *next = Some(id);
+                } else {
+                    rest.push_back(id);
+                }
             }
         }
         Ok(())
     }
 
     fn pop(&mut self) -> Option<Id<H>> {
-        let id = self.next.take()?;
-        self.next = self.rest.pop_front();
-        Some(id)
+        match self {
+            Self::Short { ids, head, len } => {
+                let id = *ids[..*len].get(*head)?;
+                *head += 1;
+                Some(id)
+            }
+            Self::Long { next, rest, .. } => {
+                let id = next.take()?;
+                *next = rest.pop_front();
+                Some(id)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn overflow_capacity(&self) -> usize {
+        match self {
+            Self::Short { .. } => 0,
+            Self::Long { rest, .. } => rest.capacity(),
+        }
     }
 }
+
+#[cfg(test)]
+mod count_tests;
 
 #[test]
 fn count_queue_keeps_only_pending_names_in_order() -> Result<()> {
@@ -216,14 +270,14 @@ fn count_queue_keeps_only_pending_names_in_order() -> Result<()> {
             queue.push(id)?;
             assert_eq!(queue.pop(), Some(id));
             assert_eq!(queue.pop(), None);
-            assert_eq!(queue.rest.capacity(), 0);
+            assert_eq!(queue.overflow_capacity(), 0);
         }
-        assert_eq!(queue.seen.len(), old.ids.len());
+        assert_eq!(queue.len(), old.ids.len());
         eprintln!(
             "{} linear: interned ID capacity {}, pending overflow capacity {}",
             H::FORMAT.name(),
             old.ids.capacity(),
-            queue.rest.capacity()
+            queue.overflow_capacity()
         );
         // Two overlapping frontiers wrap the deque and revisit already
         // emitted IDs. A name stays excluded even after the queue drains.
@@ -243,7 +297,7 @@ fn count_queue_keeps_only_pending_names_in_order() -> Result<()> {
             queue.push(name(i)?)?;
         }
         assert_eq!(queue.pop(), None);
-        assert_eq!(queue.seen.len(), 157);
+        assert_eq!(queue.len(), 157);
         Ok(())
     }
     check::<fori_core::Sha1>()?;
@@ -606,7 +660,7 @@ impl<'a, H: HashKind> History<'a, H> {
         let mut queue = CountQueue::default();
         let mut excluded = 0;
         for roots in [negative, tips] {
-            excluded = queue.seen.len();
+            excluded = queue.len();
             for &id in roots {
                 queue.push(id)?;
             }
@@ -614,7 +668,7 @@ impl<'a, H: HashKind> History<'a, H> {
                 self.read_row(id, Some(&mut queue))?;
             }
         }
-        Ok(queue.seen.len() - excluded)
+        Ok(queue.len() - excluded)
     }
 
     pub(crate) fn loaded(&self, pos: Position) -> bool {

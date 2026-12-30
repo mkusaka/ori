@@ -172,6 +172,44 @@ fn counts_follow_verified_parents_without_needing_dates() -> Test {
 }
 
 #[test]
+fn count_promotion_keeps_exclusions_and_the_first_failure() -> Test {
+    use fori_core::ObjectKind;
+
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::init::<H>()?;
+        let store = repo.store::<H>()?;
+        let tree = store.write(ObjectKind::Tree, b"")?;
+        let mut ids = Vec::new();
+        for i in 0..8 {
+            let body = format!("tree {tree}\n\nroot {i}");
+            ids.push(store.write(ObjectKind::Commit, body.as_bytes())?);
+        }
+        let history = || History::new(&store, Overrides::default());
+        for excluded in 0..=ids.len() {
+            assert_eq!(history().count_reachable(&ids, &ids[..excluded])?, ids.len() - excluded);
+        }
+        let mut cycle = Overrides::default();
+        cycle.graft(ids[4], vec![ids[0], ids[5], ids[4]]);
+        cycle.graft(ids[5], vec![ids[4], ids[1]]);
+        assert_eq!(History::new(&store, cycle).count_reachable(&ids[4..5], &ids[..4])?, 2);
+
+        // Discover the fifth name from the first commit while two bad
+        // parents are still queued. The first pending error must win.
+        let blob = store.write(ObjectKind::Blob, b"not a commit")?;
+        for (a, b) in [(tree, blob), (blob, tree)] {
+            let mut graft = Overrides::default();
+            graft.graft(ids[0], vec![ids[4], ids[0]]);
+            let tips = [ids[0], a, b, ids[1]];
+            let error = History::new(&store, graft).count_reachable(&tips, &[]).expect_err("wrong kind");
+            assert_eq!(error.to_string(), format!("object {a} is not a commit"));
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn count_frontiers_match_git_and_cached_walks() -> Test {
     use fori_core::{Error, ObjectKind};
     use fori_history::{WalkBoundary, encode_commit};
