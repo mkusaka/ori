@@ -544,6 +544,22 @@ Branches `fori-ci/bench-apfs-*` check just the Linux kernel panels on
 case-sensitive macOS, with one replica and the usual 20 pairs and cold run.
 Use them to verify shard duration, not for the five-replica comparison.
 An empty selection means all. Nonempty panels alone enter the matrix.
+
+For work counts, `python3 shards.py counts --count-batches` prints the
+original `shards` for first-parent lookup and `batches` for job assignment.
+By default four jobs restore the static tools once each. Fetch and parallel
+run alone. Clone runs before read and linked; edits runs before original
+and contents. Explicit operation lists and changes to the panel IDs keep
+one job per panel. This does not group timing samples.
+
+Check all eight `Compare work counts` and corresponding `Publish work
+counts` steps, not just the four job names. Each comparison starts a new
+process with its own fixtures, parent input when available and private
+`counts.json`. Expect a separate `counts-PANEL-SHA` artifact as before
+(`manual-` prefix on dispatch). After successful setup, a failed comparison
+or upload leaves the job red without suppressing later panels. A partial
+report is diagnostic only; check the operation keys and job verdict.
+
 `fori-ci/bench-compact-*` (push) and `fori-ci/ops-compact-*` (dispatch)
 group the same labels into 14 instead of 25
 panels (2 small, 4 Go, 1 Go-200, 7 kernel). This schedules 140 instead of

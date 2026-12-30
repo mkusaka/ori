@@ -157,6 +157,11 @@ class Timings(unittest.TestCase):
         self.assertEqual(stage('Trial writer-errors-macos-26-7'), 'checks')
         self.assertEqual(stage('Publish writer-errors-macos-26-7'), 'artifacts')
 
+    def test_work_count_stages_before_and_after_batching(self):
+        self.assertEqual(stage('Compare with the first parent when available'), 'checks')
+        self.assertEqual(stage('Compare work counts original-both'), 'checks')
+        self.assertEqual(stage('Publish work counts original-both'), 'artifacts')
+
     def test_mixed_archive_times_before_and_after_named_steps(self):
         for name in ('interrupted-macos-26-sha1-files-seed-3001', 'writer-sites-1',
                      'series-ubuntu-24.04-arm-sha256-reftable-seed-60'):

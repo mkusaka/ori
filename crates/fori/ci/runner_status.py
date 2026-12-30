@@ -81,7 +81,8 @@ def stage(name):
     if name.startswith(('Run actions/cache', 'Post Run actions/cache', 'Post Run ./crates/fori/ci')):
         return 'cache/post'
     if name.startswith(('Run actions/download-artifact@', 'Run actions/upload-artifact@',
-                        'Publish writer-errors-', 'Publish concurrent seed ', 'Publish storage-', 'Publish random-')):
+                        'Publish writer-errors-', 'Publish concurrent seed ', 'Publish work counts ',
+                        'Publish storage-', 'Publish random-')):
         return 'artifacts'
     if name.startswith(('Set up ', 'Run actions/checkout@', 'Post Run actions/checkout@', 'Complete ',
                         'Reserve fresh race evidence directories')):
@@ -89,6 +90,8 @@ def stage(name):
     if name in ('Refuse compatibility-format writers before touching state or stdin',
                 'Test HTTPS with disposable certificates and Git http-backend',
                 'Verify the public repository with the system trust store'):
+        return 'checks'
+    if name == 'Compare with the first parent when available' or name.startswith('Compare work counts '):
         return 'checks'
     if name.startswith(('Trial storage-', 'Trial random-', 'Run python3 "$SUITE/upkeep_storage.py" ',
                         'Run python3 "$SUITE/upkeep_random.py" ', 'Trial writer-errors-',
