@@ -391,6 +391,55 @@ def checkout_index(r):
     yield step('checkout-index', 'a')
 
 
+def index_force_links(r):
+    seed(r)
+    r.write('b', b'second\n')
+    r.setup('add', 'b')
+    r.write('outside', b'untouched\n')
+    a, b = r.root / 'a', r.root / 'b'
+    a.unlink()
+    b.unlink()
+    a.symlink_to('outside')
+    os.link(a, b, follow_symlinks=False)
+    os.link(a, r.root / 'alias', follow_symlinks=False)
+    assert a.lstat().st_nlink == 3
+    yield step('checkout-index', '-afu')
+    assert a.read_bytes() == b'first\n' and b.read_bytes() == b'second\n'
+    assert os.readlink(r.root / 'alias') == 'outside' and (r.root / 'alias').lstat().st_nlink == 1
+    assert (r.root / 'outside').read_bytes() == b'untouched\n'
+
+
+@pin_replaced
+def index_force_partial(r):
+    seed(r)
+    os.utime(r.root / 'a', (1577880000, 1577880000))
+    r.setup('update-index', '--refresh')
+    r.write('a', b'local edit\n')
+    before = (r.root / '.git/index').read_bytes()
+    yield step('checkout-index', '-fu', '--', 'a', 'absent')
+    assert (r.root / 'a').read_bytes() == b'first\n' and (r.root / '.git/index').read_bytes() == before
+    r.write('a', b'another edit\n')
+    lock = r.write('.git/index.lock', b'foreign')
+    yield step('checkout-index', '-f', '--', 'a')
+    assert (r.root / 'a').read_bytes() == b'first\n' and lock.read_bytes() == b'foreign'
+    lock.unlink()
+
+
+def restore_link_aliases(r):
+    seed(r)
+    r.write('b', b'second\n')
+    r.setup('add', 'b')
+    a, b = r.root / 'a', r.root / 'b'
+    a.unlink()
+    b.unlink()
+    a.symlink_to('dangling')
+    os.link(a, b, follow_symlinks=False)
+    assert a.lstat().st_nlink == 2
+    yield step('restore', '--', 'a', 'b')
+    assert a.read_bytes() == b'first\n' and b.read_bytes() == b'second\n'
+    assert not a.is_symlink() and not b.is_symlink()
+
+
 @pin_replaced
 def index_refresh(r):
     seed(r)
@@ -4253,6 +4302,8 @@ def index_attrs(r):
 
 cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree.index': read_tree, 'read-tree.head': read_head,
          'checkout-index.files': checkout_index, 'checkout-index.attrs': index_attrs,
+         'checkout-index.force-links': index_force_links, 'checkout-index.force-partial': index_force_partial,
+         'restore.link-aliases': restore_link_aliases,
          'checkout-index.refresh': index_refresh, 'restore.paths': restore,
          'read-tree.undo': read_undo, 'restore.sides': restore_sides,
          'read-tree.multi': read_multi, 'read-tree.three': read_three,

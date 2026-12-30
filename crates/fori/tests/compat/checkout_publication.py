@@ -123,6 +123,105 @@ def path_inputs(base, trace, kind):
         r.git('fsck --strict')
 
 
+def index_inputs(base, trace, kind):
+    table = kind in ('aliases', 'partial')
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    cmd = {'aliases': 'checkout-index -afu', 'plain': 'checkout-index -f -- one two',
+           'stage': 'checkout-index -f --stage=2 -- one two',
+           'partial': 'checkout-index -fu -- one two missing', 'restore': 'restore -- one two'}[kind]
+    if kind == 'stage':
+        oid = seed.oid(':one')
+        seed.git('update-index --force-remove one two')
+        seed.git('update-index --index-info', f'100644 {oid} 2\tone\n100644 {oid} 2\ttwo\n'.encode())
+    args = argv(FORI, cmd)
+    links = kind in ('aliases', 'restore')
+
+    def prepare(key):
+        r = Repo(base/key, FORI, trace, table, seed=seed)
+        a, b = r.root/'one', r.root/'two'
+        b.unlink()
+        if links:
+            a.unlink()
+            a.symlink_to('outside')
+            (r.root/'outside').write_bytes(b'untouched\n')
+        else:
+            a.write_bytes(b'unsaved\n')
+        os.link(a, b, follow_symlinks=False)
+        check(a.lstat().st_nlink == 2 and os.path.samestat(a.lstat(), b.lstat()), kind)
+        if kind == 'partial':
+            r.env['OV_IO_UNLINK'] = '1'
+        return r, (a, b)
+
+    control, outputs = prepare('control')
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'checkout-index')
+    check(p.returncode == int(kind == 'partial') and not list(control.dot.glob('.fori-stage-*')), (kind, p.stderr))
+    check([x.read_bytes() for x in outputs] == [b'one\n', b'one\n' if kind == 'stage' else b'two\n'], cmd)
+    first, second = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
+    check((first[2], second[2]) == ('0', '1'), sites)
+    targets = [(second, errno.EIO), (next(s for s in sites if s[0] == 'write' and s[2] == 'one'), errno.ENOSPC),
+               (next(s for s in sites if s[0] == 'close' and s[2] == 'two'), errno.EIO)]
+    if links:
+        targets.extend([(second, errno.ENOSPC),
+                        (next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'), errno.EIO)])
+    if kind == 'partial':
+        targets.extend((next(s for s in sites if s[0] == op and s[2] == '.git/index.lock'), errno.EIO)
+                       for op in ('close', 'unlink'))
+    for i, (site, error) in enumerate(targets):
+        r, files = prepare(str(i))
+        index = (r.dot/'index').read_bytes()
+        original = files[0].lstat()
+        compensate = site == second and error == errno.ENOSPC
+        env = dict(r.env, OV_IO_FULL='1') if compensate else r.env
+        p, events = io_errors.run(trace, r.base, r.root, args, env, b'', (*site, error), 'checkout-index',
+                                  full=site[0] == 'write')
+        if compensate:
+            check(events[-3:] == [first, second, ('rename', second[1] + 1, 'one')], events)
+        expected = 128 if kind == 'restore' or site[2].startswith('.git/') else 1
+        check(p.returncode == expected and (r.dot/'index').read_bytes() == index, (kind, site, p.stderr))
+        for path in files:
+            check(os.path.samestat(original, path.lstat()) and path.lstat().st_nlink == 2, (kind, site, path))
+            check(os.readlink(path) == 'outside' if links else path.read_bytes() == b'unsaved\n', path)
+        if links:
+            check((r.root/'outside').read_bytes() == b'untouched\n' and (r.root/'outside').stat().st_nlink == 1, site)
+        check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), site)
+        retry = r.run(cmd, exe=FORI)
+        check(retry.returncode == int(kind == 'partial'), (cmd, retry.stderr))
+        check([x.read_bytes() for x in files] == [x.read_bytes() for x in outputs], cmd)
+        check(r.git('ls-files -s') == control.git('ls-files -s'), cmd)
+        r.git('fsck --strict')
+
+
+    if kind != 'aliases':
+        return
+    # Replacing the compensating symlink must not cause cleanup to touch either target.
+    r, (one, two) = prepare('replace')
+    before = (r.dot/'index').read_bytes()
+    old = one.lstat()
+    peer = r.root/'peer'
+    peer.write_bytes(b'also untouched\n')
+    log, hit = r.base/'events', r.base/'injected'
+    log.touch()
+    r.trace = dict(trace, OV_IO_LOG=str(log), OV_IO_HIT=str(hit), OV_IO_OP='rename',
+                   OV_IO_NTH=str(second[1]), OV_IO_FULL='1', OV_IO_ERR=str(errno.ENOSPC))
+
+    def replace():
+        check(os.path.samestat(one.lstat(), old) and one.lstat().st_nlink == 3, 'missing compensation link')
+        one.unlink()
+        one.symlink_to('peer')
+
+    status = r.overlap(cmd, 'after-link one', 'rev-parse HEAD', pause_candidate=True,
+                       held=['index.lock'], receipt=replace, success=(False, True))
+    check(status == (1, 0) and hit.is_dir() and not r.errors, (status, r.errors))
+    check(list(io_errors.sites(log, r.root))[-3:] == [first, second, ('rename', second[1] + 1, 'one')], cmd)
+    saved, = r.dot.glob('.fori-stage-*/*')
+    for path in (saved, two):
+        check(os.path.samestat(old, path.lstat()) and path.lstat().st_nlink == 2 and os.readlink(path) == 'outside', path)
+    check(os.readlink(one) == 'peer' and peer.read_bytes() == b'also untouched\n', 'lost peer')
+    check((r.root/'outside').read_bytes() == b'untouched\n' and (r.dot/'index').read_bytes() == before, 'lost input')
+    writers.check_locks(r)
+    r.git('fsck --strict')
+
+
 def conflict_inputs(base, trace, kind):
     table = kind in ('undo', 'driver', 'symlink')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
@@ -207,6 +306,19 @@ def conflict_inputs(base, trace, kind):
         r.git('fsck --strict')
 
 
+def patch_trial(trace, r, args, answers, site, filtered, receipt, *, full=False):
+    calls = r.dot/receipt
+    try:
+        p, events = io_errors.run(trace, r.base, r.root, args, r.env, answers, site, 'restore', full=full)
+    except RuntimeError as exc:
+        exc.add_note(f'filtered={filtered}, site={site}, smudge={calls.read_bytes() if calls.exists() else None}, '
+                     f'index lock present={(r.dot/"index.lock").exists()}')
+        raise
+    if filtered:
+        check(calls.read_text().splitlines() == ['one', 'two'], (site, 'incomplete or replayed smudge'))
+    return p, events
+
+
 def partial_hunks(base, trace, filtered):
     seed = Repo(base/'seed', FORI, trace, False)
     names = ('one', 'two')
@@ -227,7 +339,7 @@ def partial_hunks(base, trace, filtered):
     args = argv(FORI, cmd)
     answers = b'y\nn\ny\nn\n'
     control = Repo(base/'control', FORI, trace, False, seed=seed)
-    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, 'restore')
+    p, sites = patch_trial(trace, control, args, answers, None, filtered, 'receipt')
     check(not p.returncode, p.stderr)
     expected = dirty.replace(b'first', b'03')
     check(all((control.root/n).read_bytes() == expected for n in names), 'wrong selected hunks')
@@ -238,12 +350,10 @@ def partial_hunks(base, trace, filtered):
         before = (r.dot/'index').read_bytes()
         inodes = [file.stat().st_ino for file in files]
         error = errno.ENOSPC if op == 'write' else errno.EIO
-        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), 'restore', full=op == 'write')
-        check(p.returncode and (r.dot/'index').read_bytes() == before, (site, p.stderr))
+        p, _ = patch_trial(trace, r, args, answers, (*site, error), filtered, 'receipt', full=op == 'write')
+        check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (site, p.stderr))
         check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), site)
         check([file.stat().st_ino for file in files] == inodes and all(file.read_bytes() == dirty for file in files), site)
-        if filtered:
-            check((r.dot/'receipt').read_text().splitlines() == list(names), 'replayed patch filter')
         r.run(cmd, answers, exe=FORI).check_returncode()
         check(all(file.read_bytes() == expected for file in files), (site, 'lost rejected hunks'))
         r.git('fsck --strict')
@@ -380,7 +490,7 @@ def patch_publication(base, trace, filtered):
     answers = (b'y\nn\n' if filtered else b'y\ny\n') * 2
     selected = current.replace(b'first', b'03') if filtered else original
     control = Repo(base/'control', FORI, trace, False, seed=seed)
-    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, 'restore')
+    p, sites = patch_trial(trace, control, args, answers, None, filtered, 'calls')
     check(not p.returncode, p.stderr)
     for name in names:
         staged = control.run('show :' + name)
@@ -393,18 +503,10 @@ def patch_publication(base, trace, filtered):
         files = [r.root/n for n in names]
         old = [path.stat() for path in files]
         error = errno.ENOSPC if op == 'write' else errno.EIO
-        try:
-            p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), 'restore', full=op == 'write')
-        except RuntimeError as exc:
-            calls = r.dot/'calls'
-            exc.add_note(f'filtered={filtered}, smudge={calls.read_bytes() if calls.exists() else None}, '
-                         f'index lock present={(r.dot/"index.lock").exists()}')
-            raise
+        p, _ = patch_trial(trace, r, args, answers, (*site, error), filtered, 'calls', full=op == 'write')
         check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (site, p.stderr))
         check(all(os.path.samestat(stat, path.stat()) and path.read_bytes() == display(current)
                   for stat, path in zip(old, files)), (site, 'lost preimage'))
-        if filtered:
-            check((r.dot/'calls').read_text().splitlines() == list(names), 'replayed filter during recovery')
         check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), site)
         r.run(cmd, answers, exe=FORI).check_returncode()
         check(r.git('ls-files -s') == control.git('ls-files -s'), 'wrong retry index')
@@ -1195,6 +1297,9 @@ if __name__ == '__main__':
         for kind in ('work', 'linked', 'index', 'delete', 'patch'):
             path_inputs(root/f'paths-{kind}', trace, kind)
         print('Path checkout restored local edits across retirement, write and publication failures')
+        for kind in ('aliases', 'plain', 'stage', 'partial', 'restore'):
+            index_inputs(root/f'index-{kind}', trace, kind)
+        print('Forced checkout-index preserved local files and symlink aliases through write and publication failures')
         for kind in ('undo', 'driver', 'smudge', 'link-input', 'symlink'):
             conflict_inputs(root/f'conflict-{kind}', trace, kind)
         print('Conflict checkout protected resolutions, links and driver output through index publication')

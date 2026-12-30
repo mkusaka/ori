@@ -167,6 +167,8 @@ def path_editor(base, trace):
         ('restore -p -- one two', 'retired'),
         ('checkout -- one two', 'retired'),
         ('restore .', 'retired'),
+        ('checkout-index -fu one two', 'retired'),
+        ('checkout-index -f one two', 'retired-unlocked'),
         ('restore -m -- one two', 'retired-conflict'),
         ('checkout --conflict=diff3 -- one two', 'retired-link'),
     )):
@@ -192,7 +194,14 @@ def path_editor(base, trace):
             else:
                 two.write_bytes(b'editor after planning\n')
 
-        if change.startswith('retired'):
+        if change == 'retired-unlocked':
+            lock = r.dot/'index.lock'
+            lock.write_bytes(b'foreign')
+            held = lock.stat()
+            retirement_editor(r, cmd, edit, False)
+            check(os.path.samestat(held, lock.stat()) and lock.read_bytes() == b'foreign', cmd)
+            lock.unlink()
+        elif change.startswith('retired'):
             retirement_editor(r, cmd, edit, change == 'retired-link')
         else:
             r.overlap(cmd, 'after-create index.lock', 'rev-parse HEAD', stdin=b'y\ny\n', pause_candidate=True,

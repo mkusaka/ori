@@ -246,6 +246,26 @@ impl Preimages {
         Ok(())
     }
 
+    fn pin(&self, slot: &Slot, expected: Input) -> rustix::io::Result<OwnedFd> {
+        let options = if expected.metadata.mode & 0o170000 == 0o120000 {
+            // Pin the link itself. Darwin rejects O_SYMLINK combined with O_NOFOLLOW.
+            #[cfg(target_os = "macos")]
+            let link = OFlags::SYMLINK | OFlags::NONBLOCK;
+            #[cfg(target_os = "linux")]
+            let link = OFlags::PATH | OFlags::NOFOLLOW;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let link = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+            link | OFlags::CLOEXEC
+        } else {
+            flags() | OFlags::NONBLOCK
+        };
+        let pin = fs::openat(&self.directory, slot.leaf.as_str(), options, Mode::empty())?;
+        if Input::from(fs::fstat(&pin)?) != expected || self.stat(slot)? != expected {
+            return Err(Errno::AGAIN);
+        }
+        Ok(pin)
+    }
+
     // Failure callbacks can restore siblings concurrently. Serialize only linked
     // inputs and pin one inode across the change, not one descriptor per slot.
     fn change_link(
@@ -263,10 +283,7 @@ impl Preimages {
         }
         let mut links = self.links.lock().map_err(|_| Errno::AGAIN)?;
         let prior = links.get_mut(&held.identity).ok_or(Errno::AGAIN)?;
-        let pin = fs::openat(&self.directory, slot.leaf.as_str(), flags() | OFlags::NONBLOCK, Mode::empty())?;
-        if Input::from(fs::fstat(&pin)?) != *prior || self.stat(slot)? != *prior {
-            return Err(Errno::AGAIN);
-        }
+        let pin = self.pin(slot, *prior)?;
         change(*prior)?;
         let current = Input::from(fs::fstat(&pin)?);
         let mut expected = *prior;
@@ -299,10 +316,7 @@ impl Preimages {
     // more space. Never overwrite the destination or copy partially written data.
     fn relink(&self, slot: &Slot, mut held: Input, dir: BorrowedFd<'_>, leaf: &[u8]) -> rustix::io::Result<()> {
         let source = slot.leaf.as_str();
-        let pin = fs::openat(&self.directory, source, flags() | OFlags::NONBLOCK, Mode::empty())?;
-        if Input::from(fs::fstat(&pin)?) != held || self.stat(slot)? != held {
-            return Err(Errno::AGAIN);
-        }
+        let pin = self.pin(slot, held)?;
         fs::linkat(&self.directory, source, dir, leaf, AtFlags::empty())?;
         // Only ctime and the additional link may change. Keep both names on
         // disagreement, including an edit through a descriptor opened earlier.
