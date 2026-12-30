@@ -73,6 +73,13 @@ Compare median CPU and peak RSS in the second table, especially on short
 walks where reduced CPU need not mean lower elapsed time. Service details
 follow each run in shard order (kernel then Go, replicas 1–5).
 
+For fetch rows with exactly one nested service in every arm, the comparison
+also prints the mean paired fori minus Git differences before, during and
+after service. Unlike separate medians these add up to the mean wall gap
+(before rounding). The median of `fori wall − Git wall / 0.95` computed
+within pairs estimates the typical reduction needed at fixed Git time.
+It is not the threshold test, a confidence bound or removable CPU time.
+
 For the corresponding ARM transfer profiles use
 `python3 hour_compare.py transfer BEFORE AFTER` with the manifests and all
 three `transfer-profile-*.zip` files per run. These are ratios of full-command
@@ -215,6 +222,32 @@ A failed batch retries ordinary checks. Those visits appear in
 `closure_objects`, but the abandoned batch is not counted as successful.
 These counters are not additive. Older rows without header counts are not
 proof that the client performed a batched type check.
+
+`fetch_phases_us` records the client's main-thread Trace2 regions in the
+separate restored fetch probe, not in a native pair. `hour_compare.py`
+prints individual probes in execution order. With `--by-cpu` no phase
+durations are printed for unmatched jobs. Look for these labels:
+
+- `verify_received` drains pending work, resolves deltas and checks existing
+  objects and links. `install_loose` or `install_pack` publishes objects.
+- `negative_trees` identifies the direct parent witness. `walk_objects`
+  checks the ordinary closure and collects excluded blob edges.
+- `boundary_lookup` finds packed offsets, `boundary_sort` orders and
+  deduplicates them, and `boundary_parse` checks headers, delta prefixes
+  and pack identity. `boundary_retry` means individual checks were needed.
+
+These regions can repeat; a failed fast path still costs work. They omit
+streaming, ref and receipt updates and other command overhead. Trace2 itself
+costs time. Do not subtract them from a service gap, infer a missing phase
+cost zero, or compare them to untraced Git durations.
+
+`collision_index_bytes` lists index lengths for early bulk reads during
+incoming collision checks. Such a read requires more than 48 distinct
+nonempty buckets among the first 96 items, excluding possible loose hits.
+Only the first index is eligible, and only above 64 KiB through 1 MiB.
+This avoids preliminary page reads, not the fresh catalog after publication.
+Look for fewer receiver index calls and repeated bytes, not necessarily
+fewer large prefix reads. Ordinary promotions do not emit this event.
 
 `boundary_scan_reads` and `boundary_scan_bytes` report successful reads and
 returned bytes from the ordered header stream of each completed batch. They

@@ -46,7 +46,19 @@ impl<H: HashKind> Resolver<'_, H> {
         let indexes = store.indexes(true)?;
         // An empty receiver has no fanout directories. Avoid one failed stat per incoming object.
         let fanout = store.fanout()?;
-        if indexes.iter().next().is_none() && !fanout.contains(&true) {
+        if let Some(first) = indexes.iter().next() {
+            // Only the first index is certain to be probed, and only when
+            // no loose directory could satisfy the collision check first.
+            if source.is_none() {
+                let buckets = items.iter().map(|item| {
+                    let byte = *item.resolved?.0.as_bytes().first()?;
+                    (!fanout[usize::from(byte)]).then_some(byte)
+                });
+                if let Some(bytes) = first.prepare_lookups(buckets)? {
+                    fori_core::trace::number("odb", "collision_index_bytes", bytes);
+                }
+            }
+        } else if !fanout.contains(&true) {
             return Ok(());
         }
         // verify-pack on a repository pack has just inflated and hashed

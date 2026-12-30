@@ -66,6 +66,9 @@ impl<H: HashKind> Index<H> {
     pub(super) fn bulk(&self) -> Result<()> {
         self.bytes.all().map(|_| ())
     }
+    pub(super) fn prepare_lookups(&self, buckets: impl ExactSizeIterator<Item = Option<u8>>) -> Result<Option<usize>> {
+        self.fan.prepare(&self.bytes, buckets)
+    }
     pub fn verify_checksum(&self) -> Result<()> {
         let data = self.bytes.all()?;
         let (body, trailer) = data.split_at(data.len() - H::LEN);

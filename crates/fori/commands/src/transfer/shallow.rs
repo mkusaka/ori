@@ -170,6 +170,7 @@ impl<H: HashKind> Boundary<H> {
         let mut reader = store.reader();
         let mut data = Vec::new();
         let mut excluded = Vec::new();
+        let walk = fori_core::trace::region("fetch", "walk_objects");
         while let Some((id, expected)) = pending.pop() {
             if haves.binary_search(&id).is_ok() || !seen.insert((id, expected)) {
                 continue;
@@ -207,6 +208,7 @@ impl<H: HashKind> Boundary<H> {
                 })?;
             }
         }
+        drop(walk);
         if !excluded.is_empty() {
             // Keep the native wrong-kind refusal even on Git-negative edges.
             // Retry individually on non-blobs, damaged chains or pack movement.
@@ -214,6 +216,7 @@ impl<H: HashKind> Boundary<H> {
                 fori_core::trace::number("fetch", "boundary_headers", parsed);
                 fori_core::trace::number("fetch", "boundary_blob_edges", excluded.len());
             } else {
+                let _retry = fori_core::trace::region("fetch", "boundary_retry");
                 let mut reader = store.reader();
                 for id in excluded {
                     if seen.insert((id, Some(ObjectKind::Blob))) && reader.stored_header(&id)?.0 != ObjectKind::Blob {
@@ -280,6 +283,7 @@ impl<H: HashKind> Boundary<H> {
 // Only the actual excluded parent of the wanted commit is a witness. An
 // unrelated ref with the same tree, or a negotiation offer, is not an edge.
 fn negative_trees<H: HashKind>(store: &ObjectStore<H>, tip: &Id<H>, haves: &[Id<H>]) -> Result<HashSet<Id<H>>> {
+    let _witness = fori_core::trace::region("fetch", "negative_trees");
     let mut trees = HashSet::new();
     let mut reader = store.reader();
     let mut data = Vec::new();

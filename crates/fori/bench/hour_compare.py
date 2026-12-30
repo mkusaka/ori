@@ -86,6 +86,7 @@ def load(root, platform):
         model(job.values())
         for name, row in job.items():
             join.closure_visits(row)
+            check_phases(row)
             if (row['state'] != 'ok' or row['cold'] or row['reference'] != 'plain'
                     or (row['group'], row['starts']) != schedule[name] or len(row['pairs']) != 20):
                 raise ValueError(f'invalid row {name}')
@@ -100,6 +101,36 @@ def load(root, platform):
     return run, jobs
 
 
+def check_phases(row):
+    if 'collision_index_bytes' in row:
+        sizes = row['collision_index_bytes']
+        if (not isinstance(sizes, list) or not sizes
+                or any(type(n) is not int or not 65536 < n <= 1048576 for n in sizes)):
+            raise ValueError('invalid collision index lengths')
+    if 'fetch_phases_us' not in row:
+        return
+    phases = row['fetch_phases_us']
+    if not isinstance(phases, list) or not phases or 'closure_objects' not in row:
+        raise ValueError('incomplete fetch phases')
+    for pair in phases:
+        if (not isinstance(pair, list) or len(pair) != 2 or type(pair[1]) is not int or pair[1] < 0
+                or not any(pair[0] in names for names in bench.FETCH_PHASES.values())):
+            raise ValueError('invalid fetch phase')
+
+
+def phase_report(rows):
+    # Trace2 is a separate execution. Keep retries and individual runs visible.
+    heading = False
+    for label, row in rows:
+        if 'fetch_phases_us' not in row:
+            continue
+        if not heading:
+            print('\nSeparate fori Trace2 probes (µs in execution order; not paired timings or service gaps):')
+            heading = True
+        phases = ', '.join(f'{name}={us}' for name, us in row['fetch_phases_us'])
+        print(f'- {label}: {phases}')
+
+
 def estimates(jobs, rng):
     panels = {}
     for name in sorted(set().union(*jobs)):
@@ -107,6 +138,18 @@ def estimates(jobs, rng):
         rows = [jobs[i][name] for i in panel]
         point, draws = join.estimate(rows, panel, panels, rng)
         yield name, (point, draws, list(join.metrics(rows)))
+
+
+def fetch_tail(name, jobs):
+    pairs = [pair for job in jobs if name in job for pair in job[name]['pairs']]
+    # Require a complete split for both arms of every pair, not a favorable subset.
+    if not pairs or any('after_server_ns' not in p[s] or not join.valid_service_split(p[s])
+                        for p in pairs for s in 'ab'):
+        return None
+    gaps = [statistics.mean(p['b'][key] - p['a'][key] for p in pairs) / 1e6
+            for key in ('before_server_ns', 'server_ns', 'after_server_ns', 'wall_ns')]
+    excess = statistics.median(p['b']['wall_ns'] - p['a']['wall_ns'] / .95 for p in pairs) / 1e6
+    return len(pairs), gaps, excess
 
 
 def compare(before, after):
@@ -131,6 +174,19 @@ def compare(before, after):
     for name in ordered:
         fields = '|'.join(f'{x:.3f} → {y:.3f}' for x, y in zip(old[name][2][2:], current[name][2][2:]))
         print(f'|{name}|{fields}|')
+    for name in ordered:
+        if '/fetch-' not in name:
+            continue
+        for side, jobs in [('old', before), ('new', after)]:
+            if tail := fetch_tail(name, jobs):
+                count, gaps, excess = tail
+                first, service, last, wall = gaps
+                print(f'\n{side} {name} ({count} pairs): mean fori − Git ms, before {first:+.3f}, '
+                      f'service {service:+.3f}, after {last:+.3f}, wall {wall:+.3f}; '
+                      f'median paired fori − Git/0.95 {excess:+.3f} ms.')
+    phase_report((f'{side} job {i} {name}', row)
+                 for side, jobs in [('old', before), ('new', after)]
+                 for i, job in enumerate(jobs, 1) for name, row in job.items())
 
 
 def transfer(root):
@@ -210,6 +266,9 @@ def read_parts(part, field, minimum, label):
 
 def receiver(row):
     visits = join.closure_visits(row)
+    check_phases(row)
+    if 'collision_index_bytes' in row:
+        visits += ' (collision index B: ' + ' + '.join(map(str, row['collision_index_bytes'])) + ')'
     if 'receiver_pread' not in row:
         return (visits,) + ('—',) * 8
     parts = row['receiver_pread']
@@ -250,6 +309,9 @@ def compare_transfer(before, after, *, counts_only=False):
         calls = ' → '.join(str(r['calls'].get('pread64', 0)) for r in (old, new))
         fields = '|'.join(f'{a} → {b}' for a, b in zip(receiver(old), receiver(new)))
         print(f'|{name}|{timing}{calls}|{fields}|')
+    if not counts_only:
+        phase_report((f'{side} {name}', rows[name]['fori'][1])
+                     for side, rows in [('old', before), ('new', after)] for name in sorted(before))
 
 
 def by_cpu(before, after, transfer):
