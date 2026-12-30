@@ -6,6 +6,8 @@ For new overlap archives, run `python3 -B crates/fori/tests/compat/overlap_resul
 
 Compare saved writer-error archives with `python3 -B crates/fori/tests/compat/io_delta.py BEFORE AFTER`. Match each directory to its tested revision and verify all expected shards independently. A vanished failure without an exact positive site receipt is not a confirmed repair.
 
+For [durability traces](tests/compat/README.md#review-durability-traces), run `python3 -B crates/fori/tests/compat/durability_results.py RUN_DIRECTORY ubuntu-24.04-arm` and repeat for `macos-26`. Expect 284 rows per platform, independently of the ordinary writer totals.
+
 For [linked reftable updates](tests/compat/README.md#review-linked-reftable-updates), run `python3 -B crates/fori/tests/compat/linked_results.py RUN_DIRECTORY ubuntu-24.04-arm` and repeat for `macos-26`. Check both publication orders and both hashes before counting any repair.
 
 For native mixed-I/O runs, check [retirement receipts](tests/compat/README.md#review-retirement-probes) per platform. Run `python3 -B crates/fori/tests/compat/retirement_results.py RUN_DIRECTORY ubuntu-24.04-arm` and repeat with `macos-26`. Keep missing probes separate from failed ordinary retries.

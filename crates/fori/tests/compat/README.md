@@ -43,6 +43,14 @@ Earlier logs recorded failures without individual passes. `not reported` means t
 
 For a run with a private volume, use `python3 -B volume_results.py writer-errors-ubuntu-24.04-volume.zip` from a checkout with the tested `writers.py` and `full_volume.py`. Require a successful retry for each kernel trial, and exactly one ordered set of blob interruptions for add, commit and stash. Worker counts determine the link offsets. A writer can refuse while the collector succeeds. Check the four workflow steps separately: a ZIP cannot prove the final unmount succeeded.
 
+## Review durability traces
+
+From this directory run `python3 -B durability_results.py RUN_DIRECTORY ubuntu-24.04-arm` after checking archive digests and assignments at the tested revision. Use `macos-26` separately, or `ubuntu-24.04` for older x64 writer runs. Never fill a missing partition with one from another run or platform.
+
+Expect 284 `PASS durability` lines: all 64 combinations of loose objects, packs, pack metadata, commit graphs, indexes and references, plus the default and six named policies. Each runs with the default method, `fsync`, `writeout-only` and `batch`. The first five archives contain 48 rows apiece and the sixth contains 44. Additional writer shards and the volume job do not supply these traces. The reviewer counts only complete partitions, so a truncated log loses credit even for its valid prefix.
+
+Each line records completion of the live checks with both clients on SHA-1 files and reftable repositories. It does not contain the underlying system calls. These checks test flush ordering, not survival of a power loss, SHA-256 coverage or recovery from failed writes. A red writer job can still supply a complete durability partition, and a complete partition cannot clear a writer failure.
+
 ## Review linked reftable updates
 
 After verifying the tested revision, archive digests and shard assignments, run `python3 -B linked_results.py RUN_DIRECTORY ubuntu-24.04-arm` here. Repeat for `macos-26` separately. Use a single native mixed-I/O run. Git self-comparisons supply clean baselines, not native publication faults. Earlier logs without draft checks cannot prove coverage.
