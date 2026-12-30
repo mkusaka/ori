@@ -25,10 +25,25 @@ def snapshot(directory, key):
     return rows
 
 
+MAC_MATRIX = 'writer errors ${{ matrix.os }} ${{ matrix.shard }} and ${{ matrix.peer.shard }}'
+
+
 def owners(jobs):
     result = {}
+    cancelled = None
     for job in jobs:
         if job['conclusion'] == 'skipped' or not job['name'].startswith('writer errors '):
+            continue
+        # Cancelling the Mac build can leave one unexpanded matrix instead
+        # of twelve consumers. It owns no shard, even with synthetic times.
+        if job['name'] == MAC_MATRIX:
+            if (cancelled is not None or not job['id'] or job['status'] != 'completed'
+                    or job['conclusion'] != 'cancelled'
+                    or job['runner_id'] not in (None, 0) or job.get('runner_name') or job['labels'] != []
+                    or job['steps'] != [] or not job['created_at']
+                    or not job['created_at'] == job['started_at'] == job['completed_at']):
+                raise ValueError('unexpected Mac matrix cancellation')
+            cancelled = job['id']
             continue
         match = re.fullmatch(r'writer errors (\S+) (volume|\d+)(?: and (\d+))?', job['name'])
         if not match or (match[3] and match[1] != 'macos-26'):
@@ -60,6 +75,10 @@ def owners(jobs):
             if name in result:
                 raise ValueError(f'duplicate owner for {name}')
             result[name] = job, phases[name] if named else None
+    if cancelled is not None:
+        if any(name.startswith('writer-errors-macos-26-') for name in result):
+            raise ValueError('cancelled Mac matrix also has assigned shards')
+        print(f'job={cancelled} macos-26 matrix cancelled before assignment; no Mac owners')
     return result
 
 
@@ -83,6 +102,9 @@ def inputs(directory):
             raise ValueError(f'{name}: wrong run, head or duplicate artifact')
         artifacts[name] = artifact
     files = {path.stem: path for path in directory.glob('writer-errors-*.zip')}
+    if (any(job['name'] == MAC_MATRIX and job['conclusion'] == 'cancelled' for job in jobs)
+            and any(name.startswith('writer-errors-macos-26-') for name in artifacts.keys() | files.keys())):
+        raise ValueError('cancelled Mac matrix also has archive evidence')
     return run, attempt, head, by_name, artifacts, files
 
 

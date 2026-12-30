@@ -203,6 +203,23 @@ of total workflow time. Exit 1 means a measured job failed. Exit 2 means
 the sample cannot be timed, including pending or interrupted jobs. Check
 `io_assignments.py` separately for complete artifacts.
 
+For a run using the current split and named steps, add `--split FULL_HEAD_SHA`
+and use a directory named by the numeric run ID. The reader checks both
+single-slot queues in actual pickup order. `delay` is the time the second
+queue waits for volume completion after the ARM build. `idle` sums the
+remaining gaps before the next job starts, not the time all pending rows
+spent behind earlier jobs. `trials`, `publish` and `other` divide execution
+seconds. The sum of these five fields is the queue tail. Gaps can include
+orchestration and assignment latency; they do not establish provider downtime.
+Failed trials with successful publication still count and stay red. Do not
+use split attribution on earlier serial runs or another partition.
+
+If the Mac build was cancelled before fan-out, the jobs response can include
+a single cancelled matrix expression instead of numbered jobs. The readers
+report this unassigned row without giving it any shard or time. ARM review
+can still proceed. Mac coverage remains missing and the full handoff cannot
+pass. A conflicting Mac assignment or archive is not a valid substitute.
+
 The `mixed-io-*` volume check needs Linux x64. When Linux writers use ARM, the volume job builds its own x64 client alongside the native producers. When they use x64, the volume is listed first in the single-slot Linux matrix to avoid waiting behind all six writer shards. Matrix order is a scheduling preference, not proof of pickup. Check actual job starts.
 
 The Mac I/O matrix runs 24 numbered shards in 12 jobs. The planner pairs
