@@ -46,16 +46,23 @@ pub(super) fn auto<H: HashKind>(dir: &Path, settings: Settings) -> Result<()> {
     if !settings.auto_compact {
         return Ok(());
     }
-    automatic(compact_prefix::<H>(dir, true, settings, None, true))
+    automatic(dir, compact_prefix::<H>(dir, true, settings, None, true))
 }
 
 // The transaction is already visible. Contention or a superseded segment
 // can wait for the next writer, but a failed publication must be reported.
-fn automatic(result: Result<()>) -> Result<()> {
-    match result {
-        Err(error) if matches!(error.reason(), fori_core::Reason::Locked(_)) => Ok(()),
-        other => other,
+fn automatic(dir: &Path, result: Result<()>) -> Result<()> {
+    let Err(error) = result else { return Ok(()) };
+    if matches!(error.reason(), fori_core::Reason::Locked(_)) {
+        return Ok(());
     }
+    // A later step can supersede this error. Unwritable stderr must not interrupt committed hooks.
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update\n\
+         hint: after correcting the error, run 'pack-refs --auto' for stack {dir:?}; verify other command outputs separately"
+    );
+    Err(error.after_ref_publication())
 }
 
 fn compaction_range<H: HashKind>(
@@ -94,7 +101,7 @@ pub(super) fn before_deletion<H: HashKind>(dir: &Path, settings: Settings, delet
     if !settings.auto_compact {
         return Ok(());
     }
-    automatic(compact_prefix::<H>(dir, true, settings, Some(deletion), true))
+    automatic(dir, compact_prefix::<H>(dir, true, settings, Some(deletion), true))
 }
 
 fn compact_prefix<H: HashKind>(
@@ -222,9 +229,19 @@ mod tests {
     #[test]
     fn automatic_compaction_ignores_contention_not_io() {
         let lock = fori_core::Reason::Locked("tables.list.lock".into());
-        assert!(super::automatic(Err(lock.into())).is_ok());
+        let dir = std::path::Path::new("reftable");
+        assert!(super::automatic(dir, Err(lock.into())).is_ok());
         let failure = fori_core::Error::io("close", "tables.list.lock", std::io::Error::other("delayed error"));
-        assert!(super::automatic(Err(failure)).is_err());
+        assert!(!failure.is_ref_published());
+        let message = failure.to_string();
+        let Err(late) = super::automatic(dir, Err(failure)) else { panic!("lost compaction error") };
+        assert!(late.is_ref_published());
+        assert_eq!(late.to_string(), message);
+        assert!(matches!(late.reason(), fori_core::Reason::Io { action: "close", .. }));
+        assert!(std::error::Error::source(&late).is_some());
+        let mismatch = fori_core::Error::hash_path_mismatch("object").after_ref_publication();
+        assert!(mismatch.is_ref_published() && mismatch.is_hash_path_mismatch());
+        assert!(matches!(mismatch.reason(), fori_core::Reason::Corrupt(_)));
     }
 
     #[test]

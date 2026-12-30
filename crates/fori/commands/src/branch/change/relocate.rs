@@ -86,6 +86,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
     }
     let prefix = if opts.copy { b"Branch: copied ".as_slice() } else { b"Branch: renamed " };
     let message = [prefix, &old, b" to ", &new].concat();
+    let mut late = None;
     // Reftable skips the branch record itself for a same-name move. HEAD still gets its own update.
     if let Some(id) = id
         && (old != new || ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files)
@@ -111,14 +112,23 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
             }
             Ok(())
         };
-        refs::transfer(ctx, &[source, target], fori_refs::Relocation::Branch, check).map_err(|error| {
-            if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.contains("' exists; cannot create '")) {
+        if let Err(error) = refs::transfer(ctx, &[source, target], fori_refs::Relocation::Branch, check) {
+            if error.is_ref_published() {
+                // Do not leave HEAD pointing at the removed source when only maintenance failed.
+                if !matches!(store.read(dest)?, Some(Target::Direct(current, _)) if current == id)
+                    || opts.rename && store.read(src)?.is_some()
+                {
+                    return Err(error);
+                }
+                late = Some(error);
+            } else if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.contains("' exists; cannot create '"))
+            {
                 eprintln!("error: {error}");
-                Error::invalid(if opts.copy { "branch copy failed" } else { "branch rename failed" })
+                return Err(Error::invalid(if opts.copy { "branch copy failed" } else { "branch rename failed" }));
             } else {
-                error
+                return Err(error);
             }
-        })?;
+        }
     }
     if misnamed {
         eprintln!("warning: renamed a misnamed branch '{}' away", String::from_utf8_lossy(from));
@@ -138,12 +148,21 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
         let before = Target::Symbolic(old.clone());
         if let Err(error) = refs::publish_observed(ctx, &*store, edit, &ctx.repo.config.reflog_ident()?, Some(&before))
         {
-            eprintln!("error: {error}");
-            eprintln!("error: HEAD of working tree {} is not updated", root.display());
-            failed = true;
+            if error.is_ref_published() {
+                if let Some(previous) = late.replace(error) {
+                    eprintln!("error: {previous}");
+                }
+            } else {
+                eprintln!("error: {error}");
+                eprintln!("error: HEAD of working tree {} is not updated", root.display());
+                failed = true;
+            }
         }
     }
     if failed {
+        if let Some(error) = late {
+            eprintln!("error: {error}");
+        }
         return Err(Error::invalid(format!(
             "branch renamed to {}, but HEAD is not updated",
             String::from_utf8_lossy(to)
@@ -156,6 +175,10 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
     } else {
         config::Request::Section { old: &old, new: Some(&new) }
     };
-    config::edit_local(ctx, request)?;
-    Ok(ExitStatus::Success)
+    config::edit_local(ctx, request).inspect_err(|_| {
+        if let Some(error) = &late {
+            eprintln!("error: {error}");
+        }
+    })?;
+    late.map_or(Ok(ExitStatus::Success), Err)
 }
