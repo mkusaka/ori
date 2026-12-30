@@ -154,6 +154,107 @@ def listing_peeled_replace(r):
     yield step('ls-remote', '--refs', '--tags', '--sort=*objecttype', '.')
 
 
+def linked_refs(r):
+    seed(r)
+    r.setup('branch', 'root')
+    for name in ('left', 'right'):
+        r.setup('switch', '-qc', name, 'root')
+        r.write(name, name.encode())
+        r.setup('add', name)
+        r.setup('commit', '-qm', name)
+    r.setup('switch', '-qc', 'joined')
+    r.setup('merge', '-q', '--no-ff', '-m', 'joined', 'left')
+    r.setup('tag', 'light')
+    for name, target in [('v10', 'left'), ('v2', 'joined'), ('outer', 'v2'), ('old', 'root'),
+                         ('tree', 'HEAD:'), ('blob', 'HEAD:a')]:
+        r.setup('tag', '-am', name, name, target)
+    r.setup('update-ref', 'refs/tags/alias', r.setup('rev-parse', 'v10').strip())
+
+
+def listing_links(r):
+    linked_refs(r)
+    for key in ('tree', 'parent', 'numparent', '-numparent', 'v:numparent', 'v:parent',
+                'tree:short', '-parent:short=4', 'v:tree:short=5', 'parent:short=999'):
+        yield step('ls-remote', '--sort=-refname', '--sort='+key, '.')
+    r.setup('-c', 'pack.threads=1', 'repack', '-ad')
+    yield step('ls-remote', '--sort=tree:short=4', '--sort=parent:short', '--sort=numparent', '.')
+
+
+def listing_tag_links(r):
+    linked_refs(r)
+    for key in ('tag', '-type', 'object', 'v:tag', 'object:short', 'type:bad', 'tag:bad', 'numparent:bad',
+                '*tree', '*parent:short', '*numparent', '*tag', '*type', '*object', 'v:*parent:short=4'):
+        yield step('ls-remote', '--refs', '--sort=-refname', '--sort='+key, '.')
+    yield step('ls-remote', '--sort=*tree:short', '--sort=*objectname:short=4', '--sort=tag', '.')
+    yield step('ls-remote', '--sort=parent', '--sort=*parent', '--sort=authordate', '.')
+
+
+def listing_link_overrides(r):
+    linked_refs(r)
+    r.setup('replace', 'joined', 'root')
+    r.setup('replace', 'v10', 'tree')
+    for key in ('tree', 'parent', 'numparent', 'tag', 'type', 'object', '*numparent', '*tree:short=4'):
+        yield step('ls-remote', '--refs', '--sort=-refname', '--sort='+key, '.')
+    r.env['GIT_NO_REPLACE_OBJECTS'] = '1'
+    yield step('ls-remote', '--refs', '--sort=parent', '--sort=*numparent', '.')
+    shallow = r.write('.git/shallow', r.setup('rev-parse', 'joined'))
+    for key in ('parent', 'numparent', '*parent:short=4', '*numparent'):
+        yield step('ls-remote', '--refs', '--sort=-refname', '--sort='+key, '.')
+    shallow.unlink()
+
+
+def listing_link_grafts(r):
+    linked_refs(r)
+    r.setup('clone', '--bare', '-q', '.', '../peer')
+    r.setup('-C', '../peer', 'config', 'remote.origin.url', '../repo')
+    graft = r.write('.git/info/grafts', r.setup('rev-parse', 'joined'))
+    for key in ('parent', 'numparent', 'tag', 'author', '*parent', '*tag', '*author', '*objectname'):
+        yield step('ls-remote', '--refs', '--branches', '--sort='+key, '../peer')
+        yield step('ls-remote', '--refs', '--tags', '--sort='+key, '../peer', 'v10', 'v2')
+    graft.unlink()
+
+
+def listing_link_collision(r):
+    # Find two distinct parents with the same four-digit abbreviation. Only
+    # write the final pair, and put the larger parent under the earlier name.
+    import hashlib
+    seed(r)
+    head = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[0]
+    seen = {}
+    for n in range(4096):
+        raw = head+b'\n\n'+str(n).encode()+b'\n'
+        oid = hashlib.new(r.algo, b'commit '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+        if oid[:4] in seen:
+            break
+        seen[oid[:4]] = raw
+    else:
+        raise AssertionError('no parent collision')
+    parents = sorted(r.setup('hash-object', '-w', '-t', 'commit', '--stdin', data=body).strip()
+                     for body in (raw, seen[oid[:4]]))
+    assert parents[0][:4] == parents[1][:4] and parents[0] != parents[1]
+    for name, parent in zip(('z', 'a'), parents):
+        child = r.setup('commit-tree', 'HEAD:', '-p', parent, '-m', name).strip()
+        r.setup('branch', name, child)
+        r.setup('tag', '-am', name, 'tag-'+name, child)
+    for packed in (False, True):
+        if packed:
+            r.setup('-c', 'pack.threads=1', 'repack', '-ad')
+        yield step('ls-remote', '--branches', '--sort=parent:short=4', '.', 'a', 'z')
+        yield step('ls-remote', '--tags', '--refs', '--sort=*parent:short=4', '.')
+
+
+def listing_link_errors(r):
+    linked_refs(r)
+    for key in ('tree:strip=1', 'parent:bad', '*tree:short=0', '*parent:short=-1', 'tree:short=4294967296'):
+        yield step('ls-remote', '--show-object-format', '--sort='+key, '.')
+    r.setup('init', '-q', '--object-format='+r.algo, '../empty')
+    cmd = ('-C', '../empty', 'ls-remote', '--refs', '--show-object-format')
+    yield step(*cmd, '--sort=parent', '../repo', 'joined')
+    for key in ('tree', 'parent:short', '*parent:short', 'type', 'object', 'numparent'):
+        yield step(*cmd, '--sort='+key, '--sort=refname', '../repo', 'root', 'left', 'right')
+    assert not r.setup('-C', '../empty', 'cat-file', '--batch-all-objects', '--batch-check')
+
+
 def identity_refs(r):
     seed(r)
     r.setup('branch', 'old')
@@ -6712,6 +6813,12 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.upload-selection': upload_selection,
          'fetch.upload-missing': upload_missing,
          'fetch.upload-lazy': upload_lazy,
+         'ls-remote.links': listing_links,
+         'ls-remote.tag-links': listing_tag_links,
+         'ls-remote.link-overrides': listing_link_overrides,
+         'ls-remote.link-errors': listing_link_errors,
+         'ls-remote.link-grafts': listing_link_grafts,
+         'ls-remote.link-collision': listing_link_collision,
          'ls-remote.dates': listing_dates,
          'ls-remote.people': listing_people,
          'ls-remote.peeled-people': listing_peeled_people,

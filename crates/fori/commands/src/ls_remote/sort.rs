@@ -1,4 +1,4 @@
-//! Sort advertisements locally. Read bodies only for tag peeling and identity keys.
+//! Sort advertisements locally. Only peeling, links and identities need object bodies.
 mod identity;
 use super::Row;
 use crate::revision;
@@ -20,9 +20,29 @@ enum Field {
     Size,
     Disk,
     Base,
+    Tree,
+    Parent,
+    ParentCount,
+    Tag,
+    Target,
+    TargetKind,
     Identity(Identity),
     Head,
     Empty,
+}
+
+impl Field {
+    fn oid(&self) -> bool {
+        matches!(self, Self::Object | Self::Tree | Self::Parent)
+    }
+
+    fn commit_link(&self) -> bool {
+        matches!(self, Self::Tree | Self::Parent | Self::ParentCount)
+    }
+
+    fn tag_link(&self) -> bool {
+        matches!(self, Self::Tag | Self::Target | Self::TargetKind)
+    }
 }
 
 pub(super) struct Key {
@@ -93,6 +113,12 @@ impl Key {
             b"refname" => Field::Name,
             b"symref" => Field::Symref,
             b"objectname" => Field::Object,
+            b"tree" => Field::Tree,
+            b"parent" => Field::Parent,
+            b"numparent" => Field::ParentCount,
+            b"tag" => Field::Tag,
+            b"object" => Field::Target,
+            b"type" => Field::TargetKind,
             b"objecttype" | b"deltabase" if !arg.is_empty() => {
                 return Err(Error::invalid(format!("%({}) does not take arguments", String::from_utf8_lossy(atom))));
             }
@@ -126,7 +152,12 @@ impl Key {
         if deref && !repository {
             return Err(Error::unsupported("ls-remote sort key"));
         }
-        let arg = if matches!(kind, Field::Size | Field::Disk | Field::Identity(_)) { &[][..] } else { arg };
+        let arg =
+            if kind.tag_link() || matches!(kind, Field::ParentCount | Field::Size | Field::Disk | Field::Identity(_)) {
+                &[][..]
+            } else {
+                arg
+            };
         let short = if matches!(kind, Field::Empty) {
             None
         } else if arg == b"short" {
@@ -134,7 +165,7 @@ impl Key {
                 return Err(Error::unsupported("ls-remote sort key"));
             }
             Some(0)
-        } else if matches!(kind, Field::Object)
+        } else if kind.oid()
             && let Some(n) = arg.strip_prefix(b"short=")
         {
             let length = std::str::from_utf8(n.trim_ascii_start())
@@ -156,7 +187,7 @@ impl Key {
         let right = arg.starts_with(b"rstrip=");
         let strip = if arg.is_empty() || short.is_some() || matches!(kind, Field::Empty) {
             0
-        } else if !matches!(kind, Field::Object)
+        } else if !kind.oid()
             && let Some(value) = arg
                 .strip_prefix(b"strip=")
                 .or_else(|| arg.strip_prefix(b"lstrip="))
@@ -278,14 +309,14 @@ fn abbreviate<H: HashKind>(layout: &Layout, keys: &mut [Key], rows: &mut [Row<H>
         None
     };
     // builtin/ls-remote.c does not install core.abbrev as DEFAULT_ABBREV.
-    let automatic = if keys.iter().any(|k| k.field == Field::Object && k.short == Some(0)) {
+    let automatic = if keys.iter().any(|k| k.field.oid() && k.short == Some(0)) {
         store.as_ref().map_or(Ok(7), revision::auto_minimum)?
     } else {
         0
     };
     let mut minimum = H::LEN * 2;
     for key in keys.iter_mut() {
-        if matches!(key.field, Field::Object)
+        if key.field.oid()
             && let Some(width) = &mut key.short
         {
             if *width == 0 {
@@ -308,6 +339,40 @@ fn abbreviate<H: HashKind>(layout: &Layout, keys: &mut [Key], rows: &mut [Row<H>
     Ok(())
 }
 
+struct LinkedId<H: HashKind> {
+    id: Id<H>,
+    width: usize,
+}
+
+enum Links<H: HashKind> {
+    Commit { tree: LinkedId<H>, parents: Vec<LinkedId<H>> },
+    Tag { name: Vec<u8>, target: Id<H>, kind: ObjectKind },
+}
+
+impl<H: HashKind> Links<H> {
+    fn render(&self, key: &Key, out: &mut Vec<u8>) {
+        let append = |out: &mut Vec<u8>, link: &LinkedId<H>| {
+            let width = key.short.unwrap_or(H::LEN * 2).max(link.width);
+            out.extend_from_slice(&link.id.hex().as_bytes()[..width]);
+        };
+        match (self, &key.field) {
+            (Self::Commit { tree, .. }, Field::Tree) => append(out, tree),
+            (Self::Commit { parents, .. }, Field::Parent) => {
+                for parent in parents {
+                    if !out.is_empty() {
+                        out.push(b' ');
+                    }
+                    append(out, parent);
+                }
+            }
+            (Self::Tag { name, .. }, Field::Tag) => out.extend_from_slice(name),
+            (Self::Tag { target, .. }, Field::Target) => out.extend_from_slice(target.hex().as_bytes()),
+            (Self::Tag { kind, .. }, Field::TargetKind) => out.extend_from_slice(kind.name().as_bytes()),
+            _ => (),
+        }
+    }
+}
+
 struct Metadata<H: HashKind> {
     kind: Option<ObjectKind>,
     size: u64,
@@ -316,6 +381,20 @@ struct Metadata<H: HashKind> {
     peeled: Option<Id<H>>,
     width: usize,
     people: [Box<[identity::Value]>; 2],
+    links: Option<Box<Links<H>>>,
+}
+
+#[derive(Default)]
+struct Body<'a> {
+    people: Vec<&'a Identity>,
+    commit: bool,
+    tag: bool,
+}
+
+impl Body<'_> {
+    fn needed(&self) -> bool {
+        self.commit || self.tag || !self.people.is_empty()
+    }
 }
 
 struct Objects<H: HashKind> {
@@ -326,6 +405,7 @@ struct Objects<H: HashKind> {
     deref: bool,
     scratch: Vec<u8>,
     loaded: Option<Id<H>>,
+    ancestry: bool,
     mailmap: Option<crate::pretty::mailmap::Map>,
     cache: HashMap<Id<H>, Metadata<H>>,
 }
@@ -367,21 +447,29 @@ impl<H: HashKind> Objects<H> {
             None
         };
         let (disk, base) = if self.storage { self.store.storage(&physical)? } else { (0, Id::null()) };
-        self.cache.insert(id, Metadata { kind, size, disk, base, peeled, width: 0, people: Default::default() });
+        self.cache
+            .insert(id, Metadata { kind, size, disk, base, peeled, width: 0, people: Default::default(), links: None });
         Ok(())
     }
 
-    fn identities(&mut self, ctx: &crate::Context<'_>, id: Id<H>, fields: &[Vec<&Identity>; 2]) -> Result<()> {
+    fn bodies(&mut self, ctx: &crate::Context<'_>, id: Id<H>, fields: &[Body<'_>; 2]) -> Result<()> {
         // Direct and peeled views may request different fields of the same object.
         for (view, target) in [Some(id), self.cache[&id].peeled].into_iter().enumerate() {
             let Some(target) = target else { continue };
             let fields = &fields[view];
-            if fields.is_empty() {
+            if !fields.needed() {
                 continue;
             }
             let info = self.cache.get_mut(&target).ok_or_else(|| Error::invalid("missing sort target"))?;
             let Some(kind @ (ObjectKind::Commit | ObjectKind::Tag)) = info.kind else { continue };
-            if !info.people[view].is_empty() {
+            // ref-filter parses the commit even for an inapplicable tag atom.
+            if kind == ObjectKind::Commit && !self.ancestry {
+                crate::ranges::read_ancestry(ctx, &mut self.replacements)?;
+                self.ancestry = true;
+            }
+            let links = info.links.is_none() && if kind == ObjectKind::Commit { fields.commit } else { fields.tag };
+            let people = !fields.people.is_empty() && info.people[view].is_empty();
+            if !links && !people {
                 continue;
             }
             let physical = self.replacements.resolve(target)?;
@@ -391,7 +479,26 @@ impl<H: HashKind> Objects<H> {
                 }
                 self.loaded = Some(physical);
             }
+            if links {
+                info.links = Some(Box::new(if kind == ObjectKind::Commit {
+                    let commit = fori_history::Commit::<H>::parse(&self.scratch)?;
+                    let link = |id| LinkedId { id, width: 0 };
+                    let parents = match self.replacements.parents(target) {
+                        Some(ids) => ids.iter().copied().map(link).collect(),
+                        None => commit.parents().map(link).collect(),
+                    };
+                    Links::Commit { tree: link(commit.tree), parents }
+                } else {
+                    // %(object) is the immediate declared target, not the peeled object.
+                    let tag = fori_history::Tag::<H>::parse(&self.scratch)?;
+                    Links::Tag { name: tag.name.to_vec(), target: tag.target, kind: tag.kind }
+                }));
+            }
+            if !people {
+                continue;
+            }
             info.people[view] = fields
+                .people
                 .iter()
                 .map(|field| field.render(kind, &self.scratch, ctx, &mut self.mailmap))
                 .collect::<Result<_>>()?;
@@ -437,42 +544,72 @@ fn sort_objects<H: HashKind>(
     if ctx.repo.layout.format != H::FORMAT {
         return visit_pairs(rows, &mut |row| Err(missing(row)));
     }
-    let mut fields = [Vec::new(), Vec::new()];
+    let mut fields = [Body::default(), Body::default()];
     for key in keys {
+        let view = &mut fields[usize::from(key.deref)];
+        view.commit |= key.field.commit_link();
+        view.tag |= key.field.tag_link();
         if let Field::Identity(person) = &key.field {
-            fields[usize::from(key.deref)].push(person);
+            view.people.push(person);
         }
     }
-    let people = fields.iter().any(|v| !v.is_empty());
+    let bodies = fields.iter().any(Body::needed);
     let mut objects = Objects {
         store: ctx.objects::<H>()?,
         replacements: crate::ranges::display_overrides(ctx)?,
-        header: people || deref || keys.iter().any(|k| matches!(k.field, Field::Kind | Field::Size)),
+        header: bodies || deref || keys.iter().any(|k| matches!(k.field, Field::Kind | Field::Size)),
         storage: keys.iter().any(|k| matches!(k.field, Field::Disk | Field::Base)),
         deref,
         scratch: Vec::new(),
         loaded: None,
+        ancestry: false,
         mailmap: None,
         cache: HashMap::new(),
     };
     let read = |objects: &mut Objects<H>, row: &Row<H>| -> Result<()> {
         objects
             .load(row.id, 0)
-            .and_then(|()| if people { objects.identities(ctx, row.id, &fields) } else { Ok(()) })
+            .and_then(|()| if bodies { objects.bodies(ctx, row.id, &fields) } else { Ok(()) })
             .map_err(|e| match e.reason() {
                 Reason::Missing(_) => missing(row),
                 _ => e,
             })
     };
-    if let Some(min) = keys.iter().filter(|k| k.deref && k.field == Field::Object).filter_map(|k| k.short).min() {
+    let short =
+        |field| keys.iter().any(|k| k.field == field && k.short.is_some() && (k.deref || field != Field::Object));
+    let (peeled, trees, parents) = (short(Field::Object), short(Field::Tree), short(Field::Parent));
+    if peeled || trees || parents {
         visit_pairs(rows, &mut |row| read(&mut objects, row))?;
-        let ids: Vec<_> = objects.cache.values().filter_map(|v| v.peeled).collect();
+        let min = keys.iter().filter(|k| k.field.oid()).filter_map(|k| k.short).min().unwrap_or(4);
+        let targets: HashSet<_> = objects.cache.values().filter_map(|m| m.peeled).collect();
+        // Keep lookup order independent of the cache's hash seed and batch
+        // each commit once even when many advertised names point at it.
+        let mut entries: Vec<_> = objects.cache.iter_mut().collect();
+        entries.sort_unstable_by_key(|(id, _)| **id);
+        let mut ids = Vec::new();
+        let mut slots = Vec::new();
+        for (&id, info) in entries {
+            if peeled && targets.contains(&id) {
+                ids.push(id);
+                slots.push(&mut info.width);
+            }
+            if let Some(Links::Commit { tree, parents: list }) = info.links.as_deref_mut() {
+                if trees {
+                    ids.push(tree.id);
+                    slots.push(&mut tree.width);
+                }
+                if parents {
+                    for link in list {
+                        ids.push(link.id);
+                        slots.push(&mut link.width);
+                    }
+                }
+            }
+        }
         let mut widths = vec![0; ids.len()];
         objects.store.abbreviations(&ids, min, &mut widths)?;
-        for (id, width) in ids.into_iter().zip(widths) {
-            if let Some(target) = objects.cache.get_mut(&id) {
-                target.width = width;
-            }
+        for (slot, width) in slots.into_iter().zip(widths) {
+            *slot = width;
         }
     }
     merge(rows, &mut Vec::with_capacity(rows.len() / 2), &mut |a, b| {
@@ -515,7 +652,7 @@ pub(super) fn apply<H: HashKind>(
                 Format::Sha256 => local.resolve::<Sha256>(layout, config, head)?,
             }
         }
-        if short(Field::Object) {
+        if short(Field::Object) || short(Field::Tree) || short(Field::Parent) {
             abbreviate(layout, keys, rows)?;
         }
     }
@@ -530,7 +667,7 @@ pub(super) fn apply<H: HashKind>(
     let empty_person = identity::Value::default();
     let mut date_initialized = false;
     let mut suffixes = None;
-    let mut suffixed = (Vec::new(), Vec::new());
+    let mut rendered = (Vec::new(), Vec::new());
     let mut compare = |a: &Row<H>, b: &Row<H>, cache: &HashMap<Id<H>, Metadata<H>>| {
         // ref-filter.c: the last key is primary. Reverse only that key, not ties.
         for (priority, key) in keys.iter().rev().enumerate() {
@@ -566,8 +703,27 @@ pub(super) fn apply<H: HashKind>(
                     let kind = |row| metadata(row).and_then(|m| m.kind).map_or(&[][..], |k| k.name().as_bytes());
                     bytes(kind(a), kind(b))
                 }
-                Field::Size | Field::Disk => {
-                    let size = |row| metadata(row).map(|m| if key.field == Field::Disk { m.disk } else { m.size });
+                Field::Tree | Field::Parent | Field::Tag | Field::Target | Field::TargetKind => {
+                    for (buf, row) in [(&mut rendered.0, a), (&mut rendered.1, b)] {
+                        buf.clear();
+                        if let Some(links) = metadata(row).and_then(|m| m.links.as_deref()) {
+                            links.render(key, buf);
+                        }
+                    }
+                    bytes(&rendered.0, &rendered.1)
+                }
+                Field::Size | Field::Disk | Field::ParentCount => {
+                    let size = |row| {
+                        let m = metadata(row)?;
+                        match key.field {
+                            Field::Disk => Some(m.disk),
+                            Field::ParentCount => match m.links.as_deref()? {
+                                Links::Commit { parents, .. } => Some(parents.len() as u64),
+                                _ => None,
+                            },
+                            _ => Some(m.size),
+                        }
+                    };
                     let (x, y) = (size(a), size(b));
                     // Missing numeric atoms compare as zero, but render as empty strings.
                     if key.version {
@@ -595,12 +751,12 @@ pub(super) fn apply<H: HashKind>(
                     }
                 }
                 Field::Name | Field::Symref if key.deref => {
-                    for (buf, row) in [(&mut suffixed.0, a), (&mut suffixed.1, b)] {
+                    for (buf, row) in [(&mut rendered.0, a), (&mut rendered.1, b)] {
                         buf.clear();
                         buf.extend_from_slice(key.name(row, arena, &local));
                         buf.extend_from_slice(b"^{}");
                     }
-                    bytes(&suffixed.0, &suffixed.1)
+                    bytes(&rendered.0, &rendered.1)
                 }
                 _ => bytes(key.name(a, arena, &local), key.name(b, arena, &local)),
             };
@@ -612,7 +768,10 @@ pub(super) fn apply<H: HashKind>(
     };
     if let Some(ctx) = ctx
         && keys.iter().any(|k| {
-            k.deref || matches!(k.field, Field::Kind | Field::Size | Field::Disk | Field::Base | Field::Identity(_))
+            k.deref
+                || k.field.commit_link()
+                || k.field.tag_link()
+                || matches!(k.field, Field::Kind | Field::Size | Field::Disk | Field::Base | Field::Identity(_))
         })
     {
         return sort_objects(ctx, keys, rows, arena, compare);
