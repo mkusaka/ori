@@ -287,6 +287,44 @@ fn compressed_restart_strips_the_full_previous_name_even_for_equal_paths() -> Re
 }
 
 #[test]
+fn plain_name_padding_is_relative_to_each_entry_not_the_output_buffer() -> Result<()> {
+    fn check<H: HashKind>() -> Result<()> {
+        for extended in [false, true] {
+            let header = 40 + H::LEN + if extended { 4 } else { 2 };
+            let mut bytes = b"prefix!DIRC".to_vec();
+            bytes.extend_from_slice(&(if extended { 3u32 } else { 2 }).to_be_bytes());
+            bytes.extend_from_slice(&8u32.to_be_bytes());
+            let names = [b'a'; 8];
+            for len in 1..=8 {
+                let start = bytes.len();
+                let entry = Entry::<H> {
+                    path: &names[..len],
+                    stage: 0,
+                    mode: 0o100644,
+                    id: Id::null(),
+                    flags: Flags { skip_worktree: extended, ..Default::default() },
+                    stat: StatData::default(),
+                };
+                encode::entry(&mut bytes, entry, false, b"")?;
+                let size = (header + len + 1).next_multiple_of(8);
+                assert_eq!(bytes.len(), start + size);
+                assert_eq!(&bytes[start + header..start + header + len], entry.path);
+                assert!(bytes[start + header + len..].iter().all(|&byte| byte == 0));
+            }
+            encode::finish::<H>(&mut bytes, 7, false)?;
+            let index = Index::<H>::parse(bytes.split_off(7))?;
+            assert_eq!(bytes, b"prefix!");
+            for i in 0..8 {
+                assert_eq!(index.row(i)?.path, &names[..=i]);
+            }
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<fori_core::Sha256>()
+}
+
+#[test]
 fn long_names_keep_stage_and_persistent_flags_but_not_monitor_state() -> Result<()> {
     use fori_core::Reason;
 

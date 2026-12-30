@@ -36,9 +36,7 @@ pub(super) fn entry_at<H: HashKind>(
     if compressed {
         super::compress::write(out, previous, e.path, restart).ok_or_else(bad)?;
     } else {
-        out.extend_from_slice(e.path);
-        let pad = 8 - ((out.len() - start) % 8);
-        out.extend(std::iter::repeat_n(0, pad));
+        super::plain::write(out, start, e.path);
     }
     Ok(())
 }
