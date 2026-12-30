@@ -6,6 +6,7 @@
 --no-hardlinks --hardlinks|control local hardlink use
 -s --shared --no-shared|borrow objects from the source
 --reference <repo> --reference-if-able <repo>|borrow objects from another repository
+--no-reference --no-reference-if-able|clear required or optional references independently
 --dissociate --no-dissociate|copy borrowed objects after cloning
 --single-branch --no-single-branch|limit history to one branch
 --no-tags --tags|control automatic tag following

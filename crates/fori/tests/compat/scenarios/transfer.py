@@ -2606,6 +2606,63 @@ def clone_depth_replace(r):
     r.setup('-C', '../short', 'fsck', '--strict')
 
 
+def clone_references(r, flags, expected):
+    clone_source(r)
+    for name in ['one', 'two', 'three']:
+        r.setup('init', '-q', '--bare', '../' + name)
+    yield step('clone', '-q', *flags, str(r.root), '../copy')
+    path = r.base/'copy/.git/objects/info/alternates'
+    if expected:
+        assert path.read_text().splitlines() == [str((r.base/name/'objects').resolve()) for name in expected]
+    else:
+        assert not path.exists()
+    assert r.setup('-C', '../copy', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+    r.setup('-C', '../copy', 'fsck', '--strict')
+
+
+def clone_unusable_reference(r, kind):
+    clone_source(r)
+    if kind == 'linked':
+        r.setup('worktree', 'add', '-q', '--detach', '../reference')
+    elif kind == 'shallow':
+        r.setup('clone', '-q', '--depth=1', r.root.as_uri(), '../reference')
+    elif kind == 'grafted':
+        r.setup('init', '-q', '../reference')
+        r.write('../reference/.git/info/grafts', b'')
+    name = '../missing/path' if kind == 'missing' else '../reference'
+    yield step('clone', '-q', '--reference', name, '.', '../required')
+    assert not (r.base/'required').exists()
+    yield step('clone', '-q', '--reference-if-able', name, '.', '../optional')
+    assert not (r.base/'optional/.git/objects/info/alternates').exists()
+    assert r.setup('-C', '../optional', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+    r.setup('-C', '../optional', 'fsck', '--strict')
+
+
+def clone_skipped_reference(r, local):
+    clone_source(r)
+    oid = r.setup('hash-object', '-w', '--stdin', data=b'unreachable').strip().decode()
+    flags = ['--dissociate', '.'] if local else ['--depth=1', r.root.as_uri()]
+    yield step('clone', '-q', '--reference-if-able=../absent', *flags, '../copy')
+    git = r.base/'copy/.git'
+    assert not (git/'objects/info/alternates').exists()
+    assert (git/'objects'/oid[:2]/oid[2:]).exists() == local
+    assert (git/'shallow').exists() != local
+    r.setup('-C', '../copy', 'fsck', '--strict')
+
+
+def clone_reference_contact(r, mixed):
+    clone_source(r)
+    ssh_script(r)
+    marker = r.base/'contact'
+    r.env['REQUEST_LOG'] = str(marker)
+    flags = ['--recursive', '--reference=.', '--reference-if-able=.'] if mixed else ['--reference=../absent']
+    yield step('clone', '-q', *flags, 'fixture:'+str(r.root), '../copy')
+    assert not marker.exists() and not (r.base/'copy').exists()
+    yield step('clone', '-q', '--reference=../absent', '--no-reference', 'fixture:'+str(r.root), '../retry')
+    assert marker.read_text() == 'request\n'
+    assert r.setup('-C', '../retry', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+
+
 def clone_dissociate(r):
     seed(r)
     r.setup('clone', '-q', '--shared', '.', '../borrowed')
@@ -5392,6 +5449,25 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.rewrites': push_rewrites, 'push.rewrites-ssh': lambda r: push_rewrites(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
          'clone.alternates': clone_alternates,
+         'clone.reference-order': lambda r: clone_references(r, [
+             '--reference-if-able=../one', '--reference=../two', '--reference-if-able=../three',
+             '--reference=.', '--reference-if-able=../two'], ['two', 'repo/.git', 'one', 'three']),
+         'clone.reference-reset': lambda r: clone_references(r, [
+             '--reference=../missing', '--reference-if-able=../one', '--no-reference', '--reference=../two'], ['two', 'one']),
+         'clone.reference-reset-optional': lambda r: clone_references(r, [
+             '--reference=../one', '--reference-if-able=../two', '--no-reference-if-able'], ['one']),
+         'clone.reference-clear': lambda r: clone_references(r, [
+             '--reference=../one', '--reference-if-able=../two', '--no-reference', '--no-reference-if-able'], []),
+         'clone.reference-shared': lambda r: clone_references(r, [
+             '--shared', '--reference-if-able=../one', '--reference=../two'], ['two', 'one', 'repo/.git']),
+         'clone.reference-linked': lambda r: clone_unusable_reference(r, 'linked'),
+         'clone.reference-shallow': lambda r: clone_unusable_reference(r, 'shallow'),
+         'clone.reference-grafted': lambda r: clone_unusable_reference(r, 'grafted'),
+         'clone.reference-missing': lambda r: clone_unusable_reference(r, 'missing'),
+         'clone.reference-local-skip': lambda r: clone_skipped_reference(r, True),
+         'clone.reference-depth-skip': lambda r: clone_skipped_reference(r, False),
+         'clone.reference-contact': lambda r: clone_reference_contact(r, False),
+         'clone.reference-mixed': lambda r: clone_reference_contact(r, True),
          'clone.settings': clone_settings,
          'clone.dissociate': clone_dissociate,
          'clone.corrupt-ref': clone_corrupt_ref, 'clone.implicit-suffix': clone_implicit_suffix,
