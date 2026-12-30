@@ -119,6 +119,63 @@ def promisor_preflight(git, fori, kind):
         print(kind, 'incompatible promisor modes refused before stdin; repository unchanged')
 
 
+def filter_peers(git, fori, kind):
+    from run import Repo
+    from scenarios import seed
+
+    with tempfile.TemporaryDirectory() as directory:
+        r = Repo(Path(directory), git, kind)
+        seed(r)
+        r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+        r.env['CLIENT'] = str(fori)
+        old = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'empty').strip()
+        r.setup('branch', 'peer', old.decode())
+        r.setup('branch', 'topic', old.decode())
+        backup = 'refs/original/refs/heads/topic'
+        # The resolved ID stays the same, but the peer owns a different slot.
+        for name in ('refs/heads/topic', backup):
+            if name == backup:
+                r.setup('update-ref', backup, old.decode())
+            script = f'"$FORI" symbolic-ref {name} refs/heads/peer && cat'
+            code, _, err = r.call(fori, ['filter-branch', '-f', '--msg-filter', script,
+                                         '--prune-empty', '--', 'topic'])
+            assert code != 0, (name, err)
+            assert r.setup('symbolic-ref', name).strip() == b'refs/heads/peer', err
+            assert r.setup('rev-parse', 'topic').strip() == old, err
+            assert r.setup('rev-parse', 'peer').strip() == old, err
+            if name == backup:
+                # A pre-existing alias must be refused before starting a filter.
+                code, _, err = r.call(fori, ['filter-branch', '-f', '--msg-filter',
+                                             'echo ran >"$HOME/ran"; cat', 'topic'])
+                assert code != 0 and not (r.base / 'ran').exists(), err
+                assert r.setup('symbolic-ref', backup).strip() == b'refs/heads/peer'
+            r.setup('update-ref', '--no-deref', name, old.decode())
+        r.setup('update-ref', '-d', backup)
+
+        # A filter may claim an initially absent rename destination or move an
+        # existing tag before the final edit. Neither value is ours to replace.
+        r.setup('tag', 'source')
+        for dest in ('new', 'source'):
+            script = f'"$CLIENT" update-ref refs/tags/{dest} peer && echo {dest}'
+            code, _, err = r.call(fori, ['filter-branch', '--tag-name-filter', script, 'HEAD'])
+            assert code != 0, (dest, err)
+            assert r.setup('rev-parse', 'refs/tags/' + dest).strip() == old, err
+            r.setup('update-ref', '-d', 'refs/tags/' + dest)
+        blob = r.setup('hash-object', '-w', '--stdin', data=b'').strip()
+        tree = r.setup('mktree', data=b'100644 blob ' + blob + b'\tfilter.map\n').strip()
+        state = r.setup('commit-tree', tree.decode(), '-m', 'state').strip()
+        r.setup('update-ref', 'refs/state', state.decode())
+        r.setup('update-ref', 'refs/peer-state', state.decode())
+        script = '"$FORI" symbolic-ref refs/state refs/peer-state && cat'
+        code, _, err = r.call(fori, ['filter-branch', '--state-branch', 'refs/state',
+                                     '--msg-filter', script, 'HEAD'])
+        assert code != 0, err
+        assert r.setup('symbolic-ref', 'refs/state').strip() == b'refs/peer-state', err
+        assert r.setup('rev-parse', 'refs/state').strip() == state, err
+        r.setup('fsck', '--strict')
+        print(kind, 'filter preserved peer branch, backup, state and both tag destinations')
+
+
 def backup_race(git, fori, kind):
     from run import Repo
     from scenarios import seed
@@ -177,6 +234,7 @@ if __name__ == '__main__':
     selected = [args.kind] if args.kind else kinds
     for kind in selected:
         promisor_preflight(args.upstream.resolve(), args.fori.resolve(), kind)
+        filter_peers(args.upstream.resolve(), args.fori.resolve(), kind)
         backup_race(args.upstream.resolve(), args.fori.resolve(), kind)
     results = [check(args.upstream.resolve(), args.fori.resolve(), *kind.split('-'), bare)
                for kind in selected for bare in (False, True)]

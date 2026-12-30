@@ -422,6 +422,9 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
                     "Cannot create a new backup.\nA previous backup already exists in refs/original/\nForce overwriting the backup with -f",
                 ));
             }
+            if row.symbolic.is_some() {
+                return Err(Error::refused("filter-branch: symbolic backup"));
+            }
             obsolete.push((row.name.to_vec(), row.id));
         }
         Ok(())
@@ -472,6 +475,7 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
             mapped = state::load(&objects, id)?;
         }
     }
+    let original_tags = filter.tags.map(|_| tags::snapshot(&*refs)).transpose()?.unwrap_or_default();
     let mut pending = Vec::new();
     let mut raw = Vec::new();
     let mut progress = Vec::new();
@@ -644,7 +648,7 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         edits.push(Edit {
             name: RefName::qualified(key)?,
             change: Change::Delete,
-            expected: Expected::Id(*id),
+            expected: Expected::Direct(*id),
             follow: Follow::NoDeref,
             message: b"",
         });
@@ -666,7 +670,7 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         let branch = Edit {
             name: RefName::qualified(name)?,
             change: new.map_or(Change::Delete, Change::Set),
-            expected: Expected::Id(*old),
+            expected: Expected::Direct(*old),
             follow: Follow::NoDeref,
             message: if new.is_some() { b"filter-branch: rewrite" } else { b"filter-branch: delete" },
         };
@@ -680,13 +684,13 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         rewrites.push((branch, backup, *old));
     }
     let tags = if let Some(script) = filter.tags {
-        tags::rewrite(ctx, &*refs, &objects, script, &mapped, &mut progress)?
+        tags::rewrite(ctx, &original_tags, &objects, script, &mapped, &mut progress)?
     } else {
         Default::default()
     };
     for (key, id) in &tags {
         let name = RefName::qualified(key)?;
-        let expected = refs.resolve(name)?.id.map_or(Expected::Missing, Expected::Id);
+        let expected = original_tags.get(key).copied().map_or(Expected::Missing, Expected::Direct);
         edits.push(Edit { name, change: Change::Set(*id), expected, follow: Follow::NoDeref, message: b"" });
     }
     if let Some(name) = filter.state {
@@ -694,7 +698,7 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         edits.push(Edit {
             name,
             change: Change::Set(id),
-            expected: previous.map_or(Expected::Missing, Expected::Id),
+            expected: previous.map_or(Expected::Missing, Expected::Direct),
             follow: Follow::NoDeref,
             message: b"",
         });
