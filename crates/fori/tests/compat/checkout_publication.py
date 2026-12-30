@@ -81,17 +81,24 @@ def path_inputs(base, trace, kind):
     if kind == 'hard':
         closes = [s for s in sites if s[0] == 'close' and s[2] == '.git/AUTO_MERGE.lock']
         check(len(closes) >= 2, sites)
+        # These closes follow HEAD publication. Compare the installed state, never replay.
         for site in closes:
-            r, paths = prepare(f'published-{site[1]}')
-            head = r.oid()
-            p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, errno.EIO), writer)
-            warning = f'warning: HEAD was updated to {head} (previously {head}); do not retry'.encode()
-            check(p.returncode == 128 and warning in p.stderr and b'cannot close' in p.stderr, (site, p.stderr))
-            check(r.oid() == r.oid('ORIG_HEAD') == head and not list(r.dot.glob('.fori-stage-*')), site)
-            check(r.git('reflog --format=%gs HEAD') == control.git('reflog --format=%gs HEAD'), site)
-            check([f.read_bytes() for f in paths] == [b'one\r\n', b'two\r\n'], site)
-            writers.check_locks(r)
-            r.git('fsck --strict')
+            for error in (errno.ENOSPC, errno.EIO):
+                r, paths = prepare(f'published-{site[1]}-{error}')
+                head = r.oid()
+                p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), writer)
+                warning = f'warning: HEAD was updated to {head} (previously {head}); do not retry'.encode()
+                check(p.returncode == 128 and warning in p.stderr and b'cannot close' in p.stderr, (site, p.stderr))
+                check(r.oid() == r.oid('ORIG_HEAD') == head and not list(r.dot.glob('.fori-stage-*')), site)
+                for name in ('HEAD', 'ORIG_HEAD', 'refs/heads/main', 'logs/HEAD', 'logs/refs/heads/main'):
+                    check((r.dot/name).read_bytes() == (control.dot/name).read_bytes(), (site, name))
+                check(r.git('for-each-ref') == control.git('for-each-ref'), site)
+                check(r.git('ls-files -st') == control.git('ls-files -st'), site)
+                check(r.git('reflog --format=%gs HEAD') == control.git('reflog --format=%gs HEAD'), site)
+                check([f.read_bytes() for f in paths] == [b'one\r\n', b'two\r\n'], site)
+                check(not (r.dot/'AUTO_MERGE').exists() and not r.git('--no-optional-locks status --porcelain'), site)
+                writers.check_locks(r)
+                r.git('fsck --strict')
     if kind not in ('index', 'hard'):
         return
     r, outputs = prepare('installed')
@@ -1496,7 +1503,6 @@ def reset_inputs(base, trace, kind):
     table = kind in ('delete', 'links', 'sparse')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     cmd = 'reset --hard HEAD^' if kind == 'delete' else 'reset --hard HEAD'
-    args = argv(FORI, cmd)
     if kind in ('blocker', 'sparse'):
         for name in ('nested/deep', 'outside'):
             d = seed.root/name
@@ -1546,11 +1552,6 @@ def reset_inputs(base, trace, kind):
             paths.append(one)
         return r, paths
 
-    def contents(path):
-        if stat.S_ISFIFO(path.lstat().st_mode):
-            return None
-        return os.readlink(path) if path.is_symlink() else path.read_bytes()
-
     def verify(r):
         check((r.root/'one').read_bytes() == b'one\n', kind)
         two = r.root/'two'
@@ -1564,29 +1565,47 @@ def reset_inputs(base, trace, kind):
         writers.check_locks(r)
         r.git('fsck --strict')
 
+    transition_faults(trace, cmd, kind, prepare, verify)
+
+
+def transition_faults(trace, cmd, kind, prepare, verify):
+    def contents(path):
+        if stat.S_ISFIFO(path.lstat().st_mode):
+            return None
+        return os.readlink(path) if path.is_symlink() else path.read_bytes()
+
+    reset = cmd.startswith('reset ')
+    writer = 'reset-hard' if reset else 'switch'
+    args = argv(FORI, cmd)
     control, inputs = prepare('control')
-    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'reset-hard')
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, writer)
     check(p.returncode == 0, (kind, p.stderr))
     verify(control)
     moves = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
     check(len(moves) == len(inputs), (kind, sites))
     targets = [moves[-1], next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index')]
-    if kind != 'delete':
-        targets.append(next(s for s in sites if s[0] == 'write' and s[2] == 'two'))
+    if not reset:
+        targets.append(next(s for s in sites if s[0] == 'close' and s[2] == '.git/index.lock'))
+    if not reset or kind != 'delete':
+        first = 'two' if reset else 'one'
+        targets.append(next(s for s in sites if s[0] == 'write' and s[2] == first))
     for i, site in enumerate(targets):
         r, paths = prepare(str(i))
         before = (r.dot/'index').read_bytes()
         head = r.oid()
+        logs = r.git('reflog --format=%H:%gs HEAD')
         original = [(f.lstat(), contents(f)) for f in paths]
         full = site[0] == 'write'
         p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'',
-                             (*site, errno.ENOSPC if full else errno.EIO), 'reset-hard', full=full)
+                             (*site, errno.ENOSPC if full else errno.EIO), writer, full=full)
         check(p.returncode == 128 and r.oid() == head and (r.dot/'index').read_bytes() == before, (kind, site, p.stderr))
+        check(r.git('symbolic-ref --short HEAD') == b'main' and r.git('reflog --format=%H:%gs HEAD') == logs, site)
         for path, (st, data) in zip(paths, original):
             check(os.path.samestat(st, path.lstat()) and st.st_nlink == path.lstat().st_nlink, (kind, site))
             check(contents(path) == data, (kind, site))
-        if kind == 'sparse':
-            check((r.root/'one/empty').is_dir(), site)
+        if kind in ('tree', 'ignored') or (kind == 'sparse' and reset):
+            root = r.root/('incoming' if kind == 'ignored' else 'one')
+            check((root/'empty').is_dir(), site)
         if kind == 'missing' and site[2] == '.git/index':
             # Keep a completed restore if no original input existed to put back.
             check((r.root/'one').read_bytes() == b'one\n', site)
@@ -1596,6 +1615,82 @@ def reset_inputs(base, trace, kind):
         r.run(cmd, exe=FORI).check_returncode()
         check(r.oid() == control.oid() and r.git('ls-files -st') == control.git('ls-files -st'), (kind, site))
         verify(r)
+
+
+def forced_transition(base, trace, cmd, kind):
+    table = kind in ('tree', 'ignored', 'delete')
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    seed.git('switch -qc target')
+    (seed.root/'one').write_bytes(b'new one\n')
+    if kind == 'delete':
+        seed.git('rm two')
+    else:
+        (seed.root/'two').write_bytes(b'new two\n')
+    if kind in ('parent', 'sparse'):
+        for name in ('sub/deep', 'excluded'):
+            directory = seed.root/name
+            directory.mkdir(parents=True)
+            (directory/'file').write_bytes(b'target\n')
+    if kind in ('ignored', 'plain'):
+        (seed.root/'incoming').write_bytes(b'target\n')
+    seed.git('add .')
+    seed.git('commit -qm target')
+    seed.git('switch -q main')
+    if kind == 'sparse':
+        seed.git('sparse-checkout set --sparse-index sub')
+    if kind == 'conflict':
+        a, b = seed.oid(':one'), seed.oid(':two')
+        seed.git('update-index --force-remove one')
+        seed.git('update-index --index-info', f'100644 {a} 2\tone\n100644 {b} 3\tone\n'.encode())
+    if kind in ('ignored', 'plain'):
+        (seed.dot/'info/exclude').write_bytes(b'incoming\n')
+
+    def prepare(key):
+        r = Repo(base/key, FORI, trace, table, seed=seed)
+        one, two = r.root/'one', r.root/'two'
+        if kind == 'plain':
+            incoming = r.root/'incoming'
+            incoming.write_bytes(b'unsaved ignored file\n')
+            return r, [incoming, one, two]
+        two.write_bytes(b'not in any blob\n')
+        paths = [two]
+        if kind == 'delete':
+            r.git('add two')
+            two.write_bytes(b'private again\n')
+        if kind == 'parent':
+            (r.root/'sub').symlink_to('elsewhere')
+            paths.append(r.root/'sub')
+        if kind in ('ignored', 'tree'):
+            root = one if kind == 'tree' else r.root/'incoming'
+            if root == one:
+                one.unlink()
+            (root/'empty').mkdir(parents=True)
+            (root/'sub').mkdir()
+            os.link(two, root/'sub/alias')
+            (root/'link').symlink_to('../two')
+            paths.extend((root/'sub/alias', root/'link'))
+        if kind != 'tree':
+            one.write_bytes(b'local resolution\n')
+            paths.append(one)
+        return r, paths
+
+    def verify(r):
+        branch = 'main' if cmd.startswith('read-tree') else 'target'
+        check(r.git('symbolic-ref --short HEAD').decode() == branch and r.oid() == seed.oid(branch), cmd)
+        check((r.root/'one').read_bytes() == b'new one\n', cmd)
+        two = r.root/'two'
+        check(not two.exists() if kind == 'delete' else two.read_bytes() == b'new two\n', cmd)
+        if kind == 'sparse':
+            check(b'excluded/' in r.git('ls-files --sparse').splitlines(), cmd)
+        if kind in ('sparse', 'parent'):
+            check((r.root/'sub/deep/file').read_bytes() == b'target\n', cmd)
+        if kind in ('ignored', 'plain'):
+            check((r.root/'incoming').read_bytes() == b'target\n', cmd)
+        check(not list(r.dot.glob('.fori-stage-*')), cmd)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+    transition_faults(trace, cmd, kind, prepare, verify)
 
 
 def reset_cleanup(base, trace):
@@ -1688,6 +1783,12 @@ if __name__ == '__main__':
         for kind in ('delete', 'missing', 'links', 'blocker', 'sparse', 'conflict', 'fifo'):
             reset_inputs(root/f'hard-{kind}', trace, kind)
         print('Hard reset recovered local inputs before index publication and preserved disputed edits')
+        for cmd, kind in (('switch -f target', 'parent'), ('checkout -f target', 'tree'),
+                          ('switch --discard-changes target', 'ignored'), ('switch -f target', 'sparse'),
+                          ('checkout -f target', 'conflict'), ('read-tree --reset -u target', 'delete'),
+                          ('switch target', 'plain')):
+            forced_transition(root/f'forced-{kind}', trace, cmd, kind)
+        print('Forced branch and read-tree updates restored displaced inputs before index publication')
         for kind in ('aliases', 'plain', 'stage', 'partial', 'restore'):
             index_inputs(root/f'index-{kind}', trace, kind)
         print('Forced checkout-index preserved local files and symlink aliases through write and publication failures')

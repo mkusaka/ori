@@ -5,7 +5,7 @@ use fori_repo::{DiscoverOptions, Ignore, Repository, Scope};
 use fori_work::{FileStat, checkout::Worktree};
 use std::{collections::BTreeMap, io::Write};
 
-pub(super) fn current_repo(ctx: &Context<'_>) -> Result<Repository> {
+pub(crate) fn current_repo(ctx: &Context<'_>) -> Result<Repository> {
     let layout = &ctx.repo.layout;
     let options = DiscoverOptions {
         git_dir: Some(&layout.git_dir),
@@ -17,7 +17,7 @@ pub(super) fn current_repo(ctx: &Context<'_>) -> Result<Repository> {
         || fresh.layout.index_file != layout.index_file
         || fresh.config.boolean("core.ignorecase", false)? != ctx.repo.config.boolean("core.ignorecase", false)?
     {
-        return Err(Error::invalid("repository settings changed during sparse checkout"));
+        return Err(Error::invalid("repository settings changed during checkout"));
     }
     Ok(fresh)
 }

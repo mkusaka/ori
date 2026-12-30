@@ -2057,6 +2057,29 @@ def force_obstructions(r):
     yield step('switch', '-f', 'main')
 
 
+def forced_aliases(r, command):
+    seed(r)
+    r.setup('switch', '-qc', 'target')
+    r.write('new', b'incoming\n')
+    r.write('a', b'target\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'target')
+    r.setup('switch', '-q', 'main')
+    r.write('.git/info/exclude', b'new/\n')
+    local = r.write('new/sub/local', b'not in a blob\n')
+    os.link(local, r.root / 'kept')
+    (r.root / 'new/link').symlink_to('../kept')
+    (r.root / 'new/empty').mkdir()
+    if command != ('switch',):
+        r.write('a', b'local edit\n')
+    yield step(*command, 'target')
+    assert (r.root / 'a').read_bytes() == b'target\n'
+    assert (r.root / 'new').read_bytes() == b'incoming\n'
+    kept = r.root / 'kept'
+    assert kept.read_bytes() == b'not in a blob\n' and kept.stat().st_nlink == 1
+    assert not list((r.root / '.git').glob('.fori-stage-*'))
+
+
 def switch_removed_child(r):
     seed(r)
     oid = r.setup('rev-parse', 'HEAD').strip().decode()
@@ -4892,6 +4915,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.apply': stash_apply, 'stash.drop': stash_drop,
          'stash.push': stash_push, 'stash.create': stash_create, 'stash.autostash': stash_autostash,
          'switch.removed-child': switch_removed_child,
+         'switch.ignored-aliases': lambda r: forced_aliases(r, ('switch',)),
+         'switch.discard-aliases': lambda r: forced_aliases(r, ('switch', '--discard-changes')),
+         'checkout.force-aliases': lambda r: forced_aliases(r, ('checkout', '-f')),
+         'read-tree.reset-aliases': lambda r: forced_aliases(r, ('read-tree', '--reset', '-u')),
          'restore.staged-link': restore_staged_link,
          'switch.delay': delayed, 'switch.delay-alias': delayed_alias, 'switch.gitlinks': gitlinks, 'switch.case': collisions,
          'read-tree.fallback': fallback_rules, 'switch.force': force_obstructions,

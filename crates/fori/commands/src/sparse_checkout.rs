@@ -1,6 +1,7 @@
 mod clean;
 pub(crate) use clean::expansion_advice;
 mod cleanup;
+pub(super) use cleanup::current_repo;
 mod cone;
 mod convert;
 pub(crate) use convert::{SparseTree, expand_snapshot, read_expanded};

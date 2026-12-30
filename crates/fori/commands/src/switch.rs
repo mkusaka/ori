@@ -699,11 +699,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         crate::status::long::tracking(ctx, &objects, name, target.id, true, false, &mut tracking_report)?;
     }
     let operation = if opts.force {
-        Operation::Discard
+        Operation::ForceCheckout
     } else if opts.discard {
-        Operation::DiscardTracked
+        Operation::DiscardChanges
     } else {
-        Operation::Switch
+        Operation::Checkout
     };
     let mut changes = Vec::new();
     let report = !opts.quiet && !opts.discard && !opts.orphan && (opts.create.is_none() || from != Some(to));
@@ -933,6 +933,9 @@ pub(super) enum Operation {
     RestoreSaved,
     Discard,
     HardReset,
+    Checkout,
+    ForceCheckout,
+    DiscardChanges,
     StashReset,
     DiscardTracked,
     Keep,
@@ -1261,14 +1264,21 @@ fn install_checked<H: HashKind>(
     // Applying a clean mail updates only the affected entries. Unlike a
     // fresh merge it keeps undo stages saved by an earlier resolution.
     let preserve_undo = operation == Operation::ApplyPatch;
-    let standalone = operation == Operation::HardReset && recursion.is_none();
+    // Internal stash, replay and nested checkouts have separate recovery receipts.
+    let standalone = recursion.is_none()
+        && matches!(
+            operation,
+            Operation::HardReset | Operation::Checkout | Operation::ForceCheckout | Operation::DiscardChanges
+        );
     let hard_reset = matches!(operation, Operation::HardReset | Operation::StashReset);
     let restore_saved = operation == Operation::RestoreSaved;
     let read_patterns = operation == Operation::Reapply || restore_saved;
     let retain_restored = hard_reset || observed.is_some();
     let operation = match operation {
         Operation::ApplyPatch => Operation::Integrate,
-        Operation::HardReset | Operation::StashReset => Operation::Discard,
+        Operation::HardReset | Operation::StashReset | Operation::ForceCheckout => Operation::Discard,
+        Operation::Checkout => Operation::Switch,
+        Operation::DiscardChanges => Operation::DiscardTracked,
         Operation::Reapply | Operation::RestoreSaved => Operation::Merge,
         other => other,
     };
@@ -1567,6 +1577,18 @@ fn install_checked<H: HashKind>(
         }
     };
     let mut rules = None;
+    let mut exclusions = std::collections::BTreeMap::new();
+    let mut is_ignored = |name: RepoPath<'_>, directory: bool| -> Result<bool> {
+        let global = match &rules {
+            Some(global) => global,
+            None => rules.insert(fori_repo::Ignore::open(&ctx.repo)?),
+        };
+        let ignored = work.ignored(global, name, directory)?;
+        if ignored && standalone {
+            exclusions.insert(name.as_bytes().to_vec(), directory);
+        }
+        Ok(ignored)
+    };
     loop {
         let before = old.get(left)?;
         let after = target.get(right)?;
@@ -1878,14 +1900,9 @@ fn install_checked<H: HashKind>(
                 && next.is_none()
                 && work.blocker(state.path)?.is_none()
                 && work.stat(state.path)?.is_some_and(|file| file.mode & 0o170000 != 0o040000)
+                && (preserve_ignored || !is_ignored(state.path, false)?)
             {
-                let global = match &rules {
-                    Some(global) => global,
-                    None => rules.insert(fori_repo::Ignore::open(&ctx.repo)?),
-                };
-                if preserve_ignored || !work.ignored(global, state.path, false)? {
-                    untracked_removals.push(path);
-                }
+                untracked_removals.push(path);
             }
             // A staged addition survives a two-tree checkout. If an incoming
             // file would replace its parent, the directory cannot be vacated.
@@ -1965,16 +1982,7 @@ fn install_checked<H: HashKind>(
                 Err(error) => {
                     let Some(parent) = work.blocker(state.path)? else { return Err(error) };
                     if next.is_some() {
-                        let ignored = if force || preserve_ignored {
-                            false
-                        } else {
-                            let global = match &rules {
-                                Some(global) => global,
-                                None => rules.insert(fori_repo::Ignore::open(&ctx.repo)?),
-                            };
-                            work.ignored(global, parent, false)?
-                        };
-                        if force || ignored {
+                        if force || !preserve_ignored && is_ignored(parent, false)? {
                             let Some(file) = work.stat(parent)? else { return Err(error) };
                             obstructions.push((parent.as_bytes().to_vec(), file));
                         } else {
@@ -2059,8 +2067,12 @@ fn install_checked<H: HashKind>(
             } else if entry.is_none() && next.is_some() && file.mode & 0o170000 == 0o040000 {
                 let mut cursor = base.index.cursor();
                 let mut ignored = Vec::new();
-                let vacant = work.inspect_removals(state.path, |leaf, dir| {
-                    if dir {
+                let mut child_dirs = Vec::new();
+                let vacant = work.inspect_entries(state.path, |leaf, stat| {
+                    if stat.mode & 0o170000 == 0o040000 {
+                        if standalone {
+                            child_dirs.push((leaf.to_vec(), stat));
+                        }
                         return true;
                     }
                     match cursor.get(leaf, 0) {
@@ -2071,24 +2083,25 @@ fn install_checked<H: HashKind>(
                     if preserve_ignored {
                         return false;
                     }
-                    ignored.push(leaf.to_vec());
+                    ignored.push((leaf.to_vec(), stat));
                     true
                 })?;
                 let mut safe = vacant;
                 if vacant && !ignored.is_empty() {
-                    let global = match &rules {
-                        Some(global) => global,
-                        None => rules.insert(fori_repo::Ignore::open(&ctx.repo)?),
-                    };
-                    for leaf in &ignored {
-                        if !work.ignored(global, RepoPath::checked(leaf, hfs, ntfs)?, false)? {
+                    for (leaf, _) in &ignored {
+                        if !is_ignored(RepoPath::checked(leaf, hfs, ntfs)?, false)? {
                             safe = false;
                             break;
                         }
                     }
                 }
                 if safe {
-                    displaced.extend(ignored);
+                    if standalone {
+                        obstructions.extend(child_dirs);
+                        obstructions.extend(ignored);
+                    } else {
+                        displaced.extend(ignored.into_iter().map(|(path, _)| path));
+                    }
                     Disk::VacatedDirectory
                 } else {
                     directories.insert(path);
@@ -2150,16 +2163,10 @@ fn install_checked<H: HashKind>(
                 }
             } else if force {
                 Disk::Untracked
+            } else if is_ignored(state.path, file.mode & 0o170000 == 0o040000)? {
+                Disk::Ignored
             } else {
-                let global = match &rules {
-                    Some(global) => global,
-                    None => rules.insert(fori_repo::Ignore::open(&ctx.repo)?),
-                };
-                if work.ignored(global, state.path, file.mode & 0o170000 == 0o040000)? {
-                    Disk::Ignored
-                } else {
-                    Disk::Untracked
-                }
+                Disk::Untracked
             };
         }
         // A case-only rename can sort in either direction. Defer the new
@@ -2366,7 +2373,7 @@ fn install_checked<H: HashKind>(
         }
     }
     let mut work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
-    let before_checkout = || -> Result<()> {
+    let before_checkout = |work: &Worktree| -> Result<()> {
         crate::sparse_checkout::verify_patterns(
             ctx,
             patterns.as_deref(),
@@ -2374,6 +2381,16 @@ fn install_checked<H: HashKind>(
         )?;
         if let Some(verify) = verify {
             verify()?;
+        }
+        // A clean filter or peer may have withdrawn permission to overwrite an ignored path.
+        if !exclusions.is_empty() {
+            let fresh = crate::sparse_checkout::current_repo(ctx)?;
+            let global = fori_repo::Ignore::open(&fresh)?;
+            for (name, &directory) in &exclusions {
+                if !work.ignored(&global, RepoPath::new(name)?, directory)? {
+                    return Err(Error::invalid("ignore rules changed during checkout"));
+                }
+            }
         }
         for (paths, reason) in [
             (&dirty_outside, "are not up to date and were left"),
@@ -2402,11 +2419,9 @@ fn install_checked<H: HashKind>(
         checkout_index::preflight_index(ctx, objects, base, &plan)?;
     }
     let preimages = overlay.as_ref().map(|_| checkout_index::merge_preimages(&work, base, &plan)).transpose()?;
-    // Only a standalone hard reset owns these local edits. Stash and replay
-    // transitions have separate recovery receipts.
-    let local = standalone && !plan.removals.is_empty();
+    let local = standalone && !plan.removals.is_empty() && (discard || !exclusions.is_empty());
     let cleanup = prepared.cleanup_paths(base, &plan, retain_restored, preimages.as_deref(), local);
-    let save_reset = |work: &mut Worktree| {
+    let save_inputs = |work: &mut Worktree| {
         crate::restore::save_displaced(
             ctx,
             work,
@@ -2437,7 +2452,7 @@ fn install_checked<H: HashKind>(
         let advise = expanded_on_disk && crate::sparse_checkout::advise_expansion(ctx)?;
         let mut written = Vec::new();
         if local {
-            save_reset(&mut work)?;
+            save_inputs(&mut work)?;
         }
         let result = updates
             .sparse_reset(
@@ -2450,7 +2465,7 @@ fn install_checked<H: HashKind>(
                     !rules.includes(dir) && !keep_expanded.get(pos).is_some_and(|p| p.starts_with(dir))
                 },
                 || {
-                    before_checkout()?;
+                    before_checkout(&work)?;
                     if !retained.removals.is_empty() {
                         work.verify_absent(&absent)?;
                     }
@@ -2474,12 +2489,12 @@ fn install_checked<H: HashKind>(
         (forward.original)()?;
     }
     let lock = LockedIndex::reserve(ctx, base)?;
-    before_checkout()?;
+    before_checkout(&work)?;
     if !plan.removals.is_empty() {
         work.verify_absent(&missing)?;
     }
     if local {
-        save_reset(&mut work)?;
+        save_inputs(&mut work)?;
     } else if let Some(proven) = preimages.filter(|v| v.iter().any(|&b| b)) {
         let dir = crate::effects::claim::Claimed::create(&ctx.repo.layout.git_dir)?;
         let pin = dir.directory_handle()?.try_clone().map_err(|e| Error::io("pin merge inputs", dir.path(), e))?;

@@ -173,6 +173,9 @@ def path_editor(base, trace):
         ('restore -m -- one two', 'conflict'),
         ('reset --hard HEAD', 'create'),
         ('reset --hard HEAD', 'retired'),
+        ('switch -f main', 'retired'),
+        ('checkout -f main', 'retired'),
+        ('read-tree --reset -u HEAD', 'retired'),
         ('restore -- one two', 'retired'),
         ('restore -p -- one two', 'retired'),
         ('checkout -- one two', 'retired'),
@@ -425,6 +428,60 @@ def sparse_patterns(base, trace):
             check(not r.errors, r.errors)
 
 
+def checkout_exclusions(base, trace):
+    for kind in ('file', 'directory', 'parent'):
+        for source in ('info', 'root', 'config', 'peer', 'equivalent'):
+            r = Repo(base/kind/source, FORI, trace, False)
+            r.git('switch -qc target')
+            target = r.root/('incoming/deep/file' if kind == 'parent' else 'incoming')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b'target\n')
+            two = r.root/'two'
+            two.write_bytes(b'target two\n')
+            r.git('add .')
+            r.git('commit -qm target')
+            r.git('switch -q main')
+            path = r.root/('incoming/sub/private' if kind == 'directory' else 'incoming')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'ignored edit\n')
+            if source not in ('root', 'peer'):
+                two.write_bytes(b'local two\n')
+            before = (r.dot/'index').read_bytes(), two.read_bytes(), path.stat()
+            rules = {'root': r.root/'.gitignore', 'config': r.dot/'global'}.get(source, r.dot/'info/exclude')
+            rules.write_bytes(b'incoming\n')
+            if source == 'config':
+                r.git('config core.excludesFile .git/global')
+
+            def peer():
+                check(os.path.samestat(before[2], path.stat()) and path.read_bytes() == b'ignored edit\n', kind)
+                if source == 'config':
+                    r.git('config --unset core.excludesFile')
+                elif source == 'peer':
+                    path.write_bytes(b'peer replacement\n')
+                elif source == 'equivalent':
+                    rules.write_bytes(b'incoming\n# still ignored\n')
+                else:
+                    rules.write_bytes(b'!incoming\n')
+
+            success = source == 'equivalent'
+            cmd = 'switch target' if source in ('root', 'peer') else 'switch --discard-changes target'
+            status = r.overlap(cmd, 'after-create index.lock', 'rev-parse HEAD', pause_candidate=True,
+                               held=['index.lock'], receipt=peer, success=(success, True))
+            check(status == (0 if success else 128, 0) and not r.errors, (kind, source, status, r.errors))
+            if success:
+                check(r.oid() == r.oid('target') and target.read_bytes() == b'target\n', kind)
+            else:
+                check(r.oid() == r.b and (r.dot/'index').read_bytes() == before[0], kind)
+                check(two.read_bytes() == before[1] and os.path.samestat(before[2], path.stat()), kind)
+                check(path.read_bytes() == (b'peer replacement\n' if source == 'peer' else b'ignored edit\n'), kind)
+                if source in ('info', 'root'):
+                    check(rules.read_bytes() == b'!incoming\n', kind)
+                if source == 'config':
+                    check(r.run('config --get core.excludesFile').returncode == 1, kind)
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), kind)
+            r.git('fsck --strict')
+
+
 def directory_editor(base, trace):
     for i, cmd in enumerate(('reset --hard HEAD', 'checkout-index -fu two',
                              'sparse-checkout clean -f', 'sparse-checkout reapply')):
@@ -466,6 +523,8 @@ def main():
         print('Sparse cleanup rechecked ignore sources and preserved concurrent pattern edits')
         sparse_patterns(root/'patterns', trace)
         print('Sparse cleanup kept excluded files when patterns changed before or during removal')
+        checkout_exclusions(root/'checkout-exclusions', trace)
+        print('Checkout preserved ignored inputs when peers withdrew exclusion rules or edited files')
         directory_editor(root/'directories', trace)
         print('Forced replacements and sparse cleanup kept late directory edits')
         patch_filters(root/'patch-filters', trace)
