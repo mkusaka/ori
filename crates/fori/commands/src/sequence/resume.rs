@@ -259,7 +259,7 @@ pub(super) fn run<H: HashKind>(
             }
         }
         let verify = control == Control::Continue && resolution.is_none();
-        let remaining = todo::remaining(ctx, &machine, text, verify.then_some(tip))?;
+        let remaining = todo::remaining(ctx, &machine, text, verify.then_some((tip, &image.index)))?;
         Some(todo::Batch::prepare(ctx, &machine, tree, pending, remaining, &mut inputs)?)
     } else {
         None

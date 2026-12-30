@@ -124,6 +124,7 @@ impl<H: HashKind> Updates<H> {
         let updates = Self::load(ctx)?;
         // Continuing a torn journal must not adopt a peer's current tip as the old value.
         let mut marked = BTreeSet::new();
+        let mut pending = BTreeSet::new();
         for i in 0..journal.count() {
             let (verb, key) = super::edit::word(journal.line(i)?);
             if matches!(verb, b"update-ref" | b"u") {
@@ -134,8 +135,14 @@ impl<H: HashKind> Updates<H> {
                         return Err(Error::corrupt("incomplete update-ref checkpoint"));
                     }
                     marked.insert(key);
+                } else {
+                    pending.insert(key);
                 }
             }
+        }
+        // An explicit edit releases deleted reservations. A lost done write does not.
+        if updates.entries.iter().any(|(key, (_, after))| after.is_null() && !pending.contains(key.as_slice())) {
+            return Err(Error::corrupt("missing pending update-ref command"));
         }
         if updates.entries.iter().any(|(key, (_, after))| !after.is_null() && !marked.contains(key.as_slice())) {
             return Err(Error::corrupt("unexpected update-ref checkpoint"));

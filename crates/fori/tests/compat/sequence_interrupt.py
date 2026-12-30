@@ -210,6 +210,8 @@ def check_retry(base, trace, kind):
     check_rebase_opening(base/'opening', trace, kind)
     check_rescheduled_pick(base/'rescheduled', trace, kind)
     check_lost_pick(base/'lost-pick', trace, kind)
+    check_interactive_progress(base/'interactive-progress', trace, kind)
+    check_replay_progress(base/'replay-progress', trace, kind)
     check_apply_publication(base/'published', trace, kind)
     check_branch_publication(base/'branch-published', trace, kind)
     check_branch_publication(base/'mail-published', trace, kind, 'apply')
@@ -1218,6 +1220,140 @@ def check_lost_pick(base, trace, kind):
                 assert not state.exists() and git('symbolic-ref', 'HEAD') == branch
                 assert git('rev-parse', 'HEAD') == original and not git('status', '--porcelain')
                 git('fsck', '--strict')
+
+
+def progress_series(base, trace, kind, producer, mode):
+    r = Repo(base/'seed', TOOLS[0], kind)
+    # Identical titles and authors must not authenticate adjacent picks.
+    for name in ('base', 'first', 'second', 'third'):
+        r.write(name, name.encode()+b'\n')
+        r.setup('add', name)
+        r.setup('commit', '-qm', 'same')
+    r.setup('branch', 'topic')
+    r.setup('branch', 'mid', 'HEAD~')
+    if mode != 'revert':
+        r.setup('reset', '-q', '--hard', 'topic~3')
+    r.write('extra', b'extra\n')
+    r.setup('add', 'extra')
+    r.setup('commit', '-qm', 'same')
+    if mode in ('revert', 'cherry-pick'):
+        args = [mode, 'topic~3..topic']
+        if mode == 'revert' and producer == TOOLS[1]:
+            args.insert(1, '--reference')
+    else:
+        r.setup('switch', '-q', 'topic')
+        args = ['rebase', '-i', 'main']
+        if mode == 'update-ref':
+            args.insert(2, '--update-refs')
+            r.env['GIT_SEQUENCE_EDITOR'] = ':'
+        else:
+            edit = ('awk \'{print} NR==1 {print "exec echo ran >>exec-log"}\'' if mode == 'exec'
+                    else f"sed '2s/^pick /{mode} /'")
+            r.env['GIT_SEQUENCE_EDITOR'] = edit + ' "$1" >tmp && mv tmp "$1"; :'
+    clean = base/'probe'
+    root = shutil.copytree(r.root, clean/'repo')
+    p, _ = io_errors.run(trace, clean, root, [producer, *args], r.env, b'', None, args[0])
+    p.check_returncode()
+    assert (root/'exec-log').exists() == (mode == 'exec')
+    assert (root/'second').exists() == (mode != 'revert')
+    if mode == 'update-ref':
+        mid = subprocess.check_output([r.git, 'rev-parse', 'mid'], cwd=root, env=r.env, timeout=10)
+        assert mid != r.setup('rev-parse', 'mid')
+    return r, args, writes(clean/'io.log', root)
+
+
+def check_interactive_progress(base, trace, kind):
+    for mode in ('exec', 'fixup', 'squash', 'update-ref'):
+        for i, producer in enumerate(TOOLS):
+            work = base/mode/str(i)
+            r, args, events = progress_series(work, trace, kind, producer, mode)
+            pos = 2 if mode == 'update-ref' else 1
+            for file in (('done.lock', 'msgnum.lock') if i else ('done',)):
+                site = [e for e in events if e[1] == '.git/rebase-merge/'+file][pos]
+                trial = work/file
+                root, code, _ = run(trial, trace, r, producer, args, b'', (*site, 'error'))
+                assert code == (128 if i else 1), (mode, site, code)
+                journal = root/'.git/rebase-merge'
+                done = (journal/'done').read_bytes().splitlines()
+                assert len(done) == pos + (file == 'msgnum.lock'), (mode, done)
+                assert int((journal/'msgnum').read_bytes()) == pos
+                assert not (root/'exec-log').exists()
+                before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+                for action in ('--continue', '--skip'):
+                    p = subprocess.run([TOOLS[1], 'rebase', action], cwd=root, env=r.env,
+                                       capture_output=True, timeout=15)
+                    if mode == 'update-ref':
+                        reason = b'incomplete update-ref checkpoint' if file == 'msgnum.lock' else b'missing pending update-ref'
+                        assert p.returncode == 128 and reason in p.stderr, p
+                    else:
+                        assert p.returncode == 1 and b'incomplete rebase todo' in p.stderr, p
+                    assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before, (mode, site, action)
+                subprocess.run([TOOLS[1], 'rebase', '--abort'], cwd=root, env=r.env, check=True,
+                               capture_output=True, timeout=15)
+                assert not journal.exists()
+                assert subprocess.check_output([r.git, 'rev-parse', 'HEAD'], cwd=root, env=r.env,
+                                               timeout=10) == r.setup('rev-parse', 'topic')
+                subprocess.run([r.git, 'fsck', '--strict'], cwd=root, env=r.env, check=True,
+                               capture_output=True, timeout=15)
+
+
+def check_replay_progress(base, trace, kind):
+    # The opposing edit makes the pending revert's path differ from both
+    # sides. The last revert's attribution belongs to a different source.
+    for i, producer in enumerate(TOOLS):
+        work = base/'opposing'/str(i)
+        r = Repo(work/'seed', TOOLS[0], kind)
+        args, data = series(r, 'revert')
+        _, _, events = run(work/'probe', trace, r, producer, args, data)
+        n = [n for n, path in events if path == '.git/sequencer/todo.lock'][1]
+        assert events[n][1].startswith('.git/objects/'), events
+        trial = work/'cut'
+        root, code, _ = run(trial, trace, r, producer, args, data, (*events[n], 'error'))
+        assert code == 128, code
+        before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+        p = subprocess.run([TOOLS[1], 'revert', '--continue'], cwd=root, env=r.env,
+                           capture_output=True, timeout=15)
+        assert p.returncode == 128 and b'cannot verify the pending pick' in p.stderr, p
+        assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
+    for command in ('cherry-pick', 'revert'):
+        for i, producer in enumerate(TOOLS):
+            work = base/command/str(i)
+            r, args, events = progress_series(work, trace, kind, producer, command)
+            todos = [e for e in events if e[1] == '.git/sequencer/todo.lock']
+            assert len(todos) == 3, events
+            # Between publishing todo and starting checkout, HEAD still
+            # describes the previous row. Abort-safety names that same tip.
+            n, _ = todos[1]
+            pending = events[n]
+            assert pending[1].startswith('.git/objects/'), events
+            safety = next(e for e in events if e[0] > n and e[1].startswith('.git/sequencer/abort-safety'))
+            for site in (pending, safety, todos[2]):
+                trial = work/str(site[0])
+                root, code, _ = run(trial, trace, r, producer, args, b'', (*site, 'error'))
+                assert code == 128, (command, site, code)
+                journal = root/'.git/sequencer'
+                assert not (journal/'done').exists()
+                assert len((journal/'todo').read_bytes().splitlines()) == 2
+                before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+
+                def resume(action):
+                    return subprocess.run([TOOLS[1], command, action], cwd=root, env=r.env,
+                                          capture_output=True, timeout=15)
+
+                p = resume('--continue')
+                if site == pending:
+                    assert p.returncode == 128 and b'cannot verify the pending pick' in p.stderr, p
+                    assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
+                    # An explicit skip still consumes exactly the requested row.
+                    resume('--skip').check_returncode()
+                else:
+                    p.check_returncode()
+                assert not journal.exists()
+                for name in ('first', 'second', 'third'):
+                    skipped = site == pending and name == 'second'
+                    assert (root/name).exists() == ((command == 'cherry-pick') != skipped), (command, site, name)
+                subprocess.run([r.git, 'fsck', '--strict'], cwd=root, env=r.env, check=True,
+                               capture_output=True, timeout=15)
 
 
 def check_rescheduled_pick(base, trace, kind):

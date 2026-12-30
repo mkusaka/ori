@@ -609,6 +609,24 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     {
         return Ok(ExitStatus::Failure);
     }
+    // An editor can add commands absent from the backup (including exec).
+    // Check the independent counters before begin() recounts the shorter list.
+    if !dropped && resolved.is_none() {
+        let edited = request.redundant != super::Redundant::Drop || journal.observed() || !folding.is_empty();
+        // In a plain pick sequence --skip explicitly consumes the current
+        // pick. In an edited sequence the missing row need not be a pick.
+        let lost = (edited || !skip && completed > 0)
+            && read(&dir, "end")?
+                .is_some_and(|end| revision::number(end.trim_ascii()).is_ok_and(|n| n > journal.count()));
+        // done is published before msgnum, and neither implies execution.
+        let pending = completed > 0
+            && (edited || !journal.line(completed - 1)?.starts_with(b"pick "))
+            && read(&dir, "msgnum")?.as_deref() != Some(format!("{completed}\n").as_bytes());
+        if lost || pending {
+            eprintln!("error: incomplete rebase todo; inspect done and git-rebase-todo before restarting");
+            return Ok(ExitStatus::Failure);
+        }
+    }
     let mut attempted = None;
     let mut receipt = None;
     // A linear replay advances todo, then done, then HEAD. Do not finish
