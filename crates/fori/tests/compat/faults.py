@@ -477,7 +477,7 @@ def trace_failed_removal(opts, writer, env):
 
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
                  full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False,
-                 filter_phase=None):
+                 filter_phase=None, staged_mail=False):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -647,6 +647,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     again = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()/'backup-failed'
                     env['OV_IO_AGAIN'] = str(again)
                 p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
+                if staged_mail:
+                    import mail_faults
+                    mail_faults.before_retry(r.root, writer, io_site, p)
                 if again and not again.is_dir():
                     raise RuntimeError(('missed persistent filter backup failure', io_site))
             if absorb:
