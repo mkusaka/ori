@@ -2555,6 +2555,31 @@ The harness checks this composition, not the enclosing `Index::decode` or
 first-NUL and big-endian callbacks, and successful allocation. It does not
 check timestamp formatting, filesystem freshness or post-expansion remapping.
 
+### F102 — first compact row validation failure (F82 root)
+
+`compat/verify/row_validation.rs` checks an arbitrary sequence of decoded
+paths, primary and extended flags, and modes. Starting with an empty
+predecessor, it threads the saved directory boundary, depth and cumulative
+sparse flag through successful rows. The result is either the first
+failing ordinal and check, with every earlier row accepted, or success
+with the sparse flag set exactly when a tree occurred.
+
+On each row, an empty name after a named row or a bad path/stage order
+wins over component errors. F82's component scan then distinguishes a bad
+separator from excessive depth. Only after that do sparse overlap and the
+current row's tree constraints matter. These are check locations, not six
+distinct public diagnostics. The harness calls production `validate::ordered`,
+`prefix::reuse`, `components::scan`, `prefix::overlap`, `validate::stage`
+and `validate::sparse`. It compares the result with a specification that
+walks each full path from byte zero and derives prior tree presence from
+the input prefix, not from the cached state.
+
+A verified common-prefix loop supplies the full-path ordering, prefix match
+and descendant test. It does not verify native slice routines or their
+wiring in `Layout::read`. This composition starts after field decoding and
+excludes failures in reading later fields, allocation, full directory-table
+construction and extension admission.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

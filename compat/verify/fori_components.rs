@@ -6,6 +6,7 @@ mod components;
 mod prefix;
 #[path = "../../crates/fori/index/src/layout/validate.rs"]
 mod validate;
+mod row_validation;
 use components::walk;
 use vstd::prelude::*;
 verus! {
@@ -59,8 +60,10 @@ proof fn replay(s: Seq<u8>, p: int, d: int, n: int, end: usize, level: usize, ta
 }
 
 fn check(prev: &[u8], path: &[u8], saved: usize, level: usize, shared: bool)
+    -> (ret: Result<(usize, usize), validate::Failure>)
     requires walk(prev@, 0, 0, 0) == Ok((saved, level)),
         shared == (saved <= path@.len() && path@.take(saved as int) == prev@.take(saved as int)),
+    ensures ret == walk(path@, 0, 0, 0),
 {
     let _ = prev.len();
     let _ = path.len();
@@ -87,5 +90,6 @@ fn check(prev: &[u8], path: &[u8], saved: usize, level: usize, shared: bool)
             assert(end == 0 ==> d == 0);
         }
     }
+    result
 }
 }

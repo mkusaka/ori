@@ -155,6 +155,7 @@ INDEX_DISPATCH = "crates/fori/index/src/dispatch.rs"
 INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
 INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
 INDEX_COMPONENTS = "crates/fori/index/src/layout/components.rs"
+ROW_VALIDATION = "compat/verify/row_validation.rs"
 INDEX_RANGES = "crates/fori/index/src/layout/ranges.rs"
 ANCESTORS = "compat/verify/ancestors.rs"
 DIRECTORY_KEYS = "compat/verify/directory_keys.rs"
@@ -1839,6 +1840,21 @@ PROOFS = [
         ("find", "compat/verify/fori_components.rs", "s[i] == 0 || s[i] == 47", "s[i] == 47", "invariant not satisfied at end of loop body"),
         ("find", "compat/verify/fori_components.rs", "s[i] == 0 || s[i] == 47", "s[i] == 0", "invariant not satisfied at end of loop body"),
         ("check", "compat/verify/fori_components.rs", "components::scan(tail, start, depth, find)", "components::scan(tail, start, 0, find)", "assertion failed"),
+        ("ordered", INDEX_VALIDATE, "Ordering::Greater => false", "Ordering::Greater => true", "postcondition not satisfied"),
+        ("ordered", INDEX_VALIDATE, "stage(old) < stage(current)", "stage(old) <= stage(current)", "postcondition not satisfied"),
+        ("ordered", INDEX_VALIDATE, "(stage(old) != 0) & ", "", "postcondition not satisfied"),
+        ("separator", INDEX_VALIDATE, "if depth >= 128", "if depth > 128", "postcondition not satisfied"),
+        ("separator", INDEX_VALIDATE, "if byte == 0 || at == start", "if byte == 0", "postcondition not satisfied"),
+        ("sparse", INDEX_VALIDATE, "stage == 0 && slash).then_some", "slash).then_some", "postcondition not satisfied"),
+        ("sparse", INDEX_VALIDATE, "(!slash).then_some(false)", "Some(false)", "postcondition not satisfied"),
+        ("overlap", INDEX_PREFIX, "&& starts()", "&& !starts()", "postcondition not satisfied"),
+        ("reuse", INDEX_PREFIX, "*depth = 0;", "*depth = 1;", "postcondition not satisfied"),
+        ("compare", ROW_VALIDATION, "saved <= k, k == a.len()", "saved < k, k == a.len()", "postcondition not satisfied"),
+        ("step", ROW_VALIDATION, "return Err(Error::Unnamed)", "return Err(Error::Order)", "postcondition not satisfied"),
+        ("step", ROW_VALIDATION, "return Err(Error::Depth)", "return Err(Error::Sparse)", "postcondition not satisfied"),
+        ("step", ROW_VALIDATION, "return Err(Error::Overlap)", "return Err(Error::Sparse)", "postcondition not satisfied"),
+        ("step", ROW_VALIDATION, "sparse || tree))", "tree))", "postcondition not satisfied"),
+        ("scan", ROW_VALIDATION, "return Err((i, e))", "return Err((0, e))", "postcondition not satisfied"),
     ]),
     ("F83", "verus", "compat/verify/fori_ranges.rs", set(), [
         ("scan", INDEX_RANGES, "let mut component = start;", "let mut component = 0usize;", "invariant not satisfied before loop"),

@@ -401,6 +401,53 @@ fn compressed_scan_keeps_each_stage_id_and_uses_only_the_last_length() -> Result
 }
 
 #[test]
+fn compact_validation_stops_at_the_first_row_and_checks_order_before_depth() -> Result<()> {
+    use super::{Flags, encode};
+    use fori_core::{Reason, Sha1};
+
+    let tree = "a/".repeat(128);
+    let reversed = "0/".repeat(129);
+    let child = format!("{tree}b/");
+    let shallow = format!("{tree}b");
+    for (path, expected) in [
+        (reversed.as_str(), "unordered index entries"),
+        (child.as_str(), "index nesting exceeds 128 levels"),
+        (shallow.as_str(), "malformed index"),
+    ] {
+        let mut bytes = Vec::new();
+        let mut previous = b"".as_slice();
+        for name in [tree.as_bytes(), path.as_bytes()] {
+            let first = previous.is_empty();
+            let entry = Entry::<Sha1> {
+                path: name,
+                mode: if first { 0o040000 } else { 0o100644 },
+                id: Id::null(),
+                flags: Flags { skip_worktree: first, ..Flags::default() },
+                stage: 0,
+                stat: StatData::default(),
+            };
+            encode::entry(&mut bytes, entry, true, previous)?;
+            previous = name;
+        }
+        // A third, malformed row must remain unread after any second-row failure.
+        let unread = [0xff; 64];
+        bytes.extend_from_slice(&unread);
+        let mut data = bytes.as_slice();
+        let Err(error) = Layout::read::<Sha1, false, false>(&mut data, &bytes, 3, 4, Timestamp::default(), false)
+        else {
+            panic!("accepted invalid row")
+        };
+        match error.reason() {
+            Reason::Unsupported(s) if path == child => assert_eq!(s, expected),
+            Reason::Corrupt(s) if path != child => assert_eq!(s, expected),
+            _ => panic!("unexpected validation error: {error}"),
+        }
+        assert_eq!(data, unread);
+    }
+    Ok(())
+}
+
+#[test]
 fn scan_stops_at_the_extension_or_the_first_invalid_strip() -> Result<()> {
     use fori_core::Sha1;
 
