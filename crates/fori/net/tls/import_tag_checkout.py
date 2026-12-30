@@ -52,8 +52,8 @@ def serve(mode):
                     rows = rows[:3]
                 if mode in ('no-head', 'bare-list'):
                     rows.pop()
-                if mode == 'direct':
-                    rows[-1] = new+b' HEAD'
+                if mode == 'null-head':
+                    rows[-1] = b'0'*len(new)+b' HEAD'
                 if mode == 'dangling':
                     rows[-1] = b'@refs/heads/missing HEAD'
                 if mode in ('shadow', 'no-head', 'bare-list'):
@@ -160,7 +160,7 @@ def check(root, client, fmt):
     pair('bare-list', SHADOW, '--no-tags')
     if client == git:
         return
-    for mode in ('direct', 'dangling', 'unknown', 'peel', 'symbolic', 'heads', 'unmapped', 'absent',
+    for mode in ('null-head', 'dangling', 'unknown', 'peel', 'symbolic', 'heads', 'unmapped', 'absent',
                  'mismatch', 'alias', 'head',
                  'public', 'extra', 'late', 'cut'):
         result, names = invoke(client, mode, 'missing' if mode == 'absent' else 'base', ['--no-tags'])

@@ -246,10 +246,12 @@ impl Batch {
 
     pub(super) fn snapshot(mut self, selection: Option<Snapshot<'_>>) -> Result<crate::bundle::Source> {
         let refs = std::mem::take(&mut self.refs);
-        let head = match refs.iter().find(|r| r.name == b"HEAD") {
-            Some(r) => Some(r.symref.as_deref().ok_or_else(|| Error::unsupported("remote import HEAD"))?),
-            None => None,
-        };
+        let advertised = refs.iter().find(|r| r.name == b"HEAD");
+        let head = advertised.and_then(|r| r.symref.as_deref());
+        let direct = advertised.filter(|r| r.symref.is_none());
+        if direct.is_some_and(|r| r.hex.is_empty()) {
+            return Err(Error::unsupported("remote import HEAD"));
+        }
         let single = matches!(selection, Some(Snapshot::Single { .. } | Snapshot::Revision { .. }));
         if refs.len() > 2 && selection.is_none() {
             return Err(Error::unsupported("selective multi-branch import"));
@@ -292,7 +294,12 @@ impl Batch {
             _ => None,
         };
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
-        let checkout = selected.as_deref().or(head).ok_or_else(|| Error::unsupported("remote import HEAD"))?;
+        // A direct HEAD has no importable branch name. Only explicit selections can bypass it.
+        let checkout = selected
+            .as_deref()
+            .or(head)
+            .filter(|name| *name != b"HEAD")
+            .ok_or_else(|| Error::unsupported("remote import HEAD"))?;
         let private = std::mem::take(&mut self.helper.private);
         let mapping = private.first().map(|s| crate::transfer::refspec::Spec::fetch(s)).transpose()?;
         let tags = private.get(1).map(|s| crate::transfer::refspec::Spec::fetch(s)).transpose()?;
@@ -379,6 +386,9 @@ impl Batch {
         if !expected.is_empty() || mapping.is_none() && current.as_ref() != Some(&target) {
             return Err(mismatch());
         }
+        // Let clone infer the tracking HEAD from the selected branch only, never a same-tip tag.
+        let matching_head =
+            checkout.starts_with(b"refs/heads/") && direct.is_some_and(|r| r.hex.eq_ignore_ascii_case(&target));
         if mapping.is_some() {
             // The private namespace leaves the scratch HEAD unborn. Advertise only the verified source tip.
             source.header.refs.push((b"HEAD".to_vec(), target));
@@ -389,8 +399,8 @@ impl Batch {
         }
         if Some(checkout) == head {
             source.helper_head = Some(checkout.to_vec());
-        } else {
-            // The scratch HEAD is not the remote default, even if both branches share a tip.
+        } else if !matching_head {
+            // A symbolic HEAD naming another branch wins even when both branches share a tip.
             source.header.refs.retain(|(name, _)| name != b"HEAD");
         }
         if follow {
