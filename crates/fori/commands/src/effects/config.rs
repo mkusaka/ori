@@ -288,15 +288,54 @@ pub(crate) fn apply_locked(
     comment: Option<&[u8]>,
     expected: Option<&[u8]>,
 ) -> Result<Outcome> {
+    update(path, request, timeout, display, comment, expected.map_or(Expected::Any, Expected::Existing))
+}
+
+/// Create a previously absent config without following or replacing a late owner.
+pub(crate) fn apply_absent(path: &Path, request: Request<'_>, timeout: i64) -> Result<Outcome> {
+    update(path, request, timeout, path, None, Expected::Absent)
+}
+
+enum Expected<'a> {
+    Any,
+    Existing(&'a [u8]),
+    Absent,
+}
+
+fn require_absent(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("inspect config", path, e)),
+        Ok(_) => Err(Error::invalid("config appeared before update")),
+    }
+}
+
+fn update(
+    alias: &Path,
+    request: Request<'_>,
+    timeout: i64,
+    display: &Path,
+    comment: Option<&[u8]>,
+    expected: Expected<'_>,
+) -> Result<Outcome> {
     use rustix::fs::{Mode, OFlags, open};
-    let alias = path;
-    let target = if expected.is_some() { path.to_owned() } else { resolve(path)? };
+    let target = if matches!(expected, Expected::Any) { resolve(alias)? } else { alias.to_owned() };
     let path = target.as_path();
     let mut lock = fori_refs::LockTimeout::from_millis(timeout)?.take(path)?;
-    let (bytes, original) = image(path, expected.map(|_| 16 << 20))?;
-    if expected.is_some_and(|prior| prior != bytes) {
-        return Err(Error::invalid("config changed before update"));
-    }
+    let (bytes, original) = match expected {
+        Expected::Any => image(path, None)?,
+        Expected::Existing(prior) => {
+            let (bytes, original) = image(path, Some(16 << 20))?;
+            if prior != bytes {
+                return Err(Error::invalid("config changed before update"));
+            }
+            (bytes, original)
+        }
+        Expected::Absent => {
+            require_absent(path)?;
+            (Vec::new(), None)
+        }
+    };
     let section = matches!(
         request,
         Request::Section { .. } | Request::Copy { .. } | Request::AddSection { .. } | Request::RemoveBranches { .. }
@@ -323,8 +362,13 @@ pub(crate) fn apply_locked(
         lock.write_all(&output).map_err(|e| Error::io("write config", path, e))?;
         let lock = lock.close()?;
         check_draft(&lock, &output)?;
-        verify(path, alias, &bytes, original.as_ref())?;
-        lock.commit()?;
+        if matches!(expected, Expected::Absent) {
+            require_absent(path)?;
+            lock.commit_new()?;
+        } else {
+            verify(path, alias, &bytes, original.as_ref())?;
+            lock.commit()?;
+        }
     }
     Ok(result)
 }
@@ -347,12 +391,30 @@ fn conditional_config_preserves_peer_version() -> std::result::Result<(), Box<dy
         };
         apply_locked(&path, request, 0, &path, None, Some(expected))
     };
+    let create = || {
+        let request =
+            Request::Pair { key: b"core.bare", value: Some(b"true"), matcher: Matcher::Any, all: false, append: false };
+        apply_absent(&path, request, 0)
+    };
+    assert!(set(b"").is_err());
+    symlink("peer", &path)?;
+    assert!(create().is_err());
+    assert!(path.is_symlink() && !dir.join("peer").exists());
+    fs::remove_file(&path)?;
+    fs::write(&path, b"")?;
+    assert!(create().is_err());
+    assert!(fs::read(&path)?.is_empty());
+    fs::remove_file(&path)?;
+    assert_eq!(create()?, Outcome::Changed);
+    assert_eq!(fs::read(&path)?, original);
     fs::write(&path, peer)?;
     assert!(set(original).is_err());
     assert_eq!(fs::read(&path)?, peer);
     fs::rename(&path, dir.join("peer"))?;
     symlink("peer", &path)?;
     assert!(set(peer).is_err());
+    assert!(create().is_err());
+    assert_eq!(fs::read(dir.join("peer"))?, peer);
     assert!(path.is_symlink());
     fs::remove_file(&path)?;
     fs::write(&path, original)?;

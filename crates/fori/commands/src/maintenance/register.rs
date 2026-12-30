@@ -1,9 +1,8 @@
 //! Registration edits configuration, never the scheduler.
-use crate::config::{self, Matcher, Outcome, Request};
+use crate::config::{self, LocalPair, Matcher, Outcome, Request};
 use crate::{Context, ExitStatus};
 use fori_core::{Error, Result};
 use std::ffi::{OsStr, OsString};
-use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -34,20 +33,26 @@ impl Registration {
     }
 }
 
-fn inspect(path: &Path, root: &[u8]) -> Result<Registration> {
-    match fs::symlink_metadata(path) {
+fn inspect(path: &Path) -> Result<Option<Vec<u8>>> {
+    match path.symlink_metadata() {
         Ok(m) if m.is_file() => (),
         Ok(_) => return Err(Error::unsupported("non-regular maintenance config")),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Registration::default()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::io("stat config", path, e)),
     }
-    let bytes = fs::read(path).map_err(|e| Error::io("read config", path, e))?;
-    let mut found = Registration::default();
-    fori_repo::parse(&bytes, |key, value| {
-        found.observe(key, value, root);
-        Ok(())
-    })?;
-    Ok(found)
+    let (bytes, _) = crate::bounded::Budget::new(16 << 20).regular_file(path)?;
+    Ok(Some(bytes))
+}
+
+fn publish(path: &Path, prior: Option<&[u8]>, request: Request<'_>, timeout: i64) -> Result<()> {
+    let result = match prior {
+        Some(bytes) => crate::effects::config::apply_locked(path, request, timeout, path, None, Some(bytes))?,
+        None => crate::effects::config::apply_absent(path, request, timeout)?,
+    };
+    if result != Outcome::Changed {
+        return Err(Error::invalid("could not update maintenance configuration"));
+    }
+    Ok(())
 }
 
 pub(super) fn run(ctx: &Context<'_>, args: &[OsString], remove: bool) -> Result<ExitStatus> {
@@ -56,8 +61,10 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString], remove: bool) -> Result<
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
-            b"--force" | b"-f" if remove => force = true,
+            b"--force" if remove => force = true,
+            [b'-', b'f', rest @ ..] if remove && rest.iter().all(|&b| b == b'f') => force = true,
             b"--no-force" if remove => force = false,
+            b"--no-config-file" => file = None,
             b"--config-file" => {
                 let Some(path) = args.next() else { return Ok(ExitStatus::Usage) };
                 file = Some(path.as_os_str());
@@ -73,41 +80,80 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString], remove: bool) -> Result<
     let root = layout.worktree.as_ref().unwrap_or(&layout.git_dir);
     let canonical = root.canonicalize().map_err(|e| Error::io("resolve maintenance repository", root, e))?;
     let value = canonical.as_os_str().as_bytes();
+    let local = layout.common_dir.join("config");
     let mut loaded = Registration::default();
-    for (_, key, v) in ctx.repo.config.entries() {
+    let mut auto = 0;
+    for (source, key, v) in ctx.repo.config.entries() {
         loaded.observe(key, v, value);
+        if key == b"maintenance.auto" && source.scope == fori_repo::Scope::Local && source.file.as_ref() == Some(&local)
+        {
+            auto += 1;
+        }
     }
-    let path = match file {
-        Some(name) => root.join(name),
-        None => config::global_path(ctx)?,
-    };
-    let target = inspect(&path, value)?;
-    if remove {
-        let registration = if file.is_some() { target } else { loaded };
-        if !registration.registered() {
-            return if force {
-                Ok(ExitStatus::Success)
-            } else {
-                Err(Error::invalid(format!("repository '{}' is not registered", canonical.display())))
-            };
+    if !remove && auto > 1 {
+        return Err(Error::invalid("maintenance.auto has multiple values"));
+    }
+    // Registration checks the loaded list, even for an explicit target.
+    // Unregistration with --config-file checks only that file.
+    let mut registry = if remove || !loaded.registered() {
+        let path = match file {
+            Some(name) => root.join(name),
+            None => config::global_path(ctx)?,
+        };
+        let prior = inspect(&path)?;
+        let mut target = Registration::default();
+        if let Some(bytes) = &prior {
+            fori_repo::parse(bytes, |key, v| {
+                target.observe(key, v, value);
+                Ok(())
+            })?;
         }
-        let request = Request::Pair { key: KEY, value: None, matcher: Matcher::Fixed(value), all: true, append: false };
-        if config::edit::apply(&path, request)? != Outcome::Changed {
-            return Err(Error::invalid("could not unregister repository"));
-        }
-    } else {
-        inspect(&layout.common_dir.join("config"), value)?;
-        config::set_local(ctx, b"maintenance.auto", Some(b"false"))?;
-        if ctx.repo.config.raw("maintenance.strategy").is_none() {
-            config::set_local(ctx, b"maintenance.strategy", Some(b"incremental"))?;
-        }
-        // An explicit file is not necessarily among the loaded config sources.
-        if !loaded.registered() {
-            let request =
-                Request::Pair { key: KEY, value: Some(value), matcher: Matcher::Any, all: false, append: true };
-            if config::edit::apply(&path, request)? != Outcome::Changed {
-                return Err(Error::invalid("could not register repository"));
+        if remove {
+            let registration = if file.is_some() { target } else { loaded };
+            if !registration.registered() {
+                return if force {
+                    Ok(ExitStatus::Success)
+                } else {
+                    Err(Error::invalid(format!("repository '{}' is not registered", canonical.display())))
+                };
             }
+            let request =
+                Request::Pair { key: KEY, value: None, matcher: Matcher::Fixed(value), all: true, append: false };
+            publish(&path, prior.as_deref(), request, 1000)?;
+            return Ok(ExitStatus::Success);
+        }
+        Some((path, prior))
+    } else {
+        None
+    };
+
+    let mut pairs = vec![
+        LocalPair::Single(b"maintenance.auto", Some(b"false")),
+        if ctx.repo.config.raw("maintenance.strategy").is_none() {
+            LocalPair::Single(b"maintenance.strategy", Some(b"incremental"))
+        } else {
+            LocalPair::Check(b"maintenance.strategy")
+        },
+        LocalPair::Check(KEY),
+    ];
+    // Compare directories only: a late symlink at the leaf is never an alias.
+    let prior = if registry.as_ref().is_some_and(|(path, _)| {
+        path == &local
+            || (path.file_name() == local.file_name()
+                && matches!((path.parent().and_then(|p| p.canonicalize().ok()), layout.common_dir.canonicalize()),
+                (Some(a), Ok(b)) if a == b))
+    }) {
+        pairs.push(LocalPair::Append(KEY, value));
+        registry.take().and_then(|(_, bytes)| bytes)
+    } else {
+        inspect(&local)?
+    };
+    let request = Request::Batch { path: &local, expected: &ctx.repo.config, pairs: &pairs, series: None };
+    publish(&local, prior.as_deref(), request, ctx.repo.config.integer("core.configlocktimeout", 1000)?)?;
+    if let Some((path, prior)) = registry {
+        let request = Request::Pair { key: KEY, value: Some(value), matcher: Matcher::Any, all: false, append: true };
+        if let Err(err) = publish(&path, prior.as_deref(), request, 1000) {
+            return Err(Error::invalid(format!("local maintenance settings updated; registry update failed: {err}")));
         }
     }
     Ok(ExitStatus::Success)
