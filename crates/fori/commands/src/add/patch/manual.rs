@@ -11,6 +11,7 @@ pub(super) struct Pending<'a, H: HashKind> {
     pub mode: u32,
     pub work_mode: u32,
     pub stat: fori_index::StatData,
+    pub style: super::Style,
     pub header: Vec<u8>,
     pub pieces: Pieces,
 }
@@ -26,11 +27,12 @@ pub(super) fn choose<'a, H: HashKind>(
     let count = files.len();
     while let Some(file) = files.get_mut(pos) {
         ctx.out.write_all(&file.header).map_err(output_error)?;
+        let stage = super::Stage { path: file.path, header: &file.header, style: file.style };
         let source = if file.mode == 0o160000 {
             old = super::gitlink_line(file.old.ok_or_else(|| Error::invalid("missing gitlink base"))?);
-            Edit::Stage(&old)
+            Edit::Stage(&old, stage)
         } else {
-            Edit::Manual(&store, file.old, &mut old)
+            Edit::Manual(&store, file.old, &mut old, stage)
         };
         let Some(next) = file.pieces.visit(ctx, input, source, pos, count)? else {
             break;
@@ -52,6 +54,11 @@ pub(super) fn choose<'a, H: HashKind>(
             }
         }
         let chosen = file.pieces.assemble()?;
+        super::Stage { path: file.path, header: &file.header, style: file.style }.whitespace(
+            &ctx.repo.config,
+            &chosen,
+            false,
+        )?;
         let data = crate::apply::selected(&old, &chosen, false, true)?
             .ok_or_else(|| Error::invalid("patch does not apply"))?;
         let mode = if file.pieces.mode_selected() || file.old.is_none() || file.work_mode == 0 && data.is_empty() {

@@ -1055,7 +1055,12 @@ fn worktree_fallback(ctx: &mut Context<'_>, input: &mut impl io::BufRead, manual
     Ok(false)
 }
 
-fn index_failure(path: &[u8], position: Option<usize>) -> Result<()> {
+pub(crate) fn warn_whitespace(style: Style, header: &[u8], hunks: &[u8]) -> Result<()> {
+    let rules = Rules { style, ..Rules::default() };
+    WhitespaceErrors::collect(&rules, header, hunks, true, false, false)?.report(Whitespace::Warn)
+}
+
+pub(crate) fn index_failure(path: &[u8], position: Option<usize>) -> Result<()> {
     let mut err = io::stderr().lock();
     if let Some(line) = position {
         err.write_all(b"error: patch failed: ")

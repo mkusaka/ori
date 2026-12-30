@@ -1,5 +1,7 @@
 //! One file's interactive decisions. Navigation never changes the index;
 //! assemble accepted pieces in source order, not in the order visited.
+mod edit;
+
 use super::paint::Paint;
 use crate::output_error;
 use fori_core::{Error, Result};
@@ -39,6 +41,16 @@ fn changes(text: &[u8]) -> bool {
     false
 }
 
+fn ranges(text: &mut Vec<u8>, old: usize, removed: usize, new: usize, added: usize) -> Result<()> {
+    for (sign, offset, count) in [("@@ -", old, removed), (" +", new, added)] {
+        write!(text, "{sign}{offset}").map_err(output_error)?;
+        if count != 1 {
+            write!(text, ",{count}").map_err(output_error)?;
+        }
+    }
+    Ok(())
+}
+
 // A split falls between change runs, never between the '-' and '+' of
 // one replacement. A missing-newline marker belongs to the preceding line.
 fn split(piece: &Piece) -> Result<Vec<Piece>> {
@@ -56,14 +68,7 @@ fn split(piece: &Piece) -> Result<Vec<Piece>> {
         if line.is_empty() || change && gap.is_some() {
             let bytes = data.get(begin..pos).ok_or_else(invalid)?;
             let mut text = Vec::new();
-            for (sign, offset, count) in
-                [("@@ -", old, removed.saturating_add(common)), (" +", new, added.saturating_add(common))]
-            {
-                write!(text, "{sign}{offset}").map_err(output_error)?;
-                if count != 1 {
-                    write!(text, ",{count}").map_err(output_error)?;
-                }
-            }
+            ranges(&mut text, old, removed.saturating_add(common), new, added.saturating_add(common))?;
             text.extend_from_slice(b" @@\n");
             text.extend_from_slice(bytes);
             pieces.push(Piece { text, display: None, answer: None, overlap });
@@ -105,8 +110,8 @@ pub(crate) struct Pieces {
     manual_files: usize,
     backwards: bool,
 }
-pub(crate) enum Step {
-    Edit(Vec<u8>),
+enum Step {
+    Edit,
     Done,
     Quit,
 }
@@ -301,7 +306,7 @@ impl Pieces {
         }
         Ok(selected)
     }
-    pub(crate) fn edited(&mut self, old: &[u8], draft: &[u8]) -> Result<bool> {
+    fn edited(&mut self, old: &[u8], draft: &[u8], path: Option<&[u8]>) -> Result<bool> {
         let mut text = Vec::new();
         let restored;
         let draft = if !draft.starts_with(b"@@ ") && matches!(draft.first(), Some(b' ' | b'-' | b'+')) {
@@ -318,9 +323,10 @@ impl Pieces {
         } else {
             draft
         };
-        if !super::edit_hunk(old, &mut text, draft)? {
+        if !super::edit_hunk(old, &mut text, draft, path)? {
             return Ok(false);
         }
+        edit::recount(&mut text)?;
         let piece = self.hunks.get_mut(self.current).ok_or_else(invalid)?;
         let saved = std::mem::replace(&mut piece.text, text);
         let answer = piece.answer.replace(true);
@@ -401,8 +407,7 @@ impl Pieces {
         }
         Ok(self.current)
     }
-    pub(crate) fn ask(&mut self, out: &mut dyn Write, input: &mut impl BufRead) -> Result<Step> {
-        let mut print = true;
+    fn ask(&mut self, out: &mut dyn Write, input: &mut impl BufRead, mut print: bool) -> Result<Step> {
         while let Some(piece) = self.hunks.get(self.current) {
             let n = self.hunks.len();
             let ordinal = self.current.saturating_add(1);
@@ -523,7 +528,7 @@ impl Pieces {
                     return Ok(Step::Done);
                 }
                 b'q' => return Ok(Step::Quit),
-                b'e' if !mode && self.editable => return Ok(Step::Edit(piece.text.clone())),
+                b'e' if !mode && self.editable => return Ok(Step::Edit),
                 b'K' if n > 1 => self.current = self.current.checked_sub(1).unwrap_or_else(|| n.saturating_sub(1)),
                 b'J' if n > 1 => self.current = if ordinal < n { ordinal } else { 0 },
                 b'k' | b'j' if other => self.advance(key == b'k'),
@@ -603,7 +608,7 @@ impl Pieces {
         Ok(Step::Done)
     }
 }
-fn read(out: &mut dyn Write, input: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
+pub(super) fn read(out: &mut dyn Write, input: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
     out.flush().map_err(output_error)?;
     let mut line = Vec::new();
     let n = input.take(4097).read_until(b'\n', &mut line).map_err(|e| Error::io("read answer", "stdin", e))?;

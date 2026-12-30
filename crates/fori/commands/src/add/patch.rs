@@ -4,11 +4,11 @@ mod manual;
 pub(crate) mod paint;
 pub(crate) mod pieces;
 use super::{Context, ExitStatus, Snapshot, working};
-use crate::{output_error, revision};
+use crate::{apply::space::Style, output_error, revision};
 use fori_core::{Error, HashKind, ObjectKind, Result, hash_object};
 use fori_diff::text::{Workspace, is_binary};
 use fori_work::{Cleaner, Untracked};
-use pieces::{Pieces, Step};
+use pieces::Pieces;
 use std::io::{self, BufRead, Write};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -133,7 +133,8 @@ pub(crate) fn plan<H: HashKind>(
         return Err(Error::unsupported("patch on sparse index"));
     }
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
-    let paint = paint::Paint::new(ctx)?;
+    let mut paint = paint::Paint::new(ctx)?;
+    let style = Style::parse(ctx.repo.config.get("core.whitespace").unwrap_or_default())?;
     let mut unified = configured(ctx)?;
     let manual = if let Mode::Configured(settings) | Mode::Picked(settings) = mode {
         settings.apply(&mut unified);
@@ -299,6 +300,8 @@ pub(crate) fn plan<H: HashKind>(
             } else {
                 "Stage this hunk"
             };
+            let style = style.resolve(cleaner.indexed_attributes(e.path)?.get(b"whitespace"))?;
+            paint.set_style(style);
             let mut pieces = Pieces::new(&patch, change_mode, prompt, file.is_some() && !patch.is_empty());
             pieces.decorate(ctx, &paint, &mut header)?;
             if manual {
@@ -313,13 +316,15 @@ pub(crate) fn plan<H: HashKind>(
                     mode: e.mode,
                     work_mode,
                     stat,
+                    style,
                     header,
                     pieces,
                 });
                 continue;
             }
             ctx.out.write_all(&header).map_err(output_error)?;
-            quit = pieces.interact(&ctx.repo, ctx.out, &mut input, Edit::<H>::Stage(&old))?;
+            let stage = Stage { path: e.path, header: &header, style };
+            quit = pieces.interact(&ctx.repo, ctx.out, &mut input, Edit::<H>::Stage(&old, stage))?;
             if patch.is_empty() && (file.is_none() || e.flags.intent_to_add) {
                 ctx.out.write_all(b"\n").map_err(output_error)?;
                 if pieces.any_selected() {
@@ -328,6 +333,7 @@ pub(crate) fn plan<H: HashKind>(
                 continue;
             }
             chosen = pieces.assemble()?;
+            stage.whitespace(&ctx.repo.config, &chosen, false)?;
             if pieces.mode_selected() || e.flags.intent_to_add && !chosen.is_empty() {
                 new_mode = work_mode;
             }
@@ -416,53 +422,51 @@ pub(crate) fn unchanged<H: HashKind>(
         && !entry.stat.is_racy(entry.mode, stamp, policy.nanoseconds)
 }
 
-pub(crate) enum Edit<'a, H: HashKind> {
-    Stage(&'a [u8]),
-    Restore(&'a [u8]),
-    Manual(&'a fori_odb::ObjectStore<H>, Option<fori_core::Id<H>>, &'a mut Vec<u8>),
+#[derive(Clone, Copy)]
+pub(crate) struct Stage<'a> {
+    path: &'a [u8],
+    header: &'a [u8],
+    style: Style,
 }
 
-impl Pieces {
-    pub(crate) fn interact<H: HashKind>(
-        &mut self,
-        repo: &fori_repo::Repository,
-        out: &mut dyn Write,
-        input: &mut impl BufRead,
-        mut source: Edit<'_, H>,
-    ) -> Result<bool> {
-        loop {
-            let mut draft = match self.ask(out, input)? {
-                Step::Done => return Ok(false),
-                Step::Quit => return Ok(true),
-                Step::Edit(draft) => draft,
-            };
-            let retry = !matches!(source, Edit::Restore(_));
-            let old: &[u8] = match &mut source {
-                Edit::Stage(data) | Edit::Restore(data) => data,
-                Edit::Manual(store, id, data) => {
-                    data.clear();
-                    if let Some(id) = id {
-                        store.read(id, data)?;
+impl Stage<'_> {
+    fn whitespace(self, config: &fori_repo::Config, hunks: &[u8], check: bool) -> Result<()> {
+        if hunks.is_empty() {
+            return Ok(());
+        }
+        match config.get("apply.whitespace") {
+            Some(b"nowarn") => Ok(()),
+            // An implicit check is quiet, but an explicit warning applies to both passes.
+            None if check => Ok(()),
+            None | Some(b"warn") => crate::restore::patch::warn_whitespace(self.style, self.header, hunks),
+            Some(b"fix" | b"strip" | b"error" | b"error-all") => {
+                // Do not publish a line that the configured policy would change or reject.
+                let mut blank_tail = false;
+                for line in hunks.split_inclusive(|&b| b == b'\n') {
+                    if let Some(data) = line.strip_prefix(b"+") {
+                        if !self.style.describe(data, false).is_empty() {
+                            return Err(Error::unsupported("interactive whitespace correction or rejection"));
+                        }
+                        blank_tail = data.trim_ascii().is_empty();
+                    } else if !line.trim_ascii().is_empty() {
+                        blank_tail = false;
                     }
-                    data
                 }
-            };
-            loop {
-                draft = crate::config::editor::edit_in(repo, "addp-hunk-edit.diff", &draft)?;
-                if draft.is_empty() || self.edited(old, &draft)? {
-                    break;
+                // A later nonblank line rules out a new blank at EOF.
+                if self.style.eof() && blank_tail {
+                    return Err(Error::unsupported("interactive trailing blank correction or rejection"));
                 }
-                if !retry {
-                    eprintln!("error: patch does not apply");
-                    break;
-                }
-                let prompt = b"Your edited hunk does not apply. Edit again (saying \"no\" discards!) [y/n]? ";
-                if answer(out, input, prompt)? != b'y' {
-                    break;
-                }
+                Ok(())
             }
+            Some(_) => Err(Error::invalid("invalid whitespace option")),
         }
     }
+}
+
+pub(crate) enum Edit<'a, H: HashKind> {
+    Stage(&'a [u8], Stage<'a>),
+    Restore(&'a [u8]),
+    Manual(&'a fori_odb::ObjectStore<H>, Option<fori_core::Id<H>>, &'a mut Vec<u8>, Stage<'a>),
 }
 
 fn file_header(path: &[u8], high: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -491,7 +495,7 @@ pub(crate) fn patch_labels(header: &mut Vec<u8>, from: Option<&[u8]>, to: Option
 
 // Validate an edit against the selected prefix, never against a new index
 // read. An invalid edit must not discard earlier choices or reach publication.
-fn edit_hunk(old: &[u8], chosen: &mut Vec<u8>, draft: &[u8]) -> Result<bool> {
+fn edit_hunk(old: &[u8], chosen: &mut Vec<u8>, draft: &[u8], path: Option<&[u8]>) -> Result<bool> {
     let start = chosen.len();
     // Like git apply, stop the body at trailing non-diff text. Do not
     // silently drop changes following an invalid line inside a hunk.
@@ -509,9 +513,14 @@ fn edit_hunk(old: &[u8], chosen: &mut Vec<u8>, draft: &[u8]) -> Result<bool> {
         }
     }
     if !malformed && draft.starts_with(b"@@ ") && chosen.len() > start {
-        match crate::apply::selected(old, chosen, false, true) {
-            Ok(Some(_)) => return Ok(true),
-            Ok(None) => (),
+        match crate::apply::selected_with_position(old, chosen, false, true) {
+            Ok(Ok(_)) => return Ok(true),
+            Ok(Err(line)) => {
+                if let Some(path) = path {
+                    crate::restore::patch::index_failure(path, Some(line))?;
+                    writeln!(io::stderr().lock(), "error: 'git apply --cached' failed").map_err(output_error)?;
+                }
+            }
             Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => (),
             Err(e) => return Err(e),
         }
@@ -521,30 +530,11 @@ fn edit_hunk(old: &[u8], chosen: &mut Vec<u8>, draft: &[u8]) -> Result<bool> {
 }
 
 pub(crate) fn answer(out: &mut dyn Write, input: &mut impl BufRead, prompt: &[u8]) -> Result<u8> {
-    use std::io::Read;
-    let keys = prompt.rsplit(|&b| b == b'[').next().unwrap_or_default();
-    let mut line = Vec::new();
     loop {
-        out.write_all(prompt).and_then(|()| out.flush()).map_err(output_error)?;
-        line.clear();
-        if input.take(4097).read_until(b'\n', &mut line).map_err(|e| Error::io("read answer", "stdin", e))? == 0 {
-            return Ok(b'q');
+        out.write_all(prompt).map_err(output_error)?;
+        let Some(line) = pieces::read(out, input)? else { return Ok(b'q') };
+        if let Some(key @ (b'y' | b'n')) = line.first().map(u8::to_ascii_lowercase) {
+            return Ok(key);
         }
-        if line.len() > 4096 {
-            return Err(Error::invalid("answer too long"));
-        }
-        if !prompt.contains(&b'[') {
-            match line.first().map(u8::to_ascii_lowercase) {
-                Some(key @ (b'y' | b'n')) => return Ok(key),
-                _ => continue,
-            }
-        }
-        match line.trim_ascii() {
-            [one] if b"ynqadepP?".contains(one) && keys.contains(one) => return Ok(*one),
-            [one] => writeln!(out, "Unknown command '{}' (use '?' for help)", char::from(*one)),
-            [] => continue,
-            text => writeln!(out, "Only one letter is expected, got '{}'", String::from_utf8_lossy(text)),
-        }
-        .map_err(output_error)?;
     }
 }

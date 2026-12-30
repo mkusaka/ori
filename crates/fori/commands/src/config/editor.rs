@@ -3,7 +3,10 @@ use fori_core::{Error, Result};
 use std::{ffi::OsString, fs, os::unix::ffi::OsStringExt, path::Path};
 
 pub(crate) fn comment<'a>(ctx: &'a Context<'_>) -> Result<&'a [u8]> {
-    let config = &ctx.repo.config;
+    comment_prefix(&ctx.repo.config)
+}
+
+pub(crate) fn comment_prefix(config: &fori_repo::Config) -> Result<&[u8]> {
     // Both spellings set the same value; only scan for order when both occur.
     let prefix = match (config.get("core.commentstring"), config.get("core.commentchar")) {
         (Some(_), Some(_)) => config.entries().rev().find_map(|(_, key, value)| {

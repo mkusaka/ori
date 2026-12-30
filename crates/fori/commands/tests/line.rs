@@ -324,6 +324,24 @@ impl Fixture {
         let modified = b"new\n2\n3\n4\n5\n6\n7\n8\n9\nend\n";
         self.write("a", original)?;
         self.setup(&["add", "a"])?;
+        let index = fs::read(self.dir.join(".git/index"))?;
+        for (setting, reply) in [("core.commentChar=+", b"e\n"), ("apply.whitespace=error", b"y\n")] {
+            self.write("a", b"changed  \n")?;
+            let mut child = self
+                .command(true)?
+                .env("GIT_EDITOR", "f() { echo invoked >editor-ran; }; f")
+                .args(["-c", setting, "add", "-p", "a"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            child.stdin.take().ok_or("missing patch stdin")?.write_all(reply)?;
+            let result = child.wait_with_output()?;
+            assert_eq!(result.status.code(), Some(128), "{setting}: {result:?}");
+            assert!(!self.dir.join("editor-ran").exists());
+            assert_eq!(fs::read(self.dir.join(".git/index"))?, index);
+            assert_eq!(fs::read(self.dir.join("a"))?, b"changed  \n");
+        }
         self.write("a", modified)?;
         let mut child = self
             .command(true)?
