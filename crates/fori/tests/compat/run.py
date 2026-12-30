@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -208,6 +209,17 @@ def paired_states(repos, row, number, phase):
     return states
 
 
+DIFF_USAGE_CASES = ('patches.stream-render-errors', 'patches.stream-binary', 'patches.pair-arguments',
+                    'patches.plumbing-usage', 'patches.plumbing-revisions')
+
+
+def usage_output(output):
+    code, out, err = output
+    if code != 129:
+        return dict(exit=code)
+    return dict(exit=code, stdout_bytes=len(out), stderr_bytes=len(err), stderr_sha256=sha256(err).hexdigest())
+
+
 PROGRESS_STEPS = {'sequence.todo-lock': 2, 'sequence.range-nil-reset': 1}
 PROGRESS_ERROR = b'fatal: cannot verify the pending pick was committed: pick '
 
@@ -256,6 +268,9 @@ def run_steps(base, repos, candidate, scenario, row):
             for field,value in zip(('exit','stdout','stderr'), output):
                 (base/f'{number}.{side}.{field}').write_bytes(value if isinstance(value,bytes) else str(value).encode())
         code,out,err = outputs[1]
+        if row.get('scenario') in DIFF_USAGE_CASES:
+            row.setdefault('diff_usage', []).append(dict(
+                step=number, upstream=usage_output(outputs[0]), candidate=usage_output(outputs[1])))
         if outputs[0][0] >= 0 and code > 0 and re.search(rb'^(?:fatal: |error: )?not supported by fori yet: ',err,re.M):
             delta = difference(original,right.state(raw=True),'unsupported changed')
             if delta:

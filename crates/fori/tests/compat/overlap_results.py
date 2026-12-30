@@ -440,6 +440,16 @@ def import_tags(lines):
     return helper_pairs(lines, pairs, ['eleven refused tag snapshots without publication or replay'], retry=0)
 
 
+def import_tag_checkout(lines):
+    base, tip, branch = b'refs/tags/base', b'refs/tags/release/current', b'refs/heads/base'
+    pairs = [f'plain {base} ()', f"plain {base} ('--no-tags',)", f"fallback {tip} ('--ref-format=reftable',)",
+             f"plain {tip} ('--no-tags',)", "plain b'refs/tags/alias' ('--ref-format=reftable',)",
+             f'shadow {branch} ()', f"shadow {branch} ('--no-tags',)", f'tags-only {base} ()',
+             f"tags-only {tip} ('--no-tags',)", f'no-head {branch} ()', f"bare-list {branch} ('--no-tags',)"]
+    guards = ['fifteen invalid selections refused without publication or replay', f'fallback {base} () paired']
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
 def import_private(lines):
     pairs = ['plain ()', 'one ()', 'flat ()', "reverse ('--ref-format=reftable',)", "fallback ('--no-tags',)",
              "plain ('-b', 'topic/base')", "plain ('--single-branch',)",
@@ -499,7 +509,8 @@ def audit(path, runner_os='Linux'):
                         'export-branches.txt': export_branches, 'import-selected.txt': import_selected,
                         'import-default.txt': import_default, 'import-branches.txt': import_branches,
                         'import-duplex.txt': import_duplex, 'import-tags.txt': import_tags,
-                        'import-private.txt': import_private, 'import-namespaces.txt': import_namespaces})
+                        'import-private.txt': import_private, 'import-namespaces.txt': import_namespaces,
+                        'import-tag-checkout.txt': import_tag_checkout})
     failures = []
     with (nullcontext(None) if isinstance(path, Path) and path.is_dir() else zipfile.ZipFile(path)) as archive:
         for name, review in reviews.items():

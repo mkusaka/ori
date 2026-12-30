@@ -301,7 +301,7 @@ class RestoredChecks(unittest.TestCase):
         stub = 'python3() { echo "$1 $2 <$3>" >&2; [[ $2:$3 != "$FAIL" ]]; }\n'
         suites = ('helper_options', 'helper_ref_bytes', 'export_branches', 'import_selected',
                   'import_default', 'import_branches', 'import_duplex', 'import_tags', 'import_private',
-                  'import_namespaces')
+                  'import_namespaces', 'import_tag_checkout')
         for client in ('oracle', 'candidate', None):
             with tempfile.TemporaryDirectory(dir=self.root) as tmp:
                 prefix = 'cd "$WORK"\n' + stub

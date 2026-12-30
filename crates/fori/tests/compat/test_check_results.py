@@ -1,15 +1,17 @@
 """Saved branch checks need an assigned job as well as a readable ZIP."""
 from contextlib import redirect_stdout
+from copy import deepcopy
 from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import check_results as checks
+import run
 
 
 HEAD = 'a' * 40
@@ -41,11 +43,11 @@ class SavedCheck(unittest.TestCase):
         self.enterContext(patch.object(checks.results, 'cases', {HG: None}))
         self.output = self.enterContext(redirect_stdout(StringIO()))
 
-    def save(self, *, duplicate=None, skipped=None):
+    def save(self, *, duplicate=None, skipped=None, extra=()):
         self.job['steps'] = [dict(name=s, conclusion='skipped' if s == skipped else 'success') for s in self.steps]
         path = self.directory / (self.artifact['name'] + '.zip')
         with ZipFile(path, 'w') as archive:
-            archive.writestr('run.json', json.dumps([self.row]))
+            archive.writestr('run.json', json.dumps([self.row, *extra]))
         self.artifact.update(size_in_bytes=path.stat().st_size, digest='sha256:' + sha256(path.read_bytes()).hexdigest())
         for key, row in [('jobs', self.job), ('artifacts', self.artifact)]:
             rows = [row, row | dict(id=90)] if duplicate == key else [row]
@@ -85,6 +87,118 @@ class SavedCheck(unittest.TestCase):
         self.save()
         with self.assertRaises(ValueError):
             self.audit(require_hg=True)
+
+    def usage_rows(self):
+        rows = []
+        for i, (name, (sizes, fatal)) in enumerate(checks.USAGE_PLAN.items(), 1):
+            entries = []
+            for number, size in enumerate(sizes, 1):
+                if size:
+                    output = dict(exit=129, stdout_bytes=0, stderr_bytes=size, stderr_sha256='b'*64)
+                else:
+                    output = dict(exit=128 if number in fatal else 0)
+                entries.append(dict(step=number, upstream=output, candidate=output.copy()))
+            rows.append(dict(scenario=name, kind=KIND, steps=len(sizes), result='equal', diff_usage=entries,
+                             timing=dict(workers=1, start_ns=i, elapsed_ns=1), fsck=deepcopy(self.row['fsck'])))
+        return rows
+
+    def test_strict_usage_is_independent_of_hg_and_ordinary_wording(self):
+        rows = self.usage_rows()
+        with patch.dict(checks.results.cases, dict.fromkeys(checks.USAGE_PLAN)):
+            self.save(extra=rows)
+            self.audit(require_usage=True, require_hg=True)
+            self.assertIn('patches.stream-binary: 7 exact steps', self.output.getvalue())
+            rows[0]['result'] = 'equal, other wording'
+            self.save(extra=rows)
+            self.audit()
+            with self.assertRaisesRegex(ValueError, 'exact steps'):
+                self.audit(require_usage=True)
+            rows[0]['diff_usage'][0]['candidate']['stderr_bytes'] = 231
+            self.save(extra=rows)
+            with self.assertRaisesRegex(ValueError, 'step 1: .*1755 stderr bytes; got 0 and 231 bytes'):
+                self.audit(require_usage=True)
+            rows[0]['result'] = 'equal'
+            del rows[0]['diff_usage']
+            self.save(extra=rows)
+            with self.assertRaisesRegex(ValueError, 'diff receipts'):
+                self.audit(require_usage=True)
+        with self.assertRaisesRegex(ValueError, 'comparison job'):
+            checks.audit(self.directory, HEAD, ARM, require_usage=True)
+
+    def test_require_every_diff_usage_receipt_in_its_assigned_slot(self):
+        rows = self.usage_rows()
+        for i, row in enumerate(rows):
+            with self.assertRaises(ValueError):
+                checks.diff_usage(rows[:i] + rows[i+1:])
+            for change in (dict(steps=row['steps']-1), dict(result='not supported'),
+                           dict(fsck={side: dict(exit=1) for side in ('upstream', 'candidate')})):
+                with self.assertRaises(ValueError):
+                    checks.diff_usage(rows[:i] + [row | change] + rows[i+1:])
+            entries = row['diff_usage']
+            for j, entry in enumerate(entries):
+                wrong = entry | dict(candidate=entry['candidate'] | dict(exit=1))
+                for replacement in ([], [entry, entry], [entry | dict(step=True)], [wrong], [entries[j-1]]):
+                    bad = row | dict(diff_usage=entries[:j] + replacement + entries[j+1:])
+                    with self.assertRaises(ValueError):
+                        checks.diff_usage(rows[:i] + [bad] + rows[i+1:])
+
+    def test_usage_rejects_matching_truncations_and_one_sided_changes(self):
+        for sides in [('candidate',), ('upstream',), ('upstream', 'candidate')]:
+            for change in (dict(stderr_bytes=231), dict(stderr_sha256='bad'), dict(stdout_bytes=1),
+                           dict(exit=128), dict(exit=129.0), dict(stdout_bytes=False)):
+                rows = self.usage_rows()
+                for side in sides:
+                    rows[0]['diff_usage'][0][side].update(change)
+                with self.subTest(sides=sides, change=change), self.assertRaisesRegex(ValueError, 'step 1'):
+                    checks.diff_usage(rows)
+
+    def test_usage_is_measured_before_normalization_even_on_one_sided_exit(self):
+        for git, native in [(129, 129), (129, 128), (128, 129), (128, 128)]:
+            repos = [Mock(git='git'), Mock(git='git')]
+            for repo, status, err in zip(repos, (git, native), (b'usage: full\n', b'usage: full')):
+                repo.call.return_value = (status, b'', err)
+                repo.normalize.side_effect = lambda out: (*out[:2], out[2].strip())
+            row = dict(scenario='patches.stream-binary')
+            with patch.object(run, 'paired_states', return_value=({}, {})):
+                result, _ = run.run_steps(self.directory.parent, repos, 'fori',
+                                          lambda r: [(('diff-tree', '--stdin'), b'')], row)
+            self.assertEqual(result, 'equal' if git == native else 'different')
+            entry, = row['diff_usage']
+            self.assertEqual(entry['step'], 1)
+            for side, status, data in [('upstream', git, b'usage: full\n'), ('candidate', native, b'usage: full')]:
+                if status == 129:
+                    self.assertEqual(entry[side], dict(exit=status, stdout_bytes=0, stderr_bytes=len(data),
+                                                       stderr_sha256=sha256(data).hexdigest()))
+                else:
+                    self.assertEqual(entry[side], dict(exit=status))
+
+    def test_usage_plan_distinguishes_errors_from_successes_and_fatal_exits(self):
+        expected = {
+            'patches.stream-render-errors': (12, [], []),
+            'patches.stream-binary': (7, [1, 3, 4, 5, 6, 7], []),
+            'patches.pair-arguments': (12, [11], [10]),
+            'patches.plumbing-usage': (26, [6, 18, 26], []),
+            'patches.plumbing-revisions': (25, [7, 8, 9, 13, 14, 15, 23, 24, 25], [11, 12, 21, 22]),
+        }
+        for row in self.usage_rows():
+            steps, success, fatal = expected[row['scenario']]
+            self.assertEqual(len(row['diff_usage']), steps)
+            for status, numbers in ((0, success), (128, fatal)):
+                self.assertEqual([e['step'] for e in row['diff_usage'] if e['upstream']['exit'] == status], numbers)
+
+    def test_same_length_is_not_byte_equality(self):
+        rows = self.usage_rows()
+        self.assertEqual(set(run.DIFF_USAGE_CASES), set(checks.USAGE_PLAN))
+        self.assertEqual(sum(r['steps'] for r in rows), 82)
+        count = 0
+        for row in rows:
+            for entry in row['diff_usage']:
+                if entry['candidate']['exit'] == 129:
+                    count += 1
+                    with patch.dict(entry['candidate'], stderr_sha256='a'*64), self.assertRaisesRegex(
+                            ValueError, 'stderr bytes differ'):
+                        checks.diff_usage(rows)
+        self.assertEqual(count, 58)
 
     def test_wrong_revision_attempt_assignment_or_digest(self):
         for change in (dict(head_sha='c' * 40), dict(run_attempt=2), dict(run_id=75), dict(runner_id=0),

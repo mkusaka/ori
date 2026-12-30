@@ -87,7 +87,55 @@ def hg_dates(rows, require_match):
             raise ValueError('need paired Hg refusals and unchanged candidate state at all five steps')
 
 
-def audit(directory, head, platform, kind=None, require_hg=False):
+# Git 2.98.0 stderr lengths on exit 129, including option errors. None marks other exits.
+USAGE_PLAN = {
+    'patches.stream-render-errors': ([1755]*9 + [84, 38, 37], ()),
+    'patches.stream-binary': ([None, 1755] + [None]*5, ()),
+    'patches.pair-arguments': ([7389, 7381, 7390, 59, 38, 45, 40, 40, 38, None, None, 43], (10,)),
+    'patches.plumbing-usage': ([1639, 1604, 1604, 59, 38, None, 1295, 1295, 1295, 59, 38, 1295,
+                                1290, 1290, 1290, 59, 38, None, 1755, 1755, 1755, 59, 38, 1755, 7416, None], ()),
+    'patches.plumbing-revisions': ([1295]*6 + [None]*3 + [1295] + [None]*5 + [1290]*5 + [None]*5,
+                                   (11, 12, 21, 22)),
+}
+
+
+def diff_usage(rows):
+    by_name = {row['scenario']: row for row in rows}
+    for name, (sizes, fatal) in USAGE_PLAN.items():
+        row = by_name.get(name, {})
+        if (row.get('steps') != len(sizes)
+                or any(row['fsck'][side]['exit'] for side in ('upstream', 'candidate'))):
+            raise ValueError(f'{name}: need {len(sizes)} exact steps and clean fscks')
+        entries = row.get('diff_usage')
+        if not isinstance(entries, list) or len(entries) != len(sizes):
+            raise ValueError(f'{name}: need {len(sizes)} diff receipts')
+        refused = []
+        for number, (entry, size) in enumerate(zip(entries, sizes), 1):
+            label = f'{name} step {number}'
+            if type(entry['step']) is not int or entry['step'] != number:
+                raise ValueError(f'{label}: missing or reordered receipt')
+            status = 129 if size else 128 if number in fatal else 0
+            for side in ('upstream', 'candidate'):
+                output = entry[side]
+                if type(output['exit']) is not int or output['exit'] != status:
+                    raise ValueError(f'{label}: expected {side} exit {status}')
+                if size and (type(output['stdout_bytes']) is not int or output['stdout_bytes'] != 0
+                             or type(output['stderr_bytes']) is not int or output['stderr_bytes'] != size
+                             or not re.fullmatch('[0-9a-f]{64}', output['stderr_sha256'])):
+                    raise ValueError(f'{label}: expected empty {side} stdout and {size} stderr bytes; '
+                                     f"got {output['stdout_bytes']} and {output['stderr_bytes']} bytes")
+            if size:
+                if entry['upstream']['stderr_sha256'] != entry['candidate']['stderr_sha256']:
+                    raise ValueError(f'{label}: stderr bytes differ')
+                refused.append(number)
+        if row['result'] != 'equal':
+            raise ValueError(f'{name}: need {len(sizes)} exact steps, got {row["result"]}')
+        print(f'{name}: {len(sizes)} exact steps; paired exit 129 at {refused}')
+
+
+def audit(directory, head, platform, kind=None, require_hg=False, require_usage=False):
+    if require_usage and not kind:
+        raise ValueError('diff usage requires a comparison job')
     if require_hg and (not kind or platform in ('self', 'macos-26')):
         raise ValueError('the GNU Hg diagnostic check needs a Linux native comparison')
     name, owner, phases = assignment(platform, kind)
@@ -101,6 +149,8 @@ def audit(directory, head, platform, kind=None, require_hg=False):
                 raise ValueError(f'{name}: failed or different scenarios')
             results.timings(rows)
             hg_dates(rows, require_hg)
+            if require_usage:
+                diff_usage(rows)
         else:
             overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux')
     print(f"run={directory.name} head={head} job={job} artifact={artifact['id']} {name}")
@@ -113,8 +163,9 @@ if __name__ == '__main__':
     parser.add_argument('platform', choices=('self', *PLATFORMS))
     parser.add_argument('kind', nargs='?', choices=results.KINDS, help='omit for an overlap job')
     parser.add_argument('--require-gnu-hg', action='store_true', help='require exact invalid Date line diagnostics')
+    parser.add_argument('--require-diff-usage', action='store_true', help='verify exact diff usage and option errors')
     args = parser.parse_args()
     try:
-        audit(args.directory, args.head, args.platform, args.kind, args.require_gnu_hg)
+        audit(args.directory, args.head, args.platform, args.kind, args.require_gnu_hg, args.require_diff_usage)
     except (AssertionError, BadZipFile, KeyError, OSError, TypeError, ValueError) as exc:
         parser.error(str(exc))

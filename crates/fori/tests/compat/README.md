@@ -52,6 +52,18 @@ The reader requires one assigned job with successful checks and upload in order.
 
 For comparisons the reader checks the full registry, worker intervals and the five `patches.am-hg-dates` errors followed by the final `show` and both strict fscks. Add `--require-gnu-hg` only for a native GNU Linux comparison that should emit `error: invalid Date line` on both sides at every step. It also requires two exit statuses of 128 and unchanged raw candidate state per refusal. Missing observations cannot establish that result. This optional diagnostic check does not change ordinary wording classification or the paired repository checks. Do not apply it to macOS or Git self-comparisons.
 
+Add `--require-diff-usage` to a self or native comparison from a revision with all five scenarios and `diff_usage` observations. It can be combined with `--require-gnu-hg` on Linux native jobs. The strict check requires exact comparison results and two clean fscks per scenario. It checks both statuses at every step. At each exit 129 it requires empty stdout, the expected stderr byte count and matching SHA-256 digests of the complete raw diagnostics before path normalization. In particular, matching only the first 231 bytes of a 1,755-byte `diff-tree` usage message is not sufficient. A short option diagnostic is not a truncated usage message.
+
+| Scenario | Paired commands | Exit 129 | Exit 128 | Exit 0 |
+| --- | ---: | ---: | ---: | ---: |
+| `patches.stream-render-errors` | 12 | 12 | 0 | 0 |
+| `patches.stream-binary` | 7 | 1 | 0 | 6 |
+| `patches.pair-arguments` | 12 | 10 | 1 | 1 |
+| `patches.plumbing-usage` | 26 | 23 | 0 | 3 |
+| `patches.plumbing-revisions` | 25 | 12 | 4 | 9 |
+
+These observations do not change the ordinary wording classification. Older archives cannot establish the strict result. When updating the pinned Git version, check the command order and byte counts against Git itself before changing the schedule.
+
 ## Inspect recursive update tables
 
 For `submodule.recursive-names` on reftable, `results.py` shows the parent module's stack in `tables.list` order before and after the first command. The corresponding `run.json` row contains `parent_tables.before` and `parent_tables.after`, each with `upstream` and `candidate` arrays. Each table has its update range, physical bytes, geometric weight, references `[update, name, type]` and logs `[update, name, message]` in record order. A null message marks a deletion. Clone messages use `<ROOT>`; sizes come from the original bytes, not the normalized message.
@@ -284,7 +296,7 @@ A linked table draft requires separate pre-retry rollback evidence for ENOSPC, E
 
 ## Deterministic overlaps
 
-Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 23 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
+Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 24 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
 
 The CI reviewer requires `path-overlap.txt` even when the reader runs outside a full checkout. Each of the 16 schedules announces its baseline stop count before replay. Require exactly that many contiguous checkpoints starting at one, a pass for the schedule and a final cleanup verdict. Checkpoint lines are printed before the attempted stop for diagnosis; a line without the corresponding verdict does not prove the stop succeeded. The replay must hit the same phase and, for renames, the same destination leaf. Temporary names used during cleanup can change between runs.
 
@@ -391,6 +403,7 @@ Check the Linux-only client runs in order: Git against itself, then Git against 
 | `import-default.txt` | 16 | 18 | Per hash, ten rejected snapshots without publication or replay |
 | `import-branches.txt` | 14 | 16 | Ordinary bundle, refusal of invalid, incomplete and selective snapshots, then a clean full retry |
 | `import-tags.txt` | 18 | 20 | Single-branch tag selection and full imports without tags, eleven refused snapshots per hash and a clean retry |
+| `import-tag-checkout.txt` | 22 | 24 | Per hash, distinguish a selected tag from a same-named branch, then verify 15 refused selections and a clean fallback retry |
 | `import-namespaces.txt` | 16 | 20 | Per hash, 17 invalid imports, then a retained peer tag and clean retry for both files and reftable |
 | `import-private.txt` | 16 | 20 | Per hash, 21 failed clones and a refused mapped fetch, then a preserved private peer and clean retry on each backend |
 | `import-duplex.txt` | 6 | 6 | Per hash, five refused batches and separate native input EOF and retry checks at 4,096 and 65,536 bytes |

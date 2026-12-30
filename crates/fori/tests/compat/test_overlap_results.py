@@ -10,7 +10,8 @@ from overlap import Repo, compare
 from names_pairs import PAIRS
 from overlap_results import (CASES, audit, export_branches, folded, helper_archive, helper_exports, helper_imports,
                              helper_options, helper_ref_bytes, import_branches, import_default, import_duplex,
-                             import_namespaces, import_private, import_selected, import_tags, interruptions, pairs, paths,
+                             import_namespaces, import_private, import_selected, import_tag_checkout, import_tags,
+                             interruptions, pairs, paths,
                              recursive_clone, reference_pairs, stopped_branches,
                              storage_controls, storage_schedule, trace_controls)
 from path_overlap import replay_stops
@@ -138,6 +139,23 @@ def tag_rows():
             if native:
                 rows.extend([f'{fmt} eleven refused tag snapshots without publication or replay',
                              f"{fmt} plain ('--single-branch',) paired"])
+    return rows
+
+
+def checkout_rows():
+    rows = []
+    base, current, alias, branch = 'tags/base', 'tags/release/current', 'tags/alias', 'heads/base'
+    no_tags, tables = '--no-tags', '--ref-format=reftable'
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            for mode, ref, *flags in [('plain', base), ('plain', base, no_tags), ('fallback', current, tables),
+                                      ('plain', current, no_tags), ('plain', alias, tables), ('shadow', branch),
+                                      ('shadow', branch, no_tags), ('tags-only', base), ('tags-only', current, no_tags),
+                                      ('no-head', branch), ('bare-list', branch, no_tags)]:
+                rows.append(f"{fmt} {mode} b'refs/{ref}' {tuple(flags)} paired")
+            if native:
+                rows.extend([f'{fmt} fifteen invalid selections refused without publication or replay',
+                             f"{fmt} fallback b'refs/tags/base' () paired"])
     return rows
 
 
@@ -393,7 +411,8 @@ class Evidence(unittest.TestCase):
                                      (import_duplex, duplex_rows(), (6, 6)),
                                      (import_tags, tag_rows(), (18, 20)),
                                      (import_private, private_rows(), (16, 20)),
-                                     (import_namespaces, private_rows(tags=True), (16, 20))):
+                                     (import_namespaces, private_rows(tags=True), (16, 20)),
+                                     (import_tag_checkout, checkout_rows(), (22, 24))):
             self.assertIn(f'{counts[0]} Git and {counts[1]} native pairs', review(rows))
             for i in range(len(rows)):
                 for replacement in ([], [rows[i], rows[i]], [rows[(i+1) % len(rows)]]):
@@ -685,7 +704,7 @@ class Evidence(unittest.TestCase):
                     'import-default.txt': snapshot_rows(True), 'import-branches.txt': snapshot_rows(False),
                     'import-duplex.txt': duplex_rows(), 'import-tags.txt': tag_rows(),
                     'import-private.txt': private_rows(), 'import-namespaces.txt': private_rows(tags=True),
-                    'helper-archive.txt': archive_rows()}
+                    'helper-archive.txt': archive_rows(), 'import-tag-checkout.txt': checkout_rows()}
             with zipfile.ZipFile(root/'results.zip', 'w') as archive:
                 for name, rows in data.items():
                     (root/name).write_text('\n'.join(rows))
@@ -695,7 +714,8 @@ class Evidence(unittest.TestCase):
                 audit(root/'results.zip')
             for name in ('import-format.txt', 'helper-export.txt', 'helper-options.txt', 'helper-ref-bytes.txt',
                          'export-branches.txt', 'import-selected.txt', 'import-default.txt', 'import-branches.txt',
-                         'import-duplex.txt', 'import-tags.txt', 'import-private.txt', 'import-namespaces.txt'):
+                         'import-duplex.txt', 'import-tags.txt', 'import-private.txt', 'import-namespaces.txt',
+                         'import-tag-checkout.txt'):
                 (root/name).unlink()
                 with self.assertRaisesRegex(AssertionError, name + ':'):
                     audit(root)
