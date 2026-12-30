@@ -59,14 +59,18 @@ pub(super) fn reserved_usage(name: &[u8]) -> Option<&'static str> {
     })
 }
 
-pub(super) fn repository_diff_usage() -> ExitStatus {
-    // Git builtin/diff.c: in a repository -h is a usage error, not the
-    // successful no-index synopsis printed outside one.
-    eprintln!(
-        "usage: git diff [<options>] [<commit>] [--] [<path>...]\n   or: git diff [<options>] --cached [--merge-base] [<commit>] [--] [<path>...]\n   or: git diff [<options>] [--merge-base] <commit> [<commit>...] <commit> [--] [<path>...]\n   or: git diff [<options>] <commit>...<commit> [--] [<path>...]\n   or: git diff [<options>] <blob> <blob>\n   or: git diff [<options>] --no-index [--] <path> <path> [<pathspec>...]"
-    );
-    let _ = options::write(&mut std::io::stderr().lock(), b"diff");
-    ExitStatus::Usage
+pub(super) fn repository_diff_usage(all: bool) -> Result<ExitStatus> {
+    if all {
+        eprintln!("error: invalid option: --help-all");
+    }
+    writeln!(std::io::stderr().lock(), "{}", options::REPOSITORY_DIFF).map_err(output_error)?;
+    Ok(ExitStatus::Usage)
+}
+
+pub(super) fn no_index_diff_usage(out: &mut dyn Write, all: bool) -> Result<ExitStatus> {
+    writeln!(out, "{}", reserved_usage(b"diff").expect("diff synopsis")).map_err(output_error)?;
+    options::no_index(out, all).map_err(output_error)?;
+    Ok(ExitStatus::Success)
 }
 
 pub(super) fn usage_error(name: &[u8]) -> Result<ExitStatus> {

@@ -14,6 +14,8 @@ use std::{
 };
 
 mod directory;
+mod usage;
+pub(crate) use usage::{early, usage};
 
 enum Start<'a> {
     Rotate(&'a [u8]),
@@ -21,6 +23,9 @@ enum Start<'a> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let Some(result) = early(ctx.out, args) {
+        return result;
+    }
     let original = args;
     let mut start = None;
     let mut directory = false;

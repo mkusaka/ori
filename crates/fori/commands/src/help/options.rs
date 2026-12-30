@@ -24,8 +24,36 @@ fn table(name: &[u8]) -> Option<&'static str> {
     })
 }
 
+pub(super) const REPOSITORY_DIFF: &str = include_str!("../diff_tree/usage.txt");
+const NO_INDEX: &str = include_str!("../diff_tree/no-index-usage.txt");
+
+pub(super) fn no_index(out: &mut dyn Write, all: bool) -> io::Result<()> {
+    let (_, options) = NO_INDEX.split_once('\n').ok_or(io::ErrorKind::InvalidData)?;
+    if all {
+        writeln!(out, "\n    --no-index")?;
+    }
+    writeln!(out, "{options}")
+}
+
 pub(super) fn write(out: &mut dyn Write, name: &[u8]) -> io::Result<()> {
     match name {
+        b"diff-tree" | b"diff-files" | b"diff-index" => {
+            if name == b"diff-tree" {
+                out.write_all(
+                    b"
+  -r            diff recursively
+  -c            show combined diff for merge commits
+  --cc          show combined diff for merge commits removing uninteresting hunks
+  --combined-all-paths
+                show name of file in all parents for combined diffs
+  --root        include the initial commit as diff against /dev/null
+",
+                )?;
+            }
+            let (_, common) = REPOSITORY_DIFF.split_once("\n\n").ok_or(io::ErrorKind::InvalidData)?;
+            return writeln!(out, "\n{common}");
+        }
+        b"diff-pairs" => return no_index(out, false),
         b"var" => {
             return out.write_all(b"\n    -l                    list all variables\n    -z                    terminate entries with NUL\n\n");
         }

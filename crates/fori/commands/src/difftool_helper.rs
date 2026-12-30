@@ -300,6 +300,9 @@ impl Tool {
 }
 
 pub(super) fn no_index(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let Some(result) = crate::difftool::early(ctx.out, args) {
+        return result;
+    }
     files(Session { config: &ctx.config, repo: None, cwd: &ctx.cwd, direct: true, out: ctx.out }, args)
 }
 

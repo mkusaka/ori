@@ -402,7 +402,11 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                     args.as_slice().first().is_some_and(|arg| arg == "--help-all"),
                 );
             }
-            name if matches!(args.as_slice(),[arg] if (arg=="-h" && name != b"diff") || arg=="--help-all")
+            b"difftool" if matches!(args.as_slice(), [arg] if arg == "-h" || arg == "--help-all") => {
+                return crate::difftool::usage(out, args.as_slice()[0] == "--help-all");
+            }
+            name if name != b"diff"
+                && matches!(args.as_slice(),[arg] if arg=="-h" || arg=="--help-all")
                 && (matches!(name, b"instaweb" | b"quiltimport" | b"request-pull")
                     || crate::help::reserved_usage(name).is_some()
                     || COMMANDS.iter().any(|(key, _)| *key == name)) =>
@@ -597,7 +601,10 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
         }
         result => result,
     };
-    let diff_help = name == b"diff" && matches!(args.as_slice(), [arg] if arg == "-h");
+    let diff_help = match (name, args.as_slice()) {
+        (b"diff", [arg]) if arg == "-h" || arg == "--help-all" => Some(arg == "--help-all"),
+        _ => None,
+    };
     let (driver, mut repo) = match driver {
         Needs::Nothing(run) => {
             // A submodule helper can inherit GIT_DIR while giving clone both destination paths.
@@ -630,8 +637,12 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             result => (run, result?),
         },
         Needs::RepositoryIfThere(run, fallback) => match discover() {
-            Ok(_) if diff_help => return Ok(crate::help::repository_diff_usage()),
-            Ok(repo) => (run, repo),
+            Ok(repo) => {
+                if let Some(all) = diff_help {
+                    return crate::help::repository_diff_usage(all);
+                }
+                (run, repo)
+            }
             Err(error)
                 if matches!(name, b"config" | b"shortlog")
                     && worktree.is_none()
@@ -648,8 +659,8 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                         if message == "not a git repository" || (name == b"config"
                             && message.starts_with("detected dubious ownership in repository"))) =>
             {
-                if diff_help {
-                    return crate::help::usage(out, name);
+                if let Some(all) = diff_help {
+                    return crate::help::no_index_diff_usage(out, all);
                 }
                 if matches!(name, b"grep" | b"diff")
                     && (attr_source.is_some() || env::var_os("GIT_ATTR_SOURCE").is_some())
