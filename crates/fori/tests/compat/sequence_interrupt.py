@@ -202,6 +202,7 @@ def check_retry(base, trace, kind):
     for event in ('editor', 'current', 'forward'):
         check_saved_hook(base/event, kind, 'rebase', event)
     check_apply_receipts(base/'apply', kind)
+    check_rebase_opening(base/'opening', trace, kind)
     check_rescheduled_pick(base/'rescheduled', trace, kind)
     check_apply_publication(base/'published', trace, kind)
     check_branch_publication(base/'branch-published', trace, kind)
@@ -1013,27 +1014,87 @@ def check_initial_total(base, trace, r, source):
         assert not target.with_suffix('.lock').exists()
 
     for gate, name in [('after-create', 'done'), ('before-exclusive', 'end')]:
-        trial = base/gate
-        root = shutil.copytree(source, trial/'repo')
-        target = root/path
-        hit, go = trial/'hit', trial/'go'
-        env = dict(r.env, **trace, OV_OP=gate, OV_PATH='rebase-merge/end' + ('.lock' if gate == 'after-create' else ''),
-                   OV_HIT=str(hit), OV_GO=str(go))
-        with subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
-            try:
-                deadline = time.monotonic() + 15
-                while not hit.exists():
-                    assert p.poll() is None and time.monotonic() < deadline, gate
-                    time.sleep(.003)
-                assert target.with_suffix('.lock').exists()
-                peer = target.with_name(name)
-                with peer.open('xb') as out:
-                    out.write(b'peer\n')
-            finally:
-                go.touch()
-                _, err = p.communicate(timeout=15)
-        assert p.returncode == 128 and peer.read_bytes() == b'peer\n', err
-        assert not target.with_suffix('.lock').exists() and (name == 'end' or not target.exists())
+        opening_peer(base/gate, trace, r, source, cmd, gate, 'end', name)
+
+
+def opening_peer(trial, trace, r, source, cmd, gate, key, name):
+    root = shutil.copytree(source, trial/'repo')
+    target = root/'.git/rebase-merge'/key
+    lock = target.with_name(key+'.lock')
+    hit, go = trial/'hit', trial/'go'
+    env = dict(r.env, **trace, OV_OP=gate, OV_PATH='rebase-merge/'+(lock.name if gate == 'after-create' else key),
+               OV_HIT=str(hit), OV_GO=str(go))
+    with subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        try:
+            deadline = time.monotonic() + 15
+            while not hit.exists():
+                assert p.poll() is None and time.monotonic() < deadline, gate
+                time.sleep(.003)
+            assert lock.exists()
+            peer = target.with_name(name)
+            with peer.open('xb') as out:
+                out.write(b'peer\n')
+        finally:
+            go.touch()
+            _, err = p.communicate(timeout=15)
+    assert p.returncode == 128 and peer.read_bytes() == b'peer\n', err
+    assert not lock.exists() and (name == key or not target.exists())
+    return root
+
+
+def check_rebase_opening(base, trace, kind):
+    r = Repo(base/'seed', TOOLS[0], kind)
+    args, data = series(r, 'detach')
+    cmd = [TOOLS[1], *args]
+    old = r.setup('rev-parse', 'HEAD')
+
+    def unchanged(root):
+        assert (root/'file').read_bytes() == b'main\n'
+        branch = subprocess.run([r.git, 'symbolic-ref', 'HEAD'], cwd=root, env=r.env, check=True, capture_output=True)
+        assert branch.stdout == b'refs/heads/main\n'
+        head = subprocess.run([r.git, 'rev-parse', 'HEAD'], cwd=root, env=r.env, check=True, capture_output=True)
+        assert head.stdout == old
+        subprocess.run([r.git, 'diff', '--cached', '--exit-code'], cwd=root, env=r.env, check=True, capture_output=True)
+
+    probe = base/'probe'
+    clean = shutil.copytree(r.root, probe/'repo')
+    p, events = io_errors.run(trace, probe, clean, cmd, r.env, data, None, 'rebase')
+    assert p.returncode == 1, p
+    for key in ('orig-head', 'onto', 'git-rebase-todo.backup', 'git-rebase-todo'):
+        unchanged(opening_peer(base/key, trace, r, r.root, cmd, 'before-exclusive', key, key))
+        path = '.git/rebase-merge/'+key
+        for op in ('write', 'close', 'rename'):
+            trial = base/(op+'-'+key)
+            root = shutil.copytree(r.root, trial/'repo')
+            leaf = path if op == 'rename' else path+'.lock'
+            site = next(e for e in events if e[0] == op and e[2] == leaf)
+            p, _ = io_errors.run(trace, trial, root, cmd, r.env, data, (*site, errno.EIO), 'rebase')
+            assert p.returncode == 128 and not (root/path).exists() and not (root/(path+'.lock')).exists(), p
+            unchanged(root)
+            if op != 'write' or key not in ('orig-head', 'onto'):
+                continue
+            for i, tool in enumerate(TOOLS):
+                code, state, err = recover(trial/str(i), root, r, 'rebase', 'skip', tool)
+                assert code == 1, err
+                if not i:
+                    expected = state
+                else:
+                    assert not difference(expected, state), difference(expected, state)
+            # An older interrupted checkout or subsequent user edit is not a clean start.
+            for staged in (False, True):
+                (root/'file').write_bytes(b'peer\n')
+                if staged:
+                    subprocess.run([r.git, 'add', 'file'], cwd=root, env=r.env, check=True)
+                before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+                p = subprocess.run([TOOLS[1], 'rebase', '--skip'], cwd=root, env=r.env, capture_output=True, timeout=15)
+                assert p.returncode == 1 and snapshot(r.git, trial, r.env, r.algo, raw=True) == before, p
+
+    r.write('.git/info/attributes', b'file filter=peer\n')
+    r.setup('config', 'filter.peer.smudge', 'if test -f .git/rebase-merge/onto; then echo peer >.git/rebase-merge/onto; fi; cat')
+    code, _, err = r.call(TOOLS[1], args, data)
+    assert code == 128 and b'initial rebase journal changed' in err, err
+    assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n' and r.setup('rev-parse', 'HEAD') == old
+    assert (r.root/'.git/rebase-merge/onto').read_bytes() == b'peer\n'
 
 
 def check_rescheduled_pick(base, trace, kind):

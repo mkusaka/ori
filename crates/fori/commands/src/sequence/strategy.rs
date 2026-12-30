@@ -1,6 +1,5 @@
 //! The same ort options are persisted as config entries for cherry-pick
 //! and revert, but as a quoted command line for rebase.
-use crate::{Context, effects::sequence::state};
 use fori_core::{Error, Result};
 use fori_diff::{merge::Options, text::merge::Favor};
 use std::{io::Write, os::unix::ffi::OsStrExt, path::Path};
@@ -78,15 +77,15 @@ impl Strategy {
         Ok(())
     }
 
-    pub(super) fn save(&self, ctx: &Context<'_>) -> Result<()> {
+    pub(super) fn save(&self, mut write: impl FnMut(&'static str, &[u8]) -> Result<()>) -> Result<()> {
         if self.specified() {
             let name = self.name.unwrap_or("ort");
-            state(ctx, "rebase-merge/strategy", format!("{name}\n").as_bytes())?;
+            write("strategy", format!("{name}\n").as_bytes())?;
         }
         if !self.options.is_empty() {
             // All accepted options are literal words without quotes or escapes.
             let text = format!("\"{}\"\n", self.options.join("\" \""));
-            state(ctx, "rebase-merge/strategy_opts", text.as_bytes())?;
+            write("strategy_opts", text.as_bytes())?;
         }
         Ok(())
     }
