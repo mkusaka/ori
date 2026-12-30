@@ -681,6 +681,22 @@ impl Lock {
         Ok(())
     }
 
+    /// Return a protected reservation to ordinary writer cleanup immediately before writing.
+    pub fn resume_empty(&self) -> Result<()> {
+        let mut files = live();
+        let id = self.temp.guard.1;
+        let mut owner = files.remove(&id).ok_or_else(|| Error::invalid("unregistered lock"))?;
+        let inspect = |e| Error::io("resume empty reservation", self.path(), e);
+        let meta = self.file().metadata().map_err(inspect)?;
+        if owner.sealed.is_none() || !OwnedFile::fresh(&meta) || identity(meta) != owner.id || owner.moved() {
+            return Err(Error::invalid("expected a protected empty reservation"));
+        }
+        owner.check_identity().map_err(inspect)?;
+        owner.sealed = None;
+        files.insert(id, owner);
+        Ok(())
+    }
+
     /// Close a disputed draft without publishing it or removing it on error or signal.
     pub fn close_disputed(self) -> Result<()> {
         live().remove(&self.temp.guard.1);

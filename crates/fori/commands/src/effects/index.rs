@@ -734,12 +734,43 @@ impl<H: HashKind> CheckedIndex<H> {
     }
 
     pub(crate) fn publish_paths_with_tree(
-        mut self,
+        self,
         ctx: &Context<'_>,
         tree: Option<&[u8]>,
         outside: Option<impl Fn(&[u8]) -> bool>,
         edit: impl FnOnce() -> Result<Vec<(Vec<u8>, StatData)>>,
     ) -> Result<()> {
+        let (ready, ()) = self.edit_paths(ctx, tree, outside, |_| Ok((edit()?, ())))?;
+        ready.publish(ctx)
+    }
+
+    pub(crate) fn publish_add<F: FnOnce() -> Result<()>>(
+        self,
+        ctx: &Context<'_>,
+        edit: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<(Vec<(Vec<u8>, StatData)>, F)>,
+    ) -> Result<()> {
+        self.lock.protect_empty()?;
+        let (ready, verify) = self.edit_paths(ctx, None, None::<fn(&[u8]) -> bool>, |index| {
+            let check = || {
+                index.lock.protect_empty()?;
+                index.original.check(&ctx.repo.layout.index_file)
+            };
+            check()?;
+            let stats = edit(&check)?;
+            check()?;
+            Ok(stats)
+        })?;
+        ready.lock.resume_empty()?;
+        ready.publish_after(ctx, verify)
+    }
+
+    fn edit_paths<T>(
+        mut self,
+        ctx: &Context<'_>,
+        tree: Option<&[u8]>,
+        outside: Option<impl Fn(&[u8]) -> bool>,
+        edit: impl FnOnce(&Self) -> Result<(Vec<(Vec<u8>, StatData)>, T)>,
+    ) -> Result<(Self, T)> {
         // Check the final representation before touching paths. The second
         // encoding differs only in stat fields of materialized files.
         let encode = |this: &mut Self| -> Result<()> {
@@ -751,7 +782,7 @@ impl<H: HashKind> CheckedIndex<H> {
             Ok(())
         };
         encode(&mut self)?;
-        let mut stats = edit()?;
+        let (mut stats, result) = edit(&self)?;
         if !stats.is_empty() {
             stats.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             let mut found = 0;
@@ -770,7 +801,7 @@ impl<H: HashKind> CheckedIndex<H> {
             }
             encode(&mut self)?;
         }
-        self.publish(ctx)
+        Ok((self, result))
     }
 
     pub(crate) fn refresh(self, ctx: &Context<'_>) -> Result<()> {

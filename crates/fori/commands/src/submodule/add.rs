@@ -396,6 +396,8 @@ impl Add<'_> {
         let mut registration = Vec::new();
         pair(&mut registration, name, "url", self.url)?;
         mapping::parse(&registration)?;
+        let parent = super::fresh::Parent::capture(ctx)?;
+        let parent_head = revision::head::<H>(&ctx.repo.layout)?;
         let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let original = mapping::contents(root)?;
         if original.is_none() && base.index.cursor().get(b".gitmodules", 0)?.is_some_and(|e| e.flags.skip_worktree) {
@@ -492,10 +494,12 @@ impl Add<'_> {
             if child.layout.git_dir != dir.join(".git") && !child.layout.index_file.is_file() {
                 return Err(Error::invalid("incomplete submodule checkout; inspect the child index before adding"));
             }
-            let head = revision::head::<H>(&child.layout)?.id.ok_or_else(|| {
+            let current = revision::head::<H>(&child.layout)?;
+            let head = current.id.ok_or_else(|| {
                 Error::invalid(format!("'{}' does not have a commit checked out", String::from_utf8_lossy(self.path)))
             })?;
-            (Some(child), None, head)
+            let inputs = super::fresh::Parent::configuration(&child.layout)?;
+            (Some((child, current, inputs)), None, head)
         } else {
             if retry || reconfigure {
                 return Err(Error::unsupported("re-registering an unpopulated submodule"));
@@ -608,30 +612,86 @@ impl Add<'_> {
         edits.push(b".gitmodules", Action::Stage(0, blob, 0o100644, Default::default(), Default::default()));
         edits.push(self.path, Action::Stage(0, head, 0o160000, stat, Default::default()));
         let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, edits)?;
-        let registration = Registration::prepare(root, &config, saved, original, &local, &manifest, || {
-            Ok(child
-                .as_ref()
-                .map(|repo| revision::head::<H>(&repo.layout))
-                .transpose()?
-                .is_some_and(|current| current.id != Some(head)))
-        })?;
         let retained = fresh.as_ref().is_some_and(|plan| plan.retained());
-        checked.publish_paths(ctx, || {
-            let mut stats = Vec::with_capacity(2);
-            if let Some(plan) = fresh {
-                plan.attach(ctx, self.quiet, self.branch, self.clone, self.progress, &self.references)?;
-                let dir =
-                    tree.stat(RepoPath::new(self.path)?)?.ok_or_else(|| Error::invalid("missing fresh submodule"))?;
-                stats.push((self.path.to_vec(), dir.stat));
+        let adding = fresh.is_some();
+        let check_parent = || {
+            if revision::head::<H>(&ctx.repo.layout)? != parent_head
+                || Repository::resolve_child_git_dir(root)?.as_ref() != Some(&ctx.repo.layout.git_dir)
+            {
+                return Err(Error::invalid("superproject changed during registration"));
             }
-            store.write(ObjectKind::Blob, &manifest)?;
-            registration.publish()?;
-            let actual =
-                tree.stat(RepoPath::new(b".gitmodules")?)?.ok_or_else(|| Error::invalid("missing .gitmodules"))?;
-            stats.push((b".gitmodules".to_vec(), actual.stat));
-            Ok(stats)
-        })?;
-        if child.is_none() {
+            Ok(())
+        };
+        let mut registered = false;
+        checked
+            .publish_add(ctx, |check_index| {
+                let registration = Registration::prepare(root, &config, saved, original, &local, &manifest)?;
+                let mut stats = Vec::with_capacity(2);
+                let (repo, expected, inputs) = if let Some(plan) = fresh {
+                    parent.check(&ctx.repo)?;
+                    registration.check()?;
+                    check_parent()?;
+                    check_index()?;
+                    plan.attach(ctx, self.quiet, self.branch, self.clone, self.progress, &self.references)?;
+                    let dir = mapping::directory(root, self.path)?;
+                    let modules = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
+                    let admin = mapping::directory(&modules, self.name)?;
+                    if Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&admin) {
+                        return Err(Error::invalid("submodule gitdir changed during registration"));
+                    }
+                    let repo = super::children::Child::open(
+                        &dir,
+                        H::FORMAT,
+                        &ctx.overrides,
+                        super::children::Check::Exclusive,
+                    )?
+                    .repo;
+                    let current = revision::head::<H>(&repo.layout)?;
+                    if repo.layout.git_dir != admin || current.id != Some(head) {
+                        return Err(Error::invalid("submodule changed during attachment"));
+                    }
+                    let actual = tree
+                        .stat(RepoPath::new(self.path)?)?
+                        .ok_or_else(|| Error::invalid("missing fresh submodule"))?;
+                    stats.push((self.path.to_vec(), actual.stat));
+                    let inputs = super::fresh::Parent::configuration(&repo.layout)?;
+                    (repo, current, inputs)
+                } else {
+                    child.ok_or_else(|| Error::invalid("missing submodule checkout"))?
+                };
+                let check = move || {
+                    check_parent()?;
+                    mapping::directory(root, self.path)?;
+                    inputs.check(&repo)?;
+                    if revision::head::<H>(&repo.layout)? != expected {
+                        return Err(Error::invalid("submodule changed during registration"));
+                    }
+                    Ok(())
+                };
+                check_index()?;
+                check()?;
+                parent.check(&ctx.repo)?;
+                registration.check()?;
+                store.write(ObjectKind::Blob, &manifest)?;
+                let verify = registration.publish(&local, &manifest, &|| {
+                    check_index()?;
+                    check()
+                })?;
+                registered = true;
+                let actual =
+                    tree.stat(RepoPath::new(b".gitmodules")?)?.ok_or_else(|| Error::invalid("missing .gitmodules"))?;
+                stats.push((b".gitmodules".to_vec(), actual.stat));
+                Ok((stats, move || {
+                    check()?;
+                    verify()
+                }))
+            })
+            .inspect_err(|_| {
+                if registered {
+                    eprintln!("error: published submodule registration; check the index before retrying");
+                }
+            })?;
+        if adding {
             if retained {
                 ctx.line(format!("Reactivating local git directory for submodule '{name}'").as_bytes())?;
             }

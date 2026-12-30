@@ -5353,6 +5353,25 @@ def registered_child(r):
     r.setup('commit', '-qm', 'register')
 
 
+def module_registration(r):
+    module_source(r)
+    r.setup('-C', '../child', 'commit', '--allow-empty', '-qm', 'child')
+    r.write('local', b'staged\n')
+    r.setup('add', 'local')
+    r.write('local', b'worktree\n')
+    r.setup('clone', '-q', '../child', 'existing')
+    r.write('existing/pending', b'child edit\n')
+    r.setup('-C', 'existing', 'add', 'pending')
+    for path in ('existing', 'fresh'):
+        yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', '--name', 'lib/' + path, '../child', path)
+        assert r.setup('rev-parse', ':' + path) == r.setup('-C', path, 'rev-parse', 'HEAD')
+        assert r.setup('show', ':.gitmodules') == (r.root/'.gitmodules').read_bytes()
+        assert r.setup('config', '-f', '.gitmodules', 'submodule.lib/' + path + '.path') == path.encode() + b'\n'
+        assert r.setup('config', 'submodule.lib/' + path + '.url').strip().endswith(b'/child')
+        assert r.setup('show', ':local') == b'staged\n' and (r.root/'local').read_bytes() == b'worktree\n'
+        assert r.setup('-C', 'existing', 'show', ':pending') == b'child edit\n'
+
+
 def module_active_add(r):
     registered_child(r)
     r.setup('config', 'submodule.active', 'lib/*')
@@ -7178,6 +7197,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.name-conflict': module_name_conflict,
          'submodule.reconfigure': module_reconfigure,
          'submodule.active-add': module_active_add,
+         'submodule.registration': module_registration,
          'submodule.child-paths': module_child_paths,
          'submodule.add-transport': module_add_transport,
          'submodule.linked-add': module_linked_add,

@@ -242,6 +242,42 @@ fn protected_reservations_keep_the_first_generation_until_resealed() -> Test {
 }
 
 #[test]
+fn resume_only_the_protected_empty_generation() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-resume-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    for case in ["unsealed", "edited", "retimed", "replaced", "linked", "partial"] {
+        let mut lock = Lock::take(&dir.join(case), FileMode::Private)?;
+        let path = lock.path().to_owned();
+        if case != "unsealed" {
+            lock.protect_empty()?;
+        }
+        match case {
+            "unsealed" => {}
+            "edited" => fs::write(&path, b"peer")?,
+            "retimed" => lock.file().set_modified(std::time::UNIX_EPOCH)?,
+            "replaced" => {
+                fs::rename(&path, dir.join("original"))?;
+                fs::write(&path, b"")?;
+            }
+            "linked" => fs::hard_link(&path, dir.join("alias"))?,
+            _ => {
+                lock.resume_empty()?;
+                lock.write_all(b"partial")?;
+                drop(lock);
+                assert!(!path.exists());
+                continue;
+            }
+        }
+        let before = fs::read(&path)?;
+        assert!(lock.resume_empty().is_err());
+        drop(lock);
+        assert_eq!(fs::read(path)?, before);
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn empty_reservations_preserve_edits_before_and_after_seal() -> Test {
     let dir = std::env::temp_dir().join(format!("fori-empty-lock-{}", std::process::id()));
     fs::create_dir(&dir)?;

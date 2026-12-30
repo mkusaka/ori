@@ -1342,6 +1342,138 @@ def deinit_peers(base, trace, table):
             deinit_peer(base/str(force)/case, trace, table, case, force, seed)
 
 
+def registration_peer(base, trace, table, case, tracked, seed):
+    r = Repo(base, FORI, trace, table, seed=seed)
+    r.git('clone -q . ../source')
+    root = r.root
+    manifest = root/'.gitmodules'
+    config = r.dot/'config'
+    index = r.dot/'index'
+    child = root/'sub'
+    draft = {'early-config': r.dot/'config.lock', 'early-index': r.dot/'index.lock',
+             'config-draft': r.dot/'config.lock', 'manifest-draft': root/'.gitmodules.lock',
+             'late-draft': root/'.gitmodules.lock', 'index-draft': r.dot/'index.lock',
+             'late-index': r.dot/'index.lock'}.get(case)
+    if tracked:
+        manifest.write_bytes(b'# existing\n')
+        r.git('add .gitmodules')
+        r.git('commit -qm manifest')
+    point = 'after-exclusive sub'
+    if case.startswith('early-'):
+        point = 'after-create /.gitmodules.lock'
+    if case.startswith('existing-'):
+        r.git('clone -q ../source sub')
+        point = 'after-create /.gitmodules.lock'
+    if case.startswith('late-'):
+        point = 'after-rename /.git/config'
+    if case.startswith('published-'):
+        point = ('after-rename' if tracked else 'after-exclusive') + ' /.gitmodules'
+    if case == 'exclusive':
+        point = 'before-exclusive /.gitmodules'
+    saved = []
+
+    def image():
+        paths = [config, index, manifest, child/'.git', child/'two']
+        if draft:
+            paths.append(draft)
+        return [(p, p.stat().st_ino, p.read_bytes()) if p.is_file() else (p, None, None) for p in paths]
+
+    def peer():
+        if case.startswith('early-'):
+            check(not child.exists(), 'checkout already visible')
+        else:
+            check((child/'two').is_file(), ('checkout not visible', case))
+        if case.startswith('late-') or case == 'exclusive':
+            check(b'[submodule "lib"]' in config.read_bytes() and (root/'.gitmodules.lock').is_file(),
+                  ('not between publications', case))
+        if case.startswith('published-'):
+            check(b'[submodule "lib"]' in manifest.read_bytes(), ('manifest not published', case))
+        if draft:
+            with draft.open('r+b') as out:
+                out.write(b'# peer\n')
+        elif case in ('early-manifest', 'manifest', 'late-manifest', 'published-manifest', 'exclusive'):
+            with manifest.open('ab') as out:
+                out.write(b'# peer\n')
+        elif case in ('config', 'late-config', 'published-config'):
+            with config.open('ab') as out:
+                out.write(b'# peer\n')
+        elif case in ('index', 'replace', 'existing-replace'):
+            path = index if case == 'index' else manifest
+            shutil.copy2(path, base/'copy')
+            (base/'copy').replace(path)
+        elif case in ('head', 'existing-head', 'late-head'):
+            r.git('-C sub update-ref HEAD HEAD^')
+        elif case == 'existing-attach':
+            r.git('-C sub branch peer HEAD')
+            r.git('-C sub symbolic-ref HEAD refs/heads/peer')
+        elif case in ('existing-config', 'late-child'):
+            r.git('-C sub config test.peer kept')
+        elif case in ('early-head', 'parent'):
+            r.git('update-ref HEAD HEAD^')
+        elif case == 'unrelated':
+            r.git('update-ref refs/heads/unrelated HEAD^')
+        else:
+            raise AssertionError(case)
+        saved.append(image())
+
+    cmd = '-c protocol.file.allow=always submodule add --name lib ../source sub'
+    result = r.overlap(cmd, point, 'rev-parse HEAD', pause_candidate=True, held=['index.lock'],
+                       receipt=peer, success=(case == 'unrelated', True))
+    check(len(saved) == 1 and not result[1], ('missed registration gate', case, result, r.errors))
+    if case == 'unrelated':
+        check(not result[0] and r.git('rev-parse :sub') == r.git('-C sub rev-parse HEAD'), 'wrong gitlink')
+        check(r.git('show :.gitmodules') == manifest.read_bytes().strip(), 'wrong manifest')
+    else:
+        check(result[0] == 128 and saved[0] == image(), ('partial registration', case, result))
+        if draft:
+            draft.unlink()
+    check(not r.errors and not list(root.rglob('*.lock')), ('registration lock', case, r.errors))
+    r.git('fsck --full --strict')
+    if case.startswith('early-'):
+        check(not child.exists() and not (r.dot/'modules/lib').exists(), 'premature attachment')
+    else:
+        r.git('-C sub fsck --full --strict')
+
+
+def registration_hook(base, trace, table, target, veto, seed):
+    r = Repo(base, FORI, trace, table, seed=seed)
+    r.git('clone -q . ../source')
+    hook = base/'template/hooks/post-checkout'
+    hook.parent.mkdir(parents=True)
+    hook.write_text('#!/bin/sh\nset -e\necho seen > note\necho "# peer" >> "../$TARGET"\nexit "$VETO"\n')
+    hook.chmod(0o755)
+    r.env.update(GIT_TEMPLATE_DIR=str(base/'template'), TARGET=target, VETO=str(int(veto)))
+    index = (r.dot/'index').read_bytes()
+    config = (r.dot/'config').read_bytes()
+    cmd = '-c protocol.file.allow=always submodule add --name lib ../source sub'
+    result = r.run(cmd, exe=FORI)
+    check((r.root/'sub/note').read_bytes() == b'seen\n', 'missing checkout hook')
+    check(result.returncode == 128 and (r.dot/'index').read_bytes() == index, ('hook registration', target, veto))
+    check((r.root/target).read_bytes().endswith(b'# peer\n'), ('lost hook edit', target, veto))
+    check((r.dot/'config').read_bytes() == config, 'unexpected registration')
+    if target.endswith('.lock'):
+        (r.root/target).unlink()
+        check(not (r.root/'.gitmodules').exists(), 'published disputed manifest')
+    check(not list(r.root.rglob('*.lock')), 'unexpected registration lock')
+    r.git('fsck --full --strict')
+    r.git('-C sub fsck --full --strict')
+
+
+def registration_peers(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table)
+    for veto in (False, True):
+        for target in ('.gitmodules', '.gitmodules.lock', '.git/config.lock', '.git/index.lock'):
+            registration_hook(base/'hook'/str(veto)/target, trace, table, target, veto, seed)
+    for tracked in (False, True):
+        for case in ('early-config', 'early-index', 'early-manifest', 'early-head',
+                     'manifest', 'config', 'index', 'manifest-draft', 'config-draft', 'index-draft',
+                     'head', 'parent', 'late-config', 'late-manifest', 'late-draft', 'late-index',
+                     'late-head', 'late-child', 'existing-head', 'existing-attach', 'existing-config',
+                     'published-manifest', 'published-config', 'unrelated',
+                     *(('replace', 'existing-replace') if tracked else ('exclusive',))):
+            registration_peer(base/str(tracked)/case, trace, table, case, tracked, seed)
+
+
 def sync_peer(base, trace, table, action, case, seed):
     r = Repo(base, FORI, trace, table, seed=seed)
     manifest = r.root/'.gitmodules'
@@ -3371,6 +3503,7 @@ def main():
                 fetched_checkout(base/('fetched-' + backend), trace, backend == 'reftable')
                 deinit_peers(base/('deinit-' + backend), trace, backend == 'reftable')
                 sync_peers(base/('sync-' + backend), trace, backend == 'reftable')
+                registration_peers(base/('registration-' + backend), trace, backend == 'reftable')
                 local_siblings(base/('local-' + backend), trace, backend == 'reftable')
         seed = Repo(base/'seed', GIT, {}, False)
         for left in (FORI, GIT):

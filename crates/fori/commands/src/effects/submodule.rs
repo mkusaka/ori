@@ -1,7 +1,7 @@
 //! Submodule commands prepare all related files before the first publication.
 use crate::{
     config::{self, Matcher, Outcome, Request},
-    submodule::{manifest_contents, sync},
+    submodule::sync,
 };
 use fori_core::{Error, FileMode, Lock, Result};
 use std::{
@@ -19,13 +19,14 @@ const CONFIG_LIMIT: u64 = 16 * 1024 * 1024;
 
 struct PreparedConfig {
     path: PathBuf,
-    original: Image,
+    original: Option<Image>,
     lock: fori_core::ClosedLock,
     prepared: Image,
 }
 
 impl PreparedConfig {
-    fn write(path: PathBuf, original: Image, mut lock: Lock, mode: Permissions, bytes: &[u8]) -> Result<Self> {
+    fn write(path: PathBuf, original: Option<Image>, mut lock: Lock, mode: Permissions, bytes: &[u8]) -> Result<Self> {
+        lock.protect_empty()?;
         let written = lock.write_all(bytes).and_then(|()| lock.file().set_permissions(mode));
         let (lock, draft) = super::seal_draft(lock, bytes, "inspect submodule draft")?;
         written.map_err(|e| Error::io("prepare submodule file", &path, e))?;
@@ -34,12 +35,30 @@ impl PreparedConfig {
 
     fn check(&self) -> Result<()> {
         self.prepared.check(self.lock.path())?;
-        self.original.check(&self.path)
+        if let Some(original) = &self.original {
+            return original.check(&self.path);
+        }
+        match self.path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::io("inspect", &self.path, e)),
+            Ok(_) => Err(Error::invalid(".gitmodules appeared during registration")),
+        }
     }
 
     fn publish(self) -> Result<()> {
         self.check()?;
-        self.lock.commit()
+        if self.original.is_some() { self.lock.commit() } else { self.lock.commit_new() }
+    }
+
+    fn pin<'a>(&self, bytes: &'a [u8]) -> Result<impl Fn() -> Result<()> + use<'a>> {
+        let draft = self.lock.path();
+        let meta = draft.symlink_metadata().map_err(|e| Error::io("inspect", draft, e))?;
+        let pin = fori_core::pin_verified_file(draft, &meta, bytes)?;
+        let path = self.path.clone();
+        Ok(move || {
+            let _keep_alive = &pin;
+            fori_core::verify_file(&path, &meta, bytes)
+        })
     }
 }
 
@@ -67,7 +86,7 @@ impl Configs {
                 }
                 std::mem::swap(&mut old, &mut new);
             }
-            locks.push(PreparedConfig::write(file.clone(), original, lock, meta.permissions(), &old)?);
+            locks.push(PreparedConfig::write(file.clone(), Some(original), lock, meta.permissions(), &old)?);
         }
         let configs = Self(locks);
         configs.check()?;
@@ -103,7 +122,7 @@ impl Deinit {
                 return Err(Error::invalid("configuration changed during deinit"));
             }
             let original = Image::new(&meta, &current)?;
-            locks.push(PreparedConfig::write(path, original, lock, meta.permissions(), &after)?);
+            locks.push(PreparedConfig::write(path, Some(original), lock, meta.permissions(), &after)?);
         }
         Ok(Self(Configs(locks)))
     }
@@ -158,8 +177,8 @@ impl Deinit {
 }
 
 pub(crate) struct Registration {
-    config_lock: Lock,
-    file_lock: Lock,
+    config: PreparedConfig,
+    file: PreparedConfig,
 }
 
 impl Registration {
@@ -170,26 +189,60 @@ impl Registration {
         original: Option<(Vec<u8>, Permissions)>,
         local: &[u8],
         manifest: &[u8],
-        head_changed: impl FnOnce() -> Result<bool>,
     ) -> Result<Self> {
         let file = root.join(".gitmodules");
-        let mut config_lock = Lock::take(config, FileMode::Normal)?;
-        let mut file_lock = Lock::take(&file, FileMode::Normal)?;
-        if manifest_contents(root)? != original || sync::read(config)? != saved || head_changed()? {
-            return Err(Error::invalid("submodule changed during registration"));
-        }
-        config_lock.file().set_permissions(saved.1).map_err(|e| Error::io("chmod", config, e))?;
-        if let Some((_, permissions)) = original {
-            file_lock.file().set_permissions(permissions).map_err(|e| Error::io("chmod", &file, e))?;
-        }
-        config_lock.write_all(local).map_err(|e| Error::io("write", config, e))?;
-        file_lock.write_all(manifest).map_err(|e| Error::io("write", &file, e))?;
-        Ok(Self { config_lock, file_lock })
+        let config_lock = Lock::take(config, FileMode::Private)?;
+        config_lock.protect_empty()?;
+        let mode = if original.is_some() { FileMode::Private } else { FileMode::Normal };
+        let file_lock = Lock::take(&file, mode)?;
+        file_lock.protect_empty()?;
+        let prepare = |path: PathBuf, lock: Lock, before: Option<(Vec<u8>, Permissions)>, bytes: &[u8]| {
+            let (image, mode) = if let Some((expected, permissions)) = before {
+                let (current, meta) = read(&path, CONFIG_LIMIT)?;
+                if current != expected || meta.permissions() != permissions {
+                    return Err(Error::invalid("submodule changed during registration"));
+                }
+                (Some(Image::new(&meta, &current)?), permissions)
+            } else {
+                let meta = lock.file().metadata().map_err(|e| Error::io("inspect", lock.path(), e))?;
+                (None, meta.permissions())
+            };
+            PreparedConfig::write(path, image, lock, mode, bytes)
+        };
+        let config = prepare(config.to_owned(), config_lock, Some(saved), local)?;
+        let file = prepare(file, file_lock, original, manifest)?;
+        Ok(Self { config, file })
     }
 
-    pub(crate) fn publish(self) -> Result<()> {
-        self.config_lock.commit()?;
-        self.file_lock.commit()
+    pub(crate) fn check(&self) -> Result<()> {
+        self.config.check()?;
+        self.file.check()
+    }
+
+    pub(crate) fn publish<'a>(
+        self,
+        local: &'a [u8],
+        manifest: &'a [u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<impl Fn() -> Result<()> + use<'a>> {
+        let config = self.config.pin(local)?;
+        let file = self.file.pin(manifest)?;
+        self.file.check()?;
+        check()?;
+        self.config.publish()?;
+        let finish = || {
+            config()?;
+            check()?;
+            self.file.publish()?;
+            let verify = move || {
+                config()?;
+                file()
+            };
+            verify()?;
+            check()?;
+            Ok(verify)
+        };
+        finish().inspect_err(|_| eprintln!("error: published submodule config; check .gitmodules and the index"))
     }
 }
 
@@ -209,7 +262,7 @@ fn busy_child_config_aborts_manifest_and_parent() -> std::result::Result<(), Box
         .into_iter()
         .map(|path| (path, vec![(b"remote.url".to_vec(), b"new".to_vec())]))
         .collect();
-    let (bytes, mode) = manifest_contents(root)?.ok_or("missing manifest")?;
+    let (bytes, mode) = crate::submodule::manifest_contents(root)?.ok_or("missing manifest")?;
     let publish = || -> Result<()> {
         let manifest = Manifest::prepare(root, &bytes, mode, b"changed")?;
         let configs = Configs::sync(&edits)?;
@@ -237,7 +290,7 @@ impl Manifest {
             return Err(Error::invalid(".gitmodules changed during edit"));
         }
         let original = Image::new(&meta, bytes)?;
-        PreparedConfig::write(file, original, lock, permissions, updated).map(Self)
+        PreparedConfig::write(file, Some(original), lock, permissions, updated).map(Self)
     }
 
     pub(crate) fn publish(self) -> Result<()> {
