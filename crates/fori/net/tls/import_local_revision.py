@@ -95,7 +95,7 @@ def check(root, client, fmt):
     if client == git:
         return
     for mode, rev, sent in [('plain', b'missing', None), ('plain', old, None), ('duplicate', b'main', None),
-                            ('dangling', b'main', None), ('switch', b'main', None),
+                            ('dangling', b'HEAD', None), ('switch', b'main', None),
                             ('mismatch', b'topic/base', SIDE), ('extra', b'also', ALSO), ('wrong', b'also', ALSO),
                             ('wrong', b'topic/base', SIDE), ('cut', b'main', MAIN), ('late', b'main', MAIN)]:
         result, names = invoke(client, mode, rev, [])

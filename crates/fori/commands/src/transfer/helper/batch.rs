@@ -271,19 +271,16 @@ impl Batch {
         let refs = std::mem::take(&mut self.refs);
         let advertised = refs.iter().find(|r| r.name == b"HEAD");
         let head = advertised.and_then(|r| r.symref.as_deref());
-        let direct = advertised.filter(|r| r.symref.is_none());
-        if direct.is_some_and(|r| r.hex.is_empty()) {
-            return Err(Error::unsupported("remote import HEAD"));
-        }
+        let direct = advertised.filter(|r| r.symref.is_none() && !r.hex.is_empty());
         let single = matches!(selection, Some(Snapshot::Single { .. } | Snapshot::Revision { .. }));
         if refs.len() > 2 && selection.is_none() {
             return Err(Error::unsupported("selective multi-branch import"));
         }
-        if let Some(head) = head
-            && (!head.starts_with(b"refs/heads/") || !refs.iter().any(|r| r.name == head && r.symref.is_none()))
-        {
-            return Err(Error::invalid("missing helper HEAD target"));
+        if head.is_some_and(|name| !name.starts_with(b"refs/heads/")) {
+            return Err(Error::invalid("invalid helper HEAD target"));
         }
+        // An unlisted branch cannot supply the default, but need not block an explicit selection.
+        let head = head.filter(|name| refs.iter().any(|r| r.name == *name && r.symref.is_none()));
         let selected = match selection {
             Some(Snapshot::Revision { source, .. }) => {
                 // Import requests name refs, not object IDs. Never reinterpret a full ID as a branch.
@@ -317,7 +314,7 @@ impl Batch {
             _ => None,
         };
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
-        // A direct HEAD has no importable branch name. Only explicit selections can bypass it.
+        // Neither an object ID nor an unknown HEAD is an importable branch name.
         let checkout = selected
             .as_deref()
             .or(head)

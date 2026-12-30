@@ -100,7 +100,7 @@ def check(root, client, fmt):
         return
     for mode, rev, sent in [('plain', 'missing', False), ('plain', old.decode(), False),
                             ('heads', 'base', False), ('peel', 'base', False), ('null-head', 'base', False),
-                            ('dangling', 'base', False), ('no-head', 'HEAD', False), ('symbolic', 'base', False),
+                            ('dangling', 'HEAD', False), ('no-head', 'HEAD', False), ('symbolic', 'base', False),
                             ('mismatch', 'base', True), ('unknown', 'base', True), ('extra', 'base', True),
                             ('head', 'base', True), ('public', 'base', True), ('alias', 'base', True),
                             ('cut', 'base', True), ('late', 'base', True)]:

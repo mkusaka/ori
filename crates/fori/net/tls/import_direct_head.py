@@ -13,6 +13,7 @@ ALIAS = HEADS+b'alias'
 
 
 def serve(mode):
+    unresolved, _, mode = mode.rpartition('-with-')
     root = Path(os.environ['HOME'])
     inp, out = sys.stdin.buffer, sys.stdout.buffer
     with (root/'calls').open('ab') as log:
@@ -43,11 +44,22 @@ def serve(mode):
                 old, new = (root/'ids').read_bytes().splitlines()
                 head = {'old': old, 'unknown': b'?', 'null': b'0'*len(old), 'symbolic': b'@'+MAIN,
                         'dangling': b'@refs/heads/gone', 'unlisted': b'1'*len(old)}.get(mode, new)
+                if unresolved:
+                    head = {'unknown': b'?', 'dangling': b'@refs/heads/gone',
+                            'shadow': b'@refs/heads/base'}[unresolved]
                 rows = [head+b' HEAD', new+b' '+MAIN, new+b' '+ALIAS, old+b' '+SIDE]
                 if mode != 'local':
                     rows.append(old+b' '+BASE)
                 if mode == 'unknown-branch':
                     rows[1] = b'? '+MAIN
+                if mode == 'bad-name':
+                    rows[0] = b'@refs/heads/bad..name HEAD'
+                if mode == 'wrong-namespace':
+                    rows[0] = b'@refs/private/main HEAD'
+                if mode == 'bad-id':
+                    rows[0] = b'?extra HEAD'
+                if mode == 'null-branch':
+                    rows[1] = b'0'*len(new)+b' '+MAIN
                 if mode == 'uppercase':
                     rows[0] = new.upper()+b' HEAD'
                 if mode == 'reverse':
@@ -77,7 +89,7 @@ def serve(mode):
             out.flush()
 
 
-def check(root, client, fmt):
+def fixture(root, fmt):
     git = Path(os.environ['FORI_GIT']).resolve()
     env = dict(HOME=str(root), PATH=str(root)+':'+os.environ['PATH'], FORMAT=fmt, LC_ALL='C',
                GIT_CONFIG_NOSYSTEM='1', GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='test@example.invalid',
@@ -85,7 +97,7 @@ def check(root, client, fmt):
     helper = root/'git-remote-directhead'
     helper.write_text('#!/bin/sh\nexec python3 -B "$DRIVER" --serve "$2"\n')
     helper.chmod(0o700)
-    calls, copy = root/'calls', root/'copy'
+    calls = root/'calls'
 
     def setup(*args):
         return sp.check_output([git, *args], cwd=root, env=env, timeout=10, stderr=sp.PIPE)
@@ -105,13 +117,21 @@ def check(root, client, fmt):
             (root/(key+'-local')).write_bytes(setup(*export, ref))
     (root/'extra').write_bytes(setup(*export, b'--refspec='+BRANCHES, MAIN, ALIAS))
 
-    def invoke(tool, mode, flags):
+    def invoke(tool, mode, flags, *, peer=False):
         calls.write_bytes(b'')
-        result = sp.run([tool, '-c', 'protocol.directhead.allow=always', 'clone', '-q', *flags,
+        hooks = ['-c', 'core.hooksPath='+str(root/'hooks')] if peer else []
+        result = sp.run([tool, '-c', 'protocol.directhead.allow=always', *hooks, 'clone', '-q', *flags,
                          'directhead::'+mode, 'copy'], cwd=root, env=env, capture_output=True, timeout=15)
         lines = calls.read_bytes().splitlines()
         assert lines.count(b'capabilities') == lines.count(b'list') == 1, (mode, result.stderr[:180], lines)
         return result, [line[7:] for line in lines if line.startswith(b'import ')]
+
+    return git, env, setup, invoke, old, new
+
+
+def check(root, client, fmt):
+    git, _, setup, invoke, old, new = fixture(root, fmt)
+    copy = root/'copy'
 
     def pair(mode, ref, revision=False, *extra):
         flags = [b'--revision='+ref] if revision else ['--single-branch', '-b', ref.split(b'/', 2)[2]]
@@ -163,7 +183,8 @@ def check(root, client, fmt):
         result, names = invoke(client, mode, flags)
         assert result.returncode == 128 and not names and not copy.exists(), (flags, result.stderr[:180], names)
     for mode in ('null', 'unknown', 'duplicate', 'dangling', 'mismatch', 'extra', 'substitute', 'cut', 'late'):
-        result, names = invoke(client, mode, ['--single-branch', '-b', 'main'])
+        flags = ['--single-branch'] if mode in ('unknown', 'dangling') else ['--single-branch', '-b', 'main']
+        result, names = invoke(client, mode, flags)
         assert result.returncode == 128 and not copy.exists(), (mode, result.stderr[:180], names)
         assert names == ([MAIN] if mode in ('mismatch', 'extra', 'substitute', 'cut', 'late') else []), names
         if mode in ('mismatch', 'extra', 'substitute'):

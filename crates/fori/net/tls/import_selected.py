@@ -39,6 +39,8 @@ def serve(mode):
                 head = b'@refs/heads/main HEAD'
                 if mode == 'dangling':
                     head = b'@refs/heads/absent HEAD'
+                if mode == 'tag-head':
+                    head = b'@refs/tags/absent HEAD'
                 if mode == 'duplicate':
                     rows.append(rows[0])
                 if mode == 'reverse':
@@ -142,7 +144,7 @@ def check(root, client, fmt):
     pair('opaque', b'topic/\xff', '--ref-format=reftable')
     if client == git:
         return
-    for mode in ('missing', 'duplicate', 'dangling', 'switch', 'mismatch', 'extra', 'wrong', 'cut', 'late'):
+    for mode in ('missing', 'duplicate', 'tag-head', 'switch', 'mismatch', 'extra', 'wrong', 'cut', 'late'):
         short = b'absent' if mode == 'missing' else b'topic/base'
         result, calls = invoke(client, mode, short, [])
         assert result.returncode == 128 and not (root/'copy').exists(), (mode, result.returncode, calls)
