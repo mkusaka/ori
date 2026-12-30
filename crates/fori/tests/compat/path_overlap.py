@@ -397,6 +397,43 @@ printf 'token\\0outside/a\\0'
     print('PASS sparse refresh preserved the peer index', flush=True)
 
 
+def special_rule_sources(base):
+    r = Repo(base, FORI, {}, False)
+    index = r.dot / 'index'
+    original = index.read_bytes()
+    pending = r.root / 'pending'
+    pending.write_bytes(b'keep this edit\n')
+    for key, leaf, command in [('core.excludesFile', 'exclude', ['clean', '-fd']),
+                               ('core.attributesFile', 'attributes', ['add', 'pending'])]:
+        for local in (True, False):
+            source = r.dot / 'info' / leaf if local else base / leaf
+            source.parent.mkdir(exist_ok=True)
+            args = command if local else ['-c', f'{key}={source}', *command]
+            for link in (False, True):
+                source.write_bytes(b'pending\n')
+                fifo = base / 'replacement'
+                os.mkfifo(fifo)
+                if link:
+                    alias = base / 'alias'
+                    alias.symlink_to(fifo)
+                    alias.replace(source)
+                else:
+                    fifo.replace(source)
+                # No writer connects. A blocking open would stall before fstat.
+                result = subprocess.run(argv(FORI, args), cwd=r.root, env=r.env,
+                                        capture_output=True, timeout=10)
+                check(result.returncode == 128 and b'not a regular file' in result.stderr,
+                      (leaf, local, link, result.returncode, result.stderr))
+                check(source.is_fifo() and source.is_symlink() == link, (leaf, 'replacement lost'))
+                check(index.read_bytes() == original and not (r.dot / 'index.lock').exists(), leaf)
+                check(pending.read_bytes() == b'keep this edit\n', (leaf, 'worktree changed'))
+                source.unlink()
+                if link:
+                    fifo.unlink()
+    r.git('fsck --strict')
+    print('PASS nonregular ignore and attribute sources stopped before clean or add', flush=True)
+
+
 def saved_stash_cleanup(base):
     r = Repo(base, FORI, {}, True)
     cmd, data = prepare(r, 'push-quiet')
@@ -952,6 +989,7 @@ def main():
             tracking_peers(base/'tracking', trace)
             sparse_status_peer(base/'sparse-status')
             archive_list_peer(base/'archive-list', trace)
+            special_rule_sources(base/'rule-sources')
             saved_stash_cleanup(base/'stash-cleanup')
             stash_cleanup_peers(base/'stash-peers')
             stash_reservation_closes(base/'stash-closes')

@@ -524,6 +524,95 @@ def update_untracked(r):
     yield step('diff', '--cached', '--name-only')
 
 
+def trailer_synopsis(r):
+    yield step('-C', '.', 'interpret-trailers', '-h')
+
+
+def rule_sources(r):
+    seed(r)
+    r.write('pending', b'worktree edit\n')
+    for key, leaf, content, args in [
+            ('core.excludesFile', 'exclude', b'pending\n', ('check-ignore', '-v', 'pending')),
+            ('core.attributesFile', 'attributes', b'a selected\n', ('check-attr', 'selected', '--', 'a'))]:
+        r.write('.git/' + leaf, content)
+        link = r.root / '.git/info' / leaf
+        link.unlink(missing_ok=True)
+        link.symlink_to('../' + leaf)
+        yield step(*args)
+        link.unlink()
+        yield step('-c', key + '=.git/' + leaf, *args)
+        yield step('-c', key + '=' + os.devnull, *args)
+        link.symlink_to(os.devnull)
+        yield step(*args)
+        link.unlink()
+        yield step('-c', key + '=.git/absent', *args)
+    assert (r.root / 'pending').read_bytes() == b'worktree edit\n'
+
+
+def mode_selection(r):
+    for name in ('absent', 'plain', 'exec'):
+        os.utime(r.write(name, b'base\n'), (1600000000,) * 2)
+    (r.root / 'exec').chmod(0o755)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'modes')
+    (r.root / 'absent').unlink()
+    r.write('.git/info/attributes', b'plain selected\nexec selected\n')
+    return (':(attr:selected)', ':(exclude,attr:builtin_objectmode=100755)')
+
+
+def mixed_mode_listing(r):
+    specs = mode_selection(r)
+    r.write('plain', b'changed\n')
+    r.write('exec', b'changed\n')
+    for args in (specs, specs[::-1]):
+        yield step('ls-files', '--error-unmatch', '--', *args)
+        yield step('ls-files', '-m', '--', *args)
+        yield step('status', '--short', '--', *args)
+    yield step('status', '--porcelain=v2', '--', ':(attr:selected)plain', specs[1])
+    assert not (r.root / 'absent').exists()
+
+
+def mixed_mode_add(r, *opts):
+    specs = mode_selection(r)
+    r.write('plain', b'changed\n')
+    r.write('exec', b'outside\n')
+    yield step('add', *opts, '-n', '--', *specs)
+    yield step('add', *opts, '--', *specs[::-1])
+    assert r.setup('diff', '--cached', '--name-only') == b'plain\n'
+    assert r.setup('show', ':exec') == r.setup('show', ':absent') == b'base\n'
+    yield step('status', '--short')
+
+
+def mixed_mode_rm(r):
+    specs = mode_selection(r)
+    r.write('exec', b'leave this edit\n')
+    yield step('rm', '-n', '-r', '--', *specs[::-1])
+    yield step('rm', '-r', '--', *specs)
+    assert r.setup('diff', '--cached', '--name-only') == b'plain\n'
+    assert (r.root / 'exec').read_bytes() == b'leave this edit\n'
+    assert not (r.root / 'plain').exists()
+    yield step('status', '--short')
+
+
+def mixed_mode_missing(r):
+    _, negative = mode_selection(r)
+    # Once the positive matches the missing path, mode lookup must still fail.
+    for cmd in [('ls-files',), ('status', '--short'), ('add',), ('add', '-u'), ('rm', '-r')]:
+        yield step(*cmd, '--', ':(attr:!selected)', negative)
+        assert not r.setup('diff', '--cached', '--name-only')
+    assert (r.root / 'plain').read_bytes() == (r.root / 'exec').read_bytes() == b'base\n'
+
+
+def mixed_mode_unmatched(r):
+    _, negative = mode_selection(r)
+    for specs in [(':(attr:other)', negative), (negative, ':(attr:other)'),
+                  ('plain', ':(attr:other)', negative), ('absent-name', negative)]:
+        yield step('add', '-u', '--', *specs)
+    yield step('rm', '-r', '--', ':(attr:other)', negative)
+    yield step('add', '--', ':(attr:other)', negative)
+    assert not r.setup('diff', '--cached', '--name-only')
+
+
 def hook_synopsis(r):
     # Compare the terminating blank line as bytes, not just nonempty help.
     yield step('-C', '.', 'hook', '-h')
@@ -2076,6 +2165,14 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.split-status': split_status,
          'ordinary.directory-patterns': directory_patterns,
          'ordinary.worktree-config': worktree_config,
+         'ordinary.trailer-synopsis': trailer_synopsis,
+         'ordinary.rule-sources': rule_sources,
+         'ordinary.mixed-mode-listing': mixed_mode_listing,
+         'ordinary.mixed-mode-add': mixed_mode_add,
+         'ordinary.mixed-mode-update': lambda r: mixed_mode_add(r, '-u'),
+         'ordinary.mixed-mode-rm': mixed_mode_rm,
+         'ordinary.mixed-mode-missing': mixed_mode_missing,
+         'ordinary.mixed-mode-unmatched': mixed_mode_unmatched,
          'ordinary.hook-synopsis': hook_synopsis,
          'ordinary.missing-rule-queries': missing_rule_queries,
          'ordinary.missing-rule-sources': missing_rule_sources,
