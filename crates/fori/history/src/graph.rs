@@ -12,7 +12,11 @@ mod write;
 // The chain names a file, not just a checksum. Case can distinguish two layers.
 fn layer_name<H: HashKind>(line: &[u8]) -> Option<(Id<H>, String)> {
     let id = Id::from_hex(line)?;
-    Some((id, format!("graph-{}.graph", std::str::from_utf8(line).ok()?)))
+    let mut name = String::with_capacity(12 + line.len());
+    name.push_str("graph-");
+    name.push_str(std::str::from_utf8(line).ok()?);
+    name.push_str(".graph");
+    Some((id, name))
 }
 pub use bloom::Filter;
 pub use write::{BloomWrite, GraphCheck, GraphImage};
@@ -79,6 +83,34 @@ impl Chunks {
         }
         Some(out)
     }
+}
+
+// Keep the size check and the read on the same descriptor. Growth after
+// the stat must not make a bounded chain probe allocate without limit.
+fn read_chain(file: impl std::io::Read, len: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MAX: u64 = 256 * 66;
+    if len > MAX {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(len as usize + 1);
+    file.take(MAX + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= MAX as usize).then_some(bytes)
+}
+
+#[test]
+fn chain_read_checks_the_observed_size_and_the_actual_input() {
+    let limit = 256 * 66;
+    let bytes = vec![b'a'; limit + 17];
+    for observed in [0, 41, limit as u64] {
+        assert_eq!(read_chain(&bytes[..limit], observed).as_deref(), Some(&bytes[..limit]));
+        let mut growing = bytes.as_slice();
+        assert!(read_chain(&mut growing, observed).is_none());
+        assert_eq!(growing.len(), 16);
+    }
+    let mut oversized = bytes.as_slice();
+    assert!(read_chain(&mut oversized, u64::MAX).is_none());
+    assert_eq!(oversized, bytes);
 }
 
 enum Image {
@@ -497,21 +529,24 @@ impl<H: HashKind> Graph<H> {
         let image = |path: &Path| {
             if paged { Some(Image::Paged(pages::Pages::open(path)?)) } else { Some(Image::Full(fs::read(path).ok()?)) }
         };
-        let info = objects.join("info");
-        let single = info.join("commit-graph");
-        if single.exists() {
-            return Self::from_layers(vec![Layer::load_reporting(image(&single)?, &[], warn, single)?]);
+        let mut path = std::path::PathBuf::with_capacity(
+            objects.as_os_str().len() + 1 + "info/commit-graphs/commit-graph-chain".len(),
+        );
+        path.push(objects);
+        path.push("info/commit-graph");
+        if path.exists() {
+            return Self::from_layers(vec![Layer::load_reporting(image(&path)?, &[], warn, path)?]);
         }
-        let dir = info.join("commit-graphs");
-        let chain = dir.join("commit-graph-chain");
-        if fs::metadata(&chain).ok()?.len() > 256 * 66 {
-            return None;
-        }
-        let list = fs::read(chain).ok()?;
+        path.set_file_name("commit-graphs");
+        path.push("commit-graph-chain");
+        let file = fs::File::open(&path).ok()?;
+        let len = file.metadata().ok()?.len();
+        let list = read_chain(file, len)?;
+        path.pop();
         let mut layers = Vec::new();
         for line in list.strip_suffix(b"\n").unwrap_or(&list).split(|&b| b == b'\n') {
             let (id, name) = layer_name::<H>(line)?;
-            let path = dir.join(name);
+            let path = path.join(name);
             let layer = Layer::load_reporting(image(&path)?, &layers, warn, path)?;
             if id != layer.checksum {
                 return None;

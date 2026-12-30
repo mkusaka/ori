@@ -385,6 +385,107 @@ fn overlapping_tips_keep_git_order_across_walks() -> Test {
 }
 
 #[test]
+fn short_split_layers_survive_rotation_but_new_opens_require_the_complete_chain() -> Test {
+    let repo = Repo::init::<Sha1>()?;
+    let objects = repo.0.join(".git/objects");
+    let dir = objects.join("info/commit-graphs");
+    let chain = dir.join("commit-graph-chain");
+    for message in ["one", "two", "three"] {
+        repo.git(
+            &["-c", "user.name=A", "-c", "user.email=a@example.org", "commit", "-q", "--allow-empty", "-m", message],
+            "",
+        )?;
+        repo.git(&["commit-graph", "write", "--split=no-merge", "--reachable"], "")?;
+    }
+    let expected = repo.list::<Sha1>(&["rev-list", "HEAD"])?;
+    let graph = Graph::<Sha1>::open_for_walk(&objects).ok_or("missing split graph")?;
+    assert_eq!(graph.layer_count(), 3);
+    let names = std::fs::read_to_string(&chain)?;
+    let mut size = 0;
+    for line in names.lines() {
+        size += std::fs::metadata(dir.join(format!("graph-{line}.graph")))?.len();
+    }
+    assert_eq!(graph.bytes_read() as u64, size);
+    let hidden = dir.join("old-chain");
+    std::fs::rename(&chain, &hidden)?;
+    assert!(Graph::<Sha1>::open_for_walk(&objects).is_none());
+    std::fs::write(&chain, format!("{names}{}\n", "0".repeat(40)))?;
+    assert!(Graph::<Sha1>::open_for_walk(&objects).is_none());
+    std::fs::rename(hidden, chain)?;
+    assert!(Graph::<Sha1>::open(&objects).is_some_and(|g| g.verify_checksums()));
+    std::fs::rename(&dir, objects.join("info/old-graphs"))?;
+    assert!(Graph::<Sha1>::open_for_walk(&objects).is_none());
+    assert!(graph.verify_checksums());
+    let store = repo.store()?;
+    let mut history = History::with_graph(&store, Overrides::default(), Some(graph));
+    let actual = history.walk(&expected[..1], Default::default())?.collect::<fori_core::Result<Vec<_>>>()?;
+    assert_eq!(actual, expected);
+    assert_eq!(history.object_reads(), 0);
+    Ok(())
+}
+
+#[test]
+fn short_walk_graph_reads_each_byte_once_and_keeps_paged_validation() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::init::<H>()?;
+        let mut input = String::new();
+        for i in 0..129 {
+            writeln!(input, "commit refs/heads/main\ncommitter A <a@b> {} +0000\ndata 1\nx\n", 1_700_000_000 + i)?;
+        }
+        repo.git(&["fast-import", "--quiet"], &input)?;
+        let ids = repo.list::<H>(&["rev-list", "HEAD"])?;
+        assert_eq!(ids.len(), 129);
+        let tip = ids[0];
+        let store = repo.store::<H>()?;
+        let objects = repo.0.join(".git/objects");
+        let path = objects.join("info/commit-graph");
+        assert!(Graph::<H>::open_for_walk(&objects).is_none());
+        repo.git(&["commit-graph", "write", "--reachable", "--no-changed-paths"], "")?;
+        let mut bytes = std::fs::read(&path)?;
+        let graph = Graph::<H>::open_for_walk(&objects).ok_or("missing graph")?;
+        let initial = graph.bytes_read();
+        assert!(graph.verify_checksums());
+        eprintln!("{} graph file/open/verified {}/{}/{}", H::FORMAT.name(), bytes.len(), initial, graph.bytes_read());
+        assert_eq!(graph.bytes_read(), bytes.len());
+        assert_eq!(initial, bytes.len());
+        let count = |graph| History::with_graph(&store, Overrides::default(), Some(graph)).count_reachable(&[tip], &[]);
+        assert_eq!(count(graph)?, ids.len());
+
+        // Make the tip its own parent, without changing the chunk layout.
+        // An in-memory walk still checks each row lazily and falls back to
+        // the verified commit. Strict graph consumers reject the whole file.
+        let chunk = |tag: &[u8]| -> Test<usize> {
+            let row = bytes[8..]
+                .as_chunks::<12>()
+                .0
+                .iter()
+                .take(bytes[6] as usize)
+                .find(|row| row.starts_with(tag))
+                .ok_or("chunk")?;
+            Ok(usize::try_from(u64::from_be_bytes(row[4..].try_into()?))?)
+        };
+        let names = chunk(b"OIDL")?;
+        let data = chunk(b"CDAT")?;
+        let row =
+            bytes[names..].chunks_exact(H::LEN).take(ids.len()).position(|id| id == tip.as_bytes()).ok_or("tip")?;
+        let parent = data + row * (H::LEN + 16) + H::LEN;
+        bytes[parent..parent + 4].copy_from_slice(&(row as u32).to_be_bytes());
+        let replacement = path.with_extension("new");
+        std::fs::write(&replacement, &bytes)?;
+        std::fs::rename(replacement, &path)?;
+        assert!(Graph::<H>::open(&objects).is_none());
+        assert!(Graph::<H>::open_for_repack(&objects).is_none());
+        let damaged = Graph::<H>::open_for_walk(&objects).ok_or("walk rejected the layer eagerly")?;
+        assert!(!damaged.verify_checksums());
+        assert!(!damaged.repack_links(tip, &mut Vec::new()));
+        assert_eq!(count(damaged)?, ids.len());
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn first_page() -> Test {
     let repo = Repo::init::<Sha1>()?;
     let mut input = String::new();
