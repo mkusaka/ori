@@ -2,7 +2,7 @@
 use super::{index::Held, refs, sequence};
 use crate::{Context, bounded::Budget, prune_packed::Stamp};
 use fori_core::{Error, HashKind, Id, Result};
-use fori_refs::{Edit, RefName, RefStore, Target};
+use fori_refs::{Edit, RefName, RefStore, Resolved, Target};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy)]
@@ -50,17 +50,19 @@ fn direct<H: HashKind>(store: &dyn RefStore<H>, name: &[u8]) -> Result<Option<Id
     }
 }
 
-pub(crate) struct CommitState<H: HashKind> {
+pub(crate) struct CommitState<'a, H: HashKind> {
+    head: &'a Resolved<H>,
     markers: Vec<Marker>,
     journal: Vec<Marker>,
     replay: Option<Replay<H>>,
     auto: Option<Id<H>>,
 }
 
-impl<H: HashKind> CommitState<H> {
+impl<'a, H: HashKind> CommitState<'a, H> {
     pub(crate) fn capture(
         ctx: &Context<'_>,
         store: &dyn RefStore<H>,
+        head: &'a Resolved<H>,
         merge: Option<&[u8]>,
         replay: Option<Replay<H>>,
     ) -> Result<Self> {
@@ -89,7 +91,17 @@ impl<H: HashKind> CommitState<H> {
         } else {
             Vec::new()
         };
-        Ok(Self { markers, journal, replay, auto: direct(store, b"AUTO_MERGE")? })
+        Ok(Self { head, markers, journal, replay, auto: direct(store, b"AUTO_MERGE")? })
+    }
+
+    fn before_move(&self, store: &dyn RefStore<H>) -> Result<()> {
+        self.check(store)?;
+        // Equal tips (including two unborn branches) do not identify the intended checkout.
+        let now = store.resolve(RefName::new(b"HEAD")?)?;
+        if now.name != self.head.name || now.id != self.head.id {
+            return Err(Error::invalid("HEAD changed during commit"));
+        }
+        Ok(())
     }
 
     fn check_heads(&self, store: &dyn RefStore<H>, replay: Option<Replay<H>>, auto: Option<Id<H>>) -> Result<()> {
@@ -131,15 +143,27 @@ impl<H: HashKind> CommitState<H> {
         self.check_journal()
     }
 
-    fn finish(&self, ctx: &Context<'_>, store: &dyn RefStore<H>, committer: &[u8]) -> Result<()> {
+    fn finish(&self, ctx: &Context<'_>, store: &dyn RefStore<H>, committer: &[u8], pending_index: bool) -> Result<()> {
         self.check(store)?;
         if let Some(action) = self.replay {
             sequence::clear_pick_head(ctx, store, matches!(action, Replay::Pick(_)), || self.check(store))?;
             self.check_operation(store, None, self.auto)?;
         }
-        // Do not recreate a repository moved by concurrent absorption.
-        if !ctx.repo.layout.git_dir.is_dir() {
-            return Err(Error::invalid("repository moved during commit"));
+        // A concurrent absorption can move the published branch and logs. Never recreate its old admin.
+        let dir = &ctx.repo.layout.git_dir;
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !pending_index
+                    && self.replay.is_none()
+                    && self.auto.is_none()
+                    && self.markers.iter().all(|m| m.image.is_none()) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(Error::io("inspect", dir, e)),
+            Ok(_) => return Err(Error::invalid("repository moved during commit")),
         }
         // As in sequencer_post_commit_cleanup, AUTO_MERGE hooks see both the journal and merge files.
         let removed =
@@ -160,16 +184,16 @@ pub(crate) fn commit<H: HashKind>(
     edit: Edit<'_, H>,
     committer: &[u8],
     candidate: Option<Held>,
-    state: CommitState<H>,
+    state: CommitState<'_, H>,
 ) -> Result<()> {
-    state.check(store)?;
+    state.before_move(store)?;
     let edits = [edit];
     let proposal = refs::Move::checked(ctx, &edits, committer, refs::log_policy(ctx)?)?;
     proposal.apply(
         store,
-        || state.check(store),
+        || state.before_move(store),
         || {
-            state.finish(ctx, store, committer)?;
+            state.finish(ctx, store, committer, candidate.is_some())?;
             if let Some(index) = candidate {
                 index.publish()?;
             }

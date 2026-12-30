@@ -1,6 +1,7 @@
 mod spill;
 use super::input::decimal;
-use fori_core::{Error, FileMode, HashKind, Id, Lock, Result};
+use crate::effects::marks::{Draft, Generation};
+use fori_core::{Error, HashKind, Id, Result};
 use fori_odb::ObjectStore;
 use spill::Run;
 use std::collections::BTreeMap;
@@ -17,6 +18,7 @@ pub(super) struct Marks<H: HashKind> {
     base: u64,
     dense: Vec<Id<H>>,
     sparse: BTreeMap<u64, Id<H>>,
+    exported: Option<Generation>,
 }
 
 fn number(token: &[u8]) -> Result<u64> {
@@ -156,12 +158,14 @@ impl<H: HashKind> Marks<H> {
             self.spill(true)?;
         }
         let fail = |e| Error::io("write marks", path, e);
-        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if self.exported.is_none()
+            && let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(dir).map_err(fail)?;
         }
-        let mut lock = Lock::take(path, FileMode::Normal)?;
+        let mut draft = Draft::new(path, self.exported.as_ref())?;
         {
-            let mut writer = BufWriter::new(&mut lock);
+            let mut writer = BufWriter::new(&mut draft);
             if let Some(run) = self.runs.last_mut() {
                 for row in run.iter::<H>()? {
                     let (mark, id) = row?;
@@ -174,7 +178,8 @@ impl<H: HashKind> Marks<H> {
             }
             writer.flush().map_err(fail)?;
         }
-        lock.commit()
+        self.exported = Some(draft.publish()?);
+        Ok(())
     }
 }
 

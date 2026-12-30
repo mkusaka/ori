@@ -169,6 +169,41 @@ def commit(opts, phase=None, change=None, site=None, expected=None):
             return new, events
 
 
+def redirect(opts, checkout, phase):
+    from resolution_retirement import conflict, heads, markers
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td).resolve()
+        merge = checkout == 'merge'
+        r = conflict(opts, base, 'bare') if merge else overlap.Repo(base, opts.fori, {}, False, seed=opts.io_seed)
+        old = r.oid()
+        if checkout == 'unborn':
+            r.git('symbolic-ref HEAD refs/heads/unborn')
+        else:
+            r.git('branch peer')
+            if checkout == 'detached':
+                r.git('switch -q --detach')
+        before = r.git('for-each-ref'), r.git('ls-files -s -z'), markers(r), heads(r)
+        hook = r.dot/'hooks'/('prepare-commit-msg' if phase == 'message' else 'reference-transaction')
+        hook.parent.mkdir(exist_ok=True)
+        if phase == 'prepared':
+            # Deliberate raw redirect while the files backend holds HEAD.lock.
+            move = 'cat >/dev/null\ntest "$1" = prepared || exit 0\necho "ref: refs/heads/peer" >.git/HEAD'
+        else:
+            move = shlex.join([str(opts.upstream), '-c', 'core.hooksPath=/dev/null', 'symbolic-ref', 'HEAD', 'refs/heads/peer'])
+            if phase == 'preparing':
+                move = 'cat >/dev/null\ntest "$1" = preparing || exit 0\n'+move
+        hook.write_text('#!/bin/sh\nset -e\n'+move+'\necho moved >>../redirect\n')
+        hook.chmod(0o755)
+        p = r.run('commit' if merge else 'commit --allow-empty -qm test', exe=r.exe)
+        if (p.returncode != 128 or b'HEAD changed during commit' not in p.stderr or b'do not retry' in p.stderr
+                or (base/'redirect').read_bytes() != b'moved\n' or r.git('symbolic-ref HEAD') != b'refs/heads/peer'
+                or before != (r.git('for-each-ref'), r.git('ls-files -s -z'), markers(r), heads(r))
+                or (checkout != 'unborn' and r.oid() != old)):
+            raise RuntimeError(('commit crossed checkout redirect', checkout, phase, p.returncode, p.stderr[:180]))
+        writers.check_locks(r)
+        r.git('fsck --full --strict')
+
+
 def trials(opts, case):
     if case != 'markers':
         yield 'clean hook input', partial(clean, opts, case)
@@ -176,6 +211,10 @@ def trials(opts, case):
     expected, events = commit(opts)
     if opts.fori == opts.upstream:
         return
+    for checkout in ('attached', 'detached', 'unborn', 'merge'):
+        for phase in ('message', 'preparing', 'prepared'):
+            if phase != 'prepared' or not opts.kind.endswith('reftable'):
+                yield ('redirect', checkout, phase), partial(redirect, opts, checkout, phase)
     for phase in ('pre-commit', 'prepared', 'committed'):
         changes = ['new', 'edit', 'replace', 'journal', 'lock', 'merge']
         # A prepared stack already excludes other reftable writers.

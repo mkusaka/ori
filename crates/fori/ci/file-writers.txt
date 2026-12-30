@@ -32,12 +32,13 @@ commands/src/effects/gitlink.rs .persist_new .set_permissions Lock::take*3 TempF
 commands/src/effects/index.rs .set_permissions Lock::take Lock::take_index lock.write_all
 commands/src/effects/index/split.rs .persist .set_modified .set_permissions Lock::take_index TempFile::new fs::remove_file*2 temp.write_all
 commands/src/effects/local.rs .persist_new .set_modified .set_times Lock::take TempFile::new fs::create_dir fs::hard_link fs::remove_file lock.commit lock.write_all*4
+commands/src/effects/marks.rs Lock::take lock.commit lock.write
 commands/src/effects/merge_file.rs .persist .set_len .set_permissions .write*2 TempFile::new file.write_all temp.write_all
 commands/src/effects/message.rs .persist File::create TempFile::new TempFile::with_suffix*2 file.write_all*2 fs::remove_file*2 fs::rename fs::write*2 temp.write_all
 commands/src/effects/migration.rs DirBuilder::new File::create_new file.write_all fs::create_dir fs::remove_dir*2 fs::remove_file import:renameat_with renameat_with
 commands/src/effects/notes.rs Lock::take OFlags::CREATE OFlags::WRONLY fs::create_dir fs::unlinkat
 commands/src/effects/registration.rs .persist_new*2 Lock::take*5 TempFile::new*2 file.write_all*2 fs::create_dir*4 fs::create_dir_all fs::remove_dir*5 fs::remove_dir_all*3 fs::remove_file*3 fs::rename*2 fs::unlinkat fs::write lock.commit*2 lock.write_all pointer.write_all tmp.write_all
-commands/src/effects/remove_link.rs .set_permissions Lock::take*3 file.write_all fs::unlinkat*2 lock.commit
+commands/src/effects/remove_link.rs .set_permissions*2 Lock::take*3 TempFile::new file.write_all fs::mkdirat fs::unlinkat*2 lock.commit temp.write_all
 commands/src/effects/rerere.rs .persist*2 .persist_new .set_modified TempFile::new*2 fs::create_dir*2 fs::remove_dir fs::remove_file lock.commit lock.file_mut().write_all tmp.file_mut().write_all
 commands/src/effects/sequence.rs .persist_new Lock::take*2 file.write_all fs::create_dir*2 fs::remove_dir_all fs::remove_file*2 fs::write
 commands/src/effects/sequence/apply.rs Lock::take*3 file.write_all fs::create_dir*3 fs::remove_file*2 fs::rename fs::write*7
@@ -49,7 +50,7 @@ commands/src/effects/shallow.rs Lock::take fs::remove_file fs::write lock.commit
 commands/src/effects/sparse.rs .set_permissions Lock::take fs::create_dir lock.commit*2 lock.write_all
 commands/src/effects/submodule.rs .set_permissions*5 .unlock Lock::take*6 config_lock.commit config_lock.write_all file_lock.commit file_lock.write_all fs::create_dir fs::unlinkat fs::write lock.commit*2 lock.write_all*3
 commands/src/fast_export/marks.rs Lock::take lock.commit
-commands/src/fast_import/marks.rs Lock::take fs::create_dir_all lock.commit
+commands/src/fast_import/marks.rs fs::create_dir_all
 commands/src/fast_import/marks/spill.rs TempFile::new
 commands/src/fast_import/mod.rs .append .create .write file.write_all
 commands/src/fetch_pack.rs .persist
