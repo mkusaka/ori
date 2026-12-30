@@ -1,7 +1,7 @@
 //! Reduce the requested parents before building the message. Keep intermediate
 //! trees private until every leg has been checked.
 use super::Options;
-use crate::{Context, merge, ranges, revision};
+use crate::{Context, merge, ranges};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::merge::Merged;
 use fori_odb::ObjectStore;
@@ -262,8 +262,10 @@ pub(super) fn fold<H: HashKind>(
         let [base] = bases.as_slice() else {
             return Err(Error::unsupported("octopus needs one merge base per leg"));
         };
-        let base = revision::tree(objects, *base, &mut scratch)?;
-        let tree = revision::tree(objects, head, &mut scratch)?;
+        let base = history.position(*base)?;
+        let base = history.get(base)?.tree;
+        let pos = history.position(head)?;
+        let tree = history.get(pos)?.tree;
         let next = merge([base, result.root, tree], &strategy, &result.plan)?;
         if !next.plan.gitlink_forwards.is_empty() {
             return Err(Error::unsupported("octopus submodule update"));

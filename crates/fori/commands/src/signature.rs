@@ -260,6 +260,8 @@ impl Trust {
     }
 }
 
+pub(crate) use fori_history::{check_armor, has_signer};
+
 pub(crate) fn check_verification(ctx: &Context<'_>) -> Result<()> {
     Trust::minimum(ctx).map(|_| ())
 }
@@ -332,6 +334,10 @@ fn inspect(
     stream: Stream<'_>,
     diagnostics: &mut dyn Write,
 ) -> Result<Verdict> {
+    check_armor(armor)?;
+    if !has_signer(payload) {
+        return Ok(Verdict::Missing);
+    }
     // Verification must also work in a read-only repository. Like Git,
     // put detached verification material in the process temporary directory.
     let mut signature = TempFile::new(&env::temp_dir(), FileMode::Private)?;

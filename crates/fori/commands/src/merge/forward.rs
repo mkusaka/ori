@@ -72,9 +72,11 @@ impl CheckedPull<'_> {
         ctx: &mut Context<'_>,
         objects: &fori_odb::ObjectStore<H>,
         next: Id<H>,
-    ) -> Result<()> {
+    ) -> Result<Id<H>> {
         self.opts.verify_signatures = true;
-        super::verify::tip(ctx, objects, &self.opts, next)
+        let replacements = ranges::replacements(ctx)?;
+        super::verify::tips(ctx, objects, &self.opts, &replacements, &[next])?;
+        replacements.resolve(next)
     }
 }
 
@@ -421,6 +423,8 @@ fn execute<H: HashKind>(
     if action.is_none() && opts.verify_signatures {
         crate::signature::check_verification(ctx)?;
     }
+    // Keep logical parent IDs, but check out the same commit bytes we authenticate.
+    let replacements = if opts.verify_signatures { ranges::replacements(ctx)? } else { Default::default() };
     let sparse_forward = group.is_none()
         && !opts.ours
         && !opts.squash
@@ -458,12 +462,12 @@ fn execute<H: HashKind>(
     let Some(before) = resolved.id else {
         // builtin/merge.c:read_empty uses read-tree -m -u from the empty
         // tree. It does not write ORIG_HEAD or run the post-merge hook.
-        let tree = revision::tree(&objects, next, &mut Vec::new())?;
+        let tree = revision::tree(&objects, replacements.resolve(next)?, &mut Vec::new())?;
         let empty = fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?;
         let mut plan = fori_diff::merge::Plan::default();
         plan.trees.insert(empty, Vec::new());
         super::preflight::target(ctx, &objects, empty, tree, Some(&plan))?;
-        super::verify::tip(ctx, &objects, &opts, next)?;
+        super::verify::tips(ctx, &objects, &opts, &replacements, &[next])?;
         if !switch::transition(
             ctx,
             &objects,
@@ -519,14 +523,16 @@ fn execute<H: HashKind>(
     let squash = opts.squash.then(|| super::squash::message(ctx, &objects, before, heads)).transpose()?;
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
     if octopus || opts.ff == FastForward::Never || (!sparse_forward && !graph.is_ancestor(before, next)?) {
+        let verify =
+            |ctx: &mut Context<'_>, tips: &[Id<H>]| super::verify::tips(ctx, &objects, &opts, &replacements, tips);
         let bases = graph.merge_bases(before, &[next])?;
         if !opts.unrelated && bases.is_empty() {
-            super::verify::tip(ctx, &objects, &opts, next)?;
+            verify(ctx, heads)?;
             original(ctx, &*store, before)?;
             return Err(Error::invalid("refusing to merge unrelated histories"));
         }
         if opts.ff == FastForward::Only {
-            super::verify::tip(ctx, &objects, &opts, next)?;
+            verify(ctx, heads)?;
             original(ctx, &*store, before)?;
             if ctx.repo.config.boolean("advice.diverging", true)? {
                 eprintln!(
@@ -541,9 +547,6 @@ fn execute<H: HashKind>(
         let keep_head = group.as_ref().is_none_or(|g| g.keep_head);
         if let Some(group) = group {
             output = group.progress;
-            for &tip in group.heads.iter().skip(1) {
-                super::verify::tip(ctx, &objects, &opts, tip)?;
-            }
             source.heads = group.raw;
             source.parents = group.heads;
             message = group.title;
@@ -551,7 +554,7 @@ fn execute<H: HashKind>(
         if octopus && opts.methods.iter().any(|m| matches!(*m, b"ort" | b"recursive")) {
             // Explicit two-head strategies reject the reduced parent list
             // after creating the autostash, without attempting a checkout.
-            super::verify::tip(ctx, &objects, &opts, next)?;
+            verify(ctx, &source.parents)?;
             original(ctx, &*store, before)?;
             let saved = if autostash { Saved::create(ctx, &objects, before)? } else { None };
             eprintln!("error: Not handling anything other than two heads merge.");
@@ -609,7 +612,7 @@ fn execute<H: HashKind>(
             // Check the exact plan that will be installed, including clean edits.
             let dirty = super::preflight::sparse_conflicts(ctx, &objects, &snapshot.index, old, &merged)?;
             if !dirty.is_empty() {
-                super::verify::tip(ctx, &objects, &opts, next)?;
+                verify(ctx, &source.parents)?;
                 original(ctx, &*store, before)?;
                 eprintln!("error: Your local changes to the following files would be overwritten by merge:");
                 for path in dirty {
@@ -669,7 +672,7 @@ fn execute<H: HashKind>(
             crate::sequence::check_locks(names.map(|name| layout.git_dir.join(name)))?;
         }
         source.annotate(ctx, &mut message)?;
-        super::verify::tip(ctx, &objects, &opts, next)?;
+        verify(ctx, &source.parents)?;
         let mut backup = None;
         let refresh = if autostash {
             None
@@ -835,7 +838,7 @@ fn execute<H: HashKind>(
         }
         return Ok(ExitStatus::Failure);
     }
-    let target = revision::tree(&objects, next, &mut scratch)?;
+    let target = revision::tree(&objects, replacements.resolve(next)?, &mut scratch)?;
     drop(graph);
     let objects = super::prepare_blobs(ctx, &objects, [(Some(old), target)])?.unwrap_or(objects);
     if sparse_forward
@@ -854,7 +857,7 @@ fn execute<H: HashKind>(
     } else {
         Vec::new()
     };
-    super::verify::tip(ctx, &objects, &opts, next)?;
+    super::verify::tips(ctx, &objects, &opts, &replacements, &[next])?;
     let ignored = if opts.preserve_ignored { switch::Ignored::Preserve } else { switch::Ignored::Overwrite };
     let sparse_result = if sparse_forward && collision.is_none() {
         let save = || original(ctx, &*store, before);

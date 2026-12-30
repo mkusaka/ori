@@ -100,7 +100,23 @@ fn verify<H: HashKind>(
         let valid = if kind == ObjectKind::Tag {
             verify_tag(ctx, &raw, verbose, raw_status, input, id, format.as_deref_mut())
         } else {
-            verify_commit::<H>(ctx, &raw, verbose, raw_status)
+            let mut payload = Vec::new();
+            let mut armor = Vec::new();
+            match Commit::<H>::parse(&raw).and_then(|commit| {
+                split_commit(&commit, &raw, &mut payload, &mut armor)?;
+                Ok(commit.time)
+            }) {
+                Err(e) => Err(e),
+                Ok(_) if armor.is_empty() => Ok(false),
+                Ok(time) => {
+                    // Unknown armor is fatal before verbose output, not a per-object failure.
+                    signature::check_armor(&armor)?;
+                    if verbose {
+                        ctx.out.write_all(&payload).map_err(output_error)?;
+                    }
+                    signature::verify_status(ctx, &payload, &armor, time, raw_status, &mut io::stderr())
+                }
+            }
         };
         match valid {
             Ok(true) => (),
@@ -174,20 +190,6 @@ pub(crate) fn verify_tag<H: HashKind>(
     } else {
         signature::verify(ctx, payload, armor, tag.time)
     }
-}
-
-fn verify_commit<H: HashKind>(ctx: &mut Context<'_>, raw: &[u8], verbose: bool, raw_status: bool) -> Result<bool> {
-    let commit = Commit::<H>::parse(raw)?;
-    let mut payload = Vec::new();
-    let mut armor = Vec::new();
-    split_commit(&commit, raw, &mut payload, &mut armor)?;
-    if armor.is_empty() {
-        return Ok(false);
-    }
-    if verbose {
-        ctx.out.write_all(&payload).map_err(output_error)?;
-    }
-    signature::verify_status(ctx, &payload, &armor, commit.time, raw_status, &mut io::stderr())
 }
 
 pub(crate) fn split_commit<H: HashKind>(

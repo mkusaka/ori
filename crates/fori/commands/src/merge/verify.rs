@@ -3,19 +3,39 @@ use crate::{Context, revision, signature, verify_signature};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_odb::ObjectStore;
 
-/// Authenticate the exact peeled commit selected by the merge plan. Never
-/// resolve a potentially moving branch again between verification and use.
-pub(super) fn tip<H: HashKind>(
+/// Verify reduced tips in request order and stop at the first failure.
+pub(super) fn tips<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &ObjectStore<H>,
     opts: &Options<'_>,
-    id: Id<H>,
+    replacements: &fori_history::Overrides<H>,
+    ids: &[Id<H>],
 ) -> Result<()> {
     if !opts.verify_signatures {
         return Ok(());
     }
+    for &id in ids {
+        tip(ctx, objects, opts, id, replacements.resolve(id)?)?;
+    }
+    // A verifier can change a replacement ref between planning and publication.
+    let current = crate::ranges::replacements(ctx)?;
+    for &id in ids {
+        if current.resolve(id)? != replacements.resolve(id)? {
+            return Err(Error::invalid("merge replacement changed during verification"));
+        }
+    }
+    Ok(())
+}
+
+fn tip<H: HashKind>(
+    ctx: &mut Context<'_>,
+    objects: &ObjectStore<H>,
+    opts: &Options<'_>,
+    id: Id<H>,
+    physical: Id<H>,
+) -> Result<()> {
     let mut raw = Vec::new();
-    if objects.read(&id, &mut raw)? != ObjectKind::Commit {
+    if objects.read(&physical, &mut raw)? != ObjectKind::Commit {
         return Err(Error::corrupt("expected commit"));
     }
     let commit = fori_history::Commit::<H>::parse(&raw)?;

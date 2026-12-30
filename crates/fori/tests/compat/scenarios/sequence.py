@@ -4633,6 +4633,148 @@ def merge_sparse_template(r):
     assert b'# You are in a sparse checkout with 50% of tracked files present.\n#\n# Changes to be committed:' in draft
 
 
+def signature_inputs(r):
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    for key in ('gpg.program', 'gpg.x509.program', 'gpg.ssh.program'):
+        r.setup('config', key, './.git/provider')
+    r.setup('config', 'gpg.ssh.allowedSignersFile', '.git/allowed')
+    r.write('.git/allowed', b'')
+    r.write('.git/provider', b'''#!/bin/sh
+case "$2" in
+find-principals) echo find >>.git/calls; echo test; exit;;
+verify) echo ssh >>.git/calls; cat >/dev/null; echo 'Good "git" signature for test with ED25519 key SHA256:test'; exit;;
+esac
+name=$(tail -1)
+echo "$name" >>.git/calls
+echo '[GNUPG:] NEWSIG'
+if test "$name" = bad; then echo '[GNUPG:] BADSIG ABC Test'; exit 1; fi
+echo '[GNUPG:] GOODSIG ABC Test'
+echo '[GNUPG:] VALIDSIG ABC 2023-11-14 1700000000 0 4 0 1 10 00 ABC'
+echo '[GNUPG:] TRUST_FULLY 0 pgp'
+echo fixture >&2
+''').chmod(0o755)
+    return r.root/'.git/calls'
+
+
+def signature_object(r, name, armor=b'-----BEGIN PGP SIGNATURE-----', signer=None, tag=False, tree=None):
+    ident = b'Test <test@example.org> 1700000000 +0000\n'
+    if signer is None:
+        signer = (b'tagger ' if tag else b'committer ') + ident
+    head = r.setup('rev-parse', 'HEAD')
+    if tag:
+        raw = b'object '+head+b'type commit\ntag sample\n'+signer+b'\n'+name.encode()+b'\n'+armor+b'\n'
+    else:
+        key = b'gpgsig ' if r.algo == 'sha1' else b'gpgsig-sha256 '
+        raw = (b'tree '+(tree or r.setup('rev-parse', 'HEAD^{tree}'))+b'parent '+head+b'author '+ident+signer+
+               key+armor+b'\n\n'+name.encode()+b'\n')
+    return r.setup('hash-object', '--literally', '-w', '-t', 'tag' if tag else 'commit', '--stdin', data=raw).strip().decode()
+
+
+def verify_armor(mode):
+    def run(r):
+        calls = signature_inputs(r)
+        marker = {'unknown': b'unknown', 'empty': b'', 'late': b'junk\n -----BEGIN PGP SIGNATURE-----',
+                  'indented': b' -----BEGIN PGP SIGNATURE-----', 'ssh': b'-----BEGIN SSH SIGNATURE-----',
+                  'message': b'-----BEGIN PGP MESSAGE-----', 'x509': b'-----BEGIN SIGNED MESSAGE-----',
+                  'suffix': b'-----BEGIN PGP SIGNATURE-----suffix'}[mode]
+        obj = signature_object(r, 'signed', marker)
+        start = r.setup('rev-parse', 'HEAD')
+        if mode in ('unknown', 'empty', 'late', 'indented'):
+            good = signature_object(r, 'later')
+            for args in (('verify-commit', '-v', obj, good), ('verify-commit', '--raw', obj),
+                         ('merge', '--verify-signatures', '--ff-only', obj)):
+                yield step(*args)
+                assert not calls.exists() and r.setup('rev-parse', 'HEAD') == start
+            yield step('verify-commit', good)
+            assert calls.read_bytes() == b'later\n'
+        else:
+            expected = b'find\nssh\n' if mode == 'ssh' else b'signed\n'
+            yield step('verify-commit', '-v', obj)
+            assert calls.read_bytes() == expected
+            yield step('merge', '--verify-signatures', '--ff-only', obj)
+            assert calls.read_bytes() == expected*2 and r.setup('rev-parse', 'HEAD').strip().decode() == obj
+    return run
+
+
+def verify_replacement(mode):
+    def run(r):
+        calls = signature_inputs(r)
+        start = r.setup('rev-parse', 'HEAD')
+        original = signature_object(r, 'bad' if mode == 'good' else 'one')
+        r.write('tracked', b'replacement\n')
+        r.setup('add', 'tracked')
+        tree = r.setup('write-tree')
+        r.setup('reset', '-q', '--hard', 'HEAD')
+        if mode == 'unsigned':
+            replacement = r.setup('commit-tree', tree.strip().decode(), '-p', 'HEAD', '-m', 'unsigned').strip().decode()
+        else:
+            replacement = signature_object(r, 'bad' if mode in ('bad', 'disabled') else 'two', tree=tree)
+        r.setup('replace', original, replacement)
+        r.setup('branch', 'incoming', original)
+        args = ['-c', 'core.useReplaceRefs=false'] if mode == 'disabled' else []
+        heads = ['incoming']
+        if mode == 'group':
+            r.setup('branch', 'other', signature_object(r, 'three'))
+            heads.append('other')
+        elif mode in ('unborn', 'pull'):
+            r.setup('switch', '-q', '--orphan', 'empty')
+        elif mode == 'chain':
+            r.setup('replace', replacement, signature_object(r, 'last', tree=tree))
+        if mode == 'pull':
+            yield step('pull', '--verify-signatures', '.', 'incoming')
+        else:
+            yield step(*args, 'merge', '--verify-signatures', '--no-edit', *heads)
+        if mode == 'unsigned':
+            assert not calls.exists()
+        else:
+            expected = {'bad': b'bad\n', 'disabled': b'one\n', 'group': b'two\nthree\n', 'chain': b'last\n'}
+            assert calls.read_bytes() == expected.get(mode, b'two\n')
+        if mode in ('bad', 'unsigned'):
+            assert r.setup('rev-parse', 'HEAD') == start
+        elif mode == 'group':
+            assert r.setup('log', '-1', '--format=%P').split() == r.setup('rev-parse', *heads).split()
+        else:
+            assert r.setup('rev-parse', 'HEAD').strip().decode() == original
+        if mode in ('bad', 'unsigned', 'disabled'):
+            assert not (r.root/'tracked').exists() and not r.setup('ls-files')
+        else:
+            assert (r.root/'tracked').read_bytes() == b'replacement\n' and r.setup('write-tree') == tree
+    return run
+
+
+def verify_merge_heads(mode):
+    def run(r):
+        calls = signature_inputs(r)
+        start = r.setup('rev-parse', 'HEAD')
+        opts = {'quiet': ['-q'], 'ours': ['-s', 'ours'], 'ort': ['-s', 'ort'], 'pending': ['--no-commit'],
+                'ff': ['--ff-only'], 'ff-bad': ['--ff-only']}.get(mode, [])
+        heads = {'first': 'bad one', 'second': 'one bad', 'last': 'one two bad', 'ff-bad': 'one bad',
+                 'unknown': 'unknown one', 'later': 'one unknown', 'reverse': 'three two one',
+                 'duplicate': 'one two one', 'reduced': 'main one main two'}.get(mode, 'one two').split()
+        for name in dict.fromkeys(heads):
+            if name != 'main':
+                oid = signature_object(r, name, b'unknown') if name == 'unknown' else signature_object(r, name)
+                r.setup('branch', name, oid)
+        yield step('merge', '--verify-signatures', '--no-edit', *opts, *heads)
+        expected = {'first': 'bad', 'second': 'one bad', 'last': 'one two bad', 'ff-bad': 'one bad',
+                    'unknown': '', 'later': 'one', 'reverse': 'three two one'}.get(mode, 'one two')
+        if expected:
+            assert calls.read_text().splitlines() == expected.split()
+        else:
+            assert not calls.exists()
+        if 'bad' in heads or 'unknown' in heads:
+            assert r.setup('rev-parse', 'HEAD') == start
+            assert not (r.root/'.git/MERGE_HEAD').exists()
+            assert r.call(r.git, ['rev-parse', '-q', '--verify', 'ORIG_HEAD'])[0] == 1
+        elif mode == 'pending':
+            yield step('merge', '--abort')
+            assert r.setup('rev-parse', 'HEAD') == start
+        elif mode not in ('ff', 'ort'):
+            parents = ([start.strip()] if mode == 'ours' else []) + r.setup('rev-parse', *expected.split()).split()
+            assert r.setup('log', '-1', '--format=%P').split() == parents
+    return run
+
+
 def merge_reduced_heads(r):
     divergence(r, False)
     yield step('merge', '--no-edit', 'main', 'topic')
@@ -6596,6 +6738,13 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-root-apply': rebase_root_apply,
          'sequence.rebase-force-base': rebase_force_base(False),
          'sequence.merge-reduced-heads': merge_reduced_heads,
+         **{'sequence.verify-armor-'+k: verify_armor(k) for k in (
+             'unknown', 'empty', 'late', 'indented', 'ssh', 'message', 'x509', 'suffix')},
+         **{'merge.verify-replace-'+k: verify_replacement(k) for k in (
+             'bad', 'good', 'unsigned', 'disabled', 'group', 'chain', 'unborn', 'pull')},
+         **{'merge.verify-heads-'+k: verify_merge_heads(k) for k in (
+             'default', 'quiet', 'ours', 'ort', 'pending', 'ff', 'ff-bad', 'first', 'second', 'last',
+             'unknown', 'later', 'reverse', 'duplicate', 'reduced')},
          'sequence.merge-tags': merge_tags,
          'sequence.merge-fetch-group': merge_fetch_group,
          'sequence.merge-fetch-octopus': merge_fetch_octopus,

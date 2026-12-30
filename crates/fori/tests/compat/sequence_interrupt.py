@@ -297,6 +297,9 @@ def check_retry(base, trace, kind):
         check_resume_draft(base/'resume-draft', trace, kind)
         check_direct_rebase_draft(base/'direct-draft', trace, kind)
         check_private_joins(base/'private-joins', kind)
+        check_signer_headers(base/'signer-headers', kind)
+        check_verifier_peer(base/'verifier-peer', kind)
+        check_lock_excerpt(base/'lock-excerpt', kind)
         check_step_draft(base/'step-draft', kind)
     check_replay_input(base/'replay-input', kind)
     for target in ('HEAD', 'topic'):
@@ -1346,6 +1349,64 @@ echo %s >.git/%s/autostash
     assert code and original in err and r.setup('rev-parse', 'stash').strip() == original, err
     assert (journal/'autostash').read_bytes().strip() == peer and r.setup('show', 'stash:one') == b'private edit\n'
     r.setup('fsck', '--strict')
+
+
+def check_verifier_peer(base, kind):
+    from scenarios.sequence import signature_inputs, signature_object
+    r = Repo(base, TOOLS[0], kind)
+    calls = signature_inputs(r)
+    start = r.setup('rev-parse', 'HEAD')
+    original, signed, peer = [signature_object(r, s) for s in ('one', 'two', 'bad')]
+    r.setup('replace', original, signed)
+    ref = 'refs/replace/'+original
+    r.env.update(PEER_GIT=str(r.git), PEER_REF=ref, PEER_NEW=peer, PEER_OLD=signed)
+    with (r.root/'.git/provider').open('ab') as out:
+        out.write(b'"$PEER_GIT" update-ref "$PEER_REF" "$PEER_NEW" "$PEER_OLD"\n')
+    code, _, err = r.call(TOOLS[1], ['merge', '--verify-signatures', original])
+    assert code == 128 and b'merge replacement changed during verification' in err and calls.read_bytes() == b'two\n'
+    assert r.setup('rev-parse', ref).strip().decode() == peer and r.setup('rev-parse', 'HEAD') == start
+    assert r.call(r.git, ['rev-parse', '-q', '--verify', 'ORIG_HEAD'])[0] == 1
+    assert not r.setup('ls-files') and not (r.root/'.git/MERGE_HEAD').exists()
+    r.setup('fsck', '--strict')
+
+
+def check_signer_headers(base, kind):
+    from scenarios.sequence import signature_inputs, signature_object
+    # These deliberately malformed objects already fail fsck. Keep them separate
+    # from the clean comparison fixtures and require identical findings afterward.
+    r = Repo(base, TOOLS[0], kind)
+    calls = signature_inputs(r)
+    for tag in (False, True):
+        key, other = (b'tagger ', b'committer ') if tag else (b'committer ', b'tagger ')
+        good = b'Example <example@example.org> 1700000000 +0000\n'
+        invalid = [b'', key+b'bad\n', key+b'> <\n', key+b'open <a\n', key+b'bad\n <a>\n',
+                   key+b'bad\0 <a>\n', other+good, key+b'bad\n'+key+good]
+        ids = [signature_object(r, 'tip', signer=s, tag=tag) for s in invalid]
+        ids.append(signature_object(r, (key+good).decode().strip(), signer=b'', tag=tag))
+        ids.append(signature_object(r, 'tip', b'-----BEGIN SSH SIGNATURE-----', b'', tag))
+        ids.append(signature_object(r, 'tip', b'-----BEGIN SIGNED MESSAGE-----', b'', tag))
+        command = 'verify-tag' if tag else 'verify-commit'
+        before = r.state(raw=True)
+        damaged = r.call(r.git, ['fsck', '--full', '--strict'])
+        assert damaged[0] == 1
+        for args in ([command, '-v', *ids], [command, '--raw', *ids]):
+            git = r.call(r.git, args)
+            assert git[0] == 1 and not git[2] and not calls.exists(), git
+            assert r.call(TOOLS[1], args) == git and not calls.exists()
+        if not tag:
+            for oid in (ids[0], ids[4], ids[-1]):
+                args = ['merge', '--verify-signatures', '--ff-only', oid]
+                git = r.call(r.git, args)
+                assert git[0] == 128 and b'does not have a GPG signature' in git[2] and not calls.exists(), git
+                assert r.call(TOOLS[1], args) == git and not calls.exists()
+        assert r.state(raw=True) == before
+        assert r.call(r.git, ['fsck', '--full', '--strict']) == damaged
+        # A date and a nonempty address are not prerequisites for split_ident_line.
+        valid = [signature_object(r, 'ok', signer=key+s, tag=tag) for s in (b'<>\n', b'Test <t>\n', good+key+b'bad\n')]
+        for tool in TOOLS:
+            assert r.call(tool, [command, *valid])[0] == 0
+            assert calls.read_bytes() == b'ok\n'*len(valid)
+            calls.unlink()
 
 
 def check_private_joins(base, kind):
@@ -3677,6 +3738,30 @@ def classify(before, left, right, action, g, f, err):
     return None
 
 
+def diagnostic_excerpt(err, reason):
+    text = err.decode(errors='replace')
+    if reason == 'foreign-lock' and 'Before retrying' not in text[:140]:
+        # A long checkout path can push the recovery hint beyond the first line.
+        start = text.index('Before retrying')
+        return text[start:start+140]
+    return text[:140]
+
+
+def check_lock_excerpt(base, kind):
+    r = Repo(base/('long-path-'*16), TOOLS[0], kind)
+    list(phases(r, 'rebase', r.git))
+    r.write('.git/index.lock', b'foreign')
+    before = r.state()
+    g, left, _ = recover(base/'git', r.root, r, 'rebase', 'continue', r.git)
+    f, right, err = recover(base/('candidate-'*16), r.root, r, 'rebase', 'continue', TOOLS[1])
+    reason = classify(before, left, right, 'continue', g, f, err)
+    assert reason == 'foreign-lock' and err.index(b'Before retrying') >= 140, err
+    saved = diagnostic_excerpt(err, reason)
+    assert len(saved) <= 140 and saved.startswith("Before retrying 'git rebase --continue'")
+    assert saved in err.decode(errors='replace') and diagnostic_excerpt(err, None) == err.decode(errors='replace')[:140]
+    assert classify(before, left, right, 'continue', g, f, err[:140]) != 'foreign-lock'
+
+
 def classifier_controls(state):
     # Use the real staged resolution. Only a cache refresh may disappear.
     mode, image = state[INDEX]
@@ -3778,7 +3863,7 @@ def compare(trace, r, producer, args, data, actions, key, site, *, verify_total=
                     row['classified'][action] = reason
                 else:
                     failed = True
-                result.extend([delta, ge.decode(errors='replace')[:140], fe.decode(errors='replace')[:140]])
+                result.extend([delta, ge.decode(errors='replace')[:140], diagnostic_excerpt(fe, reason)])
             row['controls'][action] = result
             if action == 'continue' and not f:
                 if key[0] in ('cherry-pick', 'rebase', 'am'):

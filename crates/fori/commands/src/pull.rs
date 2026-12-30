@@ -502,10 +502,9 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         if observed.name != head.name || observed.id.is_some_and(|id| id != next) {
             return Err(Error::invalid("HEAD changed during initial pull"));
         }
-        if opts.verify_initial {
-            checked.verify_initial(ctx, &objects, next).map_err(after_fetch)?;
-        }
-        let tree = revision::tree(&objects, next, &mut Vec::new())?;
+        let physical =
+            if opts.verify_initial { checked.verify_initial(ctx, &objects, next).map_err(after_fetch)? } else { next };
+        let tree = revision::tree(&objects, physical, &mut Vec::new())?;
         if !switch::initial_pull(ctx, &objects, tree)? {
             return Ok(ExitStatus::Failure);
         }
