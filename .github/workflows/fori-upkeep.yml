@@ -281,7 +281,14 @@ jobs:
       - name: Compare GC expiry retries with Git on the interrupted stack
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' && endsWith(matrix.kind, '-reftable') }}
         timeout-minutes: 10
-        run: python3 "$SUITE/upkeep_expiry.py" --kind '${{ matrix.kind }}'
+        run: python3 "$SUITE/upkeep_expiry.py" --kind '${{ matrix.kind }}' --evidence gc-expiry.jsonl
+      - name: Save interrupted and retried GC inventories
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' && endsWith(matrix.kind, '-reftable') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gc-expiry-${{ matrix.kind }}
+          path: gc-expiry.jsonl
+          if-no-files-found: error
   stress:
     needs: release
     if: vars.FORI_LINUX_X64 != ''

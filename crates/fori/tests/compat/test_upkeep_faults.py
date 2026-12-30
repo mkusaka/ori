@@ -16,9 +16,13 @@ class RecoveryControls(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-upkeep.yml').read_text()
         job = workflow.split('\n  recovery:', 1)[1].split('\n  stress:', 1)[0]
         self.assertIn("&run-recovery ${{ !cancelled() && steps.oracle.outcome == 'success' }}", job)
-        *steps, expiry = job.split('\n      - name: ')[1:]
-        self.assertIn("if: ${{ !cancelled() && steps.oracle.outcome == 'success' && endsWith(matrix.kind, '-reftable') }}", expiry)
-        self.assertIn('upkeep_expiry.py" --kind \'${{ matrix.kind }}\'', expiry)
+        *steps, expiry, upload = job.split('\n      - name: ')[1:]
+        for step in (expiry, upload):
+            self.assertIn("if: ${{ !cancelled() && steps.oracle.outcome == 'success' && endsWith(matrix.kind, '-reftable') }}", step)
+        self.assertIn('upkeep_expiry.py" --kind \'${{ matrix.kind }}\' --evidence gc-expiry.jsonl', expiry)
+        self.assertIn('name: gc-expiry-${{ matrix.kind }}', upload)
+        self.assertIn('path: gc-expiry.jsonl', upload)
+        self.assertIn('if-no-files-found: error', upload)
         self.assertCountEqual([step.splitlines()[0] for step in steps], faults.COMMANDS.keys())
         for step in steps:
             name = step.splitlines()[0]
