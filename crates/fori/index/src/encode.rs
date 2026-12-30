@@ -34,10 +34,7 @@ pub(super) fn entry_at<H: HashKind>(
         out.extend_from_slice(&extra.to_be_bytes());
     }
     if compressed {
-        let n = if restart { 0 } else { previous.iter().zip(e.path).take_while(|(a, b)| a == b).count() };
-        varint(out, previous.len() - n, 0);
-        out.extend_from_slice(e.path.get(n..).ok_or_else(bad)?);
-        out.push(0);
+        super::compress::write(out, previous, e.path, restart).ok_or_else(bad)?;
     } else {
         out.extend_from_slice(e.path);
         let pad = 8 - ((out.len() - start) % 8);

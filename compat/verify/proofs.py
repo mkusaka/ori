@@ -84,6 +84,7 @@ MERGE_REGION = "crates/fori/diff/src/text/merge/region.rs"
 DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
+INDEX_COMPRESS = "crates/fori/index/src/compress.rs"
 INDEX_VARINT = "crates/fori/index/src/varint.rs"
 BITMAP_MARKER = "crates/fori/index/src/bitmap/marker.rs"
 BITMAP_SLOT = "crates/fori/index/src/bitmap/slot.rs"
@@ -540,6 +541,22 @@ PROOFS = [
         ("decode", INDEX_VARINT, "return Some(n);", "return None;", "postcondition not satisfied"),
         ("decode", INDEX_VARINT, "n = n.checked_add(1)?;", "n = n.checked_add(0)?;", "invariant not satisfied at end of loop body"),
         ("decode", INDEX_VARINT, "n = n.checked_add(1)?;", "n = n.saturating_add(1);", "invariant not satisfied at end of loop body"),
+        ("common", INDEX_COMPRESS, "    if restart {", "    if !restart {", "postcondition not satisfied"),
+        ("common", INDEX_COMPRESS, "return 0;", "return previous.len();", "postcondition not satisfied"),
+        ("common", INDEX_COMPRESS, "previous.len().min(path.len())", "previous.len().max(path.len())", "invariant not satisfied before loop"),
+        ("common", INDEX_COMPRESS, "let mut n = 0;", "let mut n = 1;", "invariant not satisfied before loop"),
+        ("common", INDEX_COMPRESS, "while n < end", "while n <= end", "precondition not met: index in bounds for this access"),
+        ("common", INDEX_COMPRESS, "previous[n] == path[n]", "previous[n] != path[n]", "assertion failed"),
+        ("common", INDEX_COMPRESS, "n += 1;", "n += 2;", "possible arithmetic underflow/overflow"),
+        ("write", INDEX_COMPRESS, "common(previous, path, restart)", "common(previous, path, false)", "postcondition not satisfied"),
+        ("write", INDEX_COMPRESS, "previous.len() - n, 0", "path.len() - n, 0", "postcondition not satisfied"),
+        ("write", INDEX_COMPRESS, "previous.len() - n, 0", "previous.len(), 0", "postcondition not satisfied"),
+        ("write", INDEX_COMPRESS, "previous.len() - n, 0", "previous.len() - n, 128", "postcondition not satisfied"),
+        ("write", INDEX_COMPRESS, "path.split_at_checked(n)", "path.split_at_checked(previous.len())", "postcondition not satisfied"),
+        ("write", INDEX_COMPRESS, "out.extend_from_slice(suffix)", "out.extend_from_slice(path)", "postcondition not satisfied"),
+        ("write", INDEX_COMPRESS, "out.push(0);", "out.push(1);", "postcondition not satisfied"),
+        ("write", INDEX_COMPRESS, "out.push(0);", "out.push(0); out.push(0);", "postcondition not satisfied"),
+        ("write", INDEX_COMPRESS, "    Some(())", "    None", "postcondition not satisfied"),
     ]),
     ("F19", "verus", "compat/verify/fori_bitmap.rs", set(), [
         ("pack", BITMAP_MARKER, "(literals as u64) << 33", "(literals as u64) << 32", "postcondition not satisfied"),
