@@ -93,8 +93,7 @@ fn load(dir: &Path, name: &str) -> Result<Vec<u8>> {
 }
 // Git truncates each counter before writing it. Only a zero-byte file is
 // evidence of an interrupted write; a numeric zero is never a valid position.
-fn counter(dir: &Path, name: &str) -> Result<usize> {
-    let data = load(dir, name)?;
+fn counter(data: &[u8]) -> Result<usize> {
     if data.is_empty() {
         return Ok(0);
     }
@@ -105,7 +104,18 @@ fn counter(dir: &Path, name: &str) -> Result<usize> {
     Ok(n)
 }
 
-fn check_interrupted(dir: &Path, next: usize, last: usize) -> Result<()> {
+fn counters(dir: &Path) -> Result<(usize, usize, bool)> {
+    let next = load(dir, "next")?;
+    let last = load(dir, "last")?;
+    // An empty series stopped by a dirty index is cleanup-only, not a torn counter.
+    if next == b"1\n" && last == b"0\n" && load(dir, "dirtyindex")? == b"t\n" {
+        check_incomplete(dir, 1, 0, true)?;
+        return Ok((1, 0, true));
+    }
+    Ok((counter(&next)?, counter(&last)?, false))
+}
+
+fn check_incomplete(dir: &Path, next: usize, last: usize, empty_dirty: bool) -> Result<()> {
     // At setup only last can be torn. At an advance Git has removed the
     // author and final message and updated abort-safety before writing next.
     if last == 0 && next != 1 {
@@ -126,6 +136,7 @@ fn check_interrupted(dir: &Path, next: usize, last: usize) -> Result<()> {
         match name.as_bytes() {
             b"next" | b"last" | b"applying" | b"apply-opt" | b"sign" | b"utf8" | b"messageid" | b"keep"
             | b"scissors" | b"quoted-cr" | b"quiet" | b"threeway" | b"abort-safety" | b"fori-unborn" => (),
+            b"dirtyindex" if empty_dirty => (),
             b"info" | b"msg" | b"patch" | b"patch-merge-index" if next == 0 => (),
             digits => {
                 let n = crate::revision::number(digits)?;
@@ -137,7 +148,7 @@ fn check_interrupted(dir: &Path, next: usize, last: usize) -> Result<()> {
             }
         }
     }
-    if letters == 0 || letters != highest || last != 0 && last != letters {
+    if (letters == 0) != empty_dirty || letters != highest || last != 0 && last != letters {
         return Err(bad());
     }
     Ok(())
@@ -159,11 +170,12 @@ pub(super) struct State {
     identity: (u64, u64),
     pub next: usize,
     pub last: usize,
+    empty_dirty: bool,
     pub quiet: bool,
 }
 impl State {
     pub(super) fn interrupted(&self) -> bool {
-        self.next == 0 || self.last == 0
+        !self.empty_dirty && (self.next == 0 || self.last == 0)
     }
 
     // A published next and a truncated last still require normal abort cleanup.
@@ -192,13 +204,16 @@ impl State {
         if dir.join("author-script").symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0) {
             return Err(bad());
         }
-        let next = counter(dir, "next")?;
-        let last = counter(dir, "last")?;
-        if next == 0 || last == 0 {
+        let (next, last, empty_dirty) = counters(dir)?;
+        if empty_dirty {
+            if !matches!(recovery, super::Action::Abort | super::Action::Quit) {
+                return Err(bad());
+            }
+        } else if next == 0 || last == 0 {
             if !matches!(recovery, super::Action::Abort | super::Action::Quit | super::Action::Skip) {
                 return Err(bad());
             }
-            check_interrupted(dir, next, last)?;
+            check_incomplete(dir, next, last, false)?;
         } else if last > super::MAX_LETTERS || next > last + usize::from(recovery == super::Action::Quit) {
             // Only --quit may retire a completed series.
             return Err(bad());
@@ -231,7 +246,7 @@ impl State {
         }
         opts.apply = decode(&load(dir, "apply-opt")?)?;
         crate::apply::validate_mail_options(ctx, &opts.apply)?;
-        Ok(Some(Self { journal, identity, next, last, quiet: opts.quiet }))
+        Ok(Some(Self { journal, identity, next, last, empty_dirty, quiet: opts.quiet }))
     }
     pub(super) fn begin<H: HashKind>(
         ctx: &Context<'_>,
@@ -240,6 +255,7 @@ impl State {
         letters: &[Vec<u8>],
         opts: &Options<'_>,
         three: bool,
+        original: fori_refs::Edit<'_, H>,
     ) -> Result<Self> {
         let journal = Apply::create(ctx)?;
         let identity = directory(journal.path())?;
@@ -270,18 +286,20 @@ impl State {
             Apply::save(ctx, "fori-unborn", b"t\n")?;
         }
         // Either client treats the counters as a live series and can abort to ORIG_HEAD.
-        crate::effects::sequence::operation_head(ctx, refs, b"ORIG_HEAD", head)?;
+        crate::effects::refs::publish(ctx, refs, &[original], false)?;
         let last = letters.len();
         Apply::save(ctx, "next", b"1\n")?;
         Apply::save(ctx, "last", format!("{last}\n").as_bytes())?;
-        Ok(Self { journal, identity, next: 1, last, quiet: opts.quiet })
+        Ok(Self { journal, identity, next: 1, last, empty_dirty: last == 0, quiet: opts.quiet })
     }
     pub(super) fn dirty_index(&self) -> Result<bool> {
         let dirty = self.journal.path().join("dirtyindex");
         dirty.try_exists().map_err(|e| Error::io("inspect am state", dirty, e))
     }
     pub(super) fn safe<H: HashKind>(&self, id: Option<Id<H>>) -> Result<bool> {
-        Ok(!self.dirty_index()? && load(self.journal.path(), "abort-safety")? == tip(id).as_bytes())
+        Ok(!self.empty_dirty
+            && !self.dirty_index()?
+            && load(self.journal.path(), "abort-safety")? == tip(id).as_bytes())
     }
     pub(super) fn unborn(&self) -> bool {
         load(self.journal.path(), "fori-unborn").is_ok_and(|marker| marker == b"t\n")
@@ -306,8 +324,7 @@ impl State {
     }
     pub(super) fn position(&self) -> Result<()> {
         let dir = self.journal.path();
-        if directory(dir)? != self.identity || counter(dir, "next")? != self.next || counter(dir, "last")? != self.last
-        {
+        if directory(dir)? != self.identity || counters(dir)? != (self.next, self.last, self.empty_dirty) {
             return Err(bad());
         }
         Ok(())
@@ -373,7 +390,7 @@ impl State {
             state.position()?;
             state.journal.check()?;
             if state.interrupted() {
-                check_interrupted(state.journal.path(), state.next, state.last)?;
+                check_incomplete(state.journal.path(), state.next, state.last, false)?;
             }
         }
         Ok(guard)

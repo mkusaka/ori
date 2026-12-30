@@ -494,6 +494,55 @@ def series(r):
     yield step('am', data=mail)
 
 
+def am_no_letters(r):
+    yield step('am', data=b'')
+    assert (r.root / '.git/index').is_file()
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    r.write('maildir/new/.hidden', b'ignored\n')
+    for args, data in [((), b''), ((), b' \r\n\t'), (('maildir',), b'')]:
+        r.setup('update-ref', '-d', 'ORIG_HEAD')
+        yield step('am', *args, data=data)
+        yield step('rev-parse', 'ORIG_HEAD')
+    r.write('empty', b'')
+    yield step('am', 'empty')
+    yield step('am', '--patch-format=mbox', 'empty')
+    yield step('am', 'maildir', 'empty')
+
+
+def am_empty_dirty(r):
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    r.write('staged', b'keep\n')
+    r.setup('add', 'staged')
+    yield step('am', data=b'')
+    yield step('am', '--abort')
+    yield step('show', ':staged')
+
+
+def single_mail(r):
+    r.write('f', b'base\n')
+    r.setup('add', 'f')
+    r.setup('commit', '-qm', 'base')
+    r.write('f', b'next\n')
+    r.setup('commit', '-qam', 'next\n\nbody')
+    mail = r.setup('format-patch', '-1', '--stdout')
+    r.setup('reset', '--hard', '-q', 'HEAD^')
+    return mail
+
+
+def am_maildir_member(r):
+    mail = single_mail(r)
+    r.write('box/cur/one', mail + mail)
+    yield step('am', 'box')
+    yield step('show', '-s', '--format=%B')
+
+
+def am_bare_member(r):
+    mail = single_mail(r).split(b'\n', 1)[1]
+    mail = mail.replace(b'body\n', b'body\nFrom abc Mon Sep 17 00:00:00 2001\nmore text\n')
+    yield step('am', '--patch-format=mbox', data=mail)
+    yield step('show', '-s', '--format=%B')
+
+
 def am_messages(r):
     r.write('f', b'one\n')
     r.setup('add', 'f')
@@ -1986,6 +2035,26 @@ def mailsplit_missing(r):
     yield step('mailsplit', 'empty', 'out')
 
 
+def mailsplit_offsets(r):
+    data = b'From abc Mon Sep 17 00:00:00 2001\nSubject: test\n\nbody\n'
+    for i, offset in enumerate(('+8', ' 12', '42more', '', 'xyz', '-1', '-2')):
+        r.write(f'd{i}/keep', b'keep')
+        yield step('mailsplit', '-f' + offset, f'-od{i}', data=data)
+
+
+def mailsplit_members(r):
+    r.write('out/keep', b'keep')
+    r.write('box/new/12', b'Subject: last\r\n\r\n>>From body\r\n')
+    r.write('box/new/3', b'\nSubject: middle\n')
+    r.write('box/new/.skip', b'hidden')
+    r.write('box/cur/99', b'First\n')
+    yield step('mailsplit', '--mboxrd', '-oout', 'box')
+    r.write('broken/cur', b'not a directory')
+    yield step('mailsplit', '-oout', './broken')
+    yield step('mailsplit', '-oout', 'broken/cur/file')
+    yield step('mailsplit', '-f3', '-oout', data=b'\fFrom abc Mon Sep 17 00:00:00 2001\n')
+
+
 def mailsplit_numbering(r):
     r.write('out/keep', b'prior')
     data = b'From abc Mon Sep 17 00:00:00 2001\nSubject: one\n\nbody\n'
@@ -3254,6 +3323,10 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-output-nested': mail_output_nested,
          'patches.mail-output-config': mail_output_config,
          'patches.am-messages': am_messages,
+         'patches.am-no-letters': am_no_letters,
+         'patches.am-empty-dirty': am_empty_dirty,
+         'patches.am-maildir-member': am_maildir_member,
+         'patches.am-bare-member': am_bare_member,
          'patches.am-selection': am_selection,
          'patches.am-hook-edits': am_hook_edits,
          'patches.am-attributes': am_attributes,
@@ -3378,6 +3451,8 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mailsplit-collision': mailsplit_collision,
          'patches.mailsplit-missing': mailsplit_missing,
          'patches.mailsplit-numbering': mailsplit_numbering,
+         'patches.mailsplit-offsets': mailsplit_offsets,
+         'patches.mailsplit-members': mailsplit_members,
          'patches.am-link-series': am_link_series,
          'patches.am-link-copy': am_link_copy,
          'patches.am-link-occupied': am_link_occupied,

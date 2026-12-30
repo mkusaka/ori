@@ -260,20 +260,33 @@ fn input(ctx: &Context<'_>, opts: &Options<'_>) -> Result<Option<Vec<Vec<u8>>>> 
         } else {
             let path = ctx.cwd.join(file);
             if path.is_dir() {
-                for entry in mail::maildir_paths(&path)? {
-                    let bytes = budget.file(&entry)?;
+                if !mail::maildir(&ctx.cwd, std::path::Path::new(file), |input, entry, size, verify| {
+                    use std::io::Read;
+                    budget.charge(usize::try_from(size).map_err(|_| Error::invalid("mail too large"))?)?;
+                    let mut bytes = Vec::new();
+                    input.take(size + 1).read_to_end(&mut bytes).map_err(|e| Error::io("read mail", entry, e))?;
+                    if bytes.len() as u64 != size {
+                        return Err(Error::invalid("Maildir message changed"));
+                    }
+                    verify()?;
                     for raw in mail::messages(&bytes, opts.keep_cr, opts.format == b"mboxrd", true) {
                         append(raw)?;
                     }
+                    Ok(())
+                })? {
+                    eprintln!("error: cannot split patches from {}", file.to_string_lossy());
+                    return Err(Error::invalid("Failed to split patches."));
                 }
                 continue;
             }
             data = budget.file(&path)?;
             if data.trim_ascii().is_empty() {
-                if index == 0 {
+                if index == 0 && opts.format.is_empty() {
                     return Ok(None);
                 }
-                return Err(Error::invalid(format!("empty mbox: '{}'", file.to_string_lossy())));
+                let name = file.to_string_lossy();
+                eprintln!("error: empty mbox: '{name}'\nerror: cannot split patches from {name}");
+                return Err(Error::invalid("Failed to split patches."));
             }
         }
         if opts.format == b"stgit-series"
@@ -376,6 +389,8 @@ fn execute<'a, H: HashKind>(
     let work_dir_advice = ctx.repo.config.boolean("advice.amworkdir", true)?;
     let conflict_advice = ctx.repo.config.boolean("advice.mergeconflict", true)?;
     let mut raw_letters = Vec::new();
+    let original = RefName::new(b"ORIG_HEAD")?;
+    let prior = if current.is_none() { refs.read(original)? } else { None };
     let staged = |snapshot: &Snapshot<H>| -> Result<Vec<Vec<u8>>> {
         if let Some(id) = head {
             let tree = revision::tree(&objects, id, &mut Vec::new())?;
@@ -574,6 +589,23 @@ fn execute<'a, H: HashKind>(
     let record_resolution =
         matches!(opts.action, Action::Continue | Action::AllowEmpty) && crate::rerere::enabled(ctx)?;
     let upkeep = crate::commit::Auto::settings(ctx)?;
+    let no_journal = || {
+        let journal = sequence::Apply::at(ctx);
+        if !journal.path().symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Err(Error::invalid("am session appeared while reading mail"));
+        }
+        Ok(())
+    };
+    let check_start = || {
+        if current.is_none() {
+            if refs.read(original)? != prior {
+                return Err(Error::invalid("ORIG_HEAD changed while preparing am"));
+            }
+            no_journal()?;
+        }
+        Ok(())
+    };
+    check_start()?;
     let guard = State::lock(ctx, current.as_ref())?;
     let current_head = refs.resolve(RefName::new(b"HEAD")?)?;
     if current_head.id != head || current_head.name != resolved.name {
@@ -583,9 +615,16 @@ fn execute<'a, H: HashKind>(
     if !initial_index.unchanged(&ctx.repo.layout.index_file) {
         return Err(Error::invalid("index changed while preparing am"));
     }
+    check_start()?;
     let collapsed = initial_index.index.has_sparse_directories();
     sparse_advice(ctx, &initial_index)?;
-    let refreshed = if current.is_none() && dirty.is_empty() {
+    let refreshed = if current.is_none() && head.is_none() && raw_letters.is_empty() && initial_index.metadata.is_none()
+    {
+        let mut updates = Updates::for_image(&initial_index);
+        updates.force_write = true;
+        LockedIndex::after_preflight(ctx, initial_index)?.check(ctx, updates)?.publish(ctx)?;
+        true
+    } else if current.is_none() && dirty.is_empty() {
         crate::apply::refresh_sparse_mail(ctx, initial_index, &objects)?
     } else {
         drop(initial_index);
@@ -595,7 +634,7 @@ fn execute<'a, H: HashKind>(
         // Publication may have run a post-index-change hook.
         dirty = staged(&Snapshot::<H>::read(&ctx.repo.layout.index_file)?)?;
     }
-    if current.is_none() && ctx.repo.config.boolean("core.sparsecheckout", false)? {
+    if current.is_none() && (refreshed || ctx.repo.config.boolean("core.sparsecheckout", false)?) {
         let tip = refs.resolve(RefName::new(b"HEAD")?)?;
         if tip.id != head || tip.name != resolved.name {
             return Err(Error::invalid("HEAD changed while refreshing am"));
@@ -613,10 +652,35 @@ fn execute<'a, H: HashKind>(
     if record_resolution {
         crate::rerere::record::<H>(ctx)?;
     }
+    let finish = |ctx: &mut Context<'_>, status| {
+        drop(guard);
+        if status == ExitStatus::Success
+            && let Some(auto) = upkeep
+        {
+            auto.notify::<H>(ctx, opts.quiet);
+        }
+        Ok(status)
+    };
     let state = if let Some(state) = current {
         state
     } else {
-        let state = State::begin(ctx, refs.as_ref(), head, &raw_letters, &opts, three)?;
+        let original = Edit {
+            name: original,
+            expected: match &prior {
+                Some(fori_refs::Target::Direct(id, _)) => Expected::Direct(*id),
+                Some(fori_refs::Target::Symbolic(name)) => Expected::Symbolic(RefName::new(name)?),
+                None => Expected::Missing,
+            },
+            change: head.map_or(Change::Delete, Change::Set),
+            follow: Follow::NoDeref,
+            message: b"",
+        };
+        // An empty series has no recoverable first letter. Never publish invalid counters.
+        if raw_letters.is_empty() && dirty.is_empty() {
+            refs::publish_with(ctx, refs.as_ref(), &[original], false, no_journal)?;
+            return finish(ctx, ExitStatus::Success);
+        }
+        let state = State::begin(ctx, refs.as_ref(), head, &raw_letters, &opts, three, original)?;
         if !dirty.is_empty() {
             sequence::Apply::save(ctx, "dirtyindex", b"t\n")?;
             return Err(Error::invalid(format!(
@@ -640,13 +704,7 @@ fn execute<'a, H: HashKind>(
         Reason::Unsupported(_) => Error::invalid("repository changed during am"),
         _ => e,
     })?;
-    drop(guard);
-    if status == ExitStatus::Success
-        && let Some(auto) = upkeep
-    {
-        auto.notify::<H>(ctx, opts.quiet);
-    }
-    Ok(status)
+    finish(ctx, status)
 }
 fn refresh<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>) -> Result<()> {
     if let Some(path) = sequence::refresh_replay(ctx, objects)? {
