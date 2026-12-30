@@ -1722,6 +1722,103 @@ def check_pick_root(base, trace, kind, producer, forward):
                    capture_output=True, timeout=15)
 
 
+def check_revert_row(base, trace, kind, producer, mode):
+    r = Repo(base/'seed', TOOLS[0], kind)
+    for path, text in [('file', b'base'), ('one', b'first'), ('file', b'second')]:
+        r.write(path, text+b'\nx\ny\nz\nlast\n')
+        r.setup('add', path)
+        r.setup('commit', '-qm', text.decode())
+    r.setup('branch', 'topic')
+    source = r.setup('rev-parse', 'topic').strip()
+    command = ['revert', *(['--reference'] if mode == 'reference' else [])]
+    args = [*command, 'topic', 'topic~1']
+    # A real earlier revert supplies even the abbreviated reference and date.
+    r.setup(*command, 'topic')
+    prior = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('reset', '--hard', 'topic')
+    if mode == 'rename':
+        r.setup('mv', 'file', 'moved')
+        r.setup('commit', '-qm', 'rename')
+    elif mode == 'manual':
+        r.write('file', b'local\nx\ny\nz\nlast\n')
+        r.setup('commit', '-qam', 'local')
+    else:
+        # Make the inverse tree new, so the cut precedes any checkout.
+        r.write('local', b'local\n')
+        r.setup('add', 'local')
+        r.setup('commit', '-qm', 'local')
+    start = r.setup('rev-parse', 'HEAD').strip()
+
+    def git(root, *cmd):
+        return subprocess.check_output([r.git, *cmd], cwd=root, env=r.env, timeout=15)
+
+    def refuse(trial):
+        root = trial/'repo'
+        tip = git(root, 'rev-parse', 'HEAD')
+        assert git(root, 'show', '-s', '--format=%B', 'HEAD') == git(root, 'show', '-s', '--format=%B', prior)
+        assert source.startswith((root/'.git/sequencer/todo').read_bytes().split()[1])
+        before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+        p = subprocess.run([TOOLS[1], 'revert', '--continue'], cwd=root, env=r.env, capture_output=True, timeout=15)
+        assert p.returncode == 128 and b'cannot verify the pending pick' in p.stderr and source in p.stderr, p
+        assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before
+        subprocess.run([TOOLS[1], 'revert', '--quit'], cwd=root, env=r.env, check=True, capture_output=True, timeout=15)
+        assert git(root, 'rev-parse', 'HEAD') == tip and (root/'one').is_file()
+        assert not (root/'.git/sequencer').exists() and not git(root, 'status', '--porcelain')
+        git(root, 'fsck', '--strict')
+
+    trial = base/'cut'
+    if mode == 'manual':
+        assert r.call(producer, args)[0] == 1 and r.setup('ls-files', '-u', 'file')
+        root = shutil.copytree(r.root, trial/'repo')
+        # Identical commit IDs, but only the actual resolution has saved stages.
+        for dest in (root, r.root):
+            if dest == r.root:
+                git(dest, 'reset', '--hard', 'HEAD')
+            (dest/'file').write_bytes(b'manual\nx\ny\nz\nlast\n')
+            git(dest, 'add', 'file')
+            git(dest, 'commit', '-C', prior)
+        assert git(root, 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+        undo = git(root, 'ls-files', '--resolve-undo').splitlines()
+        assert len(undo) == 3 and not r.setup('ls-files', '--resolve-undo')
+        refuse(base/'seed')
+        # Keep the commit and reflog, but replace the saved conflict's base.
+        stale = shutil.copytree(root, base/'stale/repo')
+        records = [b'0 '+b'0'*len(source)+b'\tfile', undo[0].replace(undo[0].split()[1], undo[2].split()[1]),
+                   *undo[1:]]
+        subprocess.run([r.git, 'update-index', '--index-info'], input=b'\n'.join(records)+b'\n',
+                       cwd=stale, env=r.env, check=True, capture_output=True, timeout=15)
+        git(stale, 'add', 'file')
+        assert git(stale, 'ls-files', '--resolve-undo').splitlines() == records[1:]
+        refuse(base/'stale')
+    else:
+        probe = base/'probe'
+        root = shutil.copytree(r.root, probe/'repo')
+        p, _ = io_errors.run(trace, probe, root, [producer, *args], r.env, b'', None, 'revert')
+        p.check_returncode()
+        events = writes(probe/'io.log', root)
+        first, second = [e for e in events if e[1] == '.git/sequencer/todo.lock']
+        site = second if mode == 'rename' else events[first[0]]
+        assert mode == 'rename' or site[1].startswith('.git/objects/'), events
+        root, code, _ = run(trial, trace, r, producer, args, b'', (*site, 'error'))
+        assert code == 128 and (root/'one').is_file(), (site, code)
+        if mode != 'rename':
+            assert git(root, 'rev-parse', 'HEAD').strip() == start
+            wrong = shutil.copytree(root, base/'wrong/repo')
+            (wrong/'file').write_bytes(b'second\nx\ny\nz\nlocal\n')
+            git(wrong, 'commit', '-a', '-C', prior)
+            refuse(base/'wrong')
+            git(root, *command, 'topic')
+        assert git(root, 'rev-parse', 'HEAD') == git(base/'probe/repo', 'rev-parse', 'HEAD^')
+    committed = git(root, 'rev-parse', 'HEAD').strip()
+    subprocess.run([TOOLS[1], 'revert', '--continue'], cwd=root, env=r.env, check=True, capture_output=True, timeout=15)
+    assert git(root, 'rev-parse', 'HEAD^', 'HEAD~2').splitlines() == [committed, start]
+    assert not (root/'one').exists() and not (root/'.git/sequencer').exists()
+    path = 'moved' if mode == 'rename' else 'file'
+    assert (root/path).read_bytes() == (b'manual' if mode == 'manual' else b'base')+b'\nx\ny\nz\nlast\n'
+    assert not git(root, 'status', '--porcelain')
+    git(root, 'fsck', '--strict')
+
+
 def check_pick_resolution(base, trace, kind, producer):
     r = Repo(base/'seed', TOOLS[0], kind)
     args, data = series(r, 'cherry-pick')
@@ -2047,6 +2144,8 @@ def check_replay_progress(base, trace, kind):
                 check_stale_reset(base/'reset'/str(i)/command/mode, trace, kind, producer, command, mode)
         for mode in ('same', 'independent', 'rename', 'empty'):
             check_pick_tree(base/'tree'/mode/str(i), trace, kind, producer, mode)
+        for mode in ('rename', 'prior', 'reference', 'manual'):
+            check_revert_row(base/'inverse'/mode/str(i), trace, kind, producer, mode)
         check_pick_resolution(base/'resolution'/str(i), trace, kind, producer)
         for forward in (False, True):
             check_pick_root(base/'root'/str(forward)/str(i), trace, kind, producer, forward)

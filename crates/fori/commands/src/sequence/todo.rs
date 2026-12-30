@@ -574,8 +574,8 @@ fn replay_base<H: HashKind>(parent: Option<Id<H>>, pending: &mut fori_diff::merg
     Ok(empty)
 }
 
-// Adjacent picks can have identical authors and titles and change the same
-// file. Reconstruct an automatic pick from HEAD's parent, not from HEAD.
+// A reused commit message can name the right source while changing the
+// wrong lines. Reconstruct the replay from HEAD's parent, not from HEAD.
 fn completed<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
@@ -593,56 +593,64 @@ fn completed<H: HashKind>(
     let parent = super::plan::parent(machine.opts.mainline, source)?
         .map(|id| crate::revision::tree(machine.objects, id, &mut Vec::new()))
         .transpose()?;
-    if machine.action == Action::Pick {
-        // Earlier picks can already have added origin lines to the source.
-        if machine.opts.origin {
-            let origin = head
-                .message()
-                .rsplit(|&b| b == b'\n')
-                .find_map(|line| line.strip_prefix(message::ORIGIN)?.strip_suffix(b")"));
-            if origin != Some(id.hex().as_bytes()) {
-                return Ok(false);
-            }
-        }
-        let resolved = machine.refs.reflog(RefName::new(b"HEAD")?)?.entries().next_back().is_some_and(|entry| {
-            entry.old == before && entry.new == tip && entry.message.starts_with(b"commit (cherry-pick): ")
-        });
-        let mut pending = fori_diff::merge::Plan::default();
-        let base = replay_base(parent, &mut pending)?;
-        if previous == head.tree && base != source.tree && machine.opts.redundant != super::Redundant::Keep {
-            return Ok(false);
-        }
-        let attrs = fori_index::Image::empty();
-        let mut replay = crate::merge::replay_trees(&ctx.repo, machine.objects, &attrs, head.tree)?;
-        let merged = replay([base, previous, source.tree], &machine.strategy, &pending)?;
-        if merged.plan.clean() {
-            return Ok(merged.root == head.tree);
-        }
-        // A previous manual resolution may have the same author, subject
-        // and path. Bind the saved stages to this particular conflict.
-        if !resolved || merged.plan.conflicts.is_empty() {
-            return Ok(false);
-        }
-        let mut conflicts = merged.plan.conflicts.iter().peekable();
-        let mut last = None;
-        for record in index.resolve_undo() {
-            let record = record?;
-            if last.is_some_and(|path| path >= record.path) {
-                return Ok(false);
-            }
-            last = Some(record.path);
-            if let Some((_, stages)) = conflicts.next_if(|(path, _)| path.as_slice() == record.path)
-                && record.stages != stages.map(|item| item.map(|entry| (entry.mode, entry.id)))
-            {
-                return Ok(false);
-            }
-        }
-        if conflicts.next().is_some() {
+    // Earlier picks can already have added origin lines to the source.
+    if machine.action == Action::Pick && machine.opts.origin {
+        let origin = head
+            .message()
+            .rsplit(|&b| b == b'\n')
+            .find_map(|line| line.strip_prefix(message::ORIGIN)?.strip_suffix(b")"));
+        if origin != Some(id.hex().as_bytes()) {
             return Ok(false);
         }
     }
-    // Manual resolutions need not equal the automatic merge. Reverts have
-    // independent source attribution. Keep the path check for both.
+    let mut pending = fori_diff::merge::Plan::default();
+    let base = replay_base(parent, &mut pending)?;
+    if previous == head.tree && base != source.tree && machine.opts.redundant != super::Redundant::Keep {
+        return Ok(false);
+    }
+    let attrs = fori_index::Image::empty();
+    let mut replay = crate::merge::replay_trees(&ctx.repo, machine.objects, &attrs, head.tree)?;
+    let hex = id.hex();
+    let short = crate::revision::abbreviated(machine.objects, id, &hex, machine.minimum)?;
+    let (trees, ancestor, incoming) = super::plan::inputs(machine, source, short, base, previous);
+    let labels: [&[u8]; 3] = [&ancestor, b"HEAD", &incoming];
+    let merged = replay(trees, &fori_diff::merge::Options { labels, ..machine.strategy }, &pending)?;
+    if merged.plan.clean() {
+        return Ok(merged.root == head.tree);
+    }
+    // A previous manual resolution may have the same author, subject
+    // and path. Bind the saved stages to this particular conflict.
+    let prefix: &[u8] = match machine.action {
+        Action::Pick => b"commit (cherry-pick): ",
+        Action::Revert => b"commit: ",
+    };
+    let resolved = machine
+        .refs
+        .reflog(RefName::new(b"HEAD")?)?
+        .entries()
+        .next_back()
+        .is_some_and(|entry| entry.old == before && entry.new == tip && entry.message.starts_with(prefix));
+    if !resolved || merged.plan.conflicts.is_empty() {
+        return Ok(false);
+    }
+    let mut conflicts = merged.plan.conflicts.iter().peekable();
+    let mut last = None;
+    for record in index.resolve_undo() {
+        let record = record?;
+        if last.is_some_and(|path| path >= record.path) {
+            return Ok(false);
+        }
+        last = Some(record.path);
+        if let Some((_, stages)) = conflicts.next_if(|(path, _)| path.as_slice() == record.path)
+            && record.stages != stages.map(|item| item.map(|entry| (entry.mode, entry.id)))
+        {
+            return Ok(false);
+        }
+    }
+    if conflicts.next().is_some() {
+        return Ok(false);
+    }
+    // A manual resolution must also change a path touched by the source.
     let mut paths = std::collections::HashMap::new();
     let mut budget = crate::bounded::Budget::new(64 << 20);
     let store = crate::stage::Store(machine.objects);
