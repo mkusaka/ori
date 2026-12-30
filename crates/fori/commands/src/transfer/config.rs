@@ -234,6 +234,30 @@ pub(crate) fn fetch_remote<'a>(
     optional_remote(config, layout, requested)?.ok_or_else(|| Error::invalid("no remote configured"))
 }
 
+// git_default_config validates these even when no upstream is being installed.
+pub(crate) fn check_branch_default(source: &fori_repo::Source, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    match (key, value) {
+        (b"branch.autosetupmerge", Some(b"always" | b"simple" | b"inherit")) => return Ok(()),
+        (b"branch.autosetupmerge", _) => return boolean(key, value).map(|_| ()),
+        (b"branch.autosetuprebase", Some(b"never" | b"local" | b"remote" | b"always")) => return Ok(()),
+        (b"push.default", Some(b"nothing" | b"matching" | b"simple" | b"upstream" | b"tracking" | b"current")) => {
+            return Ok(());
+        }
+        (b"branch.autosetuprebase" | b"push.default", None) => {
+            eprintln!("error: missing value for '{}'", String::from_utf8_lossy(key))
+        }
+        (b"branch.autosetuprebase", _) => eprintln!("error: malformed value for branch.autosetuprebase"),
+        (b"push.default", Some(raw)) => {
+            eprintln!("error: malformed value for push.default: {}", String::from_utf8_lossy(raw));
+            eprintln!("error: must be one of nothing, matching, simple, upstream or current");
+        }
+        _ => return Ok(()),
+    }
+    let key = String::from_utf8_lossy(key);
+    let origin = if source.scope == fori_repo::Scope::Command { "command-line config" } else { "config" };
+    Err(Error::invalid(format!("unable to parse '{key}' from {origin}")))
+}
+
 pub(crate) fn boolean(key: &[u8], value: Option<&[u8]>) -> Result<bool> {
     fori_repo::config_boolean(value).map_err(|_| {
         Error::invalid(format!(

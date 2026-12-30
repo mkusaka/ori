@@ -2107,6 +2107,89 @@ def fetch_detached(r):
     yield step('clone', '-o', 'bad...name', '.', '../invalid')
 
 
+def fetch_branch_defaults(r, command):
+    receipt = policy_remotes(r)
+    for key, bad, valid in [('branch.autoSetupRebase', 'REMOTE', 'always'),
+                            ('branch.autoSetupMerge', 'invalid', 'inherit'),
+                            ('push.default', 'invalid', 'tracking')]:
+        config = ('-c', key+'='+bad, '-c', key+'='+valid)
+        yield step(*config, command, '--set-upstream', '--upload-pack=./gate', 'up', 'main')
+        yield step(*config, command, '--git-completion-helper')
+        if command == 'fetch':
+            yield from check_policy_failure(r, receipt, *config)
+        assert receipt.read_bytes() == b'original\n' and not (r.root/'called').exists()
+    for key in ('branch.autoSetupRebase', 'push.default'):
+        yield step('-c', key, command, '--upload-pack=./gate', 'up', 'main')
+        assert receipt.read_bytes() == b'original\n' and not (r.root/'called').exists()
+    assert not r.setup('for-each-ref', 'refs/remotes/')
+
+
+def fetch_upstream_rebase(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.setup('branch', 'other')
+    r.setup('config', 'branch.main.rebase', 'false')
+    for mode, remote, source in [('local', 'up', 'other'), ('never', '.', 'main'),
+                                 ('remote', '.', 'HEAD'), ('always', 'up', 'main')]:
+        yield step('-c', 'branch.autoSetupMerge=simple', '-c', 'push.default=tracking',
+                   '-c', 'branch.autoSetupRebase=always', '-c', 'branch.autoSetupRebase='+mode,
+                   'fetch', '--set-upstream', remote, source)
+        assert r.setup('config', 'branch.main.remote').strip() == remote.encode()
+        merge = 'HEAD' if source == 'HEAD' else 'refs/heads/'+source
+        assert r.setup('config', '--get-all', 'branch.main.merge').strip() == merge.encode()
+        expected = b'true' if mode in ('remote', 'always') else b'false'
+        assert r.setup('config', 'branch.main.rebase').strip() == expected
+        r.setup('config', 'branch.main.rebase', 'false')
+
+
+def fetch_upstream_duplicates(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    for field in ('remote', 'merge', 'rebase'):
+        for old in ('true', 'false'):
+            r.setup('config', '--add', 'branch.main.'+field, old)
+    yield step('-c', 'branch.autoSetupRebase=remote', 'fetch', '-q', '--set-upstream', 'up', 'main')
+    for field in ('remote', 'merge', 'rebase'):
+        expected = b'true\nfalse\n' + (b'refs/heads/main\n' if field == 'merge' else b'')
+        assert r.setup('config', '--get-all', 'branch.main.'+field) == expected
+
+
+def fetch_upstream_locked(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    config = r.root/'.git/config'
+    original = config.read_bytes()
+    lock = r.write('.git/config.lock', b'peer')
+    args = ('-c', 'core.configLockTimeout=0', '-c', 'branch.autoSetupRebase=always',
+            'fetch', '--set-upstream', 'up', 'main')
+    yield step(*args)
+    assert lock.read_bytes() == b'peer' and config.read_bytes() == original
+    assert r.setup('rev-parse', 'up/main') == r.setup('rev-parse', 'HEAD')
+    lock.unlink()
+    yield step(*args)
+    assert r.setup('config', 'branch.main.rebase') == b'true\n'
+    assert r.setup('config', '--get-all', 'branch.main.merge') == b'refs/heads/main\n'
+
+
+def fetch_upstream_sources(r, detached=False):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.setup('branch', 'other')
+    r.setup('tag', 'release')
+    r.setup('update-ref', 'refs/other/tip', 'HEAD')
+    if detached:
+        r.setup('checkout', '-q', '--detach')
+    config = r.root/'.git/config'
+    original = config.read_bytes()
+    for sources in [('main', 'other'), ('main', 'main'), ('refs/tags/release',), ('refs/other/tip',),
+                    ('refs/remotes/up/main',), ('main:refs/remotes/copy/main',), ()]:
+        yield step('fetch', '-q', '--set-upstream', 'up', *sources)
+        assert config.read_bytes() == original
+    if detached:
+        yield step('fetch', '-q', '--set-upstream', 'up', 'main')
+        assert config.read_bytes() == original
+
+
 def fetch_set_upstream(r):
     seed(r)
     r.setup('tag', '-am', 'old tag', 'annotated')
@@ -9242,6 +9325,13 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.plumbing': plumbing, 'push.plumbing-ssh': lambda r: plumbing(r, ssh=True),
          'push.diagnostics': remote_diagnostics, 'push.diagnostics-ssh': lambda r: remote_diagnostics(r, ssh=True),
          'fetch.set-upstream': fetch_set_upstream,
+         'fetch.branch-defaults': lambda r: fetch_branch_defaults(r, 'fetch'),
+         'pull.branch-defaults': lambda r: fetch_branch_defaults(r, 'pull'),
+         'fetch.upstream-rebase': fetch_upstream_rebase,
+         'fetch.upstream-duplicates': fetch_upstream_duplicates,
+         'fetch.upstream-locked': fetch_upstream_locked,
+         'fetch.upstream-sources': fetch_upstream_sources,
+         'fetch.upstream-detached': lambda r: fetch_upstream_sources(r, True),
          'fetch.refmap': fetch_refmap,
          'remote.set-branches': set_branches,
          'remote.query': remote_query,

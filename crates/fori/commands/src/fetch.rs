@@ -83,6 +83,9 @@ struct Options {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    for (source, key, value) in ctx.repo.config.entries() {
+        config::check_branch_default(source, key, value)?;
+    }
     if let Some(status) = long::completion(Fetch, ctx.out, args)? {
         return Ok(status);
     }
@@ -534,6 +537,18 @@ fn execute_for<H: HashKind>(
         // finds no default, e.g. detached HEAD with no origin or sole peer.
         return multiple(ctx, &opts, &[], inherited.then_some(action));
     };
+    if opts.set_upstream && !remote.configured(config) {
+        // The upstream stores the original argument, not its insteadOf replacement.
+        use fori_net::endpoint::Endpoint;
+        let sensitive = match Endpoint::parse_user(remote.name)? {
+            Endpoint::Local(_) => false,
+            Endpoint::External { .. } | Endpoint::Helper { .. } => true,
+            _ => transfer::anonymize(remote.name) != remote.name || remote.name.contains(&b'?'),
+        };
+        if sensitive || remote.name.iter().any(u8::is_ascii_control) {
+            return Err(Error::unsupported("setting upstream from a sensitive remote address"));
+        }
+    }
     remote_policy(ctx, &remote, &mut opts)?;
     // The two arguments `tag NAME` are one explicit, updating refspec.
     let mut expanded = Vec::new();
@@ -621,7 +636,7 @@ fn execute_for<H: HashKind>(
     automatic_filter(config, &mut opts, &mut peer)?;
     let request = Request { action, opts, remote: &remote, specs, configured, observed, follow };
     let mut output = Vec::new();
-    let status = fetch::<H>(ctx, request, peer, &mut output, deferred)?;
+    let status = fetch::<H>(ctx, request, peer, &head, &mut output, deferred)?;
     if deferred.is_some() {
         return Ok(status);
     }
@@ -985,6 +1000,7 @@ fn fetch<H: HashKind>(
     ctx: &Context<'_>,
     request: Request<'_, H>,
     peer: transfer::source::Peer,
+    head: &[u8],
     out: &mut Vec<u8>,
     deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
@@ -1382,31 +1398,14 @@ fn fetch<H: HashKind>(
             fetch_head(ctx, &rows, &remote.url, true)?;
         }
     }
-    if !(opts.atomic && rejected)
-        && let Some(follow) = follow
-        && let Some(head) = list.unique_head()
-    {
-        follow.apply(ctx, &*refs, remote.name, head, opts.dry_run, out)?;
-    }
-    if opts.set_upstream && !(opts.atomic && rejected) && !opts.dry_run {
-        // Git selects ref_map entries with no peer_ref. Mapped rows
-        // (even explicit wildcards) and backfilled tags do not compete.
-        let mut merge = rows.iter().filter(|row| row.dest.is_none());
-        if let Some(row) = merge.next()
-            && merge.next().is_none()
-            && (row.source == b"HEAD" || row.source.starts_with(b"refs/heads/"))
+    if !(opts.atomic && rejected) {
+        if opts.set_upstream && !set_upstream(ctx, head, remote.name, &rows, opts.dry_run)? {
+            follow = None;
+        }
+        if let Some(follow) = follow
+            && let Some(head) = list.unique_head()
         {
-            let head = refs.resolve(RefName::new(b"HEAD")?)?;
-            if let Some(branch) = head.name.strip_prefix(b"refs/heads/") {
-                crate::config::set_local(ctx, &[b"branch.", branch, b".remote"].concat(), Some(remote.name))?;
-                crate::config::set_local(ctx, &[b"branch.", branch, b".merge"].concat(), Some(row.source))?;
-            } else {
-                eprintln!(
-                    "warning: could not set upstream of HEAD to '{}' from '{}' when it does not point to any branch.",
-                    String::from_utf8_lossy(pretty_ref(row.source)),
-                    String::from_utf8_lossy(remote.name)
-                );
-            }
+            follow.apply(ctx, &*refs, remote.name, head, opts.dry_run, out)?;
         }
     }
     report(out, &opts, &rows, &remote.url, displayed, &widths, &conflicts);
@@ -1414,6 +1413,81 @@ fn fetch<H: HashKind>(
         graph_for_updates(ctx, &store, &rows);
     }
     Ok(if rejected { ExitStatus::Failure } else { ExitStatus::Success })
+}
+
+// builtin/fetch.c skips remote HEAD follow-up on ambiguous sources and detached HEAD.
+fn set_upstream<H: HashKind>(
+    ctx: &Context<'_>,
+    head: &[u8],
+    remote: &[u8],
+    rows: &[Decided<'_, H>],
+    dry: bool,
+) -> Result<bool> {
+    use crate::config::LocalPair::{Append, Check, Single};
+    // Only ref_map entries without a peer_ref compete, not opportunistic mappings.
+    let mut sources = rows.iter().filter(|row| row.dest.is_none());
+    let Some(row) = sources.next() else {
+        eprintln!(
+            "warning: no source branch found;\nyou need to specify exactly one branch with the --set-upstream option"
+        );
+        return Ok(true);
+    };
+    if sources.next().is_some() {
+        eprintln!("warning: multiple branches detected, incompatible with --set-upstream");
+        return Ok(false);
+    }
+    let source = row.source;
+    let Some(branch) = head.strip_prefix(b"refs/heads/") else {
+        eprintln!(
+            "warning: could not set upstream of HEAD to '{}' from '{}' when it does not point to any branch.",
+            String::from_utf8_lossy(source.strip_prefix(b"refs/heads/").unwrap_or(source)),
+            String::from_utf8_lossy(&transfer::anonymize(remote))
+        );
+        return Ok(false);
+    };
+    if source != b"HEAD" && !source.starts_with(b"refs/heads/") {
+        if source.starts_with(b"refs/remotes/") {
+            eprintln!("warning: not setting upstream for a remote remote-tracking branch");
+        } else if source.starts_with(b"refs/tags/") {
+            eprintln!("warning: not setting upstream for a remote tag");
+        } else {
+            eprintln!("warning: unknown branch type");
+        }
+        return Ok(true);
+    }
+    if dry {
+        return Ok(true);
+    }
+    let key = |suffix: &[u8]| [b"branch.".as_slice(), branch, suffix].concat();
+    let origin = key(b".remote");
+    let merge = key(b".merge");
+    let rebase = key(b".rebase");
+    // branch.c unsets a single merge value, then appends even when duplicate keys warned.
+    let mut changes = vec![
+        Check(b"branch.autosetuprebase"),
+        Single(&origin, Some(remote)),
+        Single(&merge, None),
+        Append(&merge, source),
+    ];
+    if matches!(ctx.repo.config.get("branch.autosetuprebase"), Some(b"remote" | b"always")) {
+        changes.push(Single(&rebase, Some(b"true")));
+    }
+    // Never retarget this operation to a branch checked out during transfer.
+    if crate::revision::head::<H>(&ctx.repo.layout)?.name != head {
+        return Err(Error::invalid("HEAD changed before setting upstream"));
+    }
+    if let Err(error) = crate::config::set_local_checked(ctx, &changes) {
+        if !matches!(error.reason(), fori_core::Reason::Locked(_)) {
+            return Err(error);
+        }
+        let path = ctx.repo.layout.common_dir.join("config");
+        eprintln!(
+            "error: could not lock config file {}: File exists",
+            path.strip_prefix(&ctx.cwd).unwrap_or(&path).display()
+        );
+        eprintln!("error: unable to write upstream branch configuration");
+    }
+    Ok(true)
 }
 
 fn graph_for_updates<H: HashKind>(ctx: &Context<'_>, store: &fori_odb::ObjectStore<H>, rows: &[Decided<'_, H>]) {
