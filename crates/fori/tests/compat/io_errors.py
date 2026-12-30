@@ -12,6 +12,7 @@ import tempfile
 
 import module_guard
 import module_retirement
+import reset_faults
 import retry_tables
 import writers
 
@@ -1657,6 +1658,9 @@ def effects(opts, trial):
                     raise RuntimeError('no interposed I/O sites')
                 if writer in module_retirement.WRITERS and opts.fori != opts.upstream:
                     module_retirement.inventory(writer, candidate)
+                resets = {}
+                if writer == 'reset-hard' and opts.fori != opts.upstream:
+                    resets = reset_faults.phases(candidate, refs == 'reftable')
                 filters = {}
                 if writer == 'filter-branch' and refs == 'reftable' and opts.fori != opts.upstream:
                     filters = retry_tables.filter_phases(candidate)
@@ -1758,13 +1762,16 @@ def effects(opts, trial):
                         compacting = (op, nth, path) in final
                         filter_phase = filters.get((op, nth, path))
                         compare_image = (op == 'write' or staged_mail or retirement or reset_table or checkout_table or publication
-                                         or filter_phase or compacting or tool_output or record or absorb or guard
+                                         or resets or filter_phase or compacting or tool_output or record or absorb or guard
                                          or (opts.fori != opts.upstream and module_retirement.selected(writer, op, path))
                                          or writer == 'diagnose' or am_index or (writer == 'push' and op == 'close'))
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
                                                   baseline=baseline if compare_image else None,
                                                   am_phase=purpose if am_index else None, compacting=compacting,
-                                                  filter_phase=filter_phase, staged_mail=staged_mail)
+                                                  filter_phase=filter_phase, staged_mail=staged_mail,
+                                                  reset_phase=resets.get((op, nth, path)))
+                        if resets and (not code or retry_error):
+                            raise RuntimeError(('ignored hard reset failure or failed recovery', code, retry_error))
                         if staged_mail and retry_error:
                             raise RuntimeError(('staged mail retry failed', retry_error))
                         if (writer == 'merge-driver' and opts.fori != opts.upstream and op == 'rename'

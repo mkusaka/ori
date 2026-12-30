@@ -47,6 +47,14 @@ Earlier logs recorded failures without individual passes. `not reported` means t
 
 For a run with a private volume, use `python3 -B volume_results.py writer-errors-ubuntu-24.04-volume.zip` from a checkout with the tested `writers.py` and `full_volume.py`. Require a successful retry for each kernel trial, and exactly one ordered set of blob interruptions for add, commit and stash. Worker counts determine the link offsets. A writer can refuse while the collector succeeds. Check the four workflow steps separately: a ZIP cannot prove the final unmount succeeded.
 
+## Review hard reset publication
+
+`reset --hard HEAD` keeps the same tip. Its publication receipt is one new HEAD log entry, an unchanged branch log and the original tip in ORIG_HEAD. Check the index and worktree too. For `faults.py --io-errors --effects reset-hard`, expect 37 ordinary trials with files and 86 with reftable, including persistent failures at every write. Require `verified site` for each trial.
+
+Files need 33 exact retries and four `verified hard reset final image without replay cleanup` lines. Reftable needs 56 exact retries, four cleanup lines and 26 `compact` final images. After HEAD publication only `pack-refs --auto` can run for a failed compaction; Git checks the same recovery on a separate copy. A late cleanup failure must already match the uninterrupted image. Neither case gets credit for a second reset.
+
+Run `python3 -B reset_controls.py` here with `FORI` and `FORI_GIT` set. It deliberately repeats the command on separate copies to prove the duplicate HEAD log is rejected. Setting both variables to Git checks clean images only.
+
 ## Review staged mail writers
 
 After verifying digests and shard assignments, run `python3 -B mail_results.py RUN_DIRECTORY ubuntu-24.04-arm` here. Repeat separately for `macos-26`. Require 8/8 selections per platform: `mailinfo` and `mailsplit` in each of the four formats. Use `io_delta.py` for the ordinary comparison as well. The older first writes to `out/patch` and `out/0001` are not passes at `out/tmp`, or vice versa.

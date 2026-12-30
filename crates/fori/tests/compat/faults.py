@@ -21,6 +21,7 @@ import diagnostic_zip
 import io_errors
 import module_guard
 import module_retirement
+import reset_faults
 import retry_tables
 import writers
 from mixed_checks import check, controls
@@ -478,7 +479,7 @@ def trace_failed_removal(opts, writer, env):
 
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
                  full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False,
-                 filter_phase=None, staged_mail=False):
+                 filter_phase=None, staged_mail=False, reset_phase=None):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -534,6 +535,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         work = (r.root / 'one').read_bytes()
         lock = r.dot / 'info/exclude.lock'
         lock.parent.mkdir(exist_ok=True)
+        if reset_phase:
+            initial_reset = writers.retry_state(r, opts.kind.split('-')[0])
         if filter_phase:
             # Compare complete images outside the lifetime of the fixture's foreign lock.
             writers.check_listed_tables(r)
@@ -793,6 +796,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     writers.check_driver_install(r, tip, p, io_site, diagnostics)
                 if branch and phase == 'before':
                     writers.unpublished(r, writer, p, branch, raw, tip, baseline)
+                if reset_phase and phase == 'before':
+                    committed_reset = reset_faults.check(r, initial_reset, baseline, opts.kind.split('-')[0],
+                                                         p, io_site, reset_phase, tip)
                 if filter_phase and phase == 'before':
                     filter_image = retry_tables.check_filter(r, initial_stack, baseline, opts.kind.split('-')[0],
                                                              p, io_site, filter_phase, events)
@@ -862,7 +868,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         raise RuntimeError('missing checkout comparison image')
                     print(writer, 'verified committed checkout; no second checkout', flush=True)
                 elif committed_reset:
-                    # Repeating reset overwrites ORIG_HEAD. Retry only the failed maintenance.
+                    # Repeating reset overwrites ORIG_HEAD or duplicates HEAD history.
                     if p.returncode == 1:
                         retry = r.run('pack-refs --auto', exe=r.exe)
                         if retry.returncode or r.oid('ORIG_HEAD') != tip or r.oid() != published:
@@ -958,6 +964,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         diagnostic_zip.check(r, image, (retry or p).stdout, archive_start, end)
                     if not interrupted_io:
                         baseline.update(image)
+                    elif reset_phase and committed_reset:
+                        reset_faults.check_image(baseline, image, reset_phase, io_site)
+                        print('verified hard reset final image without replay', reset_phase, io_site, flush=True)
                     else:
                         if paired_stack:
                             retry_tables.verify(r, writer, baseline, image, paired_stack)
