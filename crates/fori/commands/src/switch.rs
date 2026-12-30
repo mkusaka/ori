@@ -2433,7 +2433,7 @@ fn install_checked<H: HashKind>(
     let preimages = overlay.as_ref().map(|_| checkout_index::merge_preimages(&work, base, &plan)).transpose()?;
     let local = standalone && !plan.removals.is_empty() && (unpack || discard || !exclusions.is_empty());
     let cleanup = prepared.cleanup_paths(base, &plan, retain_restored, preimages.as_deref(), local || unpack);
-    let check_index = unpack.then(|| crate::read_tree::index_guard(base));
+    let check_index = unpack.then(|| checkout_index::index_guard(base));
     let save_inputs = |work: &mut Worktree| {
         crate::restore::save_displaced(
             ctx,

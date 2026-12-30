@@ -335,21 +335,6 @@ fn prefix_update<H: HashKind>(
     Ok(ExitStatus::Success)
 }
 
-// The checked index owns the projected image. Compare against the original
-// file, not the projection, before publishing after worktree writes.
-pub(super) fn index_guard<H: HashKind>(
-    snapshot: &crate::stage::Snapshot<H>,
-) -> impl FnOnce(&Context<'_>) -> Result<()> + use<H> {
-    let original = crate::checkout_index::index_identity(snapshot);
-    move |ctx| {
-        let current = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-        if crate::checkout_index::index_identity(&current) != original {
-            return Err(Error::invalid(crate::effects::index::STALE_PLAN));
-        }
-        Ok(())
-    }
-}
-
 pub(super) fn verify_rules(ctx: &Context<'_>, patterns: Option<&[u8]>) -> Result<()> {
     let repo = crate::sparse_checkout::current_repo(ctx)?;
     if repo.config.boolean("core.sparsecheckout", false)? != patterns.is_some() {
@@ -539,7 +524,7 @@ fn sparse_update<H: HashKind>(
     let mut bytes = Vec::new();
     splice.write(Some(&payload), &mut bytes)?;
     let lock = LockedIndex::reserve(ctx, &snapshot)?;
-    let check_index = index_guard(&snapshot);
+    let check_index = crate::checkout_index::index_guard(&snapshot);
     let cleanup = prepared.cleanup_for_unpack(&snapshot, &plan);
     snapshot.index = fori_index::Image::open(bytes, snapshot.timestamp(), false)?;
     let mut updates = Updates::for_image(&snapshot);
@@ -809,7 +794,7 @@ fn multi<H: HashKind>(
         }
         prepared.check_blobs(objects, &plan)?;
         let cleanup = prepared.cleanup_for_unpack(&snapshot, &plan);
-        let check_index = index_guard(&snapshot);
+        let check_index = checkout_index::index_guard(&snapshot);
         let patterns = sparse.as_ref().map(|(_, data)| data.as_slice());
         let clean = !updates.discard_tree;
         let mut snapshot = snapshot;
