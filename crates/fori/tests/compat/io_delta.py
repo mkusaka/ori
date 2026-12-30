@@ -89,7 +89,36 @@ def paired_retry(receipts, writer, mode, site, error):
     raise ValueError(f'unmatched late Git retry: {writer} {mode} {site}')
 
 
-def read_log(lines, kind, *, require_targets=False, late=None, pairs=None):
+def gc_recovery(sites, markers):
+    """Bind the supplemental comparisons to ordinary targets, never to their verdicts."""
+    expected = {}
+
+    def pair(n, path, git_n, git_path):
+        for error, mode in ((5, 'EIO'), (28, 'ENOSPC')):
+            site = ('write', n, '.git/' + path, error)
+            peer = ('write', git_n, '.git/' + git_path, error)
+            line = f'GC recovery stops earlier than Git {site} Git {peer} full False'
+            expected[line] = ('gc-full', mode, repr(site))
+
+    # Three native list writes correspond to one Git list write per edit.
+    for i, (lo, hi) in enumerate(((6, 6), (5, 6), (7, 7), (5, 7))):
+        start, git = 8 + 4*i, 5 + 3*i
+        pair(start, 'reftable/tmp', git, f'reftable/0x{lo:012x}-0x{hi:012x}-#.temp')
+        for n in range(start + 1, start + 4):
+            pair(n, 'reftable/tables.list.lock', git + 2, 'reftable/tables.list.lock')
+    pair(29, 'info/tmp', 23, 'info/refs_#')
+    pair(30, 'objects/info/tmp', 25, 'objects/info/packs_#')
+    for n in (27, 28):
+        for error, mode in ((5, 'EIO'), (28, 'ENOSPC'), (28, 'full disk')):
+            site = ('write', n, '.git/objects/pack/tmp', error)
+            line = f"GC recovery no Git counterpart, recovery verified {site} full {mode == 'full disk'}"
+            expected[line] = ('gc-full', mode, repr(site))
+    if (len(markers) != 43 or markers[-1] != 'GC recovery counts stops 36 private 6'
+            or set(markers[:-1]) != expected.keys() or set(expected.values()) - sites.keys()):
+        raise ValueError('missing, displaced or contradictory GC recovery evidence')
+
+
+def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=None):
     baselines = {}
     targets = {}
     refused = set()
@@ -107,6 +136,11 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None):
             raise ValueError('data after I/O summary')
         summary = SUMMARY.fullmatch(line)
         if summary:
+            continue
+        if gc is not None and line.startswith('GC recovery '):
+            if baselines or refused or not kind.endswith('-reftable') or len(gc) >= 43:
+                raise ValueError('unexpected GC recovery receipt')
+            gc.append(line)
             continue
         if line.startswith(('late counterpart ', 'verified late Git retry ')):
             prefix = 'late counterpart ' if not receipts else 'verified late Git retry '
@@ -221,7 +255,7 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None):
         raise ValueError('late failures exceed ordinary failures')
     count, planned, passed, failed = map(int, summary.groups())
     successes = sum(value == 'passed' for value in sites.values())
-    if targets or (require_targets and baselines):
+    if targets or gc or (require_targets and baselines):
         if targets.keys() != baselines.keys() or not expected:
             raise ValueError('incomplete writer target inventory')
         required = (key for writer in baselines for key in targets[writer])
@@ -293,7 +327,7 @@ def writer_plan(platform):
     return plan
 
 
-def load(directory, *, require_targets=False, require_plan=None, late=None, pairs=None):
+def load(directory, *, require_targets=False, require_plan=None, late=None, pairs=None, gc=None, require_gc=False):
     selected = set()
     outcomes = {}
     other = []
@@ -302,9 +336,10 @@ def load(directory, *, require_targets=False, require_plan=None, late=None, pair
         assigned = system == require_plan
         local = set() if late is not None else None
         peers = {}
+        markers = []
         try:
             writers, sites, extra = read_log(lines, kind, require_targets=require_targets or assigned,
-                                            late=local, pairs=peers)
+                                            late=local, pairs=peers, gc=markers)
         except ValueError as exc:
             # A failed control can truncate just one format. Keep its sibling's
             # receipts, but never use any evidence from the incomplete log.
@@ -318,6 +353,14 @@ def load(directory, *, require_targets=False, require_plan=None, late=None, pair
                 # A displaced shard must not turn an earlier failure into a pass.
                 writers &= planned
                 sites = {key: result for key, result in sites.items() if key[0] in writers}
+        if markers or (require_gc and assigned and 'gc-full' in writers and kind.endswith('-reftable')):
+            try:
+                gc_recovery(sites, markers)
+            except ValueError as exc:
+                other.append((name, kind, str(exc)))
+            else:
+                if gc is not None:
+                    gc.add((system, kind))
         for writer in writers:
             key = (system, kind, writer)
             if key in selected:
@@ -371,11 +414,18 @@ def main():
     parser.add_argument('--require-plan', choices=SYSTEMS,
                         help='require all assigned AFTER logs, baselines and targets for this platform')
     parser.add_argument('--details', action='store_true', help='print every site as JSON, including new positives')
+    parser.add_argument('--require-gc-recovery', action='store_true', help='require separate GC controls in the AFTER plan')
     args = parser.parse_args()
+    if args.require_gc_recovery and not args.require_plan:
+        parser.error('--require-gc-recovery needs --require-plan')
     before = load(args.before)
     late = set()
     pairs = {}
-    after = load(args.after, require_targets=args.require_targets, require_plan=args.require_plan, late=late, pairs=pairs)
+    gc = set()
+    after = load(args.after, require_targets=args.require_targets, require_plan=args.require_plan, late=late, pairs=pairs,
+                 gc=gc, require_gc=args.require_gc_recovery)
+    for platform, kind in sorted(gc):
+        print('after', platform, kind, 'GC stopped earlier than Git 36, no Git counterpart 6; not equality')
     for label, (writers, sites, other) in [('before', before), ('after', after)]:
         print(label, len(writers), 'successful baselines;', dict(Counter(sites.values())))
         for path, kind, failure in other:

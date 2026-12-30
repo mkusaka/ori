@@ -8,23 +8,12 @@ from io_assignments import snapshot
 from mixed_jobs import KINDS, sequence_jobs
 from replay_arm_io import interval
 from sequence_interrupt import CASES
-from sequence_results import review
-
-
-RESTORE = 'Run bash crates/fori/ci/transfer.sh restore-sequence clients.tar'
+from sequence_results import grouped_jobs, review, shard_trials
 
 
 def trial_times(job, start, end):
-    steps = job['steps']
-    restores = [i for i, step in enumerate(steps) if step['name'] == RESTORE]
-    if len(restores) != 1 or steps[restores[0]]['conclusion'] != 'success':
-        raise ValueError(f"{job['id']}: need one successful client restore")
-    first = restores[0] + 1
-    trials = steps[first:first + 8]
-    other = steps[:first] + steps[first + 8:]
-    if len(trials) != 8 or any(s['name'].startswith('sha') for s in other):
-        raise ValueError(f"{job['id']}: expected eight trials after restore")
-    restore, cursor = (datetime.strptime(steps[first - 1][key], '%Y-%m-%dT%H:%M:%SZ')
+    restored, trials = shard_trials(job)
+    restore, cursor = (datetime.strptime(restored[key], '%Y-%m-%dT%H:%M:%SZ')
                        for key in ('started_at', 'completed_at'))
     if not start <= restore <= cursor < end:
         raise ValueError('restore outside job')
@@ -39,8 +28,6 @@ def trial_times(job, start, end):
             raise ValueError(f"{job['id']}: unexpected pair {gf['name']}")
         costs[kind, case] = 0
         for step, producer in ((gf, 'GF'), (fg, 'FG')):
-            if step['name'] != f'{kind} {case} {producer}' or step['conclusion'] not in ('success', 'failure'):
-                raise ValueError(f"{job['id']}: incomplete or misplaced trial {step['name']}")
             lo, hi = (datetime.strptime(step[key], '%Y-%m-%dT%H:%M:%SZ')
                       for key in ('started_at', 'completed_at'))
             if not cursor <= lo < hi <= end:
@@ -55,9 +42,6 @@ def trial_times(job, start, end):
             elapsed += seconds
             if step['conclusion'] == 'failure':
                 failed.add(key)
-    if bool(failed) != (job['conclusion'] == 'failure') or any(
-            s['conclusion'] not in ('success', 'skipped') for s in other):
-        raise ValueError(f"{job['id']}: unexplained job or setup failure")
     return costs, failed, durations, slots
 
 
@@ -88,12 +72,11 @@ def feedback(observed, candidate, slots, durations, failed):
                   f'half={times[(len(times) - 1) // 2]}s last={times[-1]}s')
 
 
-def workload(directory, costs, owners):
+def workload(directory, costs, owners, require_guards):
     # A fast shard may simply have stopped early. Never normalize a prefix.
     if (directory / 'artifacts.json').stat().st_size > 8 << 20:
         raise ValueError('oversized artifact manifest')
-    snapshot(directory, 'artifacts')  # Reject reused artifact IDs as well as repeated trial names.
-    actions, complete = review(directory)
+    actions, complete = review(directory, require_guards=require_guards)
     if not complete or 'exception' in actions.values():
         raise ValueError('need all 48 verified traces without site exceptions')
     sites = {pair: set() for pair in costs}
@@ -114,18 +97,16 @@ def workload(directory, costs, owners):
               f'relative-ms/site={relative:.3f}')
 
 
-def replay(directory, head, *, with_workload=False):
+def replay(directory, head, *, with_workload=False, require_guards=False):
+    if require_guards and not with_workload:
+        raise ValueError('--require-guards needs --workload')
     if (directory / 'jobs.json').stat().st_size > 8 << 20:
         raise ValueError('oversized jobs snapshot')
     rows = snapshot(directory, 'jobs')
     if not re.fullmatch('[0-9a-f]{40}', head) or any(
             (j['run_id'], j['run_attempt'], j['head_sha']) != (int(directory.name), 1, head) for j in rows):
         raise ValueError('need original attempt, numeric run directory and exact head')
-    active = [j for j in rows if j['conclusion'] != 'skipped']
-    jobs = {j['name']: j for j in active}
-    names = [f'sequence shard {i}' for i in range(6)]
-    if len(jobs) != len(active) or set(jobs) != {'plan', 'sequence-tools', *names}:
-        raise ValueError('need plan, tools and six distinct sequence jobs')
+    jobs, names = grouped_jobs(rows)
     origin = datetime.strptime(jobs['plan']['created_at'], '%Y-%m-%dT%H:%M:%SZ')
     ready = origin
     machine = 0
@@ -146,9 +127,6 @@ def replay(directory, head, *, with_workload=False):
         duration = int((end - start).total_seconds())
         machine += duration
         if name not in names:
-            if job['conclusion'] != 'success' or any(
-                    step['conclusion'] not in ('success', 'skipped') for step in job['steps']):
-                raise ValueError(f'{name}: prerequisite failed')
             ready = end
             continue
         if not job['labels'] or job['labels'] != jobs['sequence-tools']['labels']:
@@ -177,9 +155,9 @@ def replay(directory, head, *, with_workload=False):
             or {pair for group in pairs for pair in group} != costs.keys()):
         raise ValueError('candidate inventory differs from measured jobs')
     if with_workload:
-        workload(directory, costs, owners)
+        workload(directory, costs, owners, require_guards)
     candidate = [sum(costs[pair] for pair in group) for group in pairs]
-    print(f'run={directory.name} head={head} starts={len(active)} minutes={machine / 60:.2f} '
+    print(f'run={directory.name} head={head} starts={len(jobs)} minutes={machine / 60:.2f} '
           f'failed-steps={len(failures)}/48')
     for label, totals in [('observed', loads), ('model', candidate)]:
         span = max(offset + load for offset, load in zip(offsets, totals))
@@ -196,8 +174,9 @@ if __name__ == '__main__':
     parser.add_argument('head')
     parser.add_argument('--workload', action='store_true',
                         help='require complete trace ZIPs and compare seconds per injection across hashes')
+    parser.add_argument('--require-guards', action='store_true', help='verify native detach guards before computing rates')
     args = parser.parse_args()
     try:
-        raise SystemExit(replay(args.directory, args.head, with_workload=args.workload))
+        raise SystemExit(replay(args.directory, args.head, with_workload=args.workload, require_guards=args.require_guards))
     except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
         parser.error(str(error))

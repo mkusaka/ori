@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from zipfile import ZipFile
 
-from recovery_results import COMMANDS, KINDS, audit, job_sections, review
+from recovery_results import COMMANDS, KINDS, LATE_GC, audit, job_sections, late_gc, review
 
 
 SHA = 'a' * 40
@@ -34,7 +34,65 @@ def rows(kind=KIND, command='gc'):
     return lines
 
 
+def native_log(algo):
+    return [f"##[group]Run python3 \"$SUITE/upkeep_late_gc.py\" --kind '{algo}-reftable'",
+            '##[endgroup]',
+            f"PASS private pin {algo} ('write', 27, '.git/objects/pack/tmp', 5) once",
+            f"PASS private pin {algo} ('write', 27, '.git/objects/pack/tmp', 28) once",
+            f"PASS private pin {algo} ('write', 27, '.git/objects/pack/tmp', 28) persistent",
+            f"PASS private pin {algo} ('write', 28, '.git/objects/pack/tmp', 5) once",
+            f"PASS private pin {algo} ('write', 28, '.git/objects/pack/tmp', 28) once",
+            f"PASS private pin {algo} ('write', 28, '.git/objects/pack/tmp', 28) persistent",
+            f'PASS late expiry maintenance {algo} 32',
+            f'PASS repeated ordinal stopped after one edit {algo}']
+
+
 class Recovery(unittest.TestCase):
+    def test_native_gc_receipts_are_bound_to_one_complete_step(self):
+        lines = native_log('sha256')
+        late_gc(['2026-12-30T01:00:00.0000000Z ' + line + '\r\n' for line in lines], KIND)
+        for n in (0, *range(2, len(lines))):
+            with self.subTest(removed=n), self.assertRaises(ValueError):
+                late_gc(lines[:n] + lines[n+1:], KIND)
+        for bad in (lines + lines, lines + ['##[error]failed'], lines[:4] + ['##[group]Run other'] + lines[4:],
+                    [lines[0] + ' --site 27', *lines[1:]], native_log('sha1'),
+                    lines[:4] + [lines[3]] + lines[5:], lines[:2] + lines[5:8] + lines[2:5] + lines[8:],
+                    lines[:-2] + [lines[-2].replace('32', '31'), lines[-1]]):
+            with self.assertRaises(ValueError):
+                late_gc(bad, KIND)
+
+    def test_native_gc_does_not_clear_a_failed_command(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as output:
+            root = Path(tmp)/'42'
+            root.mkdir()
+            jobs = []
+            for n, kind in enumerate(KINDS):
+                steps = [dict(name=cmd, conclusion='success') for cmd in COMMANDS]
+                jobs.append(dict(id=n, run_id=42, run_attempt=1, head_sha=SHA, name=f'recovery ({kind})', steps=steps))
+                raw = []
+                for cmd in COMMANDS:
+                    raw.append(f'##[group]Run python3 upkeep_faults.py --kind {kind} --command {cmd}')
+                    raw.extend(rows(kind, cmd))
+                if kind.endswith('-reftable'):
+                    steps.append(dict(name=LATE_GC, conclusion='success'))
+                    raw.extend(native_log(kind.split('-')[0]))
+                (root/f'{n}.log').write_text('\n'.join(raw))
+
+            def run():
+                (root/'jobs.json').write_text(json.dumps(dict(total_count=4, jobs=jobs)))
+                return audit(root, SHA, require_late_gc=True)
+
+            self.assertTrue(run())
+            self.assertIn('20/20 paired recovery steps verified', output.getvalue())
+            self.assertIn('2/2 native late GC steps verified separately', output.getvalue())
+            steps[0]['conclusion'] = 'failure'
+            self.assertFalse(run())
+            steps[0]['conclusion'] = 'success'
+            steps[-1]['conclusion'] = 'failure'
+            self.assertFalse(run())
+            steps.pop()
+            self.assertFalse(run())
+
     def test_rollback_does_not_clear_crash(self):
         lines = rows()
         lines.pop()
@@ -150,6 +208,7 @@ class Recovery(unittest.TestCase):
             (root/'jobs.json').write_text(json.dumps(dict(total_count=4, jobs=jobs)))
             (root/'artifacts.json').write_text(json.dumps(dict(total_count=4, artifacts=artifacts)))
             self.assertTrue(audit(root, SHA))
+            self.assertFalse(audit(root, SHA, require_late_gc=True))
             with self.assertRaises(ValueError):
                 audit(root, 'b' * 40)
             path.write_bytes(path.read_bytes() + b'changed')

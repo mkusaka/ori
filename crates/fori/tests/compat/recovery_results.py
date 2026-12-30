@@ -21,6 +21,7 @@ ERRORS = ('ENOSPC', 'EIO', 'EACCES', 'SIGKILL')
 READ = 'both clients read every receipt before and after retry '
 ROLLBACK = 'PASS table rollback before retry'
 PIN = 'PASS retained pin diagnostics and GC receipts'
+LATE_GC = 'Check interrupted reflog edits and private GC pin writes'
 BLOCKER = 'MATCHED BLOCKER'
 FAILURES = ('FAILED CONTROL', 'FAILED TABLE ROLLBACK', 'UNPAIRED', 'WORSE', 'BOTH INCOMPLETE')
 START = re.compile(r'''##\[group\]Run .*upkeep_faults\.py["']? --kind ['"]?([\w-]+)['"]? --command ['"]?([\w-]+)\b''')
@@ -172,12 +173,37 @@ def review(lines, kind, command, conclusion):
     return sites, findings
 
 
-def audit(directory, sha):
+def late_gc(lines, kind):
+    """These native controls follow the recovery ZIP upload, not a Git retry."""
+    algo, backend = kind.split('-')
+    require(backend == 'reftable', 'expected reftable recovery')
+    expected = [f"PASS private pin {algo} ('write', {n}, '.git/objects/pack/tmp', {error}) {mode}"
+                for n in (27, 28) for error, mode in ((5, 'once'), (28, 'once'), (28, 'persistent'))]
+    expected += [f'PASS late expiry maintenance {algo} 32', f'PASS repeated ordinal stopped after one edit {algo}']
+    header = f"##[group]Run python3 \"$SUITE/upkeep_late_gc.py\" --kind '{kind}'"
+    seen = []
+    started = active = False
+    for line in lines:
+        line = STAMP.sub('', line.rstrip('\r\n'))
+        if line.startswith('##[group]Run '):
+            active = 'upkeep_late_gc.py' in line
+            if active:
+                require(not started and line == header, 'unexpected or repeated late GC invocation')
+                started = True
+        elif active:
+            require(not line.startswith('##[error]'), 'late GC step error')
+            if line.startswith('PASS '):
+                seen.append(line)
+    require(seen == expected, 'missing or unexpected native GC receipts')
+
+
+def audit(directory, sha, *, require_late_gc=False):
     snapshot = json.loads((directory / 'jobs.json').read_text())
     jobs = snapshot['jobs']
     require(len(jobs) == snapshot['total_count'] == len({j['id'] for j in jobs}), 'incomplete or duplicate jobs')
     require(re.fullmatch('[0-9a-f]{40}', sha), 'expected full commit ID')
     selected = set()
+    native = set()
     passed = 0
     for job in jobs:
         if not job['name'].startswith('recovery ('):
@@ -193,6 +219,18 @@ def audit(directory, sha):
         require(job['head_sha'] == sha and str(job['run_id']) == directory.name, 'wrong revision or run')
         # The artifact manifest identifies the run, not the attempt which produced the ZIP.
         require(job['run_attempt'] == 1, 'ambiguous recovery attempt')
+        if require_late_gc and kind.endswith('-reftable') and not single:
+            try:
+                steps = [s for s in job['steps'] if s['name'] == LATE_GC]
+                require(len(steps) == 1, 'missing or duplicate native GC step')
+                require(steps[0]['conclusion'] == 'success', 'late GC step did not pass')
+                with (directory / f"{int(job['id'])}.log").open(encoding='utf-8-sig') as stream:
+                    late_gc(stream, kind)
+            except (OSError, ValueError) as exc:
+                print(kind, job['id'], 'native GC incomplete:', exc)
+            else:
+                native.add(kind)
+                print(kind, job['id'], 'native only: 6 private pin faults, 32 maintenance checks, repeated edit stopped')
         try:
             logs = evidence(directory, kind, job, single)
         except (OSError, ValueError, BadZipFile) as exc:
@@ -220,15 +258,18 @@ def audit(directory, sha):
                 print(kind, command, 'missing job')
     total = len(KINDS) * len(COMMANDS)
     print(f'{passed}/{total} paired recovery steps verified; check other steps separately')
-    return passed == total
+    if require_late_gc:
+        print(f'{len(native)}/2 native late GC steps verified separately; not paired Git retries')
+    return passed == total and (not require_late_gc or len(native) == 2)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('sha', help='full tested commit ID')
+    parser.add_argument('--require-late-gc', action='store_true', help='check both native reftable job logs separately')
     args = parser.parse_args()
     try:
-        raise SystemExit(not audit(args.directory, args.sha))
+        raise SystemExit(not audit(args.directory, args.sha, require_late_gc=args.require_late_gc))
     except (OSError, ValueError, KeyError) as exc:
         parser.error(str(exc))

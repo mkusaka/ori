@@ -57,6 +57,8 @@ on:
       - 'crates/fori/index/src/split/additions.rs'
       - 'crates/fori/index/src/split/walk.rs'
       - 'crates/fori/index/src/split/delta.rs'
+      - 'crates/fori/index/src/split/record.rs'
+      - 'crates/fori/index/src/split/emit.rs'
       - 'crates/fori/index/src/flags.rs'
       - 'crates/fori/index/src/compress.rs'
       - 'crates/fori/index/src/splice/plan.rs'

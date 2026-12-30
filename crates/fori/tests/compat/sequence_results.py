@@ -14,6 +14,7 @@ import zlib
 KINDS = ('sha1-files', 'sha1-reftable', 'sha256-files', 'sha256-reftable')
 CASES = ('detach', 'rebase', 'apply', 'am', 'cherry-pick', 'revert')
 TRIALS = tuple(product(KINDS, CASES, ('GF', 'FG')))
+RESTORE = 'Run bash crates/fori/ci/transfer.sh restore-sequence clients.tar'
 REFUSALS = {'foreign-lock', 'unverified-progress', 'attached-branch', 'moved-branch',
             'missing-head-name', 'incomplete-mail-count', 'incomplete-abort-safety'}
 
@@ -138,6 +139,43 @@ def archive(path, item, *, trial=None, require_guards=False):
             yield from stream
 
 
+def grouped_jobs(jobs):
+    active = [j for j in jobs if j['conclusion'] != 'skipped']
+    by_name = {j['name']: j for j in active}
+    shards = [f'sequence shard {i}' for i in range(6)]
+    require(len(by_name) == len(active) and set(by_name) == {'plan', 'sequence-tools', *shards},
+            'need plan, tools and six distinct sequence jobs')
+    for name in ('plan', 'sequence-tools'):
+        job = by_name[name]
+        require(job['status'] == 'completed' and job['conclusion'] == 'success'
+                and all(s['conclusion'] in ('success', 'skipped') for s in job['steps']),
+                f'{name}: prerequisite failed')
+    return by_name, shards
+
+
+def shard_trials(job):
+    """Only the eight paired trials after a verified client restore are evidence."""
+    steps = job['steps']
+    restores = [i for i, step in enumerate(steps) if step['name'] == RESTORE]
+    require(len(restores) == 1 and steps[restores[0]]['conclusion'] == 'success',
+            f"{job['id']}: need one successful client restore")
+    first = restores[0] + 1
+    trials = steps[first:first + 8]
+    other = steps[:first] + steps[first + 8:]
+    require(len(trials) == 8 and not any(s['name'].startswith('sha') for s in other),
+            f"{job['id']}: expected eight trials after restore")
+    for gf, fg in zip(trials[::2], trials[1::2]):
+        kind, case, producer = gf['name'].split(' ')
+        require(producer == 'GF' and (kind, case, producer) in TRIALS and fg['name'] == f'{kind} {case} FG',
+                f"{job['id']}: unexpected pair {gf['name']}, {fg['name']}")
+    require(all(s['conclusion'] in ('success', 'failure') for s in trials), 'incomplete trial')
+    failed = any(s['conclusion'] == 'failure' for s in trials)
+    require(job['status'] == 'completed' and job['conclusion'] == ('failure' if failed else 'success')
+            and all(s['conclusion'] in ('success', 'skipped') for s in other),
+            f"{job['id']}: unexplained job or setup failure")
+    return steps[first - 1], trials
+
+
 def inventory(directory, *, require_guards=False):
     snapshot = json.loads((directory/'jobs.json').read_bytes(), object_pairs_hook=unique)
     jobs = snapshot['jobs']
@@ -160,16 +198,16 @@ def inventory(directory, *, require_guards=False):
         require(not any(j['name'].startswith('sequence shard ') for j in jobs), 'mixed trial formats')
         return sha, trials
     snapshot = json.loads((directory/'artifacts.json').read_bytes(), object_pairs_hook=unique)
-    require(len(snapshot['artifacts']) == snapshot['total_count'], 'incomplete manifest')
+    require(len(snapshot['artifacts']) == snapshot['total_count'] == len({a['id'] for a in snapshot['artifacts']}),
+            'incomplete or duplicate artifacts')
+    by_name, shards = grouped_jobs(jobs)
     steps = {}
-    for job in jobs:
-        if not job['name'].startswith('sequence shard '):
-            continue
-        for step in job['steps']:
+    for name in shards:
+        _, paired = shard_trials(by_name[name])
+        for step in paired:
             trial = tuple(step['name'].split())
-            if trial in TRIALS:
-                require(trial not in steps, 'duplicate sequence step')
-                steps[trial] = step['conclusion']
+            require(trial not in steps, 'duplicate sequence step')
+            steps[trial] = step['conclusion']
     names = {'sequence-' + '-'.join(t): t for t in TRIALS}
     for item in snapshot['artifacts']:
         name = item['name']
@@ -230,9 +268,10 @@ def transitions(before, after, old_status, new_status):
     """Keep exact statuses: a matched refusal is not a successful recovery."""
     for key in sorted(before.keys() | after.keys()):
         left, right = before.get(key), after.get(key)
-        if left not in ('unclassified', 'exception') and right not in ('unclassified', 'exception'):
+        old, new = old_status.get(key), new_status.get(key)
+        if left == right and left not in ('unclassified', 'exception') and old == new:
             continue
-        yield key, left, old_status.get(key), right, new_status.get(key)
+        yield key, left, old, right, new
 
 
 def report_changes(before, after, old_status, new_status, *, details=False):
@@ -250,15 +289,19 @@ def report_changes(before, after, old_status, new_status, *, details=False):
         print('recovery', case, phase, action, prior, '->', later, count)
     delta = changes(before, after)
     print('unclassified changes', dict(delta))
-    # A prior exception supplies no recovery controls to compare.
-    return not delta['no later action'] and 'exception' not in before.values()
+    lost = before.keys() - after.keys()
+    gained = after.keys() - before.keys()
+    print('coverage shared', len(before) - len(lost), 'lost', len(lost), 'new', len(gained))
+    # A new ordinal cannot stand in for a lost control. A prior exception
+    # supplies no recovery controls to compare, even if it later disappears.
+    return not lost and 'exception' not in before.values()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--before', type=Path)
-    parser.add_argument('--details', action='store_true', help='print exact comparison rows for differences and exceptions')
+    parser.add_argument('--details', action='store_true', help='print changed, missing and new actions, unresolved differences and exceptions')
     parser.add_argument('--require-guards', action='store_true', help='require four native detach receipts and stderr')
     args = parser.parse_args()
     if args.details and not args.before:

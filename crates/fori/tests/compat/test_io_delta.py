@@ -40,6 +40,37 @@ def receipts(writer='add', path='.git/index.lock'):
     return [line.replace('add', writer).replace('.git/index.lock', path) for line in lines]
 
 
+def gc_log(kind):
+    lock = '.git/reftable/tables.list.lock'
+    paths = ([lock] * 7 + ['.git/reftable/tmp', lock, lock, lock] * 4
+             + ['.git/objects/pack/tmp'] * 5 + ['.git/info/tmp', '.git/objects/info/tmp'])
+    targets = [('write', n, path) for n, path in enumerate(paths, 1)]
+    lines = [f"gc-full {kind} baseline {{'write': 30}}", 'site targets gc-full ' + json.dumps(targets),
+             'site trials gc-full 90']
+    markers = []
+    tables = {8: '0x000000000006-0x000000000006', 12: '0x000000000005-0x000000000006',
+              16: '0x000000000007-0x000000000007', 20: '0x000000000005-0x000000000007'}
+    peers = dict(zip(range(8, 24), (5, 7, 7, 7, 8, 10, 10, 10, 11, 13, 13, 13, 14, 16, 16, 16)))
+    peers.update({29: 23, 30: 25})
+    outputs = {29: '.git/info/refs_#', 30: '.git/objects/info/packs_#'}
+    for full in (True, False):
+        for op, n, path in targets:
+            for error, mode in ([(28, 'full disk')] if full else [(28, 'ENOSPC'), (5, 'EIO')]):
+                site = (op, n, path, error)
+                if not full and n in peers:
+                    target = f'.git/reftable/{tables[n]}-#.temp' if n in tables else outputs.get(n, lock)
+                    peer = (op, peers[n], target, error)
+                    markers.append(f'GC recovery stops earlier than Git {site} Git {peer} full False')
+                if n in (27, 28):
+                    markers.append(f'GC recovery no Git counterpart, recovery verified {site} full {full}')
+                if n == 8 and mode == 'EIO':
+                    lines.append(f"FAIL gc-full EIO {site} RuntimeError('retry differs from uninterrupted run')")
+                else:
+                    lines.append(f'verified site gc-full {mode} {site}')
+    markers.append('GC recovery counts stops 36 private 6')
+    return markers, lines + ['I/O writers 1 planned 90 passed 89 failures 1']
+
+
 class Inventory(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -53,6 +84,41 @@ class Inventory(unittest.TestCase):
         with redirect_stdout(output), patch('sys.argv', ['io_delta', str(self.old), str(self.new), *flags]):
             code = main()
         return code, output.getvalue()
+
+    @patch('io_delta.io_jobs', return_value=[dict(os=ARM, shard=0, writers='sha1-reftable gc-full')])
+    def test_supplemental_gc_does_not_turn_a_failure_into_equality(self, jobs):
+        kind = 'sha1-reftable'
+        markers, lines = gc_log(kind)
+        for root in (self.old, self.new):
+            with ZipFile(next(root.glob('*.zip')), 'w') as z:
+                z.writestr(kind + '.log', '\n'.join((markers if root == self.new else []) + lines))
+        code, out = self.run_delta('--require-plan', ARM, '--require-gc-recovery')
+        self.assertEqual(code, 1)
+        self.assertIn('GC stopped earlier than Git 36, no Git counterpart 6; not equality', out)
+        self.assertIn('verified late Git retries 0', out)
+        self.assertIn('repeated ubuntu-24.04-arm sha1-reftable gc-full EIO', out)
+        self.assertNotIn('now passed', out)
+        self.assertNotIn('separate failure', out)
+
+    @patch('io_delta.io_jobs', return_value=[dict(os=ARM, shard=0, writers='sha256-reftable gc-full')])
+    def test_gc_receipts_require_both_exact_sites_and_the_ordinary_plan(self, jobs):
+        kind = 'sha256-reftable'
+        markers, lines = gc_log(kind)
+        for damaged in ([], markers[:-1], markers[:-2] + markers[-1:], markers + markers[-1:],
+                        [markers[1], *markers[1:]], [markers[0].replace('True', 'False'), *markers[1:]],
+                        [line.replace("Git ('write', 25,", "Git ('write', 23,") for line in markers],
+                        [line.replace('006-0x', '007-0x') for line in markers],
+                        [line.replace('counts stops 36', 'counts stops 35') for line in markers]):
+            with ZipFile(next(self.new.glob('*.zip')), 'w') as z:
+                z.writestr(kind + '.log', '\n'.join(damaged + lines))
+            gc = set()
+            _, _, other = load(self.new, require_plan=ARM, require_gc=True, gc=gc)
+            self.assertTrue(other)
+            self.assertFalse(gc)
+        for bad in (lines[:1] + markers + lines[1:], markers + [s.replace('info/tmp', 'info/other') for s in lines]):
+            with ZipFile(next(self.new.glob('*.zip')), 'w') as z:
+                z.writestr(kind + '.log', '\n'.join(bad))
+            self.assertTrue(load(self.new, require_plan=ARM, require_gc=True)[2])
 
     def test_real_assignments(self):
         for platform in SYSTEMS:

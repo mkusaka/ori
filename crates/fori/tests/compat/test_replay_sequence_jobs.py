@@ -11,8 +11,8 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from mixed_jobs import KINDS, SEQUENCE_COST, sequence_jobs
-from replay_sequence_jobs import CASES, RESTORE, milestones, replay
-from sequence_results import TRIALS
+from replay_sequence_jobs import CASES, milestones, replay
+from sequence_results import RESTORE, TRIALS
 from test_sequence_results import rows
 
 
@@ -109,13 +109,13 @@ class SequenceJobs(unittest.TestCase):
                                   runner_id=10+i, status='completed', labels=['linux'], steps=steps,
                                   created_at=stamp(min(20, start))))
 
-    def run_snapshot(self, *, workload=False):
+    def run_snapshot(self, *, workload=False, guards=False):
         (self.root / 'jobs.json').write_text(json.dumps(dict(total_count=len(self.jobs), jobs=self.jobs[::-1])))
         with redirect_stdout(StringIO()) as output:
-            result = replay(self.root, HEAD, with_workload=workload)
+            result = replay(self.root, HEAD, with_workload=workload, require_guards=guards)
         return result, output.getvalue()
 
-    def archives(self, change=None):
+    def archives(self, change=None, *, guards=()):
         items = []
         for trial in TRIALS:
             name = 'sequence-' + '-'.join(trial)
@@ -125,7 +125,8 @@ class SequenceJobs(unittest.TestCase):
                 change(data)
             with ZipFile(path, 'w') as archive:
                 archive.writestr('sequence.jsonl', '\n'.join(map(json.dumps, data)))
-                archive.writestr('sequence.stderr', '')
+                marker = f'PASS native sequence guards {trial[0]} detach FG\n'
+                archive.writestr('sequence.stderr', marker if trial[0] in guards and trial[1:] == ('detach', 'FG') else '')
             items.append(dict(id=len(items)+1, name=name, workflow_run=dict(id=42, head_sha=HEAD),
                               digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()))
         self.manifest(items)
@@ -146,6 +147,18 @@ class SequenceJobs(unittest.TestCase):
                       'peer-job=102 peer-sites=4 site-key-delta=2 relative-ms/site=0.667', text)
         self.assertIn('pair job=105 sha256-reftable rebase seconds=2 sites=12', text)
         self.assertNotIn('ms/site', self.run_snapshot()[1])
+
+    def test_rates_need_all_four_guards_when_requested(self):
+        with self.assertRaisesRegex(ValueError, 'needs --workload'):
+            self.run_snapshot(guards=True)
+        for kinds in ((), KINDS[:-1]):
+            self.archives(guards=kinds)
+            with self.assertRaisesRegex(ValueError, '48 verified'):
+                self.run_snapshot(workload=True, guards=True)
+        self.archives(guards=KINDS)
+        status, text = self.run_snapshot(workload=True, guards=True)
+        self.assertEqual(status, 0)
+        self.assertEqual(text.count('relative-ms/site='), 24)
 
     def test_equal_counts_do_not_hide_different_targets(self):
         def moved(data):

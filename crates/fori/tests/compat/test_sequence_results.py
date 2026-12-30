@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import BadZipFile, ZipFile
 
-from sequence_results import TRIALS, archive, changes, main, report_changes, review, trace, transitions
+from sequence_results import RESTORE, TRIALS, archive, changes, main, report_changes, review, trace, transitions
 
 
 def rows(case='detach', direction='FG'):
@@ -151,6 +151,42 @@ class SequenceResults(unittest.TestCase):
                     patch('sequence_results.review', side_effect=[({shifted: 'equal'}, True), (prior, True)]):
                 self.assertEqual(main(), 1)
 
+    def test_shifted_actions_never_replace_lost_successes_or_refusals(self):
+        key = (*TRIALS[0], 'start', 1, 'index.lock', 'error', 'skip')
+        shifted = (*key[:4], 2, *key[5:])
+        for reason, result in [('equal', (128, 0, 0)), ('foreign-lock', (128, 0, 1))]:
+            with self.subTest(reason=reason), redirect_stdout(io.StringIO()) as output:
+                self.assertFalse(report_changes({key: reason}, {shifted: reason}, {key: result},
+                                                {shifted: result}, details=True))
+                text = output.getvalue()
+                self.assertIn('coverage shared 0 lost 1 new 1', text)
+                lost, gained = [json.loads(line[7:]) for line in text.splitlines() if line.startswith('action ')]
+                self.assertEqual(lost, dict(key=list(key), before=reason, old=list(result), after=None, new=None))
+                self.assertEqual(gained, dict(key=list(shifted), before=None, old=None, after=reason, new=list(result)))
+
+    def test_only_new_controls_do_not_invalidate_retained_coverage(self):
+        key = (*TRIALS[0], 'start', 1, 'index.lock', 'error', 'abort')
+        other = (*key[:-1], 'skip')
+        old = {key: (128, 0, 0)}
+        new = {**old, other: (128, 1, 1)}
+        before, after = {key: 'equal'}, {key: 'equal', other: 'equal'}
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertTrue(report_changes(before, after, old, new, details=True))
+        self.assertIn('coverage shared 1 lost 0 new 1', output.getvalue())
+        self.assertEqual(list(transitions(before, after, old, new)), [(other, None, None, 'equal', new[other])])
+
+    def test_classified_or_equal_action_changes_are_visible(self):
+        key = (*TRIALS[0], 'start', 1, 'index.lock', 'error', 'continue')
+        for left, right, old, new in [
+                ('equal', 'equal', (128, 0, 0), (128, 1, 1)),
+                ('equal', 'equal', (128, 1, 1), (1, 1, 1)),
+                ('stat/TREE', 'stat/TREE+AUTO_MERGE', (128, 0, 0), (128, 0, 0)),
+                ('attached-branch', 'equal', (128, 1, 1), (128, 1, 1)),
+                ('equal', 'unverified-progress', (128, 0, 0), (128, 0, 1))]:
+            with self.subTest(left=left, right=right):
+                self.assertEqual(list(transitions({key: left}, {key: right}, {key: old}, {key: new})),
+                                 [(key, left, old, right, new)])
+
     def test_guard_and_truncated_trial(self):
         with self.assertRaisesRegex(ValueError, 'missing start baseline'):
             read([])
@@ -272,13 +308,16 @@ class SequenceResults(unittest.TestCase):
                     z.writestr('sequence.jsonl', '\n'.join(map(json.dumps, rows(*trial[1:]))))
                     if trial[2] == 'FG':
                         z.writestr('sequence.stderr', 'diagnostic, not JSON')
-                items.append(dict(name=name, workflow_run=dict(id=10, head_sha=sha),
+                items.append(dict(id=len(items)+1, name=name, workflow_run=dict(id=10, head_sha=sha),
                                   digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()))
-            jobs = [dict(name=f'sequence shard {i}', id=i+1, steps=steps[i*8:i*8+8], run_attempt=1,
-                         run_id=10, head_sha=sha) for i in range(6)]
+            jobs = [dict(name=name, id=i+1, steps=[], run_attempt=1, status='completed', conclusion='success',
+                         run_id=10, head_sha=sha) for i, name in enumerate(
+                             [*(f'sequence shard {j}' for j in range(6)), 'plan', 'sequence-tools'])]
+            for i, job in enumerate(jobs[:6]):
+                job['steps'] = [dict(name=RESTORE, conclusion='success'), *steps[i*8:i*8+8]]
 
             def run(**options):
-                (root/'jobs.json').write_text(json.dumps(dict(jobs=jobs, total_count=6)))
+                (root/'jobs.json').write_text(json.dumps(dict(jobs=jobs, total_count=len(jobs))))
                 (root/'artifacts.json').write_text(json.dumps(dict(artifacts=items, total_count=len(items))))
                 return review(root, **options)
 
@@ -288,7 +327,23 @@ class SequenceResults(unittest.TestCase):
             strict, complete = run(require_guards=True)
             self.assertFalse(complete)
             self.assertEqual(strict, {k: v for k, v in original.items() if k[2] == 'FG' and k[1] != 'detach'})
-            steps[0]['conclusion'] = 'failure'
+            for obj, change in [(jobs[-1], dict(conclusion='failure')),
+                                (jobs[-2], dict(steps=[dict(conclusion='failure')])),
+                                (jobs[0], dict(name='sequence shard 6')),
+                                (jobs[1], dict(name=jobs[0]['name'])),
+                                (jobs[0], dict(status='in_progress')),
+                                (jobs[0], dict(conclusion='failure')),
+                                (jobs[0]['steps'][0], dict(conclusion='failure')),
+                                (jobs[0]['steps'][0], dict(name='missing restore')),
+                                (jobs[0], dict(steps=jobs[0]['steps'] + [dict(name='cleanup', conclusion='failure')])),
+                                (items[-1], dict(id=items[0]['id']))]:
+                with self.subTest(change=change), patch.dict(obj, change), self.assertRaises(ValueError):
+                    run()
+            for a, b in [(1, 2), (2, 4), (2, 9)]:
+                first, second = steps[a]['name'], steps[b]['name']
+                with patch.dict(steps[a], name=second), patch.dict(steps[b], name=first), self.assertRaises(ValueError):
+                    run()
+            steps[0]['conclusion'] = jobs[0]['conclusion'] = 'failure'
             items[1]['digest'] = 'bad'
             path.unlink()
             statuses = {}
