@@ -45,6 +45,7 @@ pub(super) struct Helper {
     connect: Option<Connect>,
     import: bool,
     mapped: bool,
+    private: Option<Vec<u8>>,
     export: bool,
     fetch: bool,
     push: bool,
@@ -136,6 +137,7 @@ pub(super) fn start(
     let (mut fetch, mut push, mut option) = (false, false, false);
     let mut object_format = false;
     let mut marks = false;
+    let mut private = None;
     for _ in 0..128 {
         if input.fill_buf().map_err(transport_error)?.is_empty() {
             return Err(aborted());
@@ -155,6 +157,7 @@ pub(super) fn start(
                     initial_config,
                     import,
                     mapped,
+                    private: if marks { None } else { private },
                     export: export && no_update && heads && !marks,
                 });
             }
@@ -176,10 +179,15 @@ pub(super) fn start(
             c if let Some(raw) = c.strip_prefix(b"refspec ") => {
                 super::refspec::Spec::fetch(raw).map_err(|_| Error::invalid("invalid remote helper refspec"))?;
                 heads |= raw.starts_with(b"refs/heads/*:refs/") && raw.ends_with(b"/*");
+                private = (!mapped && raw.starts_with(b"refs/heads/*:refs/private/") && raw.ends_with(b"/*"))
+                    .then(|| raw.to_vec());
                 mapped = true;
             }
             [b'*', ..] => return Err(Error::unsupported("mandatory remote helper capability")),
-            b"bidi-import" => mapped = true,
+            b"bidi-import" => {
+                mapped = true;
+                private = None;
+            }
             _ => (),
         }
     }
@@ -231,7 +239,9 @@ impl Helper {
             Operation::Clone | Operation::Fetch { .. } => self.fetch,
             Operation::Push { .. } => self.push,
         };
-        let snapshot = matches!(operation, Operation::Clone | Operation::Fetch { .. }) && self.import && !self.mapped;
+        let snapshot = matches!(operation, Operation::Clone | Operation::Fetch { .. })
+            && self.import
+            && (!self.mapped || selection.is_some() && self.private.is_some());
         let export = thin.is_some() && self.export;
         let negotiate = self.connect.is_some() || batch || family.is_some();
         let accepted = if negotiate || snapshot || export && self.option {

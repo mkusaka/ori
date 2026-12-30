@@ -264,6 +264,9 @@ impl Batch {
         };
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
         let checkout = selected.as_deref().unwrap_or(head);
+        let private = self.helper.private.take();
+        let mapping = private.as_deref().map(crate::transfer::refspec::Spec::fetch).transpose()?;
+        let mut remaining = 64 * 1024;
         let mut expected = HashMap::new();
         let mut request = Vec::new();
         for branch in refs.iter().filter(|r| r.name != b"HEAD") {
@@ -281,7 +284,17 @@ impl Batch {
             if single && branch.name != checkout {
                 continue;
             }
-            expected.insert(branch.name.as_slice(), branch.hex.as_slice());
+            let destination = if let Some(spec) = mapping {
+                let name = spec.mapped(&branch.name)?.ok_or_else(|| Error::invalid("unmapped helper branch"))?;
+                if name.len() > remaining {
+                    return Err(Error::unsupported("large private helper mapping"));
+                }
+                remaining -= name.len();
+                std::borrow::Cow::Owned(name)
+            } else {
+                std::borrow::Cow::Borrowed(branch.name.as_slice())
+            };
+            expected.insert(destination, branch);
             request.extend_from_slice(b"import ");
             request.extend_from_slice(&branch.name);
             request.push(b'\n');
@@ -292,8 +305,8 @@ impl Batch {
         if expected.is_empty() {
             return Err(Error::invalid("requested helper branch not found"));
         }
-        if expected.len() > 1 && expected.values().any(|tip| tip.is_empty()) {
-            return Err(Error::unsupported("unknown multi-branch helper tip"));
+        if (mapping.is_some() || expected.len() > 1) && expected.values().any(|branch| branch.hex.is_empty()) {
+            return Err(Error::unsupported("unknown mapped or multi-branch helper tip"));
         }
         request.extend_from_slice(b"\n\n");
         if matches!(self.operation, Operation::Fetch { follow_tags: true }) {
@@ -305,26 +318,37 @@ impl Batch {
         }
         let mut source = self.helper.import(checkout, &request, self.format)?;
         let mismatch = || Error::invalid("imported refs do not match helper list");
-        if source.header.format != self.format || source.header.refs.len() != expected.len() + 1 {
+        if source.header.format != self.format
+            || source.header.refs.len() != expected.len() + usize::from(mapping.is_none())
+        {
             return Err(mismatch());
         }
         let mut target = None;
         let mut current = None;
-        for (name, id) in &source.header.refs {
-            if name == b"HEAD" {
-                current = Some(id);
+        for (name, id) in &mut source.header.refs {
+            if name == b"HEAD" && mapping.is_none() {
+                current = Some(id.clone());
                 continue;
             }
-            let tip = expected.remove(name.as_slice()).ok_or_else(mismatch)?;
-            if !tip.is_empty() && !id.eq_ignore_ascii_case(tip) {
+            let branch = expected.remove(name.as_slice()).ok_or_else(mismatch)?;
+            if !branch.hex.is_empty() && !id.eq_ignore_ascii_case(&branch.hex) {
                 return Err(mismatch());
             }
+            if mapping.is_some() {
+                name.clone_from(&branch.name);
+            }
             if name == checkout {
-                target = Some(id);
+                target = Some(id.clone());
             }
         }
-        if !expected.is_empty() || target.is_none() || target != current {
+        let target = target.ok_or_else(mismatch)?;
+        if !expected.is_empty() || mapping.is_none() && current.as_ref() != Some(&target) {
             return Err(mismatch());
+        }
+        if mapping.is_some() {
+            // The private namespace leaves the scratch HEAD unborn. Advertise only the verified source tip.
+            source.header.refs.push((b"HEAD".to_vec(), target));
+            source.helper_refspec = private;
         }
         if checkout == head {
             source.helper_head = Some(head.to_vec());

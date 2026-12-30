@@ -16,6 +16,7 @@ use std::{
 
 pub(crate) struct Source {
     pub(crate) helper_head: Option<Vec<u8>>,
+    pub(crate) helper_refspec: Option<Vec<u8>>,
     pub(crate) header: Header,
     pub(crate) pack: BufReader<File>,
 }
@@ -40,7 +41,7 @@ impl Source {
     /// buffered pack bytes and never resolve the source pathname again.
     pub(crate) fn from_resource(mut bytes: &[u8], pack: BufReader<File>) -> Result<Self> {
         let header = Header::read(&mut bytes)?;
-        Self { helper_head: None, header, pack }.unfiltered()
+        Self { helper_head: None, helper_refspec: None, header, pack }.unfiltered()
     }
     fn unfiltered(self) -> Result<Self> {
         if self.header.filter.is_some() {
@@ -51,7 +52,7 @@ impl Source {
     fn read(path: &Path) -> Result<Self> {
         let mut pack = BufReader::new(File::open(path).map_err(|e| Error::io("open bundle", path, e))?);
         let header = Header::read(&mut pack)?;
-        Ok(Self { helper_head: None, header, pack })
+        Ok(Self { helper_head: None, helper_refspec: None, header, pack })
     }
 }
 fn connected<H: HashKind>(
