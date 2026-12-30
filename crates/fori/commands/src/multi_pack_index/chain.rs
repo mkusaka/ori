@@ -16,7 +16,7 @@ pub(super) fn prepare<H: HashKind>(
     base: &HashSet<Id<H>>,
     indexed: &HashSet<std::path::PathBuf>,
     bitmap_order: Option<&[Id<H>]>,
-    options: super::WriteOptions<'_>,
+    options: &super::WriteOptions<'_>,
 ) -> Result<Option<Layer<H>>> {
     let version = u8::try_from(ctx.repo.config.integer("midx.version", 1)?)
         .map_err(|_| Error::invalid("unknown MIDX version"))?;
@@ -63,12 +63,8 @@ pub(super) fn prepare<H: HashKind>(
         .and_then(Id::<H>::from_bytes)
         .ok_or_else(|| Error::invalid("missing layer checksum"))?;
     let (bitmap, order) = match sidecar {
-        Some(([], rows)) => {
-            let maps = Bitmaps::for_midx(ctx, store, &ids, packs, options.snapshot)?
-                .ok_or_else(|| Error::invalid("could not write multi-pack bitmap"))?;
-            (Some(maps), rows)
-        }
-        Some((order, rows)) => (Some(Bitmaps::layer(ctx, store, order, &ids, options.snapshot)?), rows),
+        Some(([], rows)) => (Bitmaps::for_midx(ctx, store, &ids, packs, options.snapshot)?, rows),
+        Some((order, rows)) => (Bitmaps::layer(ctx, store, order, &ids, options.snapshot)?, rows),
         None => (None, Vec::new()),
     };
     Ok(Some(Layer { sum, bytes, bitmap, order }))

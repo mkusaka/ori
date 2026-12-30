@@ -1135,19 +1135,33 @@ def flat_compact_peer(r):
 @case('compact-pack-peer')
 @case('compact-layer-peer')
 @case('compact-output-peer')
+@case('compact-omitted-peer')
+@case('compact-prefix-peer')
 def compact_peer(r):
     r.git('repack -adn')
     first, = r.packs.glob('*.idx')
     write = 'multi-pack-index write --incremental --bitmap'
     r.git(write)
-    r.commit('third')
-    r.git('repack -dn')
-    r.git(write)
+    shorten = r.name in ('compact-prefix-peer', 'compact-omitted-peer')
+    if shorten:
+        oid = r.git('hash-object -w --stdin', b'omitted')
+        r.git('pack-objects .git/objects/pack/pack', oid + b'\n')
+        r.git('prune-packed')
+        r.git(write)
+    for name in (('third', 'fourth') if shorten else ('third',)):
+        r.commit(name)
+        r.git('repack -dn')
+        r.git(write)
     directory = r.packs / 'multi-pack-index.d'
     chain = directory / 'multi-pack-index-chain'
     prior = chain.read_bytes()
-    lower, upper = prior.decode().splitlines()
+    if shorten:
+        base, omitted, lower, upper = prior.decode().splitlines()
+    else:
+        lower, upper = prior.decode().splitlines()
     cmd = 'multi-pack-index compact --incremental --bitmap ' + lower + ' ' + upper
+    if shorten:
+        cmd += ' --base=' + base
     old = set(directory.glob('*.bitmap'))
     receipts = {}
 
@@ -1156,7 +1170,10 @@ def compact_peer(r):
         r.git('multi-pack-index verify')
         if r.exe == GIT:
             return
-        if r.name == 'compact-pack-peer':
+        if shorten:
+            layer = omitted if r.name == 'compact-omitted-peer' else base
+            path = directory / ('multi-pack-index-' + layer + '.midx')
+        elif r.name == 'compact-pack-peer':
             path = first
         elif r.name == 'compact-layer-peer':
             path = directory / ('multi-pack-index-' + upper + '.midx')

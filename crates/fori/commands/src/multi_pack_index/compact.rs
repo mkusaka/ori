@@ -15,6 +15,12 @@ pub(super) struct Range<'a> {
     pub base: Option<&'a [u8]>,
 }
 
+struct Bounds {
+    keep: usize,
+    from: usize,
+    to: usize,
+}
+
 fn changed() -> Error {
     Error::invalid("MIDX inputs changed during compaction")
 }
@@ -67,9 +73,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
             eprintln!("error: could not find base MIDX '{}'", String::from_utf8_lossy(raw));
             return Ok(ExitStatus::Code(255));
         };
-        // A plain tip has no surviving upper bitmaps whose global positions
-        // would shift. Omitted layers lose index coverage, never their packs.
-        if range.incremental && keep < from && (range.bitmap || to + 1 != names.len()) {
+        // A detached write leaves the old chain intact. An attached write
+        // must not shift global positions in surviving upper layers.
+        if range.incremental && !range.detached && keep < from && to + 1 != names.len() {
             return Err(Error::unsupported("changing the MIDX compaction prefix"));
         }
     }
@@ -78,12 +84,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
         capture_layer(&layers, *sum, &mut pinned)?;
     }
     let mut packs = index_inputs::<H>(&dir)?;
-    let Some(super::chain::Layer { sum, bytes, bitmap, order }) =
-        prepare(ctx, &store, root, &names, &mut packs, from..=to, &range)?
-    else {
-        eprintln!("error: could not write multi-pack bitmap");
-        return Ok(ExitStatus::Code(255));
-    };
+    let super::chain::Layer { sum, bytes, bitmap, order } =
+        prepare(ctx, &store, root, &names, &mut packs, Bounds { keep, from, to }, &range)?;
+    if range.bitmap && bitmap.is_none() {
+        return Ok(super::bitmap_failure());
+    }
     let target = if range.incremental { &layers } else { &dir };
     let cache = ctx.repo.config.boolean("pack.writebitmaphashcache", false)?;
     let bitmap = super::layer_bitmap(target, sum, bitmap, &order, cache)?;
@@ -149,10 +154,9 @@ fn prepare<H: HashKind>(
     root: &Path,
     names: &[Id<H>],
     packs: &mut Vec<super::Pack<H>>,
-    range: std::ops::RangeInclusive<usize>,
+    Bounds { keep, from, to }: Bounds,
     options: &Range<'_>,
-) -> Result<Option<super::chain::Layer<H>>> {
-    let (from, to) = range.into_inner();
+) -> Result<super::chain::Layer<H>> {
     let bitmap = options.bitmap;
     let mut limits = Vec::new();
     let paths = store.multi_pack_layout(root, |id, rows, count| limits.push((id, rows, count)))?;
@@ -169,10 +173,11 @@ fn prepare<H: HashKind>(
     let mut selected = HashMap::new();
     let mut ids = Vec::new();
     let mut invalid = false;
-    let mut start = 0;
-    for &(_, count, _) in limits.iter().take(from) {
-        start += count;
-    }
+    // Source rows and preferred packs use the original prefix. Only the
+    // retained prefix contributes positions or closure to the new layer.
+    let rows_before = |end| limits.iter().take(end).map(|e| e.1).sum::<usize>();
+    let start = rows_before(from);
+    let retained = if options.incremental { rows_before(keep) } else { 0 };
     let mut seen = 0;
     let prefix = store.visit_multi_pack_prefix_paths(root, names.get(to).copied(), order.as_mut(), |id, path| {
         if seen >= start {
@@ -226,7 +231,7 @@ fn prepare<H: HashKind>(
     let bytes = PackIndex::encode_compacted_layer(
         indexes.iter().map(|(_, p)| *p),
         &owners,
-        bitmap.then_some((if options.incremental { start } else { 0 }, &mut inverse)),
+        bitmap.then_some((retained, &mut inverse)),
     )?;
     let sum = Id::<H>::from_bytes(bytes.get(bytes.len().saturating_sub(H::LEN)..).ok_or_else(changed)?)
         .ok_or_else(changed)?;
@@ -236,14 +241,12 @@ fn prepare<H: HashKind>(
             return Err(Error::unsupported("incomplete or reordered MIDX bitmap"));
         }
         if options.incremental {
-            Some(Bitmaps::layer(ctx, store, base, &ids, None)?)
+            Bitmaps::layer(ctx, store, base.get(..retained).ok_or_else(changed)?, &ids, None)?
         } else {
-            // A flat range cannot borrow closure or cache entries from omitted layers.
-            let Some(maps) = Bitmaps::for_midx(ctx, store, &ids, &[], None)? else { return Ok(None) };
-            Some(maps)
+            Bitmaps::for_midx(ctx, store, &ids, &[], None)?
         }
     } else {
         None
     };
-    Ok(Some(super::chain::Layer { sum, bytes, bitmap, order: inverse }))
+    Ok(super::chain::Layer { sum, bytes, bitmap, order: inverse })
 }

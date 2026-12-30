@@ -163,6 +163,11 @@ enum Action<'a> {
     Repack(u64),
 }
 
+fn bitmap_failure() -> ExitStatus {
+    eprintln!("error: could not write multi-pack bitmap");
+    ExitStatus::Code(255)
+}
+
 fn dispatch<H: HashKind>(ctx: &mut Context<'_>, dir: &Path, action: Action<'_>, progress: bool) -> Result<ExitStatus> {
     if let Action::Compact(range) = action {
         return compact::run::<H>(ctx, dir, range);
@@ -264,8 +269,11 @@ fn write_layer<H: HashKind>(
         Ok(name) => name,
         Err(status) => return Ok(status),
     };
-    let layer = chain::prepare(ctx, store, &packs, &base, &indexed, order.as_deref(), options)?;
+    let layer = chain::prepare(ctx, store, &packs, &base, &indexed, order.as_deref(), &options)?;
     let Some(chain::Layer { sum, bytes, bitmap, order }) = layer else { return Ok(ExitStatus::Success) };
+    if options.bitmap && bitmap.is_none() {
+        return Ok(bitmap_failure());
+    }
     let bitmap = layer_bitmap(&layers, sum, bitmap, &order, true)?;
     let reverse = layer_reverse(&layers, sum, order)?;
     match fs::create_dir(&layers) {
@@ -630,8 +638,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
         let ids = repack::midx_members(&packs, &[])?;
         writer.bitmap = Bitmaps::for_midx(ctx, &store, &ids, &packs, snapshot)?;
         if writer.bitmap.is_none() {
-            eprintln!("error: could not write multi-pack bitmap");
-            return Ok(ExitStatus::Code(255));
+            return Ok(bitmap_failure());
         }
     }
     let prior = writer.prior;

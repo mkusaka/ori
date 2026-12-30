@@ -417,8 +417,8 @@ impl Bitmaps {
         base: &[Id<H>],
         ids: &[Id<H>],
         path: Option<&Path>,
-    ) -> Result<Self> {
-        Self::build(ctx, store, ids, Source::Layer(base, path))?.ok_or_else(invalid)
+    ) -> Result<Option<Self>> {
+        Self::build(ctx, store, ids, Source::Layer(base, path))
     }
 
     fn build<H: HashKind>(
