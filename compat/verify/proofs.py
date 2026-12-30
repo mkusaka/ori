@@ -145,6 +145,7 @@ INDEX_ADDITIONS = "crates/fori/index/src/split/additions.rs"
 SURVIVORS = "compat/verify/survivors.rs"
 SPLIT_ORIGINS = "compat/verify/origins.rs"
 SPLIT_STREAM = "compat/verify/streaming.rs"
+MERGED_BYTES = "compat/verify/merged_bytes.rs"
 ADDITION_PROOF = "compat/verify/fori_additions.rs"
 INDEX_BASE = "crates/fori/index/src/split/base.rs"
 INDEX_RANK = "crates/fori/index/src/split/rank.rs"
@@ -1547,6 +1548,21 @@ PROOFS = [
         ("check", SPLIT_STREAM, "return Err(e);", "return Err(delta.len());", "postcondition not satisfied"),
         ("check", SPLIT_STREAM, "let sent = finish(out.pending, delta.len(), out.sent);", "let sent = out.sent;", "assertion failed"),
         ("check", SPLIT_STREAM, "Ok((sent, out.cuts, out.sources))", "Ok((out.cuts, sent, out.sources))", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "then_some((out.previous, false))", "then_some((path, false))", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "out.previous = path;", "", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "out.bytes, stat, id, flags", "out.bytes, stat, path, flags", "postcondition not satisfied"),
+        ("append", SPLIT_EXPAND, "id, flags, stage, path, v4", "id, flags, 0, path, v4", "postcondition not satisfied"),
+        ("write", INDEX_ROW, "prefix(out, stat, id,", "prefix(out, (stat.0, 0), id,", "postcondition not satisfied"),
+        ("write", INDEX_ROW, "flags, stage, path.len());", "flags, stage, 0);", "postcondition not satisfied"),
+        ("write", INDEX_ROW, "suffix(out, start, path, v4)?;", "suffix(out, start, path, None)?;", "postcondition not satisfied"),
+        ("materialize", MERGED_BYTES, "stage: update.stage", "stage: b.stage", "postcondition not satisfied"),
+        ("materialize", MERGED_BYTES, "stage: update.stage, data: x.delta_data[k]", "stage: update.stage, data: x.base_data[i]", "postcondition not satisfied"),
+        ("materialize", MERGED_BYTES, "let update = &x.delta[k];", "let update = &x.delta[0];", "postcondition not satisfied"),
+        ("materialize", MERGED_BYTES, "stage: a.stage, data: x.delta_data[k]", "stage: a.stage, data: x.delta_data[0]", "postcondition not satisfied"),
+        ("materialize", MERGED_BYTES, "data: x.base_data[i]", "data: x.base_data[0]", "postcondition not satisfied"),
+        ("write", MERGED_BYTES, "e.data.stat, e.data.id, e.data.flags", "e.data.stat, e.path, e.data.flags", "assertion failed"),
+        ("write", MERGED_BYTES, "e.data.flags, e.stage, e.path).unwrap()", "e.data.flags, 0, e.path).unwrap()", "assertion failed"),
+        ("write", MERGED_BYTES, "e.data.stat, e.data.id,", "(e.data.stat.0, 0), e.data.id,", "assertion failed"),
     ]),
     ("F65", "verus", "compat/verify/fori_compare.rs", set(), [
         ("compare", SPLIT_WALK, "(0, 0);", "(1, 0);", "invariant not satisfied before loop"),

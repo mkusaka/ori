@@ -2701,6 +2701,29 @@ conditions. The proof records sources and cuts instead of writing bytes.
 It does not verify the capturing closure in `Index::expand_at`, actual
 path comparisons, row serialization, or acceptance by the final parser.
 
+### F108 — split source selection through serialized rows (F64 root)
+
+`compat/verify/merged_bytes.rs` takes the successful F107 callback
+history (survivors, cuts and named ordinals) and replays it in output
+order. F92's `locate` identifies each source. `materialize` preserves all
+fields of a kept or added entry. A replacement takes the original name
+through `bitmap/slot.rs::inherited`, but the replacement stage, object
+ID, mode, stat and flags all come from the dense delta ordinal.
+
+`write` uses production `split/expand.rs::start` and `append`, which calls
+`row.rs::write`. The recursive `history` starts with a twelve-byte DIRC
+header and an empty predecessor. Each append preserves every previous
+byte and writes the selected fields under the F70 wire contracts. A v4
+name uses the immediately preceding merged path, even across a change of
+source. The count is the number of surviving slots plus the named suffix.
+
+In addition to F107's assumptions, the input payload arrays correspond by
+ordinal to their key arrays, stages fit two bits, base and addition names
+are nonempty, the version is 2–4 and the merged count fits `u32`. This is
+a proof-only replay, not the capturing `Index::expand_at` closure. The
+result precedes the header patch, extensions and checksum. F94–96 cover
+separate finishing and recovery steps under their own assumptions.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

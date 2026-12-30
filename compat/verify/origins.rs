@@ -29,7 +29,7 @@ pub(super) open spec fn selected(d: Seq<u64>, w: Seq<u64>, n: usize) -> Seq<Orig
     }
 }
 
-spec fn bounded(rows: Seq<Origin>, n: usize, count: int) -> bool {
+pub(super) open spec fn bounded(rows: Seq<Origin>, n: usize, count: int) -> bool {
     forall|i: int| 0 <= i < rows.len() ==> {
         let (pos, change) = #[trigger] rows[i];
         &&& pos < n
@@ -58,7 +58,7 @@ proof fn projection(d: Seq<u64>, w: Seq<u64>, n: usize, initial: Sources, out: S
     }
 }
 
-fn select(d: &[u64], w: &[u64], n: usize) -> (r: Option<(Sources, usize)>)
+pub(super) fn select(d: &[u64], w: &[u64], n: usize) -> (r: Option<(Sources, usize)>)
     ensures r is Some <==> clean(d@, w@, n),
         r is Some ==> {
             let (rows, count) = r->Some_0;
@@ -97,7 +97,7 @@ pub(super) open spec fn projected<'a>(original: Seq<Original<'a>>, delta: Seq<En
     Seq::new(rows.len(), |j: int| effective(original, delta, rows[j]))
 }
 
-fn resolve<'a>(original: &[Original<'a>], delta: &[Entry<'a>], rows: &[Origin])
+pub(super) fn resolve<'a>(original: &[Original<'a>], delta: &[Entry<'a>], rows: &[Origin])
     -> (r: Result<(Vec<Survivor<'a>>, Vec<&'a [u8]>), usize>)
     requires bounded(rows@, original.len(), delta.len() as int),
     ensures r is Ok ==> {
@@ -139,7 +139,7 @@ fn resolve<'a>(original: &[Original<'a>], delta: &[Entry<'a>], rows: &[Origin])
 }
 
 // Survivor j follows j earlier survivors and cuts[j] - start additions.
-spec fn position(cuts: Seq<usize>, start: usize, j: int) -> int {
+pub(super) open spec fn position(cuts: Seq<usize>, start: usize, j: int) -> int {
     j + cuts[j] - start
 }
 
@@ -151,9 +151,9 @@ proof fn increasing(keys: Seq<Survivor>, cuts: Seq<usize>, start: usize, len: us
     if i < j { increasing(keys, cuts, start, len, i, j-1); }
 }
 
-enum Source { Base(Origin), Addition(usize) }
+pub(super) enum Source { Base(Origin), Addition(usize) }
 
-fn locate(keys: &[Survivor], rows: &[Origin], cuts: &[usize], added: &[usize],
+pub(super) fn locate(keys: &[Survivor], rows: &[Origin], cuts: &[usize], added: &[usize],
     start: usize, len: usize, q: usize) -> (source: Source)
     requires start <= len, keys.len() == rows.len() == cuts.len(),
         survivors::layout(keys@, cuts@, start, len), added@ == super::range(start, len),

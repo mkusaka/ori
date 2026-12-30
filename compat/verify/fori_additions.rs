@@ -10,6 +10,31 @@ mod slot;
 mod base;
 mod origins;
 mod streaming;
+mod merged_bytes;
+#[path = "../../crates/fori/index/src/stat.rs"]
+mod stat;
+#[path = "../../crates/fori/index/src/stat_words.rs"]
+mod stat_words;
+#[path = "../../crates/fori/index/src/flags.rs"]
+mod flags;
+#[path = "../../crates/fori/index/src/fixed.rs"]
+mod fixed;
+#[path = "../../crates/fori/index/src/varint.rs"]
+mod varint;
+#[path = "../../crates/fori/index/src/compress.rs"]
+mod compress;
+#[path = "../../crates/fori/index/src/plain.rs"]
+mod plain;
+#[path = "../../crates/fori/index/src/row.rs"]
+mod row;
+#[path = "../../crates/fori/index/src/dispatch.rs"]
+mod dispatch;
+#[path = "../../crates/fori/index/src/split/forward.rs"]
+mod forward;
+#[path = "../../crates/fori/index/src/split/expand.rs"]
+mod expand;
+use flags::Flags;
+use stat::StatData;
 mod survivors;
 use std::cmp::Ordering;
 use vstd::prelude::*;

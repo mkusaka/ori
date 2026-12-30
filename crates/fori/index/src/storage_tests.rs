@@ -1257,11 +1257,27 @@ fn split_stream_drains_between_replacement_stages_and_after_the_final_deletion()
     let expand = |stage| -> Result<Index<Sha1>> {
         // Both replacements inherit their names. The pending d:2 must pass d:1
         // and precede d:3, even though it tied the original second d slot.
-        let mut bytes = encoded(4, &[(b"", 3), (b"", 2), (b"b", 0), (b"d", stage), (b"f", 1), (b"y", 0)])?;
+        let delta = encoded(4, &[(b"", 3), (b"", 2), (b"b", 0), (b"d", stage), (b"f", 1), (b"y", 0)])?;
+        // Anonymous names are valid only in an index with a link extension.
+        let mut bytes = delta;
         bytes.truncate(bytes.len() - Sha1::LEN);
         bytes.extend_from_slice(b"link");
         bytes.extend_from_slice(&(link.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&link);
+        encode::finish::<Sha1>(&mut bytes, 0, true)?;
+        let index = Index::<Sha1>::parse(bytes)?;
+        let mut bytes = index.as_bytes()[..index.as_bytes().len() - Sha1::LEN].to_vec();
+        for i in 0..index.len() {
+            let at = index.offset(i)?;
+            let tag = i as u8 + 1;
+            bytes[at + 39] = tag;
+            bytes[at + 40..at + 40 + Sha1::LEN].fill(tag);
+            if i == 0 {
+                bytes[at + 26] = 0x81;
+                bytes[at + 27] = 0xed; // executable replacement
+                bytes[at + 60] |= 0x80; // assume-valid
+            }
+        }
         encode::finish::<Sha1>(&mut bytes, 0, false)?;
         Index::<Sha1>::parse(bytes)?.expand_split(&base)
     };
@@ -1272,6 +1288,20 @@ fn split_stream_drains_between_replacement_stages_and_after_the_final_deletion()
         let row = merged.row(i)?;
         assert_eq!((row.path, row.stage), (path.as_slice(), stage));
     }
+    // Expected wire bytes use the merged ordinal order, not delta order.
+    let plain = Index::<Sha1>::parse(encoded(4, &expected.map(|(p, s)| (p.as_slice(), s)))?)?;
+    let mut wire = plain.as_bytes().to_vec();
+    wire.truncate(wire.len() - Sha1::LEN);
+    for (i, tag) in [3, 0, 4, 1, 5, 2, 6].into_iter().enumerate() {
+        let at = plain.offset(i)?;
+        wire[at + 39] = tag;
+        wire[at + 40..at + 40 + Sha1::LEN].fill(tag);
+    }
+    let replacement = plain.offset(3)?;
+    wire[replacement + 24..replacement + 28].copy_from_slice(&0o100755u32.to_be_bytes());
+    wire[replacement + 60] |= 0x80;
+    encode::finish::<Sha1>(&mut wire, 0, false)?;
+    assert_eq!(merged.as_bytes(), wire);
     assert!(expand(1).is_err());
     assert!(expand(3).is_err());
     Ok(())

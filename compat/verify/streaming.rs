@@ -176,7 +176,7 @@ proof fn first(all: Seq<Survivor>, cuts: Seq<usize>, start: usize, len: usize, p
     }
 }
 
-spec fn duplicate(all: Seq<Survivor>, start: usize, len: usize, e: usize) -> bool {
+pub(super) closed spec fn duplicate(all: Seq<Survivor>, start: usize, len: usize, e: usize) -> bool {
     exists|j: int| #[trigger] conflict(all, start, len, j, e)
 }
 
@@ -198,7 +198,7 @@ proof fn failed(d: Seq<u64>, w: Seq<u64>, initial: State, start: usize, n: usize
     first(all, prev.cuts@, start, initial.delta.len(), prev.pending.pos, e);
 }
 
-fn check<'a>(d: &[u64], w: &[u64], original: &'a [Original<'a>], delta: &'a [Entry<'a>], start: usize)
+pub(super) fn check<'a>(d: &[u64], w: &[u64], original: &'a [Original<'a>], delta: &'a [Entry<'a>], start: usize)
     -> (result: Result<(Rows, Rows, Vec<Origin>), usize>)
     requires clean(d@, w@, original.len()), start == base::rank(w@, original.len()), start <= delta.len(),
         forall|j: int| 0 <= j < start ==> #[trigger] delta@[j].path.len() == 0,
