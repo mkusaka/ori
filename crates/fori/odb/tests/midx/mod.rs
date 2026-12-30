@@ -235,7 +235,7 @@ fn external_rollup_order_is_local_and_bound_to_its_layer() -> Test {
         let sums = names.lines().map(|line| Id::<H>::parse(line.as_bytes())).collect::<fori_core::Result<Vec<_>>>()?;
         let [base, middle, tip] = sums.as_slice() else { panic!("expected three layers") };
         let store = ObjectStore::<H>::open(&objects, &Default::default())?;
-        let image = |rows: [u32; 2], binding: Id<H>| {
+        let image = |rows: &[u32], binding: Id<H>| {
             let mut data = b"RIDX\0\0\0\x01".to_vec();
             data.extend_from_slice(&(if H::LEN == 20 { 1u32 } else { 2 }).to_be_bytes());
             for row in rows {
@@ -265,14 +265,33 @@ fn external_rollup_order_is_local_and_bound_to_its_layer() -> Test {
             )?;
             Ok::<_, fori_core::Error>(slots)
         };
-        let a = read(image([0, 1], *middle))?;
-        let b = read(image([1, 0], *middle))?;
+        let a = read(image(&[0, 1], *middle))?;
+        let b = read(image(&[1, 0], *middle))?;
         assert!(matches!(a.as_slice(), [None, Some(0 | 1), None]));
         assert!(matches!(b.as_slice(), [None, Some(0 | 1), None]));
         assert_ne!(a, b);
-        let mut damaged = image([0, 1], *middle);
+        let prefix = |data: Vec<u8>| {
+            let mut order = Vec::new();
+            let mut ids = Vec::new();
+            store.visit_multi_pack_prefix_paths(
+                &objects,
+                Some(*middle),
+                Some(&mut order),
+                |sum, _| {
+                    assert_ne!(sum, *tip);
+                    Ok(Some(if sum == *base { image(&[0], sum) } else { data.clone() }))
+                },
+                |id, _| ids.push(id),
+            )?;
+            assert_eq!(ids.len(), 3);
+            assert_eq!(order, [ids[0], ids[2], ids[1]]);
+            Ok::<_, fori_core::Error>(())
+        };
+        prefix(image(&[1, 0], *middle))?;
+        let mut damaged = image(&[0, 1], *middle);
         *damaged.last_mut().unwrap() ^= 1;
-        for data in [damaged, image([0, 1], *base), image([0, 0], *middle), image([0, 2], *middle), vec![]] {
+        for data in [damaged, image(&[0, 1], *base), image(&[0, 0], *middle), image(&[0, 2], *middle), vec![]] {
+            assert!(prefix(data.clone()).is_err());
             assert!(read(data).is_err());
         }
         Ok(())

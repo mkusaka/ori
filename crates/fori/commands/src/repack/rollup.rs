@@ -4,12 +4,11 @@ use super::{
     bitmap, fs, plain, prune_packed,
 };
 use crate::effects::bitmap::Sidecar;
-use crate::multi_pack_index::{open_layer_file, pack_name};
+use crate::multi_pack_index::{pack_name, read_reverse};
 use fori_core::Lock;
 use fori_odb::PackIndex;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 
 pub(super) struct Tip<H: HashKind> {
@@ -119,17 +118,7 @@ impl<H: HashKind> Tip<H> {
             |sum, len| {
                 let Some((path, stamp)) = external.get(&sum) else { return Ok(None) };
                 external_only = true;
-                if stamp.len != len as u64 {
-                    return Ok(None);
-                }
-                let mut data = Vec::new();
-                data.try_reserve_exact(len).map_err(|_| Error::invalid("MIDX reverse index too large"))?;
-                data.resize(len, 0);
-                open_layer_file(path, *stamp)?.read_exact(&mut data).map_err(|e| Error::io("read", path, e))?;
-                if !stamp.matches(path) {
-                    return Err(changed());
-                }
-                Ok(Some(data))
+                read_reverse(path, *stamp, len)
             },
             |sum, rows, packs, slot| ends.push((sum, rows, packs, slot)),
         )?;

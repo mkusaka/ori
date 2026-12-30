@@ -256,7 +256,9 @@ fn write_layer<H: HashKind>(
             return Ok(missing(raw));
         }
         let through = through.map(fori_core::Id::<H>::parse).transpose()?;
-        indexed.extend(store.visit_multi_pack_prefix_paths(root, through, order.as_mut(), |id, _| {
+        let inputs = pinned.iter().filter_map(|(path, stamp)| stamp.map(|s| (path, s)));
+        let external = reverse_files(inputs.chain(moved.iter().map(|(path, stamp, _)| (path, *stamp))));
+        indexed.extend(store.visit_multi_pack_prefix_paths(root, through, order.as_mut(), external, |id, _| {
             base.insert(id);
         })?);
     } else if let Some(raw) = through {
@@ -579,7 +581,35 @@ fn lookup_offsets(path: &Path, stamp: Stamp, count: usize, tail: usize) -> Resul
     Ok(offsets)
 }
 
-pub(super) fn open_layer_file(path: &Path, stamp: Stamp) -> Result<fs::File> {
+fn reverse_files<'a, H: HashKind>(
+    files: impl Iterator<Item = (&'a PathBuf, Stamp)>,
+) -> impl FnMut(fori_core::Id<H>, usize) -> Result<Option<Vec<u8>>> + 'a {
+    let reverse = files
+        .filter(|(path, _)| path.extension() == Some(OsStr::new("rev")))
+        .filter_map(|(path, stamp)| Some((path.file_name()?, (path, stamp))))
+        .collect::<HashMap<_, _>>();
+    move |sum, len| {
+        let name = format!("multi-pack-index-{sum}.rev");
+        let Some(&(path, stamp)) = reverse.get(OsStr::new(&name)) else { return Ok(None) };
+        read_reverse(path, stamp, len)
+    }
+}
+
+pub(super) fn read_reverse(path: &Path, stamp: Stamp, len: usize) -> Result<Option<Vec<u8>>> {
+    if stamp.len != len as u64 {
+        return Ok(None);
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| Error::invalid("MIDX reverse index too large"))?;
+    data.resize(len, 0);
+    open_layer_file(path, stamp)?.read_exact(&mut data).map_err(|e| Error::io("read", path, e))?;
+    if !stamp.matches(path) {
+        return Err(Error::invalid("MIDX reverse index changed during read"));
+    }
+    Ok(Some(data))
+}
+
+fn open_layer_file(path: &Path, stamp: Stamp) -> Result<fs::File> {
     use rustix::fs::{Mode, OFlags, open};
     let io = |e| Error::io("read MIDX layer", path, e);
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;

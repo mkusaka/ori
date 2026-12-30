@@ -15,7 +15,8 @@ pub(super) struct Range<'a> {
     pub base: Option<&'a [u8]>,
 }
 
-struct Bounds {
+struct Bounds<'a, H: HashKind> {
+    names: &'a [Id<H>],
     keep: usize,
     from: usize,
     to: usize,
@@ -82,8 +83,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
         capture_layer(&layers, *sum, &mut pinned, shifts && i > to)?;
     }
     let mut packs = index_inputs::<H>(&dir)?;
+    let bounds = Bounds { names: &names, keep, from, to };
     let super::chain::Layer { sum, bytes, bitmap, order } =
-        prepare(ctx, &store, root, &names, &mut packs, Bounds { keep, from, to }, &range)?;
+        prepare(ctx, &store, root, &pinned, &mut packs, bounds, &range)?;
     if range.bitmap && bitmap.is_none() {
         return Ok(super::bitmap_failure());
     }
@@ -150,9 +152,9 @@ fn prepare<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
     root: &Path,
-    names: &[Id<H>],
+    pinned: &[(PathBuf, Option<Stamp>)],
     packs: &mut Vec<super::Pack<H>>,
-    Bounds { keep, from, to }: Bounds,
+    Bounds { names, keep, from, to }: Bounds<'_, H>,
     options: &Range<'_>,
 ) -> Result<super::chain::Layer<H>> {
     let bitmap = options.bitmap;
@@ -177,17 +179,19 @@ fn prepare<H: HashKind>(
     let start = rows_before(from);
     let retained = if options.incremental { rows_before(keep) } else { 0 };
     let mut seen = 0;
-    let prefix = store.visit_multi_pack_prefix_paths(root, names.get(to).copied(), order.as_mut(), |id, path| {
-        if seen >= start {
-            ids.push(id);
-        }
-        if let Some(&owner) = all.get(path) {
-            invalid |= selected.insert(id, owner).is_some();
-        } else {
-            invalid = true;
-        }
-        seen += 1;
-    })?;
+    let external = super::reverse_files(pinned.iter().filter_map(|(path, stamp)| stamp.map(|s| (path, s))));
+    let prefix =
+        store.visit_multi_pack_prefix_paths(root, names.get(to).copied(), order.as_mut(), external, |id, path| {
+            if seen >= start {
+                ids.push(id);
+            }
+            if let Some(&owner) = all.get(path) {
+                invalid |= selected.insert(id, owner).is_some();
+            } else {
+                invalid = true;
+            }
+            seen += 1;
+        })?;
     if invalid || !paths.starts_with(&prefix) {
         return Err(changed());
     }

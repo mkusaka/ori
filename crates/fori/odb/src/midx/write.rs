@@ -58,23 +58,24 @@ impl<H: HashKind> ObjectStore<H> {
         object_dir: &Path,
         visit: impl FnMut(Id<H>, &Path),
     ) -> Result<Vec<std::path::PathBuf>> {
-        self.visit_multi_pack_prefix_paths(object_dir, None, None, visit)
+        self.visit_multi_pack_prefix_paths(object_dir, None, None, |_, _| Ok(None), visit)
     }
 
     /// As for visit_multi_pack_paths, stopping at a detached writer's base.
+    /// When collecting order, request a pinned .rev only for layers without RIDX.
     pub fn visit_multi_pack_prefix_paths(
         &self,
         object_dir: &Path,
         through: Option<Id<H>>,
-        order: Option<&mut Vec<Id<H>>>,
+        mut order: Option<&mut Vec<Id<H>>>,
+        mut external: impl FnMut(Id<H>, usize) -> Result<Option<Vec<u8>>>,
         mut visit: impl FnMut(Id<H>, &Path),
     ) -> Result<Vec<std::path::PathBuf>> {
         self.visit_layers(
             object_dir,
             through,
-            order,
             |id, index| visit(id, &index.path),
-            |_, _, _| Ok(()),
+            |sum, layer, _| layer.append_order(sum, order.as_deref_mut(), &mut external),
             |index| index.path.clone(),
         )
     }
@@ -88,7 +89,6 @@ impl<H: HashKind> ObjectStore<H> {
     ) -> Result<Vec<std::path::PathBuf>> {
         self.visit_layers(
             object_dir,
-            None,
             None,
             |_, _| {},
             |sum, layer, _| {
@@ -112,21 +112,15 @@ impl<H: HashKind> ObjectStore<H> {
         self.visit_layers(
             object_dir,
             None,
-            None,
             |_, _| {},
             |sum, layer, base| {
                 let preferred = if sum == tip {
                     None
-                } else if let Some(slot) = layer.preferred_slot(base)? {
-                    Some(slot)
                 } else {
-                    let len =
-                        layer.count.checked_mul(4).and_then(|n| n.checked_add(12 + 2 * H::LEN)).ok_or_else(invalid)?;
-                    match external(sum, len)? {
-                        Some(data) if data.len() == len => layer.external_slot(sum, &data)?,
-                        Some(_) => return Err(invalid()),
-                        None => None,
-                    }
+                    layer
+                        .visit_order(sum, base, &mut external, |_| Ok(()))?
+                        .map(|row| layer.owner_slot(row))
+                        .transpose()?
                 };
                 layer_end(sum, layer.count, layer.packs.len(), preferred);
                 Ok(())
@@ -140,16 +134,16 @@ impl<H: HashKind> ObjectStore<H> {
         &self,
         object_dir: &Path,
         through: Option<Id<H>>,
-        order: Option<&mut Vec<Id<H>>>,
+        mut order: Option<&mut Vec<Id<H>>>,
         mut visit: impl FnMut(Id<H>, Id<H>),
         mut layer_end: impl FnMut(Id<H>, usize),
     ) -> Result<Vec<Id<H>>> {
         self.visit_layers(
             object_dir,
             through,
-            order,
             |id, index| visit(id, index.checksum()),
             |sum, layer, _| {
+                layer.append_order(sum, order.as_deref_mut(), |_, _| Ok(None))?;
                 layer_end(sum, layer.count);
                 Ok(())
             },
@@ -161,7 +155,6 @@ impl<H: HashKind> ObjectStore<H> {
         &self,
         object_dir: &Path,
         through: Option<Id<H>>,
-        mut order: Option<&mut Vec<Id<H>>>,
         mut visit: impl FnMut(Id<H>, &PackIndex<H>),
         mut layer_end: impl FnMut(Id<H>, &Layer, usize) -> Result<()>,
         member: impl Fn(&PackIndex<H>) -> T,
@@ -190,17 +183,6 @@ impl<H: HashKind> ObjectStore<H> {
                     .map(&member),
             );
             let data = layer.data.all()?;
-            if let Some(order) = order.as_deref_mut() {
-                let names = data.get(layer.names.clone()).ok_or_else(invalid)?;
-                layer
-                    .visit_reverse(order.len(), |local| {
-                        let at = local * H::LEN;
-                        order
-                            .push(Id::from_bytes(names.get(at..at + H::LEN).ok_or_else(invalid)?).ok_or_else(invalid)?);
-                        Ok(())
-                    })?
-                    .ok_or_else(invalid)?;
-            }
             let checksum = Id::from_bytes(data.get(data.len().saturating_sub(H::LEN)..).ok_or_else(invalid)?)
                 .ok_or_else(invalid)?;
             layer_end(checksum, layer, prefix)?;
@@ -617,10 +599,41 @@ impl Layer {
         self.visit_reverse(base, |_| Ok(()))?.map(|row| self.owner_slot(row)).transpose()
     }
 
-    fn external_slot<H: HashKind>(&self, sum: Id<H>, data: &[u8]) -> Result<Option<usize>> {
+    fn append_order<H: HashKind>(
+        &self,
+        sum: Id<H>,
+        order: Option<&mut Vec<Id<H>>>,
+        external: impl FnMut(Id<H>, usize) -> Result<Option<Vec<u8>>>,
+    ) -> Result<()> {
+        let Some(order) = order else { return Ok(()) };
+        let names = self.data.all()?.get(self.names.clone()).ok_or_else(invalid)?;
+        self.visit_order(sum, order.len(), external, |row| {
+            let at = row * H::LEN;
+            order.push(Id::from_bytes(names.get(at..at + H::LEN).ok_or_else(invalid)?).ok_or_else(invalid)?);
+            Ok(())
+        })?
+        .ok_or_else(invalid)?;
+        Ok(())
+    }
+
+    fn visit_order<H: HashKind>(
+        &self,
+        sum: Id<H>,
+        base: usize,
+        mut external: impl FnMut(Id<H>, usize) -> Result<Option<Vec<u8>>>,
+        mut visit: impl FnMut(usize) -> Result<()>,
+    ) -> Result<Option<usize>> {
+        if let Some(first) = self.visit_reverse(base, &mut visit)? {
+            return Ok(Some(first));
+        }
+        let len = self.count.checked_mul(4).and_then(|n| n.checked_add(12 + 2 * H::LEN)).ok_or_else(invalid)?;
+        let Some(data) = external(sum, len)? else { return Ok(None) };
+        if data.len() != len {
+            return Err(invalid());
+        }
         // Unreadable headers give Git's missing-preference status. Never
         // authorize retirement with an unbound or damaged permutation.
-        if !data.starts_with(b"RIDX\0\0\0\x01") || word(data, 8)? != if H::LEN == 20 { 1 } else { 2 } {
+        if !data.starts_with(b"RIDX\0\0\0\x01") || word(&data, 8)? != if H::LEN == 20 { 1 } else { 2 } {
             return Ok(None);
         }
         let (body, trailer) = data.split_at(data.len() - H::LEN);
@@ -648,9 +661,9 @@ impl Layer {
                 return Err(Error::corrupt("invalid MIDX reverse index order"));
             }
             previous = Some((slot, offset));
-            Ok(())
+            visit(row)
         })?;
-        self.owner_slot(word(reverse, 0)?).map(Some)
+        word(reverse, 0).map(Some)
     }
 
     fn owner_slot(&self, first: usize) -> Result<usize> {

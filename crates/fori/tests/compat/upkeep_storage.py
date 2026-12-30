@@ -5881,6 +5881,124 @@ def check_detached_bitmap(repo, tool, case):
     git('fsck', '--strict', '--full')
 
 
+def external_bitmap_base(directory, flat=False):
+    """Remove embedded RIDX from a Git-written base, preserving its standalone order."""
+    layers = directory / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    index = directory / 'multi-pack-index' if flat else next(layers.glob('*.midx'))
+    reverse, = index.parent.glob('multi-pack-index-*.rev')
+    bitmap = reverse.with_suffix('.bitmap')
+    old = bytes.fromhex(reverse.stem.removeprefix('multi-pack-index-'))
+    width = len(old)
+    def digest(data):
+        return hashlib.new('sha1' if width == 20 else 'sha256', data).digest()
+    raw = index.read_bytes()
+    assert digest(raw[:-width]) == old == raw[-width:]
+    header = bytearray(raw[:12])
+    chunks = []
+    for at in range(12, 12+12*header[6], 12):
+        start = int.from_bytes(raw[at+4:at+12], 'big')
+        end = int.from_bytes(raw[at+16:at+24], 'big')
+        if raw[at:at+4] == b'RIDX':
+            assert raw[start:end] == reverse.read_bytes()[12:-2*width]
+        else:
+            chunks.append((raw[at:at+4], raw[start:end]))
+    header[6] -= 1
+    assert len(chunks) == header[6]
+    offset = 12 + 12*(len(chunks)+1)
+    for tag, data in chunks + [(bytes(4), b'')]:
+        header.extend(tag + offset.to_bytes(8, 'big'))
+        offset += len(data)
+    body = header + b''.join(data for _, data in chunks)
+    new = digest(body)
+    name = 'multi-pack-index-' + new.hex()
+    index.unlink()
+    (index if flat else layers / (name+'.midx')).write_bytes(body + new)
+    for path, pos in ((bitmap, 12), (reverse, reverse.stat().st_size - 2*width)):
+        data = bytearray(path.read_bytes()[:-width])
+        assert data[pos:pos+width] == old
+        data[pos:pos+width] = new
+        path.unlink()
+        path.with_name(name + path.suffix).write_bytes(data + digest(data))
+    if not flat:
+        assert chain.read_bytes() == old.hex().encode() + b'\n'
+        chain.write_bytes(new.hex().encode() + b'\n')
+    return index.parent / (name+'.rev')
+
+
+def check_external_bitmap(repo, tool, case):
+    mode = case.removeprefix('layer-external-')
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    layers = directory / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    flat = mode == 'convert'
+    seed(repo)
+    git('repack', '-adn')
+    write = ['multi-pack-index', 'write', '--bitmap']
+    repo.env['GIT_TEST_MIDX_WRITE_REV'] = '1'
+    git(*write, *([] if flat else ['--incremental']))
+    del repo.env['GIT_TEST_MIDX_WRITE_REV']
+    reverse = external_bitmap_base(directory, flat)
+    original = reverse.read_bytes()
+    git('multi-pack-index', 'verify')
+    git('rev-list', '--test-bitmap', 'HEAD')
+    write.append('--incremental')
+    compact = mode.startswith('compact')
+    base_packs = set(directory.glob('*.idx'))
+    count = 3 if compact else 2 if mode in ('deep', 'prefix') else 1
+    for i in range(count):
+        repo.write('fresh', str(i).encode())
+        git('add', 'fresh')
+        git('commit', '-qm', str(i))
+        if mode != 'repack':
+            git('repack', '-dn')
+        if compact or i+1 < count:
+            git(*write)
+    prior = chain.read_text().splitlines() if not flat else []
+    args = write.copy()
+    if compact:
+        args = ['multi-pack-index', 'compact', '--bitmap']
+        if mode != 'compact-flat':
+            args.append('--incremental')
+        args += [prior[1 if mode == 'compact-prefix' else 0], prior[-1]]
+    if mode == 'repack':
+        args = ['repack', '-n', '--write-midx=incremental', '--write-bitmap-index']
+    detached = mode in ('detached', 'compact-detached')
+    if detached:
+        args.insert(3, '--no-write-chain-file')
+    data = b''
+    if mode == 'prefix':
+        args.extend(['--base='+prior[0], '--no-write-chain-file', '--stdin-packs'])
+        # Cover both the skipped layer and the new commit in the detached tip.
+        data = b''.join(p.name.encode()+b'\n' for p in sorted(set(directory.glob('*.idx')) - base_packs))
+        detached = True
+    expected = objects(repo)
+    status, out, err = repo.call(tool, args, data=data)
+    assert status == 0, (mode, status, out, err)
+    if detached:
+        assert chain.read_text().splitlines() == prior
+        name = out.strip().decode()
+        assert len(name) == len(prior[0])
+        assert (layers / f'multi-pack-index-{name}.bitmap').is_file()
+        chain.write_text(('' if compact else prior[0]+'\n') + name+'\n')
+    else:
+        assert not out, (mode, out)
+    if mode == 'compact-flat':
+        assert not chain.exists() and (directory / 'multi-pack-index').is_file()
+    elif compact:
+        assert len(chain.read_text().splitlines()) == (2 if mode == 'compact-prefix' else 1)
+    else:
+        names = chain.read_text().splitlines()
+        assert len(names) == (2 if detached or flat else len(prior)+1)
+        assert names[0] == reverse.stem.removeprefix('multi-pack-index-')
+        assert (layers / reverse.name).read_bytes() == original
+    git('multi-pack-index', 'verify')
+    git('rev-list', '--test-bitmap', 'HEAD')
+    assert objects(repo) == expected and not list(directory.rglob('*.lock'))
+    git('fsck', '--strict', '--full')
+
+
 def check_layer_reverse(repo, tool, case):
     git = repo.setup
     seed(repo)
@@ -7902,6 +8020,16 @@ def main():
                   'detached-bitmap-wide',
                   'layer-reverse',
                   'layer-reverse-adopt',
+                  'layer-external-append',
+                  'layer-external-convert',
+                  'layer-external-repack',
+                  'layer-external-deep',
+                  'layer-external-detached',
+                  'layer-external-prefix',
+                  'layer-external-compact',
+                  'layer-external-compact-flat',
+                  'layer-external-compact-prefix',
+                  'layer-external-compact-detached',
                   'layer-cache',
                   'layer-cache-off',
                   'layer-cache-snapshot',
@@ -8757,6 +8885,8 @@ def main():
                           'detached-bitmap-groups', 'detached-bitmap-compact', 'detached-bitmap-compact-cache',
                           'detached-bitmap-wide'):
                 check_detached_bitmap(repo, args.fori.resolve(), case)
+            elif case.startswith('layer-external-'):
+                check_external_bitmap(repo, args.fori.resolve(), case)
             elif case in ('layer-reverse', 'layer-reverse-adopt'):
                 check_layer_reverse(repo, args.fori.resolve(), case)
             elif case in ('layer-cache', 'layer-cache-off', 'layer-cache-snapshot'):

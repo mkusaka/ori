@@ -522,14 +522,25 @@ fn append_midx<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options, bitmap: bo
     }
     let prepared = prepare::<H>(ctx, opts)?;
     if Stamp::get(&chain)?.is_some() {
-        prepared.store.verify_multi_pack_index(root)?;
         if bitmap {
             let mut order = Vec::new();
             let mut count = 0;
-            prepared.store.visit_multi_pack_base(root, None, Some(&mut order), |_, _| count += 1, |_, _| {})?;
+            prepared.store.visit_multi_pack_prefix_paths(
+                root,
+                None,
+                Some(&mut order),
+                |sum, len| {
+                    let path = layers.join(format!("multi-pack-index-{sum}.rev"));
+                    let Some(stamp) = Stamp::get(&path)? else { return Ok(None) };
+                    crate::multi_pack_index::read_reverse(&path, stamp, len)
+                },
+                |_, _| count += 1,
+            )?;
             if order.len() != count {
                 return Err(Error::unsupported("incomplete MIDX bitmap base"));
             }
+        } else {
+            prepared.store.verify_multi_pack_index(root)?;
         }
     }
     if prepared.plan.ids.is_empty() && prune_packed::midx_catalogs::<H>(&dir)?.is_empty() {
