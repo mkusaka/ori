@@ -4,6 +4,28 @@ use std::collections::{HashMap, HashSet};
 use fori_core::{Error, HashKind, Id, Result};
 
 use super::{History, Options, Paths, Position};
+use crate::walk::Visited;
+
+#[cfg(test)]
+mod tests;
+
+fn unique_parents(parents: &mut Vec<Position>, candidates: impl Iterator<Item = Position>) {
+    parents.clear();
+    let mut seen = None;
+    for parent in candidates {
+        // Most rewritten merges collapse to one or two representatives.
+        let fresh = if parents.len() < 8 {
+            #[cfg(test)]
+            tests::SCANNED.set(tests::SCANNED.get() + parents.len());
+            !parents.contains(&parent)
+        } else {
+            seen.get_or_insert_with(|| parents.iter().copied().collect::<HashSet<_>>()).insert(parent)
+        };
+        if fresh {
+            parents.push(parent);
+        }
+    }
+}
 
 fn postorder<H: HashKind>(
     history: &mut History<'_, H>,
@@ -12,23 +34,26 @@ fn postorder<H: HashKind>(
     first: bool,
 ) -> Result<Vec<Position>> {
     let mut stack = Vec::new();
-    let mut entered = HashSet::new();
-    let mut finished = HashSet::new();
+    // Mark both sets on entry: exit order can start at the far end of a
+    // dense chain, which would force completed positions into sparse storage.
+    let mut entered = Visited::default();
+    let mut active = Visited::default();
     let mut order = Vec::new();
     for &id in tips {
         stack.push((history.position(id)?, false));
     }
     while let Some((pos, exit)) = stack.pop() {
-        if finished.contains(&pos) || excluded.contains(&pos) {
-            continue;
-        }
         if exit {
-            finished.insert(pos);
+            active.remove(pos);
             order.push(pos);
-        } else {
-            if !entered.insert(pos) {
+        } else if excluded.contains(&pos) {
+            continue;
+        } else if !entered.insert(pos) {
+            if active.contains(pos) {
                 return Err(Error::corrupt("cycle in history"));
             }
+        } else {
+            active.insert(pos);
             stack.push((pos, true));
             let row = history.get(pos)?;
             let limit = if first { 1 } else { row.parents.len() };
@@ -184,20 +209,14 @@ impl<H: HashKind> Paths<H> {
             }
             let row = history.walk_row(pos)?;
             let mut choice = self.choose(history, options, row)?;
-            parents.clear();
-            for &p in row
+            let selected = row
                 .parents(history)?
                 .get(choice.follow.clone())
-                .ok_or_else(|| Error::corrupt("invalid parent range"))?
-            {
-                if empty.contains(&p) {
-                    continue;
-                }
-                let parent = representatives.get(&p).copied().unwrap_or(p);
-                if !parents.contains(&parent) {
-                    parents.push(parent);
-                }
-            }
+                .ok_or_else(|| Error::corrupt("invalid parent range"))?;
+            unique_parents(
+                &mut parents,
+                selected.iter().filter(|p| !empty.contains(*p)).map(|&p| representatives.get(&p).copied().unwrap_or(p)),
+            );
             if options.simplify_merges && parents.len() > 1 {
                 self.reduce(history, options, pos, &parents, &mut retained)?;
                 std::mem::swap(&mut parents, &mut retained);

@@ -93,6 +93,22 @@ impl Visited {
         fresh
     }
 
+    fn contains(&self, pos: Position) -> bool {
+        match self.words.get(pos.0 as usize / 64) {
+            Some(word) => word & (1 << (pos.0 % 64)) != 0,
+            None => self.sparse.contains(&pos),
+        }
+    }
+
+    fn remove(&mut self, pos: Position) -> bool {
+        let Some(word) = self.words.get_mut(pos.0 as usize / 64) else { return self.sparse.remove(&pos) };
+        let bit = 1 << (pos.0 % 64);
+        let present = *word & bit != 0;
+        *word &= !bit;
+        self.dense -= usize::from(present);
+        present
+    }
+
     fn len(&self) -> usize {
         self.dense + self.sparse.len()
     }

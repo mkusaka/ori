@@ -530,6 +530,83 @@ fn interleaved_history_pages_keep_edges_dates_and_failed_slots_separate() -> Tes
 }
 
 #[test]
+fn wide_path_rewrites_preserve_order_and_distinguish_cycles_from_shared_parents() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::init::<H>()?;
+        let mut input = String::from(
+            "commit refs/heads/base\nmark :1\ncommitter A <a@b> 1700000000 +0000\ndata 1\nx\nM 100644 inline file\ndata 1\nx\n\n",
+        );
+        for i in 2..=11 {
+            writeln!(
+                input,
+                "commit refs/heads/b{i}\nmark :{i}\ncommitter A <a@b> {} +0000\ndata 1\nx\nfrom :1\nM 100644 inline file\ndata 1\n{}\n",
+                1700000000 + i,
+                i % 10
+            )?;
+        }
+        // The two unchanged branches collapse onto b2, including one
+        // duplicate after the unique-parent set has crossed its threshold.
+        for i in [12, 13] {
+            writeln!(
+                input,
+                "commit refs/heads/b{i}\nmark :{i}\ncommitter A <a@b> {} +0000\ndata 1\nx\nfrom :2\n",
+                1700000000 + i
+            )?;
+        }
+        input.push_str("commit refs/heads/main\ncommitter A <a@b> 1700000014 +0000\ndata 1\nx\nfrom :12\n");
+        for i in [7, 4, 9, 8, 3, 5, 10, 11, 13, 6] {
+            writeln!(input, "merge :{i}")?;
+        }
+        input.push_str("M 100644 inline file\ndata 1\nz\n\n");
+        repo.git(&["fast-import", "--quiet"], &input)?;
+        let ids = repo.list::<H>(&["rev-parse", "HEAD", "base", "b2"])?;
+        let store = repo.store::<H>()?;
+        let options =
+            Options { paths: vec![b"file".to_vec()], full_history: true, rewrite_parents: true, ..Options::default() };
+        for exclude in [false, true] {
+            let mut args = vec!["rev-list", "--full-history", "--parents", "HEAD"];
+            if exclude {
+                args.push("^base");
+            }
+            args.extend(["--", "file"]);
+            let expected = repo.git(&args, "")?;
+            assert_eq!(expected.lines().next().ok_or("missing merge")?.split_whitespace().count(), 11);
+            for gap in [0u32, 256] {
+                let mut history = History::new(&store, Overrides::default());
+                history.position(ids[0])?;
+                for i in 0..gap {
+                    let mut name = H::Bytes::default();
+                    name.as_mut()[..4].copy_from_slice(&i.to_be_bytes());
+                    history.position(Id::from_bytes(name.as_ref()).ok_or("bad name")?)?;
+                }
+                let negative = if exclude { &ids[1..2] } else { &[] };
+                let mut walk = history.excluding(&ids[..1], negative, options.clone())?;
+                let mut actual = String::new();
+                let mut parents = Vec::new();
+                while let Some(row) = walk.next() {
+                    let id = row?;
+                    write!(actual, "{id}")?;
+                    assert!(walk.rewritten_parents(id, &mut parents)?);
+                    for parent in &parents {
+                        write!(actual, " {parent}")?;
+                    }
+                    actual.push('\n');
+                }
+                assert_eq!(actual, expected);
+            }
+        }
+        let mut grafts = Overrides::default();
+        grafts.graft(ids[1], vec![ids[0]]);
+        let mut history = History::new(&store, grafts);
+        let Err(err) = history.walk(&ids[..1], options) else { panic!("accepted cycle") };
+        assert!(err.to_string().contains("cycle in history"));
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn merge_edges_survive_parent_loads_during_the_same_walk_step() -> Test {
     fn check<H: HashKind>() -> Test {
         let repo = Repo::init::<H>()?;

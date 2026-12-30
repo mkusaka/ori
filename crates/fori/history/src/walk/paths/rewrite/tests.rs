@@ -1,0 +1,86 @@
+use super::{Position, Visited, unique_parents};
+use std::collections::{BTreeSet, HashSet};
+
+thread_local! {
+    pub(super) static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn wide_parent_projection_bounds_linear_searches() {
+    SCANNED.set(0);
+    let mut parents = Vec::new();
+    unique_parents(&mut parents, (0..129).map(Position));
+    assert_eq!(parents.len(), 129);
+    eprintln!("129 distinct parents: {} positions offered to linear searches", SCANNED.get());
+    assert!(SCANNED.get() <= 36);
+}
+
+#[test]
+fn parent_projection_keeps_first_occurrences_and_resets_at_each_row() {
+    let mut parents = Vec::new();
+    for width in [0, 1, 2, 7, 8, 9, 10, 63, 64, 65, 129, 3, 0] {
+        for shift in [0u32, 1, 31, u32::MAX] {
+            let candidates: Vec<_> = (0..width)
+                .chain((0..width).rev())
+                .chain(0..width)
+                .map(|i| Position(shift.wrapping_add(i * 17)))
+                .collect();
+            let mut seen = BTreeSet::new();
+            let expected = candidates.iter().copied().filter(|p| seen.insert(*p)).collect::<Vec<_>>();
+            unique_parents(&mut parents, candidates.into_iter());
+            assert_eq!(parents, expected);
+        }
+    }
+    SCANNED.set(0);
+    unique_parents(&mut parents, (0..256).map(|i| Position(i % 3)));
+    assert_eq!(parents, [Position(0), Position(1), Position(2)]);
+    assert!(SCANNED.get() <= 3 * 256);
+}
+
+#[test]
+fn active_marks_release_dense_bits_and_sparse_exceptions_independently() {
+    let mut active = Visited::default();
+    for i in 0..129 {
+        assert!(active.insert(Position(i)));
+    }
+    assert_eq!(active.words.len(), 3);
+    assert_eq!(active.sparse.capacity(), 0);
+    for i in (0..129).rev() {
+        let pos = Position(i);
+        assert!(active.contains(pos));
+        assert!(active.remove(pos));
+        assert!(!active.remove(pos));
+        assert!(!active.contains(pos));
+        assert_eq!(active.len(), i as usize);
+    }
+    let mut expected = BTreeSet::new();
+    for round in 0..4 {
+        for i in 0..512 {
+            let pos = Position(match i % 11 {
+                0 => u32::MAX,
+                1 => 4096,
+                _ => (i * 37 + round) % 257,
+            });
+            assert_eq!(active.contains(pos), expected.contains(&pos));
+            if (i + round) % 3 == 0 {
+                assert_eq!(active.remove(pos), expected.remove(&pos));
+            } else {
+                assert_eq!(active.insert(pos), expected.insert(pos));
+            }
+            assert_eq!(active.len(), expected.len());
+        }
+    }
+    for pos in expected {
+        assert!(active.remove(pos));
+    }
+    assert_eq!(active.len(), 0);
+    // Once all sparse exceptions are gone the next adjacent word is safe.
+    assert!(active.insert(Position(192)));
+    assert!(active.contains(Position(192)));
+    assert_eq!(active.sparse.len(), 0);
+    let mut seeded = Visited::from(HashSet::from([Position(1), Position(64)]));
+    assert!(seeded.remove(Position(1)));
+    assert!(!seeded.contains(Position(1)));
+    assert!(seeded.contains(Position(64)));
+    assert_eq!(seeded.len(), 1);
+}
