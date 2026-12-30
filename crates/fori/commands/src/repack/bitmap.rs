@@ -1,7 +1,7 @@
 use crate::{Context, effects::bitmap::Sidecar, fsck};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::{Commit, History, Need, Page, Peel, peel};
-use fori_odb::{ObjectStore, PackIndex, encode_grouped_bitmap_layer};
+use fori_odb::{BitmapEncoding, ObjectStore, PackIndex, encode_bitmap_rows};
 mod pseudo;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -577,13 +577,19 @@ impl Bitmaps {
     }
 
     pub(crate) fn encode<H: HashKind>(&self, sum: Id<H>, order: impl Iterator<Item = usize>) -> Result<Vec<u8>> {
-        self.encode_from(sum, order, 0, None)
+        self.encode_from(sum, order, 0, BitmapEncoding::Full, true)
     }
 
-    pub(crate) fn encode_layer<H: HashKind>(&self, sum: Id<H>, rows: &[usize], cache: Option<bool>) -> Result<Vec<u8>> {
+    pub(crate) fn encode_layer<H: HashKind>(
+        &self,
+        sum: Id<H>,
+        rows: &[usize],
+        encoding: BitmapEncoding,
+        cache: bool,
+    ) -> Result<Vec<u8>> {
         let base = self.kinds.len().checked_sub(rows.len()).ok_or_else(invalid)?;
         let order = (0..base).chain(rows.iter().map(|&row| base + row));
-        self.encode_from(sum, order, base, cache)
+        self.encode_from(sum, order, base, encoding, cache)
     }
 
     fn encode_from<H: HashKind>(
@@ -591,7 +597,8 @@ impl Bitmaps {
         sum: Id<H>,
         order: impl Iterator<Item = usize>,
         base: usize,
-        cache: Option<bool>,
+        encoding: BitmapEncoding,
+        cache: bool,
     ) -> Result<Vec<u8>> {
         let _phase = fori_core::trace::region("fori-repack", "bitmap-encode");
         let mut kinds = Vec::with_capacity(self.kinds.len());
@@ -665,27 +672,20 @@ impl Bitmaps {
             Ok(())
         };
         let kinds = kinds.get(base..).ok_or_else(invalid)?;
-        let bytes = if let Some(cache) = cache {
-            fori_odb::encode_midx_bitmap_layer(
-                sum,
-                (base, &groups),
-                kinds,
-                self.midx_commits.as_ref().unwrap_or(&self.commits),
-                self.lookup,
-                self.hashes.as_deref().filter(|_| cache),
-                propagate,
-            )?
+        let commits = if encoding == BitmapEncoding::Full {
+            &self.commits
         } else {
-            encode_grouped_bitmap_layer(
-                sum,
-                (base, &groups),
-                kinds,
-                &self.commits,
-                self.lookup,
-                self.hashes.as_deref(),
-                propagate,
-            )?
+            self.midx_commits.as_ref().unwrap_or(&self.commits)
         };
+        let bytes = encode_bitmap_rows(
+            sum,
+            (base, &groups, encoding),
+            kinds,
+            commits,
+            self.lookup,
+            self.hashes.as_deref().filter(|_| cache),
+            propagate,
+        )?;
         if !groups.is_empty() {
             fori_core::trace::number("pack-bitmap-write", "building_bitmaps_pseudo_merge_reused", reused);
         }

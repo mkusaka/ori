@@ -3173,6 +3173,72 @@ def check_incremental_midx(repo, tool):
     assert not status and body == repo.setup('cat-file', 'commit', tip) and b'warning:' in err, err
 
 
+def check_layer_xor(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    git('repack', '-adn')
+    write = ['multi-pack-index', 'write', '--incremental', '--bitmap']
+    git(*write)
+    directory = repo.root / '.git/objects/pack/multi-pack-index.d'
+    chain = directory / 'multi-pack-index-chain'
+    before = chain.read_bytes()
+    branches = {'layer-xor-append': 2, 'layer-xor-fresh': 3, 'layer-xor-limit': 10, 'layer-xor-outside': 11}[case]
+    # Interleave the trees' blobs in pack order. Each tip has a sparse closure
+    # across three words, but its difference from the same branch fits in one.
+    paths = [f'f{i:03}' for i in range(138)]
+    for path in paths:
+        repo.write(path, path.encode())
+    ids = git('hash-object', '-w', '--stdin-paths', data=('\n'.join(paths) + '\n').encode()).splitlines()
+    trees = []
+    for branch in range(branches):
+        entries = [b'100644 blob ' + oid + f'\tf{i:03}\n'.encode() for i, oid in enumerate(ids[branch::branches])]
+        trees.append(git('mktree', data=b''.join(entries)).strip())
+    commits = []
+    for i in range(branches + 4):
+        repo.env['GIT_COMMITTER_DATE'] = f'{1700000010+i} +0000'
+        parent = commits[-branches].decode() if i >= branches else 'HEAD'
+        commits.append(git('commit-tree', trees[i % branches].decode(), '-p', parent, '-m', str(i)).strip())
+    for i, oid in enumerate(commits[-branches:]):
+        git('update-ref', f'refs/heads/tip{i}', oid.decode())
+    git('pack-objects', '--window=0', '.git/objects/pack/pack', data=b'\n'.join(commits + trees + ids) + b'\n')
+    git('prune-packed')
+    git('config', 'pack.writeBitmapLookupTable', 'true')
+    detached = [*write, '--no-write-chain-file']
+    name = git(*detached).strip().decode()
+    bitmap = directory / f'multi-pack-index-{name}.bitmap'
+    raw = bitmap.read_bytes()
+    assert raw[7] & 16 and int.from_bytes(raw[8:12], 'big') == len(commits)
+    cursor = 12 + hashlib.new(repo.algo).digest_size
+    rows = []
+    for i in range(4 + len(commits)):
+        if i >= 4:
+            rows.append((int.from_bytes(raw[cursor:cursor+4], 'big'), raw[cursor+4], cursor))
+            cursor += 6
+        cursor += 12 + 8 * int.from_bytes(raw[cursor+4:cursor+8], 'big')
+    distance = branches if branches <= 10 else 0
+    assert [r[1] for r in rows] == [0]*branches + [distance]*4, rows
+    # The lookup table indexes the sorted table, not the preceding file row.
+    positions = {oid: i for i, (oid, _, _) in enumerate(sorted(rows))}
+    for i, (oid, back, offset) in enumerate(rows):
+        start = cursor + 16*positions[oid]
+        base = positions[rows[i-back][0]] if back else 0xffffffff
+        assert raw[start:start+16] == oid.to_bytes(4, 'big') + offset.to_bytes(8, 'big') + base.to_bytes(4, 'big')
+    if case == 'layer-xor-fresh':
+        bitmap.unlink()
+    status, out, err = repo.call(tool, detached)
+    assert not status and out == (name+'\n').encode() and chain.read_bytes() == before, (status, out, err)
+    assert bitmap.read_bytes() == raw
+    candidate(repo, tool, *write)
+    assert chain.read_bytes() == before + out and bitmap.read_bytes() == raw
+    git('multi-pack-index', 'verify')
+    for oid in commits[-4:]:
+        git('rev-list', '--test-bitmap', oid.decode())
+    args = ['rev-list', '--objects', '--count', '--all']
+    status, out, err = repo.call(tool, [*args, '--use-bitmap-index'])
+    assert not status and out == git(*args), (status, out, err)
+    git('fsck', '--strict', '--full')
+
+
 def check_detached_bitmap(repo, tool, case):
     git = repo.setup
     seed(repo)
@@ -5010,6 +5076,10 @@ def main():
                   'live-outside',
                   'live-detached',
                   'live-tag',
+                  'layer-xor-append',
+                  'layer-xor-fresh',
+                  'layer-xor-limit',
+                  'layer-xor-outside',
                   'detached-bitmap-fresh',
                   'detached-bitmap-adopt',
                   'detached-bitmap-lookup',
@@ -5391,6 +5461,8 @@ def main():
                 check_named_bitmap(repo, args.fori.resolve())
             elif case in ('live-flat', 'live-first', 'live-append', 'live-outside', 'live-detached', 'live-tag'):
                 check_live_bitmap(repo, args.fori.resolve(), case)
+            elif case in ('layer-xor-append', 'layer-xor-fresh', 'layer-xor-limit', 'layer-xor-outside'):
+                check_layer_xor(repo, args.fori.resolve(), case)
             elif case in ('detached-bitmap-fresh', 'detached-bitmap-adopt', 'detached-bitmap-lookup',
                           'detached-bitmap-groups', 'detached-bitmap-compact', 'detached-bitmap-compact-cache',
                           'detached-bitmap-wide'):
