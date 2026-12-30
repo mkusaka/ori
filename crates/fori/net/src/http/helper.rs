@@ -82,6 +82,7 @@ fn run(optional: &mut bool) -> io::Result<()> {
     let settings = fori_net::http_settings::Settings::receive(&mut input)?;
     let bad = || io::Error::other("invalid HTTP helper request");
     let mut select = service == 4;
+    let mut verbose_read = false;
     let service = match service {
         0 => Some(Service::Upload),
         4 if version == 2 => Some(Service::Upload),
@@ -122,7 +123,8 @@ fn run(optional: &mut bool) -> io::Result<()> {
         if select {
             let mut choice = [0];
             input.read_exact(&mut choice)?;
-            match choice[0] {
+            verbose_read = choice[0] & 0x80 != 0;
+            match choice[0] & 0x7f {
                 0 => (),
                 3 => rpc = rpc.into_archive()?,
                 _ => return Err(bad()),
@@ -145,7 +147,7 @@ fn run(optional: &mut bool) -> io::Result<()> {
                 eprintln!("POST git-receive-pack ({length} bytes)");
             }
         }
-        rpc.exchange(request)?;
+        rpc.exchange(request, verbose_read)?;
     }
 }
 

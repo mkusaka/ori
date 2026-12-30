@@ -48,6 +48,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
     let mut line = Vec::new();
     let mut refs: Option<(bool, fori_net::session::HttpRefs)> = None;
     let mut object_format = false;
+    let mut verbose = false;
     loop {
         line.clear();
         input.by_ref().take(131073).read_until(b'\n', &mut line).map_err(|e| Error::io("read", "stdin", e))?;
@@ -64,13 +65,31 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             let capabilities: &[u8] =
                 if named { b"stateless-connect\nget\noption\nobject-format\n\n" } else { b"get\n\n" };
             out.write_all(capabilities).map_err(output_error)?;
-        } else if named && matches!(line.as_slice(), b"option object-format" | b"option object-format true") {
-            object_format = true;
-            out.write_all(b"ok\n").map_err(output_error)?;
-        } else if named && line.starts_with(b"option object-format ") {
-            return Err(Error::invalid("invalid object-format option"));
-        } else if named && line.starts_with(b"option ") {
-            out.write_all(b"unsupported\n").map_err(output_error)?;
+        } else if named && let Some(option) = line.strip_prefix(b"option ") {
+            let mut fields = option.splitn(2, |&b| b == b' ');
+            let name = fields.next().unwrap_or_default();
+            let value = fields.next().unwrap_or(b"true");
+            let answer: &[u8] = match name {
+                b"object-format" if value == b"true" => {
+                    object_format = true;
+                    b"ok\n"
+                }
+                b"object-format" => return Err(Error::invalid("invalid object-format option")),
+                // In stateless mode the caller controls progress through the request packets.
+                b"progress" if matches!(value, b"true" | b"false") => b"ok\n",
+                b"progress" => b"error invalid value\n",
+                b"verbosity" => {
+                    match std::str::from_utf8(value).ok().and_then(|s| s.trim_start_matches(' ').parse::<i32>().ok()) {
+                        Some(level) => {
+                            verbose = level > 1;
+                            b"ok\n"
+                        }
+                        None => b"error invalid value\n",
+                    }
+                }
+                _ => b"unsupported\n",
+            };
+            out.write_all(answer).map_err(output_error)?;
         } else if named
             && matches!(
                 line.as_slice(),
@@ -105,7 +124,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 out.write_all(b"fallback\n").map_err(output_error)?;
             } else {
                 listing
-                    .connect(line.ends_with(b"git-upload-archive"), &mut input, out)
+                    .connect(line.ends_with(b"git-upload-archive"), verbose, &mut input, out)
                     .map_err(transfer::transport_error)?;
                 return Ok(ExitStatus::Success);
             }

@@ -75,6 +75,7 @@ pub struct Client<C> {
     protocol: Protocol,
     strict: bool,
     post_buffer: usize,
+    pub(crate) verbose_read: bool,
     origin: Option<Uri>,
     proxy: Option<Uri>,
     socks: Option<std::path::PathBuf>,
@@ -597,6 +598,7 @@ where
             protocol: Protocol::V2,
             strict: false,
             post_buffer: 16 * LARGE_PACKET,
+            verbose_read: false,
             origin: None,
             proxy: None,
             socks: None,
@@ -788,15 +790,27 @@ where
                 Bytes::new()
             }
             Operation::Rpc(bytes) => {
+                let service = self.service.name();
+                let length = bytes.len();
                 if self.large_post(bytes) {
+                    if self.verbose_read {
+                        eprintln!("POST {service} (chunked)");
+                    }
                     if matches!(sender, Sender::One(_)) {
                         builder = builder.header("transfer-encoding", "chunked");
                     }
                     bytes.clone()
                 } else if self.strict && !matches!(self.service, Service::Receive) && bytes.len() > 1024 {
                     builder = builder.header("content-encoding", "gzip");
-                    gzip(bytes)?
+                    let compressed = gzip(bytes)?;
+                    if self.verbose_read {
+                        eprintln!("POST {service} (gzip {length} to {} bytes)", compressed.len());
+                    }
+                    compressed
                 } else {
+                    if self.verbose_read {
+                        eprintln!("POST {service} ({length} bytes)");
+                    }
                     bytes.clone()
                 }
             }

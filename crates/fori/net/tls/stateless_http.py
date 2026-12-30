@@ -293,7 +293,9 @@ def check(root, tool, peer):
     address = url.encode()
     header = bytes([4, 2, 0]) + (1 << 20).to_bytes(8, 'big') + bytes(16+3+16)
     header += len(address).to_bytes(4, 'big')+address+bytes(4)
-    for suffix in (b'', b'\x01', b'\x02', b'\x04', b'\xff', b'\x00', b'\x03', b'\x03\x00\x00'):
+    framed = len(listing).to_bytes(4, 'big')+listing+bytes(4)
+    for suffix in (b'', b'\x01', b'\x02', b'\x04', b'\xff', b'\x00', b'\x03', b'\x03\x00\x00',
+                   b'\x81'+framed, b'\x82'+framed, b'\x84'+framed, b'\x80', b'\x83'):
         peer.discoveries = 0
         peer.seen = []
         result = sp.run([tool.with_name('fori-http')], input=header+suffix, capture_output=True,

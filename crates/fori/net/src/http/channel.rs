@@ -69,7 +69,13 @@ impl HttpRefs {
     }
 
     /// The private service selector is separate from the caller's packet stream.
-    pub fn connect(self, archive: bool, input: &mut impl BufRead, out: &mut dyn Write) -> io::Result<()> {
+    pub fn connect(
+        self,
+        archive: bool,
+        verbose: bool,
+        input: &mut impl BufRead,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
         let Some((mut channel, greeting)) = self.pending else {
             return Err(crate::invalid("expected protocol v2 discovery"));
         };
@@ -82,7 +88,9 @@ impl HttpRefs {
         let Channel::Stateless(response, _) = &mut channel else {
             return Err(crate::invalid("expected HTTP response"));
         };
-        response.get_mut().inner_mut().input.write_all(&[if archive { 3 } else { 0 }])?;
+        // Options can change after list, so send verbosity at selection, not discovery.
+        let selector = (if archive { 3 } else { 0 }) | (u8::from(verbose) << 7);
+        response.get_mut().inner_mut().input.write_all(&[selector])?;
         if archive {
             let mut channel = channel.streaming_pack();
             channel.send(|body| archive_packets(input.take(64 << 20), body, true))?;
