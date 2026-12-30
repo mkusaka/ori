@@ -406,6 +406,39 @@ fi
     print('reftable' if table else 'files', 'protected branch prune PASS', flush=True)
 
 
+def pack_receipts(base, cli, trace, table):
+    r = overlap.Repo(base, cli, trace, table)
+    r.git('clone -q . ../source')
+    r.git('-C ../source commit --allow-empty -qm next')
+    tip = r.git('-C ../source rev-parse HEAD')
+    r.git('config fetch.unpackLimit 0')
+    (r.root/'nested').mkdir()
+    command = '-C nested fetch-pack --no-progress --refetch --check-self-contained-and-connected '
+    names = ' ../source HEAD'
+    receipt = b'connectivity-ok\n'+tip+b' HEAD\n'
+    first = r.run(command+'-k --lock-pack'+names, exe=cli)
+    assert first.returncode == 0, first
+    keep, = r.packs.glob('*.keep')
+    lock = b'lock '+str(keep.relative_to(r.root)).encode()+b'\n'
+    assert first.stdout == lock+receipt, first
+    assert keep.read_bytes().startswith(b'fetch-pack ')
+    # A peer adopts the pin. A second receiver cannot hand it to its caller.
+    keep.write_bytes(b'accepted by peer\n')
+    adopted = keep.stat()
+    second = r.run(command+'-k --lock-pack'+names, exe=cli)
+    assert second.returncode == 0 and second.stdout == receipt, second
+    assert keep.stat().st_ino == adopted.st_ino and keep.read_bytes() == b'accepted by peer\n'
+    keep.unlink()
+    repeated = r.run(command+'-k --keep'+names, exe=cli)
+    checksum = keep.stem.removeprefix('pack-').encode()
+    assert repeated.returncode == 0 and repeated.stdout == b'keep\t'+checksum+b'\n'+receipt, repeated
+    assert keep.read_bytes().startswith(b'fetch-pack ')
+    assert not (r.dot/'FETCH_HEAD').exists() and not list(r.dot.rglob('*.lock'))
+    assert r.oid() == r.b
+    r.git('fsck --full --strict')
+    print('reftable' if table else 'files', 'fetch-pack lock and adopted keep receipts PASS', flush=True)
+
+
 def competing_pack_depth(base, cli, trace, table):
     r = overlap.Repo(base, cli, trace, table)
     r.git('clone -q . ../source')
@@ -511,6 +544,7 @@ def check(base, cli):
     locked_submodule_head(base/'locked-child', cli, trace)
     for table in (False, True):
         competing_head(base/('head'+str(table)), cli, trace, table)
+        pack_receipts(base/('pack-receipts'+str(table)), cli, trace, table)
         competing_pack_depth(base/('pack-depth'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted-head'+str(table)), cli, trace, table, head=True)

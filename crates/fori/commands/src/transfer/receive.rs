@@ -19,6 +19,7 @@ pub(crate) struct Options<'a, 'out> {
     algorithm: Algorithm,
     pub(crate) filter: BlobFilter,
     pub(crate) filtered_plumbing: bool,
+    pub(crate) connectivity: Option<std::cell::Cell<bool>>,
     pub(crate) borrowed: bool,
     pub(crate) refetch: bool,
     pub(crate) deepen_backfill: bool,
@@ -64,6 +65,17 @@ impl<'a> Options<'a, '_> {
     // Clones and the unpack threshold protect newly installed packs only.
     pub(crate) fn explicit_keep(&mut self, requested: bool) {
         self.receive.explicit_keep = requested;
+    }
+
+    pub(crate) fn plumbing_keep(&mut self, lock: bool) {
+        // A zero unpack limit separates indexing (-k) from pinning (-k -k).
+        if self.unpack_limit == 0 && !lock {
+            self.receive.keep = None;
+        }
+    }
+
+    pub(crate) fn strict(&self) -> bool {
+        self.receive.strict
     }
 
     pub(crate) fn thin(&mut self, enabled: bool) {
@@ -175,6 +187,7 @@ pub(crate) fn options<'a, 'out, H: HashKind>(ctx: &'a Context<'out>, keep: bool)
         algorithm: Algorithm::parse(ctx)?,
         filter: BlobFilter::OMIT,
         filtered_plumbing: false,
+        connectivity: None,
         borrowed: false,
         refetch: false,
         deepen_backfill: false,
@@ -909,16 +922,22 @@ fn install<'a, H: HashKind>(
     let count = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
     let keep = keep.required(count);
     let loose = !keep && !options.receive.strict && options.receive.promisor.is_none();
+    // Only index-pack performs a requested self-containment check. Do not
+    // turn a small loose transfer into a packed one to get a result.
+    let check_pack = !loose && options.connectivity.is_some() && stream.uris.is_empty();
     let mut unpack;
-    let receive = if !keep {
+    let receive = if !keep || check_pack {
         unpack = options.receive.clone();
-        unpack.keep = None;
-        // fetch-pack writes sought names only when it receives a keep.
-        // Otherwise index-pack leaves the empty promisor marker in place.
-        if let Some(marker) = &mut unpack.promisor {
-            marker.clear();
+        unpack.strict |= check_pack;
+        if !keep {
+            unpack.keep = None;
+            // fetch-pack writes sought names only when it receives a keep.
+            // Otherwise index-pack leaves the empty promisor marker in place.
+            if let Some(marker) = &mut unpack.promisor {
+                marker.clear();
+            }
+            unpack.retain_loose = loose;
         }
-        unpack.retain_loose = loose;
         &unpack
     } else {
         &options.receive
@@ -971,8 +990,8 @@ fn install<'a, H: HashKind>(
             Ok(verified)
         })
     } else if options.existing_promises {
-        incoming.verify_with_bases(&mut promises::Promises::new(store, links), Some(wants), recover)
-    } else if blob_filter {
+        incoming.verify_with_bases(&mut promises::Promises::new(store, &mut *links), Some(wants), recover)
+    } else if blob_filter && !check_pack {
         incoming.verify_tips(&mut BlobFilterLinks(links), wants)
     } else if tree_promises {
         incoming.verify_with_bases(&mut TreePromises(links), Some(wants), recover)
@@ -982,6 +1001,9 @@ fn install<'a, H: HashKind>(
         incoming.verify_with_bases(links, Some(wants), recover)
     }
     .map_err(fetch_diagnostic::<H>)?;
+    if check_pack && let Some(result) = &options.connectivity {
+        result.set(!links.external);
+    }
     if report {
         // Report the verified wire count, not any local bases appended to a thin pack.
         use std::io::Write;

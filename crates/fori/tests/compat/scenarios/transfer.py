@@ -3843,6 +3843,83 @@ def pack_refetch(r):
     r.setup(*client, 'fsck', '--full', '--strict')
 
 
+def pack_connectivity(r, mode):
+    clone_source(r)
+    client = ('-C', '../client')
+    git = r.root/'../client/.git'
+    packs = git/'objects/pack'
+    if mode in ('parent', 'blob', 'noop'):
+        r.setup('clone', '-q', '--no-local', '.', '../client')
+        if mode == 'parent':
+            r.write('a', b'new content\n')
+            r.setup('commit', '-qam', 'new')
+        elif mode == 'blob':
+            r.write('b', b'added\n')
+            r.setup('add', 'b')
+            r.setup('commit', '-qm', 'added')
+            # A root commit with an existing blob but no common parent.
+            root = r.setup('commit-tree', 'HEAD^{tree}', '-m', 'root').strip().decode()
+            r.setup('update-ref', 'HEAD', root)
+    else:
+        r.setup('init', '-q', '-b', 'main', '../client')
+    if mode == 'depth':
+        r.setup('commit', '--allow-empty', '-qm', 'second')
+    tip = r.setup('rev-parse', 'HEAD').strip().decode()
+    before = set(packs.glob('*.pack'))
+    flags = ['--check-self-contained-and-connected']
+    if mode == 'strict':
+        r.setup(*client, 'config', 'fetch.fsckObjects', 'true')
+    elif mode != 'loose':
+        r.setup(*client, 'config', 'fetch.unpackLimit', '0')
+        flags.append('-k')
+    if mode == 'depth':
+        flags.append('--depth=1')
+    if mode == 'lock-first':
+        flags.insert(0, '--lock-pack')
+    yield step(*client, 'fetch-pack', '--no-progress', *flags, '../repo', 'refs/heads/main')
+    assert r.setup(*client, 'cat-file', '-t', tip) == b'commit\n'
+    assert len(set(packs.glob('*.pack'))-before) == int(mode not in ('loose', 'noop'))
+    assert not list(packs.glob('*.keep')) and not (git/'FETCH_HEAD').exists()
+    if mode == 'depth':
+        assert (git/'shallow').read_bytes() == tip.encode()+b'\n'
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def pack_check_filter(r, indexed):
+    clone_source(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('init', '-q', '-b', 'main', '../client')
+    client = ('-C', '../client')
+    r.setup(*client, 'config', 'fetch.unpackLimit', '0')
+    tip, blob = r.setup('rev-parse', 'HEAD', 'HEAD:a').decode().splitlines()
+    flags = ['-k'] if indexed else []
+    yield step(*client, 'fetch-pack', '--no-progress', '--filter=blob:none',
+               '--check-self-contained-and-connected', *flags, '../repo', 'HEAD')
+    assert (r.call(r.git, [*client, 'cat-file', '-e', tip])[0] == 0) == (not indexed)
+    assert r.call(r.git, [*client, 'cat-file', '-e', blob])[0] != 0
+    git = r.root/'../client/.git'
+    assert not list((git/'objects/pack').glob('*.keep'))
+    assert not (git/'FETCH_HEAD').exists() and not r.setup(*client, 'for-each-ref')
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def pack_report(r, strict):
+    clone_source(r)
+    r.setup('init', '-q', '-b', 'main', '../client')
+    client = ('-C', '../client')
+    if strict:
+        r.setup(*client, 'config', 'transfer.fsckObjects', 'true')
+        flags = []
+    else:
+        r.setup(*client, 'config', 'transfer.unpackLimit', '0')
+        flags = ['--keep']
+    yield step(*client, 'fetch-pack', '--no-progress', *flags, '../repo', 'HEAD')
+    packs = r.root/'../client/.git/objects/pack'
+    pack, = packs.glob('*.pack')
+    assert pack.with_suffix('.idx').is_file() and not pack.with_suffix('.keep').exists()
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
 def fetch_pack_options(r):
     seed(r)
     r.setup('config', 'uploadpack.allowFilter', 'true')
@@ -9554,6 +9631,18 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.recursive-missing': recursive_missing,
          'fetch.combined-filters': fetch_filters,
          'fetch.pack-options': fetch_pack_options,
+         'fetch-pack.check-full': lambda r: pack_connectivity(r, 'full'),
+         'fetch-pack.check-shallow': lambda r: pack_connectivity(r, 'depth'),
+         'fetch-pack.check-loose': lambda r: pack_connectivity(r, 'loose'),
+         'fetch-pack.check-noop': lambda r: pack_connectivity(r, 'noop'),
+         'fetch-pack.check-parent': lambda r: pack_connectivity(r, 'parent'),
+         'fetch-pack.check-blob': lambda r: pack_connectivity(r, 'blob'),
+         'fetch-pack.check-strict': lambda r: pack_connectivity(r, 'strict'),
+         'fetch-pack.check-lock-first': lambda r: pack_connectivity(r, 'lock-first'),
+         'fetch-pack.check-filter': lambda r: pack_check_filter(r, True),
+         'fetch-pack.check-filter-loose': lambda r: pack_check_filter(r, False),
+         'fetch-pack.keep-zero': lambda r: pack_report(r, False),
+         'fetch-pack.strict-report': lambda r: pack_report(r, True),
          'fetch-pack.sought-names': lambda r: pack_sought(r, 'names'),
          'fetch-pack.sought-literal': lambda r: pack_sought(r, 'literal'),
          'fetch-pack.sought-width': lambda r: pack_sought(r, 'width'),

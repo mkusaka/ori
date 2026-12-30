@@ -26,6 +26,8 @@ struct Options {
     keep: bool,
     thin: bool,
     lock: bool,
+    report_lock: bool,
+    connected: bool,
     cloning: bool,
     depth: Option<Depth>,
     refetch: bool,
@@ -65,8 +67,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--diag-url" => diagnostic = true,
             b"--stdin" => stdin = true,
             b"--cloning" => opts.cloning = true,
-            b"--keep" | b"-k" => opts.keep = true,
-            b"--lock-pack" => opts.lock = true,
+            b"--keep" | b"-k" => {
+                opts.lock = opts.keep;
+                opts.keep = true;
+            }
+            b"--lock-pack" => {
+                opts.report_lock = true;
+                opts.lock = true;
+            }
+            b"--check-self-contained-and-connected" => opts.connected = true,
             b"--thin" => opts.thin = true,
             b"--no-progress" => opts.no_progress = true,
             b"-q" | b"--quiet" => opts.quiet = true,
@@ -189,6 +198,8 @@ fn fetch<'a, H: HashKind>(
     let refs = refs::store::<H>(ctx)?;
     let mut options = receive::options::<H>(ctx, opts.keep)?;
     options.explicit_keep(opts.keep);
+    options.plumbing_keep(opts.lock);
+    options.connectivity = opts.connected.then(Default::default);
     options.thin(opts.thin);
     options.refetch = opts.refetch;
     if let Some(filter) = opts.filter {
@@ -249,14 +260,17 @@ fn fetch<'a, H: HashKind>(
         }
     }
     let pack = receive::fetch_pack(&options, session, opts.depth, &*refs, &store, &selected)?;
+    let report_pack = !opts.report_lock && !options.strict();
+    let connected = options.connectivity.is_some_and(|result| result.get());
     // Plumbing transfers ownership of the keep to the caller, whereas
     // fetch releases it before publishing its own references.
     if let Some(pack) = pack {
         let label = if let Some(guard) = pack.guard {
             guard.persist();
-            if opts.lock {
+            if opts.report_lock {
                 let dir = &ctx.repo.layout.objects_dir;
-                let root = dir.strip_prefix(&ctx.cwd).unwrap_or(dir);
+                let cwd = transfer::setup_dir(&ctx.repo.layout, &ctx.cwd);
+                let root = dir.strip_prefix(cwd).unwrap_or(dir);
                 let path = root.join("pack").join(format!("pack-{}.keep", pack.checksum));
                 for bytes in [b"lock ".as_slice(), path.as_os_str().as_bytes(), b"\n"] {
                     ctx.out.write_all(bytes).map_err(crate::output_error)?;
@@ -266,9 +280,12 @@ fn fetch<'a, H: HashKind>(
         } else {
             "pack"
         };
-        if !opts.lock {
+        if report_pack {
             writeln!(ctx.out, "{label}\t{}", pack.checksum).map_err(crate::output_error)?;
         }
+    }
+    if connected {
+        ctx.out.write_all(b"connectivity-ok\n").map_err(crate::output_error)?;
     }
     if selected.is_empty() {
         return Ok(ExitStatus::Failure);

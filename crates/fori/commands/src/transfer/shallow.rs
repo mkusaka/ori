@@ -297,7 +297,12 @@ impl<H: HashKind> Boundary<H> {
         self.changed().then(|| prepare(self)).transpose()
     }
     pub(crate) fn links<'a>(&'a self, store: &'a ObjectStore<H>) -> Links<'a, H> {
-        Links { history: History::new(store, Default::default()), boundary: &self.current, frontier: None }
+        Links {
+            history: History::new(store, Default::default()),
+            boundary: &self.current,
+            frontier: None,
+            external: false,
+        }
     }
     pub(super) fn verify_frontier(
         &self,
@@ -402,6 +407,7 @@ pub(crate) struct Links<'a, H: HashKind> {
     history: History<'a, H>,
     boundary: &'a BTreeSet<Id<H>>,
     frontier: Option<HashSet<(Id<H>, Option<ObjectKind>)>>,
+    pub(super) external: bool,
 }
 impl<H: HashKind> Links<'_, H> {
     pub(super) fn track(&mut self, tips: &[Id<H>]) {
@@ -410,6 +416,8 @@ impl<H: HashKind> Links<'_, H> {
 }
 impl<H: HashKind> Connectivity<H> for Links<'_, H> {
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
+        // The resolver calls check only for links outside the resolved pack.
+        self.external = true;
         self.history.check(id, expected)?;
         if let Some(roots) = &mut self.frontier {
             roots.insert((*id, Some(expected)));
