@@ -3653,6 +3653,22 @@ def module_relocated(r):
     assert (r.root / 'moved/sub dir/a').read_bytes() == b'two'
 
 
+def module_retained_fetch(r):
+    registered_child(r)
+    r.setup('submodule', 'deinit', 'sub')
+    admin = r.root / '.git/modules/sub'
+    identity = admin.stat().st_ino
+    r.write('../child/a', b'incoming')
+    r.setup('-C', '../child', 'commit', '-qam', 'incoming')
+    pin = r.setup('-C', '../child', 'rev-parse', 'HEAD').strip().decode()
+    r.setup('update-index', '--cacheinfo', '160000,' + pin + ',sub')
+    assert r.call(r.git, ['--git-dir=.git/modules/sub', 'cat-file', '-e', pin])[0] != 0
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', 'sub')
+    assert admin.stat().st_ino == identity
+    assert r.setup('-C', 'sub', 'rev-parse', 'HEAD').strip().decode() == pin
+    assert (r.root / 'sub/a').read_bytes() == b'incoming'
+
+
 def module_retained_command(r):
     import shutil
     registered_child(r)
@@ -4556,6 +4572,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.relocated-child': module_relocated,
          'submodule.forced-readd': module_readd,
          'submodule.retained-command': module_retained_command,
+         'submodule.retained-fetch': module_retained_fetch,
          'submodule.storage': module_storage,
          'submodule.filter-only': module_filter_only,
          'submodule.recommended-clone': module_recommended_clone,

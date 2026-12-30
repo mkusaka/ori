@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     Context, ExitStatus,
-    fetch::submodules::{PreparedUpdate, UpdateTarget, prepare_update},
+    fetch::submodules::{PreparedUpdate, PublishedTarget, UpdateTarget, prepare_update},
     output_error, rev_parse, revision, sparse_checkout, switch,
 };
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
@@ -301,14 +301,18 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
             batch::Prepared::Local(id) => id,
             batch::Prepared::Fetch(pending) => {
                 let id = pending.target();
-                pending.publish(&mut child)?;
-                // Publishing remote refs can overlap a local commit, switch or add.
+                let published = pending.publish(&mut child)?;
+                // Even a no-op must revalidate the checkout after fetch publication.
                 parent.check(&ctx.repo)?;
                 checkout.check(&child, head)?;
-                if !plan.opts.force && head == Some(id) {
-                    continue;
+                match published {
+                    PublishedTarget::Prepared if !plan.opts.force && head == Some(id) => continue,
+                    PublishedTarget::Prepared => id,
+                    PublishedTarget::Mismatch(Some(actual)) if !plan.opts.force && head == Some(actual) => continue,
+                    PublishedTarget::Mismatch(_) => {
+                        return Err(Error::invalid("submodule remote HEAD did not resolve to the prepared checkout"));
+                    }
                 }
-                id
             }
         };
         if let Some(strategy) = plan.strategy.take() {

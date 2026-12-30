@@ -47,38 +47,143 @@ exec git-upload-pack "$@"
 
 
 def locked_submodule_head(base, cli, trace):
-    r = overlap.Repo(base, cli, trace, False)
-    r.git('clone -q . ../source')
     permit = '-c protocol.file.allow=always submodule '
-    r.git(permit+'add -q ../source child')
-    r.git('commit -qm child')
-    r.git('-C child config remote.origin.followRemoteHEAD always')
-    r.git('switch -qc next', cwd=base/'source')
-    r.git('commit --allow-empty -qm next', cwd=base/'source')
-    before = r.git('-C child rev-parse HEAD')
-    after = r.git('rev-parse next', cwd=base/'source')
-    assert before != after
-    lock = r.dot/'modules/child/refs/remotes/origin/HEAD.lock'
-    lock.write_bytes(b'peer\n')
     cmd = permit+'update --remote child'
-    for case in ('unchanged', 'force', 'third'):
+    held = 'modules/child/refs/remotes/origin/HEAD.lock'
+
+    def setup(case):
+        r = overlap.Repo(base/case, cli, trace, False)
+        r.env['GIT_DEFAULT_REF_FORMAT'] = 'files'
+        r.git('clone -q . ../source')
+        r.git(permit+'add -q ../source child')
+        r.git('commit -qm child')
+        r.git('-C child config remote.origin.followRemoteHEAD always')
+        r.git('-C ../source switch -qc next')
+        (r.base/'source/one').write_bytes(b'incoming\n')
+        r.git('-C ../source commit -qam next')
+        before = r.git('-C child rev-parse HEAD')
+        after = r.git('-C ../source rev-parse next')
+        assert before != after
+        if case == 'missing':
+            r.git('-C child symbolic-ref --delete refs/remotes/origin/HEAD')
+        lock = r.dot/held
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_bytes(b'peer\n')
+        return r, before, after, lock.stat().st_ino
+
+    def checkout(r):
+        admin = r.dot/'modules/child'
+        root = r.root/'child'
+        files = (root/'.git', root/'one', admin/'HEAD', admin/'logs/HEAD', admin/'index')
+        # Git can replace an identical core.worktree config during update.
+        return (root.stat().st_ino, admin.stat().st_ino, r.git('-C child rev-parse HEAD'), (admin/'config').read_bytes(),
+                [(p.stat().st_ino, p.read_bytes()) for p in files])
+
+    def published(r, before, after, ino):
+        lock = r.dot/held
+        assert lock.stat().st_ino == ino and lock.read_bytes() == b'peer\n'
+        assert r.git('-C child rev-parse origin/next') == after
+        if before is None:
+            assert r.run('-C child rev-parse --verify origin/HEAD').returncode == 128
+        else:
+            assert r.git('-C child rev-parse origin/HEAD') == before
+            assert r.git('-C child symbolic-ref refs/remotes/origin/HEAD') == b'refs/remotes/origin/main'
+        assert after in (r.dot/'modules/child/FETCH_HEAD').read_bytes()
+
+    # Git fetch can publish next without replacing the peer-locked symref.
+    # The unchanged target needs no checkout, including when HEAD is detached.
+    for case, exe in [('git', overlap.GIT), ('unchanged', cli), ('detached', cli)]:
+        r, before, after, ino = setup(case)
+        if case == 'detached':
+            r.git('-C child switch -q --detach')
+        original = checkout(r)
+        result = r.run(cmd, exe=exe)
+        assert result.returncode == 0 and b'checked out' not in result.stdout, result
+        published(r, before, after, ino)
+        assert checkout(r) == original
+        print('locked submodule HEAD', case, '0 peer and checkout retained', flush=True)
+
+    for case in ('force', 'third', 'predicted', 'missing'):
+        r, before, after, ino = setup(case)
+        if case == 'predicted':
+            # A matching prediction is not evidence that the published tip still matches.
+            r.git('-C child fetch -q origin refs/heads/next')
+            r.git('-C child switch -q --detach ' + after.decode())
+            assert r.git('-C child rev-parse HEAD') == after
         if case == 'third':
             r.git('-C child switch -q --detach HEAD^')
-        captured = r.git('-C child rev-parse HEAD')
-        if case == 'third':
-            assert captured not in (before, after)
+            assert r.git('-C child rev-parse HEAD') not in (before, after)
+        original = checkout(r)
         result = r.run(permit+'update --remote --force child' if case == 'force' else cmd, exe=cli)
         assert result.returncode == 128 and b'remote HEAD did not resolve' in result.stderr, result
-        assert lock.read_bytes() == b'peer\n'
-        assert r.git('-C child rev-parse HEAD') == captured
-        assert r.git('-C child rev-parse origin/HEAD') == before
-        assert r.git('-C child rev-parse origin/next') == after
+        published(r, None if case == 'missing' else before, after, ino)
+        assert checkout(r) == original
         print('locked submodule HEAD', case, '128 peer and checkout retained', flush=True)
-    lock.unlink()
-    assert r.run(cmd, exe=cli).returncode == 0
-    assert r.git('-C child rev-parse HEAD') == r.git('-C child rev-parse origin/HEAD') == after
-    r.git('-C child fsck --strict --full')
+        (r.dot/held).unlink()
+        assert r.run(cmd, exe=cli).returncode == 0
+        assert r.git('-C child rev-parse HEAD') == r.git('-C child rev-parse origin/HEAD') == after
+        assert (r.root/'child/one').read_bytes() == b'incoming\n'
+        r.git('-C child fsck --strict --full')
     print('locked submodule remote HEAD: peer and checkout retained, fresh update PASS', flush=True)
+
+    # Skipping one checkout must not abandon a prepared sibling. A named branch
+    # on that sibling is independent of the locked default branch.
+    r, before, after, ino = setup('siblings')
+    r.git(permit+'add -q ../source sibling')
+    r.git('-C sibling switch -q --detach ' + before.decode())
+    r.git('config submodule.sibling.branch next')
+    r.git('commit -qm sibling')
+    original = checkout(r)
+    result = r.run(permit+'update --remote child sibling', exe=cli)
+    assert result.returncode == 0 and b"'sibling': checked out" in result.stdout, result
+    assert b"'child': checked out" not in result.stdout
+    published(r, before, after, ino)
+    assert checkout(r) == original
+    assert r.git('-C sibling rev-parse HEAD') == after
+    assert (r.root/'sibling/one').read_bytes() == b'incoming\n'
+    r.git('-C sibling fsck --strict --full')
+    print('locked submodule HEAD: prepared sibling advanced PASS', flush=True)
+
+    # Pause before publishing the new tracking branch. Even a would-be no-op
+    # must reject a stale checkout snapshot or a changed parent pin.
+    for case, peer in [('attach', '-C child switch -qc peer'), ('commit', '-C child commit -qm peer --allow-empty'),
+                       ('stage', '-C child rev-parse HEAD'), ('directory', '-C child rev-parse HEAD'),
+                       ('parent', 'rev-parse HEAD'), ('control', '-C child rev-parse HEAD')]:
+        r, before, after, ino = setup(case)
+        saved = []
+
+        def receipt():
+            root = r.root/'child'
+            if case == 'stage':
+                (root/'one').write_bytes(b'peer staged\n')
+                r.git('-C child add one')
+            if case == 'directory':
+                old = r.root/'old'
+                root.rename(old)
+                root.mkdir()
+                for path in old.iterdir():
+                    path.rename(root/path.name)
+            if case == 'parent':
+                r.git('update-index --cacheinfo 160000,' + r.a + ',child')
+            saved.append(checkout(r))
+
+        ok = case == 'control'
+        result = r.overlap(cmd, 'rename modules/child/refs/remotes/origin/next', peer,
+                           pause_candidate=True, held=(held,), receipt=receipt, success=(ok, True))
+        assert result == (0 if ok else 128, 0) and not r.errors, (case, result, r.errors)
+        published(r, before, after, ino)
+        assert [checkout(r)] == saved, case
+        if case == 'parent':
+            assert r.git('rev-parse :child').decode() == r.a
+            assert b'superproject changed' in r.gated_stderr
+        elif case == 'directory':
+            assert b'submodule directory changed' in r.gated_stderr
+        elif not ok:
+            assert b'submodule HEAD or index changed' in r.gated_stderr
+        if case == 'stage':
+            assert r.git('-C child show :one') == b'peer staged'
+        r.git('-C child fsck --full --strict')
+        print('locked submodule HEAD gate', case, result, 'peer retained', flush=True)
 
 
 def competing_tracking(base, cli, trace, table, peer):

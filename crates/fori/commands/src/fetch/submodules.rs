@@ -17,7 +17,7 @@ use std::{
 
 mod stage;
 pub(crate) use stage::Pending;
-pub(crate) use stage::update::{PreparedUpdate, UpdateTarget, prepare_update};
+pub(crate) use stage::update::{PreparedUpdate, PublishedTarget, UpdateTarget, prepare_update};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
