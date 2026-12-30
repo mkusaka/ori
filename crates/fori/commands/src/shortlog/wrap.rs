@@ -2,10 +2,11 @@ use super::width::{DOUBLE_WIDTH, ZERO_WIDTH};
 use fori_core::{Error, Result};
 use std::io::{self, Write};
 
-pub(super) struct Wrap {
-    width: usize,
-    first: usize,
-    later: usize,
+#[derive(Default, PartialEq)]
+pub(crate) struct Wrap {
+    pub width: usize,
+    pub first: usize,
+    pub later: usize,
 }
 
 impl Wrap {
@@ -22,37 +23,75 @@ impl Wrap {
         Ok(Self { width, first, later })
     }
 
-    pub(super) fn write(&self, out: &mut impl Write, text: &[u8]) -> io::Result<()> {
-        if text.is_empty() {
+    // Git utf8.c:strbuf_add_wrapped_text. Only the separator at a break is discarded.
+    pub(crate) fn write(&self, out: &mut impl Write, text: &[u8]) -> io::Result<()> {
+        let mut rest = text.split(|&b| b == 0).next().unwrap_or_default();
+        let mut indent = self.first;
+        if self.width == 0 {
+            for line in rest.split_inclusive(|&b| b == b'\n') {
+                write!(out, "{:width$}", "", width = indent)?;
+                out.write_all(line)?;
+                indent = self.later;
+            }
             return Ok(());
         }
-        // Git retries the entire subject in byte mode on invalid UTF-8.
-        let utf8 = std::str::from_utf8(text).is_ok();
-        let mut column = self.first;
-        write!(out, "{:width$}", "", width = self.first)?;
+        // Invalid UTF-8 switches the entire input to byte widths.
+        let utf8 = std::str::from_utf8(rest).is_ok();
+        let mut column = 0usize;
         let mut gap = None;
-        for piece in text.split_inclusive(u8::is_ascii_whitespace) {
-            let (word, space) = match piece.split_last() {
-                Some((&last, word)) if last.is_ascii_whitespace() => (word, Some(last)),
-                _ => (piece, None),
-            };
+        let space = |&b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+        while !rest.is_empty() || gap.is_some() {
+            let end = rest.iter().position(space).unwrap_or(rest.len());
+            let (word, tail) = rest.split_at(end);
             let size = columns(word, utf8);
             if let Some(separator) = gap {
                 let after = if separator == b'\t' { column | 7 } else { column }.saturating_add(1);
-                if self.width != 0 && after.saturating_add(size) > self.width {
-                    write!(out, "\n{:width$}", "", width = self.later)?;
-                    column = self.later;
+                if after.saturating_add(size) > self.width {
+                    out.write_all(b"\n")?;
+                    if rest.is_empty() {
+                        break;
+                    }
+                    gap = None;
                 } else {
-                    out.write_all(&[separator])?;
+                    if separator != b'\n' {
+                        out.write_all(&[separator])?;
+                    }
                     column = after;
                 }
             }
+            if gap.is_none() {
+                write!(out, "{:width$}", "", width = indent)?;
+                column = indent;
+                indent = self.later;
+            }
             out.write_all(word)?;
             column = column.saturating_add(size);
-            gap = space;
+            let Some((&separator, next)) = tail.split_first() else { break };
+            rest = next;
+            gap = Some(separator);
+            if separator == b'\n' {
+                if rest.first().is_some_and(u8::is_ascii_alphanumeric) {
+                    // A folded newline contributes a space even if the next word wraps.
+                    out.write_all(b" ")?;
+                } else {
+                    out.write_all(if rest.starts_with(b"\n") { b"\n\n" } else { b"\n" })?;
+                    if let Some((c, next)) = rest.split_first()
+                        && space(c)
+                    {
+                        rest = next;
+                    }
+                    gap = None;
+                }
+            }
         }
         Ok(())
     }
+}
+
+pub(crate) fn colour_len(bytes: &[u8]) -> Option<usize> {
+    let tail = bytes.strip_prefix(b"\x1b[")?;
+    let end = tail.iter().position(|b| !b.is_ascii_digit() && *b != b';')?;
+    (tail.get(end) == Some(&b'm')).then(|| end.saturating_add(3))
 }
 
 pub(crate) fn columns(word: &[u8], utf8: bool) -> usize {
@@ -60,16 +99,10 @@ pub(crate) fn columns(word: &[u8], utf8: bool) -> usize {
         return word.len();
     }
     let mut width = 0usize;
-    for (pos, part) in word.split(|&b| b == 0x1b).enumerate() {
-        let text = if pos != 0
-            && let Some(tail) = part.strip_prefix(b"[")
-            && let Some(end) = tail.iter().position(|b| !b.is_ascii_digit() && *b != b';')
-            && let Some(after) = tail.get(end..).and_then(|s| s.strip_prefix(b"m"))
-        {
-            after
-        } else {
-            part
-        };
+    let mut rest = word;
+    while !rest.is_empty() {
+        let (text, tail) = rest.split_at(memchr::memchr(0x1b, rest).unwrap_or(rest.len()));
+        rest = tail.get(colour_len(tail).unwrap_or(1)..).unwrap_or_default();
         width += if !utf8 || text.is_ascii() {
             text.len()
         } else {
@@ -79,7 +112,7 @@ pub(crate) fn columns(word: &[u8], utf8: bool) -> usize {
     width
 }
 
-fn cell(c: char) -> usize {
+pub(crate) fn cell(c: char) -> usize {
     let inside = |bounds: &[u32]| bounds.partition_point(|&n| n <= u32::from(c)) % 2 == 1;
     if c.is_ascii() {
         1

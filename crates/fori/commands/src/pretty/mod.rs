@@ -317,12 +317,14 @@ impl<H: HashKind> Entry<'_, H> {
         let msg = self.commit.message();
         let commit_colour = fmt.colour.slot("commit", b"\x1b[33m");
         if let Some(mut pattern) = fmt.custom() {
+            // The caller may batch several records in out, including their separators.
+            let entry_start = out.len();
             let author = Person::parse(self.raw, b"author ");
             let committer = Person::parse(self.raw, b"committer ");
             let (title, body) = message(msg);
             let mut auto = false;
             let mut padding = None;
-            let mut wrap: Option<layout::Wrap> = None;
+            let mut wrap = layout::Wrap::default();
             while let Some(i) = pattern.iter().position(|&b| b == b'%') {
                 let (literal, rest) = pattern.split_at(i);
                 out.extend_from_slice(literal);
@@ -337,16 +339,18 @@ impl<H: HashKind> Entry<'_, H> {
                 let start = out.len();
                 let Some((&c, tail)) = rest.split_first() else {
                     out.push(b'%');
-                    return Ok(());
+                    pattern = b"";
+                    break;
                 };
                 pattern = tail;
                 match c {
                     b'<' | b'>' => {
-                        let Ok((pad, rest)) = layout::Padding::parse(c, tail, out, fmt.graph_margin) else {
+                        let entry = out.get(entry_start..).unwrap_or_default();
+                        let Ok((pad, rest)) = layout::Padding::parse(c, tail, entry, fmt.graph_margin) else {
                             out.extend_from_slice(&[b'%', c]);
                             continue;
                         };
-                        padding = Some(pad);
+                        padding = Some((pad, None));
                         pattern = rest;
                         continue;
                     }
@@ -359,15 +363,15 @@ impl<H: HashKind> Entry<'_, H> {
                             out.extend_from_slice(b"%w");
                             continue;
                         };
-                        let Ok(mut next_wrap) = layout::Wrap::parse(out.len(), spec) else {
+                        let Ok(mut next_wrap) = layout::Wrap::parse(spec) else {
                             out.extend_from_slice(b"%w");
                             continue;
                         };
-                        if let Some(previous) = wrap.take() {
-                            previous.finish(out);
+                        if next_wrap.format != wrap.format {
+                            wrap.finish(out)?;
                             next_wrap.start = out.len();
+                            wrap = next_wrap;
                         }
-                        wrap = Some(next_wrap);
                         pattern = next;
                         continue;
                     }
@@ -490,8 +494,14 @@ impl<H: HashKind> Entry<'_, H> {
                     b'G' => return Err(Error::unsupported("pretty placeholder")),
                     _ => out.extend_from_slice(&[b'%', c]),
                 }
-                if let Some(pad) = padding.take() {
-                    pad.apply(start, out);
+                if let Some((pad, colour_start)) = padding.take() {
+                    // A leading colour modifier belongs to the padded field (pretty.c:format_and_pad_commit).
+                    let field = colour_start.unwrap_or(start);
+                    if c == b'C' && pattern.starts_with(b"%") {
+                        padding = Some((pad, Some(field)));
+                        continue;
+                    }
+                    pad.apply(entry_start, field, out);
                 }
                 // A modifier refers to the starting column before %>>
                 // borrowed any spaces, even after the field moved left.
@@ -499,7 +509,7 @@ impl<H: HashKind> Entry<'_, H> {
                 match modifier {
                     b'+' | b' ' if out.len() != start => out.insert(start, if modifier == b'+' { b'\n' } else { b' ' }),
                     b'-' if out.len() == start => {
-                        while out.last() == Some(&b'\n') {
+                        while out.len() > entry_start && out.last() == Some(&b'\n') {
                             out.pop();
                         }
                     }
@@ -507,10 +517,7 @@ impl<H: HashKind> Entry<'_, H> {
                 }
             }
             out.extend_from_slice(pattern);
-            if let Some(wrap) = wrap {
-                wrap.finish(out);
-            }
-            return Ok(());
+            return wrap.finish(out);
         }
         let person = |key| {
             let p = Person::parse(self.raw, key);

@@ -1111,6 +1111,71 @@ def reflog_patches(r):
     yield step('reset', 'HEAD^{tree}', '--', 'a')
 
 
+def pretty_wrap_spacing(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'edit  9')
+    yield step('log', '-1', '--format=%w(72)%s')
+    for fmt in ('%w(6)%s', '%w(5,1,2)  a   b  ', '%w(8)a%x09b c',
+                '%w(7,2,1)ab%x09cd ef', '%w(4)longword  x', '%w(72)a%x0db c', '%w(1)a%x0cb'):
+        yield step('show', '-s', '--format=' + fmt, 'HEAD')
+    yield step('shortlog', '-w6,1,2', 'HEAD')
+
+
+def pretty_wrap_series(r):
+    seed(r)
+    for i, title in enumerate(('edit  9', 'second   change', 'third  ' + 'wide  word ' * 7)):
+        r.write('a', f'{i}\n'.encode())
+        r.setup('commit', '-qam', title)
+    for fmt in ('modern', 'log:%w(72)%s', 'log:%w(10,1,2)%s'):
+        yield step('format-patch', '--stdout', '--cover-letter', '--commit-list-format=' + fmt, '-3')
+
+
+def pretty_wrap_lines(r):
+    seed(r)
+    body = 'body  text\ncontinues\n- bullet\n  indented\n\nend'
+    r.setup('commit', '--allow-empty', '-qm', 'subject', '-m', body)
+    for fmt in ('%w(72)%B', '%w(8,1,2)%b', '%w(0,1,2)%B', '%w(5)one%ntwo%nthree',
+                '%w(20)abc%n-x%n  xyz', '%w(10)a%n%nb%n%n%nc', '%w(4)%nabc%n'):
+        yield step('log', '-1', '--format=' + fmt)
+
+
+def pretty_wrap_switch(r):
+    seed(r)
+    for fmt in ('%w(5)one %w(5)two three', '%w(5)one two three%', '%w(5)a%x00b c',
+                '%w(4,1,2)abc def%w(0)  end', 'x%w(4,1,2,3)%s', '%w(4,1,1)one %w(4,1,1)two'):
+        yield step('log', '-1', '--format=' + fmt)
+
+
+def pretty_cells(r):
+    seed(r)
+    for title in ('wide \u754c ab', 'x\u754c\u754cyz', 'ab\u0301cdef'):
+        r.setup('commit', '--allow-empty', '-qm', title)
+    for fmt in ('%w(7)%s', '%<(9)%s|', '%>(9)%s|', '%><(9)%s|',
+                '%<(5,trunc)%s', '%>(5,ltrunc)%s', '%><(4,mtrunc)%s',
+                '%s%>|(12)%x21', 'X  %<|(4,mtrunc)%s', '%C(always,red)%w(8)%s%C(always,reset)'):
+        yield step('log', '--format=' + fmt)
+    yield step('shortlog', '-w8,0,2', 'HEAD')
+
+
+def pretty_record_boundaries(r):
+    seed(r)
+    for title in ('edit  9', 'third title', 'last change'):
+        r.setup('commit', '--allow-empty', '-qm', title)
+    for fmt in ('%-b%s', '%n%-b%s', '   %>>(2)%s|', '%>|(9)%s', 'X %C(always,blue)  %>>(3,trunc)%s'):
+        yield step('log', '--format=' + fmt)
+        yield step('log', '-z', '--format=' + fmt)
+
+
+def pretty_colour_padding(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'long subject')
+    for fmt in ('%<(8)%C(always,red)%s%C(always,reset)|', '%>(8)%C(blue)%s%Creset|',
+                '%><(8)%C(always,green)%s%C(always,reset)|', '%<(6,trunc)%C(always,red)%s%Creset',
+                '%C(always,blue)x%C(always,reset)%>|(9)%s', '%w(7)%C(always,blue)%s%C(always,reset)',
+                'X   %C(always,blue)%>>(4)%s%C(always,reset)|'):
+        yield step('log', '--format=' + fmt)
+
+
 def pretty_rows(r):
     seed(r)
     r.setup('switch', '-qc', 'side')
@@ -2202,6 +2267,13 @@ cases = {
     'revision.bisect-mailmap': bisect_mailmap,
     'revision.pretty-headers': pretty_headers,
     'revision.pretty-rows': pretty_rows,
+    'revision.pretty-wrap-spacing': pretty_wrap_spacing,
+    'revision.pretty-wrap-lines': pretty_wrap_lines,
+    'revision.pretty-wrap-series': pretty_wrap_series,
+    'revision.pretty-wrap-switch': pretty_wrap_switch,
+    'revision.pretty-cells': pretty_cells,
+    'revision.pretty-colour-padding': pretty_colour_padding,
+    'revision.pretty-record-boundaries': pretty_record_boundaries,
     'revision.object-rows': object_rows,
     'revision.graph-tracking': graph_tracking,
     'revision.split-failure': split_failure,

@@ -1,15 +1,14 @@
 use crate::revision::number;
 use fori_core::{Error, Result};
 
+#[derive(Default)]
 pub(super) struct Wrap {
     pub(super) start: usize,
-    width: usize,
-    first: usize,
-    later: usize,
+    pub(super) format: crate::shortlog::wrap::Wrap,
 }
 
 impl Wrap {
-    pub(super) fn parse(start: usize, spec: &[u8]) -> Result<Self> {
+    pub(super) fn parse(spec: &[u8]) -> Result<Self> {
         let mut fields = spec.split(|&c| c == b',');
         let mut next = || match fields.next() {
             None | Some(b"") => Ok(0),
@@ -17,49 +16,19 @@ impl Wrap {
                 number(s).and_then(|n| if n <= 16_384 { Ok(n) } else { Err(Error::invalid("excessive wrap width")) })
             }
         };
-        Ok(Self { start, width: next()?, first: next()?, later: next()? })
+        let format = crate::shortlog::wrap::Wrap { width: next()?, first: next()?, later: next()? };
+        if fields.next().is_some() {
+            return Err(Error::invalid("extra wrap argument"));
+        }
+        Ok(Self { start: 0, format })
     }
 
-    pub(super) fn finish(self, out: &mut Vec<u8>) {
-        if self.width == 0 && self.first == 0 && self.later == 0 {
-            return;
+    pub(super) fn finish(self, out: &mut Vec<u8>) -> Result<()> {
+        if self.format == Default::default() || self.start >= out.len() {
+            return Ok(());
         }
-        let data = out.split_off(self.start.min(out.len()));
-        let mut column = 0usize;
-        let mut indent = self.first;
-        let mut lines = data.split_inclusive(|&c| c == b'\n').peekable();
-        while let Some(line) = lines.next() {
-            let text = line.strip_suffix(b"\n").unwrap_or(line);
-            if self.width == 0 {
-                out.extend(std::iter::repeat_n(b' ', indent));
-                out.extend_from_slice(line);
-                indent = self.later;
-                continue;
-            }
-            for word in text.split(u8::is_ascii_whitespace).filter(|word| !word.is_empty()) {
-                let len = std::str::from_utf8(word).map_or(word.len(), |s| s.chars().count());
-                if column != 0 && column.saturating_add(len).saturating_add(1) > self.width {
-                    out.push(b'\n');
-                    column = 0;
-                }
-                if column == 0 {
-                    out.extend(std::iter::repeat_n(b' ', indent));
-                    column = indent;
-                    indent = self.later;
-                } else {
-                    out.push(b' ');
-                    column = column.saturating_add(1);
-                }
-                out.extend_from_slice(word);
-                column = column.saturating_add(len);
-            }
-            if line.ends_with(b"\n")
-                && (text.is_empty() || lines.peek().is_none_or(|s| s.first().is_some_and(u8::is_ascii_whitespace)))
-            {
-                out.push(b'\n');
-                column = 0;
-            }
-        }
+        let data = out.split_off(self.start);
+        self.format.write(out, &data).map_err(crate::output_error)
     }
 }
 
@@ -70,8 +39,27 @@ enum Align {
     Steal,
 }
 
+// Git utf8.c:utf8_strnwidth and strbuf_utf8_replace count display cells,
+// preserving zero-width marks, control bytes and colour sequences during cuts.
+fn glyphs(mut text: &str) -> impl Iterator<Item = (&str, usize)> {
+    std::iter::from_fn(move || {
+        let c = text.chars().next()?;
+        let (len, width) = if let Some(len) = crate::shortlog::wrap::colour_len(text.as_bytes()) {
+            (len, 0)
+        } else {
+            (c.len_utf8(), if c.is_control() { 0 } else { crate::shortlog::wrap::cell(c) })
+        };
+        let (glyph, rest) = text.split_at(len);
+        text = rest;
+        Some((glyph, width))
+    })
+}
+
 fn columns(bytes: &[u8]) -> usize {
-    std::str::from_utf8(bytes).map_or(bytes.len(), |s| s.chars().filter(|c| !c.is_control()).count())
+    if bytes.iter().all(u8::is_ascii_graphic) {
+        return bytes.len();
+    }
+    std::str::from_utf8(bytes).map_or(bytes.len(), |s| glyphs(s).map(|(_, width)| width).sum())
 }
 pub(super) struct Padding<'a> {
     align: Align,
@@ -122,26 +110,38 @@ impl<'a> Padding<'a> {
         Ok((Self { align, width, cut }, next))
     }
 
-    pub(super) fn apply(&self, start: usize, out: &mut Vec<u8>) {
+    pub(super) fn apply(&self, entry: usize, start: usize, out: &mut Vec<u8>) {
         let n = columns(out.get(start..).unwrap_or_default());
         let mut width = self.width;
         let mut start = start;
         if matches!(self.align, Align::Steal) && n > width {
-            let spaces = out
-                .get(..start)
-                .unwrap_or_default()
-                .iter()
-                .rev()
-                .take(n.saturating_sub(width))
-                .take_while(|&&b| b == b' ')
-                .count();
-            let from = start.saturating_sub(spaces);
-            out.drain(from..start);
+            // Git pretty.c:format_and_pad_commit looks through short SGR sequences.
+            let mut from = start;
+            let mut kept = start;
+            while from.saturating_sub(entry) > 1 && width < n {
+                let Some(prefix) = out.get(entry..from) else { return };
+                if prefix.ends_with(b" ") {
+                    width = width.saturating_add(1);
+                    from -= 1;
+                } else if prefix.ends_with(b"m")
+                    && let Some(distance) = prefix.iter().rev().take(11).position(|&b| b == 0x1b)
+                    && let Some(seq) = prefix.get(prefix.len().saturating_sub(distance + 1)..)
+                    && crate::shortlog::wrap::colour_len(seq) == Some(seq.len())
+                {
+                    let escape = from.saturating_sub(seq.len());
+                    kept = kept.saturating_sub(seq.len());
+                    out.copy_within(escape..from, kept);
+                    from = escape;
+                } else {
+                    break;
+                }
+            }
+            out.drain(from..kept);
             start = from;
-            width = width.saturating_add(spaces);
         }
-        if n > width && width >= 2 && !self.cut.is_empty() {
-            let text = std::str::from_utf8(out.get(start..).unwrap_or_default()).ok();
+        if n > width && !self.cut.is_empty() {
+            let Some(field) = out.get(start..) else { return };
+            let Ok(text) = std::str::from_utf8(field) else { return };
             let keep = width.saturating_sub(2);
             let left = match self.cut {
                 b"ltrunc" => 0,
@@ -149,11 +149,20 @@ impl<'a> Padding<'a> {
                 _ => keep,
             };
             let right = n.saturating_sub(keep.saturating_sub(left));
-            let at = |i| {
-                text.map_or(i, |s| s.char_indices().filter(|(_, c)| !c.is_control()).nth(i).map_or(s.len(), |p| p.0))
-            };
-            let range = start.saturating_add(at(left))..start.saturating_add(at(right));
-            out.splice(range, *b"..");
+            let mut result = Vec::with_capacity(field.len());
+            let mut column = 0usize;
+            let mut replaced = false;
+            for (glyph, size) in glyphs(text) {
+                if size == 0 || !(left..right).contains(&column) {
+                    result.extend_from_slice(glyph.as_bytes());
+                } else if !replaced {
+                    result.extend_from_slice(b"..");
+                    replaced = true;
+                }
+                column = column.saturating_add(size);
+            }
+            out.truncate(start);
+            out.extend_from_slice(&result);
         } else if n < width {
             let extra = width.saturating_sub(n);
             let before = match self.align {
