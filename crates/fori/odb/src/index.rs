@@ -191,14 +191,14 @@ impl<H: HashKind> Index<H> {
     fn from_table(path: PathBuf, bytes: Table) -> Result<Self> {
         // Both versions are long enough to read a v2 header, even if the
         // v1 index has zero objects: its two checksums follow the fanout.
-        let header = bytes.read::<1032>(0)?;
-        let v2 = header.starts_with(b"\xfftOc");
-        if v2 && header.get(4..8) != Some(b"\0\0\0\x02") {
-            return Err(Error::unsupported("pack index version"));
-        }
-        let pad = if v2 { 8 } else { 0 };
-        let fan = Fanout::parse(header.get(pad..).ok_or_else(invalid)?)?;
-        let start = pad + 1024;
+        let (v2, fan) = bytes.inspect(0, |header: &[u8; 1032]| {
+            let v2 = header.starts_with(b"\xfftOc");
+            if v2 && header.get(4..8) != Some(b"\0\0\0\x02") {
+                return Err(Error::unsupported("pack index version"));
+            }
+            Ok((v2, Fanout::parse(if v2 { &header[8..] } else { header })?))
+        })?;
+        let start = if v2 { 1032 } else { 1024 };
         let count = fan.count();
         let end = bytes.len().checked_sub(2 * H::LEN).ok_or_else(invalid)?;
         let tables = count

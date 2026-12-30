@@ -285,25 +285,26 @@ impl Layer {
         if fanout.len() != 1024 {
             return Err(malformed("OID fanout", "multi-pack-index OID fanout is of the wrong size"));
         }
-        let raw = data.read::<1024>(fanout.start)?;
-        let fan = Fanout::parse(&raw).map_err(|_| {
-            if let Some(report) = report {
-                let mut values = raw.as_chunks::<4>().0.iter().copied().map(u32::from_be_bytes);
-                let mut prev = values.next().unwrap_or_default();
-                for (i, value) in values.enumerate() {
-                    if prev > value {
-                        report(&format!(
-                            "oid fanout out of order: fanout[{i}] = {prev:x} > {value:x} = fanout[{}]",
-                            i + 1
-                        ));
-                        break;
+        let fan = data.inspect(fanout.start, |raw: &[u8; 1024]| {
+            Fanout::parse(raw).map_err(|_| {
+                if let Some(report) = report {
+                    let mut values = raw.as_chunks::<4>().0.iter().copied().map(u32::from_be_bytes);
+                    let mut prev = values.next().unwrap_or_default();
+                    for (i, value) in values.enumerate() {
+                        if prev > value {
+                            report(&format!(
+                                "oid fanout out of order: fanout[{i}] = {prev:x} > {value:x} = fanout[{}]",
+                                i + 1
+                            ));
+                            break;
+                        }
+                        prev = value;
                     }
-                    prev = value;
+                    missing("OID fanout")
+                } else {
+                    Error::corrupt("oid fanout out of order")
                 }
-                missing("OID fanout")
-            } else {
-                Error::corrupt("oid fanout out of order")
-            }
+            })
         })?;
         let count = fan.count();
         let names = chunks.names.ok_or_else(|| missing("OID lookup"))?;

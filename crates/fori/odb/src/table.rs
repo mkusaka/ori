@@ -20,9 +20,18 @@ fn bad() -> Error {
     Error::corrupt("invalid index range")
 }
 
+// Most short walks open a resident index and never open its reverse table.
+// Only a paged table needs a pinned descriptor, cache and promotion lock.
+enum Storage {
+    Memory(Vec<u8>),
+    Paged(Box<Backing>),
+}
 struct Backing {
+    len: usize,
     file: File,
     path: PathBuf,
+    full: OnceLock<Vec<u8>>,
+    cache: Mutex<Cache>,
 }
 #[derive(Default)]
 struct Cache {
@@ -46,20 +55,14 @@ impl Cache {
     }
 }
 pub(super) struct Table {
-    len: usize,
-    backing: Option<Backing>,
-    full: OnceLock<Vec<u8>>,
-    cache: Mutex<Cache>,
+    storage: Storage,
     #[cfg(test)]
     reads: std::sync::atomic::AtomicUsize,
 }
 impl Table {
     pub(super) fn memory(bytes: Vec<u8>) -> Self {
         Self {
-            len: bytes.len(),
-            backing: None,
-            full: OnceLock::from(bytes),
-            cache: Default::default(),
+            storage: Storage::Memory(bytes),
             #[cfg(test)]
             reads: Default::default(),
         }
@@ -87,38 +90,56 @@ impl Table {
             return Ok(Some(table));
         }
         Ok(Some(Self {
-            len,
-            backing: Some(Backing { file, path: path.to_owned() }),
-            full: OnceLock::new(),
-            cache: Default::default(),
+            storage: Storage::Paged(Box::new(Backing {
+                len,
+                file,
+                path: path.to_owned(),
+                full: OnceLock::new(),
+                cache: Default::default(),
+            })),
             #[cfg(test)]
             reads: Default::default(),
         }))
     }
+    fn backing(&self) -> Result<&Backing> {
+        match &self.storage {
+            Storage::Memory(_) => Err(bad()),
+            Storage::Paged(file) => Ok(file),
+        }
+    }
+    fn image(&self) -> Option<&Vec<u8>> {
+        match &self.storage {
+            Storage::Memory(bytes) => Some(bytes),
+            Storage::Paged(file) => file.full.get(),
+        }
+    }
     pub(super) fn resident(&self) -> bool {
-        self.full.get().is_some()
+        self.image().is_some()
     }
     pub(super) fn len(&self) -> usize {
-        self.len
+        match &self.storage {
+            Storage::Memory(bytes) => bytes.len(),
+            Storage::Paged(file) => file.len,
+        }
     }
     fn pread(&self, at: usize, buf: &mut [u8]) -> Result<()> {
-        if at.checked_add(buf.len()).is_none_or(|end| end > self.len) {
+        let file = self.backing()?;
+        if at.checked_add(buf.len()).is_none_or(|end| end > file.len) {
             return Err(bad());
         }
-        let file = self.backing.as_ref().ok_or_else(bad)?;
         file.file.read_exact_at(buf, at as u64).map_err(|e| Error::io("read index", &file.path, e))?;
         #[cfg(test)]
         self.reads.fetch_add(buf.len(), std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
     pub(super) fn copy(&self, at: usize, out: &mut [u8]) -> Result<()> {
-        if let Some(all) = self.full.get() {
+        if let Some(all) = self.image() {
             out.copy_from_slice(all.get(at..).and_then(|s| s.get(..out.len())).ok_or_else(bad)?);
             return Ok(());
         }
         // A lower-bound probe usually loaded both neighboring IDs. Don't
         // wait for another reader or charge an uncached scalar to promotion.
-        if let Ok(cache) = self.cache.try_lock()
+        if let Ok(cache) = self.backing()?.cache.try_lock()
             && let Some(bytes) =
                 cache.pages.iter().rev().find_map(|(start, page)| page.get(at.checked_sub(*start)?..)?.get(..out.len()))
         {
@@ -128,35 +149,41 @@ impl Table {
         self.pread(at, out)
     }
     pub(super) fn read<const N: usize>(&self, at: usize) -> Result<[u8; N]> {
-        if let Some(all) = self.full.get() {
-            return all.get(at..).and_then(|s| s.first_chunk()).copied().ok_or_else(bad);
+        self.inspect(at, |bytes| Ok(*bytes))
+    }
+    // Borrow fixed-size metadata directly from a resident image. A cold
+    // header is still one exact read, not a page-cache miss or promotion.
+    pub(super) fn inspect<const N: usize, T>(&self, at: usize, read: impl FnOnce(&[u8; N]) -> Result<T>) -> Result<T> {
+        if let Some(all) = self.image() {
+            return read(all.get(at..).and_then(|s| s.first_chunk()).ok_or_else(bad)?);
         }
-        let mut result = [0; N];
-        self.pread(at, &mut result)?;
-        Ok(result)
+        let mut bytes = [0; N];
+        self.pread(at, &mut bytes)?;
+        read(&bytes)
     }
     pub(super) fn word(&self, at: usize) -> Result<usize> {
         Ok(u32::from_be_bytes(self.read(at)?) as usize)
     }
     pub(super) fn all(&self) -> Result<&[u8]> {
-        if let Some(all) = self.full.get() {
+        if let Some(all) = self.image() {
             return Ok(all);
         }
-        let mut cache = self.cache.lock().map_err(|_| bad())?;
+        let mut cache = self.backing()?.cache.lock().map_err(|_| bad())?;
         self.promote(&mut cache)
     }
     fn promote(&self, cache: &mut Cache) -> Result<&[u8]> {
-        if let Some(all) = self.full.get() {
+        let file = self.backing()?;
+        if let Some(all) = file.full.get() {
             return Ok(all);
         }
         *cache = Cache::default();
-        let bytes = self.read_range(0..self.len)?;
-        Ok(self.full.get_or_init(|| bytes))
+        let bytes = self.read_range(0..file.len)?;
+        Ok(file.full.get_or_init(|| bytes))
     }
     // Fill spare capacity directly on the pinned descriptor. Never publish a
     // short page or reserve an entire untrusted index before reading it.
     fn read_range(&self, range: Range<usize>) -> Result<Vec<u8>> {
-        let backing = self.backing.as_ref().ok_or_else(bad)?;
+        let backing = self.backing()?;
         let mut bytes = Vec::new();
         while bytes.len() < range.len() {
             let at = range.start + bytes.len();
@@ -181,21 +208,22 @@ impl Table {
     // The range is a fanout bucket, a reverse-index page, or a small
     // metadata chunk. Never size a buffer from an unchecked fanout count.
     pub(super) fn with<T>(&self, range: Range<usize>, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
-        if range.start > range.end || range.end > self.len {
+        if range.start > range.end || range.end > self.len() {
             return Err(bad());
         }
         if range.is_empty() {
             return read(&[]);
         }
-        if let Some(full) = self.full.get() {
+        if let Some(full) = self.image() {
             return read(full.get(range).ok_or_else(bad)?);
         }
-        let mut cache = self.cache.lock().map_err(|_| bad())?;
+        let file = self.backing()?;
+        let mut cache = file.cache.lock().map_err(|_| bad())?;
         if let Some((_, data)) = cache.pages.iter().find(|(at, bytes)| *at == range.start && bytes.len() == range.len())
         {
             return read(data);
         }
-        if cache.misses >= PROMOTE || range.len() > MAX_BUCKET || self.full.get().is_some() {
+        if cache.misses >= PROMOTE || range.len() > MAX_BUCKET || file.full.get().is_some() {
             return read(self.promote(&mut cache)?.get(range).ok_or_else(bad)?);
         }
         cache.misses += 1;

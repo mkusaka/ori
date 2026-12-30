@@ -4,6 +4,95 @@ use fori_core::{FileMode, TempFile};
 type Test = std::result::Result<(), Box<dyn std::error::Error>>;
 
 #[test]
+fn resident_tables_do_not_carry_the_page_cache() {
+    use crate::index::Index;
+    use std::mem::size_of;
+    eprintln!(
+        "table {} reverse slot {} indexes {} {}",
+        size_of::<Table>(),
+        size_of::<OnceLock<Option<Table>>>(),
+        size_of::<Index<fori_core::Sha1>>(),
+        size_of::<Index<fori_core::Sha256>>()
+    );
+    // Include the test-only read counter in the limit.
+    assert!(size_of::<Table>() <= 7 * size_of::<usize>());
+}
+
+#[test]
+fn fixed_headers_borrow_the_resident_image_before_and_after_promotion() -> Test {
+    let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let raw: Vec<_> = (0..=SMALL).map(|n| (n % 251) as u8).collect();
+    for len in [SMALL - 1, SMALL, SMALL + 1] {
+        std::fs::write(file.path(), &raw[..len])?;
+        let table = Table::open(file.path())?.ok_or("missing index")?;
+        let paged = len > SMALL;
+        assert_eq!(table.backing().is_ok(), paged);
+        assert_eq!(table.resident(), !paged);
+        let mut expected = if paged { 0 } else { len };
+        for pass in 0..2 {
+            for at in [0, 8, len - 1032] {
+                table.inspect(at, |header: &[u8; 1032]| {
+                    assert_eq!(header, &raw[at..at + 1032]);
+                    if let Some(image) = table.image() {
+                        assert_eq!(header.as_ptr(), image[at..].as_ptr());
+                    } else {
+                        expected += header.len();
+                    }
+                    Ok(())
+                })?;
+            }
+            for at in [len - 1031, len, usize::MAX] {
+                assert!(table.inspect(at, |_: &[u8; 1032]| -> Result<()> { panic!("short header") }).is_err());
+            }
+            assert_eq!(table.bytes_read(), expected);
+            if pass == 0 && paged {
+                let cache = table.backing()?.cache.lock().map_err(|_| bad())?;
+                assert_eq!((cache.misses, cache.bytes), (0, 0));
+                drop(cache);
+                expected += len;
+            }
+            assert_eq!(table.all()?, &raw[..len]);
+            assert_eq!(table.bytes_read(), expected);
+            assert!(table.resident());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pinned_headers_and_pages_survive_replacement_during_promotion() -> Test {
+    let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let replacement = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let raw = vec![0x37; SMALL + 1];
+    std::fs::write(file.path(), &raw)?;
+    std::fs::write(replacement.path(), vec![0x58; SMALL])?;
+    let table = Table::open(file.path())?.ok_or("missing index")?;
+    table.with(0..1024, |bytes| {
+        assert_eq!(bytes, &raw[..1024]);
+        Ok(())
+    })?;
+    std::fs::rename(replacement.path(), file.path())?;
+    let reopened = Table::open(file.path());
+    // Return the replacement to its own cleanup guard before assertions.
+    std::fs::rename(file.path(), replacement.path())?;
+    let fresh = reopened?.ok_or("missing new index")?;
+    assert_eq!(table.read::<8>(1024)?, [0x37; 8]);
+    assert!(fresh.resident());
+    assert_eq!(fresh.read::<8>(1024)?, [0x58; 8]);
+    std::thread::scope(|scope| -> Test {
+        let other = scope.spawn(|| table.all());
+        let image = table.all()?;
+        assert_eq!(image, raw);
+        assert_eq!(other.join().expect("promotion thread")?.as_ptr(), image.as_ptr());
+        Ok(())
+    })?;
+    assert_eq!(table.bytes_read(), 1032 + raw.len());
+    assert_eq!(table.read::<8>(SMALL - 7)?, [0x37; 8]);
+    assert!(fresh.read::<8>(SMALL - 7).is_err());
+    Ok(())
+}
+
+#[test]
 fn final_growth_stops_at_the_original_index_extent() -> Test {
     let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
     let mut raw = vec![0x42; MAX_BUCKET + 17];
@@ -16,7 +105,7 @@ fn final_growth_stops_at_the_original_index_extent() -> Test {
     std::fs::write(file.path(), &raw)?;
     let expected = &raw[..MAX_BUCKET + 17];
     assert_eq!(table.all()?, expected);
-    let full = table.full.get().ok_or("not promoted")?;
+    let full = table.backing()?.full.get().ok_or("not promoted")?;
     eprintln!("promoted {} bytes into {}", full.len(), full.capacity());
     assert_eq!(full.capacity(), expected.len());
     assert_eq!(table.bytes_read(), expected.len());
@@ -34,7 +123,7 @@ fn short_metadata_ranges_reserve_only_their_own_bytes() -> Test {
             Ok(())
         })?;
     }
-    let cache = table.cache.lock().map_err(|_| bad())?;
+    let cache = table.backing()?.cache.lock().map_err(|_| bad())?;
     assert_eq!(cache.bytes, 45);
     assert_eq!(cache.pages.iter().map(|(_, page)| page.capacity()).sum::<usize>(), cache.bytes);
     Ok(())
@@ -48,11 +137,12 @@ fn fifo_pages_reuse_storage_but_not_the_old_row() -> Test {
     let bytes: Vec<_> = (0..80u8).flat_map(|n| [n; PAGE]).collect();
     std::fs::write(file.path(), &bytes)?;
     let table = Table::open(file.path())?.ok_or("missing index")?;
+    let backing = table.backing()?;
     let mut recycled = 0;
     for n in 0..PROMOTE {
         let range = n * PAGE..(n + 1) * PAGE;
         let oldest = {
-            let cache = table.cache.lock().map_err(|_| bad())?;
+            let cache = backing.cache.lock().map_err(|_| bad())?;
             cache.pages.front().map(|(_, page)| page.as_ptr())
         };
         table.with(range.clone(), |data| {
@@ -70,7 +160,7 @@ fn fifo_pages_reuse_storage_but_not_the_old_row() -> Test {
             assert_eq!(data, &bytes[first..first + PAGE]);
             Ok(())
         })?;
-        let cache = table.cache.lock().map_err(|_| bad())?;
+        let cache = backing.cache.lock().map_err(|_| bad())?;
         assert_eq!(cache.pages.front().map(|(start, _)| *start), Some(first));
         assert_eq!(cache.bytes, (n + 1).min(32) * PAGE);
         assert_eq!(table.bytes_read(), (n + 1) * PAGE);
@@ -84,7 +174,7 @@ fn fifo_pages_reuse_storage_but_not_the_old_row() -> Test {
     })?;
     assert!(table.resident());
     assert_eq!(table.bytes_read(), PROMOTE * PAGE + bytes.len());
-    assert!(table.cache.lock().map_err(|_| bad())?.pages.is_empty());
+    assert!(backing.cache.lock().map_err(|_| bad())?.pages.is_empty());
     Ok(())
 }
 
@@ -121,7 +211,8 @@ fn failed_refills_and_callbacks_never_publish_evicted_bytes() -> Test {
     // An exact read can overwrite part of a victim before it hits EOF.
     std::fs::write(file.path(), &bytes[..520])?;
     assert!(table.with(512..528, |_| -> Result<()> { panic!("short page exposed") }).is_err());
-    assert_eq!(table.cache.lock().map_err(|_| bad())?.bytes, 31 * 16);
+    let backing = table.backing()?;
+    assert_eq!(backing.cache.lock().map_err(|_| bad())?.bytes, 31 * 16);
     bytes[..16].fill(0x42);
     bytes[512..528].fill(0x53);
     std::fs::write(file.path(), &bytes)?;
@@ -135,11 +226,11 @@ fn failed_refills_and_callbacks_never_publish_evicted_bytes() -> Test {
             })
             .is_err()
     );
-    assert_eq!(table.cache.lock().map_err(|_| bad())?.bytes, 31 * 16);
+    assert_eq!(backing.cache.lock().map_err(|_| bad())?.bytes, 31 * 16);
     bytes[512..528].fill(0x64);
     std::fs::write(file.path(), &bytes)?;
     assert_eq!(get(512)?, [0x64; 16]);
-    assert_eq!(table.cache.lock().map_err(|_| bad())?.bytes, 32 * 16);
+    assert_eq!(backing.cache.lock().map_err(|_| bad())?.bytes, 32 * 16);
     Ok(())
 }
 
