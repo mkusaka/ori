@@ -1,18 +1,19 @@
--v --verbose -q --quiet --no-verbose --no-quiet|adjust or reset reporting detail
---receive-pack=<program> --exec=<program>|select the receiving service
---remote=<name> --no-remote|check the destination against a remote and update its tracking refs
---all --no-all|send all local branches
--n --dry-run --no-dry-run|preview without updating refs
---mirror --no-mirror|mirror all refs, including deletions
--f --force --no-force|allow non-fast-forward updates
---signed[=<mode>] --no-signed|sign the push certificate (yes, no or if-asked)
---push-option=<value> --no-push-option|send or reset server options
---progress --no-progress|control pack progress
---thin --no-thin|allow deltas against remote objects
---atomic --no-atomic|request an all-or-nothing remote update
+-v --verbose --no-verbose|be more verbose
+-q --quiet --no-quiet|be more quiet
+--receive-pack=<program>|receive pack program
+--exec=<program>|receive pack program
+--remote=<name> --no-remote|remote name
+--all --no-all|push all refs
+-n --dry-run --no-dry-run|dry run
+--mirror --no-mirror|mirror all refs
+-f --force --no-force|force updates
+--signed[=<mode>] --no-signed|GPG sign the push
+--push-option=<value> --no-push-option|option to transmit
+--progress --no-progress|force progress reporting
+--thin --no-thin|use thin pack
+--atomic --no-atomic|request atomic transaction on remote side
 --no-stateless-rpc|use the normal connection instead of stateless RPC
---stdin --no-stdin|read additional refspecs one per line
---helper-status --no-helper-status|report per-ref results on standard output
---force-with-lease[=<ref>[:<expect>]]|require the expected remote tip
---no-force-with-lease|clear lease requirements
---force-if-includes --no-force-if-includes|check integration of tracking updates
+--stdin --no-stdin|read refs from stdin
+--helper-status --no-helper-status|print status from remote helper
+--force-with-lease[=<ref>[:<expect>]] --no-force-with-lease|require old value of ref to be at this value
+--force-if-includes --no-force-if-includes|require remote updates to be integrated locally

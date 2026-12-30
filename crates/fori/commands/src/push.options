@@ -1,25 +1,28 @@
--v --verbose -q --quiet --no-verbose --no-quiet|adjust or reset reporting detail
---repo=<repository> --no-repo|choose the target when no repository argument is given
---all --branches --no-all --no-branches|push all local branches
---mirror --no-mirror|mirror all refs, including deletions
--d --delete --no-delete|remove destination refs
---tags --no-tags|send all tags
--n --dry-run --no-dry-run|preview without updating refs
---porcelain --no-porcelain|print machine-readable results
--f --force --no-force|allow non-fast-forward updates
---force-with-lease[=<ref>[:<expect>]]|require the expected remote tip
---no-force-with-lease|clear lease requirements
---force-if-includes --no-force-if-includes|check integration of tracking updates
---recurse-submodules=<mode> --no-recurse-submodules|check or push child commits
---thin --no-thin|allow deltas against remote objects
---receive-pack=<program> --exec=<program> --no-receive-pack --no-exec|select or reset the receiving service
--u --set-upstream --no-set-upstream|record tracking for successful branches
---progress --no-progress|control pack progress
---prune --no-prune|remove unmatched destinations
---no-verify --verify|skip or restore the pre-push hook
---follow-tags --no-follow-tags|include reachable annotated tags
---signed[=<mode>] --no-signed|sign the push certificate (yes, no or if-asked)
---atomic --no-atomic|request an all-or-nothing remote update
--o --push-option=<value> --no-push-option|send or reset server options
+-v --verbose --no-verbose|be more verbose
+-q --quiet --no-quiet|be more quiet
+--repo=<repository> --no-repo|repository
+--all --no-all|push all branches
+--branches --no-branches|alias of --all
+--mirror --no-mirror|mirror all refs
+-d --delete --no-delete|delete refs
+--tags --no-tags|push tags (can't be used with --all or --branches or --mirror)
+-n --dry-run --no-dry-run|dry run
+--porcelain --no-porcelain|machine-readable output
+-f --force --no-force|force updates
+--force-with-lease[=<ref>[:<expect>]] --no-force-with-lease|require old value of ref to be at this value
+--force-if-includes --no-force-if-includes|require remote updates to be integrated locally
+--recurse-submodules=<mode> --no-recurse-submodules|control recursive pushing of submodules
+--thin --no-thin|use thin pack
+--receive-pack=<program> --no-receive-pack|receive pack program
+--exec=<program> --no-exec|receive pack program
+-u --set-upstream --no-set-upstream|set upstream for git pull/status
+--progress --no-progress|force progress reporting
+--prune --no-prune|prune locally removed refs
+--no-verify|bypass pre-push hook
+--verify|opposite of --no-verify
+--follow-tags --no-follow-tags|push missing but relevant tags
+--signed[=<mode>] --no-signed|GPG sign the push
+--atomic --no-atomic|request atomic transaction on remote side
+-o --push-option=<value> --no-push-option|option to transmit
 -4 --ipv4|use IPv4 addresses only
 -6 --ipv6|use IPv6 addresses only

@@ -34,6 +34,7 @@ mod plumbing;
 mod upstream;
 use certificate::Signing;
 use children::{Recursion, parse as push_recursion};
+pub(crate) use long::write_options;
 
 /// One command can publish to several URLs, including nested remote groups.
 #[derive(Default)]
@@ -105,8 +106,16 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
     let mut positional = Vec::new();
     let mut verbosity = 0i32;
     use crate::options::{Argument, Flags};
+    if !plumbing && long::completion(ctx.out, args)? {
+        return Ok(ExitStatus::Success);
+    }
+    let typo_names = long::typo_names(args, plumbing);
     let mut args = Flags::with_dash_operand(args);
-    while let Some(item) = args.next_with_end_of_options() {
+    loop {
+        if args.path_typo(&typo_names) {
+            return Ok(ExitStatus::Usage);
+        }
+        let Some(item) = args.next_with_end_of_options() else { break };
         let arg = match item {
             Argument::Operand(value) => {
                 positional.push(value.as_bytes());
@@ -114,6 +123,9 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
             }
             Argument::Flag(arg) => arg,
         };
+        if long::help(arg) {
+            return crate::help::usage(ctx.out, if plumbing { b"send-pack" } else { b"push" });
+        }
         let Some((arg, attached)) = long::resolve(arg, plumbing)? else {
             return Ok(ExitStatus::Code(129));
         };
@@ -199,7 +211,7 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
             }
             b"4" | b"--ipv4" if !plumbing => opts.family = Some(Family::V4),
             b"6" | b"--ipv6" if !plumbing => opts.family = Some(Family::V6),
-            [flag] if flag.is_ascii_graphic() && *flag != b'h' => {
+            [flag] if flag.is_ascii_graphic() => {
                 eprintln!("error: unknown switch `{}'", char::from(*flag));
                 return crate::help::usage_error(if plumbing { b"send-pack" } else { b"push" });
             }

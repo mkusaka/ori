@@ -1,6 +1,95 @@
 //! Resolve long names only after Flags has separated options from operands.
 use fori_core::{Error, Result};
-use std::os::unix::ffi::OsStrExt;
+use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
+
+fn rows(plumbing: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let table = if plumbing { include_str!("plumbing.options") } else { include_str!("../push.options") };
+    table.lines().filter_map(|line| line.split_once('|'))
+}
+
+fn flags(plumbing: bool) -> impl Iterator<Item = &'static str> {
+    rows(plumbing).flat_map(|(names, _)| names.split_ascii_whitespace())
+}
+
+// Only a whole single-dash word can be a typo. In particular, -force is
+// not permission to force an update and transmit "rce" as a push option.
+pub(super) fn typo_names(args: &[OsString], plumbing: bool) -> Vec<&'static [u8]> {
+    if !args.iter().any(|arg| matches!(arg.as_bytes(), [b'-', second, _, _, ..] if *second != b'-')) {
+        return Vec::new();
+    }
+    flags(plumbing)
+        .filter_map(|flag| flag.strip_prefix("--"))
+        .filter_map(|flag| match flag.split(['[', '=']).next()? {
+            "no-stateless-rpc" => Some(b"stateless-rpc".as_slice()),
+            "verify" => None,
+            name if name.starts_with("no-") => None,
+            name => Some(name.as_bytes()),
+        })
+        .collect()
+}
+
+pub(super) fn help(arg: &[u8]) -> bool {
+    matches!(arg, b"h" | b"--help" | b"--help-all")
+}
+
+pub(super) fn completion(out: &mut dyn Write, args: &[OsString]) -> Result<bool> {
+    let [arg] = args else { return Ok(false) };
+    let all = match arg.as_bytes() {
+        b"--git-completion-helper" => false,
+        b"--git-completion-helper-all" => true,
+        _ => return Ok(false),
+    };
+    let mut positive = Vec::new();
+    let mut negative = Vec::new();
+    for flag in flags(false).filter(|flag| flag.starts_with("--")) {
+        let name = flag.split(['[', '=']).next().unwrap_or_default();
+        if name == "--verify" || !all && matches!(name, "--branches" | "--thin" | "--no-thin") {
+            continue;
+        }
+        if name.starts_with("--no-") && name != "--no-verify" {
+            negative.push(name);
+        } else {
+            // Only required arguments get a trailing '='.
+            positive.push(if flag[name.len()..].starts_with('=') { &flag[..=name.len()] } else { name });
+        }
+    }
+    writeln!(out, "{} --verify -- {}", positive.join(" "), negative.join(" ")).map_err(crate::output_error)?;
+    Ok(true)
+}
+
+pub(crate) fn write_options(out: &mut dyn Write, plumbing: bool) -> std::io::Result<()> {
+    writeln!(out)?;
+    for (names, description) in rows(plumbing) {
+        let mut label = String::new();
+        for flag in names.split_ascii_whitespace() {
+            let Some(long) = flag.strip_prefix("--") else {
+                label.push_str(flag);
+                label.push_str(", ");
+                continue;
+            };
+            let name = long.split(['[', '=']).next().unwrap_or_default();
+            label.push_str(if names.contains(" --no-") && !name.starts_with("no-") { "--[no-]" } else { "--" });
+            label.push_str(name);
+            label.push_str(match name {
+                "repo" => " <repository>",
+                "remote" => " <remote>",
+                "force-with-lease" => "[=<refname>:<expect>]",
+                "recurse-submodules" => " (check|on-demand|no)",
+                "receive-pack" | "exec" => " <receive-pack>",
+                "signed" => "[=(yes|no|if-asked)]",
+                "push-option" => " <server-specific>",
+                _ => "",
+            });
+            break;
+        }
+        if label.len() > 20 {
+            writeln!(out, "    {label}")?;
+            label.clear();
+        }
+        writeln!(out, "    {label:22}{description}")?;
+    }
+    writeln!(out)
+}
 
 type Flag<'a> = (&'a [u8], Option<&'a [u8]>);
 
@@ -18,12 +107,10 @@ pub(super) fn resolve(arg: &[u8], plumbing: bool) -> Result<Option<Flag<'_>>> {
     let value = fields.next();
     // Git reports the last two matches in declaration order. Keep the help
     // tables in that order, including the positions of unsupported spellings.
-    let table = if plumbing { include_str!("plumbing.options") } else { include_str!("../push.options") };
-    let names = table.lines().filter_map(|line| line.split_once('|').map(|(flags, _)| flags));
     let negative = key.starts_with(b"--no-") || matches!(arg, b"--n" | b"--no");
     let mut found = None;
     let mut previous = None;
-    for flag in names.flat_map(str::split_ascii_whitespace) {
+    for flag in flags(plumbing) {
         let name = match flag.split(['[', '=']).next().unwrap_or_default() {
             "--no-stateless-rpc" if !negative => "--stateless-rpc",
             "--receive-pack" if plumbing && negative => "--no-receive-pack",

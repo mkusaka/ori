@@ -84,7 +84,11 @@ pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
     }
     if let Some(text) = reserved_usage(name) {
         writeln!(out, "{text}").map_err(output_error)?;
-        options::write(out, name).map_err(output_error)?;
+        match name {
+            b"push" | b"send-pack" => crate::push::write_options(out, name == b"send-pack"),
+            _ => options::write(out, name),
+        }
+        .map_err(output_error)?;
         return Ok(ExitStatus::Success);
     }
     let args = match name {

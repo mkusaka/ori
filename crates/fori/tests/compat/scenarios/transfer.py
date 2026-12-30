@@ -9559,6 +9559,71 @@ def send_long_remote(r):
     assert not r.setup('-C', '../peer', 'for-each-ref', 'refs/heads/unused')
 
 
+def push_single_dash(r, flag, command='push', early=False):
+    upstream_peer(r)
+    peer = '../peer'
+    rival = r.setup('commit-tree', 'HEAD^{tree}', '-m', 'independent').strip().decode()
+    r.setup('push', '-q', peer, rival+':refs/heads/main')
+    # Without push-options support, an accidental -f -o cluster can fail before
+    # the receiver exposes the unintended forced update.
+    push_option_receipt(r, peer)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\n').chmod(0o755)
+    args = [peer, 'main']
+    args.insert(0 if early else len(args), flag)
+    yield step(command, *args)
+    assert r.setup('-C', peer, 'rev-parse', 'main').strip().decode() == rival
+    assert not (r.root/'seen').exists()
+    assert not (r.root/peer/'input').exists() and not (r.root/peer/'receipt').exists()
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
+def push_typo_literals(r, case):
+    upstream_peer(r)
+    peer = '../peer'
+    push_option_receipt(r, peer)
+    if case in ('dash', 'end'):
+        r.setup('update-ref', 'refs/heads/-force', 'HEAD')
+        stop = '--' if case == 'dash' else '--end-of-options'
+        yield step('push', peer, stop, '-force')
+        assert (r.root/peer/'receipt').read_bytes() == b'0||\n'
+    else:
+        args, value = {
+            'next': (['-o', '-force'], b'-force'),
+            'long': (['--push-option', '-follow-tags'], b'-follow-tags'),
+            'tail': (['-qforce'], b'rce'),
+            'attached': (['-o-force'], b'-force'),
+            'short': (['-fo', '-no-verify'], b'-no-verify'),
+            'help': (['-o', '--help-all'], b'--help-all'),
+            'other': (['-fodata'], b'data'),
+        }[case]
+        yield step('push', *args, peer, 'main')
+        assert (r.root/peer/'receipt').read_bytes() == b'1|'+value+b'|\n'
+    target = 'refs/heads/-force' if case in ('dash', 'end') else 'refs/heads/main'
+    assert r.setup('-C', peer, 'rev-parse', target) == r.setup('rev-parse', 'HEAD')
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
+def push_option_help(r, case):
+    upstream_peer(r)
+    r.write('receiver', b'#!/bin/sh\ntouch contacted\nexit 9\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch seen\n').chmod(0o755)
+    if case == 'completion':
+        yield step('push', '--git-completion-helper')
+        yield step('push', '--git-completion-helper-all')
+    elif case == 'single':
+        yield step('push', '-h')
+        yield step('push', '--help-all')
+    else:
+        for flag in {
+            'cluster': ['-qh', '-hf', '-nhq'],
+            'late': ['--help', '--help-all', '-h'],
+            'errors': ['--unknown=value', '-nz', '--fo', '--ver', '--no-'],
+        }[case]:
+            yield step('push', '--exec=./receiver', 'origin', 'main', flag)
+    assert not (r.root/'contacted').exists() and not (r.root/'seen').exists()
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+
+
 def push_short_flags(r):
     upstream_peer(r)
     yield step('push', '--porcelain', 'origin', '-qun', 'main:preview')
@@ -13933,6 +13998,36 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.literal-delete': push_literal_delete,
          'push.tag-patterns': push_tag_patterns,
          'push.tag-receiver': push_tag_receiver,
+         'push.single-dash-force': lambda r: push_single_dash(r, '-force'),
+         'push.single-dash-for': lambda r: push_single_dash(r, '-for'),
+         'push.single-dash-forc': lambda r: push_single_dash(r, '-forc'),
+         'push.single-dash-lease': lambda r: push_single_dash(r, '-force-with-lease'),
+         'push.single-dash-includes': lambda r: push_single_dash(r, '-force-if-includes'),
+         'push.single-dash-follow': lambda r: push_single_dash(r, '-follow-tags'),
+         'push.single-dash-prefix': lambda r: push_single_dash(r, '-fol'),
+         'push.single-dash-early': lambda r: push_single_dash(r, '-force', early=True),
+         'push.single-dash-negative': lambda r: push_single_dash(r, '-no-verify'),
+         'push.single-dash-unknown': lambda r: push_single_dash(r, '-no-other'),
+         'push.single-dash-quiet': lambda r: push_single_dash(r, '-quiet'),
+         'push.single-dash-delete': lambda r: push_single_dash(r, '-delete'),
+         'send-pack.single-dash-force': lambda r: push_single_dash(r, '-force', 'send-pack'),
+         'send-pack.single-dash-remote': lambda r: push_single_dash(r, '-remote', 'send-pack'),
+         'send-pack.single-dash-stateless': lambda r: push_single_dash(r, '-stateless-rpc', 'send-pack'),
+         'send-pack.single-dash-helper': lambda r: push_single_dash(r, '-helper-status', 'send-pack'),
+         'push.typo-literal-dash': lambda r: push_typo_literals(r, 'dash'),
+         'push.typo-literal-end': lambda r: push_typo_literals(r, 'end'),
+         'push.typo-literal-next': lambda r: push_typo_literals(r, 'next'),
+         'push.typo-literal-long': lambda r: push_typo_literals(r, 'long'),
+         'push.typo-literal-tail': lambda r: push_typo_literals(r, 'tail'),
+         'push.typo-literal-attached': lambda r: push_typo_literals(r, 'attached'),
+         'push.typo-literal-short': lambda r: push_typo_literals(r, 'short'),
+         'push.typo-literal-help': lambda r: push_typo_literals(r, 'help'),
+         'push.typo-literal-other': lambda r: push_typo_literals(r, 'other'),
+         'push.option-help-completion': lambda r: push_option_help(r, 'completion'),
+         'push.option-help-single': lambda r: push_option_help(r, 'single'),
+         'push.option-help-cluster': lambda r: push_option_help(r, 'cluster'),
+         'push.option-help-late': lambda r: push_option_help(r, 'late'),
+         'push.option-help-errors': lambda r: push_option_help(r, 'errors'),
          'push.short-flags': push_short_flags,
          'push.lease-reset-invalid': lambda r: push_lease_reset_invalid(r, False),
          'push.lease-reset-send': lambda r: push_lease_reset_invalid(r, True),
