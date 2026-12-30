@@ -375,15 +375,19 @@ fn plumbing_indent_override() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn write_prefixed(out: &mut dyn std::io::Write, bytes: &[u8], prefix: &[u8]) -> Result<()> {
+    if prefix.is_empty() {
+        return out.write_all(bytes).map_err(crate::output_error);
+    }
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        out.write_all(prefix).and_then(|()| out.write_all(line)).map_err(crate::output_error)?;
+    }
+    Ok(())
+}
+
 impl Options {
     pub(super) fn write_output(&self, out: &mut dyn std::io::Write, bytes: &[u8]) -> Result<()> {
-        if self.line_prefix.is_empty() {
-            return out.write_all(bytes).map_err(crate::output_error);
-        }
-        for line in bytes.split_inclusive(|&b| b == b'\n') {
-            out.write_all(&self.line_prefix).and_then(|()| out.write_all(line)).map_err(crate::output_error)?;
-        }
-        Ok(())
+        write_prefixed(out, bytes, &self.line_prefix)
     }
     pub(super) fn queue_rewrites(&self) -> bool {
         self.break_rewrites

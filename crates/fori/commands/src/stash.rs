@@ -107,6 +107,12 @@ fn push_usage(save: bool) -> String {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    // Git validates every occurrence, even before help or an unrelated subcommand.
+    for (_, key, value) in ctx.repo.config.entries() {
+        if matches!(key, b"stash.showstat" | b"stash.showpatch" | b"stash.showincludeuntracked" | b"stash.index") {
+            crate::transfer::config::boolean(key, value)?;
+        }
+    }
     match ctx.repo.layout.format {
         Format::Sha1 => command::<Sha1>(ctx, args),
         Format::Sha256 => command::<Sha256>(ctx, args),
@@ -137,16 +143,8 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     let store =
         if op == b"list" { crate::revision::display_refs::<H>(&ctx.repo.layout)? } else { refs::store::<H>(ctx)? };
     let name = RefName::new(STASH)?;
-    if matches!(op, b"apply" | b"pop" | b"drop" | b"show") {
-        let revisions: Vec<_> = args.iter().filter(|arg| !arg.as_bytes().starts_with(b"-")).collect();
-        if revisions.len() > 1 {
-            eprint!("Too many revisions specified:");
-            for arg in revisions {
-                eprint!(" '{}'", arg.to_string_lossy());
-            }
-            eprintln!();
-            return Ok(ExitStatus::Fatal);
-        }
+    if matches!(op, b"apply" | b"pop" | b"drop") && too_many_revisions(args) {
+        return Ok(ExitStatus::Fatal);
     }
     match op {
         b"export" => return exchange::export(ctx, &*store, args),
@@ -167,7 +165,12 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             }
             return result;
         }
-        b"list" if matches!(args, [flag] if flag == "-h") => {
+        b"list"
+            if args
+                .iter()
+                .take_while(|s| *s != "--" && *s != "--end-of-options")
+                .any(|s| matches!(s.as_bytes(), [b'-', b'h', ..] | b"--help" | b"--help-all")) =>
+        {
             ctx.line(b"usage: git stash list [<log-options>]\n")?;
         }
         b"list" => {
@@ -184,25 +187,32 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                 return Err(Error::invalid("bad object refs/stash"));
             }
             Commit::<H>::parse(&buf)?;
-            let args = match args.split_last() {
-                Some((last, rest)) if last == "--" => rest,
-                _ => args,
-            };
-            // Like log -g, but always target the stash log even with a same-named branch.
-            let mut options = vec![OsString::from("--format=%gd: %gs"), OsString::from("refs/stash")];
+            // Stash consumes the first separator. Log sees the remaining arguments
+            // before refs/stash, which breaks timestamp ties in target order.
+            let mut options = vec![OsString::from("--format=%gd: %gs")];
             if !ctx.repo.config.boolean("log.abbrevcommit", false)? {
                 options.push("--no-abbrev-commit".into());
             }
-            for arg in args {
+            let mut separated = false;
+            let mut literal = false;
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
                 match arg.as_bytes() {
-                    b"--" => return Err(Error::unsupported("stash list paths")),
-                    b"--first-parent" => (),
-                    b"--reverse" => {
-                        return Err(Error::invalid("options '--reverse' and '--walk-reflogs' cannot be used together"));
+                    b"--" if !separated && !literal => separated = true,
+                    b"--" => {
+                        options.push(arg.clone());
+                        options.extend(iter.cloned());
+                        break;
                     }
+                    word if literal && word.starts_with(b"-") => {
+                        return Err(Error::invalid(format!("bad revision '{}'", arg.to_string_lossy())));
+                    }
+                    b"--end-of-options" => literal = true,
                     _ => options.push(arg.clone()),
                 }
             }
+            options.push("refs/stash".into());
+            options.push("--".into());
             return crate::log::show_stash(ctx, &*store, &options);
         }
         b"clear" => return store::clear(ctx, &*store, args),
@@ -213,6 +223,19 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     }
     Ok(ExitStatus::Success)
 }
+fn too_many_revisions(args: &[OsString]) -> bool {
+    let revisions = args.iter().filter(|arg| !arg.as_bytes().starts_with(b"-"));
+    if revisions.clone().nth(1).is_none() {
+        return false;
+    }
+    eprint!("Too many revisions specified:");
+    for arg in revisions {
+        eprint!(" '{}'", arg.to_string_lossy());
+    }
+    eprintln!();
+    true
+}
+
 // Keep the original entry across the merge and its hooks. A concurrent
 // push changes reverse positions; the backend verifies the cut under lock.
 type Selection<H> = (Id<H>, Option<(usize, fori_refs::LogCut<H>)>);

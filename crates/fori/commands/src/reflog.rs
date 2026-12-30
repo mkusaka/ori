@@ -160,6 +160,10 @@ fn edit_log<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, input: &[u8]
 
 pub(crate) fn resolve<H: HashKind>(refs: &dyn RefStore<H>, input: &[u8]) -> Result<Vec<u8>> {
     let input = if matches!(input, b"" | b"@") { b"HEAD".as_slice() } else { input };
+    find(refs, input)?.ok_or_else(|| Error::invalid(format!("no reflog for '{}'", String::from_utf8_lossy(input))))
+}
+
+pub(crate) fn find<H: HashKind>(refs: &dyn RefStore<H>, input: &[u8]) -> Result<Option<Vec<u8>>> {
     for prefix in [b"".as_slice(), b"refs/", b"refs/tags/", b"refs/heads/", b"refs/remotes/"] {
         let full = [prefix, input].concat();
         let Ok(name) = RefName::new(&full) else { continue };
@@ -170,10 +174,10 @@ pub(crate) fn resolve<H: HashKind>(refs: &dyn RefStore<H>, input: &[u8]) -> Resu
             continue;
         }
         if refs.reflog_exists(name)? || refs.read(name)?.is_some() {
-            return Ok(full);
+            return Ok(Some(full));
         }
     }
-    Err(Error::invalid(format!("no reflog for '{}'", String::from_utf8_lossy(input))))
+    Ok(None)
 }
 
 pub(crate) fn selector(

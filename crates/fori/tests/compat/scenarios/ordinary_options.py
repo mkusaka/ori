@@ -1779,6 +1779,115 @@ def listed_stashes(r):
     assert r.setup('stash', 'list', '--format=%gd') == b'stash@{0}\nstash@{1}\nstash@{2}\n'
 
 
+def stash_config_guard(r):
+    stash_show_changes(r)
+    tip = r.setup('rev-parse', 'refs/stash').strip().decode()
+    r.write('a', b'pending\n')
+    r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho invoked >unexpected\n').chmod(0o755)
+    for key, args in [('showStat', ('clear',)), ('showPatch', ('push', '-q')),
+                      ('showIncludeUntracked', ('store', '-m', 'unexpected', tip)), ('index', ('drop', '-q'))]:
+        yield step('-c', f'stash.{key}=invalid', '-c', f'stash.{key}=false', 'stash', *args)
+    assert not (r.root/'unexpected').exists()
+    assert r.setup('rev-parse', 'refs/stash').strip().decode() == tip
+    assert (r.root/'a').read_bytes() == b'pending\n'
+    yield step('stash', 'list', '--format=%H %gs')
+    yield step('status', '--short')
+
+
+def stash_config_order(r):
+    stash_show_changes(r)
+    r.setup('config', '--add', 'stash.showPatch', 'yes')
+    r.setup('config', '--add', 'stash.showPatch', 'false')
+    yield step('-c', 'stash.showStat=0', '-c', 'stash.showPatch', 'stash', 'show')
+    yield step('-c', 'stash.showIncludeUntracked=on', 'stash', 'show', '--name-only')
+    yield step('-c', 'stash.index=bad', '-c', 'stash.showstat=wrong', 'stash', 'list')
+    yield step('-c', 'stash.showStat=bad', '-c', 'stash.index=wrong', 'stash', 'show', '-p')
+    yield step('-c', 'stash.showPatch=bad', 'stash', 'push', '-h')
+    r.setup('config', '--add', 'stash.showIncludeUntracked', 'invalid')
+    r.setup('config', '--add', 'stash.showIncludeUntracked', 'yes')
+    yield step('stash', 'list', '-h')
+    yield step('stash', 'show', '--no-include-untracked')
+    yield step('stash', 'create')
+
+
+def stash_list_targets(r):
+    listed_stashes(r)
+    for args in [('HEAD',), ('--', 'HEAD'), ('-1', '--', 'HEAD'), ('--end-of-options', 'HEAD'),
+                 ('--', 'main'), ('--', '-1', 'HEAD'), ('--', '--format=%gd %gs', 'HEAD'),
+                 ('--', '--', 'a'), ('--', '--'), ('--end-of-options', '-1'), ('--end-of-options', '--', 'a'),
+                 ('--', 'a'), ('--', 'absent'), ('--', '0'), ('--', 'HEAD', '--', 'a'),
+                 ('--', '@'), ('--format=%gd %gD', '-1', '@'), ('--grep-reflog', '@')]:
+        yield step('stash', 'list', *args)
+
+
+def stash_list_separator(r):
+    listed_stashes(r)
+    for args in [('--',), ('--', '-p'), ('--', '--name-only'), ('--', '--stat', '-1'),
+                 ('--format=%H', '--', '--skip=1', '-1'), ('--', '--reverse'), ('--end-of-options',),
+                 ('--grep-reflog', '--reverse'), ('--grep-reflog', '--first-parent'), ('--grep-reflog',)]:
+        yield step('stash', 'list', *args)
+
+
+def stash_display_help(r):
+    seed(r)
+    for verb in ('show', 'list'):
+        for args in [('--help',), ('--help-all',), ('-p', '-h'), ('-hq',), ('--help', '0', '1')]:
+            yield step('stash', verb, *args)
+    yield step('stash', 'show', '--include-untracked=bad', '0', '1')
+    yield step('stash', 'show', '0', '1', '2')
+    yield step('stash', 'list', '--', '-p')
+
+
+def stash_show_walk(r):
+    stash_show_changes(r)
+    for args in [('-1',), ('-n0',), ('--skip=2',), ('--max-count=0',), ('--merges',), ('--no-merges',),
+                 ('--first-parent',), ('--reverse',), ('--no-walk',), ('--no-walk=unsorted',),
+                 ('--no-walk=sorted', '--name-status'), ('--max-count=bad',), ('--no-walk=bad',),
+                 ('--max-count',), ('-n',), ('--end-of-options', '0'), ('--end-of-options', '-u'),
+                 ('--end-of-options', '--'), ('--end-of-options', '--', '-p')]:
+        yield step('stash', 'show', *args)
+
+
+def stash_show_formats(r):
+    stash_show_changes(r)
+    r.setup('config', 'pretty.custom', 'format:%h')
+    for args in [('--pretty',), ('--pretty=oneline',), ('--format=%h',), ('--format=custom',),
+                 ('--format=missing',), ('--oneline', '--raw'), ('--abbrev-commit',), ('--no-abbrev-commit',),
+                 ('-c', '--raw'), ('--cc',), ('--cc', '--stat'), ('--only-untracked', '--cc'),
+                 ('--no-patch', '--cc'), ('--first-parent', '-u', '--exit-code')]:
+        yield step('stash', 'show', *args)
+
+
+def stash_show_invalid_values(r):
+    stash_show_changes(r)
+    for flag in ('--diff-filter=Z', '--stat-width=invalid', '--stat-count=x', '--unified=bad', '-U-1',
+                 '--color=unknown', '--output-indicator-old=foo', '--diff-algorithm=none', '--stat=a'):
+        yield step('stash', 'show', flag)
+    yield step('stash', 'show', '--check', '--name-status')
+    yield step('stash', 'show', '--name-only', '--name-status')
+    yield step('stash', 'show', '--no-patch', '--name-only')
+    yield step('stash', 'show', '--name-only', '-s')
+
+
+def stash_show_prefix(r):
+    stash_show_changes(r)
+    for flags in [('-p',), ('--stat', '-p'), ('--raw', '-p'), ('--name-status',), ('--numstat',),
+                  ('--check', '--exit-code'), ('--quiet',), ('--only-untracked', '-p')]:
+        yield step('stash', 'show', '-u', '--line-prefix=row: ', *flags)
+    yield step('stash', 'show', '--line-prefix=before', '--line-prefix=after', '--name-only')
+    yield step('stash', 'show', '--line-prefix=before', '--line-prefix=', '--name-only', '-z')
+    yield step('stash', 'show', '--line-prefix', '--exit-code', '--name-only')
+
+
+def stash_show_missing_values(r):
+    stash_show_changes(r)
+    for flag in ('--stat-width', '--stat-count', '--line-prefix', '--diff-filter', '--src-prefix',
+                 '--dst-prefix', '--inter-hunk-context', '-S', '-G', '-I', '-O'):
+        yield step('stash', 'show', flag)
+    yield step('stash', 'show', '--diff-filter', '--')
+    yield step('stash', 'show', '--line-prefix', '--reverse', '--name-only')
+
+
 def stash_list_formats(r):
     listed_stashes(r)
     yield step('stash', 'list', '--format=%gd %gD %gs %gn <%ge> %h %s')
@@ -2752,6 +2861,16 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.edit-replacement': edit_replacement,
          'ordinary.quilt': quilt, 'ordinary.pack-redundant': redundant,
          'ordinary.stash-list-formats': stash_list_formats,
+         'ordinary.stash-config-guard': stash_config_guard,
+         'ordinary.stash-config-order': stash_config_order,
+         'ordinary.stash-list-targets': stash_list_targets,
+         'ordinary.stash-list-separator': stash_list_separator,
+         'ordinary.stash-display-help': stash_display_help,
+         'ordinary.stash-show-walk': stash_show_walk,
+         'ordinary.stash-show-formats': stash_show_formats,
+         'ordinary.stash-show-missing-values': stash_show_missing_values,
+         'ordinary.stash-show-invalid-values': stash_show_invalid_values,
+         'ordinary.stash-show-prefix': stash_show_prefix,
          'ordinary.stash-list-records': stash_list_records,
          'ordinary.stash-list-selection': stash_list_selection,
          'ordinary.stash-list-names': stash_list_names,

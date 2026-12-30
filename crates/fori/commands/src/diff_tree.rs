@@ -245,7 +245,7 @@ pub(crate) fn diff(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatu
     }
 }
 
-fn option_error(error: Error) -> Result<ExitStatus> {
+pub(crate) fn option_error(error: Error) -> Result<ExitStatus> {
     let fori_core::Reason::Invalid(message) = error.reason() else { return Err(error) };
     if message.ends_with(" from command-line config or configuration file") {
         return Err(error);

@@ -1,5 +1,5 @@
 -m --message <text> --no-message|set or clear the stash message
---help --help-all|show store or clear subcommand usage
+--help --help-all|show list, show, store or clear subcommand usage
 -k --keep-index --no-keep-index|preserve staged changes in the worktree
 -S --staged --no-staged|control whether to save only staged changes
 -p --patch --no-patch|control hunk selection when saving or patch output when listing or showing changes
@@ -21,6 +21,8 @@
 --grep=<pattern> --grep-reflog=<pattern>|filter saved commits or reflog messages
 --first-parent|compare stash patches with the original HEAD (default)
 --reverse|incompatible with the stash list reflog walk
+--abbrev-commit --no-abbrev-commit|choose commit heading width in stash list
+--no-walk|accept a revision walk setting in show without limiting the tree comparison
 -c --cc|show combined or dense combined changes in stash list
 --dd --diff-merges=<format> --no-diff-merges|select first-parent, combined or suppressed merge output in stash list
 --print --to-ref <ref>|select the export destination
@@ -28,3 +30,4 @@
 -i --regexp-ignore-case|ignore case in stash show searches
 -S<string> -G<regex>|search for changes in stash show
 --src-prefix=<text> --dst-prefix=<text>|set stash show path prefixes
+--line-prefix=<text>|prefix each stash show output line without -z

@@ -158,6 +158,9 @@ fn display<H: HashKind>(
             b"-s" | b"--no-patch" if rev_list => diff_args.clear(),
             b"-s" | b"--no-patch" => diff_args.push("-s".into()),
             b"--first-parent" if !rev_list => first_parent = true,
+            b"--reverse" if stash_list => {
+                return Err(Error::invalid("options '--reverse' and '--walk-reflogs' cannot be used together"));
+            }
             b"-c"
             | b"--cc"
             | b"--diff-merges=c"
@@ -397,10 +400,17 @@ fn display<H: HashKind>(
             let label = if label.is_empty() {
                 current = refs.resolve(RefName::new(b"HEAD")?)?.name;
                 &current
+            } else if stash_list && label == b"@" {
+                b"HEAD".as_slice()
             } else {
                 label
             };
-            let full = crate::reflog::resolve(refs, label)?;
+            let full = if stash_list {
+                crate::reflog::find(refs, label)?
+                    .ok_or_else(|| Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(input))))?
+            } else {
+                crate::reflog::resolve(refs, label)?
+            };
             let reference = RefName::new(&full)?;
             // A nonzero selector must first resolve against the named log itself.
             let log = walk_log(reference, start.unwrap_or(0) == 0)?;

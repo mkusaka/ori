@@ -30,6 +30,7 @@ pub(super) fn run<H: HashKind>(
     let mut options = Vec::new();
     let mut selector = None;
     let mut end = false;
+    let mut literal = false;
     for arg in args {
         let word = arg.as_bytes();
         if !word.starts_with(b"-") {
@@ -41,7 +42,21 @@ pub(super) fn run<H: HashKind>(
             options.push(arg.clone());
             continue;
         }
+        if literal {
+            return Err(Error::invalid(format!(
+                "option '{}' must come before non-option arguments",
+                arg.to_string_lossy()
+            )));
+        }
         match word {
+            b"--end-of-options" => {
+                literal = true;
+                options.push(arg.clone());
+            }
+            b"--help" | b"--help-all" => {
+                ctx.out.write_all(USAGE.as_bytes()).map_err(crate::output_error)?;
+                return Ok(ExitStatus::Success);
+            }
             b"--include-untracked" => untracked = Untracked::Include,
             b"--no-include-untracked" => untracked = Untracked::None,
             b"--only-untracked" => untracked = Untracked::Only,
@@ -70,6 +85,9 @@ pub(super) fn run<H: HashKind>(
             _ => options.push(arg.clone()),
         }
     }
+    if super::too_many_revisions(args) {
+        return Ok(ExitStatus::Fatal);
+    }
     let Some((id, _)) = super::select(ctx, store, selector)? else { return Ok(ExitStatus::Fatal) };
     let objects = ctx.objects::<H>()?;
     let mut buf = Vec::new();
@@ -85,18 +103,59 @@ pub(super) fn run<H: HashKind>(
             return Ok(ExitStatus::Success);
         }
     }
-    let bound = diff_tree::options::arguments(&options, false)?;
+    let bound = match diff_tree::options::arguments(&options, false) {
+        Ok(args) => args,
+        Err(err) => return diff_tree::option_error(err),
+    };
     let mut flags = Vec::new();
+    let mut prefix = b"".as_slice();
     let mut quiet = false;
     let mut exit = false;
     let mut iter = bound.iter();
-    for arg in iter.by_ref() {
+    let mut limits = fori_history::Options::default();
+    while let Some(arg) = iter.next() {
         match arg.as_bytes() {
             b"--" => break,
+            // setup_revisions validates walk options, but show compares two trees
+            // directly. These options still displace the configured stat default.
+            b"--first-parent"
+            | b"--reverse"
+            | b"--oneline"
+            | b"--pretty"
+            | b"--abbrev-commit"
+            | b"--no-abbrev-commit"
+            | b"-c"
+            | b"--cc"
+            | b"--end-of-options"
+            | b"--no-walk"
+            | b"--no-walk=sorted"
+            | b"--no-walk=unsorted" => (),
+            word if word.starts_with(b"--no-walk=") => {
+                eprint!("error: invalid argument to --no-walk\n{USAGE}");
+                return Ok(ExitStatus::Usage);
+            }
+            word if let Some(value) = word.strip_prefix(b"--format=").or_else(|| word.strip_prefix(b"--pretty=")) => {
+                crate::pretty::Format::default().select(&ctx.repo.config, value).map_err(|err| {
+                    if matches!(err.reason(), fori_core::Reason::Unsupported(_)) {
+                        Error::invalid(format!("invalid --pretty format: {}", String::from_utf8_lossy(value)))
+                    } else {
+                        err
+                    }
+                })?;
+            }
+            b"-n" if iter.as_slice().is_empty() => {
+                eprintln!("error: -n requires an argument");
+                return Ok(ExitStatus::Fatal);
+            }
+            b"--max-count" | b"--skip" if iter.as_slice().is_empty() => {
+                return Err(Error::invalid(format!("Option '{}' requires a value", arg.to_string_lossy())));
+            }
+            word if crate::rev_list::walk_limit(&mut limits, word, &mut iter.by_ref().map(|s| s.as_bytes()))? => (),
             b"-" | b"-q" | b"--no-only-untracked" => {
                 eprint!("{USAGE}");
                 return Ok(ExitStatus::Usage);
             }
+            word if let Some(value) = word.strip_prefix(b"--line-prefix=") => prefix = value,
             b"--quiet" | b"--no-quiet" => quiet = arg == "--quiet",
             b"--exit-code" | b"--no-exit-code" => exit = arg == "--exit-code",
             word if let Some(value) = word.strip_prefix(b"--abbrev=") => {
@@ -114,11 +173,18 @@ pub(super) fn run<H: HashKind>(
     } else if exit {
         flags.push("--exit-code".into());
     }
+    // NUL-delimited records can have several fields and embedded newlines.
+    if !prefix.is_empty() && flags.iter().any(|flag| flag == "-z") {
+        return Err(Error::unsupported("stash line prefix with NUL records"));
+    }
     if end {
         flags.push("--".into());
         flags.extend_from_slice(iter.as_slice());
     }
-    let diff = diff_tree::LogDiff::parse(ctx, &flags)?;
+    let diff = match diff_tree::LogDiff::parse(ctx, &flags) {
+        Ok(diff) => diff,
+        Err(err) => return diff_tree::option_error(err),
+    };
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
     let mut parents = commit.parents();
     let base = parents.next().ok_or_else(|| Error::invalid("missing stash base"))?;
@@ -132,6 +198,6 @@ pub(super) fn run<H: HashKind>(
     };
     let mut out = Vec::new();
     let status = diff.render_stash(&objects, minimum, trees, &mut out)?;
-    ctx.out.write_all(&out).map_err(crate::output_error)?;
+    diff_tree::options::write_prefixed(ctx.out, &out, prefix)?;
     Ok(status)
 }
