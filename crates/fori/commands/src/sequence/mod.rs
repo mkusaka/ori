@@ -78,6 +78,38 @@ struct Options {
 }
 
 impl Options {
+    fn switch(&mut self, action: Action, name: &[u8]) -> bool {
+        match name {
+            b"no-commit" => self.no_commit = true,
+            b"commit" | b"no-no-commit" => self.no_commit = false,
+            b"no-mainline" => self.mainline = None,
+            b"no-gpg-sign" => self.signing = None,
+            b"signoff" | b"no-signoff" => self.signoff = name == b"signoff",
+            b"edit" | b"no-edit" => self.edit = Some(name == b"edit"),
+            b"rerere-autoupdate" | b"no-rerere-autoupdate" => self.rerere_auto = Some(name == b"rerere-autoupdate"),
+            b"reference" | b"no-reference" if action == Action::Revert => self.reference = name == b"reference",
+            b"ff" | b"no-ff" if action == Action::Pick => self.forward = name == b"ff",
+            _ => return false,
+        }
+        true
+    }
+
+    fn mainline(&mut self, value: Option<&[u8]>, flag: &str) -> bool {
+        let Some(value) = value else {
+            eprintln!("error: {flag} requires a value");
+            return false;
+        };
+        // Like strtol in builtin/revert.c, accept leading space and a positive sign, but no trailing bytes.
+        let value = value.trim_ascii_start();
+        let digits = value.strip_prefix(b"+").unwrap_or(value);
+        let Some(n) = revision::number(digits).ok().filter(|&n| n > 0 && i32::try_from(n).is_ok()) else {
+            eprintln!("error: option `mainline' expects a number greater than zero");
+            return false;
+        };
+        self.mainline = Some(n);
+        true
+    }
+
     fn check_forward(&self, action: Action) -> Result<()> {
         if self.forward {
             for (set, flag) in [
@@ -279,22 +311,20 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             }
             // The remaining revision filters take inline values, never the next commit.
             _ if arg.starts_with(b"--") && crate::rev_list::walk_limit(&mut walk, arg, &mut std::iter::empty())? => {}
-            b"-n" | b"--no-commit" => opts.no_commit = true,
-            b"-x" if action == Action::Pick => opts.origin = true,
-            b"--reference" | b"--no-reference" if action == Action::Revert => opts.reference = arg == b"--reference",
-            b"-s" | b"--signoff" => opts.signoff = true,
-            b"--no-signoff" => opts.signoff = false,
-            b"--rerere-autoupdate" => opts.rerere_auto = Some(true),
-            b"--no-rerere-autoupdate" => opts.rerere_auto = Some(false),
-            b"--no-gpg-sign" => opts.signing = None,
+            _ if let Some(option) = arg.strip_prefix(b"--")
+                && let Some(name) = option.split(|&b| b == b'=').next()
+                && opts.switch(action, name) =>
+            {
+                if name.len() != option.len() {
+                    let name = if name == b"commit" { b"no-no-commit".as_slice() } else { name };
+                    eprintln!("error: option `{}' takes no value", String::from_utf8_lossy(name));
+                    return Ok(ExitStatus::Usage);
+                }
+            }
             b"--gpg-sign" => opts.signing = Some(Vec::new()),
-            _ if let Some(key) = arg.strip_prefix(b"-S").or_else(|| arg.strip_prefix(b"--gpg-sign=")) => {
+            _ if let Some(key) = arg.strip_prefix(b"--gpg-sign=") => {
                 opts.signing = Some(key.to_vec());
             }
-            b"--ff" if action == Action::Pick => opts.forward = true,
-            b"--no-ff" if action == Action::Pick => opts.forward = false,
-            b"-e" | b"--edit" => opts.edit = Some(true),
-            b"--no-edit" => opts.edit = Some(false),
             b"--cleanup=scissors" => opts.scissors = true,
             b"--cleanup" => {
                 if args.next() != Some(b"scissors") {
@@ -325,16 +355,42 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
                     b"-m" | b"--mainline" => args.next(),
                     _ => arg.strip_prefix(b"-m").or_else(|| arg.strip_prefix(b"--mainline=")),
                 };
-                let Some(value) = value else {
-                    let flag = if arg == b"-m" { "switch `m'" } else { "option `mainline'" };
-                    eprintln!("error: {flag} requires a value");
+                let flag = if arg == b"-m" { "switch `m'" } else { "option `mainline'" };
+                if !opts.mainline(value, flag) {
                     return Ok(ExitStatus::Usage);
-                };
-                let Some(n) = revision::number(value).ok().filter(|&n| n > 0 && i32::try_from(n).is_ok()) else {
-                    eprintln!("error: option `mainline' expects a number greater than zero");
-                    return Ok(ExitStatus::Usage);
-                };
-                opts.mainline = Some(n);
+                }
+            }
+            [b'-', flags @ ..] if !flags.is_empty() && !flags.starts_with(b"-") => {
+                for (i, &flag) in flags.iter().enumerate() {
+                    let tail = &flags[i + 1..];
+                    match flag {
+                        b'n' => opts.no_commit = true,
+                        b'e' => opts.edit = Some(true),
+                        b's' => opts.signoff = true,
+                        b'r' => (),
+                        b'x' if action == Action::Pick => opts.origin = true,
+                        // A value-taking switch owns the entire suffix. Only -S has an optional value.
+                        b'S' => {
+                            opts.signing = Some(tail.to_vec());
+                            break;
+                        }
+                        b'm' | b'X' => {
+                            let value = if tail.is_empty() { args.next() } else { Some(tail) };
+                            if flag == b'm' {
+                                if !opts.mainline(value, "switch `m'") {
+                                    return Ok(ExitStatus::Usage);
+                                }
+                            } else if let Some(value) = value {
+                                opts.strategy.push(value)?;
+                            } else {
+                                eprintln!("error: switch `X' requires a value");
+                                return Ok(ExitStatus::Usage);
+                            }
+                            break;
+                        }
+                        _ => return Err(Error::unsupported("replay option")),
+                    }
+                }
             }
             _ if opts.strategy.parse(arg, &mut args)? => {}
             b"-" if names.is_empty() => names.push(b"@{-1}"),

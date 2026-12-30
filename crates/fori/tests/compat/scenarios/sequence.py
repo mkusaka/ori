@@ -3979,6 +3979,85 @@ def rebase_trailer_start(r):
     assert (r.root / '.git/rebase-merge/trailer').read_bytes() == b'Review: Example\n'
 
 
+def replay_switches(command, mode):
+    def run(r):
+        pick = command == 'cherry-pick'
+        divergence(r, mode == 'strategy')
+        target = 'topic' if pick else 'HEAD'
+        original = r.setup('rev-parse', 'HEAD')
+        if mode == 'strategy':
+            args = ['-sxXtheirs'] if pick else ['-srX', 'theirs']
+        elif mode == 'stage':
+            args = ['-nsr']
+        elif mode == 'cancel':
+            args = ['-nse', '--commit', '--no-signoff', '--no-edit']
+        elif mode == 'reset':
+            args = ['-nsm2', '--no-no-commit', '--no-mainline']
+        elif mode == 'signing':
+            args = ['-sSnext', '--no-gpg-sign']
+        elif mode == 'optional':
+            args = ['-sS', '--no-gpg-sign']
+        else:
+            args = ['-rxs'] if pick else ['-rs', '--reference']
+        yield step(command, *args, target)
+        if mode == 'stage':
+            assert r.setup('rev-parse', 'HEAD') == original
+            assert r.setup('diff', '--cached', '--name-only') == (b'topic\n' if pick else b'file\n')
+        else:
+            assert r.setup('rev-parse', 'HEAD^') == original
+            msg = r.setup('log', '-1', '--format=%B')
+            assert msg.count(b'Signed-off-by:') == (mode != 'cancel')
+            assert (b'(cherry picked from commit ' in msg) == (pick and mode in ('strategy', 'origin'))
+    return run
+
+
+def replay_second_parent(command, spelling):
+    def run(r):
+        divergence(r, False)
+        r.setup('merge', '-qm', 'both', 'topic')
+        r.setup('tag', 'both')
+        if command == 'cherry-pick':
+            r.setup('reset', '--hard', 'both^2')
+        original = r.setup('rev-parse', 'HEAD')
+        args = {'joined': ['-rsm2'], 'separate': ['-sm', '2'], 'plus': ['-s', '--mainline=+2'],
+                'override': ['-m1', '-sm', '  +02']}[spelling]
+        yield step(command, *args, 'both')
+        assert r.setup('rev-parse', 'HEAD^') == original
+        tree = 'both' if command == 'cherry-pick' else 'both^2'
+        assert r.setup('rev-parse', 'HEAD^{tree}') == r.setup('rev-parse', tree+'^{tree}')
+        assert r.setup('log', '-1', '--format=%B').count(b'Signed-off-by:') == 1
+    return run
+
+
+def replay_switch_errors(command):
+    def run(r):
+        divergence(r, False)
+        original = r.setup('rev-parse', 'HEAD')
+        pick = command == 'cherry-pick'
+        target = 'topic' if pick else 'HEAD'
+        for option in ('-sm', '-rsX'):
+            yield step(command, option)
+        for option in ('-sm0', '-sm1s', '-rm-1', '-sm1 ', '--mainline=++1', '--mainline=2147483648',
+                       '--no-commit=false', '--commit=1', '--signoff=0', '--no-edit=false', '--no-mainline=1',
+                       '--no-gpg-sign=x', '--no-rerere-autoupdate=1', '--no-ff=1' if pick else '--no-reference=1'):
+            yield step(command, option, target)
+        assert r.setup('rev-parse', 'HEAD') == original and not r.setup('status', '--porcelain')
+        yield step(command, '-r', target)
+        assert r.setup('rev-parse', 'HEAD^') == original
+    return run
+
+
+def pick_switch_forward(r):
+    divergence(r, False)
+    r.setup('reset', '--hard', 'topic^')
+    old = r.setup('rev-parse', 'HEAD')
+    for flags in ('-rx', '-rn', '-rs', '-re'):
+        yield step('cherry-pick', '--ff', flags, 'topic')
+        assert r.setup('rev-parse', 'HEAD') == old and not (r.root/'topic').exists()
+    yield step('cherry-pick', '--ff', '-rnes', '--commit', '--no-edit', '--no-signoff', 'topic')
+    assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'topic')
+
+
 def replay_signoff(r):
     divergence(r, True)
     interrupted(r, 'cherry-pick', '-s', 'topic')
@@ -4757,6 +4836,31 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          **{'sequence.rebase-retry-' + k: rebase_retry(k) for k in ('switch', 'negative', 'config')},
          'sequence.replay-status': replay_status, 'sequence.revert-reference': revert_reference,
          'sequence.rebase-trailer-start': rebase_trailer_start, 'sequence.rebase-retry-dirty': rebase_retry_dirty,
+         'sequence.pick-switch-origin': replay_switches('cherry-pick', 'origin'),
+         'sequence.pick-switch-stage': replay_switches('cherry-pick', 'stage'),
+         'sequence.pick-switch-cancel': replay_switches('cherry-pick', 'cancel'),
+         'sequence.pick-switch-reset': replay_switches('cherry-pick', 'reset'),
+         'sequence.pick-switch-strategy': replay_switches('cherry-pick', 'strategy'),
+         'sequence.pick-switch-signing': replay_switches('cherry-pick', 'signing'),
+         'sequence.pick-switch-optional': replay_switches('cherry-pick', 'optional'),
+         'sequence.revert-switch-origin': replay_switches('revert', 'origin'),
+         'sequence.revert-switch-stage': replay_switches('revert', 'stage'),
+         'sequence.revert-switch-cancel': replay_switches('revert', 'cancel'),
+         'sequence.revert-switch-reset': replay_switches('revert', 'reset'),
+         'sequence.revert-switch-strategy': replay_switches('revert', 'strategy'),
+         'sequence.revert-switch-signing': replay_switches('revert', 'signing'),
+         'sequence.revert-switch-optional': replay_switches('revert', 'optional'),
+         'sequence.pick-mainline-joined': replay_second_parent('cherry-pick', 'joined'),
+         'sequence.pick-mainline-separate': replay_second_parent('cherry-pick', 'separate'),
+         'sequence.pick-mainline-plus': replay_second_parent('cherry-pick', 'plus'),
+         'sequence.pick-mainline-override': replay_second_parent('cherry-pick', 'override'),
+         'sequence.revert-mainline-joined': replay_second_parent('revert', 'joined'),
+         'sequence.revert-mainline-separate': replay_second_parent('revert', 'separate'),
+         'sequence.revert-mainline-plus': replay_second_parent('revert', 'plus'),
+         'sequence.revert-mainline-override': replay_second_parent('revert', 'override'),
+         'sequence.pick-switch-errors': replay_switch_errors('cherry-pick'),
+         'sequence.revert-switch-errors': replay_switch_errors('revert'),
+         'sequence.pick-switch-forward': pick_switch_forward,
          'sequence.replay-signoff': replay_signoff, 'sequence.replay-empty-message': replay_empty_message,
          'sequence.revert-draft': revert_draft,
          'sequence.draft-pick-missing': resolution_draft('cherry-pick', 'missing'),
