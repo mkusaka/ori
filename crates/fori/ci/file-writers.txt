@@ -111,7 +111,7 @@ odb/src/write/tests.rs .set_modified*2 TempFile::new*6 fs::create_dir*8 fs::remo
 refs/src/files/batch.rs fs::create_dir fs::create_dir_all fs::remove_dir_all fs::remove_file fs::write*2
 refs/src/log.rs .commit_or_rollback Lock::take*3 fs::remove_file
 refs/src/pack.rs .persist TempFile::create fs::remove_file tmp.write_all*5
-refs/src/publish.rs .append*2 .commit_or_rollback*2 .create_new .set_len .set_permissions*2 .write*2 Lock::take*2 TempFile::create TempFile::new*2 file.write file.write_all*2 fs::create_dir fs::create_dir_all fs::hard_link*3 fs::remove_dir*3 fs::remove_file*3 fs::rename fs::symlink lock.write_all writeln!
+refs/src/publish.rs .append*2 .commit_or_rollback*3 .create_new .set_len .set_permissions*2 .write*2 Lock::take*2 TempFile::create TempFile::new*2 file.write file.write_all*2 fs::create_dir fs::create_dir_all fs::hard_link*4 fs::remove_dir*4 fs::remove_file*4 fs::rename fs::symlink lock.write_all writeln!
 refs/src/table/compact.rs Lock::take fs::remove_file
 refs/src/table/write.rs .commit_or_rollback .persist_new TempFile::new fs::remove_file list.write_all table.write_all writeln!*2
 refs/src/table/write/pair.rs TempFile::create fs::hard_link fs::remove_file fs::rename*2

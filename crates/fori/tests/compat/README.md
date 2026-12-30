@@ -47,6 +47,12 @@ Earlier logs recorded failures without individual passes. `not reported` means t
 
 For a run with a private volume, use `python3 -B volume_results.py writer-errors-ubuntu-24.04-volume.zip` from a checkout with the tested `writers.py` and `full_volume.py`. Require a successful retry for each kernel trial, and exactly one ordered set of blob interruptions for add, commit and stash. Worker counts determine the link offsets. A writer can refuse while the collector succeeds. Check the four workflow steps separately: a ZIP cannot prove the final unmount succeeded.
 
+## Review loose filter-branch publication
+
+For each files format, `faults.py --io-errors --effects filter-branch` needs 25 ordinary trials: five persistent writes and both errors at ten sites. Require topic log write 5 and close 3, backup link 1 and topic rename 1 in that order. The older backup rename and topic rename 2 do not prove this protocol. Each `verified site` needs `verified loose filter unchanged before retry normal` and `PASS retry state` for the same fault. A surviving backup, duplicated log, empty directory or successful retry over a different initial image fails the check.
+
+With `FORI_GIT` and `FORI` set, run `python3 -B filter_files_controls.py` here for independent checks against Git's two reference updates. Per hash expect 8 normal, 14 always-log, 12 existing-log and 8 packed recoveries. These checks include persistent log writes and rollback closes; they do not contribute to ordinary totals. Setting both executables to Git checks the clean update oracle and damage controls only. Reftable publication has a different schedule and recovery contract.
+
 ## Review message and receiver writes
 
 `trailers-in-place` edits two messages with `interpret-trailers --in-place`. Native traces must have four input closes before publishing either message, then a draft write, input close, draft close and rename per message. Require 26 `verified site` receipts, including both persistent writes. `checked trailer prefix` must report `empty` 17 times and `first` nine times. Each fresh invocation must match the clean image: the default neighbor policy does not repeat the added trailer. This does not imply that arbitrary trailer commands are safe to retry. Git self-comparison has its own six-site trace and 14 trials.

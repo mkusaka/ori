@@ -347,6 +347,7 @@ pub struct Prepared<'a> {
     shared: i32,
     updates: Vec<Update>,
     packed: Option<Box<PackedDelete>>,
+    rewrite: Option<Box<BranchRewrite>>,
     destination: Option<Box<Destination>>,
     replay: Vec<ClosedLock>,
     hook: Option<&'a mut dyn TransactionHook>,
@@ -411,7 +412,7 @@ fn create_in<T>(path: &Path, depth: usize, log: bool, shared: i32, create: impl 
     let mut retries = 3;
     loop {
         check_components(path, depth, log)?;
-        match parents(path, shared).and_then(|()| create()) {
+        match parents(path, shared, None).and_then(|()| create()) {
             Err(e) if retries > 0 && e.is_not_found() => retries -= 1,
             result => {
                 let value = result?;
@@ -428,9 +429,9 @@ impl crate::LockTimeout {
     }
 }
 
-fn parents(path: &Path, shared: i32) -> Result<()> {
+fn parents(path: &Path, shared: i32, mut rewrite: Option<&mut BranchRewrite>) -> Result<()> {
     let parent = path.parent().ok_or_else(|| Error::invalid("missing reference parent"))?;
-    if shared == 0 {
+    if shared == 0 && rewrite.is_none() {
         return fs::create_dir_all(parent).map_err(|e| Error::io("create reference directory", parent, e));
     }
     // Only adjust directories we create, never an existing ancestor or a
@@ -457,6 +458,12 @@ fn parents(path: &Path, shared: i32) -> Result<()> {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let inspect = |e| Error::io("inspect reference directory", dir, e);
             let created = dir.symlink_metadata().map_err(inspect)?;
+            if let Some(pair) = &mut rewrite {
+                pair.created.push((dir.to_owned(), created.dev(), created.ino()));
+            }
+            if shared == 0 {
+                continue;
+            }
             let file = fs::File::open(dir).map_err(inspect)?;
             let meta = file.metadata().map_err(inspect)?;
             if !created.is_dir() || (created.dev(), created.ino()) != (meta.dev(), meta.ino()) {
@@ -521,7 +528,7 @@ fn lock_stamp(lock: &Lock) -> Result<fs::Metadata> {
     lock.file().metadata().map_err(|e| Error::io("inspect reference lock", lock.path(), e))
 }
 
-// Only the symbolic chain leading to the current unpublished ref is reversible.
+// Keep a receipt only while the corresponding reference is still guarded.
 struct Appended<'a> {
     path: &'a Path,
     depth: usize,
@@ -676,6 +683,108 @@ fn publish_link(lock: &ClosedLock, path: &Path, target: &Path) -> bool {
     false
 }
 
+// A missing backup followed by a direct rewrite is different from two
+// independent sets: the first must remain reversible until the second commits.
+struct BranchRewrite {
+    old: Vec<u8>,
+    new: Vec<u8>,
+    source: Option<fs::Metadata>,
+    common: PathBuf,
+    packed: PathBuf,
+    generation: Option<fs::Metadata>,
+    created: Vec<(PathBuf, u64, u64)>,
+}
+
+impl Drop for BranchRewrite {
+    fn drop(&mut self) {
+        for (dir, dev, ino) in self.created.iter().rev() {
+            if dir.symlink_metadata().is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == (*dev, *ino)) {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+}
+
+impl BranchRewrite {
+    fn publish(&self, backup: &Update, branch: &mut Update, shared: i32) -> Result<()> {
+        let missing = || Error::invalid("missing branch rewrite guard");
+        let guard = backup.lock.as_ref().ok_or_else(missing)?.path();
+        let owner = backup.owner.as_ref().ok_or_else(missing)?;
+        let lock = branch.lock.take().ok_or_else(missing)?;
+        let path = lock.path().to_owned();
+        let draft = branch.owner.as_ref().ok_or_else(missing)?;
+        let check = || {
+            for item in [backup, &*branch] {
+                check_components(&item.path, item.log_depth - 2, false)?;
+            }
+            if crate::files::packed_destination(&self.common)? != self.packed {
+                return Err(Error::invalid("packed reference destination changed during rewrite"));
+            }
+            crate::pack::unchanged(&self.packed, self.generation.as_ref())?;
+            crate::pack::unchanged(&branch.path, self.source.as_ref())?;
+            crate::pack::unchanged(&path, Some(draft))
+        };
+        check()?;
+        let pin = fori_core::pin_verified_file(guard, owner, &self.old)?;
+        let _branch_pin = fori_core::pin_verified_file(&path, draft, &self.new)?;
+        let mut pending = Vec::new();
+        let mut stage = || {
+            for (item, file, stamp) in [(backup, guard, owner), (&*branch, path.as_path(), draft)] {
+                let record = item.record.as_ref().ok_or_else(missing)?;
+                append(&item.log, item.log_depth, record, Some((file, stamp)), shared, &mut pending)?;
+            }
+            pending.iter().try_for_each(Appended::check)?;
+            check()?;
+            crate::pack::unchanged(guard, Some(owner))?;
+            // Unlike rename, link does not replace a peer or release the backup lock.
+            fs::hard_link(guard, &backup.path).map_err(|e| Error::io("link", &backup.path, e))
+        };
+        stage().inspect_err(|_| rollback_appends(&mut pending))?;
+        crate::published();
+        // Linking changes ctime. Refresh the log receipt from the pinned inode,
+        // never from the potentially displaced pathname.
+        let linked = pin.metadata().map_err(|e| {
+            pending.retain(|log| log.path == branch.log);
+            rollback_appends(&mut pending);
+            eprintln!("warning: cannot verify installed backup; leaving it in place");
+            Error::io("inspect backup", guard, e)
+        })?;
+        if let Some(log) = pending.first_mut().filter(|log| log.path == backup.log) {
+            log.owner = &linked;
+        }
+        let installed = || {
+            check()?;
+            if linked.nlink() != 2 {
+                return Err(Error::invalid("backup link count changed during rewrite"));
+            }
+            fori_core::verify_file(guard, owner, &self.old)?;
+            crate::pack::unchanged(guard, Some(&linked))?;
+            crate::pack::unchanged(&backup.path, Some(&linked))
+        };
+        let validate = pending.iter().try_for_each(Appended::check).and_then(|()| installed());
+        let mut undo = || {
+            if pending.last().is_some_and(|log| log.path == branch.log) {
+                pending.pop().ok_or_else(missing)?.undo()?;
+            }
+            installed()?;
+            for log in &pending {
+                log.undo()?;
+            }
+            installed()?;
+            fs::remove_file(&backup.path).map_err(|e| Error::io("remove unpublished backup", &backup.path, e))
+        };
+        if let Err(error) = validate {
+            if let Err(failure) = undo() {
+                eprintln!("warning: branch rewrite rollback failed: {failure}");
+            }
+            return Err(error);
+        }
+        lock.commit_or_rollback(undo)?;
+        crate::published();
+        Ok(())
+    }
+}
+
 impl Prepared<'_> {
     pub fn abort(self) {
         drop(self);
@@ -702,8 +811,14 @@ impl Prepared<'_> {
             log.commit()?;
             crate::published();
         }
+        let mut updates = self.updates.iter_mut();
+        if let Some(rewrite) = &mut self.rewrite {
+            let missing = || Error::invalid("missing branch rewrite update");
+            rewrite.publish(updates.next().ok_or_else(missing)?, updates.next().ok_or_else(missing)?, self.shared)?;
+            rewrite.created.clear();
+        }
         let mut pending = Vec::new();
-        for item in &mut self.updates {
+        for item in updates {
             if let Some(record) = &item.record {
                 let guard = item.lock.as_ref().map(ClosedLock::path).zip(item.owner.as_ref());
                 append(&item.log, item.log_depth, record, guard, self.shared, &mut pending)
@@ -1133,6 +1248,7 @@ impl<H: HashKind> Files<H> {
             shared: self.shared,
             updates: Vec::new(),
             packed: None,
+            rewrite: None,
             destination: None,
             replay: Vec::new(),
             created: NewParents::default(),
@@ -1176,6 +1292,32 @@ impl<H: HashKind> Files<H> {
         self.prepare_inner(tx, count, None, None, None)
     }
 
+    fn branch_rewrite(&self, edits: &[Edit<'_, H>]) -> Result<Option<Box<BranchRewrite>>> {
+        if let [backup, branch] = edits
+            && let (Expected::Direct(old), Change::Set(new)) = (branch.expected, branch.change)
+            && old != new
+            && branch.name.as_bytes().starts_with(b"refs/heads/")
+            && backup.name.as_bytes().strip_prefix(b"refs/original/") == Some(branch.name.as_bytes())
+            && backup.follow == Follow::NoDeref
+            && backup.expected == Expected::Missing
+            && backup.change == Change::Set(old)
+        {
+            let path = self.path(branch.name, false)?;
+            check_path(&path, branch.name, false)?;
+            let packed = crate::files::packed_destination(&self.common)?;
+            return Ok(Some(Box::new(BranchRewrite {
+                old: format!("{}\n", old.hex().as_str()).into_bytes(),
+                new: format!("{}\n", new.hex().as_str()).into_bytes(),
+                source: crate::pack::generation(&path)?,
+                common: self.common.clone(),
+                generation: crate::pack::generation(&packed)?,
+                packed,
+                created: Vec::new(),
+            })));
+        }
+        Ok(None)
+    }
+
     pub(crate) fn prepare_inner<'a>(
         &self,
         mut tx: Transaction<'a, H>,
@@ -1197,6 +1339,9 @@ impl<H: HashKind> Files<H> {
             return Err(e);
         }
         let mut prepared = self.empty_prepared();
+        if rejected.is_none() && hook_count == 2 {
+            prepared.rewrite = self.branch_rewrite(tx.edits)?;
+        }
         let mut names = BTreeSet::new();
         let mut deletes = Vec::new();
         let mut spellings = Spellings::default();
@@ -1229,7 +1374,17 @@ impl<H: HashKind> Files<H> {
                     return Err(Error::invalid("duplicate reference target"));
                 }
                 let path = self.path(name, false)?;
-                prepared.created.remember(&path, name).map_err(ancestor_error)?;
+                if slot == 0
+                    && let Some(pair) = &mut prepared.rewrite
+                {
+                    // Track only directories we actually created, including the backup namespace.
+                    parents(&path, self.shared, Some(pair))?;
+                    if creates(tx.logs, name.as_bytes()) {
+                        parents(&self.path(name, true)?, self.shared, Some(pair))?;
+                    }
+                } else {
+                    prepared.created.remember(&path, name).map_err(ancestor_error)?;
+                }
                 let lock = match source_lock.take().map_or_else(
                     || self.loose_timeout.take_loose(&path, name, false, self.shared).map_err(ancestor_error),
                     Ok,
@@ -1461,6 +1616,11 @@ impl<H: HashKind> Files<H> {
                 }
                 rows.push(crate::Rejection::NameConflict(name.as_bytes().to_vec()));
             }
+        }
+        if prepared.rewrite.is_some()
+            && !matches!(&prepared.updates[..], [a, b, ..] if matches!(a.action, Action::Publish) && matches!(b.action, Action::Publish))
+        {
+            return Err(Error::invalid("incomplete branch rewrite"));
         }
         prepared.lines.extend_from_slice(&redirected);
         if !deletes.is_empty() {

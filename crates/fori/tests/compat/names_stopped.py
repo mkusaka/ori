@@ -23,6 +23,136 @@ def fail_close(r, command, lock, error):
     return result
 
 
+def rewrite_fixture(base, trace, algorithm, logs):
+    r = Repo(base, FORI, trace, False, algorithm=algorithm)
+    command, data = writers.prepare(r, 'filter-branch')
+    r.git('branch keep-tip')
+    if logs == 'always':
+        r.git('config core.logAllRefUpdates always')
+    elif logs == 'existing':
+        # The empty namespace predates the transaction and must survive rollback.
+        (r.dot / 'refs/original/refs').mkdir(parents=True)
+        backup = r.dot / 'logs/refs/original/refs/heads/topic'
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes((r.dot / 'logs/refs/heads/topic').read_bytes())
+    elif logs == 'packed':
+        r.git('pack-refs --all')
+    return r, command, data
+
+
+def rewrite_retry(base, trace, algorithm, logs):
+    from io_errors import physical_tree
+
+    # Compare the entire first failure separately from a fresh retry. A visible
+    # backup, even at the correct old ID, prevents an ordinary retry.
+    branch = 'refs/heads/topic'
+    backup = 'refs/original/' + branch
+    clean, command, data = rewrite_fixture(base / 'clean', trace, algorithm, logs)
+    old = clean.oid('topic')
+    actor = clean.git('var GIT_COMMITTER_IDENT')
+    main_log, saved_log = (clean.dot / 'logs' / name for name in (branch, backup))
+    prefix = main_log.read_bytes()
+    clean.run(command, data, exe=FORI).check_returncode()
+    check(clean.oid(backup) == old and clean.oid('topic') == clean.b, logs)
+    check(main_log.read_bytes() == prefix + f'{old} {clean.b} '.encode() + actor + b'\tfilter-branch: rewrite\n', logs)
+    if logs in ('always', 'existing'):
+        entry = ('0' * len(old) + ' ' + old + ' ').encode() + actor + b'\tfilter-branch: backup\n'
+        check(saved_log.read_bytes() == (prefix if logs == 'existing' else b'') + entry, logs)
+    else:
+        check(not saved_log.exists(), logs)
+    expected = writers.retry_state(clean, algorithm)
+    sites = [('write', 'logs/' + branch), ('close', 'logs/' + branch), ('link', backup), ('rename', branch)]
+    if logs in ('always', 'existing'):
+        sites.extend([('write', 'logs/' + backup), ('close', 'logs/' + backup)])
+    for index, (op, path) in enumerate(sites):
+        r, cmd, data = rewrite_fixture(base / str(index), trace, algorithm, logs)
+        before = writers.retry_state(r, algorithm)
+        files = physical_tree(r.root)
+        events, hit = r.base / 'io.log', r.base / 'injected'
+        events.touch()
+        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP=op, OV_IO_LEAF=str(r.dot / path),
+                        OV_IO_NTH='1', OV_IO_ERR=str(errno.ENOSPC if op == 'write' else errno.EIO),
+                        OV_IO_HIT=str(hit)):
+            p = r.run(cmd, data, exe=FORI)
+        check(hit.is_dir() and p.returncode == 128 and os.fsencode(path) in p.stderr, (logs, op, path, p))
+        check(b'rollback failed' not in p.stderr, p)
+        after = physical_tree(r.root)
+        check(after == files, (logs, op, path, 'physical', [k for k in after.keys() | files.keys()
+                                                          if after.get(k) != files.get(k)]))
+        for phase, want in [('first', before), ('retry', expected)]:
+            if phase == 'retry':
+                r.run(cmd, data, exe=FORI).check_returncode()
+            actual = writers.retry_state(r, algorithm)
+            check(actual == want, (logs, op, path, phase, [k for k in actual.keys() | want.keys()
+                                                          if actual.get(k) != want.get(k)]))
+            r.git('fsck --full --strict')
+
+
+def rewrite_peer(base, trace, algorithm, change):
+    r, command, data = rewrite_fixture(base, trace, algorithm, 'always')
+    branch = r.dot / 'refs/heads/topic'
+    backup = r.dot / 'refs/original/refs/heads/topic'
+    guard = backup.with_suffix('.lock')
+    target = branch.with_suffix('.lock')
+    branch_log = r.dot / 'logs/refs/heads/topic'
+    backup_log = r.dot / 'logs/refs/original/refs/heads/topic'
+    old, before = r.oid('topic'), branch_log.read_bytes()
+    peer = base / 'foreign'
+    paths = {'guard': guard, 'target': target, 'source': branch, 'backup': backup,
+             'branch-log': branch_log, 'backup-log': backup_log}
+    observed = {}
+    held = [p.relative_to(r.dot) for p in (guard, target)]
+    point = 'after-link refs/original/refs/heads/topic'
+    if change == 'contend':
+        def blocked(p):
+            check(b'cannot lock ref' in p.stderr and b'original/refs/heads/topic.lock' in p.stderr, p)
+            check(backup.samefile(guard) and branch.read_text().strip() == old, change)
+
+        status = r.overlap(command, point, f'update-ref -d refs/original/refs/heads/topic {old}',
+                           pause_candidate=True, stdin=data, held=held, success=(True, False), failed_peer=blocked)
+        check(status == (0, 1) and not r.errors, (status, r.errors))
+        check(r.oid('topic') == r.b and backup.read_text().strip() == old, change)
+        check(not list(r.dot.rglob('*.lock')), change)
+        r.git('fsck --full --strict')
+        return
+
+    def takeover():
+        check(backup.samefile(guard) and backup.read_text().strip() == old, change)
+        check(branch.read_text().strip() == old and target.read_text().strip() == r.b, change)
+        check(branch_log.read_bytes().startswith(before) and backup_log.exists(), change)
+        if change == 'directory':
+            backup_log.parent.rename(peer)
+            backup_log.parent.mkdir()
+            observed[peer / 'topic'] = (peer / 'topic').read_bytes()
+        elif change == 'packed':
+            r.git('pack-refs --all --no-prune')
+            observed[r.dot / 'packed-refs'] = (r.dot / 'packed-refs').read_bytes()
+        else:
+            path = paths[change]
+            stamp = path.stat()
+            peer.write_bytes(path.read_bytes())
+            os.utime(peer, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            path.unlink()
+            path.hardlink_to(peer)
+            observed[path] = peer.read_bytes()
+
+    status = r.overlap(command, point, 'rev-parse HEAD', pause_candidate=True, stdin=data,
+                       receipt=takeover, success=(False, True), held=held)
+    check(status == (128, 0) and not r.errors and b'rollback failed' in r.gated_stderr,
+          (change, status, r.errors, r.gated_stderr))
+    for path, content in observed.items():
+        check(path.read_bytes() == content and (change in ('packed', 'directory') or path.samefile(peer)), change)
+    if change == 'directory':
+        check(backup_log.parent.is_dir() and not list(backup_log.parent.iterdir()), change)
+    check(r.oid('topic') == old and backup.read_text().strip() == old, change)
+    if change not in ('target', 'branch-log'):
+        check(branch_log.read_bytes() == before, change)
+    if change in ('guard', 'target'):
+        paths[change].unlink()  # The fixture still owns this exact replacement.
+    check(not list(r.dot.rglob('*.lock')), change)
+    r.git('fsck --full --strict')
+
+
 def append_retry(base, trace, algorithm, writer):
     op = {'push': 'close', 'history': 'write', 'commit-amend': 'close', 'commit-staged': 'rename'}[writer]
     faults = [(op, errno.EIO), (op, errno.ENOSPC)]
@@ -1809,6 +1939,11 @@ if __name__ == '__main__':
             append_peer(root / 'append-peer' / target, injection, target)
         for algo in ('sha1', 'sha256'):
             source_veto(root / 'source-veto' / algo, injection, algo)
+            for policy in ('normal', 'always', 'existing', 'packed'):
+                rewrite_retry(root / 'rewrite' / algo / policy, injection, algo, policy)
+            for change in ('contend', 'guard', 'target', 'source', 'backup', 'branch-log', 'backup-log',
+                           'packed', 'directory'):
+                rewrite_peer(root / 'rewrite-peer' / algo / change, injection, algo, change)
             late_compaction(root / 'late-compact' / algo, injection, algo)
             late_compaction_peer(root / 'late-peer' / algo, injection, algo)
             for writer in ('push', 'history', 'commit-amend', 'commit-staged'):
