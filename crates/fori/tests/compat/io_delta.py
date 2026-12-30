@@ -1,9 +1,11 @@
 """Compare ordinary writer faults in two saved mixed-io runs, independent of sharding."""
 import argparse
 from collections import Counter
+import json
 from pathlib import Path
 import re
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
+import zlib
 
 
 ARCHIVE = re.compile(r'writer-errors-(.+)-[0-9]+\.zip')
@@ -19,24 +21,69 @@ def reason(message):
     return label[1] if label else message.partition('(')[0]
 
 
-def read_log(lines, kind):
-    baselines = set()
+def planned_sites(writer, events, baseline):
+    """Expand the trace itself, independently of the producer's replay loop."""
+    from io_errors import unordered_leaf
+
+    counts = Counter()
+    leaves = Counter()
+    writes, ordinary = [], []
+    if not isinstance(events, list) or not events:
+        raise ValueError(f'{writer}: missing baseline targets')
+    for event in events:
+        if not isinstance(event, list) or len(event) != 3:
+            raise ValueError(f'{writer}: malformed target')
+        op, nth, path = event
+        if (not isinstance(op, str) or not re.fullmatch('[a-z_]+', op) or type(nth) is not int
+                or not isinstance(path, str) or not path or '\0' in path):
+            raise ValueError(f'{writer}: invalid target')
+        counts[op] += 1
+        ordinal = counts[op]
+        if unordered_leaf(op, path):
+            leaves[op, path] += 1
+            ordinal = leaves[op, path]
+        if nth != ordinal:
+            raise ValueError(f'{writer}: shifted {op} target {nth}, expected {ordinal}')
+        enospc = repr((op, nth, path, 28))
+        if op == 'write':
+            writes.append((writer, 'full disk', enospc))
+        ordinary.append((writer, 'ENOSPC', enospc))
+        ordinary.append((writer, 'EIO', repr((op, nth, path, 5))))
+    if str(dict(counts)) != baseline:
+        raise ValueError(f'{writer}: targets disagree with baseline operation counts')
+    return writes + ordinary
+
+
+def read_log(lines, kind, *, require_targets=False):
+    baselines = {}
+    targets = {}
     refused = set()
     expected = {}
     sites = {}
     extra = []
     summary = None
-    failures = special_passes = linked_failures = 0
+    failures = special_passes = linked_failures = supplemental_failures = 0
     for line in lines:
         if summary is not None:
             raise ValueError('data after I/O summary')
         summary = SUMMARY.fullmatch(line)
         if summary:
             continue
-        if line.startswith(('verified retirement ', 'verified merge cleanup without replay ',
+        if line.startswith(('verified MIDX ', 'verified migration peer ', 'verified retirement ',
+                            'verified merge cleanup without replay ',
                             'verified linked draft check ', 'verified linked update-ref ')):
             if not line.startswith('verified linked update-ref Git baseline '):
                 special_passes += 1
+            continue
+        if line.startswith('site targets '):
+            _, _, writer, payload = line.split(maxsplit=3)
+            if writer not in baselines or writer in targets or writer in expected:
+                raise ValueError(f'unexpected site targets: {writer}')
+            try:
+                events = json.loads(payload)
+            except RecursionError as exc:
+                raise ValueError(f'{writer}: nested target inventory') from exc
+            targets[writer] = planned_sites(writer, events, baselines[writer])
             continue
         if line.startswith('site trials '):
             _, _, writer, count = line.split()
@@ -48,7 +95,7 @@ def read_log(lines, kind):
         if baseline:
             if baseline[2] != kind or baseline[1] in baselines:
                 raise ValueError(f'wrong or duplicate baseline: {line}')
-            baselines.add(baseline[1])
+            baselines[baseline[1]] = line[baseline.end():]
             continue
         if line.startswith('FAIL '):
             failures += 1
@@ -65,6 +112,9 @@ def read_log(lines, kind):
                     refused.add(writer)
                 if body.startswith(('linked draft check ', 'linked update-ref ')) and ' baseline or coverage ' not in body:
                     linked_failures += 1
+                if (body.startswith(('retirement ', 'MIDX ', 'migration peer ', 'merge-driver retirement '))
+                        and not body.startswith(('retirement baseline ', 'MIDX setup ', 'merge-driver retirement baseline '))):
+                    supplemental_failures += 1
                 extra.append(body)
                 continue
             message = body[match.end():].strip()
@@ -80,21 +130,48 @@ def read_log(lines, kind):
             continue
         writer, mode, site, error = match.groups()
         key = writer, mode, site
-        if writer not in baselines or key in sites or (mode == 'EIO') != (error == '5'):
+        if (writer not in baselines or key in sites or (mode == 'EIO') != (error == '5')
+                or (writer in targets or require_targets) and writer not in expected):
             raise ValueError(f'unexpected or duplicate site: {key}')
         sites[key] = outcome
     if not summary:
         raise ValueError('missing I/O summary')
     count, planned, passed, failed = map(int, summary.groups())
     successes = sum(value == 'passed' for value in sites.values())
+    if targets or (require_targets and baselines):
+        if targets.keys() != baselines.keys() or not expected:
+            raise ValueError('incomplete writer target inventory')
+        required = (key for writer in baselines for key in targets[writer])
+        for actual in sites:
+            if actual != next(required, None):
+                raise ValueError(f'site does not match planned target: {actual}')
+        if next(required, None) is not None:
+            raise ValueError('missing planned target')
+        if (passed != successes + special_passes
+                or planned != len(sites) + special_passes + linked_failures + supplemental_failures):
+            raise ValueError('summary does not match ordinary and supplemental trials')
     if expected or successes:
-        if expected.keys() != baselines or Counter(key[0] for key in sites) != expected:
+        if expected.keys() != baselines.keys() or Counter(key[0] for key in sites) != expected:
             raise ValueError('missing or extra ordinary site receipts')
-    if (not count or count != len(baselines) + len(refused) or baselines & refused
+    if (not count or count != len(baselines) + len(refused) or baselines.keys() & refused
             or failures != failed or planned < passed or passed < successes + special_passes or planned - passed > failures
             or planned - passed < failures - len(extra) + linked_failures):
         raise ValueError(f'inconsistent totals: {summary[0]}')
-    return baselines, sites, extra
+    return set(baselines), sites, extra
+
+
+def member(archive, name):
+    # Open lazily so a damaged member does not hide its sibling's evidence.
+    try:
+        if archive.getinfo(name).file_size > 128 << 20:
+            raise ValueError('oversized I/O log')
+        with archive.open(name) as stream:
+            while line := stream.readline(1 << 20):
+                if len(line) == 1 << 20 and not line.endswith(b'\n'):
+                    raise ValueError('oversized I/O line')
+                yield line.decode().rstrip('\r\n')
+    except (BadZipFile, EOFError, zlib.error) as error:
+        raise ValueError(f'damaged {name}') from error
 
 
 def logs(directory):
@@ -116,17 +193,16 @@ def logs(directory):
                     raise ValueError(f'{path.name}: unknown log {name}')
                 kind = name[:-4]
                 # Linux x64 and ARM are different machines, not matching repetitions.
-                with z.open(name) as stream:
-                    yield path.name, archive[1], kind, (line.decode().rstrip('\r\n') for line in stream)
+                yield path.name, archive[1], kind, member(z, name)
 
 
-def load(directory):
+def load(directory, *, require_targets=False):
     selected = set()
     outcomes = {}
     other = []
     for name, system, kind, lines in logs(directory):
         try:
-            writers, sites, extra = read_log(lines, kind)
+            writers, sites, extra = read_log(lines, kind, require_targets=require_targets)
         except ValueError as exc:
             # A failed control can truncate just one format. Keep its sibling's
             # receipts, but never use any evidence from the incomplete log.
@@ -149,12 +225,15 @@ def changes(before, after):
     current, new, _ = after
     for key in sorted(old.keys() | new.keys()):
         left, right = old.get(key), new.get(key)
-        if left in (None, 'passed') and right in (None, 'passed'):
+        if right == 'passed' and left in (None, 'passed'):
             continue
         if not left:
             label = 'newly reported' if key[:3] in previous else 'no earlier baseline'
         elif not right:
-            label = 'not reported' if key[:3] in current else 'no later baseline'
+            if left == 'passed':
+                label = 'lost receipt' if key[:3] in current else 'lost baseline'
+            else:
+                label = 'not reported' if key[:3] in current else 'no later baseline'
         elif right == 'passed':
             label = 'now passed'
         elif left == 'passed':
@@ -170,8 +249,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('before', type=Path)
     parser.add_argument('after', type=Path)
+    parser.add_argument('--require-targets', action='store_true', help='require baseline target lists in AFTER')
     args = parser.parse_args()
-    before, after = load(args.before), load(args.after)
+    before, after = load(args.before), load(args.after, require_targets=args.require_targets)
     for label, (writers, sites, other) in [('before', before), ('after', after)]:
         print(label, len(writers), 'successful baselines;', dict(Counter(sites.values())))
         for path, kind, failure in other:

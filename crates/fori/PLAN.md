@@ -6,7 +6,7 @@ Repeat the macOS packaging check from [job 162856264670](https://github.com/mkus
 
 Recheck `MERGE_MSG.lock` after repairing `rebase --skip`. In [run 52617250460](https://github.com/mkusaka/ori/actions/runs/52617250460) at `894fe338`, eight skip trials still returned 0 for fori and 1 for Git. Check the peer lock and remaining picks with both clients as producers. Compare recovery actions by repository format, case, producer, phase, write number, path, fault and action. Keep exceptions, missing trials and classified differences separate from equality. Verify Git helpers and templates on runners that download the tools.
 
-For injected errors, compare each ordinary site with the same platform, format, writer, fault mode, operation, ordinal, path and errno. Inspect linked-table damage and failed compensation separately: a successful single-fault retry does not test either failure.
+For injected errors, compare each ordinary site with the same platform, format, writer, fault mode, operation, ordinal, path and errno. Reconcile missing positive receipts against the uninterrupted trace before comparing failure counts. Separate a newly checked recovery image from a newly broken operation. Inspect linked-table damage and failed compensation separately: a successful single-fault retry does not test either failure.
 
 Check path writers against each live baseline. A contiguous prefix of checkpoints is not enough: removing the last stop must invalidate the archive. Require both stash reservation failures and the individual peer outcomes before crediting the path checks.
 

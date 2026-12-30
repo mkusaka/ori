@@ -1,6 +1,7 @@
 """Error-site replay for faults.py. Never count an unobserved injection."""
 from collections import Counter
 import errno
+import json
 import os
 from pathlib import Path
 import re
@@ -1709,6 +1710,7 @@ def effects(opts, trial):
                 print('FAIL', writer, 'baseline', repr(exc), flush=True)
                 continue
             print(writer, opts.kind, 'baseline', dict(Counter(s[0] for s in candidate)), flush=True)
+            print('site targets', writer, json.dumps(candidate, separators=(',', ':')))
             print('site trials', writer, sum(1 if full else len(ERRORS) for _, _, full in trials))
             if staged_mail:
                 # A supplemental failure must not hide the ordinary site inventory.
