@@ -145,7 +145,10 @@ def sites(log, root, writer=None):
             yield op, counts[op], trailer_faults.target(op, path)
             continue
         if writer == 'gc-full':
-            if ':' in op:
+            if (re.fullmatch(r'write:(?:format|buffer:[1-9][0-9]*)', op)
+                    and re.fullmatch(r'\.git/(?:info/refs|objects/info/packs)_\w{6}', path)):
+                op = 'write'
+            elif ':' in op:
                 if not (re.fullmatch(r'\.git/objects/pack/tmp_(?:fori_\d+_\d+|(?:pack|idx|rev)_\w{6})', path)
                         and re.fullmatch(r'(write|fsync|close):[0-9]+', op)):
                     raise RuntimeError(('invalid GC draft record', op, path))

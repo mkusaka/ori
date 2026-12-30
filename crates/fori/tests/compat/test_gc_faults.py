@@ -14,6 +14,54 @@ import retry_tables as tables
 import writers
 
 
+class ServerControls(unittest.TestCase):
+    def test_advertisements_are_checked_independently_after_one_write_fails(self):
+        import gc_recovery as recovery
+        from overlap import GIT, Repo, build_trace
+
+        with TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            trace = build_trace(base, io_errors=True)
+            seed = Repo(base/'seed', GIT, {}, True, algorithm='sha1')
+            seed.git('branch keep-tip')
+            seed.git('repack -ad')
+            seed.git('update-server-info')
+            original = gc.physical(seed.root)
+            recovery.server_controls(trace, seed)
+            self.assertEqual(gc.physical(seed.root), original)
+            clean = {Path('.git')/name: (seed.dot/name).read_bytes() for name in recovery.SERVER.values()}
+            site = ('write', 1, '.git/info/refs_#', errno.EIO)
+            real = io_errors.run
+
+            def damaged(*args):
+                result, events = real(*args)
+                peer = repo.dot/'objects/info/packs'
+                if fault == 'replace':
+                    data = peer.read_bytes()
+                    peer.unlink()
+                    peer.write_bytes(data)
+                elif fault == 'mode':
+                    peer.chmod(peer.stat().st_mode ^ 0o100)
+                elif fault == 'unrelated':
+                    (repo.root/'two').write_bytes(b'changed')
+                elif fault == 'stdout':
+                    result.stdout = b'unexpected'
+                elif fault == 'stderr':
+                    result.stderr += b'fatal: unrelated\n'
+                elif fault == 'missing':
+                    events.pop()
+                elif fault == 'method':
+                    log = repo.base/'io.log'
+                    log.write_bytes(log.read_bytes().replace(b'write:buffer:', b'write:wrong::', 1))
+                return result, events
+
+            for fault in ('replace', 'mode', 'unrelated', 'stdout', 'stderr', 'missing', 'method'):
+                repo = Repo(base/fault, GIT, {}, True, seed=seed)
+                with self.subTest(fault=fault), patch.object(io_errors, 'run', side_effect=damaged), self.assertRaisesRegex(
+                        AssertionError, 'changed server input|wrong server (result|operations|write method)'):
+                    recovery.server_trial(trace, repo, 'existing', site, clean)
+
+
 class Expiry(unittest.TestCase):
     def setUp(self):
         header = {'version': 1, 'width': 20}

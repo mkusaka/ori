@@ -1,8 +1,10 @@
 """A barrier needs the right draft, publication and position in the trace."""
 import errno
 import os
-from subprocess import CompletedProcess
+from pathlib import Path
+from subprocess import CompletedProcess, run
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -66,6 +68,56 @@ class InterruptedSync(unittest.TestCase):
                        self.prefix+[self.failure, self.barrier, self.close]):
             with self.assertRaises(RuntimeError):
                 intr.check_trace(self.clean, events, self.draft, self.target, errno.EIO)
+
+    def test_procfs_suffix_only_on_the_final_close_after_a_terminal_error(self):
+        deleted = ('close', self.draft+' (deleted)')
+        with patch.object(sys, 'platform', 'linux'):
+            for error in (errno.EIO, errno.ENOSPC):
+                intr.check_trace(self.clean, self.failed[:-1]+[deleted], self.draft, self.target, error)
+                for events in (self.failed+[deleted], self.failed[:-1]+[deleted, self.rename],
+                               self.prefix+[('fsync-error', deleted[1]), deleted],
+                               self.failed[:-1]+[('close', self.target+' (deleted)')],
+                               self.failed[:-1]+[('close', deleted[1]+' (deleted)')]):
+                    with self.assertRaisesRegex(RuntimeError, 'wrong interrupted'):
+                        intr.check_trace(self.clean, events, self.draft, self.target, error)
+            with self.assertRaisesRegex(RuntimeError, 'wrong interrupted'):
+                intr.check_trace(self.clean, self.prefix+[self.barrier, deleted, self.rename], self.draft, self.target, 0)
+        with patch.object(sys, 'platform', 'darwin'), self.assertRaisesRegex(RuntimeError, 'wrong interrupted'):
+            intr.check_trace(self.clean, self.failed[:-1]+[deleted], self.draft, self.target, errno.EIO)
+
+    def test_interposer_tracks_the_failed_descriptor_through_close(self):
+        program = r'''
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    char mode = argv[1][0];
+    const char *path = mode == 'l' ? "draft (deleted)" : "draft";
+    int fd = open(path, O_WRONLY|O_CREAT|O_TRUNC, 0600);
+    if (fd < 0 || write(fd,"x",1) != 1 || fsync(fd) != -1 || errno != EINTR) return 1;
+    if (mode == 's') fd = dup(fd);
+    if (mode == 'r' && dup2(open("other", O_WRONLY|O_CREAT, 0600),fd) != fd) return 2;
+    if (fsync(fd) != -1 || errno != EINTR || fsync(fd) != -1 || errno != EIO) return 3;
+    if (mode == 'c') fd = dup(fd);
+    if (mode == 'u' && unlink(path)) return 4;
+    return close(fd);
+}
+'''
+        with TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            trace = intr.overlap.build_trace(base, durability=True)
+            exe = base/'sync'
+            run(['cc', '-x', 'c', '-', '-o', exe], input=program.encode(), check=True)
+            log = base/'log'
+            env = dict(os.environ, **trace, OV_IO_LOG=str(log), OV_IO_SYNC_INTR=str(errno.EIO))
+            for mode in ('normal', 'unlink', 'sync-dup', 'reuse', 'close-dup', 'literal'):
+                log.write_bytes(b'')
+                result = run([exe, mode], env=env, cwd=base)
+                rejected = mode in ('sync-dup', 'reuse', 'close-dup') or (mode == 'literal' and sys.platform == 'linux')
+                self.assertEqual(result.returncode, 125 if rejected else 0, mode)
+                if mode == 'unlink':
+                    path = 'draft (deleted)' if sys.platform == 'linux' else 'draft'
+                    self.assertEqual(list(intr.io_errors.records(log, base))[-1], ('close', path))
 
     def test_refusal_requires_original_image_and_correct_errno(self):
         before = {self.target: b'original'}

@@ -31,7 +31,13 @@ def check_trace(clean, events, draft, target, error):
         raise RuntimeError(('misplaced baseline fsync', clean))
     prefix = clean[:cut] + [('fsync-intr', draft)]*2
     if error:
-        expected = prefix + [('fsync-error', draft), ('close', draft)]
+        # TempFile can unlink its guard before dropping the failed writer.
+        # The tracer checks the same descriptor and zero links for this spelling.
+        close = ('close', draft)
+        deleted = ('close', draft+' (deleted)')
+        if sys.platform == 'linux' and events[-1:] == [deleted]:
+            close = deleted
+        expected = prefix + [('fsync-error', draft), close]
     else:
         expected = prefix + clean[cut:]
     if events != expected:

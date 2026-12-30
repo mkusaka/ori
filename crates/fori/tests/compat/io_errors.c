@@ -19,6 +19,12 @@ static int event_size(const char *op, const char *path, off_t bytes) {
     int saved = errno;
     const char *log = getenv("OV_IO_LOG"), *wanted = getenv("OV_IO_OP");
     if (!log) return 0;
+    /* Keep the injection ordinal shared between both stdio paths. */
+    const char *tag = op;
+    if (!strcmp(op,"server-info")) {
+        tag = bytes < 0 ? "write:format" : "write:buffer";
+        op = "write";
+    }
     int follow = wanted && strcmp(op,wanted);
     if (follow) {
         const char *next = getenv("OV_IO_FOLLOW"), *again = getenv("OV_IO_AGAIN");
@@ -41,8 +47,8 @@ static int event_size(const char *op, const char *path, off_t bytes) {
     }
     if (getenv("OV_IO_REDACT")) path = "matched";
     char row[1024] = {0};
-    int n = bytes < 0 ? snprintf(row,sizeof row,"%s %s",op,path) :
-                        snprintf(row,sizeof row,"%s:%lld %s",op,(long long)bytes,path);
+    int n = bytes < 0 ? snprintf(row,sizeof row,"%s %s",tag,path) :
+                        snprintf(row,sizeof row,"%s:%lld %s",tag,(long long)bytes,path);
     if (n < 0 || n >= sizeof row) _exit(125);
     int fd = REAL(open)(log,O_WRONLY|O_APPEND|O_CLOEXEC);
     if (fd < 0 || REAL(write)(fd,row,sizeof row) != sizeof row) _exit(125);
@@ -111,21 +117,45 @@ static int descriptor_size(const char *op, int fd, off_t bytes) {
             errno = saved;
             return 0;
         }
+        const char *mode = getenv("OV_IO_SERVER_INFO");
+        if (!strcmp(op,"server-info") && mode && !strcmp(mode,"rows")) {
+            errno = saved;
+            return event_size(op,path,bytes);
+        }
         op = "write";
     }
 #ifdef DURABILITY
     /* Keep the whole publication trace while interrupting a single writer's
      * fsync twice. The third call can fail with a real storage error. */
     const char *terminal = getenv("OV_IO_SYNC_INTR");
+    static _Atomic unsigned int calls;
+    static _Thread_local int syncing = -1;
+    static _Thread_local dev_t device;
+    static _Thread_local ino_t inode;
     if (terminal && !strcmp(op,"fsync")) {
-        static _Atomic unsigned int calls;
         unsigned int i = atomic_fetch_add(&calls,1);
+        if (!i) {
+            syncing = fd;
+            device = st.st_dev;
+            inode = st.st_ino;
+        }
+        if (fd != syncing || st.st_dev != device || st.st_ino != inode) _exit(125);
         int error = i < 2 ? EINTR : i == 2 ? atoi(terminal) : 0;
         if (error) {
             event(error == EINTR ? "fsync-intr" : "fsync-error",path);
             errno = error;
             return 1;
         }
+    }
+    if (terminal && !strcmp(op,"close") && atomic_load(&calls) == 3 && atoi(terminal)) {
+        if (fd != syncing || st.st_dev != device || st.st_ino != inode) _exit(125);
+#ifdef __linux__
+        /* A literal name ending in the procfs suffix is not an unlinked draft. */
+        const char suffix[] = " (deleted)";
+        size_t len = strlen(path);
+        int deleted = len >= sizeof suffix-1 && !strcmp(path+len-(sizeof suffix-1),suffix);
+        if (deleted ? st.st_nlink != 0 : st.st_nlink != 1) _exit(125);
+#endif
     }
 #endif
     /* One record per call, including the attempted length on a failed write.
@@ -148,19 +178,19 @@ static int descriptor(const char *op, int fd) {
 
 /* Git's uic_printf compares existing output with fwrite and formats stale
  * output directly. The eventual libc flush bypasses write interposition. */
-static int server_write(FILE *stream) {
-    return getenv("OV_IO_SERVER_INFO") && descriptor("server-info",fileno(stream));
+static int server_write(FILE *stream, off_t bytes) {
+    return getenv("OV_IO_SERVER_INFO") && descriptor_size("server-info",fileno(stream),bytes);
 }
 
 WRAP(vfprintf)(FILE *stream, const char *format, va_list args) {
-    if (server_write(stream)) return -1;
+    if (server_write(stream,-1)) return -1;
     return REAL(vfprintf)(stream,format,args);
 } RECORD(vfprintf)
 
 #ifdef __GLIBC__
 /* Fortified callers bypass vfprintf. Preserve libc's format checks. */
 WRAP(__vfprintf_chk)(FILE *stream, int flag, const char *format, va_list args) {
-    if (server_write(stream)) return -1;
+    if (server_write(stream,-1)) return -1;
     return REAL(__vfprintf_chk)(stream,flag,format,args);
 } RECORD(__vfprintf_chk)
 #endif
@@ -171,7 +201,7 @@ static size_t watch_fwrite
 size_t fwrite
 #endif
 (const void *data, size_t size, size_t count, FILE *stream) {
-    if (size && count && server_write(stream)) return 0;
+    if (size && count && server_write(stream,(off_t)(size*count))) return 0;
     return REAL(fwrite)(data,size,count,stream);
 } RECORD(fwrite)
 

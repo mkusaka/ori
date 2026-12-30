@@ -1,5 +1,6 @@
 """Supplemental GC recovery evidence. Never substitutes for an ordinary site result."""
 import argparse
+from contextlib import ExitStack
 import errno
 import os
 from pathlib import Path
@@ -29,31 +30,73 @@ def check_server_trace(git):
     check(tail == expected, ('unexpected Git server and graph writes', tail))
 
 
+def server_rows(repo, events, mode, site, clean):
+    expected = []
+    nth = 0
+    for number, name in enumerate(clean, 1):
+        lines = clean[name].splitlines(keepends=True)
+        check(len(lines) == 2, ('wrong server fixture', name))
+        for i, line in enumerate(lines):
+            nth += 1
+            formatted = mode == 'forced' or (mode == 'empty' and i == 1)
+            tag = 'write:format' if formatted else f'write:buffer:{len(line)}'
+            expected.append((('write', nth, str(name)+'_#'), tag))
+            if site and nth == site[1]:
+                # Git stops generating this file but still attempts the other.
+                break
+        if not site and mode != 'existing':
+            expected.append((('rename', number, str(name)), 'rename'))
+    check(events == [event for event, _ in expected], ('wrong server operations', mode, site, events))
+    drafts = {}
+    raw = io_errors.records(repo.base/'io.log', repo.root)
+    for ((op, _, name), tag), (actual, path) in zip(expected, raw, strict=True):
+        check(actual == tag, ('wrong server write method', mode, site, actual, tag))
+        if op == 'write':
+            check(path[:-6]+'#' == name and drafts.setdefault(name, path) == path,
+                  ('changed server draft', name, path))
+
+
+def server_trial(trace, repo, mode, site, clean):
+    if mode in ('empty', 'suffix'):
+        for name, data in clean.items():
+            (repo.root/name).write_bytes(b'' if mode == 'empty' else data+b'\n')
+    before = gc_faults.physical(repo.root)
+    command = argv(GIT, 'update-server-info' + (' -f' if mode == 'forced' else ''))
+    env = dict(repo.env, OV_IO_SERVER_INFO='rows')
+    target = site[2].removesuffix('_#') if site else None
+    with ExitStack() as stack:
+        # Keep both old inodes live, even when both publications are expected.
+        for name in clean:
+            stack.enter_context((repo.root/name).open('rb'))
+        result, events = io_errors.run(trace, repo.base, repo.root, command, env, b'', site, WRITER)
+        message = f'error: unable to update {target}: {os.strerror(site[3])}\n'.encode() if site else b''
+        check(result.returncode == int(bool(site)) and not result.stdout and result.stderr == message,
+              ('wrong server result', mode, site, result.returncode, result.stdout[:160], result.stderr[:160]))
+        server_rows(repo, events, mode, site, clean)
+        after = gc_faults.physical(repo.root)
+        for name, data in clean.items():
+            if mode == 'existing' or str(name) == target:
+                continue
+            old, new = before.pop(name), after.pop(name, None)
+            check(new and new[:2] != old[:2] and new[2:] == (*old[2:4], data),
+                  ('wrong server publication', mode, site, name))
+        check(before == after, ('changed server input', mode, site))
+
+
 def server_controls(trace, repo):
-    # Reuse only the finished Git baseline, never an interrupted retry input.
-    files = [repo.dot/name for name in SERVER.values()]
-    before = [path.read_bytes() for path in files]
-    for force in (False, True):
-        command = argv(GIT, 'update-server-info' + (' -f' if force else ''))
-        env = dict(repo.env, OV_IO_SERVER_INFO='1')
-        with TemporaryDirectory(dir=repo.base) as td:
-            result, events = io_errors.run(trace, Path(td), repo.root, command, env, b'', None, WRITER)
-        expected = [('write', n, '.git/'+late_retry.GC_OUTPUTS[output])
-                    for n, output in enumerate((29, 29, 30, 30), 1)]
-        check(result.returncode == 0 and [e for e in events if e[0] == 'write'] == expected,
-              ('missing or duplicated server writes', force, events))
-        check([path.read_bytes() for path in files] == before, 'changed clean server output')
-        for event in expected:
-            target = event[2].removesuffix('_#').encode()
-            path = repo.root/os.fsdecode(target)
-            with TemporaryDirectory(dir=repo.base) as td, path.open('rb') as held:
-                site = (*event, errno.EIO if event[1] % 2 else errno.ENOSPC)
-                result, _ = io_errors.run(trace, Path(td), repo.root, command, env, b'', site, WRITER)
-                check(os.path.samestat(os.fstat(held.fileno()), path.lstat()), ('replaced failed output', force, site))
-            check(result.returncode == 1 and target in result.stderr and os.strerror(site[3]).encode() in result.stderr,
-                  ('wrong server fault', force, site, result.returncode, result.stderr[:160]))
-            check([path.read_bytes() for path in files] == before, ('changed advertisements', force, site))
-            check(not any(tmp for p in files for tmp in p.parent.glob(p.name+'_*')), ('leaked server draft', force, site))
+    original = gc_faults.physical(repo.root)
+    names = [Path('.git')/name for name in SERVER.values()]
+    clean = {name: original[name][-1] for name in names}
+    check(not any(str(path).startswith(str(name)+'_') for name in names for path in original), 'leaked server draft')
+    sites = [('write', n, '.git/'+late_retry.GC_OUTPUTS[output], errno.EIO if n % 2 else errno.ENOSPC)
+             for n, output in enumerate((29, 29, 30, 30), 1)]
+    for mode in ('existing', 'forced', 'empty', 'suffix'):
+        for site in [None, *sites]:
+            with TemporaryDirectory(dir=repo.base) as td:
+                copy = Repo(Path(td), GIT, {}, True, seed=repo)
+                gc_faults.check_copy(original, copy.root)
+                server_trial(trace, copy, mode, site, clean)
+                gc_faults.check_source(original, repo.root)
     print('PASS Git server writes existing 4 forced 4', flush=True)
 
 
