@@ -192,14 +192,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], add: bool) -> Result
         return usage();
     }
     let name = name.ok_or_else(|| Error::unsupported("submodule helper clone without a name"))?;
-    // Git runs the child clone from the superproject root, even when invoked below it.
-    if !ctx.repo.layout.prefix.is_empty() {
-        for path in &mut references.paths {
-            if path.is_relative() && !path.as_os_str().is_empty() {
-                *path = ctx.root()?.join(&*path);
-            }
-        }
-    }
+    options::anchor_references(ctx, &mut references)?;
     policy.single = single.unwrap_or(policy.depth.is_some());
     match ctx.repo.layout.format {
         Format::Sha1 => fresh::helper_clone::<Sha1>(ctx, path, name, url, quiet, policy, &references),

@@ -392,6 +392,10 @@ fn finish(
     }
     opts.clone.refs = refs.map(super::options::refs).transpose()?;
     super::check_object_storage(storage)?;
+    // Recursive updates resolve relative references anew at each superproject.
+    if !opts.recursive {
+        super::options::anchor_references(ctx, &mut opts.references)?;
+    }
     match ctx.repo.layout.format {
         Format::Sha1 => execute::<Sha1>(ctx, opts, paths),
         Format::Sha256 => execute::<Sha256>(ctx, opts, paths),
@@ -521,7 +525,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         Ok(())
     };
     for child in &mut fresh {
-        child.stage_clone(ctx, plan.opts.clone, plan.opts.single, plan.opts.quiet, plan.opts.no_fetch)?;
+        child.stage_clone(ctx, plan.opts.clone, plan.opts.single, plan.opts.quiet, plan.opts.no_fetch, references)?;
     }
     initial.stage(ctx, &plan.opts)?;
     parent.check(&ctx.repo)?;
@@ -676,20 +680,17 @@ impl<H: HashKind> Initial<H> {
 
     fn check_references(&self, ctx: &Context<'_>, opts: &Options, fresh: &[Fresh<H>]) -> Result<usize> {
         let mut children = self.clones.iter().chain(fresh);
-        let staged = children.clone().map(|c| c.staged_count(opts.clone, opts.single)).sum::<usize>();
-        // With no alternates or references there is nothing to dissociate.
-        if staged != 0 && (!opts.references.paths.is_empty() || opts.clone.filter.is_some()) {
-            return Err(Error::unsupported("staged submodule with references or filter"));
+        let mut staged = 0;
+        for child in children.clone() {
+            staged += child.check_staging(opts.clone, opts.single, &opts.references)?;
         }
         // Each staged admin pins a private directory until publication.
         if staged > 32 {
             return Err(Error::unsupported("too many staged submodules"));
         }
         if children.any(|child| !child.retained()) {
-            if (opts.recursive || !ctx.repo.layout.prefix.is_empty())
-                && opts.references.paths.iter().any(|p| p.is_relative())
-            {
-                return Err(Error::unsupported("relative reference for recursive or prefixed submodule update"));
+            if opts.recursive && opts.references.paths.iter().any(|p| p.is_relative()) {
+                return Err(Error::unsupported("relative reference for recursive submodule update"));
             }
             opts.references.check(ctx, opts.clone)?;
         }
@@ -698,7 +699,7 @@ impl<H: HashKind> Initial<H> {
 
     fn stage(&mut self, ctx: &mut Context<'_>, opts: &Options) -> Result<()> {
         for clone in &mut self.clones {
-            clone.stage_clone(ctx, opts.clone, opts.single, opts.quiet, opts.no_fetch)?;
+            clone.stage_clone(ctx, opts.clone, opts.single, opts.quiet, opts.no_fetch, &opts.references)?;
         }
         Ok(())
     }

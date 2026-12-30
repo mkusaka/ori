@@ -34,6 +34,7 @@ pub(crate) struct Checkout<H: HashKind> {
     gitfile: Option<Stamp>,
     config: Option<Stamp>,
     private_config: Option<Stamp>,
+    alternates: Option<Stamp>,
     head_file: Option<Stamp>,
     index: Option<Stamp>,
     head: fori_refs::Resolved<H>,
@@ -53,6 +54,7 @@ impl<H: HashKind> Checkout<H> {
             gitfile: Stamp::get(&root.join(".git"))?,
             config: Stamp::get(&admin.join("config"))?,
             private_config: Stamp::get(&admin.join("config.worktree"))?,
+            alternates: Stamp::get(&admin.join("objects/info/alternates"))?,
             head_file: Stamp::get(&admin.join("HEAD"))?,
             index: Stamp::get(&layout.index_file)?,
             head: revision::head::<H>(layout)?,
@@ -71,6 +73,7 @@ impl<H: HashKind> Checkout<H> {
         if self.admin != identity(admin)?
             || self.config != Stamp::get(&admin.join("config"))?
             || self.private_config != Stamp::get(&admin.join("config.worktree"))?
+            || self.alternates != Stamp::get(&admin.join("objects/info/alternates"))?
             || self.head_file != Stamp::get(&admin.join("HEAD"))?
             || self.index != Stamp::get(&admin.join("index"))?
         {

@@ -687,9 +687,22 @@ impl<H: HashKind> Fresh<H> {
         !self.retained() && (self.recommended || policy.depth.is_some() || single == Some(true))
     }
 
-    pub(super) fn staged_count(&self, policy: clone::modules::Policy, single: Option<bool>) -> usize {
-        usize::from(self.needs_stage(policy, single))
-            + self.nested.iter().map(|c| c.staged_count(policy, single)).sum::<usize>()
+    pub(super) fn check_staging(
+        &self,
+        policy: clone::modules::Policy,
+        single: Option<bool>,
+        references: &clone::modules::References,
+    ) -> Result<usize> {
+        let staged = self.needs_stage(policy, single);
+        // A manifest recommendation adds depth even when the command supplied none.
+        if staged && (policy.filter.is_some() || self.recommended && !references.paths.is_empty()) {
+            return Err(Error::unsupported("staged submodule with shallow references or filter"));
+        }
+        let mut count = usize::from(staged);
+        for child in &self.nested {
+            count += child.check_staging(policy, single, references)?;
+        }
+        Ok(count)
     }
 
     // Depth and branch selection can both omit the pinned commit. Verify
@@ -701,9 +714,10 @@ impl<H: HashKind> Fresh<H> {
         single: Option<bool>,
         quiet: bool,
         no_fetch: bool,
+        references: &clone::modules::References,
     ) -> Result<()> {
         for child in &mut self.nested {
-            child.stage_clone(ctx, policy, single, quiet, no_fetch)?;
+            child.stage_clone(ctx, policy, single, quiet, no_fetch, references)?;
         }
         if !self.needs_stage(policy, single) {
             return Ok(());
@@ -737,7 +751,7 @@ impl<H: HashKind> Fresh<H> {
             true,
             None,
             clone::modules::Policy { depth, single: single.unwrap_or(depth.is_some()), ..policy },
-            &Default::default(),
+            references,
         )?;
         clone::modules::fetch_pin(&mut child, self.target, policy.depth, quiet, no_fetch)?;
         let objects = child.objects::<H>()?;

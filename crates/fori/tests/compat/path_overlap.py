@@ -1,6 +1,7 @@
 """Stop both clients around every deletion and rename in small path transactions."""
 import os
 import resource
+import shlex
 import shutil
 from pathlib import Path
 import subprocess
@@ -1938,6 +1939,10 @@ def initial_peer(base, trace, table, seed, staged, case):
         command += '--single-branch '
     offline = '--git-dir=.git/modules/sub --work-tree=sub '
     phase, change = case.split('-')
+    alternate = admin/'objects/info/alternates'
+    pool = seed.base/'origin'
+    if change in ('borrow', 'replace', 'rewrite'):
+        command += '--reference ' + shlex.quote(str(pool)) + ' '
     saved = []
 
     def image(paths):
@@ -1956,11 +1961,14 @@ def initial_peer(base, trace, table, seed, staged, case):
         return
 
     point = 'after-rename modules/sub/config' if staged else 'after-rename sub/.git'
+    if phase == 'admin':
+        point = 'after-exclusive modules/sub'
     if phase == 'locked':
         point = 'after-create modules/sub/index.lock'
 
     def state():
-        paths = [r.dot/'config', r.dot/'index', root/'.git', root/'one', root/'two', root/'peer', admin/'index']
+        paths = [r.dot/'config', r.dot/'index', root/'.git', root/'one', root/'two', root/'peer', admin/'index',
+                 alternate]
         # The ordinary clone still owns config.lock while relativizing the gitfile.
         if staged or phase == 'locked':
             paths.append(admin/'config')
@@ -1969,6 +1977,8 @@ def initial_peer(base, trace, table, seed, staged, case):
     def edit():
         check(r.git(offline + 'rev-parse --show-ref-format') == seed.env['GIT_DEFAULT_REF_FORMAT'].encode(), case)
         check(not (root/'one').exists() and not (admin/'index').exists(), 'not before first checkout')
+        if phase == 'admin':
+            check(not (root/'.git').exists(), 'already connected staged checkout')
         if change == 'stage':
             r.git(offline + 'update-index --add --cacheinfo 100644,' + r.git('rev-parse :one').decode() + ',peer')
         elif change == 'index':
@@ -1982,6 +1992,17 @@ def initial_peer(base, trace, table, seed, staged, case):
         elif change == 'pointer':
             shutil.copyfile(root/'.git', base/'copy')
             (base/'copy').replace(root/'.git')
+        elif change == 'introduce':
+            check(not alternate.exists(), 'unexpected alternate')
+            alternate.parent.mkdir(exist_ok=True)
+            alternate.write_text(str(pool/'.git/objects') + '\n')
+        elif change in ('borrow', 'replace', 'rewrite'):
+            check(alternate.read_text().splitlines() == [str(pool/'.git/objects')], 'missing borrowed store')
+            if change == 'replace':
+                shutil.copyfile(alternate, base/'replacement')
+                (base/'replacement').replace(alternate)
+            elif change == 'rewrite':
+                alternate.write_bytes(alternate.read_bytes() + b'\n')
         elif change in ('attach', 'unrelated'):
             r.git(offline + 'branch peer HEAD')
             if change == 'attach':
@@ -1990,7 +2011,7 @@ def initial_peer(base, trace, table, seed, staged, case):
             raise AssertionError(change)
         saved.append(state())
 
-    ok = change in ('unchanged', 'unrelated')
+    ok = change in ('unchanged', 'unrelated', 'borrow')
     result = r.overlap(command + '--init sub', point, 'rev-parse :sub', pause_candidate=True, receipt=edit,
                        held=['modules/sub/index.lock'] if phase == 'locked' else [], success=(ok, True))
     check(result == (0 if ok else 128, 0) and not r.errors, (case, result, r.errors))
@@ -2004,7 +2025,7 @@ def initial_peer(base, trace, table, seed, staged, case):
         check(saved == [state()], ('changed initial checkout', case))
     check(not list(r.root.rglob('*.lock')), ('checkout lock', case))
     r.git('fsck --full --strict')
-    r.git('-C sub fsck --full --strict')
+    r.git((offline if phase == 'admin' else '-C sub ') + 'fsck --full --strict')
 
 
 def initial_peers(base, trace, table):
@@ -2016,11 +2037,31 @@ def initial_peers(base, trace, table):
     seed.git('add .gitmodules')
     seed.git('update-index --add --cacheinfo 160000,' + seed.b + ',sub')
     seed.git('commit -qm register')
+    for change in ('introduce', 'replace', 'rewrite'):
+        initial_peer(base/'admin'/change, trace, table, seed, True, 'admin-' + change)
+
+    # A manifest depth recommendation must not bypass partial-history reference preflight.
+    r = Repo(base/'recommended', FORI, trace, table, seed=seed)
+    r.git('config -f .gitmodules submodule.sub.shallow true')
+    paths = [r.root/'.gitmodules', r.dot/'config', r.dot/'index']
+    original = [(p.stat().st_ino, p.read_bytes()) for p in paths]
+    args = '-c protocol.file.allow=always submodule update --init --single-branch --reference ' + shlex.quote(str(seed.base/'origin'))
+    result = r.run(args, exe=FORI)
+    check(result.returncode == 128 and b'shallow' in result.stderr, 'accepted shallow reference')
+    check(original == [(p.stat().st_ino, p.read_bytes()) for p in paths] and not (r.dot/'modules/sub').exists()
+          and not (r.root/'sub/.git').exists() and not list(r.root.rglob('*.lock')), 'published shallow reference')
+    result = r.run(args + ' --no-recommend-shallow', exe=FORI)
+    check(result.returncode == 0 and r.git('-C sub rev-parse HEAD') == r.git('rev-parse :sub'), 'reference retry')
+    r.git('-C sub fsck --full --strict')
     for staged in (False, True):
         for case in ('blocked-file', 'link-file', 'link-extra', 'link-stage', 'link-attach', 'link-unchanged',
                      'locked-file', 'locked-extra', 'locked-index', 'locked-attach', 'locked-pointer',
                      'locked-config', 'locked-unrelated', 'locked-unchanged'):
             initial_peer(base/str(staged)/case, trace, table, seed, staged, case)
+        for phase in ('link', 'locked'):
+            for change in ('introduce', 'borrow', 'replace', 'rewrite'):
+                case = phase + '-' + change
+                initial_peer(base/str(staged)/case, trace, table, seed, staged, case)
 
 
 def retained_peer(base, trace, table, seed, case):

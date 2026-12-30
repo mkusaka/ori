@@ -8,6 +8,18 @@ pub(super) const DEINIT: &str = "usage: git submodule deinit [--quiet] [-f | --f
     -f, --[no-]force      remove submodule working trees even if they contain local changes
     --[no-]all            unregister all submodules\n\n";
 
+// The helper starts its clone at the superproject root even when selection uses a prefix.
+pub(super) fn anchor_references(ctx: &Context<'_>, references: &mut crate::clone::modules::References) -> Result<()> {
+    if !ctx.repo.layout.prefix.is_empty() {
+        for path in &mut references.paths {
+            if path.is_relative() && !path.as_os_str().is_empty() {
+                *path = ctx.root()?.join(&*path);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Arguments {
     pub quiet: bool,

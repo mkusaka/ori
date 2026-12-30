@@ -7306,6 +7306,88 @@ def module_update_reference(r):
     assert r.setup('-C', '../copy/middle/sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
 
 
+def module_single_reference(r):
+    registered_child(r)
+    r.setup('-C', '../child', 'branch', 'other', 'HEAD^')
+    r.setup('clone', '-q', '../child', '../second pool')
+    for dest, cmd, expected in [('wrapper', 'submodule', ['second pool']),
+                                ('helper', 'submodule--helper', ['child', 'second pool'])]:
+        root = r.base/dest
+        r.setup('clone', '-q', '../repo', '../' + dest)
+        r.setup('-C', '../' + dest, 'config', 'remote.origin.url', r.root.as_uri())
+        yield step('-C', '../' + dest, '-c', 'protocol.file.allow=always', cmd, 'update', '--init', '-q',
+                   '--single-branch', '--reference', '../child', '--reference=../second pool', 'sub')
+        alternate = root/'.git/modules/sub/objects/info/alternates'
+        assert alternate.read_text().splitlines() == [str(r.base/name/'.git/objects') for name in expected]
+        child = ('-C', '../' + dest + '/sub')
+        assert not r.setup(*child, 'for-each-ref', 'refs/remotes/origin/other')
+        assert b'*' not in r.setup(*child, 'config', 'remote.origin.fetch')
+        assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+        assert (root/'sub/a').read_bytes() == b'two'
+        r.setup(*child, 'fsck', '--full', '--strict')
+
+
+def module_prefix_reference(r):
+    registered_child(r)
+    for dest, cmd, extra in [('all', 'submodule', []), ('limited', 'submodule--helper', ['--single-branch']),
+                             ('independent', 'submodule', ['--single-branch', '--dissociate'])]:
+        root = r.base/dest
+        r.setup('clone', '-q', '../repo', '../' + dest)
+        r.setup('-C', '../' + dest, 'config', 'remote.origin.url', r.root.as_uri())
+        (root/'inside/deep').mkdir(parents=True)
+        yield step('-C', '../' + dest + '/inside/deep', '-c', 'protocol.file.allow=always', cmd, 'update',
+                   '--init', '-q', '--reference=../child', *extra, '../../sub')
+        alternate = root/'.git/modules/sub/objects/info/alternates'
+        if '--dissociate' in extra:
+            assert not alternate.exists()
+        else:
+            assert alternate.read_text().splitlines() == [str(r.base/'child/.git/objects')]
+        assert not (root/'inside/sub').exists()
+        assert r.setup('-C', '../' + dest + '/sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+        r.setup('-C', '../' + dest + '/sub', 'fsck', '--full', '--strict')
+
+
+def module_borrowed_pin(r):
+    registered_child(r)
+    # The superproject pins the second commit, but only a side branch still advertises it.
+    r.setup('-C', '../child', 'branch', 'pin')
+    r.setup('-C', '../child', 'reset', '--hard', 'HEAD^')
+    r.setup('clone', '-q', '../repo', '../copy')
+    r.setup('-C', '../copy', 'config', 'remote.origin.url', r.root.as_uri())
+    yield step('-C', '../copy', '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init',
+               '--quiet', '--single-branch', '--no-fetch', '--reference=../child')
+    child = ('-C', '../copy/sub')
+    assert not r.setup(*child, 'for-each-ref', 'refs/remotes/origin/pin')
+    assert r.setup(*child, 'rev-parse', 'origin/HEAD') == r.setup('-C', '../child', 'rev-parse', 'HEAD')
+    assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+    assert (r.base/'copy/sub/a').read_bytes() == b'two'
+    admin = r.base/'copy/.git/modules/sub'
+    assert not (admin/'FETCH_HEAD').exists()
+    assert (admin/'objects/info/alternates').read_text().splitlines() == [str(r.base/'child/.git/objects')]
+    r.setup(*child, 'fsck', '--full', '--strict')
+
+
+def module_nested_single_reference(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('init', '-q', '../outer')
+    r.setup('-C', '../outer', *permit, 'submodule', 'add', '-q', '../repo', 'middle')
+    r.setup('-C', '../outer', 'commit', '-qm', 'middle')
+    for dest in ('fresh', 'existing'):
+        r.setup('clone', '-q', '../outer', '../' + dest)
+        prefix = ('-C', '../' + dest, *permit, 'submodule', 'update', '-q', '--init')
+        if dest == 'existing':
+            r.setup(*prefix, 'middle')
+        yield step(*prefix, '--recursive', '--single-branch', '--reference', str(r.base/'child'))
+        admin = r.base/dest/'.git/modules/middle'
+        assert (admin/'objects/info/alternates').exists() == (dest == 'fresh')
+        alternate = admin/'modules/sub/objects/info/alternates'
+        assert alternate.read_text().splitlines() == [str(r.base/'child/.git/objects')]
+        for path in ('middle', 'middle/sub'):
+            r.setup('-C', '../' + dest + '/' + path, 'fsck', '--full', '--strict')
+        assert r.setup('-C', '../' + dest + '/middle/sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+
+
 def module_add_reference(r):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always')
@@ -8886,6 +8968,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.configured-reader': module_configured,
          'submodule.reference-levels': module_reference,
          'submodule.update-reference': module_update_reference,
+         'submodule.single-reference': module_single_reference,
+         'submodule.prefix-reference': module_prefix_reference,
+         'submodule.nested-single-reference': module_nested_single_reference,
+         'submodule.borrowed-pin': module_borrowed_pin,
          'submodule.add-reference': module_add_reference,
          'submodule.push-embedded': module_push_embedded,
          'submodule.push-names': module_push_names,
