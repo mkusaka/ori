@@ -1,8 +1,87 @@
 """A barrier needs the right draft, publication and position in the trace."""
+import errno
+import os
+from subprocess import CompletedProcess
 import sys
 import unittest
+from unittest.mock import patch
 
 import durability as d
+import sync_interrupts as intr
+
+
+class InterruptedSync(unittest.TestCase):
+    def setUp(self):
+        self.draft = '.git/index.lock'
+        self.target = '.git/index'
+        self.write = ('write', self.draft)
+        self.barrier = ('fsync', self.draft)
+        self.close = ('close', self.draft)
+        self.rename = ('rename', self.target)
+        self.clean = [self.write, self.barrier, self.close, self.rename]
+        self.interrupt = ('fsync-intr', self.draft)
+        self.prefix = [self.write, self.interrupt, self.interrupt]
+        self.complete = self.prefix + self.clean[1:]
+        self.failure = ('fsync-error', self.draft)
+        self.failed = self.prefix + [self.failure, self.close]
+
+    def test_gate_runs_both_clients_and_only_native_terminal_errors(self):
+        for candidate in ('native', 'git'):
+            calls = []
+
+            def record(seed, trace, exe, case, error, clean=None, reference=None):
+                calls.append((case[2], exe, error))
+                if error is not None:
+                    self.assertEqual(clean, (exe, case))
+                if exe != 'git' or error is not None:
+                    self.assertEqual(reference, ('git', case))
+                return (exe, case), ('git', case)
+
+            with (patch.object(intr.overlap, 'GIT', 'git'), patch.object(intr.overlap, 'FORI', candidate),
+                  patch.object(intr, 'trial', side_effect=record)):
+                intr.check_interrupts(None, None)
+            expected = []
+            for draft in ('.git/index.lock', '.git/refs/heads/new.lock', '.git/packed-refs.new',
+                          '.git/objects/info/commit-graph.lock'):
+                expected.extend((draft, 'git', error) for error in (None, 0))
+                if candidate == 'native':
+                    expected.extend((draft, candidate, error) for error in (None, 0, errno.EIO, errno.ENOSPC))
+            self.assertEqual(calls, expected)
+
+    def test_only_the_same_barrier_can_repeat(self):
+        intr.check_trace(self.clean, self.complete, self.draft, self.target, 0)
+        for events in (self.clean, self.complete[:2]+self.clean[1:], self.prefix+self.clean,
+                       self.prefix+self.clean[2:], self.prefix+[self.rename, self.barrier, self.close],
+                       self.prefix+[('fsync', '.git/other')]+self.clean[2:], self.complete+[self.rename]):
+            with self.subTest(events=events), self.assertRaisesRegex(RuntimeError, 'wrong interrupted'):
+                intr.check_trace(self.clean, events, self.draft, self.target, 0)
+        for baseline in ([], self.complete, self.clean+[self.barrier], self.clean[1:],
+                         [self.write, self.rename, self.barrier], self.clean[:-1]):
+            with self.assertRaises(RuntimeError):
+                intr.check_trace(baseline, self.complete, self.draft, self.target, 0)
+
+    def test_real_error_ends_the_operation_without_publication(self):
+        intr.check_trace(self.clean, self.failed, self.draft, self.target, errno.EIO)
+        for events in (self.complete, self.failed[:-1], self.failed+[self.rename], self.failed+self.clean,
+                       self.prefix+[self.failure, self.barrier, self.close]):
+            with self.assertRaises(RuntimeError):
+                intr.check_trace(self.clean, events, self.draft, self.target, errno.EIO)
+
+    def test_refusal_requires_original_image_and_correct_errno(self):
+        before = {self.target: b'original'}
+        after = {self.target: b'new'}
+        success = CompletedProcess([], 0, b'', b'')
+        intr.check_result(success, 0, before, after, after)
+        for image in (before, after | {self.draft: b'leftover'}):
+            with self.assertRaises(RuntimeError):
+                intr.check_result(success, 0, before, image, after)
+        for error in (errno.EIO, errno.ENOSPC):
+            failed = CompletedProcess([], 128, b'', os.fsencode(os.strerror(error)))
+            intr.check_result(failed, error, before, before, after)
+            for result, image in ((success, before), (failed, after), (failed, before | {self.draft: b''}),
+                                  (CompletedProcess([], 128, b'', b'interrupted'), before)):
+                with self.assertRaises(RuntimeError):
+                    intr.check_result(result, error, before, image, after)
 
 
 class Durability(unittest.TestCase):

@@ -20,7 +20,8 @@ pub fn fsync_with(file: &File, method: FsyncMethod) -> io::Result<()> {
     // Linux: use the stronger fsync barrier until rustix exposes sync_file_range.
     let writeout = cfg!(target_os = "macos") && method == FsyncMethod::WriteoutOnly;
     crate::trace::count("fsync", if writeout { "writeout-only" } else { "hardware-flush" });
-    rustix::fs::fsync(file).map_err(Into::into)
+    // Like Git's fsync_loop, repeat only an interrupted barrier on this descriptor.
+    rustix::io::retry_on_intr(|| rustix::fs::fsync(file)).map_err(Into::into)
 }
 
 #[cfg(test)]

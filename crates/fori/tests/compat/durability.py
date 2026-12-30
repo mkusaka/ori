@@ -7,6 +7,7 @@ import tempfile
 
 import io_errors
 import overlap
+import sync_interrupts
 
 COMPONENTS = ('loose-object', 'pack', 'pack-metadata', 'commit-graph', 'index', 'reference')
 METHODS = (None, 'fsync', 'writeout-only', 'batch')
@@ -206,6 +207,8 @@ def main():
         base = Path(td).resolve()
         trace = overlap.build_trace(base, durability=True)
         seeds = [overlap.Repo(base/str(t), overlap.GIT, {}, t, algorithm='sha1') for t in (False, True)]
+        if opts.shard in (None, 0):
+            sync_interrupts.check_interrupts(seeds[0], trace)
         for number, (policy, mask) in enumerate(policies()):
             if opts.shard is not None and number % 6 != opts.shard:
                 continue

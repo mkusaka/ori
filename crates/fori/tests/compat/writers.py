@@ -790,6 +790,19 @@ def compare_retry(expected, actual, r=None, writer=None, site=None):
         print('PASS retry state', writer, site, flush=True)
 
 
+def volume_transition(r, index, tip):
+    # Capture before status or continuation can refresh the interrupted index.
+    space = os.statvfs(r.root)
+    try:
+        size = (r.root/'three').lstat().st_size
+    except FileNotFoundError:
+        size = None
+    return {'available': space.f_bavail * space.f_frsize, 'three_bytes': size,
+            'tracked': bool(r.git('ls-files --stage -- three')), 'original_head': r.oid() == tip,
+            'original_index': (r.dot/'index').read_bytes() == index,
+            'local_edit': (r.root/'two').read_bytes() == b'local edit\n'}
+
+
 def disk_state(r, writer):
     if writer == 'fetch':
         remote = r.git('for-each-ref --format=%(objectname) refs/remotes/origin/main').decode()

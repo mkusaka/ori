@@ -108,6 +108,21 @@ static int descriptor(const char *op, int fd) {
         }
         op = "write";
     }
+#ifdef DURABILITY
+    /* Keep the whole publication trace while interrupting a single writer's
+     * fsync twice. The third call can fail with a real storage error. */
+    const char *terminal = getenv("OV_IO_SYNC_INTR");
+    if (terminal && !strcmp(op,"fsync")) {
+        static _Atomic unsigned int calls;
+        unsigned int i = atomic_fetch_add(&calls,1);
+        int error = i < 2 ? EINTR : i == 2 ? atoi(terminal) : 0;
+        if (error) {
+            event(error == EINTR ? "fsync-intr" : "fsync-error",path);
+            errno = error;
+            return 1;
+        }
+    }
+#endif
     if (!strcmp(op,"close") && getenv("OV_INDEX_CLOSE")) gate("index-close",path);
     /* The driver rewrites the same temporary the parent just prepared. */
     const char *output = getenv("OV_IO_DRIVER_OUTPUT");

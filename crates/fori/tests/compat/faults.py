@@ -671,7 +671,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if volume is not None:
                 from full_volume import run_full
                 volume_args = args.copy()
+                transition = writer in ('reset-keep', 'reset-merge', 'smudge')
+                if transition:
+                    volume_index = (r.dot/'index').read_bytes()
                 p = run_full(base, r.root, args, env, data)
+                if transition:
+                    first_volume = writers.volume_transition(r, volume_index, tip)
             else:
                 p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
                 if writer == 'push' and (io_site or not p.returncode):
@@ -985,6 +990,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         archive_start = int(time.time())
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
+                    if volume is not None and transition and retry.returncode:
+                        print('volume refusal', writer, 'Git' if oracle else 'candidate',
+                              'initial', p.returncode, first_volume, 'retry', retry.returncode,
+                              writers.volume_transition(r, volume_index, tip),
+                              'names target', b'three' in retry.stderr, flush=True)
                     if gc_inputs and not retry.returncode:
                         gc_faults.check_retried(r, expiry[0], gc_pack)
                     if push_phase:
