@@ -1176,6 +1176,83 @@ def pick_forward(mode):
     return run
 
 
+def pick_forward_series(mode):
+    def run(r):
+        for name in ('base', 'first', 'second', 'third'):
+            r.write(name+'.txt', name.encode()+b'\n')
+            r.setup('add', name+'.txt')
+            r.setup('commit', '-qm', name)
+            r.setup('tag', name)
+        r.setup('reset', '-q', '--hard', 'base')
+        args = ['base..third']
+        if mode == 'one':
+            args = ['base..first']
+        elif mode == 'single-blocked':
+            r.write('first.txt', b'peer\n')
+            args = ['first']
+        elif mode == 'unborn':
+            r.setup('switch', '--orphan', 'new')
+            args = ['base', 'first', 'second', 'third']
+        elif mode == 'drop':
+            args = ['--empty=drop', 'base', 'first', 'second', 'third']
+        elif mode == 'mainline':
+            r.setup('switch', '-qc', 'side', 'second')
+            r.write('side.txt', b'side\n')
+            r.setup('add', 'side.txt')
+            r.setup('commit', '-qm', 'side')
+            r.setup('merge', '-q', 'third')
+            r.setup('switch', '-q', 'main')
+            args = ['-m1', 'first', 'second', 'side^1', 'side']
+        elif mode == 'mixed':
+            args = ['first', 'third', 'second']
+        elif mode == 'empty':
+            r.setup('commit', '--allow-empty', '-qm', 'empty')
+            r.setup('tag', 'empty')
+            r.setup('reset', '-q', '--hard', 'base')
+            args = ['empty', 'first']
+        elif mode == 'staged':
+            r.write('base.txt', b'local\n')
+            r.setup('add', 'base.txt')
+        elif mode == 'blocked':
+            r.write('second.txt', b'peer\n')
+        elif mode in ('skip', 'continue', 'abort'):
+            r.write('first.txt', b'conflict\n')
+            r.setup('add', 'first.txt')
+            r.setup('commit', '-qm', 'side')
+            r.setup('tag', 'side')
+            r.setup('reset', '-q', '--hard', 'base')
+            args = ['first', 'side', 'second', 'third']
+        yield step('cherry-pick', '--ff', *args)
+        seq = r.root/'.git/sequencer'
+        if mode == 'single-blocked':
+            assert not seq.exists() and (r.root/'first.txt').read_bytes() == b'peer\n'
+            assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'base')
+            return
+        if mode in ('staged', 'blocked', 'skip', 'continue', 'abort'):
+            assert (seq/'opts').read_bytes() == b'[options]\n\tallow-ff = true\n'
+            assert (seq/'head').read_bytes() == r.setup('rev-parse', 'base')
+            assert (seq/'abort-safety').read_bytes() == r.setup('rev-parse', 'base' if mode == 'staged' else 'first')
+            if mode == 'staged':
+                assert r.setup('show', ':base.txt') == b'local\n'
+                return
+            if mode == 'blocked':
+                assert (r.root/'second.txt').read_bytes() == b'peer\n'
+                assert (seq/'todo').read_bytes().splitlines()[0].endswith(b' second')
+                return
+            assert r.setup('ls-files', '-u')
+            if mode == 'continue':
+                r.write('first.txt', b'resolved\n')
+                r.setup('add', 'first.txt')
+            yield step('cherry-pick', '--'+mode)
+        assert not seq.exists()
+        if mode in ('mixed', 'empty', 'continue'):
+            assert r.setup('rev-parse', 'HEAD') != r.setup('rev-parse', 'first' if mode == 'empty' else 'third')
+        else:
+            tip = {'one': 'first', 'abort': 'base', 'mainline': 'side'}.get(mode, 'third')
+            assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', tip)
+    return run
+
+
 def replay_advice(command, mode):
     def run(r):
         divergence(r, True)
@@ -3907,6 +3984,19 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.pick-options': pick_options, 'sequence.pick-in-exec': pick_in_exec,
          'sequence.loose-range': loose_range, 'sequence.packed-replay': packed_replay,
          **{'sequence.pick-forward-' + k: pick_forward(k) for k in ('unborn', 'merge', 'direct', 'diverged')},
+         'sequence.pick-forward-range': pick_forward_series('range'),
+         'sequence.pick-forward-unborn-series': pick_forward_series('unborn'),
+         'sequence.pick-forward-drop': pick_forward_series('drop'),
+         'sequence.pick-forward-mainline': pick_forward_series('mainline'),
+         'sequence.pick-forward-one': pick_forward_series('one'),
+         'sequence.pick-forward-mixed': pick_forward_series('mixed'),
+         'sequence.pick-forward-empty': pick_forward_series('empty'),
+         'sequence.pick-forward-staged': pick_forward_series('staged'),
+         'sequence.pick-forward-blocked': pick_forward_series('blocked'),
+         'sequence.pick-forward-single-blocked': pick_forward_series('single-blocked'),
+         'sequence.pick-forward-skip': pick_forward_series('skip'),
+         'sequence.pick-forward-continue': pick_forward_series('continue'),
+         'sequence.pick-forward-abort': pick_forward_series('abort'),
          **{'sequence.advice-' + c + '-' + m: replay_advice(c, m)
             for c in ('cherry-pick', 'revert') for m in ('help', 'config', 'cli')},
          'sequence.todo-lock': locked_todo('cherry-pick'), 'sequence.rebase-todo-lock': locked_todo('rebase'),
