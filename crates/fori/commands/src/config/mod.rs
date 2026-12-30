@@ -439,6 +439,27 @@ impl<'a> Matcher<'a> {
     }
 }
 
+pub(super) fn path_value<'a>(cwd: &std::path::Path, raw: &'a [u8]) -> Result<Option<Cow<'a, [u8]>>> {
+    let optional = raw.strip_prefix(b":(optional)");
+    let path = convert(Some(args::Kind::Path), Some(optional.unwrap_or(raw)), false)?;
+    if optional.is_some() {
+        if path.is_empty() {
+            return Ok(None);
+        }
+        let file = cwd.join(OsStr::from_bytes(&path));
+        match file.try_exists() {
+            Ok(true) => (),
+            Ok(false) => return Ok(None),
+            Err(e) => {
+                let message = e.to_string();
+                let reason = message.split_once(" (os error ").map_or(message.as_str(), |(text, _)| text);
+                return Err(Error::invalid(format!("could not stat {}: {reason}", String::from_utf8_lossy(&path))));
+            }
+        }
+    }
+    Ok(Some(path))
+}
+
 fn convert(kind: Option<args::Kind>, input: Option<&[u8]>, write: bool) -> Result<Cow<'_, [u8]>> {
     use args::Kind;
     let value = input.unwrap_or_default();

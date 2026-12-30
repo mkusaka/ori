@@ -1,7 +1,7 @@
 use super::{Output, Source, convert};
 use crate::config::args::Kind;
 use fori_core::{Error, Result};
-use std::{borrow::Cow, ffi::OsStr, fs, io::ErrorKind, os::unix::ffi::OsStrExt};
+use std::borrow::Cow;
 
 pub(super) enum Row<'v> {
     Skip,
@@ -33,15 +33,10 @@ impl Output<'_, '_> {
                     Err(_) => Err(Error::invalid(format!("invalid color value: {}", String::from_utf8_lossy(raw)))),
                 };
             }
-            let optional = raw.strip_prefix(b":(optional)");
-            let path = convert(args.kind, Some(optional.unwrap_or(raw)), false)?;
-            if optional.is_some()
-                && fs::metadata(self.cwd.join(OsStr::from_bytes(&path)))
-                    .is_err_and(|e| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory))
-            {
-                return Ok(Row::Skip);
-            }
-            return Ok(Row::Value(Some(path)));
+            return Ok(match crate::config::path_value(self.cwd, raw)? {
+                Some(path) => Row::Value(Some(path)),
+                None => Row::Skip,
+            });
         }
         match convert(args.kind, input, false) {
             Ok(v) => Ok(Row::Value(Some(v))),

@@ -26,6 +26,9 @@ fn table(name: &[u8]) -> Option<&'static str> {
 
 pub(super) fn write(out: &mut dyn Write, name: &[u8]) -> io::Result<()> {
     match name {
+        b"var" => {
+            return out.write_all(b"\n    -l                    list all variables\n    -z                    terminate entries with NUL\n\n");
+        }
         b"mv" => {
             return out.write_all(
                 b"

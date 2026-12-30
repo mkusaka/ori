@@ -24,7 +24,7 @@ mod wildmatch;
 pub use wildmatch::Pattern;
 mod discover;
 mod parameters;
-pub use discover::{DiscoverOptions, Layout, RefStorage, Repository};
+pub use discover::{DiscoverOptions, Layout, RefStorage, Repository, env_bool};
 pub use parameters::command as command_config;
 mod parse;
 mod pathspec;

@@ -101,7 +101,7 @@ fn anchored(cwd: &Path, path: PathBuf) -> PathBuf {
 fn setting(cwd: &Path, name: &str) -> Option<PathBuf> {
     env::var_os(name).map(|p| anchored(cwd, p.into()))
 }
-pub(crate) fn env_bool(key: &str, default: bool) -> Result<bool> {
+pub fn env_bool(key: &str, default: bool) -> Result<bool> {
     env::var_os(key).map_or(Ok(default), |v| {
         crate::config::boolean(Some(v.as_bytes()))
             .map_err(|_| Error::invalid(format!("bad boolean environment value '{}' for '{key}'", v.to_string_lossy())))
@@ -457,7 +457,11 @@ impl Config {
     }
     /// Git normalizes the system path lexically, but preserves the global path spelling.
     pub fn system_path() -> PathBuf {
-        let path = PathBuf::from(env::var_os("GIT_CONFIG_SYSTEM").unwrap_or_else(|| "/etc/gitconfig".into()));
+        Self::normalize_path(PathBuf::from(env::var_os("GIT_CONFIG_SYSTEM").unwrap_or_else(|| "/etc/gitconfig".into())))
+    }
+
+    /// Lexical spelling for system configuration and reported variable paths, without following links.
+    pub fn normalize_path(path: PathBuf) -> PathBuf {
         let mut clean = PathBuf::new();
         for component in path.components() {
             match component {

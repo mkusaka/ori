@@ -1,7 +1,13 @@
 use crate::{Context, ExitStatus, Standalone, output_error};
-use fori_core::Result;
+use fori_core::{Error, Result};
 use fori_repo::Config;
-use std::{env, ffi::OsString, io::Write, os::unix::ffi::OsStringExt, path::PathBuf};
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    io::Write,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+};
 
 // Listing order from Git builtin/var.c:git_vars.
 const KEYS: &[&str] = &[
@@ -27,34 +33,67 @@ const KEYS: &[&str] = &[
 ];
 
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&ctx.repo.config, ctx.out, args)
+    execute(&ctx.repo.config, ctx.repo.layout.config_base(&ctx.cwd), ctx.out, args)
 }
 
 pub(super) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&ctx.config, ctx.out, args)
+    execute(&ctx.config, &ctx.cwd, ctx.out, args)
 }
 
-fn execute(config: &Config, out: &mut dyn Write, mut args: &[OsString]) -> Result<ExitStatus> {
+fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, mut args: &[OsString]) -> Result<ExitStatus> {
+    if matches!(args, [arg] if matches!(arg.as_bytes(), b"--git-completion-helper" | b"--git-completion-helper-all")) {
+        out.write_all(b"\n").map_err(output_error)?;
+        return Ok(ExitStatus::Success);
+    }
     let mut list = false;
     let mut nul = false;
     while let Some((arg, tail)) = args.split_first() {
-        let Some(opts) = arg.as_encoded_bytes().strip_prefix(b"-") else { break };
+        let Some(opts) = arg.as_bytes().strip_prefix(b"-").filter(|v| !v.is_empty()) else { break };
         args = tail;
-        if opts == b"-" {
-            break;
+        match opts {
+            b"-" | b"-end-of-options" => break,
+            b"-help" | b"-help-all" => return crate::help::usage(out, b"var"),
+            [b'-', long @ ..] => {
+                eprintln!("error: unknown option `{}'", String::from_utf8_lossy(long));
+                return crate::help::usage_error(b"var");
+            }
+            _ if crate::options::short_typo(arg.as_bytes(), &[]) => return Ok(ExitStatus::Usage),
+            _ => (),
         }
-        for opt in opts {
+        for (index, &opt) in opts.iter().enumerate() {
             match opt {
                 b'l' => list = true,
                 b'z' => nul = true,
-                _ => return Ok(ExitStatus::Usage),
+                b'h' => return crate::help::usage(out, b"var"),
+                _ if !opt.is_ascii() => {
+                    eprintln!(
+                        "error: unknown non-ascii option in string: `-{}'",
+                        String::from_utf8_lossy(&opts[index..])
+                    );
+                    return crate::help::usage_error(b"var");
+                }
+                _ => {
+                    eprintln!("error: unknown switch `{}'", if opt.is_ascii_control() { '?' } else { char::from(opt) });
+                    return crate::help::usage_error(b"var");
+                }
             }
         }
     }
     if list != args.is_empty() {
-        return Ok(ExitStatus::Usage);
+        return crate::help::usage_error(b"var");
     }
     let mut bytes = Vec::new();
+    // A later invalid declaration or variable does not suppress earlier records.
+    let result = render(config, cwd, args, nul, &mut bytes);
+    out.write_all(&bytes).map_err(output_error)?;
+    match result? {
+        ExitStatus::Usage => crate::help::usage_error(b"var"),
+        status => Ok(status),
+    }
+}
+
+fn render(config: &Config, cwd: &Path, args: &[OsString], nul: bool, bytes: &mut Vec<u8>) -> Result<ExitStatus> {
+    let list = args.is_empty();
     let mut record = |key: Option<&[u8]>, value: Option<&[u8]>| {
         if let Some(key) = key {
             bytes.extend_from_slice(key);
@@ -65,10 +104,34 @@ fn execute(config: &Config, out: &mut dyn Write, mut args: &[OsString]) -> Resul
         bytes.extend_from_slice(value.unwrap_or_default());
         bytes.push(if nul { 0 } else { b'\n' });
     };
-    if list {
-        for (_, key, value) in config.entries() {
+    // Git processes every declaration before reading variables, even overridden ones.
+    let mut attributes = None;
+    for (index, (source, key, value)) in config.entries().enumerate() {
+        if list {
             record(Some(key), value);
         }
+        if !matches!(key, b"core.commentchar" | b"core.commentstring" | b"core.attributesfile") {
+            continue;
+        }
+        let name = String::from_utf8_lossy(key);
+        let problem = match value {
+            None => format!("missing value for '{name}'"),
+            Some(raw) if key == b"core.attributesfile" => {
+                attributes = crate::config::path_value(cwd, raw)?.map(|p| PathBuf::from(OsStr::from_bytes(&p)));
+                continue;
+            }
+            Some(b"") => format!("{name} must have at least one character"),
+            Some(raw) if raw.contains(&b'\n') => format!("{name} cannot contain newline"),
+            _ => continue,
+        };
+        eprintln!("error: {problem}");
+        return Err(Error::invalid(match (&source.file, config.entry_line(index)) {
+            (Some(path), Some(line)) => {
+                let path = path.strip_prefix(cwd).unwrap_or(path);
+                format!("bad config variable '{name}' in file '{}' at line {line}", path.display())
+            }
+            _ => format!("unable to parse '{name}' from command-line config"),
+        }));
     }
     let mut status = ExitStatus::Success;
     let keys = if list { KEYS.to_vec() } else { args.iter().map(|a| a.to_str().unwrap_or_default()).collect() };
@@ -78,20 +141,13 @@ fn execute(config: &Config, out: &mut dyn Write, mut args: &[OsString]) -> Resul
             status = ExitStatus::Usage;
             break;
         }
-        let values = values(config, key, list)?;
+        let values = values(config, key, list, attributes.as_deref())?;
         if !named && values.is_empty() {
             status = ExitStatus::Failure;
         }
         for value in values {
             record(named.then_some(key.as_bytes()), Some(&value));
         }
-    }
-    out.write_all(&bytes).map_err(output_error)?;
-    if status == ExitStatus::Usage {
-        crate::help::usage(&mut std::io::stderr(), b"var")?;
-        eprintln!(
-            "\n    -l                    list all variables\n    -z                    terminate entries with NUL\n"
-        );
     }
     Ok(status)
 }
@@ -117,7 +173,7 @@ fn xdg() -> Option<PathBuf> {
         .map(|p| p.join("git"))
 }
 
-fn paths(c: &Config, key: &str) -> Result<Vec<Vec<u8>>> {
+fn paths(key: &str, attributes: Option<&Path>) -> Result<Vec<Vec<u8>>> {
     let mut paths = Vec::new();
     match key {
         "GIT_CONFIG_GLOBAL" => {
@@ -131,20 +187,35 @@ fn paths(c: &Config, key: &str) -> Result<Vec<Vec<u8>>> {
             }
         }
         "GIT_ATTR_GLOBAL" => {
-            paths.extend(c.path("core.attributesfile")?.or_else(|| xdg().map(|p| p.join("attributes"))))
+            paths.extend(attributes.map(Path::to_owned).or_else(|| xdg().map(|p| p.join("attributes"))))
         }
         _ => {
             let system = key == "GIT_CONFIG_SYSTEM";
             let disable = if system { "GIT_CONFIG_NOSYSTEM" } else { "GIT_ATTR_NOSYSTEM" };
-            if !variable(disable).is_some_and(|v| fori_repo::config_boolean(Some(&v)).unwrap_or(false)) {
-                paths.push(if system { Config::system_path() } else { PathBuf::from("/etc/gitattributes") });
+            if !fori_repo::env_bool(disable, false)? {
+                paths.push(if system {
+                    env::var_os(key).map(PathBuf::from).unwrap_or_else(Config::system_path)
+                } else {
+                    PathBuf::from("/etc/gitattributes")
+                });
             }
         }
     }
-    Ok(paths.into_iter().map(|p| p.into_os_string().into_vec()).collect())
+    Ok(paths
+        .into_iter()
+        .map(|path| {
+            let raw = path.as_os_str().as_bytes();
+            let directory = raw.ends_with(b"/.") || raw.ends_with(b"/..");
+            let mut path = Config::normalize_path(path);
+            if directory && !path.as_os_str().is_empty() {
+                path.push("");
+            }
+            path.into_os_string().into_vec()
+        })
+        .collect())
 }
 
-fn values(c: &Config, key: &str, list: bool) -> Result<Vec<Vec<u8>>> {
+fn values(c: &Config, key: &str, list: bool, attributes: Option<&Path>) -> Result<Vec<Vec<u8>>> {
     let setting = |key| c.get(key).map(<[u8]>::to_vec);
     let value = match key {
         "GIT_EDITOR" => editor(c),
@@ -157,16 +228,11 @@ fn values(c: &Config, key: &str, list: bool) -> Result<Vec<Vec<u8>>> {
                 .or_else(|| setting("init.defaultbranch"))
                 .unwrap_or_else(|| b"master".to_vec()),
         ),
-        "GIT_COMMENT_STRING" => Some(
-            c.entries()
-                .rev()
-                .find_map(|(_, k, v)| matches!(k, b"core.commentchar" | b"core.commentstring").then_some(v).flatten())
-                .filter(|v| !v.eq_ignore_ascii_case(b"auto"))
-                .unwrap_or(b"#")
-                .to_vec(),
-        ),
+        "GIT_COMMENT_STRING" => Some(crate::config::editor::comment_prefix(c)?.to_vec()),
         "GIT_HOSTNAME" => fori_repo::hostname().map(OsStringExt::into_vec),
-        "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_ATTR_SYSTEM" | "GIT_ATTR_GLOBAL" => return paths(c, key),
+        "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_ATTR_SYSTEM" | "GIT_ATTR_GLOBAL" => {
+            return paths(key, attributes);
+        }
         _ => {
             let author = key.starts_with("GIT_AUTHOR_");
             let id = if list {
