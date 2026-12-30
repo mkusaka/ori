@@ -296,6 +296,16 @@ impl<H: HashKind> Session<H> {
         self.caps.filter && (!self.legacy || self.shallow.is_empty() || self.http_legacy())
     }
 
+    fn check_options(&self, shallow: bool, filter: Option<protocol::BlobFilter>) -> io::Result<()> {
+        if filter.is_some() && !self.supports_filter() {
+            return Err(unsupported("server lacks filter support"));
+        }
+        if shallow && !self.supports_depth() {
+            return Err(unsupported("server lacks v2 shallow support"));
+        }
+        Ok(())
+    }
+
     pub fn fetch_with(
         mut self,
         wants: &[Id<H>],
@@ -308,12 +318,7 @@ impl<H: HashKind> Session<H> {
         if !self.legacy && !self.caps.fetch {
             return Err(unsupported("server lacks fetch"));
         }
-        if filter.is_some() && !self.supports_filter() {
-            return Err(unsupported("server lacks filter support"));
-        }
-        if (depth.is_some() || !shallow.is_empty()) && !self.supports_depth() {
-            return Err(unsupported("server lacks v2 shallow support"));
-        }
+        self.check_options(depth.is_some() || !shallow.is_empty(), filter)?;
         if self.legacy {
             if depth.as_ref().is_some_and(|d| !self.supports_depth_request(d)) {
                 return Err(unsupported("server lacks required legacy fetch capabilities"));
@@ -525,21 +530,33 @@ impl<H: HashKind> Session<H> {
 
     /// Repeat the filter on every round: a ready response already contains the pack.
     pub fn negotiate_filtered_with(
-        mut self,
+        self,
         wants: &[Id<H>],
         haves: &[Id<H>],
         common: &mut Vec<Id<H>>,
         filter: Option<protocol::BlobFilter>,
         change: impl FnMut(Id<H>, bool) -> io::Result<()>,
     ) -> io::Result<Progress<H>> {
+        self.negotiate_shallow_with(wants, haves, common, &[], filter, change)
+    }
+
+    /// Repeat the client's original boundaries without requesting a depth change.
+    pub fn negotiate_shallow_with(
+        mut self,
+        wants: &[Id<H>],
+        haves: &[Id<H>],
+        common: &mut Vec<Id<H>>,
+        shallow: &[Id<H>],
+        filter: Option<protocol::BlobFilter>,
+        change: impl FnMut(Id<H>, bool) -> io::Result<()>,
+    ) -> io::Result<Progress<H>> {
         if !self.supports_rounds() {
             return Err(unsupported("protocol v2 fetch round"));
         }
-        if filter.is_some() && !self.supports_filter() {
-            return Err(unsupported("server lacks filter support"));
-        }
+        self.check_options(!shallow.is_empty(), filter)?;
         let header = self.caps.header(super::Command::Fetch)?;
-        let request = protocol::fetch_with(header, wants, haves, Round::Negotiate, (&[], None), filter, &self.pack)?;
+        let request =
+            protocol::fetch_with(header, wants, haves, Round::Negotiate, (shallow, None), filter, &self.pack)?;
         self.upload.request(&request)?;
         let mut reader = Metadata::new(&mut self.upload, Some(&self.caps.diagnostics));
         reader.banded = self.pack.sideband_all;
@@ -729,7 +746,8 @@ pub struct Pack {
     storage: Vec<u8>,
     raw: bool,
     pending: Range<usize>,
-    continued: bool,
+    progress: metadata::Line,
+    trace_prefix: &'static [u8],
     finished: bool,
 }
 
@@ -750,7 +768,8 @@ impl Pack {
             storage: vec![0; capacity],
             raw: framing == Framing::Raw,
             pending: 0..0,
-            continued: false,
+            progress: Default::default(),
+            trace_prefix: b"PACK",
             finished: false,
         };
         if pack.raw {
@@ -786,32 +805,29 @@ impl Pack {
                 if let Some(send) = fori_core::trace::packet_sink() {
                     send(false, b"0000");
                 }
-                if self.continued {
-                    eprintln!();
-                }
+                self.progress.finish(&self.diagnostics, &mut io::stderr().lock());
                 self.finished = true;
                 break;
             }
             let size = len.checked_sub(4).ok_or_else(|| invalid("unexpected marker in pack"))?;
             let buf = self.storage.get_mut(..size).ok_or_else(|| invalid("packet too large"))?;
             self.upload.read_exact(buf)?;
-            if let Some(send) = fori_core::trace::packet_sink() {
-                send(false, buf);
-            }
             match packet::sideband(buf)? {
                 Band::Pack(bytes) => {
+                    if trace_signature(&mut self.trace_prefix, bytes)
+                        && let Some(send) = fori_core::trace::packet_sink()
+                    {
+                        send(false, b"\x01PACK");
+                    }
                     fori_core::trace::pack(bytes);
                     self.pending = 1..size;
                 }
-                Band::Fatal(_) => return Err(invalid("remote failed while sending pack")),
+                Band::Fatal(_) => {
+                    self.progress.finish(&self.diagnostics, &mut io::stderr().lock());
+                    return Err(invalid("remote failed while sending pack"));
+                }
                 Band::Progress(bytes) => {
-                    // no-progress suppresses pack counters, not server hook diagnostics.
-                    let _ = super::push::sideband::diagnostic(
-                        &self.diagnostics,
-                        &mut io::stderr().lock(),
-                        &mut self.continued,
-                        bytes,
-                    );
+                    self.progress.receive(&self.diagnostics, &mut io::stderr().lock(), bytes);
                 }
             }
         }
@@ -826,6 +842,19 @@ impl Pack {
         self.upload.end_response()?;
         self.upload.finish()
     }
+}
+
+// Packet traces get one marker, never binary data, even if the signature spans packets.
+fn trace_signature(remaining: &mut &'static [u8], bytes: &[u8]) -> bool {
+    if remaining.is_empty() {
+        return false;
+    }
+    if bytes.starts_with(remaining) {
+        *remaining = &[];
+        return true;
+    }
+    *remaining = remaining.strip_prefix(bytes).unwrap_or_default();
+    false
 }
 
 impl Read for Pack {
@@ -941,6 +970,26 @@ mod tests {
                 assert_eq!(session.supports_depth_request(&depth), supported, "{extra} {depth:?}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shallow_round_requires_advertised_support() -> io::Result<()> {
+        let mut helper = Command::new("/bin/sh");
+        helper.arg("-c").arg(r"printf '000eversion 2\n0011fetch=filter\n0000'");
+        let peer = crate::session::Negotiated::start(crate::process::Upload::local(helper, Path::new("."))?)?;
+        let session = peer.by_id::<Sha1>()?;
+        let tip = Id::from_hex(&[b'1'; 40]).unwrap();
+        let result = session.negotiate_shallow_with(
+            &[tip],
+            &[tip],
+            &mut Vec::new(),
+            &[tip],
+            Some(protocol::BlobFilter::OMIT),
+            |_, _| Ok(()),
+        );
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Unsupported
+            && e.to_string().contains("server lacks v2 shallow support")));
         Ok(())
     }
 
@@ -1164,6 +1213,24 @@ mod tests {
         let mut helper = Command::new("/bin/sh");
         helper.arg("-c").arg(format!(r"printf '0009\001PACK0006\002.{tail}'; exit {code}"));
         Pack::new(Channel::Stream(crate::process::Upload::local(helper, Path::new("."))?), Framing::Sideband64k)
+    }
+
+    #[test]
+    fn trace_marker_requires_one_complete_leading_signature() {
+        for split in 0..=4 {
+            let mut remaining: &'static [u8] = b"PACK";
+            let bytes = b"PACKbody";
+            assert_eq!(trace_signature(&mut remaining, &bytes[..split]), split == 4);
+            assert!(!trace_signature(&mut remaining, b""));
+            assert_eq!(trace_signature(&mut remaining, &bytes[split..]), split != 4);
+            assert!(!trace_signature(&mut remaining, b"PACK"));
+        }
+        for first in [b"bad".as_slice(), b"PAC"] {
+            let mut remaining: &'static [u8] = b"PACK";
+            assert!(!trace_signature(&mut remaining, first));
+            assert!(!trace_signature(&mut remaining, b"X"));
+            assert!(!trace_signature(&mut remaining, b"PACK"));
+        }
     }
 
     #[test]

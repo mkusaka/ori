@@ -40,13 +40,13 @@ impl<'a, R: Read> Metadata<'a, R> {
 // Buffer at most one packet's worth of a logical line. A URL or terminal
 // escape may straddle packets, even with primary data between the fragments.
 #[derive(Default)]
-struct Line {
+pub(super) struct Line {
     bytes: Vec<u8>,
     overflow: bool,
 }
 
 impl Line {
-    fn receive(&mut self, style: &Diagnostics, out: &mut impl Write, bytes: &[u8]) {
+    pub(super) fn receive(&mut self, style: &Diagnostics, out: &mut impl Write, bytes: &[u8]) {
         for part in bytes.split_inclusive(|b| matches!(b, b'\r' | b'\n')) {
             if part.len() > MAX_DATA - self.bytes.len() {
                 self.overflow = true;
@@ -59,7 +59,7 @@ impl Line {
         }
     }
 
-    fn finish(&mut self, style: &Diagnostics, out: &mut impl Write) {
+    pub(super) fn finish(&mut self, style: &Diagnostics, out: &mut impl Write) {
         if self.overflow || self.bytes.windows(3).any(|w| w == b"://") {
             self.bytes.clear();
             self.bytes.extend_from_slice(b"<redacted>\n");

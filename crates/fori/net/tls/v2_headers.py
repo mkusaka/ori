@@ -21,10 +21,58 @@ PROGRESS = {
     'control': [b'warning: a\x07b\x1b[2K\n'],
     'colour': [b'warning: activity\n'],
     'allowed': [b'cursor \x1b[2K\n'],
+    'pack-split': [b'first ', b'line\nsecond\n'],
+    'pack-updates': [b'one\rtwo', b'\r\n'],
+    'pack-blank': [b'', b'\n'],
+    'pack-control': [b'warning: a\x07b\x1b[2K\n'],
+    'pack-allowed': [b'cursor \x1b[2K\n'],
+    'pack-colour': [b'warning: activity\n'],
+    'pack-end': [b'last line'],
+    'pack-packets-only': [b'packet trace\n'],
+    'pack-binary-only': [b'binary trace\n'],
 }
 
 
+def pack_response(data, fault):
+    header = packet(b'\x01packfile\n')
+    assert data.startswith(header)
+    data = data[len(header):]
+    raw = bytearray()
+    while data != b'0000':
+        n = int(data[:4], 16)
+        assert n >= 5 and data[4] == 1
+        raw.extend(data[5:n])
+        data = data[n:]
+    assert raw.startswith(b'PACK') and len(raw) < 65515
+    Path(os.environ['CAPTURE']+'.sent').write_bytes(raw)
+    if fault == 'pack-invalid':
+        return header + packet(b'\x01invalid-private-body') + b'0000'
+    if fault == 'pack-unknown':
+        return header + packet(b'\x04invalid-private-body') + b'0000'
+    if fault == 'pack-wrong-prefix':
+        return (header + packet(b'\x01PAC') + packet(b'\x01Xinvalid-private-body')
+                + packet(b'\x01'+raw) + b'0000')
+    if fault == 'pack-partial-fatal':
+        return (header + packet(b'\x01PA') + packet(b'\x02before failure')
+                + packet(b'\x03private-failure') + b'0000')
+    if fault == 'pack-fatal':
+        return header + packet(b'\x01'+raw) + packet(b'\x02before failure\n') + packet(b'\x03private-failure') + b'0000'
+    if fault == 'pack-private':
+        parts = [b'location https:/', b'/private.invalid/path\nnormal\n']
+    elif fault == 'pack-overflow':
+        parts = [b'x'*40000, b'y'*40000+b'discard\nnormal\n']
+    else:
+        parts = PROGRESS[fault]
+    # Interleave primary bytes with diagnostics, including the signature itself.
+    first, rest = parts[0], parts[1:]
+    return (header + packet(b'\x01P') + packet(b'\x02'+first) + packet(b'\x01A') + packet(b'\x02')
+            + packet(b'\x01CK') + packet(b'\x01'+raw[4:])
+            + b''.join(packet(b'\x02'+part) for part in rest) + b'0000')
+
+
 def response(data, fault):
+    if fault.startswith('pack-'):
+        return pack_response(data, fault)
     if fault in ('boundary', 'marker'):
         header = packet(b'\x01shallow-info\n')
         assert data.startswith(header), data[:24]
@@ -55,6 +103,8 @@ def response(data, fault):
 def service():
     source = sys.argv[1]
     env = dict(os.environ, GIT_PROTOCOL='version=2')
+    env.pop('GIT_TRACE_PACKET', None)
+    env.pop('GIT_TRACE_PACKFILE', None)
     mode = env['OFFER']
 
     def upload(data, *args):
@@ -126,9 +176,9 @@ def check(root, client):
     def run(tool, case, mode, dest, fault=''):
         capture = root/(dest+fault+'.jsonl')
         args = [tool, '-c', 'protocol.version=2']
-        if fault == 'colour':
+        if fault in ('colour', 'pack-colour'):
             args.extend(['-c', 'color.remote=always'])
-        if fault == 'allowed':
+        if fault in ('allowed', 'pack-allowed'):
             args.extend(['-c', 'sideband.allowControlCharacters=erase'])
         if case == 'sid':
             args.extend(['-c', 'transfer.advertiseSID=true'])
@@ -153,13 +203,24 @@ def check(root, client):
             args.append(dest)
         child = dict(env, CAPTURE=str(capture), OFFER=mode, FAULT=fault)
         trace = root/(dest+'.packets')
-        if fault in ('private', 'overflow', 'message-fatal'):
+        pack_control = fault.startswith('pack-') and tool != git
+        if fault in ('private', 'overflow', 'message-fatal') or (pack_control and fault != 'pack-binary-only'):
             child['GIT_TRACE_PACKET'] = str(trace)
+        complete = fault in PROGRESS or fault in ('pack-private', 'pack-overflow')
+        if pack_control and complete and fault != 'pack-packets-only':
+            child['GIT_TRACE_PACKFILE'] = str(root/(dest+'.pack'))
         result = sp.run(args, env=child, cwd=root, timeout=25, capture_output=True)
         if 'GIT_TRACE_PACKET' in child:
             packets = trace.read_bytes()
             assert b'command=fetch' in packets
-            assert not any(value in packets for value in (b'private.invalid', b'private-failure', b'discard'))
+            assert not any(value in packets for value in (b'private.invalid', b'private-failure', b'discard',
+                                                          b'invalid-private-body', b'x'*100))
+            if pack_control:
+                # No partial prefixes or false markers, even if a rejected body later contains PACK.
+                assert b'\\1P' not in packets
+                assert packets.count(b'PACK ...') == int(complete or fault == 'pack-fatal'), (fault, len(packets))
+        if 'GIT_TRACE_PACKFILE' in child:
+            assert Path(child['GIT_TRACE_PACKFILE']).read_bytes() == Path(str(capture)+'.sent').read_bytes()
         rows = [json.loads(line) for line in capture.read_text().splitlines()]
         if mode in ('banded', 'plain'):
             requests = Path(str(capture)+'.args').read_text().splitlines()
@@ -169,12 +230,15 @@ def check(root, client):
             assert not any(field.startswith('packfile-uris') for field in fields), fields
             if fault:
                 assert Path(str(capture)+'.injected').read_text() == fault
-            if fault in ('private', 'overflow'):
+            if fault in ('private', 'overflow', 'pack-private', 'pack-overflow'):
                 assert result.stderr == b'remote: <redacted>        \nremote: normal        \n', result.stderr[:100]
             elif fault and fault not in PROGRESS:
                 assert result.returncode == 128 and not (root/dest).exists(), (fault, result)
-                if fault == 'message-fatal':
+                if fault in ('message-fatal', 'pack-fatal'):
                     assert result.stderr.startswith(b'remote: before failure        \n')
+                    assert b'private-failure' not in result.stderr
+                if fault == 'pack-partial-fatal':
+                    assert result.stderr.startswith(b'remote: before failure\n')
                     assert b'private-failure' not in result.stderr
                 return
             # Compare option bytes exactly; duplicate wants are a separate planner decision.
@@ -246,10 +310,11 @@ def check(root, client):
                 assert got == want, (fault, got, want)
                 print('progress', fault, 'paired', repr(got[-1]), flush=True)
         if client != git and fmt == 'sha1':
-            for fault in ('private', 'overflow'):
+            for fault in ('private', 'overflow', 'pack-private', 'pack-overflow'):
                 run(client, 'clone', 'banded', 'live-'+fault, fault)
                 print(fault, 'redacted, next line intact')
-            for fault in ('plain', 'uri', 'fatal', 'band', 'cut', 'message-fatal'):
+            for fault in ('plain', 'uri', 'fatal', 'band', 'cut', 'message-fatal',
+                          'pack-invalid', 'pack-unknown', 'pack-wrong-prefix', 'pack-partial-fatal', 'pack-fatal'):
                 name = 'retry-'+fault
                 run(client, 'clone', 'banded', name, fault)
                 run(client, 'clone', 'banded', name)

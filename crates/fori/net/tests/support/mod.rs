@@ -283,11 +283,55 @@ fn filtered_rounds<H: HashKind>(repo: &Repo, tip: Id<H>, banded: bool) -> io::Re
     assert_eq!(common, [tip]);
     io::copy(&mut pack, &mut io::sink())?;
     pack.finish()?;
-    let packets = fs::read_to_string(trace)?;
+    let packets = fs::read_to_string(&trace)?;
     assert_eq!(packets.matches("< sideband-all").count(), if banded { 2 } else { 0 });
     assert!(!packets.contains("< packfile-uris "));
     assert_eq!(packets.matches("< filter blob:none").count(), 2);
     assert_eq!(packets.matches(&format!("< want {tip}")).count(), 2);
+    assert!(!packets.contains("< shallow "));
+
+    for ready in [false, true] {
+        let start = fs::metadata(&trace)?.len() as usize;
+        let session = open(true)?;
+        let Progress::Continue(session) =
+            session.negotiate_shallow_with(&[tip], &[Id::null()], &mut common, &[tip], filter, change)?
+        else {
+            panic!("unexpected common commit")
+        };
+        assert!(common.is_empty());
+        let mut pack = if ready {
+            let Progress::Ready(pack) =
+                session.negotiate_shallow_with(&[tip], &[tip], &mut common, &[tip], filter, change)?
+            else {
+                panic!("missing shallow pack")
+            };
+            assert_eq!(common, [tip]);
+            pack
+        } else {
+            session.fetch_with(&[tip], &[], &[tip], None, filter, change)?
+        };
+        io::copy(&mut pack, &mut io::sink())?;
+        pack.finish()?;
+        let trace = fs::read_to_string(&trace)?;
+        let rows: Vec<_> = trace[start..]
+            .lines()
+            .filter_map(|row| row.split_once("upload-pack< ").map(|(_, v)| v))
+            .filter(|v| {
+                v.starts_with("shallow ")
+                    || v.starts_with("deepen")
+                    || v.starts_with("filter ")
+                    || v.starts_with("want ")
+                    || *v == "done"
+            })
+            .collect();
+        let shallow = format!("shallow {tip}");
+        let want = format!("want {tip}");
+        let mut expected = [shallow.as_str(), "filter blob:none", &want].repeat(2);
+        if !ready {
+            expected.push("done");
+        }
+        assert_eq!(rows, expected);
+    }
     Ok(())
 }
 
