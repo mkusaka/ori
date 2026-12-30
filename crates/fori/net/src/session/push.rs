@@ -70,6 +70,24 @@ pub struct Reports<H: HashKind> {
     pub rewrites: HashMap<usize, Vec<Rewrite<H>>>,
 }
 
+#[derive(Debug)]
+struct InvalidReportStatus;
+
+impl std::fmt::Display for InvalidReportStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid push status")
+    }
+}
+
+impl std::error::Error for InvalidReportStatus {}
+
+/// An unknown status token named a still-pending command after `unpack ok`.
+/// This is a failed parse, not a receipt. No part of the report can authorize
+/// tracking updates or a retry, and the peer may already have applied the push.
+pub fn invalid_report_status(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<InvalidReportStatus>())
+}
+
 fn report<H: HashKind>(input: impl Read, changes: &[Update<'_, H>], v2: bool) -> io::Result<Reports<H>> {
     let mut packets = Reader::new(input);
     let unpack = line(&mut packets)?
@@ -108,6 +126,18 @@ fn report<H: HashKind>(input: impl Read, changes: &[Update<'_, H>], v2: bool) ->
             let text = fields.next().unwrap_or(b"failed");
             (name, if failed { Status::UnpackFailed(text.to_vec()) } else { Status::Rejected(text.to_vec()) })
         } else {
+            // Do not classify unrelated refs, broken option rows or missing fields as a bad verdict.
+            let mut fields = reply.splitn(2, |&b| b == b' ');
+            if !failed
+                && let (Some(token), Some(name)) = (fields.next(), fields.next())
+                && !token.is_empty()
+                && token != b"option"
+                && token.iter().all(u8::is_ascii_graphic)
+                && let Some(&index) = positions.get(name)
+                && results[index].is_none()
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, InvalidReportStatus));
+            }
             return Err(invalid("invalid push status"));
         };
         let index = *positions.get(name).ok_or_else(|| invalid("unexpected push status"))?;
@@ -381,6 +411,186 @@ impl<H: HashKind> Session<H> {
 mod tests {
     use super::*;
     use fori_core::Sha1;
+
+    fn packets(rows: &[&[u8]]) -> io::Result<Vec<u8>> {
+        let mut wire = Vec::new();
+        for row in rows {
+            Packet::Data(row).encode(&mut wire)?;
+        }
+        Packet::Flush.encode(&mut wire)?;
+        Ok(wire)
+    }
+
+    #[test]
+    fn bad_verdict_is_an_outer_error_without_peer_text() -> io::Result<()> {
+        let changes =
+            [b"refs/heads/a", b"refs/heads/b"].map(|name| Update { old: Id::<Sha1>::null(), new: Id::null(), name });
+        for v2 in [false, true] {
+            for bad in [b"xx refs/heads/b\n".as_slice(), b"no refs/heads/b", b"private-token refs/heads/b\n"] {
+                for first in [b"ok refs/heads/a\n".as_slice(), b"ng refs/heads/a denied\n"] {
+                    let wire = packets(&[b"unpack ok\n", first, bad, b"ok refs/heads/b\n"])?;
+                    let Err(error) = report(wire.as_slice(), &changes, v2) else {
+                        panic!("bad verdict released a partial report")
+                    };
+                    assert!(invalid_report_status(&error));
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                    assert_eq!(error.to_string(), "invalid push status");
+                    assert!(!format!("{error:?}").contains("private-token"));
+                    assert!(crate::process::remote_status(&error).is_none());
+                    assert!(!invalid_report_status(&invalid("invalid push status")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn other_report_errors_do_not_impersonate_a_bad_verdict() -> io::Result<()> {
+        let changes = [Update { old: Id::<Sha1>::null(), new: Id::null(), name: b"refs/heads/a" }];
+        for v2 in [false, true] {
+            for row in [
+                b"xx".as_slice(),
+                b" refs/heads/a",
+                b"xx ",
+                b"xx  refs/heads/a",
+                b"xx refs/heads/a extra",
+                b"xx refs/heads/b",
+                b"xx refs/heads/a\r\n",
+                b"x\nx refs/heads/a",
+                b"x\0x refs/heads/a",
+                b"x\tx refs/heads/a",
+                b"\xff refs/heads/a",
+                b"ok refs/heads/b",
+                b"ng refs/heads/b denied",
+                b"option refs/heads/a",
+                b"ERR refs/heads/a",
+            ] {
+                let wire = packets(&[b"unpack ok", row])?;
+                let Err(error) = report(wire.as_slice(), &changes, v2) else { panic!("accepted {row:?}") };
+                assert!(!invalid_report_status(&error), "{row:?}");
+            }
+            let bad = b"xx refs/heads/a".as_slice();
+            for rows in [
+                vec![bad],
+                vec![b"unpack failed", bad],
+                vec![b"unpack ok", b"ok refs/heads/a", bad],
+                vec![b"unpack ok", b"ng refs/heads/a denied", bad],
+            ] {
+                let wire = packets(&rows)?;
+                let Err(error) = report(wire.as_slice(), &changes, v2) else { panic!("accepted {rows:?}") };
+                assert!(!invalid_report_status(&error));
+            }
+            let wire = packets(&[b"unpack ok", bad])?;
+            for end in 0..wire.len() - 4 {
+                let Err(error) = report(&wire[..end], &changes, v2) else { panic!("accepted prefix {end}") };
+                assert!(!invalid_report_status(&error), "prefix {end}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_and_missing_are_still_reported_by_the_peer() -> io::Result<()> {
+        let changes =
+            [b"refs/heads/a", b"refs/heads/b"].map(|name| Update { old: Id::<Sha1>::null(), new: Id::null(), name });
+        let wire = packets(&[b"unpack ok", b"ng refs/heads/a invalid push status"])?;
+        for v2 in [false, true] {
+            let result = report(wire.as_slice(), &changes, v2)?;
+            assert_eq!(result.statuses, [Status::Rejected(b"invalid push status".to_vec()), Status::Missing]);
+            assert!(!result.unpack_failed);
+            assert!(result.rewrites.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_pending_names_match_exactly() -> io::Result<()> {
+        let changes = [Update { old: Id::<Sha1>::null(), new: Id::null(), name: b"refs/heads/\xff" }];
+        for (row, expected) in [(b"xx refs/heads/\xff", true), (b"xx refs/heads/\xfe", false)] {
+            let wire = packets(&[b"unpack ok", row])?;
+            let Err(error) = report(wire.as_slice(), &changes, true) else { panic!("accepted bad verdict") };
+            assert_eq!(invalid_report_status(&error), expected);
+        }
+        Ok(())
+    }
+
+    fn outcome<H: HashKind>(banded: bool, v2: bool, verdict: &[u8]) -> io::Result<()> {
+        use crate::{process::Upload, session::Negotiated};
+        use std::{
+            path::Path,
+            process::Command,
+            sync::{Arc, Mutex},
+        };
+
+        #[derive(Clone, Default)]
+        struct Sent(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sent {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tip = Id::<H>::from_hex(&vec![b'1'; H::LEN * 2]).unwrap();
+        let report = if v2 { "report-status-v2" } else { "report-status" };
+        let sideband = if banded { " side-band-64k" } else { "" };
+        let greeting = format!("{tip} refs/heads/main\0{report}{sideband} object-format={}\n", H::FORMAT.name());
+        let mut wire = packets(&[greeting.as_bytes()])?;
+        let response = packets(&[b"unpack ok\n", verdict])?;
+        if banded {
+            // Split the nested packet header and status token across channel-one packets.
+            for chunk in response.chunks(2) {
+                Packet::Data(&[b"\x01".as_slice(), chunk].concat()).encode(&mut wire)?;
+            }
+            Packet::Flush.encode(&mut wire)?;
+        } else {
+            wire.extend(response);
+        }
+        let mut wrapper = Command::new("/bin/sh");
+        wrapper.arg("-c").arg("exit 42");
+        let mut upload = Upload::local(wrapper, Path::new("."))?;
+        let sent = Sent::default();
+        upload.input = Box::new(sent.clone());
+        upload.output = Box::new(io::Cursor::new(wire));
+        let session = Negotiated::start(upload)?.list::<H>(|_| Ok(()))?;
+        let name = b"refs/heads/new";
+        let change = Update { old: Id::null(), new: tip, name };
+        let result =
+            session.push_outcome(Diagnostics::default(), &[change], false, &[], &[], |out| out.write_all(b"PACK"));
+        let bytes = sent.0.lock().unwrap();
+        let (command, rest) = crate::packet::parse(&bytes)?;
+        assert!(matches!(command, Packet::Data(data) if data.windows(name.len()).any(|s| s == name)));
+        assert_eq!(rest, b"0000PACK");
+        if verdict.starts_with(b"ok ") {
+            let (reports, exit) = result?;
+            assert_eq!(reports.statuses, [Status::Accepted]);
+            let error = exit.unwrap_err();
+            assert!(!invalid_report_status(&error));
+            assert_eq!(crate::process::remote_status(&error).unwrap().code(), Some(42));
+        } else {
+            let Err(error) = result else { panic!("bad verdict returned reports") };
+            assert!(invalid_report_status(&error));
+            assert!(crate::process::remote_status(&error).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bad_verdict_is_distinct_from_a_late_wrapper_exit() -> io::Result<()> {
+        for banded in [false, true] {
+            for v2 in [false, true] {
+                for verdict in [b"xx refs/heads/new\n", b"ok refs/heads/new\n"] {
+                    outcome::<Sha1>(banded, v2, verdict)?;
+                    outcome::<fori_core::Sha256>(banded, v2, verdict)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn multiple_reports_for_one_command() -> io::Result<()> {
         let changes = [Update { old: Id::<Sha1>::null(), new: Id::null(), name: b"refs/for/main" }];
