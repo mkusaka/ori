@@ -5,6 +5,7 @@ mod bitmap;
 mod cache;
 pub use cache::CacheTree;
 pub mod changes;
+mod cursor;
 mod decode;
 mod emit;
 mod encode;
@@ -219,28 +220,19 @@ impl<'a, H: HashKind> Cursor<'a, H> {
         if self.index.extension(b"link").is_some() {
             return Err(Error::unsupported("iteration requires shared index"));
         }
-        if self.position == self.index.len() {
-            return Ok(None);
-        }
-        let span = self.index.layout.rows.get(self.position).ok_or_else(bad)?;
-        let path = span.path(self.index.names())?;
-        self.position += 1;
-        Ok(Some(path))
+        cursor::advance(&mut self.position, self.index.len(), |i| {
+            self.index.layout.rows.get(i).ok_or_else(bad)?.path(self.index.names())
+        })
     }
     fn raw_advance(&mut self) -> Result<Option<Entry<'a, H>>> {
-        if self.position == self.index.len() {
-            return Ok(None);
-        }
-        let e = self.index.row(self.position)?;
-        self.position += 1;
-        Ok(Some(e))
+        cursor::advance(&mut self.position, self.index.len(), |i| self.index.row(i))
     }
     pub fn seek(&mut self, n: usize) -> Result<()> {
-        if n > self.index.len() {
-            return Err(Error::invalid("index position"));
+        if cursor::seek(&mut self.position, self.index.len(), n) {
+            Ok(())
+        } else {
+            Err(Error::invalid("index position"))
         }
-        self.position = n;
-        Ok(())
     }
     /// Entries below a directory, excluding a file of the same name.
     pub fn directory(&mut self, dir: &[u8]) -> Result<Range<usize>> {
@@ -254,6 +246,6 @@ impl<'a, H: HashKind> Cursor<'a, H> {
             return Err(Error::unsupported("lookup requires shared index"));
         }
         self.position = self.index.lower(path, stage);
-        Ok(self.raw_advance()?.filter(|e| e.path == path && e.stage == stage))
+        Ok(self.raw_advance()?.filter(|e| cursor::exact(e.stage, stage, || e.path == path)))
     }
 }

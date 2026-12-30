@@ -759,6 +759,28 @@ The proof assumes the caller supplies the correct count, costs and event length.
 It does not prove case folding, path validation, directory search, initial budget
 selection, token handling, allocation success or the event loop itself.
 
+### F24 — index cursor movement and exact matches
+
+`compat/verify/fori_cursor.rs` imports `crates/fori/index/src/cursor.rs`.
+The path-only cursor and full row reader share `advance`. Given a position at
+or before the end, the callback needs permission only for the current ordinal
+strictly below the row count. End of input returns no row without a read.
+A successful read consumes exactly one row; an error preserves its value and
+the original position. `seek` accepts the end position but rejects anything
+larger without moving the cursor.
+
+`Cursor::get` and the edit planner share `exact`. A different stage rejects
+the candidate without consulting the path. Otherwise the comparison result
+decides. A successfully decoded lower-bound candidate has already been consumed
+even if it does not match. The harness composes the transitions for a retry,
+an exact lookup and the two cursors on either side of a split-index replacement
+prefix. Controls move on failure, change the requested ordinal, drop a row,
+reject a valid seek or bypass the stage and path checks.
+
+The proof assumes the row count, lower bound, path comparison and replacement
+count supplied by callers. It does not prove the partition search, byte decoding,
+shared-index guards, cursor loop in split expansion or the resulting edit plan.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

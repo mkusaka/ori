@@ -140,6 +140,35 @@ fn ordinals_are_bound_to_one_open_image() -> Result<()> {
 }
 
 #[test]
+fn cursor_misses_consume_candidates_but_errors_preserve_position() -> Result<()> {
+    let image = entries(4, &[(b"prefix/a", 1), (b"prefix/a", 3), (b"prefix/c", 0), (b"prefix/d", 0)])?;
+    let mut cursor = image.cursor();
+    assert_eq!(cursor.get(b"prefix/a", 3)?.map(|e| e.stage), Some(3));
+    assert!(cursor.get(b"prefix/a", 2)?.is_none());
+    assert_eq!(cursor.position(), 2);
+    assert_eq!(cursor.advance_path()?, Some(b"prefix/c".as_slice()));
+    assert!(cursor.get(b"prefix/b", 0)?.is_none());
+    assert_eq!(cursor.position(), 3);
+    assert!(cursor.seek(usize::MAX).is_err());
+    assert_eq!(cursor.advance()?.ok_or_else(bad)?.path, b"prefix/d");
+    cursor.seek(image.len())?;
+    assert!(cursor.advance_path()?.is_none());
+    assert!(cursor.advance()?.is_none());
+    assert!(cursor.get(b"z", 0)?.is_none());
+    assert_eq!(cursor.position(), image.len());
+
+    // Simulate a failed stat projection. The independent v4 name arena is still readable.
+    let mut damaged = Index::<Sha1>::parse(image.as_bytes().to_vec())?;
+    damaged.bytes.truncate(damaged.offset(2)?);
+    let mut cursor = damaged.cursor();
+    cursor.seek(2)?;
+    assert!(cursor.advance().is_err());
+    assert_eq!(cursor.position(), 2);
+    assert_eq!(cursor.advance_path()?, Some(b"prefix/c".as_slice()));
+    Ok(())
+}
+
+#[test]
 fn order_and_directory_bounds() -> Result<()> {
     for version in [2, 3, 4] {
         for (a, b) in [(1, 1), (3, 2), (0, 1)] {
