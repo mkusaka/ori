@@ -87,6 +87,10 @@ Run `python3 -B faults.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-reft
 
 An installed table does not change the active stack until the list rename succeeds. Starting at `[1-4]`, the three expiries append 5, 6 and 7; automatic compaction replaces the suffix first with `[5-6]`, then with `[5-7]`. Even at the same final update number, the split and compacted images differ in their records. Check the expected layers, tombstones, marker bytes, original table and manifest generations before a retry can hide a misplaced publication. A matching retry by Git from the same interrupted state does not prove this first image was correct.
 
+Before the ordinary `gc-full` trials, the native reftable run prints separate `GC recovery` records. Expect `GC recovery counts stops 36 private 6` per hash. These are **not equality or ordinary pass receipts**. Keep the ordinary failures even when recovery succeeds.
+
+The 36 one-shot stops cover expiry writes 8–23 and server information writes 29–30 with EIO and ENOSPC. Require status 128, the exact interrupted edit or output, and the predicted expiry prefix before any recovery. For each independently interrupted input, compare both clients' `pack-refs --auto` and next GC on separate copies. The six private trials cover writes 27–28 with both errors and persistent ENOSPC. An inode witness identifies the pack pin before index publication; there is no paired write. Check the unchanged source objects, empty pack directory, surviving peer lock and both recovery paths. Only disposable tests run another GC.
+
 ## Check the reftable publication boundary
 
 Run `python3 -B trace_gates.py` here with dynamic `FORI_GIT` and `FORI` clients. For each hash, require `PASS compaction boundary` from Git (26 late injections) and fori (23). Setting both clients to Git runs the oracle alone. The clients write and install tables differently, so check their own schedules, not matching syscall numbers.

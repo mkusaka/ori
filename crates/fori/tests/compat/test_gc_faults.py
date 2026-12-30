@@ -1,11 +1,12 @@
 """A valid interrupted GC stack is not necessarily valid at the injected call."""
 import errno
+import os
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import gc_faults as gc
 import io_errors
@@ -41,6 +42,91 @@ class Expiry(unittest.TestCase):
                 if expected != other:
                     with self.assertRaisesRegex(RuntimeError, 'wrong expiry prefix'):
                         gc.check_image(self.clean, other, ranges)
+
+    def test_stopped_expiry_needs_named_failure_and_all_surviving_entries(self):
+        import gc_recovery as recovery
+        site = ('write', 8, gc.TMP, errno.EIO)
+        phase = 'append', gc.BASE + ((5, 5),)
+        message = (b"warning: reflog edit 2 of 3 for 'refs/heads/keep-tip' failed; inspect the logs before retrying\n"
+                   b'error: gc: preflight and pack-refs completed; reflog expiry failed; repack and prune not run\n'
+                   + os.strerror(errno.EIO).encode())
+
+        def validate(image, status=128, stderr=message):
+            recovery.stopped(SimpleNamespace(returncode=status, stderr=stderr), site, phase,
+                             self.initial, image, self.clean)
+
+        validate(self.once)
+        with self.assertRaisesRegex(AssertionError, 'lost checked write error'):
+            validate(self.once, status=0)
+        with self.assertRaisesRegex(AssertionError, 'wrong interrupted edit'):
+            validate(self.once, stderr=message.replace(b'keep-tip', b'main'))
+        with self.assertRaisesRegex(RuntimeError, 'wrong expiry prefix'):
+            validate(self.clean)
+        base, cut = tables.parts(self.once)
+        lost = dict(base)
+        del lost['log', b'refs/heads/main', 4]
+        with self.assertRaisesRegex(RuntimeError, 'wrong expiry prefix'):
+            validate(tables.assemble(self.once, [lost, cut]) | {'references': {}})
+        with self.assertRaisesRegex(AssertionError, 'unexpected output'):
+            validate(self.once | {'objects': {}})
+
+    def test_server_info_requires_the_exact_output_prefix(self):
+        import gc_recovery as recovery
+        phase = 'objects', gc.BASE + ((5, 7),)
+        site = ('write', 30, '.git/objects/info/tmp', errno.ENOSPC)
+        stderr = b"fatal: cannot write server info 'repo/.git/objects/info/packs': " + os.strerror(errno.ENOSPC).encode()
+        proc = SimpleNamespace(returncode=128, stderr=stderr)
+        actual = self.clean | {'repo/.git/info/refs': (420, b'refs')}
+        clean = actual | {'repo/.git/objects/info/packs': (420, b'packs')}
+        recovery.stopped(proc, site, phase, self.initial, actual, clean)
+        for wrong in (self.clean, clean):
+            with self.assertRaisesRegex(AssertionError, 'unexpected output'):
+                recovery.stopped(proc, site, phase, self.initial, wrong, clean)
+        proc.stderr = stderr.replace(b'objects/info/packs', b'info/refs')
+        with self.assertRaisesRegex(AssertionError, 'wrong server information'):
+            recovery.stopped(proc, site, phase, self.initial, actual, clean)
+
+    def test_advertisement_must_name_the_installed_pack(self):
+        import gc_recovery as recovery
+        with TemporaryDirectory() as td, patch.object(recovery.upkeep, 'result', return_value='membership'):
+            repo = SimpleNamespace(packs=Path(td))
+            (repo.packs/'pack-one.pack').touch()
+            key = 'repo/.git/objects/info/packs'
+            image = {key: (420, b'P pack-one.pack\n\n')}
+            self.assertEqual(recovery.completed(repo, image), ({}, 420, 'membership'))
+            with self.assertRaisesRegex(AssertionError, 'wrong advertised pack'):
+                recovery.completed(repo, {key: (420, b'P pack-other.pack\n\n')})
+
+    def test_recovery_rejects_repaired_input_and_failed_next_gc(self):
+        import gc_recovery as recovery
+        repo = SimpleNamespace(exe='client', run=Mock(return_value=SimpleNamespace(returncode=128)))
+        args = repo, 'gc --quiet', b'', self.once, 'sha1'
+        with patch.object(writers, 'retry_state', return_value=self.clean):
+            with self.assertRaisesRegex(AssertionError, 'changed next GC input'):
+                recovery.next_gc(*args)
+            repo.run.assert_not_called()
+        with patch.object(writers, 'retry_state', return_value=self.once):
+            with self.assertRaisesRegex(AssertionError, 'next GC failed'):
+                recovery.next_gc(*args)
+            repo.run.assert_called_once_with('gc --quiet', b'', exe='client')
+
+    def test_supplement_never_replaces_ordinary_verdicts(self):
+        import faults
+        opts = SimpleNamespace(upstream='git', fori='candidate', effects=['gc-full'], io_errors=True,
+                               kind='sha1-reftable')
+        with patch.dict(os.environ), patch.object(faults.subprocess, 'run') as supplement, \
+                patch.object(io_errors, 'effects') as ordinary:
+            for separate, regular in ((0, 0), (0, 1), (1, 0), (1, 1)):
+                supplement.return_value.returncode = separate
+                ordinary.return_value = regular
+                self.assertEqual(faults.effects(opts), separate or regular)
+            self.assertEqual(supplement.call_count, 4)
+            self.assertEqual(ordinary.call_count, 4)
+            for kind, tool in (('sha1-files', 'candidate'), ('sha256-reftable', 'git')):
+                opts.kind, opts.fori = kind, tool
+                faults.effects(opts)
+            self.assertEqual(supplement.call_count, 4)
+            self.assertEqual(ordinary.call_count, 6)
 
     def test_same_end_different_compaction(self):
         split = gc.BASE + ((5, 5), (6, 6))
