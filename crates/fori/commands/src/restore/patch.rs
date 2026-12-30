@@ -4,7 +4,7 @@ use super::{
     Trees, Updates, Worktree, hash_object, plan,
 };
 use super::{Format, Leaves, OsStrExt, OsString, Pathspec, Sha1, Sha256, Store, revision};
-use crate::apply::space::Style;
+use crate::apply::{Rules, Whitespace, space::Style};
 use crate::checkout_index::{self, Recipe};
 use crate::stage::Snapshot;
 use crate::{
@@ -26,6 +26,7 @@ struct Replacement<H: HashKind> {
     data: Vec<u8>,
     saved: Option<Vec<u8>>,
     work_only: bool,
+    corrected: bool,
     index_data: Option<Vec<u8>>,
 }
 
@@ -78,6 +79,9 @@ fn install<H: HashKind>(
                 };
                 let entry = cursor.get(path.as_bytes(), 0)?;
                 let same = entry.filter(|e| e.id == id && e.mode == item.mode && !e.flags.intent_to_add);
+                if same.is_some() && work.is_none() && choice.corrected {
+                    continue;
+                }
                 stat_only &= same.is_some();
                 Action::Stage(0, id, item.mode, Default::default(), same.map(|e| e.flags).unwrap_or_default())
             } else {
@@ -87,7 +91,6 @@ fn install<H: HashKind>(
             updates.push(path.as_bytes(), action);
         } else if let Some(rules) = &mut rules
             && choice.recipe == (None, None)
-            && !choice.data.contains(&b'\r')
             && let Some(item) = target
             && let Some(entry) = cursor.get(path.as_bytes(), 0)?
             && !entry.flags.skip_worktree
@@ -98,7 +101,16 @@ fn install<H: HashKind>(
             // may become visible once we create a previously missing parent.
             use fori_repo::Attribute;
             let attrs = rules.indexed_attributes(path.as_bytes())?;
-            if !matches!(attrs.get(b"filter"), Attribute::Value(_))
+            let plain = !choice.data.contains(&b'\r') || {
+                let conversion = &ctx.repo.policies()?.conversion;
+                !conversion.auto
+                    && !conversion.input
+                    && attrs.get(b"text") == Attribute::Unspecified
+                    && attrs.get(b"crlf") == Attribute::Unspecified
+                    && attrs.get(b"eol") == Attribute::Unspecified
+            };
+            if plain
+                && !matches!(attrs.get(b"filter"), Attribute::Value(_))
                 && attrs.get(b"ident") != Attribute::Set
                 && attrs.get(b"working-tree-encoding") == Attribute::Unspecified
             {
@@ -128,10 +140,13 @@ fn install<H: HashKind>(
                 missing.push(path);
             }
             let index = choice.before.map(|v| v.1);
-            if target == index {
-                return Err(Error::invalid("empty patch selection"));
-            }
-            let disk = if index.is_some() { Disk::Clean } else { Disk::Missing };
+            // A whitespace-only fix can reproduce the preimage. Still replace the observed file.
+            let disk = match index {
+                Some(_) if target != index => Disk::Clean,
+                Some(_) if choice.corrected => Disk::Modified,
+                None if target.is_some() => Disk::Missing,
+                _ => return Err(Error::invalid("empty patch selection")),
+            };
             states.push(PathState { path, trees: Trees::One, index, target, disk });
             if target.is_some() {
                 bodies.push(choice.data.as_slice());
@@ -939,38 +954,105 @@ fn collect<H: HashKind>(
 }
 
 // Apply reports positions in the selected plain patch, not in the filtered display.
-fn warn_whitespace(style: Style, header: &[u8], hunks: &[u8], forward: bool, both: bool) -> Result<()> {
-    let added = if forward { b'+' } else { b'-' };
-    let mut count = 0;
-    let mut warnings = Vec::new();
-    for (i, line) in hunks.split_inclusive(|&b| b == b'\n').enumerate() {
-        let Some(text) = line.strip_prefix(&[added]) else { continue };
-        let message = style.describe(text, false);
-        if message.is_empty() {
-            continue;
+#[derive(Default)]
+struct WhitespaceErrors {
+    details: Vec<u8>,
+    count: usize,
+    corrected: usize,
+}
+
+impl WhitespaceErrors {
+    fn collect(rules: &Rules, header: &[u8], hunks: &[u8], forward: bool, blank: bool, all: bool) -> Result<Self> {
+        let mut errors = Self::default();
+        if rules.whitespace == Whitespace::Ignore {
+            return Ok(errors);
         }
-        count += 1;
-        if count <= 5 {
-            let number = header.iter().filter(|&&b| b == b'\n').count() + i + 1;
-            writeln!(warnings, "<stdin>:{number}: {message}.").map_err(output_error)?;
-            warnings.extend_from_slice(text);
+        let added = if forward { b'+' } else { b'-' };
+        let first = header.iter().filter(|&&b| b == b'\n').count() + 1;
+        let mut eof = None;
+        let mut crlf = false;
+        let mut cr_only = 0;
+        let preimage = if forward { b'-' } else { b'+' };
+        let mut record = |number: usize, message: &str, text: &[u8]| -> Result<()> {
+            errors.count += 1;
+            if all || errors.count <= 5 {
+                writeln!(errors.details, "<stdin>:{number}: {message}.").map_err(output_error)?;
+                errors.details.extend_from_slice(text);
+            }
+            Ok(())
+        };
+        for (i, line) in hunks.split_inclusive(|&b| b == b'\n').enumerate() {
+            let Some(text) = line.strip_prefix(&[added]) else {
+                let context = line.starts_with(b" ");
+                if line.starts_with(&[preimage]) || context {
+                    crlf |= line.ends_with(b"\r\n");
+                }
+                if !context || !line.trim_ascii().is_empty() {
+                    eof = None;
+                }
+                continue;
+            };
+            if text.trim_ascii().is_empty() {
+                eof.get_or_insert(first + i);
+            } else {
+                eof = None;
+            }
+            let message = rules.style.describe(text, crlf);
+            if !message.is_empty() {
+                record(first + i, &message, text)?;
+                // Reverse parsing can diagnose a CR before seeing the removed CRLF line.
+                errors.corrected += 1;
+                if text.ends_with(b"\r\n") && rules.style.describe(text, true).is_empty() {
+                    cr_only += 1;
+                }
+            }
         }
+        if blank
+            && (rules.whitespace != Whitespace::Error || errors.corrected == 0)
+            && let Some(line) = eof
+        {
+            record(line, "new blank line at EOF", b"+\n")?;
+        }
+        if crlf {
+            errors.corrected -= cr_only;
+        }
+        if !all && errors.count > 5 {
+            let plural = if errors.count == 6 { "" } else { "s" };
+            writeln!(errors.details, "warning: squelched {} whitespace error{plural}", errors.count - 5)
+                .map_err(output_error)?;
+        }
+        Ok(errors)
     }
-    if count == 0 {
-        return Ok(());
+
+    fn report(&self, policy: Whitespace) -> Result<()> {
+        let count = self.count;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut err = io::stderr().lock();
+        err.write_all(&self.details).map_err(output_error)?;
+        if policy == Whitespace::Fix && self.corrected > 0 {
+            let plural = if self.corrected == 1 { "" } else { "s" };
+            writeln!(err, "warning: {} line{plural} applied after fixing whitespace errors.", self.corrected)
+        } else {
+            let action = if count == 1 { "line adds" } else { "lines add" };
+            let level = if policy == Whitespace::Error { "error" } else { "warning" };
+            writeln!(err, "{level}: {count} {action} whitespace errors.")
+        }
+        .map_err(output_error)
     }
-    if count > 5 {
-        let plural = if count == 6 { "" } else { "s" };
-        writeln!(warnings, "warning: squelched {} whitespace error{plural}", count - 5).map_err(output_error)?;
+}
+
+fn worktree_fallback(ctx: &mut Context<'_>, input: &mut impl io::BufRead, manual: bool) -> Result<bool> {
+    ctx.line(b"The selected hunks do not apply to the index!")?;
+    if crate::add::patch::answer(ctx.out, input, b"Apply them to the worktree anyway? ")? == b'y' {
+        return Ok(true);
     }
-    let action = if count == 1 { "line adds" } else { "lines add" };
-    writeln!(warnings, "warning: {count} {action} whitespace errors.").map_err(output_error)?;
-    let mut err = io::stderr().lock();
-    err.write_all(&warnings).map_err(output_error)?;
-    if both {
-        err.write_all(&warnings).map_err(output_error)?;
+    ctx.line(b"Nothing was applied.\n")?;
+    if !manual {
+        ctx.line(b"")?;
     }
-    Ok(())
+    Ok(false)
 }
 
 fn index_failure(path: &[u8], position: Option<usize>) -> Result<()> {
@@ -1005,7 +1087,11 @@ fn interact<H: HashKind>(
     let mut choices = Vec::new();
     // Collection already applied diff attributes, which can force text even with NULs.
     unified.force_text = true;
-    let warn = matches!(ctx.repo.config.get("apply.whitespace"), None | Some(b"warn"));
+    let option = (destination != Destination::Stash).then(|| ctx.repo.config.get("apply.whitespace")).flatten();
+    let whitespace = option.map(crate::apply::whitespace).transpose()?.unwrap_or_default();
+    let explicit = option.is_some();
+    let all = option == Some(b"error-all");
+    let both = matches!(destination, Destination::Both | Destination::ApplyBoth);
     let mut prepare = |ctx: &Context<'_>, file: &File<H>, paint: &mut Paint| -> Result<_> {
         paint.set_style(file.whitespace.unwrap_or_default());
         let mut patch = Vec::new();
@@ -1141,8 +1227,35 @@ fn interact<H: HashKind>(
                 break;
             }
             let image = if forward { &file.before } else { &file.after };
-            let data = crate::apply::selected(image, &hunks, !forward, true)?
-                .ok_or_else(|| Error::invalid("patch does not apply"))?;
+            let rules = Rules { whitespace, style: file.whitespace.unwrap_or_default(), ..Rules::default() };
+            let (data, blank) = crate::apply::selected_with_rules(image, &hunks, !forward, true, &rules)?
+                .map_err(|_| Error::invalid("patch does not apply"))?;
+            let errors = if destination == Destination::Stash {
+                WhitespaceErrors::default()
+            } else {
+                WhitespaceErrors::collect(&rules, &header, &hunks, forward, blank, all)?
+            };
+            // Combined mode checks both destinations first; only explicit policies diagnose checks.
+            if both && explicit {
+                let check = if whitespace == Whitespace::Fix { Whitespace::Warn } else { whitespace };
+                errors.report(check)?;
+                errors.report(check)?;
+            }
+            if whitespace == Whitespace::Error && errors.count != 0 {
+                if !both || worktree_fallback(ctx, &mut input, manual)? {
+                    errors.report(whitespace)?;
+                    if !both {
+                        eprintln!("error: 'git apply' failed");
+                    }
+                    if !manual {
+                        ctx.line(b"")?;
+                    }
+                }
+                if quit {
+                    break;
+                }
+                continue;
+            }
             let target = if forward { file.new } else { file.old };
             let mode = if target.is_none() && data.is_empty() {
                 0
@@ -1160,7 +1273,8 @@ fn interact<H: HashKind>(
             let mut work_only = false;
             let mut index_data = None;
             if let Some(index) = file.index {
-                let applied = crate::apply::selected_with_position(&index, &hunks, !forward, true)?;
+                let applied =
+                    crate::apply::selected_with_rules(&index, &hunks, !forward, true, &rules)?.map(|(bytes, _)| bytes);
                 if let Ok(bytes) = &applied
                     && (mode != 0 || bytes.is_empty())
                 {
@@ -1169,12 +1283,7 @@ fn interact<H: HashKind>(
                     }
                 } else {
                     index_failure(path, applied.err())?;
-                    ctx.line(b"The selected hunks do not apply to the index!")?;
-                    if crate::add::patch::answer(ctx.out, &mut input, b"Apply them to the worktree anyway? ")? != b'y' {
-                        ctx.line(b"Nothing was applied.\n")?;
-                        if !manual {
-                            ctx.line(b"")?;
-                        }
+                    if !worktree_fallback(ctx, &mut input, manual)? {
                         if quit {
                             break;
                         }
@@ -1184,9 +1293,9 @@ fn interact<H: HashKind>(
                     work_only = mode == 0 || data != index;
                 }
             }
-            if warn && let Some(style) = file.whitespace {
-                let both = !work_only && matches!(destination, Destination::Both | Destination::ApplyBoth);
-                warn_whitespace(style, &header, &hunks, forward, both)?;
+            errors.report(whitespace)?;
+            if !work_only && both {
+                errors.report(whitespace)?;
             }
             let before = file.stat.zip(if forward { file.old } else { file.new });
             choices.push(Replacement {
@@ -1197,6 +1306,7 @@ fn interact<H: HashKind>(
                 data,
                 saved,
                 work_only,
+                corrected: whitespace == Whitespace::Fix && errors.count != 0,
                 index_data,
             });
         }

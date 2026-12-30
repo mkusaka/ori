@@ -84,7 +84,8 @@ use crate::{Context, ExitStatus, revision, stage::Snapshot};
 use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256};
 use fori_repo::Attribute;
 use fori_work::Cleaner;
-use image::{Image, Rules, Whitespace};
+use image::Image;
+pub(crate) use image::{Rules, Whitespace};
 use index::{Preimage, Source, Target};
 use std::{
     collections::{HashMap, HashSet},
@@ -141,21 +142,31 @@ pub(crate) fn selected(base: &[u8], hunks: &[u8], reverse: bool, recount: bool) 
 
 pub(crate) fn selected_with_position(
     base: &[u8],
-    mut hunks: &[u8],
+    hunks: &[u8],
     reverse: bool,
     recount: bool,
 ) -> Result<std::result::Result<Vec<u8>, usize>> {
+    Ok(selected_with_rules(base, hunks, reverse, recount, &Rules::default())?.map(|(bytes, _)| bytes))
+}
+
+pub(crate) fn selected_with_rules(
+    base: &[u8],
+    mut hunks: &[u8],
+    reverse: bool,
+    recount: bool,
+    rules: &Rules,
+) -> Result<std::result::Result<(Vec<u8>, bool), usize>> {
     let mut image = Image::new(base);
-    let rules = Rules::default();
     while !hunks.is_empty() {
         let h = hunk::parse(&mut hunks, reverse, recount)?;
-        if !image.apply(&h, &rules)? {
+        if !image.apply(&h, rules)? {
             return Ok(Err(h.old));
         }
     }
-    Ok(Ok(image.finish()))
+    let blank = image.blank_eof;
+    Ok(Ok((image.finish(), blank)))
 }
-fn whitespace(value: &[u8]) -> Result<Whitespace> {
+pub(crate) fn whitespace(value: &[u8]) -> Result<Whitespace> {
     match value {
         b"fix" | b"strip" => Ok(Whitespace::Fix),
         b"warn" => Ok(Whitespace::Warn),

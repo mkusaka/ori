@@ -3,7 +3,7 @@ use fori_core::{Error, Result};
 use std::borrow::Cow;
 
 #[derive(Clone, Copy, Default, PartialEq)]
-pub(super) enum Whitespace {
+pub(crate) enum Whitespace {
     #[default]
     Warn,
     Ignore,
@@ -11,7 +11,7 @@ pub(super) enum Whitespace {
     Error,
 }
 #[derive(Default)]
-pub(super) struct Rules {
+pub(crate) struct Rules {
     pub zero: bool,
     pub overlap: bool,
     pub ignore_space: bool,

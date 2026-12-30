@@ -278,6 +278,84 @@ def painted_patch(command, case):
     return scenario
 
 
+def patch_policy(destination, case):
+    @pin_replaced
+    def scenario(r):
+        args = {
+            'work': ('checkout', '-p'), 'restore': ('restore', '-p'),
+            'reset': ('reset', '-p'), 'staged': ('restore', '-Sp'),
+            'both': ('checkout', '-p', 'HEAD'), 'combined': ('restore', '-SWp'),
+            'source': ('restore', '-p', '--source=HEAD^'), 'index': ('reset', '-p', 'HEAD^'),
+            'tree': ('checkout', '-p', 'HEAD^'),
+        }[destination]
+        work = destination not in ('reset', 'staged', 'index')
+        staged = destination not in ('work', 'restore', 'source')
+        policy = {'same': 'fix', 'crlf': 'fix', 'crlf-error': 'error', 'many': 'error-all', 'limited': 'error', 'blank': 'fix', 'blank-error': 'error',
+                  'decline': 'error', 'attribute': 'error', 'mixed': 'error', 'manual': 'error',
+                  'partial': 'fix', 'display': 'fix'}.get(case, case)
+        source, local, fixed = b'base \n', b'local edits\n', b'base\n'
+        if case == 'same':
+            local = fixed
+        if case in ('crlf', 'crlf-error'):
+            source = fixed = b'base\r\n'
+            local = b'local edits\r\n'
+        if case in ('many', 'limited'):
+            source = source * 7
+        if case in ('blank', 'blank-error'):
+            source = b'base\n\n'
+        if case == 'partial':
+            middle = b'middle\n' * 20
+            source += middle + b'last \n'
+            local += middle + b'edited last\n'
+            fixed += middle + b'edited last\n'
+        a = r.write('a', source)
+        os.utime(a, (1577880000,) * 2)
+        b = r.write('b', b'clean\n')
+        os.utime(b, (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'original')
+        r.setup('commit', '--allow-empty', '-qm', 'next')
+        os.utime(r.write('a', local), (1577880010,) * 2)
+        if case in ('mixed', 'manual'):
+            os.utime(r.write('b', b'longer edit\n'), (1577880010,) * 2)
+        if staged:
+            r.setup('add', '.')
+        if case == 'attribute':
+            r.write('.git/info/attributes', b'a -whitespace\n')
+        if case == 'display':
+            r.setup('config', 'color.ui', 'always')
+            r.setup('config', 'interactive.diffFilter', 'sed s/base/preview/g')
+        before = a.stat()
+        prior = r.setup('ls-files', '--stage', '--debug', 'a')
+        answers = b'y\nn\n' if case in ('decline', 'partial') else b'y\ny\ny\n'
+        if case == 'manual':
+            args += ('--no-auto-advance',)
+            answers = b'y\n>\ny\nq\ny\n'
+        yield step('-c', 'apply.whitespace=' + policy, *args, '--', 'a', 'b', data=answers)
+        denied = policy in ('error', 'error-all') and case != 'attribute' and not (
+            case == 'crlf-error' and destination == 'source')
+        result = fixed if policy in ('fix', 'strip') else source
+        if denied or not work:
+            assert os.path.samestat(before, a.stat()) and a.read_bytes() == local
+        else:
+            assert a.read_bytes() == result
+            if case == 'same':
+                assert not os.path.samestat(before, a.stat())
+        if denied:
+            assert r.setup('ls-files', '--stage', '--debug', 'a') == prior
+        else:
+            assert r.setup('show', ':a') == (result if staged else source)
+            if case == 'same' and not work:
+                assert r.setup('ls-files', '--stage', '--debug', 'a') == prior
+            if case.startswith('crlf') and work and not staged:
+                check_patch_stat(r)
+        if case in ('mixed', 'manual'):
+            assert b.read_bytes() == (b'clean\n' if work else b'longer edit\n')
+            assert r.setup('show', ':b') == b'clean\n'
+        assert not (r.root / '.git/index.lock').exists()
+    return scenario
+
+
 def patch_whitespace(r, case):
     base = b''.join(b'line %d \n' % i for i in range(7))
     path = r.write('a', base)
@@ -6495,6 +6573,18 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
                          'overlay', 'bad-option', 'negative')},
          'checkout.patch-options-multiple': patch_options('checkout', 'multiple'),
          'checkout.patch-options-previous': patch_previous,
+         **{f'checkout.patch-policy-{dest}-{case}': patch_policy(dest, case)
+            for dest in ('work', 'restore', 'reset', 'staged', 'both', 'combined', 'source', 'index', 'tree')
+            for case in ('fix', 'error', 'many', 'mixed')},
+         **{f'checkout.patch-policy-{dest}-{case}': patch_policy(dest, case)
+            for dest in ('source', 'index', 'tree') for case in ('blank', 'blank-error')},
+         **{f'checkout.patch-policy-{dest}-{case}': patch_policy(dest, case)
+            for dest in ('restore', 'reset', 'both')
+            for case in ('attribute', 'strip', 'limited', 'partial', 'display', 'nowarn')},
+         **{f'checkout.patch-policy-{dest}-{case}': patch_policy(dest, case)
+            for dest in ('restore', 'reset', 'both', 'source') for case in ('same', 'crlf', 'crlf-error')},
+         **{f'checkout.patch-policy-{dest}-decline': patch_policy(dest, 'decline') for dest in ('both', 'combined')},
+         **{f'checkout.patch-policy-{dest}-manual': patch_policy(dest, 'manual') for dest in ('work', 'reset', 'both')},
          'restore.patch-whitespace-style': lambda r: patch_style_switch(r, False),
          'restore.patch-whitespace-filter': lambda r: patch_style_switch(r, True),
          **{f'checkout.patch-whitespace-{case}': (lambda r, case=case: patch_whitespace(r, case))

@@ -631,6 +631,46 @@ def binary_patch_peers(base, trace):
         r.git('fsck --strict')
 
 
+def corrected_patch_peers(base, trace):
+    # Correction reproduces the original worktree bytes, but must still check the pinned inode.
+    for table in (False, True):
+        for dispute in ('control', 'file', 'index'):
+            r = Repo(base/str(table)/dispute, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+            path, index = r.root/'one', r.dot/'index'
+            path.write_bytes(b'line \n')
+            r.git('add one')
+            r.git('commit -qm original')
+            clean = index.read_bytes()
+            path.write_bytes(b'line\n')
+            r.git('add one')
+            before = index.read_bytes()
+            receipt = []
+
+            def replace():
+                check(index.read_bytes() == before and path.read_bytes() == b'line\n', dispute)
+                if dispute != 'control':
+                    peer = r.root/'peer'
+                    peer.write_bytes(clean if dispute == 'index' else b'peer edits\n')
+                    peer.replace(index if dispute == 'index' else path)
+                receipt.append((path.stat(), index.stat()))
+
+            with path.open('rb'):
+                r.overlap('-c apply.whitespace=fix checkout -p HEAD -- one', 'after-create index.lock',
+                          'rev-parse HEAD', stdin=b'y\n', pause_candidate=True, held=['index.lock'], receipt=replace,
+                          success=(dispute == 'control', True), expected_status=0 if dispute == 'control' else 128)
+                check(not r.errors and len(receipt) == 1, (dispute, r.errors))
+                file_stat, index_stat = receipt[0]
+                check(os.path.samestat(file_stat, path.stat()) == (dispute != 'control'), dispute)
+            check(path.read_bytes() == (b'peer edits\n' if dispute == 'file' else b'line\n'), dispute)
+            if dispute != 'control':
+                check(os.path.samestat(index_stat, index.stat()), dispute)
+                check(index.read_bytes() == (clean if dispute == 'index' else before), dispute)
+            else:
+                check(r.git('show :one') == b'line', dispute)
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), dispute)
+            r.git('fsck --strict')
+
+
 def manual_patch_peers(base, trace):
     for command in ('checkout', 'reset'):
         for case in ('index', 'control', 'worktree'):
@@ -1198,6 +1238,7 @@ def main():
         print('Interactive patch labels distinguished escaped names while preserving peer edits')
         binary_patch_peers(root/'binary-patch', trace)
         print('Interactive patches left peer replacements of skipped binary files intact')
+        corrected_patch_peers(root/'corrected-patch', trace)
         manual_patch_peers(root/'manual-patch', trace)
         print('Manual checkout and reset preserved disputed files and indexes after revisiting hunks')
         patch_filters(root/'patch-filters', trace)

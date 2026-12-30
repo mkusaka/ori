@@ -349,6 +349,59 @@ def empty_patch_inputs(base, trace, intent=None):
         restored(r)
 
 
+def patch_policy_inputs(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    (seed.root/'one').write_bytes(b'original \n')
+    seed.git('add one')
+    seed.git('commit -qm original')
+    for name in ('one', 'two'):
+        (seed.root/name).write_bytes(b'local edits\n')
+    seed.git('add .')
+    command = 'checkout -p HEAD -- one two'
+    before = (seed.dot/'index').read_bytes()
+    for policy in ('error', 'error-all'):
+        # The fallback answer must not turn a failed whitespace check into permission to delete edits.
+        for label, answer in (('yes', b'y\nn\n'), ('no', b'n\nn\n'), ('eof', b'')):
+            r = Repo(base/policy/label, FORI, trace, table, seed=seed)
+            one = r.root/'one'
+            original = one.stat()
+            p = r.run(f'-c apply.whitespace={policy} ' + command, b'y\n' + answer, exe=FORI)
+            check(not p.returncode and p.stdout.count(b'Apply them to the worktree anyway?') == 1, p)
+            check(p.stderr.count(b'trailing whitespace') == (3 if label == 'yes' else 2), p.stderr)
+            check(os.path.samestat(original, one.stat()) and one.read_bytes() == b'local edits\n', p)
+            check((r.dot/'index').read_bytes() == before and not list(r.dot.glob('.fori-stage-*')), p)
+            writers.check_locks(r)
+
+    cmd = '-c apply.whitespace=fix ' + command
+    answers = b'y\ny\n'
+    args = argv(FORI, cmd)
+    control = Repo(base/'control', FORI, trace, table, seed=seed)
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, 'restore')
+
+    def verify(r, result):
+        check(not result.returncode, (cmd, result.stderr))
+        for name, data in (('one', b'original'), ('two', b'two')):
+            check(r.git('show :' + name) == data and (r.root/name).read_bytes() == data + b'\n', name)
+        check(not list(r.dot.glob('.fori-stage-*')), cmd)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+    verify(control, p)
+    for i, (op, leaf) in enumerate((('rename', '1'), ('write', 'two'), ('write', '.git/index.lock'),
+                                    ('close', '.git/index.lock'), ('rename', '.git/index'))):
+        site = next(s for s in sites if s[0] == op and s[2] == leaf)
+        r = Repo(base/str(i), FORI, trace, table, seed=seed)
+        originals = [(path, path.stat()) for path in (r.root/'one', r.root/'two')]
+        error = errno.ENOSPC if op == 'write' else errno.EIO
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), 'restore', full=op == 'write')
+        check(p.returncode == 128 and (r.dot/'index').read_bytes() == before and r.oid() == seed.oid(), (site, p))
+        for path, original in originals:
+            check(os.path.samestat(original, path.stat()) and path.read_bytes() == b'local edits\n', site)
+        check(not list(r.dot.glob('.fori-stage-*')), site)
+        writers.check_locks(r)
+        verify(r, r.run(cmd, answers, exe=FORI))
+
+
 def patch_display_inputs(base, trace):
     for command in ('checkout', 'restore', 'reset'):
         for case in ('clean', 'legacy', 'binary', 'file', 'index', 'failed'):
@@ -2600,6 +2653,8 @@ if __name__ == '__main__':
         print('Interactive intent-to-add edits retained preflight guards and recovered mixed changes')
         empty_patch_inputs(root/'empty-patch', trace)
         print('Mixed empty patch changes recovered across worktree and index failures')
+        for table in (False, True):
+            patch_policy_inputs(root/f'patch-policy-{table}', trace, table)
         patch_display_inputs(root/'patch-display', trace)
         patch_name_preflight(root/'patch-names-preflight', trace)
         binary_patch_inputs(root/'binary-patch', trace)
