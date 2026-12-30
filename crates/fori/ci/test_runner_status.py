@@ -150,6 +150,15 @@ class Timings(unittest.TestCase):
                             '2026-01-01T01:00:15.0000000Z ##[group]Run actions/cache@outside\n')
             self.assertEqual(native_times(path)['build'], 3)
 
+    def test_sequence_composites_include_upload_but_not_build_or_restore(self):
+        self.assertEqual(stage('Build interposable clients once for all interruption shards'), 'build')
+        self.assertEqual(stage('Run bash crates/fori/ci/transfer.sh restore-sequence clients.tar'), 'setup')
+        for kind in ('sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'):
+            for producer in ('GF', 'FG'):
+                self.assertEqual(stage(f'{kind} cherry-pick {producer}'), 'checks')
+        for name in ('sha1-files detach', 'sha1-files detach FG post', 'sha256-reftable apply FF'):
+            self.assertEqual(stage(name), 'other')
+
     def test_main_lint_and_oracle_setup_exclude_intervening_commands(self):
         messages = ['Run ./crates/fori/ci', 'Run rustup toolchain install stable', 'Run actions/cache@rust',
                     'Run python3 ci/check.py', 'Run actions/cache@unrelated', 'Run cargo clippy',
