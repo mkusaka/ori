@@ -42,6 +42,7 @@ on:
       - 'crates/fori/index/src/cursor.rs'
       - 'crates/fori/index/src/layout/bounds.rs'
       - 'crates/fori/index/src/layout/validate.rs'
+      - 'crates/fori/index/src/layout/stack.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'
