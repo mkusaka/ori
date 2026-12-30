@@ -3,6 +3,7 @@ use crate::{ObjectStore, PackIndex};
 use fori_core::{Error, FileDigest, HashKind, Id, Result};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -210,7 +211,7 @@ impl<H: HashKind> ObjectStore<H> {
                 return Err(invalid());
             }
             if let Some(pack) = &layer.first_missing {
-                eprintln!("warning: could not open pack {}", pack.to_string_lossy());
+                let _ = writeln!(std::io::stderr().lock(), "warning: could not open pack {}", pack.to_string_lossy());
                 continue;
             }
             let mut names = Vec::new();

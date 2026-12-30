@@ -4,6 +4,7 @@ use fori_history::{Commit, History, Need, Page, Peel, peel};
 use fori_odb::{BitmapEncoding, ObjectStore, PackIndex, encode_bitmap_rows};
 mod pseudo;
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
 use std::path::Path;
 
 fn invalid() -> Error {
@@ -180,7 +181,7 @@ fn preferred<H: HashKind>(
             continue;
         }
         let Some(value) = value else {
-            eprintln!("error: missing value for 'pack.preferbitmaptips'");
+            let _ = writeln!(io::stderr().lock(), "error: missing value for 'pack.preferbitmaptips'");
             return Ok(HashSet::new());
         };
         let mut prefix = value.to_vec();
@@ -514,7 +515,8 @@ impl Bitmaps {
                 })?;
                 // Git walks commit ancestry before traversing the trees.
                 if let Some(child) = parent.or(missing) {
-                    eprintln!(
+                    let _ = writeln!(
+                        io::stderr().lock(),
                         "warning: Failed to write bitmap index. Packfile doesn't have full closure (object {child} is missing)"
                     );
                     return Ok(None);

@@ -4,6 +4,7 @@ use super::{
     table::{Fanout, Table},
 };
 use fori_core::{Error, HashKind, Id, Result};
+use std::io::Write;
 use std::{
     collections::HashMap,
     ffi::OsStr,
@@ -219,7 +220,7 @@ impl MultiIndex {
         path.push(CHAIN);
         match Self::chain(dir, &path, indexes, slots, report) {
             Err(_) if !verify => Self::chain(dir, &path, indexes, slots, report).or_else(|err| {
-                eprintln!("warning: ignoring multi-pack-index chain: {err}");
+                let _ = writeln!(std::io::stderr().lock(), "warning: ignoring multi-pack-index chain: {err}");
                 Ok(None)
             }),
             result => result,
@@ -265,7 +266,7 @@ impl MultiIndex {
             match layer.find(id) {
                 Ok(None) => (),
                 Err(err) if self.incremental => {
-                    eprintln!("warning: ignoring multi-pack-index layer: {err}");
+                    let _ = writeln!(std::io::stderr().lock(), "warning: ignoring multi-pack-index layer: {err}");
                     return Ok(None);
                 }
                 hit => return hit,

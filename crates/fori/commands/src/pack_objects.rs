@@ -5,7 +5,7 @@ use fori_history::{History, Tag};
 use fori_odb::{ObjectStore, PackOptions};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
 
 #[derive(Default)]
@@ -231,7 +231,8 @@ pub(super) fn run_with_boundary(
         }
     }
     if write_bitmap && !plan.stdout && plan.name_hash_v2 {
-        eprintln!("warning: currently, --write-bitmap-index requires --name-hash-version=1");
+        let _ =
+            writeln!(io::stderr().lock(), "warning: currently, --write-bitmap-index requires --name-hash-version=1");
         plan.name_hash_v2 = false;
     }
     plan.write_bitmap = write_bitmap && !plan.stdout && plan.all;
@@ -350,7 +351,7 @@ pub(super) fn run_with_boundary(
         return Err(Error::unsupported("partial pack bitmap"));
     }
     if (1..1_048_576).contains(&plan.limit) {
-        eprintln!("warning: minimum pack size limit is 1 MiB");
+        let _ = writeln!(io::stderr().lock(), "warning: minimum pack size limit is 1 MiB");
         plan.limit = 1_048_576;
     }
     match ctx.repo.layout.format {
@@ -476,7 +477,7 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitSta
     }
     if plan.progress && !selection.ids.is_empty() {
         let count = selection.ids.iter().collect::<HashSet<_>>().len();
-        eprintln!("Enumerating objects: {}, done.", selection.ids.len());
+        let _ = writeln!(io::stderr().lock(), "Enumerating objects: {}, done.", selection.ids.len());
         progress("Counting", count);
     }
     let write = fori_core::trace::region("pack-objects", "write-pack-file");
@@ -512,7 +513,7 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitSta
     drop(write);
     if plan.progress || metrics {
         if plan.progress && plan.path_walk {
-            eprintln!("Compressing objects by path: {}, done.", stats.objects);
+            let _ = writeln!(io::stderr().lock(), "Compressing objects by path: {}, done.", stats.objects);
         } else if plan.progress && stats.candidates > 1 {
             progress("Compressing", stats.candidates);
         }
@@ -529,7 +530,8 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitSta
         let reused_deltas = stats.reused_deltas.saturating_sub(deltas);
         let packs = stats.bitmap_packs + usize::from(full);
         if plan.progress {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr().lock(),
                 "Total {} (delta {written_deltas}), reused {reused} (delta {reused_deltas}), pack-reused {packed} (from {packs})",
                 stats.objects
             );
@@ -828,7 +830,8 @@ fn select<H: HashKind>(
         let candidates = selection.ids.iter().copied().filter(|id| sources.promised.contains(id)).collect();
         let missing = crate::transfer::promisor::missing(store, candidates).inspect_err(|error| {
             if matches!(error.reason(), fori_core::Reason::Missing(_)) {
-                eprintln!("warning: lazy fetching disabled; some objects may not be available");
+                let _ =
+                    writeln!(io::stderr().lock(), "warning: lazy fetching disabled; some objects may not be available");
             }
         })?;
         // upload-pack leaves the variable unset for trusted repositories.
@@ -882,16 +885,19 @@ pub(crate) fn progress(phase: &str, count: usize) {
     if count == 0 {
         return;
     }
+    let mut stderr = io::stderr().lock();
     let mut last = None;
     for percentage in 0..=100u128 {
         let n = (percentage * count as u128).div_ceil(100).max(1);
         if last != Some(n) {
             let percent = n * 100 / count as u128;
-            eprint!("{phase} objects: {percent:3}% ({n}/{count})\r");
+            if write!(stderr, "{phase} objects: {percent:3}% ({n}/{count})\r").is_err() {
+                return;
+            }
             last = Some(n);
         }
     }
-    eprintln!("{phase} objects: 100% ({count}/{count}), done.");
+    let _ = writeln!(stderr, "{phase} objects: 100% ({count}/{count}), done.");
 }
 
 // Only the peeled target decides membership. A nested tag can name an

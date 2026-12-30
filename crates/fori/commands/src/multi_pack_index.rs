@@ -64,7 +64,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     return Ok(ExitStatus::Usage);
                 };
                 let Some(size) = fori_repo::config_integer(raw).ok().and_then(|n| u64::try_from(n).ok()) else {
-                    eprintln!(
+                    let _ = writeln!(
+                        io::stderr().lock(),
                         "error: option `batch-size' expects a non-negative integer value with an optional k/m/g suffix"
                     );
                     return Ok(ExitStatus::Usage);
@@ -164,7 +165,7 @@ enum Action<'a> {
 }
 
 fn bitmap_failure() -> ExitStatus {
-    eprintln!("error: could not write multi-pack bitmap");
+    let _ = writeln!(io::stderr().lock(), "error: could not write multi-pack bitmap");
     ExitStatus::Code(255)
 }
 
@@ -205,7 +206,7 @@ fn write_layer<H: HashKind>(
     let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
     let mut packs = index_inputs::<H>(&dir)?;
     if packs.is_empty() && !options.stdin_packs {
-        eprintln!("error: no pack files to index.");
+        let _ = writeln!(io::stderr().lock(), "error: no pack files to index.");
         return Ok(ExitStatus::Code(255));
     }
     let mut base = HashSet::new();
@@ -214,7 +215,7 @@ fn write_layer<H: HashKind>(
     let mut order = options.bitmap.then(Vec::new);
     let through = requested.filter(|raw| *raw != b"none");
     let missing = |raw: &[u8]| {
-        eprintln!("error: could not find base MIDX '{}'", String::from_utf8_lossy(raw));
+        let _ = writeln!(io::stderr().lock(), "error: could not find base MIDX '{}'", String::from_utf8_lossy(raw));
         ExitStatus::Code(255)
     };
     let mut moved = Vec::new();
@@ -709,7 +710,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
     let mut packs = index_inputs::<H>(&dir.join("pack"))?;
     select_packs(&mut packs, stdin_packs, |_| false)?;
     if progress {
-        eprintln!("Adding packfiles to multi-pack-index: {}, done.", packs.len());
+        let _ = writeln!(io::stderr().lock(), "Adding packfiles to multi-pack-index: {}, done.", packs.len());
     }
     if bitmap && previous.is_none() && writer.capture_bitmap(&store, dir, Some(&packs))? {
         return Ok(ExitStatus::Success);
@@ -722,7 +723,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
         if writer.prior.is_some() && !stdin_packs {
             return Err(Error::invalid("could not load pack referenced by multi-pack-index"));
         }
-        eprintln!("error: no pack files to index.");
+        let _ = writeln!(io::stderr().lock(), "error: no pack files to index.");
         return Ok(ExitStatus::Code(255));
     }
     // Git midx-write.c:1614-1622 distinguishes no packs (error) from
@@ -832,9 +833,10 @@ pub(super) fn verify<H: HashKind>(
     match store.visit_multi_pack_index(dir, |_, _| count += 1) {
         Ok(packs) => {
             if progress && !packs.is_empty() {
-                eprintln!("Looking for referenced packfiles: {}, done.", packs.len());
-                eprintln!("Verifying OID order in multi-pack-index: {}, done.", count.saturating_sub(1));
-                eprintln!("Verifying object offsets: {count}, done.");
+                let mut stderr = io::stderr().lock();
+                let _ = writeln!(stderr, "Looking for referenced packfiles: {}, done.", packs.len());
+                let _ = writeln!(stderr, "Verifying OID order in multi-pack-index: {}, done.", count.saturating_sub(1));
+                let _ = writeln!(stderr, "Verifying object offsets: {count}, done.");
             }
             Ok(ExitStatus::Success)
         }
@@ -847,7 +849,7 @@ pub(super) fn verify<H: HashKind>(
                     || message.starts_with("multi-pack-index required")
                     || message.starts_with("multi-pack-index pack names") =>
             {
-                eprintln!("fatal: {message}");
+                let _ = writeln!(io::stderr().lock(), "fatal: {message}");
                 Ok(ExitStatus::Fatal)
             }
             Reason::Corrupt(message)
@@ -861,19 +863,22 @@ pub(super) fn verify<H: HashKind>(
                 .iter()
                 .any(|prefix| message.starts_with(prefix)) =>
             {
-                eprintln!("error: {message}\nerror: multi-pack-index file exists, but failed to parse");
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "error: {message}\nerror: multi-pack-index file exists, but failed to parse"
+                );
                 Ok(ExitStatus::Failure)
             }
             Reason::Corrupt(message) => {
                 if let Some(file) = message.strip_prefix("invalid bitmap checksum: ") {
                     crate::fsck::bitmap_error(ctx, &dir.join("pack").join(file));
                 } else {
-                    eprintln!("{message}");
+                    let _ = writeln!(io::stderr().lock(), "{message}");
                 }
                 Ok(ExitStatus::Failure)
             }
             _ => {
-                eprintln!("error: {e}");
+                let _ = writeln!(io::stderr().lock(), "error: {e}");
                 Ok(ExitStatus::Failure)
             }
         },
@@ -892,13 +897,13 @@ fn preferred_pack<'a, 'p, H: HashKind>(
         return Ok(None);
     }
     let Some(pack) = packs.find(|p| p.path.file_stem().is_some_and(|s| Some(s.as_bytes()) == name)) else {
-        eprintln!("warning: unknown preferred pack: '{}'", String::from_utf8_lossy(raw));
+        let _ = writeln!(io::stderr().lock(), "warning: unknown preferred pack: '{}'", String::from_utf8_lossy(raw));
         return Ok(None);
     };
     if pack.catalog.count() == 0 {
         let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
         let path = pack.path.strip_prefix(base).unwrap_or(&pack.path);
-        eprintln!("error: cannot select preferred pack {} with no objects", path.display());
+        let _ = writeln!(io::stderr().lock(), "error: cannot select preferred pack {} with no objects", path.display());
         return Err(ExitStatus::Code(255));
     }
     Ok(name)
@@ -1038,7 +1043,7 @@ fn same_index<H: HashKind>(path: &Path, prior: Stamp, bytes: &[u8]) -> Result<bo
     let mut trailer = H::Bytes::default();
     file.read_exact(trailer.as_mut()).map_err(io)?;
     if hash.finish().as_bytes() != trailer.as_ref() {
-        eprintln!("warning: ignoring existing multi-pack-index; checksum mismatch");
+        let _ = writeln!(io::stderr().lock(), "warning: ignoring existing multi-pack-index; checksum mismatch");
         return Ok(false);
     }
     Ok(identical && expected == trailer.as_ref())
@@ -1230,7 +1235,10 @@ fn repack_options(ctx: &Context<'_>) -> Result<PackOptions> {
 
 pub(super) fn incremental<H: HashKind>(ctx: &Context<'_>, run: crate::maintenance::Invocation) -> Result<ExitStatus> {
     if !ctx.repo.config.boolean("core.multipackindex", true)? {
-        eprintln!("warning: skipping incremental-repack task because core.multiPackIndex is disabled");
+        let _ = writeln!(
+            io::stderr().lock(),
+            "warning: skipping incremental-repack task because core.multiPackIndex is disabled"
+        );
         return Ok(ExitStatus::Success);
     }
     if ctx.repo.layout.precious_objects || ctx.repo.layout.partial_clone.is_some() {
@@ -1262,7 +1270,8 @@ pub(super) fn incremental<H: HashKind>(ctx: &Context<'_>, run: crate::maintenanc
     }
     let _task = fori_core::trace::region("maintenance", "incremental-repack");
     if packs.is_empty() {
-        eprintln!(
+        let _ = writeln!(
+            io::stderr().lock(),
             "error: no pack files to index.\nerror: failed to write multi-pack-index\nerror: task 'incremental-repack' failed"
         );
         return Ok(ExitStatus::Failure);
@@ -1308,7 +1317,7 @@ fn maintain<H: HashKind>(
     let Some(limit) = batch else {
         let (count, unused) = store.unused_multi_pack_paths(&pack_dir)?;
         if progress {
-            eprintln!("Finding and deleting unreferenced packfiles: {count}, done.");
+            let _ = writeln!(io::stderr().lock(), "Finding and deleting unreferenced packfiles: {count}, done.");
         }
         let mut selected = Vec::new();
         let mut retained = Vec::new();
@@ -1396,7 +1405,7 @@ fn maintain<H: HashKind>(
     let preferred = format!("pack-{}", installed.checksum);
     packs = catalogs::<H>(&pack_dir)?;
     if progress {
-        eprintln!("Adding packfiles to multi-pack-index: {}, done.", packs.len());
+        let _ = writeln!(io::stderr().lock(), "Adding packfiles to multi-pack-index: {}, done.", packs.len());
     }
     // Only rows pointing into the batch were copied. Keep other rows
     // outside the batch so expire can still retire the old packs.

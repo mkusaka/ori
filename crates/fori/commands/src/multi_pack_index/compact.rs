@@ -71,7 +71,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
         } else if let Some(i) = position(raw).filter(|&i| i < from) {
             i + 1
         } else {
-            eprintln!("error: could not find base MIDX '{}'", String::from_utf8_lossy(raw));
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "error: could not find base MIDX '{}'",
+                String::from_utf8_lossy(raw)
+            );
             return Ok(ExitStatus::Code(255));
         };
     }

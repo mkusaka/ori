@@ -3,6 +3,7 @@ use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_odb::PackIndex;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::{self, Write};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -66,7 +67,7 @@ impl Counts<'_> {
             self.garbage_bytes += u128::from(meta.len());
         }
         let display = self.base.and_then(|base| path.strip_prefix(base).ok()).unwrap_or(path);
-        eprintln!("warning: {why}: {}", display.display());
+        let _ = writeln!(io::stderr().lock(), "warning: {why}: {}", display.display());
     }
 
     fn linked_garbage(&mut self, dir: &Path) {
@@ -153,7 +154,7 @@ impl Counts<'_> {
             let index = match PackIndex::<H>::parse(pack.clone(), data) {
                 Ok(index) => index,
                 Err(err) => {
-                    eprintln!("error: {}: {err}", idx.display());
+                    let _ = writeln!(io::stderr().lock(), "error: {}: {err}", idx.display());
                     continue;
                 }
             };
@@ -243,7 +244,9 @@ fn count<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
                         counts.duplicate += 1;
                         break;
                     }
-                    Index::Short { path, .. } => eprintln!("error: index file {} is too small", path.display()),
+                    Index::Short { path, .. } => {
+                        let _ = writeln!(io::stderr().lock(), "error: index file {} is too small", path.display());
+                    }
                     _ => (),
                 }
             }
@@ -257,7 +260,7 @@ fn count<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     }
     for index in &indexes {
         if let Index::Short { path, local: true } = index {
-            eprintln!("error: index file {} is too small", path.display());
+            let _ = writeln!(io::stderr().lock(), "error: index file {} is too small", path.display());
         }
     }
     let size = |n| if opts.human { human(n) } else { (n / 1024).to_string() };

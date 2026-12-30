@@ -4,7 +4,7 @@ use rustix::fs::{Mode, OFlags, open};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -27,16 +27,24 @@ fn visit(root: &Path, dir: PathBuf, depth: usize, seen: &mut HashSet<PathBuf>, d
         return Ok(());
     }
     if !dir.is_dir() {
-        eprintln!("error: object directory {} does not exist; check .git/objects/info/alternates", dir.display());
+        let _ = writeln!(
+            io::stderr().lock(),
+            "error: object directory {} does not exist; check .git/objects/info/alternates",
+            dir.display()
+        );
         return Ok(());
     }
     let mut children = Vec::new();
     if depth == LAST_LINK {
         // This file only supplies a diagnostic. Its children cannot be used.
         if let Err(err) = read(&dir, &mut children) {
-            eprintln!("warning: unable to read alternates for {}: {err}", dir.display());
+            let _ = writeln!(io::stderr().lock(), "warning: unable to read alternates for {}: {err}", dir.display());
         } else if !children.is_empty() {
-            eprintln!("error: {}: ignoring alternate object stores, nesting too deep", dir.display());
+            let _ = writeln!(
+                io::stderr().lock(),
+                "error: {}: ignoring alternate object stores, nesting too deep",
+                dir.display()
+            );
         }
         children.clear();
     } else {
@@ -63,7 +71,7 @@ fn normalize(path: &Path) -> Option<PathBuf> {
         }
         Err(_) => {}
     }
-    eprintln!("error: unable to normalize alternate object path: {}", path.display());
+    let _ = writeln!(io::stderr().lock(), "error: unable to normalize alternate object path: {}", path.display());
     None
 }
 

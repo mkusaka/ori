@@ -141,14 +141,14 @@ fn write_bitmaps(ctx: &Context<'_>) -> Result<bool> {
 pub(super) fn pack_size(value: Option<&[u8]>) -> Option<u64> {
     let size = value.and_then(|v| fori_repo::config_unsigned(v).ok());
     if size.is_none() {
-        eprintln!("error: pack size requires an unsigned integer");
+        let _ = writeln!(io::stderr().lock(), "error: pack size requires an unsigned integer");
     }
     size
 }
 
 pub(super) fn pack_limit(size: u64) -> u64 {
     if size != 0 && size < 1 << 20 {
-        eprintln!("warning: minimum pack size limit is 1 MiB");
+        let _ = writeln!(io::stderr().lock(), "warning: minimum pack size limit is 1 MiB");
         return 1 << 20;
     }
     size
@@ -488,7 +488,7 @@ fn append_midx<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options, bitmap: bo
         opts.bitmap = bitmap;
         let prepared = prepare::<H>(ctx, opts)?;
         if prepared.plan.tip.as_ref().is_some_and(|tip| tip.missing_preference) {
-            eprintln!("error: could not find preferred pack for MIDX base");
+            let _ = writeln!(io::stderr().lock(), "error: could not find preferred pack for MIDX base");
             return Ok(ExitStatus::Code(255));
         }
         return prepared.run(ctx, None);
@@ -731,7 +731,8 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared
     }
     // A local pack cannot promise full closure through an alternate.
     if opts.bitmap && opts.local && !opts.rollup && store.dirs().nth(1).is_some() {
-        eprintln!("warning: disabling bitmap writing, as some objects are not being packed");
+        let _ =
+            writeln!(io::stderr().lock(), "warning: disabling bitmap writing, as some objects are not being packed");
         opts.bitmap = false;
         opts.pack_kept = false;
     }
@@ -1358,7 +1359,11 @@ pub(super) fn warn_pins(root: &Path) {
             && let Some(pid) = Pid::from_raw(n)
             && test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
         {
-            eprintln!("warning: retained fori repack pin '{}' (pid {n} not running locally)", path.display());
+            let _ = writeln!(
+                io::stderr().lock(),
+                "warning: retained fori repack pin '{}' (pid {n} not running locally)",
+                path.display()
+            );
         }
     }
 }
@@ -1513,7 +1518,7 @@ pub(super) fn loose_objects<H: HashKind>(
     crate::maintenance::background::prune_packed(ctx)?;
     if !ids.is_empty() {
         if !task.quiet && crate::maintenance::show_progress(start) {
-            eprintln!("Enumerating objects: {}, done.", ids.len());
+            let _ = writeln!(io::stderr().lock(), "Enumerating objects: {}, done.", ids.len());
         }
         install_loose_batch(ctx, &store, &ids, &opts.pack, None, None)?;
     }
@@ -1600,7 +1605,10 @@ fn apply<H: HashKind>(
         }
         // Only a MIDX bitmap can cover more than one new pack.
         if plan.bitmap.take().is_some() {
-            eprintln!("warning: disabling bitmap writing, packs are split due to pack.packSizeLimit");
+            let _ = writeln!(
+                io::stderr().lock(),
+                "warning: disabling bitmap writing, packs are split due to pack.packSizeLimit"
+            );
         }
         for ids in parts {
             let receipt = install(ids)?.ok_or_else(|| Error::invalid("repack part exceeded planned size"))?;

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import subprocess
 import zlib
 from pathlib import Path
@@ -3549,6 +3550,99 @@ def wait_for(child, ready):
     while not ready():
         assert child.poll() is None and monotonic() < end, child.args
         sleep(.01)
+
+
+def check_storage_stderr(repo, tool, case):
+    """A lost diagnostic stream must not abort storage work or mask its status."""
+    mode = case.removeprefix('storage-stderr-')
+    seed(repo)
+    pack = repo.root / '.git/objects/pack'
+    head = repo.setup('rev-parse', 'HEAD')
+    pin = pack / ('pack-' + '1' * len(head.strip()) + '.keep')
+    message = b'fori repack in progress pid 2147483647\n'
+    args = {
+        'gc': ['gc', '--no-detach', '--quiet'],
+        'count': ['count-objects'],
+        'garbage': ['count-objects', '-v'],
+        'short': ['count-objects', '-v'],
+        'alternate': ['count-objects', '-v'],
+        'fallback': ['cat-file', '-p', 'HEAD'],
+        'repack': ['repack', '-adn', '--max-pack-size=1'],
+        'invalid': ['repack', '--max-pack-size=bad'],
+        'pack': ['pack-objects', '--all', '--progress', '--stdout'],
+        'named': ['pack-objects', '--all', '--max-pack-size=1', 'named'],
+        'write': ['multi-pack-index', 'write', '--progress', '--preferred-pack=absent.idx'],
+        'verify': ['multi-pack-index', 'verify', '--progress'],
+        'empty': ['multi-pack-index', 'write'],
+        'batch': ['multi-pack-index', 'repack', '--batch-size=bad'],
+    }[mode]
+    if mode in ('gc', 'count'):
+        pin.write_bytes(message)
+        live = pack / ('pack-' + '2' * len(head.strip()) + '.keep')
+        live.write_bytes(f'fori repack in progress pid {os.getpid()}\n'.encode())
+        peer = pack / ('pack-' + '3' * len(head.strip()) + '.keep')
+        peer.write_bytes(b'peer pin\n')
+        pins = {p: (p.stat().st_ino, p.read_bytes()) for p in (pin, live, peer)}
+    elif mode == 'garbage':
+        (pack / 'garbage').write_bytes(b'peer')
+    elif mode == 'alternate':
+        repo.write('.git/objects/info/alternates', b'../absent\n')
+    elif mode in ('short', 'write', 'verify', 'fallback'):
+        repo.setup('repack', '-adn')
+        if mode == 'fallback':
+            repo.setup('multi-pack-index', 'write', '--incremental')
+            layer, = (pack / 'multi-pack-index.d').glob('*.midx')
+            layer.rename(repo.base / 'saved-layer')
+        if mode == 'short':
+            index, = pack.glob('*.idx')
+            original = index.read_bytes()
+            index.unlink()
+            index.write_bytes(b'bad')
+        elif mode == 'verify':
+            repo.setup('multi-pack-index', 'write')
+    control = shutil.copytree(repo.root, repo.base / 'control').resolve()
+    normal = subprocess.run([tool, *args], cwd=control, env=repo.env, input=b'', capture_output=True, timeout=30)
+    expected = {'empty': 255, 'invalid': 129, 'batch': 129}.get(mode, 0)
+    assert normal.returncode == expected, (mode, normal.returncode, normal.stderr)
+    if mode in ('gc', 'count'):
+        if tool != repo.git:
+            warning = f"warning: retained fori repack pin '{control / pin.relative_to(repo.root)}' (pid 2147483647 not running locally)\n"
+            assert warning.encode() in normal.stderr and normal.stderr.count(b'retained fori repack pin') == 1, normal.stderr
+    else:
+        assert normal.stderr, mode
+    # A closed pipe can signal SIGPIPE instead of returning a write error.
+    sink, reader = socket.socketpair(type=socket.SOCK_DGRAM)
+    reader.close()
+    with sink:
+        result = subprocess.run([tool, *args], cwd=repo.root, env=repo.env, input=b'', stdout=subprocess.PIPE,
+                                stderr=sink, timeout=30)
+    assert (result.returncode, result.stdout) == (expected, normal.stdout), (mode, result.returncode, result.stdout[:100])
+    if mode in ('gc', 'count'):
+        assert all((p.stat().st_ino, p.read_bytes()) == state for p, state in pins.items())
+        assert not (repo.root / '.git/gc.pid').exists()
+    if mode == 'fallback':
+        assert not layer.exists()
+        (repo.base / 'saved-layer').rename(layer)
+        assert result.stdout == repo.setup('cat-file', '-p', 'HEAD')
+    elif mode == 'short':
+        assert index.read_bytes() == b'bad'
+        index.write_bytes(original)
+    elif mode == 'alternate':
+        (repo.root / '.git/objects/info/alternates').unlink()
+    elif mode == 'garbage':
+        assert (pack / 'garbage').read_bytes() == b'peer'
+    elif mode in ('write', 'verify'):
+        assert (pack / 'multi-pack-index').is_file()
+        repo.setup('multi-pack-index', 'verify')
+    elif mode == 'pack':
+        repo.write('stream.pack', result.stdout)
+        repo.setup('index-pack', '--strict', 'stream.pack')
+    elif mode == 'named':
+        repo.setup('verify-pack', 'named-' + result.stdout.strip().decode() + '.idx')
+    elif mode in ('gc', 'repack'):
+        assert list(pack.glob('*.idx'))
+    assert repo.setup('rev-parse', 'HEAD') == head and not list(pack.rglob('*.lock'))
+    repo.setup('fsck', '--strict', '--full')
 
 
 def check_source_pin(repo, tool):
@@ -8522,6 +8616,20 @@ def main():
                   'rollup-limit-config',
                   'rollup-limit-config-bitmap',
                   'rollup-limit-fit',
+                  'storage-stderr-gc',
+                  'storage-stderr-count',
+                  'storage-stderr-garbage',
+                  'storage-stderr-short',
+                  'storage-stderr-alternate',
+                  'storage-stderr-fallback',
+                  'storage-stderr-repack',
+                  'storage-stderr-invalid',
+                  'storage-stderr-pack',
+                  'storage-stderr-named',
+                  'storage-stderr-write',
+                  'storage-stderr-verify',
+                  'storage-stderr-empty',
+                  'storage-stderr-batch',
                   'repack-append',
                   'standalone-index',
                   'pack-v3',
@@ -8846,6 +8954,8 @@ def main():
                 check_rollup_bases(repo, args.fori.resolve(), case.removeprefix('rollup-'))
             elif case.startswith('rollup-limit-'):
                 check_rollup_limit(repo, args.fori.resolve(), case)
+            elif case.startswith('storage-stderr-'):
+                check_storage_stderr(repo, args.fori.resolve(), case)
             elif case == 'repack-append':
                 check_repack_append(repo, args.fori.resolve())
             elif case.startswith('layer-incomplete-'):

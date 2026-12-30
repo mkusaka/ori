@@ -368,7 +368,10 @@ impl<H: HashKind> Snapshot<H> {
                 };
                 // A damaged OOFF may still point at a valid but unrelated object.
                 if m.incremental && index.find(id)? != Some(offset) {
-                    eprintln!("warning: ignoring inconsistent multi-pack-index offset for {id}");
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "warning: ignoring inconsistent multi-pack-index offset for {id}"
+                    );
                     continue;
                 }
                 return Ok(Some((slot, offset)));

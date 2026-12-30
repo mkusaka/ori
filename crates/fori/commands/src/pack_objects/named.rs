@@ -4,7 +4,7 @@ use fori_core::{Error, FileMode, HashKind, Result, TempFile};
 use fori_odb::{ObjectStore, PackStats, ReceiveOptions};
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::io::{Seek, Write};
+use std::io::{self, Seek, Write};
 
 pub(super) fn write<H: HashKind>(
     ctx: &mut Context<'_>,
@@ -66,7 +66,7 @@ pub(super) fn write<H: HashKind>(
                     Err(err) if encoding.reuse_objects && matches!(err.reason(), fori_core::Reason::Corrupt(_)) => {
                         // Discard the entire unpublished attempt. Rebuild from verified
                         // objects, which may have intact copies outside the damaged pack.
-                        eprintln!("warning: cannot reuse packed data: {err}");
+                        let _ = writeln!(io::stderr().lock(), "warning: cannot reuse packed data: {err}");
                         drop(output);
                         fori_odb::discard_pack_draft(file)?;
                         encoding.reuse_objects = false;
@@ -86,7 +86,10 @@ pub(super) fn write<H: HashKind>(
             }
             // A size limit alone does not invalidate a single-pack bitmap.
             if !rest.is_empty() && maps.take().is_some() && !plan.quiet_bitmap {
-                eprintln!("warning: disabling bitmap writing, packs are split due to pack.packSizeLimit");
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "warning: disabling bitmap writing, packs are split due to pack.packSizeLimit"
+                );
             }
             let mut name = prefix.to_owned();
             name.push(format!("-{checksum}.pack"));
