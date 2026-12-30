@@ -1,4 +1,4 @@
-use crate::{Context, ranges};
+use crate::{Context, prune, ranges};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_refs::{LogCut, RefName, RefStore};
 use std::{
@@ -22,7 +22,7 @@ fn current_time() -> Result<u64> {
 pub(crate) fn gc_enabled(ctx: &Context<'_>) -> Result<bool> {
     for key in ["gc.reflogexpire", "gc.reflogexpireunreachable"] {
         let Some(raw) = ctx.repo.config.get(key) else { return Ok(true) };
-        if date(raw, current_time()?, None)? != 0 {
+        if date(raw, prune::relative_now, None)? != 0 {
             return Ok(true);
         }
     }
@@ -30,24 +30,24 @@ pub(crate) fn gc_enabled(ctx: &Context<'_>) -> Result<bool> {
 }
 
 pub(super) fn cutoff(raw: &[u8], option: &str) -> Result<u64> {
-    date(raw, current_time()?, Some(option))
+    date(raw, prune::relative_now, Some(option))
 }
 
-fn date(raw: &[u8], now: u64, option: Option<&str>) -> Result<u64> {
+fn date(raw: &[u8], now: impl FnOnce() -> Result<u64>, option: Option<&str>) -> Result<u64> {
     match raw {
         // Git's parse_expiry_date treats now as all, even for clock-skewed entries.
         b"all" | b"now" => return Ok(u64::MAX),
         b"never" | b"false" => return Ok(0),
         // A zero quantity leaves the local clock unchanged in approxidate.
-        b"0" | b"00" | b"@0" | b"@00" => return Ok(now),
+        b"0" | b"00" | b"@0" | b"@00" => return now(),
         _ => (),
     }
-    if let Some(stamp) = crate::prune::expiry_timestamp(raw)? {
+    if let Some(stamp) = prune::expiry_timestamp(raw)? {
         return Ok(stamp);
     }
     let raw = raw.strip_prefix(b"@").unwrap_or(raw);
-    let age = crate::prune::fixed_age(raw, option)?;
-    now.checked_sub(age).ok_or_else(|| Error::unsupported("reflog expiry date"))
+    let age = prune::fixed_age(raw, option)?;
+    now()?.checked_sub(age).ok_or_else(|| Error::unsupported("reflog expiry date"))
 }
 
 impl<'a, H: HashKind> Policy<'a, H> {
@@ -71,7 +71,7 @@ impl<'a, H: HashKind> Policy<'a, H> {
                 b"reflogexpireunreachable" => 1,
                 _ => continue,
             };
-            let limit = date(value.unwrap_or_default(), now, None)?;
+            let limit = date(value.unwrap_or_default(), || prune::relative_clock(now), None)?;
             if let Some(pattern) = pattern {
                 if let Some((_, values)) = policy.patterns.iter_mut().find(|(p, _)| *p == pattern) {
                     values[field] = limit;
@@ -222,8 +222,11 @@ impl<'a, H: HashKind> Policy<'a, H> {
 
 #[cfg(test)]
 mod tests {
-    use super::date;
     use fori_core::{Reason, Result};
+
+    fn date(raw: &[u8], now: u64, option: Option<&str>) -> Result<u64> {
+        super::date(raw, || Ok(now), option)
+    }
 
     #[test]
     fn zero_expiry() -> Result<()> {
@@ -310,6 +313,11 @@ mod tests {
             ("0 minutes 49 seconds ago", 49),
             ("1 day 100000 seconds ago", 186_400),
             ("1 day 99999999 seconds ago", 100_086_399),
+            ("yesterday", 86400),
+            ("LAST WEEK two Days AGO", 777_600),
+            ("one.hour.5.minutes.ten.seconds", 3910),
+            ("three seconds four seconds five seconds six seconds", 18),
+            ("seven minutes eight seconds nine hours", 32828),
         ] {
             assert_eq!(date(raw.as_bytes(), now, None)?, now - age);
             assert_eq!(prune::fixed_age(raw.as_bytes(), None)?, age);
@@ -328,6 +336,12 @@ mod tests {
             "1 day 2 months ago",
             "1 day ago 2 hours",
             "1 day 1",
+            "one week ten",
+            "zero days",
+            "eleven minutes",
+            "two seconds yesterday",
+            "one day 500000000 seconds",
+            "last day 0002 hours",
         ] {
             assert!(date(raw.as_bytes(), now, None).is_err(), "{raw}");
             assert!(prune::collection_cutoff(raw.as_bytes()).is_err(), "{raw}");

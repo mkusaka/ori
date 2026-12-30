@@ -198,9 +198,11 @@ def prune(base, seed, table, tool):
     print('PASS prune cutoff', tool.name, 'early, equal and future', flush=True)
 
 
-def collect_objects(base, seed, table, tool, cmd, stamps):
+def collect_objects(base, seed, table, tool, cmd, stamps, *, clock=None):
     r = Repo(base, tool, {}, table, seed=seed)
     r.env['TZ'] = 'EST5'
+    if clock is not None:
+        r.env['GIT_TEST_DATE_NOW'] = str(clock)
     held = r.dot / 'info/exclude.lock'
     held.write_bytes(b'other writer')
     before = locks(r)

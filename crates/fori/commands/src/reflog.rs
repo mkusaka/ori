@@ -251,7 +251,7 @@ fn delete_date(value: &[u8]) -> Result<u64> {
     // Git passes the closing brace to approxidate. This is not the exact
     // object-header syntax accepted by expire, and now is not the all sentinel.
     match value {
-        b"now" | b"@0" | b"@00" | b"@0 +0000" | b"@0 -0000" => return crate::rev_list::approximate("now", false),
+        b"now" | b"@0" | b"@00" | b"@0 +0000" | b"@0 -0000" => return crate::prune::relative_now(),
         b"never" => return Ok(0),
         _ => (),
     }
@@ -264,7 +264,7 @@ fn delete_date(value: &[u8]) -> Result<u64> {
     }
     if crate::prune::fixed_units(value) {
         let age = crate::prune::fixed_age(value, None)?;
-        return crate::rev_list::approximate("now", false)?.checked_sub(age).ok_or_else(unsupported);
+        return crate::prune::relative_now()?.checked_sub(age).ok_or_else(unsupported);
     }
     absolute_date(value)
 }

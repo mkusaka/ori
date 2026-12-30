@@ -385,16 +385,48 @@ fn age_words(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 fn scale(unit: &[u8]) -> Option<u64> {
-    fori_repo::unit_seconds(unit.strip_suffix(b"s").unwrap_or(unit))
+    let mut lower = [0; 7];
+    let word = lower.get_mut(..unit.len())?;
+    word.copy_from_slice(unit);
+    word.make_ascii_lowercase();
+    fori_repo::unit_seconds(word.strip_suffix(b"s").unwrap_or(word))
 }
 
 pub(super) fn fixed_units(raw: &[u8]) -> bool {
-    age_words(raw).nth(1).and_then(scale).is_some()
+    raw.eq_ignore_ascii_case(b"yesterday") || age_words(raw).nth(1).and_then(scale).is_some()
+}
+
+fn named_quantity(word: &[u8]) -> Option<u64> {
+    const NAMES: [&[u8]; 10] =
+        [b"one", b"two", b"three", b"four", b"five", b"six", b"seven", b"eight", b"nine", b"ten"];
+    if word.eq_ignore_ascii_case(b"last") {
+        return Some(1);
+    }
+    NAMES.iter().position(|name| word.eq_ignore_ascii_case(name)).map(|i| i as u64 + 1)
+}
+
+// Git uses its test clock only in approxidate, not for default log retention or absolute dates.
+pub(super) fn relative_clock(now: u64) -> Result<u64> {
+    let Some(value) = std::env::var_os("GIT_TEST_DATE_NOW") else { return Ok(now) };
+    // Git reads this as a signed int. Never wrap an out-of-range clock into a destructive cutoff.
+    value
+        .to_str()
+        .and_then(|s| s.parse::<i32>().ok())
+        .and_then(|n| n.try_into().ok())
+        .ok_or_else(|| Error::invalid("invalid relative date clock"))
+}
+
+pub(super) fn relative_now() -> Result<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("system time"))?;
+    relative_clock(now.as_secs())
 }
 
 // Git tries an absolute date before approxidate. A compact clock can combine
 // with a compact date or with three separate calendar fields across units.
 pub(super) fn fixed_age(raw: &[u8], option: Option<&str>) -> Result<u64> {
+    if raw.eq_ignore_ascii_case(b"yesterday") {
+        return Ok(86400);
+    }
     let unsupported = || Error::unsupported("relative expiry date");
     let mut words = age_words(raw);
     let mut age = 0u64;
@@ -402,16 +434,18 @@ pub(super) fn fixed_age(raw: &[u8], option: Option<&str>) -> Result<u64> {
     let mut clock = false;
     let mut calendar = false;
     while let Some(word) = words.next() {
-        if word == b"ago" {
+        if word.eq_ignore_ascii_case(b"ago") {
             if words.next().is_some() {
                 return Err(unsupported());
             }
             break;
         }
-        if !word.iter().all(u8::is_ascii_digit) || (word.len() > 2 && word.starts_with(b"0")) {
+        let decimal = word.iter().all(u8::is_ascii_digit);
+        if decimal && word.len() > 2 && word.starts_with(b"0") {
             return Err(unsupported());
         }
-        if fields != 0
+        if decimal
+            && fields != 0
             && let Some(option) = option
             && word.len() >= 10
             && std::str::from_utf8(word).ok().and_then(|s| s.parse::<i32>().ok()).is_none()
@@ -421,7 +455,7 @@ pub(super) fn fixed_age(raw: &[u8], option: Option<&str>) -> Result<u64> {
                 String::from_utf8_lossy(raw)
             )));
         }
-        let n = expiry_quantity(word)?;
+        let n = if decimal { expiry_quantity(word)? } else { named_quantity(word).ok_or_else(unsupported)? };
         let scale = words.next().and_then(scale).ok_or_else(unsupported)?;
         age = age.checked_add(n * scale).ok_or_else(unsupported)?;
         fields += 1;
@@ -438,8 +472,7 @@ pub(super) fn fixed_age(raw: &[u8], option: Option<&str>) -> Result<u64> {
 pub(super) fn collection_cutoff(value: &[u8]) -> Result<u64> {
     if fixed_units(value) {
         let age = fixed_age(value, None)?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("system time"))?;
-        return now.as_secs().checked_sub(age).ok_or_else(|| Error::unsupported("relative expiry date"));
+        return relative_now()?.checked_sub(age).ok_or_else(|| Error::unsupported("relative expiry date"));
     }
     cutoff(value)
 }

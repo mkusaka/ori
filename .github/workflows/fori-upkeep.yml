@@ -285,6 +285,9 @@ jobs:
       - name: Check GC expiry limits and reflog-only recovery
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_limits.py" --kind '${{ matrix.kind }}' --native
+      - name: Check relative prune and reflog boundaries at a fixed clock
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_relative.py" --kind '${{ matrix.kind }}' --native
       - name: Check reflog cutoff validation before publication
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_cutoffs.py" --kind '${{ matrix.kind }}' --native
