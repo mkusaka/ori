@@ -353,10 +353,56 @@ def check_retried(repo, clean, pack):
             raise RuntimeError(('wrong GC output after retry', name))
 
 
+def check_stop(root, result, site, path, phase, ranges):
+    from io_errors import file_error
+    op, _, target, code = site
+    action = {'fsync': b'sync', 'close': b'close', 'rename': b'rename to', 'link': b'link'}[op]
+    if op == 'fsync' and target == '.git/objects/info/commit-graph.lock':
+        action, path = b'sync graph', path.removesuffix('.lock')
+    published = phase in ('compact', 'idle')
+    expected = tables.compaction_notice(root) if published else b''
+    if published or phase == 'append':
+        # A failed append names the next log, a failed compaction the one just published.
+        completed = ranges[-1][1]-4
+        if completed:
+            step = completed if published else completed+1
+            name = tables.LOGS[step-1].decode()
+            outcome = 'was published' if published else 'failed'
+            expected += f"warning: reflog edit {step} of 3 for '{name}' {outcome}; inspect the logs before retrying\n".encode()
+        expected += b'error: gc: preflight and pack-refs completed; reflog expiry failed; repack and prune not run\n'
+    elif phase == 'pack-refs':
+        expected += b'error: gc: preflight completed; pack-refs failed; reflog expiry, repack and prune not run\n'
+    expected += b'fatal: '+file_error(action, root/path, code)+b'\n'
+    if result.returncode != 128 or result.stdout or result.stderr != expected:
+        raise RuntimeError(('wrong GC stop', site, phase, result.returncode, result.stderr[:500]))
+
+
+def check_retry_image(clean, actual, ranges):
+    # A new GC expires all three logs again. It cannot reuse the update
+    # numbers of already published edits, even when their logs are empty.
+    if ranges == BASE:
+        expected = tables.members(clean)
+    else:
+        _, layers = tables.gc(clean, ranges)
+        expected = tables.assemble(clean, layers)
+    if tables.members(actual) != expected:
+        raise RuntimeError(('wrong GC retry layers', ranges))
+    tables.verify_image(clean, actual, expected)
+
+
+def retained(image):
+    # Only storage, the advertisements and reftable members participate in GC.
+    return {p: entry for p, entry in image.items()
+            if not p.is_relative_to('.git/objects') and p.parent != Path('.git/reftable')
+            and p != Path('.git/info/refs')}
+
+
 class Expiry:
-    def __init__(self, r, stack):
+    def __init__(self, r, stack, site=None):
         from upkeep_late_gc import loose_inputs
         self.loose = loose_inputs(r)
+        if site and site[0] != 'write':
+            self.original = retained(physical(r.root))
         writers.check_listed_tables(r)
         self.manifest = r.dot/'reftable/tables.list'
         name, = self.manifest.read_text().splitlines()
@@ -388,4 +434,22 @@ class Expiry:
             if (result.returncode != 128 or result.stderr.splitlines().count(b'error: gc: '+stage) != 1
                     or os.strerror(site[3]).encode() not in result.stderr):
                 raise RuntimeError(('wrong GC failure stage', phase, site, result.returncode, result.stderr[:500]))
+        if site[0] != 'write':
+            from io_errors import records
+            # io_errors.run already verified the normalized hit. Require its actual
+            # random leaf, not just another diagnostic with the same errno.
+            _, path = list(records(r.base/'io.log', r.root))[site[1]-1]
+            check_stop(r.root, result, site, path, phase, ranges)
+            self.interrupted = physical(r.root)
+            if retained(self.interrupted) != self.original:
+                raise RuntimeError(('changed retained GC input', site))
         print('verified GC expiry prefix', phase, ranges, site, flush=True)
+
+    def check_retry(self, r, algorithm, expectation, retry):
+        clean, (_, ranges), _ = expectation
+        if retry.returncode or retry.stdout or retry.stderr:
+            raise RuntimeError(('unexpected quiet GC retry', retry.returncode, retry.stderr[:240]))
+        writers.check_listed_tables(r)
+        check_retry_image(clean, writers.retry_state(r, algorithm), ranges)
+        if retained(physical(r.root)) != self.original:
+            raise RuntimeError('changed retained GC files after retry')

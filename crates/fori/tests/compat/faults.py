@@ -545,7 +545,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         work = (r.root / 'one').read_bytes()
         lock = r.dot / 'info/exclude.lock'
         lock.parent.mkdir(exist_ok=True)
-        gc_inputs = gc_faults.Expiry(r, stack) if expiry else None
+        gc_inputs = gc_faults.Expiry(r, stack, io_site) if expiry else None
         loose_filter = None
         if (io and writer == 'filter-branch' and r.exe != opts.upstream and opts.kind.endswith('-files')
                 and volume is None):
@@ -1033,6 +1033,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         peer = r.run(cmd, data, cwd=copy)
                     if writer == 'diagnose':
                         archive_start = int(time.time())
+                    if gc_inputs and io_site[0] != 'write':
+                        gc_faults.check_source(gc_inputs.interrupted, r.root)
                     if staged_close:
                         late_retry.staged_unchanged(r.root, staged_files)
                     if filter_phase and io_errors.physical_tree(r.root) != filter_source:
@@ -1057,6 +1059,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                                   last_volume, 'names target', b'three' in retry.stderr, flush=True)
                     if gc_inputs and not retry.returncode:
                         gc_faults.check_retried(r, expiry[0], gc_pack)
+                    if gc_inputs and io_site[0] != 'write':
+                        gc_inputs.check_retry(r, opts.kind.split('-')[0], expiry, retry)
                     if git_drafts is not None and not retry.returncode:
                         gc_faults.check_git_retry(r, git_pack, git_drafts)
                     if push_phase:

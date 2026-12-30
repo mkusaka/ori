@@ -1,4 +1,5 @@
 """Physical retry expectations for interrupted reftable writers."""
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -455,12 +456,19 @@ def final_compaction(writer, events):
     return set(phase[2:])
 
 
+PUBLISHED = b'warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update'
+
+
+def compaction_notice(root):
+    return (PUBLISHED+b"\nhint: after correcting the error, run 'pack-refs --auto' for stack \""
+            +os.fsencode(root/'.git/reftable')+b'"; verify other command outputs separately\n')
+
+
 def compaction_diagnostic(result, writer, site, *, status=128):
     lines = result.stderr.splitlines()
-    warning = b'warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update'
     hints = [line for line in lines if line.startswith(b"hint: after correcting the error, run 'pack-refs --auto'")]
     prefix = b'error: ' if status in (0, 1, 2) else b'fatal: '
-    if (result.returncode != status or lines.count(warning) != 1 or len(hints) != 1
+    if (result.returncode != status or lines.count(PUBLISHED) != 1 or len(hints) != 1
             or not hints[0].endswith(b'; verify other command outputs separately')
             or not any(line.startswith(prefix) for line in lines)):
         raise RuntimeError(('missing published transaction diagnostic', writer, site, result.returncode, lines[:5]))
@@ -635,10 +643,7 @@ def paired(r, writer, cmd, clean, algorithm):
     return retry, logs
 
 
-def verify(r, writer, clean, actual, pair):
-    retry, logs = pair
-    if members(actual) != retry or r.git('reflog show --all --format=%gD:%H:%gs') != logs:
-        raise RuntimeError('retry differs from the same-state Git stack or visible logs')
+def verify_image(clean, actual, retry):
     # Keep every non-table field from the uninterrupted native run, including
     # the original index stat image, not the one from the copied checkout.
     original = members(clean)
@@ -646,4 +651,11 @@ def verify(r, writer, clean, actual, pair):
     if actual != predicted:
         raise RuntimeError(('retry changed unrelated state', sorted(k for k in predicted.keys() | actual.keys()
                                                                   if predicted.get(k) != actual.get(k))))
+
+
+def verify(r, writer, clean, actual, pair):
+    retry, logs = pair
+    if members(actual) != retry or r.git('reflog show --all --format=%gD:%H:%gs') != logs:
+        raise RuntimeError('retry differs from the same-state Git stack or visible logs')
+    verify_image(clean, actual, retry)
     print('verified same-state Git retry and clean non-table image', writer, parts(actual)[-1]['range'], flush=True)

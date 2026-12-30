@@ -91,6 +91,119 @@ class Expiry(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'wrong expiry prefix'):
                         gc.check_image(self.clean, other, ranges)
 
+    def test_retry_must_continue_the_exact_published_sequence(self):
+        clean = self.clean | {'repo/.git/config': (0o100644, b'[core]\n'), 'objects': {'a': 'blob'}}
+        cases = [(gc.BASE, [(1, 4), (5, 7)]),
+                 (gc.BASE+((5, 5),), [(1, 5), (6, 8)]),
+                 (gc.BASE+((5, 5), (6, 6)), [(1, 6), (7, 9)]),
+                 (gc.BASE+((5, 6),), [(1, 6), (7, 9)]),
+                 (gc.BASE+((5, 6), (7, 7)), [(1, 10)]),
+                 (gc.BASE+((5, 7),), [(1, 10)])]
+        for ranges, wanted in cases:
+            layers = tables.parts(clean) if ranges == gc.BASE else tables.gc(clean, ranges)[1]
+            self.assertEqual([part['range'] for part in layers], wanted)
+            files = {k: v for k, v in clean.items() if not k.startswith(tables.ROOT)}
+            actual = files | tables.assemble(clean, layers)
+            gc.check_retry_image(clean, actual, ranges)
+            for key, value in [('references', {b'peer': b'tip'}), ('repo/extra', b'peer'),
+                               ('objects', {}), ('repo/.git/config', (0o100644, b'[core]\n# changed'))]:
+                with self.subTest(ranges=ranges, key=key), self.assertRaisesRegex(RuntimeError, 'unrelated state'):
+                    gc.check_retry_image(clean, actual | {key: value}, ranges)
+            if ranges != gc.BASE:
+                with self.assertRaisesRegex(RuntimeError, 'wrong GC retry layers'):
+                    gc.check_retry_image(clean, clean, ranges)
+            # Preserve the update range but remove a single log existence marker.
+            damaged = layers[-1].copy()
+            del damaged['log', b'refs/heads/main', wanted[-1][1]]
+            with self.assertRaisesRegex(RuntimeError, 'wrong GC retry layers'):
+                gc.check_retry_image(clean, files | tables.assemble(clean, layers[:-1]+[damaged]), ranges)
+
+    def test_quiet_retry_and_original_generations(self):
+        from overlap import GIT, Repo
+        with TemporaryDirectory() as td, ExitStack() as stack:
+            r = Repo(Path(td).resolve()/'trial', GIT, {}, True, algorithm='sha1')
+            r.git('branch keep-tip')
+            site = ('close', 1, '.git/gc.pid.lock', errno.EIO)
+            state = gc.Expiry(r, stack, site)
+            clean = writers.retry_state(r, 'sha1')
+            expected = clean, ('start', gc.BASE), ({}, 0)
+            result = SimpleNamespace(returncode=0, stdout=b'', stderr=b'')
+            state.check_retry(r, 'sha1', expected, result)
+            for code, out, err in [(1, b'', b''), (0, b'output', b''), (0, b'', b'warning: cleanup failed')]:
+                with self.assertRaisesRegex(RuntimeError, 'unexpected quiet GC retry'):
+                    state.check_retry(r, 'sha1', expected, SimpleNamespace(returncode=code, stdout=out, stderr=err))
+            for path in (r.dot/'index', r.dot/'config', r.dot/'HEAD'):
+                saved = r.base.parent/'saved'
+                path.rename(saved)
+                path.write_bytes(saved.read_bytes())
+                path.chmod(saved.stat().st_mode)
+                with self.assertRaisesRegex(RuntimeError, 'changed retained GC files'):
+                    state.check_retry(r, 'sha1', expected, result)
+                saved.replace(path)
+
+    def test_interrupted_input_survives_until_the_next_gc(self):
+        from overlap import GIT, Repo
+        with TemporaryDirectory() as td, ExitStack() as stack:
+            base = Path(td).resolve()
+            seed = Repo(base/'seed', GIT, {}, True, algorithm='sha1')
+            cmd, data = writers.prepare(seed, 'gc-full')
+            seed.git('branch keep-tip')
+            r = Repo(base/'trial', GIT, {}, True, seed=seed)
+            control = Repo(base/'control', GIT, {}, True, seed=seed)
+            control.run(cmd, data).check_returncode()
+            clean = writers.retry_state(control, 'sha1')
+            site = ('close', 1, '.git/gc.pid.lock', errno.EIO)
+            state = gc.Expiry(r, stack, site)
+            expected = clean, ('start', gc.BASE), ({}, 0)
+            error = io_errors.file_error(b'close', r.root/site[2], errno.EIO)
+            failure = SimpleNamespace(returncode=128, stdout=b'', stderr=b'fatal: '+error+b'\n')
+            (r.base/'io.log').write_bytes(b'close .git/gc.pid.lock'.ljust(1024, b'\0'))
+            state.check(r, 'sha1', expected, failure, site)
+            live = r.dot/'reftable/tables.list'
+            saved = base/'saved'
+            live.rename(saved)
+            live.write_bytes(saved.read_bytes())
+            live.chmod(saved.stat().st_mode)
+            with self.assertRaisesRegex(RuntimeError, 'changed interrupted source'):
+                gc.check_source(state.interrupted, r.root)
+            saved.replace(live)
+            gc.check_source(state.interrupted, r.root)
+            state.check_retry(r, 'sha1', expected, r.run(cmd, data))
+
+    def test_failed_close_names_the_actual_draft_not_an_equivalent_leaf(self):
+        root = Path('repo')
+        path = '.git/objects/pack/tmp_fori_123_6'
+        ranges = gc.BASE+((5, 7),)
+        for code in (errno.EIO, errno.ENOSPC):
+            site = ('close', 21, '.git/objects/pack/tmp', code)
+            fatal = (b"fatal: cannot close 'repo/.git/objects/pack/tmp_fori_123_6': "
+                     +os.strerror(code).encode()+f' (os error {code})\n'.encode())
+            def check(status=128, out=b'', err=fatal):
+                gc.check_stop(root, SimpleNamespace(returncode=status, stdout=out, stderr=err), site, path, 'objects', ranges)
+            check()
+            for bad in [(0,), (1,), (128, b'output'), (128, b'', b''), (128, b'', fatal+fatal),
+                        (128, b'', fatal.replace(b'123_6', b'123_7')), (128, b'', fatal.replace(b'close', b'sync')),
+                        (128, b'', fatal.replace(b'os error', b'other error'))]:
+                with self.assertRaisesRegex(RuntimeError, 'wrong GC stop'):
+                    check(*bad)
+
+    def test_expiry_failure_distinguishes_published_from_next_log(self):
+        notice = tables.compaction_notice(Path('repo'))
+        first = b"warning: reflog edit 1 of 3 for 'HEAD' was published; inspect the logs before retrying\n"
+        second = b"warning: reflog edit 2 of 3 for 'refs/heads/keep-tip' failed; inspect the logs before retrying\n"
+        stage = b'error: gc: preflight and pack-refs completed; reflog expiry failed; repack and prune not run\n'
+        fatal = (b"fatal: cannot close 'repo/.git/reftable/tables.list.lock': "
+                 +os.strerror(errno.EIO).encode()+b' (os error 5)\n')
+        for phase, n, prefix in [('idle', 5, notice+first), ('append', 6, second)]:
+            site = ('close', n, gc.LOCK, errno.EIO)
+            def check(message):
+                result = SimpleNamespace(returncode=128, stdout=b'', stderr=message)
+                gc.check_stop(Path('repo'), result, site, gc.LOCK, phase, gc.BASE+((5, 5),))
+            check(prefix+stage+fatal)
+            for other in (b'', prefix+prefix, prefix.replace(b'of 3', b'of 2'), notice+second, first):
+                with self.assertRaisesRegex(RuntimeError, 'wrong GC stop'):
+                    check(other+stage+fatal)
+
     def test_stopped_expiry_needs_named_failure_and_all_surviving_entries(self):
         import gc_recovery as recovery
         site = ('write', 8, gc.TMP, errno.EIO)

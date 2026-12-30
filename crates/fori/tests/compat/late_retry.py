@@ -103,14 +103,12 @@ def staged_guard(root, events, prefix, site, result, *, git=False, idle=None):
     if (events != prefix or len(prefix) != ordinal or prefix[-1] != site[:3]
             or site[:3] != ('close', ordinal, LOCK) or (git and idle)):
         raise RuntimeError(('shifted staged commit close', site, events))
-    error = (b"cannot close '"+os.fsencode(root/LOCK)+b"': "
-             +os.strerror(site[3]).encode()+f' (os error {site[3]})\n'.encode())
+    from io_errors import file_error
+    error = file_error(b'close', root/LOCK, site[3])+b'\n'
     if idle:
         tables.compaction_diagnostic(result, 'commit-staged', site)
         old, new = idle
-        expected = (b'warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update\n'
-                    b"hint: after correcting the error, run 'pack-refs --auto' for stack \""+os.fsencode(root/ROOT)
-                    +b'"; verify other command outputs separately\n'
+        expected = (tables.compaction_notice(root)
                     +f'warning: HEAD was updated to {new} (previously {old}); do not retry\n'.encode()
                     +b'fatal: '+error)
     else:

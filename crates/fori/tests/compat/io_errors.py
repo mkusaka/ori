@@ -1181,7 +1181,7 @@ def linked_prefix(r, original, first, second, phase):
     return additions
 
 
-def linked_error(action, path, code):
+def file_error(action, path, code):
     return (b"cannot "+action+b" '"+os.fsencode(path)+b"': "
             +os.strerror(code).encode()+f' (os error {code})'.encode())
 
@@ -1201,8 +1201,8 @@ def linked_receipts(stderr, paths):
                         f' dev={meta.st_dev} ino={meta.st_ino} sha256={digest}'.encode())
     if [line for line in lines if line.startswith(b'warning: expected ')] != expected:
         raise RuntimeError(('wrong linked recovery generations', stderr[:480]))
-    restore = b'warning: rollback failed: '+linked_error(b'restore tables.list', paths[1], errno.ENOSPC)
-    failure = b'fatal: '+linked_error(b'rename to', paths[2], errno.ENOSPC)
+    restore = b'warning: rollback failed: '+file_error(b'restore tables.list', paths[1], errno.ENOSPC)
+    failure = b'fatal: '+file_error(b'rename to', paths[2], errno.ENOSPC)
     if stderr != b'\n'.join([restore, warning+os.fsencode(paths[0]), *expected, failure, b'']):
         raise RuntimeError('wrong linked rollback or publication error')
 
@@ -1331,7 +1331,7 @@ def linked_discard(result, path, original, target, old, new):
     # The saved list is a hard link to the original, not a copy of its contents.
     if physical_tree(path.parent).get(Path(path.name)) != original:
         raise RuntimeError('replaced retained linked backup')
-    error = linked_error(b'remove saved tables.list', path, errno.EIO)
+    error = file_error(b'remove saved tables.list', path, errno.EIO)
     warning = b'warning: both reference stacks were published; do not repeat the update: '+error+b'\n'
     if target == 'HEAD':
         warning += f'warning: HEAD was updated to {new} (previously {old}); do not retry\n'.encode()
