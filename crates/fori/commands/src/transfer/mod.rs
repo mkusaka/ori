@@ -174,7 +174,7 @@ pub(crate) fn open_push(
         if receive.is_some() {
             return Err(Error::unsupported("custom HTTP receive service"));
         }
-        return http::open(config, cwd, url, version, Some(controls.verbose)).map(Peer::Wire);
+        return http::open(config, cwd, url, version, Some(controls.verbose), None).map(Peer::Wire);
     }
     if let Endpoint::Helper { name, address } = endpoint {
         if receive.is_some() {
@@ -277,10 +277,10 @@ pub(super) fn contact<'a>(
         Ok(Some(Peer::Wire(peer)))
     };
     if matches!(endpoint, Endpoint::Http | Endpoint::Https) {
-        if upload.is_some() || family.is_some() {
-            return Err(Error::unsupported("custom HTTP upload service or address family"));
+        if upload.is_some() {
+            return Err(Error::unsupported("custom HTTP upload service"));
         }
-        return http::open(config, cwd, url, version, None).and_then(wire);
+        return http::open(config, cwd, url, version, None, family).and_then(wire);
     }
     if let Endpoint::Helper { name, address } = endpoint {
         if upload.is_some() || depth.is_some() || family.is_some() {

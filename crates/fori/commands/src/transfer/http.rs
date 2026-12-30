@@ -1,6 +1,7 @@
 //! Select settings for the original repository URL before opening a connection.
 use fori_core::{Error, Result};
-use fori_net::http_settings::{Settings, Target};
+use fori_net::http_settings::{IpFamily, Settings, Target};
+use fori_net::process::Family;
 use fori_repo::{Config, config_boolean, config_integer};
 use std::{collections::HashMap, env, os::unix::ffi::OsStrExt};
 
@@ -287,8 +288,14 @@ pub(super) fn open(
     url: &[u8],
     version: fori_net::process::Version,
     push: Option<u8>,
+    family: Option<Family>,
 ) -> Result<fori_net::session::Negotiated> {
     let mut options = authenticated(config, cwd, url)?;
+    options.family = match family {
+        Some(Family::V4) => IpFamily::V4,
+        Some(Family::V6) => IpFamily::V6,
+        None => IpFamily::All,
+    };
     options.report_post = push.is_some_and(|verbosity| verbosity >= 2);
     let mut peer = fori_net::session::Negotiated::http(cwd, &super::anonymize(url), version, push.is_some(), options)
         .map_err(super::transport_error)?;
