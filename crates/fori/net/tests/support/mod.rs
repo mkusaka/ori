@@ -240,7 +240,50 @@ pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
     assert_eq!(common, [tip]);
     io::copy(&mut pack, &mut io::sink())?;
     pack.finish()?;
+    filtered_rounds(&repo, tip)?;
     push(&repo, tip).await
+}
+
+fn filtered_rounds<H: HashKind>(repo: &Repo, tip: Id<H>) -> io::Result<()> {
+    use fori_net::{
+        process::Version,
+        protocol::BlobFilter,
+        session::{Negotiated, Progress},
+    };
+    let trace = repo.0.join("filter.trace");
+    let open = |enabled: bool| {
+        let mut helper = repo.command();
+        helper.env("GIT_TRACE_PACKET", &trace).args([
+            "-c",
+            &format!("uploadpack.allowFilter={enabled}"),
+            "upload-pack",
+        ]);
+        Negotiated::start(Upload::local_version(helper, &repo.0, Version::V2)?)?.list::<H>(|_| Ok(()))
+    };
+    let filter = Some(BlobFilter::OMIT);
+    let mut common = Vec::new();
+    let change = |_, _| panic!("unexpected shallow boundary");
+    let refused = open(false)?.negotiate_filtered_with(&[tip], &[tip], &mut common, filter, change);
+    assert!(matches!(refused, Err(e) if e.kind() == io::ErrorKind::Unsupported
+        && e.to_string() == "not supported by fori yet: server lacks filter support"));
+    let session = open(true)?;
+    let Progress::Continue(session) =
+        session.negotiate_filtered_with(&[tip], &[Id::null()], &mut common, filter, change)?
+    else {
+        panic!("unexpected filtered pack")
+    };
+    assert!(common.is_empty());
+    let Progress::Ready(mut pack) = session.negotiate_filtered_with(&[tip], &[tip], &mut common, filter, change)?
+    else {
+        panic!("missing filtered pack")
+    };
+    assert_eq!(common, [tip]);
+    io::copy(&mut pack, &mut io::sink())?;
+    pack.finish()?;
+    let packets = fs::read_to_string(trace)?;
+    assert_eq!(packets.matches("< filter blob:none").count(), 2);
+    assert_eq!(packets.matches(&format!("< want {tip}")).count(), 2);
+    Ok(())
 }
 
 async fn push<H: HashKind>(repo: &Repo, tip: Id<H>) -> io::Result<()> {

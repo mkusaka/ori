@@ -26,15 +26,8 @@ impl Omissions {
                     policy.trees |= kind != ObjectKind::Tree;
                     policy.parents |= kind != ObjectKind::Commit;
                 }
-                FilterPart::Sparse(name) => {
-                    // The server resolves the pattern blob. Never read a local path or revision.
-                    if spec.starts_with("combine:")
-                        && !name.iter().all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(b))
-                    {
-                        return Err(Error::unsupported("escaped combined sparse filter"));
-                    }
-                    policy.blobs = true;
-                }
+                // The server resolves the pattern blob. Never read a local path or revision.
+                FilterPart::Sparse(_) => policy.blobs = true,
             }
         }
         Ok(policy)

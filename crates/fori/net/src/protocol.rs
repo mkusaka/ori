@@ -157,11 +157,15 @@ impl Depth {
     }
 }
 
+mod filter;
+pub use filter::{each_filter, encode_filter_part};
+
 /// One predicate in a list-objects filter. Sparse references are resolved by the sender.
-pub enum FilterPart<'a> {
+#[derive(Debug, PartialEq)]
+pub enum FilterPart {
     Tree(usize),
     BlobLimit(u64),
-    Sparse(&'a [u8]),
+    Sparse(Vec<u8>),
     Type(fori_core::ObjectKind),
 }
 
@@ -193,6 +197,7 @@ impl BlobFilter {
             .copy_from_slice(raw);
         for part in Self::parts(raw) {
             result.trees |= match part? {
+                FilterPart::Sparse(name) if name.iter().any(u8::is_ascii_control) => return Err(invalid()),
                 FilterPart::Tree(_) => true,
                 FilterPart::Type(kind) => kind != fori_core::ObjectKind::Tree,
                 _ => false,
@@ -206,14 +211,12 @@ impl BlobFilter {
     }
 
     /// Local walks resolve sparse names themselves and have no packet size bound.
-    pub fn parts(raw: &[u8]) -> impl Iterator<Item = fori_core::Result<FilterPart<'_>>> {
-        let parts = raw.strip_prefix(b"combine:");
-        parts.unwrap_or(raw).split(move |&b| parts.is_some() && b == b'+').map(move |part| {
+    pub fn parts(raw: &[u8]) -> impl Iterator<Item = fori_core::Result<FilterPart>> {
+        filter::specs(raw, false).map(|part| {
+            let part = part?;
+            let part = part.as_ref();
             let invalid =
                 || fori_core::Error::invalid(format!("invalid filter-spec '{}'", String::from_utf8_lossy(part)));
-            if parts.is_some() && (part.contains(&b'%') || part.starts_with(b"combine:")) {
-                return Err(fori_core::Error::unsupported("escaped or nested combined filter"));
-            }
             if let Some(depth) = part.strip_prefix(b"tree:") {
                 let n = std::str::from_utf8(depth).ok().and_then(|s| s.parse().ok()).ok_or_else(invalid)?;
                 Ok(FilterPart::Tree(n))
@@ -233,7 +236,7 @@ impl BlobFilter {
                     .ok_or_else(invalid)?;
                 Ok(FilterPart::BlobLimit(n))
             } else if let Some(oid) = part.strip_prefix(b"sparse:oid=").filter(|s| !s.is_empty()) {
-                Ok(FilterPart::Sparse(oid))
+                Ok(FilterPart::Sparse(oid.to_vec()))
             } else if let Some(kind) = part.strip_prefix(b"object:type=") {
                 Ok(FilterPart::Type(fori_core::ObjectKind::from_name(kind).ok_or_else(invalid)?))
             } else {
@@ -243,19 +246,15 @@ impl BlobFilter {
     }
 
     pub fn combine(self, next: Self) -> fori_core::Result<Self> {
-        let mut wire = b"combine:".to_vec();
-        for filter in [self, next] {
-            let raw = filter.bytes();
-            if let Some(parts) = raw.strip_prefix(b"combine:") {
-                wire.extend_from_slice(parts);
-            } else if raw.contains(&b'+') || raw.contains(&b'%') {
-                return Err(fori_core::Error::unsupported("escaped combined filter"));
-            } else {
-                wire.extend_from_slice(raw);
-            }
-            wire.push(b'+');
-        }
-        wire.pop();
+        // Only the accumulated left side is already a list. The next option
+        // is one component, even if it contains its own list and escapes.
+        let mut wire = if self.bytes().starts_with(b"combine:") {
+            self.bytes().to_vec()
+        } else {
+            format!("combine:{}", encode_filter_part(self.bytes())).into_bytes()
+        };
+        wire.push(b'+');
+        wire.extend_from_slice(encode_filter_part(next.bytes()).as_bytes());
         Self::parse(&wire)
     }
 
@@ -305,46 +304,50 @@ pub(crate) fn fetch_with<H: HashKind>(
         return Err(invalid("fetch needs a want"));
     }
     let mut out = begin::<H>(b"command=fetch\n")?;
-    if let Some(origin) = &options.uri_origin {
-        Packet::Data(b"sideband-all\n").encode(&mut out)?;
-        let request =
-            if origin.starts_with(b"https://") { b"packfile-uris https\n".as_slice() } else { b"packfile-uris http\n" };
-        Packet::Data(request).encode(&mut out)?;
-    }
     if options.thin {
         Packet::Data(b"thin-pack\n").encode(&mut out)?;
+    }
+    if !options.show_progress() {
+        Packet::Data(b"no-progress\n").encode(&mut out)?;
     }
     if options.include_tag {
         Packet::Data(b"include-tag\n").encode(&mut out)?;
     }
     Packet::Data(b"ofs-delta\n").encode(&mut out)?;
-    if !options.show_progress() {
-        Packet::Data(b"no-progress\n").encode(&mut out)?;
+    if options.uri_origin.is_some() {
+        Packet::Data(b"sideband-all\n").encode(&mut out)?;
     }
-    if let Some(filter) = filter {
-        Packet::Data(format!("filter {filter}\n").as_bytes()).encode(&mut out)?;
-    }
+    let mut buf = Vec::with_capacity(74);
+    let mut ids = |out: &mut Vec<u8>, prefix: &[u8], values: &[Id<H>]| -> io::Result<()> {
+        for id in values {
+            buf.clear();
+            buf.extend_from_slice(prefix);
+            buf.extend_from_slice(id.hex().as_bytes());
+            buf.push(b'\n');
+            Packet::Data(&buf).encode(out)?;
+        }
+        Ok(())
+    };
+    ids(&mut out, b"shallow ", shallow)?;
     if let Some(depth) = &depth {
         depth.encode(&mut out)?;
         if matches!(depth, Depth::Relative(_)) {
             Packet::Data(b"deepen-relative\n").encode(&mut out)?;
         }
     }
-    for (prefix, ids) in [(b"shallow ".as_slice(), shallow), (b"want ", wants), (b"have ", haves)] {
-        if prefix == b"want " {
-            for name in options.wanted.keys() {
-                Packet::Data(&[b"want-ref ".as_slice(), name, b"\n"].concat()).encode(&mut out)?;
-            }
-        }
-        let mut buf = Vec::with_capacity(70);
-        for id in ids {
-            buf.clear();
-            buf.extend_from_slice(prefix);
-            buf.extend_from_slice(id.hex().as_bytes());
-            buf.push(b'\n');
-            Packet::Data(&buf).encode(&mut out)?;
-        }
+    if let Some(filter) = filter {
+        Packet::Data(format!("filter {filter}\n").as_bytes()).encode(&mut out)?;
     }
+    if let Some(origin) = &options.uri_origin {
+        let request =
+            if origin.starts_with(b"https://") { b"packfile-uris https\n".as_slice() } else { b"packfile-uris http\n" };
+        Packet::Data(request).encode(&mut out)?;
+    }
+    for name in options.wanted.keys() {
+        Packet::Data(&[b"want-ref ".as_slice(), name, b"\n"].concat()).encode(&mut out)?;
+    }
+    ids(&mut out, b"want ", wants)?;
+    ids(&mut out, b"have ", haves)?;
     if matches!(round, Round::Done) {
         Packet::Data(b"done\n").encode(&mut out)?;
     }
@@ -447,6 +450,112 @@ mod tests {
     use super::*;
     use crate::packet::parse;
     use fori_core::{Sha1, Sha256};
+    #[test]
+    fn combined_filter_preserves_wire_and_decodes_predicates() -> fori_core::Result<()> {
+        let inner = BlobFilter::parse(b"combine:blob:none+tree:1")?;
+        let pair = BlobFilter::parse(b"tree:2")?.combine(inner)?;
+        assert_eq!(pair.to_string(), "combine:tree:2+combine:blob:none%2btree:1");
+        assert!(pair.omits_trees());
+        let sparse = BlobFilter::parse(b"sparse:oid=HEAD:a+b%20@c")?;
+        let combined = inner.combine(sparse)?;
+        assert_eq!(combined.to_string(), "combine:blob:none+tree:1+sparse:oid=HEAD:a%2bb%2520%40c");
+        let nested = BlobFilter::parse(b"blob:limit=1k")?.combine(combined)?;
+        assert_eq!(
+            nested.to_string(),
+            "combine:blob:limit=1k+combine:blob:none%2btree:1%2bsparse:oid=HEAD:a%252bb%252520%2540c"
+        );
+        assert_eq!(
+            BlobFilter::parts(nested.bytes()).collect::<fori_core::Result<Vec<_>>>()?,
+            [
+                FilterPart::BlobLimit(1024),
+                FilterPart::BlobLimit(0),
+                FilterPart::Tree(1),
+                FilterPart::Sparse(b"HEAD:a+b%20@c".to_vec()),
+            ]
+        );
+        assert_eq!(BlobFilter::parse(b"blob:limit=1k")?.to_string(), "blob:limit=1024");
+        Ok(())
+    }
+
+    #[test]
+    fn filter_bounds_and_local_separators() -> fori_core::Result<()> {
+        let mut seen = Vec::new();
+        each_filter(b"combine:tree%3A2++combine:blob:none%2Bsparse:oid=a%252Bb+", |part| {
+            seen.push(part.to_vec());
+            Ok(())
+        })?;
+        assert_eq!(seen, [b"tree:2".as_slice(), b"blob:none", b"sparse:oid=a+b"]);
+        for invalid in [
+            "",
+            "tree:1+",
+            "tree:1++blob:none",
+            "auto",
+            "tree:%",
+            "tree:%GG",
+            "sparse:oid=a@b",
+            "sparse:oid=x%00",
+            "sparse:oid=x%0a",
+            "combine:tree:1%2b",
+            "combine:sparse:oid=%25xx",
+        ] {
+            assert!(BlobFilter::parse(format!("combine:{invalid}").as_bytes()).is_err(), "{invalid}");
+        }
+        let depth = |n| format!("{}blob:none", "combine:".repeat(n));
+        each_filter(depth(32).as_bytes(), |part| {
+            assert_eq!(part, b"blob:none");
+            Ok(())
+        })?;
+        assert!(each_filter(depth(33).as_bytes(), |_| panic!("too deep")).is_err());
+        assert!(BlobFilter::parts(depth(33).as_bytes()).next().unwrap().is_err());
+        let large = BlobFilter::parse(format!("sparse:oid={}", "+".repeat(40)).as_bytes())?;
+        assert!(large.combine(BlobFilter::OMIT).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shallow_boundaries_precede_deepen_and_filter() -> io::Result<()> {
+        let id = Id::<Sha1>::from_hex(&[b'1'; 40]).unwrap();
+        let options = PackOptions {
+            thin: true,
+            include_tag: true,
+            progress: Some(false),
+            uri_origin: Some(b"https://example.invalid".to_vec()),
+            ..Default::default()
+        };
+        let depth = Depth::Relative(2u32.try_into().unwrap());
+        let wire = fetch_with(&[id], &[id], Round::Done, &[id], Some(depth), Some(BlobFilter::OMIT), &options)?;
+        let mut rest = wire.as_slice();
+        let mut args = Vec::new();
+        while !rest.is_empty() {
+            let (packet, tail) = parse(rest)?;
+            rest = tail;
+            match packet {
+                Packet::Delimiter => args.clear(),
+                Packet::Data(line) => args.push(std::str::from_utf8(line).unwrap().trim_end()),
+                _ => (),
+            }
+        }
+        assert_eq!(
+            args,
+            [
+                "thin-pack",
+                "no-progress",
+                "include-tag",
+                "ofs-delta",
+                "sideband-all",
+                &format!("shallow {id}"),
+                "deepen 2",
+                "deepen-relative",
+                "filter blob:none",
+                "packfile-uris https",
+                &format!("want {id}"),
+                &format!("have {id}"),
+                "done"
+            ]
+        );
+        Ok(())
+    }
+
     #[test]
     fn shallow_exclusions_are_individual_bounded_packets() -> io::Result<()> {
         let limit = crate::packet::MAX_DATA - b"deepen-not ".len();

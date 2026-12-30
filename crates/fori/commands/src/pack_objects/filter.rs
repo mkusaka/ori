@@ -19,7 +19,7 @@ impl Filters {
                 FilterPart::Tree(n) => self.depth = Some(self.depth.map_or(n, |old| old.min(n))),
                 FilterPart::Type(kind) => self.predicates.push(Filter::Type(kind)),
                 FilterPart::BlobLimit(n) => self.predicates.push(Filter::BlobLimit(n)),
-                FilterPart::Sparse(spec) => self.add_patterns(ctx, spec)?,
+                FilterPart::Sparse(spec) => self.add_patterns(ctx, &spec)?,
             }
         }
         Ok(())

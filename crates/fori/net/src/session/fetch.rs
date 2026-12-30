@@ -455,18 +455,33 @@ impl<H: HashKind> Session<H> {
     }
 
     pub fn negotiate_with(
-        mut self,
+        self,
         wants: &[Id<H>],
         haves: &[Id<H>],
         common: &mut Vec<Id<H>>,
         change: impl FnMut(Id<H>, bool) -> io::Result<()>,
     ) -> io::Result<Progress<H>> {
+        self.negotiate_filtered_with(wants, haves, common, None, change)
+    }
+
+    /// Repeat the filter on every round: a ready response already contains the pack.
+    pub fn negotiate_filtered_with(
+        mut self,
+        wants: &[Id<H>],
+        haves: &[Id<H>],
+        common: &mut Vec<Id<H>>,
+        filter: Option<protocol::BlobFilter>,
+        change: impl FnMut(Id<H>, bool) -> io::Result<()>,
+    ) -> io::Result<Progress<H>> {
         if !self.supports_rounds() {
             return Err(unsupported("protocol v2 fetch round"));
         }
+        if filter.is_some() && !self.supports_filter() {
+            return Err(unsupported("server lacks filter support"));
+        }
         self.caps.request(
             &mut self.upload,
-            protocol::fetch_with(wants, haves, Round::Negotiate, &[], None, None, &self.pack)?,
+            protocol::fetch_with(wants, haves, Round::Negotiate, &[], None, filter, &self.pack)?,
         )?;
         let mut reader = Reader::new(&mut self.upload);
         reader.banded = self.pack.uri_origin.is_some();
