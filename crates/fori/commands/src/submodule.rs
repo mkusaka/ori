@@ -89,15 +89,31 @@ fn dispatch(
         _ => return options::usage(),
     };
     let mut recursive = false;
+    let mut super_prefix = Vec::new();
     let mut paths = Vec::new();
     let mut iter = rest.iter();
     // The script forwards all remaining operands after an implicit `--`.
-    for arg in iter.by_ref() {
+    while let Some(arg) = iter.next() {
         match arg.as_bytes() {
             b"-q" | b"--quiet" => quiet = true,
             b"--cached" if op == Operation::Status => cached = true,
             b"--recursive" if op != Operation::Init => recursive = true,
             b"--" => break,
+            v if helper && op == Operation::Status && v.starts_with(b"-") => match v {
+                b"--no-quiet" => quiet = false,
+                b"--no-cached" => cached = false,
+                b"--no-recursive" => recursive = false,
+                b"--no-super-prefix" => super_prefix.clear(),
+                b"--super-prefix" => {
+                    let Some(value) = iter.next() else {
+                        eprintln!("error: option `super-prefix' requires a value");
+                        return Ok(ExitStatus::Usage);
+                    };
+                    super_prefix = value.as_bytes().to_vec();
+                }
+                _ if let Some(value) = v.strip_prefix(b"--super-prefix=") => super_prefix = value.to_vec(),
+                _ => return status::usage(ctx, v),
+            },
             v if v.starts_with(b"-") => return options::usage(),
             _ => {
                 paths.push(arg.clone());
@@ -121,7 +137,10 @@ fn dispatch(
         ctx.out.write_all(&plan.messages).map_err(output_error)?;
         return Ok(ExitStatus::Success);
     }
-    let mut listing = status::Listing { quiet, cached, recursive, ..Default::default() };
+    if !super_prefix.is_empty() && !ctx.repo.layout.prefix.is_empty() {
+        return Err(Error::unsupported("submodule status with both prefix and super-prefix"));
+    }
+    let mut listing = status::Listing { quiet, cached, recursive, super_prefix, ..Default::default() };
     let matched = match ctx.repo.layout.format {
         Format::Sha1 => execute::<Sha1>(ctx, op, &mut listing, &paths, 0)?,
         Format::Sha256 => execute::<Sha256>(ctx, op, &mut listing, &paths, 0)?,
@@ -233,7 +252,11 @@ fn execute<H: HashKind>(
                 String::from_utf8_lossy(entry.path)
             )));
         };
-        let dir = mapping::directory(root, entry.path)?;
+        let (dir, replaced) = if op == Operation::Status {
+            mapping::status_path(root, entry.path)?
+        } else {
+            (mapping::directory(root, entry.path)?, false)
+        };
         if entry.stage != 0 {
             // One line per conflicted path, even when stage one is absent.
             if last_conflict != Some(entry.path) {
@@ -255,8 +278,10 @@ fn execute<H: HashKind>(
             None
         };
         if op == Operation::Status {
-            let populated = active && foreach::populated(&ctx.repo, root, entry.path, module.name)?.is_some();
-            listing.push(ctx, &dir, entry.id, populated, depth)?;
+            let populated =
+                active && !replaced && foreach::populated(&ctx.repo, root, entry.path, module.name)?.is_some();
+            listing.push(ctx, &dir, entry, populated, depth)?;
+            continue;
         }
         links.push((entry, module, key, active, resolved));
     }

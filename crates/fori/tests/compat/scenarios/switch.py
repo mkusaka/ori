@@ -2937,6 +2937,93 @@ def module_deinit_empty(r):
     assert b'worktree =' not in (r.root / '.git/modules/sub/config').read_bytes()
 
 
+def module_status_index_flags(r):
+    registered_child(r)
+    child = ('-C', 'sub')
+    pin = r.setup('rev-parse', ':sub')
+    r.setup(*child, 'checkout', '-q', 'HEAD^')
+    actual = r.setup(*child, 'rev-parse', 'HEAD')
+    assert pin != actual
+    for flag in ('assume-unchanged', 'skip-worktree'):
+        r.setup('update-index', '--' + flag, 'sub')
+        index = (r.root / '.git/index').read_bytes()
+        yield step('submodule', 'status')
+        yield step('submodule', 'status', '--cached', 'sub')
+        assert (r.root / '.git/index').read_bytes() == index
+        r.setup('update-index', '--no-' + flag, 'sub')
+        yield step('submodule', 'status')
+        yield step('submodule', '--cached')
+    assert r.setup('rev-parse', ':sub') == pin
+    assert r.setup(*child, 'rev-parse', 'HEAD') == actual
+
+
+def module_status_unborn(r):
+    registered_child(r)
+    r.setup('-C', 'sub', 'symbolic-ref', 'HEAD', 'refs/heads/unborn')
+    for flags in [(), ('--cached',), ('--recursive',), ('--quiet',)]:
+        yield step('submodule', 'status', *flags)
+    assert r.setup('-C', 'sub', 'symbolic-ref', 'HEAD') == b'refs/heads/unborn\n'
+    assert (r.root / 'sub/a').read_bytes() == b'two'
+
+
+def module_status_missing_pin(r):
+    registered_child(r)
+    pin = '1' * len(r.setup('rev-parse', ':sub').strip())
+    r.setup('update-index', '--cacheinfo', '160000,' + pin + ',sub')
+    yield step('submodule', 'status', '--cached')
+    yield step('submodule', 'status')
+    r.setup('-C', 'sub', 'tag', 'present')
+    yield step('submodule', '--cached', 'status')
+    r.setup('update-index', '--assume-unchanged', 'sub')
+    yield step('submodule', 'status', '--recursive')
+    assert r.setup('rev-parse', ':sub').strip() == pin.encode()
+    assert r.call(r.git, ['-C', 'sub', 'cat-file', '-e', pin])[0] != 0
+
+
+def module_status_replacement(r):
+    registered_child(r)
+    (r.root / 'sub').rename(r.base / 'saved')
+    r.write('sub', b'local replacement')
+    original = (r.root / 'sub').stat().st_ino
+    yield step('submodule', 'status')
+    yield step('submodule', 'status', '--recursive', '--cached')
+    yield step('submodule--helper', 'status', '--super-prefix=outer/')
+    assert (r.root / 'sub').stat().st_ino == original
+    assert (r.root / 'sub').read_bytes() == b'local replacement'
+    assert (r.base / 'saved/a').read_bytes() == b'two'
+
+
+def module_status_helper(r):
+    registered_child(r)
+    r.setup('-C', 'sub', 'checkout', '-q', 'HEAD^')
+    for args in [('--super-prefix', 'outer/'), ('--super-prefix=a', '--super-prefix=b:'),
+                 ('--super-prefix=outer/', '--no-super-prefix'), ('-q', 'sub', '--no-quiet'),
+                 ('--cached', '--no-cached'), ('--recursive', '--no-recursive'),
+                 ('--super-prefix',), ('--bad',), ('-z',), ('--cached=1',), ('--recursive=false',),
+                 ('--quiet=yes',), ('-h',), ('--', '--super-prefix=late')]:
+        yield step('submodule--helper', 'status', *args)
+    yield step('submodule', 'status', '--super-prefix=outer/')
+    yield step('submodule', 'status', '--no-cached')
+
+
+def module_status_recursive(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup('init', '-q', '../outer')
+    r.setup('-C', '../outer', *permit, 'submodule', 'add', '-q', '../repo', 'middle')
+    r.setup('-C', '../outer', 'commit', '-qm', 'outer')
+    helper = ('-C', '../outer', 'submodule--helper', 'status', '--recursive', '--super-prefix=top/')
+    yield step(*helper)
+    r.setup('-C', '../outer/middle', *permit, 'submodule', 'update', '--init')
+    r.setup('-C', '../outer/middle/sub', 'checkout', '-q', 'HEAD^')
+    yield step(*helper)
+    yield step(*helper, '--cached')
+    yield step(*helper, '--no-recursive')
+    yield step(*helper, '--quiet')
+    r.setup('-C', '../outer/middle', 'update-index', '--skip-worktree', 'sub')
+    yield step(*helper)
+
+
 def module_summary_limits(r):
     registered_child(r)
     r.write('sub/a', b'three')
@@ -4059,6 +4146,12 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.deinit-embedded': module_deinit_embedded,
          'submodule.foreach-layout': module_foreach_layout,
          'submodule.deinit-empty': module_deinit_empty,
+         'submodule.status-index-flags': module_status_index_flags,
+         'submodule.status-unborn': module_status_unborn,
+         'submodule.status-missing-pin': module_status_missing_pin,
+         'submodule.status-replacement': module_status_replacement,
+         'submodule.status-helper': module_status_helper,
+         'submodule.status-recursive': module_status_recursive,
          'submodule.summary-limits': module_summary_limits,
          'submodule.summary-operands': module_summary_operands,
          'submodule.summary-unborn': module_summary_unborn,

@@ -125,18 +125,29 @@ pub(super) fn validate(raw: &[u8]) -> Result<()> {
 }
 
 pub(super) fn directory(root: &Path, raw: &[u8]) -> Result<PathBuf> {
+    let (path, replaced) = status_path(root, raw)?;
+    if replaced {
+        return Err(Error::invalid("submodule path is not a directory"));
+    }
+    Ok(path)
+}
+
+// Only status may report a regular replacement file as an unpopulated gitlink.
+pub(super) fn status_path(root: &Path, raw: &[u8]) -> Result<(PathBuf, bool)> {
     validate(raw)?;
     let mut path = root.to_owned();
-    for part in raw.split(|&c| c == b'/') {
+    let mut parts = raw.split(|&c| c == b'/').peekable();
+    while let Some(part) = parts.next() {
         path.push(OsStr::from_bytes(part));
         match fs::symlink_metadata(&path) {
             Ok(m) if m.is_dir() => (),
+            Ok(m) if m.is_file() && parts.peek().is_none() => return Ok((path, true)),
             Ok(_) => return Err(Error::invalid("submodule path is not a directory")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(Error::io("inspect", &path, e)),
         }
     }
-    Ok(path)
+    Ok((path, false))
 }
 
 // A configured directory is a hint, not authority to open another repository.
