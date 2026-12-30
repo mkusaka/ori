@@ -2581,6 +2581,157 @@ def diff_attr_reverse(r):
     yield step('diff', '-R', '--find-copies-harder', '--name-status', '--', ':(attr:selected)copy.txt')
 
 
+def attr_absent_parent(r):
+    attr_changes(r)
+    r.setup('commit', '-qm', 'next')
+    r.write('dir/c.txt', b'again\n')
+    r.setup('add', 'dir/c.txt')
+    for name in ('.gitattributes', 'c.txt', 'd.bin'):
+        (r.root / 'dir' / name).unlink()
+    (r.root / 'dir').rmdir()
+
+
+def diff_attr_absent_index(r):
+    attr_absent_parent(r)
+    yield step('diff', '--cached', '--name-status', '--', ':(attr:group=nested)')
+    yield step('diff-index', '--cached', 'HEAD', '--name-only', '--', ':(exclude,attr:group=nested)')
+
+
+def diff_attr_absent_work(r):
+    attr_absent_parent(r)
+    yield step('diff-files', '--name-status', '--', ':(attr:group=nested)')
+    yield step('diff', 'HEAD', '--name-only', '--', ':(attr:group=nested)')
+    yield step('diff-index', 'HEAD', '--name-status', '--', ':(exclude,attr:group=nested)')
+
+
+def diff_attr_absent_tree(r):
+    attr_absent_parent(r)
+    for args in (('diff-tree', '-r'), ('diff',)):
+        yield step(*args, '--name-only', 'HEAD^', 'HEAD', '--', ':(attr:group=nested)')
+        yield step(*args, '--name-status', 'HEAD^', 'HEAD', '--', ':(attr:group=work)')
+
+
+def diff_attr_absent_copies(r):
+    r.write('dir/.gitattributes', b'*.txt selected\n')
+    r.write('dir/source.txt', b'original\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'source')
+    r.write('dir/new.txt', b'original\n')
+    r.setup('add', '.')
+    for name in ('.gitattributes', 'source.txt', 'new.txt'):
+        (r.root / 'dir' / name).unlink()
+    (r.root / 'dir').rmdir()
+    yield step('diff', '--cached', '-C', '-C', '--name-status', '--', ':(attr:selected)')
+    r.setup('commit', '-qm', 'copy')
+    yield step('diff-tree', '-r', '-C', '-C', '--name-status', 'HEAD^', 'HEAD', '--', ':(attr:selected)')
+
+
+def attr_modes(r):
+    r.write('.gitattributes', b'*.txt selected\n')
+    for path in ('a.txt', 'b.txt', 'dir/c.txt', 'same'):
+        r.write(path, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for path in ('a.txt', 'b.txt', 'dir/c.txt'):
+        r.write(path, b'staged\n')
+    r.setup('add', '.')
+    r.write('a.txt', b'work\n')
+    (r.root / 'b.txt').chmod(0o755)
+    (r.root / 'dir/c.txt').unlink()
+    (r.root / 'dir/c.txt').symlink_to('target')
+
+
+def diff_mode_work(r):
+    attr_modes(r)
+    yield step('diff', '--name-status', '--', ':(attr:builtin_objectmode=100755)')
+    yield step('diff-files', '--name-status', '--', ':(attr:builtin_objectmode=120000)')
+    yield step('diff', 'HEAD', '--name-only', '--', ':(attr:selected builtin_objectmode=100644)')
+    yield step('diff-index', 'HEAD', '--name-only', '--', ':(exclude,attr:builtin_objectmode=100755)')
+
+
+def diff_mode_index(r):
+    attr_modes(r)
+    yield step('diff', '--cached', '--', ':(attr:builtin_objectmode=100755)')
+    yield step('diff-index', '--cached', '--name-only', 'HEAD', '--', ':(attr:builtin_objectmode=120000)')
+    yield step('diff', '--cached', '--name-status', '--', ':(attr:!builtin_objectmode)')
+
+
+def diff_mode_tree(r):
+    attr_modes(r)
+    r.setup('commit', '-qm', 'next')
+    yield step('diff', 'HEAD^', 'HEAD', '--name-status', '--', ':(attr:builtin_objectmode=120000)')
+    yield step('diff-tree', '-r', 'HEAD', '--name-only', '--', ':(attr:builtin_objectmode=100755)')
+    yield step('diff', 'HEAD^..HEAD', '--name-only', '--', ':(exclude,attr:builtin_objectmode=100644)')
+
+
+def diff_mode_absent(r):
+    attr_modes(r)
+    (r.root / 'same').unlink()
+    for args in (('diff', '--cached'), ('diff-index', '--cached', 'HEAD'), ('diff-files',), ('diff', 'HEAD')):
+        yield step(*args, '--name-only', '--', ':(attr:builtin_objectmode=100644)a.txt')
+        yield step(*args, '--name-only', '--', 'a.txt', ':(exclude,attr:builtin_objectmode=100755)')
+
+
+def diff_mode_exclusion(r):
+    attr_modes(r)
+    r.setup('commit', '-qm', 'next')
+    (r.root / 'same').unlink()
+    for args in (('diff-files',), ('diff', '--cached', 'HEAD^'), ('diff-tree', '-r', 'HEAD^', 'HEAD')):
+        for positive in ('selected', '!selected'):
+            yield step(*args, '--name-only', '--', f':(attr:{positive})', ':(exclude,attr:builtin_objectmode=100644)')
+
+
+def diff_mode_batch(r):
+    # A later missing path must fail before the first page of names escapes.
+    for i in range(65):
+        r.write(f'file-{i:02}', b'old\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for i in range(64):
+        r.write(f'file-{i:02}', b'new\n')
+    (r.root / 'file-64').unlink()
+    yield step('diff-files', '--name-only', '--', ':(attr:builtin_objectmode=100644)')
+
+
+def diff_mode_pruning(r):
+    attr_modes(r)
+    r.setup('commit', '-qm', 'next')
+    (r.root / 'same').unlink()
+    for args in (('diff',), ('diff-tree', '-r')):
+        yield step(*args, 'HEAD^', 'HEAD', '--name-only', '--', ':(attr:builtin_objectmode=100644)a.txt')
+        yield step(*args, 'HEAD^', 'HEAD', '--name-only', '--', ':(attr:builtin_objectmode=100644)')
+        yield step(*args, 'HEAD', 'HEAD', '--name-only', '--', ':(attr:builtin_objectmode=100644)')
+
+
+def diff_mode_subtree(r):
+    r.write('dir/leaf', b'unchanged\n')
+    r.write('top', b'old\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('top', b'new\n')
+    r.setup('commit', '-qam', 'next')
+    (r.root / 'dir/leaf').unlink()
+    mode = ':(attr:builtin_objectmode=100644)'
+    yield step('diff-tree', '-r', 'HEAD^', 'HEAD', '--name-only', '--', mode)
+    yield step('diff', '--cached', 'HEAD^', '--name-only', '--', mode)
+    yield step('diff', 'HEAD^', '--name-only', '--', mode)
+
+
+def diff_mode_deleted(r):
+    attr_changes(r)
+    yield step('diff', 'HEAD', '--name-only', '--', ':(attr:builtin_objectmode=100644)')
+    yield step('diff-index', '--cached', 'HEAD', '--name-only', '--', ':(attr:builtin_objectmode=100644)')
+    yield step('diff', 'HEAD', '--name-only', '--', 'b.txt', ':(exclude,attr:builtin_objectmode=100755)')
+
+
+def diff_mode_copies(r):
+    attr_sources(r)
+    (r.root / 'a.txt').chmod(0o755)
+    yield step('diff', '--cached', '-C', '-C', '--name-status', '--', ':(attr:builtin_objectmode=100644)')
+    r.setup('commit', '-qm', 'copy')
+    yield step('diff-tree', '-r', '-C', '-C', '--name-status', 'HEAD^', 'HEAD', '--', ':(attr:builtin_objectmode=100644)')
+
+
 def diff_selection(r):
     r.write('.gitattributes', b'*.txt diff=code\n')
     r.write('a.txt', b'SECTION\n' + b'old\n' * 160)
@@ -3024,6 +3175,20 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.diff-attr-history': diff_attr_history,
          'patches.diff-attr-copies': diff_attr_copies,
          'patches.diff-attr-reverse': diff_attr_reverse,
+         'patches.diff-attr-absent-index': diff_attr_absent_index,
+         'patches.diff-attr-absent-work': diff_attr_absent_work,
+         'patches.diff-attr-absent-tree': diff_attr_absent_tree,
+         'patches.diff-attr-absent-copies': diff_attr_absent_copies,
+         'patches.diff-mode-work': diff_mode_work,
+         'patches.diff-mode-index': diff_mode_index,
+         'patches.diff-mode-tree': diff_mode_tree,
+         'patches.diff-mode-absent': diff_mode_absent,
+         'patches.diff-mode-exclusion': diff_mode_exclusion,
+         'patches.diff-mode-batch': diff_mode_batch,
+         'patches.diff-mode-pruning': diff_mode_pruning,
+         'patches.diff-mode-subtree': diff_mode_subtree,
+         'patches.diff-mode-deleted': diff_mode_deleted,
+         'patches.diff-mode-copies': diff_mode_copies,
          'patches.diff-selection': diff_selection,
          'patches.pickaxe-filter': pickaxe_filter,
          'patches.rename-size': rename_size,

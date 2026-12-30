@@ -14,6 +14,7 @@ pub(super) fn compare<H: HashKind>(
     let cache = index.cache_tree()?;
     if let Some((_, id)) = cache.as_ref().and_then(|c| c.valid)
         && old == Some(id)
+        && !store.visit_equal_leaves()
     {
         return Ok(());
     }
@@ -161,7 +162,7 @@ impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
                 }
             }
             let after = (!unmerged).then_some(Item { id: entry.id, mode: entry.mode });
-            if unmerged || before != after {
+            if unmerged || before != after || store.visit_equal_leaves() {
                 (self.emit)(Change { unmerged, path: entry.path, before, after })?;
             }
             if same {

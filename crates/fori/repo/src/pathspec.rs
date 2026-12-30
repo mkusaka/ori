@@ -540,6 +540,29 @@ impl Pathspec {
     pub fn has_object_mode(&self) -> bool {
         self.object_mode_items().next().is_some()
     }
+    /// Tree walks check the name first; index walks test attributes first.
+    /// Only evaluate exclusions after a positive item (including its rules) matched.
+    pub fn diff_needs_object_mode(&self, path: &[u8], tree: bool, attrs: Option<&Resolved<'_>>) -> Result<bool> {
+        let mut negative = false;
+        for item in self.object_mode_items() {
+            if tree && !item.matches(path) {
+                continue;
+            }
+            if !item.magic.exclude {
+                return Ok(true);
+            }
+            negative = true;
+        }
+        if negative && !self.only_negative {
+            for item in &self.items {
+                if !item.magic.exclude && item.applies(path, attrs)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        Ok(negative)
+    }
     pub fn needs_object_mode(&self, path: &[u8], directory: bool) -> bool {
         let mut negative = false;
         for item in self.object_mode_items() {
