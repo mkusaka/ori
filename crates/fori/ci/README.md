@@ -119,8 +119,10 @@ job time and check for slower tests or timeouts.
 ## Check hosted ARM handoffs offline
 
 Use a trusted original-attempt cache with complete `jobs.json` and
-`artifacts.json` responses, one `JOB_ID.log` per selected job, and the
-result ZIPs named `ARTIFACT_NAME.zip`. Do not mix runs or attempts. Example:
+`artifacts.json` responses, `logs.zip` or individual `JOB_ID.log` files,
+and result ZIPs named `ARTIFACT_NAME.zip`. Do not mix runs or attempts.
+If both log sources exist their handoff markers and completion evidence must
+agree. Use the embedded job name, never the archive member number. Example:
 
 ```sh
 python3 crates/fori/ci/arm_handoffs.py transfer DIRECTORY
@@ -141,10 +143,24 @@ clients it also checks the ordered executable digest and restored CLI hash.
 For the functional Git bundle it checks archive identity, not individual
 members. The independent Mac random job has no producer download.
 
+Read the counts separately:
+
+- `archives` counts exact result ZIP digests in the run manifest.
+- `logged` counts those archives with matching closed logs and ordered
+  publication, download and restore markers as applicable. A job missing
+  from an older snapshot has `job=None`, never an inferred assignment.
+- `receipts` counts timing archives with a matching `client.json` (at most
+  4 KiB) and `samples.json` (at most 8 MiB). The replica, run, head, sample
+  bytes and ARM client path must agree. All returned CLI hashes must match
+  one another, any in-process candidate hashes and the logged producer if
+  available. Consistency alone does not establish which producer ran.
+- `handoffs` additionally requires successful assigned job metadata for
+  both sides and a receipt for every timing result. Historical samples
+  without receipts can still show logged transfers, not complete handoffs.
+
 Exit 0 confirms these handoffs only. Exit 1 needs review (including missing
-logs, unsuccessful jobs or changed action messages); exit 2 indicates invalid
-input. A partial cache can establish ZIP integrity without proving a restore.
-The logs are not signatures. Inspect trial results and sample receipts
+logs, receipts, unsuccessful jobs or changed action messages); exit 2
+indicates invalid input. The logs are not signatures. Inspect trial results
 separately; a successful upload does not certify performance or safety.
 
 ## Measure logs when a job snapshot lags behind

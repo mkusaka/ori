@@ -75,6 +75,15 @@ def original_jobs(directory):
     return run, head, by_name
 
 
+def full_logs(archive):
+    for member in archive.infolist():
+        # Step logs repeat the same events. The numeric prefix is not a job ID.
+        if re.fullmatch(r'\d+_[^/]+\.txt', member.filename):
+            if member.file_size > 128 << 20:
+                raise ValueError('oversized full job log')
+            yield member
+
+
 def inspect(directory):
     run, head, by_name = original_jobs(directory)
     print(f'run={run} attempt=1 head={head}')
@@ -83,12 +92,7 @@ def inspect(directory):
     latest = longest = None
     seen = set()
     with ZipFile(directory / 'logs.zip') as archive:
-        for member in archive.infolist():
-            # Step logs repeat the same events. The numeric prefix is not a job ID.
-            if not re.fullmatch(r'\d+_[^/]+\.txt', member.filename):
-                continue
-            if member.file_size > 128 << 20:
-                raise ValueError('oversized full job log')
+        for member in full_logs(archive):
             with archive.open(member) as stream:
                 name, start, end, bound, errors = read_log(stream, run, head)
             if name in seen:

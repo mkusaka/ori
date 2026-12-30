@@ -150,6 +150,19 @@ class BenchInventory(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.receipt(directory, MAC)
 
+    def test_duplicate_json_fields_cannot_hide_another_candidate_or_run(self):
+        directory = self.root / 'raw-macos-26-1-hour-go'
+        samples = directory / 'samples.json'
+        samples.write_text('[{"host":{"candidate_sha256":"wrong"},"host":{}}]')
+        with self.assertRaisesRegex(ValueError, 'duplicate JSON field'):
+            self.receipt(directory, MAC)
+        samples.write_text('[{}]')
+        self.receipt(directory, MAC)
+        path = directory / 'client.json'
+        path.write_text('{"run":"other",' + path.read_text()[1:])
+        with self.assertRaisesRegex(ValueError, 'duplicate JSON field'):
+            verify(samples, '123', 'a' * 40, self.producers[MAC])
+
     def test_receipts_are_specific_to_replica_run_head_and_producer(self):
         self.samples()
         directory = self.root / 'raw-macos-26-1-hour-go'
