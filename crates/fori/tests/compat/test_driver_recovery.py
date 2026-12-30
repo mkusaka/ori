@@ -1,6 +1,8 @@
 import errno
+import hashlib
 import os
 import unittest
+import zlib
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -34,6 +36,95 @@ class DriverRecovery(unittest.TestCase):
             plan[native[0]] = git[1]
             with self.assertRaises(AssertionError):
                 driver.schedule(native, git)
+
+    def test_the_hit_alone_does_not_prove_the_driver_write_sequence(self):
+        for git, n in ((True, 16), (True, 19), (False, 17), (False, 18), (False, 19)):
+            paths = ['input']*n
+            paths[8 if git else 3] = 'driver-output'
+            paths[11] = 'two'
+            paths[-1] = '.git/reftable/tables.list.lock'
+            if git:
+                paths[5:8] = ['.merge_file_'+s for s in ('XyZ123', '#', 'abcDEF')]
+                if n == 16:
+                    paths[-1] = '.git/reftable/0x000000000001-0x00000000000b-#.temp'
+            elif n == 17:
+                paths[-1] = '.git/reftable/tmp'
+            clean = [('write', i, path) for i, path in enumerate(paths, 1)]
+            site = (*clean[-1], errno.ENOSPC)
+            events = clean.copy()
+            if git:
+                events[5] = ('write', 6, '.merge_file_abcdef')
+                events += [('write', n+1, 'two'), ('write', n+2, 'two')]
+            else:
+                events.append(('write', n+1, '.git/index.lock'))
+            driver.check_writes(clean, events, site, git)
+            for i in range(len(events)):
+                with self.subTest(git=git, n=n, i=i), self.assertRaises(AssertionError):
+                    driver.check_writes(clean, events[:i]+[('write', i+1, 'other')]+events[i+1:], site, git)
+            for rows in (events[:-1], events+events[-1:], events+[('close', 1, 'two')], events[1:]):
+                with self.assertRaises(AssertionError):
+                    driver.check_writes(clean, rows, site, git)
+            with self.assertRaises(AssertionError):
+                driver.check_writes(clean, events, (*site[:3], errno.EIO), git)
+
+    def test_full_disk_diagnostics_bind_both_failures_to_their_targets(self):
+        root = Path('repo')
+        full = b"': "+os.strerror(errno.ENOSPC).encode()+b' (os error 28)\n'
+        native = (b'warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update\n'
+                  b'hint: after correcting the error, run \'pack-refs --auto\' for stack "repo/.git/reftable"; '
+                  b'verify other command outputs separately\n')
+        table = b"error: cannot write reftable 'repo/.git/reftable/0x000000000001-0x00000000000b-01234567.ref"+full
+        lock = b"error: cannot write tables.list 'repo/.git/reftable/tables.list.lock"+full
+        index = b"fatal: cannot write index 'repo/.git/index.lock"+full
+        git = (b"error: update_ref failed for ref 'AUTO_MERGE': reftable: transaction failure: I/O error\n"
+               b'error: unable to write file two\nfatal: read-tree failed\n')
+        for n, text in ((16, git), (17, native+table+index), (18, native+lock+index)):
+            site = ('write', n, 'target', errno.ENOSPC)
+            def verify(status=128, output=b'', error=text):
+                p = SimpleNamespace(returncode=status, stdout=output, stderr=error)
+                driver.check_failure(p, root, site, n == 16)
+            verify()
+            for args in [(0,), (128, b'extra'), (128, b'', text+b'fatal: other\n'), (128, b'', text[:-1]),
+                         (128, b'', text.replace(b'two', b'one').replace(b'index.lock', b'other.lock')),
+                         (128, b'', text.replace(b'AUTO_MERGE', b'HEAD').replace(b'000b-', b'000c-')
+                          .replace(b'tables.list.lock', b'tables.list.new'))]:
+                with self.subTest(n=n, args=args), self.assertRaises((AssertionError, RuntimeError)):
+                    verify(*args)
+
+    def test_retry_preserves_unrelated_generations_and_validates_new_loose_objects(self):
+        for algorithm in ('sha1', 'sha256'):
+            with TemporaryDirectory() as td:
+                root = Path(td)
+                old = root/'.git/objects/aa/old'
+                config = root/'.git/config'
+                manifest = root/'.git/reftable/tables.list'
+                for path in (old, config, manifest):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b'old')
+                inputs = io_errors.physical_tree(root)
+                start = {driver.OUTPUT: (33188, b'resolved\n'), 'objects': {}}
+                raw = b'blob 3\0new'
+                oid = hashlib.new(algorithm, raw).hexdigest()
+                new = root/'.git/objects'/oid[:2]/oid[2:]
+                new.parent.mkdir(exist_ok=True)
+                new.write_bytes(zlib.compress(raw))
+                args = root, algorithm, inputs, start, {oid.encode(): (b'blob', b'new')}
+                driver.retry_files(*args)
+                for path in (old, config, manifest):
+                    with TemporaryDirectory() as outside:
+                        saved = Path(outside)/'saved'
+                        path.rename(saved)
+                        path.write_bytes(saved.read_bytes())
+                        with self.assertRaisesRegex(RuntimeError, 'changed retained'):
+                            driver.retry_files(*args)
+                        saved.replace(path)
+                os.link(new, root/'alias')
+                with self.assertRaisesRegex(AssertionError, 'shared'):
+                    driver.retry_files(*args)
+                (root/'alias').unlink()
+                new.write_bytes(new.read_bytes()+b'extra')
+                with self.assertRaisesRegex(AssertionError, 'wrong saved'):
+                    driver.retry_files(*args)
 
     def test_peer_must_remain_the_same_file(self):
         with TemporaryDirectory() as td:

@@ -2,6 +2,7 @@
 import argparse
 import errno
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -36,6 +37,58 @@ def schedule(native, git):
     return [(site + (errno.ENOSPC,), peer + (errno.ENOSPC,)) for site, peer in pairs]
 
 
+def check_writes(clean, events, site, git):
+    # Git's three merge inputs have independently randomized basenames. Only
+    # ignore the suffixes in those slots, not another file at the same hit.
+    def prefix(rows):
+        result = []
+        for op, n, path in rows:
+            if op != 'write':
+                continue
+            check(n == len(result)+1, ('wrong driver write ordinal', n))
+            if git and 6 <= n <= 8:
+                check(re.fullmatch(r'\.merge_file_(?:[a-zA-Z0-9]{6}|#)', path), ('wrong driver input', n, path))
+                path = '.merge_file_#'
+            result.append((op, n, path))
+        return result
+
+    n = site[1]
+    expected = prefix(clean)[:n]
+    check(n in ((16, 19) if git else (17, 18, 19)) and len(expected) == n
+          and expected[-1] == site[:3] and site[3] == errno.ENOSPC
+          and expected[8 if git else 3][2] == 'driver-output' and expected[11][2] == 'two',
+          ('wrong full-disk driver cut', site))
+    # Git tries a streamed checkout, then the buffered fallback. The native
+    # command fails while preparing the index and leaves the resolution alone.
+    tail = ['two', 'two'] if git else ['.git/index.lock']
+    expected.extend(('write', i, path) for i, path in enumerate(tail, n+1))
+    check(all(e[0] == 'write' for e in events), 'unexpected driver operation')
+    check(prefix(events) == expected, ('shifted driver writes', site, events))
+
+
+def check_failure(p, root, site, git):
+    check(p.returncode == 128 and not p.stdout, ('driver interruption status or stdout', site, p.returncode))
+    if git:
+        check(p.stderr == (b"error: update_ref failed for ref 'AUTO_MERGE': reftable: transaction failure: I/O error\n"
+                           b'error: unable to write file two\nfatal: read-tree failed\n'),
+              ('unexpected driver restore error', site, p.stderr[:240]))
+        return
+    tables.compaction_diagnostic(p, WRITER, site)
+    stack = os.fsencode(root/'.git/reftable')
+    hint = (b"hint: after correcting the error, run 'pack-refs --auto' for stack \""+stack
+            +b'"; verify other command outputs separately')
+    full = b"': "+os.strerror(errno.ENOSPC).encode()+b' (os error 28)'
+    fatal = b"fatal: cannot write index '"+os.fsencode(root/'.git/index.lock')+full
+    if site[1] == 17:
+        error = (re.escape(b"error: cannot write reftable '"+stack)
+                 +rb'/0x000000000001-0x00000000000b-[0-9a-f]{8}\.ref'+re.escape(full))
+    else:
+        error = re.escape(b"error: cannot write tables.list '"+stack+b'/tables.list.lock'+full)
+    lines = p.stderr.split(b'\n')
+    check(len(lines) == 5 and lines[1] == hint and re.fullmatch(error, lines[2]) and lines[3:] == [fatal, b''],
+          ('unexpected driver compaction or index error', site, p.stderr[:480]))
+
+
 @contextmanager
 def peer_lock(root):
     lock = root/'.git/info/exclude.lock'
@@ -65,7 +118,7 @@ def exact(actual, expected, label):
                                           if k not in actual or k not in expected or actual[k] != expected[k])))
 
 
-def interrupted(r, algo, initial, clean, tip, original, events):
+def interrupted(r, algo, initial, clean, tip, original):
     check(index(r, r.root) == original and r.oid() == tip and r.oid('ORIG_HEAD') == tip
           and r.oid('keep-tip') == tip and r.git('symbolic-ref HEAD') == b'refs/heads/main', 'driver input changed')
     check(blob(r, ':two') == blob(r, 'HEAD:two') == b'main\n' and blob(r, 'AUTO_MERGE:two') == b'resolved\n'
@@ -73,16 +126,14 @@ def interrupted(r, algo, initial, clean, tip, original, events):
     split = tables.merge_stack(r, initial, clean, tip, r.oid('AUTO_MERGE'), True)
     required = tables.failed_merge_files(initial, clean)
     required[INDEX] = initial[INDEX][0], state.index(original[0], r.root, algo)
-    # The persistent injector denies every subsequent write, including any attempted rewrite.
-    if events[-1][::2] == ('write', 'two'):
+    if r.exe == GIT:
         required[OUTPUT] = initial[OUTPUT][0], b''
     check_output(r.root)
-    before = writers.retry_state(r, algo)
+    first, before = late_retry.snapshot(r, algo)
     if r.exe == FORI:
         check(before[OUTPUT][1] == b'resolved\n', 'driver output not preserved')
     compacted = tables.members(required)
     exact(before, {k: v for k, v in required.items() if k not in compacted} | split, 'driver interruption')
-    first = late_retry.state(r, algo)
     source = io_errors.physical_tree(r.root)
     for exe in (GIT, FORI):
         tables.maintenance_copy(r, algo, before, split, compacted, exe, source=source)
@@ -150,25 +201,52 @@ def refused(p, start, after, first, end, compacted, saved):
     exact(after, expected, 'unrelated retry change')
 
 
+def retry_files(root, algo, original, start, objects):
+    # The logical snapshot deliberately ignores loose encodings and fanout
+    # directories. Within one refusal, old objects must stay where they were.
+    current = io_errors.physical_tree(root)
+    check(all(entry[3] in (None, 1) for entry in current.values()), 'shared driver retry file')
+    changed = {Path('.git/index'), Path('two')}
+    if start[OUTPUT][1] == b'':
+        # Only the empty input requires a new AUTO_MERGE generation.
+        for image in (original, current):
+            manifest = Path('.git/reftable/tables.list')
+            changed.add(manifest)
+            changed.update(manifest.parent/os.fsdecode(name) for name in image[manifest][-1].splitlines())
+    for oid in objects.keys() - start['objects'].keys():
+        name = oid.decode()
+        path = Path('.git/objects')/name[:2]/name[2:]
+        kind, data = objects[oid]
+        raw = kind+b' '+str(len(data)).encode()+b'\0'+data
+        check(path not in original and path in current and state.loose_object(current[path][-1], name, algo) == ('loose', raw),
+              ('wrong saved driver object', name))
+        changed.add(path)
+        if path.parent not in original:
+            changed.add(path.parent)
+    exact({k: v for k, v in current.items() if k not in changed},
+          {k: v for k, v in original.items() if k not in changed}, 'changed retained driver files')
+
+
 def recover(r, algo, command, data, original, before, first, compacted, source):
     saved = saved_objects(r, source, before)
 
     def retry(root, exe):
         check(index(r, root) == original and (root/'two').read_bytes() == before[OUTPUT][1], 'changed retry input')
-        check(late_retry.state(r, algo, root.parent) == first, 'changed retry stack')
-        start = writers.retry_state(r, algo, root.parent)
+        stack, start = late_retry.snapshot(r, algo, root.parent)
+        check(stack == first, 'changed retry stack')
         expected = before | {INDEX: (before[INDEX][0], state.index(original[0], root, algo))}
         exact(start, expected, 'copied retry input')
         stages = r.git('ls-files --stage', cwd=root)
+        inputs = io_errors.physical_tree(root) if root != r.root else source
         if root != r.root:
-            io_errors.check_recovery_copy(source, io_errors.physical_tree(root), 'driver')
+            io_errors.check_recovery_copy(source, inputs, 'driver')
         exact(io_errors.physical_tree(r.root), source, 'changed driver source')
         with peer_lock(root):
             p = r.run(command, data, exe=exe, cwd=root)
         check_output(root)
-        end = late_retry.state(r, algo, root.parent)
-        after = writers.retry_state(r, algo, root.parent)
+        end, after = late_retry.snapshot(r, algo, root.parent)
         refused(p, start, after, first, end, compacted, saved)
+        retry_files(root, algo, inputs, start, saved[0])
         tree = r.run('cat-file blob AUTO_MERGE:two', cwd=root)
         check(not tree.returncode and tree.stdout == start[OUTPUT][1]
               and r.git('diff-tree --name-only -r HEAD AUTO_MERGE', cwd=root) == b'two'
@@ -218,10 +296,9 @@ def run(base, algo):
                 p.check_returncode()
                 writers.check_publication(r, WRITER)
                 return events, writers.retry_state(r, algo)
-            check(p.returncode == 128, ('driver interruption status', site, p.returncode))
-            if exe != GIT:
-                tables.compaction_diagnostic(p, WRITER, site)
-            first, before, source = interrupted(r, algo, initial, clean, tip, original, events)
+            check_writes(git if exe == GIT else native, events, site, exe == GIT)
+            check_failure(p, r.root, site, exe == GIT)
+            first, before, source = interrupted(r, algo, initial, clean, tip, original)
             recover(r, algo, command, data, original, before, first, tables.members(clean), source)
             return first
 
