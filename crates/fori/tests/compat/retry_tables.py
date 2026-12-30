@@ -502,6 +502,18 @@ def check_maintenance(r, writer, clean, algorithm, before, expected):
         print('verified Git and native maintenance only', writer, [t['range'] for t in parts(clean)], flush=True)
 
 
+def compact_copy(r, root, exe):
+    # A copied checkout can already have stale index stats. Compare raw bytes
+    # because a different stale inode can have the same normalized image.
+    index = root/'.git/index'
+    raw = index.read_bytes() if index.is_file() else None
+    result = r.run('pack-refs --auto', exe=exe, cwd=root)
+    if result.returncode:
+        raise RuntimeError(('maintenance failed', result.returncode, result.stderr[:200]))
+    if (index.read_bytes() if index.is_file() else None) != raw:
+        raise RuntimeError('maintenance changed the raw index')
+
+
 def maintenance_copy(r, algorithm, before, expected, compacted, exe):
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
@@ -511,9 +523,7 @@ def maintenance_copy(r, algorithm, before, expected, compacted, exe):
         initial = writers.retry_state(r, algorithm, base)
         if members(initial) != expected or initial['references'] != before['references']:
             raise RuntimeError('changed publication stack in maintenance copy')
-        result = r.run('pack-refs --auto', exe=exe, cwd=copy)
-        if result.returncode:
-            raise RuntimeError(('maintenance failed', result.returncode, result.stderr[:200]))
+        compact_copy(r, copy, exe)
         writers.check_locks(peer)
         writers.check_listed_tables(peer)
         r.git('fsck --full --strict', cwd=copy)

@@ -930,7 +930,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 paired_stack = None
                 if late:
                     algorithm = opts.kind.split('-')[0]
-                    first = late_retry.state(r, algorithm, gc=writer == 'gc-full')
+                    first, first_image = late_retry.snapshot(r, algorithm, gc=writer == 'gc-full')
                     recovered = late_retry.maintenance(r, algorithm, first)
                 if interrupted_io:
                     writers.check_peer(r, writer, tip, interrupted)
@@ -1076,7 +1076,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                                 raise RuntimeError(('no equivalent Git fault', writer, io_site))
                             git_site = (*peer, io_site[3])
                             git = effect_trial(opts, writer, io_site=git_site, full=full, oracle=True, counterpart=True)
-                            images = (baseline, image) if cleanup else None
+                            images = (first_image, image) if cleanup or writer == 'pull' else None
                             if merge_pair:
                                 images = late_retry.merge_images(writer, initial_stack, merge_before, image, full)
                             end = late_retry.state(r, algorithm, gc=writer == 'gc-full')

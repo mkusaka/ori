@@ -106,7 +106,7 @@ class State:
     outputs: dict | None = None
 
 
-def state(r, algorithm, base=None, *, gc=False):
+def snapshot(r, algorithm, base=None, *, gc=False):
     root = (base or r.base)/'repo'
     peer = SimpleNamespace(base=root.parent, dot=root/'.git')
     writers.check_locks(peer)
@@ -117,7 +117,11 @@ def state(r, algorithm, base=None, *, gc=False):
         raise RuntimeError(('failed late reference read', image['references']['error']))
     logs = r.git('reflog show --all --format=%gD:%H:%gs', cwd=root)
     outputs = gc_faults.outputs(r, root, algorithm, image) if gc else None
-    return State(image['references'], tables.members(image), logs, outputs)
+    return State(image['references'], tables.members(image), logs, outputs), image
+
+
+def state(r, algorithm, base=None, *, gc=False):
+    return snapshot(r, algorithm, base, gc=gc)[0]
 
 
 def maintenance(r, algorithm, first):
@@ -126,16 +130,18 @@ def maintenance(r, algorithm, first):
         base = Path(td).resolve()
         root = shutil.copytree(r.root, base/'repo', symlinks=True)
         gc = first.outputs is not None
-        if state(r, algorithm, base, gc=gc) != first:
+        initial, before = snapshot(r, algorithm, base, gc=gc)
+        if initial != first:
             raise RuntimeError('late retry: changed maintenance input')
-        p = r.run('pack-refs --auto', exe=r.exe, cwd=root)
-        if p.returncode:
-            raise RuntimeError(('late retry: failed maintenance', p.returncode, p.stderr[:200]))
-        after = state(r, algorithm, base, gc=gc)
+        tables.compact_copy(r, root, r.exe)
+        after, image = snapshot(r, algorithm, base, gc=gc)
         if after.outputs != first.outputs:
             raise RuntimeError('late retry: maintenance changed GC outputs')
         if (after.refs, after.logs) != (first.refs, first.logs):
             raise RuntimeError('late retry: maintenance changed references or ordered logs')
+        expected = {k: v for k, v in before.items() if k not in first.layers} | after.layers
+        if image != expected:
+            raise RuntimeError('late retry: maintenance changed non-table output')
         return after
 
 
@@ -150,9 +156,8 @@ class Outcome:
 
 
 def counterpart(r, algorithm, result, args, data, env, writer):
-    capture = writer in ('merge-pending', 'merge-driver') or (writer in ('commit-amend', 'pull') and not result.returncode)
-    before = writers.retry_state(r, algorithm) if capture else None
-    first = state(r, algorithm, gc=writer == 'gc-full')
+    capture = writer in ('merge-pending', 'merge-driver', 'pull') or (writer == 'commit-amend' and not result.returncode)
+    first, before = snapshot(r, algorithm, gc=writer == 'gc-full')
     recovered = maintenance(r, algorithm, first)
     path = r.root/'three'
     with path.open('rb') if writer == 'merge-pending' else nullcontext() as held:
@@ -161,8 +166,8 @@ def counterpart(r, algorithm, result, args, data, env, writer):
             raise RuntimeError(('Git retry signal', retry.returncode))
         if held:
             check_refusal(retry, path, held)
-    images = (before, writers.retry_state(r, algorithm)) if capture else None
-    return Outcome(result.returncode, first, recovered, retry.returncode, state(r, algorithm, gc=writer == 'gc-full'), images)
+    end, after = snapshot(r, algorithm, gc=writer == 'gc-full')
+    return Outcome(result.returncode, first, recovered, retry.returncode, end, (before, after) if capture else None)
 
 
 def check_cleanup(site, result, clean, actual):
@@ -253,4 +258,8 @@ def compare(writer, clean, reference, git, native, site, *, cleanup=False):
         # independently derived the pre-retry image from the clean merge.
         return git.images[0]
     # Keep every non-reference field of the native uninterrupted image.
-    return {k: v for k, v in clean.items() if k not in reference.layers} | git.retry.layers | {'references': git.retry.refs}
+    files = {k: v for k, v in clean.items() if k not in reference.layers}
+    expected = files | git.retry.layers | {'references': git.retry.refs}
+    if writer == 'pull' and git.images != (files | git.first.layers, expected):
+        raise RuntimeError(('wrong fast-forward outputs before or after retry', site))
+    return expected

@@ -1,6 +1,7 @@
 """Only independently verified late cleanup and strategy results can pass."""
 from dataclasses import replace
 import errno
+import hashlib
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,7 +9,60 @@ from types import SimpleNamespace
 import unittest
 
 import late_retry as late
+import overlap
+import state
 import retry_tables as tables
+
+
+class Maintenance(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = overlap.Repo(Path(tmp.name).resolve()/'original', overlap.GIT, {}, True, algorithm='sha1')
+        self.first = late.state(self.repo, 'sha1')
+
+    def damage(self, change, *, index=False):
+        run = self.repo.run
+        changed = []
+
+        def mutate(command, *args, **kwargs):
+            result = run(command, *args, **kwargs)
+            if command == 'pack-refs --auto':
+                self.assertEqual(result.returncode, 0)
+                root = kwargs['cwd']
+                self.assertNotEqual(root, self.repo.root)
+                change(root)
+                changed.append(root)
+            return result
+
+        self.repo.run = mutate
+        reason = 'maintenance changed the raw index' if index else 'maintenance changed non-table output'
+        with self.assertRaisesRegex(RuntimeError, reason):
+            late.maintenance(self.repo, 'sha1', self.first)
+        if index:
+            before = {'references': self.first.refs}
+            with self.assertRaisesRegex(RuntimeError, reason):
+                tables.maintenance_copy(self.repo, 'sha1', before, self.first.layers, self.first.layers, overlap.GIT)
+        self.assertEqual(len(changed), 2 if index else 1)
+        self.assertEqual(late.state(self.repo, 'sha1'), self.first)
+
+    def test_maintenance_preserves_unrelated_output(self):
+        late.maintenance(self.repo, 'sha1', self.first)
+        self.damage(lambda root: (root/'.git/description').write_bytes(b'unrelated change'))
+
+    def test_maintenance_preserves_raw_index_despite_stale_stats(self):
+        def change(root):
+            path = root/'.git/index'
+            raw = path.read_bytes()
+            # Different stale inodes have the same normalized representation.
+            body = bytearray(raw[:-20])
+            body[32:36] = b'\xff'*4
+            changed = bytes(body) + hashlib.sha1(body).digest()
+            self.assertNotEqual(raw, changed)
+            self.assertEqual(state.index(raw, root, 'sha1'), state.index(changed, root, 'sha1'))
+            path.write_bytes(changed)
+
+        self.damage(change, index=True)
 
 
 class LateMerge(unittest.TestCase):
@@ -40,6 +94,41 @@ class LateMerge(unittest.TestCase):
                 self.compare(replace(self.result, images=(changed, changed)), self.result)
         with self.assertRaisesRegex(RuntimeError, 'unsuccessful retry'):
             self.compare(self.result, writer='merge-driver')
+
+    def test_pull_requires_both_images_even_if_clients_agree(self):
+        main = b'refs/heads/main'
+        refs = self.reference.refs | {main: (b'', b'1'*40, b''), b'ORIG_HEAD': (b'', b'2'*40, b'')}
+        retried = refs | {b'ORIG_HEAD': refs[main]}
+        compact = replace(self.reference, refs=refs)
+        first = replace(self.result.first, refs=refs)
+        end = replace(first, refs=retried)
+        files = {'repo/.git/FETCH_HEAD': (420, b'tip'), 'repo/one': (420, b'one'),
+                 'repo/.git/index': (420, b'index'), 'source/.git/HEAD': (420, b'main')}
+        clean = files | compact.layers | {'references': refs}
+        final = files | end.layers | {'references': retried}
+        for cleanup in (False, True):
+            start = compact if cleanup else first
+            initial = files | start.layers | {'references': refs}
+            result = late.Outcome(0 if cleanup else 128, start, compact, 0, end, (initial, final))
+
+            def compare(git, native):
+                return late.compare('pull', clean, compact, git, native, self.close, cleanup=cleanup)
+
+            self.assertEqual(compare(result, result), final)
+            missing = replace(result, images=None)
+            with self.assertRaises(RuntimeError):
+                compare(missing, missing)
+            for step in (0, 1):
+                for name in [*files, 'references', tables.LIST]:
+                    images = list(result.images)
+                    images[step] = images[step].copy()
+                    del images[step][name]
+                    damaged = replace(result, images=tuple(images))
+                    with self.subTest(cleanup=cleanup, step=step, name=name):
+                        with self.assertRaisesRegex(RuntimeError, 'counterpart differs'):
+                            compare(damaged, result)
+                        with self.assertRaises(RuntimeError):
+                            compare(damaged, damaged)
 
     def test_refusal_cannot_replace_the_untracked_file(self):
         error = b'error: The following untracked working tree files would be overwritten by merge:\n\tthree\n'
