@@ -552,6 +552,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             loose_filter = filter_files.Rewrite(r, opts.kind.split('-')[0], stack)
         if reset_phase:
             initial_reset = writers.retry_state(r, opts.kind.split('-')[0])
+        merge_pair = writer in ('merge-pending', 'merge-driver') and bool(late)
+        cleanup = bool(late and not compacting and writer in ('commit-amend', 'pull'))
         receiver_close = writer == 'push' and io_site and io_site[::2] == ('close', '../'+push_faults.REMOTE_LOG)
         if receiver_close or filter_phase or push_phase:
             # Compare complete images outside the lifetime of the fixture's foreign lock.
@@ -747,7 +749,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if (not any(path == '../marks.lock' for _, _, path in events)
                         or (r.base/'marks').exists() or b'unable to write file' not in p.stderr):
                     raise RuntimeError(('missed buffered marks failure', events, p.stderr[:200]))
-            return late_retry.counterpart(r, algorithm, p, args, data, env)
+            return late_retry.counterpart(r, algorithm, p, args, data, env, writer)
         if loose_filter:
             if io_site:
                 loose_filter.failed(p, io_site, events)
@@ -859,12 +861,16 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if filter_phase and phase == 'before':
                     filter_image = retry_tables.check_filter(r, initial_stack, baseline, opts.kind.split('-')[0],
                                                              p, io_site, filter_phase, events)
+                if cleanup and phase == 'before':
+                    late_retry.check_cleanup(io_site, p, baseline, writers.retry_state(r, opts.kind.split('-')[0]))
                 if compacting and not publication and phase == 'before':
-                    retry_tables.check_final(r, writer, initial_stack, baseline, opts.kind.split('-')[0],
-                                             p, io_site, tip, original_index)
+                    merge_before = retry_tables.check_final(r, writer, initial_stack, baseline, opts.kind.split('-')[0],
+                                                            p, io_site, tip, original_index, full=full)
+                    if writer == 'merge-pending':
+                        addition = stack.enter_context((r.root/'three').open('rb'))
                 if publication and phase == 'before':
                     retry_tables.check_publication(r, writer, initial_stack, baseline, opts.kind.split('-')[0],
-                                                   p, io_site, events, full, tip, compacting)
+                                                   p, io_site, events, full, tip, compacting, cleanup=cleanup)
                 if guard:
                     module_guard.receipts(r, child_target, phase, p if phase == 'before' else retry)
                     if phase == 'before' and not p.returncode and baseline:
@@ -1027,9 +1033,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     writers.check_listed_tables(r)
                 if filter_phase and retry_error:
                     retry_error = retry_tables.check_filter_refusal(r, filter_image, baseline, opts.kind.split('-')[0], retry)
-                if (late or receiver_close) and retry_error:
+                refused_merge = merge_pair and writer == 'merge-pending'
+                if refused_merge:
+                    late_retry.check_refusal(retry, r.root/'three', addition)
+                if (late or receiver_close) and retry_error and not refused_merge:
                     raise RuntimeError(('failed late retry', writer, io_site, retry_error))
-                if baseline is not None and not retry_error:
+                if baseline is not None and (not retry_error or refused_merge):
                     if writer in writers.STASH_PUSH + ('gc-full', 'bisect-start', 'filter-branch') and opts.kind.endswith('-reftable'):
                         writers.check_listed_tables(r)
                     image = writers.retry_state(r, opts.kind.split('-')[0])
@@ -1058,10 +1067,13 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                                 raise RuntimeError(('no equivalent Git fault', writer, io_site))
                             git_site = (*peer, io_site[3])
                             git = effect_trial(opts, writer, io_site=git_site, full=full, oracle=True, counterpart=True)
+                            images = (baseline, image) if cleanup else None
+                            if merge_pair:
+                                images = late_retry.merge_images(writer, initial_stack, merge_before, image, full)
                             native = late_retry.Outcome(p.returncode, first, recovered, retry.returncode,
-                                                        late_retry.state(r, algorithm))
+                                                        late_retry.state(r, algorithm), images)
                             print('late counterpart', writer, io_site, 'Git', git_site, 'full', full, flush=True)
-                            baseline = late_retry.compare(writer, baseline, reference, git, native, io_site)
+                            baseline = late_retry.compare(writer, baseline, reference, git, native, io_site, cleanup=cleanup)
                         if not paired_stack or writer != 'bisect-start':
                             writers.compare_retry(baseline, image, r, writer, io_site)
                             if late:

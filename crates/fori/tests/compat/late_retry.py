@@ -1,5 +1,7 @@
 """Pair late native faults with a real Git failure at the same publication boundary."""
+from contextlib import nullcontext
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -52,9 +54,18 @@ def transactions(events, git):
                 role = action, name
             targets[item] = installed, role
         pending = []
-    if pending and pending[-1][::2] == ('close', LOCK):
-        targets[pending[-1]] = 'cleanup', ('close', LOCK)
     return targets
+
+
+def cleanup_close(writer, events, git):
+    last = max(i for i, e in enumerate(events) if e[::2] == ('rename', LIST))
+    tail = [e for e in events[last+1:] if e[2].startswith(ROOT)]
+    update = 6 if writer == 'commit-amend' else 8
+    draft = f'{ROOT}0x{update:012x}-0x{update:012x}-#.temp'
+    expected = [('write', draft)]*2 + [('close', draft)] if git else []
+    if [e[::2] for e in tail] != expected + [('close', LOCK)]:
+        raise RuntimeError(('unexpected cleanup after compaction', writer, tail))
+    return tail[-1]
 
 
 def plan(writer, native, git, compacting):
@@ -66,7 +77,9 @@ def plan(writer, native, git, compacting):
         peers.setdefault(role, event)
     selected = set(compacting)
     if writer in ('commit-amend', 'pull'):
-        guard, = [event for event, (name, _) in roles.items() if name == 'cleanup']
+        guard = cleanup_close(writer, native, False)
+        roles[guard] = 'cleanup'
+        peers['cleanup'] = cleanup_close(writer, git, True)
         selected.add(guard)
     if writer == 'gc-full':
         selected = {e for e in native if e[0] == 'write' and e[1] >= 8}
@@ -127,15 +140,56 @@ class Outcome:
     maintenance: State
     retry_status: int
     retry: State
+    images: tuple | None = None
 
 
-def counterpart(r, algorithm, result, args, data, env):
+def counterpart(r, algorithm, result, args, data, env, writer):
+    capture = writer in ('merge-pending', 'merge-driver') or (writer in ('commit-amend', 'pull') and not result.returncode)
+    before = writers.retry_state(r, algorithm) if capture else None
     first = state(r, algorithm)
     recovered = maintenance(r, algorithm, first)
-    retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
-    if retry.returncode < 0:
-        raise RuntimeError(('Git retry signal', retry.returncode))
-    return Outcome(result.returncode, first, recovered, retry.returncode, state(r, algorithm))
+    path = r.root/'three'
+    with path.open('rb') if writer == 'merge-pending' else nullcontext() as held:
+        retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
+        if retry.returncode < 0:
+            raise RuntimeError(('Git retry signal', retry.returncode))
+        if held:
+            check_refusal(retry, path, held)
+    images = (before, writers.retry_state(r, algorithm)) if capture else None
+    return Outcome(result.returncode, first, recovered, retry.returncode, state(r, algorithm), images)
+
+
+def check_cleanup(site, result, clean, actual):
+    # This is the final verification of an absent AUTO_MERGE, not a failed
+    # transaction or an input lock released during compaction.
+    warnings = [line for line in result.stderr.splitlines() if line.startswith(b'warning: ')]
+    if (site[::2] != ('close', LOCK) or result.returncode or actual != clean
+            or b'AUTO_MERGE' in actual['references'] or len(warnings) != 1
+            or not warnings[0].startswith(b'warning: AUTO_MERGE was already absent: cannot close')
+            or os.strerror(site[3]).encode() not in warnings[0]
+            or b'automatic reftable compaction failed' in result.stderr):
+        raise RuntimeError(('invalid end-of-command cleanup', site, result.returncode, result.stderr[:360]))
+
+
+def check_refusal(retry, path, held):
+    expected = b'error: The following untracked working tree files would be overwritten by merge:\n\tthree\n'
+    if (retry.returncode != 2 or not retry.stderr.startswith(expected)
+            or not os.path.samestat(os.fstat(held.fileno()), path.lstat())):
+        raise RuntimeError(('expected refusal preserving untracked three', retry.returncode, retry.stderr[:200]))
+
+
+def merge_images(writer, initial, before, after, full):
+    if writer == 'merge-driver' and not full:
+        # check_final requires the exact native index bytes and checks its
+        # stat correspondence after rollback. Git refreshes the restored file.
+        key = 'repo/.git/index'
+        mode, entries = initial[key]
+        two = entries[1]
+        stale = ('stale', 'match', 'match', 'nonzero', 'match', 'match', 'match', 'match')
+        if two['path'] != b'two' or before[key] not in (initial[key], (mode, entries | {1: two | {'stat': stale}})):
+            raise RuntimeError('unexpected driver rollback index change')
+        before = before | {key: initial[key]}
+    return before, after
 
 
 def logs(state):
@@ -143,15 +197,22 @@ def logs(state):
             if isinstance(k, tuple) and k[0] == 'log' and value}
 
 
-def compare(writer, clean, reference, git, native, site):
+def compare(writer, clean, reference, git, native, site, *, cleanup=False):
     if (clean['references'], tables.members(clean)) != (reference.refs, reference.layers):
         raise RuntimeError(('different uninterrupted transaction', writer, site))
     differences = [key for key in vars(git) if getattr(git, key) != getattr(native, key)]
     statuses = git.status, native.status, git.retry_status, native.retry_status
     if differences:
         raise RuntimeError(('late Git counterpart differs', writer, site, differences, statuses))
-    # Git reports a successful push despite failed local tracking compaction.
-    if (git.status == 0) != (writer == 'push') or git.retry_status:
+    if cleanup:
+        if (writer not in ('commit-amend', 'pull') or site[::2] != ('close', LOCK)
+                or git.first != reference or git.status or git.retry_status or not git.images or git.images[0] != clean):
+            raise RuntimeError(('unconfirmed cleanup outcome', writer, site, statuses))
+    elif writer == 'merge-pending':
+        if (git.status not in (2, 128) or git.retry_status != 2 or git.retry != git.first
+                or not git.images or git.images[0] != git.images[1]):
+            raise RuntimeError(('pending merge retry did not preserve the refused image', site, statuses))
+    elif (git.status == 0) != (writer == 'push') or git.retry_status:
         raise RuntimeError(('unconfirmed late failure or unsuccessful retry', writer, site, statuses))
     if writer == 'push' and git.first != git.retry:
         raise RuntimeError(('push retry changed published tracking state', site))
@@ -171,5 +232,9 @@ def compare(writer, clean, reference, git, native, site):
     # GC's markers and tombstones are checked separately by tables.verify.
     if git.retry.refs != refs or (writer != 'gc-full' and not logs(reference).items() <= logs(git.retry).items()):
         raise RuntimeError(('retry lost published state', writer, site))
+    if writer == 'merge-pending':
+        # Both retries refused the same untracked file. check_final has
+        # independently derived the pre-retry image from the clean merge.
+        return git.images[0]
     # Keep every non-reference field of the native uninterrupted image.
     return {k: v for k, v in clean.items() if k not in reference.layers} | git.retry.layers | {'references': git.retry.refs}

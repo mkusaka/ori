@@ -1,0 +1,117 @@
+"""Only independently verified late cleanup and strategy results can pass."""
+from dataclasses import replace
+import errno
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+
+import late_retry as late
+import retry_tables as tables
+
+
+class LateMerge(unittest.TestCase):
+    def setUp(self):
+        seed = {tables.LIST: (420, b'a.ref\n'), tables.ROOT+'a.ref': (420, {})}
+        refs = {b'HEAD': (b'refs/heads/main', b'1'*40, b'')}
+        base = {'range': (1, 9)}
+        split = tables.assemble(seed, [base, {'range': (10, 10)}, {'range': (11, 11)}])
+        compact = tables.assemble(seed, [base, {'range': (10, 11)}])
+        self.clean = compact | {'references': refs, 'repo/.git/MERGE_HEAD': (420, b'side')}
+        self.first = split | {'references': refs, 'repo/three': (420, b'three\n')}
+        self.reference = late.State(refs, compact, b'log')
+        state = late.State(refs, split, b'log')
+        self.result = late.Outcome(2, state, self.reference, 2, state, (self.first, self.first))
+        self.close = ('close', 10, late.LOCK, errno.EIO)
+
+    def compare(self, result, git=None, writer='merge-pending', cleanup=False):
+        return late.compare(writer, self.clean, self.reference, git or result, result, self.close, cleanup=cleanup)
+
+    def test_refused_retry_needs_the_exact_failed_checkout(self):
+        self.assertEqual(self.compare(self.result), self.first)
+        for change in (dict(status=0), dict(retry_status=0), dict(retry=self.reference), dict(images=None),
+                       dict(images=(self.first, self.clean))):
+            with self.assertRaises(RuntimeError):
+                self.compare(replace(self.result, **change))
+        for key in ('repo/three', 'repo/.git/MERGE_HEAD', 'repo/.git/index'):
+            changed = self.first | {key: (420, b'other')}
+            with self.assertRaisesRegex(RuntimeError, 'counterpart differs'):
+                self.compare(replace(self.result, images=(changed, changed)), self.result)
+        with self.assertRaisesRegex(RuntimeError, 'unsuccessful retry'):
+            self.compare(self.result, writer='merge-driver')
+
+    def test_refusal_cannot_replace_the_untracked_file(self):
+        error = b'error: The following untracked working tree files would be overwritten by merge:\n\tthree\n'
+        refused = SimpleNamespace(returncode=2, stderr=error)
+        with TemporaryDirectory() as td:
+            path = Path(td)/'three'
+            path.write_bytes(b'three\n')
+            with path.open('rb') as held:
+                late.check_refusal(refused, path, held)
+                for status, error in ((2, b'unrelated'), (128, refused.stderr)):
+                    with self.assertRaises(RuntimeError):
+                        late.check_refusal(SimpleNamespace(returncode=status, stderr=error), path, held)
+                peer = Path(td)/'peer'
+                peer.write_bytes(path.read_bytes())
+                peer.replace(path)
+                with self.assertRaisesRegex(RuntimeError, 'preserving untracked'):
+                    late.check_refusal(refused, path, held)
+
+    def test_zero_is_not_a_general_compaction_result(self):
+        done = replace(self.result, status=0, first=self.reference, retry_status=0, images=(self.clean, self.first))
+        self.compare(done, writer='commit-amend', cleanup=True)
+        with self.assertRaises(RuntimeError):
+            self.compare(done, writer='commit-amend')
+        for writer in ('merge-driver', 'merge-pending', 'revert'):
+            with self.assertRaises(RuntimeError):
+                self.compare(done, writer=writer, cleanup=True)
+        with self.assertRaises(RuntimeError):
+            self.compare(replace(done, first=self.result.first), writer='commit-amend', cleanup=True)
+
+    def test_driver_only_accepts_original_index_with_restored_file_ctime(self):
+        two = dict(path=b'two', stat=('match',)*8, oid='old')
+        key = 'repo/.git/index'
+        initial = {key: (420, {1: two})}
+        stale = ('stale', 'match', 'match', 'nonzero', 'match', 'match', 'match', 'match')
+        moved = {key: (420, {1: two | {'stat': stale}})}
+        self.assertEqual(late.merge_images('merge-driver', initial, moved, self.clean, False), (initial, self.clean))
+        for change in (dict(oid='other'), dict(stat=('stale',)*8), dict(path=b'one')):
+            with self.assertRaises(RuntimeError):
+                late.merge_images('merge-driver', initial, {key: (420, {1: two | change})}, self.clean, False)
+        self.assertEqual(late.merge_images('merge-driver', initial, moved, self.clean, True)[0], moved)
+
+    def test_strategy_failure_requires_publication_warning_and_recovery_hint(self):
+        lines = [b'warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update',
+                 b"hint: after correcting the error, run 'pack-refs --auto'; verify other command outputs separately",
+                 b'error: strategy failed']
+        result = SimpleNamespace(returncode=2, stderr=b'\n'.join(lines))
+        tables.compaction_diagnostic(result, 'merge-driver', self.close, status=2)
+        for altered in (lines[1:], lines[::2], lines[:2], lines+[lines[0]], lines[:2]+[b'fatal: other']):
+            result.stderr = b'\n'.join(altered)
+            with self.assertRaises(RuntimeError):
+                tables.compaction_diagnostic(result, 'merge-driver', self.close, status=2)
+
+    def test_cleanup_needs_complete_image_and_specific_warning(self):
+        warning = b'warning: AUTO_MERGE was already absent: cannot close '+os.strerror(errno.EIO).encode()+b'\n'
+        result = SimpleNamespace(returncode=0, stderr=warning)
+        late.check_cleanup(self.close, result, self.clean, self.clean)
+        for err in (b'', warning*2, warning+b'warning: unrelated\n', warning.replace(b'absent', b'changed'),
+                    warning.replace(os.strerror(errno.EIO).encode(), b'other error')):
+            with self.assertRaises(RuntimeError):
+                late.check_cleanup(self.close, SimpleNamespace(returncode=0, stderr=err), self.clean, self.clean)
+        with self.assertRaises(RuntimeError):
+            late.check_cleanup(self.close, result, self.clean, self.first)
+
+    def test_cleanup_cannot_consume_an_input_lock_release(self):
+        move = ('rename', 5, late.LIST)
+        close = self.close[:3]
+        temp = late.ROOT+'0x000000000006-0x000000000006-#.temp'
+        tail = [('write', 11, temp), ('write', 12, temp), ('close', 9, temp), close]
+        self.assertEqual(late.cleanup_close('commit-amend', [move, close], False), close)
+        self.assertEqual(late.cleanup_close('commit-amend', [move]+tail, True), close)
+        for events in ([move, close], [close, move], [move]+tail+[close], [move]+tail[1:]):
+            with self.assertRaises(RuntimeError):
+                late.cleanup_close('commit-amend', events, True)
+        with self.assertRaises(RuntimeError):
+            late.cleanup_close('pull', [move]+tail, True)

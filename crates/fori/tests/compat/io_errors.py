@@ -1915,6 +1915,15 @@ def effects(opts, trial):
                             # effect_trial already matched the exact Git compaction range and both images.
                             if push_phase != 'compact' or code != 0 or retry_error:
                                 raise RuntimeError(('unconfirmed tracking compaction', push_phase, code, retry_error))
+                        elif paired and writer == 'merge-pending':
+                            # The injected Git retry must refuse the same untracked addition.
+                            if not retry_error or retry_error[:2] != ('retry', 2):
+                                raise RuntimeError(('expected verified pending merge refusal', retry_error))
+                            retries['paired merge refusal'] += 1
+                        elif paired and not code and writer in ('commit-amend', 'pull'):
+                            if compacting or retry_error:
+                                raise RuntimeError(('unexpected successful transaction fault', site, retry_error))
+                            retries['paired cleanup warning'] += 1
                         elif retry_error or code == 0:
                             # Never infer optionality from a different file or an unfired error.
                             if upstream is None:

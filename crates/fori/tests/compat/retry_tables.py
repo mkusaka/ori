@@ -197,7 +197,7 @@ def split_publication(initial, clean, writer, old, new):
     return assemble(initial, split)
 
 
-def check_publication(r, writer, initial, clean, algorithm, result, site, events, full, tip, compacting):
+def check_publication(r, writer, initial, clean, algorithm, result, site, events, full, tip, compacting, *, cleanup=False):
     writers.check_listed_tables(r)
     before = writers.retry_state(r, algorithm)
     name = FINAL[writer]
@@ -205,10 +205,12 @@ def check_publication(r, writer, initial, clean, algorithm, result, site, events
     warnings = [line for line in result.stderr.splitlines() if line.startswith(b'warning: HEAD was updated to ')]
     committed = target != initial['references'].get(name)
     expected = []
-    if writer == 'commit-amend' and committed:
+    if cleanup and (writer != 'commit-amend' or not committed or compacting or before != clean or result.returncode):
+        raise RuntimeError('expected completed amend before cleanup')
+    if writer == 'commit-amend' and committed and not cleanup:
         expected = [f'warning: HEAD was updated to {r.published} (previously {tip}); do not retry'.encode()]
     tracking = writer == 'push' and compacting
-    if (result.returncode == 0) != tracking or warnings != expected:
+    if (result.returncode == 0) != (tracking or cleanup) or warnings != expected:
         raise RuntimeError(('incorrect publication result', writer, result.returncode, result.stderr[:200]))
     if compacting and (not committed or before == clean):
         raise RuntimeError(('expected a published, uncompacted transaction', writer, site))
@@ -221,7 +223,7 @@ def check_publication(r, writer, initial, clean, algorithm, result, site, events
         return
     missing_marks = writer == 'import-checkpoint' and full
     status = 1 if writer == 'import-checkpoint' else 128
-    if tracking:
+    if tracking or cleanup:
         status = 0
     if missing_marks:
         errors = [line for line in result.stderr.splitlines() if line.startswith(b'error: ')]
@@ -399,15 +401,16 @@ def compaction_diagnostic(result, writer, site, *, status=128):
     lines = result.stderr.splitlines()
     warning = b'warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update'
     hints = [line for line in lines if line.startswith(b"hint: after correcting the error, run 'pack-refs --auto'")]
-    prefix = b'error: ' if status in (0, 1) else b'fatal: '
+    prefix = b'error: ' if status in (0, 1, 2) else b'fatal: '
     if (result.returncode != status or lines.count(warning) != 1 or len(hints) != 1
             or not hints[0].endswith(b'; verify other command outputs separately')
             or not any(line.startswith(prefix) for line in lines)):
         raise RuntimeError(('missing published transaction diagnostic', writer, site, result.returncode, lines[:5]))
 
 
-def check_final(r, writer, initial, clean, algorithm, result, site, tip, index):
-    compaction_diagnostic(result, writer, site)
+def check_final(r, writer, initial, clean, algorithm, result, site, tip, index, *, full=False):
+    status = 128 if full or writer == 'pull' else 2
+    compaction_diagnostic(result, writer, site, status=status)
     if writer == 'pull':
         if not writers.check_head_commit(r, writer, result, tip, r.published):
             raise RuntimeError('fast-forward did not publish before compaction')
@@ -442,7 +445,8 @@ def check_final(r, writer, initial, clean, algorithm, result, site, tip, index):
         raise RuntimeError('unexpected uninterrupted merge stack')
     split = assemble(initial, [*bases, header | {'range': (10, 10), orig: (0, 1, (tip,))},
                                header | {'range': (11, 11), auto: (0, 1, (tree,))}])
-    # The ref transaction succeeded, but checkout was rolled back and no merge markers were written.
+    # The strategy failed after checkout. A hard reset restores tracked files,
+    # but an addition absent from the original index remains untracked.
     required = clean.copy()
     for name in ('repo/.git/MERGE_HEAD', 'repo/.git/MERGE_MODE', 'repo/.git/MERGE_MSG'):
         if name in initial:
@@ -456,11 +460,13 @@ def check_final(r, writer, initial, clean, algorithm, result, site, tip, index):
     else:
         if 'repo/three' in initial:
             raise RuntimeError('unexpected preexisting merge output')
-        del required['repo/three']
+        if clean['repo/three'][1] != b'three\n' or r.git('ls-files --stage -- three'):
+            raise RuntimeError('expected the side addition outside the original index')
         required['repo/.git/index'] = initial['repo/.git/index']
     check_maintenance(r, writer, required, algorithm, before, split)
-    detail = 'original index and two; no merge markers' if driver else 'original index; no three or merge markers'
-    print('verified pending merge reference only', site, tree, detail, flush=True)
+    detail = 'original index and two; no merge markers' if driver else 'original index; untracked three; no merge markers'
+    print('verified failed merge publication', site, tree, detail, flush=True)
+    return before
 
 
 def maintenance(r, writer, clean, algorithm, old, new):

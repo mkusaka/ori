@@ -75,6 +75,10 @@ For native `--io-errors --effects` trials, check `late retry counts` separately 
 
 Compare first and retry statuses, references, ordered reflogs and complete table records. Require strict fsck and successful `pack-refs --auto` on separate copies of the interrupted repositories. Only a matching Git retry that itself differs from clean Git can replace the uninterrupted reference and table expectations. Every unrelated native field still uses its clean baseline. These disposable retries do not recommend repeating a published command.
 
+For a failed pending merge, verify the published `AUTO_MERGE` tree, original index, absent merge markers and untracked `three` before retry. Both clients must refuse the retry with status 2, name `three` as the obstruction and preserve its inode and the entire interrupted image. Count this as `paired merge refusal`, not a successful merge. For a driver rollback require the original native index bytes; only the restored `two` entry may have stale ctime correspondence. A different checkout or retry remains a failure.
+
+An amend or pull can finish before closing the final absent `AUTO_MERGE` guard. Identify that close from the complete reftable trace after the last manifest install. Require the specific native close warning, both statuses zero, complete clean first images and matching retry images. Count `paired cleanup warning` separately from required compaction errors; an earlier lock close is not this guard.
+
 ## Check GC expiry before retry
 
 Run `python3 -B faults.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-reftable --io-errors --effects gc-full` here and repeat with `sha256-reftable`. In native runs, `verified GC expiry prefix` checks the first attempt, not recovery. The current fixture has 189 trials per hash: 13 startup, two pack-refs, 60 append, two idle guard, 52 compaction and 60 object maintenance. Each must still pass its ordinary retry checks.
