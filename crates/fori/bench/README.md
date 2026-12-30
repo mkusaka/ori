@@ -388,7 +388,18 @@ The producer and consumers print and verify the kernel name. Check the logs
 rather than inferring the platform from an old branch name.
 
 For each upkeep run, `bench-tools` makes one release on the same hosted
-platform as the ten timing jobs. Check the SHA-256 printed when packing and
+platform as the ten timing jobs. On ordinary Linux pushes with both Linux
+runner variables unset, it also publishes the ARM functional bundle for
+random and storage trials. Those trials keep the Git prefix check and
+never share a measurement machine. Configured functional pools still build
+separately. The x64 stress and interposable recovery clients are distinct.
+
+Check the two upload outcomes independently. A failed timing upload must
+not skip functional trials that have a valid bundle, or vice versa. A
+failed shared build blocks both groups. The job itself stays red if either
+required upload fails.
+
+For timing samples, check the SHA-256 printed when packing and
 restoring the client. Each sample installs its own pinned Git, restores the
 native release link and runs on a separate machine. Compare `sample-go-1`
 through `sample-go-5` and `sample-linux-1` through `sample-linux-5`. Each

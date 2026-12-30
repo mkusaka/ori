@@ -16,7 +16,7 @@ env:
 jobs:
   # The companion Mac push must not run the Linux release and stress suite twice.
   release:
-    if: &ordinary ${{ !startsWith(github.ref_name, 'fori-ci/upkeep-mac-') }}
+    if: ${{ !startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && (vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM) }}
     runs-on: &linux ${{ vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 25
     steps: &release-build
@@ -26,12 +26,9 @@ jobs:
           persist-credentials: false
       - uses: ./crates/fori/ci
       - shell: bash
-        run: |
-          cp -L "$FORI" fori
-          printf '%s' "$HOME" | git hash-object --stdin >git-prefix
-          tar -czf release-tools.tgz git-prefix fori -C "$HOME/fori-work" upstream-install
+        run: &pack-release bash "$SUITE/upkeep_install.sh" --pack-release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
+        with: &release-artifact
           name: upkeep-release-${{ runner.arch }}
           path: release-tools.tgz
           retention-days: 1
@@ -78,7 +75,7 @@ jobs:
           if-no-files-found: error
   random:
     needs: release
-    strategy:
+    strategy: &random-matrix
       max-parallel: 2
       fail-fast: false
       matrix:
@@ -86,7 +83,7 @@ jobs:
         start: [0, 50, 100, 150]
     runs-on: *linux
     timeout-minutes: 45
-    steps:
+    steps: &random-steps
       - *checkout
       - &download-release
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -130,8 +127,16 @@ jobs:
         with:
           name: random-${{ matrix.os }}-${{ matrix.start }}
           path: run.log
+  random-hosted:
+    needs: bench-tools
+    if: &shared-release ${{ !cancelled() && needs.bench-tools.outputs.functional == 'success' }}
+    name: random (${{ matrix.os }}, ${{ matrix.start }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    strategy: *random-matrix
+    steps: *random-steps
   random-macos:
-    if: *ordinary
+    if: ${{ !startsWith(github.ref_name, 'fori-ci/upkeep-mac-') }}
     runs-on: ${{ vars.FORI_MACOS || 'macos-26' }}
     timeout-minutes: 45
     strategy: &mac-random
@@ -148,12 +153,12 @@ jobs:
     needs: release
     runs-on: *linux
     timeout-minutes: 25
-    strategy:
+    strategy: &storage-matrix
       max-parallel: 2
       fail-fast: false
       matrix:
         kind: &kinds [sha1-files, sha256-files, sha1-reftable, sha256-reftable]
-    steps:
+    steps: &storage-steps
       - *checkout
       - *download-release
       - *install-release
@@ -181,6 +186,14 @@ jobs:
           path: |
             run.log
             run.json
+  storage-hosted:
+    needs: bench-tools
+    if: *shared-release
+    name: storage (${{ matrix.kind }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    strategy: *storage-matrix
+    steps: *storage-steps
   linked:
     needs: interpose
     runs-on: *recovery-runner
@@ -408,26 +421,40 @@ jobs:
         with:
           name: retention-counts
           path: retention.jsonl
-  # Timing samples share a hosted release, never the configurable functional build.
+  # Only the hosted ARM fallback can use the timing build for functional work.
   bench-tools:
     outputs:
       digest: ${{ steps.package.outputs.digest }}
+      measurement: ${{ steps.measurement.outcome }}
+      functional: ${{ steps.functional.outcome }}
     runs-on: &bench-host ${{ startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && 'macos-26' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 45
     steps:
       - *checkout
-      - uses: ./crates/fori/ci
+      - id: native
+        uses: ./crates/fori/ci
       - id: package
         run: bash crates/fori/ci/compat_clients.sh pack-bench
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - id: measurement
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: &bench-client upkeep-client-${{ runner.os }}-${{ runner.arch }}
           path: bench-client.tar
           if-no-files-found: error
           retention-days: 1
+      # A failed timing archive must not suppress the independent Git bundle.
+      - id: bundle
+        if: ${{ !cancelled() && steps.native.outcome == 'success' && runner.os == 'Linux' && !vars.FORI_LINUX_X64 && !vars.FORI_LINUX_ARM }}
+        shell: bash
+        run: *pack-release
+      - id: functional
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: *release-artifact
   bench:
     needs: bench-tools
     runs-on: *bench-host
+    if: ${{ !cancelled() && needs.bench-tools.outputs.measurement == 'success' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
