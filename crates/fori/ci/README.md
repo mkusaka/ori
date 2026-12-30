@@ -101,6 +101,35 @@ longer workspace run. `runner_status.py --timings` uses the number of native
 steps in the job snapshot to distinguish the two setup intervals in a saved
 lint log. It does not charge intervening lint commands to Git setup.
 
+### Measure the main check from saved runs
+
+Run `python3 -B crates/fori/ci/fast_main.py runs.json` on the same listing
+and adjacent job files as `--queue`. Include `event`, `attempt` and `createdAt`
+in the ordinary listing when available. No extra request per job is needed.
+The reader accepts the two-job fast check and the preceding three-job layout
+with separate mutation controls. It verifies successful, ordered step names,
+including both setups on combined lint, control publication and optional HTTP.
+It does not check the contents of the control archive or compare Cargo cases.
+Use the test profile comparison below for the latter.
+
+Compare like labels, platforms and time origins. `run` starts at workflow
+creation and includes `pre_jobs`, the interval before the first active job
+was created. `jobs-only` starts at that job and can miss a long wait behind
+another run. Neither measures push delivery. `event-unknown` marks listings
+without the event type; do not assume these prove push coverage. Explicit
+non-push events are excluded. A successful run must have all expected jobs
+and steps; ordinary failed, cancelled and active runs are listed separately
+rather than charged zero seconds. Exit 0 means every selected run was
+measured, 1 means exclusions or no sample, 2 means inconsistent input.
+
+`span` ends at the last job completion. `control_finish` ends at the control
+upload, `oracle` measures its preceding Git setup, and each role's `wait`
+runs from job creation to pickup. `machine` sums assigned seconds per run;
+`longest_run` is the longest individual execution without queueing. Compare
+both with `span` before attributing changes to the workflow. Percentiles
+use nearest rank for p90. The ten-minute count uses the indicated origin
+and includes runs exactly at the limit.
+
 ## Read a failed compatibility job
 
 The native client restore (or standalone ARM build) must succeed before a
