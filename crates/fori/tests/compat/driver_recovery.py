@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import stat
+import struct
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -103,6 +104,39 @@ def peer_lock(root):
     lock.unlink()
 
 
+@contextmanager
+def driver_inputs(root, inputs, *, retry=None):
+    # A path comparison cannot detect a write to the old inode followed by
+    # replacement. Keep the two original files open until the command exits.
+    index = Path('.git/index')
+    output = Path('two')
+    with (root/index).open('rb') as old_index, (root/output).open('rb') as old_output:
+        held = ((index, old_index), (output, old_output))
+        for path, stream in held:
+            info = os.fstat(stream.fileno())
+            check(info.st_nlink == 1 and stat.S_ISREG(info.st_mode)
+                  and inputs[path] == (info.st_dev, info.st_ino, info.st_mode, 1, stream.read()),
+                  ('wrong driver input generation', path))
+        exact(io_errors.physical_tree(root), inputs, 'changed driver files before command')
+        with peer_lock(root):
+            yield
+        for path, stream in held:
+            stream.seek(0)
+            info = os.fstat(stream.fileno())
+            live = (root/path).lstat()
+            check(info.st_mode == inputs[path][2] and stream.read() == inputs[path][-1],
+                  ('modified prior driver file', path))
+            check(live.st_mode == info.st_mode and live.st_nlink == 1, ('wrong installed driver file', path))
+            same = os.path.samestat(info, live)
+            check(info.st_nlink == int(same), ('aliased prior driver file', path))
+            if path == output:
+                # Git restores its saved worktree. The native refusal never
+                # checks out this dirty file, even when the resolution is empty.
+                check(same == (retry is not None and retry != GIT), 'wrong driver output generation')
+            elif retry is not None:
+                check(not same, 'driver retry rewrote the index in place')
+
+
 def index(r, root):
     return (root/'.git/index').read_bytes(), r.git('ls-files --stage --debug', cwd=root)
 
@@ -171,12 +205,20 @@ def check_output(root):
     check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, 'non-private driver output')
 
 
-def saved_objects(r, source, before):
+def clean_stat(root):
+    info = (root/'one').lstat()
+    fields = (*divmod(info.st_ctime_ns, 10**9), *divmod(info.st_mtime_ns, 10**9),
+              info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_size)
+    return struct.pack('>10I', *(value & 0xffffffff for value in fields))
+
+
+def saved_objects(r, source, before, algo):
     # merge.c:save_state creates an unreferenced stash even if the strategy
     # refuses. Derive the exact objects without touching either retry input.
     with TemporaryDirectory() as td:
         root = shutil.copytree(r.root, Path(td).resolve()/'repo', symlinks=True)
-        io_errors.check_recovery_copy(source, io_errors.physical_tree(root), 'driver')
+        copied = io_errors.physical_tree(root)
+        io_errors.check_recovery_copy(source, copied, 'driver')
         exact(io_errors.physical_tree(r.root), source, 'changed save-state source')
         stash = r.git('stash create', cwd=root)
         objects = state.objects(GIT, root, r.env)
@@ -187,8 +229,38 @@ def saved_objects(r, source, before):
         check(not output.returncode and output.stdout == before[OUTPUT][1]
               and r.git('diff-tree --name-only -r HEAD '+tree.decode(), cwd=root) == b'two',
               'wrong saved driver tree')
+        # stash create refreshes the clean entry on the copy, not the dirty
+        # entry or the cache tree. The later refused merge invalidates both.
+        index = Path('.git/index')
+        width = hashlib.new(algo).digest_size
+        raw = copied[index][-1]
+        body = raw[:12] + clean_stat(root) + raw[52:-width]
+        installed = io_errors.physical_tree(root)
+        check(installed[index][2:] == (copied[index][2], 1, body + hashlib.new(algo, body).digest()),
+              'wrong driver save-state index')
+        added = new_objects(algo, copied, installed, before, objects)
+        expected = copied | {index: installed[index]} | {path: installed[path] for path in added}
+        exact(installed, expected, 'changed driver save-state files')
         exact(io_errors.physical_tree(r.root), source, 'changed save-state source')
         return objects, tree
+
+
+def check_retry_index(root, start, algo, actual):
+    # The normalized snapshot intentionally omits v2 entry padding. Predict
+    # the complete two-entry file independently, including its invalid TREE.
+    old = start[INDEX][1]
+    check(old['version'] == 2 and old['checksum'], 'wrong driver index format')
+    result = bytearray(struct.pack('>4sII', b'DIRC', 2, 2))
+    for i, name in enumerate((b'one', b'two')):
+        entry = old[i]
+        check(entry['path'] == name and entry['stage'] == 0 and entry['flags'] == (len(name), None)
+              and entry['mode'] == '0o100644', 'wrong driver index entry')
+        stats = clean_stat(root) if i == 0 else struct.pack('>24xI12x', 0o100644)
+        raw = stats + bytes.fromhex(entry['oid'])
+        raw += struct.pack('>H', len(name)) + name + b'\0'
+        result.extend(raw + bytes(-len(raw) % 8))
+    result.extend(b'TREE\0\0\0\x06\0-1 0\n')
+    check(actual == result + hashlib.new(algo, result).digest(), 'wrong raw driver retry index')
 
 
 def refreshed_index(start, after):
@@ -241,37 +313,45 @@ def driver_files(root, algo, original, start, objects, *, stopped=False):
     if stopped or start[OUTPUT][1] == b'':
         # Only the empty input requires a new AUTO_MERGE generation on retry.
         changed.update(tables.table_changes(original, current))
-    for oid in objects.keys() - start['objects'].keys():
-        name = oid.decode()
-        path = Path('.git/objects')/name[:2]/name[2:]
-        raw = loose_bytes(*objects[oid])
-        check(path not in original and path in current and state.loose_object(current[path][-1], name, algo) == ('loose', raw),
-              ('wrong saved driver object', name))
-        changed.add(path)
-        if path.parent not in original:
-            changed.add(path.parent)
+    changed.update(new_objects(algo, original, current, start, objects))
     exact({k: v for k, v in current.items() if k not in changed},
           {k: v for k, v in original.items() if k not in changed}, 'changed retained driver files')
     return current
 
 
+def new_objects(algo, original, current, start, objects):
+    added = set()
+    for oid in objects.keys() - start['objects'].keys():
+        name = oid.decode()
+        path = Path('.git/objects')/name[:2]/name[2:]
+        raw = loose_bytes(*objects[oid])
+        check(path not in original and path in current and current[path][3] == 1
+              and state.loose_object(current[path][-1], name, algo) == ('loose', raw),
+              ('wrong saved driver object', name))
+        added.add(path)
+        if path.parent not in original:
+            added.add(path.parent)
+    return added
+
+
 def recover(r, algo, command, data, original, before, first, compacted, source):
-    saved = saved_objects(r, source, before)
+    saved = saved_objects(r, source, before, algo)
 
     def retry(root, exe):
+        inputs = io_errors.physical_tree(root) if root != r.root else source
+        if root != r.root:
+            io_errors.check_recovery_copy(source, inputs, 'driver')
         check(index(r, root) == original and (root/'two').read_bytes() == before[OUTPUT][1], 'changed retry input')
         stack, start = late_retry.snapshot(r, algo, root.parent)
         check(stack == first, 'changed retry stack')
         expected = before | {INDEX: (before[INDEX][0], state.index(original[0], root, algo))}
         exact(start, expected, 'copied retry input')
         stages = r.git('ls-files --stage', cwd=root)
-        inputs = io_errors.physical_tree(root) if root != r.root else source
-        if root != r.root:
-            io_errors.check_recovery_copy(source, inputs, 'driver')
         exact(io_errors.physical_tree(r.root), source, 'changed driver source')
-        with peer_lock(root):
+        with driver_inputs(root, inputs, retry=exe):
             p = r.run(command, data, exe=exe, cwd=root)
         published = driver_files(root, algo, inputs, start, saved[0])
+        check_retry_index(root, start, algo, published[Path('.git/index')][-1])
         check_output(root)
         end, after = late_retry.snapshot(r, algo, root.parent)
         refused(p, start, after, first, end, compacted, saved)
@@ -318,9 +398,8 @@ def run(base, algo):
             check(initial[OUTPUT][1] == blob(r, 'HEAD:two') == blob(r, ':two') == b'main\n'
                   and not r.git('diff-index --name-only HEAD') and not r.git('ls-files --others --exclude-standard'),
                   'dirty driver seed')
-            if site:
-                inputs = io_errors.physical_tree(r.root)
-            with peer_lock(r.root):
+            inputs = io_errors.physical_tree(r.root)
+            with driver_inputs(r.root, inputs):
                 p, events = io_errors.run(trace, r.base, r.root, argv(exe, command), r.env, data, site, WRITER,
                                          full=bool(site))
             if not site:

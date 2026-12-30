@@ -188,6 +188,106 @@ class DriverRecovery(unittest.TestCase):
                     verify()
                 alias.unlink()
 
+    @unittest.skipUnless(driver.GIT.is_file(), 'requires the comparison Git')
+    def test_retry_index_is_the_exact_file_from_the_dirty_merge(self):
+        for algo in ('sha1', 'sha256'):
+            with self.subTest(algo=algo), TemporaryDirectory() as td:
+                r = driver.Repo(Path(td).resolve(), driver.GIT, {}, True, algorithm=algo)
+                cmd, data = writers.prepare(r, driver.WRITER)
+                r.git('branch keep-tip')
+                (r.root/'two').write_bytes(b'resolved\n')
+                initial = writers.retry_state(r, algo)
+                files = io_errors.physical_tree(r.root)
+                with driver.driver_inputs(r.root, files, retry=driver.GIT):
+                    result = r.run(cmd, data)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (2, b'', driver.REFUSAL))
+                raw = (r.dot/'index').read_bytes()
+                driver.check_retry_index(r.root, initial, algo, raw)
+                parsed = driver.state.index(raw, r.root, algo)
+                driver.refreshed_index(initial, {driver.INDEX: (0o100644, parsed)})
+                width = hashlib.new(algo).digest_size
+                stride = 72 if algo == 'sha1' else 80
+                self.assertEqual(len(raw), 12 + stride*2 + 14 + width)
+                padding = (12 + stride - 1, 12 + stride*2 - 1)
+                # A valid checksum and the entire decoded view can both match
+                # when an index writer leaves nonzero bytes after the NUL.
+                for offset in (*padding, 12, 12 + stride, 12 + stride + 40, len(raw)-width-2):
+                    damaged = bytearray(raw)
+                    damaged[offset] ^= 1
+                    damaged[-width:] = hashlib.new(algo, damaged[:-width]).digest()
+                    if offset in padding:
+                        self.assertEqual(driver.state.index(bytes(damaged), r.root, algo), parsed)
+                    with self.subTest(offset=offset), self.assertRaisesRegex(AssertionError, 'wrong raw driver'):
+                        driver.check_retry_index(r.root, initial, algo, damaged)
+                for bad in (raw[:-1], raw + b'\0', raw[:-width] + bytes(width)):
+                    with self.assertRaisesRegex(AssertionError, 'wrong raw driver'):
+                        driver.check_retry_index(r.root, initial, algo, bad)
+
+    def test_only_git_restores_the_dirty_output_during_refusal(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)/'repo'
+            (root/'.git/info').mkdir(parents=True)
+            index, output = root/'.git/index', root/'two'
+            index.write_bytes(b'index')
+            output.write_bytes(b'resolved\n')
+            native = Path('candidate')
+
+            def replace(path):
+                other = root/'new'
+                other.write_bytes(path.read_bytes())
+                other.chmod(path.stat().st_mode)
+                other.replace(path)
+
+            def exercise(exe, *, swap, update=True):
+                inputs = io_errors.physical_tree(root)
+                with driver.driver_inputs(root, inputs, retry=exe):
+                    if swap:
+                        replace(output)
+                    if update:
+                        replace(index)
+
+            for data in (b'resolved\n', b''):
+                output.write_bytes(data)
+                for exe, swap in ((native, False), (driver.GIT, True), (None, True)):
+                    exercise(exe, swap=swap)
+                    with self.subTest(exe=exe, data=data), self.assertRaisesRegex(AssertionError, 'output generation'):
+                        exercise(exe, swap=not swap)
+                with self.assertRaisesRegex(AssertionError, 'index in place'):
+                    exercise(native, swap=False, update=False)
+
+    def test_replacement_does_not_hide_edits_to_previous_files(self):
+        for name in ('.git/index', 'two'):
+            for damage in ('write', 'alias', 'mode', 'before', 'unrelated'):
+                with self.subTest(name=name, damage=damage), TemporaryDirectory() as td:
+                    root = Path(td)/'repo'
+                    (root/'.git/info').mkdir(parents=True)
+                    for item in ('.git/index', 'two', 'one'):
+                        (root/item).write_bytes(b'original')
+                    original = io_errors.physical_tree(root)
+                    target = root/name
+                    if damage == 'before':
+                        target.rename(root/'saved')
+                        target.write_bytes(b'original')
+                    if damage == 'unrelated':
+                        (root/'one').write_bytes(b'changed')
+                    reason = {'write': 'modified prior', 'alias': 'aliased prior', 'mode': 'wrong installed',
+                              'before': 'wrong driver input', 'unrelated': 'changed driver files'}[damage]
+                    with self.assertRaisesRegex((AssertionError, RuntimeError), reason):
+                        with driver.driver_inputs(root, original):
+                            if damage in ('before', 'unrelated'):
+                                self.fail('ran command with changed input')
+                            if damage == 'write':
+                                target.write_bytes(b'overwritten')
+                            if damage == 'alias':
+                                os.link(target, root/'alias')
+                            for item in (root/'.git/index', root/'two'):
+                                other = root/'replacement'
+                                other.write_bytes(b'original')
+                                other.chmod(item.stat().st_mode)
+                                other.replace(item)
+                            if damage == 'mode':
+                                target.chmod(target.stat().st_mode ^ 0o100)
+
     def test_peer_must_remain_the_same_file(self):
         with TemporaryDirectory() as td:
             root = Path(td)
@@ -224,16 +324,48 @@ class DriverRecovery(unittest.TestCase):
                 (r.root/'two').write_bytes(output)
                 source = io_errors.physical_tree(r.root)
                 before = writers.retry_state(r, 'sha1')
-                objects, tree = driver.saved_objects(r, source, before)
+                objects, tree = driver.saved_objects(r, source, before, 'sha1')
                 self.assertEqual(objects[tree][0], b'tree')
                 added = sorted(value[0] for key, value in objects.items() if key not in before['objects'])
                 self.assertEqual(added, [b'blob', b'commit', b'commit', b'tree'])
                 self.assertEqual(io_errors.physical_tree(r.root), source)
                 with self.assertRaisesRegex(AssertionError, 'wrong saved driver tree'):
-                    driver.saved_objects(r, source, before | {driver.OUTPUT: (33188, b'wrong')})
+                    driver.saved_objects(r, source, before | {driver.OUTPUT: (33188, b'wrong')}, 'sha1')
                 with self.assertRaisesRegex(RuntimeError, 'changed or reused driver'):
-                    driver.saved_objects(r, {}, before)
+                    driver.saved_objects(r, {}, before, 'sha1')
                 self.assertEqual(io_errors.physical_tree(r.root), source)
+
+    @unittest.skipUnless(driver.GIT.is_file(), 'requires the comparison Git')
+    def test_save_state_control_rejects_equal_replacements_and_dirty_entry_edits(self):
+        with TemporaryDirectory() as td:
+            r = driver.Repo(Path(td).resolve(), driver.GIT, {}, True, algorithm='sha256')
+            writers.prepare(r, driver.WRITER)
+            (r.root/'two').write_bytes(b'resolved\n')
+            source = io_errors.physical_tree(r.root)
+            before = writers.retry_state(r, 'sha256')
+            git = r.git
+
+            def change(cmd, *args, **kwargs):
+                result = git(cmd, *args, **kwargs)
+                if cmd == 'stash create':
+                    target = kwargs['cwd']/name
+                    if name == '.git/index':
+                        raw = bytearray(target.read_bytes())
+                        raw[12+80] ^= 1
+                        raw[-32:] = hashlib.sha256(raw[:-32]).digest()
+                        target.write_bytes(raw)
+                    else:
+                        peer = target.with_name('peer')
+                        peer.write_bytes(target.read_bytes())
+                        peer.chmod(target.stat().st_mode)
+                        peer.replace(target)
+                return result
+
+            with patch.object(r, 'git', side_effect=change):
+                for name in ('two', '.git/config', '.git/index'):
+                    with self.subTest(name=name), self.assertRaisesRegex((AssertionError, RuntimeError), 'driver save-state'):
+                        driver.saved_objects(r, source, before, 'sha256')
+                    self.assertEqual(io_errors.physical_tree(r.root), source)
 
     @unittest.skipUnless(driver.GIT.is_file(), 'requires the comparison Git')
     def test_driver_maintenance_validates_the_copy_and_the_untouched_source(self):
