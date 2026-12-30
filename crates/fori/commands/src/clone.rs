@@ -199,7 +199,7 @@ fn run_at(
     child: bool,
 ) -> Result<ExitStatus> {
     let Some((format, request, peer)) = prepare(&ctx.cwd, &mut ctx.config, &ctx.overrides, args, public, child)? else {
-        return Ok(ExitStatus::Usage);
+        return crate::help::usage_error(b"clone");
     };
     match format {
         Format::Sha1 => recursive::create::<Sha1>(request, peer, ctx.out),
@@ -222,6 +222,9 @@ fn prepare<'a>(
     let mut reject_shallow = None;
     let mut single = None;
     let mut revision = None;
+    let mut jobs = -1;
+    let mut ref_storage = None;
+    let mut object_storage = None;
     let mut depth = None;
     let mut since = None;
     let mut exclusions = Vec::new();
@@ -230,33 +233,62 @@ fn prepare<'a>(
     let mut args = args.iter().map(|s| s.as_bytes());
     // Options can follow the source URL. Only -- ends option parsing.
     let mut operands = Vec::with_capacity(2);
-    while let Some(arg) = args.next() {
-        if !arg.starts_with(b"-") || arg == b"-" {
-            if operands.len() == 2 {
-                return Ok(None);
-            }
-            operands.push(arg);
-            continue;
-        }
-        // Only long options consume '=' as a separator. Short options take the entire suffix.
-        let (key, value) = match arg {
-            [b'-', b'b' | b'o' | b'j' | b'c' | b'u', _, ..] => (&arg[..2], Some(&arg[2..])),
-            _ => {
-                let mut split = arg.splitn(2, |&b| b == b'=');
-                (split.next().unwrap_or_default(), split.next())
+    let mut short: &[u8] = &[];
+    loop {
+        let (key, value) = if !short.is_empty() {
+            let (key, rest) = short.split_at(1);
+            short = rest;
+            (key, None)
+        } else {
+            let Some(arg) = args.next() else { break };
+            match arg {
+                b"--" => break,
+                [b'-', b'-', ..] => {
+                    let mut split = arg.splitn(2, |&b| b == b'=');
+                    (split.next().unwrap_or_default(), split.next())
+                }
+                [b'-', rest @ ..] if !rest.is_empty() => {
+                    short = rest;
+                    continue;
+                }
+                _ => {
+                    if operands.len() == 2 {
+                        return Ok(None);
+                    }
+                    operands.push(arg);
+                    continue;
+                }
             }
         };
-        let mut required = || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing clone option value"));
+        // A value-taking switch ends its cluster and owns the entire suffix, including '='.
+        macro_rules! required {
+            () => {
+                if !short.is_empty() {
+                    std::mem::take(&mut short)
+                } else if let Some(raw) = value.or_else(|| args.next()) {
+                    raw
+                } else {
+                    eprintln!("error: clone option requires a value");
+                    return Ok(None);
+                }
+            };
+        }
         match key {
-            b"-o" | b"--origin" => opts.origin = Some(required()?),
-            b"-b" | b"--branch" => opts.branch = Some(required()?),
-            b"--revision" => revision = Some(required()?),
-            b"--template" => opts.init.template = Some(path(required()?)),
-            b"-j" | b"--jobs" => opts.jobs = Some(modules::jobs(required()?)?),
+            b"o" | b"--origin" => opts.origin = Some(required!()),
+            b"b" | b"--branch" => opts.branch = Some(required!()),
+            b"--revision" => revision = Some(required!()),
+            b"--template" => opts.init.template = Some(path(required!())),
+            b"j" | b"--jobs" => {
+                let Some(n) = fori_repo::config_integer(required!()).ok().and_then(|n| i32::try_from(n).ok()) else {
+                    eprintln!("error: invalid number of clone jobs");
+                    return Ok(None);
+                };
+                jobs = n;
+            }
             b"--dissociate" if value.is_none() => opts.dissociate = true,
             b"--no-dissociate" if value.is_none() => opts.dissociate = false,
-            b"--config" | b"-c" => {
-                let setting = required()?;
+            b"--config" | b"c" => {
+                let setting = required!();
                 let mut fields = setting.splitn(2, |&b| b == b'=');
                 let name = fields.next().unwrap_or_default();
                 let value = fields.next().unwrap_or(b"true");
@@ -281,12 +313,12 @@ fn prepare<'a>(
                 }
                 opts.settings.push((name, value));
             }
-            b"--bundle-uri" => opts.bundle_uri = Some(required()?),
-            b"--reference" => required_refs.push(path(required()?)),
-            b"--reference-if-able" => optional_refs.push(path(required()?)),
-            b"--separate-git-dir" => opts.init.separate = Some(path(required()?)),
+            b"--bundle-uri" => opts.bundle_uri = Some(required!()),
+            b"--reference" => required_refs.push(path(required!())),
+            b"--reference-if-able" => optional_refs.push(path(required!())),
+            b"--separate-git-dir" => opts.init.separate = Some(path(required!())),
             b"--filter" => {
-                let raw = required()?;
+                let raw = required!();
                 if opts.auto_filter || raw == b"auto" && opts.filter.is_some() {
                     return Err(Error::invalid("an 'auto' filter is incompatible with any other filter"));
                 }
@@ -300,26 +332,24 @@ fn prepare<'a>(
                     None => filter,
                 });
             }
-            b"--depth" => depth = Some(required()?),
-            b"--shallow-since" => since = Some(required()?),
-            b"--shallow-exclude" => exclusions.push(required()?),
-            b"--upload-pack" | b"-u" => opts.upload = Some(OsStr::from_bytes(required()?)),
-            b"--server-option" => opts.server.push(required()?.to_vec()),
-            b"--ref-storage-format" | b"--ref-format" => {
-                let value = required()?;
-                opts.init.set_storage(value).map_err(|e| storage_error("ref", value, e))?;
-            }
-            b"--object-storage-format" => {
-                let value = required()?;
-                opts.init.object_storage =
-                    Some(init::object_storage(value).map_err(|e| storage_error("object", value, e))?);
-            }
+            b"--depth" => depth = Some(required!()),
+            b"--shallow-since" => since = Some(required!()),
+            b"--shallow-exclude" => exclusions.push(required!()),
+            b"--upload-pack" | b"u" => opts.upload = Some(OsStr::from_bytes(required!())),
+            b"--server-option" => opts.server.push(required!().to_vec()),
+            b"--ref-storage-format" | b"--ref-format" => ref_storage = Some(required!()),
+            b"--object-storage-format" => object_storage = Some(required!()),
             b"--recurse-submodules" | b"--recursive" => {
                 opts.active.push(OsStr::from_bytes(value.unwrap_or(b".")).to_owned());
             }
-            _ if value.is_some() => return Err(Error::unsupported("clone option value")),
-            b"--" => break,
-            b"--bare" | b"--no-bare" => opts.init.bare = key == b"--bare",
+            _ if value.is_some() => {
+                eprintln!("error: unexpected clone option value");
+                return Ok(None);
+            }
+            b"--no-ref-storage-format" | b"--no-ref-format" => ref_storage = None,
+            b"--no-object-storage-format" => object_storage = None,
+            b"--bare" | b"--naked" => opts.init.bare = true,
+            b"--no-bare" | b"--no-naked" => opts.init.bare = false,
             b"--mirror" | b"--no-mirror" => opts.mirror = key == b"--mirror",
             b"--no-depth" => depth = None,
             b"--no-shallow-since" => since = None,
@@ -334,7 +364,7 @@ fn prepare<'a>(
             b"--no-template" => opts.init.template = None,
             b"--no-separate-git-dir" => opts.init.separate = None,
             b"--no-upload-pack" => opts.upload = None,
-            b"--no-jobs" => opts.jobs = None,
+            b"--no-jobs" => jobs = 0,
             b"--no-branch" => opts.branch = None,
             b"--no-revision" => revision = None,
             b"--no-origin" => opts.origin = None,
@@ -345,37 +375,24 @@ fn prepare<'a>(
                 opts.init.quiet = false;
                 opts.verbose = 0;
             }
-            b"--quiet" | b"--verbose" | [b'-', b'q' | b'v' | b'n', ..] => {
-                let flags = match key {
-                    b"--quiet" => b"q".as_slice(),
-                    b"--verbose" => b"v".as_slice(),
-                    _ => &key[1..],
-                };
-                for flag in flags {
-                    match flag {
-                        b'n' => opts.no_checkout = true,
-                        b'q' => {
-                            opts.init.quiet = true;
-                            opts.verbose = 0;
-                        }
-                        b'v' => {
-                            opts.init.quiet = false;
-                            opts.verbose = (opts.verbose + 1).min(3);
-                        }
-                        _ => return Err(Error::unsupported("clone option")),
-                    }
-                }
+            b"q" | b"--quiet" => {
+                opts.init.quiet = true;
+                opts.verbose = 0;
             }
-            b"-4" | b"--ipv4" => opts.family = Some(fori_net::process::Family::V4),
-            b"-6" | b"--ipv6" => opts.family = Some(fori_net::process::Family::V6),
-            b"--no-checkout" => opts.no_checkout = true,
-            b"--checkout" => opts.no_checkout = false,
+            b"v" | b"--verbose" => {
+                opts.init.quiet = false;
+                opts.verbose = (opts.verbose + 1).min(3);
+            }
+            b"4" | b"--ipv4" => opts.family = Some(fori_net::process::Family::V4),
+            b"6" | b"--ipv6" => opts.family = Some(fori_net::process::Family::V6),
+            b"n" | b"--no-checkout" => opts.no_checkout = true,
+            b"--checkout" | b"--no-no-checkout" => opts.no_checkout = false,
             b"--sparse" => opts.sparse = true,
             b"--no-sparse" => opts.sparse = false,
             b"--single-branch" => single = Some(true),
             b"--no-single-branch" => single = Some(false),
             b"--tags" | b"--no-tags" => opts.no_tags = key == b"--no-tags",
-            b"-l" | b"--local" => opts.local = Some(true),
+            b"l" | b"--local" => opts.local = Some(true),
             b"--no-local" => opts.local = Some(false),
             b"--shallow-submodules" | b"--no-shallow-submodules" => {
                 opts.shallow_submodules = key == b"--shallow-submodules"
@@ -387,10 +404,14 @@ fn prepare<'a>(
             b"--no-recurse-submodules" | b"--no-recursive" => opts.active.clear(),
             b"--reject-shallow" => reject_shallow = Some(true),
             b"--no-reject-shallow" => reject_shallow = Some(false),
-            b"--hardlinks" | b"--no-hardlinks" => opts.copy = key == b"--no-hardlinks",
-            b"-s" | b"--shared" => opts.shared = true,
+            b"--hardlinks" | b"--no-no-hardlinks" => opts.copy = false,
+            b"--no-hardlinks" => opts.copy = true,
+            b"s" | b"--shared" => opts.shared = true,
             b"--no-shared" => opts.shared = false,
-            _ => return Err(Error::unsupported("clone option")),
+            _ => {
+                eprintln!("error: unknown clone option");
+                return Ok(None);
+            }
         }
     }
     // Git derives the implied settings from the final mirror flag, not each occurrence.
@@ -408,6 +429,9 @@ fn prepare<'a>(
     }
     let recursive = !opts.active.is_empty();
     if recursive {
+        if jobs != -1 {
+            opts.jobs = Some(usize::try_from(jobs).map_err(|_| Error::unsupported("negative recursive clone jobs"))?);
+        }
         if !required_refs.is_empty() && !optional_refs.is_empty() {
             return Err(Error::invalid(
                 "clone --recursive is not compatible with both --reference and --reference-if-able",
@@ -422,6 +446,12 @@ fn prepare<'a>(
     opts.reject_shallow = reject_shallow.unwrap_or(config.boolean("clone.rejectshallow", false)?);
     let mut args = operands.into_iter().chain(args);
     let Some(raw) = args.next() else { return Ok(None) };
+    if let Some(value) = ref_storage {
+        opts.init.set_storage(value).map_err(|e| storage_error("ref", value, e))?;
+    }
+    if let Some(value) = object_storage {
+        opts.init.object_storage = Some(init::object_storage(value).map_err(|e| storage_error("object", value, e))?);
+    }
     opts.init.storage_env()?;
     if opts.init.refs.is_none() {
         let (refs, uri) = init::default_storage(config)?;
