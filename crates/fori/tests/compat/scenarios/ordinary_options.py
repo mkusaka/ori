@@ -942,6 +942,67 @@ def interactive_path_file(r):
         yield step('add', '--pathspec-from-file=-', mode, data=b'file\n')
 
 
+def filesystem_paths(r):
+    for side in ('left', 'right'):
+        for name in ('a', 'sub/b.txt', 'sub/c', ':/a', ':(attr:pick)a'):
+            r.write(f'{side}/{name}', f'{side} {name}\n'.encode())
+
+
+def no_repo_magic(r):
+    filesystem_paths(r)
+    for pattern in (':/a', ':^/a', ':/!:a', ':(exclude,top)a', ':(attr)a', ':(attr:pick)a',
+                    ':(attr:-pick,top)a', r':(attr:key=one\,top)a', r':(attr:key=one\,two,top)a',
+                    ':(top)../a', ':(top)/a', ':(top,attr:pick)../a'):
+        yield step('diff', '--no-index', '--name-only', 'left', 'right', pattern)
+    # Check the first bad element in argv order, not the first absolute argument.
+    yield step('diff', '--no-index', '--name-only', 'left', 'right', 'a', ':/a', '/')
+
+
+def no_repo_outside(r):
+    prior = r.env.get('GIT_CEILING_DIRECTORIES')
+    r.env['GIT_CEILING_DIRECTORIES'] = str(r.base.resolve())
+    r.cwd = r.base / 'outside'
+    filesystem_paths(r)
+    for pattern in ('../a', 'sub/../../a', ':(icase)../a', ':(attr:pick)../a', ':!:/a',
+                    ':(literal)sub/../a', 'sub/../a', ':(icase)A', ':(glob)sub/*.txt', ':!sub',
+                    ':(prefix:0)sub/../a', ':(prefix:0)../a', ':(prefix:0)/a', ':(prefix:1)a'):
+        yield step('diff', '--no-index', '--name-only', 'left', 'right', pattern)
+    yield step('diff', '--no-index', '--name-only', 'left', 'right', ':(glob)sub/*', ':^sub/c')
+    r.cwd = r.root
+    if prior is None:
+        r.env.pop('GIT_CEILING_DIRECTORIES')
+    else:
+        r.env['GIT_CEILING_DIRECTORIES'] = prior
+
+
+def no_repo_literal(r):
+    filesystem_paths(r)
+    for pattern in (':/a', ':(attr:pick)a'):
+        yield step('--literal-pathspecs', 'diff', '--no-index', '--name-only', 'left', 'right', pattern)
+        yield step('diff', '--no-index', '--name-only', 'left', 'right', ':(literal)' + pattern)
+    yield step('--noglob-pathspecs', 'diff', '--no-index', '--name-only', 'left', 'right', ':(glob)sub/*')
+    yield step('--icase-pathspecs', 'diff', '--no-index', '--name-only', 'left', 'right', 'SUB/B.TXT')
+    r.env['GIT_LITERAL_PATHSPECS'] = '1'
+    yield step('diff', '--no-index', '--name-only', 'left', 'right', ':/a')
+    yield step('--no-literal-pathspecs', 'diff', '--no-index', '--name-only', 'left', 'right', ':/a')
+
+
+def path_magic_errors(r):
+    seed(r)
+    filesystem_paths(r)
+    for pattern in ('', ':@a', ':(unknown)a', ':(unknown', ':(top', ':(prefix:no)a',
+                    ':(literal,glob)a', ':(top,literal,glob)a', ':(attr:)a', ':(attr:bad!)a',
+                    ':(attr:foo=abc.x)a', ':(attr:a,attr:b)a', ':(attr: ,attr:b)a'):
+        yield step('diff', '--no-index', '--name-only', 'left', 'right', pattern)
+        yield step('ls-files', '--', pattern)
+    yield step('ls-files', '--', ':/a')
+    yield step('ls-files', '--', ':(attr:!pick)a')
+    r.write('a', b'not staged\n')
+    yield step('add', '--', 'a', ':(bad)a')
+    yield step('rm', '-f', '--', 'a', ':(literal,glob)a')
+    assert r.setup('show', ':a') == b'first\n' and (r.root / 'a').read_bytes() == b'not staged\n'
+
+
 def global_paths(r):
     for path in ('dir/a', 'dir/sub/a', 'dir/B', 'dir/[a]'):
         r.write(path, b'needle\n')
@@ -1802,6 +1863,10 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.interactive-subdir': interactive_subdir,
          'ordinary.sparse-ignored': sparse_ignored,
          'ordinary.conflict-tools': conflict_tools,
+         'ordinary.no-repo-magic': no_repo_magic,
+         'ordinary.no-repo-outside': no_repo_outside,
+         'ordinary.no-repo-literal': no_repo_literal,
+         'ordinary.path-magic-errors': path_magic_errors,
          'ordinary.global-paths': global_paths,
          'ordinary.ignored-listing': ignored_listing,
          'ordinary.filter-all': filter_all,
