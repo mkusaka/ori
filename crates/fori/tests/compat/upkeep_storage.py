@@ -3398,6 +3398,114 @@ def check_incremental_midx(repo, tool):
     assert not status and body == repo.setup('cat-file', 'commit', tip) and b'warning:' in err, err
 
 
+def bitmap_rows(raw, width):
+    cursor = 12 + width
+    rows = []
+    for i in range(4 + int.from_bytes(raw[8:12], 'big')):
+        if i >= 4:
+            rows.append((int.from_bytes(raw[cursor:cursor+4], 'big'), raw[cursor+4], cursor))
+            cursor += 6
+        cursor += 12 + 8 * int.from_bytes(raw[cursor+4:cursor+8], 'big')
+        assert cursor <= len(raw) - width
+    return rows, cursor
+
+
+def check_inline_bitmap(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    git('repack', '-adn')
+    git('config', 'pack.writeBitmapLookupTable', 'false')
+    write = ['multi-pack-index', 'write', '--incremental', '--bitmap']
+    git(*write)
+    compact = case == 'layer-inline-compact'
+    cache = case == 'layer-inline-cache'
+    grouped = case == 'layer-inline-groups'
+    git('config', 'pack.writeBitmapHashCache', str(cache).lower())
+    if grouped:
+        git('config', 'bitmapPseudoMerge.tags.pattern', 'refs/tags/')
+    for i in range(6):
+        repo.env['GIT_COMMITTER_DATE'] = f'{1700000100 + i//3} +0000'
+        git('commit', '--allow-empty', '-qm', str(i))
+        if grouped:
+            git('tag', f'tip-{i}')
+        if compact and i in (2, 5):
+            git('repack', '-dn')
+            git(*write)
+    directory = repo.root / '.git/objects/pack/multi-pack-index.d'
+    chain = directory / 'multi-pack-index-chain'
+    before = chain.read_bytes()
+    if compact:
+        write = ['multi-pack-index', 'compact', '--incremental', '--bitmap', *before.decode().splitlines()[1:]]
+    else:
+        git('repack', '-dn')
+    detached = [*write, '--no-write-chain-file']
+    name = git(*detached)
+    bitmap = directory / f'multi-pack-index-{name.strip().decode()}.bitmap'
+    raw = bitmap.read_bytes()
+    width = hashlib.new(repo.algo).digest_size
+    rows, end = bitmap_rows(raw, width)
+    assert len(rows) == 6 and not any(back for _, back, _ in rows)
+    assert not raw[7] & 16 and bool(raw[7] & 4) == cache and bool(raw[7] & 32) == grouped
+    starts = [pos for _, _, pos in rows] + [end]
+    entries = [raw[a:b] for a, b in zip(starts, starts[1:])]
+    prefix = raw[:starts[0]]
+    tail = raw[end:-width]
+
+    def seal(body):
+        return body + hashlib.new(repo.algo, body).digest()
+
+    def image(order):
+        return seal(prefix + b''.join(entries[i] for i in order) + tail)
+
+    # Absolute rows can move within either date run without changing their
+    # meaning. Exercise this even on platforms whose qsort happens to be stable.
+    alternate = image([2, 0, 1, 4, 5, 3])
+    assert alternate != raw
+    attached = before.splitlines(keepends=True)[0] + name
+    bitmap.unlink()
+    bitmap.write_bytes(alternate)
+    chain.write_bytes(attached)
+    git('multi-pack-index', 'verify')
+    for i in range(6):
+        git('rev-list', '--test-bitmap', f'HEAD~{i}')
+    chain.write_bytes(before)
+    if tool == repo.git:
+        bitmap.write_bytes(raw)
+    elif case == 'layer-inline-errors':
+        # Valid file checksum alone cannot authorize a different closure,
+        # duplicate sample, cross-date move or malformed compressed extent.
+        def patch(at, value):
+            return seal(alternate[:at] + value + alternate[at+len(value):-width])
+
+        first = starts[0]
+        bad = [image([0, 1, 3, 2, 4, 5]), image([1, 1, 2, 3, 4, 5]),
+               patch(first+4, b'\x01'), patch(first+5, b'\x01'),
+               patch(first+10, bytes(4)), patch(first+10, b'\xff'*4),
+               patch(12+width+4, b'\xff'*4), patch(first+22, b'\x80'),
+               seal(alternate[:first+3]), alternate[:-1]]
+        for data in bad:
+            assert data != alternate
+            bitmap.write_bytes(data)
+            prior = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+            for cmd in (detached, write):
+                status, out, err = repo.call(tool, cmd)
+                assert status == 128 and not out, (status, out, err)
+                assert prior == {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+        bitmap.write_bytes(alternate)
+    expected = bitmap.read_bytes()
+    inode = bitmap.stat().st_ino
+    status, out, err = repo.call(tool, detached)
+    assert not status and out == name and chain.read_bytes() == before, (status, out, err)
+    assert bitmap.read_bytes() == expected
+    candidate(repo, tool, *write)
+    assert bitmap.read_bytes() == expected and chain.read_bytes() == attached
+    if tool != repo.git:
+        assert bitmap.stat().st_ino == inode
+    git('multi-pack-index', 'verify')
+    git('rev-list', '--test-bitmap', 'HEAD')
+    git('fsck', '--strict', '--full')
+
+
 def check_layer_dates(repo, tool, case):
     git = repo.setup
     seed(repo)
@@ -3408,14 +3516,15 @@ def check_layer_dates(repo, tool, case):
         git(*write)
     # Three independent chains. Cross the first two sampling windows without
     # relying on filesystem times or spawning a process for each commit.
-    count = 108 if case in ('layer-dates-window', 'layer-dates-permutation') else 6
+    inline = case == 'layer-dates-inline'
+    count = 108 if inline or case in ('layer-dates-window', 'layer-dates-permutation') else 6
     data = bytearray()
     for i in range(count):
         date = 1700000090 if case == 'layer-dates-skew' and i == 3 else 1700000100
         if case == 'layer-dates-window':
             # The first two-row sample window has a tie but emits only one row.
             date += i if i != 6 else 5
-        elif case == 'layer-dates-permutation':
+        elif inline or case == 'layer-dates-permutation':
             # The platform sort may permute tied samples in an existing layer.
             date += max(0, i - 8)
         parent = base if i < 3 else f':{i-2}'
@@ -3426,7 +3535,7 @@ def check_layer_dates(repo, tool, case):
         tip = git('commit-tree', 'HEAD^{tree}', '-p', 'side2', '-p', 'side0', '-m', 'merge')
         git('update-ref', 'refs/heads/merged', tip.strip().decode())
     git('repack', '-dn')
-    git('config', 'pack.writeBitmapLookupTable', 'true')
+    git('config', 'pack.writeBitmapLookupTable', 'false' if inline else 'true')
     if case == 'layer-dates-snapshot':
         repo.write('snapshot', git('rev-parse', 'side2', 'side0', 'side1'))
         write.append('--refs-snapshot=snapshot')
@@ -3493,13 +3602,7 @@ def check_layer_xor(repo, tool, case):
     bitmap = directory / f'multi-pack-index-{name}.bitmap'
     raw = bitmap.read_bytes()
     assert raw[7] & 16 and int.from_bytes(raw[8:12], 'big') == len(commits)
-    cursor = 12 + hashlib.new(repo.algo).digest_size
-    rows = []
-    for i in range(4 + len(commits)):
-        if i >= 4:
-            rows.append((int.from_bytes(raw[cursor:cursor+4], 'big'), raw[cursor+4], cursor))
-            cursor += 6
-        cursor += 12 + 8 * int.from_bytes(raw[cursor+4:cursor+8], 'big')
+    rows, cursor = bitmap_rows(raw, hashlib.new(repo.algo).digest_size)
     distance = branches if branches <= 10 else 0
     assert [r[1] for r in rows] == [0]*branches + [distance]*4, rows
     # The lookup table indexes the sorted table, not the preceding file row.
@@ -5361,6 +5464,12 @@ def main():
                   'live-outside',
                   'live-detached',
                   'live-tag',
+                  'layer-inline-append',
+                  'layer-inline-compact',
+                  'layer-inline-cache',
+                  'layer-inline-groups',
+                  'layer-inline-errors',
+                  'layer-dates-inline',
                   'layer-dates-first',
                   'layer-dates-append',
                   'layer-dates-snapshot',
@@ -5776,6 +5885,8 @@ def main():
                 check_named_bitmap(repo, args.fori.resolve())
             elif case in ('live-flat', 'live-first', 'live-append', 'live-outside', 'live-detached', 'live-tag'):
                 check_live_bitmap(repo, args.fori.resolve(), case)
+            elif case.startswith('layer-inline-'):
+                check_inline_bitmap(repo, args.fori.resolve(), case)
             elif case.startswith('layer-dates-'):
                 check_layer_dates(repo, args.fori.resolve(), case)
             elif case in ('layer-xor-append', 'layer-xor-fresh', 'layer-xor-limit', 'layer-xor-outside'):

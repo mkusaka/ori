@@ -1132,6 +1132,65 @@ def flat_compact_peer(r):
     r.git('multi-pack-index verify')
 
 
+@case('layer-inline-peer')
+@case('layer-inline-detached', table=True)
+def inline_peer(r):
+    from upkeep_storage import bitmap_rows
+
+    r.git('repack -adn')
+    write = 'multi-pack-index write --incremental --bitmap'
+    r.git(write)
+    directory = r.packs / 'multi-pack-index.d'
+    chain = directory / 'multi-pack-index-chain'
+    before = chain.read_bytes()
+    for i in range(4):
+        r.git('commit --allow-empty -qm tied-' + str(i))
+    r.git('repack -dn')
+    detached = write + ' --no-write-chain-file'
+    name = r.git(detached).decode()
+    index = directory / f'multi-pack-index-{name}.midx'
+    bitmap = index.with_suffix('.bitmap')
+    data = bitmap.read_bytes()
+    width = len(name) // 2
+    rows, end = bitmap_rows(data, width)
+    check(len(rows) == 4 and not data[7] & 16 and not any(back for _, back, _ in rows), rows)
+    # Move the first absolute sample to the end of its equal-date run.
+    start, second = rows[0][2], rows[1][2]
+    body = data[:start] + data[second:end] + data[start:second] + data[end:-width]
+    alternate = body + hashlib.new('sha1' if width == 20 else 'sha256', body).digest()
+    bitmap.unlink()
+    bitmap.write_bytes(alternate)
+    index.unlink()
+    saved = []
+
+    def peer():
+        check(chain.read_bytes() == before, 'premature chain update')
+        if r.exe == GIT:
+            return
+        check(bitmap.read_bytes() == alternate, 'changed adopted bitmap')
+        tmp = r.base / 'replacement'
+        tmp.write_bytes(alternate)
+        tmp.replace(bitmap)
+        saved.append(bitmap.stat().st_ino)
+
+    attach = r.name == 'layer-inline-peer'
+    cmd = write if attach else detached
+    point = ('rename multi-pack-index-chain' if attach else 'rename bitmap') if r.exe == GIT else 'after-link midx'
+    status, _ = r.overlap(cmd, point, 'branch peer', pause_candidate=True, receipt=peer,
+                          success=(r.exe == GIT, True))
+    if r.exe != GIT:
+        check(status == 128 and chain.read_bytes() == before, 'accepted changed inline bitmap')
+        check(saved == [bitmap.stat().st_ino] and bitmap.read_bytes() == alternate, 'lost peer bitmap')
+        retry = r.run(cmd, exe=r.exe)
+        check(not retry.returncode and retry.stdout == (b'' if attach else (name + '\n').encode()), retry)
+        check(saved == [bitmap.stat().st_ino] and bitmap.read_bytes() == alternate, 'replaced bitmap on retry')
+    if not attach:
+        check(chain.read_bytes() == before, 'detached writer updated chain')
+        r.git(write)
+    r.git('multi-pack-index verify')
+    r.git('rev-list --test-bitmap HEAD')
+
+
 @case('compact-suffix-index')
 @case('compact-suffix-bitmap')
 @case('compact-suffix-reverse', table=True)

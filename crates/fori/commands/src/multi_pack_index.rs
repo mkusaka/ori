@@ -409,12 +409,16 @@ fn layer_bitmap<H: HashKind>(
     if matches_layer_file(&path, stamp, &bytes)? {
         return Ok(Some(bytes));
     }
-    // Derive the lookup size from our own encoding, not the peer header.
-    let hashes = bytes.get(7).is_some_and(|flags| flags & 4 != 0);
+    // Derive the layout and sample count from our encoding, not the peer header.
+    let flags = bytes.get(7).copied().unwrap_or_default();
     drop(bytes);
-    if let Some(count) = maps.lookup_rows() {
-        let tail = H::LEN + if hashes { rows.len() * 4 } else { 0 };
-        let offsets = lookup_offsets(&path, stamp, count, tail)?;
+    if let Some(count) = maps.tied_rows() {
+        let tail = H::LEN + if flags & 4 != 0 { rows.len() * 4 } else { 0 };
+        let offsets = if flags & 16 != 0 {
+            lookup_offsets(&path, stamp, count, tail)?
+        } else {
+            inline_offsets(&path, stamp, count, 12 + H::LEN, tail)?
+        };
         if maps.reorder_ties(&offsets)? {
             let reordered = maps.encode_layer(sum, rows, Layer, cache)?;
             if matches_layer_file(&path, stamp, &reordered)? {
@@ -512,6 +516,39 @@ fn verify_layer_file(path: &Path, stamp: Stamp, data: &[u8]) -> Result<()> {
         return Err(Error::invalid("existing MIDX layer differs"));
     }
     Ok(())
+}
+
+// Without a lookup table the row order is implicit. Skip the four type
+// bitmaps and each compressed row without decoding or trusting its closure.
+fn inline_offsets(path: &Path, stamp: Stamp, count: usize, header: usize, tail: usize) -> Result<HashMap<u32, u64>> {
+    let mut offsets = HashMap::new();
+    let Some(mut left) = stamp.len.checked_sub((header + tail) as u64) else { return Ok(offsets) };
+    let io = |e| Error::io("read MIDX bitmap rows", path, e);
+    let mut reader = io::BufReader::new(open_layer_file(path, stamp)?);
+    reader.seek_relative(header as i64).map_err(io)?;
+    for i in 0..4 + count {
+        // Commit position, XOR distance and flags precede each non-type EWAH.
+        let fixed = if i < 4 { 12 } else { 18 };
+        if left < fixed {
+            return Ok(HashMap::new());
+        }
+        if i >= 4 {
+            let mut row = [0; 6];
+            reader.read_exact(&mut row).map_err(io)?;
+            let [a, b, c, d, _, _] = row;
+            offsets.insert(u32::from_be_bytes([a, b, c, d]), stamp.len - left);
+        }
+        let mut ewah = [0; 8];
+        reader.read_exact(&mut ewah).map_err(io)?;
+        let [_, _, _, _, a, b, c, d] = ewah;
+        let size = u64::from(u32::from_be_bytes([a, b, c, d])) * 8;
+        if size == 0 || size + fixed > left {
+            return Ok(HashMap::new());
+        }
+        reader.seek_relative(size as i64 + 4).map_err(io)?;
+        left -= size + fixed;
+    }
+    Ok(offsets)
 }
 
 fn lookup_offsets(path: &Path, stamp: Stamp, count: usize, tail: usize) -> Result<HashMap<u32, u64>> {

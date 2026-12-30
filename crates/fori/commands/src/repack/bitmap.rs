@@ -706,8 +706,8 @@ impl Bitmaps {
         Ok(changed)
     }
 
-    pub(crate) fn lookup_rows(&self) -> Option<usize> {
-        self.dated.as_ref().filter(|s| self.lookup && !s.ties.is_empty()).map(|s| s.commits.len())
+    pub(crate) fn tied_rows(&self) -> Option<usize> {
+        self.dated.as_ref().filter(|s| !s.ties.is_empty()).map(|s| s.commits.len())
     }
 
     pub(crate) fn use_legacy_order(&mut self) -> bool {
