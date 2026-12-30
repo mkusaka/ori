@@ -1112,10 +1112,8 @@ impl Options {
         if options.show_trees && options.tree_levels.is_some() {
             return Err(Error::unsupported("recursive tree entries with depth options"));
         }
-        if options.combined_paths
-            && (!options.combined_tree || revs.len() != 1 || options.detection == Detection::Copies)
-        {
-            return Err(Error::unsupported("combined paths require one merge and no copy detection"));
+        if options.combined_paths && (!options.combined_tree || revs.len() != 1) {
+            return Err(Error::unsupported("combined paths require one merge"));
         }
         if options.remerge && (options.separate || options.combined_tree) {
             return Err(Error::invalid("incompatible diff options"));

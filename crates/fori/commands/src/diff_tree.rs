@@ -656,11 +656,7 @@ impl<H: HashKind> Output<'_, H> {
                 warn_limit("diff.renameLimit", needed);
             }
         }
-        if !opts.find_objects.is_empty() {
-            self.queue.pairs.retain(|p| {
-                [p.old, p.new].iter().any(|item| item.mode != 0 && opts.find_objects.contains(item.id.as_bytes()))
-            });
-        }
+        self.queue.filter_objects(opts);
         // A delete/add pair can become a rename, and an unchanged source a copy.
         // Only final pair statuses participate in --diff-filter.
         if opts.statuses.active() {
@@ -1364,8 +1360,8 @@ impl LogDiff {
     }
 
     pub(crate) fn mail_combined(&mut self, all_paths: bool) -> Result<()> {
-        if self.opts.rotate.is_some() || !self.opts.anchors.is_empty() || self.opts.detection == Detection::Copies {
-            return Err(Error::unsupported("combined mail with rotation, anchors or copies"));
+        if self.opts.rotate.is_some() || !self.opts.anchors.is_empty() {
+            return Err(Error::unsupported("combined mail with rotation or anchors"));
         }
         self.opts.combined_paths = all_paths;
         Ok(())
@@ -1476,7 +1472,8 @@ impl LogDiff {
         let parents = rest.iter().map(|name| resolve(name)).collect::<Result<Vec<_>>>()?;
         let tree = revision::tree(&store, result, &mut Vec::new())?;
         let mut patch = Vec::new();
-        self.combined(&store, self.opts.width(), tree, || parents.iter().copied(), &mut patch)?;
+        let auto_refresh = ctx.repo.config.boolean("diff.autorefreshindex", true)?;
+        self.combined(&store, self.opts.width(), tree, || parents.iter().copied(), auto_refresh, &mut patch)?;
         ctx.out.write_all(&patch).map_err(output_error)?;
         Ok(ExitStatus::Success)
     }
@@ -1489,7 +1486,7 @@ impl LogDiff {
         commit: &Commit<'_, H>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        self.combined(store, minimum, commit.tree, || commit.parents(), out)
+        self.combined(store, minimum, commit.tree, || commit.parents(), false, out)
     }
     fn combined_stats(&self) -> Options {
         Options {
@@ -1521,20 +1518,32 @@ impl LogDiff {
         minimum: usize,
         tree: Id<H>,
         parents: impl Fn() -> I,
+        auto_refresh: bool,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         let mut candidates = Queue::default();
         let mut others = Vec::new();
         let mut data = Vec::new();
         let paths = self.opts.patch || self.opts.names != Names::None;
+        // Generic combined walks run diffcore on each parent. Only the fast
+        // multi-tree walk can select a path by an object on any one side.
         let search = self.opts.pickaxe.is_some();
-        if paths || search && self.opts.summary() {
+        let per_parent = auto_refresh
+            || search
+            || self.opts.detection != Detection::Off
+            || self.opts.statuses.active()
+            || self.opts.break_rewrites;
+        let parent_stats = self.opts.summary() && (search || self.opts.detection == Detection::Copies);
+        if paths || parent_stats {
             let mut batches = search.then(|| Batches::new(store, minimum, self.high));
+            let includes = |path: &[u8]| -> Result<bool> {
+                Ok(path.starts_with(&self.opts.relative) && self.paths.matches(path, None)?)
+            };
             for (ordinal, parent) in parents().enumerate() {
                 let base = revision::tree(store, parent, &mut data)?;
                 let mut side = Queue::default();
                 self.opts.walk(&stage::Store(store), Some(base), Some(tree), |c| {
-                    if c.path.starts_with(&self.opts.relative) && self.paths.matches(c.path, None)? {
+                    if includes(c.path)? {
                         if self.opts.patch && c.before.or(c.after).is_some_and(|i| i.mode == fori_diff::DIRECTORY) {
                             return Err(Error::unsupported("combined directory patch"));
                         }
@@ -1542,15 +1551,17 @@ impl LogDiff {
                     }
                     Ok(())
                 })?;
-                // Rename each parent independently before intersecting result paths.
-                if self.opts.detection == Detection::Renames {
-                    side.detect_configured(store, self.opts.detection, &self.opts)?;
+                // Each parent has its own copy sources, even for the same result path.
+                side.unchanged(store, Some(base), includes, &self.opts)?;
+                side.detect_configured(store, self.opts.detection, &self.opts)?;
+                if per_parent {
+                    side.filter_objects(&self.opts);
                 }
                 if let Some(batches) = &mut batches {
                     batches.select(&mut side, &self.opts)?;
                 }
                 side.filter_status(&self.opts);
-                if search && ordinal == 0 && self.opts.summary() {
+                if parent_stats && ordinal == 0 {
                     let opts = self.combined_stats();
                     let mut output = Output { opts: &opts, queue: side, ..self.output(store, minimum, out) };
                     output.emit()?;
@@ -1577,7 +1588,7 @@ impl LogDiff {
                 }
             }
         }
-        if !search && self.opts.summary() {
+        if !parent_stats && self.opts.summary() {
             let opts = self.combined_stats();
             let base = parents().next().map(|id| revision::tree(store, id, &mut data)).transpose()?;
             let mut output = Output { opts: &opts, ..self.output(store, minimum, out) };
@@ -1610,14 +1621,16 @@ impl LogDiff {
                 for parent in std::iter::once(Ok((&candidates, pair))).chain(rest) {
                     let (side, parent) = parent?;
                     items.push(parent.old);
-                    if self.opts.combined_paths || self.opts.detection == Detection::Renames {
-                        sources.push(self.opts.display_path(queue::name(
-                            &side.paths,
-                            parent.from.clone().unwrap_or_else(|| parent.path.clone()),
-                        )?));
+                    if per_parent || self.opts.combined_paths {
+                        let source =
+                            queue::name(&side.paths, parent.from.clone().unwrap_or_else(|| parent.path.clone()))?;
+                        // The fast tree walk reports type changes as modifications.
+                        let status = if !per_parent && parent.status == b'T' { b'M' } else { parent.status };
+                        sources.push((status, source));
                     }
                 }
-                if !self.opts.find_objects.is_empty()
+                if !per_parent
+                    && !self.opts.find_objects.is_empty()
                     && !items
                         .iter()
                         .chain([&pair.new])
@@ -1625,10 +1638,7 @@ impl LogDiff {
                 {
                     continue;
                 }
-                if !path.starts_with(&self.opts.relative) {
-                    continue;
-                }
-                let path = self.opts.display_path(path);
+                // Combined records keep repository paths; only the first-parent stat is relative.
                 if separate {
                     out.extend_from_slice(&self.opts.line_prefix);
                     out.push(self.opts.term());

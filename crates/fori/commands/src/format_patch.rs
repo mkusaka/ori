@@ -941,11 +941,7 @@ fn series<H: HashKind>(
                 }
                 budget.charge(count.saturating_mul(std::mem::size_of::<fori_core::Id<H>>()))?;
             }
-            if merge
-                && (upstream.is_some()
-                    || opts.graph
-                    || opts.multipart.is_some() && (mode.combined() || mode == Mode::Separate))
-            {
+            if merge && (upstream.is_some() || opts.graph || opts.multipart.is_some() && mode == Mode::Separate) {
                 return Err(Error::unsupported("merge mail with patch IDs, graph or multipart parent diffs"));
             }
             remaining = remaining.saturating_sub(1);
@@ -1030,7 +1026,9 @@ fn series<H: HashKind>(
             let section = selected || !patch.is_empty();
             // Only the original body opens the text part; a generated signoff comes later.
             if opts.multipart.is_some()
-                && (in_body || !body.is_empty() || signoff.is_none() && !opts.stat && notes.is_empty() && section)
+                && (in_body
+                    || !body.is_empty()
+                    || signoff.is_none() && !opts.stat && !mode.combined() && notes.is_empty() && section)
             {
                 content.push(b'\n');
             }
@@ -1067,7 +1065,7 @@ fn series<H: HashKind>(
                 let text =
                     patch.get(..patch_start.unwrap_or(0)).ok_or_else(|| Error::corrupt("invalid mail separator"))?;
                 // Multipart text declares UTF-8 regardless of the requested header encoding.
-                if recode && (!content.is_ascii() || !text.is_ascii()) {
+                if recode && (!content.is_ascii() || !text.is_ascii() || mode.combined() && !patch.is_ascii()) {
                     return Err(Error::unsupported("non-ASCII multipart text with legacy output"));
                 }
                 splits.push((content.len().saturating_add(text.len()), patch_start.is_some()));

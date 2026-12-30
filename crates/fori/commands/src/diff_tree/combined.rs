@@ -13,7 +13,7 @@ use std::io::Write;
 pub(super) struct Combined<'a, H: HashKind> {
     pub path: &'a [u8],
     pub parents: &'a [Item<H>],
-    pub sources: &'a [&'a [u8]],
+    pub sources: &'a [(u8, &'a [u8])],
     pub result: Item<H>,
     pub work: Option<&'a [u8]>,
 }
@@ -57,8 +57,8 @@ impl<H: HashKind> Combined<'_, H> {
             }
             if names != Names::Only {
                 for (i, parent) in self.parents.iter().enumerate() {
-                    out.push(if self.sources.get(i).is_some_and(|p| *p != self.path) {
-                        b'R'
+                    out.push(if let Some(&(status, _)) = self.sources.get(i) {
+                        status
                     } else if self.work.is_some() {
                         b'M'
                     } else if parent.mode == 0 {
@@ -70,7 +70,8 @@ impl<H: HashKind> Combined<'_, H> {
                     });
                 }
             }
-            let sources = self.sources.iter().copied().filter(|_| opts.combined_paths && names != Names::Only);
+            let sources =
+                self.sources.iter().map(|&(_, path)| path).filter(|_| opts.combined_paths && names != Names::Only);
             for path in sources.chain([self.path]) {
                 if names != Names::Only {
                     out.push(if opts.z { 0 } else { b'\t' });
@@ -209,7 +210,7 @@ impl<H: HashKind> Combined<'_, H> {
         if !opts.combined_paths {
             header(b"--- ", a, self.path, created);
         } else {
-            for (source, parent) in self.sources.iter().zip(self.parents) {
+            for ((_, source), parent) in self.sources.iter().zip(self.parents) {
                 header(b"--- ", a, source, parent.mode == 0);
             }
         }

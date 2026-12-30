@@ -104,6 +104,14 @@ impl<H: HashKind> Queue<H> {
         self.filter_status(opts);
     }
 
+    pub(super) fn filter_objects(&mut self, opts: &super::Options) {
+        if !opts.find_objects.is_empty() {
+            self.pairs.retain(|p| {
+                [p.old, p.new].iter().any(|item| item.mode != 0 && opts.find_objects.contains(item.id.as_bytes()))
+            });
+        }
+    }
+
     pub(super) fn filter_status(&mut self, opts: &super::Options) {
         let matches = |p: &Pair<H>| opts.statuses.matches(p.filter_status());
         if opts.statuses.all_or_none() {

@@ -633,7 +633,9 @@ def empty_markers(repo, client):
 def combined_outputs(repo, client):
     from scenarios.patches import width_merge
     width_merge(repo)
-    for mode in (['-c'], ['--diff-merges=cc'], ['-c', '-Gmerge'], ['--diff-merges=cc', '-Smerge']):
+    for mode in (['-c'], ['--diff-merges=cc'], ['-c', '-Gmerge'], ['--diff-merges=cc', '-Smerge'],
+                 ['-c', '--inline=part'], ['--diff-merges=cc', '--attach=part', '--no-stat'],
+                 ['--diff-merges=cc', '-Gmerge', '-C']):
         args = ['format-patch', '--no-max-parents', *mode]
         expected = repo.setup(*args, '-1', '--stdout')
         assert b'\n@@@ ' in expected
@@ -644,6 +646,17 @@ def combined_outputs(repo, client):
             expected = repo.setup(*args, *flags, '--stdout')
             assert repo.call(client, [*args, *flags, '--output=series']) == (0, b'', b'')
             assert (repo.root / 'series').read_bytes() == expected
+    # Combined hunks remain in the UTF-8 text part, not an opaque patch attachment.
+    repo.write('a', 'caf\u00e9\n'.encode())
+    repo.setup('add', 'a')
+    tree = repo.setup('write-tree').strip().decode()
+    merge = repo.setup('commit-tree', tree, '-p', 'HEAD^1', '-p', 'HEAD^2', '-m', 'combined').strip().decode()
+    for dest in (['--output=series'], ['-o', 'combined']):
+        before = repo.state(raw=True)
+        args = ['format-patch', '--no-max-parents', '-1', '-c', '--inline=part', '--encoding=CP1252', *dest, merge]
+        code, out, err = repo.call(client, args)
+        assert code == 128 and not out and b'non-ASCII multipart text' in err, (args, code, out, err)
+        assert repo.state(raw=True) == before
 
 
 def patch_outputs(repo, client):
@@ -775,9 +788,9 @@ def patch_outputs(repo, client):
     merge = repo.setup('commit-tree', tree, '-p', 'HEAD', '-p', wide, '-m', 'merge').strip().decode()
     child = repo.setup('commit-tree', tree, '-p', merge, '-m', 'child').strip().decode()
     for flags, reason in ((['-m', '--attach=part'], b'multipart parent diffs'),
-                          (['-c', '--inline=part'], b'multipart parent diffs'),
+                          (['--diff-merges=separate', '--inline=part'], b'multipart parent diffs'),
                           (['--diff-merges=cc', '-Stext', '--rotate-to=a'], b'combined mail with rotation'),
-                          (['--diff-merges=cc', '-Gtext', '-C'], b'combined mail with rotation'),
+                          (['--diff-merges=cc', '-Gtext', '-C', '--rotate-to=a'], b'combined mail with rotation'),
                           (['--diff-merges', 'bad'], b"invalid value for '--diff-merges'"),
                           (['--remerge-diff'], b'--remerge-diff does not make sense')):
         for dest in (['--output=saved-series'], ['-o', 'unsent-merge']):

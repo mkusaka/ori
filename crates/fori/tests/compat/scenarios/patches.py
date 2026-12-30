@@ -1667,6 +1667,100 @@ def combined_object_stats(r):
             yield step('diff-tree', '--cc', *flags, '--find-object=' + obj, merge)
 
 
+def combined_object_filters(r):
+    merge, left, right = searched_merge(r)
+    for flags in (('-M',), ('--diff-filter=M',), ('--no-renames', '--diff-filter=M'), ('--no-renames',)):
+        for obj in (left + ':a', right + ':a', merge + ':a'):
+            yield step('diff-tree', '--cc', '--stat', '-p', *flags, '--find-object=' + obj, merge)
+        yield step('diff-tree', '-c', '--raw', '-z', *flags, '--find-object=' + left + ':a',
+                   '--find-object=' + right + ':a', merge)
+
+
+def mail_merge_objects(r):
+    merge, left, right = searched_merge(r)
+    for flags in ((), ('--no-renames',), ('--diff-filter=M', '--raw'), ('--diff-filter=M*', '--numstat')):
+        for obj in (left + ':a', right + ':a', merge + ':a'):
+            yield step('format-patch', '--stdout', '-1', '--no-max-parents', '-c', *flags, '--find-object=' + obj, merge)
+
+
+def copied_merge(r, unchanged=False, mixed=False, nested=False):
+    def record(files, *parents):
+        r.setup('read-tree', '--empty')
+        for path, data in files.items():
+            r.write(path, data)
+            r.setup('add', path)
+        tree = r.setup('write-tree').strip().decode()
+        args = [arg for parent in parents for arg in ('-p', parent)]
+        return r.setup('commit-tree', tree, *args, '-m', 'copies').strip().decode()
+
+    text = b'one\ntwo\nthree\nfour\nfive\n'
+    left = record({'left': text, 'a': b'first\n'})
+    right = record({'right': text, 'a': b'second\n'})
+    source = text if unchanged else b'changed\n'
+    files = {'left': source, 'a': b'new\n', 'to': text, 'more': text + b'six\n'}
+    if not mixed:
+        files['right'] = source
+    if nested:
+        for name in ('to', 'more'):
+            files['dir/' + name] = files.pop(name)
+    merge = record(files, left, right)
+    r.setup('reset', '--hard', merge)
+    return merge, left, right
+
+
+def combined_relative_copies(r):
+    ids = copied_merge(r, unchanged=True, nested=True)
+    for flags in (('--raw', '-z'), ('--name-status',), ('--stat', '-p'), ('--diff-filter=C', '--raw')):
+        yield step('diff-tree', '-c', '-C', '-C', '--relative=dir', '--combined-all-paths', *flags, ids[0])
+        yield step('diff', '-c', '-C', '-C', '--relative=dir', *flags, *ids)
+
+
+def combined_type_status(r):
+    _, left, right = width_merge(r)
+    (r.root / 'a').unlink()
+    (r.root / 'a').symlink_to('z')
+    r.setup('add', 'a')
+    tree = r.setup('write-tree').strip().decode()
+    merge = r.setup('commit-tree', tree, '-p', left, '-p', right, '-m', 'link').strip().decode()
+    for flags in (('--no-renames',), ('-M',), ('--diff-filter=T',), ('-C',)):
+        yield step('diff-tree', '-c', '--name-status', *flags, merge)
+        yield step('diff-tree', '--cc', '--raw', '--combined-all-paths', *flags, merge)
+        yield step('diff', '-c', '--name-status', *flags, merge, left, right)
+    yield step('-c', 'diff.autoRefreshIndex=false', 'diff', '-c', '--no-renames', '--name-status', merge, left, right)
+
+
+def combined_copies(r):
+    ids = copied_merge(r)
+    for flags in (('--raw',), ('--stat', '-p'), ('--numstat', '-p'), ('--summary', '-p'), ('--raw', '--diff-filter=C'),
+                  ('--raw', '-Sone'), ('--name-status', '-z')):
+        yield step('diff', '-c', '-C', *flags, *ids)
+        yield step('diff-tree', '-c', '-C', *flags, ids[0])
+
+
+def combined_copy_sources(r):
+    ids = copied_merge(r, unchanged=True)
+    for flags in (('-C',), ('-C', '-C'), ('--find-copies-harder',)):
+        yield step('diff-tree', '-c', '--combined-all-paths', '--raw', '-z', *flags, ids[0])
+        yield step('diff-tree', '-c', '--stat', '-p', '--combined-all-paths', *flags, ids[0])
+        yield step('diff', '--cc', '--numstat', '-p', *flags, *ids)
+        yield step('diff', '--cc', '--name-status', '--diff-filter=C', *flags, *ids)
+
+
+def combined_copy_renames(r):
+    merge = copied_merge(r, mixed=True)[0]
+    for flags in (('--raw',), ('--name-status', '-z'), ('--summary', '-p'), ('--stat', '-p'), ('--raw', '--diff-filter=C')):
+        yield step('diff-tree', '-c', '-C', '--combined-all-paths', *flags, merge)
+        yield step('diff-tree', '--cc', '-C', *flags, merge)
+
+
+def mail_merge_copies(r):
+    merge = copied_merge(r, unchanged=True)[0]
+    for flags in (('-C',), ('-C', '-C'), ('--find-copies-harder', '--combined-all-paths'),
+                  ('-C', '-C', '--raw', '--diff-filter=C'), ('-C', '-C', '-Gsix', '--inline=part')):
+        for mode in ('-c', '--diff-merges=cc'):
+            yield step('format-patch', '--stdout', '--no-max-parents', '-1', mode, *flags, merge)
+
+
 def separate_pickaxe(r):
     merge = searched_merge(r)[0]
     for flags in (('-Sneedle',), ('-Gnew',), ('-Sleft',), ('-Sabsent',), ('-Gneedle', '--pickaxe-all')):
@@ -3170,6 +3264,24 @@ def mail_merge_combined(r):
     for mode in ('-c', '--diff-merges=cc', '--diff-merges=combined', '--diff-merges=dense-combined'):
         for flags in ((), ('--no-stat',), ('--notes', '-s'), ('--combined-all-paths',)):
             yield step('format-patch', '--stdout', '--no-max-parents', '-1', mode, *flags)
+
+
+def mail_merge_parts(r):
+    width_merge(r)
+    r.setup('notes', 'add', '-m', 'detail')
+    for mode in ('-c', '--diff-merges=cc'):
+        for flags in ((), ('--no-stat',), ('--summary',), ('--numstat',), ('--raw',), ('--notes', '-s'),
+                      ('--from=Other <other@example.org>',), ('-Sabsent',), ('--combined-all-paths',)):
+            yield step('format-patch', '--stdout', '--no-max-parents', '-1', mode, '--attach=part', *flags)
+
+
+def mail_merge_inline(r):
+    _, left, right = width_merge(r)
+    for tree in (left, 'HEAD'):
+        oid = r.setup('commit-tree', tree + '^{tree}', '-p', left, '-p', right, '-p', left + '^',
+                      '-m', 'octopus\n\nDetails').strip().decode()
+        for flags in ((), ('--no-stat',), ('--shortstat',), ('--cover-letter',), ('--reverse', '-2')):
+            yield step('format-patch', '--stdout', '--no-max-parents', '-1', '-c', '--inline=part', *flags, oid)
 
 
 def mail_merge_files(r):
@@ -5473,6 +5585,16 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.combined-status': combined_status,
          'patches.combined-search-binary': combined_search_binary,
          'patches.combined-object-stats': combined_object_stats,
+         'patches.combined-object-filters': combined_object_filters,
+         'patches.mail-merge-objects': mail_merge_objects,
+         'patches.combined-copies': combined_copies,
+         'patches.combined-relative-copies': combined_relative_copies,
+         'patches.combined-type-status': combined_type_status,
+         'patches.combined-copy-sources': combined_copy_sources,
+         'patches.combined-copy-renames': combined_copy_renames,
+         'patches.mail-merge-copies': mail_merge_copies,
+         'patches.mail-merge-parts': mail_merge_parts,
+         'patches.mail-merge-inline': mail_merge_inline,
          'patches.separate-pickaxe': separate_pickaxe,
          'patches.mail-merge-pickaxe': mail_merge_pickaxe,
          'patches.combined-colour': combined_colour,
