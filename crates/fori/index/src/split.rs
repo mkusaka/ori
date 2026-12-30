@@ -4,7 +4,7 @@ pub use write::SplitWrite;
 
 use super::{
     Entry, Index,
-    bitmap::{bitmap, set},
+    bitmap::{bitmap, slot, slot::Action},
     decode::{bad, take},
     encode,
 };
@@ -64,18 +64,14 @@ impl<H: HashKind> Index<H> {
             Plain { bytes: b"DIRC\0\0\0\0\0\0\0\0".to_vec(), previous: Vec::new(), version: self.version, count: 0 };
         for pos in 0..base.len() {
             let mut entry = original.advance()?.ok_or_else(bad)?;
-            if set(&deleted, pos) {
-                if set(&replaced, pos) {
-                    return Err(bad());
+            match slot::action(&deleted, &replaced, pos).ok_or_else(bad)? {
+                Action::Keep => {}
+                Action::Delete => continue,
+                Action::Replace => {
+                    let update = changes.raw_advance()?.ok_or_else(bad)?;
+                    let path = slot::inherited(entry.path, update.path).ok_or_else(bad)?;
+                    entry = Entry { path, ..update };
                 }
-                continue;
-            }
-            if set(&replaced, pos) {
-                let update = changes.raw_advance()?.ok_or_else(bad)?;
-                if !update.path.is_empty() {
-                    return Err(bad());
-                }
-                entry = Entry { path: entry.path, ..update };
             }
             while let Some(e) = next
                 && (e.path, e.stage) < (entry.path, entry.stage)

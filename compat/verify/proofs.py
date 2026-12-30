@@ -86,6 +86,7 @@ DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
 INDEX_VARINT = "crates/fori/index/src/varint.rs"
 BITMAP_MARKER = "crates/fori/index/src/bitmap/marker.rs"
+BITMAP_SLOT = "crates/fori/index/src/bitmap/slot.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -540,6 +541,27 @@ PROOFS = [
         ("complete", BITMAP_MARKER, "words.len() != capacity(bits)", "words.len() > capacity(bits)", "postcondition not satisfied"),
         ("complete", BITMAP_MARKER, "bits.is_multiple_of(64) || matches!", "matches!", "postcondition not satisfied"),
         ("complete", BITMAP_MARKER, "word >> (bits % 64) == 0)", "word >> (bits % 64) <= 1)", "postcondition not satisfied"),
+    ]),
+    ("F20", "verus", "compat/verify/fori_slot.rs", set(), [
+        ("set", BITMAP_SLOT, "words.get(pos / 64)", "words.get(pos / 32)", "postcondition not satisfied"),
+        ("set", BITMAP_SLOT, "Some(&word) if word & (1u64 << (pos % 64))",
+         "Some(&word) if word & (1u64 << (pos % 63))", "postcondition not satisfied"),
+        ("set", BITMAP_SLOT, "matches!(words.get", "!matches!(words.get", "postcondition not satisfied"),
+        ("mark", BITMAP_SLOT, "resize(pos / 64 + 1, 0)", "resize(pos / 64, 0)", "postcondition not satisfied"),
+        ("mark", BITMAP_SLOT, "resize(pos / 64 + 1, 0)", "resize(pos / 64 + 1, 1)", "postcondition not satisfied"),
+        ("mark", BITMAP_SLOT, "last_mut()? |=", "last_mut()? =", "postcondition not satisfied"),
+        ("mark", BITMAP_SLOT, "last_mut()? |=", "last_mut()? ^=", "postcondition not satisfied"),
+        ("mark", BITMAP_SLOT, "|= 1u64 << (pos % 64)", "|= 1u64 << (pos % 63)", "postcondition not satisfied"),
+        ("action", BITMAP_SLOT, "set(replaced, pos)", "set(deleted, pos)", "postcondition not satisfied"),
+        ("action", BITMAP_SLOT, "(true, true) => None", "(true, true) => Some(Action::Delete)", "postcondition not satisfied"),
+        ("action", BITMAP_SLOT, "(true, false) => Some(Action::Delete)", "(true, false) => Some(Action::Keep)",
+         "postcondition not satisfied"),
+        ("action", BITMAP_SLOT, "(false, true) => Some(Action::Replace)", "(false, true) => Some(Action::Delete)",
+         "postcondition not satisfied"),
+        ("action", BITMAP_SLOT, "(false, false) => Some(Action::Keep)", "(false, false) => Some(Action::Replace)",
+         "postcondition not satisfied"),
+        ("inherited", BITMAP_SLOT, "update.is_empty()", "base.is_empty()", "postcondition not satisfied"),
+        ("inherited", BITMAP_SLOT, "then_some(base)", "then_some(&[])", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
