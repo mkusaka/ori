@@ -214,6 +214,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             eprintln!("error: missing git-rebase-todo; save local edits and run 'git rebase --abort' to restart");
             return Ok(ExitStatus::Failure);
         };
+        if read(&dir, "drop_redundant_commits")?.is_some()
+            && read(&dir, "stopped-sha")?.is_none()
+            && super::missing::interrupted::<H>(&dir, &read(&dir, "done")?.unwrap_or_default(), &todo, true)?
+        {
+            return Ok(ExitStatus::Failure);
+        }
         return super::edit::ongoing::<H>(ctx, &todo);
     }
     if command == b"--show-current-patch" {
@@ -592,6 +598,15 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         && end.trim_ascii() != journal.count().to_string().as_bytes()
     {
         eprintln!("error: incomplete rebase todo; check 'git rebase --edit-todo' or run 'git rebase --abort'");
+        return Ok(ExitStatus::Failure);
+    }
+    if !skip
+        && !dropped
+        && resolved.is_none()
+        && request.redundant == super::Redundant::Drop
+        && (tree == base || read(&dir, "message")?.is_some())
+        && super::missing::interrupted::<H>(&dir, journal.split(completed)?.0, &todo, false)?
+    {
         return Ok(ExitStatus::Failure);
     }
     let mut attempted = None;

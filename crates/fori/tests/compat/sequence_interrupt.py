@@ -209,6 +209,7 @@ def check_retry(base, trace, kind):
     check_apply_rewrite_receipt(base/'apply-rewrite', kind)
     check_rebase_opening(base/'opening', trace, kind)
     check_rescheduled_pick(base/'rescheduled', trace, kind)
+    check_lost_pick(base/'lost-pick', trace, kind)
     check_apply_publication(base/'published', trace, kind)
     check_branch_publication(base/'branch-published', trace, kind)
     check_branch_publication(base/'mail-published', trace, kind, 'apply')
@@ -1114,6 +1115,109 @@ def check_rebase_opening(base, trace, kind):
     assert code == 128 and b'initial rebase journal changed' in err, err
     assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n' and r.setup('rev-parse', 'HEAD') == old
     assert (r.root/'.git/rebase-merge/onto').read_bytes() == b'peer\n'
+
+
+def check_lost_pick(base, trace, kind):
+    # Exercise both the empty append and a failed lock publication. The
+    # detached single-pick case has no surviving todo rows at all.
+    cases = [('detach', TOOLS[0]), ('custom', TOOLS[0])]
+    cases.extend((case, tool) for case in ('rebase', 'last') for tool in TOOLS)
+    for case, producer in cases:
+        native = producer == TOOLS[1]
+        work = base/(case + ('-native' if native else '-git'))
+        r = Repo(work/'seed', TOOLS[0], kind)
+        if case == 'last':
+            phase, args, data = list(phases(r, 'rebase', producer))[-1]
+            assert phase == 'continue'
+        elif case == 'custom':
+            # Only the producer knows the original comment prefix.
+            case = 'detach'
+            args, data = series(r, case)
+            args = ['-c', 'core.commentChar=;', *args]
+        else:
+            args, data = series(r, case)
+        _, _, events = run(work/'probe', trace, r, producer, args, data)
+        path = '.git/rebase-merge/done' + ('.lock' if native else '')
+        sites = [pair for pair in events if pair[1] == path]
+        assert len(sites) == (2 if case == 'rebase' else 1), events
+        for pos, site in enumerate(sites, 2 if case == 'last' else 0):
+            cut = work/str(pos)
+            source, code, _ = run(cut, trace, r, producer, args, data, (*site, 'error'))
+            assert code == (128 if native else 1), (site, code)
+            journal = source/'.git/rebase-merge'
+            backup = (journal/'git-rebase-todo.backup').read_bytes()
+            plan = [line for line in backup.splitlines(keepends=True) if line.startswith(b'pick ')]
+            assert (journal/'git-rebase-todo').read_bytes() == b''.join(plan[pos+1:])
+            if native and not pos:
+                assert not (journal/'done').exists()
+            else:
+                assert (journal/'done').read_bytes() == b''.join(plan[:pos])
+            missing = plan[pos].split()[1]
+            original = (journal/'orig-head').read_bytes()
+            branch = (journal/'head-name').read_bytes()
+            variants = ['recount', 'absent', 'repair']
+            if not native:
+                variants.extend(['verb', 'partial-id'])
+            for event in variants:
+                trial = cut/event
+                repo = shutil.copytree(source, trial/'repo')
+                state = repo/'.git/rebase-merge'
+
+                def call(tool, *argv, editor=':'):
+                    return subprocess.run([tool, *argv], cwd=repo, env=dict(r.env, GIT_SEQUENCE_EDITOR=editor),
+                                          capture_output=True, timeout=15)
+
+                def git(*argv):
+                    p = call(r.git, *argv)
+                    p.check_returncode()
+                    return p.stdout
+
+                staged = native and not pos
+                if event == 'recount':
+                    # A failed continue by the other client can leave end
+                    # agreeing with the truncated files. No synthetic count.
+                    if not staged:
+                        (repo/'unrelated').write_bytes(b'local edit\n')
+                        git('add', 'unrelated')
+                    p = call(r.git, 'rebase', '--continue')
+                    assert p.returncode == 1 and b'you have staged changes' in p.stderr, p
+                    assert (state/'end').read_bytes() == f'{len(plan)-1}\n'.encode()
+                    git('restore', '--staged', '--worktree', 'one' if staged else 'unrelated')
+                elif staged:
+                    git('restore', '--staged', '--worktree', 'one')
+                if event == 'repair':
+                    # With the original count, an explicit repair must reach
+                    # the intended conflict or publish the missing final pick.
+                    editor = f'{{ echo pick {missing.decode()}; sed -n p "$1"; }} >"$1.new" && mv "$1.new" "$1" && :'
+                    call(TOOLS[1], 'rebase', '--edit-todo', editor=editor).check_returncode()
+                    p = call(TOOLS[1], 'rebase', '--continue')
+                    if case == 'last':
+                        p.check_returncode()
+                        check_completion(snapshot(r.git, trial, r.env, r.algo))
+                        git('fsck', '--strict')
+                        continue
+                    assert p.returncode == 1 and git('ls-files', '-u', 'file'), p
+                    if case == 'rebase':
+                        assert git('show', 'HEAD:one') == b'first\n'
+                    assert git('rev-parse', 'REBASE_HEAD').strip() == plan[0 if case == 'detach' else 1].split()[1]
+                    continue
+                if event == 'absent':
+                    (state/'end').unlink()
+                elif event in ('verb', 'partial-id'):
+                    # Even with end intact a partial append must not count
+                    # as a completed operation. Keep its bytes for diagnosis.
+                    with (state/'done').open('ab') as out:
+                        out.write(plan[pos][:1 if event == 'verb' else 10])
+                before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+                for action in ('--continue', '--edit-todo', '--continue'):
+                    p = call(TOOLS[1], 'rebase', action, editor='touch editor-ran; :')
+                    assert p.returncode == 1 and b'incomplete rebase todo' in p.stderr and missing in p.stderr, p
+                    assert snapshot(r.git, trial, r.env, r.algo, raw=True) == before, (site, event, action)
+                assert (state/'git-rebase-todo.backup').read_bytes() == backup
+                call(TOOLS[1], 'rebase', '--abort').check_returncode()
+                assert not state.exists() and git('symbolic-ref', 'HEAD') == branch
+                assert git('rev-parse', 'HEAD') == original and not git('status', '--porcelain')
+                git('fsck', '--strict')
 
 
 def check_rescheduled_pick(base, trace, kind):
