@@ -733,7 +733,7 @@ fn push<'a, H: HashKind>(
     if urls.len() != 1
         && let Some(saved) = child.as_deref_mut()
     {
-        saved.report_rejection = false;
+        saved.sole_child = false;
     }
     // Keep the named remote's refspecs and tracking rules for every URL.
     push_many(opts, urls.iter().map(Vec::as_slice), out, checks, false, |url, opts, out, nested| {
@@ -1045,11 +1045,30 @@ fn push_url<H: HashKind>(
     } else {
         None
     };
+    let direct = || -> Result<bool> {
+        use fori_net::endpoint::Endpoint;
+        Ok(opts.plumbing
+            || config::vcs_url(config, remote.name, url)?.is_none()
+                && matches!(
+                    Endpoint::parse_user(url)?,
+                    Endpoint::Local(_) | Endpoint::File(_) | Endpoint::Ssh { .. } | Endpoint::Git(_)
+                ))
+    };
+    // A later advertisement cannot turn a failed preview into permission to send.
+    let capability_error = preview.as_deref().and_then(|p| p.capability_error).or(capability_error);
     if let Some(message) = capability_error
         && (opts.depth != 0 || matches!(&session, Download::Helper(_)))
     {
-        session.finish().map_err(transfer::transport_error)?;
-        return Err(Error::invalid(message));
+        if opts.recursion == Recursion::No
+            && let Some(saved) = preview.as_deref_mut().filter(|p| p.sole_child)
+            && matches!(&session, Download::Wire(_))
+            && direct()?
+        {
+            saved.capability_error = Some(message);
+        } else {
+            session.finish().map_err(transfer::transport_error)?;
+            return Err(Error::invalid(message));
+        }
     }
     let advertised: HashMap<_, _> = listing.advertised().collect();
     if opts.plumbing {
@@ -1350,7 +1369,9 @@ fn push_url<H: HashKind>(
     // A direct receiver sees EOF here, unlike an ordinary up-to-date flush.
     let empty = rows.is_empty() && destinations().next().is_none();
     // A veto is recoverable even if the receiver lacks a requested feature.
-    if !empty && let Some(message) = capability_error {
+    if (!empty || opts.depth != 0)
+        && let Some(message) = capability_error
+    {
         session.finish().map_err(transfer::transport_error)?;
         return Err(Error::invalid(message));
     }
@@ -1555,13 +1576,7 @@ fn push_url<H: HashKind>(
             rewrites = Some(&reports.rewrites);
         }
     } else if empty && opts.recursion != Recursion::Only {
-        use fori_net::endpoint::Endpoint;
-        let direct = opts.plumbing
-            || config::vcs_url(config, remote.name, url)?.is_none()
-                && matches!(
-                    Endpoint::parse_user(url)?,
-                    Endpoint::Local(_) | Endpoint::File(_) | Endpoint::Ssh { .. } | Endpoint::Git(_)
-                );
+        let direct = direct()?;
         eprintln!("No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.");
         if direct && let Download::Wire(wire) = session {
             let code = receiver_code(wire.abort_push())?;

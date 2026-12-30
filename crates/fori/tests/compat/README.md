@@ -257,6 +257,8 @@ The probe uses disposable keys. Because signatures, timestamps and nonces vary, 
 
 Separate candidate checks change the child policy, signing program or receiver capability from the parent hook. The push must stop without invoking either child program. Moving the child tracking tip during parent signing must block the parent without undoing the child update or the tracking edit.
 
+Run the same command again with `--capability-refusals` for twelve separate checks of unavailable signing and push-option support. A parent hook that adds the missing capability or moves tracking must not turn a rejected preview into a send. A fresh invocation can use the new capability. With sibling pushes, multiple parent or child URLs, or further recursion the refusal must precede both hooks.
+
 ## Audit saved push faults
 
 Run `python3 -B push_results.py RUN_DIRECTORY ubuntu-24.04-arm` from this directory after checking the archive digests and ordinary `io_delta.py` results. Use `ubuntu-24.04` or `macos-26` for a complete run on that platform. Run the reader at the tested revision: the numbered assignments and the tracking schedule belong to that revision.

@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 
 from run import Repo
 from scenarios.nested import recursive_push
+from scenarios.transfer import child_capability_setup
 
 
 def configure_key(r, repo, peer, key):
@@ -130,13 +131,90 @@ touch edited
         assert not list(r.base.rglob('*.lock'))
 
 
+def failed_preview(upstream, candidate, kind, feature, change):
+    with TemporaryDirectory() as directory:
+        r = Repo(Path(directory), upstream, kind)
+        args = child_capability_setup(r, feature, 'normal')
+        parent, child = '../parent.git', '../child.git'
+        for peer in (parent, child):
+            r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >input\n').chmod(0o755)
+        if change in ('urls', 'parent-urls'):
+            repo, url = ('sub', '../../child.git') if change == 'urls' else ('.', parent)
+            for dest in (url, url+'/.'):
+                r.setup('-C', repo, 'config', '--add', 'remote.origin.pushurl', dest)
+        elif change == 'sibling':
+            # An eligible sibling must not publish while another child lacks a capability.
+            r.setup('init', '-qb', 'main', 'other')
+            r.setup('-C', 'other', 'commit', '--allow-empty', '-qm', 'initial')
+            r.setup('submodule', 'add', './other', 'other')
+            r.setup('init', '-q', '--bare', '-b', 'main', '../other.git')
+            r.setup('-C', 'other', 'remote', 'add', 'origin', '../../other.git')
+            r.setup('-C', 'other', 'push', '-q', 'origin', 'main')
+            r.setup('-C', 'other', 'commit', '--allow-empty', '-qm', 'advance')
+            r.setup('commit', '-qa', '--amend', '-m', 'both children')
+            r.setup('-C', '../other.git', 'config', 'receive.advertisePushOptions', 'true')
+            r.write('other/.git/hooks/pre-push', b'#!/bin/sh\necho sibling >>../events\n').chmod(0o755)
+        elif change == 'nested':
+            r.setup('-C', 'sub', 'config', 'push.recurseSubmodules', 'on-demand')
+        else:
+            hook = r.root/'.git/hooks/pre-push'
+            with hook.open('ab') as script:
+                script.write(b'set -e\nunset GIT_DIR GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_INDEX_FILE\n')
+                if change == 'tracking':
+                    script.write(b'git -C sub update-ref refs/remotes/origin/main HEAD\n')
+                elif feature == 'signed':
+                    script.write(b'git -C ../child.git config receive.certNonceSeed child\n')
+                else:
+                    script.write(b'git -C ../child.git config receive.advertisePushOptions true\n')
+        code, out, err = r.call(candidate, args)
+        reason = b'--signed push' if feature == 'signed' else b'push options'
+        assert code == 128 and b'does not support '+reason in err, (code, out, err)
+        log = r.root/'events'
+        if change == 'sibling':
+            old = r.setup('-C', 'other', 'rev-parse', 'HEAD^')
+            assert r.setup('-C', '../other.git', 'rev-parse', 'main') == old
+            assert r.setup('-C', 'other', 'rev-parse', 'origin/main') == old
+            r.setup('-C', '../other.git', 'fsck', '--strict')
+        if change in ('urls', 'parent-urls', 'sibling', 'nested'):
+            assert not log.exists()
+        else:
+            assert log.read_bytes() == (b'parent\n' if change == 'tracking' else b'parent\nchild\n')
+        for repo, peer in (('.', parent), ('sub', child)):
+            assert not (r.root/peer/'input').exists()
+            assert r.setup('-C', peer, 'rev-parse', 'main') == r.setup('-C', repo, 'rev-parse', 'HEAD^')
+            tip = 'HEAD' if repo == 'sub' and change == 'tracking' else 'HEAD^'
+            assert r.setup('-C', repo, 'rev-parse', 'origin/main') == r.setup('-C', repo, 'rev-parse', tip)
+        if change == 'repair':
+            # Only a fresh invocation can use the capability added by the hook.
+            log.unlink()
+            code, out, err = r.call(candidate, args)
+            if feature == 'signed':
+                assert code == 128 and log.read_bytes() == b'parent\nchild\nsign\n', (code, out, err)
+                assert not any((r.root/peer/'input').exists() for peer in (parent, child))
+            else:
+                assert code == 0 and log.read_bytes() == b'parent\nchild\n', (code, out, err)
+                for repo, peer in (('.', parent), ('sub', child)):
+                    assert (r.root/peer/'input').exists()
+                    assert r.setup('-C', peer, 'rev-parse', 'main') == r.setup('-C', repo, 'rev-parse', 'HEAD')
+        for repo in ('.', 'sub', parent, child):
+            r.setup('-C', repo, 'fsck', '--strict')
+        assert not list(r.base.rglob('*.lock'))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
     parser.add_argument('--kind', default='sha1-files')
+    parser.add_argument('--capability-refusals', action='store_true', help='run the separate failed-preview checks')
     args = parser.parse_args()
     git, candidate = args.upstream.resolve(), args.fori.resolve()
+    if args.capability_refusals:
+        for feature in ('signed', 'option'):
+            for change in ('repair', 'tracking', 'urls', 'parent-urls', 'sibling', 'nested'):
+                failed_preview(git, candidate, args.kind, feature, change)
+                print(args.kind, feature, change, 'kept failed preview binding')
+        raise SystemExit(0)
     for recursion in ('check', 'on-demand'):
         for tool in (git, candidate):
             trial(git, tool, args.kind, recursion)

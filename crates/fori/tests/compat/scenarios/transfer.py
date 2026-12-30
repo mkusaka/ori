@@ -11466,6 +11466,54 @@ def push_child_signing(r, mode, case):
         r.setup('-C', peer, 'fsck', '--strict')
 
 
+def child_capability_setup(r, feature, case):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    args = ['push', '--recurse-submodules='+('only' if case == 'only' else 'on-demand')]
+    r.setup('-C', '../parent.git', 'config', 'receive.advertisePushOptions', 'true')
+    if feature in ('signed', 'both'):
+        r.setup('-C', 'sub', 'config', 'push.gpgSign', 'true')
+        r.setup('-C', 'sub', 'config', 'user.signingKey', 'fixture')
+        r.setup('-C', 'sub', 'config', 'gpg.program', './decline')
+        r.write('sub/decline', b'#!/bin/sh\necho sign >>../events\nexit 1\n').chmod(0o755)
+    if feature in ('option', 'both'):
+        if case == 'config':
+            r.setup('-C', 'sub', 'config', 'push.pushOption', 'review')
+        else:
+            args.extend(['-o', 'review'])
+    if case in ('dry-run', 'porcelain', 'quiet', 'verbose', 'no-verify'):
+        args.append('--'+case)
+    for name, path in (('parent', ''), ('child', 'sub/')):
+        log = '../events' if path else 'events'
+        hook = f'#!/bin/sh\ncat >feed\necho {name} >>{log}\n'
+        if case == name+'-veto':
+            hook += 'exit 1\n'
+        r.write(path+'.git/hooks/pre-push', hook.encode()).chmod(0o755)
+        r.write('../'+name+'.git/hooks/pre-receive', b'#!/bin/sh\ncat >input\nexit 1\n').chmod(0o755)
+    return [*args, 'origin', 'HEAD:main']
+
+
+def push_child_capability(r, feature, case):
+    yield step(*child_capability_setup(r, feature, case))
+    expected = [] if case == 'no-verify' else ['parent']
+    if case != 'parent-veto':
+        expected.append('child')
+    assert (r.root/'events').read_text().splitlines() == expected
+    for name, repo in (('parent', '.'), ('child', 'sub')):
+        peer = '../'+name+'.git'
+        old = r.setup('-C', repo, 'rev-parse', 'HEAD^').strip()
+        new = r.setup('-C', repo, 'rev-parse', 'HEAD').strip()
+        feed = r.root/repo/'feed'
+        if name in expected:
+            assert feed.read_bytes().split()[1:] == [new, b'refs/heads/main', old]
+        else:
+            assert not feed.exists()
+        assert not (r.root/peer/'input').exists()
+        assert r.setup('-C', peer, 'rev-parse', 'main').strip() == old
+        assert r.setup('-C', repo, 'rev-parse', 'origin/main').strip() == old
+        r.setup('-C', peer, 'fsck', '--strict')
+
+
 def push_child_options(r, mode):
     from .nested import recursive_push
     next(recursive_push(r))
@@ -15485,6 +15533,29 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.recursive-sign-only-dry': lambda r: push_recursive_signing(r, 'only', 'dry'),
          'push.recursive-sign-only-no-capability': lambda r: push_recursive_signing(r, 'only', 'no-capability'),
          'push.recursive-sign-only-porcelain': lambda r: push_recursive_signing(r, 'only', 'porcelain'),
+         'push.child-cap-sign': lambda r: push_child_capability(r, 'signed', 'normal'),
+         'push.child-cap-sign-only': lambda r: push_child_capability(r, 'signed', 'only'),
+         'push.child-cap-sign-dry': lambda r: push_child_capability(r, 'signed', 'dry-run'),
+         'push.child-cap-sign-veto': lambda r: push_child_capability(r, 'signed', 'parent-veto'),
+         'push.child-cap-sign-child-veto': lambda r: push_child_capability(r, 'signed', 'child-veto'),
+         'push.child-cap-sign-no-verify': lambda r: push_child_capability(r, 'signed', 'no-verify'),
+         'push.child-cap-sign-porcelain': lambda r: push_child_capability(r, 'signed', 'porcelain'),
+         'push.child-cap-sign-quiet': lambda r: push_child_capability(r, 'signed', 'quiet'),
+         'push.child-cap-sign-verbose': lambda r: push_child_capability(r, 'signed', 'verbose'),
+         'push.child-cap-option': lambda r: push_child_capability(r, 'option', 'normal'),
+         'push.child-cap-option-config': lambda r: push_child_capability(r, 'option', 'config'),
+         'push.child-cap-option-only': lambda r: push_child_capability(r, 'option', 'only'),
+         'push.child-cap-option-dry': lambda r: push_child_capability(r, 'option', 'dry-run'),
+         'push.child-cap-option-veto': lambda r: push_child_capability(r, 'option', 'parent-veto'),
+         'push.child-cap-option-child-veto': lambda r: push_child_capability(r, 'option', 'child-veto'),
+         'push.child-cap-option-no-verify': lambda r: push_child_capability(r, 'option', 'no-verify'),
+         'push.child-cap-option-porcelain': lambda r: push_child_capability(r, 'option', 'porcelain'),
+         'push.child-cap-option-quiet': lambda r: push_child_capability(r, 'option', 'quiet'),
+         'push.child-cap-option-verbose': lambda r: push_child_capability(r, 'option', 'verbose'),
+         'push.child-cap-both': lambda r: push_child_capability(r, 'both', 'normal'),
+         'push.child-cap-both-only': lambda r: push_child_capability(r, 'both', 'only'),
+         'push.child-cap-both-veto': lambda r: push_child_capability(r, 'both', 'parent-veto'),
+         'push.child-cap-both-child-veto': lambda r: push_child_capability(r, 'both', 'child-veto'),
          'push.child-options-reset': lambda r: push_child_options(r, 'reset'),
          'push.child-options-local': lambda r: push_child_options(r, 'local'),
          'push.child-options-override': lambda r: push_child_options(r, 'override'),

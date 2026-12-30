@@ -151,7 +151,8 @@ struct Command<H: HashKind> {
 #[derive(Default)]
 pub(super) struct Preview<H: HashKind> {
     required: Vec<Id<H>>,
-    pub(super) report_rejection: bool,
+    pub(super) sole_child: bool,
+    pub(super) capability_error: Option<&'static str>,
     // Different URLs of one remote need not advertise the same destinations.
     selections: VecDeque<HashMap<Vec<u8>, Command<H>>>,
     // When the child itself recurses, keep one descendant plan per URL, even if empty.
@@ -228,7 +229,7 @@ impl<H: HashKind> Preview<H> {
         }
         // A sole rejected child can run its real hooks and report failure without
         // publishing anything. Mixed batches still have to fail during preflight.
-        if self.report_rejection && !rows.is_empty() && rows.iter().all(|r| matches!(r.decision, Decision::Reject(_))) {
+        if self.sole_child && !rows.is_empty() && rows.iter().all(|r| matches!(r.decision, Decision::Reject(_))) {
             return Ok(());
         }
         let mut tips = bases.to_vec();
@@ -418,7 +419,7 @@ impl<H: HashKind> Plan<H> {
             && opts.depth == 0
             && let [task] = plan.tasks.as_mut_slice()
         {
-            task.preview.report_rejection = true;
+            task.preview.sole_child = true;
         }
         for task in &mut plan.tasks {
             plan.request.run(ctx, task, true, true)?;
@@ -434,6 +435,9 @@ impl Request {
         let child = task.open(parent)?.context(cwd, &mut sink);
         if !preview {
             if tracked(&child, &task.preview.required)? {
+                if let Some(message) = task.preview.capability_error {
+                    return Err(Error::invalid(message));
+                }
                 return Ok(());
             }
             // An excluded ref can be created by the parent hook without changing the preview.
