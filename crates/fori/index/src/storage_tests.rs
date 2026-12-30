@@ -2765,6 +2765,49 @@ fn raw_restart_rewrites_a_changed_predecessor_and_relocates_the_untouched_tail()
 }
 
 #[test]
+fn mixed_v4_pieces_use_the_last_emitted_path_at_every_join() -> Result<()> {
+    let rows = ["dir/a", "dir/b", "dir/c", "dir/d", "dir/e", "dir/f", "dir/g", "dir/h", "dir/i", "dir/j"]
+        .map(|name| (name.as_bytes(), 0));
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let mut bytes = Vec::new();
+    entries(4, &rows)?.splice(&[], &options)?.with_acceleration(true, 3).write(None, &mut bytes)?;
+    let original = Index::<Sha1>::parse(bytes)?;
+    let mut long = [b'x'; 132];
+    long[..5].copy_from_slice(b"dir/e");
+    let b = original.row(1)?;
+    let edits = [
+        Edit::Put(Entry { stage: 1, ..b }),
+        Edit::Put(Entry { stage: 3, mode: 0o100755, ..b }),
+        Edit::Remove(b"dir/d"),
+        Edit::Put(Entry { path: &long, ..b }),
+        Edit::Remove(b"dir/h"),
+        Edit::Put(Entry { mode: 0o100755, ..original.row(9)? }),
+    ];
+    let plan = original.splice(&edits, &options)?.with_acceleration(true, 3);
+    let mut out = Vec::new();
+    let marks = plan.write_with_offsets(None, &mut out)?;
+    let index = Index::<Sha1>::parse(out)?;
+    index.verify_checksum()?;
+    assert_eq!(index.blocks()?, [0, 4, 8]);
+    let paths: &[&[u8]] =
+        &[b"dir/a", b"dir/b", b"dir/b", b"dir/c", b"dir/e", &long, b"dir/f", b"dir/g", b"dir/i", b"dir/j"];
+    assert_eq!(marks.len(), paths.len());
+    for (i, &path) in paths.iter().enumerate() {
+        let row = index.row(i)?;
+        assert_eq!(row, plan.entry(i)?);
+        assert_eq!(row.path, path);
+        assert_eq!(row.stage, [0, 1, 3, 0, 0, 0, 0, 0, 0, 0][i]);
+        assert_eq!(row.mode, if i == 2 || i == 9 { 0o100755 } else { 0o100644 });
+        assert_eq!(index.offset(i)?, marks[i] as usize);
+    }
+    // The stage change preserves c's predecessor name. f must strip 128 bytes from the insertion.
+    let name = 40 + Sha1::LEN + 2;
+    assert_eq!(&index.as_bytes()[index.offset(3)? + name..index.offset(4)?], b"\x01c\0");
+    assert_eq!(&index.as_bytes()[index.offset(6)? + name..index.offset(7)?], b"\x80\0f\0");
+    Ok(())
+}
+
+#[test]
 fn raw_range_keeps_the_changed_prefix_and_predecessors_across_windows() -> Result<()> {
     let rows: &[(&[u8], u8)] = &[
         (b"dir/a", 0),

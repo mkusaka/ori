@@ -3388,6 +3388,32 @@ an adapter, not the capturing closure in `emit.rs` or a proof of splice
 planning. The regression compares a shifted staged range after two changed
 rows with a full v3-to-v4 conversion, including the final short block.
 
+### F131 — replay mixed v4 splice plans (F70 root)
+
+`compat/verify/mixed_rows.rs` derives the logical rows from the production
+`splice::visit::visit` traversal. Each changed piece contributes its entry;
+each raw piece contributes precisely its source interval at the piece's
+output ordinal. The result has the planned count and agrees with production
+`plan::entry` for any ordinal in any piece. The harness materializes this
+sequence for verification only; the emitter does not need an extra copy.
+
+A second pass writes the pieces into one output history. Changed rows use
+the same single-row writer as F127. For each raw piece the adapter compares
+the original predecessor path with the last projected output path byte by
+byte, then calls F130 with the result. An empty predecessor is used at
+ordinal zero in each coordinate system. Successful replay checks all marks,
+headers, names and restart pairs in sequence and stops at the supplied
+extension bytes. A stage change alone need not change the predecessor name.
+
+This requires a valid plan partition with in-bounds raw ranges, a 32-bit
+count, valid stages and NUL-free paths, F129's encoded source, a supplied
+12-byte header and F127's reader contracts. It does not prove edit-to-plan
+construction, native slice equality internals, the capturing emitter
+closure, failure rollback or extension contents. The regression alternates
+changed stages, deletions and raw ranges, including a two-byte strip after
+a long insertion, and checks all rows against plan lookup and explicit
+expected paths, stages and modes.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

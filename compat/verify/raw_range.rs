@@ -63,7 +63,7 @@ proof fn extend(rows: Seq<Entry>, empty: &[u8], width: usize, bytes: Seq<u8>, da
     assert(all.drop_last().push(actual[j]) =~= all);
 }
 
-spec fn matches(rows: Seq<Entry>, from: usize, end: usize, image: Seq<Entry>, first: usize) -> bool {
+pub(super) open spec fn matches(rows: Seq<Entry>, from: usize, end: usize, image: Seq<Entry>, first: usize) -> bool {
     &&& from <= end <= rows.len()
     &&& first + (end - from) <= image.len() <= u32::MAX
     &&& image.subrange(first as int, first + (end - from)) == rows.subrange(from as int, end as int)
@@ -85,7 +85,7 @@ proof fn part(rows: Seq<Entry>, from: usize, end: usize, image: Seq<Entry>, firs
 
 // The input prefix may already contain converted or changed rows. The
 // first comparison is supplied; every later predecessor comes from this piece.
-fn write<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_starts: &[usize],
+pub(super) fn write<'a>(bytes: &[u8], rows: &[Entry<'a>], offsets: &[u32], cut: usize, old_starts: &[usize],
     empty: &'a [u8], from: usize, end: usize, image: &[Entry<'a>], width: usize, same: bool,
     out: &mut Vec<u8>, marks: &mut Vec<u32>, pairs: &mut Vec<u8>) -> (ok: bool)
     requires source(bytes@, rows@, offsets@, cut, old_starts@, empty),

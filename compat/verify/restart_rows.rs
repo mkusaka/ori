@@ -115,6 +115,33 @@ pub(super) fn replay<'a>(disk: &'a [u8], rows: &[Entry], n: usize, empty: &[u8],
     advance(cursor, e, prev, true, Ghost(disk@), Ghost(start), Ghost(end), decode, find, restart)
 }
 
+pub(super) fn one(rows: &[Entry], base: usize, width: usize, empty: &[u8], out: &mut Vec<u8>,
+    marks: &mut Vec<u32>, pairs: &mut Vec<u8>) -> (ok: bool)
+    requires base <= old(out).len(), old(marks).len() < rows.len() <= u32::MAX,
+        rows@[old(marks).len() as int].stage <= 3,
+        history(rows@, empty, width, base, old(out)@, old(out).len() as int, old(marks)@, old(pairs)@),
+    ensures ok ==> {
+        &&& final(marks).len() == old(marks).len() + 1
+        &&& old(out).len() <= final(out).len() && final(out)@.take(old(out).len() as int) == old(out)@
+        &&& history(rows@, empty, width, base, final(out)@, final(out).len() as int, final(marks)@, final(pairs)@)
+    },
+        !ok ==> old(out).len() > base + u32::MAX && final(out)@ == old(out)@,
+{
+    let i = marks.len();
+    let offset = output::position(base, out.len());
+    if output::mark(marks, base, out.len()).is_none() { return false; }
+    let (_, restart) = records::run(pairs, width, rows.len(), i, 1, offset).unwrap();
+    let prev = if i == 0 { empty } else { rows[i-1].path };
+    let e = &rows[i];
+    row::write(out, e.stat, e.id, e.flags, e.stage, e.path, Some((prev, restart))).unwrap();
+    proof {
+        let name = old(out).len() + row::width(e.id@, e.flags);
+        assert(out@.subrange(name, out.len() as int) =~= out@.skip(name));
+        append(rows@, empty, width, base, old(out)@, old(marks)@, old(pairs)@, out@, pairs@);
+    }
+    true
+}
+
 pub(super) fn check(rows: &[Entry], mut out: Vec<u8>, base: usize, width: usize, empty: &[u8], n: usize)
     -> (r: Option<(Vec<u8>, Vec<u32>, Vec<u8>)>)
     requires base + 12 == out.len(), n <= rows.len() <= u32::MAX, empty.len() == 0,
@@ -138,25 +165,8 @@ pub(super) fn check(rows: &[Entry], mut out: Vec<u8>, base: usize, width: usize,
             forall|i: int| 0 <= i < rows.len() ==> #[trigger] rows@[i].stage <= 3,
         decreases rows.len() - marks.len(),
     {
-        let i = marks.len();
-        let ghost old_marks = marks@;
-        let ghost old_pairs = pairs@;
-        let ghost bytes = out@;
-        let offset = output::position(base, out.len());
-        if output::mark(&mut marks, base, out.len()).is_none() {
-            assert(offset > u32::MAX);
-            return None;
-        }
-        let (_, restart) = records::run(&mut pairs, width, rows.len(), i, 1, offset).unwrap();
-        let prev = if i == 0 { empty } else { rows[i-1].path };
-        let e = &rows[i];
-        row::write(&mut out, e.stat, e.id, e.flags, e.stage, e.path, Some((prev, restart))).unwrap();
-        proof {
-            let name = bytes.len() + row::width(e.id@, e.flags);
-            assert(out@.subrange(name, out.len() as int) =~= out@.skip(name));
-            append(rows@, empty, width, base, bytes, old_marks, old_pairs, out@, pairs@);
-            assert(out@.take(prefix.len() as int) =~= prefix);
-        }
+        if !one(rows, base, width, empty, &mut out, &mut marks, &mut pairs) { return None; }
+        assert(out@.take(prefix.len() as int) =~= prefix);
     }
     Some((out, marks, pairs))
 }

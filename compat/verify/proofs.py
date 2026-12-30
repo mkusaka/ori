@@ -1813,6 +1813,9 @@ PROOFS = [
         ("run", INDEX_RECORDS, "block::rows(width, entries, first)", "block::rows(n, entries, first)", "postcondition not satisfied"),
         ("write", "compat/verify/raw_range.rs", "prev = rows[next-1].path", "prev = rows[pos].path", "invariant not satisfied at end of loop body"),
         ("write", "compat/verify/raw_range.rs", "let ordinal = first + (pos - from);", "let ordinal = pos - from;", "precondition not satisfied"),
+        ("visit", INDEX_VISIT, "Ok(next) => next,", "Ok(next) => return Ok(next),", "postcondition not satisfied"),
+        ("entry", INDEX_PLAN, "row(range.start + (n - piece.first))", "row(n)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("check", "compat/verify/mixed_rows.rs", "same(prior, prev)", "same(prior, prior)", "precondition not satisfied"),
     ]),
     ("F75", "verus", "compat/verify/fori_arena.rs", set(), [
         ("expand", INDEX_ARENA, "let start = names.len();", "let start = 0usize;", "postcondition not satisfied"),

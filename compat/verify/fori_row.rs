@@ -56,6 +56,11 @@ mod table;
 mod old_restarts;
 mod raw_selection;
 mod raw_range;
+#[path = "../../crates/fori/index/src/splice/plan.rs"]
+mod plan;
+#[path = "../../crates/fori/index/src/splice/visit.rs"]
+mod visit;
+mod mixed_rows;
 use flags::Flags;
 use stat::StatData;
 use vstd::prelude::*;

@@ -3,6 +3,7 @@ use super::{Flags, StatData, envelope, expand::{self, Plain}, forward, row, sect
 use vstd::prelude::*;
 verus! {
 
+#[derive(Clone, Copy)]
 pub(super) struct Entry<'a> {
     pub stat: (StatData, u32),
     pub id: &'a [u8],
