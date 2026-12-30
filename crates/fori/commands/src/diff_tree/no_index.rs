@@ -1,7 +1,7 @@
 //! Compare filesystem operands without loading the index or writing objects.
 //! The labels are the arguments, not paths relative to the worktree root.
 use super::{
-    Command, Context, ExitStatus, Options, Render,
+    Command, Context, Destination, ExitStatus, Options, Render,
     queue::{Pair, Queue, name},
     render::File,
 };
@@ -27,7 +27,8 @@ fn parse(
     config: &Config,
     cwd: &Path,
     args: &[OsString],
-) -> Result<(Options, Vec<OsString>)> {
+) -> Result<(Options, Vec<OsString>, Option<Destination>)> {
+    let (args, dest) = Destination::extract(ctx, cwd, args)?;
     let mut flags = Vec::new();
     let mut paths = Vec::new();
     let mut iter = args.iter();
@@ -71,7 +72,7 @@ fn parse(
     if opts.prefixes == Some((b"i/", b"w/")) {
         opts.prefixes = Some((b"1/", b"2/"));
     }
-    Ok((opts, paths))
+    Ok((opts, paths, dest))
 }
 
 fn diagnostic(error: Error) -> Result<ExitStatus> {
@@ -109,27 +110,27 @@ pub(super) fn repository(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Opt
         }
     }
     let config = &ctx.repo.config;
-    let (opts, paths) = match parse(Some(ctx), config, &ctx.cwd, args) {
+    let (opts, paths, dest) = match parse(Some(ctx), config, &ctx.cwd, args) {
         Ok(parsed) => parsed,
         Err(error) => return diagnostic(error).map(Some),
     };
     let result = match ctx.repo.layout.format {
-        Format::Sha1 => run::<Sha1>(&ctx.cwd, config, ctx.out, opts, &paths),
-        Format::Sha256 => run::<Sha256>(&ctx.cwd, config, ctx.out, opts, &paths),
+        Format::Sha1 => run::<Sha1>(&ctx.cwd, config, ctx.out, opts, &paths, dest),
+        Format::Sha256 => run::<Sha256>(&ctx.cwd, config, ctx.out, opts, &paths, dest),
     }?;
     Ok(Some(result))
 }
 
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let parsed = super::options::arguments(args, true).and_then(|args| parse(None, &ctx.config, &ctx.cwd, &args));
-    let (opts, paths) = match parsed {
+    let (opts, paths, dest) = match parsed {
         Ok(parsed) => parsed,
         Err(error) => return diagnostic(error),
     };
     if paths.len() < 2 && !args.iter().any(|a| a == "--no-index") {
         eprintln!("warning: Not a git repository. Use --no-index to compare two paths outside a working tree");
     }
-    run::<Sha1>(&ctx.cwd, &ctx.config, ctx.out, opts, &paths)
+    run::<Sha1>(&ctx.cwd, &ctx.config, ctx.out, opts, &paths, dest)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -360,6 +361,7 @@ fn run<H: HashKind>(
     out: &mut dyn Write,
     mut opts: Options,
     paths: &[OsString],
+    dest: Option<Destination>,
 ) -> Result<ExitStatus> {
     opts.filesystem = true;
     let [a, b, rest @ ..] = paths else { return Ok(usage()) };
@@ -374,12 +376,22 @@ fn run<H: HashKind>(
     };
     let Some(mut left) = operand(a)? else { return Ok(inaccessible(a)) };
     let Some(mut right) = operand(b)? else { return Ok(inaccessible(b)) };
+    if let Some(dest) = &dest {
+        for side in [&left, &right] {
+            if !matches!(side.kind, Kind::Stdin | Kind::Missing) {
+                dest.check_input(&side.path)?;
+            }
+        }
+    }
     if !rest.is_empty() && !(left.kind == Kind::Tree && right.kind == Kind::Tree) {
         eprintln!("warning: Limiting comparison with pathspecs is only supported if both paths are directories.");
         return Ok(usage());
     }
     let spec = config.pathspec_no_repository(rest)?;
     if left.kind == Kind::Stdin && right.kind == Kind::Stdin {
+        if let Some(dest) = dest {
+            dest.publish(&[])?;
+        }
         return Ok(ExitStatus::Success);
     }
     if (left.kind == Kind::Tree) != (right.kind == Kind::Tree) {
@@ -420,6 +432,9 @@ fn run<H: HashKind>(
     compare.emit(left.kind == Kind::Tree || right.kind == Kind::Tree)?;
     let render = &mut compare.render;
     if render.discard(&compare.opts) {
+        if let Some(dest) = dest {
+            dest.publish(&[])?;
+        }
         return Ok(ExitStatus::Success);
     }
     render.finish_patch(&compare.opts);
@@ -432,8 +447,14 @@ fn run<H: HashKind>(
         if !render.raw.is_empty() && !render.patch.is_empty() {
             render.raw.push(compare.opts.term());
         }
-        compare.opts.write_output(out, &render.raw)?;
-        compare.opts.write_output(out, &render.patch)?;
+        if let Some(dest) = dest {
+            dest.diff(&compare.opts, &render.raw, &render.patch)?;
+        } else {
+            compare.opts.write_output(out, &render.raw)?;
+            compare.opts.write_output(out, &render.patch)?;
+        }
+    } else if let Some(dest) = dest {
+        dest.publish(&[])?;
     }
     Ok(if render.check_failed {
         ExitStatus::Code(3)

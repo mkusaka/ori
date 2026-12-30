@@ -1,4 +1,4 @@
-"""Standalone native safety checks for peer changes during am and apply."""
+"""Standalone native safety checks for peer changes during am, apply and diff."""
 import argparse
 import array
 import fcntl
@@ -25,6 +25,17 @@ def series(repo):
     return mail, repo.setup('rev-parse', 'HEAD')
 
 
+def consumed(reader, child):
+    pending = array.array('i', [0])
+    deadline = time.monotonic() + 10
+    while True:
+        fcntl.ioctl(reader, termios.FIONREAD, pending, True)
+        if not pending[0]:
+            return
+        assert child.poll() is None and time.monotonic() < deadline
+        time.sleep(.01)
+
+
 def check(repo, client):
     mail, head = series(repo)
     read, write = os.pipe()
@@ -35,14 +46,7 @@ def check(repo, client):
             # Wait for consumption, not a fixed delay. Keep EOF pending until add finishes.
             writer.write(mail)
             writer.flush()
-            pending = array.array('i', [0])
-            deadline = time.monotonic() + 10
-            while True:
-                fcntl.ioctl(reader, termios.FIONREAD, pending, True)
-                if not pending[0]:
-                    break
-                assert child.poll() is None and time.monotonic() < deadline
-                time.sleep(.01)
+            consumed(reader, child)
             repo.write('peer', b'unrelated\n')
             repo.setup('add', 'peer')
             index = (repo.root / '.git/index').read_bytes()
@@ -119,6 +123,78 @@ def interactive(repo, client, action):
         assert not journal.exists()
     if action == 'quit':
         assert not journal.exists()
+
+
+def output_peer(repo, client, action, trailing):
+    repo.write('input', b'right\n')
+    folder = repo.root / 'out'
+    folder.mkdir()
+    dest = folder / 'report'
+    if action not in ('create', 'link', 'parent'):
+        dest.write_bytes(b'base\n')
+    args = ['-', 'input', '--output=out/report'] if trailing else ['--output', 'out/report', '-', 'input']
+    read, write = os.pipe()
+    with os.fdopen(read, 'rb') as reader, os.fdopen(write, 'wb') as writer, subprocess.Popen(
+        [client, 'diff', '--no-index', *args], cwd=repo.root, env=repo.env, stdin=reader,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as child:
+        try:
+            writer.write(b'left\n')
+            writer.flush()
+            consumed(reader, child)
+            if action == 'parent':
+                folder.rename(repo.root / 'previous')
+                folder.mkdir()
+            elif action == 'link':
+                dest.symlink_to('../input')
+            elif action == 'replace':
+                repo.write('peer', b'peer\n').replace(dest)
+            else:
+                dest.write_bytes(b'peer\n')
+            writer.close()
+            out, err = child.communicate(timeout=10)
+            assert child.returncode == 128 and not out and err and b'not supported' not in err, (action, out, err)
+        finally:
+            if child.poll() is None:
+                child.kill()
+    if action == 'parent':
+        assert not list(folder.iterdir()) and not list((repo.root / 'previous').iterdir())
+    else:
+        assert list(folder.iterdir()) == [dest]
+        if action == 'link':
+            assert dest.is_symlink() and os.readlink(dest) == '../input'
+        else:
+            assert dest.read_bytes() == b'peer\n'
+    assert (repo.root / 'input').read_bytes() == b'right\n'
+
+
+def output_guard(repo, client):
+    a = repo.write('left/a', b'one\n')
+    repo.write('right/a', b'two\n')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'base')
+    a.write_bytes(b'changed\n')
+    report = repo.write('report', b'prior\n')
+    (repo.root / 'alias').symlink_to('report')
+    os.link(report, repo.root / 'shared')
+    (repo.root / 'dir').symlink_to('left')
+    for name in ('alias', 'shared', 'left/a', 'right/a', 'left/new', 'dir/new', '.git/index', '.git/config'):
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['diff', '--no-index', '--output=' + name, 'left', 'right'])
+        assert code == 128 and not out and err and repo.state(raw=True) == before, (name, code, err)
+    for args in (['--output=left/a', '--no-index', 'left/a', 'right/a'], ['--output=one', '--output=two'],
+                 ['--output=alias'], ['--output=shared'], ['--output=.git/index']):
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['diff', *args])
+        assert code == 128 and not out and err and repo.state(raw=True) == before, (args, code, err)
+    for action in ('echo peer >result', 'echo peer >swap && mv swap result', 'rm result'):
+        result = repo.write('result', b'base\n')
+        repo.setup('config', 'diff.external', action + '; echo rendered; :')
+        code, out, err = repo.call(client, ['diff', '--output=result'])
+        assert code == 128 and not out and err and b'not supported' not in err, (action, code, err)
+        assert not result.exists() if action == 'rm result' else result.read_bytes() == b'peer\n'
+    assert not list(repo.root.glob('tmp_fori_*'))
+    repo.setup('fsck', '--full', '--strict')
 
 
 def ancestor_guard(repo, client):
@@ -280,6 +356,11 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
         client = Path(args.fori).resolve()
         check(Repo(Path(directory) / 'repo', args.upstream, 'sha1-files'), client)
+        output_guard(Repo(Path(directory) / 'output', args.upstream, 'sha1-files'), client)
+        for trailing in (False, True):
+            for action in ('edit', 'replace', 'create', 'link', 'parent'):
+                output_peer(Repo(Path(directory) / f'output-{action}-{trailing}', args.upstream, 'sha256-reftable'),
+                            client, action, trailing)
         ancestor_guard(Repo(Path(directory) / 'ancestor', args.upstream, 'sha1-files'), client)
         for i, action in enumerate((b'echo peer >old', b'rm old.lock && echo peer >old.lock', b'echo peer >old.lock')):
             ancestor_peer(Repo(Path(directory) / f'peer-{i}', args.upstream, 'sha256-reftable'), client, action)
