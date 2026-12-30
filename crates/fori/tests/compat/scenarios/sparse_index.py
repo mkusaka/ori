@@ -580,6 +580,58 @@ def manually_skipped(version, dirty):
     return scenario
 
 
+def read_prefix_missing_parent(r):
+    r.write('one', b'one\n')
+    r.setup('add', 'one')
+    r.setup('commit', '-qm', 'source')
+    rules = r.write('missing/deep/.gitattributes', b'new/* filter=staged\n')
+    r.setup('add', 'missing')
+    rules.unlink()
+    rules.parent.rmdir()
+    rules.parent.parent.rmdir()
+    r.write('.gitattributes', b'missing/deep/new/* filter=wrong\n')
+    r.setup('config', 'filter.wrong.smudge', 'echo wrong >>.git/calls; cat')
+    r.setup('config', 'filter.staged.smudge', 'echo %f >>.git/calls; cat')
+    yield step('read-tree', '--prefix=missing/deep/new/', '-u', 'HEAD')
+    assert (r.root / '.git/calls').read_bytes() == b'missing/deep/new/one\n'
+    assert not rules.exists()
+    assert r.setup('show', ':missing/deep/.gitattributes') == b'new/* filter=staged\n'
+
+
+def read_prefix_rules(r):
+    r.write('one', b'one\n')
+    r.write('two', b'two\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'source')
+    r.write('.gitattributes', b'dir/new/* filter=staged\n')
+    r.setup('add', '.gitattributes')
+    r.write('.gitattributes', b'dir/new/* filter=wrong\n')
+    r.write('dir/.gitattributes', b'new/two filter=local\n')
+    for driver in ('staged', 'wrong', 'local'):
+        r.setup('config', f'filter.{driver}.smudge', f'echo {driver} %f >>.git/calls; cat')
+    yield step('read-tree', '--prefix=dir/new/', '-u', 'HEAD')
+    assert (r.root / '.git/calls').read_bytes() == b'staged dir/new/one\nlocal dir/new/two\n'
+    assert r.setup('show', ':.gitattributes') == b'dir/new/* filter=staged\n'
+    assert (r.root / '.gitattributes').read_bytes() == b'dir/new/* filter=wrong\n'
+
+
+def read_prefix_filter(r):
+    r.write('dir/a', b'original\n')
+    r.write('plain', b'plain\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'source')
+    r.write('.git/info/attributes', b'vendor/dir/* text eol=crlf filter=expand\n')
+    r.setup('config', 'filter.expand.required', 'true')
+    r.setup('config', 'filter.expand.clean', 'cat')
+    r.setup('config', 'filter.expand.smudge', 'echo %f >>.git/receipt; sed "s/^/expanded:/"')
+    yield step('read-tree', '--prefix=vendor/', '-u', 'HEAD')
+    assert (r.root / '.git/receipt').read_bytes() == b'vendor/dir/a\n'
+    assert (r.root / 'vendor/dir/a').read_bytes() == b'expanded:original\r\n'
+    assert (r.root / 'vendor/plain').read_bytes() == b'plain\n'
+    assert r.setup('show', ':vendor/dir/a') == b'original\n'
+    yield step('ls-files', '--stage')
+
+
 def read_prefix(r):
     r.write('nested/file', b'original\n')
     r.write('tool', b'#!/bin/sh\n')
@@ -1634,6 +1686,9 @@ cases['sparse.cone-change'] = sparse_cone_change
 cases['sparse.cached-attributes'] = cached_sparse_attributes
 cases['sparse.racy-source-checkout'] = racy_source_checkout
 cases['read-tree.prefix-update'] = read_prefix
+cases['read-tree.prefix-filter'] = read_prefix_filter
+cases['read-tree.prefix-rules'] = read_prefix_rules
+cases['read-tree.prefix-missing-parent'] = read_prefix_missing_parent
 cases['sparse.restore-source'] = restore_source
 cases['sparse.restore-skipped'] = restore_skipped
 cases['sparse.restore-collapsed-match'] = restore_collapsed_match

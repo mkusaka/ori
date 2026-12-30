@@ -413,6 +413,7 @@ pub(super) struct Prepared<H: HashKind> {
     pub(super) reference: Option<Vec<u8>>,
     delay: bool,
     recipes: Vec<Recipe>,
+    filtered: Option<std::rc::Rc<[Box<[u8]>]>>,
     refreshed: Option<ObjectStore<H>>,
 }
 
@@ -477,6 +478,7 @@ impl<H: HashKind> Prepared<H> {
                 })
                 .collect::<Vec<_>>()
         });
+        let filtered = self.filtered.clone();
         let original = base.metadata.as_ref().map(StatData::from);
         let mut names = Vec::new();
         let files: Vec<_> = plan
@@ -505,6 +507,10 @@ impl<H: HashKind> Prepared<H> {
             for (i, ((end, item, recipe, external), &stat)) in files.into_iter().zip(stats).enumerate() {
                 let path = &names[start..end];
                 start = end;
+                if unchanged && let Some(data) = filtered.as_ref().and_then(|batch| batch.get(i)) {
+                    discard_filtered(work, path, stat, data);
+                    continue;
+                }
                 let (keep, restore) = match (tracked.as_mut().map(|cursor| cursor.get(path, 0)), &merge) {
                     (Some(Ok(Some(e))), Some(proof)) => {
                         let restore = proof.get(i) == Some(&true);
@@ -559,9 +565,69 @@ impl<H: HashKind> Prepared<H> {
         Ok(())
     }
 
+    // For conflict recreation and prefix additions, finish the entire conversion
+    // before removing a resolution or creating the first destination. Keep the
+    // exact bytes for failed-publication cleanup; never replay a filter.
+    pub(super) fn prefilter(
+        &mut self,
+        ctx: &Context<'_>,
+        base: &Snapshot<H>,
+        plan: &Plan<'_, H>,
+        mut load: impl FnMut(Id<H>, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        if !self.has_filters() {
+            return Ok(());
+        }
+        let config = &ctx.repo.policies()?.conversion;
+        if plan.files.len() > 128
+            || self
+                .recipes
+                .iter()
+                .any(|(_, name)| name.as_deref().and_then(|n| config.driver(n)).is_some_and(|d| d.process.is_some()))
+        {
+            return Err(Error::unsupported("large or process-filtered checkout batch"));
+        }
+        let mut bodies = Vec::with_capacity(plan.files.len());
+        let mut scratch = Vec::new();
+        let mut filters = fori_work::SmudgeFilters::default();
+        let mut remaining = 8 * 1024 * 1024usize;
+        for ((path, item), (recipe, driver)) in plan.files.iter().zip(&self.recipes) {
+            let mut data = Vec::new();
+            load(item.id, &mut data)?;
+            if let Some((recipe, eol)) = recipe {
+                let crlf = eol.convert(&data);
+                recipe.apply(item.id, &mut data, &mut scratch, crlf)?;
+            }
+            if let Some(driver) = driver {
+                let blob = item.id.hex();
+                let meta = fori_work::FilterMeta { reference: None, treeish: None, blob: Some(blob.as_bytes()) };
+                filters.apply(&ctx.repo, driver, path.as_bytes(), meta, &mut data)?;
+            }
+            remaining = remaining
+                .checked_sub(data.len())
+                .ok_or_else(|| Error::invalid("filtered checkout output exceeds 8 MiB"))?;
+            bodies.push(data.into_boxed_slice());
+        }
+        if !base.unchanged(&ctx.repo.layout.index_file) {
+            return Err(Error::invalid("index changed during checkout filter"));
+        }
+        self.filtered = Some(bodies.into());
+        Ok(())
+    }
+
     pub(super) fn has_filters(&self) -> bool {
         self.recipes.iter().any(|(_, driver)| driver.is_some())
     }
+}
+
+fn discard_filtered(work: &Worktree, path: &[u8], stat: StatData, data: &[u8]) {
+    if stat != StatData::default() && !RepoPath::new(path).is_ok_and(|name| work.discard_written(name, stat, data)) {
+        warn_left(path);
+    }
+}
+
+fn warn_left(path: &[u8]) {
+    eprintln!("error: checkout left '{}' in the worktree; inspect it before retrying", String::from_utf8_lossy(path));
 }
 
 fn discard<H: HashKind>(
@@ -606,10 +672,7 @@ fn discard<H: HashKind>(
         Ok(true)
     };
     if !remove().unwrap_or(false) {
-        eprintln!(
-            "error: checkout left '{}' in the worktree; inspect it before retrying",
-            String::from_utf8_lossy(path)
-        );
+        warn_left(path);
     }
 }
 
@@ -675,6 +738,18 @@ pub(super) fn prepare_resolved<H: HashKind>(
 ) -> Result<Prepared<H>> {
     // A path checkout reads local attributes, unlike a branch transition
     // which must take attributes from the incoming tree.
+    prepare_with_attributes(ctx, store, base, source, plan, worktree_attributes, None)
+}
+
+pub(super) fn prepare_with_attributes<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    base: &Snapshot<H>,
+    source: Option<Id<H>>,
+    plan: &Plan<'_, H>,
+    worktree_attributes: bool,
+    mut prefix: Option<fori_repo::Attributes>,
+) -> Result<Prepared<H>> {
     let mut local = worktree_attributes
         .then(|| fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, blobs(store, "expected attribute blob")))
         .transpose()?;
@@ -682,10 +757,10 @@ pub(super) fn prepare_resolved<H: HashKind>(
     let config = &ctx.repo.policies()?.conversion;
     let replacements = crate::ranges::replacements(ctx)?;
     let read = |id: &fori_core::Id<H>, buf: &mut Vec<u8>| reader.read(&replacements.resolve(*id)?, buf);
-    // A worktree-backed Cleaner already falls back to index attributes.
+    // A local Cleaner already resolves both worktree and index attributes.
     // Opening the tree resolver too would read the root tree and rule files
     // again without ever querying them.
-    let mut attrs = match (local.is_some(), source) {
+    let mut attrs = match (local.is_some() || prefix.is_some(), source) {
         (true, _) => None,
         (false, Some(id)) => Some(SnapshotAttributes::from_tree(&ctx.repo, id, read)?),
         (false, None) => Some(SnapshotAttributes::from_index(&ctx.repo, &base.index, read)?),
@@ -699,9 +774,10 @@ pub(super) fn prepare_resolved<H: HashKind>(
             return Err(Error::unsupported("checkout file mode"));
         }
         let recipe = if item.mode & 0o170000 == 0o100000 {
-            let resolved = match (&mut local, &mut attrs) {
-                (Some(cleaner), _) => cleaner.checkout_attributes(path.as_bytes())?,
-                (_, Some(attrs)) => attrs.query(path.as_bytes(), false)?,
+            let resolved = match (&mut prefix, &mut local, &mut attrs) {
+                (Some(attrs), _, _) => attrs.query(path.as_bytes(), false),
+                (_, Some(cleaner), _) => cleaner.checkout_attributes(path.as_bytes())?,
+                (_, _, Some(attrs)) => attrs.query(path.as_bytes(), false)?,
                 _ => return Err(Error::invalid("missing attribute source")),
             };
             let (builtin, filter) = Smudge::recipe(&resolved, config)?;
@@ -715,7 +791,7 @@ pub(super) fn prepare_resolved<H: HashKind>(
         };
         recipes.push(recipe);
     }
-    Ok(Prepared { source, recipes, reference: None, delay: true, refreshed: None })
+    Ok(Prepared { source, recipes, reference: None, delay: true, refreshed: None, filtered: None })
 }
 
 pub(super) fn materialize<H: HashKind>(
@@ -781,7 +857,20 @@ pub(super) fn materialize_paths<H: HashKind>(
     mut session: Option<&mut fori_work::SmudgeFilters>,
 ) -> Result<(Vec<StatData>, ExitStatus)> {
     let mut failed = 0usize;
-    let Prepared { source, recipes, reference, delay, refreshed } = prepared;
+    let Prepared { source, recipes, reference, delay, refreshed, filtered } = prepared;
+    if let Some(bodies) = filtered {
+        let failed = |stats: &[StatData]| {
+            for (((path, _), &stat), data) in plan.files.iter().zip(stats).zip(bodies.iter()) {
+                discard_filtered(tree, path.as_bytes(), stat, data);
+            }
+        };
+        let mut remaining = bodies.as_ref();
+        let stats = tree.execute_pages(plan, failed, |files, writer| {
+            let page = remaining.split_off(..files.len()).ok_or_else(|| Error::invalid("filtered checkout batch"))?;
+            writer.write(page)
+        })?;
+        return Ok((stats, ExitStatus::Success));
+    }
     let store = refreshed.as_ref().unwrap_or(store);
     // The writer has not returned to its caller to publish an index yet.
     let failed_write = |stats: &[StatData]| {

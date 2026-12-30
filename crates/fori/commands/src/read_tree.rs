@@ -278,10 +278,14 @@ fn prefix_update<H: HashKind>(
         return Err(Error::unsupported("unsafe prefixed read-tree addition"));
     };
     crate::effects::index::check_checkout(ctx, &plan)?;
-    let prepared = checkout_index::prepare_resolved(ctx, objects, &snapshot, None, &plan, true)?;
-    if prepared.has_filters() {
-        return Err(Error::unsupported("filtered prefixed read-tree"));
-    }
+    let attrs = fori_work::Cleaner::prefix_attributes(
+        &ctx.repo,
+        &snapshot.index,
+        checkout_index::blobs(objects, "expected attribute blob"),
+        path,
+    )?;
+    let mut prepared =
+        checkout_index::prepare_with_attributes(ctx, objects, &snapshot, None, &plan, false, Some(attrs))?;
     if !snapshot.index.racy().is_empty() {
         let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?;
         crate::effects::index::preflight_racy(&snapshot, &mut cleaner)?;
@@ -290,8 +294,9 @@ fn prefix_update<H: HashKind>(
     let blobs = checkout_index::promised(ctx, objects, || Ok(plan.files.iter().map(|(_, item)| item.id).collect()))?;
     let objects = blobs.as_ref().unwrap_or(objects);
     prepared.check_blobs(objects, &plan)?;
-    let cleanup = prepared.cleanup(&snapshot, &plan);
     let lock = LockedIndex::reserve(ctx, &snapshot)?;
+    prepared.prefilter(ctx, &snapshot, &plan, |id, data| crate::merge::read_blob(objects, id, data))?;
+    let cleanup = prepared.cleanup(&snapshot, &plan);
     if work.stat(path)? != present {
         return Err(Error::invalid("read-tree prefix changed during preflight"));
     }

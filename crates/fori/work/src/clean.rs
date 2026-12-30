@@ -29,6 +29,7 @@ pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
     filters: crate::process::Filters,
     conversion: &'a fori_repo::Conversion,
     writing: bool,
+    index_first: bool,
     symlinks: Vec<std::path::PathBuf>,
     repo: &'a Repository,
     index: Cursor<'a, H>,
@@ -54,6 +55,27 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     }
 
     pub fn with_blobs(repo: &'a Repository, index: &'a Index<H>, blobs: F) -> Result<Self> {
+        Self::open(repo, index, blobs, false)
+    }
+    /// Freeze the parent rules for additions under an empty prefix. Unpack-trees
+    /// consults the index first, even below a missing worktree directory.
+    pub fn prefix_attributes(
+        repo: &'a Repository,
+        index: &'a Index<H>,
+        blobs: F,
+        prefix: RepoPath<'_>,
+    ) -> Result<Attributes> {
+        let mut this = Self::open(repo, index, blobs, true)?;
+        let name = prefix.as_bytes();
+        if this.find_parent(name)?.is_none() {
+            let loaded = this.base.len();
+            for end in memchr::memchr_iter(b'/', name).filter(|&i| i > loaded) {
+                this.load_index(name.split_at(end).0)?;
+            }
+        }
+        Ok(this.attrs)
+    }
+    fn open(repo: &'a Repository, index: &'a Index<H>, blobs: F, index_first: bool) -> Result<Self> {
         let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
         let fd = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
             .map_err(|e| Error::io("open worktree", root, e.into()))?;
@@ -63,6 +85,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             filters: Default::default(),
             conversion: &repo.policies()?.conversion,
             writing: false,
+            index_first,
             symlinks: Vec::new(),
             repo,
             index: index.cursor(),
@@ -82,7 +105,18 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         self.dirs.push((base.len(), fd));
         Ok(())
     }
+    fn load_index(&mut self, base: &[u8]) -> Result<bool> {
+        let file = path(base).join(".gitattributes");
+        let Some(entry) = self.index.get(file.as_os_str().as_encoded_bytes(), 0)? else { return Ok(false) };
+        let mut data = Vec::new();
+        (self.blobs)(&entry.id, &mut data)?;
+        self.attrs.push(base, &data);
+        Ok(true)
+    }
     fn load(&mut self, fd: &OwnedFd, base: &[u8]) -> Result<()> {
+        if self.index_first && self.load_index(base)? {
+            return Ok(());
+        }
         let mut data = Vec::new();
         match fs::openat(fd, ".gitattributes", flags() | OFlags::NONBLOCK, Mode::empty()) {
             Ok(file) => {

@@ -800,6 +800,25 @@ def checkout_advice(r):
     yield step('symbolic-ref', 'HEAD')
 
 
+def restore_smudge(r):
+    conflict(r)
+    r.write('a', b'resolved\n')
+    r.setup('add', 'a')
+    r.write('z', b'regular\n')
+    r.setup('add', 'z')
+    r.write('z', b'dirty\n')
+    r.write('.git/info/attributes', b'a filter=expand\nz filter=expand\n')
+    r.setup('config', 'filter.expand.required', 'true')
+    r.setup('config', 'filter.expand.clean', 'cat')
+    r.setup('config', 'filter.expand.smudge', 'echo %f >>.git/receipt; sed "s/^/expanded:/"')
+    yield step('restore', '--conflict=diff3', 'a', 'z')
+    assert (r.root / '.git/receipt').read_bytes() == b'a\nz\n'
+    assert b'expanded:||||||| base' in (r.root / 'a').read_bytes()
+    assert (r.root / 'z').read_bytes() == b'expanded:regular\n'
+    assert r.setup('show', ':z') == b'regular\n'
+    yield step('ls-files', '--stage', '--resolve-undo')
+
+
 def restore_recreate(r):
     conflict(r)
     r.write('a', b'mistake')
@@ -3625,6 +3644,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.advice': checkout_advice,
          'restore.incompatible': restore_incompatible,
          'restore.recreate': restore_recreate,
+         'restore.smudge-conflict': restore_smudge,
          'restore.ignore': restore_ignore,
          'checkout.track-paths': checkout_track_paths,
          'checkout.local-upstream': checkout_local_upstream,
