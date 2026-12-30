@@ -100,6 +100,47 @@ exec git-upload-pack "$@"
     print('reference redirection and incompatible hashes refused; stable retry verified')
 
 
+def borrowed_depth():
+    run('init', '-qb', 'main', 'origin')
+    for n in range(3):
+        (root / 'origin/file').write_text(str(n))
+        run('-C', 'origin', 'add', 'file')
+        run('-C', 'origin', 'commit', '-qm', str(n))
+    run('clone', '-q', '--no-hardlinks', 'origin', 'cache')
+    url = (root / 'origin').as_uri()
+    args = ['-c', 'protocol.version=2', 'clone', '-q', '-n', '--depth=2', '--reference=cache', url]
+    dst = root / 'borrowed-depth'
+    dst.mkdir()
+    # An empty incoming pack is legitimate, but the boundary commit must
+    # still have its complete tree, even without a checkout.
+    for rev in ['HEAD:file', 'HEAD^:file', 'HEAD^^{tree}']:
+        oid = run('-C', 'cache', 'rev-parse', rev).decode()
+        path = root / 'cache/.git/objects' / oid[:2] / oid[2:]
+        data = path.read_bytes()
+        path.unlink()
+        err = run(*args, dst.name, exe=cli, trace='broken-depth', fail=True)
+        assert b'not supported' not in err and not list(dst.iterdir()), err[:200]
+        assert b'> have ' + run('-C', 'cache', 'rev-parse', 'HEAD') in (root / 'broken-depth').read_bytes()
+        (root / 'broken-depth').unlink()
+        path.write_bytes(data)
+    run(*args, dst.name, exe=cli)
+    assert (dst / '.git/shallow').read_bytes().strip() == run('-C', 'origin', 'rev-parse', 'HEAD^')
+    assert run('-C', dst.name, 'rev-list', '--count', 'HEAD') == b'2'
+    run('-C', dst.name, 'fsck', '--full', '--strict')
+    command = 'echo ran >"$HOME/alternate-command"'
+    for extra in [['--filter=blob:none'], ['-c', 'core.alternateRefsCommand=' + command],
+                  ['-c', 'core.alternateRefsPrefixes=refs/heads/*']]:
+        err = run('clone', '--reference=cache', '--depth=1', *extra, url, 'unsupported-depth', exe=cli, fail=True)
+        assert b'not supported' in err and not (root / 'unsupported-depth').exists(), err[:200]
+        assert not (root / 'alternate-command').exists()
+    # A shallow destination is valid; borrowing from a shallow store is not.
+    err = run('clone', '--depth=1', '--reference', dst.name, url, 'bad-cache', exe=cli, fail=True)
+    assert b'is shallow' in err and not (root / 'bad-cache').exists(), err[:200]
+    err = run('clone', '--depth=1', '--reference=wide-reference', url, 'bad-cache', exe=cli, fail=True)
+    assert b'incompatible clone reference' in err and not (root / 'bad-cache').exists(), err[:200]
+    print('borrowed depth: three incomplete closures refused, retry, filter, enumeration and reference guards passed')
+
+
 def progress():
     # A quiet client can still ask the server for progress. Check the actual
     # counters separately from the request packets in the compatibility tests.
@@ -267,6 +308,7 @@ if __name__ == '__main__':
         run('-C', 'src', 'commit', '-qm', 'base')
         probe_sections()
         reference_guards()
+        borrowed_depth()
         progress()
         parent = run('-C', 'src', 'rev-parse', 'HEAD')
         run('-C', 'src', 'checkout', '-q', '--detach')

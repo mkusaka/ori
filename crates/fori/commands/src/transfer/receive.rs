@@ -19,6 +19,7 @@ pub(crate) struct Options<'a, 'out> {
     algorithm: Algorithm,
     pub(crate) filter: BlobFilter,
     pub(crate) filtered_plumbing: bool,
+    pub(crate) borrowed_depth: bool,
     pub(crate) refetch: bool,
     pub(crate) deepen_backfill: bool,
     pub(crate) existing_promises: bool,
@@ -174,6 +175,7 @@ pub(crate) fn options<'a, 'out, H: HashKind>(ctx: &'a Context<'out>, keep: bool)
         algorithm: Algorithm::parse(ctx)?,
         filter: BlobFilter::OMIT,
         filtered_plumbing: false,
+        borrowed_depth: false,
         refetch: false,
         deepen_backfill: false,
         existing_promises: false,
@@ -529,6 +531,9 @@ fn receive<H: HashKind>(
     // Defer peeling and alternate enumeration until there is something to transfer.
     let mut offers =
         if negotiate { negotiate::offers(options.ctx, store, refs, restricted.as_deref(), seeds)? } else { Vec::new() };
+    if options.borrowed_depth && depth.is_some() && negotiate {
+        negotiate::clone_window(&session, store, options.algorithm, &mut offers)?;
+    }
     let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
     let direct =
         filtered || depth.is_some() || !boundary.original.is_empty() || accept_boundary && session.supports_depth();
