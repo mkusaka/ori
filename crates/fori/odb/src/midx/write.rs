@@ -1,4 +1,4 @@
-use super::{Layer, MultiIndex, bytes, invalid, wide, word};
+use super::{Layer, MultiIndex, MultiPackPrefix, bytes, invalid, wide, word};
 use crate::{ObjectStore, PackIndex};
 use fori_core::{Error, FileDigest, HashKind, Id, Result};
 use std::cmp::Reverse;
@@ -59,7 +59,7 @@ impl<H: HashKind> ObjectStore<H> {
         object_dir: &Path,
         visit: impl FnMut(Id<H>, &Path),
     ) -> Result<Vec<std::path::PathBuf>> {
-        self.visit_multi_pack_prefix_paths(object_dir, None, None, |_, _| Ok(None), visit)
+        Ok(self.visit_multi_pack_prefix_paths(object_dir, None, false, |_, _| Ok(None), visit)?.paths)
     }
 
     /// As for visit_multi_pack_paths, stopping at a detached writer's base.
@@ -68,17 +68,27 @@ impl<H: HashKind> ObjectStore<H> {
         &self,
         object_dir: &Path,
         through: Option<Id<H>>,
-        mut order: Option<&mut Vec<Id<H>>>,
+        bitmap: bool,
         mut external: impl FnMut(Id<H>, usize) -> Result<Option<Vec<u8>>>,
         mut visit: impl FnMut(Id<H>, &Path),
-    ) -> Result<Vec<std::path::PathBuf>> {
-        self.visit_layers(
+    ) -> Result<MultiPackPrefix<H>> {
+        let mut order = Vec::new();
+        let mut missing = None;
+        let paths = self.visit_layers(
             object_dir,
             through,
             |id, index| visit(id, &index.path),
-            |sum, layer, _| layer.append_order(sum, order.as_deref_mut(), &mut external),
+            |sum, layer, base| {
+                // Git checks newest first. Keep validating newer layers at their
+                // actual global offsets, never the length of a partial order.
+                if bitmap && !layer.append_order(sum, base, &mut order, &mut external)? {
+                    missing = Some(sum);
+                }
+                Ok(())
+            },
             |index| index.path.clone(),
-        )
+        )?;
+        Ok(MultiPackPrefix { paths, order: missing.map_or(Ok(order), Err) })
     }
 
     /// Verified physical paths in chain order, including zero-row members.
@@ -144,7 +154,11 @@ impl<H: HashKind> ObjectStore<H> {
             through,
             |id, index| visit(id, index.checksum()),
             |sum, layer, _| {
-                layer.append_order(sum, order.as_deref_mut(), |_, _| Ok(None))?;
+                if let Some(order) = order.as_deref_mut()
+                    && !layer.append_order(sum, order.len(), order, |_, _| Ok(None))?
+                {
+                    return Err(invalid());
+                }
                 layer_end(sum, layer.count);
                 Ok(())
             },
@@ -603,18 +617,18 @@ impl Layer {
     fn append_order<H: HashKind>(
         &self,
         sum: Id<H>,
-        order: Option<&mut Vec<Id<H>>>,
+        base: usize,
+        order: &mut Vec<Id<H>>,
         external: impl FnMut(Id<H>, usize) -> Result<Option<Vec<u8>>>,
-    ) -> Result<()> {
-        let Some(order) = order else { return Ok(()) };
+    ) -> Result<bool> {
         let names = self.data.all()?.get(self.names.clone()).ok_or_else(invalid)?;
-        self.visit_order(sum, order.len(), external, |row| {
-            let at = row * H::LEN;
-            order.push(Id::from_bytes(names.get(at..at + H::LEN).ok_or_else(invalid)?).ok_or_else(invalid)?);
-            Ok(())
-        })?
-        .ok_or_else(invalid)?;
-        Ok(())
+        Ok(self
+            .visit_order(sum, base, external, |row| {
+                let at = row * H::LEN;
+                order.push(Id::from_bytes(names.get(at..at + H::LEN).ok_or_else(invalid)?).ok_or_else(invalid)?);
+                Ok(())
+            })?
+            .is_some())
     }
 
     fn visit_order<H: HashKind>(

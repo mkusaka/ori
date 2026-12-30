@@ -271,12 +271,11 @@ fn external_rollup_order_is_local_and_bound_to_its_layer() -> Test {
         assert!(matches!(b.as_slice(), [None, Some(0 | 1), None]));
         assert_ne!(a, b);
         let prefix = |data: Vec<u8>| {
-            let mut order = Vec::new();
             let mut ids = Vec::new();
-            store.visit_multi_pack_prefix_paths(
+            let prefix = store.visit_multi_pack_prefix_paths(
                 &objects,
                 Some(*middle),
-                Some(&mut order),
+                true,
                 |sum, _| {
                     assert_ne!(sum, *tip);
                     Ok(Some(if sum == *base { image(&[0], sum) } else { data.clone() }))
@@ -284,10 +283,24 @@ fn external_rollup_order_is_local_and_bound_to_its_layer() -> Test {
                 |id, _| ids.push(id),
             )?;
             assert_eq!(ids.len(), 3);
-            assert_eq!(order, [ids[0], ids[2], ids[1]]);
+            assert_eq!(prefix.order, Ok(vec![ids[0], ids[2], ids[1]]));
             Ok::<_, fori_core::Error>(())
         };
         prefix(image(&[1, 0], *middle))?;
+        for (through, missing, packs) in [(None, tip, 4), (Some(*middle), middle, 3), (Some(*base), base, 1)] {
+            let prefix = store.visit_multi_pack_prefix_paths(&objects, through, true, |_, _| Ok(None), |_, _| {})?;
+            assert_eq!(prefix.order, Err(*missing));
+            assert_eq!(prefix.paths.len(), packs);
+        }
+        // Missing order below a corrupt layer must not turn corruption into an idle success.
+        let corrupt = store.visit_multi_pack_prefix_paths(
+            &objects,
+            None,
+            true,
+            |sum, _| Ok((sum == *middle).then(|| image(&[1, 1], sum))),
+            |_, _| {},
+        );
+        assert!(corrupt.is_err());
         let mut damaged = image(&[0, 1], *middle);
         *damaged.last_mut().unwrap() ^= 1;
         for data in [damaged, image(&[0, 1], *base), image(&[0, 0], *middle), image(&[0, 2], *middle), vec![]] {

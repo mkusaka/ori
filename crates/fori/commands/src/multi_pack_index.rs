@@ -164,6 +164,11 @@ enum Action<'a> {
     Repack(u64),
 }
 
+pub(super) fn missing_reverse<H: HashKind>(sum: fori_core::Id<H>) -> ExitStatus {
+    let _ = writeln!(io::stderr().lock(), "error: could not load reverse index for MIDX {sum}");
+    ExitStatus::Code(255)
+}
+
 fn bitmap_failure() -> ExitStatus {
     let _ = writeln!(io::stderr().lock(), "error: could not write multi-pack bitmap");
     ExitStatus::Code(255)
@@ -259,9 +264,14 @@ fn write_layer<H: HashKind>(
         let through = through.map(fori_core::Id::<H>::parse).transpose()?;
         let inputs = pinned.iter().filter_map(|(path, stamp)| stamp.map(|s| (path, s)));
         let external = reverse_files(inputs.chain(moved.iter().map(|(path, stamp, _)| (path, *stamp))));
-        indexed.extend(store.visit_multi_pack_prefix_paths(root, through, order.as_mut(), external, |id, _| {
+        let prefix = store.visit_multi_pack_prefix_paths(root, through, options.bitmap, external, |id, _| {
             base.insert(id);
-        })?);
+        })?;
+        indexed.extend(prefix.paths);
+        order = match prefix.order {
+            Ok(rows) => options.bitmap.then_some(rows),
+            Err(sum) => return Ok(missing_reverse(sum)),
+        };
     } else if let Some(raw) = through {
         return Ok(missing(raw));
     }

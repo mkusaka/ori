@@ -173,7 +173,6 @@ fn prepare<H: HashKind>(
         return Err(changed());
     }
     let slots = packs.iter().map(|p| (&p.path, &p.catalog)).collect::<HashMap<_, _>>();
-    let mut order = bitmap.then(Vec::new);
     let mut selected = HashMap::new();
     let mut ids = Vec::new();
     let mut invalid = false;
@@ -184,19 +183,19 @@ fn prepare<H: HashKind>(
     let retained = if options.incremental { rows_before(keep) } else { 0 };
     let mut seen = 0;
     let external = super::reverse_files(pinned.iter().filter_map(|(path, stamp)| stamp.map(|s| (path, s))));
-    let prefix =
-        store.visit_multi_pack_prefix_paths(root, names.get(to).copied(), order.as_mut(), external, |id, path| {
-            if seen >= start {
-                ids.push(id);
-            }
-            if let Some(&owner) = all.get(path) {
-                invalid |= selected.insert(id, owner).is_some();
-            } else {
-                invalid = true;
-            }
-            seen += 1;
-        })?;
-    if invalid || !paths.starts_with(&prefix) {
+    let prefix = store.visit_multi_pack_prefix_paths(root, names.get(to).copied(), bitmap, external, |id, path| {
+        if seen >= start {
+            ids.push(id);
+        }
+        if let Some(&owner) = all.get(path) {
+            invalid |= selected.insert(id, owner).is_some();
+        } else {
+            invalid = true;
+        }
+        seen += 1;
+    })?;
+    let order = bitmap.then_some(prefix.order.map_err(|_| Error::invalid("could not determine preferred pack"))?);
+    if invalid || !paths.starts_with(&prefix.paths) {
         return Err(changed());
     }
     // Each bitmapped layer starts with its preferred pack. Other packs

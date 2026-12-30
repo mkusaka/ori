@@ -18,6 +18,13 @@ struct Unavailable {
     pack: std::path::PathBuf,
 }
 
+/// Verified physical membership is usable even when bitmap order is unavailable.
+pub struct MultiPackPrefix<H: HashKind> {
+    pub paths: Vec<PathBuf>,
+    /// Requested pseudo-pack order, or the newest layer lacking a reverse index.
+    pub order: Result<Vec<Id<H>>, Id<H>>,
+}
+
 pub(super) struct MultiIndex {
     layers: Vec<Layer>,
     pub(super) incremental: bool,

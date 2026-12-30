@@ -19,6 +19,7 @@ mod index;
 pub use index::Index as PackIndex;
 mod loose;
 mod midx;
+pub use midx::MultiPackPrefix;
 mod oidset;
 pub use oidset::OidSetOrder;
 mod pack;

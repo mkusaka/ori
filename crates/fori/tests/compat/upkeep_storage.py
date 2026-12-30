@@ -4966,6 +4966,113 @@ def check_rollup_limit(repo, tool, case):
     git('fsck', '--strict', '--full')
 
 
+def check_missing_order(repo, tool, case):
+    mode = case.removeprefix('missing-order-')
+    git = repo.setup
+    seed(repo)
+    pack = repo.root / '.git/objects/pack'
+    chain = pack / 'multi-pack-index.d/multi-pack-index-chain'
+    flat = pack / 'multi-pack-index'
+    write = ['multi-pack-index', 'write', '--incremental']
+    if mode.endswith('-v2'):
+        git('config', 'midx.version', '2')
+    git('repack', '-adn')
+    if mode == 'flat':
+        git('multi-pack-index', 'write')
+        missing = flat.read_bytes()[-len(git('rev-parse', 'HEAD').strip())//2:].hex()
+    else:
+        git(*write, *(['--bitmap'] if mode == 'ordered-base' else []))
+        missing = chain.read_text().strip()
+    if mode in ('embedded-tip', 'repack-embedded'):
+        # Build a valid global RIDX above the plain layer before removing
+        # the lower layer's external order. The tip must still validate.
+        index, = pack.glob('*.idx')
+        reverse = external_layer_order(chain, index)
+        git('commit', '--allow-empty', '-qm', 'ordered')
+        git('repack', '-dn')
+        git(*write, '--bitmap')
+        reverse.unlink()
+    if mode in ('deep', 'deep-v2', 'ordered-base', 'external-tip', 'prefix', 'auto', 'repack-deep', 'repack-external',
+                'idle-deep', 'idle-quiet', 'compact'):
+        prior = set(pack.glob('*.idx'))
+        git('commit', '--allow-empty', '-qm', 'middle')
+        git('repack', '-dn')
+        git(*write)
+        if mode in ('external-tip', 'repack-external'):
+            tip, = set(pack.glob('*.idx')) - prior
+            external_layer_order(chain, tip)
+        elif mode != 'prefix':
+            missing = chain.read_text().splitlines()[-1]
+    if mode in ('short', 'long', 'signature', 'version', 'hash', 'repack-short'):
+        index, = pack.glob('*.idx')
+        reverse = external_layer_order(chain, index)
+        raw = bytearray(reverse.read_bytes())
+        if mode.endswith('short'):
+            raw.pop()
+        elif mode == 'long':
+            raw.append(0)
+        else:
+            raw[{'signature': 0, 'version': 7, 'hash': 11}[mode]] ^= 1
+        reverse.write_bytes(raw)
+    idle = mode.startswith('idle')
+    repack = idle or mode.startswith('repack')
+    packed = mode in ('repack-packed', 'repack-quiet', 'repack-alias')
+    if not idle and mode not in ('write-idle', 'repack-alias'):
+        git('commit', '--allow-empty', '-qm', 'fresh')
+        if not repack or packed:
+            git('repack', '-dn')
+    if mode == 'repack-alias':
+        index, = pack.glob('*.idx')
+        for ext in ('.idx', '.pack'):
+            path = index.with_suffix(ext)
+            shutil.copyfile(path, path.with_name(path.name.replace('pack-', 'loose-')))
+    args = [*write, '--bitmap']
+    data = b''
+    if mode in ('detached', 'prefix', 'auto'):
+        args.append('--no-write-chain-file')
+        if mode in ('prefix', 'auto'):
+            # Without --stdin-packs, discovery always starts at the tip.
+            args.append('--base=' + chain.read_text().splitlines()[0])
+        if mode == 'prefix':
+            args.append('--stdin-packs')
+            data = b''.join(p.name.encode() + b'\n' for p in sorted(set(pack.glob('*.idx')) - prior))
+    if mode == 'compact':
+        args = ['multi-pack-index', 'compact', '--bitmap', '--incremental', *chain.read_text().splitlines()]
+    if repack:
+        args = ['repack', '--write-midx=incremental', '--write-bitmap-index']
+        if mode != 'idle-server':
+            args.append('-n')
+        if mode.endswith('quiet'):
+            args.append('-q')
+    def files():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in pack.rglob('*') if p.is_file()}
+    before = files()
+    expected = objects(repo)
+    status, out, err = repo.call(tool, args, data=data)
+    stdout = b'Nothing new to pack.\n' if (idle or packed) and not mode.endswith('quiet') else b''
+    expected_status = 0 if idle else 128 if mode == 'compact' else 255
+    assert (status, out) == (expected_status, stdout), (mode, status, out, err)
+    if idle:
+        assert not err, err
+        if mode == 'idle-server':
+            assert git('rev-parse', 'HEAD').strip() in (repo.root / '.git/info/refs').read_bytes()
+            index, = pack.glob('*.idx')
+            assert index.with_suffix('.pack').name.encode() in (pack.parent / 'info/packs').read_bytes()
+    elif mode == 'compact':
+        assert b'could not determine preferred pack' in err, err
+    else:
+        assert b'error: could not load reverse index for MIDX ' + missing.encode() + b'\n' in err, (mode, err)
+    after = files()
+    if tool != repo.git:
+        # Preflight must not install a new pack before discovering the missing order.
+        assert after == before, mode
+    else:
+        assert all(after[p][1] == state[1] for p, state in before.items()), mode
+    assert objects(repo) == expected and not list(pack.rglob('*.lock'))
+    git('multi-pack-index', 'verify')
+    git('fsck', '--strict', '--full')
+
+
 def check_repack_append(repo, tool):
     seed(repo)
     pack = repo.root / '.git/objects/pack'
@@ -8630,6 +8737,35 @@ def main():
                   'storage-stderr-verify',
                   'storage-stderr-empty',
                   'storage-stderr-batch',
+                  'missing-order-write',
+                  'missing-order-write-idle',
+                  'missing-order-flat',
+                  'missing-order-deep',
+                  'missing-order-deep-v2',
+                  'missing-order-ordered-base',
+                  'missing-order-embedded-tip',
+                  'missing-order-repack-embedded',
+                  'missing-order-compact',
+                  'missing-order-idle-server',
+                  'missing-order-external-tip',
+                  'missing-order-detached',
+                  'missing-order-prefix',
+                  'missing-order-auto',
+                  'missing-order-short',
+                  'missing-order-long',
+                  'missing-order-signature',
+                  'missing-order-version',
+                  'missing-order-hash',
+                  'missing-order-repack',
+                  'missing-order-repack-deep',
+                  'missing-order-repack-external',
+                  'missing-order-repack-short',
+                  'missing-order-repack-packed',
+                  'missing-order-repack-quiet',
+                  'missing-order-repack-alias',
+                  'missing-order-idle',
+                  'missing-order-idle-deep',
+                  'missing-order-idle-quiet',
                   'repack-append',
                   'standalone-index',
                   'pack-v3',
@@ -8956,6 +9092,8 @@ def main():
                 check_rollup_limit(repo, args.fori.resolve(), case)
             elif case.startswith('storage-stderr-'):
                 check_storage_stderr(repo, args.fori.resolve(), case)
+            elif case.startswith('missing-order-'):
+                check_missing_order(repo, args.fori.resolve(), case)
             elif case == 'repack-append':
                 check_repack_append(repo, args.fori.resolve())
             elif case.startswith('layer-incomplete-'):

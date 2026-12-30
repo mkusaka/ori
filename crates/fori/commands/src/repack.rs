@@ -523,12 +523,11 @@ fn append_midx<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options, bitmap: bo
     let prepared = prepare::<H>(ctx, opts)?;
     if Stamp::get(&chain)?.is_some() {
         if bitmap {
-            let mut order = Vec::new();
             let mut count = 0;
-            prepared.store.visit_multi_pack_prefix_paths(
+            let prefix = prepared.store.visit_multi_pack_prefix_paths(
                 root,
                 None,
-                Some(&mut order),
+                true,
                 |sum, len| {
                     let path = layers.join(format!("multi-pack-index-{sum}.rev"));
                     let Some(stamp) = Stamp::get(&path)? else { return Ok(None) };
@@ -536,8 +535,25 @@ fn append_midx<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options, bitmap: bo
                 },
                 |_, _| count += 1,
             )?;
-            if order.len() != count {
-                return Err(Error::unsupported("incomplete MIDX bitmap base"));
+            match prefix.order {
+                Err(sum) => {
+                    if prepared.plan.ids.is_empty() {
+                        // Git copies the chain without a bitmap step only when
+                        // every physical pack is indexed, including aliases.
+                        let indexed = prefix.paths.into_iter().collect::<HashSet<_>>();
+                        let packs = prune_packed::index_inputs::<H>(&dir)?;
+                        if !packs.is_empty()
+                            && packs.len() == indexed.len()
+                            && packs.iter().all(|p| indexed.contains(&p.path))
+                        {
+                            return prepared.run(ctx, None);
+                        }
+                        nothing_new(ctx, prepared.options.quiet)?;
+                    }
+                    return Ok(crate::multi_pack_index::missing_reverse(sum));
+                }
+                Ok(rows) if rows.len() != count => return Err(Error::unsupported("incomplete MIDX bitmap base")),
+                Ok(_) => (),
             }
         } else {
             prepared.store.verify_multi_pack_index(root)?;
@@ -554,6 +570,13 @@ fn append_midx<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options, bitmap: bo
     // the chain and the fresh pack inventory before publishing the new tip.
     let flag = if bitmap { "--bitmap" } else { "--no-bitmap" };
     crate::multi_pack_index::run(ctx, &["write".into(), "--incremental".into(), flag.into()])
+}
+
+fn nothing_new(ctx: &mut Context<'_>, quiet: bool) -> Result<()> {
+    if !quiet {
+        ctx.line(b"Nothing new to pack.")?;
+    }
+    Ok(())
 }
 
 pub(super) struct Prepared<H: HashKind> {
@@ -1593,9 +1616,7 @@ fn apply<H: HashKind>(
         |ids: &[Id<H>]| store.install_repack_bounded(ids, &opts.pack, &options, (&sources, None), limit, |_| Ok(None));
     let mut installed = Vec::new();
     if plan.ids.is_empty() {
-        if !opts.quiet {
-            ctx.line(b"Nothing new to pack.")?;
-        }
+        nothing_new(ctx, opts.quiet)?;
     } else if let Some(receipt) = install(&plan.ids)? {
         installed.push((receipt, plan.ids.as_slice()));
     } else {
