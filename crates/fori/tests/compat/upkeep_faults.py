@@ -78,6 +78,10 @@ def execute(repo, trace, tool, command, target=None, error=None, peer=None, *, c
     log, hit = repo.base / 'io.log', repo.base / 'hit'
     log.write_bytes(b'')
     env = dict(repo.env, **trace, OV_IO_LOG=str(log), OV_IO_UNLINK='1', OV_IO_CREATE='1')
+    pack_writer = tool != GIT and command in (COMMANDS['gc'], COMMANDS['repack'], COMMANDS['maintenance'])
+    if pack_writer:
+        # Pinned-directory unlinkat must not merge pack and reftable draft ordinals.
+        env['OV_IO_UNLINK_AT'] = '1'
     if target:
         op, nth, path, leaf = target
         env.update(OV_IO_OP=op, OV_IO_NTH=str(nth), OV_IO_LEAF=leaf, OV_IO_HIT=str(hit))
@@ -128,6 +132,11 @@ def execute(repo, trace, tool, command, target=None, error=None, peer=None, *, c
     else:
         raise AssertionError(('writer still alive', p.pid))
     events = [(op, n, pattern(path)) for op, n, path in sites(log, repo.root)]
+    if pack_writer:
+        check(not any(op == 'unlink' and path == 'tmp' for op, _, path in events), 'unqualified private draft unlink')
+        if not target:
+            check(any(op == 'unlink' and path == '.git/objects/pack/tmp' for op, _, path in events),
+                  'missing pack draft unlink')
     if target:
         check(hit.is_dir() and len(events) >= nth and events[nth-1] == (op, nth, path),
               ('missed or shifted injection', op, nth, path, events[nth-1:nth]))

@@ -1,6 +1,6 @@
 """Exercise control isolation without injecting a real process failure."""
 from collections import Counter
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import hashlib
 from io import StringIO
 from pathlib import Path
@@ -13,6 +13,35 @@ import upkeep_faults as faults
 
 
 class RecoveryControls(unittest.TestCase):
+    def test_private_unlinks_are_counted_per_pinned_directory(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            repo = SimpleNamespace(base=base, root=base / 'repo', env={})
+            candidate = Path('candidate')
+            paths = ['.git/objects/pack/tmp_fori_1_1', '.git/reftable/tmp_fori_1_2', '.git/objects/pack/tmp_fori_1_3']
+
+            def run(args, *, env, **kwargs):
+                names = (repo.root / p if '/' in p else p for p in paths)
+                Path(env['OV_IO_LOG']).write_bytes(b''.join(f'unlink {p}'.encode().ljust(1024, b'\0') for p in names))
+                proc = Mock(returncode=0)
+                proc.communicate.return_value = (b'', b'')
+                return nullcontext(proc)
+
+            with patch.object(faults.subprocess, 'Popen', side_effect=run) as spawn, \
+                    patch.object(faults.os, 'killpg', side_effect=ProcessLookupError):
+                for tool in (candidate, faults.GIT):
+                    for name, command in faults.COMMANDS.items():
+                        targets = faults.execute(repo, {}, tool, command)
+                        enabled = tool == candidate and name in ('gc', 'repack', 'maintenance')
+                        self.assertEqual(spawn.call_args.kwargs['env'].get('OV_IO_UNLINK_AT'), '1' if enabled else None)
+                        self.assertEqual([target[1] for target in targets], [1, 1, 2])
+                paths[:] = ['tmp_fori_1_1']
+                with self.assertRaisesRegex(AssertionError, 'unqualified private draft'):
+                    faults.execute(repo, {}, candidate, faults.COMMANDS['gc'])
+                paths[:] = ['.git/reftable/tmp_fori_1_2']
+                with self.assertRaisesRegex(AssertionError, 'missing pack draft'):
+                    faults.execute(repo, {}, candidate, faults.COMMANDS['gc'])
+
     def test_each_recovery_command_has_an_independent_ci_step(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-upkeep.yml').read_text()
         job = workflow.split('\n  recovery:', 1)[1].split('\n  stress:', 1)[0]

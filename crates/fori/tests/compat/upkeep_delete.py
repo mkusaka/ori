@@ -27,6 +27,46 @@ CASES = {
     'invalid': ['main@{0}', 'main'],
     'none': [],
     'locked': ['--rewrite', 'main@{0}', 'HEAD@{1}', 'main@{1}'],
+    'suffix-shift': ['--updateref', 'main@{0}@{2025-06-15 15:07:00 +0000}', 'main@{0}~1'],
+    'suffix-alias': ['--rewrite', 'main@{1}@{0}', 'refs/heads/main@{+1}'],
+    'suffix-preview': ['--dry-run', '--verbose', 'main@{0}@{now}', 'main@{1}^{}'],
+    'suffix-date': ['--updateref', 'main@{0}suffix', 'main@{@1750000050 +0000}'],
+}
+
+
+# The first two entries share second 1750000000; the tip is 100 seconds newer.
+# Freeze the selector clock between them so now and the newest row are distinct.
+NOW = 1750000050
+SELECTORS = {
+    # Selector text, removed message index (newest first) or no matching row.
+    'ordinal-before-date': ('0}@{2025-06-15 15:07:00 +0000}', 0),
+    'ordinal-before-time': ('0}@{now}', 0),
+    'ordinal-before-index': ('1}@{0}', 1),
+    'ordinal-before-peel': ('1}^{}', 1),
+    'ordinal-before-parent': ('0}~1', 0),
+    'padded': ('00001}', 1),
+    'positive': ('+1}', 1),
+    'space': ('  +01}', 1),
+    'last': ('2}suffix', 2),
+    'out-of-range': ('3}@{now}', None),
+    'clock': ('now}', 1),
+    'zero': ('@0}', 1),
+    'zero-padded': ('@00}', 1),
+    'zero-east': ('@0 +0000}', 1),
+    'zero-west': ('@0 -0000}', 1),
+    'never': ('never}', 0),
+    'epoch': ('1970-01-01T00:00:00Z}', 0),
+    'stamp': ('@1750000050}', 1),
+    'stamp-zone': ('@1750000050 -0300}', 1),
+    'stamp-equal': ('@1750000000 +0000}', None),
+    'stamp-tip': ('@1750000100 +0000}', 1),
+    'stamp-after': ('@1750000101 +0000}', 0),
+    'seconds': ('49 seconds ago}', 1),
+    'equal-age': ('50.seconds.ago}', None),
+    'minute': ('1.minute.ago}', None),
+    'hours': ('2 hours ago}', None),
+    'day': ('1.day.ago}', None),
+    'week': ('1 week ago}', None),
 }
 
 
@@ -44,7 +84,17 @@ def observe(base, seed, tool, case, table, names, initial):
         lock = repo.dot / ('reftable/tables.list.lock' if table else 'refs/heads/main.lock')
         lock.write_bytes(b'other writer')
         held = private_stamp(lock)
-    p = repo.run(['reflog', 'delete', *CASES[case]], exe=tool)
+    if case in SELECTORS:
+        repo.env['GIT_TEST_DATE_NOW'] = str(NOW)
+        tail, removed = SELECTORS[case]
+        args = ['--rewrite', '--updateref', 'main@{' + tail]
+        expected_messages = repo.git('reflog show --format=%gs main').splitlines()
+        expected_tip = repo.oid('main~1' if removed == 0 else 'main')
+        if removed is not None:
+            expected_messages.pop(removed)
+    else:
+        args = CASES[case]
+    p = repo.run(['reflog', 'delete', *args], exe=tool)
     expected = 255 if case in ('missing', 'invalid', 'none', 'locked') else 0
     if table and case == 'locked':
         expected = 251
@@ -54,13 +104,46 @@ def observe(base, seed, tool, case, table, names, initial):
         lock.unlink()
     check(not list(repo.dot.rglob('*.lock')), ('left lock', case))
     after = raw(repo, table)
-    if case in ('none', 'preview'):
+    if case in SELECTORS:
+        check(repo.git('reflog show --format=%gs main').splitlines() == expected_messages,
+              (case, tool.name, 'deleted the wrong log row'))
+        check(repo.oid('main') == expected_tip, (case, tool.name, 'wrong branch tip'))
+    if case in ('none', 'preview', 'suffix-preview'):
         check(before == after, ('changed log without deletion', case))
     state = receipts(repo, GIT, names)
     check(state[0] == initial[0] and state[3] == initial[3], ('changed HEAD target or objects', case))
     verify(repo, names, state)
     repo.git('fsck --full --strict')
     return p.returncode, p.stdout, state, after
+
+
+def refusals(base, seed, table, names, initial):
+    repo = Repo(base / 'refusals', FORI, {}, table, seed=seed)
+    (repo.dot / 'info/exclude.lock').write_bytes(b'peer')
+    before = {path: private_stamp(path) for path in repo.dot.rglob('*') if path.is_file()}
+    selectors = (
+        'main@{4294967296}',
+        'main@{2147483648}@{2025-06-15 15:07:00 +0000}',
+        'main@{@1 +0000}',
+        'main@{@99999999 +0000}',
+        'main@{@4102444800 +0000}',
+        'main@{@@0 +0000}',
+        'main@{0002.days.ago}',
+        'main@{100000000.seconds.ago}',
+        'main@{2025-06-15 15:07:00 +0000}@{0}',
+        'main@{2025-06-15 15:07:00 +0000}suffix',
+        'main@{0}@{upstream}',
+        'main@{+1',
+    )
+    for selector in selectors:
+        # An unsafe selector must not permit the valid first deletion to commit.
+        p = repo.run(['reflog', 'delete', '--rewrite', '--updateref', 'main@{0}', selector], exe=FORI)
+        check(p.returncode == 128 and p.stderr and not p.stdout, ('unsafe selector', selector, p.returncode))
+        check(before == {path: private_stamp(path) for path in repo.dot.rglob('*') if path.is_file()},
+              ('changed a generation before refusing', selector))
+    verify(repo, names, initial)
+    repo.git('fsck --strict --full')
+    print('PASS delete selector refusals', len(selectors), flush=True)
 
 
 def append_race(base, seed, table, names):
@@ -90,12 +173,13 @@ def compare(base, kind, race):
     seed.commit('three')
     names = seed.git('cat-file --batch-all-objects --batch-check=%(objectname)') + b'\n'
     initial = receipts(seed, GIT, names)
-    for case in CASES:
+    for case in (*CASES, *SELECTORS):
         left = observe(base / (case + '-reference'), seed, GIT, case, table, names, initial)
         right = observe(base / (case + '-candidate'), seed, FORI, case, table, names, initial)
         check(left == right, (kind, case, [(a, b) for a, b in zip(left, right) if a != b]))
         print('PASS reflog delete', kind, case, left[0], flush=True)
     if race:
+        refusals(base, seed, table, names, initial)
         append_race(base, seed, table, names)
 
 
