@@ -1,15 +1,17 @@
 """Compare the complete foreground maintenance pass and its single background GC."""
 import argparse
+import hashlib
 from itertools import permutations
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import time
 
 from overlap import FORI, GIT, check
 from upkeep_cleanup import completed
-from upkeep_expiry import stack
-from upkeep_faults import locks, private_stamp, receipts, verify
+from upkeep_expiry import record, stack
+from upkeep_faults import locks, private_stamp, receipts, table_inventory, verify
 from upkeep_gc_expire import EXPIRE, RUN, logs, prepare
 from upkeep_gc_refs import PACK
 from upkeep_graph_gc import BACKGROUND, FOREGROUND
@@ -40,8 +42,9 @@ def fixture(base, kind, tool, case):
     return r
 
 
-def run(base, kind, tool, case, order):
+def run(base, kind, tool, case, order, observed):
     r = fixture(base, kind, tool, case)
+    observed['repo'] = r
     pid = r.dot / 'gc.pid'
     if case == 'held':
         (r.dot / 'objects/maintenance.lock').write_bytes(b'other maintenance')
@@ -49,6 +52,7 @@ def run(base, kind, tool, case, order):
         pid.write_bytes(b'1 other-host')
     saved = locks(r), private_stamp(pid, optional=True)
     names = r.git('cat-file --batch-all-objects --batch-check=%(objectname)') + b'\n'
+    observed['names'] = names
     before = receipts(r, GIT, names)
     old = logs(r)
     calls = r.root / 'calls'
@@ -71,7 +75,8 @@ def run(base, kind, tool, case, order):
     gc = ran and case != 'idle-gc'
     hooks = 0 if case in ('manual', 'held', 'idle') else 1 + int(gc)
     check((calls.read_bytes() if calls.exists() else b'') == b'locked\n' * hooks, (case, 'hook calls'))
-    regions = [(e['category'], e['label']) for e in map(json.loads, trace.read_text().splitlines())
+    observed['trace'] = trace.read_bytes()
+    regions = [(e['category'], e['label']) for e in map(json.loads, observed['trace'].decode().splitlines())
                if e['event'] == 'region_enter' and e.get('category') in ('maintenance', 'maintenance foreground')]
     foreground = [label for category, label in regions if category == 'maintenance foreground']
     check(foreground == [task for task in order if task in foreground], ('order', case, order, regions))
@@ -94,11 +99,74 @@ def run(base, kind, tool, case, order):
     expected = {name: b'' for name in old} if ran else old
     check(logs(r) == expected, 'unexpected log cuts')
     after = receipts(r, GIT, names)
+    observed['receipts'] = after
     check(before[:2] == after[:2] and before[3] == after[3], 'changed refs or objects')
     check(after[2] == (b'' if ran else before[2]), 'wrong complete log inventory')
     verify(r, names, after)
     r.git('fsck --strict --full')
-    return regions, after, stack(r) if kind.endswith('reftable') else None
+    observed['stack'] = stack(r) if kind.endswith('reftable') else None
+    return regions, after, observed['stack']
+
+
+def detach_evidence(kind, side, observed):
+    r = observed.get('repo')
+    if r is None:
+        return
+    # Never run maintenance again. Prefer the exact inputs to the failed comparison.
+    r.env.pop('GIT_TRACE2_EVENT', None)
+    trace = observed.get('trace')
+    path = r.base / 'events'
+    if trace is None:
+        trace = path.read_bytes() if path.exists() else b''
+    events = []
+    for line in trace.splitlines():
+        try:
+            e = json.loads(line)
+        except (ValueError, UnicodeError):
+            events.append(['invalid', len(line), hashlib.sha256(line).hexdigest()])
+            continue
+        if e.get('category') in ('maintenance', 'maintenance foreground'):
+            events.append([e['event'], e['category'], e.get('label')])
+    calls = r.root / 'calls'
+    print('DETACH trace', side, json.dumps(dict(events=events, bytes=len(trace), complete=trace.endswith(b'\n'),
+          hooks=calls.read_bytes().splitlines().count(b'locked') if calls.exists() else 0,
+          maintenance=(r.dot / 'objects/maintenance.lock').exists(), pid=(r.dot / 'gc.pid').exists(),
+          indexes=len(list(r.packs.glob('*.idx'))))), flush=True)
+    if kind.endswith('reftable'):
+        try:
+            snapshot = observed.get('stack')
+            if snapshot is None:
+                snapshot, residue = table_inventory(r)
+                print('DETACH unlisted', side, len(residue), flush=True)
+            record(sys.stdout, kind, 'detach-' + side, snapshot, None)
+        except Exception as error:
+            print('DETACH stack unavailable', side, type(error).__name__, flush=True)
+    if 'names' in observed:
+        for reader, tool in [('git', GIT), ('candidate', FORI)]:
+            try:
+                state = observed.get('receipts') if reader == 'git' else None
+                if state is None:
+                    state = receipts(r, tool, observed['names'])
+                for key, value in zip(('HEAD', 'refs', 'logs', 'objects'), state):
+                    print('DETACH receipt', side, reader, key, value.hex(), flush=True)
+            except Exception as error:
+                print('DETACH receipts unavailable', side, reader, type(error).__name__, flush=True)
+
+
+def paired(root, i, kind, case, order):
+    control, candidate = {}, {}
+    try:
+        a = run(root / f'git-{i}', kind, GIT, case, order, control)
+        b = run(root / f'fori-{i}', kind, FORI, case, order, candidate)
+        check(a == b, (case, order, a[0], b[0], 'receipts', a[1] == b[1], 'stack', a[2] == b[2]))
+    except Exception:
+        if case == 'detach':
+            for side, observed in [('control', control), ('candidate', candidate)]:
+                try:
+                    detach_evidence(kind, side, observed)
+                except Exception as error:
+                    print('DETACH evidence unavailable', side, type(error).__name__, flush=True)
+        raise
 
 
 def protected(base, kind, case):
@@ -139,9 +207,7 @@ if __name__ == '__main__':
                       ('held', TASKS), ('busy', TASKS), ('veto', TASKS), ('disabled', TASKS),
                       ('detach', (REFS, GC, EXPIRE_LOGS))])
         for i, (case, order) in enumerate(cases):
-            a = run(root / f'git-{i}', args.kind, GIT, case, order)
-            b = run(root / f'fori-{i}', args.kind, FORI, case, order)
-            check(a == b, (case, order, a[0], b[0], 'receipts', a[1] == b[1], 'stack', a[2] == b[2]))
+            paired(root, i, args.kind, case, order)
             print('PASS gc group', args.kind, case, order, flush=True)
         if args.native:
             for case in ('invalid', 'stopped', 'locked', 'late', 'unsupported'):

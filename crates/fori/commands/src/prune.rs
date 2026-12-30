@@ -372,12 +372,76 @@ pub(super) fn expiry_timestamp(value: &[u8]) -> Result<Option<u64>> {
     }
 }
 
-pub(super) fn expiry_quantity(word: &[u8]) -> Result<u64> {
-    // A leading timestamp can win over the unit in Git's date parser.
+fn expiry_quantity(word: &[u8]) -> Result<u64> {
+    // A timestamp can win over the unit even after earlier quantities.
     match std::str::from_utf8(word).ok().and_then(|s| s.parse::<u64>().ok()) {
         Some(n @ 0..100_000_000) => Ok(n),
         _ => Err(Error::unsupported("expiry quantity")),
     }
+}
+
+fn age_words(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
+    raw.split(|c| matches!(c, b'.' | b' ')).filter(|w| !w.is_empty())
+}
+
+fn scale(unit: &[u8]) -> Option<u64> {
+    fori_repo::unit_seconds(unit.strip_suffix(b"s").unwrap_or(unit))
+}
+
+pub(super) fn fixed_units(raw: &[u8]) -> bool {
+    age_words(raw).nth(1).and_then(scale).is_some()
+}
+
+// Git tries an absolute date before approxidate. A compact clock can combine
+// with a compact date or with three separate calendar fields across units.
+pub(super) fn fixed_age(raw: &[u8], option: Option<&str>) -> Result<u64> {
+    let unsupported = || Error::unsupported("relative expiry date");
+    let mut words = age_words(raw);
+    let mut age = 0u64;
+    let mut fields = 0usize;
+    let mut clock = false;
+    let mut calendar = false;
+    while let Some(word) = words.next() {
+        if word == b"ago" {
+            if words.next().is_some() {
+                return Err(unsupported());
+            }
+            break;
+        }
+        if !word.iter().all(u8::is_ascii_digit) || (word.len() > 2 && word.starts_with(b"0")) {
+            return Err(unsupported());
+        }
+        if fields != 0
+            && let Some(option) = option
+            && word.len() >= 10
+            && std::str::from_utf8(word).ok().and_then(|s| s.parse::<i32>().ok()).is_none()
+        {
+            return Err(Error::invalid(format!(
+                "invalid timestamp '{}' given to '--{option}'",
+                String::from_utf8_lossy(raw)
+            )));
+        }
+        let n = expiry_quantity(word)?;
+        let scale = words.next().and_then(scale).ok_or_else(unsupported)?;
+        age = age.checked_add(n * scale).ok_or_else(unsupported)?;
+        fields += 1;
+        clock |= word.len() == 6;
+        calendar |= word.len() == 8;
+    }
+    if fields == 0 || (clock && (calendar || fields >= 4)) {
+        return Err(unsupported());
+    }
+    Ok(age)
+}
+
+// Do not extend the shared worktree or index cleanup grammar with compound ages.
+pub(super) fn collection_cutoff(value: &[u8]) -> Result<u64> {
+    if fixed_units(value) {
+        let age = fixed_age(value, None)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("system time"))?;
+        return now.as_secs().checked_sub(age).ok_or_else(|| Error::unsupported("relative expiry date"));
+    }
+    cutoff(value)
 }
 
 // Other consumers (including shared-index cleanup) have separate config rules.
@@ -456,10 +520,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     eprintln!("error: option `expire' requires a value");
                     return Ok(ExitStatus::Usage);
                 };
-                opts.expiry = cutoff(value.as_bytes())?;
+                opts.expiry = collection_cutoff(value.as_bytes())?;
             }
             value if value.starts_with(b"--expire=") => {
-                opts.expiry = cutoff(value.strip_prefix(b"--expire=").unwrap_or_default())?
+                opts.expiry = collection_cutoff(value.strip_prefix(b"--expire=").unwrap_or_default())?
             }
             b"-" => return Ok(ExitStatus::Usage),
             [b'-', flags @ ..] => {

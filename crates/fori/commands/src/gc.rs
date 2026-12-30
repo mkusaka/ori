@@ -39,7 +39,7 @@ pub(super) fn check_expiries(ctx: &Context<'_>) -> Result<bool> {
             continue;
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("clock"))?;
-        let cutoff = if key == "gc.pruneexpire" { prune::cutoff(value)? } else { prune::expiry(value)? };
+        let cutoff = if key == "gc.pruneexpire" { prune::collection_cutoff(value)? } else { prune::expiry(value)? };
         if value == b"false" || cutoff >= now.as_secs() {
             return Err(invalid());
         }
@@ -125,7 +125,7 @@ fn start(
             _ => return Err(Error::unsupported("gc option")),
         }
     }
-    opts.expiry = prune::cutoff(date)?;
+    opts.expiry = prune::collection_cutoff(date)?;
     if let Some(task) = invocation {
         opts.auto = task.auto;
         opts.quiet = task.quiet;

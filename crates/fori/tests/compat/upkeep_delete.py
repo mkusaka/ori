@@ -67,6 +67,12 @@ SELECTORS = {
     'hours': ('2 hours ago}', None),
     'day': ('1.day.ago}', None),
     'week': ('1 week ago}', None),
+    'compound-before': ('20 seconds 29 seconds ago}', 1),
+    'compound-equal': ('20.seconds.30.seconds.ago}', None),
+    'compound-after': ('20 seconds 31 seconds}', None),
+    'compound-zero': ('0 minutes 49 seconds ago}', 1),
+    'compound-three': ('0.hours.1.second.48.seconds.ago}', 1),
+    'compound-units': ('1 week 2 days ago}', None),
 }
 
 
@@ -130,6 +136,12 @@ def refusals(base, seed, table, names, initial):
         'main@{@@0 +0000}',
         'main@{0002.days.ago}',
         'main@{100000000.seconds.ago}',
+        'main@{0 days 500000000 seconds ago}',
+        'main@{1 day 0002 hours ago}',
+        'main@{1 day 99999999 weeks ago}',
+        'main@{1 day 2 months ago}',
+        'main@{20200101 seconds 120000 seconds ago}',
+        'main@{2020 seconds 01 hours 02 minutes 120000 seconds ago}',
         'main@{2025-06-15 15:07:00 +0000}@{0}',
         'main@{2025-06-15 15:07:00 +0000}suffix',
         'main@{0}@{upstream}',

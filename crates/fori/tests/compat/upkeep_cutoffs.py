@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 
 from overlap import FORI, GIT, Repo, check
 from upkeep_expiry import stack
@@ -197,22 +198,22 @@ def prune(base, seed, table, tool):
     print('PASS prune cutoff', tool.name, 'early, equal and future', flush=True)
 
 
-def zoned_objects(base, seed, table, tool, cmd):
+def collect_objects(base, seed, table, tool, cmd, stamps):
     r = Repo(base, tool, {}, table, seed=seed)
     r.env['TZ'] = 'EST5'
     held = r.dot / 'info/exclude.lock'
     held.write_bytes(b'other writer')
     before = locks(r)
     objects = []
-    for stamp in (1749999999, 1750000000, 1750000001):
+    for stamp in stamps:
         content = f'pending {stamp}\n'.encode()
         oid = r.git('hash-object -w --stdin', data=content).decode()
         loose = r.dot / 'objects' / oid[:2] / oid[2:]
         os.utime(loose, (stamp, stamp))
         objects.append((oid, content))
     p = r.run(cmd, exe=tool)
-    check(not p.returncode and not p.stderr and not p.stdout, ('zoned collection failed', cmd, tool.name, p.returncode))
-    check(locks(r) == before and not (r.dot / 'gc.pid').exists(), 'changed lock during zoned collection')
+    check(not p.returncode and not p.stderr and not p.stdout, ('collection failed', cmd, tool.name, p.returncode))
+    check(locks(r) == before and not (r.dot / 'gc.pid').exists(), 'changed lock during collection')
     # A surviving blob may now be in a cruft pack. Verify contents, not loose paths.
     for reader in (GIT, FORI):
         for oid, _ in objects[:2]:
@@ -250,8 +251,9 @@ def zoned(base, seed, kind, table, names, initial):
         'gc-east': ['-c', 'gc.pruneExpire=2025-06-16T00:06:40+0900', 'gc', '--quiet', '--no-detach'],
         'task-z': ['-c', 'gc.pruneExpire=2025-06-15T15:06:40Z', 'maintenance', 'run', '--no-detach', '--task=gc'],
     }.items():
-        a = zoned_objects(base / (case + '-git'), seed, table, GIT, cmd)
-        b = zoned_objects(base / (case + '-candidate'), seed, table, FORI, cmd)
+        stamps = (1749999999, 1750000000, 1750000001)
+        a = collect_objects(base / (case + '-git'), seed, table, GIT, cmd, stamps)
+        b = collect_objects(base / (case + '-candidate'), seed, table, FORI, cmd, stamps)
         check(a == b, (case, 'different refs after late publication'))
         print('PASS cutoff', kind, case, flush=True)
     expire = ['reflog', 'expire', '--expire-unreachable=never', 'main']
@@ -269,6 +271,100 @@ def zoned(base, seed, kind, table, names, initial):
         b = zoned_logs(base / (case + '-candidate'), seed, table, FORI, cmd, expected, names, initial)
         check(a == b, (case, 'different zoned reflog state'))
         print('PASS cutoff', kind, case, flush=True)
+
+
+def durations(base, seed, kind, table):
+    # The youngest witness must survive a nine-day policy but not an eight-day one.
+    # Keep every boundary hours from the real clock, including during GC repacking.
+    now = int(time.time())
+    stamps = [now - hours * 3600 for hours in (300, 220, 204)]
+    gc = ['gc', '--quiet', '--no-detach']
+    task = ['maintenance', 'run', '--quiet', '--no-detach', '--task=gc']
+    for case, cmd in {
+        'prune-pair': ['prune', '--expire=1.week.2.days.ago'],
+        'prune-space': ['prune', '--expire', '2 days 1 week'],
+        'prune-three': ['prune', '--expire=1 week 1 day 24 hours ago'],
+        'gc-units': [*gc, '--prune=8.days.24.hours.ago'],
+        'gc-config': ['-c', 'gc.pruneExpire=1 week 48 hours', *gc],
+        'task-config': ['-c', 'gc.pruneExpire=1.week.1.day.1440.minutes.ago', *task],
+    }.items():
+        a = collect_objects(base / (case + '-git'), seed, table, GIT, cmd, stamps)
+        b = collect_objects(base / (case + '-candidate'), seed, table, FORI, cmd, stamps)
+        check(a == b, (case, 'different refs after late publication'))
+        print('PASS compound collection', kind, case, flush=True)
+
+    logs = Repo(base / 'logs', GIT, {}, table, seed=seed)
+    for stamp, label in zip(stamps, ('old', 'middle', 'young')):
+        logs.env['GIT_COMMITTER_DATE'] = f'@{stamp} +0000'
+        logs.commit(label)
+    names = logs.git('cat-file --batch-all-objects --batch-check=%(objectname)') + b'\n'
+    before = receipts(logs, GIT, names)
+    expire = ['reflog', 'expire', '--expire-unreachable=never', 'main']
+    for case, cmd in {
+        'expire-pair': [*expire, '--expire=1.week.2.days.ago'],
+        'expire-three': [*expire, '--expire', '1 week 1 day 24 hours'],
+        'expire-zero': [*expire, '--expire=0.weeks.9.days.ago'],
+        'gc-pattern': ['-c', 'gc.refs/heads/main.reflogExpire=1 week 48 hours ago', *gc],
+        'task-pattern': ['-c', 'gc.reflogExpire=1.week.2.days.ago', *task],
+    }.items():
+        results = []
+        for i, tool in enumerate((GIT, FORI)):
+            r = Repo(base / f'{case}-{i}', tool, {}, table, seed=logs)
+            p = r.run(cmd, exe=tool)
+            check(not p.returncode and not p.stdout and not p.stderr, (case, tool.name, p.returncode))
+            check(not locks(r) and not (r.dot / 'gc.pid').exists(), (case, 'leaked lock'))
+            messages = r.git('reflog show --format=%gs main').splitlines()
+            check(messages == [b'commit: young', b'commit: future'], (case, 'wrong log cut', messages))
+            state = receipts(r, GIT, names)
+            check(state[:2] == before[:2] and state[3] == before[3], (case, 'changed tips or objects'))
+            verify(r, names, state)
+            r.git('fsck --strict --full')
+            results.append((state, physical(r, table)))
+        check(results[0] == results[1], (case, 'different log images'))
+        print('PASS compound expiry', kind, case, flush=True)
+
+
+def unsupported_ages(base, seed, table):
+    r = Repo(base, FORI, {}, table, seed=seed)
+    # A quantity which looks like a timestamp can alter the interpretation of
+    # earlier terms. Do not authorize a cut on either side of the ambiguity.
+    r.env['GIT_COMMITTER_DATE'] = '@1000000000 +0000'
+    r.commit('middle')
+    messages = r.git('reflog show --format=%gs main').splitlines()
+    check(len(messages) == 4 and messages[0] == b'commit: middle', 'missing old log witness')
+    oid = r.git('hash-object -w --stdin', data=b'pending duration check\n').decode()
+    loose = r.dot / 'objects' / oid[:2] / oid[2:]
+    os.utime(loose, (1000000000, 1000000000))
+    (r.dot / 'info/exclude.lock').write_bytes(b'peer')
+    before = {p: private_stamp(p) for p in r.dot.rglob('*') if p.is_file()}
+    count = 0
+    for age in ('0 days 500000000 seconds ago', '50.days.100000000.seconds.ago',
+                '1 hour 2 minutes 1500000000 seconds ago', '20200101 seconds 120000 seconds ago',
+                '2020 seconds 01 hours 02 minutes 120000 seconds ago', '1 day 0002 hours ago',
+                '0002.days.1.hour.ago', '1 day 2 hours ago 3 seconds', '1 day 2 months ago',
+                '1 day 99999999 weeks ago'):
+        for cmd in (
+            ['reflog', 'expire', '--expire=' + age, '--expire-unreachable=never', 'main'],
+            ['reflog', 'expire', '--expire-unreachable=' + age, '--expire=all', 'main'],
+            ['reflog', 'expire', '--expire=' + age, '--expire=all', 'main'],
+            ['prune', '--expire=' + age, '--expire=now'],
+            ['gc', '--no-detach', '--prune=' + age],
+            ['-c', 'gc.pruneExpire=' + age, 'gc', '--no-detach', '--prune=now'],
+            ['-c', 'gc.reflogExpire=' + age, 'maintenance', 'run', '--no-detach', '--task=gc'],
+            ['-c', 'gc.refs/heads/main.reflogExpire=' + age, 'reflog', 'expire', '--all'],
+        ):
+            p = r.run(cmd, exe=FORI)
+            check(p.returncode == 128 and p.stderr and not p.stdout, ('unsafe age', cmd, p.returncode))
+            check(before == {path: private_stamp(path) for path in r.dot.rglob('*') if path.is_file()},
+                  ('published before validating age', cmd))
+            count += 1
+    check(messages == r.git('reflog show --format=%gs main').splitlines(), 'lost log witness')
+    r.git(['update-ref', 'refs/pending', oid])
+    for reader in (GIT, FORI):
+        p = r.run(['cat-file', 'blob', 'refs/pending'], exe=reader)
+        check(not p.returncode and p.stdout == b'pending duration check\n', 'lost late publication')
+    r.git('fsck --strict --full')
+    print('PASS compound cutoff refusals', count, 'and late publication', flush=True)
 
 
 def unsupported_zones(base, seed, table):
@@ -311,8 +407,10 @@ def compare(base, kind, *, native=False):
     check(len(seed.git('reflog show --format=%gs main').splitlines()) == 3, 'missing fixture rows')
     names = seed.git('cat-file --batch-all-objects --batch-check=%(objectname)') + b'\n'
     initial = receipts(seed, GIT, names)
+    durations(base / 'ages', seed, kind, table)
     zoned(base, seed, kind, table, names, initial)
     if native:
+        unsupported_ages(base / 'bad-ages', seed, table)
         unsupported_zones(base / 'unsupported', seed, table)
     for index, tool in enumerate((GIT, FORI)):
         pending(base / f'pending-{index}', seed, table, tool)
@@ -335,7 +433,7 @@ def compare(base, kind, *, native=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kind', required=True, choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'])
-    parser.add_argument('--native', action='store_true', help='check conservative calendar refusals')
+    parser.add_argument('--native', action='store_true', help='check conservative date refusals')
     args = parser.parse_args()
     with TemporaryDirectory() as tmp:
         compare(Path(tmp).resolve(), args.kind, native=args.native)

@@ -262,16 +262,9 @@ fn delete_date(value: &[u8]) -> Result<u64> {
         }
         return crate::prune::expiry_timestamp(raw)?.ok_or_else(unsupported);
     }
-    let text = std::str::from_utf8(value).map_err(|_| unsupported())?;
-    let mut words = text.split(['.', ' ']);
-    if let (Some(amount), Some(unit), Some("ago"), None) = (words.next(), words.next(), words.next(), words.next())
-        && fori_repo::unit_seconds(unit.strip_suffix('s').unwrap_or(unit).as_bytes()).is_some()
-    {
-        if !amount.bytes().all(|c| c.is_ascii_digit()) || (amount.starts_with('0') && amount.len() > 2) {
-            return Err(unsupported());
-        }
-        crate::prune::expiry_quantity(amount.as_bytes())?;
-        return crate::rev_list::approximate(text, false);
+    if crate::prune::fixed_units(value) {
+        let age = crate::prune::fixed_age(value, None)?;
+        return crate::rev_list::approximate("now", false)?.checked_sub(age).ok_or_else(unsupported);
     }
     absolute_date(value)
 }

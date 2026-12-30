@@ -46,36 +46,8 @@ fn date(raw: &[u8], now: u64, option: Option<&str>) -> Result<u64> {
         return Ok(stamp);
     }
     let raw = raw.strip_prefix(b"@").unwrap_or(raw);
-    let mut it = raw.split(|c| matches!(c, b'.' | b' ')).filter(|s| !s.is_empty());
-    let unsupported = || Error::unsupported("reflog expiry date");
-    let n = crate::prune::expiry_quantity(it.next().unwrap_or_default())?;
-    let unit = it.next().ok_or_else(unsupported)?;
-    let seconds =
-        |unit: &[u8]| fori_repo::unit_seconds(unit.strip_suffix(b"s").unwrap_or(unit)).ok_or_else(unsupported);
-    let first = n.saturating_mul(seconds(unit)?);
-    let mut cutoff = now.saturating_sub(first);
-    while let Some(token) = it.next() {
-        if token == b"ago" {
-            return if it.next().is_none() { Ok(cutoff) } else { Err(unsupported()) };
-        }
-        // A leading number can be an absolute timestamp. Subsequent
-        // quantities are parsed as signed int by Git's approxidate_digit.
-        if first > now || !token.iter().all(u8::is_ascii_digit) || (token.len() > 2 && token.starts_with(b"0")) {
-            return Err(unsupported());
-        }
-        let amount = std::str::from_utf8(token).ok().and_then(|s| s.parse::<u64>().ok());
-        let Some(amount) = amount.filter(|&n| i32::try_from(n).is_ok()) else {
-            let option = option.ok_or_else(unsupported)?;
-            return Err(Error::invalid(format!(
-                "invalid timestamp '{}' given to '--{option}'",
-                String::from_utf8_lossy(raw)
-            )));
-        };
-        let unit = it.next().ok_or_else(unsupported)?;
-        let delta = amount.checked_mul(seconds(unit)?).ok_or_else(unsupported)?;
-        cutoff = cutoff.checked_sub(delta).ok_or_else(unsupported)?;
-    }
-    Ok(cutoff)
+    let age = crate::prune::fixed_age(raw, option)?;
+    now.checked_sub(age).ok_or_else(|| Error::unsupported("reflog expiry date"))
 }
 
 impl<'a, H: HashKind> Policy<'a, H> {
@@ -325,6 +297,41 @@ mod tests {
         assert!(prune::expiry(b"@4102444800 -0700").is_err());
         assert!(prune::expiry(b"4102444799").is_err());
         assert_eq!(prune::expiry(b"@1750000000")?, 1_750_000_000);
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_ages() -> Result<()> {
+        use crate::prune;
+        let now = 1_750_000_000;
+        for (raw, age) in [
+            ("1 week 2 days", 777_600),
+            ("1.day.2.hours.3.minutes.4.seconds.ago", 93_784),
+            ("0 minutes 49 seconds ago", 49),
+            ("1 day 100000 seconds ago", 186_400),
+            ("1 day 99999999 seconds ago", 100_086_399),
+        ] {
+            assert_eq!(date(raw.as_bytes(), now, None)?, now - age);
+            assert_eq!(prune::fixed_age(raw.as_bytes(), None)?, age);
+            assert!(prune::expiry(raw.as_bytes()).is_err());
+            assert!(prune::cutoff(raw.as_bytes()).is_err());
+        }
+        for raw in [
+            "0 days 500000000 seconds ago",
+            "50 days 100000000 seconds ago",
+            "1 day 2 hours 100000000 seconds ago",
+            "20200101 seconds 120000 seconds ago",
+            "2020 seconds 01 hours 02 minutes 120000 seconds ago",
+            "1 day 0002 hours ago",
+            "0002 days 1 hour ago",
+            "1 day 99999999 weeks ago",
+            "1 day 2 months ago",
+            "1 day ago 2 hours",
+            "1 day 1",
+        ] {
+            assert!(date(raw.as_bytes(), now, None).is_err(), "{raw}");
+            assert!(prune::collection_cutoff(raw.as_bytes()).is_err(), "{raw}");
+        }
         Ok(())
     }
 
