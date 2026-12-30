@@ -770,16 +770,9 @@ fn select<H: HashKind>(
         if plan.opts.thin {
             available_bases(store, &mut selection.bases)?;
         }
-        let marked;
         let mode = match &plan.filter {
             None if plan.best_effort => {
-                (marked, _) = marked_members(
-                    store,
-                    ctx.repo.config.boolean("core.multipackindex", true)?,
-                    &mut Protection::default(),
-                    &selection.ids,
-                )?;
-                Walk::BestEffort { marked: &marked, endpoints: None }
+                Walk::Standalone { midx: ctx.repo.config.boolean("core.multipackindex", true)? }
             }
             Some(filter) => Walk::Filtered(filter),
             None if plan.unpacked => Walk::Unpacked,
@@ -1057,14 +1050,80 @@ impl<H: HashKind> RootQueries<H> {
     }
 }
 
+// Revision arguments are parsed first, then tag targets are peeled. Pending
+// non-commits are emitted later in argument order, with tags before targets.
+#[derive(Default)]
+struct RootReads<H: HashKind> {
+    parsed: Vec<Id<H>>,
+    pending: Vec<(Id<H>, usize, bool)>,
+}
+
+struct Promotion {
+    marked: bool,
+    // (next pending tree, lookup rank); commit trees follow all pending trees.
+    ranks: Vec<(usize, usize)>,
+}
+
+#[derive(Default)]
+struct Owners {
+    slots: Vec<usize>,
+    skipped: Option<usize>,
+}
+
+#[derive(Default)]
+struct Marks<H: HashKind> {
+    initial: HashSet<Id<H>>,
+    competing: HashMap<Id<H>, Owners>,
+    repeat_budget: usize,
+    promotions: Vec<Promotion>,
+}
+
+impl<H: HashKind> Marks<H> {
+    fn set(&mut self, id: Id<H>, marked: bool) {
+        self.competing.remove(&id);
+        if marked {
+            self.initial.insert(id);
+        } else {
+            self.initial.remove(&id);
+        }
+    }
+
+    fn tree(&mut self, id: &Id<H>, phase: usize) -> bool {
+        let Some(owners) = self.competing.get_mut(id) else { return self.initial.contains(id) };
+        if let Some(previous) = owners.skipped {
+            // Bound repeated scans of high-fanout duplicates, as in pending replay.
+            let extra = owners.slots.len().saturating_sub(64);
+            if previous == phase || extra > self.repeat_budget {
+                return true;
+            }
+            self.repeat_budget -= extra;
+        }
+        let skip = owners
+            .slots
+            .iter()
+            .map(|&slot| &self.promotions[slot])
+            .max_by_key(|pack| {
+                let end = pack.ranks.partition_point(|&(at, _)| at <= phase);
+                pack.ranks[end - 1].1
+            })
+            .is_some_and(|pack| pack.marked);
+        if skip {
+            owners.skipped = Some(phase);
+        } else {
+            self.competing.remove(id);
+        }
+        skip
+    }
+}
+
 // Git searches every packed source before any loose source. A lookup in
 // an earlier store prevents promotion in all later stores, even on MIDX hits.
 fn packed_roots<H: HashKind>(
     store: &ObjectStore<H>,
-    roots: &[Id<H>],
+    reads: &RootReads<H>,
     dirs: &[&std::path::Path],
-) -> Result<Vec<Vec<Id<H>>>> {
-    let queries = RootQueries::new(roots.iter().copied());
+) -> Result<Vec<RootReads<H>>> {
+    let queries = RootQueries::new(reads.parsed.iter().copied());
     let positions: HashMap<_, _> = dirs.iter().copied().enumerate().map(|(i, dir)| (dir, i)).collect();
     let mut owners = HashMap::new();
     let mut collect = || {
@@ -1079,10 +1138,15 @@ fn packed_roots<H: HashKind>(
     if !collect()? && !collect()? {
         return Err(Error::invalid("pack directory changed during selection"));
     }
-    let mut grouped = vec![Vec::new(); dirs.len()];
-    for id in roots {
+    let mut grouped: Vec<RootReads<H>> = dirs.iter().map(|_| RootReads::default()).collect();
+    for id in &reads.parsed {
         if let Some(&position) = owners.get(id) {
-            grouped[position].push(*id);
+            grouped[position].parsed.push(*id);
+        }
+    }
+    for &(id, phase, tree) in &reads.pending {
+        if let Some(&position) = owners.get(&id) {
+            grouped[position].pending.push((id, phase, tree));
         }
     }
     Ok(grouped)
@@ -1091,14 +1155,13 @@ fn packed_roots<H: HashKind>(
 // Git parses revision arguments before testing tree and commit boundaries.
 // A lookup outside the MIDX promotes its owner ahead of newer packs.
 fn promote_roots<H: HashKind>(
-    store: &ObjectStore<H>,
     packs: &[crate::prune_packed::Pack<H>],
     markers: &[Option<crate::prune_packed::Stamp>],
-    roots: &[Id<H>],
+    reads: &RootReads<H>,
     movable: &HashSet<Id<H>>,
-    marked: &mut HashSet<Id<H>>,
+    marked: &mut Marks<H>,
 ) -> Result<()> {
-    let mut queries = RootQueries::new(roots.iter().copied().filter(|id| movable.contains(id)));
+    let mut queries = RootQueries::new(reads.parsed.iter().copied().filter(|id| movable.contains(id)));
     if queries.ids.is_empty() {
         return Ok(());
     }
@@ -1116,24 +1179,53 @@ fn promote_roots<H: HashKind>(
     }
     let mut order: Vec<_> = (0..packs.len()).filter(|&slot| rank[slot] != 0).collect();
     order.sort_unstable_by_key(|&slot| rank[slot]);
-    for slot in order {
+    for &slot in &order {
         let index = &packs[slot].catalog;
         for row in 0..index.count() {
             let id = index.id(row)?;
             if movable.contains(&id) {
-                if markers[slot].is_some() {
-                    marked.insert(id);
-                } else {
-                    marked.remove(&id);
-                }
+                marked.set(id, markers[slot].is_some());
             }
         }
     }
-    // Pending objects are emitted in argument order. A skipped tree is not
-    // marked seen: a later occurrence can follow a different promotion.
-    let mut reader = store.reader();
-    let mut repeat_budget = roots.len().saturating_mul(64);
-    for (position, root) in roots.iter().enumerate() {
+    if reads.pending.is_empty()
+        || !order.iter().any(|&i| markers[i].is_some())
+        || !order.iter().any(|&i| markers[i].is_none())
+    {
+        return Ok(());
+    }
+    // Only duplicate rows shared by promoted packs of opposite marker
+    // status can change. Keep one timeline per pack, not per object.
+    let mut competing = HashMap::<_, Owners>::new();
+    for &slot in &order {
+        let index = &packs[slot].catalog;
+        for row in 0..index.count() {
+            let id = index.id(row)?;
+            if movable.contains(&id) && marked.initial.contains(&id) != markers[slot].is_some() {
+                competing.entry(id).or_default();
+            }
+        }
+    }
+    if competing.is_empty() {
+        return Ok(());
+    }
+    let offset = marked.promotions.len();
+    for (slot, marker) in markers.iter().enumerate() {
+        marked.promotions.push(Promotion { marked: marker.is_some(), ranks: vec![(0, rank[slot])] });
+    }
+    for &slot in &order {
+        let index = &packs[slot].catalog;
+        for row in 0..index.count() {
+            if let Some(owners) = competing.get_mut(&index.id(row)?) {
+                owners.slots.push(offset + slot);
+            }
+        }
+    }
+    marked.competing.extend(competing);
+    // A skipped tree can be retried after another pack is promoted.
+    let mut repeat_budget = reads.pending.len().saturating_mul(64);
+    marked.repeat_budget = marked.repeat_budget.saturating_add(repeat_budget);
+    for (position, (root, phase, tree)) in reads.pending.iter().enumerate() {
         let Some(slots) = hits.get(root) else { continue };
         let first = queries.unique.remove(root);
         if !first {
@@ -1143,15 +1235,11 @@ fn promote_roots<H: HashKind>(
             repeat_budget = left;
         }
         let Some(&slot) = slots.iter().max_by_key(|&&slot| rank[slot]) else { continue };
-        rank[slot] = roots.len() + position + 1;
-        if slots.len() > 1 && (!first || reader.header(root)?.0 == ObjectKind::Tree) {
-            if markers[slot].is_some() {
-                marked.insert(*root);
-                continue;
-            }
-            marked.remove(root);
+        rank[slot] = reads.parsed.len() + position + 1;
+        marked.promotions[offset + slot].ranks.push((*phase, rank[slot]));
+        if !*tree || markers[slot].is_none() {
+            hits.remove(root);
         }
-        hits.remove(root);
     }
     Ok(())
 }
@@ -1162,12 +1250,12 @@ fn marked_members<H: HashKind>(
     store: &ObjectStore<H>,
     midx: bool,
     protection: &mut Protection<H>,
-    roots: &[Id<H>],
-) -> Result<(HashSet<Id<H>>, bool)> {
+    reads: &RootReads<H>,
+) -> Result<(Marks<H>, bool)> {
     use crate::prune_packed::{Stamp, midx_catalogs};
     let Protection { incoming, pending, candidates } = protection;
     let empty_tree = fori_core::hash_object(ObjectKind::Tree, b"")?;
-    let mut marked = HashSet::new();
+    let mut marked = Marks::default();
     let mut skip_empty = false;
     // Apply the lowest priority copies first. A local pack beats any
     // alternate; within one directory the newest pack wins outside MIDX.
@@ -1206,12 +1294,12 @@ fn marked_members<H: HashKind>(
                     if !pending.is_empty() {
                         pending.remove(&id);
                     }
-                    marked.insert(id);
+                    marked.set(id, true);
                 }
-            } else if !marked.is_empty() {
+            } else if !marked.initial.is_empty() || !marked.competing.is_empty() {
                 for row in 0..pack.catalog.count() {
-                    marked.remove(&pack.catalog.id(row)?);
-                    if marked.is_empty() {
+                    marked.set(pack.catalog.id(row)?, false);
+                    if marked.initial.is_empty() && marked.competing.is_empty() {
                         break;
                     }
                 }
@@ -1227,16 +1315,16 @@ fn marked_members<H: HashKind>(
         let mixed = ordinary && markers.iter().any(Option::is_some);
         // Only a mixed alternate can need cross-directory routing. The
         // primary already searches its own packs, and receives pass no roots.
-        if mixed && position != 0 && !roots.is_empty() && grouped.is_none() {
-            grouped = Some(packed_roots(store, roots, &dirs)?);
+        if mixed && position != 0 && !reads.parsed.is_empty() && grouped.is_none() {
+            grouped = Some(packed_roots(store, reads, &dirs)?);
         }
-        let roots = grouped.as_ref().map_or(roots, |groups| groups[position].as_slice());
-        let promote = mixed && !roots.is_empty();
+        let reads = grouped.as_ref().map_or(reads, |groups| &groups[position]);
+        let promote = mixed && !reads.parsed.is_empty();
         // Only roots and possible marked rows need tracking. A large ordinary
         // MIDX must not require another in-memory copy of all its names.
         let mut movable = HashSet::new();
         if promote {
-            movable.extend(roots.iter().copied());
+            movable.extend(reads.parsed.iter().copied());
             for (pack, marker) in packs.iter().zip(&markers) {
                 if marker.is_some() {
                     pack.mark(&mut movable)?;
@@ -1250,11 +1338,11 @@ fn marked_members<H: HashKind>(
             let mut unknown = false;
             let members = store.visit_multi_pack_paths(dir, |id, path| match owners.get(path) {
                 Some(true) => {
-                    marked.insert(id);
+                    marked.set(id, true);
                     movable.remove(&id);
                 }
                 Some(false) => {
-                    marked.remove(&id);
+                    marked.set(id, false);
                     movable.remove(&id);
                     if expand {
                         incoming.remove(&id);
@@ -1269,7 +1357,7 @@ fn marked_members<H: HashKind>(
             }
         }
         if promote {
-            promote_roots(store, &packs, &markers, roots, &movable, &mut marked)?;
+            promote_roots(&packs, &markers, reads, &movable, &mut marked)?;
         }
         for (pack, marker) in packs.into_iter().zip(markers) {
             let unchanged = if marker.is_some() { pack.source_unchanged() } else { pack.unchanged() };
@@ -1285,7 +1373,7 @@ fn marked_members<H: HashKind>(
     }
     // Git consults its in-memory empty tree before any physical source.
     // Let the walk reach it even through a marked or incoming copy.
-    marked.remove(&empty_tree);
+    marked.set(empty_tree, false);
     incoming.remove(&empty_tree);
     pending.remove(&empty_tree);
     Ok((marked, skip_empty))
@@ -1302,7 +1390,7 @@ pub(super) fn local_dependencies<H: HashKind>(
     let incoming: HashSet<_> = incoming.collect();
     let pending = roots.iter().copied().filter(|id| incoming.contains(id)).collect();
     let mut protection = Protection { incoming, pending, candidates: Vec::new() };
-    let (marked, skip_empty) = marked_members(store, midx, &mut protection, &[])?;
+    let (marked, skip_empty) = marked_members(store, midx, &mut protection, &RootReads::default())?;
     let Protection { incoming: mut seen, mut pending, candidates } = protection;
     // A local lookup can start Git's child even if every root is an
     // incoming tree. The virtual empty tree is handled by the walk.
@@ -1319,14 +1407,14 @@ pub(super) fn local_dependencies<H: HashKind>(
             }
         }
     }
-    roots.retain(|id| !seen.contains(id) && !marked.contains(id));
+    roots.retain(|id| !seen.contains(id) && !marked.initial.contains(id));
     let mut boundary = fori_history::Overrides::default();
     for &id in cut {
         boundary.shallow(id);
     }
     let mut history = History::new(store, boundary);
     let mut endpoints = BTreeMap::new();
-    let mode = Walk::BestEffort { marked: &marked, endpoints: Some(&mut endpoints) };
+    let mode = Walk::BestEffort { marked, endpoints: Some(&mut endpoints) };
     copies.extend(walk(store, &mut history, &roots, &mut seen, None, |_| Ok(true), mode)?);
     if !endpoints.is_empty() {
         // A seen target was either in the incoming pack or already selected
@@ -1358,7 +1446,8 @@ struct Endpoint {
 
 enum Walk<'a, H: HashKind> {
     Required,
-    BestEffort { marked: &'a HashSet<Id<H>>, endpoints: Option<&'a mut BTreeMap<Id<H>, Endpoint>> },
+    Standalone { midx: bool },
+    BestEffort { marked: Marks<H>, endpoints: Option<&'a mut BTreeMap<Id<H>, Endpoint>> },
     Filtered(&'a Filters),
     Unpacked,
     Sparse,
@@ -1463,10 +1552,21 @@ fn walk<H: HashKind>(
     let mut commits = Vec::new();
     let mut bytes = Vec::new();
     let mut reader = store.reader();
+    let mut reads =
+        matches!(mode, Walk::Standalone { .. }).then(|| RootReads { parsed: roots.to_vec(), pending: Vec::new() });
     for &root in roots {
         let mut id = root;
         while !seen.contains(&id) {
-            match reader.header(&id)?.0 {
+            let kind = reader.header(&id)?.0;
+            if let Some(reads) = &mut reads {
+                if id != root {
+                    reads.parsed.push(id);
+                }
+                if kind != ObjectKind::Commit {
+                    reads.pending.push((id, trees.len() + 1, kind == ObjectKind::Tree));
+                }
+            }
+            match kind {
                 ObjectKind::Commit => {
                     if filter.is_some_and(|f| !f.accepts(ObjectKind::Commit, 0)) {
                         explicit.insert(id);
@@ -1499,6 +1599,15 @@ fn walk<H: HashKind>(
                 }
             }
         }
+    }
+    if let (Walk::Standalone { midx }, Some(mut reads)) = (&mode, reads) {
+        // The inclusion callback looks up the tip before pending objects.
+        // Multiple tips need revision order, not argument or stack order.
+        if let [tip] = commits.as_slice() {
+            reads.pending.insert(0, (history.id(*tip)?, 0, false));
+        }
+        let (marked, _) = marked_members(store, *midx, &mut Protection::default(), &reads)?;
+        mode = Walk::BestEffort { marked, endpoints: None };
     }
     let negative = matches!(mode, Walk::Sparse).then(|| std::mem::take(seen));
     let mut boundary = Vec::new();
@@ -1535,7 +1644,9 @@ fn walk<H: HashKind>(
         }
         // Git's commit inclusion callback gates parent expansion, not the
         // commit itself or its tree. The tree callback gates the whole subtree.
-        if !matches!(mode, Walk::Boundary) && !matches!(mode, Walk::BestEffort { marked, .. } if marked.contains(&id)) {
+        if !matches!(mode, Walk::Boundary)
+            && !matches!(&mode, Walk::BestEffort { marked, .. } if marked.initial.contains(&id))
+        {
             commits.extend(commit.parents.iter().copied());
         }
     }
@@ -1551,22 +1662,42 @@ fn walk<H: HashKind>(
     let mut sparse_trees = HashMap::<Id<H>, HashSet<Vec<u8>>>::new();
     let first_path = filter.is_some_and(Filters::first_path);
     let mut children = Vec::new();
+    let mut phase = 0;
     while let Some((tree, prefix, depth, mut path)) = trees.pop_front() {
         let visible = depth.is_none_or(|level| filter.is_none_or(|f| f.within(level)));
         if !visible && !first_path {
             continue;
         }
-        let first = seen.insert(tree);
-        if matches!(mode, Walk::BestEffort { marked, .. } if marked.contains(&tree)) {
-            continue;
+        if let Walk::BestEffort { marked, endpoints } = &mut mode {
+            // Unfiltered trees are visited depth first. Descendants inherit
+            // the lookup order at the point their pending root was emitted.
+            if endpoints.is_none() {
+                match depth {
+                    None => phase += 1,
+                    Some(0) => phase = usize::MAX,
+                    _ => (),
+                }
+            }
+            if marked.tree(&tree, phase) {
+                if endpoints.is_some() {
+                    seen.insert(tree);
+                }
+                continue;
+            }
         }
+        let first = seen.insert(tree);
         if !first && !sparse_trees.contains_key(&tree) {
             continue;
         }
         if sparse && !sparse_trees.entry(tree).or_default().insert(path.clone()) {
             continue;
         }
-        let next = depth.map_or(0, |d| d + 1);
+        // Depth zero identifies a commit root in the standalone replay.
+        let next = if matches!(mode, Walk::BestEffort { endpoints: None, .. }) {
+            depth.unwrap_or(0) + 1
+        } else {
+            depth.map_or(0, |d| d + 1)
+        };
         match reader.read(&tree, &mut bytes) {
             Err(error) if mode.unavailable(&error) => {
                 seen.remove(&tree);

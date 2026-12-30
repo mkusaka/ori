@@ -2255,6 +2255,118 @@ def duplicate_tree(repo, *, local_blob=False):
     return plain, marked, tree, blob
 
 
+def check_tag_promotions(repo, tool, case):
+    git = repo.setup
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    git('config', 'remote.origin.promisor', 'true')
+    blob, tree, base, tip = mixed_chain(repo, 2)
+    left, right, unrelated = [git('hash-object', '-w', '--stdin', data=bytes([i])).strip() for i in range(3)]
+    outer = git('mktree', data=b'040000 tree ' + tree + b'\td\n').strip()
+
+    def tag(name, target):
+        git('tag', '-a', name, '-m', name, target.decode())
+        return git('rev-parse', name).strip()
+
+    commit_tag = tag('commit-tag', tip)
+    nested = tag('nested', commit_tag)
+    left_tag, right_tag = tag('left', left), tag('right', right)
+    tree_tag, outer_tag = tag('tree-tag', tree), tag('outer', outer)
+    mode = case.removeprefix('pack-peel-').removesuffix('-plain')
+    plain = case.endswith('-plain')
+    primary = repo.root / '.git/objects'
+    home = repo.root / 'borrowed' if mode == 'alternate' else primary
+    (home / 'pack').mkdir(parents=True, exist_ok=True)
+    older, newer = [tree, left, tip, outer], [tree, right]
+    if mode == 'split':
+        newer.extend([commit_tag, left_tag, outer_tag])
+    elif mode == 'together':
+        older.extend([commit_tag, left_tag, outer_tag])
+    paths = []
+    for i, group in enumerate((older, newer, [unrelated])):
+        name = git('pack-objects', str(home / 'pack/pack'), '--window=0', data=b'\n'.join(group) + b'\n')
+        path = home / 'pack' / f'pack-{name.strip().decode()}.pack'
+        os.utime(path, (1500000000 + i,) * 2)
+        paths.append(path)
+    paths[int(plain)].with_suffix('.promisor').write_bytes(b'peer\n')
+    if home != primary:
+        repo.write('.git/objects/info/alternates', b'../../borrowed\n')
+    for oid in set(older + newer + [unrelated]):
+        (primary / oid[:2].decode() / oid[2:].decode()).unlink()
+    fixed = mode in ('flat', 'chain')
+    if fixed or mode == 'disabled':
+        flags = ['--incremental'] if mode == 'chain' else []
+        git('multi-pack-index', 'write', '--preferred-pack=' + paths[1].name, *flags)
+        if mode == 'disabled':
+            git('config', 'core.multiPackIndex', 'false')
+    elif mode == 'partial':
+        git('multi-pack-index', 'write', '--stdin-packs', data=paths[2].with_suffix('.idx').name.encode() + b'\n')
+
+    def inventory():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in (home / 'pack').rglob('*') if p.is_file()}
+
+    before = inventory()
+    flag = '--exclude-promisor-objects-best-effort'
+    old_tree, new_tree = ([], [tree, blob]) if not plain else ([tree, blob], [])
+    promoted = new_tree if fixed else old_tree
+
+    def check(roots, expected):
+        data = b'\n'.join(roots) + b'\n'
+        got = pack_members(repo, tool, flag, data=data)
+        assert got == sorted(expected), (case, roots, got, expected)
+
+    if mode in ('commit', 'split', 'together', 'alternate', 'flat', 'chain', 'partial', 'disabled', 'named'):
+        # The commit is parsed through the tag. Its parents are decided
+        # before the tag is emitted and its tree is checked afterwards.
+        commits = [tip, base] if plain else [tip]
+        trees = new_tree if mode == 'split' else promoted
+        expected = [commit_tag, *commits, *trees]
+        check([commit_tag], expected)
+        check([nested], [nested, *expected])
+        check([commit_tag, right], [commit_tag, right, *commits, *new_tree])
+        check([right, commit_tag], [commit_tag, right, *commits, *(promoted if mode == 'together' else new_tree)])
+        if mode == 'named':
+            code, out, err = repo.call(tool, ['pack-objects', flag, 'out'], nested + b'\n')
+            assert code == 0, (code, out, err)
+            idx = repo.root / ('out-' + out.strip().decode() + '.idx')
+            git('verify-pack', str(idx))
+            rows = git('show-index', data=idx.read_bytes()).splitlines()
+            assert [row.split()[1] for row in rows] == sorted([nested, *expected])
+    if mode in ('blob', 'alternate', 'flat', 'partial', 'split'):
+        check([left_tag, tree], [left_tag, left, *promoted])
+        check([tree, left_tag], [left_tag, left, *promoted])
+        check([left_tag, tree, right], [left_tag, left, right, *promoted])
+        check([right, tree, left_tag], [left_tag, left, right, *new_tree])
+    if mode in ('tree', 'alternate', 'flat', 'split'):
+        check([outer_tag], [outer_tag, outer, *promoted] if plain else [outer_tag])
+        check([tree_tag, left], [tree_tag, left, *promoted])
+    if mode == 'descendant':
+        # The subtree is visited before the later blob changes the owner.
+        group = [outer, tree, blob] if plain else []
+        check([outer_tag, right], [outer_tag, right, *group])
+        check([outer_tag, right_tag], [outer_tag, right_tag, right, *group])
+        check([outer_tag, right_tag, tree], [outer_tag, right_tag, right, *([outer] if plain else []), tree, blob])
+    if mode == 'revisit':
+        # A skipped explicit tree can still be reached through a commit.
+        both = [left_tag, left, right_tag, right]
+        commits = [tip, base] if plain else [tip]
+        check([left_tag, tree, right_tag, commit_tag], [*both, commit_tag, *commits, tree, blob])
+        check([right_tag, tree, left_tag, commit_tag], [*both, commit_tag, *commits, tree, blob])
+        # The commit inclusion callback reads the tip again before the
+        # pending tree, even if another tag target was parsed last.
+        expected = [commit_tag, right_tag, right, *commits, tree, blob]
+        check([tree, commit_tag, right_tag], expected)
+        check([commit_tag, tree, right_tag], expected)
+    if mode == 'pending':
+        both = [left_tag, left, right_tag, right]
+        check([left_tag, tree, right_tag], [*both, *old_tree])
+        check([right_tag, tree, left_tag], [*both, *new_tree])
+        check([left_tag, tree, right_tag, tree], [*both, tree, blob])
+        check([left_tag, right_tag, tree_tag], [*both, tree_tag, *new_tree])
+        check([right_tag, left_tag, tree_tag], [*both, tree_tag, *old_tree])
+    assert before == inventory()
+    git('fsck', '--strict', '--full')
+
+
 def check_promisor_mru(repo, tool, case):
     git = repo.setup
     repo.env['GIT_NO_LAZY_FETCH'] = '1'
@@ -7169,6 +7281,34 @@ def main():
                   'pack-borrowed-interleaved',
                   'pack-borrowed-lookup',
                   'pack-borrowed-lookup-plain',
+                  'pack-peel-commit',
+                  'pack-peel-commit-plain',
+                  'pack-peel-blob',
+                  'pack-peel-blob-plain',
+                  'pack-peel-tree',
+                  'pack-peel-tree-plain',
+                  'pack-peel-descendant',
+                  'pack-peel-descendant-plain',
+                  'pack-peel-revisit',
+                  'pack-peel-revisit-plain',
+                  'pack-peel-pending',
+                  'pack-peel-pending-plain',
+                  'pack-peel-split',
+                  'pack-peel-split-plain',
+                  'pack-peel-together',
+                  'pack-peel-together-plain',
+                  'pack-peel-alternate',
+                  'pack-peel-alternate-plain',
+                  'pack-peel-flat',
+                  'pack-peel-flat-plain',
+                  'pack-peel-chain',
+                  'pack-peel-chain-plain',
+                  'pack-peel-partial',
+                  'pack-peel-partial-plain',
+                  'pack-peel-disabled',
+                  'pack-peel-disabled-plain',
+                  'pack-peel-named',
+                  'pack-peel-named-plain',
                   'pack-mru-marked',
                   'pack-mru-plain',
                   'pack-mru-commit',
@@ -7569,6 +7709,8 @@ def main():
                 check_index_promisor_owner(repo, args.fori.resolve())
             elif case.startswith('pack-borrowed-'):
                 check_alternate_mru(repo, args.fori.resolve(), case)
+            elif case.startswith('pack-peel-'):
+                check_tag_promotions(repo, args.fori.resolve(), case)
             elif case.startswith('pack-mru-'):
                 check_promisor_mru(repo, args.fori.resolve(), case)
             elif case == 'pack-promisor-order':
