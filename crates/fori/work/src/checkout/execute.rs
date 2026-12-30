@@ -605,7 +605,7 @@ impl Worktree {
             }
             fs::unlinkat(dir, leaf, AtFlags::empty())?;
             if let Some(saved) = &self.preimages {
-                saved.restore(name.as_bytes(), dir, leaf)?;
+                saved.restore(name.as_bytes(), dir, leaf);
             }
             Ok(true)
         })
@@ -628,7 +628,8 @@ impl Worktree {
     ) -> Result<bool> {
         let result = self.sibling(name, parent).and_then(|(dir, leaf)| {
             if let Some(mut before) = expected {
-                let current = crate::FileStat::from(fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?);
+                let input = super::preimages::Input::from(fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?);
+                let current = input.metadata;
                 // Earlier removals change the containing directory and other links to the same file.
                 if before.mode & 0o170000 == 0o040000 {
                     if (before.mode, before.stat.dev, before.stat.ino)
@@ -646,7 +647,7 @@ impl Worktree {
                         return Ok(false);
                     }
                     if let Some(saved) = &self.preimages
-                        && saved.save(name, dir, leaf, before)?
+                        && saved.save(name, dir, leaf, input)?
                     {
                         return Ok(true);
                     }

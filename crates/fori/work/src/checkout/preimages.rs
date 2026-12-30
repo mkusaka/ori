@@ -22,6 +22,20 @@ pub(super) fn identity(stat: &fs::Stat) -> Identity {
     (stat.st_dev as u64, stat.st_ino as u64)
 }
 
+// The index representation truncates inode numbers and large file sizes.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct Input {
+    pub(super) metadata: FileStat,
+    identity: Identity,
+    size: u64,
+}
+
+impl From<fs::Stat> for Input {
+    fn from(stat: fs::Stat) -> Self {
+        Self { identity: identity(&stat), size: stat.st_size as u64, metadata: FileStat::from(stat) }
+    }
+}
+
 struct Pruned {
     parent: Identity,
     original: Identity,
@@ -34,9 +48,9 @@ struct Slot {
     leaf: String,
     deletion: bool,
     parent: OnceLock<Identity>,
-    moved: OnceLock<FileStat>,
+    moved: OnceLock<Input>,
     opened: OnceLock<()>,
-    restoring: OnceLock<()>,
+    restored: OnceLock<rustix::io::Result<()>>,
 }
 
 pub(super) struct Preimages {
@@ -71,8 +85,8 @@ impl Preimages {
         Self { directory, location, slots, pruned: Mutex::default() }
     }
 
-    fn stat(&self, slot: &Slot) -> rustix::io::Result<FileStat> {
-        fs::statat(&self.directory, slot.leaf.as_str(), AtFlags::SYMLINK_NOFOLLOW).map(FileStat::from)
+    fn stat(&self, slot: &Slot) -> rustix::io::Result<Input> {
+        fs::statat(&self.directory, slot.leaf.as_str(), AtFlags::SYMLINK_NOFOLLOW).map(Input::from)
     }
 
     pub(super) fn saved(&self, name: &[u8]) -> bool {
@@ -84,7 +98,7 @@ impl Preimages {
         name: &[u8],
         dir: BorrowedFd<'_>,
         leaf: &[u8],
-        mut expected: FileStat,
+        mut expected: Input,
     ) -> rustix::io::Result<bool> {
         let Some(slot) = self.slots.get(name) else { return Ok(false) };
         match fs::renameat_with(dir, leaf, &self.directory, slot.leaf.as_str(), RenameFlags::NOREPLACE) {
@@ -92,7 +106,7 @@ impl Preimages {
             // A linked worktree may be on another mount. Keep the blob-based recovery there.
             Err(e) if [Errno::XDEV, Errno::NOSYS, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) => {
                 // The failed move may have raced a replacement. Recheck before fallback unlink.
-                if FileStat::from(fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?) != expected {
+                if Input::from(fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?) != expected {
                     return Err(Errno::AGAIN);
                 }
                 return Ok(false);
@@ -101,7 +115,7 @@ impl Preimages {
         }
         let held = self.stat(slot)?;
         // A rename changes ctime. Do not accept a peer substitution between stat and rename.
-        expected.stat.ctime = held.stat.ctime;
+        expected.metadata.stat.ctime = held.metadata.stat.ctime;
         if held != expected {
             fs::renameat_with(&self.directory, slot.leaf.as_str(), dir, leaf, RenameFlags::NOREPLACE)?;
             return Err(Errno::AGAIN);
@@ -190,7 +204,8 @@ impl Preimages {
         if identity(&fs::fstat(fd)?) != expected {
             return Err(Errno::AGAIN);
         }
-        self.restore(name, fd, leaf)
+        self.restore(name, fd, leaf);
+        Ok(())
     }
 
     pub(super) fn check(&self, name: &[u8]) -> rustix::io::Result<()> {
@@ -203,39 +218,72 @@ impl Preimages {
         Ok(())
     }
 
-    pub(super) fn restore(&self, name: &[u8], dir: BorrowedFd<'_>, leaf: &[u8]) -> rustix::io::Result<()> {
-        let Some(slot) = self.slots.get(name) else { return Ok(()) };
-        if slot.moved.get().is_none() {
-            return Ok(());
+    // Report recovery errors at release, independently of whether the new
+    // output was discarded. Never tell the user an unlinked file is still there.
+    pub(super) fn restore(&self, name: &[u8], dir: BorrowedFd<'_>, leaf: &[u8]) {
+        let Some(slot) = self.slots.get(name) else { return };
+        let Some(&held) = slot.moved.get() else { return };
+        slot.restored.get_or_init(|| {
+            self.check(name)?;
+            match fs::renameat_with(&self.directory, slot.leaf.as_str(), dir, leaf, RenameFlags::NOREPLACE) {
+                // Only compensate a known failed rename. An I/O error can have an ambiguous outcome.
+                Err(Errno::NOSPC) => self.relink(slot, held, dir, leaf),
+                result => result,
+            }
+        });
+    }
+
+    // A directory entry can still fit when a cross-directory rename needs
+    // more space. Never overwrite the destination or copy partially written data.
+    fn relink(&self, slot: &Slot, mut held: Input, dir: BorrowedFd<'_>, leaf: &[u8]) -> rustix::io::Result<()> {
+        let source = slot.leaf.as_str();
+        let pin = fs::openat(&self.directory, source, flags() | OFlags::NONBLOCK, Mode::empty())?;
+        if held.metadata.nlink != 1 || Input::from(fs::fstat(&pin)?) != held || self.stat(slot)? != held {
+            return Err(Errno::AGAIN);
         }
-        slot.restoring.set(()).map_err(|_| Errno::AGAIN)?;
-        self.check(name)?;
-        fs::renameat_with(&self.directory, slot.leaf.as_str(), dir, leaf, RenameFlags::NOREPLACE)
+        fs::linkat(&self.directory, source, dir, leaf, AtFlags::empty())?;
+        // Only ctime and the additional link may change. Keep both names on
+        // disagreement, including an edit through a descriptor opened earlier.
+        let linked = Input::from(fs::fstat(&pin)?);
+        held.metadata.nlink = 2;
+        held.metadata.stat.ctime = linked.metadata.stat.ctime;
+        if linked != held
+            || Input::from(fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?) != held
+            || self.stat(slot)? != held
+        {
+            return Err(Errno::AGAIN);
+        }
+        fs::unlinkat(&self.directory, source, AtFlags::empty())
     }
 
     pub(super) fn release(self, published: bool) -> Result<()> {
         let mut error = None;
         for (name, slot) in &self.slots {
-            let result = match self.stat(slot) {
-                Err(Errno::NOENT) => continue,
-                Ok(stat)
+            let result = match (slot.restored.get(), self.stat(slot)) {
+                (Some(Err(e)), _) => Err(*e),
+                (_, Err(Errno::NOENT)) => continue,
+                (None, Ok(stat))
                     if (slot.opened.get().is_some() || (published && slot.deletion))
-                        && slot.restoring.get().is_none()
                         && slot.moved.get() == Some(&stat) =>
                 {
                     fs::unlinkat(&self.directory, slot.leaf.as_str(), AtFlags::empty())
                 }
-                Ok(_) => Err(Errno::AGAIN),
-                Err(e) => Err(e),
+                (_, Ok(_)) => Err(Errno::AGAIN),
+                (_, Err(e)) => Err(e),
             };
             if let Err(e) = result {
                 let file = self.location.join(&slot.leaf);
+                let action = if matches!(slot.restored.get(), Some(Err(_))) {
+                    "restore saved merge input"
+                } else {
+                    "release saved merge input"
+                };
                 eprintln!(
-                    "error: inspect saved merge input for '{}' at '{}'",
+                    "error: inspect saved merge input for '{}' at '{}': {e}",
                     String::from_utf8_lossy(name),
                     file.display()
                 );
-                error = Some(Error::io("release saved merge input", file, e.into()));
+                error = Some(Error::io(action, file, e.into()));
             }
         }
         if let Some(error) = error {

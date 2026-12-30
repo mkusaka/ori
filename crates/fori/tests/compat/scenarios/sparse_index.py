@@ -1571,6 +1571,36 @@ cases['sparse.stash-cycle-index'] = stash_cycle(True)
 cases['sparse.stash-selected'] = stash_selected
 cases['sparse.reset-directory'] = reset_directory
 cases['sparse.reset-staged-tree'] = reset_staged_tree
+
+
+def am_rewind(r):
+    for path in ('in/a', 'out/b', 'out/sub/c', 'last/d', 'other/e'):
+        r.write(path, path.encode() + b'\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    base = r.setup('rev-parse', 'HEAD')
+    r.write('in/a', b'first letter\n')
+    r.setup('commit', '-qam', 'first')
+    r.setup('rm', '-q', 'out/b')
+    r.setup('commit', '-qm', 'second')
+    mail = r.setup('format-patch', '-2', '--stdout')
+    r.setup('reset', '--hard', '-q', 'HEAD~2')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    peer = r.write('out/b', b'unsaved\n')
+    assert r.call(r.git, ('am',), mail)[0] == 128
+    assert r.setup('show', 'HEAD:in/a') == b'first letter\n'
+    assert (r.root/'.git/rebase-apply').is_dir()
+    assert b'S last/\n' in r.setup('ls-files', '--sparse', '-t')
+    yield step('am', '--abort')
+    assert r.setup('rev-parse', 'HEAD') == base
+    assert (r.root/'in/a').read_bytes() == b'in/a\n'
+    assert peer.read_bytes() == b'unsaved\n'
+    assert not (r.root/'.git/rebase-apply').exists()
+    listing = r.setup('ls-files', '--sparse', '-t')
+    assert b'H out/b\n' in listing and b'S last/\n' in listing
+
+
+cases['sparse.am-rewind'] = am_rewind
 cases['sparse.reset-leaf'] = reset_selection('outside/a')
 cases['sparse.reset-missing'] = reset_selection('outside/missing')
 cases['sparse.reset-whole'] = reset_selection('outside/', 'other', 'inside/a')
