@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from zipfile import ZipFile
 
-from io_assignments import zip_evidence
+from io_assignments import MAC_MATRIX, assignments, zip_evidence
 from io_platform import RETIREMENTS, audit, schedule
 from replay_io import receipts
 
@@ -67,6 +67,55 @@ class Platform(unittest.TestCase):
         with redirect_stdout(StringIO()) as output:
             status = audit(self.root, platform, head)
         return status, output.getvalue()
+
+    def cancelled_matrix(self):
+        stamp = '2026-01-01T00:00:00Z'
+        self.jobs[MAC_MATRIX] = dict(id=900, name=MAC_MATRIX, run_id=9, run_attempt=1,
+            head_sha=HEAD, runner_id=None, labels=[], status='completed', conclusion='cancelled',
+            steps=[], created_at=stamp, started_at=stamp, completed_at=stamp)
+        return self.jobs[MAC_MATRIX]
+
+    def test_unexpanded_cancelled_mac_does_not_erase_arm_or_fill_any_mac_slot(self):
+        self.build(ARM)
+        self.cancelled_matrix()
+        status, text = self.report()
+        self.assertEqual(status, 0)
+        self.assertIn('job=900 macos-26 matrix cancelled before assignment', text)
+        self.assertIn('successful-handoffs=6/6', text)
+        status, text = self.report(MAC)
+        self.assertEqual(status, 1)
+        self.assertIn('archives=0/24 successful-handoffs=0/24', text)
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(assignments(self.root), 1)
+        self.assertIn('6 assigned names, 6/31 verified ZIPs', output.getvalue())
+
+    def test_only_an_unassigned_cancelled_placeholder_is_ignored(self):
+        self.build(ARM)
+        job = self.cancelled_matrix()
+        for key, value in [('runner_id', 17), ('runner_name', 'assigned'), ('labels', ['macos-26']),
+                           ('steps', [{'name': 'Set up job'}]), ('status', 'queued'),
+                           ('conclusion', 'failure'), ('conclusion', 'success'),
+                           ('started_at', '2026-01-01T00:00:01Z'), ('name', MAC_MATRIX + ' extra')]:
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, 'matrix'):
+                self.jobs[MAC_MATRIX] = dict(job, **{key: value})
+                self.report()
+        self.jobs[MAC_MATRIX] = job
+        self.jobs['duplicate'] = dict(job, id=901)
+        with self.assertRaisesRegex(ValueError, 'matrix cancellation'):
+            self.report()
+
+    def test_cancelled_matrix_cannot_coexist_with_mac_evidence(self):
+        self.build(ARM)
+        self.build(MAC)
+        self.cancelled_matrix()
+        with self.assertRaisesRegex(ValueError, 'assigned shards'):
+            self.report()
+        self.jobs = {name: job for name, job in self.jobs.items() if MAC not in name}
+        with self.assertRaisesRegex(ValueError, 'archive evidence'):
+            self.report()
+        self.artifacts = [a for a in self.artifacts if MAC not in a['name']]
+        with self.assertRaisesRegex(ValueError, 'archive evidence'):
+            self.report()
 
     def test_mac_can_finish_before_any_numbered_linux_job(self):
         self.build(MAC)
