@@ -19,6 +19,38 @@ on:
 permissions:
   contents: read
 jobs:
+  # Only the hosted ARM matrices using the ordinary release share this build.
+  profile-tools:
+    if: >-
+      startsWith(github.ref_name, 'fori-ci/profile-notes-graph-') ||
+      startsWith(github.ref_name, 'fori-ci/profile-upkeep-deltas-') ||
+      startsWith(github.ref_name, 'fori-ci/profile-sequence-') ||
+      startsWith(github.ref_name, 'fori-ci/profile-switch-') ||
+      startsWith(github.ref_name, 'fori-ci/profile-http-') ||
+      startsWith(github.ref_name, 'fori-ci/profile-transfer-')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - &profile-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+      - if: startsWith(github.ref_name, 'fori-ci/profile-http-')
+        working-directory: crates/fori
+        run: cargo build --locked --release -p fori-net --features plain-http --bin fori-http
+      - env: &profile-client
+          FORI: ${{ github.workspace }}/crates/fori/target/release/fori
+          CLIENT: ${{ startsWith(github.ref_name, 'fori-ci/profile-http-') && 'bench-http' || 'bench' }}
+        run: bash crates/fori/ci/compat_clients.sh "pack-$CLIENT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: &profile-archive profile-client-${{ runner.os }}-${{ runner.arch }}
+          path: bench-client.tar
+          retention-days: 1
+          if-no-files-found: error
   log-walk:
     if: startsWith(github.ref_name, 'fori-ci/profile-notes-log-')
     runs-on: ubuntu-24.04-arm
@@ -84,6 +116,7 @@ jobs:
           path: profiles
       - run: python3 crates/fori/bench/revision_count.py --summary profiles >> "$GITHUB_STEP_SUMMARY"
   history-graph:
+    needs: profile-tools
     if: startsWith(github.ref_name, 'fori-ci/profile-notes-graph-')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
@@ -94,10 +127,19 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *profile-checkout
+      - &profile-controls
+        uses: ./crates/fori/ci
         with:
-          persist-credentials: false
-      - uses: ./crates/fori/ci
+          mode: controls
+      - &profile-download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: *profile-archive
+      - &profile-restore
+        id: client
+        env: *profile-client
+        run: bash crates/fori/ci/compat_clients.sh "restore-$CLIENT"
       - shell: bash
         run: |
           python3 crates/fori/bench/history_graph.py --a "$FORI_GIT" --b crates/fori/target/release/fori --rounds 20 --out graph.json | tee -a "$GITHUB_STEP_SUMMARY"
@@ -157,6 +199,7 @@ jobs:
         run: |
           python3 -B crates/fori/bench/names.py --upstream "$FORI_GIT" --fori crates/fori/target/release/fori | tee -a "$GITHUB_STEP_SUMMARY"
   repack-phases:
+    needs: profile-tools
     if: startsWith(github.ref_name, 'fori-ci/profile-upkeep-deltas-')
     strategy:
       fail-fast: false
@@ -167,10 +210,10 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: ./crates/fori/ci
+      - *profile-checkout
+      - *profile-controls
+      - *profile-download
+      - *profile-restore
       - run: command -v strace || sudo apt-get install -y strace
       - shell: bash
         env:
@@ -184,6 +227,7 @@ jobs:
           path: phases
           if-no-files-found: error
   sequence:
+    needs: profile-tools
     if: startsWith(github.ref_name, 'fori-ci/profile-sequence-')
     strategy:
       fail-fast: false
@@ -194,10 +238,10 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: ./crates/fori/ci
+      - *profile-checkout
+      - *profile-controls
+      - *profile-download
+      - *profile-restore
       - shell: bash
         env:
           REPEAT: ${{ matrix.repeat }}
@@ -224,6 +268,7 @@ jobs:
           path: profiles
       - run: python3 crates/fori/bench/sequence.py --summary profiles >> "$GITHUB_STEP_SUMMARY"
   checkout:
+    needs: profile-tools
     if: startsWith(github.ref_name, 'fori-ci/profile-switch-')
     strategy:
       fail-fast: false
@@ -234,10 +279,10 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: ./crates/fori/ci
+      - *profile-checkout
+      - *profile-controls
+      - *profile-download
+      - *profile-restore
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/fori-packs
@@ -307,6 +352,7 @@ jobs:
           path: profiles/sparse*.json*
           if-no-files-found: error
   http:
+    needs: profile-tools
     if: startsWith(github.ref_name, 'fori-ci/profile-http-')
     strategy:
       fail-fast: false
@@ -317,10 +363,10 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: ./crates/fori/ci
+      - *profile-checkout
+      - *profile-controls
+      - *profile-download
+      - *profile-restore
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/fori-packs
@@ -328,19 +374,20 @@ jobs:
       - shell: bash
         run: |
           command -v strace || sudo apt-get install -y strace
-          (cd crates/fori && cargo build --locked --release -p fori-net --features plain-http --bin fori-http)
           test -x "$(dirname "$(realpath crates/fori/target/release/fori)")/fori-http"
           python3 -B crates/fori/bench/http_profile.py --a "$FORI_GIT" --b crates/fori/target/release/fori | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Validate truncated responses and bundle downloads
-        if: ${{ !cancelled() && matrix.replica != 5 }}
+        if: ${{ !cancelled() && steps.client.outcome == 'success' && matrix.replica != 5 }}
         shell: bash
         env:
           REPLICA: ${{ matrix.replica }}
         run: |
           kinds=(sha1-files sha1-reftable sha256-files sha256-reftable)
           args=(--upstream "$FORI_GIT" --fori crates/fori/target/release/fori --kind "${kinds[REPLICA-1]}")
-          python3 -B crates/fori/tests/compat/http_failures.py "${args[@]}" --every-byte
-          python3 -B crates/fori/tests/compat/http_bundles.py "${args[@]}"
+          status=0
+          python3 -B crates/fori/tests/compat/http_failures.py "${args[@]}" --every-byte || status=1
+          python3 -B crates/fori/tests/compat/http_bundles.py "${args[@]}" || status=1
+          exit "$status"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -349,6 +396,7 @@ jobs:
           if-no-files-found: error
 
   transfer:
+    needs: profile-tools
     if: startsWith(github.ref_name, 'fori-ci/profile-transfer-')
     strategy:
       fail-fast: false
@@ -359,10 +407,10 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: ./crates/fori/ci
+      - *profile-checkout
+      - *profile-controls
+      - *profile-download
+      - *profile-restore
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/fori-packs
