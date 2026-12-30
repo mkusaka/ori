@@ -794,6 +794,7 @@ fn create_inner<H: HashKind>(
     // absent on both sides of that diff, so its staged blob stays in W.
     let mut additions = std::collections::HashSet::new();
     let mut recreated = Vec::new();
+    let mut deleted = Vec::new();
     let missing = candidates.iter().any(|(_, actual, selected)| *selected && actual.is_none());
     if !exact && !staged {
         fori_diff::staged(&trees, Some(base.tree), index, fori_diff::Intent::Show, |change| {
@@ -803,14 +804,18 @@ fn create_inner<H: HashKind>(
             // Conversely a staged deletion is always reported against
             // HEAD. update-index --add --remove reads the path again even
             // if the new file is also saved in the untracked parent.
-            if change.after.is_none()
-                && (!scoped || spec.matches(change.path, None)?)
-                && let Some(file) = cleaner.stat(change.path)?
-                && matches!(file.mode & 0o170000, 0o100000 | 0o120000)
-            {
-                cleaner.preflight(change.path)?;
-                let mode = index::mode(&file, None, policy)?;
-                recreated.push((change.path.to_vec(), file, mode));
+            if change.after.is_none() && (!scoped || spec.matches(change.path, None)?) {
+                let actual = cleaner.stat(change.path)?;
+                if let Some(file) = actual
+                    && matches!(file.mode & 0o170000, 0o100000 | 0o120000)
+                {
+                    cleaner.preflight(change.path)?;
+                    let mode = index::mode(&file, None, policy)?;
+                    recreated.push((change.path.to_vec(), file, mode));
+                } else if push {
+                    // A peer can recreate a staged deletion during the ref hook.
+                    deleted.push((change.path.to_vec(), actual));
+                }
             }
             Ok(())
         })?;
@@ -1032,7 +1037,9 @@ fn create_inner<H: HashKind>(
     // matching stats or it may needlessly replace those paths.
     let filter_ran = refresh.filter_ran;
     let snapshot = if refresh.is_empty() && saved_cache.is_none() {
-        drop(reservation);
+        if let Some(lock) = reservation {
+            lock.release_submodule()?;
+        }
         snapshot
     } else {
         let lock = reservation.ok_or_else(|| Error::invalid("missing stash reservation"))?;
@@ -1055,6 +1062,15 @@ fn create_inner<H: HashKind>(
     *recovery = Some(Recovery::new("stash@{0}", stash));
     if !quiet {
         ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())?;
+    }
+    // The reference transaction can run user code. A fresh reset or checkout
+    // would otherwise adopt edits made after the saved trees were built.
+    let live = revision::refs::<H>(&ctx.repo.layout)?;
+    if live.resolve(RefName::new(b"HEAD")?)? != head || live.resolve(RefName::new(STASH)?)?.id != Some(stash) {
+        return Err(Error::invalid("reference changed after saving stash"));
+    }
+    if !snapshot.unchanged(&ctx.repo.layout.index_file) {
+        return Err(Error::invalid("index changed after saving stash"));
     }
     if let Some(reverse) = reverse {
         reverse.apply(ctx, &objects)?;
@@ -1080,10 +1096,57 @@ fn create_inner<H: HashKind>(
         checked.publish(ctx)?;
         return Ok(ExitStatus::Success);
     }
-    extras.remove::<H>(ctx)?;
-    // A hook or filter can replace paths after the scan. With neither,
-    // reuse the very same index image and observations for reset --hard.
-    if reuse_scan && !filter_ran {
+    // The fast reset consumes the original observations directly. For
+    // paths outside the index, check even an expected absence before reset.
+    let reuse = reuse_scan && !filter_ran;
+    if !reuse || !deleted.is_empty() || !recreated.is_empty() {
+        let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
+        let mut saved = None;
+        let mut check = |name: &[u8], expected: Option<fori_work::FileStat>| {
+            let path = fori_core::RepoPath::new(name)?;
+            // A staged child can be absent beneath a file saved in the
+            // third parent. Its removal has its own identity check.
+            if expected.is_none()
+                && include.is_some()
+                && let Some(parent) = work.blocker(path)?
+            {
+                let inputs = saved.get_or_insert_with(|| {
+                    extras.selected().map(|(name, _)| name).collect::<std::collections::HashSet<_>>()
+                });
+                if inputs.contains(parent.as_bytes()) {
+                    return Ok(());
+                }
+            }
+            if work.stat(path)? != expected {
+                return Err(Error::invalid(format!(
+                    "path '{}' changed after saving stash",
+                    String::from_utf8_lossy(name)
+                )));
+            }
+            Ok(())
+        };
+        if !reuse {
+            for (slot, actual) in index.slots().zip(&scan.tracked) {
+                let entry = index.entry(slot)?;
+                if !entry.flags.skip_worktree && (!scoped || spec.matches(entry.path, None)?) {
+                    check(entry.path, *actual)?;
+                }
+            }
+        }
+        for (name, actual) in &deleted {
+            check(name, *actual)?;
+        }
+        for (name, actual, _) in &recreated {
+            check(name, Some(*actual))?;
+        }
+    }
+    if include.is_some() {
+        // An untracked input can become tracked while refs/stash is saved.
+        let guard = index::LockedIndex::reserve(ctx, &snapshot)?;
+        extras.remove::<H>(ctx)?;
+        guard.release_submodule()?;
+    }
+    if reuse {
         return reset::after_stash(ctx, crate::switch::Scanned { snapshot, tracked: scan.tracked });
     }
     paths = selected;
