@@ -12,8 +12,13 @@ from mixed_jobs import SYSTEMS, io_jobs
 
 ARCHIVE = re.compile(r'writer-errors-(.+)-[0-9]+\.zip')
 LOG = re.compile(r'(sha1|sha256)-(files|reftable)\.log')
-SUMMARY = re.compile(r'I/O writers (\d+) planned (\d+) passed (\d+) failures (\d+)(?: classified (36))?')
+SUMMARY = re.compile(r'I/O writers (\d+) planned (\d+) passed (\d+) failures (\d+)(?: classified ([1-9]\d*))?')
 GC_STOP = 'GC stopped earlier '
+GC_REPACK = 'GC stopped before repack '
+GC_DRAFT = 'GC draft retired '
+GC_PRIVATE = 'GC no Git counterpart, failed before publication '
+GC_CLASSES = (GC_STOP, GC_REPACK, GC_DRAFT, GC_PRIVATE)
+DRIVER = 'persistent ENOSPC merge-driver '
 CLASSIFIED = 'classified: GC stopped earlier than Git'
 # Keep the printed tuple as data. A path can contain spaces, parentheses or quotes.
 SITE = re.compile(r'''(\S+) (full disk|ENOSPC|EIO) (\('[a-z_]+', [1-9][0-9]*, (?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"), (28|5)\))''')
@@ -125,14 +130,37 @@ def gc_recovery(sites, markers):
         raise ValueError('missing, displaced or contradictory GC recovery evidence')
 
 
-def driver_recovery(sites, markers):
+def gc_classifications():
+    from late_retry import GC_OUTPUTS
+
+    for key, peer in gc_stop_pairs():
+        yield key, (GC_STOP, peer)
+    for n, path, git_n, git_path in gc_stops():
+        if 8 <= n <= 23:
+            site = ('write', n, '.git/' + path, 28)
+            peer = ('write', git_n, '.git/' + git_path, 28)
+            yield ('gc-full', 'full disk', repr(site)), (GC_REPACK, repr(peer))
+    for n, ordinal in ((24, 17), (25, 21), (26, 19), (27, None), (28, None)):
+        for mode, error in (('full disk', 28), ('ENOSPC', 28), ('EIO', 5)):
+            site = ('write', n, '.git/objects/pack/tmp', error)
+            peer = ordinal and repr(('write', ordinal, '.git/' + GC_OUTPUTS[n], error))
+            yield ('gc-full', mode, repr(site)), (GC_DRAFT if peer else GC_PRIVATE, peer)
+
+
+def driver_pairs():
     lock = '.git/reftable/tables.list.lock'
     temp = '.git/reftable/0x000000000001-0x00000000000b-#.temp'
-    expected = []
     for n in (17, 18, 19):
         site = ('write', n, '.git/reftable/tmp' if n == 17 else lock, 28)
         peer = ('write', 16, temp, 28) if n == 17 else ('write', 19, lock, 28)
-        if ('merge-driver', 'full disk', repr(site)) not in sites:
+        yield ('merge-driver', 'full disk', repr(site)), repr(peer)
+
+
+def driver_recovery(sites, markers):
+    expected = []
+    for key, peer in driver_pairs():
+        site = key[2]
+        if key not in sites:
             raise ValueError(f'missing ordinary driver target {site}')
         expected.append(f'Driver recovery preserved output {site} Git {peer} full True')
     if markers != expected + ['Driver recovery counts preserved 3']:
@@ -182,8 +210,11 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
     reported = {}
     recovery = [] if gc is None else gc
     gc_events = gc_prefix = None
-    stop_pairs = dict(gc_stop_pairs())
+    driver_markers = [] if driver is None else driver
+    driver_sites = set()
+    gc_classes = {}
     classified = {}
+    disk = []
     failures = special_passes = linked_failures = supplemental_failures = 0
     for line in lines:
         if summary is not None:
@@ -196,10 +227,15 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
                 raise ValueError('unexpected trailer publication evidence')
             trailers.append(line)
             continue
-        if driver is not None and line.startswith('Driver recovery '):
+        if line.startswith(('full disk gc-full fori ', 'full disk merge-driver ', 'PASS retry state merge-driver ',
+                            'failed first-state check ')):
+            if len(disk) < 4:
+                disk.append(line)
+            continue
+        if line.startswith('Driver recovery '):
             # Keep ordinary failures visible even if a supplemental receipt is malformed.
-            if len(driver) < 5:
-                driver.append(line if not baselines and not refused and kind.endswith('-reftable') else None)
+            if len(driver_markers) < 5:
+                driver_markers.append(line if not baselines and not refused and kind.endswith('-reftable') else None)
             continue
         if line.startswith('verified GC expiry prefix '):
             gc_prefix = line if gc_prefix is None else False
@@ -226,9 +262,10 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
                     or not re.fullmatch(r"\{'\w+': [1-9]\d*(?:, '\w+': [1-9]\d*){0,2}\}", text)):
                 raise ValueError(f'invalid late retry counts: {line}')
             counts = json.loads(text.replace("'", '"'))
+            stops = {'gc-full': len(classified), 'merge-driver': len(driver_sites)}.get(writer, 0)
             if (len(counts) != text.count(':') or counts.keys() - {'verified', 'failed', 'classified'}
                     or counts.get('verified', 0) != paired[writer]
-                    or counts.get('classified', 0) != (len(classified) if writer == 'gc-full' else 0)):
+                    or counts.get('classified', 0) != stops):
                 raise ValueError(f'inconsistent late retry counts: {line}')
             reported[writer] = counts.get('failed', 0)
             if late_counts is not None:
@@ -256,6 +293,7 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
             targets[writer] = planned_sites(writer, events, baselines[writer])
             if writer == 'gc-full':
                 gc_events = [tuple(e) for e in events]
+                gc_classes = dict(gc_classifications())
             if writer == 'trailers-in-place':
                 from trailer_faults import schedule
                 if events != [list(e) for e in schedule(False)]:
@@ -301,17 +339,40 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
             if not message:
                 raise ValueError('missing failure detail')
             outcome = 'failure: ' + reason(message)
-        elif line.startswith(GC_STOP):
-            match = SITE.match(line[len(GC_STOP):])
+        elif line.startswith(GC_CLASSES):
+            label = next(prefix for prefix in GC_CLASSES if line.startswith(prefix))
+            match = SITE.match(line[len(label):])
             if not match or not gc_events or not kind.endswith('-reftable'):
                 raise ValueError('unexpected classified GC stop')
             writer, mode, site, _ = match.groups()
-            peer = stop_pairs.get((writer, mode, site))
-            if (not peer or line != f'{GC_STOP}{writer} {mode} {site} Git {peer} status 128/0 retry 0/0 fsck clean'
-                    or receipts != [f'gc-full {site} Git {peer} full False']):
+            required, peer = gc_classes.get((writer, mode, site), (None, None))
+            full = mode == 'full disk'
+            status = '128/0' if label == GC_STOP else '128/128'
+            tail = f'Git {peer} status {status} retry 0/0' if peer else 'status 128 retry 0'
+            before = f"full disk gc-full fori {site} before status 128 {{'packs': 0, 'indexes': 0}}"
+            after = f"full disk gc-full fori {site} after status 0 {{'packs': 1, 'indexes': 1}}"
+            if (label != required or line != f'{label}{writer} {mode} {site} {tail} fsck clean'
+                    or disk != ([before, after] if full else [])
+                    or receipts != ([f'gc-full {site} Git {peer} full {full}'] if peer else [])):
                 raise ValueError('wrong classified GC site, status or counterpart')
             classified[writer, mode, site] = gc_prefix
-            outcome = CLASSIFIED
+            outcome = CLASSIFIED if label == GC_STOP else 'classified: ' + label.rstrip()
+        elif line.startswith(DRIVER):
+            match = SITE.match('merge-driver full disk ' + line[len(DRIVER):])
+            key = match.groups()[:3] if match else None
+            peer = dict(driver_pairs()).get(key)
+            if (not peer or 'merge-driver' not in targets or not kind.endswith('-reftable')
+                    or receipts or len(disk) != 3):
+                raise ValueError('unexpected classified driver site')
+            site = key[2]
+            before = re.escape(f'full disk merge-driver fori {site} before status 128 ')
+            head = re.fullmatch(before + r"(\{'HEAD': '[0-9a-f]{10}'\})", disk[0])
+            if (line != f'{DRIVER}{site} Git {peer} status 128/128 retry 2/2 preserved output'
+                    or not head or disk[1] != f"failed first-state check ('lost clean merge preimage', {site}, 'changed')"
+                    or disk[2] != f'full disk merge-driver Git {peer} before status 128 {head[1]}'):
+                raise ValueError('wrong classified driver evidence')
+            driver_sites.add(key)
+            outcome = 'classified: persistent ENOSPC merge-driver'
         elif line.startswith('verified site '):
             match = SITE.fullmatch(line.removeprefix('verified site '))
             if not match:
@@ -338,6 +399,7 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
             if pairs is not None:
                 pairs[key] = peer
         receipts.clear()
+        disk.clear()
         gc_prefix = None
         sites[key] = outcome
         if (late is not None and kind.endswith('-reftable') and outcome == 'failure: retry differs from uninterrupted run'
@@ -350,6 +412,10 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
         raise ValueError('trailing trailer evidence')
     if receipts or paired.keys() - reported.keys():
         raise ValueError('incomplete late retry evidence')
+    if driver_sites:
+        if driver_sites != dict(driver_pairs()).keys() or 'merge-driver' not in reported:
+            raise ValueError('missing classified driver sites or counts')
+        driver_recovery(sites, driver_markers)
     if classified:
         import gc_faults
         gc_recovery(sites, recovery)
@@ -360,8 +426,9 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
         prefixes = {('gc-full', mode, repr((*event, error))):
                     f'verified GC expiry prefix {phase} {ranges} {(*event, error)}'
                     for event, (phase, ranges) in phases.items()
-                    for mode, error in (('ENOSPC', 28), ('EIO', 5))}
-        if (classified.keys() != stop_pairs.keys() or 'gc-full' not in reported
+                    for mode, error in (('ENOSPC', 28), ('EIO', 5), ('full disk', 28))}
+        if (classified.keys() not in (dict(gc_stop_pairs()).keys(), gc_classes.keys())
+                or 'gc-full' not in reported
                 or paired['gc-full'] + reported['gc-full'] + len(classified) != 72
                 or any(not prefix or prefix != prefixes.get(key) for key, prefix in classified.items())):
             raise ValueError('missing classified GC sites, prefixes or counts')
@@ -369,8 +436,8 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
     if any(n > failed_sites[writer] for writer, n in reported.items()):
         raise ValueError('late failures exceed ordinary failures')
     count, planned, passed, failed, stopped = map(int, summary.groups('0'))
-    if stopped != len(classified):
-        raise ValueError('inconsistent classified GC total')
+    if stopped != len(classified) + len(driver_sites):
+        raise ValueError('inconsistent classified GC or driver total')
     successes = sum(value == 'passed' for value in sites.values())
     if targets or gc or driver or (require_targets and baselines):
         if targets.keys() != baselines.keys() or not expected:
@@ -518,7 +585,7 @@ def changes(before, after, *, details=False):
                 label = 'lost receipt' if key[:3] in current else 'lost baseline'
             else:
                 label = 'not reported' if key[:3] in current else 'no later baseline'
-        elif right == CLASSIFIED:
+        elif right.startswith('classified: '):
             label = 'still classified' if left == right else 'now classified'
         elif right == 'passed':
             label = 'now passed'

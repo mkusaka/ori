@@ -21,7 +21,7 @@ from replay_io import receipts
 KIND = 'sha1-reftable'
 
 
-def log(kind=KIND):
+def log(kind=KIND, *, classify=False):
     events = test_gc_faults.Expiry.expiry_trace()[:-1]
     tmp, graph = '.git/objects/pack/tmp', '.git/objects/info/commit-graph.lock'
     events.extend(('write', n, tmp) for n in range(24, 27))
@@ -58,7 +58,12 @@ def log(kind=KIND):
                 lines.append(f'verified GC expiry prefix {phase} {ranges} {site}')
                 trial = f'gc-full {label} {site}'
                 if op == 'write' and n in (27, 28):
-                    lines.append(f"FAIL {trial} RuntimeError(('no equivalent Git fault', 'gc-full', {site}))")
+                    if classify:
+                        if full:
+                            lines.append(disk + " after status 0 {'packs': 1, 'indexes': 1}")
+                        lines.append(f'GC no Git counterpart, failed before publication {trial} status 128 retry 0 fsck clean')
+                    else:
+                        lines.append(f"FAIL {trial} RuntimeError(('no equivalent Git fault', 'gc-full', {site}))")
                     continue
                 if op == 'write' and n >= 8:
                     if n in (24, 25, 26):
@@ -70,6 +75,16 @@ def log(kind=KIND):
                         peer = peers[site]
                     pair = f'gc-full {site} Git {peer} full {full}'
                     lines.append('late counterpart ' + pair)
+                    if classify and (n <= 28 or not full and n in (29, 30)):
+                        if full:
+                            lines.append(disk + " after status 0 {'packs': 1, 'indexes': 1}")
+                        if 24 <= n <= 26:
+                            label = 'GC draft retired'
+                        else:
+                            label = 'GC stopped before repack' if full else 'GC stopped earlier'
+                        status = '128/0' if label == 'GC stopped earlier' else '128/128'
+                        lines.append(f'{label} {trial} Git {peer} status {status} retry 0/0 fsck clean')
+                        continue
                     if site in peers and not full:
                         lines.append(f"FAIL {trial} RuntimeError('different')")
                         continue
@@ -80,6 +95,9 @@ def log(kind=KIND):
                 if full:
                     lines.append(disk + " after status 0 {'packs': 1, 'indexes': 1}")
                 lines.append('verified site ' + trial)
+    if classify:
+        return lines + ["gc-full late retry counts {'classified': 67, 'verified': 5}",
+                        'I/O writers 1 planned 189 passed 122 failures 0 classified 67']
     return lines + ["gc-full late retry counts {'verified': 30, 'failed': 42}",
                     'I/O writers 1 planned 189 passed 147 failures 42']
 
@@ -97,6 +115,54 @@ def classified_log(kind=KIND):
 
 
 class GCResults(unittest.TestCase):
+    def test_complete_gc_classes_preserve_five_pairs_and_122_passes(self):
+        for kind in (KIND, 'sha256-reftable'):
+            lines = log(kind, classify=True)
+            self.assertEqual(gc_results.review(lines, kind), (189, 5, 0, 67))
+            pairs = {}
+            _, sites, _ = io_delta.read_log(lines, kind, pairs=pairs)
+            self.assertEqual(len(pairs), 5)
+            self.assertEqual(Counter(sites.values()), {
+                'passed': 122, io_delta.CLASSIFIED: 36, 'classified: GC stopped before repack': 16,
+                'classified: GC draft retired': 9, 'classified: GC no Git counterpart, failed before publication': 6})
+            with TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'shard.zip'
+                with ZipFile(path, 'w') as z:
+                    z.writestr(kind + '.log', '\n'.join(lines))
+                counts = receipts(path, dict(shard=7, writers=kind + ' gc-full'))
+                self.assertEqual((counts['passed'], counts['classified'], counts['failures']), (122, 67, 0))
+
+    def test_zero_failures_with_classifications_is_not_a_clean_gc_panel(self):
+        system = 'ubuntu-24.04-arm'
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for shard, kind in enumerate((KIND, 'sha256-reftable')):
+                with ZipFile(root / f'writer-errors-{system}-{shard}.zip', 'w') as z:
+                    z.writestr(kind + '.log', '\n'.join(log(kind, classify=True)))
+            with redirect_stdout(StringIO()) as output:
+                self.assertFalse(gc_results.audit(root, system))
+            self.assertEqual(output.getvalue().count('paired retries 5 ordinary failures 0 classified non-passes 67'), 2)
+
+    def test_classification_requires_the_exact_fault_and_first_image(self):
+        lines = log(classify=True)
+        for prefix, old, new in [('GC stopped before repack ', '128/128', '128/0'),
+                                 ('GC stopped before repack ', 'full disk', 'ENOSPC'),
+                                 ('GC draft retired ', 'GC draft retired', 'GC stopped before repack'),
+                                 ('GC draft retired ', "'write', 17,", "'write', 19,"),
+                                 ('GC draft retired ', 'retry 0/0', 'retry 0/1'),
+                                 ('GC no Git counterpart', 'status 128', 'status 0'),
+                                 ('GC no Git counterpart', 'fsck clean', 'fsck skipped'),
+                                 ('gc-full late retry counts', '67', '66'), ('I/O writers', '122', '189')]:
+            i = next(i for i, line in enumerate(lines) if line.startswith(prefix))
+            with self.subTest(old=old, new=new), self.assertRaises(ValueError):
+                gc_results.review(lines[:i] + [lines[i].replace(old, new)] + lines[i+1:], KIND)
+        i = next(i for i, line in enumerate(lines) if line.startswith('GC no Git counterpart'))
+        for start, extra in [(i-3, []), (i-2, []), (i-1, []), (i, []), (i, [lines[i], lines[i]]),
+                             (i, ['late counterpart gc-full bad', lines[i]]),
+                             (i, ['PASS retry state gc-full bad', lines[i]])]:
+            with self.assertRaises(ValueError):
+                io_delta.read_log(lines[:start] + extra + lines[start+1:], KIND)
+
     def test_recovery_does_not_erase_ordinary_negatives(self):
         self.assertEqual(gc_results.review(log(), KIND), (189, 30, 42, 0))
 

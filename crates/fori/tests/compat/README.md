@@ -191,11 +191,18 @@ Run `python3 -B gc_results.py RUN_ID PLATFORM --head FULL_SHA` from the tested r
 
 The reader checks the 26 storage operations after expiry against the expected schedule, not just the trace printed by the same run. Require `prefix=True passed` on each of the four ENOSPC and EIO results for closes 20 and 21 per hash. A verified prefix by itself does not prove recovery. The pack, keep, reverse index and index links must publish in that order and name the same pack, with a 40- or 64-digit ID as appropriate. The server files and commit graph follow the pack.
 
-The reader checks the first expiry image at each of the 189 ordinary sites per reftable hash, including pack counts before and after a persistent full disk. It also checks each successful late retry against its expected Git target. Native graph write 31 must pair with Git write 27, not 23. If publication evidence is missing or out of order, the reader reports the number of affected sites and lists the first four with their verdicts. Late counts cover only writes: a missing close receipt is a separate gap. The command exits nonzero for incomplete evidence, ordinary failures or classified earlier stops.
+The reader checks the first expiry image at each of the 189 ordinary sites per reftable hash, including pack counts before and after a persistent full disk. It also checks each successful late retry against its expected Git target. Native graph write 31 must pair with Git write 27, not 23. If publication evidence is missing or out of order, the reader reports the number of affected sites and lists the first four with their verdicts. Late counts cover only writes: a missing close receipt is a separate gap. The command exits nonzero for incomplete evidence, ordinary failures or classified differences.
 
-A `GC stopped earlier` receipt is **not a pass**. Only the one-shot EIO and ENOSPC writes 8–23, 29 and 30 on reftable qualify. Require the exact expiry image, mapped Git counterpart, native/Git exits `128/0`, retries `0/0` and clean fscks. A persistent full disk or a private write cannot use this verdict. Require all 36 rows in the ordinary schedule, `classified: 36` in the late write counts and `classified 36` at the end of the writer summary. The 36 earlier stops and six private recovery controls must still appear separately. Never add classified rows to verified late retries or passed trials.
+A classification is **not a pass**. Check all four groups separately for each reftable hash. Each row needs the exact expiry image and clean fsck. For persistent writes 8–28, require zero packs and indexes before recovery and one of each after it.
 
-For example, if the 36 one-shot failures in the earlier 67-failure GC panel receive this classification, the result is five paired late retries, 31 failures and 36 classified stops. The passed count stays unchanged. Old logs retain their original failures; no classification is inferred from a failure message.
+| Receipt | Writes | Trials | Initial and retry exits (native/Git) |
+| --- | --- | ---: | --- |
+| `GC stopped earlier` | One-shot EIO and ENOSPC at 8–23, 29 and 30 | 36 | `128/0`, then `0/0` |
+| `GC stopped before repack` | Persistent ENOSPC at 8–23 | 16 | `128/128`, then `0/0` |
+| `GC draft retired` | All three modes at 24–26, paired with Git 17, 21 and 19 respectively | 9 | `128/128`, then `0/0` |
+| `GC no Git counterpart, failed before publication` | All three modes at 27–28, no Git target | 6 | Native `128`, then `0` |
+
+For this schedule the GC writer has 122 passes in 189 trials, including five verified late retries. The other 67 are classified in both the late counts and the writer summary. The 36 earlier stops and six private recovery controls must still appear separately. Older logs may classify only the first 36 and report 31 failures. Never infer a classification from a failure message.
 
 `io_delta.py --require-plan PLATFORM --require-gc-recovery` reports missing or misplaced controls separately. Require the server write control, the 36 earlier stops in native trace order, the six private trials and the final counts per hash. Use the reader from the tested revision for older logs.
 

@@ -75,7 +75,7 @@ def gc_log(kind):
     return markers, lines + ['I/O writers 1 planned 90 passed 89 failures 1']
 
 
-def driver_log(kind):
+def driver_log(kind, *, classify=False):
     lock = '.git/reftable/tables.list.lock'
     paths = ['driver-output'] * 16 + ['.git/reftable/tmp', lock, lock]
     events = [('write', n, path) for n, path in enumerate(paths, 1)]
@@ -89,14 +89,61 @@ def driver_log(kind):
         else:
             peer = (op, 16, '.git/reftable/0x000000000001-0x00000000000b-#.temp', 28) if n == 17 else (op, 19, lock, 28)
             markers.append(f'Driver recovery preserved output {site} Git {peer} full True')
-            lines.append(f"FAIL merge-driver full disk {site} RuntimeError('retry differs from uninterrupted run')")
+            if classify:
+                lines.append(f"full disk merge-driver fori {site} before status 128 {{'HEAD': '1234567890'}}")
+                lines.append(f"failed first-state check ('lost clean merge preimage', {site}, 'changed')")
+                lines.append(f"full disk merge-driver Git {peer} before status 128 {{'HEAD': '1234567890'}}")
+                lines.append(f'persistent ENOSPC merge-driver {site} Git {peer} status 128/128 retry 2/2 preserved output')
+            else:
+                lines.append(f"FAIL merge-driver full disk {site} RuntimeError('retry differs from uninterrupted run')")
     for event in events:
         for mode, error in [('ENOSPC', 28), ('EIO', 5)]:
             lines.append(f'verified site merge-driver {mode} {event + (error,)}')
-    return markers + ['Driver recovery counts preserved 3'], lines + ['I/O writers 1 planned 57 passed 54 failures 3']
+    if classify:
+        lines += ["merge-driver late retry counts {'classified': 3}",
+                  'I/O writers 1 planned 57 passed 54 failures 0 classified 3']
+    else:
+        lines.append('I/O writers 1 planned 57 passed 54 failures 3')
+    return markers + ['Driver recovery counts preserved 3'], lines
 
 
 class Inventory(unittest.TestCase):
+    def test_driver_classifications_need_ordinary_and_supplemental_receipts(self):
+        from replay_io import receipts
+
+        for kind in ('sha1-reftable', 'sha256-reftable'):
+            markers, ordinary = driver_log(kind, classify=True)
+            lines = markers + ordinary
+            pairs = {}
+            _, outcomes, _ = read_log(lines, kind, pairs=pairs)
+            self.assertFalse(pairs)
+            self.assertEqual(list(outcomes.values()).count('passed'), 54)
+            self.assertEqual(list(outcomes.values()).count('classified: persistent ENOSPC merge-driver'), 3)
+            with TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'driver.zip'
+                with ZipFile(path, 'w') as z:
+                    z.writestr(kind + '.log', '\n'.join(lines))
+                counts = receipts(path, dict(shard=7, writers=kind + ' merge-driver'))
+                self.assertEqual((counts['passed'], counts['classified'], counts['failures']), (54, 3, 0))
+            i = next(i for i, line in enumerate(lines) if line.startswith('persistent ENOSPC'))
+            for j in [0, 1, 2, 3, i-3, i-2, i-1, i, i+4, i+8, -2]:
+                with self.subTest(j=j), self.assertRaises(ValueError):
+                    read_log(lines[:j] + lines[j+1:], kind)
+            for old, new in [('128/128', '0/128'), ('2/2', '2/0'), ("'write', 16", "'write', 19"),
+                             ('persistent ENOSPC', 'ENOSPC'), ('preserved output', 'verified')]:
+                with self.subTest(old=old), self.assertRaises(ValueError):
+                    read_log(lines[:i] + [lines[i].replace(old, new)] + lines[i+1:], kind)
+            for j, old, new in [(i-3, '128', '0'), (i-2, 'changed', 'missing'), (i-1, '1234567890', '123456789a'),
+                                (i-1, "'write', 16", "'write', 19"), (-1, 'classified 3', 'classified 2')]:
+                changed = lines.copy()
+                changed[j] = changed[j].replace(old, new)
+                with self.assertRaises(ValueError):
+                    read_log(changed, kind)
+            for extra in ['late counterpart merge-driver bad', 'PASS retry state merge-driver bad',
+                          'failed first-state check bad', lines[i], lines[i-1]]:
+                with self.assertRaises(ValueError):
+                    read_log(lines[:i] + [extra] + lines[i:], kind)
+
     def test_trailer_prefix_and_retry_must_precede_each_pass(self):
         from trailer_faults import schedule
 

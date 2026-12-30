@@ -5,8 +5,11 @@ from pathlib import Path
 import re
 from zipfile import BadZipFile, ZipFile
 
-from io_delta import GC_STOP, SUMMARY, member as log_lines
+from io_delta import DRIVER, GC_CLASSES, SUMMARY, member as log_lines, read_log
 from mixed_jobs import io_jobs
+
+
+GC_VERDICTS = tuple(label.encode() for label in GC_CLASSES)
 
 
 def marker(line, path, kind, assigned, seen, counts):
@@ -47,6 +50,7 @@ def receipts(path, row, *, retirements=None, stream=None, timings=None):
             with archive.open(member) as lines:
                 remaining = iter(writers)
                 failed = retirement_failures = classified = 0
+                has_gc = False
                 seen = set()
                 assigned = set(writers)
                 result = None
@@ -78,7 +82,10 @@ def receipts(path, row, *, retirements=None, stream=None, timings=None):
                         if writer != next(remaining, None) or (match and match[2].decode() != kind):
                             raise ValueError(f'{path.name}: {kind} writer baselines differ from the plan')
                         failed += bool(missed)
-                    if line.startswith(GC_STOP.encode()):
+                    if line.startswith(GC_VERDICTS):
+                        has_gc = True
+                        classified += 1
+                    elif line.startswith(DRIVER.encode()):
                         classified += 1
                     if not line.startswith(b'I/O writers '):
                         continue
@@ -92,10 +99,14 @@ def receipts(path, row, *, retirements=None, stream=None, timings=None):
                 raise ValueError(f'{path.name}: expected one {kind} summary')
             count, planned, passed, failures, stopped = result
             if stopped != classified or classified > planned - passed:
-                raise ValueError(f'{path.name}: inconsistent classified GC stops')
+                raise ValueError(f'{path.name}: inconsistent classified GC or driver counts')
             if classified:
-                import gc_results
-                gc_results.review(log_lines(archive, member.filename), kind)
+                rows = log_lines(archive, member.filename)
+                if has_gc:
+                    import gc_results
+                    gc_results.review(rows, kind)
+                else:
+                    read_log(rows, kind, require_targets=True)
                 totals['classified'] += classified
             if (count != len(writers) or not planned or not len(seen) <= passed <= planned
                     or failures < failed + retirement_failures):
@@ -118,7 +129,7 @@ def replay(directory):
     print(f"{len(rows)} archives, {totals['writers']} writer selections, "
           f"{totals['baseline_failures']} failed baselines, "
           f"{totals['passed']}/{totals['planned']} trials passed, {totals['failures']} failures, "
-          f"{totals['classified']} classified earlier stops")
+          f"{totals['classified']} classified non-passes")
     return int(bool(totals['failures']) or totals['passed'] != totals['planned'])
 
 

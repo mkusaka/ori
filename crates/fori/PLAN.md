@@ -2,6 +2,8 @@
 
 [DESIGN.md](DESIGN.md#goal-fixed) sets the goal. [STATUS.md](STATUS.md) separates measurements from later changes.
 
+Recheck `submodule.status-index-flags` against Git and against the candidate on both reftable hashes. Require all eight steps and both strict fscks, not just a matching checkout. Check the other registered child scenarios for changed URLs or physical table layouts.
+
 Check explicit helper clone selections on Linux with unknown, direct and dangling `HEAD`. Verify each [helper log](tests/compat/README.md) against Git and the candidate. Distinguish refusals before import from failed snapshots, and require the competing ref to survive before crediting the retry.
 
 Verify recursive push signing and capability exits in all four formats with `--require-child-push`. Check Linux overlap separately for eight signing receipts and 24 failed previews. A parent hook repairing the receiver must not authorize a send in the same invocation.

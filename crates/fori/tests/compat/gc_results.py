@@ -63,7 +63,7 @@ def compare(events, verdicts, evidence, totals, *, report_kind=None):
             site = repr((*event, error))
             key = 'gc-full', mode, site
             passed = verdicts[key] == 'passed'
-            stopped = verdicts[key] == io_delta.CLASSIFIED
+            stopped = verdicts[key].startswith('classified: ')
             rows = [f'{PREFIX}{phase} {ranges} {site}']
             if op == 'write':
                 if n in git:
@@ -73,7 +73,7 @@ def compare(events, verdicts, evidence, totals, *, report_kind=None):
                     rows.append('late counterpart ' + pair)
                     if passed:
                         paired += 1
-                elif n in (27, 28) and verdicts[key] != 'failure: no equivalent Git fault':
+                elif n in (27, 28) and not stopped and verdicts[key] != 'failure: no equivalent Git fault':
                     raise ValueError(f'expected a private GC write without a Git counterpart at {site}')
                 if passed:
                     rows.append(f'PASS retry state gc-full {site}')
@@ -86,7 +86,7 @@ def compare(events, verdicts, evidence, totals, *, report_kind=None):
             if mode == 'full disk':
                 packs = int(n >= 29)
                 rows.insert(0, f"{DISK}{site} before status 128 {{'packs': {packs}, 'indexes': {packs}}}")
-                if passed:
+                if passed or stopped:
                     rows.append(f"{DISK}{site} after status 0 {{'packs': 1, 'indexes': 1}}")
             complete = evidence.get(key) == rows
             if report_kind and op == 'close' and n in (20, 21):
@@ -112,6 +112,7 @@ def review(lines, kind, *, report_closes=False):
 
     def collect():
         pending = []
+        verdicts = ('verified site ', 'FAIL ', *io_delta.GC_CLASSES)
         for line in lines:
             if line.startswith(TARGETS):
                 targets.append(line[len(TARGETS):])
@@ -120,8 +121,8 @@ def review(lines, kind, *, report_closes=False):
                 pending.append(line)
                 if len(pending) > 6:
                     raise ValueError('too many GC publication receipts')
-            if line.startswith(('verified site ', 'FAIL ', io_delta.GC_STOP)):
-                body = line.removeprefix(io_delta.GC_STOP).removeprefix('verified site ').removeprefix('FAIL ')
+            if line.startswith(verdicts):
+                body = next(line[len(prefix):] for prefix in verdicts if line.startswith(prefix))
                 match = io_delta.SITE.match(body)
                 if pending and (not match or match[1] != 'gc-full'):
                     raise ValueError('displaced GC publication evidence')
@@ -200,7 +201,7 @@ def audit(directory, platform, head=None):
         try:
             prefixes, pairs, failures, classified = review(lines, kind, report_closes=True)
             print(name, kind, 'prefixes', prefixes, 'paired retries', pairs, 'ordinary failures', failures,
-                  'classified earlier stops', classified)
+                  'classified non-passes', classified)
             valid &= failures == classified == 0
         except (OSError, KeyError, TypeError, ValueError, RuntimeError, BadZipFile) as exc:
             print(name, kind, 'incomplete:', exc)

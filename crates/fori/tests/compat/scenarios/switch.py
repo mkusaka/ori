@@ -6505,7 +6505,16 @@ def registered_child(r):
         r.write('../child/a', text.encode())
         r.setup('-C', '../child', 'add', 'a')
         r.setup('-C', '../child', 'commit', '-qm', text)
-    r.setup('-c', 'protocol.file.allow=always', 'submodule', 'add', '../child', 'sub')
+    add = ('-c', 'protocol.file.allow=always', 'submodule', 'add', '../child', 'sub')
+    if r.env['GIT_DEFAULT_REF_FORMAT'] == 'reftable':
+        # Even equal-length clone paths can compress differently and change the next checkout's compaction.
+        child = str((r.root.parent / 'child').resolve())
+        r.setup('-c', 'remote.origin.url=file://localhost/repo',
+                '-c', f'url.{child}.insteadOf=file://localhost/child', *add)
+        r.setup('config', 'submodule.sub.url', child)
+        r.setup('-C', 'sub', 'config', 'remote.origin.url', child)
+    else:
+        r.setup(*add)
     r.setup('commit', '-qm', 'register')
 
 
@@ -6791,6 +6800,11 @@ def module_deinit_empty(r):
 def module_status_index_flags(r):
     registered_child(r)
     child = ('-C', 'sub')
+    if r.env['GIT_DEFAULT_REF_FORMAT'] == 'reftable':
+        assert r.setup(*child, 'reflog', '-1', '--format=%gs') == b'clone: from file://localhost/child\n'
+        source = os.fsencode((r.root.parent / 'child').resolve()) + b'\n'
+        assert r.setup('config', 'submodule.sub.url') == r.setup(*child, 'config', 'remote.origin.url') == source
+        assert r.setup('config', '-f', '.gitmodules', 'submodule.sub.url') == b'../child\n'
     pin = r.setup('rev-parse', ':sub')
     r.setup(*child, 'checkout', '-q', 'HEAD^')
     actual = r.setup(*child, 'rev-parse', 'HEAD')
