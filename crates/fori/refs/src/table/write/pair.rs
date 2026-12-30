@@ -1,6 +1,6 @@
 //! Publish the first stack without releasing its conventional list lock.
-use super::{Addition, Installed, Pending, Settings, adjust, check_draft};
-use fori_core::{Error, FileDigest, FileMode, HashKind, Result, Sha256, TempFile, verify_file};
+use super::{Addition, Installed, Pending, Settings, adjust};
+use fori_core::{Error, FileDigest, FileMode, HashKind, Result, Sha256, TempFile, pin_verified_file, verify_file};
 use std::{
     fs,
     io::Write,
@@ -87,16 +87,41 @@ impl Addition {
     }
 }
 
+// Only the two participants in a paired move need these, never one per ref.
+pub(super) struct Pins {
+    member: fs::File,
+    lock: fs::File,
+}
+
+impl Pins {
+    // Restoration requires the same private inode, not intact draft contents.
+    // Publication and removal of an unlisted member still use their full checks.
+    fn check(pin: &fs::File, path: &Path, owner: &fs::Metadata) -> Result<()> {
+        let held = pin.metadata().map_err(|e| Error::io("inspect linked draft", path, e))?;
+        let current = path.symlink_metadata().map_err(|e| Error::io("inspect linked draft", path, e))?;
+        if held.nlink() != 1 || held.mode() != owner.mode() || !crate::files::same_generation(&held, &current) {
+            return Err(Error::invalid(format!("linked draft replaced or shared: {}", path.display())));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_lock(&self, stack: &Installed) -> Result<()> {
+        Self::check(&self.lock, &stack.lock_path, &stack.owner)
+    }
+}
+
 impl Installed {
     fn member(&self) -> Result<&(PathBuf, fs::Metadata)> {
         let [member] = self.tables.as_slice() else { return Err(Error::invalid("expected one linked addition")) };
         Ok(member)
     }
 
-    fn verify(&self, data: &[u8], manifest: &[u8]) -> Result<()> {
+    fn verify(&self, data: &[u8], manifest: &[u8]) -> Result<Pins> {
         let (path, stamp) = self.member()?;
-        verify_file(path, stamp, data)?;
-        verify_file(&self.lock_path, &self.owner, manifest)
+        Ok(Pins {
+            member: pin_verified_file(path, stamp, data)?,
+            lock: pin_verified_file(&self.lock_path, &self.owner, manifest)?,
+        })
     }
 }
 
@@ -112,7 +137,12 @@ fn receipt(path: &Path, stamp: &fs::Metadata, bytes: &[u8]) {
     );
 }
 
-pub(super) fn commit(first: &Addition, second: &mut Addition, bases: Bases, settings: Settings) -> Result<Previous> {
+pub(super) fn commit(
+    first: &mut Addition,
+    second: &mut Addition,
+    bases: Bases,
+    settings: Settings,
+) -> Result<Previous> {
     let list = first.dir.join("tables.list");
     let other_list = second.dir.join("tables.list");
     let original = &first.original;
@@ -135,15 +165,17 @@ pub(super) fn commit(first: &Addition, second: &mut Addition, bases: Bases, sett
         verify_file(&other_list, &other_stamp, other)?;
         unchanged(&other_list, &other_stamp)
     };
-    let verify = |stack: &Installed| {
-        first.stack.verify(&first.bytes, &bytes)?;
-        stack.verify(&second.bytes, &other_bytes)?;
+    let verify = |left: &Installed, right: &Installed| {
+        let pins = (left.verify(&first.bytes, &bytes)?, right.verify(&second.bytes, &other_bytes)?);
         verify_other()?;
         require_clear(&second.dir)?;
-        previous.check(original)
+        previous.check(original)?;
+        Ok::<_, Error>(pins)
     };
     let publish = || {
-        verify(&second.stack)?;
+        let (left, right) = verify(&first.stack, &second.stack)?;
+        first.stack.pins = Some(left);
+        second.stack.pins = Some(right);
         verify_file(&list, &previous.stamp, original)?;
         verify_file(next.path(), &stamp, &bytes)?;
         fs::rename(next.path(), &list).map_err(|e| Error::io("rename to", &list, e))?;
@@ -163,7 +195,7 @@ pub(super) fn commit(first: &Addition, second: &mut Addition, bases: Bases, sett
     // Both locks must still exclude writers. Never undo an adopted second list
     // or overwrite an intervening first list, even one with identical contents.
     let validate = |stack: &Installed| {
-        verify(stack)?;
+        verify(&first.stack, stack)?;
         verify_file(&list, &stamp, &bytes)
     };
     let restored = std::cell::Cell::new(false);
@@ -171,8 +203,9 @@ pub(super) fn commit(first: &Addition, second: &mut Addition, bases: Bases, sett
         // Damaged private bytes veto publication, not restoration. Replacements veto both.
         for installed in [&first.stack, stack] {
             let (path, owner) = installed.member()?;
-            check_draft(path, owner)?;
-            check_draft(&installed.lock_path, &installed.owner)?;
+            let pins = installed.pins.as_ref().ok_or_else(|| Error::invalid("missing linked draft pins"))?;
+            Pins::check(&pins.member, path, owner)?;
+            pins.check_lock(installed)?;
         }
         verify_other()?;
         previous.check(original)?;

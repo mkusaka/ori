@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import linked_drafts
 import writers
 from overlap import FORI, Repo, build_trace, check, require_dynamic
 
@@ -1603,6 +1604,7 @@ if __name__ == '__main__':
         for target in ('tables.list', 'tables.list.lock', 'tables.list.prev'):
             paired_peer(root / 'paired-peer' / target, injection, target)
         paired_cleanup(root / 'paired-cleanup', injection)
+        linked_drafts.run(root / 'linked-drafts', injection)
         for branch_first in (False, True):
             linked_publication(root / f'linked-{branch_first}', injection, branch_first)
         append_chain(root / 'append-chain', injection)
