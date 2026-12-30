@@ -91,7 +91,10 @@ fn condition(k: &[u8]) -> Option<&[u8]> {
     k.strip_prefix(b"includeif.")?.strip_suffix(b".path")
 }
 fn base(src: &Source) -> Result<&Path> {
-    src.file.as_deref().and_then(Path::parent).ok_or_else(|| Error::invalid("relative include without source file"))
+    let file = src.file.as_ref().ok_or_else(|| Error::invalid("relative include without source file"))?;
+    let raw = file.as_os_str().as_bytes();
+    // Path::parent drops dot components that Git retains in included origins.
+    Ok(path(&raw[..memchr::memrchr(b'/', raw).map_or(0, |i| i + 1)]))
 }
 fn branch(git: &Path, head: &[u8], format: Option<fori_core::Format>) -> Result<Option<Vec<u8>>> {
     use fori_refs::{RefName, RefStore, Reftable, Target};
@@ -112,8 +115,8 @@ fn branch(git: &Path, head: &[u8], format: Option<fori_core::Format>) -> Result<
 pub(crate) struct Includes<'a> {
     pub(crate) selection: crate::config::Selection<'a>,
     worktree: Option<&'a Path>,
-    cwd: Option<&'a Path>,
-    files: HashMap<PathBuf, Option<Rc<Config>>>,
+    pub(crate) cwd: Option<&'a Path>,
+    files: HashMap<(Option<&'a Path>, PathBuf), Option<Rc<Config>>>,
     branch: Option<Option<Vec<u8>>>,
     pub(crate) ref_dir: Option<&'a Path>,
     head: &'a [u8],
@@ -163,7 +166,9 @@ impl<'a> Includes<'a> {
                 // The config's own directory is literal, even when it
                 // contains wildcard characters or the file is a symlink.
                 let Some(file) = src.file.as_deref() else { return Ok(false) };
-                let resolved = file.canonicalize().map_err(|e| Error::io("resolve", file, e))?;
+                let absolute = self.cwd.filter(|_| file.is_relative()).map(|cwd| cwd.join(file));
+                let resolved =
+                    absolute.as_deref().unwrap_or(file).canonicalize().map_err(|e| Error::io("resolve", file, e))?;
                 let Some(dir) = resolved.parent() else { return Ok(false) };
                 prefix.extend_from_slice(dir.as_os_str().as_bytes());
                 if !prefix.ends_with(b"/") {
@@ -280,13 +285,14 @@ impl<'a> Includes<'a> {
             if !file.is_absolute() {
                 file = base(src)?.join(file)
             }
-            let child = if let Some(cached) = self.files.get(&file) {
+            // Protected and post-setup reads can resolve the same relative name differently.
+            let key = (self.cwd.filter(|_| file.is_relative()), file);
+            let child = if let Some(cached) = self.files.get(&key) {
                 cached.clone()
             } else {
-                // `-C` changes the command directory, not the process cwd. Preserve
-                // the caller's relative spelling for --show-origin.
-                let absolute = self.cwd.filter(|_| file.is_relative()).map(|cwd| cwd.join(&file));
-                let child = match fs::read(absolute.as_ref().unwrap_or(&file)) {
+                let (cwd, file) = &key;
+                let absolute = cwd.map(|cwd| cwd.join(file));
+                let child = match fs::read(absolute.as_ref().unwrap_or(file)) {
                     Ok(bytes) => {
                         let mut child = Config::default();
                         child.parse_selected(
@@ -299,7 +305,7 @@ impl<'a> Includes<'a> {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     Err(e) => return Err(Error::io("read", file, e)),
                 };
-                self.files.insert(file, child.clone());
+                self.files.insert(key, child.clone());
                 child
             };
             if let Some(child) = child {

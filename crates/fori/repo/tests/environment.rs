@@ -191,6 +191,13 @@ fn layouts() {
     fs::write(root.join(".gitconfig"), b"[malformed").unwrap();
     check("normal", &[("GIT_CONFIG_GLOBAL", ""), ("GIT_CONFIG_SYSTEM", ""), ("GIT_CONFIG_NOSYSTEM", "0")], "ok");
     fs::remove_file(root.join(".gitconfig")).unwrap();
+    // Ownership is decided before setup changes the configuration directory.
+    let relative = [("GIT_CONFIG_GLOBAL", "trust"), ("GIT_TEST_ASSUME_DIFFERENT_OWNER", "true")];
+    fs::write(root.join("normal/trust"), b"[safe]\n directory = *\n").unwrap();
+    check("normal/a", &relative, "error");
+    fs::rename(root.join("normal/trust"), root.join("normal/a/trust")).unwrap();
+    check("normal/a", &relative, "ok");
+    fs::remove_file(root.join("normal/a/trust")).unwrap();
     check("normal/a/b", &[("GIT_INDEX_FILE", "other-index")], "ok");
     check("normal/a/b", &[("GIT_DIR", "../../.git"), ("GIT_WORK_TREE", "../..")], "ok");
     check("normal", &[("GIT_DIR", ".git"), ("GIT_IMPLICIT_WORK_TREE", "0")], "ok");

@@ -368,8 +368,10 @@ fn alternates(base: &Path) -> Result<Vec<PathBuf>> {
     }
     Ok(dirs)
 }
-fn load(c: &mut Config, scope: Scope, p: PathBuf, selection: Selection<'_>) -> Result<()> {
-    let mut file = match fs::File::open(&p) {
+fn load(c: &mut Config, scope: Scope, p: PathBuf, selection: Selection<'_>, cwd: &Path) -> Result<()> {
+    // Open relative to the command's virtual directory without changing the origin spelling.
+    let absolute = p.is_relative().then(|| cwd.join(&p));
+    let mut file = match fs::File::open(absolute.as_ref().unwrap_or(&p)) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("read", p, e)),
@@ -400,9 +402,10 @@ fn load(c: &mut Config, scope: Scope, p: PathBuf, selection: Selection<'_>) -> R
 impl Config {
     /// Read system, global and command configuration without repository discovery.
     pub fn standalone(cwd: &Path, overrides: &[OsString]) -> Result<Self> {
-        let (mut config, command) = Self::base(&real(cwd)?, overrides, Selection::default())?;
+        let cwd = real(cwd)?;
+        let (mut config, command) = Self::base(&cwd, overrides, Selection::default())?;
         config.append(command);
-        config.expand_standalone()
+        config.expand_standalone(&cwd)
     }
     /// Values for an explicitly selected early trace, never command policy
     /// or trace destinations. Discovery retains ownership and bare checks.
@@ -419,19 +422,27 @@ impl Config {
     /// discovery and trust have already run with the normal include policy.
     pub fn unexpanded(cwd: &Path, args: &[OsString], repo: Option<&Repository>) -> Result<Self> {
         let selection = Selection::default();
+        let cwd = repo.map_or(cwd, |repo| repo.layout.config_base(cwd));
         let (mut config, command) = Self::base(cwd, args, selection)?;
         if let Some(repo) = repo {
-            load(&mut config, Scope::Local, owned_child(&repo.layout.common_dir, "config"), selection)?;
+            load(&mut config, Scope::Local, owned_child(&repo.layout.common_dir, "config"), selection, cwd)?;
             if repo.config.boolean("extensions.worktreeconfig", false)? {
-                load(&mut config, Scope::Worktree, owned_child(&repo.layout.git_dir, "config.worktree"), selection)?;
+                load(
+                    &mut config,
+                    Scope::Worktree,
+                    owned_child(&repo.layout.git_dir, "config.worktree"),
+                    selection,
+                    cwd,
+                )?;
             }
         }
         config.append(command);
         Ok(config)
     }
 
-    fn expand_standalone(mut self) -> Result<Self> {
+    fn expand_standalone(mut self, cwd: &Path) -> Result<Self> {
         let mut includes = crate::includes::Includes::default();
+        includes.cwd = Some(cwd);
         includes.expand(&mut self, None, false)?;
         includes.expand(&mut self, None, true)?;
         Ok(self)
@@ -439,10 +450,10 @@ impl Config {
     /// System and global files before command parameters or repository setup.
     /// The caller supplies the process working directory, not a `-C` override.
     pub fn early(cwd: &Path) -> Result<Self> {
-        Self::files(cwd, Selection::default())?.expand_standalone()
+        Self::files(cwd, Selection::default(), None)?.expand_standalone(cwd)
     }
     fn base(cwd: &Path, args: &[OsString], selection: Selection<'_>) -> Result<(Self, Self)> {
-        Ok((Self::files(cwd, selection)?, crate::parameters::command(args)?))
+        Ok((Self::files(cwd, selection, None)?, crate::parameters::command(args)?))
     }
     /// Git normalizes the system path lexically, but preserves the global path spelling.
     pub fn system_path() -> PathBuf {
@@ -464,35 +475,56 @@ impl Config {
         }
         clean
     }
-    fn files(cwd: &Path, selection: Selection<'_>) -> Result<Self> {
+    fn files(cwd: &Path, selection: Selection<'_>, early: Option<&Self>) -> Result<Self> {
         let mut c = Config::default();
+        let mut read = |scope, file: PathBuf| {
+            // After a directory change only relative sources move. Retain the
+            // protected image of each absolute file, including its absence.
+            let Some(previous) = early.filter(|_| file.is_absolute()) else {
+                return load(&mut c, scope, file, selection, cwd);
+            };
+            let id = c.source(Source { scope, file: Some(file.clone()) });
+            for (i, (source, key, value)) in previous.entries().enumerate() {
+                if source.scope == scope && source.file.as_ref() == Some(&file) {
+                    c.push_at(id, previous.entry_line(i).unwrap_or(0), key, value);
+                }
+            }
+            Ok(())
+        };
         if !env_bool("GIT_CONFIG_NOSYSTEM", false)? {
             let file = Self::system_path();
             if !file.as_os_str().is_empty() {
-                load(&mut c, Scope::System, anchored(cwd, file), selection)?
+                read(Scope::System, file)?
             }
         }
         if let Some(p) = env::var_os("GIT_CONFIG_GLOBAL") {
             // An explicitly empty override suppresses both default sources.
             if !p.is_empty() {
-                load(&mut c, Scope::Global, anchored(cwd, p.into()), selection)?
+                read(Scope::Global, p.into())?
             }
         } else {
-            let home = setting(cwd, "HOME");
+            let home = env::var_os("HOME").map(PathBuf::from);
             if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
                 .filter(|v| !v.is_empty())
-                .map(|p| anchored(cwd, p.into()))
+                .map(PathBuf::from)
                 .or_else(|| home.as_ref().map(|h| owned_child(h, ".config")))
             {
-                load(&mut c, Scope::Global, owned_child(&xdg, "git/config"), selection)?;
+                read(Scope::Global, owned_child(&xdg, "git/config"))?;
             }
             if let Some(home) = home {
-                load(&mut c, Scope::Global, owned_child(&home, ".gitconfig"), selection)?
+                read(Scope::Global, owned_child(&home, ".gitconfig"))?
             }
         }
         Ok(c)
     }
 }
+impl Layout {
+    /// Setup changes directory only when the caller is inside this worktree.
+    pub fn config_base<'a>(&'a self, cwd: &'a Path) -> &'a Path {
+        self.worktree.as_deref().filter(|root| cwd.starts_with(root)).unwrap_or(cwd)
+    }
+}
+
 fn explicit_bare_only(config: &Config) -> Result<bool> {
     let mut explicit = false;
     for (source, key, value) in config.entries() {
@@ -800,12 +832,17 @@ impl Repository {
             find(&cwd, options.git_dir)?
         };
         let dot_git_here = f.root.as_ref() == Some(&cwd) && f.link.is_none();
-        let (mut c, command) = Config::base(&cwd, args, selection)?;
+        let command = crate::parameters::command(args)?;
         let mut includes = crate::includes::Includes::default();
         includes.selection = selection;
         let trusted = explicit || owned(&f)?;
+        let mut early = None;
         if !trusted || (!explicit && f.root.is_none()) {
-            let protected = includes.protected(&c, &command)?;
+            // Never let a relative file at the discovered root authorize its own repository.
+            includes.cwd = Some(&cwd);
+            let files = Config::files(&cwd, selection, None)?;
+            let protected = includes.protected(&files, &command)?;
+            early = Some(files);
             if !nested
                 && !explicit
                 && f.root.is_none()
@@ -831,7 +868,7 @@ impl Repository {
             }
         }
         let mut local = Config::default();
-        load(&mut local, Scope::Local, owned_child(&f.common, "config"), selection)?;
+        load(&mut local, Scope::Local, owned_child(&f.common, "config"), selection, &cwd)?;
         let version = local.integer("core.repositoryformatversion", 0)?;
         if version > 1 {
             return Err(Error::unsupported("repository format version"));
@@ -931,7 +968,7 @@ impl Repository {
         let partial_clone = local.get("extensions.partialclone").map(Vec::from);
         let per_tree = extensions != Extensions::Trace && local.boolean("extensions.worktreeconfig", false)?;
         if per_tree {
-            load(&mut local, Scope::Worktree, owned_child(&f.git, "config.worktree"), selection)?
+            load(&mut local, Scope::Worktree, owned_child(&f.git, "config.worktree"), selection, &cwd)?
         }
         // setup.c takes layout only from repository format files, before
         // includes, -c and the rest of the command's configuration.
@@ -960,8 +997,15 @@ impl Repository {
             prefix.extend_from_slice(relative.as_os_str().as_bytes());
             prefix.push(b'/');
         }
+        let base = worktree.as_deref().filter(|p| cwd.starts_with(p)).unwrap_or(&cwd);
+        // Ordinary configuration is read after setup, unlike the ownership check.
+        let mut c = match early {
+            Some(files) if base == cwd => files,
+            files => Config::files(base, selection, files.as_ref())?,
+        };
         c.append(local);
         c.append(command);
+        includes.cwd = Some(base);
         includes.set_worktree(worktree.as_deref());
         let head = match &ref_dirs {
             Some((dir, _)) => head_bytes(&dir.join("HEAD"))?,
@@ -983,7 +1027,6 @@ impl Repository {
         for value in c.all("core.bare") {
             crate::config::boolean(value)?;
         }
-        let base = worktree.as_deref().filter(|p| cwd.starts_with(p)).unwrap_or(&cwd);
         let index_file = env_path(base, "GIT_INDEX_FILE").unwrap_or_else(|| owned_child(&f.git, "index"));
         let objects_dir = if let Some(dir) = f.objects_override {
             anchored(base, dir.into())

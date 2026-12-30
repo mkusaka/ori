@@ -203,6 +203,23 @@ impl Fixture {
                 "{usage:?}"
             );
         }
+        for name in ["update-ref", "symbolic-ref"] {
+            for flag in ["-h", "--help-all"] {
+                let help = |driver| -> Test<Output> {
+                    Ok(self
+                        .command(driver)?
+                        .current_dir(&dir)
+                        .env("GIT_CEILING_DIRECTORIES", &self.dir)
+                        .args([name, flag])
+                        .output()?)
+                };
+                let expected = help(false)?;
+                let actual = help(true)?;
+                assert!(expected.status.success() && actual.status.success(), "{name} {flag}");
+                assert_eq!(actual.stdout, expected.stdout, "{name} {flag}");
+                assert_eq!(actual.stderr, expected.stderr, "{name} {flag}");
+            }
+        }
         let parse = |driver| -> Test<Output> {
             use std::io::Write;
             let mut cmd = self

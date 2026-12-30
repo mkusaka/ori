@@ -25,6 +25,12 @@ struct Command<'a> {
     out: &'a mut dyn std::io::Write,
 }
 
+impl<'a> Command<'a> {
+    fn base(&self) -> &'a std::path::Path {
+        self.layout.map_or(self.cwd, |layout| layout.config_base(self.cwd))
+    }
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let Some((action, mut args)) = Args::parse(args)? else { return Ok(ExitStatus::Usage) };
     if matches!(args.location, Location::Worktree) {
@@ -304,6 +310,7 @@ pub(crate) fn global_path(ctx: &Context<'_>) -> Result<PathBuf> {
 }
 
 fn location(ctx: &Command<'_>, select: Location<'_>) -> Result<Option<File>> {
+    let root = ctx.base();
     let (path, scope) = match select {
         Location::Default => match env::var_os("GIT_CONFIG") {
             None => return Ok(None),
@@ -321,7 +328,7 @@ fn location(ctx: &Command<'_>, select: Location<'_>) -> Result<Option<File>> {
                 let xdg = env::var_os("XDG_CONFIG_HOME")
                     .map_or_else(|| home.join(".config"), PathBuf::from)
                     .join("git/config");
-                if !standard.exists() && xdg.exists() { xdg } else { standard }
+                if !root.join(&standard).exists() && root.join(&xdg).exists() { xdg } else { standard }
             };
             (path, Scope::Global)
         }
@@ -340,7 +347,6 @@ fn location(ctx: &Command<'_>, select: Location<'_>) -> Result<Option<File>> {
             }
         }
     };
-    let root = ctx.layout.and_then(|layout| layout.worktree.as_deref()).unwrap_or(ctx.cwd);
     let origin = if matches!(select, Location::Local | Location::Worktree) {
         path.strip_prefix(root).unwrap_or(&path).to_owned()
     } else if scope == Scope::Command && path.is_relative() {
@@ -348,7 +354,9 @@ fn location(ctx: &Command<'_>, select: Location<'_>) -> Result<Option<File>> {
     } else {
         path.clone()
     };
-    Ok(Some(File { path: ctx.cwd.join(path), origin, scope }))
+    // --file and GIT_CONFIG are caller-relative, unlike the standard scopes.
+    let base = if scope == Scope::Command { ctx.cwd } else { root };
+    Ok(Some(File { path: base.join(path), origin, scope }))
 }
 
 fn identifier(name: &[u8]) -> bool {

@@ -361,6 +361,10 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             b"--paginate" | b"-p" => pagination = Some(true),
             bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("global option")),
             b"branch" if matches!(args.as_slice(), [arg] if arg == "-h") => return crate::branch::usage(out),
+            name @ (b"update-ref" | b"symbolic-ref") if matches!(args.as_slice(), [arg] if arg == "-h" || arg == "--help-all") =>
+            {
+                return crate::update_ref::usage(out, name == b"symbolic-ref");
+            }
             b"show-ref" if matches!(args.as_slice(), [arg] if arg == "-h" || arg == "--help-all") => {
                 return crate::show_ref::usage(out, args.as_slice().first().is_some_and(|arg| arg == "--help-all"));
             }

@@ -18,6 +18,7 @@ pub(super) fn run(
     file: Option<File>,
     matcher: Matcher<'_>,
 ) -> Result<ExitStatus> {
+    let cwd = ctx.base();
     let mut local = Config::default();
     let explicit = file.is_some();
     let mut list_error = None;
@@ -35,8 +36,7 @@ pub(super) fn run(
             list_error = Some(error);
         }
         if args.includes.unwrap_or(false) {
-            let root = ctx.layout.and_then(|layout| layout.worktree.as_deref()).unwrap_or(ctx.cwd);
-            local.expand_input(ctx.layout, root)?;
+            local.expand_input(ctx.layout, cwd)?;
         }
         &local
     } else {
@@ -44,7 +44,7 @@ pub(super) fn run(
     };
     let key = args.operands.first().copied();
     if let (Some(url), Some(key)) = (args.url, key) {
-        let mut output = Output { args, out: ctx.out, cwd: ctx.cwd, explicit, list: false };
+        let mut output = Output { args, out: ctx.out, cwd, explicit, list: false };
         return url::get(&mut output, config, key, url);
     }
     if args.color_raw {
@@ -95,7 +95,7 @@ pub(super) fn run(
         Matcher::Any
     };
     let exact = if args.regexp { None } else { key.map(canonical).transpose()? };
-    let mut output = Output { args, out: ctx.out, cwd: ctx.cwd, explicit, list: key.is_none() };
+    let mut output = Output { args, out: ctx.out, cwd, explicit, list: key.is_none() };
     let mut found = false;
     let mut last = None;
     for (index, (source, name, value)) in config.entries().enumerate() {
@@ -161,9 +161,8 @@ struct Output<'a, 'b> {
 impl Output<'_, '_> {
     fn path<'a>(&self, source: &'a Source) -> Option<&'a Path> {
         let path = source.file.as_deref()?;
-        let relative = matches!(source.scope, Scope::Local | Scope::Worktree)
-            || (source.scope == Scope::System && Config::system_path().is_relative());
-        Some(if !self.explicit && relative { path.strip_prefix(self.cwd).unwrap_or(path) } else { path })
+        let relative = !self.explicit && matches!(source.scope, Scope::Local | Scope::Worktree);
+        Some(if relative { path.strip_prefix(self.cwd).unwrap_or(path) } else { path })
     }
 
     fn put(&mut self, data: &[u8]) -> Result<()> {
