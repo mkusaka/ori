@@ -191,7 +191,11 @@ Run `python3 -B gc_results.py RUN_ID PLATFORM --head FULL_SHA` from the tested r
 
 The reader checks the 26 storage operations after expiry against the expected schedule, not just the trace printed by the same run. Require `prefix=True passed` on each of the four ENOSPC and EIO results for closes 20 and 21 per hash. A verified prefix by itself does not prove recovery. The pack, keep, reverse index and index links must publish in that order and name the same pack, with a 40- or 64-digit ID as appropriate. The server files and commit graph follow the pack.
 
-The reader checks the first expiry image at each of the 189 ordinary sites per reftable hash, including pack counts before and after a persistent full disk. It also checks each successful late retry against its expected Git target. Native graph write 31 must pair with Git write 27, not 23. If publication evidence is missing or out of order, the reader reports the number of affected sites and lists the first four with their verdicts. Late counts cover only writes: a missing close receipt is a separate gap. The command exits nonzero for incomplete evidence **or** ordinary failures.
+The reader checks the first expiry image at each of the 189 ordinary sites per reftable hash, including pack counts before and after a persistent full disk. It also checks each successful late retry against its expected Git target. Native graph write 31 must pair with Git write 27, not 23. If publication evidence is missing or out of order, the reader reports the number of affected sites and lists the first four with their verdicts. Late counts cover only writes: a missing close receipt is a separate gap. The command exits nonzero for incomplete evidence, ordinary failures or classified earlier stops.
+
+A `GC stopped earlier` receipt is **not a pass**. Only the one-shot EIO and ENOSPC writes 8–23, 29 and 30 on reftable qualify. Require the exact expiry image, mapped Git counterpart, native/Git exits `128/0`, retries `0/0` and clean fscks. A persistent full disk or a private write cannot use this verdict. Require all 36 rows in the ordinary schedule, `classified: 36` in the late write counts and `classified 36` at the end of the writer summary. The 36 earlier stops and six private recovery controls must still appear separately. Never add classified rows to verified late retries or passed trials.
+
+For example, if the 36 one-shot failures in the earlier 67-failure GC panel receive this classification, the result is five paired late retries, 31 failures and 36 classified stops. The passed count stays unchanged. Old logs retain their original failures; no classification is inferred from a failure message.
 
 `io_delta.py --require-plan PLATFORM --require-gc-recovery` reports missing or misplaced controls separately. Require the server write control, the 36 earlier stops in native trace order, the six private trials and the final counts per hash. Use the reader from the tested revision for older logs.
 
@@ -395,7 +399,7 @@ A linked table draft requires separate pre-retry rollback evidence for ENOSPC, E
 
 ## Deterministic overlaps
 
-Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 27 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
+Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 32 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
 
 The CI reviewer requires `path-overlap.txt` even when the reader runs outside a full checkout. Before the local sibling checks, require 23 retained submodule peer receipts per backend, including the unchanged controls for initialization, connection, checkout and fetch. The producer prints `False` for files and `True` for reftable. Each of the 16 schedules announces its baseline stop count before replay. Require exactly that many contiguous checkpoints starting at one, a pass for the schedule and a final cleanup verdict. Checkpoint lines are printed before the attempted stop for diagnosis; a line without the corresponding verdict does not prove the stop succeeded. The replay must hit the same phase and, for renames, the same destination leaf. Temporary names used during cleanup can change between runs.
 
@@ -507,10 +511,17 @@ Check the Linux-only client runs in order: Git against itself, then Git against 
 | `import-branches.txt` | 14 | 16 | Ordinary bundle, refusal of invalid, incomplete and selective snapshots, then a clean full retry |
 | `import-tags.txt` | 18 | 20 | Single-branch tag selection and full imports without tags, eleven refused snapshots per hash and a clean retry |
 | `import-bare.txt` | 24 | 32 | Per hash, six refused snapshots each for bare and mirror clones, a retained files branch and a retained reftable private tag, each group followed by a clean retry |
+| `import-unknown.txt` | 30 | 32 | Per hash, nine invalid snapshots refused without publication or replay, then a fallback retry |
+| `import-revision.txt` | 24 | 30 | Per hash, 16 revision refusals, a tag retry and private peer protection before detached checkout on both backends |
+| `import-local-revision.txt` | 20 | 24 | Per hash, 12 revision refusals, single-source object ID fallback and local branch protection with retries on both backends |
+| `import-direct-head.txt` | 28 | 30 | Per hash, 14 refused selections and a successful explicit reftable retry |
+| `import-unresolved-head.txt` | 52 | 60 | Per hash, no implicit tag fallback, eight malformed listings, 14 failed snapshots each for unknown and dangling HEAD, then retained private peers and retries |
 | `import-tag-checkout.txt` | 22 | 24 | Per hash, distinguish a selected tag from a same-named branch, then verify 15 refused selections and a clean fallback retry |
 | `import-namespaces.txt` | 16 | 20 | Per hash, 17 invalid imports, then a retained peer tag and clean retry for both files and reftable |
 | `import-private.txt` | 16 | 20 | Per hash, 21 failed clones and a refused mapped fetch, then a preserved private peer and clean retry on each backend |
 | `import-duplex.txt` | 6 | 6 | Per hash, five refused batches and separate native input EOF and retry checks at 4,096 and 65,536 bytes |
+
+For an explicit selection, distinguish a missing branch from an unresolved default `HEAD`. Check both the branch and revision forms, including a branch that shadows a tag. The unresolved-HEAD controls retry the failed snapshots before testing competing updates. Require the files peer with unknown `HEAD` and the reftable peer with dangling `HEAD`; one cannot stand in for the other.
 
 `import-format.txt` must contain 14 Git and 16 native pairs in order. Check both opaque branch names, the empty-stream and mismatched-destination controls, and four SHA-1 and eight SHA-256 refusals. `helper-export.txt` must contain 10 Git and 12 native pairs, or 12 and 14 when the tested producer includes plain `--no-thin`. Check guarded fallback, dry run, push precedence and five export failures without replay per hash. Use the checkout that produced the archive: missing rows must not select a smaller schedule.
 

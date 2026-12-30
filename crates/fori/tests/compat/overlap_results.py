@@ -485,6 +485,74 @@ def import_bare(lines):
     return helper_pairs(lines, pairs, guards, retry=None)
 
 
+def import_unknown(lines):
+    pairs = ['one ()', 'heads ()', 'plain ()', "mixed ('--bare',)", "reverse ('--mirror', '--ref-format=reftable')",
+             "fallback ('--no-tags',)", "heads ('--single-branch', '-b', 'topic')",
+             "plain ('--single-branch', '-b', 'base', '--no-tags')", "mixed-tag ('--single-branch', '-b', 'base')",
+             'direct ()', 'mixed-direct ()', "plain ('--single-branch',)", "reverse ('--single-branch', '-b', 'base')",
+             "mixed-tag ('--single-branch',)", "direct-tags ('--single-branch', '-b', 'topic')"]
+    guards = ['nine invalid snapshots refused without publication or replay', 'fallback () paired']
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
+def import_revision(lines):
+    pairs = ['plain main ()', 'plain HEAD ()', "reverse heads/main ('--no-checkout',)", 'fallback topic/base ()',
+             "plain refs/heads/topic/base ('--bare',)", "plain topic/base ('--ref-format=reftable',)", 'plain base ()',
+             "tags-only refs/tags/base ('--no-tags',)", 'fallback tags/release/current ()', 'shadow base ()',
+             'shadow heads/base ()', 'no-head refs/heads/base ()']
+    guards = ['sixteen revision refusals without publication or replay', "plain base ('--ref-format=reftable',) paired"]
+    for backend in ('files', 'reftable'):
+        guards.extend([f'{backend} private peer retained before detached checkout',
+                       f"plain main ('--ref-format={backend}',) paired"])
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
+def import_local_revision(lines):
+    pairs = ["plain b'main' ()", "plain b'HEAD' ()", "reverse b'heads/main' ('--no-checkout',)", "plain b'also' ()",
+             "fallback b'topic/base' ('--no-tags',)", "plain b'refs/heads/topic/base' ('--ref-format=reftable',)",
+             "unknown b'topic/base' ()", "unknown b'main' ()", "wide b'also' ()",
+             r"opaque b'topic/\xff' ('--ref-format=reftable',)"]
+    guards = ['twelve revision refusals without publication or replay', 'single-source object ID fallback retained']
+    for backend in ('files', 'reftable'):
+        guards.extend([f'{backend} local branch peer retained before checkout',
+                       f"plain b'also' ('--ref-format={backend}',) paired"])
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
+def single_branch(name):
+    return f"['--single-branch', '-b', b'{name}']"
+
+
+def import_direct_head(lines):
+    main, alias, topic, base = map(single_branch, ('main', 'alias', 'topic', 'base'))
+    pairs = [f'plain {main} ()', f"reverse {alias} ('--ref-format=reftable',)", f'plain {topic} ()', f'old {topic} ()',
+             f'unlisted {main} ()', f'unknown-branch {main} ()', f'uppercase {main} ()', f'symbolic {alias} ()',
+             f"fallback {base} ('--no-tags',)", f'old {base} ()', "plain [b'--revision=refs/tags/base'] ()",
+             "plain [b'--revision=refs/heads/main'] ()", f'local {alias} ()', "local [b'--revision=refs/heads/topic'] ()"]
+    guards = ['fourteen invalid or implicit selections refused without publication or replay',
+              f"plain {main} ('--ref-format=reftable',) paired"]
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
+def import_unresolved_head(lines):
+    main, topic, base = map(single_branch, ('main', 'topic', 'base'))
+    selections = [f"plain {main} ('--no-tags',)", f'plain {main} ()', f"reverse {topic} ('--bare',)",
+                  f"plain {base} ('--bare', '--no-tags')", f"fallback {topic} ('--mirror', '--ref-format=reftable')",
+                  f"reverse {topic} ('--no-tags',)", f"fallback {base} ('--no-tags',)",
+                  f"unknown-branch {main} ('--no-tags',)", "plain [b'--revision=base'] ()",
+                  "plain [b'--revision=alias'] ('--ref-format=reftable',)", f'local {topic} ()', "local [b'--revision=main'] ()"]
+    pairs = [f'{head} {case}' for head in ('unknown', 'dangling') for case in selections]
+    pairs.extend([f"shadow plain {base} ('--no-tags',)", "shadow reverse [b'--revision=base'] ()"])
+    guards = ['no implicit tag fallback and eight malformed listings refused before import']
+    for head in ('unknown', 'dangling'):
+        guards.extend([f'{head} fourteen failed snapshots without publication or replay',
+                       f"{head} plain [b'--revision=topic'] () paired"])
+    for head, backend in (('unknown', 'files'), ('dangling', 'reftable')):
+        guards.extend([f'{head} {backend} competing private ref retained before checkout',
+                       f"{head} plain [b'--revision=main'] ('--ref-format={backend}',) paired"])
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
 def import_private(lines):
     pairs = ['plain ()', 'one ()', 'flat ()', "reverse ('--ref-format=reftable',)", "fallback ('--no-tags',)",
              "plain ('-b', 'topic/base')", "plain ('--single-branch',)",
@@ -567,7 +635,10 @@ def audit(path, runner_os='Linux', *, require_folded=False):
                         'import-default.txt': import_default, 'import-branches.txt': import_branches,
                         'import-duplex.txt': import_duplex, 'import-tags.txt': import_tags,
                         'import-private.txt': import_private, 'import-namespaces.txt': import_namespaces,
-                        'import-tag-checkout.txt': import_tag_checkout, 'import-bare.txt': import_bare})
+                        'import-tag-checkout.txt': import_tag_checkout, 'import-bare.txt': import_bare,
+                        'import-unknown.txt': import_unknown, 'import-revision.txt': import_revision,
+                        'import-local-revision.txt': import_local_revision, 'import-direct-head.txt': import_direct_head,
+                        'import-unresolved-head.txt': import_unresolved_head})
     failures = []
     with (nullcontext(None) if isinstance(path, Path) and path.is_dir() else zipfile.ZipFile(path)) as archive:
         for name, review in reviews.items():

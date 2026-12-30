@@ -101,7 +101,7 @@ def audit(directory, platform, expected_head):
     required = len(KINDS) * len(RETIREMENTS)
     print(f'archives={archived}/{len(plan)} successful-handoffs={successful}/{len(plan)} '
           f"writers={totals['writers']} trials={totals['passed']}/{totals['planned']} "
-          f"failures={totals['failures']} retirement-markers={covered}/{required}")
+          f"failures={totals['failures']} retirement-markers={covered}/{required} classified={totals['classified']}")
     return int(successful != len(plan) or covered != required or bool(totals['failures'])
                or totals['passed'] != totals['planned'])
 

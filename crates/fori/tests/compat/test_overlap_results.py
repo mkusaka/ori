@@ -10,7 +10,8 @@ from overlap import Repo, compare
 from names_pairs import PAIRS
 from overlap_results import (CASES, audit, export_branches, folded, helper_archive, helper_exports, helper_imports,
                              helper_options, helper_ref_bytes, import_bare, import_branches, import_default, import_duplex,
-                             import_namespaces, import_private, import_selected, import_tag_checkout, import_tags,
+                             import_direct_head, import_local_revision, import_namespaces, import_private, import_revision,
+                             import_selected, import_tag_checkout, import_tags, import_unknown, import_unresolved_head,
                              interruptions, pairs, paths,
                              push_capabilities, push_signing, recursive_clone, reference_pairs, stopped_branches,
                              storage_controls, storage_schedule, trace_controls)
@@ -162,6 +163,76 @@ def bare_rows():
                     rows.append(f'{fmt} {flag} {backend} peer retained without partial publication')
                     rows.append(f"{fmt} plain {(flag, '--ref-format='+backend)} paired")
     return rows
+
+
+def selection_log(pairs, controls):
+    rows = []
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            rows.extend(f'{fmt} {line} paired' for line in pairs)
+            if native:
+                rows.extend(f'{fmt} {line}' for line in controls)
+    return rows
+
+
+def unknown_rows():
+    return selection_log([
+        'one ()', 'heads ()', 'plain ()', "mixed ('--bare',)", "reverse ('--mirror', '--ref-format=reftable')",
+        "fallback ('--no-tags',)", "heads ('--single-branch', '-b', 'topic')",
+        "plain ('--single-branch', '-b', 'base', '--no-tags')", "mixed-tag ('--single-branch', '-b', 'base')",
+        'direct ()', 'mixed-direct ()', "plain ('--single-branch',)", "reverse ('--single-branch', '-b', 'base')",
+        "mixed-tag ('--single-branch',)", "direct-tags ('--single-branch', '-b', 'topic')"],
+        ['nine invalid snapshots refused without publication or replay', 'fallback () paired'])
+
+
+def revision_rows(local=False):
+    if local:
+        return selection_log([
+            "plain b'main' ()", "plain b'HEAD' ()", "reverse b'heads/main' ('--no-checkout',)", "plain b'also' ()",
+            "fallback b'topic/base' ('--no-tags',)", "plain b'refs/heads/topic/base' ('--ref-format=reftable',)",
+            "unknown b'topic/base' ()", "unknown b'main' ()", "wide b'also' ()", r"opaque b'topic/\xff' ('--ref-format=reftable',)"],
+            ['twelve revision refusals without publication or replay', 'single-source object ID fallback retained',
+             'files local branch peer retained before checkout', "plain b'also' ('--ref-format=files',) paired",
+             'reftable local branch peer retained before checkout', "plain b'also' ('--ref-format=reftable',) paired"])
+    return selection_log([
+        'plain main ()', 'plain HEAD ()', "reverse heads/main ('--no-checkout',)", 'fallback topic/base ()',
+        "plain refs/heads/topic/base ('--bare',)", "plain topic/base ('--ref-format=reftable',)", 'plain base ()',
+        "tags-only refs/tags/base ('--no-tags',)", 'fallback tags/release/current ()', 'shadow base ()',
+        'shadow heads/base ()', 'no-head refs/heads/base ()'],
+        ['sixteen revision refusals without publication or replay', "plain base ('--ref-format=reftable',) paired",
+         'files private peer retained before detached checkout', "plain main ('--ref-format=files',) paired",
+         'reftable private peer retained before detached checkout', "plain main ('--ref-format=reftable',) paired"])
+
+
+def direct_rows():
+    return selection_log([
+        "plain ['--single-branch', '-b', b'main'] ()", "reverse ['--single-branch', '-b', b'alias'] ('--ref-format=reftable',)",
+        "plain ['--single-branch', '-b', b'topic'] ()", "old ['--single-branch', '-b', b'topic'] ()",
+        "unlisted ['--single-branch', '-b', b'main'] ()", "unknown-branch ['--single-branch', '-b', b'main'] ()",
+        "uppercase ['--single-branch', '-b', b'main'] ()", "symbolic ['--single-branch', '-b', b'alias'] ()",
+        "fallback ['--single-branch', '-b', b'base'] ('--no-tags',)", "old ['--single-branch', '-b', b'base'] ()",
+        "plain [b'--revision=refs/tags/base'] ()", "plain [b'--revision=refs/heads/main'] ()",
+        "local ['--single-branch', '-b', b'alias'] ()", "local [b'--revision=refs/heads/topic'] ()"],
+        ['fourteen invalid or implicit selections refused without publication or replay',
+         "plain ['--single-branch', '-b', b'main'] ('--ref-format=reftable',) paired"])
+
+
+def unresolved_rows():
+    named = ["plain ['--single-branch', '-b', b'main'] ('--no-tags',)", "plain ['--single-branch', '-b', b'main'] ()",
+             "reverse ['--single-branch', '-b', b'topic'] ('--bare',)", "plain ['--single-branch', '-b', b'base'] ('--bare', '--no-tags')",
+             "fallback ['--single-branch', '-b', b'topic'] ('--mirror', '--ref-format=reftable')",
+             "reverse ['--single-branch', '-b', b'topic'] ('--no-tags',)", "fallback ['--single-branch', '-b', b'base'] ('--no-tags',)",
+             "unknown-branch ['--single-branch', '-b', b'main'] ('--no-tags',)", "plain [b'--revision=base'] ()",
+             "plain [b'--revision=alias'] ('--ref-format=reftable',)", "local ['--single-branch', '-b', b'topic'] ()",
+             "local [b'--revision=main'] ()"]
+    pairs = ['unknown ' + row for row in named] + ['dangling ' + row for row in named]
+    pairs += ["shadow plain ['--single-branch', '-b', b'base'] ('--no-tags',)", "shadow reverse [b'--revision=base'] ()"]
+    return selection_log(pairs, [
+        'no implicit tag fallback and eight malformed listings refused before import',
+        'unknown fourteen failed snapshots without publication or replay', "unknown plain [b'--revision=topic'] () paired",
+        'dangling fourteen failed snapshots without publication or replay', "dangling plain [b'--revision=topic'] () paired",
+        'unknown files competing private ref retained before checkout', "unknown plain [b'--revision=main'] ('--ref-format=files',) paired",
+        'dangling reftable competing private ref retained before checkout', "dangling plain [b'--revision=main'] ('--ref-format=reftable',) paired"])
 
 
 def checkout_rows():
@@ -460,12 +531,29 @@ class Evidence(unittest.TestCase):
                                      (import_private, private_rows(), (16, 20)),
                                      (import_namespaces, private_rows(tags=True), (16, 20)),
                                      (import_tag_checkout, checkout_rows(), (22, 24)),
-                                     (import_bare, bare_rows(), (24, 32))):
+                                     (import_bare, bare_rows(), (24, 32)),
+                                     (import_unknown, unknown_rows(), (30, 32)),
+                                     (import_revision, revision_rows(), (24, 30)),
+                                     (import_local_revision, revision_rows(local=True), (20, 24)),
+                                     (import_direct_head, direct_rows(), (28, 30)),
+                                     (import_unresolved_head, unresolved_rows(), (52, 60))):
             self.assertIn(f'{counts[0]} Git and {counts[1]} native pairs', review(rows))
             for i in range(len(rows)):
                 for replacement in ([], [rows[i], rows[i]], [rows[(i+1) % len(rows)]]):
                     with self.assertRaises(AssertionError):
                         review(rows[:i] + replacement + rows[i+1:])
+
+    def test_unresolved_head_keeps_refusals_peers_and_retries_with_their_selection(self):
+        rows = unresolved_rows()
+        for first, second in [('unknown fourteen', 'dangling fourteen'),
+                              ('unknown files competing', 'dangling reftable competing'),
+                              ("unknown plain [b'--revision=topic']", "dangling plain [b'--revision=topic']")]:
+            changed = rows.copy()
+            a, b = [next(i for i, row in enumerate(rows) if row.startswith('sha256 ' + prefix))
+                    for prefix in (first, second)]
+            changed[a], changed[b] = changed[b], changed[a]
+            with self.subTest(first=first), self.assertRaises(AssertionError):
+                import_unresolved_head(changed)
 
     def test_archive_helper_sessions_routes_and_publication_are_independent(self):
         rows = archive_rows()
@@ -816,7 +904,10 @@ class Evidence(unittest.TestCase):
                     'import-duplex.txt': duplex_rows(), 'import-tags.txt': tag_rows(),
                     'import-private.txt': private_rows(), 'import-namespaces.txt': private_rows(tags=True),
                     'helper-archive.txt': archive_rows(), 'import-tag-checkout.txt': checkout_rows(),
-                    'import-bare.txt': bare_rows(), 'push-signing.txt': SIGNING, 'push-capabilities.txt': preview_rows()}
+                    'import-bare.txt': bare_rows(), 'push-signing.txt': SIGNING, 'push-capabilities.txt': preview_rows(),
+                    'import-unknown.txt': unknown_rows(), 'import-revision.txt': revision_rows(),
+                    'import-local-revision.txt': revision_rows(local=True), 'import-direct-head.txt': direct_rows(),
+                    'import-unresolved-head.txt': unresolved_rows()}
             with zipfile.ZipFile(root/'results.zip', 'w') as archive:
                 for name, rows in data.items():
                     (root/name).write_text('\n'.join(rows))
@@ -827,7 +918,9 @@ class Evidence(unittest.TestCase):
             for name in ('import-format.txt', 'helper-export.txt', 'helper-options.txt', 'helper-ref-bytes.txt',
                          'export-branches.txt', 'import-selected.txt', 'import-default.txt', 'import-branches.txt',
                          'import-duplex.txt', 'import-tags.txt', 'import-private.txt', 'import-namespaces.txt',
-                         'import-tag-checkout.txt', 'import-bare.txt', 'push-signing.txt', 'push-capabilities.txt'):
+                         'import-tag-checkout.txt', 'import-bare.txt', 'push-signing.txt', 'push-capabilities.txt',
+                         'import-unknown.txt', 'import-revision.txt', 'import-local-revision.txt', 'import-direct-head.txt',
+                         'import-unresolved-head.txt'):
                 (root/name).unlink()
                 with self.assertRaisesRegex(AssertionError, name + ':'):
                     audit(root)

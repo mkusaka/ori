@@ -47,7 +47,7 @@ def storage_targets(events, kind):
 def compare(events, verdicts, evidence, totals, *, report_kind=None):
     phases = gc_faults.phases(events)
     counts = Counter()
-    failures = paired = late_failures = 0
+    failures = paired = late_failures = classified = 0
     incomplete = []
     # The four server writes precede the graph. A pair of matching log lines
     # alone would also accept the graph at 23 when the tracer missed all four.
@@ -63,6 +63,7 @@ def compare(events, verdicts, evidence, totals, *, report_kind=None):
             site = repr((*event, error))
             key = 'gc-full', mode, site
             passed = verdicts[key] == 'passed'
+            stopped = verdicts[key] == io_delta.CLASSIFIED
             rows = [f'{PREFIX}{phase} {ranges} {site}']
             if op == 'write':
                 if n in git:
@@ -78,6 +79,8 @@ def compare(events, verdicts, evidence, totals, *, report_kind=None):
                     rows.append(f'PASS retry state gc-full {site}')
                     if n in git:
                         rows.append('verified late Git retry ' + pair)
+                elif stopped:
+                    classified += 1
                 elif n >= 8:
                     late_failures += 1
             if mode == 'full disk':
@@ -91,7 +94,7 @@ def compare(events, verdicts, evidence, totals, *, report_kind=None):
             if not complete:
                 incomplete.append(f'{mode} {site}: {verdicts[key]}')
             counts[phase] += 1
-            failures += not passed
+            failures += not (passed or stopped)
     if totals != (paired, late_failures):
         raise ValueError(f'wrong GC late retry counts: expected {(paired, late_failures)}, got {totals}')
     if counts != PHASES:
@@ -101,7 +104,7 @@ def compare(events, verdicts, evidence, totals, *, report_kind=None):
         raise ValueError(f'missing or shifted GC publication: {len(incomplete)}/{total} incomplete; '
                          f'reported late counts {paired} verified, {late_failures} failed; first four: '
                          + '; '.join(incomplete[:4]))
-    return sum(counts.values()), paired, failures
+    return sum(counts.values()), paired, failures, classified
 
 
 def review(lines, kind, *, report_closes=False):
@@ -117,8 +120,9 @@ def review(lines, kind, *, report_closes=False):
                 pending.append(line)
                 if len(pending) > 6:
                     raise ValueError('too many GC publication receipts')
-            if line.startswith(('verified site ', 'FAIL ')):
-                match = io_delta.SITE.match(line.removeprefix('verified site ').removeprefix('FAIL '))
+            if line.startswith(('verified site ', 'FAIL ', io_delta.GC_STOP)):
+                body = line.removeprefix(io_delta.GC_STOP).removeprefix('verified site ').removeprefix('FAIL ')
+                match = io_delta.SITE.match(body)
                 if pending and (not match or match[1] != 'gc-full'):
                     raise ValueError('displaced GC publication evidence')
                 if pending:
@@ -194,9 +198,10 @@ def audit(directory, platform, head=None):
             continue
         remaining.remove((name, kind))
         try:
-            prefixes, pairs, failures = review(lines, kind, report_closes=True)
-            print(name, kind, 'prefixes', prefixes, 'paired retries', pairs, 'ordinary failures', failures)
-            valid &= failures == 0
+            prefixes, pairs, failures, classified = review(lines, kind, report_closes=True)
+            print(name, kind, 'prefixes', prefixes, 'paired retries', pairs, 'ordinary failures', failures,
+                  'classified earlier stops', classified)
+            valid &= failures == classified == 0
         except (OSError, KeyError, TypeError, ValueError, RuntimeError, BadZipFile) as exc:
             print(name, kind, 'incomplete:', exc)
             valid = False

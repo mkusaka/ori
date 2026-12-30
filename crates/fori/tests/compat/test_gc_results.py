@@ -15,6 +15,7 @@ import gc_results
 import io_delta
 import test_gc_faults
 from test_io_delta import gc_log
+from replay_io import receipts
 
 
 KIND = 'sha1-reftable'
@@ -83,9 +84,68 @@ def log(kind=KIND):
                     'I/O writers 1 planned 189 passed 147 failures 42']
 
 
+def classified_log(kind=KIND):
+    lines = log(kind)
+    for i, line in enumerate(lines):
+        if line.endswith("RuntimeError('different')"):
+            trial = line.split(' RuntimeError')[0].removeprefix('FAIL ')
+            peer = lines[i-1].split(' Git ')[1].removesuffix(' full False')
+            lines[i] = f'GC stopped earlier {trial} Git {peer} status 128/0 retry 0/0 fsck clean'
+    lines[-2:] = ["gc-full late retry counts {'classified': 36, 'verified': 30, 'failed': 6}",
+                  'I/O writers 1 planned 189 passed 147 failures 6 classified 36']
+    return lines
+
+
 class GCResults(unittest.TestCase):
     def test_recovery_does_not_erase_ordinary_negatives(self):
-        self.assertEqual(gc_results.review(log(), KIND), (189, 30, 42))
+        self.assertEqual(gc_results.review(log(), KIND), (189, 30, 42, 0))
+
+    def test_classified_stops_never_increase_passes_or_paired_retries(self):
+        for kind in (KIND, 'sha256-reftable'):
+            lines = classified_log(kind)
+            self.assertEqual(gc_results.review(lines, kind), (189, 30, 6, 36))
+            pairs = {}
+            _, sites, _ = io_delta.read_log(lines, kind, pairs=pairs)
+            self.assertEqual(len(pairs), 30)
+            self.assertEqual(Counter(sites.values()), {'passed': 147,
+                                                     io_delta.CLASSIFIED: 36, 'failure: no equivalent Git fault': 6})
+            with TemporaryDirectory() as tmp:
+                path = Path(tmp)/'shard.zip'
+                with ZipFile(path, 'w') as z:
+                    z.writestr(kind + '.log', '\n'.join(lines))
+                counts = receipts(path, dict(shard=7, writers=kind + ' gc-full'))
+                self.assertEqual((counts['passed'], counts['failures'], counts['classified']), (147, 6, 36))
+                with ZipFile(path, 'w') as z:
+                    z.writestr(kind + '.log', '\n'.join(lines).replace('status 128/0', 'status 0/0', 1))
+                with self.assertRaisesRegex(ValueError, 'classified GC'):
+                    receipts(path, dict(shard=7, writers=kind + ' gc-full'))
+
+    def test_classified_stops_require_exact_peer_prefix_and_recovery(self):
+        lines = classified_log()
+        i = next(i for i, line in enumerate(lines) if line.startswith('GC stopped earlier '))
+        for row, old, new in [(i, 'status 128/0', 'status 0/128'), (i, 'retry 0/0', 'retry 0/1'),
+                              (i, 'fsck clean', 'fsck skipped'), (i, 'ENOSPC', 'full disk'),
+                              (i, "'write', 5,", "'write', 6,"), (i-1, 'full False', 'full True'),
+                              (i-2, 'prefix', 'missing'), (1, 'stops earlier', 'late'),
+                              (-2, "'classified': 36", "'classified': 35"), (-2, "'failed': 6", "'failed': 42"),
+                              (-1, 'classified 36', ''), (-1, 'passed 147', 'passed 183')]:
+            changed = lines.copy()
+            changed[row] = changed[row].replace(old, new)
+            self.assertNotEqual(lines, changed)
+            with self.subTest(row=row, old=old), self.assertRaises(ValueError):
+                gc_results.review(changed, KIND)
+        for replacement in ([], [lines[i]]*2, [lines[i+3]], ['PASS retry state gc-full bad', lines[i]]):
+            with self.assertRaises(ValueError):
+                gc_results.review(lines[:i] + replacement + lines[i+1:], KIND)
+
+    def test_gc_stop_counts_cannot_replace_a_classified_site_with_an_ordinary_failure(self):
+        lines = classified_log()
+        i = next(i for i, row in enumerate(lines) if row.startswith('GC stopped earlier '))
+        lines[i] = log()[i]
+        lines[-2] = "gc-full late retry counts {'verified': 30, 'failed': 7, 'classified': 35}"
+        lines[-1] = 'I/O writers 1 planned 189 passed 147 failures 7 classified 35'
+        with self.assertRaises(ValueError):
+            io_delta.read_log(lines, KIND)
 
     def test_two_complete_supplements_cannot_clear_ordinary_failures(self):
         system = 'ubuntu-24.04-arm'

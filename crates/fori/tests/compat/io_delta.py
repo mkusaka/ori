@@ -12,7 +12,9 @@ from mixed_jobs import SYSTEMS, io_jobs
 
 ARCHIVE = re.compile(r'writer-errors-(.+)-[0-9]+\.zip')
 LOG = re.compile(r'(sha1|sha256)-(files|reftable)\.log')
-SUMMARY = re.compile(r'I/O writers (\d+) planned (\d+) passed (\d+) failures (\d+)')
+SUMMARY = re.compile(r'I/O writers (\d+) planned (\d+) passed (\d+) failures (\d+)(?: classified (36))?')
+GC_STOP = 'GC stopped earlier '
+CLASSIFIED = 'classified: GC stopped earlier than Git'
 # Keep the printed tuple as data. A path can contain spaces, parentheses or quotes.
 SITE = re.compile(r'''(\S+) (full disk|ENOSPC|EIO) (\('[a-z_]+', [1-9][0-9]*, (?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"), (28|5)\))''')
 
@@ -100,15 +102,18 @@ def gc_stops():
     yield 30, 'objects/info/tmp', 25, 'objects/info/packs_#'
 
 
-def gc_recovery(sites, markers):
-    """Bind the supplemental comparisons to ordinary targets, never to their verdicts."""
-    expected = {}
+def gc_stop_pairs():
     for n, path, git_n, git_path in gc_stops():
         for error, mode in ((5, 'EIO'), (28, 'ENOSPC')):
             site = ('write', n, '.git/' + path, error)
             peer = ('write', git_n, '.git/' + git_path, error)
-            line = f'GC recovery stops earlier than Git {site} Git {peer} full False'
-            expected[line] = ('gc-full', mode, repr(site))
+            yield ('gc-full', mode, repr(site)), repr(peer)
+
+
+def gc_recovery(sites, markers):
+    """Bind the supplemental comparisons to ordinary targets, never to their verdicts."""
+    expected = {f'GC recovery stops earlier than Git {key[2]} Git {peer} full False': key
+                for key, peer in gc_stop_pairs()}
 
     for n in (27, 28):
         for error, mode in ((5, 'EIO'), (28, 'ENOSPC'), (28, 'full disk')):
@@ -175,6 +180,10 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
     trailers = []
     paired = Counter()
     reported = {}
+    recovery = [] if gc is None else gc
+    gc_events = gc_prefix = None
+    stop_pairs = dict(gc_stop_pairs())
+    classified = {}
     failures = special_passes = linked_failures = supplemental_failures = 0
     for line in lines:
         if summary is not None:
@@ -192,10 +201,16 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
             if len(driver) < 5:
                 driver.append(line if not baselines and not refused and kind.endswith('-reftable') else None)
             continue
-        if gc is not None and line.startswith(('GC recovery ', 'PASS Git server writes')):
+        if line.startswith('verified GC expiry prefix '):
+            gc_prefix = line if gc_prefix is None else False
+            continue
+        if line.startswith('PASS retry state gc-full '):
+            gc_prefix = False
+            continue
+        if line.startswith(('GC recovery ', 'PASS Git server writes')):
             # Save at most one excess row; a broken supplement must not hide ordinary failures.
-            if len(gc) < 45:
-                gc.append(line if not baselines and not refused and kind.endswith('-reftable') else None)
+            if len(recovery) < 45:
+                recovery.append(line if not baselines and not refused and kind.endswith('-reftable') else None)
             continue
         if line.startswith(('late counterpart ', 'verified late Git retry ')):
             prefix = 'late counterpart ' if not receipts else 'verified late Git retry '
@@ -208,10 +223,12 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
         if totals:
             writer, text = totals.groups()
             if (writer not in baselines or writer in reported or receipts
-                    or not re.fullmatch(r"\{'(?:verified|failed)': [1-9]\d*(?:, '(?:verified|failed)': [1-9]\d*)?\}", text)):
+                    or not re.fullmatch(r"\{'\w+': [1-9]\d*(?:, '\w+': [1-9]\d*){0,2}\}", text)):
                 raise ValueError(f'invalid late retry counts: {line}')
             counts = json.loads(text.replace("'", '"'))
-            if len(counts) != text.count(':') or counts.get('verified', 0) != paired[writer]:
+            if (len(counts) != text.count(':') or counts.keys() - {'verified', 'failed', 'classified'}
+                    or counts.get('verified', 0) != paired[writer]
+                    or counts.get('classified', 0) != (len(classified) if writer == 'gc-full' else 0)):
                 raise ValueError(f'inconsistent late retry counts: {line}')
             reported[writer] = counts.get('failed', 0)
             if late_counts is not None:
@@ -237,6 +254,8 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
             except RecursionError as exc:
                 raise ValueError(f'{writer}: nested target inventory') from exc
             targets[writer] = planned_sites(writer, events, baselines[writer])
+            if writer == 'gc-full':
+                gc_events = [tuple(e) for e in events]
             if writer == 'trailers-in-place':
                 from trailer_faults import schedule
                 if events != [list(e) for e in schedule(False)]:
@@ -282,6 +301,17 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
             if not message:
                 raise ValueError('missing failure detail')
             outcome = 'failure: ' + reason(message)
+        elif line.startswith(GC_STOP):
+            match = SITE.match(line[len(GC_STOP):])
+            if not match or not gc_events or not kind.endswith('-reftable'):
+                raise ValueError('unexpected classified GC stop')
+            writer, mode, site, _ = match.groups()
+            peer = stop_pairs.get((writer, mode, site))
+            if (not peer or line != f'{GC_STOP}{writer} {mode} {site} Git {peer} status 128/0 retry 0/0 fsck clean'
+                    or receipts != [f'gc-full {site} Git {peer} full False']):
+                raise ValueError('wrong classified GC site, status or counterpart')
+            classified[writer, mode, site] = gc_prefix
+            outcome = CLASSIFIED
         elif line.startswith('verified site '):
             match = SITE.fullmatch(line.removeprefix('verified site '))
             if not match:
@@ -308,6 +338,7 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
             if pairs is not None:
                 pairs[key] = peer
         receipts.clear()
+        gc_prefix = None
         sites[key] = outcome
         if (late is not None and kind.endswith('-reftable') and outcome == 'failure: retry differs from uninterrupted run'
                 and pending_compaction(markers, writer, site)):
@@ -319,10 +350,27 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
         raise ValueError('trailing trailer evidence')
     if receipts or paired.keys() - reported.keys():
         raise ValueError('incomplete late retry evidence')
-    failed_sites = Counter(key[0] for key, result in sites.items() if result != 'passed')
+    if classified:
+        import gc_faults
+        gc_recovery(sites, recovery)
+        try:
+            phases = gc_faults.phases(gc_events)
+        except RuntimeError as exc:
+            raise ValueError('invalid classified GC trace') from exc
+        prefixes = {('gc-full', mode, repr((*event, error))):
+                    f'verified GC expiry prefix {phase} {ranges} {(*event, error)}'
+                    for event, (phase, ranges) in phases.items()
+                    for mode, error in (('ENOSPC', 28), ('EIO', 5))}
+        if (classified.keys() != stop_pairs.keys() or 'gc-full' not in reported
+                or paired['gc-full'] + reported['gc-full'] + len(classified) != 72
+                or any(not prefix or prefix != prefixes.get(key) for key, prefix in classified.items())):
+            raise ValueError('missing classified GC sites, prefixes or counts')
+    failed_sites = Counter(key[0] for key, result in sites.items() if result.startswith('failure:'))
     if any(n > failed_sites[writer] for writer, n in reported.items()):
         raise ValueError('late failures exceed ordinary failures')
-    count, planned, passed, failed = map(int, summary.groups())
+    count, planned, passed, failed, stopped = map(int, summary.groups('0'))
+    if stopped != len(classified):
+        raise ValueError('inconsistent classified GC total')
     successes = sum(value == 'passed' for value in sites.values())
     if targets or gc or driver or (require_targets and baselines):
         if targets.keys() != baselines.keys() or not expected:
@@ -340,8 +388,8 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
         if expected.keys() != baselines.keys() or Counter(key[0] for key in sites) != expected:
             raise ValueError('missing or extra ordinary site receipts')
     if (not count or count != len(baselines) + len(refused) or baselines.keys() & refused
-            or failures != failed or planned < passed or passed < successes + special_passes or planned - passed > failures
-            or planned - passed < failures - len(extra) + linked_failures):
+            or failures != failed or planned < passed or passed < successes + special_passes
+            or not failures - len(extra) + linked_failures <= planned - passed - stopped <= failures):
         raise ValueError(f'inconsistent totals: {summary[0]}')
     return set(baselines), sites, extra
 
@@ -470,6 +518,8 @@ def changes(before, after, *, details=False):
                 label = 'lost receipt' if key[:3] in current else 'lost baseline'
             else:
                 label = 'not reported' if key[:3] in current else 'no later baseline'
+        elif right == CLASSIFIED:
+            label = 'still classified' if left == right else 'now classified'
         elif right == 'passed':
             label = 'now passed'
         elif left == 'passed':

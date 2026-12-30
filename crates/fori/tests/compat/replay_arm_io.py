@@ -98,31 +98,32 @@ def workload(named, artifacts, files):
             raise ValueError(f'{name}: durability timestamp outside trial')
         for group in row['writers'].splitlines():
             kind, *writers = group.split()
-            stamp, planned, passed, failures = timings[kind]
+            stamp, planned, passed, failures, classified = timings[kind]
             current = datetime(*stamp)
             duration = int((current - previous).total_seconds())
             if duration <= 0 or current > end:
                 raise ValueError(f'{name}: inconsistent {kind} timestamp')
-            if planned - passed > failures:
+            if planned - passed > failures + classified:
                 raise ValueError(f'{name}: missing trial outcomes')
             key = kind, tuple(writers)
             if key in samples:
                 raise ValueError(f'{name}: repeated writer group')
-            samples[key] = job['id'], artifacts[name]['id'], duration, planned, failures
+            samples[key] = job['id'], artifacts[name]['id'], duration, planned, failures, classified
             previous = current
         if (end - previous).total_seconds() > 2:
             raise ValueError(f'{name}: last writer timestamp does not match trial end')
     lines = []
-    for (kind, writers), (job, artifact, duration, planned, failures) in samples.items():
+    for (kind, writers), (job, artifact, duration, planned, failures, classified) in samples.items():
         algorithm, backend = kind.split('-')
         peer = ('sha256' if algorithm == 'sha1' else 'sha1') + '-' + backend
         if (peer, writers) not in samples:
             raise ValueError(f'{kind}: no opposite-hash group with identical writer order')
-        other, _, elapsed, count, _ = samples[peer, writers]
+        other, _, elapsed, count, _, _ = samples[peer, writers]
         rate = duration / planned
         lines.append(f'format job={job} artifact={artifact} {kind} writers={len(writers)} '
                      f'approx-seconds={duration} planned={planned} failures={failures} ms/planned={1000*rate:.1f} '
-                     f'peer-job={other} peer-planned={count} relative-ms/planned={rate*count/elapsed:.3f}')
+                     f'peer-job={other} peer-planned={count} relative-ms/planned={rate*count/elapsed:.3f} '
+                     f'classified={classified}')
     print('\n'.join(lines))
 
 

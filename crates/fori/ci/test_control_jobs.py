@@ -301,13 +301,15 @@ class RestoredChecks(unittest.TestCase):
         stub = 'python3() { echo "$1 $2 <$3>" >&2; [[ $2:$3 != "$FAIL" ]]; }\n'
         suites = ('helper_options', 'helper_ref_bytes', 'export_branches', 'import_selected',
                   'import_default', 'import_branches', 'import_duplex', 'import_tags', 'import_private',
-                  'import_namespaces', 'import_tag_checkout', 'import_bare')
-        for client in ('oracle', 'candidate', None):
+                  'import_namespaces', 'import_tag_checkout', 'import_bare', 'import_unknown', 'import_revision',
+                  'import_local_revision', 'import_direct_head', 'import_unresolved_head')
+        for failed, client in [('helper_options', 'oracle'), ('helper_options', 'candidate'),
+                               ('import_revision', 'oracle'), ('import_unresolved_head', 'candidate'), ('', None)]:
             with tempfile.TemporaryDirectory(dir=self.root) as tmp:
                 prefix = 'cd "$WORK"\n' + stub
                 self.assertEqual(self.shell(prefix + script, WORK=tmp, RUNNER_OS='macOS').returncode, 0)
                 self.assertFalse(list(Path(tmp).iterdir()))
-                failure = f'crates/fori/net/tls/helper_options.py:{client}'
+                failure = f'crates/fori/net/tls/{failed}.py:{client}'
                 result = self.shell(prefix + script, WORK=tmp, RUNNER_OS='Linux', FAIL=failure)
                 self.assertEqual(result.returncode, int(client is not None), result.stderr)
                 for suite in suites:

@@ -409,6 +409,11 @@ jobs:
             import-namespaces.txt
             import-tag-checkout.txt
             import-bare.txt
+            import-unknown.txt
+            import-revision.txt
+            import-local-revision.txt
+            import-direct-head.txt
+            import-unresolved-head.txt
             push-signing.txt
             push-capabilities.txt
             helper-archive.txt
@@ -538,7 +543,8 @@ jobs:
             result=0
             for suite in helper_options helper_ref_bytes export_branches import_selected import_default \
                          import_branches import_duplex import_tags import_private import_namespaces import_tag_checkout \
-                         import_bare; do
+                         import_bare import_unknown import_revision import_local_revision import_direct_head \
+                         import_unresolved_head; do
               log=${suite//_/-}.txt
               for client in "$FORI_GIT" "$FORI"; do
                 python3 -Bu "crates/fori/net/tls/$suite.py" "$client" 2>&1 | tee -a "$log" || result=1

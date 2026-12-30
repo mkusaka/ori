@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 from zipfile import BadZipFile, ZipFile
 
+from io_delta import GC_STOP, SUMMARY, member as log_lines
 from mixed_jobs import io_jobs
 
 
@@ -45,7 +46,7 @@ def receipts(path, row, *, retirements=None, stream=None, timings=None):
                 raise ValueError(f'{path.name}: oversized {kind} log')
             with archive.open(member) as lines:
                 remaining = iter(writers)
-                failed = retirement_failures = 0
+                failed = retirement_failures = classified = 0
                 seen = set()
                 assigned = set(writers)
                 result = None
@@ -77,22 +78,30 @@ def receipts(path, row, *, retirements=None, stream=None, timings=None):
                         if writer != next(remaining, None) or (match and match[2].decode() != kind):
                             raise ValueError(f'{path.name}: {kind} writer baselines differ from the plan')
                         failed += bool(missed)
-                    summary = re.fullmatch(rb'I/O writers (\d+) planned (\d+) passed (\d+) failures (\d+)',
-                                           line.rstrip())
-                    if summary:
-                        if result is not None:
-                            raise ValueError(f'{path.name}: expected one {kind} summary')
-                        result = tuple(map(int, summary.groups()))
+                    if line.startswith(GC_STOP.encode()):
+                        classified += 1
+                    if not line.startswith(b'I/O writers '):
+                        continue
+                    summary = SUMMARY.fullmatch(line.decode().rstrip())
+                    if not summary or result is not None:
+                        raise ValueError(f'{path.name}: expected one {kind} summary')
+                    result = tuple(map(int, summary.groups('0')))
             if next(remaining, None) is not None:
                 raise ValueError(f'{path.name}: {kind} writer baselines differ from the plan')
             if result is None:
                 raise ValueError(f'{path.name}: expected one {kind} summary')
-            count, planned, passed, failures = result
+            count, planned, passed, failures, stopped = result
+            if stopped != classified or classified > planned - passed:
+                raise ValueError(f'{path.name}: inconsistent classified GC stops')
+            if classified:
+                import gc_results
+                gc_results.review(log_lines(archive, member.filename), kind)
+                totals['classified'] += classified
             if (count != len(writers) or not planned or not len(seen) <= passed <= planned
                     or failures < failed + retirement_failures):
                 raise ValueError(f'{path.name}: invalid {kind} totals')
             if timings is not None:
-                timings[kind] = member.date_time, planned, passed, failures
+                timings[kind] = member.date_time, planned, passed, failures, classified
             totals.update(writers=count, baseline_failures=failed, planned=planned, passed=passed, failures=failures)
     return totals
 
@@ -108,7 +117,8 @@ def replay(directory):
         totals.update(receipts(directory / name, row))
     print(f"{len(rows)} archives, {totals['writers']} writer selections, "
           f"{totals['baseline_failures']} failed baselines, "
-          f"{totals['passed']}/{totals['planned']} trials passed, {totals['failures']} failures")
+          f"{totals['passed']}/{totals['planned']} trials passed, {totals['failures']} failures, "
+          f"{totals['classified']} classified earlier stops")
     return int(bool(totals['failures']) or totals['passed'] != totals['planned'])
 
 
