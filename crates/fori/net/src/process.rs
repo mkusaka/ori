@@ -3,7 +3,7 @@ mod daemon;
 mod external;
 use crate::invalid;
 pub use external::external_command;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::{
     borrow::Cow,
     env,
@@ -71,6 +71,24 @@ impl Drop for Running {
     }
 }
 
+#[derive(Debug)]
+struct RemoteExit(ExitStatus);
+
+impl std::fmt::Display for RemoteExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "remote service: {}", self.0)
+    }
+}
+
+impl std::error::Error for RemoteExit {}
+
+/// Return the failed child status reported by `Upload::finish`, not a protocol or wait error.
+/// This identifies the immediate process, which can be a wrapper, helper or HTTP worker.
+/// A nonzero exit does not invalidate completed receipts or make a retry safe.
+pub fn remote_status(error: &io::Error) -> Option<ExitStatus> {
+    error.get_ref()?.downcast_ref::<RemoteExit>().map(|exit| exit.0)
+}
+
 pub struct Upload {
     pub input: Box<dyn io::Write + Send>,
     pub output: Box<dyn io::Read + Send>,
@@ -130,7 +148,7 @@ impl Upload {
         let Some(child) = &mut self.child else { return Ok(()) };
         let status = fori_core::child::wait(&mut child.0)?;
         if !status.success() {
-            return Err(io::Error::other(format!("remote service: {status}")));
+            return Err(io::Error::other(RemoteExit(status)));
         }
         Ok(())
     }
@@ -185,6 +203,110 @@ mod tests {
             }
             self.current.read(out)
         }
+    }
+
+    #[test]
+    fn failed_service_retains_exit_and_signal_after_eof() -> io::Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        for (action, code, signal) in [
+            ("exit 0", Some(0), None),
+            ("exit 7", Some(7), None),
+            ("exit 127", Some(127), None),
+            ("exit 143", Some(143), None),
+            ("kill -TERM $$", None, Some(15)),
+            ("exit 255", Some(255), None),
+        ] {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(format!("printf receipt; read -r unexpected && exit 99; {action}"));
+            let mut upload = Upload::local(command, Path::new("."))?;
+            let mut receipt = [0; 7];
+            upload.output.read_exact(&mut receipt)?;
+            assert_eq!(&receipt, b"receipt");
+            let result = upload.finish();
+            if code == Some(0) {
+                result?;
+                continue;
+            }
+            let error = result.unwrap_err();
+            let status = remote_status(&error).expect("missing service exit");
+            assert_eq!(status.code(), code);
+            assert_eq!(status.signal(), signal);
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(error.to_string(), format!("remote service: {status}"));
+            assert_eq!(fori_core::child::exit_code(status), code.unwrap_or(143));
+            assert!(remote_status(&io::Error::other(error.to_string())).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_spawn_has_no_remote_status() {
+        // An empty executable name cannot resolve, unlike a deliberately missing PATH entry.
+        let Err(error) = Upload::local(Command::new(""), Path::new(".")) else { panic!("started an empty command") };
+        assert!(remote_status(&error).is_none());
+    }
+
+    #[test]
+    fn helper_protocol_failure_is_not_a_process_status() -> io::Result<()> {
+        for trailing in [false, true] {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(if trailing {
+                "read -r line; printf 'remote service: exit status: 7'; exit 7"
+            } else {
+                "read -r line; read -r more && exit 99; exit 7"
+            });
+            let mut upload = Upload::local(command, Path::new("."))?;
+            let result = upload.end_helper();
+            if trailing {
+                let error = result.unwrap_err();
+                assert_eq!(error.to_string(), "trailing remote helper response");
+                assert!(remote_status(&error).is_none());
+            } else {
+                result?;
+                assert_eq!(remote_status(&upload.finish().unwrap_err()).unwrap().code(), Some(7));
+            }
+        }
+        assert!(remote_status(&io::Error::from(io::ErrorKind::BrokenPipe)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn receiver_text_cannot_supply_a_child_exit() -> io::Result<()> {
+        use crate::session::push::{Diagnostics, Status, Update};
+        let tip = Id::<Sha1>::from_hex(&[b'1'; 40]).unwrap();
+        let name = b"refs/heads/main";
+        let message = "remote service: exit status: 42";
+        let greeting = format!("{tip} refs/heads/main\0report-status delete-refs\n");
+        for complete in [true, false] {
+            let mut response = Vec::new();
+            Packet::Data(greeting.as_bytes()).encode(&mut response)?;
+            Packet::Flush.encode(&mut response)?;
+            Packet::Data(b"unpack ok\n").encode(&mut response)?;
+            Packet::Data(format!("ng refs/heads/main {message}\n").as_bytes()).encode(&mut response)?;
+            if complete {
+                Packet::Flush.encode(&mut response)?;
+            }
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg("exit 7");
+            let mut upload = Upload::local(command, Path::new("."))?;
+            upload.input = Box::new(io::sink());
+            upload.output = Box::new(io::Cursor::new(response));
+            let session = Negotiated::start(upload)?.list::<Sha1>(|_| Ok(()))?;
+            let delete = Update { old: tip, new: Id::null(), name };
+            let result = session.push_outcome(Diagnostics::default(), &[delete], false, &[], &[], |_| {
+                panic!("unexpected pack for deletion")
+            });
+            if complete {
+                let (reports, exit) = result?;
+                assert_eq!(reports.statuses, [Status::Rejected(message.as_bytes().to_vec())]);
+                assert_eq!(remote_status(&exit.unwrap_err()).unwrap().code(), Some(7));
+            } else {
+                let Err(error) = result else { panic!("accepted truncated receiver report") };
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                assert!(remote_status(&error).is_none());
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -603,6 +603,61 @@ async fn push<H: HashKind>(repo: &Repo, tip: Id<H>) -> io::Result<()> {
     let statuses = connect()?.push(&[delete], false, |_| Err(io::Error::other("unexpected pack for deletion")))?;
     assert_eq!(statuses, [Status::Accepted]);
     assert!(repo.run(&["for-each-ref", "refs/heads/pushed"]).await?.is_empty());
+    late_receiver_exit(repo, tip, &empty_pack).await
+}
+
+async fn late_receiver_exit<H: HashKind>(repo: &Repo, tip: Id<H>, empty_pack: &[u8]) -> io::Result<()> {
+    use fori_net::{
+        process::{Version, remote_status},
+        session::{
+            Negotiated,
+            push::{Diagnostics, Status, Update},
+        },
+    };
+    let connect = |code: u8| {
+        let git = repo.command();
+        let mut wrapper = std::process::Command::new("/bin/sh");
+        wrapper
+            .current_dir(&repo.0)
+            .envs(git.get_envs().filter_map(|(key, value)| value.map(|value| (key, value))))
+            .arg("-c")
+            .arg(r#"code=$1; shift; "$@" || exit 99; exit "$code""#)
+            .arg("receiver")
+            .arg(code.to_string())
+            .arg(git.get_program())
+            .args(git.get_args())
+            .args(["-c", "receive.denyDeletes=true", "receive-pack"]);
+        let upload = Upload::local_version(wrapper, &repo.0, Version::V0)?;
+        Negotiated::start(upload)?.list::<H>(|_| Ok(()))
+    };
+    let name = b"refs/heads/late";
+    let create = Update { old: Id::null(), new: tip, name };
+    let (reports, exit) = connect(7)?.push_outcome(Diagnostics::default(), &[create], false, &[], &[], |stdin| {
+        io::Write::write_all(stdin, empty_pack)
+    })?;
+    assert!(!reports.unpack_failed);
+    assert_eq!(reports.statuses, [Status::Accepted]);
+    let error = exit.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(remote_status(&error).unwrap().code(), Some(7));
+    assert_eq!(repo.run(&["rev-parse", "refs/heads/late"]).await?.trim_ascii(), tip.hex().as_bytes());
+
+    let delete = Update { old: tip, new: Id::null(), name };
+    let (reports, exit) = connect(42)?
+        .push_outcome(Diagnostics::default(), &[delete], false, &[], &[], |_| panic!("pack for deletion"))?;
+    assert!(!reports.unpack_failed);
+    assert!(matches!(reports.statuses.as_slice(), [Status::Rejected(reason)] if !reason.is_empty()));
+    assert_eq!(remote_status(&exit.unwrap_err()).unwrap().code(), Some(42));
+    assert_eq!(repo.run(&["rev-parse", "refs/heads/late"]).await?.trim_ascii(), tip.hex().as_bytes());
+
+    // A preview still has to wait for the receiver after flushing its empty command list.
+    let (reports, exit) =
+        connect(143)?.push_outcome(Diagnostics::default(), &[], false, &[], &[], |_| panic!("pack for preview"))?;
+    assert!(reports.statuses.is_empty());
+    assert_eq!(remote_status(&exit.unwrap_err()).unwrap().code(), Some(143));
+    let error = connect(255)?.push(&[], false, |_| panic!("pack for preview")).unwrap_err();
+    assert_eq!(remote_status(&error).unwrap().code(), Some(255));
+    repo.run(&["update-ref", "-d", "refs/heads/late", &tip.to_string()]).await?;
     Ok(())
 }
 

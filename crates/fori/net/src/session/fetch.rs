@@ -1376,7 +1376,7 @@ mod tests {
 
     #[test]
     fn raw_completion_requires_eof_and_success() -> io::Result<()> {
-        for (tail, code, success) in [("", 0, true), ("0000", 0, false), ("", 1, false)] {
+        for (tail, code, success) in [("", 0, true), ("0000", 0, false), ("", 1, false), ("0000", 7, false)] {
             let mut helper = Command::new("/bin/sh");
             helper.arg("-c").arg(format!("printf 'PACK{tail}'; exit {code}"));
             let child = crate::process::Upload::local(helper, Path::new("."))?;
@@ -1384,7 +1384,12 @@ mod tests {
             let mut signature = [0; 4];
             pack.read_exact(&mut signature)?;
             assert_eq!(&signature, b"PACK");
-            assert_eq!(pack.finish().is_ok(), success);
+            let result = pack.finish();
+            assert_eq!(result.is_ok(), success);
+            if let Err(error) = result {
+                let exit = crate::process::remote_status(&error).and_then(|status| status.code());
+                assert_eq!(exit, tail.is_empty().then_some(code));
+            }
         }
         Ok(())
     }
@@ -1397,6 +1402,7 @@ mod tests {
             ("", 0, false),
             (r"0008\001x", 0, false),
             (r"0006\003!0000", 0, false),
+            (r"0006\003!0000", 7, false),
             (r"0006\001x0000", 0, false),
         ] {
             let mut reader = fixture(tail, code)?;
@@ -1405,7 +1411,12 @@ mod tests {
                 reader.read_exact(std::slice::from_mut(byte))?;
             }
             assert_eq!(&bytes, b"PACK");
-            assert_eq!(reader.finish().is_ok(), success, "{tail} status {code}");
+            let result = reader.finish();
+            assert_eq!(result.is_ok(), success, "{tail} status {code}");
+            if let Err(error) = result {
+                let exit = crate::process::remote_status(&error).and_then(|status| status.code());
+                assert_eq!(exit, (tail == "0000").then_some(i32::from(code)));
+            }
         }
         Ok(())
     }
