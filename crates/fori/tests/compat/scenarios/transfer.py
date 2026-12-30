@@ -4605,6 +4605,162 @@ def push_physical(r):
     r.setup('-C', '../sink', 'fsck', '--strict')
 
 
+def legacy_push_peers(r, urls):
+    seed(r)
+    for peer in ('first', 'second', 'publish'):
+        r.setup('init', '-q', '--bare', '-b', 'main', '--object-format='+r.algo, '../'+peer)
+    if urls:
+        lines = ''.join('URL: '+url+'\n' for url in urls)
+        r.write('.git/remotes/nick', (lines+'Pull: +refs/heads/*:refs/remotes/nick/*\n'
+                                     'Push: HEAD:refs/heads/published\n').encode())
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\necho "$1 $2" >>seen\ncat >/dev/null\n').chmod(0o755)
+
+
+def push_legacy_partial_alias(r):
+    legacy_push_peers(r, ('../first', '../second'))
+    r.setup('config', 'url.../publish.pushInsteadOf', '../first')
+    yield step('remote', 'get-url', '--all', 'nick')
+    yield step('remote', 'get-url', '--push', '--all', 'nick')
+    yield step('remote', 'show', 'nick')
+    yield step('push', '--porcelain', 'nick')
+    assert (r.root / 'seen').read_bytes() == b'nick ../publish\n'
+    assert r.setup('-C', '../publish', 'rev-parse', 'published') == r.setup('rev-parse', 'HEAD')
+    assert r.setup('rev-parse', 'nick/published') == r.setup('rev-parse', 'HEAD')
+    for peer in ('first', 'second'):
+        assert not r.setup('-C', '../'+peer, 'for-each-ref')
+
+
+def push_legacy_alias_order(r):
+    legacy_push_peers(r, ('../first', '../second'))
+    r.setup('config', 'remote.nick.pushurl', 'write')
+    r.setup('config', 'url.../first.insteadOf', 'write')
+    r.setup('config', 'url.../publish.pushInsteadOf', '../second')
+    yield step('remote', 'get-url', '--push', '--all', 'nick')
+    yield step('push', '--porcelain', 'nick', 'main')
+    assert (r.root / 'seen').read_bytes() == b'nick ../first\nnick ../publish\n'
+    assert not r.setup('-C', '../second', 'for-each-ref')
+    for peer in ('first', 'publish'):
+        assert r.setup('-C', '../'+peer, 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+
+
+def push_legacy_reset(r):
+    legacy_push_peers(r, ('../first', '', '../second'))
+    yield step('ls-remote', '--get-url', 'nick')
+    yield step('remote', 'get-url', '--all', 'nick')
+    yield step('remote', 'show', 'nick')
+    yield step('push', '--porcelain', 'nick', 'main')
+    assert (r.root / 'seen').read_bytes() == b'nick ../second\n'
+    assert not r.setup('-C', '../first', 'for-each-ref')
+    assert r.setup('-C', '../second', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+
+
+def push_legacy_split_lists(r):
+    legacy_push_peers(r, ('../first', '', 'read'))
+    r.setup('config', 'url.../publish.pushInsteadOf', '../first')
+    r.setup('config', 'url.../second.insteadOf', 'read')
+    r.setup('push', '-q', '../second', 'main:source')
+    yield step('remote', 'get-url', 'nick')
+    yield step('remote', 'get-url', '--push', 'nick')
+    yield step('fetch', '--porcelain', 'nick')
+    assert r.setup('rev-parse', 'nick/source') == r.setup('rev-parse', 'HEAD')
+    yield step('push', '--porcelain', 'nick', 'main')
+    assert r.setup('-C', '../publish', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    assert r.setup('-C', '../second', 'for-each-ref', '--format=%(refname)') == b'refs/heads/source\n'
+    assert not r.setup('-C', '../first', 'for-each-ref')
+
+
+def push_legacy_branch_file(r):
+    legacy_push_peers(r, ())
+    r.write('.git/branches/nick', b'../first#topic\n')
+    r.setup('config', 'remote.nick.pushurl', '../publish')
+    yield step('remote', 'get-url', 'nick')
+    yield step('remote', 'get-url', '--push', 'nick')
+    yield step('push', '--porcelain', 'nick')
+    assert r.setup('-C', '../publish', 'rev-parse', 'topic') == r.setup('rev-parse', 'HEAD')
+    assert not r.setup('-C', '../first', 'for-each-ref')
+    assert (r.root / 'seen').read_bytes() == b'nick ../publish\n'
+
+
+def push_legacy_veto(r):
+    legacy_push_peers(r, ('../first', '../second'))
+    r.setup('config', 'url.../publish.pushInsteadOf', '../second')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\necho "$2" >>seen\nexit 1\n').chmod(0o755)
+    yield step('push', '--porcelain', '-u', 'nick', 'main')
+    assert (r.root / 'seen').read_bytes() == b'../publish\n'
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    assert b'branch.main.' not in r.setup('config', '--local', '--list')
+    for peer in ('first', 'second', 'publish'):
+        assert not r.setup('-C', '../'+peer, 'for-each-ref')
+
+
+def send_legacy_membership(r):
+    legacy_push_peers(r, ('../first', 'read'))
+    r.setup('config', 'url.../second.insteadOf', 'read')
+    r.setup('config', 'url.../publish.pushInsteadOf', 'read')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, 'nick')
+    for target in ('nick', '../publish'):
+        yield step('send-pack', '--remote=nick', '--helper-status', target, 'main')
+        assert not r.setup('-C', target, 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    yield step('send-pack', '--remote=nick', '--helper-status', '../second', 'main')
+    assert r.setup('rev-parse', 'nick/main') == r.setup('rev-parse', 'HEAD')
+    assert r.setup('-C', '../second', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    assert not r.setup('-C', '../first', 'for-each-ref')
+    assert not (r.root / 'seen').exists()
+
+
+def send_legacy_reset(r):
+    legacy_push_peers(r, ('../first', '', '../second'))
+    yield step('send-pack', '--remote=nick', '--exec=touch contacted; git-receive-pack', '../first', 'main')
+    assert not (r.root / 'contacted').exists()
+    assert not r.setup('-C', '../first', 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    yield step('send-pack', '--remote=nick', '--helper-status', '../second', 'main')
+    assert r.setup('rev-parse', 'nick/main') == r.setup('rev-parse', 'HEAD')
+
+
+def push_legacy_rewritten_reset(r):
+    legacy_push_peers(r, ('../first', 'reset', '../second'))
+    r.setup('config', 'url..insteadOf', 'reset')
+    r.setup('config', 'url.../publish.pushInsteadOf', '../first')
+    yield step('remote', 'get-url', '--all', 'nick')
+    yield step('remote', 'get-url', '--push', '--all', 'nick')
+    yield step('send-pack', '--remote=nick', '--helper-status', '../first', 'main')
+    assert not r.setup('-C', '../first', 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    yield step('send-pack', '--remote=nick', '--helper-status', '../second', 'main')
+    assert r.setup('rev-parse', 'nick/main') == r.setup('rev-parse', 'HEAD')
+    yield step('push', '--porcelain', 'nick', 'main:out')
+    assert r.setup('-C', '../publish', 'rev-parse', 'out') == r.setup('rev-parse', 'HEAD')
+    assert not r.setup('-C', '../second', 'for-each-ref', 'refs/heads/out')
+
+
+def push_legacy_alias_reset(r):
+    legacy_push_peers(r, ('../first', '../second'))
+    r.setup('config', 'url.../publish.pushInsteadOf', '../first')
+    r.setup('config', 'url..pushInsteadOf', '../second')
+    yield step('remote', 'get-url', '--push', '--all', 'nick')
+    yield step('push', '--porcelain', 'nick', 'main')
+    assert (r.root / 'seen').read_bytes() == b'nick ../first\nnick ../second\n'
+    assert not r.setup('-C', '../publish', 'for-each-ref')
+    for peer in ('first', 'second'):
+        assert r.setup('-C', '../'+peer, 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+
+
+def push_literal_alias_order(r):
+    legacy_push_peers(r, ())
+    r.setup('config', 'remote.nick.pushurl', '../first')
+    r.setup('config', 'url.../publish.pushInsteadOf', 'nick')
+    yield step('remote', 'get-url', '--all', '--push', 'nick')
+    yield step('push', '--porcelain', 'nick', 'main')
+    assert (r.root / 'seen').read_bytes() == b'nick ../first\nnick ../publish\n'
+    r.setup('config', 'remote.nick.url', 'nick')
+    yield step('remote', 'get-url', '--all', '--push', 'nick')
+    yield step('push', '--porcelain', 'nick', 'main:next')
+    assert not r.setup('-C', '../publish', 'for-each-ref', 'refs/heads/next')
+    assert r.setup('-C', '../first', 'rev-parse', 'next') == r.setup('rev-parse', 'HEAD')
+
+
 def push_urls(r):
     seed(r)
     for name in ('first', 'last'):
@@ -6061,6 +6217,17 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.no-default': fetch_no_default, 'fetch.description': fetch_description,
          'remote.mirror': remote_mirror, 'remote.unborn': remote_unborn, 'remote.names': remote_names, 'fetch.prune-mixed': prune_mixed,
          'push.url-tracking': push_url_tracking,
+         'push.legacy-partial-alias': push_legacy_partial_alias,
+         'push.legacy-alias-order': push_legacy_alias_order,
+         'push.legacy-reset': push_legacy_reset,
+         'push.legacy-split-lists': push_legacy_split_lists,
+         'push.legacy-branch-file': push_legacy_branch_file,
+         'push.legacy-veto': push_legacy_veto,
+         'push.send-legacy-membership': send_legacy_membership,
+         'push.send-legacy-reset': send_legacy_reset,
+         'push.literal-alias-order': push_literal_alias_order,
+         'push.legacy-rewritten-reset': push_legacy_rewritten_reset,
+         'push.legacy-alias-reset': push_legacy_alias_reset,
          'remote.track': remote_track, 'push.defaults': push_defaults, 'push.unqualified': push_unqualified,
          'ls-remote.local': listing, 'ls-remote.ssh': ssh_listing, 'remote.urls': urls, 'remote.edit': edit_remote,
          'remote.rename-progress': rename_progress, 'remote.set-head': set_remote_head,

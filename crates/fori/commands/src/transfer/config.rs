@@ -49,24 +49,58 @@ fn values<'a>(config: &'a Config, name: &[u8], field: &[u8]) -> Result<Vec<&'a [
     Ok(urls)
 }
 
-pub(crate) fn urls(config: &Config, name: &[u8], push: bool, literal_fallback: bool) -> Result<Vec<Vec<u8>>> {
-    let mut raw = if push { values(config, name, b".pushurl")? } else { Vec::new() };
-    if raw.is_empty() {
-        raw = values(config, name, b".url")?;
-        if raw.is_empty() && literal_fallback {
-            raw.push(name);
-        }
-        if push {
-            let aliases: Vec<_> = raw
-                .iter()
-                .filter_map(|url| rewrite(config, url, b".pushinsteadof").transpose())
-                .collect::<Result<_>>()?;
-            if !aliases.is_empty() {
-                return Ok(aliases);
+fn ordinary_url(config: &Config, raw: &[u8]) -> Result<Vec<u8>> {
+    Ok(rewrite(config, raw, b".insteadof")?.unwrap_or_else(|| raw.to_vec()))
+}
+
+// Git remote.c:add_pushurl_alias builds a separate list. If any aliases
+// survive, unmatched fetch URLs are not additional push destinations.
+fn push_aliases<'a>(config: &Config, raw: impl IntoIterator<Item = &'a [u8]>, push: &mut Vec<Vec<u8>>) -> Result<()> {
+    for url in raw {
+        if let Some(alias) = rewrite(config, url, b".pushinsteadof")? {
+            if alias.is_empty() {
+                push.clear();
+            } else {
+                push.push(alias);
             }
         }
     }
-    raw.into_iter().map(|url| Ok(rewrite(config, url, b".insteadof")?.unwrap_or_else(|| url.to_vec()))).collect()
+    Ok(())
+}
+
+fn configured_push(config: &Config, name: &[u8]) -> Result<Vec<Vec<u8>>> {
+    values(config, name, b".pushurl")?.into_iter().map(|url| ordinary_url(config, url)).collect()
+}
+
+pub(crate) fn urls(config: &Config, name: &[u8], push: bool, literal_fallback: bool) -> Result<Vec<Vec<u8>>> {
+    let mut raw = values(config, name, b".url")?;
+    let literal = raw.is_empty() && literal_fallback;
+    if literal {
+        raw.push(name);
+    }
+    if push {
+        let mut destinations = configured_push(config, name)?;
+        // Explicit push URLs suppress aliases of configured URLs, not the
+        // literal URL added later by remote.c:remotes_remote_get_1.
+        if destinations.is_empty() || literal {
+            push_aliases(config, raw.iter().copied(), &mut destinations)?;
+        }
+        if !destinations.is_empty() {
+            return Ok(destinations);
+        }
+    }
+    raw.into_iter().map(|url| ordinary_url(config, url)).collect()
+}
+
+// Git applies insteadOf before treating an empty result as a reset. Walk
+// backwards to the last reset without retaining every expansion for fetch.
+fn legacy_fetch_rev<'a>(config: &'a Config, legacy: &'a legacy::Legacy) -> impl Iterator<Item = Result<Vec<u8>>> + 'a {
+    legacy
+        .urls
+        .iter()
+        .rev()
+        .map(|url| ordinary_url(config, url))
+        .take_while(|url| !matches!(url, Ok(v) if v.is_empty()))
 }
 
 /// Git remote.c:repo_remote_for_push_tracking. A URL is not a named
@@ -117,18 +151,35 @@ impl<'r> Remote<'r> {
         Ok(Vec::new())
     }
 
+    pub(crate) fn has_fetch_url(&self, config: &Config, destination: &[u8]) -> Result<bool> {
+        if self.url == destination {
+            return Ok(true);
+        }
+        if let Some(legacy) = &self.legacy {
+            for url in legacy_fetch_rev(config, legacy) {
+                if url? == destination {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        Ok(self.fetch_urls(config)?.iter().any(|url| url == destination))
+    }
+
+    pub(crate) fn fetch_urls(&self, config: &Config) -> Result<Vec<Vec<u8>>> {
+        let Some(legacy) = &self.legacy else { return urls(config, self.name, false, true) };
+        let mut urls = legacy_fetch_rev(config, legacy).collect::<Result<Vec<_>>>()?;
+        urls.reverse();
+        Ok(urls)
+    }
+
     pub(crate) fn push_urls(&self, config: &Config) -> Result<Vec<Vec<u8>>> {
         let Some(legacy) = &self.legacy else { return urls(config, self.name, true, true) };
-        legacy
-            .urls
-            .iter()
-            .map(|url| {
-                if let Some(alias) = rewrite(config, url, b".pushinsteadof")? {
-                    return Ok(alias);
-                }
-                Ok(rewrite(config, url, b".insteadof")?.unwrap_or_else(|| url.clone()))
-            })
-            .collect()
+        // Legacy files are read after alias_all_urls, so their push aliases
+        // append even when config already supplied a push URL.
+        let mut destinations = configured_push(config, self.name)?;
+        push_aliases(config, legacy.urls.iter().map(Vec::as_slice), &mut destinations)?;
+        if destinations.is_empty() { self.fetch_urls(config) } else { Ok(destinations) }
     }
 
     pub(crate) fn field<'a>(&'a self, config: &'a Config, field: &[u8]) -> Result<Vec<&'a [u8]>> {
@@ -229,9 +280,11 @@ pub(crate) fn remote_for_head<'a>(
     if let Some((layout, _)) = local
         && values(config, remote, b".url")?.is_empty()
         && let Some(legacy) = legacy::read(layout, config, remote)?
-        && let Some(raw) = legacy.urls.first()
     {
-        let url = rewrite(config, raw, b".insteadof")?.unwrap_or_else(|| raw.clone());
+        // Do not fall back to a directory named like a legacy peer after a reset.
+        let url = legacy_fetch_rev(config, &legacy)
+            .try_fold(None, |_, url| url.map(Some))?
+            .ok_or_else(|| Error::unsupported("legacy remote without a remaining URL"))?;
         return Ok(Some(Remote { name: remote, url, merge, has_merge, legacy: Some(legacy) }));
     }
     let vcs = vcs_url(config, remote, remote)?.is_some();

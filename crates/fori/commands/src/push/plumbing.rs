@@ -29,7 +29,7 @@ pub(super) fn destination<'a>(
     let Some(name) = name else { return Ok(config::Remote::new(dest, dest.to_vec())) };
     let remote = config::remote_for_head(config, Some((layout, b"")), Some(name))?
         .ok_or_else(|| Error::invalid("missing remote"))?;
-    if remote.url != dest && !config::urls(config, name, false, false)?.iter().any(|url| url == dest) {
+    if !remote.has_fetch_url(config, dest)? {
         return Err(Error::invalid(format!(
             "Destination {} is not a uri for {}",
             String::from_utf8_lossy(&transfer::anonymize(dest)),
