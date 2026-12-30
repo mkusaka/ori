@@ -585,7 +585,11 @@ pub(super) fn relative_cutoff(
 
 // Do not extend the shared worktree or index cleanup grammar with compound ages.
 pub(super) fn collection_cutoff(value: &[u8]) -> Result<u64> {
-    match relative_cutoff(value, relative_now, None)? {
+    collection_cutoff_at(value, relative_now)
+}
+
+pub(super) fn collection_cutoff_at(value: &[u8], now: impl FnOnce() -> Result<u64>) -> Result<u64> {
+    match relative_cutoff(value, now, None)? {
         Some(stamp) => Ok(stamp),
         None => cutoff(value),
     }

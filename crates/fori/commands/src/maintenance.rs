@@ -699,12 +699,12 @@ pub(super) fn group<H: fori_core::HashKind>(
                 let _task = fori_core::trace::region("maintenance", "worktree-prune");
                 // Debris can trigger the hook without having a ref store. Recheck
                 // for real work under the lock and validate stores before removal.
-                let date = if run.auto { gc::worktrees(ctx, false)? } else { worktrees.clone() };
-                if let Some(date) = date {
+                let expiry = if run.auto { gc::worktrees(ctx, false)? } else { worktrees };
+                if let Some(expiry) = expiry {
                     if worktrees_only {
                         preflight_refs::<H>(ctx)?;
                     }
-                    let status = gc::prune_worktrees(ctx, date)?;
+                    let status = gc::prune_worktrees(ctx, expiry)?;
                     if status != ExitStatus::Success {
                         return Ok(status);
                     }

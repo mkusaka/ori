@@ -38,9 +38,10 @@ pub(super) fn check_expiries(ctx: &Context<'_>) -> Result<bool> {
         if value == b"now" {
             continue;
         }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("clock"))?;
-        let cutoff = if key == "gc.pruneexpire" { prune::collection_cutoff(value)? } else { prune::expiry(value)? };
-        if value == b"false" || cutoff >= now.as_secs() {
+        // Compare against the same approximate-date clock used to resolve this value.
+        let now = prune::relative_now()?;
+        let cutoff = prune::collection_cutoff_at(value, || Ok(now))?;
+        if value == b"false" || cutoff >= now {
             return Err(invalid());
         }
     }
@@ -249,7 +250,7 @@ fn collect<H: HashKind>(
     let log = ctx.repo.layout.git_dir.join("gc.log");
     let old_log = Stamp::get(&log)?;
     if opts.detach.unwrap_or(opts.auto && cfg.boolean("gc.autodetach", true)?) {
-        let cutoff = prune::expiry(cfg.get("gc.logexpiry").unwrap_or(b"1.day.ago"))?;
+        let cutoff = prune::collection_cutoff(cfg.get("gc.logexpiry").unwrap_or(b"1.day.ago"))?;
         if let Some(stamp) = old_log
             && stamp.len > 0
             && stamp.seconds() >= 0
@@ -287,7 +288,7 @@ fn write_graph(ctx: &Context<'_>, threshold: usize, run: Option<crate::maintenan
     })
 }
 
-pub(super) fn worktrees(ctx: &Context<'_>, auto: bool) -> Result<Option<OsString>> {
+pub(super) fn worktrees(ctx: &Context<'_>, auto: bool) -> Result<Option<u64>> {
     let cfg = &ctx.repo.config;
     let mut limit = if auto { cfg.integer("maintenance.worktree-prune.auto", 1)? } else { 1 };
     if limit == 0 {
@@ -302,10 +303,9 @@ pub(super) fn worktrees(ctx: &Context<'_>, auto: bool) -> Result<Option<OsString
         Err(e) => return Err(Error::io("inspect worktrees", &directory, e)),
     }
     let raw = cfg.get("gc.worktreepruneexpire").unwrap_or(b"3.months.ago");
-    let expiry = prune::expiry(raw)?;
-    let date = || std::ffi::OsStr::from_bytes(raw).to_owned();
+    let expiry = prune::collection_cutoff(raw)?;
     if limit < 0 {
-        return Ok(Some(date()));
+        return Ok(Some(expiry));
     }
     if !auto && expiry == 0 {
         return Ok(None);
@@ -329,7 +329,7 @@ pub(super) fn worktrees(ctx: &Context<'_>, auto: bool) -> Result<Option<OsString
         if due {
             limit -= 1;
             if limit == 0 {
-                return Ok(Some(date()));
+                return Ok(Some(expiry));
             }
         }
     }
@@ -364,7 +364,13 @@ fn worktree_due(dir: &Path, expiry: u64, auto: bool) -> Result<bool> {
         && Stamp::get(&dir.join("index"))?.is_none_or(|s| s.older_than_or_equal(expiry)))
 }
 
-pub(super) fn prune_worktrees(ctx: &mut Context<'_>, date: OsString) -> Result<ExitStatus> {
+pub(super) fn prune_worktrees(ctx: &mut Context<'_>, expiry: u64) -> Result<ExitStatus> {
+    // Recheck registrations at the planned boundary, not a later clock after repacking.
+    let date = match expiry {
+        u64::MAX => OsString::from("now"),
+        0 => OsString::from("never"),
+        _ => format!("@{expiry} +0000").into(),
+    };
     let args = ["prune".into(), "--expire".into(), date];
     fori_core::trace::builtin("worktree", &args);
     crate::worktree::run(ctx, &args)

@@ -299,6 +299,9 @@ jobs:
       - name: Check GC expiry limits and reflog-only recovery
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_limits.py" --kind '${{ matrix.kind }}' --native
+      - name: Check GC configuration, offline worktrees and detached diagnostic ages
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_gc_clock.py" --kind '${{ matrix.kind }}'
       - name: Check relative prune and reflog boundaries at a fixed clock
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_relative.py" --kind '${{ matrix.kind }}' --native
