@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from overlap import FORI, GIT, Repo, check
 from upkeep_cutoffs import collect_objects, physical
 from upkeep_faults import locks, private_stamp, receipts, verify
+from upkeep_gc_limits import packed
 
 
 CUT = 1750000100
@@ -29,6 +30,10 @@ def objects(base, seed, table):
         ('gc', 9 * DAY, [*GC, '--prune=one.week.2.days.ago']),
         ('gc-config', 9 * DAY, ['-c', 'gc.pruneExpire=Nine Days Ago', *GC]),
         ('task', 9 * DAY, ['-c', 'gc.pruneExpire=LAST WEEK TWO DAYS', *TASK, '--task=gc']),
+        ('date-gc', 8 * DAY, [*GC, '--prune=06-15-2025']),
+        ('date-task', 8 * DAY, ['-c', 'gc.pruneExpire=06-15-2025', *TASK, '--task=gc']),
+        ('weekday-gc', 7 * DAY, [*GC, '--prune=last Sunday']),
+        ('weekday-task', 8 * DAY, ['-c', 'gc.pruneExpire=2.sundays.ago', *TASK, '--task=gc']),
     ):
         results = [collect_objects(base / f'{case}-{i}', seed, table, tool, command, stamps, clock=CUT + age)
                    for i, tool in enumerate((GIT, FORI))]
@@ -43,6 +48,21 @@ def timestamp(date):
 def calendar(base, seed, table):
     # Expected dates are independent of the host's current month and time zone.
     for case, zone, now, then, age in (
+        ('date-midnight', 'UTC', '2025-06-23T00:00:00+00:00', '2025-06-15T00:00:00+00:00', '06-15-2025'),
+        ('date-end', 'UTC', '2025-06-23T23:59:59+00:00', '2025-06-15T23:59:59+00:00', '06-15-2025'),
+        ('date-local', 'Asia/Tokyo', '2025-06-16T00:01:02+09:00', '2025-06-16T00:01:02+09:00', '2025-06-16'),
+        ('date-leap', 'Asia/Kolkata', '2025-03-31T16:00:02+05:30', '2024-02-29T16:00:02+05:30', '2024-02-29'),
+        ('date-slash', 'UTC', '2025-06-30T10:15:20+00:00', '2025-03-04T10:15:20+00:00', '03/04/2025'),
+        ('date-dot', 'UTC', '2025-06-30T10:15:20+00:00', '2025-04-03T10:15:20+00:00', '03.04.2025'),
+        ('date-dst', 'America/New_York', '2025-06-15T12:00:00-04:00', '2025-01-12T11:00:00-05:00', '2025-01-12'),
+        ('same-day', 'UTC', '2025-06-15T15:08:20+00:00', '2025-06-08T15:08:20+00:00', 'Last.SUN'),
+        ('previous-day', 'UTC', '2025-06-15T15:08:20+00:00', '2025-06-14T15:08:20+00:00', 'one Saturday'),
+        ('next-day', 'UTC', '2025-06-15T15:08:20+00:00', '2025-06-09T15:08:20+00:00', 'last mon'),
+        ('second', 'UTC', '2025-06-15T15:08:20+00:00', '2025-06-03T15:08:20+00:00', 'two Tuesdays ago'),
+        ('local', 'Asia/Tokyo', '2025-06-16T00:15:00+09:00', '2025-06-15T00:15:00+09:00', 'last Sunday'),
+        ('spring', 'America/New_York', '2025-03-10T12:00:00-04:00', '2025-03-07T11:00:00-05:00', 'last Friday'),
+        ('fall', 'America/New_York', '2025-11-03T12:00:00-05:00', '2025-10-30T13:00:00-04:00', '1.THURSDAY'),
+        ('third', 'UTC', '2025-06-15T15:08:20+00:00', '2025-05-28T15:08:20+00:00', '03 Wed ago'),
         ('common', 'UTC', '2025-03-31T12:23:34+00:00', '2025-03-03T12:23:34+00:00', '1.month.ago'),
         ('leap', 'UTC', '2024-03-31T12:23:34+00:00', '2024-03-02T12:23:34+00:00', 'last month'),
         ('leap-day', 'UTC', '2024-02-29T12:23:34+00:00', '2023-03-01T12:23:34+00:00', 'ONE YEAR AGO'),
@@ -93,6 +113,16 @@ def logs(base, seed, table, names, before):
         ('month-gc', 30 * DAY, ['-c', 'gc.reflogExpire=1.month.ago', *GC, '--no-prune']),
         ('delete-month', 30 * DAY, ['reflog', 'delete', '--rewrite', 'main@{one month ago}']),
         ('delete-year', 365 * DAY, ['reflog', 'delete', '--rewrite', 'main@{last.year}']),
+        ('date-iso', DAY, [*EXPIRE, '--expire=2025-06-15']),
+        ('date-dash', DAY, [*EXPIRE, '--expire=06-15-2025']),
+        ('date-pattern', DAY, ['-c', 'gc.refs/heads/main.reflogExpire=15.06.2025', 'reflog', 'expire', '--all']),
+        ('date-task', DAY, ['-c', 'gc.reflogExpire=06/15/2025', *TASK, '--task=reflog-expire']),
+        ('delete-date', DAY, ['reflog', 'delete', '--rewrite', 'main@{2025-06-15}']),
+        # Delete also has an absolute local timestamp parser; its explicit time wins.
+        ('delete-clock', DAY + 3600, ['reflog', 'delete', '--rewrite', 'main@{2025-06-15 15:08:20}']),
+        ('weekday', 7 * DAY, [*EXPIRE, '--expire=last Sunday']),
+        ('weekday-gc', 14 * DAY, ['-c', 'gc.reflogExpire=two Sundays ago', *GC, '--no-prune']),
+        ('delete-weekday', 8 * DAY, ['reflog', 'delete', '--rewrite', 'main@{2.sun.ago}']),
     ):
         states = []
         for i, tool in enumerate((GIT, FORI)):
@@ -127,6 +157,9 @@ def unreachable(base, seed, table):
     expected = source.git('reflog show --format=%gs main').splitlines()
     check(expected.pop(3) == b'commit: old' and len(expected) == 5, 'missing abandoned history')
     for case, age, cmd in (
+        ('date', 1, ['reflog', 'expire', '--expire=never', '--expire-unreachable=2025-06-15', 'main']),
+        ('weekday', 7, ['-c', 'gc.reflogExpire=never', '-c', 'gc.reflogExpireUnreachable=last Sunday',
+                        *TASK, '--task=reflog-expire']),
         ('explicit', 30, ['reflog', 'expire', '--expire=never', '--expire-unreachable=last month', 'main']),
         ('configured', 365, ['-c', 'gc.reflogExpire=never', '-c', 'gc.reflogExpireUnreachable=one year ago',
                              *TASK, '--task=reflog-expire']),
@@ -147,6 +180,52 @@ def unreachable(base, seed, table):
         print('PASS calendar unreachable', case, flush=True)
 
 
+def log_roots(base, seed, table):
+    # The only paths to two sibling commits are the two logs. A one-second
+    # error in automatic GC planning can discard the sole pack of the survivor.
+    source = Repo(base / 'source', GIT, {}, table, seed=seed)
+    source.git('config gc.pruneExpire now')
+    source.git('config gc.writeCommitGraph false')
+    ids = []
+    for name, stamp in [('past', CUT - 1), ('equal', CUT)]:
+        source.env['GIT_COMMITTER_DATE'] = f'@{stamp} +0000'
+        oid = source.git('commit-tree HEAD^{tree} -p HEAD -m ' + name).decode()
+        ids.append(oid)
+        source.git(['update-ref', '-m', 'save', 'refs/heads/' + name, oid])
+        source.git('update-ref -m rewind refs/heads/' + name + ' HEAD')
+        check(source.oid(name + '@{1}') == oid, 'missing log-only commit')
+    past, equal = ids
+    original = source.run(['cat-file', 'commit', equal], exe=GIT)
+    check(not original.returncode and original.stdout.endswith(b'\nequal\n'), 'missing original payload')
+    refs = source.git('show-ref')
+    for case, limit, cmd in (
+        ('date', '06-15-2025', GC),
+        ('weekday', 'last Sunday', [*TASK, '--task=reflog-expire', '--task=gc']),
+        ('date-packed', '2025-06-15', [*TASK, '--task=gc', '--auto']),
+        ('weekday-packed', 'last Sun', [*GC, '--auto']),
+    ):
+        states = []
+        for i, tool in enumerate((GIT, FORI)):
+            r = Repo(base / f'{case}-{i}', tool, {}, table, seed=source)
+            r.env['GIT_TEST_DATE_NOW'] = str(CUT + 7 * DAY)
+            indexes = packed(r, past, equal) if '--auto' in cmd else set()
+            p = r.run(['-c', 'gc.reflogExpire=never', '-c', 'gc.reflogExpireUnreachable=' + limit, *cmd], exe=tool)
+            check(not p.returncode and not p.stdout and not p.stderr, (case, tool.name, p.returncode))
+            check(not indexes.intersection(r.packs.glob('*.idx')), 'automatic rollup skipped')
+            check(not locks(r) and not (r.dot / 'gc.pid').exists() and r.git('show-ref') == refs, 'changed refs or locks')
+            check(not r.git('reflog show past') and r.oid('equal@{1}') == equal, 'wrong log-only survivor')
+            check(r.git('reflog show --format=%gs equal').splitlines() == [b'rewind', b'save'], 'changed equal rows')
+            for reader in (GIT, FORI):
+                check(r.run(['cat-file', '-e', past], exe=reader).returncode == 1, 'retained expired sibling')
+                p = r.run(['cat-file', 'commit', equal], exe=reader)
+                check(not p.returncode and p.stdout == original.stdout, 'lost sole retained commit')
+            states.append(physical(r, table))
+            r.git(['update-ref', 'refs/heads/recovered', equal])
+            r.git('fsck --strict --full')
+        check(states[0] == states[1], (case, 'different log-only images'))
+        print('PASS calendar log roots', case, flush=True)
+
+
 def refusals(base, seed, table, names, initial):
     r = Repo(base, FORI, {}, table, seed=seed)
     (r.dot / 'info/exclude.lock').write_bytes(b'peer')
@@ -162,6 +241,10 @@ def refusals(base, seed, table, names, initial):
         'one week 500000000 seconds', 'last week 0002 days', 'Yesterday 2 days', 'one day 99999999 weeks',
         '0002 months', '99999999 years', '100000000 months', 'one year one month', 'last month ago now',
         '56 years ago', '1 month 24 hours', '1 year ago 2 days',
+        '2025-02-29', '02-29-2025', '2025-06-16', '06/16/2025', '16.06.2025', '1969-12-31',
+        '2025-06-15 1 day', '2025/06-15', '31.04.2025', '2025-06-15 yesterday',
+        '0 Sunday', '0002 Mondays', 'last Tuesday 1 hour', 'two wed ago now', 'last FriDayX',
+        '99999999 Thursdays', 'Sunday', 'last Sa', 'last mon 2 weeks', '1 Sunday 2 Sundays',
     )] + [('2147483648', 'one second'), ('-1', 'yesterday'), ('10', 'last week'), ('bad', 'two hours')]:
         r.env['GIT_TEST_DATE_NOW'] = clock
         for cmd in (
@@ -174,7 +257,21 @@ def refusals(base, seed, table, names, initial):
             check(p.returncode == 128 and p.stderr and not p.stdout, ('unsafe relative cutoff', cmd, p.returncode))
             check(image() == before, 'mutation before refusal')
             count += 1
+    # Collection and expiry, unlike delete, require an offset with a time of day.
+    local = '2025-06-15 14:00:00'
+    r.env['GIT_TEST_DATE_NOW'] = str(CUT)
+    for cmd in (['prune', '--expire=' + local, '--expire=now'], [*EXPIRE, '--expire=' + local, '--expire=all'],
+                ['-c', 'gc.reflogExpire=' + local, *TASK, '--task=gc']):
+        p = r.run(cmd, exe=FORI)
+        check(p.returncode == 128 and p.stderr and not p.stdout and image() == before, 'unsafe local timestamp')
+        count += 1
     for zone, now, age in (
+        ('America/New_York', '2025-04-09T02:30:00-04:00', '2025-03-09'),
+        ('America/New_York', '2025-12-02T01:30:00-05:00', '11/02/2025'),
+        ('Australia/Lord_Howe', '2025-06-15T12:00:00+10:30', '15.12.2024'),
+        ('Pacific/Apia', '2012-01-15T12:00:00+14:00', '12-15-2011'),
+        ('UTC', '1970-01-02T00:00:00+00:00', 'last Friday'),
+        ('UTC', '2038-01-19T03:14:07+00:00', '3552 Sundays'),
         ('America/New_York', '2025-04-09T02:30:00-04:00', 'last month'),  # March gap
         ('America/New_York', '2025-12-02T01:30:00-05:00', 'one month'),  # November fold
         ('Australia/Lord_Howe', '2025-06-15T12:00:00+10:30', '6 months'),  # half-hour DST
@@ -206,6 +303,7 @@ def run(base, kind, native):
     objects(base / 'objects', seed, table)
     calendar(base / 'calendar', seed, table)
     unreachable(base / 'abandoned', seed, table)
+    log_roots(base / 'roots', seed, table)
     for stamp, message in [(CUT, 'equal'), (CUT + 1, 'young')]:
         seed.env['GIT_COMMITTER_DATE'] = f'@{stamp} +0000'
         seed.commit(message)

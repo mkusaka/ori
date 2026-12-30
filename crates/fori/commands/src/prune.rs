@@ -471,20 +471,74 @@ pub(super) fn fixed_age(raw: &[u8], option: Option<&str>) -> Result<u64> {
     Ok(age)
 }
 
-fn calendar_cutoff(now: u64, months: u64) -> Result<u64> {
+enum Calendar {
+    Months(u64),
+    Date(jiff::civil::Date),
+    Weekday { day: i8, count: u64 },
+}
+
+fn date_only(raw: &[u8]) -> Result<Option<Calendar>> {
+    if raw.len() != 10 || !raw.iter().all(|c| c.is_ascii_digit() || matches!(c, b'-' | b'/' | b'.')) {
+        return Ok(None);
+    }
+    // Git prefers month first for slashes and dashes, but day first for dots.
+    let format = match (raw[2], raw[4], raw[5], raw[7]) {
+        (_, b'-', _, b'-') => "%Y-%m-%d",
+        (b'-', _, b'-', _) => "%m-%d-%Y",
+        (b'/', _, b'/', _) => "%m/%d/%Y",
+        (b'.', _, b'.', _) => "%d.%m.%Y",
+        _ => return Ok(None),
+    };
+    let invalid = || Error::unsupported("calendar expiry date");
+    let date = jiff::civil::Date::strptime(format, raw).map_err(|_| invalid())?;
+    if !(1970..=2099).contains(&date.year()) || date.strftime(format).to_string().as_bytes() != raw {
+        return Err(invalid());
+    }
+    Ok(Some(Calendar::Date(date)))
+}
+
+fn weekday(unit: &[u8]) -> Option<i8> {
+    const DAYS: [&[u8]; 7] = [b"Sunday", b"Monday", b"Tuesday", b"Wednesday", b"Thursday", b"Friday", b"Saturday"];
+    let name = unit.strip_suffix(b"s").or_else(|| unit.strip_suffix(b"S")).unwrap_or(unit);
+    DAYS.iter()
+        .position(|day| unit.eq_ignore_ascii_case(&day[..3]) || name.eq_ignore_ascii_case(day))
+        .map(|day| day as i8)
+}
+
+fn calendar_cutoff(now: u64, calendar: Calendar) -> Result<u64> {
     let invalid = || Error::unsupported("calendar expiry");
     let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
     let stamp = jiff::Timestamp::from_second(i64::try_from(now).map_err(|_| invalid())?).map_err(|_| invalid())?;
     let local = stamp.to_zoned_datetime(zone.clone()).datetime();
-    // Normalize excess days like mktime: March 31 minus one month can land in March.
-    let span = jiff::Span::new().try_months(i64::try_from(months).map_err(|_| invalid())?).map_err(|_| invalid())?;
-    let then = local
-        .with()
-        .day(1)
-        .build()
-        .and_then(|first| first.checked_sub(span))
-        .and_then(|first| first.checked_add(jiff::Span::new().days(local.day() - 1)))
-        .map_err(|_| invalid())?;
+    let then = match calendar {
+        Calendar::Date(date) => {
+            if date > local.date() {
+                return Err(invalid());
+            }
+            date.to_datetime(local.time())
+        }
+        Calendar::Weekday { day, count } => {
+            // The first occurrence is strictly earlier, in 24-hour steps even across DST.
+            let previous = (local.weekday().to_sunday_zero_offset() - day - 1).rem_euclid(7) + 1;
+            let days = count.checked_sub(1).ok_or_else(invalid)? * 7 + previous as u64;
+            if days > i32::MAX as u64 / 86400 {
+                return Err(invalid());
+            }
+            return now.checked_sub(days * 86400).ok_or_else(invalid);
+        }
+        Calendar::Months(months) => {
+            // Normalize excess days like mktime: March 31 minus one month can land in March.
+            let months = i64::try_from(months).map_err(|_| invalid())?;
+            let span = jiff::Span::new().try_months(months).map_err(|_| invalid())?;
+            local
+                .with()
+                .day(1)
+                .build()
+                .and_then(|first| first.checked_sub(span))
+                .and_then(|first| first.checked_add(jiff::Span::new().days(local.day() - 1)))
+                .map_err(|_| invalid())?
+        }
+    };
     // Git carries tm_isdst from the starting clock. Only infer an ordinary one-hour
     // seasonal change; refuse gaps, folds and changes to the standard offset.
     let target = zone.to_ambiguous_timestamp(then).unambiguous().map_err(|_| invalid())?;
@@ -511,17 +565,22 @@ pub(super) fn relative_cutoff(
         let age = fixed_age(raw, option)?;
         return now()?.checked_sub(age).map(Some).ok_or_else(|| Error::unsupported("relative expiry date"));
     }
-    let multiplier = if unit.eq_ignore_ascii_case(b"month") || unit.eq_ignore_ascii_case(b"months") {
-        1
+    if let Some(date) = date_only(raw)? {
+        return calendar_cutoff(now()?, date).map(Some);
+    }
+    let calendar = if unit.eq_ignore_ascii_case(b"month") || unit.eq_ignore_ascii_case(b"months") {
+        Calendar::Months(age_quantity(amount)?)
     } else if unit.eq_ignore_ascii_case(b"year") || unit.eq_ignore_ascii_case(b"years") {
-        12
+        Calendar::Months(age_quantity(amount)? * 12)
+    } else if let Some(day) = weekday(unit) {
+        Calendar::Weekday { day, count: age_quantity(amount)? }
     } else {
         return Ok(None);
     };
     if words.next().is_some_and(|word| !word.eq_ignore_ascii_case(b"ago")) || words.next().is_some() {
         return Err(Error::unsupported("compound calendar expiry"));
     }
-    calendar_cutoff(now()?, age_quantity(amount)? * multiplier).map(Some)
+    calendar_cutoff(now()?, calendar).map(Some)
 }
 
 // Do not extend the shared worktree or index cleanup grammar with compound ages.

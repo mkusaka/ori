@@ -183,21 +183,31 @@ class RecoveryPlatform(unittest.TestCase):
         root = Path(__file__).resolve().parents[4]
         workflow = (root / '.github/workflows/fori-upkeep.yml').read_text()
         ordinary = "!startsWith(github.ref_name, 'fori-ci/upkeep-mac-')"
-        self.assertIn('release:\n    if: ${{ ' + ordinary +
-                      ' && (vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM) }}', workflow)
-        self.assertIn('random-macos:\n    if: ${{ ' + ordinary + ' }}', workflow)
-        self.assertIn('hosted-release:\n    if: ${{ ' + ordinary + ' && !vars.FORI_LINUX_X64 }}', workflow)
+        conditions = {
+            'release': ordinary + ' && (vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM)',
+            'random-macos': ordinary,
+            'hosted-release': ordinary + ' && !vars.FORI_LINUX_X64',
+        }
+        for name, condition in conditions.items():
+            job = self.job(workflow, name)
+            self.assertIn('\n    if: ${{ ' + condition + ' }}\n', job)
         self.assertNotIn('\n  random:', workflow)
         self.assertNotIn('\n  random-hosted:', workflow)
         for name in ('storage', 'stress', 'hosted-stress'):
             producer = 'hosted-release' if name == 'hosted-stress' else 'release'
-            self.assertIn(f'\n  {name}:\n    needs: {producer}\n', workflow)
+            self.assertIn(f'\n    needs: {producer}\n', self.job(workflow, name))
+
+    def job(self, workflow, name):
+        start = workflow.split(f'\n  {name}:', 1)[1]
+        job = re.split(r'\n  \S', start, maxsplit=1)[0]
+        self.assertRegex(job, r'\n    permissions:\n      contents: read\n(?=    \S)')
+        return job
 
     def test_build_and_trials_route_together_and_verify_the_kernel(self):
         root = Path(__file__).resolve().parents[4]
         workflow = (root / '.github/workflows/fori-upkeep.yml').read_text()
         self.assertIn("startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && 'Darwin' || 'Linux'", workflow)
-        producer = workflow.split('\n  interpose:', 1)[1].split('\n  storage:', 1)[0]
+        producer = self.job(workflow, 'interpose')
         self.assertIn('runs-on: &recovery-runner', producer)
         self.assertIn("startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && (vars.FORI_MACOS || 'macos-26')", producer)
         self.assertIn("runner.os == 'macOS' && 'release' || 'interpose'", producer)
@@ -207,8 +217,7 @@ class RecoveryPlatform(unittest.TestCase):
         oracle = workflow.split('- &verify-tools', 1)[1].split('      - if: matrix.kind', 1)[0]
         self.assertIn(guard, oracle)
         for name in ('linked', 'recovery', 'random-macos-shared'):
-            start = workflow.split(f'\n  {name}:', 1)[1]
-            job = re.split(r'\n  \S', start, maxsplit=1)[0]
+            job = self.job(workflow, name)
             self.assertIn('- *verify-tools', job)
             self.assertIn('needs: interpose', job)
             self.assertIn('runs-on: *recovery-runner', job)
