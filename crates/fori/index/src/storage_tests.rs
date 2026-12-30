@@ -937,6 +937,42 @@ fn truncated_last_run_rolls_back_the_whole_appended_image() -> Result<()> {
 }
 
 #[test]
+fn splice_visits_stop_at_the_first_failing_piece_with_its_actual_predecessor() -> Result<()> {
+    let original = entries(4, &[(b"dir/a", 0), (b"dir/b", 0), (b"dir/d", 0), (b"dir/f", 0)])?;
+    let base = original.row(0)?;
+    let edits = [Edit::Put(Entry { path: b"dir/c-long", ..base }), Edit::Put(Entry { path: b"dir/e", ..base })];
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let plan = original.splice(&edits, &options)?;
+    let starts = [0, 2, 3, 4, 5];
+    for (i, &fail) in starts.iter().enumerate() {
+        let mut called = Vec::new();
+        let result = splice::visit(&plan.pieces, b"".as_slice(), |previous, first, source| {
+            called.push(first);
+            let prior = if first == 0 { b"".as_slice() } else { plan.entry(first - 1).unwrap().path };
+            assert_eq!(previous, prior);
+            if first == fail {
+                return Err(first);
+            }
+            Ok(match source {
+                splice::Source::Raw(range) => original.row(range.end - 1).unwrap().path,
+                splice::Source::Changed(e) => e.path,
+            })
+        });
+        assert_eq!(result, Err(fail));
+        assert_eq!(called, starts[..=i]);
+    }
+    let mut out = Vec::new();
+    let offsets = plan.write_with_offsets(None, &mut out)?;
+    let result = Index::<Sha1>::parse(out)?;
+    assert_eq!(offsets.len(), 6);
+    for (i, strip) in [0, 1, 1, 6, 1, 1].into_iter().enumerate() {
+        assert_eq!(result.as_bytes()[offsets[i] as usize + 40 + Sha1::LEN + 2], strip);
+        assert_eq!(result.row(i)?, plan.entry(i)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn converted_conflict_stages_use_the_inserted_predecessor_and_restart_once() -> Result<()> {
     let original = entries(2, &[(b"dir/b", 1), (b"dir/b", 2), (b"dir/b", 3), (b"dir/c", 0), (b"dir/d", 0)])?;
     let inserted = Entry { path: b"dir/a-long", stage: 0, ..original.row(0)? };
@@ -993,6 +1029,35 @@ fn raw_runs_stop_on_the_failing_block_and_convert_shifted_rows() -> Result<()> {
         for (i, offset) in offsets.into_iter().enumerate() {
             assert_eq!(offset as usize, index.offset(i)?);
             assert_eq!(index.row(i)?.path, rows[i + 2].0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn splice_promotes_only_for_extended_rows_that_survive_the_cuts() -> Result<()> {
+    let image = entries(2, &[(b"a", 0), (b"b", 0), (b"c", 0), (b"d", 0)])?;
+    let opts = WriteOptions { allow_null: true, ..Default::default() };
+    let mut c = image.row(2)?;
+    c.flags.skip_worktree = true;
+    let mut bytes = Vec::new();
+    image.splice(&[Edit::Put(c)], &opts)?.write(None, &mut bytes)?;
+    let index = Index::<Sha1>::parse(bytes)?;
+    assert_eq!(index.version(), 3);
+    let inserted = Entry { path: b"aa", ..index.row(0)? };
+    for (remove, version) in [(b"b", 3), (b"c", 2), (b"d", 3)] {
+        let edits = [Edit::Put(inserted), Edit::Remove(remove)];
+        let plan = index.splice(&edits, &opts)?.with_version(2)?;
+        let mut out = Vec::new();
+        plan.write(None, &mut out)?;
+        let result = Index::<Sha1>::parse(out)?;
+        assert_eq!(result.version(), version);
+        assert_eq!(result.len(), 4);
+        assert_eq!(result.row(1)?.path, b"aa");
+        for i in 0..result.len() {
+            let row = result.row(i)?;
+            assert_ne!(row.path, remove);
+            assert_eq!(row.flags.skip_worktree, row.path == b"c");
         }
     }
     Ok(())

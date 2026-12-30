@@ -1438,7 +1438,7 @@ boundaries and rollback of the complete candidate are outside this proof.
 ### F55 — splice piece construction and logical row lookup
 
 `compat/verify/fori_plan.rs` imports `index/src/splice/plan.rs`, used by
-`Splice::compile`, `raw` and `entry`. `advance` skips a late stat smudge
+`cuts::build` and `Splice::entry`. `advance` skips a late stat smudge
 when its original row was already consumed, but keeps ordinary edits at
 the same position (including multiple conflict stages). Accepted cuts
 move the source cursor to the greater of its old position and the cut end.
@@ -1455,6 +1455,48 @@ The harness instantiates this contract with a bounded source slice.
 This assumes ordered range endpoints, nonempty raw pieces and source bounds.
 It does not verify cut generation or sorting, the entire compile or emission
 loop, the separate on-disk row count limit, allocation or index decoding.
+
+### F56 — splice cuts and retention of untouched rows
+
+`compat/verify/fori_cuts.rs` imports `index/src/splice/{cuts,plan}.rs`.
+`Splice::compile` uses `cuts::build` to traverse cuts in original row
+coordinates. The loop terminates and produces the exact piece sequence and
+row count specified by `prefix` and the final `gap`. Each accepted cut
+keeps any preceding gap, advances past consumed input and appends its
+optional replacement. A late smudge of a consumed row contributes nothing.
+The resulting pieces satisfy F55's partition invariant. The promotion bit
+is set exactly when the supplied classifier identifies an extended piece
+in the output, not merely in the input.
+
+For cuts sorted by start with one-row smudges, `coverage` proves that every
+original ordinal appears in a raw piece exactly once if no cut covers it,
+and never otherwise. This counts source references, not edits with equal
+values. The proof assumes bounded, ordered endpoints, a representable sum
+of input length and cut count, and a total deterministic classifier. It
+does not verify cut generation, sorting, the classifier's flag lookup,
+allocation, the separate on-disk count limit or the outer emission loop.
+
+### F57 — splice emission order and agreement with logical lookup
+
+`compat/verify/fori_visit.rs` imports `index/src/splice/{visit,plan}.rs`.
+For a changed image, `Splice::emit` uses `visit` to pass the previous path,
+output start ordinal and source to the piece writer. Given permission to
+call the writer for each piece and state, the loop terminates. Success is
+related to a sequence of successful transitions in slice order, starting
+with the supplied state. An error must come from a transition following a
+successful prefix. An empty plan returns the initial state.
+
+The harness instantiates this driver with a writer that appends row IDs
+and fails when a piece would exceed a row limit. Given the F55 partition
+and bounded raw ranges, it succeeds exactly when the total fits. Otherwise
+it reports the start of the piece containing the first over-limit row.
+`projection` and `agree` connect the successful sequence to production
+`plan::entry` at any ordinal in its covering piece, using a slice lookup.
+
+This verifies the outer driver, not a trace of arbitrary callback side
+effects. The row-ID writer is not the byte encoder. The actual closure's
+path updates, offset and monitor writes, raw-run handling and subsequent
+extension publication are not proved together here.
 
 ## Properties
 

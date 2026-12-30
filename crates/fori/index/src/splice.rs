@@ -1,11 +1,14 @@
 //! Logical rows and byte runs are two views of one edit plan.
-use crate::{CacheTree, Edit, Entry, Index, decode::bad, merge::Cut};
+use crate::{CacheTree, Edit, Entry, Index, decode::bad};
 use fori_core::{Error, HashKind, Result};
-use std::ops::Range;
 
+mod cuts;
 mod plan;
+mod visit;
+pub(super) use cuts::Cut;
 use plan::Piece;
 pub(super) use plan::Source;
+pub(super) use visit::visit;
 
 /// Borrowed, validated plan bound to one physical index and its sorted edits.
 pub struct Splice<'a, H: HashKind> {
@@ -32,14 +35,26 @@ impl<'a, H: HashKind> Splice<'a, H> {
         index: &'a Index<H>,
         edits: &'a [Edit<'a, H>],
         skip_hash: bool,
-        cuts: Vec<Cut<'a, H>>,
+        cuts: Vec<Cut<Entry<'a, H>>>,
         undo: Vec<usize>,
     ) -> Result<Self> {
         let old_blocks = index.blocks()?;
-        let mut plan = Self {
+        let (pieces, count, extended) = cuts::build(&cuts, index.len(), |source| match source {
+            Source::Changed(e) => e.flags.skip_worktree || e.flags.intent_to_add,
+            Source::Raw(range) => {
+                let extended = &index.layout.extended;
+                let i = extended.partition_point(|&n| (n as usize) < range.start);
+                extended.get(i).is_some_and(|&n| (n as usize) < range.end)
+            }
+        })
+        .ok_or_else(bad)?;
+        if count > u32::MAX as usize {
+            return Err(Error::unsupported("index entry count"));
+        }
+        Ok(Self {
             index,
             edits,
-            pieces: Vec::new(),
+            pieces,
             untracked: None,
             monitor: index.monitor.as_ref(),
             undo: Some(undo),
@@ -50,44 +65,11 @@ impl<'a, H: HashKind> Splice<'a, H> {
             blocks: old_blocks.len(),
             old_blocks,
             compressed: index.version == 4,
-            plain_version: 2,
-            count: 0,
+            plain_version: if extended { 3 } else { 2 },
+            count,
             discard_tree: false,
             has_null: false,
-        };
-        let mut next = 0;
-        for cut in cuts {
-            let Some(after) = plan::advance(next, cut.range.start, cut.range.end, cut.smudge) else {
-                continue;
-            };
-            if next < cut.range.start {
-                plan.raw(next..cut.range.start)?;
-            }
-            next = after;
-            if let Some(e) = cut.entry {
-                if e.flags.skip_worktree || e.flags.intent_to_add {
-                    plan.plain_version = 3;
-                }
-                plan::push(&mut plan.pieces, &mut plan.count, Source::Changed(e)).ok_or_else(bad)?;
-            }
-        }
-        if next < index.len() {
-            plan.raw(next..index.len())?;
-        }
-        if plan.count > u32::MAX as usize {
-            return Err(Error::unsupported("index entry count"));
-        }
-        Ok(plan)
-    }
-    fn raw(&mut self, range: Range<usize>) -> Result<()> {
-        if self.plain_version == 2 {
-            let extended = &self.index.layout.extended;
-            let i = extended.partition_point(|&n| (n as usize) < range.start);
-            if extended.get(i).is_some_and(|&n| (n as usize) < range.end) {
-                self.plain_version = 3;
-            }
-        }
-        plan::push(&mut self.pieces, &mut self.count, Source::Raw(range)).ok_or_else(bad)
+        })
     }
     /// Git chooses between 2 and 3 from the flags present in the result;
     /// only version 4 requests a different encoding of the names.

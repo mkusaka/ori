@@ -40,27 +40,26 @@ impl<H: HashKind> Splice<'_, H> {
         let version = if self.compressed { 4 } else { self.plain_version };
         out.extend_from_slice(&version.to_be_bytes());
         out.extend_from_slice(&(self.len() as u32).to_be_bytes());
-        let mut previous: &[u8] = b"";
         let mut dirty = Vec::new();
         let mut blocks = super::offsets::Blocks::new(self.len(), self.blocks);
-        for piece in &self.pieces {
-            match &piece.source {
+        super::splice::visit(&self.pieces, b"".as_slice(), |mut previous, first_row, source| {
+            match source {
                 Source::Changed(e) => {
                     if self.monitor.is_some() && !e.flags.fsmonitor_valid {
-                        super::bitmap::mark(&mut dirty, piece.first)?;
+                        super::bitmap::mark(&mut dirty, first_row)?;
                     }
                     if let Some(v) = &mut offsets {
                         output::mark(v, start, out.len()).ok_or_else(bad)?;
                     }
-                    let (_, restart) = blocks.run(piece.first, 1, output::position(start, out.len()))?;
+                    let (_, restart) = blocks.run(first_row, 1, output::position(start, out.len()))?;
                     encode::entry_at(out, *e, self.compressed, previous, restart)?;
                     previous = e.path;
                 }
                 Source::Raw(range) => {
                     if let Some(m) = self.monitor {
-                        m.copy(&mut dirty, range.start, piece.first, range.len());
+                        m.copy(&mut dirty, range.start, first_row, range.len());
                     }
-                    super::offsets::walk::runs(range.start, range.end, piece.first, |pos, ordinal, remaining| {
+                    super::offsets::walk::runs(range.start, range.end, first_row, |pos, ordinal, remaining| {
                         let mut end = pos + remaining;
                         let mut was_restart = false;
                         if self.compressed && index.version == 4 && !self.old_blocks.is_empty() {
@@ -105,7 +104,8 @@ impl<H: HashKind> Splice<'_, H> {
                     })?;
                 }
             }
-        }
+            Ok::<_, fori_core::Error>(previous)
+        })?;
         let end = out.len();
         blocks.write(out)?;
         self.extensions(tree, out, &dirty)?;
