@@ -10,28 +10,6 @@ use std::{
     path::Path,
 };
 
-pub(super) fn lookup<'a>(ctx: &Context<'_>, trees: &'a [Registration], name: &OsStr) -> Result<&'a Registration> {
-    let mut matches = trees.iter().filter(|wt| wt.root.ends_with(name));
-    if let Some(wt) = matches.next()
-        && matches.next().is_none()
-    {
-        return Ok(wt);
-    }
-    let full = ctx.cwd.join(name);
-    let absolute = match full.canonicalize() {
-        Ok(p) => p,
-        Err(_) => full
-            .parent()
-            .and_then(|p| p.canonicalize().ok())
-            .zip(full.file_name())
-            .map(|(dir, file)| dir.join(file))
-            .unwrap_or(full),
-    };
-    trees
-        .iter()
-        .find(|wt| wt.root == absolute)
-        .ok_or_else(|| Error::invalid(format!("'{}' is not a working tree", name.to_string_lossy())))
-}
 fn exists(path: &Path) -> Result<bool> {
     path.try_exists().map_err(|e| Error::io("inspect worktree", path, e))
 }
@@ -254,9 +232,9 @@ pub(super) fn prune(ctx: &Context<'_>, dry: bool, verbose: bool, expiry: u64) ->
     Ok(ExitStatus::Success)
 }
 
-pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString]) -> Result<ExitStatus> {
-    let trees = registrations(ctx)?;
+pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsString]) -> Result<ExitStatus> {
     if cmd == b"repair" {
+        let trees = registrations(ctx)?;
         let mut relative = ctx.repo.config.boolean("worktree.userelativepaths", false)?;
         let mut explicit = std::collections::BTreeMap::new();
         let mut inspected = std::collections::BTreeMap::new();
@@ -399,31 +377,34 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
         }
         return Ok(ExitStatus::Success);
     }
-    let mut force = 0u8;
-    let mut relative = None;
-    let mut names = Vec::new();
-    for arg in args {
-        match arg.as_bytes() {
-            b"-f" | b"--force" => force = force.saturating_add(1),
-            b"--relative-paths" | b"--no-relative-paths" if cmd == b"move" => {
-                relative = Some(arg == "--relative-paths")
-            }
-            b"-ff" => force = 2,
-            s if s.starts_with(b"-") => return Err(Error::unsupported("worktree option")),
-            _ => names.push(arg),
-        }
+    let super::selection::Selection { src, dest, force, relative, reason } =
+        match super::selection::parse(ctx, cmd, args)? {
+            Ok(selection) => selection,
+            Err(status) => return Ok(status),
+        };
+    let trees = registrations(ctx)?;
+    let wt = super::selection::lookup(ctx, &trees, src)?;
+    if matches!(cmd, b"lock" | b"unlock") {
+        wt.marker(cmd == b"lock", reason, &src.to_string_lossy())?;
+        return Ok(ExitStatus::Success);
     }
-    let (src, dest) = match (cmd, names.as_slice()) {
-        (b"remove", [src]) => (*src, None),
-        (b"move", [src, dest]) => (*src, Some(*dest)),
-        _ => return Ok(ExitStatus::Usage),
-    };
-    let wt = lookup(ctx, &trees, src)?;
-    if wt.main || ctx.cwd.starts_with(&wt.root) || ctx.repo.layout.common_dir.starts_with(&wt.root) {
+    if wt.main {
+        return Err(Error::invalid(format!("'{}' is a main working tree", src.to_string_lossy())));
+    }
+    if ctx.cwd.starts_with(&wt.root) || ctx.repo.layout.common_dir.starts_with(&wt.root) {
         return Err(Error::invalid("cannot move or remove this working tree"));
     }
     if ownership::blocked(force, || exists(&wt.dir.join("locked")))? {
-        return Err(Error::invalid("working tree is locked"));
+        let action = if dest.is_some() { "move" } else { "remove" };
+        let reason = link_data(&wt.dir.join("locked"))?.unwrap_or_default();
+        let detail = if reason.trim_ascii().is_empty() {
+            ";".to_owned()
+        } else {
+            format!(", lock reason: {}", String::from_utf8_lossy(reason.trim_ascii()))
+        };
+        return Err(Error::invalid(format!(
+            "cannot {action} a locked working tree{detail}\nuse '{action} -f -f' to override or unlock first"
+        )));
     }
     let registration = pin(&wt.dir)?;
     if !exists(&wt.root)? && dest.is_none() {
