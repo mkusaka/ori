@@ -511,7 +511,7 @@ fn prepare<H: HashKind>(
         continue_pick::check_todo(ctx)?;
     }
     let mut slots = Vec::new();
-    let links = topology::links(ctx, journal, machine.refs, machine.objects, &mut slots)?;
+    let links = topology::links(ctx, journal, machine.refs, machine.objects, &start, &mut slots)?;
     let slot = |slots: &[Option<Ready<H>>], pos: usize| {
         slots
             .get(pos)
@@ -552,7 +552,9 @@ fn prepare<H: HashKind>(
                 parents.clear();
                 parents.push(tip);
             }
-            slots.push(Some(Ready { tip, tree }));
+            if pos != 0 {
+                slots.push(Some(Ready { tip, tree }));
+            }
             if let Some(key) = link.external {
                 tip = ranges::commit(ctx, machine.objects, key)?;
                 tree = revision::tree(machine.objects, tip, &mut scratch)?;
@@ -597,7 +599,10 @@ fn prepare<H: HashKind>(
                 }
                 topology::Join::Cousin { fork, other } => {
                     let base = ranges::commit(ctx, machine.objects, fork)?;
-                    if !ranges::history(ctx, machine.objects)?.is_ancestor(base, tip)? {
+                    // Later joins can have a private first parent. The stored
+                    // root of the replay is the ancestry witness for each fork.
+                    let (root, _) = slot(&slots, 0)?;
+                    if !ranges::history(ctx, machine.objects)?.is_ancestor(base, root)? {
                         return Err(Error::unsupported("unrelated rebase fork"));
                     }
                     let (parent, side) = slot(&slots, *other)?;
@@ -1347,10 +1352,21 @@ fn start<H: HashKind>(
             }
             b"label onto\n\nreset onto\n".to_vec()
         } else if joins > 1 {
-            if request.force || graph_ids != ids {
-                return Err(Error::unsupported("rewriting multiple rebase branches"));
+            if graph_ids != ids {
+                return Err(Error::unsupported("filtering multiple rebase branches"));
             }
-            topology::spine(&objects, before, onto, joins)?
+            let base = upstream.ok_or_else(|| Error::unsupported("merge spine without upstream"))?;
+            match topology::branches(&machine, &ids, before, base, joins, request.cousins, &mut graph) {
+                Err(e)
+                    if !request.force
+                        && !request.cousins
+                        && base == onto
+                        && matches!(e.reason(), fori_core::Reason::Unsupported(_)) =>
+                {
+                    topology::spine(&objects, before, onto, joins)?
+                }
+                result => result?,
+            }
         } else {
             topology::generate(
                 &machine,

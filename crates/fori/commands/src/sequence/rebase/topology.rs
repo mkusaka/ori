@@ -63,6 +63,7 @@ pub(super) fn links<'a, H: HashKind>(
     journal: &'a Journal,
     store: &dyn RefStore<H>,
     objects: &ObjectStore<H>,
+    start: &Ready<H>,
     slots: &mut Vec<Option<Ready<H>>>,
 ) -> Result<Vec<Link<'a>>> {
     if !journal.has_labels() {
@@ -72,6 +73,7 @@ pub(super) fn links<'a, H: HashKind>(
     if !done.split(|&b| b == b'\n').any(|s| s.starts_with(b"label ") || s.starts_with(b"l ")) {
         let direct = direct_joins(journal)?;
         if !direct.is_empty() {
+            slots.push(Some(Ready { tip: start.tip, tree: start.tree }));
             return Ok(direct);
         }
     }
@@ -92,7 +94,20 @@ pub(super) fn links<'a, H: HashKind>(
     // Recover ancestry from done, but obtain the already published tips
     // from their labels, not the pre-rebase object names in done.
     let mut published = BTreeMap::new();
+    let mut resumed_reset = false;
     for i in 0..journal.count() {
+        // A break after reset leaves HEAD at the reset target, not at the
+        // last produced slot. Keep that slot available through its label.
+        if i == journal.completed && (point != links.len() || external.is_some()) {
+            let expected = match external {
+                Some(key) => crate::ranges::commit(ctx, objects, key)?,
+                None => *published.get(&point).ok_or_else(|| Error::invalid("missing reset label"))?,
+            };
+            if expected != start.tip {
+                return Err(Error::invalid("HEAD changed after rebase reset"));
+            }
+            resumed_reset = true;
+        }
         let mut words = journal.line(i)?.split(u8::is_ascii_whitespace).filter(|x| !x.is_empty());
         let mut arg = || words.next().ok_or_else(|| Error::invalid("missing rebase argument"));
         let op = arg()?;
@@ -122,6 +137,10 @@ pub(super) fn links<'a, H: HashKind>(
                 let key = arg()?;
                 external = None;
                 let Some(&slot) = labels.get(key) else {
+                    // A reset to a stored fork starts a new side, not a child of
+                    // the previous side. Retain its fork through done as well.
+                    point = 0;
+                    external = Some(key);
                     if i < journal.completed {
                         continue;
                     }
@@ -129,7 +148,6 @@ pub(super) fn links<'a, H: HashKind>(
                         if objects.header(&rev.id)?.0 == fori_core::ObjectKind::Tree {
                             return Err(Error::invalid(format!("object {} is a tree, not a commit", rev.id)));
                         }
-                        external = Some(key);
                         continue;
                     }
                     return Err(Error::invalid(format!("could not resolve '{}'", String::from_utf8_lossy(key))));
@@ -149,17 +167,18 @@ pub(super) fn links<'a, H: HashKind>(
                     return Err(Error::unsupported("octopus rebase"));
                 }
                 let (mut a, mut b) = (point, other);
+                let (mut left, mut right) = (external, None);
                 while a != b {
-                    let later = if a > b { &mut a } else { &mut b };
-                    *later = links
-                        .get(later.saturating_sub(1))
-                        .ok_or_else(|| Error::corrupt("invalid replay parent"))?
-                        .parent;
+                    let (later, root) = if a > b { (&mut a, &mut left) } else { (&mut b, &mut right) };
+                    let link =
+                        links.get(later.saturating_sub(1)).ok_or_else(|| Error::corrupt("invalid replay parent"))?;
+                    *later = link.parent;
+                    *root = link.external;
                 }
-                if point == 0
-                    && other > 0
-                    && let Some(fork) = links.first().and_then(|link| link.external)
-                {
+                if left.is_some() && left != right {
+                    return Err(Error::unsupported("merging from a different external rebase fork"));
+                }
+                if let Some(fork) = right {
                     Some(Join::Cousin { fork, other })
                 } else if a == other || (a == point && point != 0) {
                     return Err(Error::unsupported("redundant rebase merge"));
@@ -183,6 +202,10 @@ pub(super) fn links<'a, H: HashKind>(
     if point != links.len() || external.is_some() {
         return Err(Error::unsupported("final rebase reset"));
     }
+    let completed = slots.len();
+    if resumed_reset {
+        slots.push(None);
+    }
     let mut scratch = Vec::new();
     for (pos, tip) in published {
         if let Some(slot) = slots.get_mut(pos) {
@@ -190,7 +213,10 @@ pub(super) fn links<'a, H: HashKind>(
             *slot = Some(Ready { tip, tree });
         }
     }
-    Ok(links.into_iter().skip(slots.len()).collect())
+    if !resumed_reset {
+        slots.push(Some(Ready { tip: start.tip, tree: start.tree }));
+    }
+    Ok(links.into_iter().skip(completed).collect())
 }
 
 pub(super) struct Labels<H: HashKind> {
@@ -260,6 +286,128 @@ fn chain<H: HashKind>(
     Ok(out)
 }
 
+fn pick(out: &mut Vec<u8>, id: impl std::fmt::Display, subject: &[u8]) {
+    out.extend_from_slice(format!("pick {id} # ").as_bytes());
+    out.extend_from_slice(subject);
+    out.push(b'\n');
+}
+
+fn reset<H: HashKind>(out: &mut Vec<u8>, machine: &super::Replay<'_, H>, fork: Id<H>) -> Result<()> {
+    out.extend_from_slice(crate::revision::abbreviated(machine.objects, fork, &fork.hex(), machine.minimum)?);
+    let mut data = Vec::new();
+    machine.objects.read(&fork, &mut data)?;
+    out.extend_from_slice(b" # ");
+    out.extend_from_slice(message::subject(Commit::<H>::parse(&data)?.message()));
+    Ok(())
+}
+
+/// Emit disjoint side chains before the first-parent program. A forced replay
+/// must rewrite the sides too; naming their old tips would bypass those picks.
+pub(super) fn branches<H: HashKind>(
+    machine: &super::Replay<'_, H>,
+    ids: &[Id<H>],
+    head: Id<H>,
+    upstream: Id<H>,
+    count: usize,
+    cousins: bool,
+    history: &mut fori_history::History<'_, H>,
+) -> Result<Vec<u8>> {
+    // Each new side needs an ancestry check and a walk back through the spine.
+    if count > 64 {
+        return Err(Error::unsupported("more than 64 rewritten rebase branches"));
+    }
+    let objects = machine.objects;
+    let mut remaining: BTreeSet<_> = ids.iter().copied().collect();
+    let mut spine = Vec::new();
+    let mut sides = BTreeMap::new();
+    let mut cursor = head;
+    let mut raw = Vec::new();
+    while cursor != upstream {
+        objects.read(&cursor, &mut raw)?;
+        let commit = Commit::<H>::parse(&raw)?;
+        let mut parents = commit.parents();
+        let first = parents.next().ok_or_else(|| Error::unsupported("moving a merge spine"))?;
+        let side = parents.next();
+        if let Some(id) = side {
+            if parents.next().is_some() || sides.len() >= count || sides.insert(id, None).is_some() {
+                return Err(Error::unsupported("nonlinear rebase merges"));
+            }
+        } else if !remaining.remove(&cursor) {
+            return Err(Error::unsupported("merge spine outside the replay range"));
+        }
+        spine.push((cursor, side));
+        cursor = first;
+    }
+    if sides.len() != count {
+        return Err(Error::unsupported("nested rebase merge"));
+    }
+    crate::ranges::ref_pages(machine.refs, b"refs/heads/", |page| {
+        for row in page.rows() {
+            if let Some(label) = sides.get_mut(&row.id) {
+                *label = row.name.strip_prefix(b"refs/heads/").map(<[u8]>::to_vec);
+            }
+        }
+        Ok(())
+    })?;
+    let mut body = b"label onto\n".to_vec();
+    let mut main = b"\nreset onto\n".to_vec();
+    let mut labels = BTreeSet::new();
+    let mut data = Vec::new();
+    for (id, side) in spine.into_iter().rev() {
+        objects.read(&id, &mut raw)?;
+        let title = message::subject(Commit::<H>::parse(&raw)?.message());
+        let Some(side) = side else {
+            pick(&mut main, id, title);
+            continue;
+        };
+        let label = sides.get(&side).and_then(Option::as_deref).unwrap_or(title);
+        if label == b"onto"
+            || label.contains(&b'/')
+            || (label.len() >= machine.minimum && label.iter().all(u8::is_ascii_hexdigit))
+            || !labels.insert(label.to_vec())
+            || name(label).is_err()
+        {
+            return Err(Error::unsupported("rebase label needs disambiguation"));
+        }
+        let mut path = Vec::new();
+        let mut fork = side;
+        while remaining.remove(&fork) {
+            path.push(fork);
+            objects.read(&fork, &mut data)?;
+            fork = Commit::<H>::parse(&data)?.parents().next().ok_or_else(|| Error::unsupported("root cousin"))?;
+        }
+        if path.is_empty() || !history.is_ancestor(fork, upstream)? {
+            return Err(Error::unsupported("shared rebase side"));
+        }
+        body.extend_from_slice(b"\n# Branch ");
+        body.extend_from_slice(label);
+        body.extend_from_slice(b"\nreset ");
+        if cousins || fork == upstream {
+            body.extend_from_slice(b"onto");
+        } else {
+            reset(&mut body, machine, fork)?;
+        }
+        body.push(b'\n');
+        for id in path.into_iter().rev() {
+            objects.read(&id, &mut data)?;
+            pick(&mut body, id, message::subject(Commit::<H>::parse(&data)?.message()));
+        }
+        body.extend_from_slice(b"label ");
+        body.extend_from_slice(label);
+        body.push(b'\n');
+        main.extend_from_slice(format!("merge -C {id} ").as_bytes());
+        main.extend_from_slice(label);
+        main.extend_from_slice(b" # ");
+        main.extend_from_slice(title);
+        main.push(b'\n');
+    }
+    if !remaining.is_empty() {
+        return Err(Error::unsupported("unaccounted rebase side"));
+    }
+    body.extend_from_slice(&main);
+    Ok(body)
+}
+
 /// Consecutive unchanged joins can reuse the original, already published side tips.
 pub(super) fn spine<H: HashKind>(objects: &ObjectStore<H>, head: Id<H>, onto: Id<H>, count: usize) -> Result<Vec<u8>> {
     let mut cursor = head;
@@ -294,7 +442,6 @@ pub(super) fn generate<H: HashKind>(
     upstream: Option<Id<H>>,
 ) -> Result<Vec<u8>> {
     let objects = machine.objects;
-    let minimum = machine.minimum;
     let selected: BTreeSet<_> = ids.iter().copied().collect();
     let mut raw = Vec::new();
     // The graph walk omits merge commits from `selected`, so the first
@@ -324,11 +471,7 @@ pub(super) fn generate<H: HashKind>(
         for &id in steps.iter().filter(|id| replay.contains(*id)) {
             objects.read(&id, &mut buf)?;
             let commit = Commit::<H>::parse(&buf)?;
-            out.extend_from_slice(b"pick ");
-            out.extend_from_slice(id.hex().as_bytes());
-            out.extend_from_slice(b" # ");
-            out.extend_from_slice(message::subject(commit.message()));
-            out.push(b'\n');
+            pick(out, id, message::subject(commit.message()));
         }
         Ok(())
     };
@@ -370,10 +513,7 @@ pub(super) fn generate<H: HashKind>(
             if fork == first || fork == upstream {
                 body.extend_from_slice(b"onto");
             } else {
-                body.extend_from_slice(crate::revision::abbreviated(objects, fork, &fork.hex(), minimum)?);
-                objects.read(&fork, &mut data)?;
-                body.extend_from_slice(b" # ");
-                body.extend_from_slice(message::subject(Commit::<H>::parse(&data)?.message()));
+                reset(&mut body, machine, fork)?;
             }
         } else {
             body.extend_from_slice(b"onto");

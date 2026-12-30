@@ -297,6 +297,7 @@ def check_retry(base, trace, kind):
         check_resume_draft(base/'resume-draft', trace, kind)
         check_direct_rebase_draft(base/'direct-draft', trace, kind)
         check_private_joins(base/'private-joins', kind)
+        check_branch_resets(base/'branch-resets', kind)
         check_signer_headers(base/'signer-headers', kind)
         check_verifier_peer(base/'verifier-peer', kind)
         check_verifier_paths(base/'verifier-paths', kind)
@@ -1436,6 +1437,26 @@ def check_signer_headers(base, kind):
             assert r.call(tool, [command, *valid])[0] == 0
             assert calls.read_bytes() == b'ok\n'*len(valid)
             calls.unlink()
+
+
+def check_branch_resets(base, kind):
+    from scenarios.sequence import rebase_branches
+    for mode in ('break-2', 'break-5', 'break-8', 'cousins-5'):
+        r = Repo(base/mode, TOOLS[0], kind)
+        args, _ = next(rebase_branches(mode)(r))
+        r.setup(*args)
+        original = r.setup('rev-parse', 'HEAD').strip().decode()
+        r.setup('reset', '-q', '--hard', 'topic')
+        before = r.state(raw=True)
+        code, _, err = r.call(TOOLS[1], ['rebase', '--continue'])
+        assert code == 128 and b'HEAD changed after rebase reset' in err, err
+        assert r.state(raw=True) == before
+        r.setup('reset', '-q', '--hard', original)
+        code, _, err = r.call(TOOLS[1], ['rebase', '--continue'])
+        assert code == 0 and not (r.root/'.git/rebase-merge').exists(), err
+        assert r.setup('rev-parse', 'HEAD^{tree}') == r.setup('rev-parse', 'saved^{tree}')
+        assert not r.setup('for-each-ref', 'refs/rewritten')
+        r.setup('fsck', '--strict')
 
 
 def check_private_joins(base, kind):

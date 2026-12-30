@@ -5257,7 +5257,7 @@ def rebase_external_reset(r):
     assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic')
 
 
-def rebase_merge_spine(r):
+def merge_spine(r):
     divergence(r, False)
     r.setup('branch', 'start')
     r.setup('merge', '-qm', 'first', 'topic')
@@ -5267,11 +5267,89 @@ def rebase_merge_spine(r):
     r.setup('commit', '-qm', 'other')
     r.setup('switch', '-q', 'main')
     r.setup('merge', '-qm', 'second', 'other')
+
+
+def rebase_merge_spine(r):
+    merge_spine(r)
     r.env['GIT_SEQUENCE_EDITOR'] = 'echo merge -c main^ topic >"$1"; echo merge -c main other >>"$1"; :'
     r.env['GIT_EDITOR'] = 'echo edited >>"$1"; :'
     yield step('rebase', '-i', '-r', 'start')
     assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'other')
     assert r.setup('log', '--first-parent', '-2', '--format=%B').count(b'edited') == 2
+
+
+def rebase_branches(mode):
+    def run(r):
+        merge_spine(r)
+        args = ['rebase', '-f', '-i', '-r', 'start']
+        if mode in ('same', 'manual'):
+            args.remove('-f')
+        elif mode == 'noninteractive':
+            args.remove('-i')
+        elif mode.startswith('cousins'):
+            args[3] = '--rebase-merges=rebase-cousins'
+        elif mode == 'main':
+            args[-1] = 'start^'
+        elif mode == 'onto':
+            r.setup('switch', '-qc', 'dest', 'start')
+            r.write('dest', b'dest\n')
+            r.setup('add', 'dest')
+            r.setup('commit', '-qm', 'dest')
+            r.setup('switch', '-q', 'main')
+            args.extend(['--onto', 'dest'])
+        elif mode in ('middle', 'tail', 'third', 'long'):
+            if mode == 'middle':
+                r.setup('reset', '-q', '--hard', 'HEAD^')
+            elif mode == 'third':
+                r.setup('switch', '-qc', 'extra', 'start')
+            elif mode == 'long':
+                r.setup('switch', '-q', 'other')
+            r.write('more', b'more\n')
+            r.setup('add', 'more')
+            r.setup('commit', '-qm', 'more')
+            if mode in ('third', 'long'):
+                r.setup('switch', '-q', 'main')
+                if mode == 'long':
+                    r.setup('reset', '-q', '--hard', 'HEAD^')
+            if mode != 'tail':
+                r.setup('merge', '-qm', 'third' if mode == 'third' else 'second', 'extra' if mode == 'third' else 'other')
+        elif mode == 'unnamed':
+            r.setup('branch', '-D', 'topic', 'other')
+        elif mode == 'hook':
+            r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\necho changed >>"$1"\n').chmod(0o755)
+        r.setup('branch', 'saved')
+        r.env.update(GIT_EDITOR=':', GIT_COMMITTER_DATE='1700001000 +0000', GIT_SEQUENCE_EDITOR=':')
+        if mode == 'manual':
+            fork = r.setup('rev-parse', 'topic^').strip().decode()
+            rows = ['label onto', 'reset '+fork, 'pick topic', 'label topic', 'reset '+fork, 'pick other',
+                    'label other', 'reset onto', 'merge -C main^ topic', 'merge -C main other']
+            r.env['GIT_SEQUENCE_EDITOR'] = 'printf "%s\\n" ' + ' '.join("'"+row+"'" for row in rows) + ' >"$1"; :'
+        pause = mode.startswith(('break-', 'abort-', 'cousins-'))
+        if pause:
+            after = int(mode.split('-')[1])
+            r.env['GIT_SEQUENCE_EDITOR'] = ('''awk '{print} /^[a-z]/ && ++n==%d {print "break"}' "$1" '''
+                                            '''>"$1.new" && mv "$1.new" "$1"; :''' % after)
+        yield step(*args)
+        if pause:
+            assert (r.root/'.git/rebase-merge/done').read_bytes().endswith(b'break\n')
+            yield step('rebase', '--abort' if mode.startswith('abort-') else '--continue')
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+        assert not r.setup('for-each-ref', 'refs/rewritten') and not (r.root/'.git/rebase-merge').exists()
+        assert r.setup('show', 'HEAD:file') == b'main\n' and not r.setup('status', '--porcelain')
+        if mode == 'onto':
+            assert r.setup('show', 'HEAD:dest') == b'dest\n'
+        else:
+            assert r.setup('rev-parse', 'HEAD^{tree}') == r.setup('rev-parse', 'saved^{tree}')
+        if mode in ('same', 'manual') or mode.startswith('abort-'):
+            assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'saved')
+        elif not pause:
+            def sides(ref):
+                parents = r.setup('log', '--format=%P', '--first-parent', '--merges', 'start..'+ref)
+                return [line.split()[1] for line in parents.splitlines()]
+            old, new = sides('saved'), sides('HEAD')
+            assert len(old) == len(new) == (3 if mode == 'third' else 2)
+            assert set(old).isdisjoint(new)
+    return run
 
 
 def am_nul_subject(r):
@@ -6909,6 +6987,10 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.replay-unborn': replay_unborn,
          'sequence.rebase-external-reset': rebase_external_reset,
          'sequence.rebase-merge-spine': rebase_merge_spine,
+         **{'sequence.rebase-branches-'+k: rebase_branches(k) for k in (
+             'default', 'same', 'noninteractive', 'manual', 'main', 'onto', 'cousins', 'middle', 'tail', 'third',
+             'long', 'unnamed', 'hook', 'break-2', 'break-4', 'break-5', 'break-8', 'break-9', 'cousins-5',
+             'cousins-8', 'abort-5', 'abort-9')},
          'sequence.rebase-private-amend': amend_before_join,
          **{'sequence.rebase-private-'+k: private_joins(k) for k in (
              'date', 'swap', 'descendant', 'delete', 'modify', 'third', 'pick', 'tail', 'edit', 'hook-stored',
