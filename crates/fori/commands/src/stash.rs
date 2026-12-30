@@ -172,17 +172,14 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         b"list" => {
             let Some(tip) = store.resolve(name)?.id else { return Ok(ExitStatus::Success) };
             let objects = ctx.display_objects::<H>()?;
-            let mut out = Vec::new();
             let mut buf = Vec::new();
-            let mut reader = objects.reader();
-            // The ref must resolve even with --max-count=0. Older missing
-            // objects are skipped without renumbering the reflog selectors.
-            let mut read = |id: &Id<H>, buf: &mut Vec<u8>| match reader.read_display(id, buf) {
-                Ok(kind) => Ok(kind == ObjectKind::Commit),
-                Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => Ok(false),
-                Err(err) => Err(err),
+            // Validate the tip even when --max-count=0 skips every record.
+            let valid = match objects.reader().read_display(&tip, &mut buf) {
+                Ok(kind) => kind == ObjectKind::Commit,
+                Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => false,
+                Err(err) => return Err(err),
             };
-            if !read(&tip, &mut buf)? {
+            if !valid {
                 return Err(Error::invalid("bad object refs/stash"));
             }
             Commit::<H>::parse(&buf)?;
@@ -190,80 +187,22 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                 Some((last, rest)) if last == "--" => rest,
                 _ => args,
             };
-            if !args.iter().any(|s| matches!(s.as_bytes(), b"-p" | b"--patch" | b"--cc")) {
-                // Like log -g, but always target the stash log even with a same-named branch.
-                let mut options = vec![OsString::from("--format=%gd: %gs"), OsString::from("refs/stash")];
-                if !ctx.repo.config.boolean("log.abbrevcommit", false)? {
-                    options.push("--no-abbrev-commit".into());
-                }
-                for arg in args {
-                    match arg.as_bytes() {
-                        b"--" => return Err(Error::unsupported("stash list paths")),
-                        b"--first-parent" => (),
-                        b"--reverse" => {
-                            return Err(Error::invalid(
-                                "options '--reverse' and '--walk-reflogs' cannot be used together",
-                            ));
-                        }
-                        _ => options.push(arg.clone()),
-                    }
-                }
-                return crate::log::show_reflog(ctx, &*store, &options, false);
+            // Like log -g, but always target the stash log even with a same-named branch.
+            let mut options = vec![OsString::from("--format=%gd: %gs"), OsString::from("refs/stash")];
+            if !ctx.repo.config.boolean("log.abbrevcommit", false)? {
+                options.push("--no-abbrev-commit".into());
             }
-            // Stash patches compare against the first parent, not the previous log entry.
-            let (mut limit, mut selector_only, mut combined) = (usize::MAX, false, false);
-            let mut end = b'\n';
             for arg in args {
                 match arg.as_bytes() {
-                    b"--format=%gd" | b"--format=tformat:%gd" | b"--pretty=tformat:%gd" => selector_only = true,
-                    b"-z" => end = 0,
-                    b"-p" | b"--patch" => (),
-                    b"--cc" => combined = true,
-                    word => {
-                        let digits = word
-                            .strip_prefix(b"--max-count=")
-                            .or_else(|| word.strip_prefix(b"-"))
-                            .filter(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
-                            .ok_or_else(|| Error::unsupported("stash list options"))?;
-                        limit = revision::number(digits)?;
+                    b"--" => return Err(Error::unsupported("stash list paths")),
+                    b"--first-parent" => (),
+                    b"--reverse" => {
+                        return Err(Error::invalid("options '--reverse' and '--walk-reflogs' cannot be used together"));
                     }
+                    _ => options.push(arg.clone()),
                 }
             }
-            let label = list_name(&*store)?;
-            let min = revision::minimum(&ctx.repo.config, &objects)?;
-            let diff = LogDiff::parse(ctx, &[OsString::from("-p")])?;
-            let mut shown = 0;
-            let mut patch = Vec::new();
-            for (n, entry) in store.reflog(name)?.entries().rev().enumerate() {
-                if shown == limit {
-                    break;
-                }
-                if (n != 0 || entry.new != tip) && !read(&entry.new, &mut buf)? {
-                    continue;
-                }
-                let commit = Commit::<H>::parse(&buf)?;
-                out.extend_from_slice(label);
-                write!(out, "@{{{n}}}").map_err(crate::output_error)?;
-                if !selector_only {
-                    out.extend_from_slice(b": ");
-                    out.extend_from_slice(entry.message);
-                }
-                out.push(end);
-                patch.clear();
-                if combined {
-                    // Combined output terminates the header even for an empty diff.
-                    out.push(end);
-                    diff.merge(&objects, min, &commit, &mut patch)?;
-                } else {
-                    diff.render(&objects, min, commit.parents().next(), commit.tree, &mut patch)?;
-                    if !patch.is_empty() {
-                        out.push(b'\n');
-                    }
-                }
-                out.extend_from_slice(&patch);
-                shown += 1;
-            }
-            ctx.out.write_all(&out).map_err(crate::output_error)?;
+            return crate::log::show_stash(ctx, &*store, &options);
         }
         b"clear" if args.is_empty() => {
             if let Some(id) = store.resolve(name)?.id {

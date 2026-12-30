@@ -1,7 +1,8 @@
 -m --message <text> --no-message|set or clear the stash message
 -k --keep-index --no-keep-index|preserve staged changes in the worktree
 -S --staged --no-staged|control whether to save only staged changes
--p --patch --no-patch|control hunk selection when saving or showing changes
+-p --patch --no-patch|control hunk selection when saving or patch output when listing or showing changes
+-s|suppress diff output in stash list
 --auto-advance|advance to the next file in patch mode
 --end-of-options|treat following arguments as operands
 -U --unified=<n> --inter-hunk-context=<n>|control patch context and hunk separation
@@ -13,7 +14,7 @@
 --only-untracked|show only untracked files
 --index --no-index|restore staged changes when applying
 --format=<format> --pretty=<format> --oneline|format stash list entries, including %gd and %gs
--z|terminate custom stash list records with NUL
+-z|use NUL for custom list records and machine-readable diff paths
 -n <n> --max-count=<n> --skip=<n>|limit or skip stash list entries
 --date=<format> --since=<date> --until=<date>|show or filter stash list dates
 --grep=<pattern> --grep-reflog=<pattern>|filter saved commits or reflog messages
