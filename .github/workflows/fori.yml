@@ -322,6 +322,11 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: python3 -Bu crates/fori/tests/compat/checkout_publication.py
+      - name: Preserve a peer's staged file while am reads a pipe
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        working-directory: crates/fori
+        run: PYTHONPATH=tests/compat python3 -B -m scenarios._patch_am --upstream "$FORI_GIT" --fori "$FORI"
       - name: Check delayed closes before loose object publication
         if: ${{ !cancelled() }}
         timeout-minutes: 5
@@ -351,12 +356,15 @@ jobs:
             openssl_prefix=$(brew --prefix openssl@3)
             export PATH="$openssl_prefix/bin:$PATH"
           fi
-          result=0
-          for scheme in http https ssh git; do
-            echo "Transport: $scheme"
-            python3 -Bu crates/fori/net/tls/interrupt.py "$FORI" "$scheme" || result=1
-          done
-          exit "$result"
+          set -o pipefail
+          (
+            result=0
+            for scheme in http https ssh git; do
+              echo "Transport: $scheme"
+              python3 -Bu crates/fori/net/tls/interrupt.py "$FORI" "$scheme" || result=1
+            done
+            exit "$result"
+          ) 2>&1 | tee interrupt.txt
       - name: Read foreign reftables and interrupt compaction
         if: ${{ !cancelled() }}
         timeout-minutes: 10
@@ -393,6 +401,7 @@ jobs:
           name: overlap-${{ matrix.os }}
           if-no-files-found: ignore
           path: |
+            interrupt.txt
             overlap.txt
             path-overlap.txt
             damaged.txt

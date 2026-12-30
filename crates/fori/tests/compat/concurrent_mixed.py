@@ -362,12 +362,12 @@ def exercise(opts, base, log, shared, peer):
             indexed = r.setup('show', ':a')
             if indexed not in allowed or (r.cwd/'a').read_bytes() != indexed:
                 raise Loss(('linked index or worktree', r.cwd.name, epoch))
-    print('epochs', epoch, 'seconds', elapsed, 'delays reached', delays,
-          'results', sorted(counts.items()), flush=True)
     if sys.platform.startswith('linux') and not delays:
         raise RuntimeError('no delayed system call reached')
     if epoch >= 4 and planned-succeeded:
         raise RuntimeError(('no successful execution', sorted(planned-succeeded)))
+    print('epochs', epoch, 'seconds', elapsed, 'delays reached', delays,
+          'results', sorted(counts.items()), flush=True)
 
 
 if __name__ == '__main__':
@@ -405,3 +405,5 @@ if __name__ == '__main__':
                 except Exception as exc:
                     print('secondary error collecting evidence:', exc, file=sys.stderr)
                 raise
+        if not opts.stopped_stash:
+            print('verified', opts.kind, 'seed', opts.seed, 'pack-race', opts.pack_race, flush=True)

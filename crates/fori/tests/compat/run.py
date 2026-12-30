@@ -155,15 +155,16 @@ def allow_error_temps(left, right, allowed, failed=False):
 
 
 def files_only_gap(kind, name):
-    # A null loose HEAD is a files-only fixture, not a reftable comparison.
-    return name == 'checkout.null-head' and kind.endswith('-reftable')
+    # These fixtures edit loose HEAD or inspect loose refs and packed-refs directly.
+    return kind.endswith('-reftable') and name in ('checkout.null-head', 'names.pack-missing-tip')
 
 
 def compare(base, git, candidate, kind, scenario, row=None):
     if row is None:
         row = {}
     row.update(steps=0, fsck={})
-    repos = [Repo(base/side,git,kind) for side in ('upstream','candidate')]
+    # A one-byte difference in a clone URL can change reftable compaction.
+    repos = [Repo(base/side,git,kind) for side in ('client-a','client-b')]
     try:
         result, detail = run_steps(base, repos, candidate, scenario, row)
     except Exception:

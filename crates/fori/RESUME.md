@@ -40,6 +40,8 @@ Start with [finished jobs and their commits](STATUS.md#finished-ci-evidence). Ch
 - [Writer injection](tests/compat/writers.py): on Linux check the Git helper and template installation before interpreting results. In job `162738205760` Git reported the pinned version but could not run `submodule`. At `579a13c9`, job `162777684442` recovered all migration sites but missed `merge-driver` at `openat` 110. Check the writable open between the index and `AUTO_MERGE` writes, not just the syscall number.
 - [Integration](../../.github/workflows/fori-branches.yml) and [upstream tests](../../.github/workflows/fori-official.yml): check the [repaired cases](STATUS.md#safety-repairs) together and compare by script, format and TAP number, not part. Run `52617205630` used 14 parts instead of 37. Check both plans and all wrapper alerts. Neither an absent case nor an explicit fallback counts as a native pass. Keep random series and performance results separate from safety checks.
 
+For a mixed writer run, verify the producer jobs before counting trials. Check each [receipt archive](tests/compat/README.md) with `python3 tests/compat/mixed_receipts.py ARCHIVE KIND SEED`. Seeds 2002 and 2001 run concurrently competing writers in separate trials. Seed 3001 measures recovery from interruption, not concurrent acknowledgments. A partial upload can help diagnose a failure but cannot establish completion.
+
 Inspect the matching [workflows](../../.github/workflows) and run history before choosing a fresh trigger. The default mixed push does not include writer-site injection or random series. Those use `mixed-effects-` and `mixed-series-` respectively.
 
 ```bash
