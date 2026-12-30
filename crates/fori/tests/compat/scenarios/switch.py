@@ -2922,6 +2922,79 @@ def module_deinit_embedded(r):
     assert r.setup('--git-dir=.git/modules/one', 'rev-parse', 'HEAD') == tip
 
 
+def module_foreach_rejections(r):
+    registered_child(r)
+    helper = ('submodule--helper', 'foreach')
+    marker = r.root / 'sub/marker'
+    script = 'printf prepared >marker'
+    for args in [('sh', '-c', script), (script, '--unknown'), (script, '--super-prefix'),
+                 (script, '--quiet=yes'), (script, '--recursive=false'), ('--cached', script),
+                 ('-h',), ('--bad',), ('-z',)]:
+        yield step(*helper, *args)
+        assert not marker.exists()
+    for flag in ('--', '--no-quiet', '--no-recursive', '--super-prefix=outer/'):
+        yield step('submodule', 'foreach', flag, script)
+        assert not marker.exists()
+    yield step(*helper, '--', 'sh', '-c', script)
+    assert marker.read_bytes() == b'prepared'
+
+
+def module_foreach_arguments(r):
+    registered_child(r)
+    helper = ('submodule--helper', 'foreach')
+    for args in [('echo', '--quiet'), ('echo', '--', '--quiet'), ('echo', '-'),
+                 ('--quiet', 'echo', '--no-quiet'), ('echo', '--recursive', '--no-recursive'),
+                 ('--super-prefix', 'prefix:', 'echo "$displaypath"'),
+                 ('--super-prefix=one/', 'echo "$displaypath"', '--super-prefix=two/'),
+                 ('--super-prefix=one/', '--no-super-prefix', 'echo "$displaypath"')]:
+        yield step(*helper, *args)
+    yield step('submodule', 'foreach', 'echo', '--quiet', '--recursive')
+    yield step('submodule', 'foreach', 'sh', '-c', 'printf public >public-marker')
+    assert (r.root / 'sub/public-marker').read_bytes() == b'public'
+
+
+def module_foreach_shell(r):
+    registered_child(r)
+    command = 'printf "<%s>\\n"'
+    values = ('two words', 'a"b', 'one;two', '$name', '', '*')
+    yield step('submodule', 'foreach', command, *values)
+    yield step('submodule--helper', 'foreach', '--', command, *values)
+    yield step('submodule', 'foreach', '--quiet', 'printf "%s" >result', 'literal $name *')
+    assert (r.root / 'sub/result').read_bytes() == b'literal $name *'
+    yield step('submodule', 'foreach', 'missing-foreach-program', 'argument')
+
+
+def module_foreach_siblings(r):
+    registered_child(r)
+    r.setup('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', '../child', 'two words')
+    helper = ('submodule--helper', 'foreach')
+    script = 'printf "%s" "$displaypath" >visited; test "$sm_path" != sub'
+    yield step(*helper, '--super-prefix=outer/', '--', script)
+    assert (r.root / 'sub/visited').read_bytes() == b'outer/sub'
+    assert not (r.root / 'two words/visited').exists()
+    yield step(*helper, '--super-prefix=some space/', 'printf "%s" "$displaypath" >visited', '--quiet')
+    assert (r.root / 'sub/visited').read_bytes() == b'some space/sub'
+    assert (r.root / 'two words/visited').read_bytes() == b'some space/two words'
+
+
+def module_foreach_recursive(r):
+    registered_child(r)
+    child = ('-C', 'sub')
+    r.setup(*child, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', '../child', 'nested')
+    r.setup(*child, 'commit', '-qm', 'nested')
+    helper = ('submodule--helper', 'foreach', '--recursive', '--super-prefix=top/')
+    show = 'echo "$name:$sm_path:$path:$displaypath"'
+    yield step(*helper, '--', show)
+    yield step(*helper, show, '--quiet')
+    yield step(*helper, show, '--no-recursive')
+    yield step(*helper, '--', 'test "$sm_path" != nested')
+    yield step('submodule', 'foreach', '--recursive', 'test "$sm_path" != nested')
+    yield step(*helper, '--', 'printf "%s" >display "$displaypath"')
+    assert (r.root / 'sub/display').read_bytes() == b'top/sub'
+    assert (r.root / 'sub/nested/display').read_bytes() == b'top/sub/nested'
+    assert not (r.root / 'top').exists()
+
+
 def module_foreach_layout(r):
     registered_child(r)
     r.env.update(GIT_DIR=str(r.root / '.git'), GIT_WORK_TREE=str(r.root))
@@ -4144,6 +4217,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.named-reuse': module_named_reuse,
          'submodule.untracked-mapping': module_untracked_mapping,
          'submodule.deinit-embedded': module_deinit_embedded,
+         'submodule.foreach-rejections': module_foreach_rejections,
+         'submodule.foreach-arguments': module_foreach_arguments,
+         'submodule.foreach-shell': module_foreach_shell,
+         'submodule.foreach-recursive': module_foreach_recursive,
+         'submodule.foreach-siblings': module_foreach_siblings,
          'submodule.foreach-layout': module_foreach_layout,
          'submodule.deinit-empty': module_deinit_empty,
          'submodule.status-index-flags': module_status_index_flags,

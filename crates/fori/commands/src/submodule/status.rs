@@ -10,22 +10,7 @@ pub(super) fn usage(ctx: &mut Context<'_>, arg: &[u8]) -> Result<ExitStatus> {
     -q, --[no-]quiet      suppress submodule status output
     --[no-]cached         use commit stored in the index instead of the one stored in the submodule HEAD
     --[no-]recursive      recurse into nested submodules\n\n";
-    if arg == b"-h" {
-        ctx.out.write_all(USAGE.as_bytes()).map_err(output_error)?;
-        return Ok(ExitStatus::Success);
-    }
-    if let Some(long) = arg.strip_prefix(b"--") {
-        let key = long.split(|&c| c == b'=').next().unwrap_or_default();
-        if key.len() < long.len() && matches!(key, b"quiet" | b"cached" | b"recursive") {
-            eprintln!("error: option `{}' takes no value", String::from_utf8_lossy(key));
-            return Ok(ExitStatus::Usage);
-        }
-        eprintln!("error: unknown option `{}'", String::from_utf8_lossy(long));
-    } else if let Some(&flag) = arg.get(1) {
-        eprintln!("error: unknown switch `{}'", char::from(flag));
-    }
-    std::io::stderr().write_all(USAGE.as_bytes()).map_err(output_error)?;
-    Ok(ExitStatus::Usage)
+    super::options::helper_usage(ctx, arg, USAGE, &[b"quiet", b"cached", b"recursive"])
 }
 
 #[derive(Default)]

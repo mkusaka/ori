@@ -1,5 +1,25 @@
 //! The submodule script checks syntax before passing the last option values to the helper.
-use super::{Error, ExitStatus, Result};
+use super::{Context, Error, ExitStatus, Result, output_error};
+use std::io::Write;
+
+pub(super) fn helper_usage(ctx: &mut Context<'_>, arg: &[u8], usage: &str, flags: &[&[u8]]) -> Result<ExitStatus> {
+    if arg == b"-h" {
+        ctx.out.write_all(usage.as_bytes()).map_err(output_error)?;
+        return Ok(ExitStatus::Success);
+    }
+    if let Some(long) = arg.strip_prefix(b"--") {
+        let key = long.split(|&c| c == b'=').next().unwrap_or_default();
+        if key.len() < long.len() && flags.contains(&key) {
+            eprintln!("error: option `{}' takes no value", String::from_utf8_lossy(key));
+            return Ok(ExitStatus::Usage);
+        }
+        eprintln!("error: unknown option `{}'", String::from_utf8_lossy(long));
+    } else if let Some(&flag) = arg.get(1) {
+        eprintln!("error: unknown switch `{}'", char::from(flag));
+    }
+    std::io::stderr().write_all(usage.as_bytes()).map_err(output_error)?;
+    Ok(ExitStatus::Usage)
+}
 
 pub(super) fn usage() -> Result<ExitStatus> {
     eprintln!("usage: git submodule [--quiet] [--cached]
