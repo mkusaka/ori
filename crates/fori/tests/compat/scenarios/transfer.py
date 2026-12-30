@@ -13479,6 +13479,129 @@ def atomic_only(r, case):
         r.setup('-C', peer, 'fsck', '--strict')
 
 
+def demand_dry_exchange(r, feature, case):
+    parent, child = '../parent.git', '../child.git'
+    option = feature in ('option', 'combined', 'child-missing')
+    args = child_capability_setup(r, 'option' if option else 'plain', case)
+    if case != 'live-veto':
+        args.insert(1, '--dry-run')
+    else:
+        r.write('sub/.git/hooks/pre-push', b'#!/bin/sh\ncat >feed\necho child >>../events\nexit 1\n').chmod(0o755)
+    if case == 'configured':
+        args.remove('--recurse-submodules=on-demand')
+        r.setup('config', 'push.recurseSubmodules', 'on-demand')
+    if feature in ('atomic', 'optional-atomic', 'combined'):
+        args.insert(1, '--atomic')
+        r.setup('-C', parent, 'config', 'receive.advertiseAtomic', 'false')
+    if feature in ('signed', 'combined'):
+        args.insert(1, '--signed')
+    if feature in ('optional', 'optional-atomic'):
+        args.insert(1, '--signed=if-asked')
+    if option:
+        r.setup('-C', parent, 'config', 'receive.advertisePushOptions', 'false')
+        if feature != 'child-missing':
+            r.setup('-C', child, 'config', 'receive.advertisePushOptions', 'true')
+    if case == 'covered':
+        (r.root/child/'hooks/pre-receive').unlink()
+        r.setup('-C', 'sub', 'send-pack', '../../child.git', 'main')
+        r.setup('-C', 'sub', 'update-ref', 'refs/remotes/origin/main', 'main')
+    r.setup('config', 'remote.origin.receivepack', './receiver')
+    record_push_input(r, 42 if case == 'exit' else None)
+    yield step(*args)
+    expected = [] if case == 'no-verify' else ['parent']
+    if case not in ('covered', 'parent-veto'):
+        expected.append('child')
+    assert (r.root/'events').read_text().splitlines() == expected
+    assert (r.root/'calls').read_bytes() == b'call\n'
+    flush = case == 'parent-veto' or feature == 'optional' and case not in ('child-veto', 'live-veto')
+    assert (r.root/'received').read_bytes() == (b'0000' if flush else b'')
+    for name, repo, peer in (('parent', '.', parent), ('child', 'sub', child)):
+        old = r.setup('-C', repo, 'rev-parse', 'HEAD^').strip()
+        new = r.setup('-C', repo, 'rev-parse', 'HEAD').strip()
+        feed = r.root/repo/'feed'
+        if name in expected:
+            assert feed.read_bytes().split()[1:] == [new, b'refs/heads/main', old]
+        else:
+            assert not feed.exists()
+        assert not (r.root/peer/'input').exists()
+        tip = new if name == 'child' and case == 'covered' else old
+        assert r.setup('-C', peer, 'rev-parse', 'main').strip() == tip
+        assert r.setup('-C', repo, 'rev-parse', 'origin/main').strip() == tip
+        r.setup('-C', peer, 'fsck', '--strict')
+    r.setup('-C', 'sub', 'fsck', '--strict')
+
+
+def demand_dry_last(r, case):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    peers = ('../parent.git', '../last.git')
+    r.setup('init', '--bare', '-qb', 'main', peers[1])
+    r.setup('send-pack', peers[1], 'main^:refs/heads/main')
+    for peer in peers:
+        r.setup('config', '--add', 'remote.origin.pushurl', peer)
+    if case != 'success':
+        r.setup('-C', peers[1], 'config', 'receive.advertiseAtomic', 'false')
+    hook = b'#!/bin/sh\ncat >>feed\necho "$2" >>events\n'
+    if case == 'last-veto':
+        hook += b'test "$2" != ../last.git\n'
+    if case == 'first-veto':
+        hook += b'test "$2" != ../parent.git\n'
+    r.write('.git/hooks/pre-push', hook).chmod(0o755)
+    child = b'#!/bin/sh\ncat >>feed\necho child >>../events\n'
+    if case == 'child-veto':
+        child += b'test "$(wc -l <feed)" -lt 2\n'
+    r.write('sub/.git/hooks/pre-push', child).chmod(0o755)
+    for peer in (*peers, '../child.git'):
+        r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >input\nexit 1\n').chmod(0o755)
+    flags = ['--no-verify'] if case == 'skip' else []
+    yield step('push', '--atomic', '--dry-run', '--porcelain', '--recurse-submodules=on-demand', *flags, 'origin', 'main')
+    expected = []
+    for peer, veto in zip(peers, ('first-veto', 'last-veto')):
+        if case != 'skip':
+            expected.append(peer)
+        if case != veto:
+            expected.append('child')
+    assert (r.root/'events').read_text().splitlines() == expected
+    for repo, destinations, count in (('.', peers, 2), ('sub', ('../child.git',), expected.count('child'))):
+        old = r.setup('-C', repo, 'rev-parse', 'main^').strip()
+        new = r.setup('-C', repo, 'rev-parse', 'main').strip()
+        if repo == '.' and case == 'skip':
+            assert not (r.root/'feed').exists()
+        else:
+            assert (r.root/repo/'feed').read_bytes().split() == [b'refs/heads/main', new, b'refs/heads/main', old]*count
+        assert r.setup('-C', repo, 'rev-parse', 'origin/main').strip() == old
+        for peer in destinations:
+            assert not (r.root/peer/'input').exists()
+            assert r.setup('-C', peer, 'rev-parse', 'main').strip() == old
+            r.setup('-C', peer, 'fsck', '--strict')
+    r.setup('-C', 'sub', 'fsck', '--strict')
+
+
+def demand_dry_rejected(r, capable, veto):
+    parent, child = '../parent.git', '../child.git'
+    args = child_capability_setup(r, 'plain', 'child-veto' if veto else 'normal')
+    rival = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'ahead').strip()
+    # Seed the conflicting destination before installing the receiver guard.
+    guard = r.root/parent/'hooks/pre-receive'
+    guard.rename(guard.with_suffix('.saved'))
+    r.setup('send-pack', parent, rival.decode()+':refs/heads/other')
+    guard.with_suffix('.saved').rename(guard)
+    r.setup('-C', parent, 'config', 'receive.advertiseAtomic', str(capable).lower())
+    record_push_input(r)
+    yield step('push', '--atomic', '--dry-run', '--porcelain', '--receive-pack=./receiver', *args[1:], 'HEAD:other')
+    assert (r.root/'events').read_bytes() == b'parent\nchild\n'
+    assert (r.root/'received').read_bytes() == (b'0000' if capable and not veto else b'')
+    assert (r.root/'calls').read_bytes() == b'call\n'
+    assert r.setup('-C', parent, 'rev-parse', 'other').strip() == rival
+    assert not r.setup('-C', child, 'for-each-ref', 'refs/heads/other')
+    for repo, peer in (('.', parent), ('sub', child)):
+        old = r.setup('-C', repo, 'rev-parse', 'HEAD^')
+        assert not (r.root/peer/'input').exists()
+        assert r.setup('-C', peer, 'rev-parse', 'main') == old
+        assert r.setup('-C', repo, 'rev-parse', 'origin/main') == old
+        r.setup('-C', peer, 'fsck', '--strict')
+
+
 def check_parent_exchange(r, case):
     from .nested import recursive_push
     if case in ('siblings', 'both'):
@@ -14926,6 +15049,35 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.refused-veto': lambda r: refused_push_exchange(r, 'push', 'option', 'veto'),
          'push.refused-no-verify': lambda r: refused_push_exchange(r, 'push', 'signed', 'no-verify'),
          'push.refused-parent-sign': lambda r: refused_parent_exchange(r, 'signed', 'normal'),
+         'push.demand-dry-atomic': lambda r: demand_dry_exchange(r, 'atomic', 'normal'),
+         'push.demand-dry-atomic-config': lambda r: demand_dry_exchange(r, 'atomic', 'configured'),
+         'push.demand-dry-atomic-veto': lambda r: demand_dry_exchange(r, 'atomic', 'child-veto'),
+         'push.demand-dry-atomic-parent': lambda r: demand_dry_exchange(r, 'atomic', 'parent-veto'),
+         'push.demand-dry-atomic-skip': lambda r: demand_dry_exchange(r, 'atomic', 'no-verify'),
+         'push.demand-dry-atomic-covered': lambda r: demand_dry_exchange(r, 'atomic', 'covered'),
+         'push.demand-dry-atomic-exit': lambda r: demand_dry_exchange(r, 'atomic', 'exit'),
+         'push.demand-dry-atomic-porcelain': lambda r: demand_dry_exchange(r, 'atomic', 'porcelain'),
+         'push.demand-dry-signed': lambda r: demand_dry_exchange(r, 'signed', 'normal'),
+         'push.demand-dry-signed-veto': lambda r: demand_dry_exchange(r, 'signed', 'child-veto'),
+         'push.demand-dry-signed-skip': lambda r: demand_dry_exchange(r, 'signed', 'no-verify'),
+         'push.demand-dry-signed-quiet': lambda r: demand_dry_exchange(r, 'signed', 'quiet'),
+         'push.demand-dry-option': lambda r: demand_dry_exchange(r, 'option', 'normal'),
+         'push.demand-dry-option-veto': lambda r: demand_dry_exchange(r, 'option', 'child-veto'),
+         'push.demand-dry-option-skip': lambda r: demand_dry_exchange(r, 'option', 'no-verify'),
+         'push.demand-dry-option-verbose': lambda r: demand_dry_exchange(r, 'option', 'verbose'),
+         'push.demand-dry-child-missing': lambda r: demand_dry_exchange(r, 'child-missing', 'normal'),
+         'push.demand-dry-child-veto': lambda r: demand_dry_exchange(r, 'child-missing', 'child-veto'),
+         'push.demand-dry-combined': lambda r: demand_dry_exchange(r, 'combined', 'normal'),
+         'push.demand-dry-combined-veto': lambda r: demand_dry_exchange(r, 'combined', 'child-veto'),
+         'push.demand-dry-optional': lambda r: demand_dry_exchange(r, 'optional', 'normal'),
+         'push.demand-dry-optional-veto': lambda r: demand_dry_exchange(r, 'optional', 'child-veto'),
+         'push.demand-dry-optional-atomic': lambda r: demand_dry_exchange(r, 'optional-atomic', 'normal'),
+         'push.demand-live-optional-veto': lambda r: demand_dry_exchange(r, 'optional', 'live-veto'),
+         'push.demand-dry-last-first-veto': lambda r: demand_dry_last(r, 'first-veto'),
+         'push.demand-dry-rejected': lambda r: demand_dry_rejected(r, True, False),
+         'push.demand-dry-rejected-veto': lambda r: demand_dry_rejected(r, True, True),
+         'push.demand-dry-rejected-missing': lambda r: demand_dry_rejected(r, False, False),
+         'push.demand-dry-rejected-both': lambda r: demand_dry_rejected(r, False, True),
          'push.check-wire-missing': lambda r: check_parent_exchange(r, 'missing'),
          'push.check-wire-configured': lambda r: check_parent_exchange(r, 'configured'),
          'push.check-wire-dry': lambda r: check_parent_exchange(r, 'dry-run'),

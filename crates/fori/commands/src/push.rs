@@ -457,13 +457,20 @@ fn push_many<'a, 'b, H: HashKind>(
         let mut remaining = targets.clone().peekable();
         while let Some(name) = remaining.next() {
             // A veto at the last URL cannot expose an unpreviewed successor.
-            let terminal = opts.atomic && !opts.no_verify && remaining.peek().is_none();
+            // --no-verify skips the parent hook, not a child's dry run.
+            let terminal = opts.atomic
+                && remaining.peek().is_none()
+                && match opts.recursion {
+                    Recursion::No | Recursion::Check => !opts.no_verify,
+                    Recursion::Demand => opts.dry,
+                    Recursion::Only => false,
+                };
             let mut nested = Preflight {
                 targets: Vec::new(),
                 url: (!group && opts.depth == 0 && (opts.recursion != Recursion::No || terminal)).then(Box::default),
             };
             if let Some(saved) = &mut nested.url {
-                saved.defer_atomic = terminal && matches!(opts.recursion, Recursion::No | Recursion::Check);
+                saved.defer_atomic = terminal;
             }
             let status = send(name, Options { preview: true, multiple: true, ..opts.clone() }, out, &mut nested);
             if let Err(e) = &status
@@ -1478,21 +1485,30 @@ fn push_url<H: HashKind>(
             Err(error) => session = checked(session, Err(error))?,
         }
     }
-    // send-pack diagnoses signing before atomicity, then push options.
-    if !empty && nonce.is_none() && opts.signed == Signing::IfAsked {
-        eprintln!("warning: not sending a push certificate since the receiving end does not support --signed push");
-    }
-    if let Some(error) = atomic_error
-        && !(nonce.is_none() && opts.signed == Signing::Required)
-    {
+    // A child dry run can fail before the parent's send-pack diagnostics. Never
+    // let a known parent refusal authorize an actual child publication.
+    let after_children = opts.recursion == Recursion::Demand
+        && (opts.dry || atomic_error.is_none() && capability_error.is_none())
+        && direct()?;
+    let mut diagnose = || {
+        // send-pack diagnoses signing before atomicity, then push options.
+        if !empty && nonce.is_none() && opts.signed == Signing::IfAsked {
+            eprintln!("warning: not sending a push certificate since the receiving end does not support --signed push");
+        }
+        if !(nonce.is_none() && opts.signed == Signing::Required)
+            && let Some(error) = atomic_error.take()
+        {
+            return Some(error);
+        }
+        if !child_only && (!empty || opts.depth != 0) {
+            return capability_error.map(Error::invalid);
+        }
+        None
+    };
+    if !after_children && let Some(error) = diagnose() {
         return fatal(session, error);
     }
-    if !child_only
-        && (!empty || opts.depth != 0)
-        && let Some(message) = capability_error
-    {
-        return fatal(session, Error::invalid(message));
-    }
+    let mut atomic_rejection = None;
     if opts.atomic
         && opts.recursion != Recursion::Only
         && let Some(rejection) = rows.iter().find(|r| matches!(r.decision, Decision::Reject(_)))
@@ -1507,10 +1523,7 @@ fn push_url<H: HashKind>(
             Decision::Reject(b"remote ref updated since checkout") => 9,
             _ => return Err(Error::invalid("unknown push rejection")),
         };
-        eprintln!(
-            "error: atomic push failed for ref {}. status: {code}",
-            String::from_utf8_lossy(rejection.change.name)
-        );
+        atomic_rejection = Some((rejection.change.name, code));
         for row in rows.iter_mut().filter(|r| r.decision.send()) {
             row.decision = Decision::Reject(b"atomic push failed");
         }
@@ -1596,6 +1609,12 @@ fn push_url<H: HashKind>(
             // Keep real rejections and up-to-date rows for the normal porcelain trailer.
             rows.retain(|row| !row.decision.send());
         }
+    }
+    if after_children && let Some(error) = diagnose() {
+        return fatal(session, error);
+    }
+    if let Some((name, code)) = atomic_rejection {
+        eprintln!("error: atomic push failed for ref {}. status: {code}", String::from_utf8_lossy(name));
     }
     let reports;
     let mut rewrites = None;
