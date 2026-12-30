@@ -1,4 +1,4 @@
-//! Keep builtin/fetch.c option order: both completion and ambiguity use it.
+//! Keep each command's option order: both completion and ambiguity use it.
 use crate::{ExitStatus, output_error};
 use fori_core::{Error, Result};
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
@@ -11,12 +11,35 @@ const OPTIONS: &str = "--verbose --quiet --all --set-upstream --append --atomic 
     --refmap= --server-option= --ipv4 --ipv6 --negotiation-restrict= --negotiation-tip= --negotiation-include=
     --negotiate-only --filter= --auto-maintenance --auto-gc --show-forced-updates --write-commit-graph --stdin";
 
-fn negatable(name: &str) -> bool {
-    !matches!(name, "--unshallow" | "--refetch" | "--refmap" | "--ipv4" | "--ipv6")
+const PULL: &str = "--verbose --quiet --progress --recurse-submodules --rebase --stat --summary
+    --compact-summary --log --signoff --squash --commit --edit --cleanup= --ff --ff-only --verify
+    --verify-signatures --autostash --strategy= --strategy-option= --gpg-sign --allow-unrelated-histories
+    --all --append --upload-pack= --force --tags --prune --jobs --dry-run --keep --depth= --shallow-since=
+    --shallow-exclude= --deepen= --unshallow --update-shallow --refmap= --server-option= --ipv4 --ipv6
+    --negotiation-restrict= --negotiation-tip= --negotiation-include= --show-forced-updates --set-upstream";
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Command {
+    Fetch,
+    Pull,
 }
 
-// Completion is a standalone protocol request, not a flag inherited by pull.
-pub(super) fn completion(out: &mut dyn Write, args: &[OsString]) -> Result<Option<ExitStatus>> {
+impl Command {
+    fn options(self) -> impl Iterator<Item = &'static str> {
+        match self {
+            Self::Fetch => OPTIONS,
+            Self::Pull => PULL,
+        }
+        .split_ascii_whitespace()
+    }
+
+    fn negatable(self, name: &str) -> bool {
+        !matches!(name, "--unshallow" | "--refetch" | "--refmap" | "--ff-only")
+            && (self == Self::Pull || !matches!(name, "--ipv4" | "--ipv6"))
+    }
+}
+
+pub(crate) fn completion(command: Command, out: &mut dyn Write, args: &[OsString]) -> Result<Option<ExitStatus>> {
     let [arg] = args else { return Ok(None) };
     let all = match arg.as_bytes() {
         b"--git-completion-helper" => false,
@@ -25,15 +48,15 @@ pub(super) fn completion(out: &mut dyn Write, args: &[OsString]) -> Result<Optio
     };
     let mut words = Vec::new();
     let mut negative = Vec::new();
-    for option in OPTIONS.split_ascii_whitespace() {
+    for option in command.options() {
         let name = option.trim_end_matches('=');
-        if !all && matches!(name, "--submodule-prefix" | "--recurse-submodules-default") {
+        if !all && matches!(name, "--submodule-prefix" | "--recurse-submodules-default" | "--summary") {
             continue;
         }
         if all || name != "--negotiation-tip" {
             words.push(option);
         }
-        if negatable(name) {
+        if command.negatable(name) {
             negative.push(format!("--no-{}", &name[2..]));
             if negative.len() == 1 {
                 negative.push("--".into());
@@ -44,20 +67,28 @@ pub(super) fn completion(out: &mut dyn Write, args: &[OsString]) -> Result<Optio
     Ok(Some(ExitStatus::Success))
 }
 
-pub(super) fn short_typo(arg: &[u8]) -> bool {
-    arg.len() >= 3
+pub(crate) fn short_typo(command: Command, arg: &[u8]) -> bool {
+    if arg.len() >= 3
         && !matches!(arg[0], b'j' | b'o')
+        && !(command == Command::Pull && matches!(arg[0], b'r' | b's' | b'S' | b'X'))
         && (arg.starts_with(b"no-")
-            || OPTIONS.split_ascii_whitespace().any(|flag| flag.trim_end_matches('=').as_bytes()[2..].starts_with(arg)))
+            || command.options().any(|flag| flag.trim_end_matches('=').as_bytes()[2..].starts_with(arg)))
+    {
+        let name = arg.split(|&b| b == b'=' || b.is_ascii_control()).next().unwrap_or_default();
+        eprintln!("error: did you mean `--{}` (with two dashes)?", String::from_utf8_lossy(name));
+        return true;
+    }
+    false
 }
 
-pub(super) struct Flag<'a> {
+pub(crate) struct Flag<'a> {
     pub name: &'static [u8],
     pub enabled: bool,
-    pub value: &'a [u8],
+    pub value: Option<&'a [u8]>,
 }
 
-pub(super) fn parse<'a>(
+pub(crate) fn parse<'a>(
+    command: Command,
     arg: &'a [u8],
     argv: &mut impl Iterator<Item = &'a [u8]>,
     allow_prefix: bool,
@@ -69,10 +100,10 @@ pub(super) fn parse<'a>(
     let prefix = if negative { key.strip_prefix(b"no-").unwrap_or_default() } else { key };
     let mut found = None;
     let mut other = None;
-    for option in OPTIONS.split_ascii_whitespace() {
+    for option in command.options() {
         let name = option.trim_end_matches('=');
         let bare = &name.as_bytes()[2..];
-        if !bare.starts_with(prefix) || negative && !negatable(name) {
+        if !bare.starts_with(prefix) || negative && !command.negatable(name) {
             continue;
         }
         other = found.replace((name, option.ends_with('=')));
@@ -108,19 +139,25 @@ pub(super) fn parse<'a>(
             eprintln!("error: option `{bare}' requires a value");
             return Ok(None);
         };
-        value
+        Some(value)
     } else if !negative && name == "--recurse-submodules" {
-        attached.unwrap_or(b"yes")
+        Some(attached.unwrap_or(b"yes"))
+    } else if !negative
+        && command == Command::Pull
+        && matches!(name, "--rebase" | "--log" | "--signoff" | "--gpg-sign" | "--jobs")
+    {
+        attached
     } else if attached.is_some() {
         eprintln!("error: option `{neg}{bare}' takes no value");
         return Ok(None);
     } else {
-        b"".as_slice()
+        None
     };
     Ok(Some(Flag { name: name.as_bytes(), enabled: !negative, value }))
 }
 
 #[test]
 fn pull_cannot_skip_its_receipt_by_abbreviation() {
-    assert!(parse(b"no-write-f", &mut std::iter::empty(), false).is_err());
+    assert!(parse(Command::Fetch, b"no-write-f", &mut std::iter::empty(), false).is_err());
+    assert!(parse(Command::Pull, b"no-write-f", &mut std::iter::empty(), true).unwrap().is_none());
 }

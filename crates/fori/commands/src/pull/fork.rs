@@ -6,23 +6,7 @@ use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 // Git builtin/pull.c:get_tracking_branch and get_upstream_branch.
 fn tracking(ctx: &Context<'_>, branch: &[u8], args: &[OsString]) -> Result<Option<Vec<u8>>> {
-    let mut options = true;
-    let mut args = args.iter().map(|arg| arg.as_bytes());
-    let mut positional = std::iter::from_fn(|| {
-        while let Some(arg) = args.next() {
-            if !options || !arg.starts_with(b"-") {
-                return Some(arg);
-            }
-            match arg {
-                b"--" => options = false,
-                b"--depth" | b"--deepen" | b"--filter" => {
-                    args.next();
-                }
-                _ => (),
-            }
-        }
-        None
-    });
+    let mut positional = args.iter().map(|arg| arg.as_bytes());
     let Some(remote) = positional.next() else { return Ok(Some(b"@{upstream}".to_vec())) };
     let Some(spec) = positional.next() else {
         let configured = ctx.repo.config.branch_values(branch, b".remote").next_back().flatten();

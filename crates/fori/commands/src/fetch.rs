@@ -18,7 +18,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-mod long;
+pub(crate) mod long;
+use long::Command::Fetch;
 pub(crate) mod submodules;
 use submodules::Mode;
 
@@ -82,7 +83,7 @@ struct Options {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    if let Some(status) = long::completion(ctx.out, args)? {
+    if let Some(status) = long::completion(Fetch, ctx.out, args)? {
         return Ok(status);
     }
     execute(ctx, args, &action(b"fetch", args), false, Integration::None, None)
@@ -197,15 +198,13 @@ fn execute_for<H: HashKind>(
             }
             if let Some(raw) = arg.strip_prefix(b"--") {
                 // Pull has its own option namespace and must not inherit fetch-only abbreviations.
-                let Some(flag) = long::parse(raw, &mut argv, !opts.strict_children)? else {
+                let Some(flag) = long::parse(Fetch, raw, &mut argv, !opts.strict_children)? else {
                     return crate::help::usage_error(b"fetch");
                 };
-                (flag.name, flag.enabled, flag.value)
+                (flag.name, flag.enabled, flag.value.unwrap_or_default())
             } else {
                 cluster = &arg[1..];
-                if long::short_typo(cluster) {
-                    let name = cluster.split(|&b| b == b'=' || b.is_ascii_control()).next().unwrap_or_default();
-                    eprintln!("error: did you mean `--{}` (with two dashes)?", String::from_utf8_lossy(name));
+                if long::short_typo(Fetch, cluster) {
                     return Ok(ExitStatus::Code(129));
                 }
                 continue;
