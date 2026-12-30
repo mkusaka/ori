@@ -1,5 +1,5 @@
 //! Bound EWAH runs and literals by the declared bitmap size before expanding them.
-use super::decode::{bad, take, word};
+use super::decode::bad;
 use fori_core::{Error, Result};
 
 mod decode;
@@ -8,18 +8,18 @@ mod encode;
 pub(super) mod evidence;
 mod expand;
 mod frame;
+mod fsmn;
 pub(super) mod marker;
 pub(super) mod slot;
 mod stream;
 pub(super) use slot::set;
 
-fn long(data: &mut &[u8]) -> Result<u64> {
-    Ok(u64::from_be_bytes(take(data, 8)?.try_into().map_err(|_| bad())?))
+fn long(bytes: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(bytes.try_into().ok()?))
 }
 
 pub(super) fn bitmap(data: &mut &[u8], limit: usize) -> Result<Vec<u64>> {
-    decode::bitmap(data, limit, u32::from_be_bytes, |bytes| Some(u64::from_be_bytes(bytes.try_into().ok()?)))
-        .ok_or_else(bad)
+    decode::bitmap(data, limit, u32::from_be_bytes, long).ok_or_else(bad)
 }
 
 pub(super) fn mark(words: &mut Vec<u64>, pos: usize) -> Result<()> {
@@ -56,25 +56,16 @@ impl Monitor {
     pub(super) fn checked(&mut self, pos: usize) -> Result<()> {
         evidence::update(&mut self.dirty, pos, false).ok_or_else(bad)
     }
-    pub(super) fn parse(mut data: &[u8], count: usize) -> Result<Self> {
-        let version = word(&mut data)?;
-        let token = match version {
-            1 => long(&mut data)?.to_string().into_bytes(),
-            2 => {
-                let n = memchr::memchr(0, data).ok_or_else(bad)?;
-                let token = take(&mut data, n)?.to_vec();
-                take(&mut data, 1)?;
-                token
-            }
-            _ => return Err(Error::unsupported("fsmonitor version")),
+    pub(super) fn parse(data: &[u8], count: usize) -> Result<Self> {
+        let (token, dirty) =
+            fsmn::parse(data, count, |s| memchr::memchr(0, s), u32::from_be_bytes, long).map_err(|e| match e {
+                fsmn::Failure::Invalid => bad(),
+                fsmn::Failure::Version => Error::unsupported("fsmonitor version"),
+            })?;
+        let (version, token) = match token {
+            fsmn::Token::Timestamp(b) => (1, long(b).ok_or_else(bad)?.to_string().into_bytes()),
+            fsmn::Token::Opaque(b) => (2, b.to_vec()),
         };
-        if word(&mut data)? as usize != data.len() {
-            return Err(bad());
-        }
-        let dirty = bitmap(&mut data, count)?;
-        if !data.is_empty() {
-            return Err(bad());
-        }
         Ok(Self { version, token, dirty })
     }
     pub(super) fn valid(&self, pos: usize) -> bool {
@@ -312,6 +303,37 @@ mod tests {
             }
             assert_ne!(output.last(), Some(&0));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn monitor_requires_one_complete_bitmap_after_the_token() -> Result<()> {
+        let mut frame = Vec::new();
+        write(&mut frame, &[1, 2])?;
+        for (version, token, expected) in [
+            (1u32, &1234u64.to_be_bytes()[..], &b"1234"[..]),
+            (2, &b"\xffx\0"[..], &b"\xffx"[..]),
+            (2, &b"\0"[..], &b""[..]),
+        ] {
+            let mut data = version.to_be_bytes().to_vec();
+            data.extend_from_slice(token);
+            let size = data.len();
+            data.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+            data.extend_from_slice(&frame);
+            let m = Monitor::parse(&data, 66)?;
+            assert_eq!((m.version, m.token.as_slice()), (version, expected));
+            assert!(!m.valid(0) && m.valid(64) && !m.valid(65));
+            assert!(Monitor::parse(&data, 65).is_err());
+            for end in 0..data.len() {
+                assert!(Monitor::parse(&data[..end], 66).is_err());
+            }
+            data.extend_from_slice(&frame);
+            assert!(Monitor::parse(&data, 66).is_err());
+            data[size..size + 4].copy_from_slice(&(2 * frame.len() as u32).to_be_bytes());
+            assert!(Monitor::parse(&data, 66).is_err());
+        }
+        assert!(matches!(Monitor::parse(&3u32.to_be_bytes(), 0),
+            Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_))));
         Ok(())
     }
 

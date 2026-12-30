@@ -112,6 +112,7 @@ INDEX_EXPAND = "crates/fori/index/src/bitmap/expand.rs"
 INDEX_EWAH_READ = "crates/fori/index/src/bitmap/decode.rs"
 INDEX_EWAH = "crates/fori/index/src/bitmap/encode.rs"
 INDEX_STREAM = "crates/fori/index/src/bitmap/stream.rs"
+INDEX_FSMN = "crates/fori/index/src/bitmap/fsmn.rs"
 INDEX_FRAME = "crates/fori/index/src/bitmap/frame.rs"
 INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
@@ -1331,6 +1332,24 @@ PROOFS = [
         ("bitmap", INDEX_EWAH_READ, "    Some(out)", "    *data = &[]; Some(out)", "postcondition not satisfied"),
         ("bitmap", INDEX_EWAH_READ, "    Some(out)", "    let mut v = out; v.push(0); Some(v)", "postcondition not satisfied"),
         ("bitmap", INDEX_EWAH_READ, "    Some(out)", "    let mut v = out; if v.len() > 1 { v[1] = v[0]; } Some(v)", "postcondition not satisfied"),
+    ]),
+    ("F62", "verus", "compat/verify/fori_fsmn.rs", set(), [
+        ("header", INDEX_FSMN, "match version {", "match version & 3 {", "postcondition not satisfied"),
+        ("header", INDEX_FSMN, "data.split_at_checked(8)", "data.split_at_checked(4)", "assertion failed"),
+        ("header", INDEX_FSMN, "Token::Timestamp(stamp)", "Token::Opaque(stamp)", "postcondition not satisfied"),
+        ("header", INDEX_FSMN, "Token::Timestamp(stamp), rest", "Token::Timestamp(stamp), data", "postcondition not satisfied"),
+        ("header", INDEX_FSMN, "find(data)", "find(input)", "assertion failed"),
+        ("header", INDEX_FSMN, "find(data).ok_or(Failure::Invalid)?", "find(data).ok_or(Failure::Version)?", "postcondition not satisfied"),
+        ("header", INDEX_FSMN, "tail.split_at_checked(1)", "tail.split_at_checked(0)", "assertion failed"),
+        ("header", INDEX_FSMN, "Token::Opaque(opaque)", "Token::Opaque(tail)", "postcondition not satisfied"),
+        ("header", INDEX_FSMN, "_ => Err(Failure::Version)", "_ => Err(Failure::Invalid)", "postcondition not satisfied"),
+        ("parse", INDEX_FSMN, "if size != data.len()", "if size > data.len()", "assertion failed"),
+        ("parse", INDEX_FSMN, "if size != data.len()", "if size <= data.len()", "postcondition not satisfied"),
+        ("parse", INDEX_FSMN, "&mut data, count, trailer, read", "&mut data, usize::MAX, trailer, read", "assertion failed"),
+        ("header", INDEX_FSMN, "let (opaque, tail) =", "if n == 0 { return Err(Failure::Invalid); } let (opaque, tail) =", "postcondition not satisfied"),
+        ("parse", INDEX_FSMN, "if !data.is_empty()", "if data.len() > 1", "assertion failed"),
+        ("parse", INDEX_FSMN, "let dirty = decode::bitmap", "let dirty = Vec::<u64>::new(); let _ = decode::bitmap", "assertion failed"),
+        ("header", INDEX_FSMN, "Token::Opaque(opaque), rest", "Token::Opaque(input), rest", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

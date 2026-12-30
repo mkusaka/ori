@@ -19,7 +19,7 @@ verus! {
         ret is Some ==> ret->Some_0 == be((*old(data))@, 0) && (*final(data))@ == (*old(data))@.skip(4),
 ))]
 #[inline]
-fn field(data: &mut &[u8]) -> Option<usize> {
+pub(super) fn field(data: &mut &[u8]) -> Option<usize> {
     let (bytes, rest) = data.split_at_checked(4)?;
     let value =
         (bytes[0] as u32) * 0x1000000 + (bytes[1] as u32) * 0x10000 + (bytes[2] as u32) * 0x100 + bytes[3] as u32;

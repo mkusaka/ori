@@ -1586,6 +1586,28 @@ The result is the unique F59 trimmed prefix of the input, and any bytes
 appended after the frame remain unread. Allocation must succeed. This does
 not verify the native conversions or the enclosing split and monitor parsers.
 
+### F62 — file monitor token and dirty bitmap boundaries
+
+`compat/verify/fori_fsmn.rs` imports `index/src/bitmap/{fsmn,frame,decode,
+expand,marker}.rs`. `Monitor::parse` calls `fsmn::parse` before copying the
+version 2 token or formatting the version 1 timestamp. The parser borrows
+exactly eight timestamp bytes or the bytes preceding the first NUL. Only a
+complete version field other than 1 or 2 produces the unsupported-version
+error. All other failures are malformed payloads.
+
+Success requires the declared bitmap byte count to match the entire
+remainder, F61 acceptance at the supplied entry limit, and consumption of
+exactly one frame. These conditions and a valid token header also suffice.
+The returned dirty words equal F61's expansion of that frame. The harness
+shows that both token formats give the same bitmap boundary relative to
+the size field, and that appending bytes to a complete bitmap is invalid
+even if the declared byte count is increased to match.
+
+This assumes a first-NUL search (`memchr`), exact native big-endian
+conversions and successful allocation. It does not check timestamp decimal
+formatting, the source of the entry count, the outer extension directory,
+or whether a monitor's token is current.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
