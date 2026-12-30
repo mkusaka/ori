@@ -1323,7 +1323,7 @@ fn push_url<H: HashKind>(
         None
     };
     let verify = || {
-        plan.verify_deletions(&*refs, &changes)?;
+        plan.verify_deletions(&*refs, &changes, &patterns)?;
         // Hooks and signers have already seen the command set. Do not drop
         // individual rows or silently replace their authorization on a race.
         if !expectations.is_empty() {

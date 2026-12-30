@@ -89,17 +89,39 @@ impl<'a> Patterns<'a> {
         self.excluded_names.contains(name) || self.excluded_patterns.iter().any(|p| p.matches(name))
     }
 
-    fn mapping(&self, name: &[u8], reverse: bool, out: &mut Vec<u8>) -> Result<Option<(Mode, bool)>> {
+    fn reverse_sources(&self, dest: &[u8], sources: &mut Vec<Vec<u8>>) -> Result<()> {
+        for spec in &self.maps {
+            let reverse = Spec {
+                source: spec.destination.ok_or_else(|| Error::invalid("missing push destination"))?,
+                destination: Some(spec.source),
+                mode: spec.mode,
+            };
+            if reverse.source == spec.source {
+                if spec.matches(dest) {
+                    sources.push(dest.to_vec());
+                }
+            } else if let Some(source) = reverse.mapped(dest)? {
+                sources.push(source);
+            }
+        }
+        if self.matching.is_some() && dest.starts_with(b"refs/heads/") {
+            sources.push(dest.to_vec());
+        }
+        Ok(())
+    }
+
+    fn routed_elsewhere(&self, source: &[u8], dest: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+        Ok(self.mapping(source, out)?.is_some() && out.as_slice() != dest)
+    }
+
+    fn mapping(&self, name: &[u8], out: &mut Vec<u8>) -> Result<Option<(Mode, bool)>> {
         for &spec in &self.maps {
-            let dst = spec.destination.ok_or_else(|| Error::invalid("missing push destination"))?;
-            let map =
-                if reverse { Spec { source: dst, destination: Some(spec.source), mode: spec.mode } } else { spec };
-            if map.matches(name) {
-                if spec.source == dst {
+            if spec.matches(name) {
+                if spec.destination == Some(spec.source) {
                     out.clear();
                     out.extend_from_slice(name);
                 } else {
-                    map.expand(name, out)?;
+                    spec.expand(name, out)?;
                 }
                 return Ok(Some((spec.mode, false)));
             }
@@ -148,6 +170,13 @@ fn ref_match<T>(pattern: &[u8], mut lookup: impl FnMut(&[u8]) -> Result<Option<T
     Ok(found)
 }
 
+struct Absence {
+    dest: Range<usize>,
+    source: Vec<u8>,
+    // The first inverse alone decides ordinary prune, even if it maps elsewhere.
+    required: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Plan<H: HashKind> {
     names: Vec<u8>,
@@ -155,7 +184,7 @@ pub(crate) struct Plan<H: HashKind> {
     pending: Vec<(Candidate<H>, bool)>,
     tags: Vec<Candidate<H>>,
     // Only inferred deletions depend on continued absence of a local name.
-    absent: Vec<(Range<usize>, Vec<u8>)>,
+    absent: Vec<Absence>,
     // Hooks and status show the submitted name. Branch setup follows its target.
     pub symbolic: HashMap<Vec<u8>, Vec<u8>>,
     pub rows: Vec<Candidate<H>>,
@@ -257,66 +286,61 @@ impl<H: HashKind> Plan<H> {
         for row in &self.rows {
             stale.remove(self.name(&row.dest)?);
         }
-        let mut checks = Vec::new();
-        for dest in stale {
-            let index = self.rows.len();
-            let mut row = self.candidate(b"", dest, Id::null(), false)?;
-            row.peerless = true;
-            self.rows.push(row);
-            if let Some(patterns) = configured {
-                // Several source namespaces can feed one destination. Guard all of them.
-                for spec in &patterns.maps {
-                    let reverse = Spec {
-                        source: spec.destination.ok_or_else(|| Error::invalid("missing push destination"))?,
-                        destination: Some(spec.source),
-                        mode: spec.mode,
-                    };
-                    if reverse.source == spec.source {
-                        if spec.matches(dest) {
-                            checks.push((index, dest.to_vec()));
-                        }
-                    } else if let Some(source) = reverse.mapped(dest)? {
-                        checks.push((index, source));
-                    }
-                }
+        self.deletions(refs, stale, configured, true, prune)
+    }
+
+    fn deletions<'a>(
+        &mut self,
+        refs: &dyn RefStore<H>,
+        remaining: impl IntoIterator<Item = &'a [u8]>,
+        patterns: Option<&Patterns<'_>>,
+        mirror: bool,
+        prune: bool,
+    ) -> Result<()> {
+        let mut sources = Vec::new();
+        let mut groups = Vec::new();
+        for dest in remaining {
+            let start = sources.len();
+            if let Some(patterns) = patterns {
+                patterns.reverse_sources(dest, &mut sources)?;
             } else {
-                checks.push((index, dest.to_vec()));
+                sources.push(dest.to_vec());
+            }
+            if mirror || sources.len() > start {
+                groups.push((dest, start..sources.len()));
             }
         }
-        let present = presence(refs, checks.iter().map(|(_, src)| src.as_slice()))?;
-        let mut previous = None;
+        let present = presence(refs, sources.iter().map(Vec::as_slice))?;
         let mut mapped = Vec::new();
-        for ((index, source), exists) in checks.into_iter().zip(present) {
-            let row = &mut self.rows[index];
-            let dest = &self.names[row.dest.clone()];
-            // Only the first reverse match determines whether --prune supplies a peer.
-            if prune && previous.replace(index) != Some(index) {
-                row.peerless = exists;
+        'destination: for (dest, range) in groups {
+            // Only the first reverse match supplies a prune peer. Any effective source
+            // could have supplied an update instead, including a later matching ':'.
+            let peer = prune && present[range.clone()].first() == Some(&false);
+            if !mirror && !peer {
+                continue;
             }
-            if exists {
-                // An earlier wildcard can route this source to a different destination.
-                if let Some(patterns) = configured
-                    && patterns.mapping(&source, false, &mut mapped)?.is_some()
-                    && mapped != dest
+            for i in range.clone().filter(|&i| present[i]) {
+                if let Some(patterns) = patterns
+                    && patterns.routed_elsewhere(&sources[i], dest, &mut mapped)?
                 {
                     continue;
                 }
-                return Err(Error::invalid("local ref changed during mirror push"));
+                if mirror {
+                    return Err(Error::invalid("local ref changed during mirror push"));
+                }
+                continue 'destination;
             }
-            self.absent.push((row.dest.clone(), source));
-        }
-        Ok(())
-    }
-
-    fn deletions(&mut self, refs: &dyn RefStore<H>, pairs: Vec<(&[u8], Vec<u8>)>) -> Result<()> {
-        let present = presence(refs, pairs.iter().map(|(_, src)| src.as_slice()))?;
-        for ((dest, source), exists) in pairs.into_iter().zip(present) {
-            // A dangling symbolic ref can be absent from resolved enumeration.
-            if exists {
-                continue;
+            let mut row = self.candidate(b"", dest, Id::null(), false)?;
+            row.peerless = !peer;
+            for (offset, i) in range.enumerate() {
+                if !present[i] {
+                    self.absent.push(Absence {
+                        dest: row.dest.clone(),
+                        source: std::mem::take(&mut sources[i]),
+                        required: patterns.is_none() || !mirror && offset == 0,
+                    });
+                }
             }
-            let row = self.candidate(b"", dest, Id::null(), false)?;
-            self.absent.push((row.dest.clone(), source));
             self.rows.push(row);
         }
         Ok(())
@@ -326,19 +350,23 @@ impl<H: HashKind> Plan<H> {
         &self,
         refs: &dyn RefStore<H>,
         changes: &[fori_net::session::push::Update<'_, H>],
+        patterns: &Patterns<'_>,
     ) -> Result<()> {
         if self.absent.is_empty() {
             return Ok(());
         }
         // Exclusions and local rejections must not veto unrelated updates.
         let deleting: HashSet<_> = changes.iter().filter(|c| c.new.is_null()).map(|c| c.name).collect();
-        let sources = self
-            .absent
-            .iter()
-            .filter(|(dst, _)| deleting.contains(&self.names[dst.clone()]))
-            .map(|(_, src)| src.as_slice());
-        if presence(refs, sources)?.contains(&true) {
-            return Err(Error::invalid("local ref appeared before implicit push deletion"));
+        let checks = self.absent.iter().filter(|guard| deleting.contains(&self.names[guard.dest.clone()]));
+        let present = presence(refs, checks.clone().map(|guard| guard.source.as_slice()))?;
+        let mut mapped = Vec::new();
+        for (guard, exists) in checks.zip(present) {
+            if exists
+                && (guard.required
+                    || !patterns.routed_elsewhere(&guard.source, &self.names[guard.dest.clone()], &mut mapped)?)
+            {
+                return Err(Error::invalid("local ref appeared before implicit push deletion"));
+            }
         }
         Ok(())
     }
@@ -494,7 +522,7 @@ impl<H: HashKind> Plan<H> {
                 }
                 if mirror {
                     self.add(row.name, row.name, row.id, false)?;
-                } else if let Some((mode, matching)) = patterns.mapping(row.name, false, &mut mapped)? {
+                } else if let Some((mode, matching)) = patterns.mapping(row.name, &mut mapped)? {
                     let candidate = self.candidate(row.name, &mapped, row.id, mode == Mode::Force)?;
                     self.pending.push((candidate, matching));
                 }
@@ -518,17 +546,13 @@ impl<H: HashKind> Plan<H> {
             }
         }
         if prune && (!patterns.maps.is_empty() || patterns.matching.is_some()) {
-            let mut pairs = Vec::new();
-            let mut remaining: Vec<_> =
-                remote.keys().copied().filter(|&name| name.starts_with(b"refs/") && !claimed.contains(name)).collect();
+            let mut remaining: Vec<_> = remote
+                .keys()
+                .copied()
+                .filter(|&name| name.starts_with(b"refs/") && !claimed.contains(name) && !patterns.excluded(name))
+                .collect();
             remaining.sort_unstable();
-            for name in remaining {
-                let mut mapped = Vec::new();
-                if patterns.mapping(name, true, &mut mapped)?.is_some() {
-                    pairs.push((name, mapped));
-                }
-            }
-            self.deletions(refs, pairs)?;
+            self.deletions(refs, remaining, Some(patterns), false, true)?;
         }
         Ok(())
     }

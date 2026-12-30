@@ -137,6 +137,10 @@ impl<'r> Remote<'r> {
         Self { name, url, merge: Vec::new(), has_merge: false, legacy: None }
     }
 
+    pub(crate) fn is_legacy(&self) -> bool {
+        self.legacy.is_some()
+    }
+
     pub(crate) fn configured(&self, config: &Config) -> bool {
         self.legacy.is_some() || ordered_names(config).any(|name| name == self.name)
     }

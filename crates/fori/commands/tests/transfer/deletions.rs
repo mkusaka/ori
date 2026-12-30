@@ -13,32 +13,47 @@ fn implicit_deletions_require_absence() -> Result<(), Box<dyn std::error::Error>
     let old = Id::parse("ab".repeat(20).as_bytes())?;
     let remote = HashMap::from([(name, old)]);
     let changes = [Update { name, old, new: Id::null() }];
-    let mut patterns = Patterns::default();
-    patterns.parse::<Sha1>(b"refs/heads/local-*:refs/heads/*")?;
+    let mut single = Patterns::default();
+    single.parse::<Sha1>(b"refs/heads/local-*:refs/heads/*")?;
     let mut prune = Plan::default();
-    prune.patterns(&refs, &remote, &patterns, true)?;
+    prune.patterns(&refs, &remote, &single, true)?;
     let mut mirror = Plan::default();
     mirror.mirror(&refs, &remote, None, false)?;
     assert!(mirror.rows[0].peerless);
     let mut mapped = Plan::default();
+    let mut patterns = Patterns::default();
+    patterns.parse::<Sha1>(b"refs/heads/local-*:refs/heads/*")?;
     patterns.parse::<Sha1>(b"refs/heads/other-*:refs/heads/*")?;
     patterns.mirror_matching()?;
     mapped.mirror(&refs, &remote, Some(&patterns), true)?;
     assert!(!mapped.rows[0].peerless);
-    mapped.verify_deletions(&refs, &changes)?;
-    fs::write(root.join("refs/heads/other-out"), format!("{old}\n"))?;
-    assert!(mapped.verify_deletions(&refs, &changes).is_err());
-    mapped.verify_deletions(&refs, &[])?;
-    for plan in [&prune, &mirror] {
+    let mut overlap = Plan::default();
+    overlap.patterns(&refs, &remote, &patterns, true)?;
+    let plain = Patterns::default();
+    for (plan, rules) in [(&prune, &single), (&mirror, &plain), (&mapped, &patterns), (&overlap, &patterns)] {
         assert_eq!(plan.rows.len(), 1);
-        plan.verify_deletions(&refs, &changes)?;
+        plan.verify_deletions(&refs, &changes, rules)?;
     }
+    fs::write(root.join("refs/heads/other-out"), format!("{old}\n"))?;
+    for plan in [&mapped, &overlap] {
+        assert!(plan.verify_deletions(&refs, &changes, &patterns).is_err());
+        plan.verify_deletions(&refs, &[], &patterns)?;
+    }
+    let mut guarded = Plan::default();
+    guarded.patterns(&refs, &remote, &patterns, true)?;
+    assert!(guarded.rows.is_empty());
+    let mut matching = Patterns::default();
+    matching.parse::<Sha1>(b":")?;
+    matching.parse::<Sha1>(b"refs/heads/local-*:refs/heads/*")?;
+    let mut fallback = Plan::default();
+    fallback.patterns(&refs, &remote, &matching, true)?;
     fs::write(root.join("refs/heads/out"), b"ref: refs/heads/unborn\n")?;
-    assert!(mirror.verify_deletions(&refs, &changes).is_err());
-    prune.verify_deletions(&refs, &changes)?;
+    assert!(fallback.verify_deletions(&refs, &changes, &matching).is_err());
+    assert!(mirror.verify_deletions(&refs, &changes, &plain).is_err());
+    prune.verify_deletions(&refs, &changes, &single)?;
     fs::write(root.join("packed-refs"), format!("{old} refs/heads/local-out\n"))?;
-    assert!(prune.verify_deletions(&refs, &changes).is_err());
-    prune.verify_deletions(&refs, &[])?;
+    assert!(prune.verify_deletions(&refs, &changes, &single).is_err());
+    prune.verify_deletions(&refs, &[], &single)?;
     fs::remove_dir_all(root)?;
     Ok(())
 }

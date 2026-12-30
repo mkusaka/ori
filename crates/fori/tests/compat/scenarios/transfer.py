@@ -770,6 +770,32 @@ def urls(r):
     yield step('remote', 'get-url', '--push', 'z')
 
 
+def remote_url_scope(r, mode):
+    name = 'foo.bar'
+    opts = ['-c', 'url.read/.insteadOf=seed:']
+    if mode == 'global':
+        path = r.write('defaults', b'[remote "foo.bar"]\nurl = seed:a\nurl = seed:b\n')
+        r.env['GIT_CONFIG_GLOBAL'] = str(path)
+    elif mode == 'legacy':
+        r.write('.git/remotes/'+name, b'URL: seed:c\n')
+    else:
+        opts += ['-c', 'remote.foo.bar.url=seed:a', '-c', 'remote.foo.bar.url=seed:b']
+    if mode == 'local':
+        r.setup('config', 'remote.foo.bar.url', 'seed:c')
+    elif mode == 'worktree':
+        r.setup('config', 'extensions.worktreeConfig', 'true')
+        r.setup('config', '--worktree', 'remote.foo.bar.prune', 'true')
+    elif mode == 'other':
+        r.setup('config', 'remote.foo.bar.extra.url', 'seed:c')
+    elif mode == 'push':
+        opts += ['-c', 'remote.foo.bar.pushurl=seed:write']
+    yield step(*opts, 'remote')
+    yield step(*opts, 'ls-remote', '--get-url', name)
+    yield step(*opts, 'remote', 'get-url', name)
+    yield step(*opts, 'remote', 'get-url', '--all', name)
+    yield step(*opts, 'remote', 'get-url', '--push', '--all', name)
+
+
 def remote_mirror(r):
     seed(r)
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
@@ -10228,6 +10254,77 @@ def push_prune(r):
         b'refs/other/keep', b'refs/tmp/main', b'refs/tmp/topic']
 
 
+def push_prune_overlap(r, mode):
+    upstream_peer(r)
+    r.setup('config', '--unset-all', 'remote.origin.fetch')
+    peer = '../peer'
+    dst = 'refs/heads/gone'
+    r.setup('push', '-q', peer, 'main', 'main:'+dst, 'main:refs/heads/remove')
+    old = r.setup('rev-parse', 'main').strip()
+    r.setup('commit', '--allow-empty', '-qm', 'advance')
+    new = r.setup('rev-parse', 'main').strip()
+    heads = 'refs/heads/*:refs/heads/*'
+    tags = 'refs/tags/*:refs/heads/*'
+    save = 'refs/tags/*:refs/saved/*'
+    specs = [heads, tags]
+    args = ['--prune']
+    if mode == 'matching':
+        specs = [':', tags]
+    elif mode == 'duplicate':
+        specs = [heads, heads, tags]
+    elif mode == 'explicit':
+        specs.append(':'+dst)
+    elif mode == 'exclude':
+        specs.append('^'+dst)
+    elif mode == 'stale':
+        args.append('--force-with-lease='+dst+':')
+    elif mode == 'dry':
+        args.append('--dry-run')
+    elif mode in ('shadow', 'shadow-existing', 'mirror', 'mirror-prune'):
+        specs.insert(0, save)
+        if mode.startswith('mirror'):
+            args = ['--mirror'] if mode == 'mirror' else ['--mirror', '--prune']
+            for spec in specs:
+                r.setup('config', '--add', 'remote.origin.push', spec)
+            specs = []
+    existing = mode in ('second', 'matching', 'duplicate', 'shadow-existing')
+    if existing:
+        r.setup('tag', 'gone')
+    script = '#!/bin/sh\ncat >rows\n'
+    if not existing:
+        script += 'git tag gone || exit 2\n'
+    if mode == 'restore':
+        script += 'git tag -d gone >/dev/null || exit 3\n'
+    if mode == 'veto':
+        script += 'exit 4\n'
+    r.write('.git/hooks/pre-push', script.encode()).chmod(0o755)
+    r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >sent\n').chmod(0o755)
+    yield step('push', '--porcelain', *args, 'origin', *specs)
+    rows = [line.split() for line in (r.root/'rows').read_bytes().splitlines()]
+    deletes = [row[2] for row in rows if row[0] == b'(delete)']
+    selected = existing and mode != 'shadow-existing'
+    keep = mode in ('exclude', 'stale')
+    expected = [b'refs/heads/remove']
+    if not selected and not keep:
+        expected.insert(0, dst.encode())
+    assert deletes == ([] if mode == 'mirror' else expected)
+    assert r.setup('for-each-ref', '--format=%(objectname)', 'refs/tags/gone').strip() == (
+        b'' if mode == 'restore' else new)
+    sent = r.root/peer/'sent'
+    if mode in ('veto', 'dry'):
+        assert not sent.exists()
+        assert r.setup('-C', peer, 'rev-parse', 'main', 'gone', 'remove').splitlines() == [old]*3
+    else:
+        assert r.setup('-C', peer, 'rev-parse', 'main').strip() == new
+        assert not r.setup('-C', peer, 'for-each-ref', 'refs/heads/remove')
+        gone = r.setup('-C', peer, 'for-each-ref', '--format=%(objectname)', dst).strip()
+        assert gone == (new if selected else old if keep else b'')
+        received = [line.split()[2] for line in sent.read_bytes().splitlines()]
+        assert received.count(dst.encode()) == (0 if keep else 1)
+        assert (b'refs/saved/gone' in received) == (mode == 'shadow-existing')
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
 def push_prune_hook(r, mode):
     upstream_peer(r)
     dst = 'refs/heads/gone'
@@ -11437,6 +11534,19 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.optional-blob': lambda r: push_optional_base(r, False),
          'push.physical': push_physical, 'push.urls': push_urls, 'push.negotiate': push_negotiate,
          'push.prune': push_prune,
+         'push.prune-overlap-second': lambda r: push_prune_overlap(r, 'second'),
+         'push.prune-overlap-matching': lambda r: push_prune_overlap(r, 'matching'),
+         'push.prune-overlap-duplicate': lambda r: push_prune_overlap(r, 'duplicate'),
+         'push.prune-overlap-shadow': lambda r: push_prune_overlap(r, 'shadow'),
+         'push.prune-overlap-existing': lambda r: push_prune_overlap(r, 'shadow-existing'),
+         'push.prune-overlap-mirror': lambda r: push_prune_overlap(r, 'mirror'),
+         'push.prune-overlap-mirror-prune': lambda r: push_prune_overlap(r, 'mirror-prune'),
+         'push.prune-overlap-explicit': lambda r: push_prune_overlap(r, 'explicit'),
+         'push.prune-overlap-exclude': lambda r: push_prune_overlap(r, 'exclude'),
+         'push.prune-overlap-stale': lambda r: push_prune_overlap(r, 'stale'),
+         'push.prune-overlap-restore': lambda r: push_prune_overlap(r, 'restore'),
+         'push.prune-overlap-veto': lambda r: push_prune_overlap(r, 'veto'),
+         'push.prune-overlap-dry': lambda r: push_prune_overlap(r, 'dry'),
          'push.prune-explicit': lambda r: push_prune_hook(r, 'explicit'),
          'push.prune-excluded': lambda r: push_prune_hook(r, 'excluded'),
          'push.prune-stale': lambda r: push_prune_hook(r, 'stale'),
@@ -12585,6 +12695,13 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.legacy-rewritten-reset': push_legacy_rewritten_reset,
          'push.legacy-alias-reset': push_legacy_alias_reset,
          'remote.track': remote_track, 'push.defaults': push_defaults, 'push.unqualified': push_unqualified,
+         'remote.url-scope-command': lambda r: remote_url_scope(r, 'command'),
+         'remote.url-scope-global': lambda r: remote_url_scope(r, 'global'),
+         'remote.url-scope-local': lambda r: remote_url_scope(r, 'local'),
+         'remote.url-scope-worktree': lambda r: remote_url_scope(r, 'worktree'),
+         'remote.url-scope-other': lambda r: remote_url_scope(r, 'other'),
+         'remote.url-scope-push': lambda r: remote_url_scope(r, 'push'),
+         'remote.url-scope-legacy': lambda r: remote_url_scope(r, 'legacy'),
          'ls-remote.local': listing, 'ls-remote.ssh': ssh_listing, 'remote.urls': urls, 'remote.edit': edit_remote,
          'remote.rename-progress': rename_progress, 'remote.set-head': set_remote_head,
          'remote.order': remote_order, 'remote.rename-veto': lambda r: remote_order(r, 'rename'),
