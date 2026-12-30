@@ -37,6 +37,7 @@ PASS dirty move preserved edits and path notice without hints
 PASS tracking config kept conflicting and independent peer edits
 PASS sparse refresh preserved the peer index
 PASS archive list retained existing output and symbolic link
+PASS nonregular ignore and attribute sources stopped before clean or add
 PASS post-save cleanup failure named the saved stash and retained the peer lock
 PASS stash cleanup peer dirty
 PASS stash cleanup peer clean
@@ -194,6 +195,14 @@ class Evidence(unittest.TestCase):
         rows[first] = rows[first].removesuffix(' 2') + ' 1'
         del rows[first+2]
         self.assertEqual(paths(rows), '16 path schedules, 31 checkpoints')
+
+    def test_rule_sources_precede_stash_cleanup(self):
+        rows = schedules()
+        i = rows.index('PASS nonregular ignore and attribute sources stopped before clean or add')
+        pair = rows[i:i+2]
+        for replacement in (pair[1:], [rows[i]] + pair, pair[::-1]):
+            with self.assertRaises(AssertionError):
+                paths(rows[:i] + replacement + rows[i+2:])
 
     def test_stash_reservations(self):
         rows = schedules()

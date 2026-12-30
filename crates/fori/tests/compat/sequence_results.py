@@ -56,7 +56,7 @@ def verdict(values, reason, action):
     return reason
 
 
-def trace(lines, trial):
+def trace(lines, trial, *, statuses=None):
     _, case, producer = trial
     actions = ['continue', 'abort', 'quit', 'skip']
     if case in ('detach', 'rebase'):
@@ -95,7 +95,10 @@ def trace(lines, trial):
                 require(controls.keys() == set(actions) and classified.keys() <= controls.keys(), 'wrong actions')
                 require(all(isinstance(v, str) and v for v in classified.values()), 'empty reason')
                 for action, values in controls.items():
-                    results[site + (action,)] = verdict(values, classified.get(action), action)
+                    identity = site + (action,)
+                    results[identity] = verdict(values, classified.get(action), action)
+                    if statuses is not None:
+                        statuses[identity] = (status, *values[:2])
     require(next(lines, None) is None, 'extra sequence rows')
     return sites, results
 
@@ -108,21 +111,34 @@ def legacy(path):
                 yield line[29:]
 
 
-def archive(path, item):
+def archive(path, item, *, trial=None, require_guards=False):
     limit = 12 << 20
     with path.open('rb') as stream:
         data = stream.read(limit + 1)
     require(len(data) <= limit and 'sha256:' + hashlib.sha256(data).hexdigest() == item['digest'],
             'wrong trace digest or size')
     with ZipFile(BytesIO(data)) as z:
-        require(sorted(z.namelist()) in (['sequence.jsonl'], ['sequence.jsonl', 'sequence.stderr']),
-                'expected one trace and optional producer stderr')
+        members = sorted(z.namelist())
+        if members == ['sequence.jsonl', 'sequence.stderr']:
+            # Digest verification binds the ZIP, but does not check member CRCs.
+            require(z.getinfo('sequence.stderr').file_size <= 12 << 20, 'oversized producer stderr')
+            with z.open('sequence.stderr') as stderr:
+                markers = [line.rstrip(b'\r\n') for line in stderr if line.startswith(b'PASS native sequence guards')]
+            if markers or require_guards:
+                expected = []
+                require(trial in TRIALS, 'missing trial identity for guard receipt')
+                if trial[1:] == ('detach', 'FG'):
+                    expected = [f'PASS native sequence guards {trial[0]} detach FG'.encode()]
+                require(markers == expected, 'missing, duplicate or misplaced native guard receipt')
+        else:
+            require(not require_guards and members == ['sequence.jsonl'],
+                    'missing stderr or wrong trace inventory')
         require(z.getinfo('sequence.jsonl').file_size <= 64 << 20, 'oversized trace')
         with z.open('sequence.jsonl') as stream:
             yield from stream
 
 
-def inventory(directory):
+def inventory(directory, *, require_guards=False):
     snapshot = json.loads((directory/'jobs.json').read_bytes(), object_pairs_hook=unique)
     jobs = snapshot['jobs']
     require(jobs and len(jobs) == snapshot['total_count'] == len({j['id'] for j in jobs}),
@@ -140,6 +156,7 @@ def inventory(directory):
             require(trial in TRIALS and trial not in trials, 'duplicate or unknown sequence job')
             trials[trial] = legacy(directory/f"{int(job['id'])}.log"), job['conclusion']
     if trials:
+        require(not require_guards, 'legacy job logs have no separate producer stderr')
         require(not any(j['name'].startswith('sequence shard ') for j in jobs), 'mixed trial formats')
         return sha, trials
     snapshot = json.loads((directory/'artifacts.json').read_bytes(), object_pairs_hook=unique)
@@ -162,12 +179,13 @@ def inventory(directory):
         require(run['head_sha'] == sha and str(run['id']) == directory.name, 'wrong artifact revision or run')
         require(name in names and names[name] not in trials, 'unexpected or repeated sequence archive')
         trial = names[name]
-        trials[trial] = archive(directory/(name + '.zip'), item), steps.get(trial)
+        lines = archive(directory/(name + '.zip'), item, trial=trial, require_guards=require_guards)
+        trials[trial] = lines, steps.get(trial)
     return sha, trials
 
 
-def review(directory):
-    sha, trials = inventory(directory)
+def review(directory, *, statuses=None, require_guards=False):
+    sha, trials = inventory(directory, require_guards=require_guards)
     verified = sites = 0
     outcomes = {}
     for trial in TRIALS:
@@ -176,7 +194,8 @@ def review(directory):
             continue
         lines, conclusion = trials[trial]
         try:
-            count, rows = trace(lines, trial)
+            trial_statuses = {} if statuses is not None else None
+            count, rows = trace(lines, trial, statuses=trial_statuses)
             counts = Counter(rows.values())
             failed = counts['unclassified'] + counts['exception']
             print(*trial, count, 'sites, unclassified', counts['unclassified'], 'exceptions', counts['exception'])
@@ -189,6 +208,8 @@ def review(directory):
         verified += 1
         sites += count
         outcomes.update(rows)
+        if statuses is not None:
+            statuses.update(trial_statuses)
     counts = Counter(outcomes.values())
     print(directory.name, sha, f'{verified}/{len(TRIALS)} traces, {sites} sites', dict(counts))
     return outcomes, verified == len(TRIALS)
@@ -205,17 +226,55 @@ def changes(before, after):
     return counts
 
 
-if __name__ == '__main__':
+def transitions(before, after, old_status, new_status):
+    """Keep exact statuses: a matched refusal is not a successful recovery."""
+    for key in sorted(before.keys() | after.keys()):
+        left, right = before.get(key), after.get(key)
+        if left not in ('unclassified', 'exception') and right not in ('unclassified', 'exception'):
+            continue
+        yield key, left, old_status.get(key), right, new_status.get(key)
+
+
+def report_changes(before, after, old_status, new_status, *, details=False):
+    counts = Counter()
+    for key, left, old, right, new in transitions(before, after, old_status, new_status):
+        _, case, _, phase, _, _, _, action = key
+        # Group only after joining by all eight fields. Keep the producer exit
+        # in the detailed rows even when both recovery clients agree.
+        prior = (left, *old[1:]) if old else (left,)
+        later = (right, *new[1:]) if new else (right,)
+        counts[case, phase, action, prior, later] += 1
+        if details:
+            print('action', json.dumps(dict(key=key, before=left, after=right, old=old, new=new)))
+    for (case, phase, action, prior, later), count in counts.items():
+        print('recovery', case, phase, action, prior, '->', later, count)
+    delta = changes(before, after)
+    print('unclassified changes', dict(delta))
+    # A prior exception supplies no recovery controls to compare.
+    return not delta['no later action'] and 'exception' not in before.values()
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--before', type=Path)
+    parser.add_argument('--details', action='store_true', help='print exact comparison rows for differences and exceptions')
+    parser.add_argument('--require-guards', action='store_true', help='require four native detach receipts and stderr')
     args = parser.parse_args()
+    if args.details and not args.before:
+        parser.error('--details requires --before')
     try:
-        current, complete = review(args.directory)
+        new_status = {} if args.before else None
+        current, complete = review(args.directory, statuses=new_status, require_guards=args.require_guards)
         if args.before:
-            previous, full = review(args.before)
-            print('unclassified changes', dict(changes(previous, current)))
-            complete &= full
-        raise SystemExit(not complete or any(v in ('unclassified', 'exception') for v in current.values()))
+            old_status = {}
+            previous, full = review(args.before, statuses=old_status)
+            matched = report_changes(previous, current, old_status, new_status, details=args.details)
+            complete &= full and matched
+        return int(not complete or any(v in ('unclassified', 'exception') for v in current.values()))
     except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
