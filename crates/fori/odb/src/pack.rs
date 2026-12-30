@@ -1054,6 +1054,9 @@ impl<H: HashKind> ObjectStore<H> {
                         let sample = timing.map(|work| (work, decode_work::Prefix::new(input.current_span())));
                         let mut refills = sample.as_ref().map(|_| decode_work::Refills::default());
                         input.refills = refills.as_mut();
+                        if VERIFY && kind == ObjectKind::Tree {
+                            input.tree_body(size);
+                        }
                         let mut decoder = match scratch.state.take() {
                             Some(z) => Decoder::reuse(input, z),
                             None => Decoder::new(input),

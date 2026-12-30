@@ -93,6 +93,63 @@ fn only_checked_pack_frames_seed_the_first_window() -> Test {
 }
 
 #[test]
+fn verified_split_tree_keeps_its_header_without_a_full_scan() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+        let root = guard.path().with_extension("objects");
+        fs::create_dir(&root)?;
+        let store = ObjectStore::<H>::open(&root, &Default::default())?;
+        let mut seed = 19u32;
+        let random: Vec<_> = (0..80_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        let mut tree = Vec::new();
+        for (i, oid) in random.chunks_exact(H::LEN).take(240).enumerate() {
+            write!(tree, "100644 f{i:03}\0")?;
+            tree.extend_from_slice(oid);
+        }
+        let mut pack = store.open_pack(&Default::default(), 128 << 10)?;
+        let id = pack.append(ObjectKind::Tree, &tree)?;
+        let blob = pack.append(ObjectKind::Blob, &random)?;
+        pack.finish(&Default::default())?;
+        let catalog = store.indexes(true)?;
+        let index = catalog.iter().next().ok_or("missing pack")?;
+        assert_eq!(index.find(&id)?, Some(12));
+        let next = index.find(&blob)?.ok_or("missing blob")?;
+        assert!((4108..16396).contains(&next));
+        let mut spans = Vec::new();
+        for measure in [false, true] {
+            let mut reader = store.reader();
+            if measure {
+                reader.measure_tree_work();
+            }
+            assert_eq!(reader.stored_header(&id)?, (ObjectKind::Tree, tree.len() as u64));
+            let mut bytes = Vec::new();
+            assert_eq!(reader.read(&id, &mut bytes)?, ObjectKind::Tree);
+            assert_eq!(bytes, tree);
+            let pack = index.opened.get().ok_or("missing pinned pack")?;
+            let region = Region { file: &pack.file, pos: 12, end: pack.end };
+            let window = reader.scratch.windows.first_mut().ok_or("missing window")?;
+            spans.push(window.cursor(index.checksum(), region).current_span().len());
+            assert_eq!(reader.read(&id, &mut bytes)?, ObjectKind::Tree);
+            assert_eq!(bytes, tree);
+            assert_eq!(reader.read(&blob, &mut bytes)?, ObjectKind::Blob);
+            assert_eq!(bytes, random);
+        }
+        fs::remove_dir_all(root)?;
+        assert_eq!(spans, [16384, 16384], "{} next={next}", H::FORMAT.name());
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn verified_body_reuses_one_lookup_without_reordering_packs() -> Test {
     use std::sync::atomic::Ordering;
 

@@ -537,6 +537,14 @@ multiple reads in one tree. `tree_refill_bytes` counts the bytes retained
 after clipping to the pack region, not consumed zlib input. A read can
 bring in later objects. Neither a read nor a split proves a disk miss.
 
+A verified whole tree that crosses an isolated 4 KiB page can keep that
+page and read another 12 KiB (tree up to 11 KiB) or 28 KiB (up to 27 KiB)
+instead of starting a 64 KiB scan. This applies only to the first exact
+continuation with more than 64 KiB available from the page start. A longer
+stream continues normally. The retained page is not counted again. Check
+whole-walk calls and repeated bytes alongside refill bytes: reading less
+now can move a later sibling's read out of the decode interval.
+
 `tree_refill_ns` is inside `tree_split_decode_ns`. It includes buffer
 resizing, the read and clipping, but not the earlier header lookup.
 The comparison reports the remainder separately; it includes window

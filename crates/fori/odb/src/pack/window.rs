@@ -99,13 +99,14 @@ impl<H: HashKind> Window<H> {
             self.bytes.clear();
             self.previous = None;
         }
-        Cursor { window: self, region, refills: None }
+        Cursor { window: self, region, refills: None, tree_span: None }
     }
 }
 pub(super) struct Cursor<'a, H: HashKind> {
     window: &'a mut Window<H>,
     pub(super) region: Region<'a>,
     pub(super) refills: Option<&'a mut super::decode_work::Refills>,
+    tree_span: Option<u16>,
 }
 // After slot selection the buffer about to be overwritten may already
 // cover one edge of the new span. Keep that edge in its final position.
@@ -169,6 +170,18 @@ fn refill(
 }
 
 impl<H: HashKind> Cursor<'_, H> {
+    // Leave the initial page plus at least 1 KiB for expansion. This is a
+    // read-ahead hint, never a bound on compressed input or decoded output.
+    pub(super) fn tree_body(&mut self, size: u64) {
+        self.tree_span = if size <= 11 * 1024 {
+            Some(16 * 1024)
+        } else if size <= 27 * 1024 {
+            Some(32 * 1024)
+        } else {
+            None
+        };
+    }
+
     // Limit hits to this cursor's region without changing either span.
     pub(super) fn current_span(&self) -> &[u8] {
         let pos = self.region.pos;
@@ -191,6 +204,7 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         if pos.wrapping_sub(w.start) < w.bytes.len() as u64 {
             return Ok(self.current_span());
         }
+        let tree_span = self.tree_span.take();
         if let Some((start, bytes)) = &mut w.previous
             && pos.wrapping_sub(*start) < bytes.len() as u64
         {
@@ -257,6 +271,16 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
             // for backward probes, without pulling in a gap or another slot.
             retained = used;
             capacity = (self.region.end - w.start) as usize;
+        } else if let Some(span) = tree_span
+            && sequential
+            && used == PAGE
+            && pos - w.start == PAGE as u64
+            && self.region.end - w.start > SCAN as u64
+            && (w.previous.is_none() || distant_scan)
+        {
+            // A tree crossing one random page isn't necessarily a scan.
+            retained = PAGE;
+            capacity = usize::from(span);
         } else if backward && small_tail {
             // The whole pack fits. Keep the tail and read only its missing prefix.
             capacity = w.start as usize;
