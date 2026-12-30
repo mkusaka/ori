@@ -48,6 +48,7 @@ on:
       - 'crates/fori/index/src/split/link.rs'
       - 'crates/fori/index/src/split/merge.rs'
       - 'crates/fori/index/src/bitmap/frame.rs'
+      - 'crates/fori/index/src/bitmap/expand.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'
