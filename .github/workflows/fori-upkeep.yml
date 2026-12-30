@@ -284,6 +284,9 @@ jobs:
       - name: Check GC alongside both foreground maintenance tasks
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_group.py" --kind '${{ matrix.kind }}' --native
+      - name: Check automatic ref packing with pending objects and scheduling hooks
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' && endsWith(matrix.kind, '-files') }}
+        run: python3 "$SUITE/upkeep_pack_schedule.py" --kind '${{ matrix.kind }}'
       - name: Compare GC and independent ref packing in both orders
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_refs.py" --kind '${{ matrix.kind }}' --native

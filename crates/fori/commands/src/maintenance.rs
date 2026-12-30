@@ -171,8 +171,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     let due = |ctx: &Context<'_>| match ctx.repo.layout.format {
-        fori_core::Format::Sha1 => needed::<fori_core::Sha1>(ctx, &tasks),
-        fori_core::Format::Sha256 => needed::<fori_core::Sha256>(ctx, &tasks),
+        fori_core::Format::Sha1 => check_tasks::<fori_core::Sha1>(ctx, &tasks, !query),
+        fori_core::Format::Sha256 => check_tasks::<fori_core::Sha256>(ctx, &tasks, !query),
     };
     if query {
         return Ok(if due(ctx)? { ExitStatus::Success } else { ExitStatus::Failure });
@@ -220,6 +220,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 fn needed<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task]) -> Result<bool> {
+    check_tasks::<H>(ctx, tasks, false)
+}
+
+fn check_tasks<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task], probe: bool) -> Result<bool> {
     let cfg = &ctx.repo.config;
     let root = &ctx.repo.layout.objects_dir;
     for task in tasks {
@@ -263,7 +267,25 @@ fn needed<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task]) -> Result<b
                 count >= limit
             }
             Task::PackRefs => match ctx.repo.layout.ref_storage {
-                fori_repo::RefStorage::Files => crate::effects::refs::files::<H>(ctx)?.pack_required(|_| true)?,
+                fori_repo::RefStorage::Files => {
+                    let objects = ctx.objects::<H>()?;
+                    let files = crate::effects::refs::files::<H>(ctx)?;
+                    if probe {
+                        // Only the final scheduling pass diagnoses missing tips. A
+                        // detached worker must run even below threshold to do so.
+                        let missing = std::cell::Cell::new(false);
+                        let due = files.pack_required_with(|_, id| {
+                            let present = objects.contains(&id)?;
+                            if !present {
+                                missing.set(true);
+                            }
+                            Ok(present)
+                        })?;
+                        due || missing.get()
+                    } else {
+                        files.pack_required_with(|name, id| refs::pack_tip_present(&objects, name, id))?
+                    }
+                }
                 fori_repo::RefStorage::Reftable => crate::effects::refs::tables::<H>(ctx)?.optimize_required()?,
             },
         };
@@ -341,8 +363,15 @@ fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, task
                     if !after && opens_store && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
                         sampled = true;
                     }
-                    if (sampled || !after) && !needed::<H>(ctx, &[task])? {
-                        continue;
+                    let defer_pack = task == Task::PackRefs
+                        && foreground[0] == Some((Task::Expire, false))
+                        && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files;
+                    if sampled || !after {
+                        // Validate a deferred scan now, but decide only after the hook.
+                        let due = check_tasks::<H>(ctx, &[task], defer_pack)?;
+                        if !defer_pack && !due {
+                            continue;
+                        }
                     }
                 }
                 let index = usize::from(foreground[0].is_some());
@@ -625,24 +654,48 @@ pub(super) fn group<H: fori_core::HashKind>(
             return Ok(status);
         }
     }
-    // Git evaluates the auto condition before scheduling a foreground
-    // task, even when another task already qualified the whole run.
-    let pack_refs = tasks.contains(&Task::PackRefs) && (!run.auto || needed::<H>(ctx, &[Task::PackRefs])?);
-    if run.auto && !loose && !incremental && packs.is_none() && !expire && !cleanup && worktrees.is_none() {
-        if !pack_refs && graph.is_none() {
+    // A prior foreground task's hook can change loose tips before Git counts them.
+    let defer_pack = run.auto
+        && expire
+        && tasks.contains(&Task::PackRefs)
+        && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files
+        && tasks.iter().take_while(|t| **t != Task::PackRefs).any(|t| *t == Task::Expire);
+    // Falling back from idle GC can bring an already sampled task. Counting
+    // twice would repeat diagnostics for each missing tip.
+    let sampled_pack = ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files
+        && matches!(run.companion, Some(GcTask::Foreground { tasks, .. })
+            if tasks[0] == Some((Task::PackRefs, false)));
+    let pack_refs = tasks.contains(&Task::PackRefs)
+        && (!run.auto
+            || sampled_pack
+            || check_tasks::<H>(ctx, &[Task::PackRefs], defer_pack || matches!(run.phase, Phase::Check))?);
+    if run.auto && !pack_refs && !loose && !incremental && packs.is_none() && !expire && !cleanup && worktrees.is_none()
+    {
+        if graph.is_none() {
             return Ok(ExitStatus::Success);
         }
         let hooks = fori_repo::Hooks::new(&ctx.repo)?;
         if (hooks.find("pre-auto-gc").is_some() || hooks.configured("pre-auto-gc")?.next().is_some())
-            && !needed::<H>(ctx, tasks)?
+            && !needed::<H>(ctx, &[Task::Graph])?
         {
             return Ok(ExitStatus::Success);
         }
     }
     let Some(permit) = run.acquire(ctx)? else { return Ok(ExitStatus::Success) };
+    let changed = |err: Error| match err.reason() {
+        Reason::Unsupported(_) => Error::invalid("pack layout changed during maintenance"),
+        _ => err,
+    };
     for task in tasks {
         let status = match task {
-            Task::PackRefs if pack_refs => pack_refs_task(ctx, run.auto)?,
+            Task::PackRefs => {
+                let due = if defer_pack { needed::<H>(ctx, &[*task]).map_err(changed)? } else { pack_refs };
+                if !due {
+                    continue;
+                }
+                permit.check()?;
+                pack_refs_task(ctx, run.auto)?
+            }
             Task::Expire if expire => expire_task(ctx, run)?,
             _ => continue,
         };
@@ -660,10 +713,6 @@ pub(super) fn group<H: fori_core::HashKind>(
         background::release(None)?;
     }
     let grouped = Invocation { phase: Phase::Grouped, child: false, ..run };
-    let changed = |err: Error| match err.reason() {
-        Reason::Unsupported(_) => Error::invalid("pack layout changed during maintenance"),
-        _ => err,
-    };
     let mut refresh = false;
     for task in tasks {
         permit.check()?;
@@ -834,6 +883,12 @@ impl Invocation {
                 continue;
             }
             permit.check()?;
+            if self.auto && !after && !sampled && task == Task::PackRefs && tasks[0] == Some((Task::Expire, false)) {
+                if !needed::<H>(ctx, &[task]).map_err(changed)? {
+                    continue;
+                }
+                permit.check()?;
+            }
             let status = match task {
                 Task::PackRefs => pack_refs_task(ctx, self.auto),
                 Task::Expire => expire_task(ctx, *self),
