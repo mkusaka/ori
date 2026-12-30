@@ -36,7 +36,9 @@ impl<'a, H: HashKind> CacheTree<'a, H> {
         }
         let valid =
             if count < 0 { None } else { Some((count as usize, Id::from_bytes(take(data, H::LEN)?).ok_or_else(bad)?)) };
-        let mut children = Vec::new();
+        // Most directories have few children. Bound speculation on an
+        // untrusted count, including at every level of a truncated tree.
+        let mut children = Vec::with_capacity((n as usize).min(32));
         for _ in 0..n {
             children.push(Self::parse(data, depth + 1)?);
         }
@@ -77,6 +79,27 @@ impl<'a, H: HashKind> CacheTree<'a, H> {
         self.children.get(i)
     }
 }
+#[test]
+fn child_reservation_neither_limits_wide_trees_nor_trusts_truncated_counts() -> Result<()> {
+    use fori_core::Sha1;
+    for n in [0, 1, 5, 32, 33, 90] {
+        let mut bytes = format!("\0-1 {n}\n").into_bytes();
+        for i in 0..n {
+            bytes.extend_from_slice(format!("{i:02}\0-1 0\n").as_bytes());
+        }
+        let tree = Index::<Sha1>::decode_cache(&bytes, 0)?;
+        assert_eq!(tree.children.len(), n);
+        if n <= 32 {
+            assert_eq!(tree.children.capacity(), n);
+        }
+        bytes.pop();
+        assert!(Index::<Sha1>::decode_cache(&bytes, 0).is_err());
+    }
+    assert!(Index::<Sha1>::decode_cache(b"\0-1 2147483647\n", 0).is_err());
+    assert!(Index::<Sha1>::decode_cache(b"\0-1 2\nb\0-1 0\na\0-1 0\n", 0).is_err());
+    Ok(())
+}
+
 #[test]
 fn invalidation_follows_components_and_removes_only_an_exact_subtree() {
     use fori_core::Sha1;

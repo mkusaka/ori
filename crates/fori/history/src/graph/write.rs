@@ -151,7 +151,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
                 Err(err) => return Err(err),
             }
             let first = plan.edges.len();
-            let commit = Commit::<H>::collect(&buf, |parent| {
+            let commit = Commit::<H>::collect(&buf, true, |parent| {
                 if plan.rows.len() >= limit {
                     return Ok(());
                 }

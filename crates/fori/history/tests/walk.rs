@@ -81,6 +81,48 @@ impl Repo {
 }
 
 #[test]
+fn counts_follow_verified_parents_without_needing_dates() -> Test {
+    use fori_core::ObjectKind;
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::init::<H>()?;
+        let store = repo.store::<H>()?;
+        let tree = store.write(ObjectKind::Tree, b"")?;
+        let write = |headers: &str| store.write(ObjectKind::Commit, format!("tree {tree}\n{headers}").as_bytes());
+        let root = write("\nroot")?;
+        let left = write(&format!("parent {root}\n\nleft"))?;
+        let right = write(&format!("parent {root}\n\nright"))?;
+        let tip = write(&format!("parent {left}\nparent {right}\n\nmerge"))?;
+        let history = || History::new(&store, Overrides::default());
+        assert_eq!(history().count_reachable(&[tip, right, tip], &[left])?, 2);
+        assert_eq!(history().count_reachable(&[tip], &[])?, 4);
+        let mut overrides = Overrides::default();
+        overrides.keep_true_parents = true;
+        overrides.shallow(tip);
+        let shallow = History::new(&store, overrides);
+        assert_eq!(shallow.graft_ids().collect::<Vec<_>>(), [tip]);
+        assert_eq!(shallow.count_reachable(&[tip], &[])?, 1);
+        let mut overrides = Overrides::default();
+        overrides.replace(tip, right);
+        overrides.graft(tip, vec![left]);
+        assert_eq!(History::new(&store, overrides).count_reachable(&[tip], &[right])?, 2);
+        let mut overrides = Overrides::default();
+        overrides.replace(tip, right);
+        assert_eq!(History::new(&store, overrides).count_reachable(&[tip], &[])?, 2);
+        let truncated = write(&format!("parent {root}\n"))?;
+        let bad_parent = write(&format!("parent {}\n\n", "z".repeat(H::LEN * 2)))?;
+        let bad_tree = store.write(ObjectKind::Commit, b"tree invalid\n\n")?;
+        for bad in [truncated, bad_tree, bad_parent, tree] {
+            let mut overrides = Overrides::default();
+            overrides.shallow(bad);
+            assert!(History::new(&store, overrides).count_reachable(&[bad], &[]).is_err());
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn nested_tags() -> Test {
     use fori_core::ObjectKind;
     use fori_history::{Peel, peel, peel_with};

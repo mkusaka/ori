@@ -287,6 +287,32 @@ fn compressed_restart_strips_the_full_previous_name_even_for_equal_paths() -> Re
 }
 
 #[test]
+fn diff_projection_checks_sparse_modes_and_each_unshared_component() -> Result<()> {
+    for version in [2, 3, 4] {
+        let rows: &[(&[u8], u8)] = &[(b"a/b/c", 0), (b"a/b/d", 0), (b"a/e/f/g", 0), (b"z", 0)];
+        let bytes = encoded(version, rows)?;
+        let diff = Image::<Sha1>::open_for_diff(bytes.clone())?;
+        assert!(diff.racy().is_empty());
+        for (i, &(path, _)) in rows.iter().enumerate() {
+            let row = diff.row(i)?;
+            assert_eq!((row.path, row.mode), (path, 0o100644));
+        }
+        let mut directory = bytes;
+        directory[12 + 24..12 + 28].copy_from_slice(&0o040000u32.to_be_bytes());
+        assert!(Image::<Sha1>::open_for_diff(directory).is_err());
+        for bad in [b"a/b/d//e".as_slice(), b"a/b/d/", b"a//d"] {
+            let data = encoded(version, &[(b"a/b/c", 0), (bad, 0)])?;
+            assert!(Image::<Sha1>::open_for_diff(data).is_err());
+        }
+    }
+    let mut nul = encoded(2, &[(b"a/b/c", 0), (b"a/b/def", 0)])?;
+    let last = nul.len() - Sha1::LEN - 72;
+    nul[last + 62 + 5] = 0;
+    assert!(Image::<Sha1>::open_for_diff(nul).is_err());
+    Ok(())
+}
+
+#[test]
 fn stat_words_preserve_wire_order_and_racy_scan_inputs() -> Result<()> {
     let stat = StatData {
         ctime: Timestamp { sec: 0x81020304, nsec: 0x05060708 },
@@ -309,11 +335,14 @@ fn stat_words_preserve_wire_order_and_racy_scan_inputs() -> Result<()> {
         assert_eq!(&bytes[start..start + 40], expected);
     }
     encode::finish::<Sha1>(&mut bytes, 0, false)?;
+    let diff = Image::<Sha1>::open_for_diff(bytes.clone())?;
     let image = Image::<Sha1>::open(bytes.clone(), stat.mtime, true)?;
     assert_eq!(image.racy().iter().map(|s| s.index()).collect::<Vec<_>>(), [0]);
     for (i, mode) in [0o100755, 0o160000].into_iter().enumerate() {
         let row = image.row(i)?;
         assert_eq!((row.stat, row.mode), (stat, mode));
+        let projected = diff.row(i)?;
+        assert_eq!((projected.stat, projected.mode), (stat, mode));
     }
     let later = Timestamp { nsec: stat.mtime.nsec + 1, ..stat.mtime };
     assert!(Image::<Sha1>::open(bytes, later, true)?.racy().is_empty());

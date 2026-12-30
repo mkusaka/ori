@@ -98,10 +98,10 @@ impl<'a, H: HashKind> Commit<'a, H> {
     }
 
     pub fn parse(raw: &'a [u8]) -> Result<Self> {
-        Self::collect(raw, |_| Ok(()))
+        Self::collect(raw, true, |_| Ok(()))
     }
 
-    pub(crate) fn collect(raw: &'a [u8], mut parent: impl FnMut(Id<H>) -> Result<()>) -> Result<Self> {
+    pub(crate) fn collect(raw: &'a [u8], dated: bool, mut parent: impl FnMut(Id<H>) -> Result<()>) -> Result<Self> {
         let mut rest = raw;
         let tree = Id::parse(field(&mut rest, b"tree ")?)?;
         let start = rest;
@@ -114,7 +114,8 @@ impl<'a, H: HashKind> Commit<'a, H> {
         }
         let parents =
             start.get(..start.len().saturating_sub(rest.len())).ok_or_else(|| Error::corrupt("parent headers"))?;
-        Ok(Self { tree, parents, time: commit_time(rest).unwrap_or_default(), raw })
+        let time = if dated { commit_time(rest).unwrap_or_default() } else { 0 };
+        Ok(Self { tree, parents, time, raw })
     }
 
     pub fn parents(&self) -> impl Iterator<Item = Id<H>> + 'a {

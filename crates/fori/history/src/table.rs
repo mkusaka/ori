@@ -14,6 +14,7 @@ pub struct Position(pub(crate) u32);
 pub struct Overrides<H: HashKind> {
     replacements: HashMap<Id<H>, Id<H>>,
     grafts: HashMap<Id<H>, Option<Vec<Id<H>>>>,
+    single_shallow: Option<Id<H>>,
     shallow_file: bool,
     pub keep_true_parents: bool,
 }
@@ -24,15 +25,30 @@ impl<H: HashKind> Overrides<H> {
     }
 
     pub fn graft(&mut self, id: Id<H>, parents: Vec<Id<H>>) {
-        self.grafts.entry(id).or_insert(Some(parents));
+        if self.single_shallow != Some(id) {
+            self.grafts.entry(id).or_insert(Some(parents));
+        }
     }
 
     pub fn parents(&self, id: Id<H>) -> Option<&[Id<H>]> {
-        self.grafts.get(&id).map(|parents| parents.as_deref().unwrap_or_default())
+        self.override_for(id).map(Option::unwrap_or_default)
+    }
+
+    // Shallow boundaries suppress true parents even when ordinary grafts append.
+    fn override_for(&self, id: Id<H>) -> Option<Option<&[Id<H>]>> {
+        if self.single_shallow == Some(id) { Some(None) } else { self.grafts.get(&id).map(Option::as_deref) }
     }
 
     pub fn shallow(&mut self, id: Id<H>) {
-        self.grafts.insert(id, None);
+        // One boundary is common. Avoid a map allocation and hashing every commit.
+        if self.grafts.is_empty() && self.single_shallow.is_none_or(|first| first == id) {
+            self.single_shallow = Some(id);
+        } else {
+            if let Some(first) = self.single_shallow.take() {
+                self.grafts.insert(first, None);
+            }
+            self.grafts.insert(id, None);
+        }
     }
 
     /// Report malformed or duplicate lines to the driver; retain the first valid graft.
@@ -51,7 +67,7 @@ impl<H: HashKind> Overrides<H> {
                 invalid(line);
                 continue;
             };
-            if self.grafts.contains_key(&id) {
+            if self.override_for(id).is_some() {
                 invalid(line);
                 continue;
             }
@@ -75,7 +91,7 @@ impl<H: HashKind> Overrides<H> {
     }
 
     pub fn allows_graph(&self) -> bool {
-        !self.shallow_file && self.replacements.is_empty() && self.grafts.is_empty()
+        !self.shallow_file && self.single_shallow.is_none() && self.replacements.is_empty() && self.grafts.is_empty()
     }
 
     /// Resolve a replacement chain, preserving the caller's logical name separately.
@@ -128,6 +144,35 @@ impl<H: HashKind> Names<H> {
             }
         }
     }
+}
+
+#[test]
+fn one_shallow_boundary_stays_inline_until_another_arrives() -> Result<()> {
+    use fori_core::Sha1;
+    let a = Id::<Sha1>::parse(&[b'a'; 40])?;
+    let b = Id::<Sha1>::parse(&[b'b'; 40])?;
+    let mut overrides = Overrides::default();
+    assert!(overrides.allows_graph());
+    overrides.shallow(a);
+    assert!(!overrides.allows_graph());
+    overrides.read_shallow(format!("{a}\n").as_bytes())?;
+    overrides.graft(a, vec![b]);
+    let mut duplicates = 0;
+    overrides.read_grafts(format!("{a} {b}\n").as_bytes(), |_| duplicates += 1);
+    assert_eq!(duplicates, 1);
+    assert_eq!(overrides.grafts.capacity(), 0);
+    assert_eq!(overrides.parents(a), Some([].as_slice()));
+    assert_eq!(overrides.parents(b), None);
+    overrides.graft(b, vec![a]);
+    assert_eq!(overrides.parents(b), Some([a].as_slice()));
+    overrides.shallow(b);
+    assert_eq!(overrides.single_shallow, None);
+    assert_eq!(overrides.grafts.len(), 2);
+    for id in [a, b] {
+        assert_eq!(overrides.override_for(id), Some(None));
+    }
+    assert!(overrides.read_shallow(b"bad\n").is_err());
+    Ok(())
 }
 
 #[test]
@@ -258,7 +303,7 @@ impl<'a, H: HashKind> History<'a, H> {
     }
 
     pub fn graft_ids(&self) -> impl Iterator<Item = Id<H>> + '_ {
-        self.overrides.grafts.keys().copied()
+        self.overrides.single_shallow.into_iter().chain(self.overrides.grafts.keys().copied())
     }
 
     pub fn graph(&self) -> Option<&Graph<H>> {
@@ -388,11 +433,18 @@ impl<'a, H: HashKind> History<'a, H> {
         false
     }
 
-    fn read_row(&mut self, id: Id<H>) -> Result<Row<H>> {
+    fn read_row<const COUNT: bool>(&mut self, id: Id<H>) -> Result<Row<H>> {
+        let start = narrow(self.edges.len())?;
+        let mut link = |parent| -> Result<()> {
+            let pos = self.names.intern(parent)?;
+            if !COUNT {
+                self.edges.push(pos);
+            }
+            Ok(())
+        };
         if let Some(graph) = &self.graph
             && let Some(entry) = graph.find(id)?
         {
-            let start = narrow(self.edges.len())?;
             for parent in graph.parents(&entry) {
                 let parent = parent.ok_or_else(|| Error::corrupt("graph parent"))?;
                 if let Some(missing) = self.missing_parent
@@ -403,7 +455,7 @@ impl<'a, H: HashKind> History<'a, H> {
                         _ => err,
                     });
                 }
-                self.edges.push(self.names.intern(parent)?);
+                link(parent)?;
             }
             let generation = if entry.generation == 0 { u64::MAX } else { entry.generation };
             return Ok(Row {
@@ -421,24 +473,23 @@ impl<'a, H: HashKind> History<'a, H> {
             return Err(Error::invalid(format!("object {original} is not a commit")));
         }
         self.buffered_commit = Some(id);
-        let graft = self.overrides.grafts.get(&id);
+        let graft = self.overrides.override_for(id);
         let keep = graft.is_none() || (self.overrides.keep_true_parents && matches!(graft, Some(Some(_))));
-        let start = narrow(self.edges.len())?;
-        let commit = Commit::collect(&self.buffer, |parent| {
+        let commit = Commit::collect(&self.buffer, !COUNT, |parent| {
             if keep {
-                self.edges.push(self.names.intern(parent)?);
+                link(parent)?;
             }
             Ok(())
         })?;
         if let Some(Some(parents)) = graft {
             for &parent in parents {
-                self.edges.push(self.names.intern(parent)?);
+                link(parent)?;
             }
         }
         Ok(Row {
             tree: commit.tree,
             time: commit.time,
-            author: self.collect_author.then(|| commit.author_time()),
+            author: (!COUNT && self.collect_author).then(|| commit.author_time()),
             generation: u64::MAX,
             edges: start..narrow(self.edges.len())?,
         })
@@ -451,7 +502,6 @@ impl<'a, H: HashKind> History<'a, H> {
         if !self.names.ids.is_empty() || self.stops.is_some() {
             return self.excluding(tips, negative, Default::default())?.try_fold(0, |n, id| id.map(|_| n + 1));
         }
-        self.collect_author = false;
         let mut next = 0;
         let mut excluded = 0;
         for roots in [negative, tips] {
@@ -460,8 +510,7 @@ impl<'a, H: HashKind> History<'a, H> {
                 self.position(id)?;
             }
             while let Some(&id) = self.names.ids.get(next) {
-                self.edges.clear();
-                self.read_row(id)?;
+                self.read_row::<true>(id)?;
                 next += 1;
             }
         }
@@ -477,7 +526,7 @@ impl<'a, H: HashKind> History<'a, H> {
         let index = pos.0 as usize;
         if !self.loaded(pos) {
             let checkpoint = self.edges.len();
-            let row = self.read_row(id).inspect_err(|_| self.edges.truncate(checkpoint))?;
+            let row = self.read_row::<false>(id).inspect_err(|_| self.edges.truncate(checkpoint))?;
             self.rows.resize(self.names.ids.len(), None);
             *self.rows.get_mut(index).ok_or_else(|| Error::invalid("missing history slot"))? = Some(row);
         }

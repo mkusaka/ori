@@ -169,11 +169,65 @@ pub(super) fn read_ancestry_from<H: HashKind>(
     config: Option<&Config>,
 ) -> Result<()> {
     read_grafts_from(dir, overrides, config)?;
-    let shallow = optional(&dir.join("shallow"))?;
-    if !shallow.is_empty() {
-        overrides.read_shallow(&shallow)?;
+    let path = dir.join("shallow");
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io("read", path, e)),
+    };
+    shallow_boundaries(file, &path, overrides)
+}
+
+fn shallow_boundaries<H: HashKind>(
+    mut file: impl std::io::Read,
+    path: &Path,
+    overrides: &mut Overrides<H>,
+) -> Result<()> {
+    // Leave room for EOF after a single SHA-256 line. No size stat or heap
+    // buffer on this path; a short read alone does not imply EOF.
+    let mut buf = [0; 66];
+    let mut used = 0;
+    while let Some(rest) = buf.get_mut(used..).filter(|s| !s.is_empty()) {
+        match file.read(rest) {
+            Ok(0) if used == 0 => return Ok(()),
+            Ok(0) => return overrides.read_shallow(buf.get(..used).unwrap_or_default()),
+            Ok(n) => used += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::io("read", path, e)),
+        }
     }
-    Ok(())
+    let mut bytes = buf.to_vec();
+    file.read_to_end(&mut bytes).map_err(|e| Error::io("read", path, e))?;
+    overrides.read_shallow(&bytes)
+}
+
+#[test]
+fn shallow_reads_wait_for_eof_before_installing_boundaries() -> Result<()> {
+    use fori_core::{Sha1, Sha256};
+    use std::io::Read;
+    fn check<H: HashKind>() -> Result<()> {
+        let path = Path::new("shallow");
+        let mut overrides = Overrides::<H>::default();
+        shallow_boundaries(&b""[..], path, &mut overrides)?;
+        assert!(overrides.allows_graph());
+        let a = Id::<H>::parse(&vec![b'a'; 2 * H::LEN])?;
+        let b = Id::<H>::parse(&vec![b'b'; 2 * H::LEN])?;
+        let line = format!("{a}\n");
+        let pair = format!("{a}\n{b}\n");
+        for data in [line.as_bytes(), pair.as_bytes()] {
+            for cut in 0..=data.len() {
+                let (first, rest) = data.split_at(cut);
+                let mut overrides = Overrides::default();
+                shallow_boundaries(first.chain(rest), path, &mut overrides)?;
+                assert_eq!(overrides.parents(a), Some([].as_slice()));
+                assert_eq!(overrides.parents(b).is_some(), data.len() == pair.len());
+            }
+        }
+        assert!(shallow_boundaries(line.as_bytes().chain(&b"bad\n"[..]), path, &mut overrides).is_err());
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
 }
 
 pub(super) fn commit_graph<H: HashKind>(ctx: &Context<'_>, overrides: &Overrides<H>) -> Result<Option<Graph<H>>> {

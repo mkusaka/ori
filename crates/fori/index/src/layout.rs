@@ -206,11 +206,12 @@ impl Layout {
             if RANGES {
                 directories(&mut layout.directories, &mut active, prev, path, i, total)?;
             } else {
-                let base = prefix;
-                for n in memchr::memchr2_iter(0, b'/', tail) {
-                    let byte = *tail.get(n).ok_or_else(bad)?;
-                    prefix = validate::separator(prefix, base + n, byte, depth).map_err(component_error)?;
+                let mut suffix = tail;
+                while let Some(n) = memchr::memchr2(0, b'/', suffix) {
+                    let byte = *suffix.get(n).ok_or_else(bad)?;
+                    prefix = validate::separator(prefix, prefix + n, byte, depth).map_err(component_error)?;
                     depth += 1;
+                    suffix = suffix.get(n + 1..).ok_or_else(bad)?;
                 }
             }
             if row.stage() != 0 {

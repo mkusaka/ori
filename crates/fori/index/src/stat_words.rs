@@ -40,7 +40,8 @@ fn word(b: &[u8], i: usize, decode: &impl Fn([u8; 4]) -> u32) -> u32 {
     ensures ret is Some <==> b@.len() >= 40,
         ret is Some ==> fields(b@, 0, ret->Some_0.0, ret->Some_0.1),
 ))]
-#[inline]
+// Let non-racy scans discard all nine stat words and load only the mode.
+#[inline(always)]
 pub(super) fn read(b: &[u8], decode: impl Fn([u8; 4]) -> u32) -> Option<(StatData, u32)> {
     if b.len() < 40 {
         return None;
