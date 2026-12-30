@@ -181,7 +181,7 @@ pub(crate) fn archive(
     version: Version,
 ) -> Result<(Upload, bool)> {
     let mut helper = start(cwd, name, address, alias, None, version)?;
-    helper.standard_options(&Controls::default())?;
+    helper.standard_options(&Controls::default(), None)?;
     let unavailable = || Error::invalid("can't connect to subservice git-upload-archive");
     let request: &[u8] = match helper.connect {
         Some(Connect::Duplex) => b"connect git-upload-archive\n",
@@ -201,15 +201,20 @@ impl Helper {
         self.upload
     }
 
-    pub(super) fn open(mut self, operation: Operation, controls: Controls<'_>) -> Result<Peer> {
+    pub(super) fn open(
+        mut self,
+        operation: Operation,
+        controls: Controls<'_>,
+        family: Option<fori_net::process::Family>,
+    ) -> Result<Peer> {
         let push = operation == Operation::Push;
         let batch = match operation {
             Operation::List => self.fetch || self.import,
             Operation::Fetch => self.fetch,
             Operation::Push => self.push,
         };
-        if self.connect.is_some() || batch {
-            let accepted = self.standard_options(&controls)?;
+        if self.connect.is_some() || batch || family.is_some() {
+            let accepted = self.standard_options(&controls, family)?;
             if self.try_connect(operation)? {
                 let peer = match self.connect {
                     Some(Connect::Stateless) => Negotiated::stateless(self.into_upload()),
@@ -223,7 +228,9 @@ impl Helper {
             if batch {
                 return self.list(operation, controls).map(Peer::Helper);
             }
-            return Err(Error::unsupported("remote helper declined connect"));
+            if self.connect.is_some() {
+                return Err(Error::unsupported("remote helper declined connect"));
+            }
         }
         if !push && (controls.progress.is_some() || controls.verbose != 0) {
             return Err(Error::unsupported("helper progress or verbosity without fetch capability"));

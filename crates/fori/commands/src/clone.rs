@@ -304,14 +304,17 @@ fn prepare<'a>(
                 let mut fields = setting.splitn(2, |&b| b == b'=');
                 let name = fields.next().unwrap_or_default();
                 let value = fields.next().unwrap_or(b"true");
-                if name.eq_ignore_ascii_case(b"http.proxy") {
-                    if value.contains(&b'@') {
-                        return Err(Error::unsupported("clone proxy credentials"));
-                    }
+                let key = name.to_ascii_lowercase();
+                if (key == b"http.proxy" || key.starts_with(b"remote.") && key.ends_with(b".proxy"))
+                    && value.contains(&b'@')
+                {
+                    return Err(Error::unsupported("clone proxy credentials"));
+                }
+                if key == b"http.proxy" {
                     transfer::http::validate_proxy(value)?;
                 }
                 // Local clone settings must not grant trust to the source or change the planned layout.
-                match name.to_ascii_lowercase().as_slice() {
+                match key.as_slice() {
                     b"core.worktree"
                     | b"core.bare"
                     | b"core.repositoryformatversion"
@@ -623,6 +626,10 @@ fn prepare<'a>(
     }
     if helper {
         transfer::check_url(config, transport)?;
+    }
+    // Refuse an invalid repository route before contacting an independent bundle server.
+    if opts.bundle_uri.is_some() && matches!(endpoint, Endpoint::Http | Endpoint::Https) {
+        transfer::check_remote_url(config, name, &url)?;
     }
     let daemon = matches!(endpoint, Endpoint::Git(_));
     if daemon {
@@ -1428,7 +1435,16 @@ fn download<'a, H: HashKind>(
         options.promisor(Vec::new());
     }
     let reconnect = |depth| {
-        let peer = transfer::open_at_depth(config, cwd, &remote.url, opts.upload, opts.family, depth)?;
+        let peer = transfer::contact(
+            config,
+            cwd,
+            (remote.name, &remote.url),
+            opts.upload,
+            opts.family,
+            depth,
+            transfer::Controls::default(),
+        )?
+        .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
         let peer = transfer::server::Options::select(config, remote.name, &opts.server)?.apply(peer)?;
         peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)
     };

@@ -285,12 +285,12 @@ fn resolve(
 pub(super) fn open(
     config: &Config,
     cwd: &std::path::Path,
-    url: &[u8],
+    (remote, url): (Option<&[u8]>, &[u8]),
     version: fori_net::process::Version,
     push: Option<u8>,
     family: Option<Family>,
 ) -> Result<fori_net::session::Negotiated> {
-    let mut options = authenticated(config, cwd, url)?;
+    let mut options = with_credentials(config, cwd, url, settings(config, url, remote)?)?;
     options.family = match family {
         Some(Family::V4) => IpFamily::V4,
         Some(Family::V6) => IpFamily::V6,

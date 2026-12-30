@@ -152,8 +152,28 @@ def check(root, client):
             assert tip.strip() + b'\trefs/heads/main\n' in results[0]
         print(label, 'paired', flush=True)
 
+    for mode in ('wire', 'batch'):
+        for flags, family in [(['-4'], 'ipv4'), (['--ipv4', '-6'], 'ipv6')]:
+            for exe in (git, client):
+                result, lines = invoke(exe, 'clone', '-q', *flags, 'sample::'+mode, 'copy')
+                assert result.returncode == 0, (mode, family, result.stderr[:160], lines)
+                assert lines[:5] == ['capabilities', 'option progress false', 'option verbosity 0',
+                                     'option family '+family, 'connect git-upload-pack'], lines
+                assert sum(line.startswith('option family ') for line in lines) == 1, lines
+                assert ('list' in lines) == (mode == 'batch'), lines
+                assert setup('-C', 'copy', 'rev-parse', 'HEAD') == tip
+                setup('-C', 'copy', 'fsck', '--strict')
+                shutil.rmtree(root/'copy')
+            print(mode, family, 'paired', flush=True)
+
     if Path(git).resolve() == client:
         return
+    for mode in ('only', 'decline'):
+        result, lines = invoke(client, 'clone', '-6', 'sample::'+mode, 'bad')
+        assert result.returncode == 128 and not (root/'bad').exists(), (mode, result.returncode, lines)
+        assert not any(row.startswith(('connect ', 'list', 'fetch ')) for row in lines), lines
+        assert ('option family ipv6' in lines) == (mode == 'decline'), lines
+    print('missing or declined family refused before connect', flush=True)
     for mode in ('cut', 'invalid', 'trailing', 'none', 'decline', 'switch', 'missing'):
         result, lines = invoke(client, 'clone', '--progress', 'sample::'+mode, 'bad')
         assert result.returncode == 128 and not (root/'bad').exists(), (mode, result.returncode, lines)

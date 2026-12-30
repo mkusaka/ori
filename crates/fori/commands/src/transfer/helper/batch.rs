@@ -1,6 +1,7 @@
 use super::{Helper, line, native, transport_error};
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_net::{
+    process::Family,
     protocol::{Depth, Reference},
     session::push::{Reports, Status, Update},
 };
@@ -48,10 +49,18 @@ pub(crate) struct Batch {
 
 impl Helper {
     // Wire mode handles progress and verbosity itself; batch mode needs explicit settings honored.
-    pub(super) fn standard_options(&mut self, controls: &Controls<'_>) -> Result<bool> {
+    pub(super) fn standard_options(&mut self, controls: &Controls<'_>, family: Option<Family>) -> Result<bool> {
         let progress = self.option(&format!("progress {}", controls.show_progress()), false)?;
         let verbosity = if controls.quiet { 0 } else { u16::from(controls.verbose) + 1 };
         let verbose = self.option(&format!("verbosity {verbosity}"), false)?;
+        // A wire takeover cannot enforce the family after the helper has connected.
+        if let Some(family) = family {
+            let option = match family {
+                Family::V4 => "family ipv4",
+                Family::V6 => "family ipv6",
+            };
+            self.option(option, true)?;
+        }
         Ok((progress || controls.progress.is_none()) && (verbose || verbosity == 1))
     }
     fn option(&mut self, value: &str, required: bool) -> Result<bool> {

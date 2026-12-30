@@ -119,10 +119,24 @@ pub(crate) fn authorized_endpoint(config: &Config, url: &[u8]) -> Result<Endpoin
 }
 
 pub(crate) fn connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
-    let mut endpoint = authorized_endpoint(config, url)?;
-    if matches!(endpoint, Endpoint::Http | Endpoint::Https) {
-        http::settings(config, url, None)?;
+    checked_connection(config, None, url)
+}
+
+pub(crate) fn check_remote_url(config: &Config, name: &[u8], url: &[u8]) -> Result<Endpoint> {
+    checked_connection(config, Some(name), url).map(|(endpoint, _)| endpoint)
+}
+
+fn checked_connection(config: &Config, remote: Option<&[u8]>, url: &[u8]) -> Result<(Endpoint, Ssh)> {
+    let connection = prepare_connection(config, url)?;
+    if matches!(connection.0, Endpoint::Http | Endpoint::Https) {
+        http::settings(config, url, remote)?;
     }
+    Ok(connection)
+}
+
+// HTTP sessions validate their effective proxy in http::open, not a shadowed default here.
+fn prepare_connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
+    let mut endpoint = authorized_endpoint(config, url)?;
     match &mut endpoint {
         Endpoint::Git(git) => {
             let proxy = git_proxy(config, git.authority())?;
@@ -164,7 +178,7 @@ pub(crate) fn open_push(
         Some(name) => config::vcs_url(config, name, url)?,
         None => None,
     };
-    let (endpoint, ssh) = connection(config, vcs.as_deref().unwrap_or(url))?;
+    let (endpoint, ssh) = prepare_connection(config, vcs.as_deref().unwrap_or(url))?;
     if alias.is_none() && matches!(endpoint, Endpoint::Http | Endpoint::Https | Endpoint::External { .. }) {
         return Err(Error::unsupported("send-pack requires a direct connection"));
     }
@@ -174,7 +188,7 @@ pub(crate) fn open_push(
         if receive.is_some() {
             return Err(Error::unsupported("custom HTTP receive service"));
         }
-        return http::open(config, cwd, url, version, Some(controls.verbose), None).map(Peer::Wire);
+        return http::open(config, cwd, (alias, url), version, Some(controls.verbose), None).map(Peer::Wire);
     }
     if let Endpoint::Helper { name, address } = endpoint {
         if receive.is_some() {
@@ -182,7 +196,7 @@ pub(crate) fn open_push(
         }
         let alias = alias.ok_or_else(|| Error::unsupported("send-pack via helper"))?;
         let helper = helper::start(cwd, &name, &address, alias, Some(objects), version)?;
-        return helper.open(helper::Operation::Push, controls);
+        return helper.open(helper::Operation::Push, controls, None);
     }
     endpoint.open_push_version(cwd, &ssh, version, receive).map(Peer::Wire).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
@@ -265,7 +279,7 @@ pub(super) fn contact<'a>(
         Request::Fetch(controls) => (helper::Operation::Fetch, controls),
     };
     let vcs = config::vcs_url(config, alias, url)?;
-    let (mut endpoint, mut ssh) = connection(config, vcs.as_deref().unwrap_or(url))?;
+    let (mut endpoint, mut ssh) = prepare_connection(config, vcs.as_deref().unwrap_or(url))?;
     if let Endpoint::Git(git) = &mut endpoint {
         git.verbose = controls.verbose != 0;
     }
@@ -289,14 +303,14 @@ pub(super) fn contact<'a>(
         if upload.is_some() {
             return Err(Error::unsupported("custom HTTP upload service"));
         }
-        return http::open(config, cwd, url, version, None, family).and_then(wire);
+        return http::open(config, cwd, (Some(alias), url), version, None, family).and_then(wire);
     }
     if let Endpoint::Helper { name, address } = endpoint {
-        if upload.is_some() || depth.is_some() || family.is_some() {
-            return Err(Error::unsupported("custom service, lazy fetch or address family with remote helper"));
+        if upload.is_some() || depth.is_some() {
+            return Err(Error::unsupported("custom service or lazy fetch with remote helper"));
         }
         let helper = helper::start(cwd, &name, &address, alias, None, version)?;
-        return match helper.open(operation, controls)? {
+        return match helper.open(operation, controls, family)? {
             Peer::Wire(peer) => wire(peer),
             peer => Ok(Some(peer)),
         };
