@@ -130,6 +130,36 @@ both with `span` before attributing changes to the workflow. Percentiles
 use nearest rank for p90. The ten-minute count uses the indicated origin
 and includes runs exactly at the limit.
 
+## Compare integrated work-count jobs
+
+At the tested revision, run `python3 -B crates/fori/ci/count_jobs.py
+RUN_DIRECTORY FULL_HEAD_SHA` on a numeric run directory containing
+`jobs.json`, `artifacts.json` and any cached `counts-PANEL-SHA.zip` files.
+Use a default `fori-ci/check-integrated-*` run, not a manual selection.
+No download or extraction is needed to see job times.
+
+- The reader matches the original attempt and exact head, one label set,
+  static restore and parent download, then the ordered comparison and
+  publication steps. It accepts the old eight-job layout and the current
+  batches. Truncated old job names only confirm the visible prefix.
+- `wait` starts at job creation. `setup` runs from pickup through the start
+  of the first comparison. `span` covers earliest count job creation to
+  last count job finish, not the producer or the rest of the workflow.
+  Only a complete successful job set gets aggregate times. For standalone
+  jobs `model` keeps each leading job's actual start and duration and adds
+  the other panels' comparison and upload seconds. It assumes unchanged
+  pickup and execution times and no additional inter-step delay.
+- Artifact IDs come from exact names in the run manifest, not upload logs.
+  Each cached ZIP must match its digest and contain only `counts.json`.
+  Check both sizes and both clients for every planned operation. An error
+  arm is not a measurement even if the job succeeded. Reports must match
+  the checkout's limits, Linux x64 platform and static allocation probe.
+
+Exit 0 means complete count evidence, 1 means missing reports, unsuccessful
+jobs or error arms, and 2 means inconsistent inputs. A complete set does
+not establish which previous counts were available, whether the comparison
+threshold applied, or whether the entire workflow passed.
+
 ## Read a failed compatibility job
 
 The native client restore (or standalone ARM build) must succeed before a

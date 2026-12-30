@@ -48,6 +48,8 @@ def plan(panel):
 
 
 def manifest(path, run, head):
+    if path.stat().st_size > 8 << 20:
+        raise ValueError('oversized artifact listing')
     data = json.loads(path.read_bytes())
     if data['total_count'] != len(data['artifacts']):
         raise ValueError('incomplete artifact listing')
