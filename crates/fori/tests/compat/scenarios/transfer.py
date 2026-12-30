@@ -4079,6 +4079,114 @@ def pack_update_shallow(r):
     r.setup(*client, 'fsck', '--full', '--strict')
 
 
+def shallow_rounds(r, mode):
+    clone_source(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    for n in range(5):
+        r.setup('commit', '--allow-empty', '-qm', 'base '+str(n))
+    r.setup('branch', 'seed')
+    client = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    r.setup(*client, 'fetch', '-q', '--depth=3', '--no-write-fetch-head', '../repo', 'seed:refs/heads/base')
+    r.setup(*client, 'switch', '-q', 'base')
+    r.setup('branch', '-D', 'seed')
+    r.write('a', b'changed\n')
+    r.setup('commit', '-qam', 'tip')
+    history = r.setup('rev-list', 'HEAD').splitlines()
+    r.setup('switch', '--orphan', 'isolated')
+    r.write('a', b'unrelated\n')
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'isolated')
+    r.setup('switch', '-q', 'main')
+    dot = r.base/'client/.git'
+    cut = dot/'shallow'
+    assert cut.read_bytes() == history[3]+b'\n'
+    if mode == 'multiple':
+        # Git advertises grafts by ID, not in the input file's order.
+        cut.write_bytes(b''.join(oid+b'\n' for oid in sorted(history[2:4], reverse=True)))
+    if mode == 'stored':
+        for oid in history[4:]:
+            path = '.git/objects/'+oid[:2].decode()+'/'+oid[2:].decode()
+            r.write('../client/'+path, (r.cwd/path).read_bytes())
+            r.setup(*client, 'cat-file', '-e', oid.decode())
+    porcelain = mode in ('fetch', 'recursive', 'restricted')
+    if mode == 'recursive':
+        (dot/'modules').mkdir()
+    if porcelain or mode in ('diverged', 'skipping', 'batch'):
+        for n in range(17 if mode == 'batch' else 2):
+            r.setup(*client, 'commit', '--allow-empty', '-qm', 'local '+str(n))
+    if mode == 'restricted':
+        tree = r.setup(*client, 'rev-parse', 'HEAD:').strip().decode()
+        excluded = r.setup(*client, 'commit-tree', tree, '-m', 'other root').strip().decode()
+        r.setup(*client, 'branch', 'excluded', excluded)
+    before = cut.read_bytes(), cut.stat().st_ino
+    local = r.setup(*client, 'rev-list', 'HEAD').splitlines()
+    assert local[-1] == history[2 if mode == 'multiple' else 3]
+    if mode in ('noop', 'skipping'):
+        r.setup(*client, 'config', 'fetch.negotiationAlgorithm', mode)
+    unrelated = mode in ('isolated', 'multiple', 'stored', 'batch', 'nested')
+    name = 'refs/heads/isolated' if unrelated else 'refs/heads/main'
+    tip, blob = r.setup('rev-parse', name, name+':a').splitlines()
+    source = '../repo'
+    if mode == 'source':
+        r.setup('clone', '-q', '--depth=1', '--no-local', '.', '../source')
+        r.setup('-C', '../source', 'config', 'uploadpack.allowFilter', 'true')
+        source = '../source'
+    config = (dot/'config').read_bytes()
+    refs = r.setup(*client, 'for-each-ref')
+    args = ['-c', 'protocol.version='+('0' if mode == 'legacy' else '2')]
+    filtered = not porcelain and mode != 'plain'
+    if porcelain:
+        args.extend(['fetch', '-q', '--no-auto-maintenance',
+                     '--recurse-submodules' if mode == 'recursive' else '--no-recurse-submodules'])
+        if mode == 'restricted':
+            args.append('--negotiation-tip=base')
+        name += ':refs/remotes/other/main'
+    else:
+        args.extend(['fetch-pack', '--no-progress'])
+        if mode == 'nested':
+            args.extend(['--filter=tree:2', '--filter=combine:tree:1+blob:none'])
+        elif filtered:
+            args.append('--filter=blob:none')
+        if mode in ('refetch', 'update'):
+            args.append('--refetch' if mode == 'refetch' else '--update-shallow')
+    packets = yield from fetch_packets(r, *client, *args, source, name)
+    sent = [line.split(b'> ', 1)[1] for line in packets.splitlines()
+            if b'fetch-pack> ' in line or b'fetch> ' in line]
+    sent = [line for line in sent if line.startswith((b'shallow ', b'filter ', b'want ', b'have ', b'done'))]
+    roots = [b'shallow '+oid for oid in sorted(before[0].splitlines())]
+    filters = [b'filter blob:none'] if filtered else []
+    if mode == 'nested':
+        filters = [b'filter combine:tree:2+combine:tree:1%2bblob:none']
+    request = [*roots, *filters, b'want '+tip]
+    haves = [b'have '+oid for oid in local]
+    if mode == 'legacy':
+        assert sent[0].startswith(b'want '+tip+b' ')
+        assert sent[1:] == [*roots, *filters, *haves, b'done']
+    else:
+        if mode in ('noop', 'refetch'):
+            expected = [*request, b'done']
+        elif mode == 'batch':
+            expected = [*request, *haves[:16], *request, *haves[16:], *request, haves[17], b'done']
+        elif unrelated:
+            expected = [*request, *haves, *request, haves[0], b'done']
+        elif mode == 'source':
+            expected = [*request, *haves, *request, b'done']
+        else:
+            expected = request + (haves[::2] if mode == 'skipping' else haves)
+        assert sent == expected, (sent, expected)
+    objects = set(r.setup(*client, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)').splitlines())
+    assert tip in objects and (blob in objects) == (not filtered)
+    assert (cut.read_bytes(), cut.stat().st_ino) == before
+    assert (dot/'config').read_bytes() == config and not list(dot.rglob('*.lock')) and not list(dot.rglob('*.keep'))
+    if porcelain:
+        assert r.setup(*client, 'rev-parse', 'other/main').strip() == tip
+        assert (dot/'FETCH_HEAD').read_bytes().startswith(tip+b'\t')
+    else:
+        assert not (dot/'FETCH_HEAD').exists() and r.setup(*client, 'for-each-ref') == refs
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
 def pack_source_cut(r, mode):
     clone_source(r)
     r.setup('config', 'uploadpack.allowFilter', 'true')
@@ -11055,6 +11163,23 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch-pack.local-equal-dates': lambda r: pack_local_selection(r, 'equal-dates'),
          'fetch-pack.refetch': pack_refetch,
          'fetch-pack.update-shallow': pack_update_shallow,
+         'fetch-pack.graft-ready': lambda r: shallow_rounds(r, 'ready'),
+         'fetch-pack.graft-plain': lambda r: shallow_rounds(r, 'plain'),
+         'fetch-pack.graft-isolated': lambda r: shallow_rounds(r, 'isolated'),
+         'fetch-pack.graft-source': lambda r: shallow_rounds(r, 'source'),
+         'fetch-pack.graft-stored': lambda r: shallow_rounds(r, 'stored'),
+         'fetch-pack.graft-multiple': lambda r: shallow_rounds(r, 'multiple'),
+         'fetch-pack.graft-diverged': lambda r: shallow_rounds(r, 'diverged'),
+         'fetch-pack.graft-skipping': lambda r: shallow_rounds(r, 'skipping'),
+         'fetch-pack.graft-batch': lambda r: shallow_rounds(r, 'batch'),
+         'fetch-pack.graft-noop': lambda r: shallow_rounds(r, 'noop'),
+         'fetch-pack.graft-refetch': lambda r: shallow_rounds(r, 'refetch'),
+         'fetch-pack.graft-update': lambda r: shallow_rounds(r, 'update'),
+         'fetch-pack.graft-nested': lambda r: shallow_rounds(r, 'nested'),
+         'fetch-pack.graft-legacy': lambda r: shallow_rounds(r, 'legacy'),
+         'fetch.graft-direct': lambda r: shallow_rounds(r, 'fetch'),
+         'fetch.graft-recursive': lambda r: shallow_rounds(r, 'recursive'),
+         'fetch.graft-restricted': lambda r: shallow_rounds(r, 'restricted'),
          'fetch-pack.cut-plain': lambda r: pack_source_cut(r, 'plain'),
          'fetch-pack.cut-legacy': lambda r: pack_source_cut(r, 'legacy'),
          'fetch-pack.cut-marked': lambda r: pack_source_cut(r, 'marked'),

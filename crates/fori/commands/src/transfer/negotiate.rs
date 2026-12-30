@@ -456,24 +456,41 @@ pub(super) fn offers<H: HashKind>(
     Ok(commits)
 }
 
-// A depth request uses a single fetch_with RPC. Fill its first have window
-// from history so a diverged reference can still expose a common parent.
-pub(super) fn clone_window<H: HashKind>(
+fn from_tips<'a, H: HashKind>(
+    store: &'a ObjectStore<H>,
+    tips: &[Id<H>],
+    shallow: &[Id<H>],
+) -> Result<(History<'a, H>, Queue)> {
+    // Stop both offers and ACK propagation at the same cut, even if an
+    // alternate or an earlier transfer still holds the hidden parents.
+    let mut overrides = fori_history::Overrides::default();
+    for &id in shallow {
+        overrides.shallow(id);
+    }
+    let mut history = History::new(store, overrides);
+    let mut queue = Queue::default();
+    for &tip in tips {
+        let pos = history.position(tip)?;
+        queue.enqueue(&mut history, pos, State::default())?;
+    }
+    Ok((history, queue))
+}
+
+// Direct requests have a single have window. Let a diverged reference
+// expose a common parent without sending the whole local history.
+pub(super) fn initial_window<H: HashKind>(
     session: &Session<H>,
     store: &ObjectStore<H>,
     algorithm: Algorithm,
     tips: &mut Vec<Id<H>>,
+    shallow: &[Id<H>],
 ) -> Result<()> {
     const INITIAL_FLUSH: usize = 16;
-    if tips.is_empty() || tips.len() >= INITIAL_FLUSH || !session.supports_rounds() {
+    if tips.is_empty() || tips.len() >= INITIAL_FLUSH {
         return Ok(());
     }
-    let mut history = History::new(store, Default::default());
-    let mut queue = Queue::default();
-    for tip in tips.drain(..) {
-        let pos = history.position(tip)?;
-        queue.enqueue(&mut history, pos, State::default())?;
-    }
+    let (mut history, mut queue) = from_tips(store, tips, shallow)?;
+    tips.clear();
     while tips.len() < INITIAL_FLUSH {
         let Some(id) = queue.next(&mut history, algorithm, session)? else { break };
         tips.push(id);
@@ -485,13 +502,13 @@ pub(super) fn start_with<H: HashKind>(
     mut session: Session<H>,
     store: &ObjectStore<H>,
     algorithm: Algorithm,
-    (wants, filter): (&[Id<H>], Option<BlobFilter>),
+    (wants, shallow, filter): (&[Id<H>], &[Id<H>], Option<BlobFilter>),
     tips: &[Id<H>],
     include: &std::collections::BTreeSet<Id<H>>,
     mut change: impl FnMut(Id<H>, bool) -> std::io::Result<()>,
 ) -> Result<Pack> {
     let finish = |session: Session<H>, haves: &[Id<H>], change| {
-        session.fetch_with(wants, haves, &[], None, filter, change).map_err(transport_error)
+        session.fetch_with(wants, haves, shallow, None, filter, change).map_err(transport_error)
     };
     let tips = if algorithm == Algorithm::Noop { &[][..] } else { tips };
     let stateful = algorithm == Algorithm::Skipping && session.stateful_rounds() && !tips.is_empty();
@@ -502,12 +519,7 @@ pub(super) fn start_with<H: HashKind>(
         let offers: Vec<_> = include.iter().chain(tips.iter().filter(|id| !include.contains(id))).copied().collect();
         return finish(session, &offers, change);
     }
-    let mut history = History::new(store, Default::default());
-    let mut queue = Queue::default();
-    for &tip in tips {
-        let pos = history.position(tip)?;
-        queue.enqueue(&mut history, pos, State::default())?;
-    }
+    let (mut history, mut queue) = from_tips(store, tips, shallow)?;
     let mut haves = Vec::new();
     let mut common = Vec::new();
     if stateful {
@@ -568,7 +580,7 @@ pub(super) fn start_with<H: HashKind>(
         }
         let previous = common.len();
         session = match session
-            .negotiate_filtered_with(wants, &haves, &mut common, filter, &mut change)
+            .negotiate_shallow_with(wants, &haves, &mut common, shallow, filter, &mut change)
             .map_err(transport_error)?
         {
             Progress::Ready(pack) => break pack,

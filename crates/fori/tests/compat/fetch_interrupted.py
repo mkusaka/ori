@@ -799,6 +799,58 @@ def pack_receipts(base, cli, trace, table):
     print('reftable' if table else 'files', 'fetch-pack lock and adopted keep receipts PASS', flush=True)
 
 
+def interrupted_shallow_round(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.env.update(GIT_DEFAULT_HASH=algo, GIT_DEFAULT_REF_FORMAT='reftable' if table else 'files')
+    client = ['-C', '../client']
+    r.git('init -qb local ../client')
+    r.git([*client, 'fetch', '-q', '--depth=1', '--no-write-fetch-head', '../repo', 'HEAD:refs/heads/base'])
+    tip = r.commit('three').encode()
+    r.git('clone -q --depth=1 --no-local . ../source')
+    r.git('-C ../source config uploadpack.allowFilter true')
+    dot = base/'client/.git'
+    cut = dot/'shallow'
+    receipt = dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    config = (dot/'config').read_bytes()
+    before = cut.read_bytes(), cut.stat().st_ino
+    refs = r.git([*client, 'for-each-ref'])
+    inventory = [*client, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)']
+    objects = r.git(inventory)
+    # The shallow source lacks the offered commit. Deliver its NAK, then
+    # consume the final request but withhold the entire pack response.
+    gate = base/'gate'
+    gate.write_bytes(b'''#!/bin/sh
+set -e
+git upload-pack --stateless-rpc --advertise-refs "$@"
+git upload-pack --stateless-rpc "$@"
+git upload-pack --stateless-rpc "$@"
+git upload-pack --stateless-rpc "$@" >/dev/null
+touch ../final-request
+exit 1
+''')
+    gate.chmod(0o755)
+    args = [*client, '-c', 'protocol.version=2', 'fetch-pack', '--no-progress', '--filter=blob:none',
+            '--from-promisor', '--update-shallow', '-k', '--lock-pack']
+    target = ['../source', tip.decode()+' refs/heads/main']
+    result = r.run([*args, '--upload-pack=../gate', *target], exe=cli)
+    assert (base/'final-request').exists() and result.returncode == 128 and not result.stdout, result
+    assert (cut.read_bytes(), cut.stat().st_ino) == before and not list((dot/'objects/pack').iterdir())
+    assert r.git(inventory) == objects and not list(dot.rglob('*.lock'))
+    assert r.git([*client, 'for-each-ref']) == refs and receipt.read_bytes() == b'previous\n'
+    retry = r.run([*args, *target], exe=cli)
+    keep, = dot.rglob('*.keep')
+    assert retry.returncode == 0 and retry.stdout == (
+        b'lock '+str(keep.relative_to(dot.parent)).encode()+b'\n'+tip+b' refs/heads/main\n'), retry
+    assert keep.with_suffix('.promisor').read_bytes() == tip+b' refs/heads/main\n'
+    assert cut.read_bytes() == before[0]+tip+b'\n' and not list(dot.rglob('*.lock'))
+    assert (dot/'config').read_bytes() == config and receipt.read_bytes() == b'previous\n'
+    assert r.git([*client, 'for-each-ref']) == refs
+    r.git([*client, 'fsck', '--full', '--strict'])
+    print(algo, 'shallow NAK, interrupted final response and verified retry PASS', flush=True)
+
+
 def filtered_cut_retry(base, cli, trace, table):
     algo = 'sha256' if table else 'sha1'
     r = overlap.Repo(base, cli, trace, table, algorithm=algo)
@@ -1095,6 +1147,7 @@ def check(base, cli):
         repo = promisor_receipts(base/('promisor-receipts'+str(table)), cli, trace, table)
         blocked_parent_marker(repo, cli)
         filtered_pack_retry(base/('filter-retry'+str(table)), cli, trace, table)
+        interrupted_shallow_round(base/('shallow-round'+str(table)), cli, trace, table)
         filtered_cut_retry(base/('filtered-cut'+str(table)), cli, trace, table)
         partial_depth_retry(base/('partial-retry'+str(table)), cli, trace, table)
         competing_pack_depth(base/('partial-depth'+str(table)), cli, trace, table, partial=True)

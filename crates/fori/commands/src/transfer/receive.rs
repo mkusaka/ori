@@ -643,15 +643,22 @@ fn receive<H: HashKind>(
     // Defer peeling and alternate enumeration until there is something to transfer.
     let mut offers =
         if negotiate { negotiate::offers(options.ctx, store, refs, restricted.as_deref(), seeds)? } else { Vec::new() };
-    if options.borrowed && (depth.is_some() || filtered) && negotiate {
-        negotiate::clone_window(&session, store, options.algorithm, &mut offers)?;
-    }
     let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
-    // Filtered plumbing can negotiate v2; lazy wants and borrowed clones keep their direct offers.
-    let direct = filtered && (options.filtered_plumbing.is_none() || !session.supports_rounds())
-        || depth.is_some()
-        || !boundary.original.is_empty()
-        || accept_boundary && session.supports_depth();
+    // A client cut is not a depth request. Ordinary v2 fetches can negotiate
+    // across it, while clones and lazy hydration keep their direct offers.
+    let rounds = session.supports_rounds() && (ordinary || updating);
+    let direct = depth.is_some()
+        || filtered && (options.filtered_plumbing.is_none() || !rounds)
+        || !rounds && (!boundary.original.is_empty() || accept_boundary && session.supports_depth());
+    // Advertise grafts in object order without disturbing the original file
+    // order used for the publication check. Never echo a server addition.
+    let shallow: Vec<_> = boundary.current().iter().copied().collect();
+    let borrowed_window = options.borrowed && (depth.is_some() || filtered) && session.supports_rounds();
+    let shallow_window =
+        direct && !shallow.is_empty() && plumbing.is_some() && (session.supports_rounds() || session.stateful_rounds());
+    if negotiate && (borrowed_window || shallow_window) {
+        negotiate::initial_window(&session, store, options.algorithm, &mut offers, &shallow)?;
+    }
     let filter = filtered.then_some(options.filter);
     if !include.is_empty() && (unfiltered || direct) {
         offers.retain(|id| !include.contains(id));
@@ -682,11 +689,10 @@ fn receive<H: HashKind>(
         }
         session.fetch(&wants, &offers).map_err(transport_error)?
     } else if direct {
-        let original = std::mem::take(&mut boundary.original);
         let direct_v2 = session.supports_rounds();
         let stream = session
-            .fetch_with(&wants, &offers, &original, depth.clone(), filter, |id, add| {
-                if depth.is_none() && original.is_empty() && options.source == Source::RejectShallow {
+            .fetch_with(&wants, &offers, &shallow, depth.clone(), filter, |id, add| {
+                if depth.is_none() && shallow.is_empty() && options.source == Source::RejectShallow {
                     return Err(std::io::Error::other("source repository is shallow, reject to clone."));
                 }
                 if updating || ordinary {
@@ -699,12 +705,17 @@ fn receive<H: HashKind>(
             // This path sends wants and done together, bypassing the negotiating queue.
             fori_core::trace::number("negotiation_v2", "total_rounds", 1);
         }
-        boundary.original = original;
         stream
     } else {
-        negotiate::start_with(session, store, options.algorithm, (&wants, filter), &offers, include, |id, add| {
-            boundary.source_change(id, add)
-        })?
+        negotiate::start_with(
+            session,
+            store,
+            options.algorithm,
+            (&wants, &shallow, filter),
+            &offers,
+            include,
+            |id, add| boundary.source_change(id, add),
+        )?
     };
     if named {
         // fetch-pack prints the advertisement but verifies the resolved pack tips.
