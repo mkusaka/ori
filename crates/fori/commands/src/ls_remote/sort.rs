@@ -1,6 +1,7 @@
 //! Sort advertisements locally, loading object data only for requested keys.
 mod identity;
 mod message;
+mod signature;
 mod tracking;
 use super::Row;
 use crate::revision;
@@ -8,6 +9,7 @@ use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, S
 use fori_refs::{Next, Query, RefName, RefPage};
 use fori_repo::{Config, Layout};
 use identity::Identity;
+use signature::Signatures;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -235,10 +237,11 @@ impl Key {
             b"signature" => {
                 crate::for_each_ref::Sort::parse(raw)?;
                 // A trailing colon is an empty value, not the verifier transcript.
-                if !field.contains(&b':') {
-                    return Err(Error::unsupported("ls-remote sort key"));
-                }
-                let code = if arg.is_empty() { None } else { Some(crate::for_each_ref::signature_field(arg)?) };
+                let code = if arg.is_empty() && field.contains(&b':') {
+                    None
+                } else {
+                    Some(crate::for_each_ref::signature_field(arg)?)
+                };
                 arg = b"";
                 Field::Signature(code)
             }
@@ -532,29 +535,6 @@ impl Body<'_> {
     }
 }
 
-// ref-filter verifies each advertised row once, not each unique commit.
-// A tag and its synthetic ^{} row share a name start but have distinct ends.
-type Signatures = HashMap<(usize, usize, u8), Vec<u8>>;
-
-fn signature_details<H: HashKind>(ctx: &crate::Context<'_>, raw: &[u8]) -> Result<crate::log::signatures::Details> {
-    let commit = fori_history::Commit::<H>::parse(raw)?;
-    let Some((_, range)) = commit.signatures().find(|(format, _)| *format == H::FORMAT) else {
-        return Ok(Default::default());
-    };
-    // Match Git's provider and signer checks before invoking a local helper.
-    let first = raw[range].split(|&b| b == b'\n').next().unwrap_or_default();
-    let armor = first.splitn(2, |&b| b == b' ').nth(1).unwrap_or_default();
-    if !fori_history::detached_signature(armor).is_some_and(|marker| marker.start == 0) {
-        return Err(Error::invalid("bad/incompatible signature"));
-    }
-    let identity = commit.headers().find_map(|h| h.value(b"committer")).unwrap_or_default();
-    let identity = identity.split(|&b| b == b'\n' || b == 0).next().unwrap_or_default();
-    if !identity.splitn(2, |&b| b == b'<').nth(1).is_some_and(|mail| mail.contains(&b'>')) {
-        return Ok(Default::default());
-    }
-    crate::log::signatures::Details::read::<H>(ctx, raw, false)
-}
-
 struct Objects<H: HashKind> {
     store: fori_odb::ObjectStore<H>,
     replacements: fori_history::Overrides<H>,
@@ -680,12 +660,7 @@ impl<H: HashKind> Objects<H> {
                 }));
             }
             if verify {
-                let details = signature_details::<H>(ctx, data)?;
-                for &code in &fields.signatures {
-                    let mut value = Vec::new();
-                    details.field(code, &mut value)?;
-                    self.signatures.insert((row.name.end, view, code), value);
-                }
+                self.signatures.record::<H>(ctx, data, row.name.end, view, &fields.signatures)?;
             }
             if people {
                 info.people[view] = fields
@@ -805,7 +780,7 @@ fn sort_objects<H: HashKind>(
         ancestry: false,
         mailmap: None,
         cache: HashMap::new(),
-        signatures: HashMap::new(),
+        signatures: Signatures::default(),
     };
     let read = |objects: &mut Objects<H>, row: &Row<H>| -> Result<()> {
         objects.load(row.id, 0).and_then(|()| if bodies { objects.bodies(ctx, row, &fields) } else { Ok(()) }).map_err(
@@ -981,10 +956,7 @@ pub(super) fn apply<H: HashKind>(
             let metadata = |row: &Row<H>| target(row).map(|id| &cache[&id]);
             let order = match key.field {
                 Field::Signature(code) => {
-                    let value = |row: &Row<H>| {
-                        code.and_then(|c| signatures.get(&(row.name.end, usize::from(key.deref), c)))
-                            .map_or(&[][..], Vec::as_slice)
-                    };
+                    let value = |row: &Row<H>| signatures.get(row.name.end, key.deref, code);
                     bytes(value(a), value(b))
                 }
                 Field::Describe(slot) => {
@@ -1117,7 +1089,7 @@ pub(super) fn apply<H: HashKind>(
         return sort_objects(ctx, keys, sort.patterns, rows, arena, compare);
     }
     let empty = HashMap::new();
-    let signatures = Signatures::new();
+    let signatures = Signatures::default();
     if keys.iter().any(|key| key.version)
         && (config.raw("versionsort.suffix").is_some() || config.raw("versionsort.prereleasesuffix").is_some())
     {

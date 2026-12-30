@@ -186,8 +186,10 @@ def listing_signatures(r, mode):
     raw = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[0]
     header = b'gpgsig' if r.algo == 'sha1' else b'gpgsig-sha256'
 
-    def signed(label, marker=b'-----BEGIN PGP SIGNATURE-----'):
-        data = (raw + b'\n' + header + b' ' + marker + b'\n fixture\n -----END PGP SIGNATURE-----\n\n'
+    armor = {'x509': b'SIGNED MESSAGE', 'ssh': b'SSH SIGNATURE'}.get(mode, b'PGP SIGNATURE')
+
+    def signed(label, marker=b'-----BEGIN '+armor+b'-----'):
+        data = (raw + b'\n' + header + b' ' + marker + b'\n fixture\n -----END '+armor+b'-----\n\n'
                 + label.encode() + b'\n')
         return r.setup('hash-object', '-w', '-t', 'commit', '--stdin', data=data).strip().decode()
 
@@ -212,7 +214,70 @@ if test "$name" = A; then echo '[GNUPG:] TRUST_FULLY'; else echo '[GNUPG:] TRUST
 ''').chmod(0o755)
     r.setup('config', 'gpg.program', './verify')
     args = ('ls-remote', '--sort=-refname')
-    if mode == 'errors':
+    if mode == 'config':
+        # Invalid settings are lazy, but validating only the winning value
+        # could run a helper that Git would never start.
+        for key in ('user.signingkey', 'gpg.program', 'gpg.openpgp.program', 'gpg.x509.program',
+                    'gpg.ssh.program', 'gpg.ssh.allowedSignersFile', 'gpg.ssh.revocationFile',
+                    'gpg.ssh.defaultKeyCommand', 'gpg.minTrustLevel', 'gpg.format', 'gpg.format=SSH'):
+            yield step('-c', key, *args, '--sort=signature', '.')
+        yield step('-c', 'gpg.minTrustLevel=bad', '-c', 'gpg.minTrustLevel=fully', *args, '--sort=signature:grade', '.')
+        yield step('-c', 'gpg.format=bad', '-c', 'gpg.format=openpgp', *args, '--sort=*signature', '.')
+        r.setup('config', 'gpg.format', 'bad')
+        yield step(*args, '--sort=signature', '.', 'branchZ')
+        yield step(*args, '--sort=signature', '.', 'main', 'unsigned')
+        yield step(*args, '--sort=signature', '--no-sort', '.')
+        yield step(*args, '--sort=signature:', '.')
+        yield step(*args, '--sort=signature', '.')
+        assert not calls.read_bytes()
+    elif mode == 'ssh':
+        r.write('verify-ssh', b'''#!/bin/sh
+case "$2" in
+find-principals) echo find >>calls; echo Tester;;
+verify)
+    name=$(tail -1)
+    echo "$name" >>calls
+    echo 'Good "git" signature for Tester with ED25519 key SHA256:'"$name";;
+*) exit 1;;
+esac
+''').chmod(0o755)
+        r.setup('config', 'gpg.ssh.program', './verify-ssh')
+        yield step(*args, '--branches', '--sort=signature', '--sort=signature:grade', '.')
+        assert not calls.read_bytes()
+        r.write('allowed', b'')
+        r.setup('config', 'gpg.ssh.allowedSignersFile', 'allowed')
+        yield step(*args, '--branches', '--sort=signature:signer', '--sort=signature', '.')
+        assert calls.read_bytes() == b'find\nA\nfind\nB\nfind\nZ\n'
+        yield step(*args, '--sort=*signature:key', '--sort=-*signature', '.')
+    elif mode in ('transcript', 'x509'):
+        # Text sorts differently from signer and grade. It must come from
+        # the same invocation as the status even for repeated atoms.
+        r.write('display', br'''#!/bin/sh
+name=$(tail -1)
+echo "$name" >>calls
+echo '[GNUPG:] NEWSIG'
+echo "[GNUPG:] GOODSIG 01 Signer $name"
+echo '[GNUPG:] TRUST_FULLY'
+case "$name" in
+A) text=10;;
+B) text=2;;
+Z) text=1;;
+esac
+if test -f nul; then printf 'same\000%s\n' "$text" >&2
+else printf '\377message %s\n' "$text" >&2; fi
+''').chmod(0o755)
+        key = 'gpg.x509.program' if mode == 'x509' else 'gpg.openpgp.program'
+        r.setup('config', key, './display')
+        yield step(*args, '--sort=signature', '--sort=signature:grade', '--sort=signature', '.')
+        assert calls.read_bytes() == b'A\nB\nZ\nZ\nA\nA\nB\nZ\n'
+        calls.write_bytes(b'')
+        yield step(*args, '--sort=*signature:signer', '--sort=-v:*signature', '.')
+        assert calls.read_bytes() == b'A\nA\nB\nZ\n'
+        yield step(*args, '--sort=signature', '--sort=*signature', '--sort=tree:short', '.')
+        yield step(*args, '--branches', '--sort=v:signature', '.')
+        r.write('nul', b'')
+        yield step(*args, '--sort=signature', '.')
+    elif mode == 'errors':
         for key in ('signature:bad', '*signature:signer:', 'signature:', '*signature:'):
             yield step(*args, '--sort='+key, '.')
         yield step(*args, '--sort=signature:grade', '--no-sort', '.')
@@ -14667,6 +14732,10 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'ls-remote.signature': lambda r: listing_signatures(r, 'direct'),
          'ls-remote.signature-peeled': lambda r: listing_signatures(r, 'peeled'),
          'ls-remote.signature-local': lambda r: listing_signatures(r, 'local'),
+         'ls-remote.signature-transcript': lambda r: listing_signatures(r, 'transcript'),
+         'ls-remote.signature-x509': lambda r: listing_signatures(r, 'x509'),
+         'ls-remote.signature-ssh': lambda r: listing_signatures(r, 'ssh'),
+         'ls-remote.signature-config': lambda r: listing_signatures(r, 'config'),
          'ls-remote.signature-errors': lambda r: listing_signatures(r, 'errors'),
          'ls-remote.describe': lambda r: listing_describe(r, 'patterns'),
          'ls-remote.describe-peeled': lambda r: listing_describe(r, 'peeled'),
