@@ -237,7 +237,7 @@ fn pack_tips<H: HashKind>(store: &ObjectStore<H>, path: &Path, tips: &mut Vec<Id
     Ok(())
 }
 
-fn referenced<H: HashKind>(
+pub(super) fn referenced<H: HashKind>(
     store: &ObjectStore<H>,
     refs: &dyn fori_refs::RefStore<H>,
     tips: &mut Vec<Id<H>>,

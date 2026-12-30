@@ -28,7 +28,7 @@ pub(super) struct Options {
     expire_logs: bool,
 }
 
-fn number(ctx: &Context<'_>, key: &str, default: i32) -> Result<i32> {
+pub(super) fn number(ctx: &Context<'_>, key: &str, default: i32) -> Result<i32> {
     i32::try_from(ctx.repo.config.integer(key, i64::from(default))?)
         .map_err(|_| Error::invalid(format!("invalid {key}")))
 }
@@ -319,7 +319,7 @@ fn write_graph(ctx: &Context<'_>, threshold: usize, run: Option<crate::maintenan
 
 pub(super) fn worktrees(ctx: &Context<'_>, auto: bool) -> Result<Option<u64>> {
     let cfg = &ctx.repo.config;
-    let mut limit = if auto { cfg.integer("maintenance.worktree-prune.auto", 1)? } else { 1 };
+    let mut limit = if auto { number(ctx, "maintenance.worktree-prune.auto", 1)? } else { 1 };
     if limit == 0 {
         return Ok(None);
     }

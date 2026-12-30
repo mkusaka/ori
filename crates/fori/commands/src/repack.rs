@@ -659,12 +659,11 @@ pub(super) fn geometric_task<H: HashKind>(
 }
 
 pub(super) fn geometric_due<H: HashKind>(ctx: &Context<'_>, auto: bool) -> Result<Option<(usize, bool)>> {
-    let cfg = &ctx.repo.config;
-    let limit = if auto { cfg.integer("maintenance.geometric-repack.auto", 6700)? } else { -1 };
+    let limit = if auto { crate::gc::number(ctx, "maintenance.geometric-repack.auto", 6700)? } else { -1 };
     if limit == 0 {
         return Ok(None);
     }
-    let factor = usize::try_from(cfg.integer("maintenance.geometric-repack.splitfactor", 2)?)
+    let factor = usize::try_from(crate::gc::number(ctx, "maintenance.geometric-repack.splitfactor", 2)?)
         .ok()
         .filter(|n| *n >= 2)
         .ok_or_else(|| Error::invalid("invalid geometric split factor"))?;
@@ -1462,14 +1461,14 @@ pub(super) fn loose_objects<H: HashKind>(
 ) -> Result<ExitStatus> {
     let cfg = &ctx.repo.config;
     let start = std::time::Instant::now();
-    let threshold = if task.auto { cfg.integer("maintenance.loose-objects.auto", 100)? } else { -1 };
+    let threshold = if task.auto { crate::gc::number(ctx, "maintenance.loose-objects.auto", 100)? } else { -1 };
     if threshold == 0 {
         return Ok(ExitStatus::Success);
     }
-    let batch = match cfg.integer("maintenance.loose-objects.batchsize", 50000)? {
+    let batch = crate::gc::number(ctx, "maintenance.loose-objects.batchsize", 50000).map(|n| match n {
         0 => i32::MAX as usize,
         n => usize::try_from(n).unwrap_or(1),
-    };
+    });
     if ctx.storage()?.shared_repository != 0
         || ctx.repo.layout.precious_objects
         || crate::fsck::has_promisor(ctx)?
@@ -1478,10 +1477,13 @@ pub(super) fn loose_objects<H: HashKind>(
         return Err(Error::unsupported("loose-object layout"));
     }
     let store = ctx.objects::<H>()?;
-    let (count, ids) = loose_batch::<H>(ctx, batch, &catalogs(&ctx.repo.layout.objects_dir.join("pack"))?)?;
-    if count < threshold {
+    // Invalid batch settings still allow a count-only scan: idle tasks never use the batch.
+    let size = batch.as_ref().copied().unwrap_or(0);
+    let (count, ids) = loose_batch::<H>(ctx, size, &catalogs(&ctx.repo.layout.objects_dir.join("pack"))?)?;
+    if count < i64::from(threshold) {
         return Ok(ExitStatus::Success);
     }
+    batch?;
     let opts = Options::defaults(ctx)?;
     let Some(_lock) = task.acquire(ctx)? else { return Ok(ExitStatus::Success) };
     if task.child {

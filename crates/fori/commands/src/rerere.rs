@@ -386,7 +386,7 @@ fn prune<H: HashKind>(
 }
 
 pub(crate) fn gc_needed<H: HashKind>(ctx: &Context<'_>) -> Result<bool> {
-    let limit = ctx.repo.config.integer("maintenance.rerere-gc.auto", 512)?;
+    let limit = crate::gc::number(ctx, "maintenance.rerere-gc.auto", 512)?;
     if limit <= 0 {
         return Ok(limit < 0);
     }

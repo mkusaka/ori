@@ -237,9 +237,13 @@ fn check_tasks<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task], probe:
             Task::Rerere => crate::rerere::gc_needed::<H>(ctx)?,
             Task::Worktrees => gc::worktrees(ctx, true)?.is_some(),
             Task::Gc => gc::automatic::<H>(ctx)?.is_some(),
-            Task::Geometric => crate::repack::geometric_due::<H>(ctx, true)?.is_some(),
+            // A forced condition does not consult the writer's split factor.
+            Task::Geometric => {
+                gc::number(ctx, "maintenance.geometric-repack.auto", 6700)? < 0
+                    || crate::repack::geometric_due::<H>(ctx, true)?.is_some()
+            }
             Task::Loose => {
-                let limit = cfg.integer("maintenance.loose-objects.auto", 100)?;
+                let limit = i64::from(gc::number(ctx, "maintenance.loose-objects.auto", 100)?);
                 let mut count = 0i64;
                 if limit > 0 {
                     crate::count_objects::loose_files::<H>(root, |_, id| {
@@ -250,8 +254,11 @@ fn check_tasks<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task], probe:
                 limit != 0 && count >= limit
             }
             Task::Incremental => {
-                let limit = cfg.integer("maintenance.incremental-repack.auto", 10)?;
-                if !cfg.boolean("core.multipackindex", true)? || limit == 0 {
+                if !cfg.boolean("core.multipackindex", true)? {
+                    continue;
+                }
+                let limit = i64::from(gc::number(ctx, "maintenance.incremental-repack.auto", 10)?);
+                if limit == 0 {
                     continue;
                 }
                 if limit < 0 {
@@ -352,7 +359,7 @@ fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, task
                 }
                 if run.auto {
                     let opens_store = match task {
-                        Task::Expire => match ctx.repo.config.integer("maintenance.reflog-expire.auto", 100)? {
+                        Task::Expire => match gc::number(ctx, "maintenance.reflog-expire.auto", 100)? {
                             0 => continue,
                             limit => limit > 0,
                         },
@@ -475,15 +482,7 @@ fn graph_needed<H: fori_core::HashKind>(ctx: &Context<'_>, limit: usize) -> Resu
     let store = ctx.objects::<H>()?;
     let refs = crate::revision::refs::<H>(&ctx.repo.layout)?;
     let mut tips = Vec::new();
-    let mut buf = Vec::new();
-    crate::ranges::ref_pages(refs.as_ref(), b"refs/", |page| {
-        for row in page.rows() {
-            if let Some(id) = crate::ranges::peel(&store, row.id, &mut buf)? {
-                tips.push(id);
-            }
-        }
-        Ok(())
-    })?;
+    commit_graph::referenced(&store, refs.as_ref(), &mut tips, true)?;
     let mut history = crate::ranges::history(ctx, &store)?;
     let mut walk = history.walk(&tips, Default::default())?;
     for _ in 0..limit {
@@ -496,7 +495,7 @@ fn graph_needed<H: fori_core::HashKind>(ctx: &Context<'_>, limit: usize) -> Resu
 
 fn graph_limit(ctx: &Context<'_>, auto: bool) -> Result<Option<usize>> {
     let threshold = if auto {
-        let limit = ctx.repo.config.integer("maintenance.commit-graph.auto", 100)?;
+        let limit = gc::number(ctx, "maintenance.commit-graph.auto", 100)?;
         if limit == 0 {
             return Ok(None);
         }
@@ -526,12 +525,12 @@ impl GraphTask {
 }
 
 fn expire_due<H: fori_core::HashKind>(ctx: &Context<'_>) -> Result<bool> {
-    let limit = ctx.repo.config.integer("maintenance.reflog-expire.auto", 100)?;
+    let limit = gc::number(ctx, "maintenance.reflog-expire.auto", 100)?;
     if limit <= 0 {
         return Ok(limit < 0);
     }
     let store = crate::effects::refs::store::<H>(ctx)?;
-    reflog::expire::Policy::new(ctx, [None, None])?.due(ctx, store.as_ref(), limit)
+    reflog::expire::Policy::new(ctx, [None, None])?.due(ctx, store.as_ref(), i64::from(limit))
 }
 
 pub(super) fn pack_refs(ctx: &mut Context<'_>, auto: bool, task: Option<&str>) -> Result<ExitStatus> {
