@@ -8,6 +8,8 @@ Recheck `MERGE_MSG.lock` after repairing `rebase --skip`. In [run 52617250460](h
 
 For injected errors, compare each ordinary site with the same platform, format, writer, fault mode, operation, ordinal, path and errno. Inspect linked-table damage and failed compensation separately: a successful single-fault retry does not test either failure.
 
+For paired reftable updates, test both orders of publication. Check each damaged member and the second list draft after the first rename. Keep the failed restore separate from the failed removal of a backup after both lists have moved. Never replay a partial update just to see whether it completes.
+
 Verify native retirement probes separately from the ordinary fault totals. Check the exact hook phase, checkout state and peer change. For two marks exports, require a distinct later fault site for the second generation. A maintenance-only repair does not establish that a fresh retry is safe.
 
 For interrupted maintenance, check both readers before and after retry in each format. Verify rollback at the first temporary table unlink after the final link. Count failed controls and unpaired trials separately from differences against Git. A successful rollback after an I/O error says nothing about a kill at that site.

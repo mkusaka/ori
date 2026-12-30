@@ -26,15 +26,17 @@ def read_log(lines, kind):
     sites = {}
     extra = []
     summary = None
-    failures = retirements = 0
+    failures = special_passes = linked_failures = 0
     for line in lines:
         if summary is not None:
             raise ValueError('data after I/O summary')
         summary = SUMMARY.fullmatch(line)
         if summary:
             continue
-        if line.startswith(('verified retirement ', 'verified merge cleanup without replay ')):
-            retirements += 1
+        if line.startswith(('verified retirement ', 'verified merge cleanup without replay ',
+                            'verified linked draft check ', 'verified linked update-ref ')):
+            if not line.startswith('verified linked update-ref Git baseline '):
+                special_passes += 1
             continue
         if line.startswith('site trials '):
             _, _, writer, count = line.split()
@@ -61,6 +63,8 @@ def read_log(lines, kind):
                     if writer in refused:
                         raise ValueError(f'duplicate failed baseline: {writer}')
                     refused.add(writer)
+                if body.startswith(('linked draft check ', 'linked update-ref ')) and ' baseline or coverage ' not in body:
+                    linked_failures += 1
                 extra.append(body)
                 continue
             message = body[match.end():].strip()
@@ -87,8 +91,8 @@ def read_log(lines, kind):
         if expected.keys() != baselines or Counter(key[0] for key in sites) != expected:
             raise ValueError('missing or extra ordinary site receipts')
     if (not count or count != len(baselines) + len(refused) or baselines & refused
-            or failures != failed or planned < passed or passed < successes + retirements or planned - passed > failures
-            or planned - passed < failures - len(extra)):
+            or failures != failed or planned < passed or passed < successes + special_passes or planned - passed > failures
+            or planned - passed < failures - len(extra) + linked_failures):
         raise ValueError(f'inconsistent totals: {summary[0]}')
     return baselines, sites, extra
 
