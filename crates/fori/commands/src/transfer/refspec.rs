@@ -41,10 +41,12 @@ fn check(name: &[u8]) -> Result<()> {
     }
 }
 
+pub(crate) fn diagnostic_name(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw).chars().map(|c| if c.is_ascii_control() { '?' } else { c }).collect()
+}
+
 pub(crate) fn invalid(raw: &[u8]) -> Error {
-    let text: String =
-        String::from_utf8_lossy(raw).chars().map(|c| if c.is_ascii_control() { '?' } else { c }).collect();
-    Error::invalid(format!("invalid refspec '{text}'"))
+    Error::invalid(format!("invalid refspec '{}'", diagnostic_name(raw)))
 }
 
 pub(crate) fn check_push(raw: &[u8]) -> Result<()> {

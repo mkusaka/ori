@@ -3719,6 +3719,130 @@ def fetch_filters(r):
     r.setup('-C', '../empty', 'fsck', '--full', '--strict')
 
 
+def pack_sought(r, mode):
+    clone_source(r)
+    old = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('init', '-q', '-b', 'main', '../client')
+    client = ('-C', '../client')
+    args = []
+    if mode == 'names':
+        args = [old.decode()+' refs/heads/main']
+        data = tip+b' refs/heads/main\n'+old+b' HEAD\nHEAD'
+    elif mode == 'literal':
+        data = old+b' '+old+b'\n'+old+b' '+tip+b'\n'
+    elif mode == 'width':
+        other = b'1'*(40 if r.algo == 'sha256' else 64)
+        data = other+b' HEAD\n'+tip+b' missing\nrefs/heads/main'
+    elif mode == 'blank':
+        data = b'\nrefs/heads/main\n\nHEAD\r\n'
+    else:
+        data = b'refs/heads/main\0suffix\n'
+    yield step(*client, 'fetch-pack', '--no-progress', '--stdin', '../repo', *args, data=data)
+    expected = old if mode == 'literal' else tip
+    assert r.setup(*client, 'cat-file', '-t', expected.decode()) == b'commit\n'
+    if mode == 'literal':
+        assert r.call(r.git, [*client, 'cat-file', '-e', tip.decode()])[0] != 0
+    assert not r.setup(*client, 'for-each-ref')
+    assert not (r.root/'../client/.git/FETCH_HEAD').exists()
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def pack_unadvertised(r):
+    seed(r)
+    old = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    tip = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('clone', '-q', '--no-local', '.', '../client')
+    for version in ('0', '2'):
+        yield step('-C', '../client', '-c', 'protocol.version='+version, 'fetch-pack', '--no-progress',
+                   '../repo', old, tip)
+    r.setup('-C', '../client', 'fsck', '--full', '--strict')
+
+
+def pack_depth(r, mode):
+    clone_source(r)
+    ids = [r.setup('rev-parse', 'HEAD').strip()]
+    for n in range(1, 5):
+        r.env['GIT_COMMITTER_DATE'] = str(1700000020 + n*2)+' +0000'
+        r.write('a', str(n).encode()+b'\n')
+        r.setup('commit', '-qam', 'step '+str(n))
+        ids.append(r.setup('rev-parse', 'HEAD').strip())
+    r.setup('tag', 'first', ids[0].decode())
+    r.setup('tag', 'second', ids[1].decode())
+    r.setup('tag', '-a', 'pin', '-m', 'pin', 'first')
+    client = ('-C', '../client')
+    git = r.root/'../client/.git'
+    if mode == 'relative':
+        r.setup('clone', '-q', '--no-local', '--depth=1', '.', '../client')
+    else:
+        r.setup('init', '-q', '-b', 'main', '../client')
+    names = ['HEAD']
+    if mode == 'relative':
+        flags = ['--deepen-relative', '--depth=0x2']
+        expected = [ids[2]]
+    elif mode == 'reset':
+        flags = ['--depth=1', '--depth=0']
+        expected = []
+    elif mode == 'revisions':
+        flags = ['--shallow-exclude=second', '--shallow-since=2023-11-14T22:13:46Z',
+                 '--shallow-exclude=first', '--shallow-exclude=second']
+        expected = [ids[3]]
+    else:
+        flags = ['--depth=1', '--all']
+        names = [] if mode == 'all' else ['refs/tags/pin']
+        expected = [ids[4]] if not names else [ids[0], ids[4]]
+    packets = yield from fetch_packets(r, *client, 'fetch-pack', '--no-progress', *flags, '../repo', *names)
+    if mode == 'revisions':
+        lines = [line.split(b'> ', 1)[1] for line in packets.splitlines() if b'> deepen-' in line]
+        assert lines == [b'deepen-since 1700000026', b'deepen-not second', b'deepen-not first', b'deepen-not second'], lines
+    if mode == 'relative':
+        assert b'> deepen-relative' in packets
+    if mode in ('all', 'explicit'):
+        assert packets.count(b'> want '+ids[4]) == 2
+    shallow = git/'shallow'
+    if expected:
+        assert sorted(shallow.read_bytes().splitlines()) == sorted(expected)
+    else:
+        assert not shallow.exists()
+    assert not (git/'shallow.lock').exists() and not (git/'FETCH_HEAD').exists()
+    assert not list((git/'objects/pack').glob('*.keep'))
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def pack_update_shallow(r):
+    clone_source(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('clone', '-q', '--no-local', '--depth=1', '.', '../source')
+    r.setup('init', '-q', '-b', 'main', '../client')
+    client = ('-C', '../client')
+    yield step(*client, 'fetch-pack', '--no-progress', '--update-shallow', '--stdin', '../source',
+               data=tip+b' refs/heads/main\n')
+    git = r.root/'../client/.git'
+    assert (git/'shallow').read_bytes() == tip+b'\n'
+    assert r.setup(*client, 'rev-list', '--count', tip.decode()) == b'1\n'
+    assert not (git/'shallow.lock').exists() and not (git/'FETCH_HEAD').exists()
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
+def pack_refetch(r):
+    seed(r)
+    r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    oid = r.setup('rev-parse', 'HEAD:a').strip().decode()
+    git = r.root/'../client/.git'
+    (git/'objects'/oid[:2]/oid[2:]).unlink()
+    client = ('-C', '../client')
+    packets = yield from fetch_packets(r, *client, 'fetch-pack', '--no-progress', '--refetch', '-v', '../repo',
+                                       'HEAD', 'refs/heads/main', 'HEAD')
+    assert packets.count(b'> want '+tip) == 2 and b'> have ' not in packets
+    assert r.setup(*client, 'cat-file', 'blob', oid) == (r.root/'a').read_bytes()
+    assert not (git/'FETCH_HEAD').exists()
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
 def fetch_pack_options(r):
     seed(r)
     r.setup('config', 'uploadpack.allowFilter', 'true')
@@ -9339,6 +9463,19 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.recursive-missing': recursive_missing,
          'fetch.combined-filters': fetch_filters,
          'fetch.pack-options': fetch_pack_options,
+         'fetch-pack.sought-names': lambda r: pack_sought(r, 'names'),
+         'fetch-pack.sought-literal': lambda r: pack_sought(r, 'literal'),
+         'fetch-pack.sought-width': lambda r: pack_sought(r, 'width'),
+         'fetch-pack.sought-blank': lambda r: pack_sought(r, 'blank'),
+         'fetch-pack.sought-nul': lambda r: pack_sought(r, 'nul'),
+         'fetch-pack.unadvertised': pack_unadvertised,
+         'fetch-pack.depth-relative': lambda r: pack_depth(r, 'relative'),
+         'fetch-pack.depth-reset': lambda r: pack_depth(r, 'reset'),
+         'fetch-pack.depth-revisions': lambda r: pack_depth(r, 'revisions'),
+         'fetch-pack.depth-all': lambda r: pack_depth(r, 'all'),
+         'fetch-pack.depth-explicit': lambda r: pack_depth(r, 'explicit'),
+         'fetch-pack.refetch': pack_refetch,
+         'fetch-pack.update-shallow': pack_update_shallow,
          'fetch.summary-width': fetch_summary_width,
          'fetch.forced-updates': fetch_forced_updates,
          'fetch.recursive-policy': recursive_policy,

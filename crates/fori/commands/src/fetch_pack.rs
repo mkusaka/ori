@@ -9,14 +9,14 @@ use crate::{
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_net::protocol::Depth;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, HashSet},
     ffi::{OsStr, OsString},
     io::{self, Read},
     os::unix::ffi::OsStrExt,
 };
 
 #[derive(Default)]
-struct Options<'a> {
+struct Options {
     all: bool,
     include_tag: bool,
     verbose: bool,
@@ -28,7 +28,8 @@ struct Options<'a> {
     lock: bool,
     cloning: bool,
     depth: Option<Depth>,
-    refs: BTreeSet<&'a [u8]>,
+    refetch: bool,
+    update_shallow: bool,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -36,6 +37,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut stdin = false;
     let mut diagnostic = false;
     let mut upload = None;
+    let mut depth = None;
+    let mut relative = false;
+    let mut since = None;
+    let mut exclusions = Vec::new();
     let mut args = args.iter().map(|s| s.as_bytes()).peekable();
     while let Some(arg) = args.next_if(|a| a.starts_with(b"-")) {
         match arg {
@@ -65,9 +70,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--thin" => opts.thin = true,
             b"--no-progress" => opts.no_progress = true,
             b"-q" | b"--quiet" => opts.quiet = true,
-            _ if let Some(value) = arg.strip_prefix(b"--depth=") => {
-                opts.depth = Some(Depth::Absolute(shallow::number(value)?))
-            }
+            b"--refetch" => opts.refetch = true,
+            b"--update-shallow" => opts.update_shallow = true,
+            b"--deepen-relative" => relative = true,
+            _ if let Some(value) = arg.strip_prefix(b"--depth=") => depth = Some(value),
+            _ if let Some(value) = arg.strip_prefix(b"--shallow-since=") => since = Some(value),
+            _ if let Some(value) = arg.strip_prefix(b"--shallow-exclude=") => exclusions.push(value),
             b"--git-completion-helper" | b"--git-completion-helper-all" => {
                 return crate::help::usage_error(b"fetch-pack");
             }
@@ -78,7 +86,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if diagnostic {
         return diagnose(ctx, url);
     }
-    opts.refs.extend(args);
+    if let Some(raw) = depth {
+        // Unlike fetch, fetch-pack accepts base-zero integers and a zero reset.
+        let n = fori_repo::config_integer(raw)
+            .ok()
+            .filter(|n| (0..=i64::from(i32::MAX)).contains(n) && raw.last().is_some_and(u8::is_ascii_hexdigit))
+            .ok_or_else(|| Error::invalid("invalid fetch-pack depth"))?;
+        opts.depth = std::num::NonZeroU32::new(n as u32).map(if relative { Depth::Relative } else { Depth::Absolute });
+    }
+    if since.is_some() || !exclusions.is_empty() {
+        if opts.depth.is_some() || relative {
+            return Err(Error::invalid("incompatible depth options"));
+        }
+        opts.depth = Some(shallow::revisions(since, &exclusions)?);
+    }
     let mut data = Vec::new();
     if stdin {
         const MAX: u64 = 64 << 20;
@@ -87,8 +108,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if size as u64 > MAX {
             return Err(Error::invalid("fetch-pack input too large"));
         }
-        opts.refs.extend(data.split(|&b| b == b'\n').filter(|line| !line.is_empty()));
     }
+    let lines = data.split_inclusive(|&b| b == b'\n').map(|line| line.strip_suffix(b"\n").unwrap_or(line));
+    let requested = args.chain(lines);
     let cwd = transfer::setup_dir(&ctx.repo.layout, &ctx.cwd);
     let mut peer = transfer::open_upload(&ctx.repo.config, cwd, url, upload, None)?;
     // Unlike porcelain, fetch-pack requests server counters even with redirected stderr.
@@ -99,8 +121,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::invalid("fetch-pack requires an upload-pack service"));
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => fetch::<Sha1>(ctx, opts, peer),
-        Format::Sha256 => fetch::<Sha256>(ctx, opts, peer),
+        Format::Sha1 => fetch::<Sha1>(ctx, opts, peer, requested),
+        Format::Sha256 => fetch::<Sha256>(ctx, opts, peer, requested),
     }
 }
 
@@ -151,7 +173,12 @@ fn diagnose(ctx: &mut Context<'_>, url: &[u8]) -> Result<ExitStatus> {
     Ok(ExitStatus::Success)
 }
 
-fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Peer) -> Result<ExitStatus> {
+fn fetch<'a, H: HashKind>(
+    ctx: &mut Context<'_>,
+    opts: Options,
+    peer: Peer,
+    requested: impl Iterator<Item = &'a [u8]>,
+) -> Result<ExitStatus> {
     let (listing, mut session) = Listing::<H>::read(peer)?;
     if opts.include_tag
         && let transfer::source::Download::Wire(wire) = &mut session
@@ -163,6 +190,7 @@ fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Peer) 
     let mut options = receive::options::<H>(ctx, opts.keep)?;
     options.explicit_keep(opts.keep);
     options.thin(opts.thin);
+    options.refetch = opts.refetch;
     if let Some(filter) = opts.filter {
         if !session.supports_filter() {
             eprintln!("warning: filtering not recognized by server, ignoring");
@@ -173,19 +201,37 @@ fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Peer) 
     }
     if opts.cloning {
         options.clone_source(false);
+    } else if opts.update_shallow {
+        options.update_shallow();
+    }
+    // An optional leading OID describes the request, not a pin on the advertised name.
+    let mut sought = BTreeMap::new();
+    for record in requested {
+        let record = record.split(|&b| b == 0).next().unwrap_or_default();
+        let (name, hint) = match record.split_at_checked(H::LEN * 2) {
+            Some((hex, [b' ', name @ ..])) if hex.iter().all(u8::is_ascii_hexdigit) => (name, Some(hex)),
+            _ => (record, None),
+        };
+        sought.entry(name).or_insert(hint);
     }
     let mut selected = Vec::new();
     for (name, id) in listing.advertised() {
-        if opts.refs.remove(name) || opts.all {
+        let implicit = opts.all && (opts.depth.is_none() || !name.starts_with(b"refs/tags/"));
+        if sought.remove(name).is_some() || implicit {
             selected.push((name, id));
         }
     }
     let mut failed = false;
-    for name in opts.refs {
-        if let Some(id) = Id::<H>::from_hex(name) {
-            if matches!(&session, transfer::source::Download::Wire(peer) if !peer.allows_unadvertised())
-                && !listing.advertised().any(|(_, tip)| tip == id)
-                && (opts.depth.is_some() || !store.stored(&id)?)
+    let strict = matches!(&session, transfer::source::Download::Wire(peer) if !peer.allows_unadvertised());
+    let mut tips = None;
+    for (name, hint) in sought {
+        if let Some(id) = Id::<H>::from_hex(name)
+            && hint.is_none_or(|hex| hex.eq_ignore_ascii_case(name))
+        {
+            if strict
+                && !tips
+                    .get_or_insert_with(|| listing.advertised().map(|(_, id)| id).collect::<HashSet<_>>())
+                    .contains(&id)
             {
                 eprintln!("error: {}", receive::unadvertised(id));
                 failed = true;
@@ -193,11 +239,11 @@ fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Peer) 
             }
             selected.push((name, id));
         } else {
-            eprintln!("error: no such remote ref {}", String::from_utf8_lossy(name));
+            eprintln!("error: no such remote ref {}", transfer::refspec::diagnostic_name(name));
             failed = true;
         }
     }
-    if opts.verbose {
+    if opts.verbose && !opts.refetch {
         for (name, id) in &selected {
             receive::report_want(&store, name, id)?;
         }
