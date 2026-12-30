@@ -744,7 +744,8 @@ fn execute<H: HashKind>(
                 true,
             )?
         } else {
-            opts.ours || checkout::installed(ctx, &objects, old, &merged, [&label, b"HEAD", name])?
+            let strategy = clean && backup.is_none() && !autostash && !octopus && !resolve;
+            opts.ours || checkout::install_with(ctx, &objects, old, &merged, [&label, b"HEAD", name], strategy)?
         };
         if !installed {
             // A failed strategy is distinct from a completed merge with
@@ -940,7 +941,7 @@ fn execute<H: HashKind>(
         super::restore::Restore::from_ref(ctx, &objects, &*store, target)?;
         saved.restored();
     }
-    sequence::finish_merge(ctx, &*store)?;
+    sequence::finish_fast_forward(ctx, &*store)?;
     Ok(ExitStatus::Success)
 }
 

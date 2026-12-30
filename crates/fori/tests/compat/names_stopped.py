@@ -705,6 +705,82 @@ def paired_cleanup(base, trace):
     r.git('fsck --full --strict')
 
 
+def late_operation(base, trace, algorithm, writer):
+    # Find the final AUTO_MERGE transaction in a clean run of each client.
+    # Fault fresh fixtures, never rerun a command on the published repository.
+    import io_errors
+    from overlap import GIT, argv
+    merge = writer.startswith('merge-')
+    for client, exe in [('git', GIT), ('candidate', FORI)]:
+        site = None
+        trials = ['clean', 'late']
+        if exe != GIT and writer == 'merge-driver':
+            trials.extend(['peer-file', 'peer-index'])
+        if exe != GIT and merge:
+            trials.append('full')
+        for trial in trials:
+            r = Repo(base / client / trial, exe, trace, True, algorithm=algorithm)
+            cmd, data = writers.prepare(r, writer)
+            if merge or writer == 'pull':
+                for path in ('one', 'two'):
+                    os.utime(r.root / path, (1000000000,) * 2)
+                r.git('update-index --refresh')
+            r.git('branch keep-tip')
+            before = r.git('ls-files -s')
+            hook = r.dot / 'hooks/reference-transaction'
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_bytes(b'#!/bin/sh\nset -e\nwhile read old new ref; do\n'
+                             b'  test "$ref" = AUTO_MERGE || continue\n  echo "$1" >>../phases\n'
+                             b'  if test "$1" = prepared && test -n "$SWAP"; then\n'
+                             b'    unset OV_IO_LOG\n    cp -p "$SWAP" ../peer\n    rm "$SWAP"\n'
+                             b'    ln ../peer "$SWAP"\n  fi\ndone\n')
+            if trial.startswith('peer-'):
+                r.env['SWAP'] = 'two' if trial == 'peer-file' else '.git/index'
+            hook.chmod(0o755)
+            if trial == 'full':
+                site = (*reset_fault, errno.ENOSPC)
+            result, events = io_errors.run(trace, r.base, r.root, argv(exe, cmd), r.env, data, site, writer,
+                                           full=trial == 'full')
+            phases = (r.base / 'phases').read_bytes().splitlines()
+            if site is None:
+                result.check_returncode()
+                check(phases == [b'preparing', b'prepared', b'committed'], (writer, phases))
+                clean = r.snapshot()
+                check(not r.errors, r.errors)
+                key = ('rename', '.git/reftable/tables.list') if merge else ('close', '.git/reftable/tables.list.lock')
+                event = next(e for e in reversed(events) if e[::2] == key)
+                site = (*event, errno.EIO)
+                if exe != GIT and merge:
+                    reset_fault = next(e for e in reversed(events) if e[::2] == ('write', '.git/reftable/tables.list.lock'))
+                continue
+            if merge:
+                status = 128 if trial in ('peer-index', 'full') else 2
+                if trial == 'full':
+                    check(events[-1][::2] == ('write', '.git/index.lock'), events)
+                check(result.returncode == status and phases == [b'preparing', b'prepared'], (site, result, phases))
+                check(r.git('ls-files -s') == before and r.oid('ORIG_HEAD') == r.oid('HEAD'), site)
+                check(not any((r.dot / name).exists() for name in ('MERGE_HEAD', 'MERGE_MODE', 'MERGE_MSG')), site)
+                if trial.startswith('peer-'):
+                    check((r.root / r.env['SWAP']).samefile(r.base / 'peer'), trial)
+                    check((r.root / 'two').read_bytes() == b'resolved\n', trial)
+                elif writer == 'merge-pending':
+                    check((r.root / 'three').read_bytes() == b'three\n' and r.oid('AUTO_MERGE:three') == r.oid('side:three'), site)
+                else:
+                    # A failed reset must not truncate the checked-out driver output.
+                    expected = b'resolved\n' if trial == 'full' else b'main\n'
+                    check((r.root / 'two').read_bytes() == expected and r.git('show AUTO_MERGE:two') == b'resolved', site)
+                if exe != GIT:
+                    check(result.stderr.count(b'do not repeat the update') == 1, result)
+            else:
+                check(result.returncode == 0 and phases == [b'preparing', b'prepared', b'committed'], (site, result, phases))
+                check(r.snapshot() == clean and not r.errors, (site, r.errors))
+                if exe != GIT:
+                    check(b'AUTO_MERGE was already absent: cannot close' in result.stderr, result)
+            writers.check_listed_tables(r)
+            writers.check_locks(r)
+            r.git('fsck --full --strict')
+
+
 def verify_guard_hooks(base, trace, algorithm):
     # A no-op deletion (including commit's AUTO_MERGE cleanup) or verification
     # finishes without publishing a table. Keep the native close error visible.
@@ -2227,6 +2303,8 @@ if __name__ == '__main__':
             for case in ('restore', 'between', 'retry-restore', 'automatic', 'append', 'retry-clean', 'member', 'guard',
                          'fifo', 'symlink', 'partial', 'retry-partial', 'empty', 'missing', 'blank', 'oversized'):
                 compaction_retirement(root / 'retire' / algo / case, injection, algo, case)
+            for writer in ('merge-pending', 'merge-driver', 'commit-amend', 'pull'):
+                late_operation(root / 'late-operation' / algo / writer, injection, algo, writer)
             verify_guard_hooks(root / 'verify-guard' / algo, injection, algo)
             compaction_hooks(root / 'compact-hooks' / algo, injection, algo)
             late_compaction(root / 'late-compact' / algo, injection, algo)

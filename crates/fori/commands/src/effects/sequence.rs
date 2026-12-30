@@ -522,14 +522,19 @@ pub(crate) fn finish_merge<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<
     finish_merge_checked(ctx, store, || Ok(()), || Ok(()))
 }
 
+const MERGE_FILES: &[&str] = &["MERGE_RR", "MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE"];
+
+pub(crate) fn finish_fast_forward<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>) -> Result<()> {
+    finish_files(ctx, store, MERGE_FILES, true, || Ok(()), || Ok(()))
+}
+
 pub(crate) fn finish_merge_checked<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
     files: impl FnOnce() -> Result<()>,
     heads: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let names = ["MERGE_RR", "MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE"];
-    finish_files(ctx, store, &names, files, heads)
+    finish_files(ctx, store, MERGE_FILES, false, files, heads)
 }
 
 /// Commit must retain MERGE_RR until the resolutions are recorded, just
@@ -544,17 +549,18 @@ pub(crate) fn finish_resolution_checked<H: HashKind>(
     files: impl FnOnce() -> Result<()>,
     heads: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    finish_files(ctx, store, &["MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE"], files, heads)
+    finish_files(ctx, store, &["MERGE_HEAD", "MERGE_LABELS", "MERGE_MSG", "MERGE_MODE"], false, files, heads)
 }
 
 fn finish_files<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
     names: &[&str],
+    fast_forward: bool,
     files: impl FnOnce() -> Result<()>,
     heads: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let paths = names.iter().map(|name| ctx.repo.layout.git_dir.join(name));
     cleanup::remove_checked(paths, files)?;
-    refs::cleanup_auto_merge_checked(ctx, store, &ctx.repo.config.reflog_ident()?, heads).map(|_| ())
+    refs::cleanup_auto_merge_checked(ctx, store, &ctx.repo.config.reflog_ident()?, fast_forward, heads).map(|_| ())
 }

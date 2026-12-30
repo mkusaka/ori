@@ -16,6 +16,7 @@ pub(crate) struct Overlay<'a, H: HashKind> {
     objects: &'a ObjectStore<H>,
     labels: Option<[&'a [u8]; 3]>,
     stage_two: bool,
+    pub(crate) strategy: bool,
 }
 impl<H: HashKind> Overlay<'_, H> {
     pub(crate) fn check(&self, trees: &stage::Materialize<'_, H>, image: &fori_index::Image<H>) -> Result<()> {
@@ -141,7 +142,8 @@ pub(super) fn staged<H: HashKind>(
     merged: &Merged<H>,
     stage_two: bool,
 ) -> Result<bool> {
-    let overlay = Overlay { objects, ours, plan: &merged.plan, root: merged.root, labels: None, stage_two };
+    let overlay =
+        Overlay { objects, ours, plan: &merged.plan, root: merged.root, labels: None, stage_two, strategy: false };
     switch::transition_with(
         ctx,
         objects,
@@ -160,8 +162,26 @@ pub(crate) fn installed<H: HashKind>(
     merged: &Merged<H>,
     labels: [&[u8]; 3],
 ) -> Result<bool> {
-    let overlay =
-        Overlay { objects, ours, plan: &merged.plan, root: merged.root, labels: Some(labels), stage_two: false };
+    install_with(ctx, objects, ours, merged, labels, false)
+}
+
+pub(super) fn install_with<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    ours: Id<H>,
+    merged: &Merged<H>,
+    labels: [&[u8]; 3],
+    strategy: bool,
+) -> Result<bool> {
+    let overlay = Overlay {
+        objects,
+        ours,
+        plan: &merged.plan,
+        root: merged.root,
+        labels: Some(labels),
+        stage_two: false,
+        strategy,
+    };
     switch::transition_with(
         ctx,
         objects,

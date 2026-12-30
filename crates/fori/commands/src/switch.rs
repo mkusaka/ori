@@ -2466,7 +2466,7 @@ fn install_checked<H: HashKind>(
     }
     let preimages = overlay.as_ref().map(|_| checkout_index::merge_preimages(&work, base, &plan)).transpose()?;
     let local = standalone && !plan.removals.is_empty() && (unpack || discard || !exclusions.is_empty());
-    let cleanup = prepared.cleanup_paths(base, &plan, retain_restored, preimages.as_deref(), local || unpack);
+    let cleanup = prepared.checkout_cleanup(base, &plan, retain_restored, preimages.as_deref(), local || unpack);
     let check_index = unpack.then(|| checkout_index::index_guard(base));
     let after_unpack = || -> Result<()> {
         if let Some(check) = &check_index {
@@ -2539,7 +2539,7 @@ fn install_checked<H: HashKind>(
                         .collect())
                 },
             )
-            .inspect_err(|_| cleanup(ctx, &work, &written));
+            .inspect_err(|_| cleanup(ctx, &work, &written, None));
         crate::restore::finish_inputs(&mut work, true, result)?;
         return Ok(true);
     }
@@ -2607,10 +2607,30 @@ fn install_checked<H: HashKind>(
     if result.is_err() {
         work.restore_unopened();
     }
+    let mut failed_strategy = false;
     let result = result.and_then(|stats| {
+        let strategy = overlay.as_ref().is_some_and(|o| o.strategy);
+        let staged = overlay.map(|o| o.stage(ctx, &mut updates)).transpose();
+        if strategy
+            && let Err(error) = &staged
+            && error.is_required_compaction_failure()
+            && matches!(error.reason(), fori_core::Reason::Io { .. })
+        {
+            // Git rolls back the proposed index and runs read-tree --reset -u.
+            // Keep the original lock and stage its replacement before restoring any paths.
+            eprintln!("error: {error}");
+            failed_strategy = true;
+            let mut reset = Updates::for_image(&snapshot);
+            reset.force_write = true;
+            return lock.bind(snapshot)?.check(ctx, reset)?.publish_after(ctx, || {
+                let original = crate::stage::Snapshot::read(&ctx.repo.layout.index_file)?;
+                cleanup(ctx, &work, &stats, Some(&original));
+                Ok(())
+            });
+        }
         (|| {
-            if let Some(overlay) = overlay {
-                prime &= overlay.stage(ctx, &mut updates)?;
+            if let Some(clean) = staged? {
+                prime &= clean;
             }
             let mut checked = lock.bind(snapshot)?.check(ctx, updates)?;
             if physical && prime {
@@ -2623,13 +2643,13 @@ fn install_checked<H: HashKind>(
             after_unpack()?;
             checked.publish(ctx)
         })()
-        .inspect_err(|_| cleanup(ctx, &work, &stats))
+        .inspect_err(|_| cleanup(ctx, &work, &stats, None))
     });
     if local {
         crate::restore::finish_inputs(&mut work, true, result)?;
         return Ok(true);
     }
-    let released = work.release_inputs(result.is_ok());
+    let released = work.release_inputs(result.is_ok() && !failed_strategy);
     if result.is_err()
         && let Err(e) = &released
     {
@@ -2637,7 +2657,7 @@ fn install_checked<H: HashKind>(
     }
     result?;
     released.inspect_err(|_| eprintln!("warning: merge index was installed; inspect the worktree before retrying"))?;
-    Ok(true)
+    Ok(!failed_strategy)
 }
 
 // Checkout already has the target tree. Compute just the TREE extension,

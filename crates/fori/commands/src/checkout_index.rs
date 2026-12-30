@@ -624,6 +624,18 @@ impl<H: HashKind> Prepared<H> {
         merge: Option<&[bool]>,
         local: bool,
     ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData]) + use<H> {
+        let cleanup = self.checkout_cleanup(base, plan, retain_restored, merge, local);
+        move |ctx, work, stats| cleanup(ctx, work, stats, None)
+    }
+
+    pub(super) fn checkout_cleanup(
+        &self,
+        base: &Snapshot<H>,
+        plan: &Plan<'_, H>,
+        retain_restored: bool,
+        merge: Option<&[bool]>,
+        local: bool,
+    ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData], Option<&Snapshot<H>>) + use<H> {
         let merge = merge.map(|proof| {
             plan.edits
                 .iter()
@@ -646,31 +658,35 @@ impl<H: HashKind> Prepared<H> {
                 (names.len(), *item, *recipe, driver.is_some())
             })
             .collect();
-        move |ctx, work, stats| {
+        move |ctx, work, stats, reset| {
             if stats.is_empty() && merge.is_none() && !local {
                 return;
             }
             // A failed hook can follow a successful rename. Never undo an
             // installed index, or race a peer that has since taken the lock.
-            let lock = LockedIndex::<H>::take(ctx).ok();
-            let unchanged = lock.as_ref().is_some_and(|l| {
-                l.base().metadata.as_ref().map(StatData::from) == original
-                    && image.is_none_or(|before| index_identity(l.base()) == before)
+            let lock = if reset.is_none() { LockedIndex::<H>::take(ctx).ok() } else { None };
+            let base = reset.or_else(|| lock.as_ref().map(LockedIndex::base));
+            let unchanged = base.is_some_and(|b| {
+                b.metadata.as_ref().map(StatData::from) == original
+                    && image.is_none_or(|before| index_identity(b) == before)
             });
             let store = ctx.objects::<H>().ok();
-            let mut tracked = lock
-                .as_ref()
-                .filter(|_| unchanged && (retain_restored || merge.is_some()))
-                .map(|l| l.base().index.cursor());
+            let mut tracked =
+                base.filter(|_| unchanged && (retain_restored || merge.is_some())).map(|b| b.index.cursor());
             let mut start = 0;
             for (i, ((end, item, recipe, external), &stat)) in files.into_iter().zip(stats).enumerate() {
                 let path = &names[start..end];
                 start = end;
+                let entry = tracked.as_mut().map(|cursor| cursor.get(path, 0));
+                // Git resets only tracked paths after ort fails. New outputs stay untracked.
+                if reset.is_some() && !matches!(entry, Some(Ok(Some(_)))) {
+                    continue;
+                }
                 if unchanged && let Some(data) = filtered.as_ref().and_then(|batch| batch.get(i)) {
                     discard_filtered(work, path, stat, data);
                     continue;
                 }
-                let (keep, restore) = match (tracked.as_mut().map(|cursor| cursor.get(path, 0)), &merge) {
+                let (keep, restore) = match (entry, &merge) {
                     (Some(Ok(Some(e))), Some(proof)) => {
                         let restore = proof.get(i) == Some(&true);
                         (!restore, restore.then_some(Item { id: e.id, mode: e.mode }))

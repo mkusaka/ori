@@ -172,8 +172,13 @@ impl<'a, H: HashKind> CommitState<'a, H> {
             Ok(_) => return Err(Error::invalid("repository moved during commit")),
         }
         // As in sequencer_post_commit_cleanup, AUTO_MERGE hooks see both the journal and merge files.
-        let removed =
-            refs::cleanup_auto_merge_checked(ctx, store, committer, || self.check_operation(store, None, self.auto))?;
+        let removed = refs::cleanup_auto_merge_checked(
+            ctx,
+            store,
+            committer,
+            self.auto.is_none() && self.replay.is_none(),
+            || self.check_operation(store, None, self.auto),
+        )?;
         let auto = if removed { None } else { self.auto };
         if self.replay.is_some() {
             self.check_operation(store, None, auto)?;

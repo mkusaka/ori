@@ -595,7 +595,9 @@ pub(crate) fn try_publish_observed<H: HashKind>(
         }
         Ok(())
     };
-    try_publish_checked(ctx, refs, &[edit], committer, check)
+    let edits = [edit];
+    let mut proposal = Move::checked(ctx, &edits, committer, log_policy(ctx)?)?;
+    try_publish_checked(&mut proposal, refs, check)
 }
 
 pub(crate) fn rewrite_with_backup<H: HashKind>(
@@ -661,17 +663,15 @@ pub(crate) fn try_publish_as<H: HashKind>(
     edits: &[Edit<'_, H>],
     committer: &[u8],
 ) -> Result<Result<()>> {
-    try_publish_checked(ctx, refs, edits, committer, || Ok(()))
+    let mut proposal = Move::checked(ctx, edits, committer, log_policy(ctx)?)?;
+    try_publish_checked(&mut proposal, refs, || Ok(()))
 }
 
 fn try_publish_checked<H: HashKind>(
-    ctx: &Context<'_>,
+    proposal: &mut Move<'_, '_, H>,
     refs: &dyn RefStore<H>,
-    edits: &[Edit<'_, H>],
-    committer: &[u8],
     check: impl FnOnce() -> Result<()>,
 ) -> Result<Result<()>> {
-    let mut proposal = Move::checked(ctx, edits, committer, log_policy(ctx)?)?;
     let result = match proposal.prepare(refs) {
         Ok(prepared) => {
             if let Err(error) = check() {
@@ -697,13 +697,14 @@ pub(crate) fn cleanup_auto_merge<H: HashKind>(
     refs: &dyn RefStore<H>,
     committer: &[u8],
 ) -> Result<()> {
-    cleanup_auto_merge_checked(ctx, refs, committer, || Ok(())).map(|_| ())
+    cleanup_auto_merge_checked(ctx, refs, committer, false, || Ok(())).map(|_| ())
 }
 
 pub(super) fn cleanup_auto_merge_checked<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
     committer: &[u8],
+    after_commit_or_ff: bool,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<bool> {
     let edits = [Edit {
@@ -713,9 +714,21 @@ pub(super) fn cleanup_auto_merge_checked<H: HashKind>(
         follow: Follow::NoDeref,
         message: b"",
     }];
-    // A refused cleanup is optional; a failed filesystem operation is not.
-    match try_publish_checked(ctx, refs, &edits, committer, check)? {
+    let mut proposal = Move::checked(ctx, &edits, committer, log_policy(ctx)?)?;
+    match try_publish_checked(&mut proposal, refs, check)? {
         Ok(()) => Ok(true),
+        // Git ignores release of the unused list guard for an absent AUTO_MERGE.
+        // Never downgrade a failed write, veto or post-publication compaction.
+        Err(error)
+            if after_commit_or_ff
+                && proposal.hook.committed
+                && !error.is_ref_published()
+                && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable
+                && matches!(error.reason(), fori_core::Reason::Io { action: "close", .. }) =>
+        {
+            eprintln!("warning: AUTO_MERGE was already absent: {error}");
+            Ok(true)
+        }
         Err(error) if matches!(error.reason(), fori_core::Reason::Io { .. }) => Err(error),
         Err(_) => Ok(false),
     }
