@@ -92,6 +92,7 @@ core/src/watch.rs DirBuilder::new
 history/src/graph/pages.rs .create_new .set_len .write .write_all_at fs::remove_file
 net/src/http/cookies.rs Lock::take*2 TempFile::new writeln!*3
 net/src/http/helper.rs TempFile::new file.write_all
+net/src/http/stale.rs TempFile::new file.write_all
 odb/src/bitmap/mod.rs TempFile::new file.write_all*3
 odb/src/index/tests.rs TempFile::new*5 file.write_all*3 fs::create_dir*2 fs::remove_dir_all*2 fs::remove_file fs::write*10
 odb/src/loose.rs .append .create writeln!

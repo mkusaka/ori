@@ -5,6 +5,9 @@ mod cookies;
 mod retry;
 #[path = "../tls/src/socks.rs"]
 mod socks;
+#[cfg(test)]
+#[path = "http/stale.rs"]
+mod stale;
 #[path = "http/tunnel.rs"]
 mod tunnel;
 
@@ -789,16 +792,25 @@ where
         self.strict && bytes != b"0000" && bytes.len().saturating_add(LARGE_PACKET) > self.post_buffer
     }
     async fn exchange(&self, url: &Uri, op: &Operation, fresh: bool) -> io::Result<Response<Incoming>> {
+        if let Some(response) = self.attempt(url, op, fresh).await? {
+            return Ok(response);
+        }
+        // Rebuild for the newly negotiated protocol, within the original header deadline.
+        self.attempt(url, op, true).await?.ok_or_else(|| invalid("fresh HTTP connection closed"))
+    }
+
+    // None means a cached HTTP/1 connection closed before Hyper took the POST.
+    async fn attempt(&self, url: &Uri, op: &Operation, fresh: bool) -> io::Result<Option<Response<Incoming>>> {
         let mut active = self.active.lock().await;
-        if fresh
-            || !active.as_ref().is_some_and(|(old, sender)| {
+        let reused = !fresh
+            && active.as_ref().is_some_and(|(old, sender)| {
                 same(old, url)
                     && match sender {
                         Sender::One(tx) => !tx.is_closed(),
                         Sender::Two(tx) => !tx.is_closed(),
                     }
-            })
-        {
+            });
+        if !reused {
             *active = Some((url.clone(), self.open(url).await?));
         }
         let (_, sender) = active.as_mut().ok_or_else(|| invalid("no HTTP connection"))?;
@@ -829,8 +841,9 @@ where
             Operation::Rpc(bytes) => {
                 let service = self.service.name();
                 let length = bytes.len();
+                let report = self.verbose_read && !fresh;
                 if self.large_post(bytes) {
-                    if self.verbose_read {
+                    if report {
                         eprintln!("POST {service} (chunked)");
                     }
                     if matches!(sender, Sender::One(_)) {
@@ -840,12 +853,12 @@ where
                 } else if self.strict && !matches!(self.service, Service::Receive) && bytes.len() > 1024 {
                     builder = builder.header("content-encoding", "gzip");
                     let compressed = gzip(bytes)?;
-                    if self.verbose_read {
+                    if report {
                         eprintln!("POST {service} (gzip {length} to {} bytes)", compressed.len());
                     }
                     compressed
                 } else {
-                    if self.verbose_read {
+                    if report {
                         eprintln!("POST {service} ({length} bytes)");
                     }
                     bytes.clone()
@@ -904,7 +917,14 @@ where
                     })
                     .body(body)
                     .map_err(io::Error::other)?;
-                tx.ready().await.map_err(io::Error::other)?;
+                let recover = reused && op.rpc();
+                if let Err(error) = tx.ready().await {
+                    if recover {
+                        *active = None;
+                        return Ok(None);
+                    }
+                    return Err(io::Error::other(error));
+                }
                 if self.strict {
                     trace_header(true, format!("{} {} HTTP/1.1", request.method(), request.uri()), request.headers());
                     if length != 0 {
@@ -912,7 +932,17 @@ where
                     }
                 }
                 let keep = persistent(request.version(), request.headers());
-                let response = tx.send_request(request).await.map_err(io::Error::other)?;
+                let response = match tx.try_send_request(request).await {
+                    Ok(response) => response,
+                    Err(mut error) => {
+                        *active = None;
+                        // Cancellation alone is ambiguous. A returned request proves no serialization.
+                        if recover && error.take_message().is_some() {
+                            return Ok(None);
+                        }
+                        return Err(io::Error::other(error.into_error()));
+                    }
+                };
                 // An empty probe can complete before Hyper marks its sender closed. Never replay the update.
                 if !keep || !persistent(response.version(), response.headers()) {
                     *active = None;
@@ -920,7 +950,7 @@ where
                 if self.strict {
                     trace_response(&response, authenticated);
                 }
-                Ok(response)
+                Ok(Some(response))
             }
             Sender::Two(tx) => {
                 let mut tx = tx.clone();
@@ -944,7 +974,7 @@ where
                 if self.strict {
                     trace_response(&response, authenticated);
                 }
-                Ok(response)
+                Ok(Some(response))
             }
         }
     }
