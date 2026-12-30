@@ -34,11 +34,21 @@ struct Options<'a> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    if let Some((option, rest)) = args.split_first()
-        && matches!(option.as_bytes(), b"-p" | b"--patch")
-    {
-        fori_core::trace::mode("patch");
-        return patch::run(ctx, patch::Target::Restore, rest);
+    // Only inspect leading restore options: a source argument or path can be named -p.
+    let mut options = args.iter();
+    while let Some(option) = options.next() {
+        match option.as_bytes() {
+            b"-p" | b"--patch" => {
+                fori_core::trace::mode("patch");
+                return patch::run(ctx, patch::Target::Restore, args);
+            }
+            b"-s" | b"--source" => {
+                options.next();
+            }
+            b"--worktree" | b"--staged" | b"-S" | b"-W" | b"-SW" | b"-WS" => (),
+            name if name.starts_with(b"--source=") => (),
+            _ => break,
+        }
     }
     crate::add::patch::check_standalone(args)?;
     parse(ctx, args, None, false)

@@ -1,4 +1,4 @@
-//! Keep clean merge inputs on their original filesystem until publication.
+//! Retain clean merge inputs and partially selected worktree edits during checkout.
 use super::{Change, Plan};
 use crate::FileStat;
 use crate::scan::flags;
@@ -54,6 +54,7 @@ struct Slot {
 }
 
 pub(super) struct Preimages {
+    pub(super) patch: bool,
     directory: File,
     location: PathBuf,
     slots: BTreeMap<Vec<u8>, Slot>,
@@ -61,7 +62,13 @@ pub(super) struct Preimages {
 }
 
 impl Preimages {
-    pub(super) fn new<H: HashKind>(directory: File, location: PathBuf, plan: &Plan<'_, H>, proven: &[bool]) -> Self {
+    pub(super) fn new<H: HashKind>(
+        directory: File,
+        location: PathBuf,
+        plan: &Plan<'_, H>,
+        proven: &[bool],
+        patch: bool,
+    ) -> Self {
         let mut slots = BTreeMap::new();
         // Preserve existing output slot numbers when the merge also deletes paths.
         let mut outputs = 0usize..;
@@ -82,7 +89,7 @@ impl Preimages {
                 slots.insert(path.as_bytes().to_vec(), Slot { leaf: i.to_string(), deletion, ..Slot::default() });
             }
         }
-        Self { directory, location, slots, pruned: Mutex::default() }
+        Self { patch, directory, location, slots, pruned: Mutex::default() }
     }
 
     fn stat(&self, slot: &Slot) -> rustix::io::Result<Input> {
@@ -104,7 +111,10 @@ impl Preimages {
         match fs::renameat_with(dir, leaf, &self.directory, slot.leaf.as_str(), RenameFlags::NOREPLACE) {
             Ok(()) => (),
             // A linked worktree may be on another mount. Keep the blob-based recovery there.
-            Err(e) if [Errno::XDEV, Errno::NOSYS, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) => {
+            Err(e)
+                if !self.patch
+                    && [Errno::XDEV, Errno::NOSYS, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) =>
+            {
                 // The failed move may have raced a replacement. Recheck before fallback unlink.
                 if Input::from(fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?) != expected {
                     return Err(Errno::AGAIN);
@@ -263,7 +273,8 @@ impl Preimages {
                 (Some(Err(e)), _) => Err(*e),
                 (_, Err(Errno::NOENT)) => continue,
                 (None, Ok(stat))
-                    if (slot.opened.get().is_some() || (published && slot.deletion))
+                    if (!self.patch || published)
+                        && (slot.opened.get().is_some() || (published && slot.deletion))
                         && slot.moved.get() == Some(&stat) =>
                 {
                     fs::unlinkat(&self.directory, slot.leaf.as_str(), AtFlags::empty())
@@ -273,13 +284,15 @@ impl Preimages {
             };
             if let Err(e) = result {
                 let file = self.location.join(&slot.leaf);
-                let action = if matches!(slot.restored.get(), Some(Err(_))) {
-                    "restore saved merge input"
-                } else {
-                    "release saved merge input"
+                let kind = if self.patch { "patch" } else { "merge" };
+                let action = match (self.patch, matches!(slot.restored.get(), Some(Err(_)))) {
+                    (true, true) => "restore saved patch input",
+                    (true, false) => "release saved patch input",
+                    (false, true) => "restore saved merge input",
+                    (false, false) => "release saved merge input",
                 };
                 eprintln!(
-                    "error: inspect saved merge input for '{}' at '{}': {e}",
+                    "error: inspect saved {kind} input for '{}' at '{}': {e}",
                     String::from_utf8_lossy(name),
                     file.display()
                 );
@@ -297,6 +310,7 @@ impl Preimages {
             }
             fs::unlinkat(fs::CWD, &self.location, AtFlags::REMOVEDIR)
         };
-        remove().map_err(|e| Error::io("remove merge staging directory", self.location, e.into()))
+        let action = if self.patch { "remove patch staging directory" } else { "remove merge staging directory" };
+        remove().map_err(|e| Error::io(action, self.location, e.into()))
     }
 }

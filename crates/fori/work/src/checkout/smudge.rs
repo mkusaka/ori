@@ -1,7 +1,7 @@
 use fori_core::{Error, HashKind, Id, Result};
 use fori_repo::{Attribute, Resolved};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Encoding {
     Utf8,
     Latin1,
@@ -11,7 +11,7 @@ enum Encoding {
 
 /// Conversion before the external driver. Keep the layout independent of
 /// attribute storage so an attribute stack can be reused for the next path.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Smudge {
     ident: bool,
     encoding: Encoding,

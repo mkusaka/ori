@@ -2530,7 +2530,7 @@ fn install_checked<H: HashKind>(
         })()
         .inspect_err(|_| cleanup(ctx, &work, &stats))
     });
-    let released = work.release_merge_inputs(result.is_ok());
+    let released = work.release_inputs(result.is_ok());
     if result.is_err()
         && let Err(e) = &released
     {

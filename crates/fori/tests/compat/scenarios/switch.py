@@ -236,6 +236,46 @@ def patch_invalid(r):
     yield step('status', '--porcelain=bogus')
 
 
+def patch_conversion(r, kind):
+    original = b'$Id$\n' + b''.join(b'%02d caf\xc3\xa9\n' % i for i in range(20))
+    current = original.replace(b'03', b'first').replace(b'18', b'second')
+    for body in (original, current):
+        r.write('a', body)
+        r.setup('add', 'a')
+        r.setup('commit', '-qm', 'state')
+    rule, cmd = {
+        'smudge': ('filter=expand', ('restore', '-p', '--source=HEAD^')),
+        'combined': ('text eol=crlf', ('restore', '--staged', '--worktree', '-p', '--source=HEAD^')),
+        'index': ('text eol=crlf', ('restore', '-p', '-S', '--source=HEAD^')),
+        'ident': ('ident', ('checkout', '-p', 'HEAD^')),
+        'latin': ('working-tree-encoding=ISO-8859-1', ('restore', '-s', 'HEAD^', '-p', '-W')),
+    }[kind]
+    r.write('.git/info/attributes', f'a {rule}\n'.encode())
+    if kind == 'smudge':
+        r.setup('config', 'filter.expand.required', 'true')
+        r.setup('config', 'filter.expand.clean', 'sed "s/^view://"')
+        r.setup('config', 'filter.expand.smudge', 'echo %f >>.git/calls; sed "s/^/view:/"')
+
+    def display(body):
+        if kind in ('combined', 'index'):
+            return body.replace(b'\n', b'\r\n')
+        if kind == 'smudge':
+            return b''.join(b'view:' + line for line in body.splitlines(True))
+        if kind == 'latin':
+            return body.decode().encode('latin1')
+        oid = r.setup('hash-object', '--stdin', data=body).strip()
+        return body.replace(b'$Id$', b'$Id: ' + oid + b' $')
+
+    os.utime(r.write('a', display(current)), (1577880000,) * 2)
+    yield step(*cmd, '--', 'a', data=b'y\nn\n')
+    partial = current.replace(b'first', b'03')
+    assert (r.root/'a').read_bytes() == display(current if kind == 'index' else partial)
+    assert r.setup('show', ':a') == (current if kind in ('smudge', 'latin') else partial)
+    if kind == 'smudge':
+        assert (r.root/'.git/calls').read_bytes() == b'a\n'
+    yield step('status', '--porcelain=v2', '-z')
+
+
 def patch_hunks(r, command):
     before = b''.join(b'%02d\n' % n for n in range(24))
     after = before.replace(b'03', b'first').replace(b'19', b'second')
@@ -3774,6 +3814,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.patch-context': lambda r: patch_repeated_context(r, 'checkout'),
          'reset.patch-context': lambda r: patch_repeated_context(r, 'reset'),
          'restore.patch': lambda r: patch_hunks(r, 'restore'),
+         'restore.patch-smudge': lambda r: patch_conversion(r, 'smudge'),
+         'restore.patch-combined': lambda r: patch_conversion(r, 'combined'),
+         'restore.patch-index': lambda r: patch_conversion(r, 'index'),
+         'restore.patch-encoding': lambda r: patch_conversion(r, 'latin'),
+         'checkout.patch-ident': lambda r: patch_conversion(r, 'ident'),
          'reset.patch': lambda r: patch_hunks(r, 'reset'), 'reset.patch-addition': patch_addition,
          'checkout.implicit': checkout_implicit,
          'checkout.cwd': checkout_cwd, 'reset.abort': abort_merge, 'stash.locked': stash_locked, 'stash.refresh': stash_refresh, 'stash.extras': stash_extras, 'stash.extra-paths': stash_extra_paths,
