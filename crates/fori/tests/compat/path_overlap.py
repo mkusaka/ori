@@ -1,6 +1,7 @@
 """Stop both clients around every deletion and rename in small path transactions."""
 import os
 import resource
+import shutil
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -1284,6 +1285,151 @@ def relative_format_peer(base, trace, table, command, enabled=False):
     r.git('fsck --full --strict')
 
 
+def retirement_collision(base, trace, table):
+    r = Repo(base, FORI, trace, table)
+    root, offline = base/'linked', base/'offline'
+    r.git('worktree add -q --detach ../linked HEAD')
+    (root/'pending').write_bytes(b'saved\n')
+    r.git('-C ../linked add pending')
+    root.rename(offline)
+    admin = r.dot/'worktrees/linked'
+    original = admin.stat().st_ino, (admin/'index').read_bytes()
+    gates = base/'gates'
+    gates.mkdir()
+    env = dict(r.env, **trace, OV_MOVE_DIR=str(gates))
+    peer = None
+    with subprocess.Popen(argv(FORI, 'worktree prune --expire now'), cwd=r.root, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            deadline = time.monotonic() + TIMEOUT
+            while proc.poll() is None:
+                check(time.monotonic() < deadline, 'timed out at retirement restore')
+                for marker in gates.iterdir():
+                    name = Path(os.readlink(marker)).name
+                    if marker.name.startswith('rename-after-') and name == 'retired':
+                        offline.rename(root)
+                    elif marker.name.startswith('rename-before-') and name == 'linked':
+                        # An ordinary rename would replace even this late empty directory.
+                        admin.mkdir()
+                        peer = admin.stat().st_ino
+                    marker.unlink()
+                time.sleep(.002)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            _, err = proc.communicate(timeout=TIMEOUT)
+    check(peer is not None and proc.returncode == 128, ('missed restore collision', err))
+    check(admin.stat().st_ino == peer and not list(admin.iterdir()), 'replaced peer registration')
+    retired, = r.dot.glob('.fori-stage-*/retired')
+    check(os.fsencode(retired) in err and (retired.stat().st_ino, (retired/'index').read_bytes()) == original,
+          'lost private recovery image')
+    # Reconnect the retained registration in this disposable fixture to prove it is usable.
+    admin.rmdir()
+    retired.rename(admin)
+    check(r.git('-C ../linked show :pending') == b'saved', 'lost recovered staging')
+    r.git('fsck --full --strict')
+
+
+def retirement_reconnect(base, trace, table, action, change):
+    r = Repo(base, FORI, trace, table)
+    root, offline = base/'linked', base/'offline'
+    admin = r.dot/'worktrees/linked'
+    source = base/'source'
+    links = '--relative-paths ' if action in ('add', 'move') else ''
+    r.git('worktree add -q --detach ' + links + '../linked HEAD')
+    (root/'pending').write_bytes(b'private staging\n')
+    r.git('-C ../linked add pending')
+    r.git('-C ../linked update-ref refs/worktree/private HEAD^')
+    (root/'pending').write_bytes(b'unstaged edit\n')
+    if action == 'live':
+        shutil.copytree(root, offline)
+    else:
+        root.rename(offline)
+    if action == 'move':
+        r.git('worktree add -q --detach ../source HEAD')
+        (source/'local').write_bytes(b'source edit\n')
+    commands = {'prune': 'worktree prune --expire now', 'remove': 'worktree remove ../linked',
+                'live': 'worktree remove -f ../linked', 'add': 'worktree add -f --detach ../linked HEAD',
+                'move': 'worktree move -f ../source ../linked'}
+
+    def image(directory):
+        return {p.relative_to(directory): (p.stat().st_ino, p.read_bytes()) for p in directory.rglob('*')
+                if p.is_file() and not p.name.endswith('.lock')}
+
+    original = image(admin)
+    checkout = image(offline)
+    peer = []
+
+    def receipt():
+        if change == 'collision':
+            peer.append((image(root), image(admin)))
+        elif change == 'parent':
+            admin.parent.rename(r.dot/'old-worktrees')
+            admin.parent.mkdir()
+            peer.append(admin.parent.stat().st_ino)
+            offline.rename(root)
+        elif change == 'metadata':
+            retired, = r.dot.glob('.fori-stage-*/retired')
+            replacement = base/'replacement'
+            replacement.write_bytes(b'late index draft\n')
+            replacement.replace(retired/'index.lock')
+            peer.append((retired/'index.lock').stat().st_ino)
+            offline.rename(root)
+        elif change == 'destination':
+            root.mkdir()
+            (root/'keep').write_bytes(b'peer\n')
+            peer.append(image(root))
+        elif change == 'source':
+            (source/'.git.lock').write_bytes(b'foreign lock\n')
+        else:
+            offline.rename(root)
+
+    retained = change in ('collision', 'parent', 'metadata')
+    after = change == 'after' or retained
+    held = [] if after else ['worktrees/linked/' + name for name in
+                             ('gitdir.lock', 'index.lock', 'reftable/tables.list.lock' if table else 'HEAD.lock')]
+    other = 'worktree add -q --detach ../linked HEAD^' if change == 'collision' else 'rev-parse HEAD'
+    gate = 'after-rename retired' if after else 'rename retired'
+    result = r.overlap(commands[action], gate, other, pause_candidate=True, held=held,
+                       receipt=receipt, success=(False, True))
+    check(result == (128, 0) and not r.errors, (action, change, result, r.errors))
+    if retained:
+        retired, = r.dot.glob('.fori-stage-*/retired')
+        check(image(retired) == original and os.fsencode(retired) in r.gated_stderr, 'missing recovery image or path')
+        if change == 'collision':
+            check(peer == [(image(root), image(admin))], 'overwrote a new registration')
+            check(r.git('-C ../linked rev-parse HEAD').decode() == r.a, 'lost peer tip')
+            check(image(offline) == checkout, 'changed offline checkout')
+        else:
+            check(not admin.exists() and image(root) == checkout, 'restored uncertain metadata')
+            if change == 'parent':
+                check(peer == [admin.parent.stat().st_ino] and not list(admin.parent.iterdir()), 'changed peer parent')
+                check(not list((r.dot/'old-worktrees').iterdir()), 'restored into a moved parent')
+            else:
+                lock = retired/'index.lock'
+                check(peer == [lock.stat().st_ino] and lock.read_bytes() == b'late index draft\n', 'lost peer draft')
+    else:
+        check(b'registration restored' in r.gated_stderr, ('missing restoration diagnostic', action, change))
+        check(image(admin) == original, ('lost registration', action, change))
+        check(not list(r.dot.glob('.fori-stage-*')), 'leaked retirement stage')
+        if change == 'destination':
+            check(peer == [image(root)], 'changed peer destination')
+            (root/'keep').unlink()
+            root.rmdir()
+            offline.rename(root)
+        elif change == 'source':
+            check((source/'.git.lock').read_bytes() == b'foreign lock\n', 'changed source lock')
+            (source/'.git.lock').unlink()
+            offline.rename(root)
+        check(image(root) == checkout, 'changed returned checkout')
+        check(r.git('-C ../linked show :pending') == b'private staging', 'lost staged content')
+        check(r.git('-C ../linked rev-parse refs/worktree/private').decode() == r.a, 'lost private ref')
+    if action == 'move':
+        check((source/'local').read_bytes() == b'source edit\n', 'changed move source')
+    check(not list((r.dot/'worktrees').rglob('*.lock')), 'leaked public reservation')
+    r.git('fsck --full --strict')
+
+
 def retire_refs(base, trace, table):
     prune = 'worktree prune --expire 2.days.ago'
     private = 'update-ref refs/worktree/peer HEAD^'
@@ -1377,6 +1523,12 @@ def retire_refs(base, trace, table):
         destination_peer(base/'move'/change, trace, table, 'move', change)
     for change in ('edit', 'replace', 'export', 'parent', 'registry', 'nested'):
         removal_peer(base/'remove'/change, trace, table, change)
+    retirement_collision(base/'exclusive-restore', trace, table)
+    for action in ('prune', 'remove', 'live', 'add', 'move'):
+        retirement_reconnect(base/'return'/action, trace, table, action, 'return')
+    for action, change in [('prune', 'after'), ('prune', 'collision'), ('prune', 'parent'), ('prune', 'metadata'),
+                           ('add', 'destination'), ('move', 'destination'), ('move', 'source')]:
+        retirement_reconnect(base/change/action, trace, table, action, change)
     print('PASS worktree retirement preserved private refs and logs', backend, flush=True)
 
 

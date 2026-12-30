@@ -3082,6 +3082,28 @@ def worktree_replaced(r):
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_prune_returned(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--relative-paths', '--detach', '../linked')
+    r.setup('worktree', 'add', '-q', '--detach', '../missing')
+    root = r.base / 'linked'
+    admin = r.root / '.git/worktrees/linked'
+    (root / 'a').write_bytes(b'only staged\n')
+    r.setup('-C', '../linked', 'add', 'a')
+    (root / 'a').write_bytes(b'not staged\n')
+    index = (admin / 'index').read_bytes()
+    root.rename(r.base / 'offline')
+    (r.base / 'missing').rename(r.base / 'other')
+    yield step('worktree', 'prune', '--dry-run', '--expire=all')
+    (r.base / 'offline').rename(root)
+    yield step('worktree', 'prune', '--expire=all')
+    assert not (admin.parent / 'missing').exists()
+    assert (admin / 'index').read_bytes() == index
+    assert (root / 'a').read_bytes() == b'not staged\n'
+    yield step('-C', '../linked', 'show', ':a')
+    yield step('worktree', 'list', '--porcelain')
+
+
 def worktree_prune_locked(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '--lock', '../linked')
@@ -4622,9 +4644,16 @@ def module_recursive_names(r):
         r.setup('-C', path, 'checkout', '-q', 'origin/HEAD')
     r.setup('commit', '-qam', 'new pins')
     r.setup(*outer, '-C', 'middle', 'fetch', '-q', '--no-recurse-submodules', 'origin')
+    tables = r.base / 'outer/.git/modules/parent/reftable/tables.list'
+    if r.env['GIT_DEFAULT_REF_FORMAT'] == 'reftable':
+        # The clone URLs compress differently at the default 412:206 boundary.
+        # Require compaction on both sides and still compare every record.
+        r.setup(*outer, '-C', 'middle', 'config', 'reftable.geometricFactor', '4')
     pin = r.setup('rev-parse', 'HEAD').strip().decode()
     r.setup(*outer, 'update-index', '--cacheinfo', '160000,' + pin + ',middle')
     yield step(*outer, 'submodule', 'update', '--recursive')
+    if r.env['GIT_DEFAULT_REF_FORMAT'] == 'reftable':
+        assert len(tables.read_bytes().splitlines()) == 1
     for path, name in zip(paths, ('sub', 'custom')):
         child = (*outer, '-C', 'middle/' + path)
         assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':' + path)
@@ -5472,6 +5501,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.selection-errors': worktree_selection_errors,
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
          'worktree.prune-locked': worktree_prune_locked, 'checkout.symlink-submodule': checkout_symlink_submodule,
+         'worktree.prune-returned': worktree_prune_returned,
          'worktree.list-expiry': worktree_list_expiry,
          'worktree.prune-boundary': worktree_prune_boundary,
          'worktree.expiry-headers': worktree_expiry_headers,

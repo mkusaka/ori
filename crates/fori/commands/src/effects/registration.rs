@@ -344,14 +344,15 @@ impl<'a> OwnedRegistration<'a> {
         Ok(())
     }
 
-    fn disconnected(&self) -> Result<()> {
-        if !self
-            .wt
-            .root
+    fn link_absent(wt: &Registration) -> bool {
+        wt.root
             .join(".git")
             .symlink_metadata()
             .is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory))
-        {
+    }
+
+    fn disconnected(&self) -> Result<()> {
+        if !Self::link_absent(self.wt) {
             return Err(Error::invalid("worktree link still present"));
         }
         self.check()
@@ -440,11 +441,17 @@ impl Reserved<'_> {
         self.erase_if(|| Ok(()))
     }
 
-    pub(crate) fn erase_if(self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    pub(crate) fn erase_if(self, check: impl Fn() -> Result<()>) -> Result<()> {
         self.source.disconnected()?;
-        let dir = &self.source.wt.dir;
+        let wt = self.source.wt;
+        let dir = &wt.dir;
+        let invalid = || Error::invalid("invalid registration");
+        let parent = dir.parent().ok_or_else(invalid)?;
+        let name = dir.file_name().ok_or_else(invalid)?;
+        let registrations =
+            fori_core::open_parent_nofollow(parent).map_err(|e| Error::io("pin registrations", parent, e))?;
         // Never expose a half-deleted reftable stack to readers of worktrees/.
-        let common = dir.parent().and_then(Path::parent).ok_or_else(|| Error::invalid("invalid registration"))?;
+        let common = parent.parent().ok_or_else(invalid)?;
         let stage = super::claim::Claimed::create(common)?;
         let retired = stage.path().join("retired");
         self.check()?;
@@ -456,16 +463,36 @@ impl Reserved<'_> {
             self.expected.check_file(dir, lock.path())?;
         }
         self.expected.check_file(dir, &dir.join("index"))?;
+        if !unchanged(parent, &registrations) {
+            return Err(Error::invalid("worktree registration parent changed"));
+        }
         fs::rename(dir, &retired).map_err(|e| Error::io("retire worktree registration", dir, e))?;
+        let changed = check().is_err();
+        // Files-backed private refs have independent locks. A writer may
+        // have completed between the last scan and the directory rename.
+        let intact = unchanged(&retired, &self.source.directory)
+            && Inventory::capture(&retired).is_ok_and(|actual| actual == self.expected)
+            && unchanged(&retired, &self.source.directory)
+            && unchanged(parent, &registrations)
+            && dir.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        // A returned checkout can still point at the original name. Restore
+        // only a whole reservation, never over a peer or after cleanup starts.
+        let conflict = changed || !OwnedRegistration::link_absent(wt);
+        let container = stage.directory_handle().ok();
+        if intact
+            && conflict
+            && let Some(pin) = container
+            && super::claim::move_new_at(pin, Path::new("retired"), &registrations, name.as_ref()).is_ok()
+        {
+            stage.release_container();
+            // Drop the original guards normally now that their paths are back.
+            return Err(Error::invalid("worktree changed during retirement; registration restored"));
+        }
         guard.parent_removed();
         for lock in self.locks {
             lock.parent_removed();
         }
-        // Files-backed private refs have independent locks. A writer may
-        // have completed between the last scan and the directory rename.
-        if !unchanged(&retired, &self.source.directory)
-            || !Inventory::capture(&retired).is_ok_and(|actual| actual == self.expected)
-        {
+        if !intact || conflict || container.is_none() {
             stage.retain();
             return Err(Error::invalid(format!("worktree registration changed; retained {}", retired.display())));
         }
@@ -481,7 +508,7 @@ impl Reserved<'_> {
         }
         fs::remove_dir(stage.path()).map_err(|e| Error::io("remove staging directory", stage.path(), e))?;
         stage.retain();
-        if let Some(parent) = dir.parent() {
+        if unchanged(parent, &registrations) {
             let _ = fs::remove_dir(parent);
         }
         Ok(())
