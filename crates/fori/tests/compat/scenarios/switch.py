@@ -4168,6 +4168,69 @@ def module_shallow_pin(r):
     assert (r.base / 'copy/sub/a').read_bytes() == b'two'
 
 
+def module_push_embedded(r):
+    module_source(r)
+    r.setup('-C', '../child', 'commit', '--allow-empty', '-qm', 'base')
+    r.setup('clone', '-q', '../child', 'embedded')
+    pin = r.setup('-C', 'embedded', 'rev-parse', 'HEAD').strip().decode()
+    for path in ('embedded', 'absent'):
+        r.setup('update-index', '--add', '--cacheinfo', '160000,' + pin + ',' + path)
+    r.setup('commit', '-qm', 'unmapped children')
+    r.setup('init', '-q', '--bare', '../upstream')
+    yield step('push', '-q', '--recurse-submodules=check', '../upstream', 'HEAD:refs/heads/main')
+    assert r.setup('-C', '../upstream', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    assert not (r.root / 'absent').exists()
+    assert not (r.root / '.gitmodules').exists()
+    assert (r.root / 'embedded/.git').is_dir()
+
+
+def module_push_names(r):
+    registered_child(r)
+    r.setup('-c', 'protocol.file.allow=always', 'submodule', 'add', '--name', 'custom', '../child', 'libs/other')
+    r.setup('config', 'submodule.custom.active', 'false')
+    r.setup('commit', '-qm', 'named siblings')
+    pin = r.setup('-C', '../child', 'rev-parse', 'HEAD')
+    r.setup('init', '-q', '--bare', '../upstream')
+    r.setup('remote', 'add', 'origin', '../upstream')
+    check = ('push', '-q', '--recurse-submodules=check', 'origin', 'HEAD:refs/heads/main')
+    yield step(*check)
+    first = r.setup('rev-parse', 'HEAD')
+    assert r.setup('-C', '../upstream', 'rev-parse', 'main') == first
+    r.write('libs/other/a', b'unpublished')
+    r.setup('-C', 'libs/other', 'commit', '-qam', 'private child')
+    r.setup('commit', '-qam', 'new pin')
+    yield step(*check)
+    assert r.setup('-C', '../upstream', 'rev-parse', 'main') == first
+    assert r.setup('-C', '../child', 'rev-parse', 'HEAD') == pin
+
+
+def module_recursive_names(r):
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    r.setup(*permit, 'submodule', 'add', '--name', 'custom', '../child', 'libs/other')
+    paths = ('sub', 'libs/other')
+    for path in paths:
+        r.setup('-C', path, 'checkout', '-q', 'HEAD^')
+    r.setup('commit', '-qam', 'older pins')
+    r.setup('init', '-q', '../outer')
+    outer = ('-C', '../outer')
+    r.setup(*outer, *permit, 'submodule', 'add', '--name', 'parent', '../repo', 'middle')
+    r.setup(*outer, 'commit', '-qm', 'outer')
+    r.setup(*outer, *permit, 'submodule', 'update', '--init', '--recursive')
+    for path in paths:
+        r.setup('-C', path, 'checkout', '-q', 'origin/HEAD')
+    r.setup('commit', '-qam', 'new pins')
+    r.setup(*outer, '-C', 'middle', 'fetch', '-q', '--no-recurse-submodules', 'origin')
+    pin = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup(*outer, 'update-index', '--cacheinfo', '160000,' + pin + ',middle')
+    yield step(*outer, 'submodule', 'update', '--recursive')
+    for path, name in zip(paths, ('sub', 'custom')):
+        child = (*outer, '-C', 'middle/' + path)
+        assert r.setup(*child, 'rev-parse', 'HEAD') == r.setup('rev-parse', ':' + path)
+        admin = r.base / 'outer/.git/modules/parent/modules' / name
+        assert r.setup(*child, 'rev-parse', '--absolute-git-dir').strip() == os.fsencode(admin.resolve())
+
+
 def module_nested_init(r):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always')
@@ -4889,6 +4952,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.reference-levels': module_reference,
          'submodule.update-reference': module_update_reference,
          'submodule.add-reference': module_add_reference,
+         'submodule.push-embedded': module_push_embedded,
+         'submodule.push-names': module_push_names,
+         'submodule.recursive-names': module_recursive_names,
          'submodule.nested-init': module_nested_init,
          'submodule.sibling-init': module_sibling_init,
          'submodule.sibling-shallow': module_sibling_shallow,
