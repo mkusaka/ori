@@ -1,6 +1,7 @@
 //! IEOT blocks are independently readable, including the first v4 path of
 //! each block. EOIE authenticates the extension headers, not their contents.
 pub(super) mod block;
+pub(super) mod raw;
 mod table;
 use super::{
     Index,
