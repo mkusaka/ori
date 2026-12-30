@@ -94,6 +94,8 @@ SPLIT_EXPAND = "crates/fori/index/src/split/expand.rs"
 EXPANDED_ROWS = "compat/verify/expanded_rows.rs"
 INDEX_HEADER = "crates/fori/index/src/layout/header.rs"
 INDEX_ARENA = "crates/fori/index/src/layout/arena.rs"
+INDEX_STORAGE = "crates/fori/index/src/layout/storage.rs"
+ARENA_ROUNDTRIP = "compat/verify/arena_roundtrip.rs"
 LAYOUT_SCAN = "crates/fori/index/src/layout/scan.rs"
 PLAIN_FIELDS = "compat/verify/fori_fields.rs"
 V4_FIELDS = "compat/verify/v4_fields.rs"
@@ -1667,6 +1669,31 @@ PROOFS = [
         ("expand", INDEX_ARENA, "Ok((start, parts.len))", "Ok((names.len(), parts.len))", "postcondition not satisfied"),
         ("expand", INDEX_ARENA, "Ok((start, parts.len))", "Ok((start, parts.suffix.len()))", "postcondition not satisfied"),
         ("expand", INDEX_ARENA, "Ok((start, parts.len))", "*data = b\"\"; Ok((start, parts.len))", "postcondition not satisfied"),
+        ("write", INDEX_COMPRESS, "common(previous, path, restart)", "common(previous, path, true)", "postcondition not satisfied"),
+        ("write", INDEX_COMPRESS, "previous.len() - n, 0", "n, 0", "postcondition not satisfied"),
+        ("write", INDEX_COMPRESS, "out.extend_from_slice(suffix);", "out.extend_from_slice(previous);", "postcondition not satisfied"),
+        ("write", INDEX_COMPRESS, "out.push(0);", "", "postcondition not satisfied"),
+        ("expanded", INDEX_NAME, "len > limit.saturating_sub(used)", "suffix > limit.saturating_sub(used)", "postcondition not satisfied"),
+        ("expanded", INDEX_NAME, "len > limit.saturating_sub(used)", "len >= limit.saturating_sub(used)", "postcondition not satisfied"),
+        ("expand", INDEX_ARENA, "start, previous, limit, expected, find", "start, previous, limit, 4095, find", "postcondition not satisfied"),
+        ("one", ARENA_ROUNDTRIP, "row.path.len().min(4095)", "row.path.len().min(4094)", "precondition not satisfied"),
+        ("one", ARENA_ROUNDTRIP, "out, prior.len(), limit, expected", "out, 0, limit, expected", "precondition not satisfied"),
+        ("check", ARENA_ROUNDTRIP, "previous = len;", "previous = 0;", "invariant not satisfied at end of loop body"),
+        ("check", ARENA_ROUNDTRIP, "return (out, i);", "return (out, rows.len());", "postcondition not satisfied"),
+        ("check", ARENA_ROUNDTRIP, "while i < rows.len()", "while i < rows.len() && i == 0", "postcondition not satisfied"),
+        ("budget", INDEX_STORAGE, "if size > u32::MAX", "if size >= u32::MAX", "postcondition not satisfied"),
+        ("budget", INDEX_STORAGE, "size.saturating_mul(8)", "size.saturating_mul(7)", "postcondition not satisfied"),
+        ("budget", INDEX_STORAGE, "min(u32::MAX as usize)", "min(u16::MAX as usize)", "postcondition not satisfied"),
+        ("span", INDEX_STORAGE, "offset: offset as u32", "offset: name as u32", "postcondition not satisfied"),
+        ("span", INDEX_STORAGE, "name: name as u32", "name: offset as u32", "postcondition not satisfied"),
+        ("span", INDEX_STORAGE, "len: len as u32", "len: len as u16 as u32", "postcondition not satisfied"),
+        ("span", INDEX_STORAGE, "as u32, bits, extra }", "as u32, bits: extra, extra: bits }", "postcondition not satisfied"),
+        ("path", INDEX_STORAGE, "names, row.name as usize", "names, row.offset as usize", "postcondition not satisfied"),
+        ("path", INDEX_STORAGE, "row.len as usize)", "row.name as usize)", "postcondition not satisfied"),
+        ("fields", INDEX_STORAGE, "bytes.get(row.offset as usize..)", "bytes.get(row.name as usize..)", "postcondition not satisfied"),
+        ("fields", INDEX_STORAGE, "fixed::split(data, width)", "fixed::split(data, 20)", "postcondition not satisfied"),
+        ("image", ARENA_ROUNDTRIP, "storage::budget(size)", "storage::budget(bytes.len())", "assertion failed"),
+        ("image", ARENA_ROUNDTRIP, "start += rows[j].path.len();", "start += rows[i].path.len();", "invariant not satisfied at end of loop body"),
     ]),
     ("F76", "verus", "compat/verify/fori_scan.rs", set(), [
         ("admit", LAYOUT_SCAN, "42 + width;", "41 + width;", "postcondition not satisfied"),

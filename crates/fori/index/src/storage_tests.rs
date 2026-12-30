@@ -627,6 +627,47 @@ fn long_names_keep_stage_and_persistent_flags_but_not_monitor_state() -> Result<
 }
 
 #[test]
+fn compressed_names_charge_the_full_arena_up_to_the_last_byte() -> Result<()> {
+    use fori_core::Reason;
+
+    for extra in [0, 1] {
+        // Sixteen 62-byte headers, one-byte strips and one changing byte per name.
+        // A 1050-byte common prefix makes the expanded names exactly 8 times the body.
+        let paths: Vec<_> = (b'a'..=b'p')
+            .map(|last| {
+                let mut path = vec![b'x'; 1050 + extra];
+                path.push(last);
+                if last == b'p' && extra == 1 {
+                    path.push(b'z');
+                }
+                path
+            })
+            .collect();
+        let rows: Vec<_> = paths.iter().map(|p| (p.as_slice(), 0)).collect();
+        let bytes = encoded(4, &rows)?;
+        let limit = (bytes.len() - Sha1::LEN) * 8;
+        assert_eq!(paths.iter().map(Vec::len).sum::<usize>(), limit + extra);
+        let full = Index::<Sha1>::parse(bytes.clone());
+        let compact = Image::<Sha1>::open_for_diff(bytes);
+        if extra == 0 {
+            let index = full?;
+            let image = compact?;
+            let mut cursor = image.cursor();
+            for (i, path) in paths.iter().enumerate() {
+                assert_eq!(index.row(i)?.path, path);
+                assert_eq!(cursor.advance()?.ok_or_else(bad)?.path, path);
+            }
+        } else {
+            for error in [full.err(), compact.err()] {
+                assert!(matches!(error.ok_or_else(bad)?.reason(), Reason::Unsupported(msg)
+                    if msg == "expanded index names exceed storage limit"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn compressed_rows_keep_the_full_name_length_across_header_changes_and_restart() -> Result<()> {
     use fori_core::Sha256;
 

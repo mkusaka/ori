@@ -14,9 +14,11 @@ mod prefix;
 mod ranges;
 mod scan;
 mod stack;
+mod storage;
 mod uncompressed;
 mod validate;
 use stack::Directory;
+use storage::Span;
 
 fn component_error(failure: validate::Failure) -> Error {
     match failure {
@@ -25,14 +27,6 @@ fn component_error(failure: validate::Failure) -> Error {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Span {
-    pub offset: u32,
-    name: u32,
-    len: u32,
-    bits: u16,
-    extra: u16,
-}
 impl Span {
     #[inline]
     pub(super) fn stage(self) -> u8 {
@@ -40,12 +34,11 @@ impl Span {
     }
     #[inline]
     pub(super) fn path(self, names: &[u8]) -> Result<&[u8]> {
-        name::path(names, self.name as usize, self.len as usize).ok_or_else(bad)
+        storage::path(self, names).ok_or_else(bad)
     }
     // The fixed fields stay in the image. Project only when a consumer needs them.
     pub(super) fn entry<'a, H: HashKind>(self, bytes: &[u8], path: &'a [u8], valid: bool) -> Result<Entry<'a, H>> {
-        let row = bytes.get(self.offset as usize..).ok_or_else(bad)?;
-        let fields = fixed::split(row, H::LEN).ok_or_else(bad)?;
+        let fields = storage::fields(self, bytes, H::LEN).ok_or_else(bad)?;
         let (stat, mode) = stat_words::read(fields.stat, u32::from_be_bytes).ok_or_else(bad)?;
         let flags = flags::decode(self.bits, self.extra, valid);
         let id = Id::from_bytes(fields.id).ok_or_else(bad)?;
@@ -146,13 +139,10 @@ impl Layout {
         nanos: bool,
     ) -> Result<Self> {
         let size = bytes.len();
-        if size > u32::MAX as usize {
-            return Err(Error::unsupported("index exceeds 4 GiB"));
-        }
+        let limit = storage::budget(size).ok_or_else(|| Error::unsupported("index exceeds 4 GiB"))?;
         let total = scan::admit(data.len(), H::LEN, count).ok_or_else(bad)?;
         let mut layout = Self { owner: super::image::identity()?, rows: Vec::with_capacity(count), ..Self::default() };
         let mut active = Vec::new();
-        let limit = size.saturating_mul(8).min(u32::MAX as usize);
         let mut prefix = 0;
         let mut depth = 0;
         scan::collect(total, &mut layout.rows, data, |i, previous, data| {
@@ -176,7 +166,7 @@ impl Layout {
                 let len = plain(data, expected, name - offset)?;
                 (name, len, bytes)
             };
-            let row = Span { offset: offset as u32, name: name as u32, len: len as u32, bits, extra };
+            let row = storage::span(offset, name, len, bits, extra);
             let path = row.path(names)?;
             let prev = match previous {
                 Some(p) => p.path(names)?,
@@ -285,6 +275,24 @@ fn new_ranges_use_absolute_lengths_after_a_partial_stack_close() -> Result<()> {
     let records: Vec<_> = dirs.iter().map(|d| (d.first, d.end, d.len)).collect();
     assert_eq!(records, [(0, 4, 5), (0, 1, 7), (1, 4, 10), (1, 3, 12), (3, 4, 12), (3, 4, 16)]);
     Ok(())
+}
+
+#[test]
+fn storage_budget_and_span_preserve_the_last_32_bit_coordinate() {
+    let max = u32::MAX as usize;
+    assert_eq!(storage::budget(max / 8), Some(max - 7));
+    assert_eq!(storage::budget(max / 8 + 1), Some(max));
+    assert_eq!(storage::budget(max), Some(max));
+    if let Some(oversize) = max.checked_add(1) {
+        assert_eq!(storage::budget(oversize), None);
+    }
+    let len = 65_537;
+    let row = storage::span(max - 62, max - len, len, 0x6fff, 0x4000);
+    assert_eq!(row.offset as usize, max - 62);
+    assert_eq!((row.name as usize, row.len as usize), (max - len, len));
+    assert_eq!((row.stage(), row.extra), (2, 0x4000));
+    assert!(row.path(b"short").is_err());
+    assert!(storage::fields(row, b"short", 20).is_none());
 }
 
 #[test]

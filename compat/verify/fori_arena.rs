@@ -1,4 +1,4 @@
-//! F75: v4 arena growth and stability of previous name spans.
+//! F75/F97/F98: v4 round trips, storage budgets and compact row coordinates.
 #![feature(proc_macro_hygiene)]
 #[path = "../../crates/fori/index/src/layout/arena.rs"]
 mod arena;
@@ -8,6 +8,24 @@ mod compressed;
 mod name;
 #[path = "../../crates/fori/index/src/varint.rs"]
 mod varint;
+#[path = "../../crates/fori/index/src/compress.rs"]
+mod compress;
+mod varint_inverse;
+mod arena_roundtrip;
+#[path = "../../crates/fori/index/src/flags.rs"]
+mod flags;
+#[path = "../../crates/fori/index/src/fixed.rs"]
+mod fixed;
+#[path = "../../crates/fori/index/src/layout/storage.rs"]
+mod storage;
+#[path = "../../crates/fori/index/src/dispatch.rs"]
+mod dispatch;
+#[path = "../../crates/fori/index/src/extension.rs"]
+mod extension;
+#[path = "../../crates/fori/index/src/sections.rs"]
+mod sections;
+#[path = "../../crates/fori/index/src/envelope.rs"]
+mod envelope;
 use std::ops::Range;
 use vstd::prelude::*;
 verus! {

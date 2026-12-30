@@ -2431,6 +2431,59 @@ path and order validation, input selection, callbacks and checksum checking
 are outside this result. F94's framing checks still apply without the NUL-free
 path assumption.
 
+### F97 — cumulative v4 arena round trip (F75 root)
+
+`compat/verify/arena_roundtrip.rs` starts with an empty arena and threads
+its actual length and the preceding returned span length through production
+`layout/arena.rs::expand`. Each name field comes from `compress.rs::write`
+with the preceding original path, a supplied restart bit and arbitrary
+following bytes. The harness supplies the full path length capped at 4095,
+not the compressed suffix length. The F74 varint inverse and first-NUL
+contract establish that the cursor leaves exactly those following bytes,
+even for the first field over budget.
+
+For NUL-free paths, every prefix fits exactly when the sum of its **full**
+path lengths is at most the supplied limit. The returned arena contains the
+concatenated originals for the longest fitting prefix. `name::path` reads
+each successful span back, and `at` proves its bytes remain intact even if
+a later field fails. An over-budget field returns `Failure::Limit` without
+appending a partial path. Repeated names, empty names, multibyte strips and
+restarts obey the same bound.
+
+Allocation is assumed to succeed. As in F75, a verified bytewise copy
+instantiates the contract for native `Vec::extend_from_within`. F97 checks
+name fields, not intervening headers or the entire layout. F96 checks the
+row cursor separately. `Layout::read` supplies the smaller of eight times
+the body size and the 32-bit maximum; a regression checks exact fit and one
+byte over in both full and compact layouts. The proof takes the limit as an
+input and does not prove that every expanded split index fits it.
+
+### F98 — body budget and compact row coordinates (F75 root)
+
+`Layout::read` uses `layout/storage.rs::budget` before admitting the row
+count. It rejects a body larger than `u32::MAX`; otherwise the v4 arena
+limit is exactly the smaller of eight times the body length and `u32::MAX`.
+`storage::span` stores the fixed-field offset, name start, full length and
+both flag words without loss when the offset and name end fit in 32 bits.
+`Span::path` and `Span::entry` use `storage::path` and `storage::fields`.
+They check the name and fixed-field ranges against their respective buffers.
+The ID always comes from the body, even when v4 names use a separate arena.
+
+`compat/verify/arena_roundtrip.rs::image` uses `envelope::read` to exclude
+the trailer. For F97's supplied v4 fields and a matching count, each prefix
+fits exactly when its full name bytes fit both the eightfold body budget
+and the 32-bit cap. For an accepted ordinal its cumulative start and length
+therefore fit the stored representation. For plain fields, `name::next`
+acceptance bounds the supplied name length after the flag words. `project`
+checks that looking up a successfully split row through the stored offset
+recovers the same stat bytes, ID, flag words and remaining slice, and that
+the stored name selects the original range.
+
+The proof takes the row ordinal and corresponding disk offset as inputs.
+It does not prove their association, derive the v4 field stream from this
+body, or validate stat semantics, path contents or the checksum. The limit
+is an admission policy, not a guarantee that all Git indexes fit.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
