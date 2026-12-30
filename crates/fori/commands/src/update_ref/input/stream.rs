@@ -78,8 +78,9 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
         let mut output = io::stdout().lock();
         let end = if options.nul { 0 } else { b'\n' };
         let mut line = Vec::new();
-        let mut data = Vec::new();
-        let mut decoded = Vec::new();
+        let mut pending = Vec::new();
+        let mut arguments = [Vec::new(), Vec::new(), Vec::new()];
+        let mut objects = None;
         let mut closed = false;
         let mut started = false;
         // `option no-deref` belongs to the next edit, not the transaction.
@@ -118,42 +119,48 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                     }
                     let unknown =
                         || Error::invalid(format!("unknown command: {}{suffix}", String::from_utf8_lossy(&line)));
-                    let Some(split) = line.iter().position(|&b| b == b' ') else {
-                        // An extra NUL field must not mask an earlier malformed edit.
-                        parse::<H>(ctx, &options, &data, &decoded, &mut output, &mut no_deref)?;
-                        return Err(unknown());
-                    };
-                    let count = extra(line.get(..split).ok_or_else(unknown)?).map_err(|_| unknown())?;
-                    if let Some(value) = line.strip_prefix(b"option ")
-                        && (value != b"no-deref" || (!options.nul && suffix.is_empty()))
-                    {
-                        return Err(Error::invalid(format!(
-                            "option unknown: {}{suffix}",
-                            String::from_utf8_lossy(value)
-                        )));
+                    let mut parts = line.splitn(2, |&b| b == b' ');
+                    let command = parts.next().ok_or_else(unknown)?;
+                    let name = parts.next().ok_or_else(unknown)?;
+                    let count = extra(command).map_err(|_| unknown())?;
+                    let truncated = !options.nul && suffix.is_empty();
+                    if command == b"option" {
+                        if name != b"no-deref" || truncated {
+                            return Err(Error::invalid(format!(
+                                "option unknown: {}{suffix}",
+                                String::from_utf8_lossy(name)
+                            )));
+                        }
+                        no_deref = true;
+                        continue;
                     }
-                    if !options.nul && line.contains(&b'"') {
-                        decoded.push(super::quoted(&line, suffix)?);
-                    }
-                    data.extend_from_slice(&line);
-                    if options.nul || !suffix.is_empty() {
-                        data.push(end);
-                    }
+                    let decoded;
+                    let mut fields = Vec::with_capacity(count + 2);
                     if options.nul {
-                        for _ in 0..count {
-                            // At EOF the command parser decides which trailing
-                            // arguments were optional (notably symref-update).
-                            if record(&mut input, end, &mut line)?.is_none() {
+                        fields.extend([command, name]);
+                        for arg in arguments.iter_mut().take(count) {
+                            if record(&mut input, end, arg)?.is_none() {
                                 break;
                             }
-                            data.extend_from_slice(&line);
-                            data.push(end);
+                            fields.push(arg.as_slice());
                         }
+                    } else if line.contains(&b'"') {
+                        decoded = super::quoted(&line, suffix)?;
+                        fields.extend(decoded.split(|b| *b == 0));
+                    } else {
+                        fields.extend(line.split(|b| *b == b' '));
+                    }
+                    // A subsequent start acknowledgement lets a peer change any named revision.
+                    let row = parse::<H>(ctx, &fields, options.nul, truncated, no_deref)?;
+                    no_deref = options.immediate;
+                    if super::accepted(ctx, &mut objects, &row, options.batch, command == b"create", &mut output)? {
+                        pending.push(row);
                     }
                     continue;
                 }
             }
-            let mut edits = parse::<H>(ctx, &options, &data, &decoded, &mut output, &mut no_deref)?;
+            objects = None;
+            let mut edits = pending.iter().map(|row| row.edit(options.message)).collect::<Result<Vec<_>>>()?;
             let aborting = line == b"abort" || (eof && started);
             let linked = if aborting { None } else { super::super::linked_store(ctx, &mut edits)? };
             let store = linked.as_deref().unwrap_or(&*store);
@@ -205,8 +212,7 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
             }
             closed = true;
             started = false;
-            data.clear();
-            decoded.clear();
+            pending.clear();
         }
         Ok(ExitStatus::Success)
     })();

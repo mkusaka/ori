@@ -3926,6 +3926,28 @@ def update_options(r):
     yield step('show-ref', '--branches')
 
 
+def stream_order(r):
+    seed(r)
+    r.setup('branch', 'keep')
+    missing = b'1' * len(r.setup('rev-parse', 'HEAD').strip())
+    for edit in (b'create refs/heads/out absent', b'update refs/heads/keep HEAD absent',
+                 b'delete refs/heads/keep absent', b'verify refs/heads/keep absent',
+                 b'create refs/heads/out ' + missing, b'update refs/heads/keep HEAD^{tree}',
+                 b'symref-update refs/heads/out refs/heads/main oid absent',
+                 b'symref-create refs/heads/out bad..name'):
+        yield step('update-ref', '--stdin', data=edit + b'\nstart\nabort\n')
+    for tail in (b'\n', b'bad command\n', b'option unknown\n', b'create "unfinished\n', b'start\nstart\n'):
+        yield step('update-ref', '--stdin', data=b'delete refs/heads/keep\ncreate refs/heads/out absent\n' + tail)
+    yield step('update-ref', '--stdin', '-z', data=b'create refs/heads/out\0absent\0start\0commit\0')
+    yield step('update-ref', '--stdin', '-z', data=b'delete refs/heads/keep\0absent\0option invalid\0')
+    for args in ((), ('--batch-updates',)):
+        yield step('update-ref', '--stdin', *args, data=b'create refs/heads/out ' + missing + b'\nstart\nabort\n')
+        yield step('update-ref', '--stdin', *args, data=b'update refs/heads/keep HEAD^{tree}\nstart\ncommit\n')
+    yield step('update-ref', '--stdin', data=b'create refs/heads/one HEAD\nstart\ncommit\nstart\n'
+               b'create refs/heads/two one\nprepare\ncommit\n')
+    yield step('show-ref', '--branches')
+
+
 def stream_option(r):
     seed(r)
     r.setup('branch', 'target')
@@ -4462,6 +4484,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.symref-conflicts': symref_conflicts,
          'names.symbolic-options': symbolic_options,
          'names.update-options': update_options,
+         'names.stream-order': stream_order,
          'names.stream-option': stream_option,
          'names.stream-incomplete': stream_incomplete,
          'names.stream-symbolic': stream_symbolic,

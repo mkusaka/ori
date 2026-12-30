@@ -1648,6 +1648,48 @@ def compaction_input(base, trace, target):
     r.git('fsck --full --strict')
 
 
+def stream_revision_peer(base, table, algorithm):
+    import select
+    import subprocess as sp
+    from overlap import TIMEOUT
+
+    for case, edit in [('delete', b'delete refs/heads/victim source\n'),
+                       ('symbolic', b'symref-update refs/heads/victim\0refs/heads/main\0oid\0source\0'),
+                       ('create', b'create refs/heads/frozen "source"\n'),
+                       ('binary', b'create refs/heads/frozen\0source\0')]:
+        r = Repo(base / case, FORI, {}, table, algorithm=algorithm)
+        r.git('branch source HEAD~')
+        r.git('branch victim')
+        binary = b'\0' in edit
+        end = b'\0' if binary else b'\n'
+        command = [FORI, 'update-ref', '--stdin'] + (['-z'] if binary else [])
+        with sp.Popen(command, cwd=r.root, env=r.env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+            try:
+                # The acknowledgement separates two reads of the same moving revision.
+                p.stdin.write(edit + b'start' + end)
+                p.stdin.flush()
+                check(select.select([p.stdout], [], [], TIMEOUT)[0], case)
+                check(p.stdout.readline() == b'start: ok\n', case)
+                r.git('update-ref -m peer refs/heads/source HEAD')
+                log = r.git('reflog show --format=%H:%gs source')
+                out, err = p.communicate(b'create refs/heads/fresh' + (b'\0' if binary else b' ') +
+                                         b'source' + end + b'commit' + end, timeout=TIMEOUT)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        if case in ('delete', 'symbolic'):
+            expected = f"fatal: commit: cannot lock ref 'refs/heads/victim': is at {r.b} but expected {r.a}\n"
+            check((p.returncode, out, err) == (128, b'', expected.encode()), (case, p.returncode, out, err))
+            check(r.run('show-ref --exists refs/heads/fresh').returncode == 2, case)
+        else:
+            check((p.returncode, out, err) == (0, b'commit: ok\n', b''), (case, p.returncode, out, err))
+            check(r.oid('frozen') == r.a and r.oid('fresh') == r.b, case)
+        check(r.oid('victim') == r.b and r.run('symbolic-ref -q refs/heads/victim').returncode == 1, case)
+        check(r.oid('source') == r.b and r.git('reflog show --format=%H:%gs source') == log, case)
+        check(not list(r.dot.rglob('*.lock')), case)
+        r.git('fsck --full --strict')
+
+
 def symbolic_delete_peer(base, table, algorithm):
     for case, command in [('clean', 'rev-parse --verify HEAD >/dev/null'),
                           ('direct', 'update-ref --no-deref refs/heads/alias HEAD'),
@@ -3114,6 +3156,7 @@ if __name__ == '__main__':
         require_dynamic(FORI, trace, root)
         for algo in ('sha1', 'sha256'):
             for tables in (False, True):
+                stream_revision_peer(root / f'stream-revision-{tables}' / algo, tables, algo)
                 symbolic_delete_peer(root / f'symbolic-delete-{tables}' / algo, tables, algo)
                 exclude_during_input(root / f'exclude-{tables}' / algo, tables, algo)
                 filter_during_input(root / f'filter-{tables}' / algo, tables, algo)
