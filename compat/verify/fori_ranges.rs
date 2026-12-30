@@ -9,6 +9,7 @@ mod stack;
 #[path = "../../crates/fori/index/src/layout/validate.rs"]
 mod validate;
 mod ancestors;
+mod intervals;
 use stack::Directory;
 use vstd::prelude::*;
 verus! {

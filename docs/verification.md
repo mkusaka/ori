@@ -2135,6 +2135,28 @@ prefixes. It stops on the first failed component scan. This checks the
 stack transition, not full row decoding, global path ordering, the absence
 of later re-entry into a closed directory, or binary search of the table.
 
+### F85 — completed directory intervals for sorted rows (F83 root)
+
+`compat/verify/intervals.rs` extends F84's `ancestors::rows` proof over
+production `stack::close` and `ranges::scan`. For any record in the final
+table, `first < end <= count` and the stored length selects a slash-terminated
+prefix of row `first`. If paths are in nondecreasing bytewise order, a row
+belongs to `[first, end)` **if and only if** its path starts with that prefix.
+Equal paths are allowed. This covers records still active at end of input
+as well as those closed earlier.
+
+The proof follows an arbitrary table index. Before a new record opens, the
+preceding row, if present, cannot have its prefix. Every row in an open
+range shares the prefix. The first nonmember closes the range and later
+steps preserve the closed record. A separate byte-order lemma shows that
+two matching paths cannot straddle a nonmember, ruling out both earlier
+matches and later re-entry for sorted input.
+
+F84's input and callback assumptions apply. Membership is conditional on
+successful completion and sorted paths; this does not prove that the decoder
+establishes that order, that the table itself is sorted for binary search,
+or that a lookup finds the right record.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

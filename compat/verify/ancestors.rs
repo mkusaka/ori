@@ -1,13 +1,13 @@
 //! F84: an active directory for each slash, across successive rows.
-use super::{positions, ranges, stack, stack::Directory};
+use super::{intervals, positions, ranges, stack, stack::Directory};
 use vstd::prelude::*;
 verus! {
 
-spec fn len(d: Seq<Directory>, a: Seq<usize>, i: int) -> int {
+pub(super) open spec fn len(d: Seq<Directory>, a: Seq<usize>, i: int) -> int {
     d[a[i] as int].len as int
 }
 
-spec fn tracks(d: Seq<Directory>, a: Seq<usize>, s: Seq<u8>, count: u32) -> bool {
+pub(super) open spec fn tracks(d: Seq<Directory>, a: Seq<usize>, s: Seq<u8>, count: u32) -> bool {
     &&& stack::valid(d, a)
     &&& a.len() <= 128
     &&& forall|i: int| 0 <= i < a.len() ==> {
@@ -21,7 +21,7 @@ spec fn tracks(d: Seq<Directory>, a: Seq<usize>, s: Seq<u8>, count: u32) -> bool
         exists|i: int| 0 <= i < a.len() && #[trigger] len(d, a, i) == k + 1
 }
 
-spec fn shared(prev: Seq<u8>, path: Seq<u8>, n: int) -> bool {
+pub(super) open spec fn shared(prev: Seq<u8>, path: Seq<u8>, n: int) -> bool {
     0 <= n <= prev.len() && n <= path.len() && prev.take(n) == path.take(n)
 }
 
@@ -154,6 +154,9 @@ fn step(dirs: &mut Vec<Directory>, active: &mut Vec<usize>, prev: &[u8], path: &
     -> (ok: bool)
     requires tracks(old(dirs)@, old(active)@, prev@, count), pos < count, path@.len() <= u32::MAX,
     ensures ok ==> tracks(final(dirs)@, final(active)@, path@, count),
+        ok ==> old(dirs)@.len() <= final(dirs)@.len(),
+        ok ==> forall|j: int| 0 <= j < final(dirs)@.len() ==>
+            #[trigger] intervals::change(old(dirs)@, old(active)@, final(dirs)@, final(active)@, prev@, path@, pos, count, j),
         !ok ==> exists|n: int, depth: int| shared(prev@, path@, n) && 0 <= depth <= 128 &&
             #[trigger] super::components::walk(path@.skip(n), n, depth, 0) is Err,
         ok ==> forall|i: int| 0 <= i < old(active)@.len() ==>
@@ -188,6 +191,7 @@ fn step(dirs: &mut Vec<Directory>, active: &mut Vec<usize>, prev: &[u8], path: &
     }
     proof {
         extended(closed, kept, dirs@, active@, path@, start, pos, count);
+        intervals::transition(d, a, closed, kept, dirs@, active@, prev@, path@, start, pos, count);
         assert forall|i: int| 0 <= i < a.len() implies
             (if shared(prev@, path@, #[trigger] len(d, a, i)) {
                 i < active@.len() && active@[i] == a[i] && dirs@[a[i] as int] == d[a[i] as int]
@@ -199,7 +203,7 @@ fn step(dirs: &mut Vec<Directory>, active: &mut Vec<usize>, prev: &[u8], path: &
     true
 }
 
-fn rows(paths: &[&[u8]])
+fn rows(paths: &[&[u8]], record: usize, row: usize)
     requires paths@.len() <= u32::MAX,
         forall|i: int| 0 <= i < paths@.len() ==> #[trigger] paths@[i]@.len() <= u32::MAX,
 {
@@ -213,13 +217,35 @@ fn rows(paths: &[&[u8]])
             forall|j: int| 0 <= j < paths@.len() ==> #[trigger] paths@[j]@.len() <= u32::MAX,
             i > 0 ==> prev == paths@[i - 1],
             tracks(dirs@, active@, prev@, count),
+            record < dirs@.len() ==> intervals::history(paths@, dirs@, active@, i as int, record as int),
         decreases paths.len() - i,
     {
         let path = paths[i];
+        let ghost d = dirs@;
+        let ghost a = active@;
         if !step(&mut dirs, &mut active, prev, path, i as u32, count) { return; }
+        proof {
+            if record < dirs@.len() {
+                intervals::advance(paths@, d, a, dirs@, active@, prev@, i as u32, count, record as int);
+            }
+        }
         prev = path;
         i += 1;
     }
     assert(paths@.len() > 0 ==> tracks(dirs@, active@, paths@.last()@, count));
+    if record < dirs.len() && row < paths.len() {
+        let r = &dirs[record];
+        let first = r.first as usize;
+        let end = r.end as usize;
+        proof {
+            intervals::bounds(paths@, dirs@, active@, record as int);
+            if intervals::sorted(paths@) {
+                intervals::exact(paths@, dirs@, active@, record as int, row as int);
+            }
+        }
+        let matches = same(paths[first], paths[row], r.len as usize);
+        let inside = first <= row && row < end;
+        assert(intervals::sorted(paths@) ==> inside == matches);
+    }
 }
 }

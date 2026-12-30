@@ -220,6 +220,28 @@ impl Layout {
 }
 
 #[test]
+fn completed_ranges_cover_exactly_the_rows_with_each_directory_prefix() -> Result<()> {
+    let paths: &[&[u8]] =
+        &[b"a-", b"a/child", b"a/child", b"a/child-x", b"a/child/x", b"a/child0", b"a0", b"b/a/", b"b/z/x", b"b/z/y"];
+    let mut dirs = Vec::new();
+    let mut active = Vec::new();
+    let mut prev: &[u8] = b"";
+    for (i, &path) in paths.iter().enumerate() {
+        directories(&mut dirs, &mut active, prev, path, i as u32, paths.len() as u32)?;
+        prev = path;
+    }
+    assert_eq!(dirs.len(), 5);
+    for d in dirs {
+        let prefix = &paths[d.first as usize][..d.len as usize];
+        assert!(prefix.ends_with(b"/"));
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!((d.first..d.end).contains(&(i as u32)), path.starts_with(prefix), "{prefix:?} at {i}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn new_ranges_use_absolute_lengths_after_a_partial_stack_close() -> Result<()> {
     let mut dirs = Vec::new();
     let mut active = Vec::new();
