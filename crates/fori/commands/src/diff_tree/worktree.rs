@@ -66,6 +66,7 @@ pub(super) fn compare<H: HashKind>(
         && !repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?;
     let mut updates = working::Updates::for_image(&base);
     let mut outside = Vec::new();
+    let mut candidates = Vec::new();
     let mut delta = Queue::default();
     let empty_tree = tree.is_some() && tree == Some(hash_object(ObjectKind::Tree, b"")?);
     if tree.is_some() && !empty_tree {
@@ -317,6 +318,14 @@ pub(super) fn compare<H: HashKind>(
                                 && (matches!(cmp, Comparison::ModeChanged | Comparison::TypeChanged)
                                     || cmp == Comparison::DataChanged && e.stat.size != 0)))
                     {
+                        // Detection keeps the queue intact until the walk finishes.
+                        // Defer reading a stat-only pair until it has a counterpart.
+                        if output.opts.detection != super::Detection::Off
+                            && (before.is_none()
+                                || output.opts.reverse && output.opts.detection == super::Detection::Copies)
+                        {
+                            candidates.push((output.queue.pairs.len(), slot, f));
+                        }
                         output.selected(
                             Change { path, before, after: Some(Item { mode, id: Id::null() }), unmerged: false },
                             true,
@@ -382,6 +391,29 @@ pub(super) fn compare<H: HashKind>(
                 && output.paths.matches(entry.path, None)?
             {
                 output.queue.copy_source(entry.path, Item { mode: entry.mode, id: entry.id });
+            }
+        }
+    }
+    if !candidates.is_empty()
+        && output.queue.pairs.iter().any(|p| p.status == b'A')
+        && output.queue.pairs.iter().any(|p| p.rename_source(output.opts.detection))
+    {
+        for (i, slot, file) in candidates {
+            bytes.clear();
+            let read = cleaner.read(base.index.path(slot)?, &file, &mut bytes)?;
+            updates.filter_ran |= read.filter_ran;
+            let id = hash_object(ObjectKind::Blob, &bytes)?;
+            let pair = output.queue.pairs.get_mut(i).ok_or_else(|| Error::corrupt("missing worktree candidate"))?;
+            if output.opts.reverse {
+                pair.old.id = id;
+            } else {
+                pair.new.id = id;
+            }
+            pair.unknown = false;
+            if pair.old == pair.new {
+                pair.status = b'=';
+            } else {
+                output.queue.remember(id, &bytes);
             }
         }
     }

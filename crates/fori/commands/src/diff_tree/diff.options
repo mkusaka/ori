@@ -36,6 +36,7 @@
 --output-indicator-context=<c>|choose the context marker
 --abbrev[=<n>] --no-abbrev --full-index|control object name length
 -M --find-renames[=<score>] --no-renames|control rename detection
+--rename-empty --no-rename-empty|include or exclude empty blob candidates
 -C --find-copies[=<score>] -l<n>|find copies or limit detection work
 --find-copies-harder --no-find-copies-harder|consider unchanged copy sources
 -B --break-rewrites -D --irreversible-delete|split rewrites or omit deleted text

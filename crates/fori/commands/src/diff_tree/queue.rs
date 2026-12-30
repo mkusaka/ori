@@ -11,6 +11,12 @@ use fori_diff::{
 use fori_odb::{Batch, Body, ObjectStore};
 use std::ops::Range;
 
+#[derive(Default)]
+pub(crate) struct Limit {
+    pub needed: usize,
+    pub degraded: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct Pair<H: HashKind> {
     pub path: Range<usize>,
@@ -27,6 +33,11 @@ impl<H: HashKind> Pair<H> {
     // A rewrite replaces one path. Blob and filesystem comparisons can have two labels.
     pub(super) fn rewrite_candidate(&self) -> bool {
         self.from.is_none() && self.status == b'M' && self.old.mode & 0o170000 == 0o100000 && self.old.id != self.new.id
+    }
+
+    pub(super) fn rename_source(&self, mode: Detection) -> bool {
+        self.status == b'D'
+            || mode == Detection::Copies && self.old.mode != 0 && matches!(self.status, b'M' | b'T' | b'=' | b'U')
     }
 
     pub(super) fn filter_status(&self) -> u8 {
@@ -170,7 +181,7 @@ impl<H: HashKind> Queue<H> {
         })
     }
 
-    pub(super) fn detect_rewrites(&mut self, store: &ObjectStore<H>, opts: &super::options::Options) -> Result<usize> {
+    pub(super) fn detect_rewrites(&mut self, store: &ObjectStore<H>, opts: &super::options::Options) -> Result<Limit> {
         let mut original = std::collections::HashMap::new();
         let mut reader = store.reader();
         let (mut old, mut new) = (Vec::new(), Vec::new());
@@ -205,7 +216,7 @@ impl<H: HashKind> Queue<H> {
             }
             self.pairs.push(p);
         }
-        let needed = self.detect(store, opts.detection, opts.threshold, opts.limit)?;
+        let needed = self.detect_configured(store, opts.detection, opts)?;
         // The two halves share a path span. Only a matched destination
         // replaces the original; a surviving source was copied, not moved.
         self.pairs.retain_mut(|p| {
@@ -234,8 +245,18 @@ impl<H: HashKind> Queue<H> {
         mode: Detection,
         minimum: u16,
         limit: usize,
-    ) -> Result<usize> {
-        self.detect_with(Some(store), mode, minimum, limit).map(|n| n.unwrap_or(0))
+    ) -> Result<Limit> {
+        self.detect_with(Some(store), mode, minimum, limit, false).map(Option::unwrap_or_default)
+    }
+
+    pub(super) fn detect_configured(
+        &mut self,
+        store: &ObjectStore<H>,
+        mode: Detection,
+        opts: &super::Options,
+    ) -> Result<Limit> {
+        self.detect_with(Some(store), mode, opts.threshold, opts.limit, opts.no_rename_empty)
+            .map(Option::unwrap_or_default)
     }
     // Raw filesystem output includes IDs only when both candidate sets existed.
     pub(super) fn detect_with(
@@ -244,29 +265,41 @@ impl<H: HashKind> Queue<H> {
         mode: Detection,
         minimum: u16,
         limit: usize,
-    ) -> Result<Option<usize>> {
+        no_empty: bool,
+    ) -> Result<Option<Limit>> {
         if mode == Detection::Off {
             return Ok(None);
         }
-        let mut src = Vec::new();
+        let empty = no_empty.then(|| fori_core::hash_object::<H>(ObjectKind::Blob, b"")).transpose()?;
         let mut dst = Vec::new();
         let mut sources = Vec::new();
         let mut destinations = Vec::new();
         for (i, p) in self.pairs.iter().enumerate() {
-            if p.status == b'D'
-                || mode == Detection::Copies && p.old.mode != 0 && matches!(p.status, b'M' | b'T' | b'=' | b'U')
-            {
+            if empty == Some(if p.status == b'A' { p.new.id } else { p.old.id }) {
+                continue;
+            }
+            if p.rename_source(mode) {
                 sources.push(i);
-                let path = p.from.as_ref().unwrap_or(&p.path);
-                src.push(File { path: name(&self.paths, path.clone())?, id: p.old.id, mode: p.old.mode });
             }
             if p.status == b'A' {
                 destinations.push(i);
                 dst.push(File { path: name(&self.paths, p.path.clone())?, id: p.new.id, mode: p.new.mode });
             }
         }
-        if src.is_empty() || dst.is_empty() {
+        if sources.is_empty() || dst.is_empty() {
+            self.pairs.retain(|p| p.status != b'=');
             return Ok(None);
+        }
+        // Unchanged sources were appended in a second walk. Restore queue order
+        // for ties without disturbing output order or destination ordinals.
+        if self.pairs.iter().any(|p| p.status == b'=') {
+            sources.sort_unstable_by_key(|&i| self.pairs.get(i).and_then(|p| self.paths.get(p.path.clone())));
+        }
+        let mut src = Vec::with_capacity(sources.len());
+        for &i in &sources {
+            let p = self.pairs.get(i).ok_or_else(|| Error::corrupt("invalid rename source"))?;
+            let path = p.from.as_ref().unwrap_or(&p.path);
+            src.push(File { path: name(&self.paths, path.clone())?, id: p.old.id, mode: p.old.mode });
         }
         // Select exact moves without opening any blobs. The score callback
         // discovers candidates after exact matches and rename limits, so a
@@ -290,10 +323,10 @@ impl<H: HashKind> Queue<H> {
         let mut needed = std::collections::HashSet::new();
         let mut ids = Vec::new();
         let mut signatures = std::collections::HashMap::<Id<H>, Signature>::new();
-        let matches = loop {
+        let (matches, degraded) = loop {
             ids.clear();
             let mut failure = None;
-            let mut score = |a: usize, b: usize| {
+            let score = |a: usize, b: usize| {
                 let (Some(old), Some(new)) = (src.get(a), dst.get(b)) else { return 0 };
                 if let (Some(x), Some(y)) = (signatures.get(&old.id), signatures.get(&new.id)) {
                     return x.score_at(y, threshold);
@@ -317,34 +350,21 @@ impl<H: HashKind> Queue<H> {
                 }
                 0
             };
-            let mut matches = rename::select(&src, &dst, minimum, limit, &mut score);
-            if mode == Detection::Copies && matches.pairs.len() < dst.len() && !matches.pairs.is_empty() {
-                copies(&src, &dst, minimum, limit, score, &mut matches);
-            }
+            let selection = if mode == Detection::Copies {
+                let kind = |i: usize| match sources.get(i).and_then(|&slot| self.pairs.get(slot)).map(|p| p.status) {
+                    Some(b'D') => rename::CopySource::Deleted,
+                    Some(b'=') => rename::CopySource::Unchanged,
+                    _ => rename::CopySource::Modified,
+                };
+                rename::select_copies(&src, &dst, minimum, limit, kind, score)
+            } else {
+                (rename::select(&src, &dst, minimum, limit, score), false)
+            };
             if let Some(err) = failure {
                 return Err(err);
             }
             if ids.is_empty() {
-                if matches.needed_limit != 0 && mode == Detection::Copies {
-                    // Retry inexact matching without unchanged -C -C sources,
-                    // keeping the sources of exact copies already selected.
-                    let used: std::collections::HashSet<_> = matches.pairs.iter().map(|m| m.source).collect();
-                    let before = src.len();
-                    (src, sources) = src
-                        .into_iter()
-                        .zip(sources)
-                        .enumerate()
-                        .filter_map(|(i, (file, slot))| {
-                            (used.contains(&i) || self.pairs.get(slot).is_some_and(|p| p.status != b'='))
-                                .then_some((file, slot))
-                        })
-                        .unzip();
-                    if src.len() < before {
-                        eprintln!("warning: exhaustive copy detection limited to changed files");
-                        continue;
-                    }
-                }
-                break matches;
+                break selection;
             }
             ids.retain(|&id| {
                 if let Some(bytes) = self.content(id) {
@@ -395,55 +415,6 @@ impl<H: HashKind> Queue<H> {
             new.score = ((u32::from(m.score) * 100) / u32::from(MAX_SCORE)) as u16;
         }
         self.pairs.retain(|p| !matches!(p.status, 0 | b'='));
-        Ok(Some(matches.needed_limit))
+        Ok(Some(Limit { needed: matches.needed_limit, degraded }))
     }
-}
-
-// Reuse already matched sources for remaining destinations. Exact matches
-// precede the rename limit and never need signatures or blob reads.
-fn copies<I: Ord>(
-    src: &[File<'_, I>],
-    dst: &[File<'_, I>],
-    minimum: u16,
-    limit: usize,
-    mut score: impl FnMut(usize, usize) -> u16,
-    matches: &mut rename::Matches,
-) {
-    let mut used: Vec<_> = matches.pairs.iter().filter_map(|m| Some((m.source, src.get(m.source)?))).collect();
-    used.sort_unstable_by_key(|(i, f)| (&f.id, *i));
-    let threshold = if minimum == 0 { MAX_SCORE / 2 } else { minimum };
-    let exhaustive = threshold < MAX_SCORE
-        && (limit == 0
-            || src.len().saturating_mul(dst.len().saturating_sub(used.len())) <= limit.saturating_mul(limit));
-    let mut taken = matches.pairs.iter().map(|p| p.destination).peekable();
-    let mut extra = Vec::new();
-    for (j, new) in dst.iter().enumerate() {
-        if taken.next_if_eq(&j).is_some() {
-            continue;
-        }
-        let start = used.partition_point(|(_, f)| f.id < new.id);
-        let regular = new.mode & 0o170000 == 0o100000;
-        let exact = used
-            .iter()
-            .skip(start)
-            .take_while(|(_, f)| f.id == new.id)
-            .take(100)
-            .find(|(_, f)| f.mode == new.mode || regular && f.mode & 0o170000 == 0o100000);
-        let best = if let Some(&(i, _)) = exact {
-            Some((MAX_SCORE, i))
-        } else if regular && exhaustive {
-            used.iter()
-                .filter(|(_, f)| f.mode & 0o170000 == 0o100000)
-                .map(|&(i, _)| (score(i, j), i))
-                .filter(|&(s, _)| s >= threshold)
-                .max_by_key(|&(s, i)| (s, std::cmp::Reverse(i)))
-        } else {
-            None
-        };
-        if let Some((score, source)) = best {
-            extra.push(rename::Pair { source, destination: j, score });
-        }
-    }
-    matches.pairs.extend(extra);
-    matches.pairs.sort_unstable_by_key(|p| p.destination);
 }

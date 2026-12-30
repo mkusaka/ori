@@ -147,6 +147,7 @@ pub(super) struct Options {
     pub ellipsis: bool,
     pub detection: Detection,
     pub harder: bool,
+    pub no_rename_empty: bool,
     pub break_rewrites: bool,
     pub break_scores: (u16, u16),
     pub binary_level: Option<i32>,
@@ -612,6 +613,8 @@ impl Options {
                     options.break_rewrites = true;
                 }
                 b"--no-renames" => options.detection = Detection::Off,
+                b"--no-rename-empty" => options.no_rename_empty = true,
+                b"--rename-empty" => options.no_rename_empty = false,
                 b"--find-renames" => options.detection = Detection::Renames,
                 b"--find-copies" => options.detection = Detection::Copies,
                 b"--find-copies-harder" => {
@@ -679,7 +682,6 @@ impl Options {
                             || matches!(
                                 key,
                                 b"--no-follow"
-                                    | b"--no-rename-empty"
                                     | b"--no-compact-summary"
                                     | b"--no-exit-code"
                                     | b"--no-quiet"
@@ -692,7 +694,6 @@ impl Options {
                                 key,
                                 b"--follow"
                                     | b"--find-object"
-                                    | b"--rename-empty"
                                     | b"--ita-invisible-in-index"
                                     | b"--ita-visible-in-index"
                                     | b"--combined-all-paths"

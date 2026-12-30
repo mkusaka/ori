@@ -35,8 +35,16 @@ use render::Render;
 use std::{cmp::Ordering, ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 pub(crate) fn warn_rename_limit(setting: &str, needed: usize) {
+    warn_limit(setting, queue::Limit { needed, degraded: false });
+}
+
+fn warn_limit(setting: &str, queue::Limit { needed, degraded }: queue::Limit) {
     if needed != 0 {
-        eprintln!("warning: exhaustive rename detection was skipped due to too many files.");
+        if degraded {
+            eprintln!("warning: only found copies from modified paths due to too many files.");
+        } else {
+            eprintln!("warning: exhaustive rename detection was skipped due to too many files.");
+        }
         eprintln!("warning: you may want to set your {setting} variable to at least {needed} and retry the command.");
     }
 }
@@ -604,9 +612,9 @@ impl<H: HashKind> Output<'_, H> {
         let needed = if opts.queue_rewrites() {
             self.queue.detect_rewrites(self.store, opts)?
         } else {
-            self.queue.detect(self.store, opts.detection, opts.threshold, opts.limit)?
+            self.queue.detect_configured(self.store, opts.detection, opts)?
         };
-        warn_rename_limit("diff.renameLimit", needed);
+        warn_limit("diff.renameLimit", needed);
         if let Some(object) = &opts.find_object {
             self.queue
                 .pairs
@@ -906,7 +914,7 @@ fn compare<H: HashKind>(
     if opts.harder
         && opts.detection == Detection::Copies
         && command != Command::Files
-        && (blobs.is_some() || !opts.recursive || before.is_some() && after.is_none() && opts.reverse)
+        && (blobs.is_some() || !opts.recursive)
     {
         return Err(Error::unsupported("unchanged copies require a recursive tree or staged comparison"));
     }
@@ -1012,7 +1020,9 @@ fn compare<H: HashKind>(
     } else {
         top_level(&store, before, after, |c| output.push(c))?;
     }
-    output.queue.unchanged(&store, if opts.reverse { after } else { before }, paths, opts)?;
+    // Unchanged paths have the same image on both sides. A reversed index
+    // or worktree comparison has only the original tree to walk.
+    output.queue.unchanged(&store, if opts.reverse { after.or(before) } else { before }, paths, opts)?;
     let (changed, checked) = output.finish(promisor)?;
     if partial {
         ctx.out.write_all(&buffered).map_err(output_error)?;
@@ -1254,7 +1264,7 @@ impl LogDiff {
                 })?;
                 // Rename each parent independently before intersecting result paths.
                 if self.opts.detection == Detection::Renames {
-                    side.detect(store, self.opts.detection, self.opts.threshold, self.opts.limit)?;
+                    side.detect_configured(store, self.opts.detection, &self.opts)?;
                 }
                 side.pairs.sort_unstable_by(|a, b| side.paths.get(a.path.clone()).cmp(&side.paths.get(b.path.clone())));
                 if ordinal == 0 {
@@ -1378,7 +1388,7 @@ impl LogDiff {
             // Only a newly added target needs the full parent source set.
             // Its source may still exist, even outside the current pathspec.
             q.copy_sources(&stage::Store(store), before, |_| Ok(true), self.opts.max_depth)?;
-            q.detect(store, Detection::Copies, self.opts.threshold, self.opts.limit)?;
+            q.detect_configured(store, Detection::Copies, &self.opts)?;
             let Some(i) = q.pairs.iter().position(|p| q.paths.get(p.path.clone()) == Some(path.as_slice())) else {
                 return Ok(false);
             };

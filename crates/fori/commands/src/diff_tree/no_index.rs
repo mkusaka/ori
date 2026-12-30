@@ -300,12 +300,13 @@ impl<H: HashKind> Comparison<H> {
     fn emit(&mut self, directories: bool) -> Result<()> {
         let q = &mut self.queue;
         let needed = if directories {
-            q.detect_with(None, self.opts.detection, self.opts.threshold, self.opts.limit)?
+            // Filesystem candidates have no object ID when Git tests for empty blobs.
+            q.detect_with(None, self.opts.detection, self.opts.threshold, self.opts.limit, false)?
         } else {
             None
         };
-        super::warn_rename_limit("diff.renameLimit", needed.unwrap_or(0));
         self.opts.filesystem_renames = needed.is_some();
+        super::warn_limit("diff.renameLimit", needed.unwrap_or_default());
         if let Some((path, skip, _)) = &self.opts.rotate
             && let Some(pos) =
                 q.pairs.iter().position(|p| q.paths.get(p.path.clone()).is_some_and(|name| name >= path.as_slice()))
