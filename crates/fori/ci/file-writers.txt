@@ -68,7 +68,7 @@ commands/src/merge_one_file/content.rs .persist_new TempFile::new temp.write_all
 commands/src/mergetool.rs .persist_new TempFile::create TempFile::new file.write_all*2 fs::hard_link*2 fs::remove_dir fs::remove_file fs::rename
 commands/src/monitor/state.rs .persist TempFile::new fs::remove_file tmp.write_all
 commands/src/multi_pack_index.rs Lock::take*9 fs::create_dir fs::hard_link fs::remove_file*5 lock.commit*2 lock.write_all*2
-commands/src/multi_pack_index/compact.rs Lock::take*2 lock.commit writeln!
+commands/src/multi_pack_index/compact.rs .persist_new Lock::take*2 TempFile::new lock.commit writeln!
 commands/src/mv.rs fs::renameat
 commands/src/mv/sparse/outgoing.rs fs::unlinkat
 commands/src/pack_objects/named.rs TempFile::new

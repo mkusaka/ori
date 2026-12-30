@@ -57,14 +57,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
         1 => return Err(Error::invalid("cannot perform MIDX compaction with v1 format")),
         _ => return Err(Error::invalid("unknown MIDX version")),
     }
-    if !range.incremental {
-        return Err(Error::unsupported("non-incremental MIDX compaction"));
-    }
     let mut keep = from;
     if let Some(raw) = range.base {
         keep = if raw == b"none" {
             0
-        } else if let Some(i) = position(raw) {
+        } else if let Some(i) = position(raw).filter(|&i| i < from) {
             i + 1
         } else {
             eprintln!("error: could not find base MIDX '{}'", String::from_utf8_lossy(raw));
@@ -72,7 +69,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
         };
         // A plain tip has no surviving upper bitmaps whose global positions
         // would shift. Omitted layers lose index coverage, never their packs.
-        if keep > from || keep < from && (range.bitmap || to + 1 != names.len()) {
+        if range.incremental && keep < from && (range.bitmap || to + 1 != names.len()) {
             return Err(Error::unsupported("changing the MIDX compaction prefix"));
         }
     }
@@ -88,26 +85,27 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
         }
     }
     let mut packs = index_inputs::<H>(&dir)?;
-    let super::chain::Layer { sum, bytes, bitmap } =
-        prepare(ctx, &store, root, &names, &mut packs, from..=to, range.bitmap)?;
-    let check = |files: &[(PathBuf, Option<Stamp>)]| -> Result<()> {
-        if !prior.matches(&chain) || Stamp::get(&flat)?.is_some() || !packs.iter().all(|p| p.unchanged()) {
+    let Some(super::chain::Layer { sum, bytes, bitmap }) =
+        prepare(ctx, &store, root, &names, &mut packs, from..=to, &range)?
+    else {
+        eprintln!("error: could not write multi-pack bitmap");
+        return Ok(ExitStatus::Code(255));
+    };
+    let check = |files: &[(PathBuf, Option<Stamp>)], installed| -> Result<()> {
+        if !prior.matches(&chain) || Stamp::get(&flat)? != installed || !packs.iter().all(|p| p.unchanged()) {
             return Err(changed());
         }
-        for (path, stamp) in files {
-            if Stamp::get(path)? != *stamp {
-                return Err(changed());
-            }
-        }
-        Ok(())
+        check_files(files)
     };
     let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
     let mut lock = Lock::take(&chain, FileMode::Normal)?;
     let _flat = Lock::take(&flat, FileMode::Normal)?.close()?;
-    check(&pinned)?;
-    let target = layers.join(format!("multi-pack-index-{sum}.midx"));
+    check(&pinned, None)?;
+    let old_count = pinned.len();
+    let target = if range.incremental { &layers } else { &dir }.join(format!("multi-pack-index-{sum}.midx"));
     let mut missing = Vec::new();
-    for (ext, content) in [("rev", None), ("midx", Some(bytes)), ("bitmap", bitmap)] {
+    let layer = range.incremental.then_some(("midx", Some(bytes.as_slice())));
+    for (ext, content) in layer.into_iter().chain([("rev", None), ("bitmap", bitmap.as_deref())]) {
         let path = target.with_extension(ext);
         let stamp = Stamp::get(&path)?;
         if stamp.is_none()
@@ -117,24 +115,46 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
             continue;
         } else if stamp.is_some() {
             let data = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
-            if content.as_ref() != Some(&data) {
+            if content != Some(data.as_slice()) {
                 return Err(Error::invalid("conflicting compacted MIDX layer"));
             }
         }
         pinned.push((path, stamp));
     }
-    check(&pinned)?;
+    check(&pinned, None)?;
     for (path, content) in missing {
-        install_layer(&path, &content, sync)?;
+        install_layer(&path, content, sync)?;
         let stamp = Stamp::get(&path)?.ok_or_else(changed)?;
         if fs::read(&path).map_err(|e| Error::io("read", &path, e))? != content {
             return Err(changed());
         }
         pinned.push((path, Some(stamp)));
     }
-    if range.detached {
+    if !range.incremental {
+        // Publish without clobbering a competing flat index. Keep both locks
+        // through removal of the captured chain and only its named files.
         let _guard = lock.close()?;
-        check(&pinned)?;
+        let mut staged = fori_core::TempFile::new(&dir, FileMode::Normal)?;
+        staged.write_all(&bytes).map_err(|e| Error::io("write", &flat, e))?;
+        if let Some(method) = sync {
+            fori_core::fsync_with(staged.file(), method).map_err(|e| Error::io("sync", &flat, e))?;
+        }
+        let written = staged.file().metadata().map_err(|e| Error::io("stat", &flat, e))?;
+        check(&pinned, None)?;
+        staged.persist_new(&flat)?;
+        let installed = Stamp::get(&flat)?.filter(|s| s.published_from(&written)).ok_or_else(changed)?;
+        // Linking changes ctime, so identity and restored mtime cannot rule out an in-place edit.
+        if fs::read(&flat).map_err(|e| Error::io("read", &flat, e))? != bytes {
+            return Err(changed());
+        }
+        check(&pinned, Some(installed))?;
+        let mut output = pinned.split_off(old_count);
+        output.push((flat, Some(installed)));
+        let old = pinned.into_iter().filter_map(|(path, stamp)| stamp.map(|s| (path, s)));
+        super::retire_index(std::iter::once((chain, prior)).chain(old), || check_files(&output))?;
+    } else if range.detached {
+        let _guard = lock.close()?;
+        check(&pinned, None)?;
         ctx.line(sum.hex().as_bytes())?;
     } else {
         for id in names.iter().take(keep).chain([&sum]).chain(names.iter().skip(to + 1)) {
@@ -144,10 +164,19 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, root: &Path, range: Range<
             fori_core::fsync_with(lock.file(), method).map_err(|e| Error::io("sync", &chain, e))?;
         }
         let lock = lock.close()?;
-        check(&pinned)?;
+        check(&pinned, None)?;
         lock.commit()?;
     }
     Ok(ExitStatus::Success)
+}
+
+fn check_files(files: &[(PathBuf, Option<Stamp>)]) -> Result<()> {
+    for (path, stamp) in files {
+        if Stamp::get(path)? != *stamp {
+            return Err(changed());
+        }
+    }
+    Ok(())
 }
 
 fn prepare<H: HashKind>(
@@ -157,9 +186,10 @@ fn prepare<H: HashKind>(
     names: &[Id<H>],
     packs: &mut Vec<super::Pack<H>>,
     range: std::ops::RangeInclusive<usize>,
-    bitmap: bool,
-) -> Result<super::chain::Layer<H>> {
+    options: &Range<'_>,
+) -> Result<Option<super::chain::Layer<H>>> {
     let (from, to) = range.into_inner();
+    let bitmap = options.bitmap;
     let mut limits = Vec::new();
     let paths = store.multi_pack_layout(root, |id, rows, count| limits.push((id, rows, count)))?;
     if !limits.iter().map(|e| e.0).eq(names.iter().copied()) {
@@ -232,7 +262,7 @@ fn prepare<H: HashKind>(
     let bytes = PackIndex::encode_compacted_layer(
         indexes.iter().map(|(_, p)| *p),
         &owners,
-        bitmap.then_some((start, &mut inverse)),
+        bitmap.then_some((if options.incremental { start } else { 0 }, &mut inverse)),
     )?;
     let sum = Id::<H>::from_bytes(bytes.get(bytes.len().saturating_sub(H::LEN)..).ok_or_else(changed)?)
         .ok_or_else(changed)?;
@@ -241,9 +271,15 @@ fn prepare<H: HashKind>(
         if !inverse.iter().filter_map(|&i| ids.get(i)).eq(suffix) || crate::fsck::has_promisor(ctx)? {
             return Err(Error::unsupported("incomplete or reordered MIDX bitmap"));
         }
-        Some(Bitmaps::layer(ctx, store, sum, base, &ids, &inverse, None)?)
+        if options.incremental {
+            Some(Bitmaps::layer(ctx, store, sum, base, &ids, &inverse, None)?)
+        } else {
+            // A flat range cannot borrow closure or cache entries from omitted layers.
+            let Some(maps) = Bitmaps::for_midx(ctx, store, &ids, &[], None)? else { return Ok(None) };
+            Some(maps.encode(sum, inverse.into_iter())?)
+        }
     } else {
         None
     };
-    Ok(super::chain::Layer { sum, bytes, bitmap })
+    Ok(Some(super::chain::Layer { sum, bytes, bitmap }))
 }

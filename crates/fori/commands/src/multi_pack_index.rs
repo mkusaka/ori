@@ -172,7 +172,9 @@ fn dispatch<H: HashKind>(ctx: &mut Context<'_>, dir: &Path, action: Action<'_>, 
         if !store.dirs().any(|root| root == dir) {
             return Err(Error::unsupported("unknown MIDX object directory"));
         }
-        return write_layer(ctx, &store, dir, options, detached, base);
+        // Automatic discovery appends to the tip. Explicit pack lists select a base.
+        let requested = base.filter(|_| options.stdin_packs);
+        return write_layer(ctx, &store, dir, options, detached, requested);
     }
     execute::<H>(ctx, dir, action, progress)
 }
@@ -205,9 +207,10 @@ fn write_layer<H: HashKind>(
     let mut names = Vec::new();
     let mut indexed = HashSet::new();
     let mut order = options.bitmap.then(Vec::new);
-    let through = match requested {
-        None | Some(b"none" | b"") => None,
-        Some(raw) => Some(fori_core::Id::<H>::parse(raw)?),
+    let through = requested.filter(|raw| *raw != b"none");
+    let missing = |raw: &[u8]| {
+        eprintln!("error: could not find base MIDX '{}'", String::from_utf8_lossy(raw));
+        ExitStatus::Code(255)
     };
     let mut moved = Vec::new();
     if (prior.is_some() || original.is_some()) && requested != Some(b"none") {
@@ -230,11 +233,17 @@ fn write_layer<H: HashKind>(
         } else {
             names = fs::read(&chain).map_err(|e| Error::io("read", &chain, e))?;
         }
+        if let Some(raw) = through
+            && (raw.is_empty() || !names.split(|&b| b == b'\n').any(|id| id == raw))
+        {
+            return Ok(missing(raw));
+        }
+        let through = through.map(fori_core::Id::<H>::parse).transpose()?;
         indexed.extend(store.visit_multi_pack_prefix_paths(root, through, order.as_mut(), |id, _| {
             base.insert(id);
         })?);
-    } else if through.is_some() {
-        return Err(Error::invalid("could not find base MIDX"));
+    } else if let Some(raw) = through {
+        return Ok(missing(raw));
     }
     // Keep the entire verified prefix in the publication checks.
     select_packs(&mut packs, options.stdin_packs, |path| indexed.contains(path))?;
@@ -293,11 +302,16 @@ fn write_layer<H: HashKind>(
         let written = lock.file().metadata().map_err(|e| Error::io("stat", &chain, e))?;
         lock.commit()?;
         if !old.is_empty() {
-            let _guard = Lock::take(&chain, FileMode::Normal)?;
-            if !Stamp::get(&chain)?.is_some_and(|s| s.published_from(&written)) {
-                return Err(Error::invalid("MIDX chain changed after publication"));
-            }
-            retire_index(old)?;
+            let _guard = Lock::take(&chain, FileMode::Normal)?.close()?;
+            let installed = Stamp::get(&chain)?
+                .filter(|s| s.published_from(&written))
+                .ok_or_else(|| Error::invalid("MIDX chain changed after publication"))?;
+            retire_index(old, || {
+                if !installed.matches(&chain) {
+                    return Err(Error::invalid("MIDX chain changed after publication"));
+                }
+                Ok(())
+            })?;
         }
     } else {
         ctx.line(sum.hex().as_bytes())?;
@@ -318,12 +332,23 @@ fn install_layer(path: &Path, data: &[u8], sync: Option<fori_core::FsyncMethod>)
 
 // Both publication locks are held. Retire the old entry point first, then
 // only its captured sidecars. Never sweep detached layers or pack files.
-fn retire_index(files: Vec<(std::path::PathBuf, Stamp)>) -> Result<()> {
+fn retire_index(
+    files: impl IntoIterator<Item = (std::path::PathBuf, Stamp)>,
+    check_output: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let mut withdrawn: Option<std::path::PathBuf> = None;
     for (path, stamp) in files {
+        check_output()?;
+        if let Some(ref entry) = withdrawn
+            && Stamp::get(entry)?.is_some()
+        {
+            return Err(Error::invalid("MIDX entry point restored during conversion"));
+        }
         if !stamp.matches(&path) {
             return Err(Error::invalid("MIDX changed during conversion"));
         }
         fs::remove_file(&path).map_err(|e| Error::io("retire", &path, e))?;
+        withdrawn.get_or_insert(path);
     }
     Ok(())
 }
@@ -418,15 +443,17 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
         None
     };
     let obsolete = sidecars(&dir.join("pack"))?;
-    let guard = previous.map(|_| Lock::take(&chain, FileMode::Normal)).transpose()?;
+    let guard = previous.map(|_| Lock::take(&chain, FileMode::Normal)?.close()).transpose()?;
     let installed = writer.publish_index(&packs, preferred, inherited.as_ref().map(|old| &old.members))?;
     if guard.is_some() {
         let path = dir.join("pack/multi-pack-index");
-        let _flat = Lock::take(&path, FileMode::Normal)?;
-        if !installed.matches(&path) {
-            return Err(Error::invalid("flat MIDX changed after publication"));
-        }
-        retire_index(old)?;
+        let _flat = Lock::take(&path, FileMode::Normal)?.close()?;
+        retire_index(old, || {
+            if !installed.matches(&path) {
+                return Err(Error::invalid("flat MIDX changed after publication"));
+            }
+            Ok(())
+        })?;
     }
     drop(guard);
     if prior != Some(installed) {

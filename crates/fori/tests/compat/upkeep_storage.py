@@ -3009,28 +3009,43 @@ def check_midx_short(repo, tool, case):
 
 def check_compact(repo, tool, case):
     git = repo.setup
-    seed(repo)
+    flat = case.startswith('compact-flat-')
+    isolated = case == 'compact-flat-isolated'
+    if not isolated:
+        seed(repo)
     packs = repo.root / '.git/objects/pack'
     layers = packs / 'multi-pack-index.d'
     chain = layers / 'multi-pack-index-chain'
-    bitmap = case not in ('compact-plain', 'compact-detached', 'compact-shorter')
+    bitmap = case not in ('compact-plain', 'compact-detached', 'compact-shorter', 'compact-flat-plain',
+                          'compact-flat-middle')
     for name in 'DCABE':
-        git('commit', '--allow-empty', '-qm', name)
-        args = ['pack-objects', '--all']
-        if name != 'A':
-            args.append('--unpacked')
-        git(*args, '.git/objects/pack/pack-' + name)
+        prefix = '.git/objects/pack/pack-' + name
+        if isolated:
+            oid = git('hash-object', '-w', '--stdin', data=name.encode())
+            git('update-ref', 'refs/tags/' + name, oid.strip().decode())
+            git('pack-objects', prefix, data=oid)
+        else:
+            git('commit', '--allow-empty', '-qm', name)
+            git('pack-objects', '--all', *([] if name == 'A' else ['--unpacked']), prefix)
         git('prune-packed')
-        extra = []
-        if case == 'compact-preferred' and name == 'C':
+        extra = [] if case == 'compact-flat-plain' else ['--bitmap']
+        if case in ('compact-preferred', 'compact-flat-preferred') and name == 'C':
             first, = packs.glob('pack-C-*.pack')
             alias = pack_alias(first, 'pack-Z-')
-            extra = ['--preferred-pack=' + alias.name]
-        git('multi-pack-index', 'write', '--incremental', '--bitmap', *extra)
+            extra.append('--preferred-pack=' + alias.name)
+        git('multi-pack-index', 'write', '--incremental', *extra)
     names = chain.read_text().splitlines()
     assert len(names) == 5
     start, stop = (0, 2) if case == 'compact-root' else (1, 3)
     cmd = ['multi-pack-index', 'compact', '--incremental']
+    if flat:
+        if case == 'compact-flat-prefix':
+            cmd.append('--no-incremental')
+            start, stop = 0, 2
+        else:
+            cmd.pop()
+            if case in ('compact-flat-plain', 'compact-flat-preferred'):
+                start, stop = 0, 4
     if case == 'compact-shorter':
         start, stop = 2, 4
         cmd.append('--base=' + names[0])
@@ -3040,6 +3055,7 @@ def check_compact(repo, tool, case):
                                    (['missing', names[1]], 128, b'could not find MIDX'),
                                    ([names[1], names[0]], 128, b'must be an ancestor'),
                                    ([names[1], names[1]], 128, b'endpoints must be unique'),
+                                   (['--base=' + names[1], *names[1:3]], 255, b'could not find base MIDX'),
                                    (['--base=bad', *names[:2]], 255, b'could not find base MIDX')]:
             code, out, err = repo.call(tool, [*cmd, *args])
             assert code == status and not out and text in err, (args, code, out, err)
@@ -3055,11 +3071,40 @@ def check_compact(repo, tool, case):
     if case == 'compact-detached':
         cmd.extend(['--no-write-chain-file', '--base=' + names[0]])
     cmd.extend([names[start], names[stop]])
+    if case == 'compact-flat-incomplete':
+        def inventory():
+            return {p: (p.stat().st_ino, p.read_bytes()) for p in packs.rglob('*') if p.is_file()}
+        before = inventory()
+        code, out, err = repo.call(tool, cmd)
+        assert code == 255 and not out and b'full closure' in err, (code, err)
+        assert inventory() == before
+        git('multi-pack-index', 'verify')
+        return
     # Compare the exact v2 layer checksum, including pack order and duplicate owners.
     other = repo.base / 'oracle'
     shutil.copytree(repo.root, other)
     expected = git('-C', str(other), *cmd)
     reference = other / '.git/objects/pack/multi-pack-index.d'
+    if flat:
+        ids = objects(repo)
+        saved = {p: (p.stat().st_ino, p.read_bytes()) for p in packs.iterdir() if p.is_file()}
+        code, out, err = repo.call(tool, cmd)
+        assert not code and out == expected, (code, out, err)
+        raw = (packs / 'multi-pack-index').read_bytes()
+        assert raw == (reference.parent / 'multi-pack-index').read_bytes()
+        assert not chain.exists() and not list(layers.glob('multi-pack-index-*'))
+        assert all((p.stat().st_ino, p.read_bytes()) == state for p, state in saved.items())
+        checksum = raw[-hashlib.new(repo.algo).digest_size:]
+        sidecar = packs / f'multi-pack-index-{checksum.hex()}.bitmap'
+        assert sidecar.exists() == bitmap
+        if bitmap:
+            assert sidecar.read_bytes()[12:12+len(checksum)] == checksum
+            if not isolated:
+                git('rev-list', '--test-bitmap', f'HEAD~{4-stop}')
+        assert objects(repo) == ids
+        git('multi-pack-index', 'verify')
+        git('fsck', '--strict', '--full')
+        return
     expected_chain = (reference / chain.name).read_bytes()
     before = {p: (p.stat().st_ino, p.read_bytes()) for p in packs.glob('*.pack')}
     code, out, err = repo.call(tool, cmd)
@@ -3138,8 +3183,10 @@ def check_layer_bitmap(repo, tool):
             repo.write('changed', bytes([i]))
             repo.setup('add', 'changed')
             repo.setup('commit', '-qm', str(i))
+        previous = set(directory.parent.glob('*.idx'))
         repo.setup('repack', '-d')
         if i == 2:
+            last, = set(directory.parent.glob('*.idx')) - previous
             candidate(repo, tool, *write, '--no-write-chain-file', '--base=')
         candidate(repo, tool, *write)
         assert len(chain.read_bytes().splitlines()) == i+1
@@ -3148,11 +3195,22 @@ def check_layer_bitmap(repo, tool):
             repo.setup('rev-list', '--test-bitmap', f'HEAD~{depth}')
             candidate(repo, tool, 'rev-list', '--test-bitmap', f'HEAD~{depth}')
     layers = chain.read_bytes().splitlines()
-    # Rebuild exactly the last layer by naming the previous checksum.
-    status, out, err = repo.call(tool, [*write, '--no-write-chain-file', '--base='+layers[1].decode()])
-    assert not status and out.strip() == layers[2] and chain.read_bytes().splitlines() == layers, (out, err)
-    assert repo.call(tool, [*write, '--no-write-chain-file', '--base='+'1'*len(layers[0])])[0]
-    assert chain.read_bytes().splitlines() == layers
+    detached = [*write, '--no-write-chain-file']
+    base = '--base=' + layers[1].decode()
+    before = {p: p.read_bytes() for p in directory.iterdir()}
+    # Discovery finds no new packs; explicit selection can rebuild the last layer.
+    status, out, err = repo.call(tool, [*detached, base])
+    assert not status and not out and not err, (status, out, err)
+    assert before == {p: p.read_bytes() for p in directory.iterdir()}
+    data = (last.name + '\n').encode()
+    status, out, err = repo.call(tool, [*detached, '--stdin-packs', base], data=data)
+    assert not status and out == layers[2] + b'\n' and chain.read_bytes().splitlines() == layers, (out, err)
+    missing = '--base=' + '1'*len(layers[0])
+    status, out, err = repo.call(tool, [*detached, '--stdin-packs', missing], data=data)
+    assert status == 255 and not out and b'could not find base MIDX' in err, (status, out, err)
+    assert before == {p: p.read_bytes() for p in directory.iterdir()}
+    repo.setup('multi-pack-index', 'verify')
+    repo.setup('rev-list', '--test-bitmap', 'HEAD')
 
 
 def check_standalone_index(repo, tool):
@@ -3411,6 +3469,38 @@ def check_layer_groups(repo, tool, case):
     for binary in (repo.git, tool):
         code, out, err = repo.call(binary, [*args, '--use-bitmap-index'])
         assert not code and sorted(out.splitlines()) == expected, err
+    if lookup:
+        trace = repo.base / 'trace'
+        keys = ('bitmap/hits', 'pseudo_merges_satisfied', 'pseudo_merges_cascades')
+        for i in range(3):
+            if i:
+                prior = {p: p.read_bytes() for p in layers.iterdir() if p != chain}
+                git('commit', '--allow-empty', '-qm', f'append-{i}')
+                git('tag', f'append-{i}')
+                git('repack', '-dn')
+                candidate(repo, tool, *options, *write)
+                assert all(p.read_bytes() == raw for p, raw in prior.items())
+            assert len(chain.read_bytes().splitlines()) == i + 2
+            git('multi-pack-index', 'verify')
+            git('rev-list', '--test-bitmap', 'HEAD')
+            # A correct count alone does not distinguish a bitmap hit from a walk.
+            for tip in ('--all', 'base'):
+                args = ['rev-list', '--objects', '--count', tip]
+                expected = git(*args)
+                for binary in (repo.git, tool):
+                    trace.unlink(missing_ok=True)
+                    repo.env['GIT_TRACE2_EVENT'] = str(trace)
+                    code, out, err = repo.call(binary, [*args, '--use-bitmap-index'])
+                    del repo.env['GIT_TRACE2_EVENT']
+                    assert not code and out == expected, (i, tip, code, out, expected, err)
+                    events = map(json.loads, trace.read_text().splitlines())
+                    counters = {e['key']: int(e['value']) for e in events
+                                if e.get('category') == 'bitmap' and e.get('key') in keys}
+                    if tip == '--all':
+                        assert tuple(counters.get(k) for k in keys) == (0, 2, 1), (i, tip, counters)
+                    else:
+                        # A single commit can be served directly without visiting groups.
+                        assert counters['bitmap/hits'] == 1 and sum(counters.values()) == 1, counters
     git('fsck', '--full', '--strict')
 
 
@@ -4837,6 +4927,12 @@ def main():
                   'pack-promisor-order',
                   'pack-promisor-midx',
                   'pack-promisor-chain',
+                  'compact-flat-plain',
+                  'compact-flat-middle',
+                  'compact-flat-prefix',
+                  'compact-flat-preferred',
+                  'compact-flat-isolated',
+                  'compact-flat-incomplete',
                   'compact-shorter',
                   'compact-preferred',
                   'compact-plain',
@@ -5153,7 +5249,9 @@ def main():
             elif case == 'repack-append':
                 check_repack_append(repo, args.fori.resolve())
             elif case in ('compact-plain', 'compact-bitmap', 'compact-root', 'compact-detached', 'compact-errors',
-                          'compact-shorter', 'compact-preferred'):
+                          'compact-shorter', 'compact-preferred', 'compact-flat-plain', 'compact-flat-middle',
+                          'compact-flat-prefix', 'compact-flat-preferred', 'compact-flat-isolated',
+                          'compact-flat-incomplete'):
                 check_compact(repo, args.fori.resolve(), case)
             elif case == 'incremental-midx':
                 check_incremental_midx(repo, args.fori.resolve())
