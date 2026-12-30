@@ -7,8 +7,7 @@ from tempfile import TemporaryDirectory
 import io_errors
 import writers
 from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
-from tables import table
-from upkeep_faults import locks, private_stamp, receipts, verify
+from upkeep_faults import locks, private_stamp, receipts, table_inventory, verify
 
 
 WRITER = 'gc-full'
@@ -16,23 +15,7 @@ ROOT = 'repo/.git/reftable/'
 
 
 def stack(repo):
-    # Check raw names before snapshot normalization can conflate equal-range salts.
-    directory = repo.dot / 'reftable'
-    listing = directory / 'tables.list'
-    names = private_stamp(listing)[-1].decode().splitlines()
-    actual = {p.name for p in directory.iterdir() if p != listing}
-    check(names and len(names) == len(actual) and set(names) == actual,
-          ('missing, repeated or unlisted table', names, sorted(actual)))
-    records = []
-    for name in names:
-        path = directory / name
-        data = private_stamp(path)[-1]
-        entry = table(data)
-        start, end = entry['range']
-        check(name.startswith(f'0x{start:012x}-0x{end:012x}-') and name.endswith('.ref'),
-              ('wrong update range', name, entry['range']))
-        records.append((path.stat().st_mode, entry))
-    return listing.stat().st_mode, records
+    return table_inventory(repo, clean=True)[0]
 
 
 def log_rows(snapshot):
