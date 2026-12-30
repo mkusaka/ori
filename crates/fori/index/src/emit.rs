@@ -47,8 +47,7 @@ impl<H: HashKind> Splice<'_, H> {
             match &piece.source {
                 Source::Changed(e) => {
                     if self.monitor.is_some() && !e.flags.fsmonitor_valid {
-                        dirty.resize(piece.first / 64 + 1, 0);
-                        *dirty.last_mut().ok_or_else(bad)? |= 1u64 << (piece.first % 64);
+                        super::bitmap::mark(&mut dirty, piece.first)?;
                     }
                     if let Some(v) = &mut offsets {
                         v.push(u32::try_from(out.len() - start).map_err(|_| bad())?);

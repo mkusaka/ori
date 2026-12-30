@@ -87,6 +87,7 @@ INDEX_NAME = "crates/fori/index/src/layout/name.rs"
 INDEX_VARINT = "crates/fori/index/src/varint.rs"
 BITMAP_MARKER = "crates/fori/index/src/bitmap/marker.rs"
 BITMAP_SLOT = "crates/fori/index/src/bitmap/slot.rs"
+BITMAP_DIRTY = "crates/fori/index/src/bitmap/dirty.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -562,6 +563,26 @@ PROOFS = [
          "postcondition not satisfied"),
         ("inherited", BITMAP_SLOT, "update.is_empty()", "base.is_empty()", "postcondition not satisfied"),
         ("inherited", BITMAP_SLOT, "then_some(base)", "then_some(&[])", "postcondition not satisfied"),
+    ]),
+    ("F21", "verus", "compat/verify/fori_dirty.rs", set(), [
+        ("chunk", BITMAP_DIRTY, "len.min(64 - src % 64)", "len.min(63 - src % 64)", "postcondition not satisfied"),
+        ("chunk", BITMAP_DIRTY, ".min(64 - dst % 64)", ".min(63 - dst % 64)", "postcondition not satisfied"),
+        ("chunk", BITMAP_DIRTY, "let n = len.min", "let n = len.min(1).min", "postcondition not satisfied"),
+        ("chunk", BITMAP_DIRTY, "let bits = (word >> (src % 64))", "let bits = (word >> (dst % 64))",
+         "postcondition not satisfied"),
+        ("chunk", BITMAP_DIRTY, "u64::MAX >> (64 - n)", "u64::MAX << (64 - n)", "postcondition not satisfied"),
+        ("merge", BITMAP_DIRTY, "*last |= payload << (dst % 64);", "*last |= payload;", "assertion failed"),
+        ("merge", BITMAP_DIRTY, "if payload != 0 {", "if payload > 1 {",  "postcondition not satisfied"),
+        ("merge", BITMAP_DIRTY, "resize(dst / 64 + 1, 0)", "resize(dst / 64, 0)", "postcondition not satisfied"),
+        ("merge", BITMAP_DIRTY, "resize(dst / 64 + 1, 0)", "resize(dst / 64 + 1, 1)", "assertion failed"),
+        ("merge", BITMAP_DIRTY, "*last |= payload", "*last = payload", "assertion failed"),
+        ("merge", BITMAP_DIRTY, "*last |= payload", "*last ^= payload", "assertion failed"),
+        ("copy", BITMAP_DIRTY, "while left > 0", "while left > 1", "postcondition not satisfied"),
+        ("copy", BITMAP_DIRTY, "input.get(from / 64)", "input.get(to / 64)", "assertion failed"),
+        ("copy", BITMAP_DIRTY, "chunk(word, from, to, left)", "chunk(word, to, from, left)", "assertion failed"),
+        ("copy", BITMAP_DIRTY, "merge(words, to, bits);", "merge(words, to, 0);", "assertion failed"),
+        ("copy", BITMAP_DIRTY, "from += n;", "from += n / 2;", "invariant not satisfied at end of loop body"),
+        ("copy", BITMAP_DIRTY, "to += n;", "to += n / 2;", "invariant not satisfied at end of loop body"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
