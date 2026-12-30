@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import re
+from datetime import datetime
 import statistics
 
 import bench
@@ -40,6 +42,32 @@ def archives(root, prefix, expected):
     return runs.pop(), files
 
 
+def model(rows):
+    models = {row.get('host', {}).get('cpu') for row in rows}
+    if len(models) != 1:
+        raise ValueError('inconsistent CPU within a job')
+    cpu = models.pop()
+    if cpu is not None and (not isinstance(cpu, str) or not cpu.strip()):
+        raise ValueError('invalid CPU model')
+    return cpu
+
+
+def candidate(rows):
+    digests = set()
+    for row in rows:
+        host = row.get('host', {})
+        if 'candidate_sha256' not in host:
+            digests.add(None)
+            continue
+        digest = host['candidate_sha256']
+        if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+            raise ValueError('invalid candidate SHA-256')
+        digests.add(digest)
+    if len(digests) != 1:
+        raise ValueError('mixed or incomplete candidate SHA-256 evidence')
+    return digests.pop() or 'not recorded'
+
+
 def load(root, platform):
     if platform == 'transfer':
         return transfer(root)
@@ -55,6 +83,7 @@ def load(root, platform):
     for job, schedule in zip(jobs, expected.values()):
         if job.keys() != schedule.keys():
             raise ValueError('unexpected operation set')
+        model(job.values())
         for name, row in job.items():
             if (row['state'] != 'ok' or row['cold'] or row['reference'] != 'plain'
                     or (row['group'], row['starts']) != schedule[name] or len(row['pairs']) != 20):
@@ -66,6 +95,7 @@ def load(root, platform):
                         raise ValueError(f'invalid duration for {name}')
                     if row['group'] == 'Network' and not join.service_observed(name, side, arm):
                         raise ValueError(f'invalid service observation for {name}')
+    print(f'Run {run[0]} candidate SHA-256:', candidate(row for job in jobs for row in job.values()))
     return run, jobs
 
 
@@ -110,7 +140,8 @@ def transfer(root):
     rows = {}
     for path, size in zip(files, expected.values()):
         missing = {(op, side) for op in transfer_profile.operations(size) for side in ('git', 'fori')}
-        for row in json.loads(join.read_archive(path, f'transfer-{size}.json')):
+        job = json.loads(join.read_archive(path, f'transfer-{size}.json'))
+        for row in job:
             key = row['op'], row['client']
             if row['size'] != size or key not in missing:
                 raise ValueError(f'unexpected transfer row {size} {key}')
@@ -121,6 +152,8 @@ def transfer(root):
             rows.setdefault(size + '/' + row['op'], {})[row['client']] = (statistics.median(times) / 1e6, row)
         if missing:
             raise ValueError(f'missing transfer rows for {size}: {sorted(missing)}')
+        model(job)
+    print(f'Run {run[0]} candidate SHA-256:', candidate(row for arms in rows.values() for _, row in arms.values()))
     return run, rows
 
 
@@ -146,30 +179,31 @@ def receiver(row):
     return visits, f"{pack['calls']}/{pack['bytes']}", f"{index['calls']}/{index['bytes']}", overlap, large
 
 
-def compare_transfer(before, after):
-    print('Full transfer medians, five starts per client, not paired. Counts below are fori diagnostics.\n')
-    print('|Operation|Old ×|New ×|Git ms old → new|fori ms old → new|pread64 old → new|Visits old → new|'
+def compare_transfer(before, after, *, counts_only=False):
+    if counts_only:
+        print('Unmatched fetch jobs: fori work counters only, not elapsed estimates.\n')
+    else:
+        print('Full transfer medians, five starts per client, not paired. Counts below are fori diagnostics.\n')
+    timing = '' if counts_only else 'Old ×|New ×|Git ms old → new|fori ms old → new|'
+    print(f'|Operation|{timing}pread64 old → new|Visits old → new|'
           'Receiver pack calls/B old → new|Index calls/B old → new|Repeated B (pack/index) old → new|'
           'Pack >4 KiB calls/B/repeated B old → new|')
-    print('|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|')
+    print('|---|' + ('---:|' * (0 if counts_only else 4)) + '---:|---|---:|---:|---:|---:|')
     for name in sorted(before):
         a, b = before[name], after[name]
         old, new = a['fori'][1], b['fori'][1]
-        ratios = '|'.join(f"{r['git'][0] / r['fori'][0]:.4f}" for r in (a, b))
-        times = '|'.join(f'{a[s][0]:.3f} → {b[s][0]:.3f}' for s in ('git', 'fori'))
+        timing = ''
+        if not counts_only:
+            ratios = '|'.join(f"{r['git'][0] / r['fori'][0]:.4f}" for r in (a, b))
+            times = '|'.join(f'{a[s][0]:.3f} → {b[s][0]:.3f}' for s in ('git', 'fori'))
+            timing = f'{ratios}|{times}|'
         calls = ' → '.join(str(r['calls'].get('pread64', 0)) for r in (old, new))
         fields = '|'.join(f'{a} → {b}' for a, b in zip(receiver(old), receiver(new)))
-        print(f'|{name}|{ratios}|{times}|{calls}|{fields}|')
+        print(f'|{name}|{timing}{calls}|{fields}|')
 
 
 def by_cpu(before, after, transfer):
     # Keep job boundaries for resampling. Replica numbers are not machine IDs.
-    def model(rows):
-        models = {row.get('host', {}).get('cpu') for row in rows}
-        if len(models) != 1:
-            raise ValueError('inconsistent CPU within a job')
-        return models.pop()
-
     def split(panel):
         groups = {}
         if transfer:
@@ -182,6 +216,7 @@ def by_cpu(before, after, transfer):
         return groups
 
     left, right = split(before), split(after)
+    unmatched = {name for name in before if '/fetch-' in name} if transfer else set()
     print('CPU subsets are diagnostic. Check runner labels separately; fewer than five jobs cannot certify a row.')
     for cpu in sorted(left.keys() | right.keys(), key=str):
         a, b = left.get(cpu, []), right.get(cpu, [])
@@ -190,6 +225,7 @@ def by_cpu(before, after, transfer):
             print(f'Operations: {len(a)} → {len(b)}')
             common = set(a) & set(b)
             if cpu and common:
+                unmatched.difference_update(common)
                 compare_transfer({k: a[k] for k in common}, b)
             if not cpu or set(a) != set(b):
                 skipped = set(a) | set(b) if not cpu else set(a) ^ set(b)
@@ -206,10 +242,89 @@ def by_cpu(before, after, transfer):
             for label, jobs in [('Before', old), ('After', new)]:
                 print(label)
                 join.service_report(jobs)
+    if unmatched:
+        compare_transfer({k: before[k] for k in unmatched}, after, counts_only=True)
+
+
+def schedule(root, panel, run):
+    """Check the hosted job snapshot separately from the measured samples."""
+    snapshot = json.loads((root / 'jobs.json').read_bytes())
+    jobs = snapshot['jobs']
+    if not jobs or len(jobs) != snapshot['total_count']:
+        raise ValueError('incomplete job snapshot')
+    if any((j['run_id'], j['head_sha']) != run for j in jobs):
+        raise ValueError('job snapshot does not match the samples')
+    system = 'ubuntu-24.04-arm' if panel == 'transfer' else panel
+    if panel == 'transfer':
+        producer = 'profile-tools'
+        prefixes = ('transfer (',)
+        expected = {f'transfer ({size})' for size in ('small', 'go', 'go-200')}
+    else:
+        producer = 'macos-tools' if panel == 'macos-26' else 'linux-tools'
+        prefixes = (f'sample ({system}, ', f'sample-macos ({system}, ')
+        expected = {f"{i}, 20, {s['id']}, {s['size']}" for i in range(1, 6) for s in shards.hour()}
+    samples, tools = [], []
+    for job in jobs:
+        name = job['name']
+        if name == producer:
+            tools.append(job)
+        elif name.startswith(prefixes):
+            key = name if panel == 'transfer' else ', '.join(name.split(', ')[1:5])
+            if key not in expected:
+                raise ValueError(f'unexpected or duplicate job: {name}')
+            expected.remove(key)
+            samples.append(job)
+    if expected or len(tools) > 1:
+        raise ValueError('incomplete sample inventory or duplicate producer')
+    if panel != 'transfer':
+        matrix = 'sample-macos' if tools and system == 'macos-26' else 'sample'
+        if any(not j['name'].startswith(matrix + ' (') for j in samples):
+            raise ValueError('wrong platform matrix')
+    if len({j['id'] for j in samples + tools}) != len(samples + tools):
+        raise ValueError('repeated job ID')
+    waits, setup, uploads = [], [], []
+
+    def clock(value):
+        # Python before 3.11 needs an explicit UTC offset for GitHub timestamps.
+        return datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+
+    start = min(clock(j['created_at']) for j in jobs)
+    for j in tools + samples:
+        if (j['status'] != 'completed' or j['conclusion'] != 'success'
+                or j['labels'] != [system] or j['runner_group_id'] != 0):
+            raise ValueError(f"not a successful hosted {system} job: {j['id']}")
+        created, started, ended = (clock(j[k]) for k in ('created_at', 'started_at', 'completed_at'))
+        if not created <= started <= ended:
+            raise ValueError('invalid job timestamps')
+        wait = (started - created).total_seconds()
+        if j['name'] == producer:
+            print(f"{producer} {j['id']}: wait {wait:g}s, running {(ended - started).total_seconds():g}s")
+            continue
+        waits.append(wait)
+        steps = j['steps']
+        restores = [s for s in steps if s['name'].startswith('Run bash crates/fori/ci/compat_clients.sh')
+                    and 'restore-' in s['name']]
+        if len(restores) != len(tools) or any(s['conclusion'] != 'success' for s in restores):
+            raise ValueError('inconsistent shared producer and restore steps')
+        [upload] = [s for s in steps if s['name'].startswith('Run actions/upload-artifact@')]
+        [controls] = [s for s in steps if s['name'] == 'Run ./crates/fori/ci']
+        if any(s['conclusion'] != 'success' for s in (upload, controls)):
+            raise ValueError('missing successful setup or upload')
+        a, b = (clock(controls[k]) for k in ('started_at', 'completed_at'))
+        done = clock(upload['completed_at'])
+        if not started <= a <= b <= done <= ended:
+            raise ValueError('invalid step timestamps')
+        setup.append((b - a).total_seconds())
+        uploads.append(done)
+    elapsed = (max(uploads) - start).total_seconds()
+    print(f'Run {run[0]}: {len(samples)} hosted {system} jobs, group 0; '
+          f'wait median/max {statistics.median(waits):g}/{max(waits):g}s, '
+          f'CI action median {statistics.median(setup):g}s, first job creation to last upload {elapsed:g}s')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--jobs', action='store_true', help='also check completed hosted jobs.json snapshots')
     parser.add_argument('--by-cpu', action='store_true', help='compare only matching recorded processor models')
     parser.add_argument('panel', choices=['ubuntu-24.04-arm', 'macos-26', 'transfer'])
     parser.add_argument('before', type=Path)
@@ -220,6 +335,9 @@ def main():
     if old[0] == new[0]:
         parser.error('supply two independent runs')
     print(f'{args.panel}: {old[0]} ({old[1]}) → {new[0]} ({new[1]})\n')
+    if args.jobs:
+        schedule(args.before, args.panel, old)
+        schedule(args.after, args.panel, new)
     if args.by_cpu:
         return by_cpu(before, after, args.panel == 'transfer')
     if args.panel == 'transfer':

@@ -35,7 +35,7 @@ OPS = [
 LABELS = [op[1] for op in OPS]
 
 
-def machine():
+def machine(candidate=None):
     if LINUX:
         model = sp.check_output(["lscpu"], text=True, env=dict(os.environ, LC_ALL="C"))
         cpu = next(
@@ -50,7 +50,16 @@ def machine():
         cpu = sp.check_output(
             ["sysctl", "-n", "machdep.cpu.brand_string"], text=True
         ).strip()
-    return dict(cpu=cpu, load=os.getloadavg())
+    host = dict(cpu=cpu, load=os.getloadavg())
+    if candidate is not None:
+        import hashlib
+
+        digest = hashlib.sha256()
+        with candidate.open('rb') as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b''):
+                digest.update(chunk)
+        host['candidate_sha256'] = digest.hexdigest()
+    return host
 
 
 def git(*args):
@@ -617,7 +626,7 @@ def main():
         and any(not x.startswith("clone-") for x in args.ops)
     ):
         parser.error("go-200 is a clone-only fixture")
-    host = machine()
+    host = machine(B)
     rows = []
     original = Path.cwd()
     with tempfile.TemporaryDirectory() as tmp:

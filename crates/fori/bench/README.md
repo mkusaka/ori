@@ -85,7 +85,28 @@ Add `--by-cpu` to either comparison to split verified panels by recorded
 processor model. Check runner labels and hosting class in job metadata
 separately. Unmatched and unknown models, including older transfer archives
 without `host.cpu`, get no model-specific estimate. Subsets with fewer than
-five independent jobs cannot establish a speed verdict.
+five independent jobs cannot establish a speed verdict. A job must report one
+consistent model across all operations and both clients, even in a transfer ZIP.
+For unmatched fetch profiles only, a separate table retains work counters
+without ratios or durations. Those counts can still vary with the environment.
+
+`bench.py` and `transfer_profile.py` hash the candidate executable once before
+measurement. `hour_compare.py` requires a single `host.candidate_sha256` across
+all rows for the selected system in each run. Older runs with no digests are
+marked `not recorded`. Compare the reported SHA-256 with the build log; matching
+consumer files alone do not prove the producer or identify a revision. The ZIP
+digest is a separate check. Different systems and revisions need not match.
+
+Add `--jobs` when each directory also has a complete `jobs.json` from the
+same run. This checks the selected hosted matrix (exact label, group 0), shared
+build and restore steps when present, and successful setup and upload. Use a
+fresh snapshot for completed samples, not a list saved while they were queued.
+Wait is job creation to start, not time blocked by dependencies. The CI action
+includes the build on older runs but only control setup with shared builds.
+First job creation to last selected upload includes dependencies and queueing,
+not dispatch delay or the final join. These durations describe scheduling,
+not command performance. Check both systems and the workflow inventory before
+calling a whole run complete.
 
 For all seven groups and the shortfalls from run 52509511730, use
 `fori-ci/bench-hour-perf13-1` instead. Preview with
