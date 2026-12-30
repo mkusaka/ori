@@ -98,20 +98,14 @@ impl ParseError {
     }
 }
 
-fn parse_count(value: &[u8]) -> std::result::Result<i32, ParseError> {
+pub(super) fn parse_count(value: &[u8], label: &str) -> std::result::Result<i32, String> {
     if value.is_empty() {
-        return Err(ParseError::Option("option `count' expects a numerical value".into()));
+        return Err(format!("{label} expects a numerical value"));
     }
-    let n = fori_repo::config_integer(value).map_err(|_| {
-        ParseError::Option("option `count' expects an integer value with an optional k/m/g suffix".into())
-    })?;
+    let n = fori_repo::config_integer(value)
+        .map_err(|_| format!("{label} expects an integer value with an optional k/m/g suffix"))?;
     i32::try_from(n).map_err(|_| {
-        ParseError::Option(format!(
-            "value {} for option `count' not in range [{},{}]",
-            String::from_utf8_lossy(value),
-            i32::MIN,
-            i32::MAX
-        ))
+        format!("value {} for {label} not in range [{},{}]", String::from_utf8_lossy(value), i32::MIN, i32::MAX)
     })
 }
 
@@ -236,7 +230,13 @@ impl<'a, H: HashKind> Query<'a, H> {
                         styles.push(style);
                     }
                 }
-                b"count" => count = if enabled { parse_count(required()?)? } else { 0 },
+                b"count" => {
+                    count = if enabled {
+                        parse_count(required()?, "option `count'").map_err(ParseError::Option)?
+                    } else {
+                        0
+                    }
+                }
                 b"start-after" => start_after = enabled.then(required).transpose()?,
                 b"exclude" if enabled => exclude.push(required()?),
                 b"exclude" => exclude.clear(),
@@ -404,7 +404,7 @@ fn prepare<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], listing: Listi
         Ok(None) => {
             return match listing {
                 Listing::Refs(name) => usage(ctx.out, name),
-                Listing::Tags(_) => crate::help::usage(ctx.out, b"tag"),
+                Listing::Tags(_) => crate::tag::usage(ctx.out, false),
                 Listing::Branches(_) => crate::help::usage(ctx.out, b"branch"),
             };
         }

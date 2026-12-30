@@ -1,20 +1,20 @@
 -l --list|list tags matching patterns
 -n[<n>]|show annotation lines
--a --annotate|create a tag object
--f --force|replace an existing tag
+-a --annotate --no-annotate|control annotated tag creation
+-f --force --no-force|control replacement of existing tags
 -d --delete|remove named tags
---create-reflog|enable reflog recording
--m --message <text> -F --file <file>|supply annotation text
--e --edit|edit the annotation
---cleanup=<mode>|choose cleanup rules
+--create-reflog --no-create-reflog|control reflog recording
+-m --message <text> -F --file <file> --no-file|supply annotation text
+-e --edit --no-edit|control annotation editing
+--cleanup=<mode> --no-cleanup|choose or reset cleanup rules
 --trailer <text> --no-trailer|append or clear trailers
--s --sign --no-sign -u --local-user <key>|control tag signing
+-s --sign --no-sign -u --local-user <key> --no-local-user|control tag signing
 -v --verify|verify signatures
 --contains --with --no-contains --without|filter by ancestor
 --merged [<commit>] --no-merged [<commit>]|filter by reachability
---points-at <object>|match a specific target
+--points-at <object> --no-points-at|set or clear target filters
 -i --ignore-case --no-ignore-case|control case folding
---format=<format>|format each tag
+--format=<format> --no-format|set or reset the output format
 --sort=<key> --no-sort|set or reset ordering
 --omit-empty --no-omit-empty|control empty output lines
 --column[=<style>] --no-column|arrange names in columns

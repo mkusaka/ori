@@ -1146,6 +1146,61 @@ done
     yield step('branch', '-m', 'main', 'moved')
 
 
+def tag_modes(r):
+    seed(r)
+    r.setup('tag', '--create-reflog', 'keep')
+    for args in [('-ld',), ('-dl',), ('-dv',), ('-vl',), ('--li', '--del'),
+                 ('--verify', '-d'), ('-l', '--list', '-d'), ('--delete', '-d', '--list'),
+                 ('-dn0',), ('-vd',), ('-df',), ('-ad',), ('-d', '-m', 'message'),
+                 ('-d', '-Fmissing', '--no-file'), ('-d', '--column=bad'),
+                 ('-d', '--contains=HEAD'), ('-d', '--without=HEAD'),
+                 ('-d', '--points-at=HEAD'), ('-d', '--merged=HEAD'), ('-v', '--no-merged=HEAD'),
+                 ('-d', '--merged=HEAD', '--contains=HEAD'), ('-v', '--points-at=HEAD', '-n'),
+                 ('-lf',), ('-l', '--local-user=key', '--no-sign')]:
+        yield step('tag', *args, 'keep')
+    yield step('show-ref', '--verify', 'refs/tags/keep')
+    yield step('reflog', 'show', 'refs/tags/keep')
+    yield step('tag', '-ll')
+    yield step('tag', '-vv')
+    yield step('tag', '-dd')
+    yield step('tag', '-dd', 'keep')
+
+
+def tag_display_switches(r):
+    seed(r)
+    r.setup('tag', 'light')
+    r.setup('tag', '-m', 'one\ntwo\nthree', 'Release')
+    for count in ('', '0', '+2', '0x2', '02', '1k', '08', '0M', '2g', '-1', '-2',
+                  '2147483648', '-2147483649', '=2', 'l', 'bad'):
+        yield step('tag', '-lin' + count, 'rel*')
+    for args in [('-il', 'REL*'), ('--li', '--ig', '--for=%(refname)', 'rel*'),
+                 ('-l', '--format=x', '--no-form', '--sor=-refname'),
+                 ('-l', '--no-so', '--colu=never', '--colo=never'),
+                 ('--po=HEAD', '--no-po', '-l'), ('--witH',), ('--with=HEAD',), ('--witho=HEAD',),
+                 ('-l', '--no-m=HEAD'), ('-l', '--create-reflog', '--cleanup=bad'),
+                 ('-n0', '--column'), ('-n1', '--column=auto'), ('-n2', '--no-column'),
+                 ('-ln-2', '--format=%(refname)'), ('-l', '--end-of-options', '-n'),
+                 ('-l', '-h'), ('-l', '--help-all')]:
+        yield step('tag', *args)
+
+
+def tag_option_errors(r):
+    seed(r)
+    for option in ('--l', '--co', '--no-c', '--m', '--s', '--w', '--no-fo', '--no-list',
+                   '--no-message', '--no-with', '--no-delete', '--invalid', '-x', '-list',
+                   '--list=x', '--no-annotate=x', '--no-points-at=x', '--no-color=x',
+                   '-m', '-F', '-u', '--mes', '--file', '--format', '--sort', '--cleanup', '--trailer'):
+        yield step('tag', '-l', option)
+    yield step('tag', '-m', 'one', '-F', '-', 'both', data=b'two\n')
+    yield step('tag', 'new', 'HEAD', 'extra')
+    yield step('tag', 'new', 'missing')
+    yield step('tag', '--cleanup=bad', 'new')
+    yield step('tag', '-afm=message', 'first')
+    yield step('tag', '--ann', '--mes=second', '--cre', 'second')
+    yield step('tag', '--file=missing', '--no-file', '--no-annotate', 'light')
+    yield step('tag', '-l', '--format=%(refname) %(objecttype) %(subject)')
+
+
 def tag_lines(r):
     seed(r)
     r.setup('tag', 'light')
@@ -2642,6 +2697,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.prune-prepared': lambda r: pack_hooks(r, b'prune-prepared'),
          'names.relocation-preparing': lambda r: relocation_veto(r, b'preparing'),
          'names.relocation-prepared': lambda r: relocation_veto(r, b'prepared'),
+         'names.tag-modes': tag_modes, 'names.tag-display-switches': tag_display_switches,
+         'names.tag-option-errors': tag_option_errors,
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,
          'names.relocate': relocate, 'names.long-log': long_log, 'names.merge-start': merge_start,
          'names.verified-tags': verified_tags, 'names.signatures': signatures, 'names.linked': linked, 'names.operations': operations, 'names.reflogs': reflogs, 'names.config-failures': config_failures, 'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,

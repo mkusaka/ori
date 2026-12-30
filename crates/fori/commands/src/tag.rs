@@ -21,114 +21,24 @@ struct Options<'a> {
     edit: bool,
     sign: Option<bool>,
     signing_key: Option<&'a [u8]>,
-    verify: bool,
+    format: Option<&'a [u8]>,
     force: bool,
     log: bool,
     delete: bool,
-    list: bool,
-    lines: usize,
+    lines: Option<i32>,
     column: Option<&'a [u8]>,
     filters: Vec<OsString>,
 }
 
-pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let mut opt = Options::default();
-    let mut args = args.iter().map(|s| s.as_bytes()).peekable();
-    while let Some(arg) = args.next() {
-        if arg == b"--" {
-            opt.names.extend(args);
-            break;
-        }
-        if !arg.starts_with(b"-") {
-            opt.names.push(arg);
-            continue;
-        }
-        // A value-taking short option consumes the entire suffix, including
-        // '=' and spaces. Do this before splitting long options at '='.
-        if let Some(mut flags) = arg.strip_prefix(b"-").filter(|s| !s.starts_with(b"-")) {
-            while let [flag @ (b'a' | b'f'), tail @ ..] = flags {
-                if *flag == b'a' {
-                    opt.annotate = true;
-                } else {
-                    opt.force = true;
-                }
-                flags = tail;
-            }
-            match flags {
-                [] if arg != b"-" => continue,
-                [flag @ (b'm' | b'F'), tail @ ..] => {
-                    let value = if tail.is_empty() {
-                        args.next().ok_or_else(|| Error::invalid("missing tag argument"))?
-                    } else {
-                        tail
-                    };
-                    if *flag == b'm' {
-                        opt.messages.push(value);
-                    } else {
-                        opt.file = Some(value);
-                    }
-                    continue;
-                }
-                _ => (),
-            }
-        }
-        let mut pair = arg.splitn(2, |&c| c == b'=');
-        let key = pair.next().unwrap_or_default();
-        let value = pair.next();
-        let mut required = || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing tag argument"));
-        match key {
-            b"-h" if value.is_none() => return crate::help::usage(ctx.out, b"tag"),
-            b"--message" => opt.messages.push(required()?),
-            b"--trailer" => opt.trailers.push(required()?.to_vec()),
-            b"--file" => opt.file = Some(required()?),
-            b"--cleanup" => opt.cleanup = Some(required()?),
-            [b'-', b'u', _, ..] => {
-                opt.signing_key = arg.strip_prefix(b"-u");
-                opt.sign = Some(true);
-            }
-            b"-u" | b"--local-user" => {
-                opt.signing_key = Some(required()?);
-                opt.sign = Some(true);
-            }
-            b"--column" => opt.column = Some(value.unwrap_or(b"always")),
-            b"--no-column" => opt.column = Some(b"never"),
-            b"--color" | b"--no-color" => opt.filters.push(OsStr::from_bytes(arg).to_owned()),
-            b"--format" | b"--sort" => {
-                opt.filters.push(OsStr::from_bytes(key).to_owned());
-                opt.filters.push(OsStr::from_bytes(required()?).to_owned());
-            }
-            b"--no-with" | b"--no-without" => return Ok(ExitStatus::Usage),
-            b"--points-at" | b"--contains" | b"--no-contains" | b"--with" | b"--without" | b"--merged"
-            | b"--no-merged" => {
-                opt.list = true;
-                let key = match key {
-                    b"--with" => b"--contains".as_slice(),
-                    b"--without" => b"--no-contains",
-                    _ => key,
-                };
-                let target = value.or_else(|| args.next()).unwrap_or(b"HEAD");
-                opt.filters.push(OsString::from_vec([key, b"=", target].concat()));
-            }
-            _ if value.is_some() => return Ok(ExitStatus::Usage),
-            b"--no-trailer" => opt.trailers.clear(),
-            b"--no-sort" | b"--omit-empty" | b"--no-omit-empty" => opt.filters.push(OsStr::from_bytes(key).to_owned()),
-            b"-i" | b"--ignore-case" | b"--no-ignore-case" => opt.ignore_case = key != b"--no-ignore-case",
-            b"--annotate" => opt.annotate = true,
-            b"-s" | b"--sign" => opt.sign = Some(true),
-            b"--no-sign" => opt.sign = Some(false),
-            b"-v" | b"--verify" => opt.verify = true,
-            b"-e" | b"--edit" => opt.edit = true,
-            b"-d" | b"--delete" => opt.delete = true,
-            b"-l" | b"--list" => opt.list = true,
-            [b'-', b'n', count @ ..] => {
-                opt.list = true;
-                opt.lines = if count.is_empty() { 1 } else { revision::number(count)? };
-            }
-            b"--force" => opt.force = true,
-            b"--create-reflog" => opt.log = true,
-            _ => return Err(Error::unsupported("tag option")),
-        }
-    }
+mod options;
+pub(super) use options::{run, usage};
+
+fn execute(
+    ctx: &mut Context<'_>,
+    mut opt: Options<'_>,
+    mode: Option<u8>,
+    only_list: Option<&str>,
+) -> Result<ExitStatus> {
     if opt.ignore_case {
         opt.filters.push(OsString::from("--ignore-case"));
     }
@@ -138,38 +48,30 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let explicit_annotate = opt.annotate;
     opt.annotate |= opt.edit || opt.file.is_some() || !opt.messages.is_empty() || opt.sign == Some(true);
-    if opt.verify {
-        if opt.names.is_empty() || opt.delete || opt.list || opt.annotate || opt.force {
-            return Ok(ExitStatus::Usage);
-        }
-        let mut spec = None;
-        for pair in opt.filters.chunks(2) {
-            match pair {
-                [key, value] if key == "--format" => spec = Some(value.as_bytes()),
-                _ => return Ok(ExitStatus::Usage),
-            }
-        }
-        let mut format = spec.map(crate::verify_signature::VerifiedFormat::parse).transpose()?;
+    let listing = mode == Some(b'l') || mode.is_none() && (opt.names.is_empty() || only_list.is_some());
+    if (mode.is_some() || listing) && (opt.force || opt.annotate) {
+        return options::usage_error();
+    }
+    if listing {
+        return list(ctx, opt);
+    }
+    if let Some(flag) = only_list {
+        return Err(Error::invalid(format!("the '{flag}' option is only allowed in list mode")));
+    }
+    if mode == Some(b'v') {
+        let mut format = opt.format.map(crate::verify_signature::VerifiedFormat::parse).transpose()?;
         return match ctx.repo.layout.format {
             Format::Sha1 => verify::<Sha1>(ctx, &opt.names, format.as_mut()),
             Format::Sha256 => verify::<Sha256>(ctx, &opt.names, format.as_mut()),
         };
     }
-    if !matches!(opt.cleanup, None | Some(b"strip" | b"verbatim" | b"whitespace")) {
-        return Err(Error::invalid("invalid cleanup mode"));
-    }
     if opt.file.is_some() && !opt.messages.is_empty() {
-        return Err(Error::invalid("only one -F or -m option is allowed"));
+        return Err(Error::invalid("options '-F' and '-m' cannot be used together"));
     }
-    if opt.list || opt.names.is_empty() && !opt.delete {
-        if opt.delete || opt.force || opt.annotate || opt.log || opt.cleanup.is_some() {
-            return Ok(ExitStatus::Usage);
-        }
-        return list(ctx, opt);
+    if !opt.filters.is_empty() || opt.format.is_some() {
+        return options::usage_error();
     }
-    if !opt.filters.is_empty() || (opt.delete && (opt.force || opt.annotate || opt.log || opt.cleanup.is_some())) {
-        return Ok(ExitStatus::Usage);
-    }
+    opt.delete = mode == Some(b'd');
     if opt.delete && opt.names.is_empty() {
         return Ok(ExitStatus::Success);
     }
@@ -257,15 +159,23 @@ pub(crate) fn contains<H: HashKind>(
 }
 
 fn list(ctx: &mut Context<'_>, opt: Options<'_>) -> Result<ExitStatus> {
-    if opt.filters.is_empty() && ctx.repo.config.get("tag.sort").is_none() {
+    let columns = opt.columns(ctx)?;
+    if let Some(lines) = opt.lines
+        && lines < 0
+        && opt.format.is_none()
+    {
+        return Err(Error::invalid(format!("positive value expected contents:lines={lines}")));
+    }
+    if opt.format.is_none() && opt.filters.is_empty() && ctx.repo.config.get("tag.sort").is_none() {
         return match ctx.repo.layout.format {
-            Format::Sha1 => plain::<Sha1>(ctx, &opt),
-            Format::Sha256 => plain::<Sha256>(ctx, &opt),
+            Format::Sha1 => plain::<Sha1>(ctx, &opt, columns),
+            Format::Sha256 => plain::<Sha256>(ctx, &opt, columns),
         };
     }
     let mut listing = Listing::new(&opt);
-    listing.columns = opt.columns(ctx)?;
-    let mut args = vec![OsString::from("--format=%(refname:strip=2)")];
+    listing.columns = columns;
+    let mut args =
+        vec![OsString::from("--format"), OsStr::from_bytes(opt.format.unwrap_or(b"%(refname:strip=2)")).to_owned()];
     for sort in ctx.repo.config.all("tag.sort").flatten() {
         args.push(OsString::from_vec([b"--sort=".as_slice(), sort].concat()));
     }
@@ -286,7 +196,7 @@ impl Listing {
         Self {
             columns: None,
             patterns: opt.names.iter().map(|p| fori_repo::Pattern::new(p, false, opt.ignore_case)).collect(),
-            lines: if opt.filters.iter().any(|a| a == "--format") { 0 } else { opt.lines },
+            lines: if opt.format.is_some() { 0 } else { opt.lines.and_then(|n| usize::try_from(n).ok()).unwrap_or(0) },
             raw: Vec::new(),
         }
     }
@@ -324,18 +234,20 @@ impl Listing {
 impl Options<'_> {
     fn columns(&self, ctx: &Context<'_>) -> Result<Option<crate::column::Mode>> {
         let mode = crate::column::Mode::listing(&ctx.repo.config, b"tag", self.column)?;
-        if self.lines != 0 && self.column.is_some() && mode.is_some() {
-            return Err(Error::invalid("--column and -n are incompatible"));
+        if self.lines.is_some() && self.column.is_some() && mode.is_some() {
+            return Err(Error::invalid("options '--column' and '-n' cannot be used together"));
         }
-        Ok(mode.filter(|_| self.lines == 0))
+        Ok(mode.filter(|_| self.lines.is_none()))
     }
 }
 
-fn plain<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitStatus> {
+fn plain<H: HashKind>(
+    ctx: &mut Context<'_>,
+    opt: &Options<'_>,
+    mode: Option<crate::column::Mode>,
+) -> Result<ExitStatus> {
     let store = revision::refs::<H>(&ctx.repo.layout)?;
-    let objects = (opt.lines != 0).then(|| ctx.objects::<H>()).transpose()?;
-    let mode = opt.columns(ctx)?;
-    let mode = mode.filter(|_| opt.lines == 0);
+    let objects = opt.lines.filter(|&n| n > 0).map(|_| ctx.objects::<H>()).transpose()?;
     let mut columns = Vec::new();
     let mut listing = Listing::new(opt);
     let mut line = Vec::new();
@@ -373,7 +285,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
     let mut observed = Vec::new();
     let mut output = Vec::new();
     if !opt.delete && opt.names.len() > 2 {
-        return Ok(ExitStatus::Usage);
+        return Err(Error::invalid("too many arguments"));
     }
     refs::log_policy(ctx)?;
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
@@ -403,7 +315,23 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
                 return Err(Error::invalid(format!("tag '{}' already exists", String::from_utf8_lossy(tag))));
             }
             let target = opt.names.get(1).copied().unwrap_or(b"HEAD");
-            let id = revision::resolve::<H>(ctx, target)?.id;
+            let id = revision::resolve::<H>(ctx, target)
+                .map_err(|error| {
+                    if revision::is_missing(&error) {
+                        Error::invalid(format!(
+                            "Failed to resolve '{}' as a valid ref.",
+                            String::from_utf8_lossy(target)
+                        ))
+                    } else {
+                        error
+                    }
+                })?
+                .id;
+            if let Some(mode) = opt.cleanup
+                && !matches!(mode, b"strip" | b"verbatim" | b"whitespace")
+            {
+                return Err(Error::invalid(format!("Invalid cleanup mode {}", String::from_utf8_lossy(mode))));
+            }
             let kind = objects.header(&id)?.0;
             let log = log_message(ctx, &objects, id, kind)?;
             let advise =
@@ -480,7 +408,11 @@ fn annotated<H: HashKind>(
         }
         Some(file) => {
             let path = ctx.cwd.join(OsStr::from_bytes(file));
-            fs::read(&path).map_err(|e| Error::io("read", path, e))?
+            fs::read(&path).map_err(|e| {
+                let message = e.to_string();
+                let reason = message.split_once(" (os error ").map_or(message.as_str(), |(text, _)| text);
+                Error::invalid(format!("could not open or read '{}': {reason}", String::from_utf8_lossy(file)))
+            })?
         }
         None => opt.messages.join(b"\n\n".as_slice()),
     };
