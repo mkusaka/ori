@@ -18,10 +18,17 @@ pub(crate) fn local(name: &[u8]) -> bool {
         || name.starts_with(b"refs/rewritten/")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    Name,
+    Pattern,
+    Repair,
+}
+
 impl<'a> RefName<'a> {
     /// Like REFNAME_ALLOW_ONELEVEL: callers may also address HEAD and other root names.
     pub fn new(name: &'a [u8]) -> Result<Self> {
-        Self::check(name, false)?;
+        Self::check(name, Rule::Name)?;
         Ok(Self(name))
     }
 
@@ -31,27 +38,40 @@ impl<'a> RefName<'a> {
         if !name.contains(&b'/') {
             return Err(Error::invalid("expected multi-component pattern"));
         }
-        Self::check(name, true)
+        Self::check(name, Rule::Pattern)
     }
 
     pub fn check_onelevel_pattern(name: &[u8]) -> Result<()> {
-        Self::check(name, true)
+        Self::check(name, Rule::Pattern)
     }
 
-    fn check(name: &[u8], mut wildcard: bool) -> Result<()> {
-        if name == b"@"
-            || name.ends_with(b".")
-            || name.windows(2).any(|pair| matches!(pair, b".." | b"@{"))
-            || name.iter().any(|b| match b {
-                b'*' => !std::mem::take(&mut wildcard),
-                0..=32 | 127 | b'~' | b'^' | b':' | b'?' | b'[' | b'\\' => true,
+    fn check(name: &[u8], rule: Rule) -> Result<()> {
+        let invalid = || match rule {
+            Rule::Repair => Error::corrupt("broken reference: unsafe stored reference name"),
+            _ => Error::invalid("invalid reference name"),
+        };
+        // Only keys below refs/ may use legacy spelling. Component and
+        // path safety checks apply even after a repairable character.
+        let strict = rule != Rule::Repair || !name.starts_with(b"refs/");
+        let mut wildcard = rule == Rule::Pattern;
+        let mut previous = b'/';
+        for (i, &byte) in name.iter().enumerate() {
+            let bad = match byte {
+                0..=31 | b'\\' => true,
+                b'/' => previous == b'/' || name[..i].ends_with(b".lock"),
+                b'.' => previous == b'/' || (strict && previous == b'.'),
+                b'{' => strict && previous == b'@',
+                b'*' => strict && !std::mem::take(&mut wildcard),
+                b' ' | 127 | b'~' | b'^' | b':' | b'?' | b'[' => strict,
                 _ => false,
-            })
-            || name
-                .split(|b| *b == b'/')
-                .any(|part| part.is_empty() || part.starts_with(b".") || part.ends_with(b".lock"))
-        {
-            return Err(Error::invalid("invalid reference name"));
+            };
+            if bad {
+                return Err(invalid());
+            }
+            previous = byte;
+        }
+        if previous == b'/' || name.ends_with(b".lock") || (strict && (previous == b'.' || name == b"@")) {
+            return Err(invalid());
         }
         Ok(())
     }
@@ -59,14 +79,8 @@ impl<'a> RefName<'a> {
     /// Legacy table keys may be malformed but must never introduce a path
     /// escape. Keep such keys as raw bytes for enumeration, not as RefName.
     pub(crate) fn stored(name: &[u8]) -> Result<&[u8]> {
-        if Self::check(name, false).is_ok()
-            || (name.starts_with(b"refs/")
-                && !name.iter().any(|&b| matches!(b, 0..=31 | b'\\'))
-                && name.split(|&b| b == b'/').all(|p| !p.is_empty() && !p.starts_with(b".") && !p.ends_with(b".lock")))
-        {
-            return Ok(name);
-        }
-        Err(Error::corrupt("broken reference: unsafe stored reference name"))
+        Self::check(name, Rule::Repair)?;
+        Ok(name)
     }
 
     /// Permit repair of legacy names without allowing path traversal. A

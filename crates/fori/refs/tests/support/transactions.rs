@@ -5,6 +5,38 @@ use fori_refs::{Change, Edit, Expected, Follow, LogPolicy, Phase, RefName, RefSt
 use std::{fs, sync::Barrier, thread};
 
 const WHO: &[u8] = b"Test <test@example.org> 1700000000 +0000";
+
+#[test]
+fn legacy_names_cannot_be_reused_for_publication() -> Test {
+    use fori_core::Sha1;
+    use fori_refs::{Files, Reftable};
+
+    for tables in [false, true] {
+        let repo = super::fixture("sha1", tables, "repair-names")?;
+        let dir = repo.0.join(".git");
+        let store: Box<dyn RefStore<Sha1>> =
+            if tables { Box::new(Reftable::new(&dir)) } else { Box::new(Files::new(&dir, &dir)) };
+        let main = RefName::new(b"refs/heads/main")?;
+        let before = store.read(main)?;
+        let id = store.resolve(main)?.id.ok_or("missing branch")?;
+        let refs = repo.git(&["show-ref"]);
+        for raw in ["refs/heads/x..y", "refs/heads/x@{y", "refs/heads/x*", "refs/heads/x."] {
+            let legacy = RefName::for_deletion(raw.as_bytes())?;
+            for (name, change) in [(legacy, Change::Set(id)), (main, Change::Symbolic(legacy))] {
+                let mut hook = Recorder::default();
+                let edits = [Edit { name, expected: Expected::Any, change, follow: Follow::NoDeref, message: b"" }];
+                let tx = Transaction { edits: &edits, committer: WHO, logs: LogPolicy::Normal, hook: Some(&mut hook) };
+                let Err(err) = store.prepare(tx) else { panic!("accepted {raw}") };
+                assert_eq!(err.to_string(), "invalid reference name");
+                assert!(hook.0.is_empty());
+            }
+        }
+        assert_eq!(store.read(main)?, before);
+        assert_eq!(repo.git(&["show-ref"]), refs);
+    }
+    Ok(())
+}
+
 pub(super) fn batches<H: HashKind>(backend: &dyn RefStore<H>, git: &Repo, id: Id<H>, recorder: &mut Recorder) -> Test {
     use std::{io::Write, process::Stdio};
     let names = ["refs/heads/zebra", "refs/heads/apple"];
