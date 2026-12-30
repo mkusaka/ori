@@ -347,6 +347,9 @@ struct Filters {
     data: Vec<u8>,
 }
 
+#[cfg(test)]
+mod path_tests;
+
 #[derive(Default)]
 struct Paths {
     bytes: Vec<u8>,
@@ -356,7 +359,7 @@ struct Paths {
 impl Paths {
     fn append<H: HashKind>(
         &mut self,
-        trees: &Trees<'_, H>,
+        trees: &impl fori_diff::ReadTrees<H>,
         old: Option<Id<H>>,
         new: Id<H>,
         settings: &BloomWrite<'_, H>,
@@ -369,22 +372,36 @@ impl Paths {
         // Store ranges into one slab instead of a heap string per prefix.
         let mut large = false;
         let mut previous = 0;
+        let mut ordered = true;
         let result = fori_diff::tree_to_tree(trees, old, Some(new), |change| {
             // Adjacent changes usually share a directory. Its prefixes have
             // already contributed and need not repeatedly trigger sorting.
             let start = self.bytes.len();
             let prior = self.bytes.get(previous..).ok_or_else(invalid)?;
-            let shared = prior.iter().zip(change.path).take_while(|(a, b)| a == b).count();
+            let mut shared = prior.iter().zip(change.path).take_while(|(a, b)| a == b).count();
+            // New prefixes grow up to the leaf. Only the first can sort
+            // before the prior leaf (e.g. "a.txt" followed by "a/file").
+            if change.path.get(shared) == Some(&b'/') {
+                if shared == prior.len() {
+                    // The preceding file already contributed this directory.
+                    shared += 1;
+                } else {
+                    ordered = false;
+                }
+            } else if prior.get(shared) >= change.path.get(shared) {
+                ordered = false;
+            }
             previous = start;
             self.bytes.extend_from_slice(change.path);
-            for (i, &byte) in change.path.iter().enumerate().skip(shared) {
-                if byte == b'/' {
-                    self.ranges.push(start..start + i);
-                }
+            let suffix = change.path.get(shared..).ok_or_else(invalid)?;
+            for i in memchr::memchr_iter(b'/', suffix) {
+                self.ranges.push(start..start + shared + i);
             }
             self.ranges.push(start..self.bytes.len());
             if self.ranges.len() > settings.max_paths {
-                self.dedup();
+                if !ordered {
+                    self.dedup();
+                }
                 if self.ranges.len() > settings.max_paths {
                     large = true;
                     return Err(too_large());
@@ -405,7 +422,9 @@ impl Paths {
             data.extend_from_slice(bits);
             return Ok(true);
         }
-        self.dedup();
+        if !ordered {
+            self.dedup();
+        }
         let start = data.len();
         let length = self.ranges.len().checked_mul(settings.bits as usize).ok_or_else(too_large)?.div_ceil(8).max(1);
         data.resize(start.checked_add(length).ok_or_else(too_large)?, 0);
@@ -422,6 +441,8 @@ impl Paths {
     }
 
     fn dedup(&mut self) {
+        #[cfg(test)]
+        path_tests::SORTED.set(path_tests::SORTED.get() + self.ranges.len());
         let key = |r: &Range<usize>| self.bytes.get(r.clone());
         self.ranges.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
         self.ranges.dedup_by(|a, b| key(a) == key(b));

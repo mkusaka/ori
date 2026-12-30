@@ -46,6 +46,40 @@ impl Fixture {
     }
 }
 
+#[test]
+fn bloom_prefixes_match_git_across_file_and_directory_swaps() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-prefixes-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let repo = Fixture(dir);
+    let date = "@1700000000 +0000";
+    repo.git(&["init", "-q", "-b", "main", "--object-format=sha1", "--ref-format=files"], date)?;
+    for name in ["a", "a.txt", "b"] {
+        fs::write(repo.0.join(name), b"old")?;
+    }
+    repo.git(&["add", "."], date)?;
+    repo.git(&["commit", "-qm", "files"], date)?;
+    repo.git(&["rm", "-q", "a", "a.txt", "b"], date)?;
+    for name in ["a", "b"] {
+        let path = repo.0.join(name);
+        fs::create_dir(&path)?;
+        fs::write(path.join("one"), b"one")?;
+        fs::write(path.join("two"), b"two")?;
+    }
+    repo.git(&["add", "."], date)?;
+    repo.git(&["commit", "-qm", "directories"], date)?;
+    repo.git(&["revert", "--no-edit", "HEAD"], date)?;
+    let objects = repo.0.join(".git/objects");
+    let store = ObjectStore::<Sha1>::open(&objects, &Default::default())?;
+    let tip = Id::parse(repo.git(&["rev-parse", "HEAD"], date)?.as_bytes())?;
+    repo.git(
+        &["-c", "commitGraph.changedPathsVersion=2", "commit-graph", "write", "--reachable", "--changed-paths"],
+        date,
+    )?;
+    let graph = Graph::encode_layer(&store, &[tip], None, true, Some(2))?.ok_or("missing layer")?;
+    assert_eq!(graph.bytes, fs::read(objects.join("info/commit-graph"))?);
+    Ok(())
+}
+
 fn compare<H: HashKind>(backend: &str) -> Test {
     let name = H::FORMAT.name();
     let dir = std::env::temp_dir().join(format!("fori-graph-{name}-{}", std::process::id()));
