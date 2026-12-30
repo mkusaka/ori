@@ -2508,6 +2508,75 @@ def fork_validation(r):
     yield step('branch', '--forked=@{u}')
 
 
+def start_ambiguity(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('branch', 'topic')
+    r.setup('tag', 'topic', 'HEAD~')
+    r.setup('branch', '--track', 'existing', 'main')
+    r.setup('pack-refs', '--all')
+    for opts in ((), ('--no-track',), ('--track',), ('--track=inherit',)):
+        yield step('branch', *opts, 'new', 'topic')
+    yield step('branch', '-f', 'existing', 'topic')
+    yield step('branch', '-u', 'topic', 'existing')
+    yield step('branch', 'existing', 'topic')
+    yield step('show-ref', '--heads')
+    yield step('config', '--get-regexp', '^branch\\.')
+    yield step('reflog', 'show', '--format=%H %gs', 'existing')
+    yield step('branch', 'local', 'refs/heads/topic')
+    yield step('branch', 'release', 'refs/tags/topic')
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'branch', 'first', 'topic')
+    yield step('show-ref', '--heads')
+
+
+def start_expressions(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('branch', 'topic')
+    r.setup('tag', 'topic', 'HEAD~')
+    for i, source in enumerate(('topic^0', 'topic~0', 'topic^{commit}', 'topic...main',
+                                '...topic', 'main...', '...', 'topic...topic')):
+        yield step('branch', f'result-{i}', source)
+    yield step('branch', '--track', 'direct', 'topic^0')
+    yield step('branch', '--track', 'direct', 'topic...main')
+    yield step('branch', '-u', 'main...main')
+    yield step('branch', '--track=inherit', 'child', 'main...topic')
+    yield step('show-ref', '--heads')
+
+
+def start_errors(r):
+    seed(r)
+    r.setup('branch', 'existing')
+    r.setup('tag', '-m', 'tree', 'snapshot', 'HEAD^{tree}')
+    for source in ('missing', 'HEAD~99', 'HEAD^{tree}', 'snapshot', 'HEAD^{tree}...main',
+                   'missing...main', 'main...missing', 'main...main...main'):
+        yield step('branch', '-f', 'existing', source)
+    for source in ('missing', 'missing...main', 'main...missing', 'HEAD^{tree}', 'snapshot'):
+        yield step('branch', '--track', 'child', source)
+    yield step('-c', 'advice.setUpstreamFailure=false', 'branch', '--track', 'child', 'missing')
+    yield step('branch', '--track=inherit', 'child', 'missing')
+    yield step('branch', '-u', 'missing', 'existing')
+    yield step('show-ref', '--heads')
+    yield step('reflog', 'show', '--format=%H %gs', 'existing')
+
+
+def start_implicit(r):
+    seed(r)
+    r.setup('branch', 'existing')
+    r.setup('tag', 'main')
+    yield step('branch', 'implicit')
+    yield step('branch', '-f', 'existing')
+    yield step('branch', '--track', 'explicit', 'HEAD')
+    yield step('branch', 'qualified', 'refs/heads/main')
+    r.setup('update-ref', 'refs/remotes/team/main', 'HEAD')
+    r.setup('branch', 'team/main', 'HEAD')
+    yield step('branch', '--track', 'remote', 'team/main')
+    yield step('branch', '-u', 'team/main', 'existing')
+    yield step('branch', '-f', 'existing', 'team/main')
+    yield step('config', '--get-regexp', '^branch\\.')
+    yield step('show-ref', '--heads')
+
+
 def branch_writer_scope(r):
     seed(r)
     r.setup('branch', 'side')
@@ -4020,6 +4089,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.fork-push-errors': fork_push_errors,
          'names.fork-push-order': fork_push_order,
          'names.fork-validation': fork_validation,
+         'names.start-ambiguity': start_ambiguity, 'names.start-implicit': start_implicit,
+         'names.start-expressions': start_expressions, 'names.start-errors': start_errors,
          'names.branch-writer-scope': branch_writer_scope,
          'names.fork-patterns': fork_patterns,
          'names.fork-literal': fork_literal,

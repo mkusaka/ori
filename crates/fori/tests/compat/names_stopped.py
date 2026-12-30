@@ -2251,6 +2251,11 @@ def occupied_aliases(base, trace, table, algorithm):
 
 def overwrite_races(base, trace, table, algorithm):
     for case, command, peer in (
+        ('start-shadow', 'branch -f topic source', 'tag source'),
+        ('start-new', 'branch topic source', 'tag source HEAD~'),
+        ('start-id', 'branch -f topic source', 'update-ref refs/heads/source HEAD'),
+        ('start-link', 'branch -ft topic alias', 'symbolic-ref refs/heads/alias refs/heads/other'),
+        ('start-head', 'branch -f topic', 'checkout -q other'),
         ('checkout', 'branch -f topic HEAD~', 'checkout -q topic'),
         ('advance', 'branch -f topic HEAD~', 'update-ref -m advance refs/heads/topic HEAD'),
         ('removed', 'branch -f topic HEAD~', 'branch -D topic'),
@@ -2308,6 +2313,13 @@ def overwrite_races(base, trace, table, algorithm):
                 r.git('symbolic-ref refs/tags/other refs/tags/base')
                 r.git('symbolic-ref refs/tags/mid refs/tags/base')
                 r.git('symbolic-ref refs/tags/topic refs/tags/mid')
+        elif case.startswith('start-'):
+            if case != 'start-new':
+                r.git('branch topic')
+            r.git('branch source HEAD~')
+            r.git('branch other HEAD' if case == 'start-head' else 'branch other HEAD~')
+            if case == 'start-link':
+                r.git('symbolic-ref refs/heads/alias refs/heads/source')
         elif case in ('chain', 'holder'):
             r.git('branch other')
             r.git('branch dest')

@@ -4,6 +4,7 @@ mod protected;
 pub(crate) use protected::{in_use_batch, in_use_rebase_batch};
 mod recursive;
 mod relocate;
+mod start;
 pub(crate) mod tracking;
 use crate::{Context, ExitStatus, config, effects::refs, for_each_ref::tracking as upstream, ranges, revision};
 use fori_core::{Error, HashKind, Result};
@@ -202,24 +203,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
     };
     let existing = before.is_some();
     let start = rest.first().copied().unwrap_or_else(|| head.name.strip_prefix(b"refs/heads/").unwrap_or(b"HEAD"));
-    let objects = ctx.objects::<H>()?;
-    let (id, tracking) = if let Some(pos) = start.windows(3).position(|part| part == b"...") {
-        if opts.track == Mode::Direct {
-            return Err(Error::invalid("cannot track a merge base"));
-        }
-        let (left, suffix) = start.split_at(pos);
-        let right = suffix.strip_prefix(b"...").ok_or_else(|| Error::invalid("invalid merge base"))?;
-        let first = ranges::commit(ctx, &objects, left)?;
-        let second = ranges::commit(ctx, &objects, right)?;
-        let bases = ranges::history(ctx, &objects)?.merge_bases(first, &[second])?;
-        let [base] = bases.as_slice() else {
-            return Err(Error::invalid("no unique merge base"));
-        };
-        (*base, None)
-    } else {
-        let tracking = tracking::plan::<H>(ctx, short, start, opts.track)?;
-        (ranges::commit(ctx, &objects, start)?, tracking)
-    };
+    let point = start::Start::<H>::read(ctx, short, start, opts.track)?;
+    let id = point.commit;
     let prefix = if existing { b"branch: Reset to ".as_slice() } else { b"branch: Created from " };
     let update = if existing {
         refs::Update::Unconditional { reason: refs::Replace::ForceBranch(id) }
@@ -229,7 +214,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
     let message = [prefix, start].concat();
     let edit = update.edit(name, if existing { Follow::Dereference } else { Follow::NoDeref }, &message);
     let check = || {
-        if let Some(plan) = &tracking {
+        if rest.is_empty() && store.resolve(head_name)?.name != head.name {
+            return Err(Error::invalid("checkout changed during branch creation"));
+        }
+        point.check(ctx, start)?;
+        if let Some(plan) = &point.tracking {
             plan.check_source(ctx, short, false)?;
         }
         if selector {
@@ -257,17 +246,13 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
     };
     if recurse {
         let mut children = Vec::new();
-        let upstream = if opts.track == Mode::None || start.windows(3).any(|part| part == b"...") {
-            None
-        } else {
-            revision::resolve::<H>(ctx, start)?.name
-        };
-        recursive::plan(ctx, id, opts, short, upstream.as_deref(), &mut children, 0)?;
+        let upstream = if opts.track == Mode::None { None } else { point.upstream() };
+        recursive::plan(ctx, id, opts, short, upstream, &mut children, 0)?;
         refs::publish_with(ctx, &*store, &[edit], opts.log, || {
             check()?;
             recursive::publish(&mut children, name, opts.log, &ctx.overrides)
         })?;
-        if let Some(plan) = tracking {
+        if let Some(plan) = point.tracking {
             let status = plan.install_branch(ctx, short, opts.quiet)?;
             if status != ExitStatus::Success {
                 return Ok(status);
@@ -276,7 +261,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
         return recursive::finish(ctx, children, short, opts.quiet);
     }
     refs::publish_named_with(ctx, &*store, edit, opts.log, check)?;
-    if let Some(plan) = tracking {
+    if let Some(plan) = point.tracking {
         return plan.install_branch(ctx, short, opts.quiet);
     }
     Ok(ExitStatus::Success)

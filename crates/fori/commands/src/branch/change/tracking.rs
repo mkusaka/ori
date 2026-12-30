@@ -347,18 +347,8 @@ pub(super) fn update<H: HashKind>(
             }
             return Err(Error::invalid(format!("branch '{}' does not exist", String::from_utf8_lossy(short))));
         }
-        let planned = plan::<H>(ctx, short, target, Mode::Direct).map_err(|e| {
-            if !matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision") { return e; }
-            let mut message = format!("the requested upstream branch '{}' does not exist", String::from_utf8_lossy(target));
-            if advice {
-                message.push_str(concat!("\nhint:\nhint: If you are planning on basing your work on an upstream\n",
-                    "hint: branch that already exists at the remote, you may need to\nhint: run \"git fetch\" to retrieve it.\nhint:\n",
-                    "hint: If you are planning to push out a new local branch that\nhint: will track its remote counterpart, you may want to use\n",
-                    "hint: \"git push -u\" to set the upstream config as you push.\nhint: Disable this message with \"git config set --global advice.setUpstreamFailure false\""));
-            }
-            Error::invalid(message)
-        })?;
-        if let Some(plan) = planned {
+        let point = super::start::Start::<H>::read(ctx, short, target, Mode::Direct)?;
+        if let Some(plan) = point.tracking {
             return plan.install_branch(ctx, short, opts.quiet);
         }
     } else {
