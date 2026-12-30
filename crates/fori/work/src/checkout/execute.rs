@@ -646,7 +646,16 @@ impl Worktree {
                     return self.rmdir(dir, leaf).map(|()| true);
                 } else {
                     if removed_links != 0 {
-                        before.nlink = before.nlink.saturating_sub(removed_links);
+                        if let Some(saved) = &self.preimages
+                            && saved.patch
+                        {
+                            // A private rename preserves the count but advances every alias's ctime.
+                            if !saved.matches_link(input)? {
+                                return Ok(false);
+                            }
+                        } else {
+                            before.nlink = before.nlink.saturating_sub(removed_links);
+                        }
                         before.stat.ctime = current.stat.ctime;
                     }
                     if current != before {

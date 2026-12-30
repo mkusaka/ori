@@ -1693,6 +1693,28 @@ def read_update(kind):
     return run
 
 
+def patch_hardlinks(r, command):
+    original = b''.join(b'%02d\n' % n for n in range(20))
+    dirty = original.replace(b'03', b'first').replace(b'18', b'last')
+    a = r.write('a', original)
+    b = r.write('sub/b', original)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'tracked pair')
+    a.write_bytes(dirty)
+    b.unlink()
+    os.link(a, b)
+    other = r.root/'unselected'
+    os.link(a, other)
+    os.utime(a, (1577880000,) * 2)
+    with other.open('rb') as source:
+        yield step(command, '-p', '--', 'a', 'sub/b', data=b'y\nn\nn\ny\n')
+        assert source.read() == dirty and other.read_bytes() == dirty
+    assert a.read_bytes() == dirty.replace(b'first', b'03')
+    assert b.read_bytes() == dirty.replace(b'last', b'18')
+    assert all(path.stat().st_nlink == 1 for path in (a, b, other))
+    yield step('status', '--porcelain=v2', '-z')
+
+
 def restore_hardlinks(r):
     r.write('z', b'first\n')
     r.write('sub/a', b'second\n')
@@ -3786,6 +3808,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.dirty': checkout_dirty, 'checkout-index.blocker': checkout_blocker,
          'checkout.overlay-shape': checkout_overlay_shape,
          'restore.hardlinks': restore_hardlinks,
+         'restore.patch-hardlinks': lambda r: patch_hardlinks(r, 'restore'),
+         'checkout.patch-hardlinks': lambda r: patch_hardlinks(r, 'checkout'),
          'checkout.patch': lambda r: patch_hunks(r, 'checkout'),
          'checkout.patch-sources': patch_sources, 'checkout.patch-empty': patch_empty,
          'checkout.patch-invalid': patch_invalid, 'checkout.merge-style': lambda r: local_merge(r, True, True),
