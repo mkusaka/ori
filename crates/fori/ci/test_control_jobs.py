@@ -10,9 +10,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = (ROOT / '.github/workflows/fori.yml').read_text()
+LINT = WORKFLOW.split('\n  lint:\n')[1].split('\n  tests:')[0]
 TESTS = WORKFLOW.split('\n  tests:\n')[1].split('\n  compat-linux-tools:')[0]
 CONTROLS = WORKFLOW.split('\n  controls:\n')[1].split('\n  static-tools:')[0]
-SCRIPT = textwrap.dedent(TESTS.split('run: &mutations |\n')[1].split('      - &publish-controls')[0])
+SCRIPT = textwrap.dedent(LINT.split('run: &mutations |\n')[1].split('      - &publish-controls')[0])
 
 
 class CompatibilityJobs(unittest.TestCase):
@@ -162,28 +163,52 @@ if __name__ == '__main__':
 
 class ControlJobs(unittest.TestCase):
     def test_exactly_one_owner_for_each_selected_test_platform(self):
-        # The two jobs must expand the same OS list, including hosted PRs.
+        # PR controls mirror tests. Only the single primary Linux job owns main controls.
         self.assertIn('os: &systems', TESTS)
         self.assertIn('os: *systems', CONTROLS)
         self.assertIn('if: &check github.event_name != \'workflow_dispatch\'', WORKFLOW)
         self.assertIn('    if: *check', TESTS)
+        self.assertIn('runs-on: &platform', LINT)
         for block in (TESTS, CONTROLS):
             self.assertIn('runs-on: *platform', block)
+            self.assertIn('name: *control-name', block)
+            self.assertIn('run: *mutations', block)
+            self.assertIn('- *publish-controls', block)
+        for block in (LINT, TESTS, CONTROLS):
             self.assertIn('fail-fast: false', block)
             self.assertEqual(block.count('id: mutations'), 1)
         together = "github.event_name == 'schedule' || (github.event_name == 'push' && github.ref != 'refs/heads/main')"
-        separate = "github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')"
+        separate = "github.event_name == 'pull_request'"
         self.assertIn('if: ' + together, TESTS)
         self.assertIn('(' + together + ') && 80 || 45', TESTS)
-        self.assertIn('if: ' + separate, CONTROLS)
-        self.assertIn('run: *mutations', CONTROLS)
-        self.assertIn('- *publish-controls', CONTROLS)
+        self.assertIn('if: ' + separate + '\n', CONTROLS)
+        primary = ("github.event_name == 'push' && github.ref == 'refs/heads/main' &&\n"
+                   "              (vars.FORI_LINUX_X64 && '[\"ubuntu-24.04\"]' || '[\"ubuntu-24.04-arm\"]')")
+        self.assertIn(primary, TESTS)
+        self.assertIn(primary, LINT)
         self.assertEqual(WORKFLOW.count('name: controls-${{ matrix.os }}'), 1)
 
+    def test_main_oracle_and_controls_can_run_after_lint_failure_but_not_checkout_failure(self):
+        main = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        self.assertIn('timeout-minutes: ${{ ' + main + ' && 55 || 20 }}', LINT)
+        order = ['id: source', 'uses: actions/checkout@', 'persist-credentials: false', 'mode: lint',
+                 'cargo clippy --locked --workspace --all-targets', 'test_control_jobs.py', 'id: oracle',
+                 'if: ${{ !cancelled() && ' + main + " && steps.source.outcome == 'success' }}",
+                 'uses: ./crates/fori/ci', "FORI_FUNCTIONAL_ONLY: 'true'", 'mode: oracle',
+                 'id: mutations', 'name: &control-name Run bash crates/fori/ci/compare.sh controls',
+                 "if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}", 'timeout-minutes: 30',
+                 'run: &mutations', '&publish-controls', "!cancelled() && steps.mutations.outputs.started == 'true'",
+                 'timeout-minutes: 5', 'if-no-files-found: error', 'path: controls.txt']
+        start = 0
+        for marker in order:
+            start = LINT.index(marker, start) + len(marker)
+        self.assertNotIn('continue-on-error', LINT)
+        self.assertNotIn('mode: oracle', TESTS + CONTROLS)
+        self.assertEqual(WORKFLOW.count('mode: oracle'), 1)
+
     def test_control_or_upload_failure_does_not_skip_workspace_or_http(self):
-        order = ['id: native', 'id: mutations', 'timeout-minutes: 30', '&publish-controls',
-                 "!cancelled() && steps.mutations.outputs.started == 'true'", 'timeout-minutes: 5',
-                 'if-no-files-found: error', 'path: controls.txt', 'id: workspace',
+        order = ['id: native', 'id: mutations', 'timeout-minutes: 30', 'run: *mutations',
+                 '*publish-controls', 'id: workspace',
                  'timeout-minutes: 45', "!cancelled() && steps.native.outcome == 'success'",
                  'cargo test --locked --workspace --no-fail-fast',
                  "failure() && runner.os == 'Linux' && (steps.native.outcome != 'success' || steps.workspace.outcome == 'failure')",

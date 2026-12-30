@@ -71,6 +71,22 @@ brew() { echo "brew $*"; }
             self.assertTrue(out[0].startswith('git version '))
             self.assertFalse(any('apt-get' in line or 'brew' in line for line in out))
 
+    def test_oracle_mode_keeps_pinned_git_without_a_second_rust_install_or_cache(self):
+        action = (ROOT / 'crates/fori/ci/action.yml').read_text()
+        steps = action.split('\n    - ')[1:]
+        rust, prefix, cache, install, cargo_cache = steps[:5]
+        self.assertTrue(rust.startswith("if: inputs.mode != 'oracle'\n"))
+        self.assertIn('rustup toolchain install', rust)
+        for step in (prefix, cache, install):
+            self.assertTrue(step.startswith("if: inputs.mode != 'lint'\n"))
+        self.assertIn('git hash-object --stdin', prefix)
+        self.assertIn('runner.arch', cache)
+        self.assertIn('steps.git-prefix.outputs.key', cache)
+        self.assertIn('run: bash crates/fori/ci/upstream.sh', install)
+        self.assertTrue(cargo_cache.startswith("if: inputs.mode != 'controls' && inputs.mode != 'oracle'\n"))
+        self.assertIn('~/.cargo/registry', cargo_cache)
+        self.assertEqual(action.count("inputs.mode != 'oracle'"), 2)
+
     def test_measurement_jobs_keep_full_setup(self):
         workflows = ROOT / '.github/workflows'
         for family in ('bench', 'profile', 'search', 'upkeep'):
@@ -82,8 +98,8 @@ brew() { echo "brew $*"; }
         for job in ('overlap', 'overlap-hosted', 'static-tools', 'counts', 'faults'):
             self.assertNotIn('*functional', jobs[job], job)
             self.assertNotIn('FORI_FUNCTIONAL_ONLY', jobs[job], job)
-        self.assertIn("FORI_FUNCTIONAL_ONLY: 'true'", jobs['tests'])
-        for job in ('compat-linux-tools', 'compat', 'controls', 'self-comparison', 'overlap-tools'):
+        self.assertIn("env: &functional\n          FORI_FUNCTIONAL_ONLY: 'true'", jobs['lint'])
+        for job in ('tests', 'compat-linux-tools', 'compat', 'controls', 'self-comparison', 'overlap-tools'):
             self.assertIn('env: *functional', jobs[job], job)
         for family in ('mixed', 'watch'):
             self.assertIn("FORI_FUNCTIONAL_ONLY: 'true'", (workflows / f'fori-{family}.yml').read_text())

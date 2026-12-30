@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from runner_status import classify, delay_for, inspect, job_times, native_times, peak, queue_report, stage
+from runner_status import classify, delay_for, inspect, job_times, native_times, peak, queue_report, stage, timing_report
 
 
 START = '2026-01-01T01:00:00Z'
@@ -149,6 +149,46 @@ class Timings(unittest.TestCase):
             path.write_text(''.join(lines) + '2026-01-01T01:00:09.0000000Z ##[group]Run tests\n'
                             '2026-01-01T01:00:15.0000000Z ##[group]Run actions/cache@outside\n')
             self.assertEqual(native_times(path)['build'], 3)
+
+    def test_main_lint_and_oracle_setup_exclude_intervening_commands(self):
+        messages = ['Run ./crates/fori/ci', 'Run rustup toolchain install stable', 'Run actions/cache@rust',
+                    'Run python3 ci/check.py', 'Run actions/cache@unrelated', 'Run cargo clippy',
+                    'Run ./crates/fori/ci', 'Run echo "key=prefix"', 'Run actions/cache@git',
+                    'key: fori-git-key', 'Cache restored from key: fori-git-key',
+                    'Run bash crates/fori/ci/upstream.sh', 'Linux dependencies installed',
+                    'Run bash crates/fori/ci/compare.sh controls', 'Run actions/cache@outside']
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / '1.log'
+            lines = []
+            for i, message in enumerate(messages):
+                group = '##[group]' if message.startswith('Run ') else ''
+                lines.append(f'2026-01-01T01:00:{i:02}Z {group}{message}\n')
+            path.write_text(''.join(lines))
+            self.assertEqual(native_times(path), {'wrapper': 1, 'rustup': 1, 'restore': 1})
+            self.assertEqual(native_times(path, 2), {'wrapper': 2, 'rustup': 1, 'restore': 1, 'prefix': 1,
+                                                     'git-hit': 3, 'packages': 1, 'git': 1})
+            steps = [dict(name='Run ./crates/fori/ci', conclusion='success',
+                          started_at=f'2026-01-01T01:00:{lo:02}Z', completed_at=f'2026-01-01T01:00:{hi:02}Z')
+                     for lo, hi in [(0, 3), (6, 13)]]
+            with redirect_stdout(StringIO()) as output:
+                self.assertTrue(timing_report(path.parent / 'jobs.json', [dict(JOB, created_at=START, steps=steps)]))
+            self.assertIn('git-hit=3.0', output.getvalue())
+            self.assertIn('native=10', output.getvalue())
+            path.write_text(''.join(lines[:13]))
+            self.assertNotIn('git', native_times(path, 2))
+            self.assertNotIn('packages', native_times(path, 2))
+
+    def test_adjacent_native_actions_and_long_lines_do_not_inflate_estimates(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / '1.log'
+            prefix = '2026-01-01T01:00:'
+            first = prefix + '00Z ##[group]Run ./crates/fori/ci\n'
+            second = prefix + '01Z ##[group]Run ./crates/fori/ci\n'
+            stop = prefix + '03Z ##[group]Run tests\n'
+            path.write_text(first + second + stop)
+            self.assertEqual(native_times(path, 2), {'wrapper': 3})
+            path.write_text(first + 'x' * (1 << 20) + '\n' + stop)
+            self.assertFalse(native_times(path, 2))
 
     def test_cache_decisions_and_packages_partition_closed_groups(self):
         with TemporaryDirectory() as tmp:
