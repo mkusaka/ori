@@ -478,6 +478,52 @@ enum Sources<'a, 'b, H: HashKind> {
     Mapped(Vec<&'a mut super::updates::Mapped<'b, H>>, Option<&'a super::map::Listing<H>>),
 }
 
+pub(crate) fn verify_reused<H: HashKind>(
+    options: &Options<'_, '_>,
+    refs: &dyn RefStore<H>,
+    store: &ObjectStore<H>,
+    tips: &[Id<H>],
+) -> Result<()> {
+    let boundary = Boundary::open(options.dir, None)?;
+    if !boundary.original.is_empty() {
+        return Err(Error::invalid("shallow boundary changed during grouped fetch"));
+    }
+    let mut excluded = ranges::groups::Exclusions::default();
+    excluded.push(options.ctx, b"--exclude-hidden=fetch")?;
+    let stops = local_haves(options, refs, store, &excluded, &[])?;
+    boundary.verify_objects(store, tips, &stops, |_, _| Ok(false))
+}
+
+fn local_haves<H: HashKind>(
+    options: &Options<'_, '_>,
+    refs: &dyn RefStore<H>,
+    store: &ObjectStore<H>,
+    excluded: &ranges::groups::Exclusions,
+    seeds: &[Id<H>],
+) -> Result<Vec<Id<H>>> {
+    let mut haves = seeds.to_vec();
+    // rev-list --exclude-hidden=fetch --all filters HEAD by its own name,
+    // independently of the branch it may resolve to.
+    if matches!(options.source, Source::Fetch | Source::UpdateShallow) && !excluded.excludes(b"HEAD") {
+        haves.extend(refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id);
+    }
+    for prefix in [b"refs/heads/".as_slice(), b"refs/remotes/"] {
+        ranges::ref_pages(refs, prefix, |page| {
+            haves.extend(page.rows().filter(|r| r.symbolic.is_none() && !excluded.excludes(r.name)).map(|r| r.id));
+            Ok(())
+        })?;
+    }
+    haves.sort_unstable();
+    haves.dedup();
+    // A concurrent repack can remove its temporary files even after
+    // negotiation. Never offer such a tip or use it to stop connectivity.
+    let mut stored = Vec::new();
+    store.probe(&haves, &mut stored)?;
+    let mut stored = stored.into_iter();
+    haves.retain(|_| stored.next() == Some(true));
+    Ok(haves)
+}
+
 fn receive<H: HashKind>(
     options: &Options<'_, '_>,
     session: Download<H>,
@@ -540,31 +586,10 @@ fn receive<H: HashKind>(
     }
     // Never use a wire offer (including a peeled tag or alternate) as proof of closure.
     let negotiate = !options.refetch && options.algorithm != Algorithm::Noop;
-    let mut haves = Vec::new();
     // connected.c omits --all on depth requests. An existing ref can point
     // into the very history whose completeness we must establish.
-    if negotiate && depth.is_none() {
-        haves.extend_from_slice(seeds);
-        // rev-list --exclude-hidden=fetch --all filters HEAD by its own name,
-        // independently of the branch it may resolve to.
-        if matches!(options.source, Source::Fetch | Source::UpdateShallow) && !excluded.excludes(b"HEAD") {
-            haves.extend(refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id);
-        }
-        for prefix in [b"refs/heads/".as_slice(), b"refs/remotes/"] {
-            ranges::ref_pages(refs, prefix, |page| {
-                haves.extend(page.rows().filter(|r| r.symbolic.is_none() && !excluded.excludes(r.name)).map(|r| r.id));
-                Ok(())
-            })?;
-        }
-        haves.sort_unstable();
-        haves.dedup();
-        // A concurrent repack can remove its temporary files even after
-        // negotiation. Never offer such a tip or use it to stop connectivity.
-        let mut stored = Vec::new();
-        store.probe(&haves, &mut stored)?;
-        let mut stored = stored.into_iter();
-        haves.retain(|_| stored.next() == Some(true));
-    }
+    let haves =
+        if negotiate && depth.is_none() { local_haves(options, refs, store, &excluded, seeds)? } else { Vec::new() };
     // A partial repository's own refs are not proof of a complete subtree.
     let stops = if options.existing_promises { &[][..] } else { &haves[..] };
     // Use the captured cut for both the local walk and the request, without

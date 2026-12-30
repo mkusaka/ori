@@ -195,7 +195,7 @@ impl<H: HashKind> Task<H> {
             };
             let request =
                 Request { action: &action, opts, remote: &remote, specs: Vec::new(), configured, observed, follow };
-            stage::prepare(&ctx, request, peer, required, self.remote.as_deref(), depth)?
+            stage::prepare(&ctx, request, peer, required, self.remote.as_deref(), depth, None)?
                 .ok_or_else(|| Error::invalid("submodule fetch rejected"))
         })();
         // A failed child cannot invalidate a verified standalone parent. Unsupported
@@ -300,7 +300,7 @@ fn fetch_gitlinks<H: HashKind>(
         observed: Default::default(),
         follow: None,
     };
-    let plan = stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0)?
+    let plan = stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0, None)?
         .ok_or_else(|| Error::invalid("submodule fetch rejected"))?;
     plan.publish(ctx, out)?;
     Ok(())
@@ -489,7 +489,7 @@ pub(super) fn multiple<H: HashKind>(
     jobs: usize,
 ) -> Result<ExitStatus> {
     use std::os::unix::ffi::OsStrExt;
-    let results = super::parallel::remotes(ctx, names, jobs, |ctx, name| {
+    let plan = |ctx: &mut Context<'_>, name: &OsString, previous: Option<&Pending<H>>| {
         let config = &ctx.repo.config;
         let remote = config::fetch_remote(config, Some(&ctx.repo.layout), Some(name.as_bytes()))?;
         // Staging bypasses the child argument parser. Copy only child_args
@@ -537,8 +537,30 @@ pub(super) fn multiple<H: HashKind>(
             specs: Vec::new(),
             configured,
         };
-        stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0)
-    })?;
+        stage::prepare(ctx, request, peer, Vec::new(), None, 0, previous)
+    };
+    // A serial Git child can see the preceding child's objects. Keep that
+    // visibility private until every plan succeeds. Parallel peers never share.
+    let results = if jobs == 1 {
+        let mut results = Vec::with_capacity(names.len());
+        let mut previous: Option<usize> = None;
+        for (i, name) in names.iter().enumerate() {
+            let prior = match previous.map(|index| &results[index]) {
+                Some((_, Ok(Some(pending)))) => Some(pending),
+                _ => None,
+            };
+            let result = plan(ctx, name, prior);
+            if let Ok(Some(pending)) = &result
+                && pending.supplies_pack()
+            {
+                previous = Some(i);
+            }
+            results.push((i, result));
+        }
+        results
+    } else {
+        super::parallel::remotes(ctx, names, jobs, |ctx, name| plan(ctx, name, None))?
+    };
     let mut plans = Vec::new();
     for (i, result) in results {
         match result {
@@ -582,7 +604,7 @@ pub(super) fn fetch<H: HashKind>(
 ) -> Result<ExitStatus> {
     let clear = !request.opts.dry_run && !request.opts.no_head && !request.opts.append;
     let url = &request.remote.url;
-    let Some(pending) = stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0)? else {
+    let Some(pending) = stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0, None)? else {
         if clear {
             super::fetch_head::<H>(ctx, &[], url, false)?;
         }

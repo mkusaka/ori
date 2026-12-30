@@ -86,7 +86,7 @@ pub(crate) fn prepare_update<H: HashKind>(child: &Context<'_>, target: UpdateTar
         return Err(Error::invalid("transport not allowed for submodule update"));
     }
     let peer = transfer::open_remote(cfg, &child.cwd, &remote)?;
-    let pending = super::prepare(child, request, peer, wants, Some(remote.name), 0)?
+    let pending = super::prepare(child, request, peer, wants, Some(remote.name), 0, None)?
         .ok_or_else(|| Error::invalid("submodule fetch rejected"))?;
     let mut remote_head = None;
     let target = match target {

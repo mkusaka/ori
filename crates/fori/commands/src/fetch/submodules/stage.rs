@@ -55,6 +55,7 @@ pub(crate) struct Pending<H: HashKind> {
     pub(crate) replay: Option<Id<H>>,
     pub(super) opts: Options,
     scratch: Claimed,
+    reused: bool,
     shallow: Option<transfer::shallow::Boundary<H>>,
     packs: Vec<ReceivedPack<H>>,
     rows: Vec<Row<H>>,
@@ -120,6 +121,7 @@ pub(super) fn prepare<H: HashKind>(
     mut required: Vec<Id<H>>,
     fallback: Option<&[u8]>,
     depth: usize,
+    previous: Option<&Pending<H>>,
 ) -> Result<Option<Pending<H>>> {
     use crate::fetch::Integration;
     let Request { action, opts, remote, specs, configured, observed, mut follow } = request;
@@ -152,7 +154,7 @@ pub(super) fn prepare<H: HashKind>(
     let refs = effects::refs::store::<H>(ctx)?;
     let scratch = Claimed::scratch(ctx.repo.layout.worktree.as_deref())?;
     scratch.packs()?;
-    let store = staged_store::<H>(ctx, &scratch)?;
+    let mut store = staged_store::<H>(ctx, &scratch, None)?;
     let mut haves = receive::Haves::resolve(ctx, &store, &opts.restrict, &opts.include)?;
     // A wider v2 listing would seed unrelated common tips. Keep the
     // complete listing where pruning needs to check remote membership.
@@ -219,6 +221,22 @@ pub(super) fn prepare<H: HashKind>(
             session.finish().map_err(transfer::transport_error)?;
             return Ok(None);
         }
+    }
+    // Only reuse a verified plan for the same advertised tips. Auto tags
+    // may add further wants, and must not inherit another peer's objects.
+    let previous = previous.filter(|prior| {
+        !stage_boundary
+            && opts.filter.is_none()
+            && !opts.existing_promises
+            && !opts.refetch
+            && matches!(session, transfer::source::Download::Wire(_))
+            && !rows.is_empty()
+            && rows.len() == prior.rows.len()
+            && rows.iter().zip(&prior.rows).all(|(row, old)| row.new == old.new && !row.virtual_tree(empty))
+            && !(plan.follow_tags && list.advertised().any(|(name, _)| name.starts_with(b"refs/tags/")))
+    });
+    if let Some(prior) = previous {
+        store = staged_store(ctx, &scratch, Some(&prior.scratch))?;
     }
     let listing = (!by_id).then_some(&list);
     let received = receive::try_fetch(
@@ -424,6 +442,7 @@ pub(super) fn prepare<H: HashKind>(
         replay,
         opts,
         scratch,
+        reused: previous.is_some(),
         shallow,
         packs,
         rows: rows.iter().map(Row::own).collect(),
@@ -507,10 +526,14 @@ fn collect<H: HashKind>(children: &[Child<H>], downloads: &mut crate::switch::ne
     }
 }
 
-fn staged_store<H: HashKind>(ctx: &Context<'_>, scratch: &Claimed) -> Result<ObjectStore<H>> {
+fn staged_store<H: HashKind>(ctx: &Context<'_>, scratch: &Claimed, prior: Option<&Claimed>) -> Result<ObjectStore<H>> {
     let layout = &ctx.repo.layout;
     let mut alternates = layout.alternates.clone();
     alternates.insert(0, layout.objects_dir.clone());
+    if let Some(prior) = prior {
+        prior.directory_handle()?;
+        alternates.push(prior.path().to_owned());
+    }
     ObjectStore::open(scratch.path(), &fori_odb::StoreOptions { alternates, ..Default::default() })
 }
 
@@ -523,8 +546,16 @@ fn invalidate_head<H: HashKind>(ctx: &Context<'_>, opts: &Options) -> Result<()>
 }
 
 impl<H: HashKind> Pending<H> {
+    pub(super) fn supplies_pack(&self) -> bool {
+        !self.reused
+            && !self.packs.is_empty()
+            && self.shallow.is_none()
+            && self.opts.filter.is_none()
+            && !self.opts.existing_promises
+    }
+
     pub(crate) fn store(&self, ctx: &Context<'_>) -> Result<ObjectStore<H>> {
-        staged_store(ctx, &self.scratch)
+        staged_store(ctx, &self.scratch, None)
     }
 
     pub(crate) fn publish_pull(self, ctx: &mut Context<'_>) -> Result<()> {
@@ -588,6 +619,12 @@ impl<H: HashKind> Pending<H> {
             }
             // Even a dry run installs objects, so it needs their verified cut.
             prepared.finish(&store)?;
+        }
+        if self.reused {
+            // The previous scratch directory is gone. Prove connectivity from
+            // the destination before writing even the first receipt byte.
+            let tips: Vec<_> = rows.iter().map(|row| row.new).collect();
+            receive::verify_reused(&options, &*refs, &store, &tips)?;
         }
         let mode = if self.opts.dry_run { Publication::DryRun } else { Publication::Atomic };
         let mut deletions = self

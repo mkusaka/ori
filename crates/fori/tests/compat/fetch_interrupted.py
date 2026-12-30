@@ -1189,6 +1189,77 @@ def partial_depth_retry(base, cli, trace, table):
     print(algo, 'partial depth: private refusal, retained lock receipt, peer-safe retry PASS', flush=True)
 
 
+def staged_alias_retry(base, cli, trace, table, *, peer_cut=False):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.git('clone -q --no-local . ../source')
+    r.git('-C ../source commit --allow-empty -qm next')
+    tip = r.git('-C ../source rev-parse HEAD')
+    (r.dot/'modules').mkdir()
+    receipt = r.dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    for name in ('one', 'two', 'last'):
+        r.git('remote add '+name+' '+name+':src')
+    ssh = base/'ssh'
+    ssh.write_text('''#!/bin/sh
+set -eu
+echo "$1" >>../calls
+if git --no-lazy-fetch cat-file -e "$EXPECTED" 2>/dev/null ||
+   test "$(cat .git/FETCH_HEAD)" != previous ||
+   test -n "$(git for-each-ref refs/remotes)"; then
+    echo premature >>../calls
+    exit 1
+fi
+if test "$1" = last; then
+    if test -f ../stop; then exit 1; fi
+    if test -f ../cut; then mv ../cut .git/shallow; fi
+fi
+exec git-upload-pack ../source
+''')
+    ssh.chmod(0o755)
+    packets = base/'packets'
+    r.env.update(GIT_SSH=str(ssh.resolve()), GIT_SSH_VARIANT='simple', EXPECTED=tip.decode(),
+                 GIT_TRACE_PACKET=str(packets.resolve()))
+    before = r.git('for-each-ref')
+    stop = base/'stop'
+    if peer_cut:
+        # The last peer changes the boundary after the first two plans. The
+        # second receipt must not rely on the now-retired first scratch pack.
+        cut = base/'cut'
+        cut.write_bytes(r.b.encode()+b'\n')
+        inode = cut.stat().st_ino
+        result = r.run('fetch -q --jobs=1 --multiple one two last', exe=cli)
+        assert result.returncode == 128 and b'shallow boundary changed during grouped fetch' in result.stderr, result
+        assert (base/'calls').read_text().splitlines() == ['one', 'two', 'last']
+        assert (r.dot/'shallow').stat().st_ino == inode and (r.dot/'shallow').read_bytes() == r.b.encode()+b'\n'
+        assert r.git('rev-parse one/main') == tip and not r.git('for-each-ref refs/remotes/two refs/remotes/last')
+        assert receipt.read_bytes().count(tip+b'\t') == 1 and b'one:src' in receipt.read_bytes()
+        assert not list(r.dot.rglob('*.lock')) and not list(r.dot.rglob('*.keep'))
+        r.git('--no-lazy-fetch fsck --full --strict')
+        print(algo, 'staged alias retained peer cut and only the first receipt PASS', flush=True)
+        return
+    stop.touch()
+    for fail in (True, False):
+        packets.write_bytes(b'')
+        (base/'calls').write_bytes(b'')
+        result = r.run('fetch -q --jobs=1 --multiple one two last', exe=cli)
+        assert (base/'calls').read_text().splitlines() == ['one', 'two', 'last'], result
+        assert packets.read_bytes().count(b'fetch> want '+tip) == 1, result
+        assert not list(r.dot.rglob('*.lock')) and not list(r.dot.rglob('*.keep'))
+        if fail:
+            assert result.returncode and r.git('for-each-ref') == before, result
+            assert receipt.read_bytes() == b'previous\n'
+            assert r.run('cat-file -e '+tip.decode()).returncode
+            stop.unlink()
+        else:
+            assert result.returncode == 0, result
+            assert receipt.read_bytes().count(tip+b'\t') == 3
+            for name in ('one', 'two', 'last'):
+                assert r.git('rev-parse '+name+'/main') == tip
+            r.git('--no-lazy-fetch fsck --full --strict')
+    print(algo, 'staged aliases stayed private through failure and retried with one transfer PASS', flush=True)
+
+
 def family_preflight(base, cli, trace, table):
     algo = 'sha256' if table else 'sha1'
     r = overlap.Repo(base, cli, trace, table, algorithm=algo)
@@ -1526,6 +1597,8 @@ def check(base, cli):
         competing_pack_depth(base/('stage-depth'+str(table)), cli, trace, table, staged=True)
         competing_pack_depth(base/('stage-filter'+str(table)), cli, trace, table, staged=True, partial=True)
         staged_filter_retry(base/('stage-retry'+str(table)), cli, trace, table)
+        staged_alias_retry(base/('aliases'+str(table)), cli, trace, table)
+        staged_alias_retry(base/('alias-cut'+str(table)), cli, trace, table, peer_cut=True)
         family_preflight(base/('family'+str(table)), cli, trace, table)
         shallow_pull_retry(base/('pull-shallow'+str(table)), cli, trace, table)
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)

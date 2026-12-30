@@ -4934,6 +4934,68 @@ def named_http(r, mode):
         assert not list((r.root/'.git').rglob('*.lock'))
 
 
+def staged_aliases(r, mode, version='2'):
+    clone_source(r)
+    client = ('-C', '../client')
+    dot = r.base/'client/.git'
+    r.setup('init', '-qb', 'local', '../client')
+    r.setup(*client, 'fetch', '-qu', '../repo', 'main:local')
+    (dot/'modules').mkdir()
+    base = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '-qm', 'middle', '--allow-empty')
+    middle = r.setup('rev-parse', 'HEAD').strip()
+    if mode == 'multi':
+        r.setup('branch', 'other')
+    r.setup('commit', '-qm', 'next', '--allow-empty')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    names = ['one', 'two', 'three'] if mode == 'three' else ['one', 'two']
+    for name in names:
+        r.setup(*client, 'remote', 'add', name, '../repo')
+    args = ['fetch', '-q', '--jobs=1', '--no-auto-maintenance']
+    receipt = dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    if mode == 'packed':
+        r.setup(*client, 'config', 'fetch.unpackLimit', '1')
+    elif mode == 'advance':
+        r.setup(*client, 'update-ref', 'refs/remotes/two/main', base.decode())
+    elif mode == 'hidden':
+        r.setup(*client, 'config', 'fetch.hideRefs', 'refs/remotes/one')
+    elif mode == 'different':
+        # An independent second peer must still receive its own request.
+        r.setup('clone', '-q', '--no-local', '.', '../other')
+        r.setup('-C', '../other', 'reset', '-q', '--hard', base.decode())
+        r.setup('-C', '../other', 'commit', '--allow-empty', '-qm', 'independent')
+        other = r.setup('-C', '../other', 'rev-parse', 'HEAD').strip()
+        r.setup(*client, 'remote', 'set-url', 'two', '../other')
+        r.setup(*client, 'config', 'remote.two.negotiationRestrict', 'local')
+    elif mode in ('append', 'dry-run', 'no-write-fetch-head', 'keep'):
+        args.append('--'+mode)
+    trace = yield from fetch_packets(r, *client, '-c', 'protocol.version='+version, *args, '--multiple', *names)
+    wants = [line.split(b'fetch> want ')[1].split()[0] for line in trace.splitlines() if b'fetch> want ' in line]
+    expected = [tip, middle] if mode == 'multi' else [tip, other] if mode == 'different' else [tip]
+    assert wants == expected, (mode, wants, expected)
+    haves = [line.split(b'fetch> have ')[1] for line in trace.splitlines() if b'fetch> have ' in line]
+    assert haves == [base]*(2 if mode == 'different' else 1), (mode, haves)
+    for name in names:
+        target = other if mode == 'different' and name == 'two' else tip
+        assert r.setup(*client, 'cat-file', '-t', target.decode()) == b'commit\n'
+        if mode == 'dry-run':
+            assert not r.setup(*client, 'for-each-ref', 'refs/remotes')
+        else:
+            assert r.setup(*client, 'rev-parse', name+'/main').strip() == target
+            if mode == 'multi':
+                assert r.setup(*client, 'rev-parse', name+'/other').strip() == middle
+    if mode in ('no-write-fetch-head', 'dry-run'):
+        assert receipt.read_bytes() == b'previous\n'
+    else:
+        lines = receipt.read_bytes().splitlines()
+        if mode == 'append':
+            assert lines.pop(0) == b'previous'
+        assert [line.split(b'\t')[0] for line in lines] == (expected if mode == 'different' else expected*len(names))
+    assert not list(dot.rglob('*.keep')) and not list(dot.rglob('*.lock'))
+    r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
 def dispatch_transport(r, mode):
     clone_source(r)
     calls = family_ssh(r)
@@ -15289,6 +15351,16 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.family-invalid': lambda r: family_invalid(r, 'pull'),
          'fetch.family-tags': lambda r: family_backfill(r, False),
          'fetch.family-staged-tags': lambda r: family_backfill(r, True),
+         'fetch.staged-alias-three': lambda r: staged_aliases(r, 'three'),
+         'fetch.staged-alias-multi': lambda r: staged_aliases(r, 'multi', '0'),
+         'fetch.staged-alias-append': lambda r: staged_aliases(r, 'append'),
+         'fetch.staged-alias-no-head': lambda r: staged_aliases(r, 'no-write-fetch-head', '1'),
+         'fetch.staged-alias-dry': lambda r: staged_aliases(r, 'dry-run'),
+         'fetch.staged-alias-keep': lambda r: staged_aliases(r, 'keep', '0'),
+         'fetch.staged-alias-packed': lambda r: staged_aliases(r, 'packed'),
+         'fetch.staged-alias-advance': lambda r: staged_aliases(r, 'advance'),
+         'fetch.staged-alias-hidden': lambda r: staged_aliases(r, 'hidden'),
+         'fetch.staged-alias-different': lambda r: staged_aliases(r, 'different'),
          'fetch.dispatch-one': lambda r: dispatch_transport(r, 'one'),
          'fetch.dispatch-staged': lambda r: dispatch_transport(r, 'staged'),
          'fetch.dispatch-all-one': lambda r: dispatch_transport(r, 'all-one'),
