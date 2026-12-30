@@ -18,7 +18,17 @@ fn implicit_deletions_require_absence() -> Result<(), Box<dyn std::error::Error>
     let mut prune = Plan::default();
     prune.patterns(&refs, &remote, &patterns, true)?;
     let mut mirror = Plan::default();
-    mirror.mirror(&refs, &remote)?;
+    mirror.mirror(&refs, &remote, None, false)?;
+    assert!(mirror.rows[0].peerless);
+    let mut mapped = Plan::default();
+    patterns.parse::<Sha1>(b"refs/heads/other-*:refs/heads/*")?;
+    patterns.mirror_matching()?;
+    mapped.mirror(&refs, &remote, Some(&patterns), true)?;
+    assert!(!mapped.rows[0].peerless);
+    mapped.verify_deletions(&refs, &changes)?;
+    fs::write(root.join("refs/heads/other-out"), format!("{old}\n"))?;
+    assert!(mapped.verify_deletions(&refs, &changes).is_err());
+    mapped.verify_deletions(&refs, &[])?;
     for plan in [&prune, &mirror] {
         assert_eq!(plan.rows.len(), 1);
         plan.verify_deletions(&refs, &changes)?;

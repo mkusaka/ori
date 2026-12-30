@@ -17,6 +17,7 @@ pub(crate) struct Candidate<H: HashKind> {
     pub dest: Range<usize>,
     pub id: Id<H>,
     pub force: bool,
+    pub peerless: bool,
 }
 
 /// Explicit updates reserve their destinations before patterns are matched.
@@ -64,6 +65,14 @@ impl<'a> Patterns<'a> {
             self.maps.push(Spec { source: value, destination: Some(value), mode });
         }
         Ok(true)
+    }
+
+    pub(crate) fn mirror_matching(&mut self) -> Result<()> {
+        // In a mirror, ':' falls back to every namespace, including new destinations.
+        if let Some(mode) = self.matching.take() {
+            self.maps.push(Spec { source: b"refs/*", destination: Some(b"refs/*"), mode });
+        }
+        self.check_prune()
     }
 
     pub(crate) fn check_prune(&self) -> Result<()> {
@@ -146,7 +155,7 @@ pub(crate) struct Plan<H: HashKind> {
     pending: Vec<(Candidate<H>, bool)>,
     tags: Vec<Candidate<H>>,
     // Only inferred deletions depend on continued absence of a local name.
-    absent: HashMap<Vec<u8>, Vec<u8>>,
+    absent: Vec<(Range<usize>, Vec<u8>)>,
     // Hooks and status show the submitted name. Branch setup follows its target.
     pub symbolic: HashMap<Vec<u8>, Vec<u8>>,
     pub rows: Vec<Candidate<H>>,
@@ -178,7 +187,7 @@ impl<H: HashKind> Plan<H> {
             self.names.extend_from_slice(dst);
             source.end..self.names.len()
         };
-        Ok(Candidate { source, dest, id, force })
+        Ok(Candidate { source, dest, id, force, peerless: false })
     }
 
     fn add(&mut self, src: &[u8], dst: &[u8], id: Id<H>, force: bool) -> Result<()> {
@@ -233,27 +242,82 @@ impl<H: HashKind> Plan<H> {
         Ok(())
     }
 
-    pub(crate) fn mirror(&mut self, refs: &dyn RefStore<H>, remote: &HashMap<&[u8], Id<H>>) -> Result<()> {
-        let mut stale: std::collections::BTreeSet<_> =
-            remote.keys().copied().filter(|name| name.starts_with(b"refs/")).collect();
+    pub(crate) fn mirror(
+        &mut self,
+        refs: &dyn RefStore<H>,
+        remote: &HashMap<&[u8], Id<H>>,
+        configured: Option<&Patterns<'_>>,
+        prune: bool,
+    ) -> Result<()> {
+        let mut stale: std::collections::BTreeSet<_> = remote
+            .keys()
+            .copied()
+            .filter(|name| name.starts_with(b"refs/") && !configured.is_some_and(|p| p.excluded(name)))
+            .collect();
         for row in &self.rows {
             stale.remove(self.name(&row.dest)?);
         }
-        self.deletions(refs, stale.into_iter().map(|name| (name, name.to_vec())).collect(), true)
+        let mut checks = Vec::new();
+        for dest in stale {
+            let index = self.rows.len();
+            let mut row = self.candidate(b"", dest, Id::null(), false)?;
+            row.peerless = true;
+            self.rows.push(row);
+            if let Some(patterns) = configured {
+                // Several source namespaces can feed one destination. Guard all of them.
+                for spec in &patterns.maps {
+                    let reverse = Spec {
+                        source: spec.destination.ok_or_else(|| Error::invalid("missing push destination"))?,
+                        destination: Some(spec.source),
+                        mode: spec.mode,
+                    };
+                    if reverse.source == spec.source {
+                        if spec.matches(dest) {
+                            checks.push((index, dest.to_vec()));
+                        }
+                    } else if let Some(source) = reverse.mapped(dest)? {
+                        checks.push((index, source));
+                    }
+                }
+            } else {
+                checks.push((index, dest.to_vec()));
+            }
+        }
+        let present = presence(refs, checks.iter().map(|(_, src)| src.as_slice()))?;
+        let mut previous = None;
+        let mut mapped = Vec::new();
+        for ((index, source), exists) in checks.into_iter().zip(present) {
+            let row = &mut self.rows[index];
+            let dest = &self.names[row.dest.clone()];
+            // Only the first reverse match determines whether --prune supplies a peer.
+            if prune && previous.replace(index) != Some(index) {
+                row.peerless = exists;
+            }
+            if exists {
+                // An earlier wildcard can route this source to a different destination.
+                if let Some(patterns) = configured
+                    && patterns.mapping(&source, false, &mut mapped)?.is_some()
+                    && mapped != dest
+                {
+                    continue;
+                }
+                return Err(Error::invalid("local ref changed during mirror push"));
+            }
+            self.absent.push((row.dest.clone(), source));
+        }
+        Ok(())
     }
 
-    fn deletions(&mut self, refs: &dyn RefStore<H>, pairs: Vec<(&[u8], Vec<u8>)>, mirror: bool) -> Result<()> {
+    fn deletions(&mut self, refs: &dyn RefStore<H>, pairs: Vec<(&[u8], Vec<u8>)>) -> Result<()> {
         let present = presence(refs, pairs.iter().map(|(_, src)| src.as_slice()))?;
         for ((dest, source), exists) in pairs.into_iter().zip(present) {
             // A dangling symbolic ref can be absent from resolved enumeration.
             if exists {
-                if mirror {
-                    return Err(Error::invalid("local ref changed during mirror push"));
-                }
                 continue;
             }
-            self.add(b"", dest, Id::null(), false)?;
-            self.absent.insert(dest.to_vec(), source);
+            let row = self.candidate(b"", dest, Id::null(), false)?;
+            self.absent.push((row.dest.clone(), source));
+            self.rows.push(row);
         }
         Ok(())
     }
@@ -267,8 +331,12 @@ impl<H: HashKind> Plan<H> {
             return Ok(());
         }
         // Exclusions and local rejections must not veto unrelated updates.
-        let sources =
-            changes.iter().filter(|c| c.new.is_null()).filter_map(|c| self.absent.get(c.name).map(Vec::as_slice));
+        let deleting: HashSet<_> = changes.iter().filter(|c| c.new.is_null()).map(|c| c.name).collect();
+        let sources = self
+            .absent
+            .iter()
+            .filter(|(dst, _)| deleting.contains(&self.names[dst.clone()]))
+            .map(|(_, src)| src.as_slice());
         if presence(refs, sources)?.contains(&true) {
             return Err(Error::invalid("local ref appeared before implicit push deletion"));
         }
@@ -460,7 +528,7 @@ impl<H: HashKind> Plan<H> {
                     pairs.push((name, mapped));
                 }
             }
-            self.deletions(refs, pairs, false)?;
+            self.deletions(refs, pairs)?;
         }
         Ok(())
     }

@@ -15,6 +15,7 @@ fn recursive_selection_binds_each_destination_to_its_preview() -> Result<(), Box
     let topic = b"refs/heads/topic".as_slice();
     let row = |source, name, old, new| Row {
         source,
+        peerless: false,
         change: Update { name, old, new },
         decision: Decision::Force,
         refusal: None,
@@ -63,6 +64,7 @@ fn recursive_urls_keep_separate_previews_across_failed_targets() -> Result<(), B
         }
         let row = Row {
             source: b"refs/heads/main",
+            peerless: false,
             change: Update { name: b"refs/heads/main", old: Id::null(), new: id },
             decision: if url == b"first" { Decision::Reject(b"stale info") } else { Decision::Force },
             refusal: None,

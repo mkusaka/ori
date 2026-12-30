@@ -512,6 +512,7 @@ fn changed_url_list_stops_before_the_first_send() -> Result<()> {
 
 struct Row<'a, H: HashKind> {
     source: &'a [u8],
+    peerless: bool,
     change: Update<'a, H>,
     decision: Decision,
     refusal: Option<Refusal>,
@@ -643,7 +644,7 @@ fn rewritten<'a, H: HashKind>(
             } else {
                 Decision::Advance
             };
-            expanded.push(Row { source: row.source, change: Update { old, new, name }, decision, refusal: None });
+            expanded.push(Row { change: Update { old, new, name }, decision, refusal: None, ..row });
         }
     }
     Ok(expanded)
@@ -745,7 +746,6 @@ fn push_url<H: HashKind>(
         opts.mirror = true;
         opts.force = true;
     }
-    let follow_tags = !opts.mirror && opts.follow_tags;
     let receive = opts.receive;
     if receive.is_some_and(|program| program.as_bytes().trim_ascii().is_empty()) {
         return Err(Error::invalid("empty receive-pack program"));
@@ -773,7 +773,9 @@ fn push_url<H: HashKind>(
     }
     let configured = if opts.plumbing { Vec::new() } else { remote.field(config, b".push")? };
     let explicit = !specs.is_empty() && !opts.plumbing;
-    let specs = if specs.is_empty() && !opts.tags && !opts.mirror { configured.clone() } else { specs };
+    let specs = if specs.is_empty() && !opts.tags { configured.clone() } else { specs };
+    let mapped_mirror = opts.mirror && !specs.is_empty();
+    let follow_tags = opts.follow_tags && (!opts.mirror || mapped_mirror);
     let mut auto_setup = false;
     let track = !opts.plumbing || opts.tracking_remote.is_some();
     let mapping = |raw| Spec::fetch_in(raw, Some(H::FORMAT));
@@ -827,7 +829,9 @@ fn push_url<H: HashKind>(
             }
         }
     }
-    if opts.prune {
+    if mapped_mirror {
+        patterns.mirror_matching()?;
+    } else if opts.prune {
         patterns.check_prune()?;
     }
     let mut plan = Plan::default();
@@ -920,7 +924,7 @@ fn push_url<H: HashKind>(
                 sources.push((source, remap));
             }
         }
-        plan.select(&*refs, &patterns, opts.mirror, follow_tags)
+        plan.select(&*refs, &patterns, opts.mirror && !mapped_mirror, follow_tags)
     };
     if !opts.plumbing {
         select(&mut plan)?;
@@ -996,15 +1000,15 @@ fn push_url<H: HashKind>(
         // send-pack reads local refs only after receiving the advertisement.
         select(&mut plan)?;
     }
-    if opts.mirror {
-        plan.mirror(&*refs, &advertised)?;
-    }
     let child_specs = (opts.recursion != Recursion::No).then_some(specs);
     for (source, remap) in sources {
         plan.expand(ctx, &*refs, &advertised, source, remap.then_some(&configured))?;
     }
-    if !opts.mirror {
-        plan.patterns(&*refs, &advertised, &patterns, opts.prune)?;
+    if !opts.mirror || mapped_mirror {
+        plan.patterns(&*refs, &advertised, &patterns, opts.prune && !opts.mirror)?;
+    }
+    if opts.mirror {
+        plan.mirror(&*refs, &advertised, mapped_mirror.then_some(&patterns), opts.prune)?;
     }
     // A receiver can block on advertisement while another writer advances HEAD.
     if let Some(tip) = selected.id {
@@ -1119,7 +1123,13 @@ fn push_url<H: HashKind>(
         {
             batch.prepare(&change, force, expected)?;
         }
-        rows.push(Row { source: plan.name(&candidate.source)?, change, decision, refusal: None });
+        rows.push(Row {
+            source: plan.name(&candidate.source)?,
+            peerless: candidate.peerless,
+            change,
+            decision,
+            refusal: None,
+        });
     }
     // Git remote.c:match_push_refs updates advertised refs in place and
     // appends new destinations in the order given on the command line.
@@ -1198,8 +1208,7 @@ fn push_url<H: HashKind>(
             r.decision.send()
                 || matches!(r.decision, Decision::Reject(b"fetch first" | b"already exists" | b"needs force"))
         }) {
-            // An unmatched mirror destination has no peer ref unless --prune supplied one.
-            if row.source.is_empty() && opts.mirror && !opts.prune {
+            if row.peerless {
                 continue;
             }
             let src = if row.source.is_empty() { b"(delete)" } else { row.source };
@@ -1688,16 +1697,11 @@ fn report<H: HashKind>(
             if opts.porcelain {
                 data.push(flag);
                 data.push(b'\t');
-                data.extend_from_slice(
-                    if row.source.is_empty()
-                        && (!opts.mirror || opts.prune)
-                        && matches!(row.decision, Decision::Reject(_))
-                    {
-                        b"(delete)"
-                    } else {
-                        row.source
-                    },
-                );
+                if row.source.is_empty() && !row.peerless && matches!(row.decision, Decision::Reject(_)) {
+                    data.extend_from_slice(b"(delete)");
+                } else {
+                    data.extend_from_slice(row.source);
+                }
                 data.push(b':');
                 data.extend_from_slice(row.change.name);
                 data.push(b'\t');

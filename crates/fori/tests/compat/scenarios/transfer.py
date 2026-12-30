@@ -8521,6 +8521,99 @@ def push_config_mirror(r):
     yield step('send-pack', '--mirror', '../peer')
 
 
+def mirror_mapping(r, case):
+    upstream_peer(r)
+    r.setup('config', '--unset-all', 'remote.origin.fetch')
+    peer = '../peer'
+    old = r.setup('rev-parse', 'main').strip()
+    r.setup('branch', 'private')
+    r.setup('tag', 'v1')
+    r.setup('push', '-q', peer, 'main', 'main:keep', 'main:gone', 'main:refs/backup/stale')
+    r.setup('commit', '--allow-empty', '-qm', 'advance')
+    new = r.setup('rev-parse', 'main').strip()
+    r.setup('branch', 'added')
+    initial = {'backup/stale': old, 'heads/gone': old, 'heads/keep': old, 'heads/main': old}
+    heads = {'heads/added': new, 'heads/main': new, 'heads/private': old}
+    all_refs = {**heads, 'tags/v1': old}
+    public = {'heads/added': new, 'heads/main': new, 'heads/keep': old, 'tags/v1': old}
+    backup = {'backup/added': new, 'backup/main': new, 'backup/private': old}
+    remap = 'refs/heads/*:refs/backup/*'
+    omit = ['^refs/heads/private', '^refs/heads/keep']
+    if case in ('follow', 'follow-exclude'):
+        r.setup('tag', '-a', 'release', '-m', 'release')
+        if case == 'follow':
+            backup['tags/release'] = r.setup('rev-parse', 'release').strip()
+    specs, expected = {
+        'matching': ([':', *omit], public),
+        'configured': (['refs/*:refs/*', *omit], public),
+        'wildcard': (['refs/*', '^refs/heads/pri*', '^refs/heads/k*'], public),
+        'heads': (['refs/heads/*'], heads),
+        'negative': (['^refs/heads/keep'], {'heads/keep': old}),
+        'tags': (['refs/tags/*', '^refs/heads/*'], {'tags/v1': old, 'heads/main': old,
+                                                    'heads/keep': old, 'heads/gone': old}),
+        'remap': ([remap], backup),
+        'destination': ([remap, '^refs/backup/private', '^refs/heads/keep'],
+                        {'backup/added': new, 'backup/main': new, 'heads/keep': old}),
+        'fallback': ([':', remap], {**backup, 'tags/v1': old}),
+        'prune-fallback': ([':', remap], {**backup, 'tags/v1': old}),
+        'prune-shadow': ([remap, 'refs/heads/*:refs/heads/*'], backup),
+        'single': (['main:refs/heads/out'], {'heads/out': new}),
+        'reserve': ([remap, 'private:refs/backup/main'], {**backup, 'backup/main': old}),
+        'delete': ([':gone', ':'], all_refs),
+        'prune': ([remap], backup),
+        'follow': ([remap], backup),
+        'follow-exclude': ([remap, '^refs/tags/release'], backup),
+        'missing': (['missing:refs/heads/out'], initial),
+        'dry': ([':', *omit], initial),
+        'veto': ([':', *omit], initial),
+        'atomic': ([':', *omit], public),
+        'lease': ([':', *omit], {**public, 'heads/gone': old}),
+    }[case]
+    for spec in specs:
+        r.setup('config', '--add', 'remote.origin.push', spec)
+    args = ['--mirror']
+    if case == 'configured':
+        r.setup('config', 'remote.origin.mirror', 'true')
+        args = []
+    if case.startswith('prune'):
+        args.append('--prune')
+    if case == 'atomic':
+        args.append('--atomic')
+    if case in ('follow', 'follow-exclude'):
+        args.append('--follow-tags')
+    if case == 'dry':
+        args.append('--dry-run')
+    if case == 'lease':
+        args.extend(['--no-force', '--force-with-lease=gone:'])
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >feed\nexit '+(b'3' if case == 'veto' else b'0')+b'\n').chmod(0o755)
+    r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >sent\n').chmod(0o755)
+    yield step('push', '--porcelain', *args, 'origin')
+    actual = r.setup('-C', peer, 'for-each-ref', '--format=%(refname) %(objectname)')
+    assert actual.splitlines() == [b'refs/'+name.encode()+b' '+oid for name, oid in sorted(expected.items())]
+    feed = r.root/'feed'
+    sent = r.root/peer/'sent'
+    if case == 'missing':
+        assert not feed.exists()
+    else:
+        rows = [line.split() for line in feed.read_bytes().splitlines()]
+        deletes = [row[2] for row in rows if row[0] == b'(delete)']
+        assert deletes == {
+            'prune': [b'refs/backup/stale'],
+            'prune-fallback': [b'refs/backup/stale', b'refs/heads/gone', b'refs/heads/keep'],
+            'prune-shadow': [b'refs/backup/stale', b'refs/heads/gone', b'refs/heads/keep'],
+            'delete': [b'refs/heads/gone'],
+        }.get(case, [])
+        if case in ('matching', 'configured', 'wildcard', 'atomic', 'dry', 'veto', 'lease'):
+            assert [row[2] for row in rows] == [b'refs/heads/main', b'refs/heads/added', b'refs/tags/v1']
+    if expected == initial:
+        assert not sent.exists()
+    else:
+        changed = {name for name in initial.keys() | expected.keys() if initial.get(name) != expected.get(name)}
+        assert sorted(line.split()[2] for line in sent.read_bytes().splitlines()) == sorted(
+            b'refs/'+name.encode() for name in changed)
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
 def mirror_force(r, command, case):
     seed(r)
     base = r.setup('rev-parse', 'main').strip()
@@ -11678,6 +11771,28 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'remote.query-policy': remote_query_policy,
          'push.target-hint': push_target_hint,
          'push.config-mirror': push_config_mirror,
+         'push.mirror-map-matching': lambda r: mirror_mapping(r, 'matching'),
+         'push.mirror-map-configured': lambda r: mirror_mapping(r, 'configured'),
+         'push.mirror-map-wildcard': lambda r: mirror_mapping(r, 'wildcard'),
+         'push.mirror-map-heads': lambda r: mirror_mapping(r, 'heads'),
+         'push.mirror-map-negative': lambda r: mirror_mapping(r, 'negative'),
+         'push.mirror-map-tags': lambda r: mirror_mapping(r, 'tags'),
+         'push.mirror-map-remap': lambda r: mirror_mapping(r, 'remap'),
+         'push.mirror-map-destination': lambda r: mirror_mapping(r, 'destination'),
+         'push.mirror-map-fallback': lambda r: mirror_mapping(r, 'fallback'),
+         'push.mirror-map-single': lambda r: mirror_mapping(r, 'single'),
+         'push.mirror-map-reserve': lambda r: mirror_mapping(r, 'reserve'),
+         'push.mirror-map-delete': lambda r: mirror_mapping(r, 'delete'),
+         'push.mirror-map-prune': lambda r: mirror_mapping(r, 'prune'),
+         'push.mirror-map-prune-fallback': lambda r: mirror_mapping(r, 'prune-fallback'),
+         'push.mirror-map-prune-shadow': lambda r: mirror_mapping(r, 'prune-shadow'),
+         'push.mirror-map-follow': lambda r: mirror_mapping(r, 'follow'),
+         'push.mirror-map-follow-exclude': lambda r: mirror_mapping(r, 'follow-exclude'),
+         'push.mirror-map-missing': lambda r: mirror_mapping(r, 'missing'),
+         'push.mirror-map-dry': lambda r: mirror_mapping(r, 'dry'),
+         'push.mirror-map-veto': lambda r: mirror_mapping(r, 'veto'),
+         'push.mirror-map-atomic': lambda r: mirror_mapping(r, 'atomic'),
+         'push.mirror-map-lease': lambda r: mirror_mapping(r, 'lease'),
          'push.mirror-conflicts': mirror_conflicts,
          'push.mirror-invalid': lambda r: mirror_invalid_options(r, 'push'),
          'send-pack.mirror-invalid': lambda r: mirror_invalid_options(r, 'send-pack'),
