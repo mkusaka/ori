@@ -1253,6 +1253,86 @@ def pick_forward_series(mode):
     return run
 
 
+def replay_input(kind):
+    def run(r):
+        for name in ('base', 'first', 'second', 'third'):
+            r.write(name+'.txt', name.encode()+b'\n')
+            r.setup('add', name+'.txt')
+            r.setup('commit', '-qm', name)
+            r.setup('tag', name)
+        if kind.startswith('revert'):
+            if kind == 'revert-count':
+                yield step('revert', '--no-edit', '-2', 'third')
+            else:
+                yield step('revert', '--no-edit', '--stdin', data=b'third\nsecond\n')
+            assert r.setup('write-tree') == r.setup('rev-parse', 'first^{tree}')
+            assert r.setup('rev-parse', 'HEAD~2') == r.setup('rev-parse', 'third')
+            return
+        r.setup('reset', '-q', '--hard', 'base')
+        seq = r.root/'.git/sequencer'
+        if kind == 'invalid':
+            for data in (b'', b'first\nmissing\n', b'first\n--bad\n'):
+                yield step('cherry-pick', '--stdin', data=data)
+                assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'base')
+                assert not seq.exists() and not (r.root/'first.txt').exists()
+            return
+        if kind == 'bounds':
+            for args in (['-0', 'third'], ['-2147483648', 'third'], ['--max-count=bad', '-1', 'third'],
+                         ['--stdin', '--stdin']):
+                yield step('cherry-pick', *args, data=b'first\n')
+                assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'base')
+                assert not seq.exists() and not (r.root/'first.txt').exists()
+            return
+        if kind in ('resume', 'resume-count'):
+            r.write('second.txt', b'local\n')
+            r.setup('add', 'second.txt')
+            r.setup('commit', '-qm', 'local')
+            if kind == 'resume':
+                yield step('cherry-pick', '--stdin', data=b'first\nsecond\nthird\n')
+            else:
+                yield step('cherry-pick', '-3', 'third')
+            assert [line.split()[-1] for line in (seq/'todo').read_bytes().splitlines()] == [b'second', b'third']
+            assert r.setup('rev-parse', 'CHERRY_PICK_HEAD') == r.setup('rev-parse', 'second')
+            r.write('second.txt', b'resolved\n')
+            r.setup('add', 'second.txt')
+            yield step('cherry-pick', '--continue')
+            assert not seq.exists() and r.setup('show', 'HEAD:second.txt') == b'resolved\n'
+            assert r.setup('log', '-1', '--format=%s') == b'third\n'
+            return
+        if kind in ('one', 'alias', 'stdin-one', 'parents'):
+            r.write('first.txt', b'peer\n')
+            args = {'one': ['-1', 'first'], 'alias': ['first', 'third~2'], 'stdin-one': ['--stdin'],
+                    'parents': ['second^@']}[kind]
+            yield step('cherry-pick', '--ff', *args, data=b'first\n--not\n' if kind == 'stdin-one' else b'')
+            assert (r.root/'first.txt').read_bytes() == b'peer\n'
+            if kind == 'stdin-one':
+                assert not seq.exists()
+            else:
+                assert len((seq/'todo').read_bytes().splitlines()) == 1
+                assert (seq/'head').read_bytes() == r.setup('rev-parse', 'base')
+            return
+        args, data, expected = {
+            'count': (['-3', 'third'], b'', b'first second third'),
+            'limit': (['--max-count=2', 'base..third'], b'', b'second third'),
+            'signed': (['--max-count=-1', 'base..third'], b'', b'first second third'),
+            'reverse': (['--reverse', '--max-count', '2', 'third'], b'', b'third second'),
+            'stdin': (['--stdin'], r.setup('rev-list', '--reverse', 'base..third'), b'first second third'),
+            'splice': (['first', '--stdin', 'third'], b'second\r\n', b'first second third'),
+            'duplicate': (['--stdin'], b'first\nthird~2\nthird', b'first third'),
+            'blank': (['--stdin'], b'first\n\nthird\n', b'first'),
+            'exclude': (['--stdin'], b'third\n--not\nfirst\n', b'second third'),
+            'explicit': (['--reverse', 'first', 'second', 'first'], b'', b'second first'),
+            'isolated': (['third', '--not', '--stdin'], b'first\n', b'third first'),
+            'cancel': (['--stdin'], b'--not\n^third\n', b'third'),
+            'parent-range': (['third^-'], b'', b'third'),
+            'exclude-parents': (['third^!'], b'', b'third'),
+        }[kind]
+        yield step('cherry-pick', *args, data=data)
+        assert not seq.exists()
+        assert r.setup('log', '--reverse', '--format=%s', 'base..HEAD').splitlines() == expected.split()
+    return run
+
+
 def replay_advice(command, mode):
     def run(r):
         divergence(r, True)
@@ -1488,6 +1568,40 @@ def tracked_rebase(kind):
         yield step('rebase', *args)
         if kind not in ('keep', 'deleted'):
             assert r.setup('rev-parse', 'HEAD~') == r.setup('rev-parse', 'topic')
+    return run
+
+
+def local_upstream(kind):
+    def run(r):
+        divergence(r, False)
+        original = r.setup('rev-parse', 'HEAD')
+        r.setup('config', 'branch.main.remote', '.')
+        name = 'config' if kind == 'metadata' else 'local'
+        r.setup('config', 'branch.main.merge', name)
+        if kind == 'remote':
+            r.setup('update-ref', 'refs/remotes/local', 'topic')
+        elif kind in ('tag', 'metadata'):
+            r.setup('tag', name, 'topic')
+        elif kind != 'missing':
+            r.setup('branch', 'local', 'topic')
+            r.setup('tag', 'local', 'topic' if kind in ('same', 'quiet-same') else 'main')
+        if kind.startswith('quiet-'):
+            r.setup('config', 'core.warnAmbiguousRefs', 'false')
+        if kind == 'qualified':
+            r.setup('config', 'branch.main.merge', 'refs/heads/local')
+        args = ['--no-fork-point'] if kind == 'no-fork' else []
+        if kind in ('explicit', 'quiet-explicit'):
+            args = ['--fork-point', 'local']
+        refs = ('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads/'+name, 'refs/tags/'+name)
+        peers = r.setup(*refs)
+        yield step('rebase', *args)
+        assert r.setup(*refs) == peers
+        if kind in ('tag', 'metadata', 'remote', 'quiet-same', 'qualified'):
+            assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic')
+        else:
+            assert r.setup('rev-parse', 'HEAD') == original
+            assert not (r.root/'topic').exists()
+        assert not (r.root/'.git/rebase-merge').exists()
     return run
 
 
@@ -3962,6 +4076,18 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-attached-abort': attached_abort, 'sequence.rebase-noop': noop_range,
          **{'sequence.rebase-track-' + kind: tracked_rebase(kind) for kind in ('missing', 'remote', 'local', 'deleted', 'keep', 'explicit')},
          'sequence.rebase-upstream-advanced': upstream_advanced,
+         'sequence.rebase-local-tag': local_upstream('tag'),
+         'sequence.rebase-local-metadata': local_upstream('metadata'),
+         'sequence.rebase-local-remote': local_upstream('remote'),
+         'sequence.rebase-local-ambiguous': local_upstream('ambiguous'),
+         'sequence.rebase-local-same': local_upstream('same'),
+         'sequence.rebase-local-no-fork': local_upstream('no-fork'),
+         'sequence.rebase-local-missing': local_upstream('missing'),
+         'sequence.rebase-local-qualified': local_upstream('qualified'),
+         'sequence.rebase-local-explicit': local_upstream('explicit'),
+         'sequence.rebase-local-quiet-same': local_upstream('quiet-same'),
+         'sequence.rebase-local-quiet-distinct': local_upstream('quiet-distinct'),
+         'sequence.rebase-local-quiet-explicit': local_upstream('quiet-explicit'),
          **{'sequence.rebase-other-' + key: other_branch(key) for key in ('same', 'ff', 'clean', 'conflict', 'detached', 'current')},
          **{'sequence.rebase-future-' + kind: future_graph(kind) for kind in ('merge', 'reset', 'update')},
          'sequence.rebase-detached-abort': detached_abort, 'sequence.rebase-exec': rebase_exec, 'sequence.rebase-exec-dirty': rebase_exec_dirty,
@@ -3997,6 +4123,30 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.pick-forward-skip': pick_forward_series('skip'),
          'sequence.pick-forward-continue': pick_forward_series('continue'),
          'sequence.pick-forward-abort': pick_forward_series('abort'),
+         'sequence.input-bounds': replay_input('bounds'),
+         'sequence.input-resume': replay_input('resume'),
+         'sequence.input-resume-count': replay_input('resume-count'),
+         'sequence.input-isolated': replay_input('isolated'),
+         'sequence.input-cancel': replay_input('cancel'),
+         'sequence.input-parents': replay_input('parents'),
+         'sequence.input-parent-range': replay_input('parent-range'),
+         'sequence.input-exclude-parents': replay_input('exclude-parents'),
+         'sequence.input-count': replay_input('count'),
+         'sequence.input-limit': replay_input('limit'),
+         'sequence.input-signed': replay_input('signed'),
+         'sequence.input-reverse': replay_input('reverse'),
+         'sequence.input-stdin': replay_input('stdin'),
+         'sequence.input-splice': replay_input('splice'),
+         'sequence.input-duplicate': replay_input('duplicate'),
+         'sequence.input-blank': replay_input('blank'),
+         'sequence.input-exclude': replay_input('exclude'),
+         'sequence.input-explicit': replay_input('explicit'),
+         'sequence.input-invalid': replay_input('invalid'),
+         'sequence.input-one': replay_input('one'),
+         'sequence.input-alias': replay_input('alias'),
+         'sequence.input-stdin-one': replay_input('stdin-one'),
+         'sequence.input-revert-count': replay_input('revert-count'),
+         'sequence.input-revert-stdin': replay_input('revert-stdin'),
          **{'sequence.advice-' + c + '-' + m: replay_advice(c, m)
             for c in ('cherry-pick', 'revert') for m in ('help', 'config', 'cli')},
          'sequence.todo-lock': locked_todo('cherry-pick'), 'sequence.rebase-todo-lock': locked_todo('rebase'),
