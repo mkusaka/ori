@@ -807,12 +807,12 @@ impl<H: HashKind> ObjectStore<H> {
                         let mut remaining = size;
                         let sink = output.ok_or_else(invalid)?;
                         if size <= buf.len() as u64 {
-                            let bytes = buf.get_mut(..size as usize).ok_or_else(invalid)?;
-                            decoder.read_exact(bytes).map_err(|_| invalid())?;
-                            if decoder.read(&mut [0]).map_err(|_| invalid())? != 0
-                                || VERIFY && hash_object::<H>(kind, bytes)? != *id
-                            {
+                            let bytes = decoder.body(buf, size as usize).map_err(|_| invalid())?;
+                            if VERIFY && hash_object::<H>(kind, bytes)? != *id {
                                 return Err(invalid());
+                            }
+                            if VERIFY && kind == ObjectKind::Tree && trace_ranges() {
+                                fori_core::trace::number("odb", "buffered_tree_bytes", size);
                             }
                             scratch.state = Some(decoder.state());
                             prefix(sink, kind, size)?;

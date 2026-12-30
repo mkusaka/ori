@@ -261,8 +261,12 @@ def transfer(root):
         for row in job:
             receiver(row)  # Check both clients, even for unmatched CPU models.
             if (row['op'], row['client']) == ('fetch-ssh-little', 'fori'):
-                overlaps.add('pack_overlap' in row)
-            elif 'pack_overlap' in row:
+                overlaps.add(('pack_overlap' in row, 'walk_work' in row))
+                if 'walk_work' in row:
+                    if 'pack_overlap' not in row:
+                        raise ValueError('missing pack probe for walk work')
+                    transfer_profile.check_walk(row['walk_work'], row.get('closure_objects', []))
+            elif 'pack_overlap' in row or 'walk_work' in row:
                 raise ValueError('unexpected pack overlap probe')
             if row['op'].startswith('fetch-'):
                 reads = row.get('receiver_pread', {})
@@ -398,6 +402,13 @@ def compare_transfer(before, after, *, counts_only=False):
             row = rows[name]['fori'][1]
             if 'pack_overlap' in row:
                 print(f'\n{side} {name} pack probe calls/B/within-stream repeats B: {overlap_report(row)}')
+            if 'walk_work' in row:
+                w = row['walk_work']
+                print(f"{side} {name} verified trees/B {w['walk_trees']}/{w['walk_tree_bytes']}, "
+                      f"buffered whole/B {w['buffered']}/{w['buffered_bytes']}, under 260 B {w['below_260']}")
+                if not counts_only:
+                    print(f"  separate walk µs {w['walk_us']}, header/body/links ns "
+                          f"{w['walk_header_ns']}/{w['walk_body_ns']}/{w['walk_links_ns']}")
     if not counts_only:
         phase_report((f'{side} {name}', rows[name]['fori'][1])
                      for side, rows in [('old', before), ('new', after)] for name in sorted(before))

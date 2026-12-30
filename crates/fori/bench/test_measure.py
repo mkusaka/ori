@@ -333,6 +333,20 @@ class Measurement(unittest.TestCase):
                     hour_compare.load(None, 'transfer')
                 for key in probe:
                     del target[key]
+            work = dict(walk_us=50, walk_header_ns=1001, walk_body_ns=12345, walk_links_ns=710,
+                        buffered=1, buffered_bytes=17, below_260=1, walk_trees=1, walk_tree_bytes=17)
+            sample.update(probe, walk_work=work)
+            other = next(r for r in data['small'] if r['op'] == 'fetch-ssh-little' and r['client'] == 'fori')
+            other.update(probe)
+            with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
+                hour_compare.load(None, 'transfer')
+            other['walk_work'] = work
+            _, measured = hour_compare.load(None, 'transfer')
+            for counts_only in (False, True):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    hour_compare.compare_transfer(old, measured, counts_only=counts_only)
+                self.assertIn('verified trees/B 1/17', out.getvalue())
+                self.assertEqual('1001/12345/710' in out.getvalue(), not counts_only)
             new = copy.deepcopy(old)
             name = 'go/fetch-ssh-little'
             new[name]['fori'] = (2, dict(calls={'pread64': 6}, closure_objects=[0, 5], receiver_pread={
@@ -944,6 +958,41 @@ class Measurement(unittest.TestCase):
                        for row in listing if b' blob ' in row}
             for left, right in zip(mixed[::2], mixed[1::2]):
                 self.assertGreater(offsets[right[0]] - offsets[left[0]], 2 * 65536)
+
+    def test_fetch_walk_work(self):
+        import transfer_profile as tp
+
+        root = dict(sid='root', thread='main')
+        start = dict(root, event='cmd_name', name='fetch')
+        enter = dict(root, event='region_enter', category='fetch', label='walk_objects')
+        leave = dict(enter, event='region_leave', t_rel=.000020)
+        done = dict(root, event='exit', code=0)
+        tree = dict(root, event='data', category='odb', key='buffered_tree_bytes', value='259')
+        row = dict(closure_objects=[4], closure_reused_lookups=[3], boundary_headers=[5],
+                   boundary_blob_edges=[5], boundary_scan_reads=[1], boundary_scan_bytes=[100],
+                   boundary_direct_hits=[0], boundary_direct_rows=[0])
+        ranges = row.copy()
+        events = [start, tree, enter, tree, dict(tree, value=260), dict(tree, sid='root/server'),
+                  dict(tree, thread='worker'), leave, tree, done]
+        bench.fetch_visits(map(json.dumps, events), ranges, [])
+        self.assertEqual(ranges['buffered_tree_bytes'], [259, 260])
+        timed = row.copy()
+        clocks = [dict(root, event='data', category='fetch', key=k, value=str(v))
+                  for k, v in zip(bench.WALK_FIELDS, [0, 18000, 1600, 3, 550])]
+        bench.fetch_visits(map(json.dumps, [start, enter, leave, *clocks, dict(clocks[0], thread='worker'), done]), timed)
+        work = tp.walk_summary(row, ranges, timed)
+        self.assertEqual((work['buffered_bytes'], work['below_260'], work['walk_header_ns']), (519, 1, 0))
+        for key, bad in [('walk_trees', 5), ('walk_trees', 2), ('buffered', 4), ('buffered_bytes', 259),
+                         ('walk_tree_bytes', 518), ('below_260', 2), ('walk_body_ns', 21000),
+                         ('walk_links_ns', True), ('walk_header_ns', -1)]:
+            with self.assertRaises(ValueError, msg=key):
+                tp.check_walk(dict(work, **{key: bad}), [4])
+        for key in row:
+            with self.assertRaisesRegex(ValueError, key):
+                tp.walk_summary(row, ranges, dict(timed, **{key: [999]}))
+        for bad in ([], [0, 0]):
+            with self.assertRaises(ValueError):
+                tp.walk_summary(row, ranges, dict(timed, walk_header_ns=bad))
 
     def test_pack_probe_regions(self):
         import transfer_profile as tp

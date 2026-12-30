@@ -10,6 +10,7 @@ use std::{
     fs, io,
     num::NonZeroU32,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 pub(crate) fn revisions(since: Option<&[u8]>, exclusions: &[&[u8]]) -> Result<Depth> {
@@ -170,12 +171,25 @@ impl<H: HashKind> Boundary<H> {
         let mut reader = store.reader();
         let mut data = Vec::new();
         let mut excluded = Vec::new();
+        // Only the dedicated work probe pays for per-object clocks. Keep
+        // range tracing and the normal walk phase measurement separate.
+        let detail = std::env::var_os("FORI_TRACE_FETCH_WORK").is_some();
+        let mut headers = Duration::ZERO;
+        let mut bodies = Duration::ZERO;
+        let mut links = Duration::ZERO;
+        let mut trees = 0usize;
+        let mut tree_bytes = 0usize;
         let walk = fori_core::trace::region("fetch", "walk_objects");
         while let Some((id, expected)) = pending.pop() {
             if haves.binary_search(&id).is_ok() || !seen.insert((id, expected)) {
                 continue;
             }
-            let (kind, _) = match reader.stored_header(&id) {
+            let start = detail.then(Instant::now);
+            let header = reader.stored_header(&id);
+            if let Some(start) = start {
+                headers += start.elapsed();
+            }
+            let (kind, _) = match header {
                 Err(err)
                     if expected == Some(ObjectKind::Blob)
                         && matches!(err.reason(), fori_core::Reason::Missing(_))
@@ -192,9 +206,18 @@ impl<H: HashKind> Boundary<H> {
                 continue;
             }
             if kind != ObjectKind::Blob {
+                let start = detail.then(Instant::now);
                 if reader.read(&id, &mut data)? != kind {
                     return Err(Error::corrupt(format!("unexpected object type for {id}")));
                 }
+                if let Some(start) = start {
+                    bodies += start.elapsed();
+                    if kind == ObjectKind::Tree {
+                        trees += 1;
+                        tree_bytes = tree_bytes.saturating_add(data.len());
+                    }
+                }
+                let start = detail.then(Instant::now);
                 let negative = kind == ObjectKind::Tree && negative_trees.contains(&id);
                 crate::fsck::links(kind, &data, self.current.contains(&id), |child, kind| {
                     if negative {
@@ -206,6 +229,9 @@ impl<H: HashKind> Boundary<H> {
                     }
                     pending.push((child, Some(kind)));
                 })?;
+                if let Some(start) = start {
+                    links += start.elapsed();
+                }
             }
         }
         drop(walk);
@@ -224,6 +250,13 @@ impl<H: HashKind> Boundary<H> {
                     }
                 }
             }
+        }
+        if detail {
+            fori_core::trace::number("fetch", "walk_header_ns", headers.as_nanos());
+            fori_core::trace::number("fetch", "walk_body_ns", bodies.as_nanos());
+            fori_core::trace::number("fetch", "walk_links_ns", links.as_nanos());
+            fori_core::trace::number("fetch", "walk_trees", trees);
+            fori_core::trace::number("fetch", "walk_tree_bytes", tree_bytes);
         }
         fori_core::trace::number("fetch", "closure_reused_lookups", reader.reused_lookups());
         fori_core::trace::number("fetch", "closure_objects", seen.len());

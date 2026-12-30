@@ -20,6 +20,32 @@ impl<R: BufRead> Decoder<R> {
         z.reset(true);
         Self { input, z, finished: false }
     }
+    /// Decode exactly one buffered pack body. Give the inflater available
+    /// scratch space for its fast loop, but never expose bytes past the size.
+    pub(super) fn body<'a>(&mut self, buf: &'a mut [u8], size: usize) -> io::Result<&'a [u8]> {
+        if size > buf.len() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // zlib-rs needs 260 output bytes to enter its fast loop. Bound
+        // speculative output for a stream longer than its declared size.
+        let limit = size.saturating_add(260).min(buf.len());
+        let mut written = 0;
+        while !self.finished {
+            let mut extra = [0];
+            let tail = if written < limit { &mut buf[written..limit] } else { &mut extra };
+            match self.read(tail) {
+                Ok(n) if n <= size - written => written += n,
+                Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if written != size {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(&buf[..size])
+    }
+
     pub(super) fn state(self) -> Inflate {
         self.z
     }
@@ -164,6 +190,57 @@ pub(super) fn decode_with<H: HashKind, W: Write>(
     }
     *state = Some(decoder.state());
     Ok((kind, size))
+}
+
+#[cfg(test)]
+fn compressed(data: &[u8]) -> Result<Vec<u8>> {
+    let mut z = zlib_rs::Deflate::new(1, true, 15);
+    let mut out = Vec::new();
+    if !data.is_empty() {
+        super::write::compress(&mut z, data, &mut out)?;
+    }
+    super::write::compress(&mut z, &[], &mut out)?;
+    Ok(out)
+}
+
+#[test]
+fn buffered_pack_bodies_stop_at_stream_end() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut state = Inflate::new(true, 15);
+    let mut buf = vec![0; 4096];
+    for size in [0, 1, 31, 259, 260, 261, 1023, 4095, 4096] {
+        let data: Vec<_> = (0..size).map(|i| (i % 71) as u8).collect();
+        let mut pack = compressed(&data)?;
+        let next = pack.len();
+        pack.extend(compressed(b"another object")?);
+        for chunk in [1, 7, pack.len()] {
+            let mut input = BufReader::with_capacity(chunk, pack.as_slice());
+            let mut decoder = Decoder::reuse(&mut input, state);
+            assert_eq!(decoder.body(&mut buf, size)?, data);
+            state = decoder.state();
+            let mut remaining = Vec::new();
+            input.read_to_end(&mut remaining)?;
+            assert_eq!(remaining, &pack[next..]);
+        }
+        let mut damaged = pack[..next].to_vec();
+        damaged[next - 1] ^= 1;
+        assert!(Decoder::new(damaged.as_slice()).body(&mut buf, size).is_err());
+        assert!(Decoder::new(&pack[..next - 1]).body(&mut buf, size).is_err());
+        if size > 0 {
+            assert!(Decoder::new(pack.as_slice()).body(&mut buf, size - 1).is_err());
+        }
+        assert!(Decoder::new(pack.as_slice()).body(&mut buf, size + 1).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn forged_small_body_cannot_use_all_of_a_large_scratch_buffer() -> Result<()> {
+    let pack = compressed(&[42; 8192])?;
+    let mut decoder = Decoder::new(pack.as_slice());
+    let mut scratch = vec![0; 8192];
+    assert_eq!(decoder.body(&mut scratch, 1).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(decoder.state().total_out(), 261);
+    Ok(())
 }
 
 #[test]

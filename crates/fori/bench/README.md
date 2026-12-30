@@ -299,7 +299,22 @@ For `fetch-ssh-little`, `transfer_profile.py` restores the fori receiver
 again for a separate `FORI_TRACE_PACK_RANGES=1` Trace2 probe. It checks the
 new tip, the ordinary and batched counts and ordered read totals against
 the normal probe. Per-read events would distort phase times, so the detailed
-probe supplies **only** `pack_overlap`, not durations. Legacy rows omit it.
+probe supplies `pack_overlap` and counts of verified whole packed trees
+that fit the decoder scratch buffer, not durations. `below_260` counts the
+subset smaller than the output space needed to enter the current inflater's
+fast loop. The decoder can offer up to 260 bytes of existing spare space;
+this does not guarantee fast decoding (input length and stream state also
+matter). No padding enters the object hash or output.
+
+A third restore sets `FORI_TRACE_FETCH_WORK=1` without range events.
+`walk_work` combines the buffered counts with total verified tree count and
+bytes and a separate walk duration in microseconds. Its nanosecond counters
+cover stored header calls, verified non-blob body reads (including hashing),
+and outgoing link traversal including queue and exclusion updates. The
+remainder includes visited-set work, other checks and instrumentation.
+The probes must agree on visits, reused lookups and boundary work. Never
+subtract these timers from the ordinary phase sample or timed pairs. CPU
+mismatches show counts only; older profiles may omit either diagnostic.
 
 - `walk` covers pack windows during the ordinary object walk, including its
   delta bases. `ordered` covers the sorted boundary stream, and `base` covers

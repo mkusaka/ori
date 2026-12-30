@@ -74,7 +74,8 @@ def files(folder, n, prefix=""):
 
 def environment(root):
     # Only this run's launcher may select the service log cleared before each arm.
-    for key in ('FORI_SERVER_LOG', 'FORI_LAUNCHER', 'FORI_PACE', 'FORI_PYTHON', 'FORI_TRACE_PACK_RANGES'):
+    for key in ('FORI_SERVER_LOG', 'FORI_LAUNCHER', 'FORI_PACE', 'FORI_PYTHON',
+                'FORI_TRACE_PACK_RANGES', 'FORI_TRACE_FETCH_WORK'):
         os.environ.pop(key, None)
     os.environ.update(
         HOME=str(root),
@@ -427,6 +428,9 @@ FETCH_PHASES = {
 }
 
 
+WALK_FIELDS = ('walk_header_ns', 'walk_body_ns', 'walk_links_ns', 'walk_trees', 'walk_tree_bytes')
+
+
 def fetch_visits(events, boundary=None, ranges=None):
     # The server and its helpers may append events before the client flushes.
     root = None
@@ -462,6 +466,12 @@ def fetch_visits(events, boundary=None, ranges=None):
                 and event.get('thread') == 'main' and active in ('walk_objects', 'boundary_parse')
                 and event.get('key') in ('boundary_pack', 'pack_window', 'pack_ordered')):
             ranges.append((active, event['key'], event['value']))
+        if (ranges is not None and boundary is not None and event['event'] == 'data' and category == 'odb'
+                and event.get('thread') == 'main' and active == 'walk_objects' and event.get('key') == 'buffered_tree_bytes'):
+            size = event['value']
+            if not str(size).isdecimal() or int(size) > 32 << 20:
+                raise ValueError('invalid buffered tree size')
+            boundary.setdefault('buffered_tree_bytes', []).append(int(size))
         if event['event'] == 'data' and category == 'odb' and event.get('key') == 'collision_index_bytes':
             value = event['value']
             if not str(value).isdecimal() or not 65536 < int(value) <= 1048576:
@@ -470,7 +480,9 @@ def fetch_visits(events, boundary=None, ranges=None):
                 boundary.setdefault('collision_index_bytes', []).append(int(value))
         if event['event'] == 'data' and category == 'fetch':
             key = event.get('key')
-            if key in ('closure_objects', 'closure_reused_lookups', 'boundary_blob_edges', 'boundary_headers',
+            if key in WALK_FIELDS and event.get('thread') != 'main':
+                continue
+            if key in (*WALK_FIELDS, 'closure_objects', 'closure_reused_lookups', 'boundary_blob_edges', 'boundary_headers',
                        'boundary_scan_reads', 'boundary_scan_bytes', 'boundary_direct_rows', 'boundary_direct_hits'):
                 value = event['value']
                 if not str(value).isdecimal():
