@@ -1232,6 +1232,29 @@ The proof does not establish the caller's ranges, base, source spans,
 byte copies or rollback. The partial vector on failure is internal to
 `write_with_offsets`, which returns offsets only on success.
 
+### F46 — plain index path encoding and length resolution
+
+`compat/verify/fori_plain.rs` imports `crates/fori/index/src/plain.rs`,
+F41's `flags.rs` and F17's `layout/name.rs`. For v2 and v3 rows,
+`encode::entry_at` calls `write` with the start of the current entry.
+It preserves the whole existing buffer, appends the path unchanged and
+adds the smallest positive number of zero bytes that aligns the row to
+eight bytes. Alignment is relative to the entry, not the buffer. An
+already aligned name therefore needs eight more bytes.
+
+`layout::plain` uses `length` with the low twelve bits of the flag word.
+Only 4095 permits a delimiter search. A missing delimiter or a result
+below 4095 then fails. The harness proves that for a NUL-free path the
+first zero occurs exactly at its length. Given that search result, the
+flag length resolves to the original length, and `name::next` consumes
+exactly the path and padding, leaving arbitrary following bytes untouched.
+Removing one through eight bytes from the row alone, when present, makes
+`next` reject it at that length.
+
+The caller supplies a valid row start and header, stage 0–3 and the
+first-zero search. This does not verify `memchr`, header serialization,
+allocation or the validity of a path as an index entry.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

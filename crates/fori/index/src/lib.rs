@@ -19,6 +19,7 @@ mod layout;
 mod merge;
 pub use merge::{Edit, WriteOptions};
 mod offsets;
+mod plain;
 mod rewrite;
 mod sections;
 mod sparse;

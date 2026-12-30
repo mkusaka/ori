@@ -84,6 +84,7 @@ MERGE_REGION = "crates/fori/diff/src/text/merge/region.rs"
 DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
+INDEX_PLAIN = "crates/fori/index/src/plain.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
 INDEX_TABLE = "crates/fori/index/src/offsets/table.rs"
 INDEX_BLOCK = "crates/fori/index/src/offsets/block.rs"
@@ -1013,6 +1014,24 @@ PROOFS = [
         ("relocate", INDEX_RAW, "out.push(value);", "out.push(original);", "invariant not satisfied at end of loop body"),
         ("relocate", INDEX_RAW, "i += 1;", "i += 2;", "possible arithmetic underflow/overflow"),
         ("relocate", INDEX_RAW, "    Some(())", "    None", "postcondition not satisfied"),
+    ]),
+    ("F46", "verus", "compat/verify/fori_plain.rs", set(), [
+        ("length", INDEX_PLAIN, "if expected == 4095 {", "if expected >= 4094 {", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("length", INDEX_PLAIN, "if expected == 4095 {", "if expected > 4095 {", "postcondition not satisfied"),
+        ("length", INDEX_PLAIN, "Some(n) if n >= 4095", "Some(n) if n > 4095", "postcondition not satisfied"),
+        ("length", INDEX_PLAIN, "Some(n) if n >= 4095", "Some(n) if n >= 4094", "postcondition not satisfied"),
+        ("length", INDEX_PLAIN, "4095 => Some(n)", "4095 => Some(4095)", "postcondition not satisfied"),
+        ("length", INDEX_PLAIN, "_ => None,", "_ => Some(expected),", "postcondition not satisfied"),
+        ("length", INDEX_PLAIN, "        Some(expected)\n", "        Some(0)\n", "postcondition not satisfied"),
+        ("write", INDEX_PLAIN, "out.extend_from_slice(path);", "out.clear(); out.extend_from_slice(path);", "possible arithmetic underflow/overflow"),
+        ("write", INDEX_PLAIN, "out.extend_from_slice(path);", "out.extend_from_slice(&[]);", "postcondition not satisfied"),
+        ("write", INDEX_PLAIN, "out.len() - start", "out.len()", "postcondition not satisfied"),
+        ("write", INDEX_PLAIN, "out.len() - start", "path.len()", "postcondition not satisfied"),
+        ("write", INDEX_PLAIN, "let pad = 8 - ((out.len()", "let pad = 7 - ((out.len()", "postcondition not satisfied"),
+        ("write", INDEX_PLAIN, "(out.len() - start) % 8", "(out.len() - start) % 4", "postcondition not satisfied"),
+        ("write", INDEX_PLAIN, "[0; 8][..pad]", "[1; 8][..pad]", "postcondition not satisfied"),
+        ("write", INDEX_PLAIN, "[0; 8][..pad]", "[0; 8][..pad % 8]", "postcondition not satisfied"),
+        ("write", INDEX_PLAIN, "[0; 8][..pad]", "[0; 8][..pad - 1]", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

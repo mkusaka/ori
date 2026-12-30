@@ -89,7 +89,7 @@ fn compressed(data: &mut &[u8], names: &mut Vec<u8>, previous: usize, limit: usi
 
 #[inline]
 fn plain(data: &mut &[u8], expected: usize, header: usize) -> Result<usize> {
-    let len = if expected == 4095 { memchr::memchr(0, data).filter(|&n| n >= 4095).ok_or_else(bad)? } else { expected };
+    let len = super::plain::length(expected, || memchr::memchr(0, data)).ok_or_else(bad)?;
     *data = name::next(data, header, len).ok_or_else(bad)?;
     Ok(len)
 }
