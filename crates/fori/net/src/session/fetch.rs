@@ -164,7 +164,8 @@ fn legacy<H: HashKind>(
                 buf.extend_from_slice(b" deepen-not");
             }
             if caps.agent {
-                buf.extend_from_slice(concat!(" agent=fori/", env!("CARGO_PKG_VERSION")).as_bytes());
+                buf.push(b' ');
+                buf.extend_from_slice(super::AGENT);
             }
             if let Some(sid) = caps.client_sid {
                 buf.extend_from_slice(b" session-id=");
@@ -347,8 +348,9 @@ impl<H: HashKind> Session<H> {
             final_ack(&mut reader, haves, mode)?;
             return self.into_pack();
         }
-        let request = protocol::fetch_with(wants, haves, Round::Done, shallow, depth, filter, &self.pack)?;
-        self.caps.request(&mut self.upload, request)?;
+        let header = self.caps.header(super::Command::Fetch)?;
+        let request = protocol::fetch_with(header, wants, haves, Round::Done, (shallow, depth), filter, &self.pack)?;
+        self.upload.request(&request)?;
         let mut reader = Reader::new(&mut self.upload);
         Self::pack_section(&mut reader, &mut self.pack, change)?;
         self.into_pack()
@@ -483,7 +485,7 @@ impl<H: HashKind> Session<H> {
             // Git transport.c: server capability diagnostic.
             return Err(invalid("server does not support wait-for-done"));
         }
-        let mut request = protocol::begin::<H>(b"command=fetch\n")?;
+        let mut request = self.caps.header(super::Command::Fetch)?;
         Packet::Data(b"wait-for-done\n").encode(&mut request)?;
         let mut buf = Vec::with_capacity(70);
         for id in haves {
@@ -494,7 +496,7 @@ impl<H: HashKind> Session<H> {
             Packet::Data(&buf).encode(&mut request)?;
         }
         Packet::Flush.encode(&mut request)?;
-        self.caps.request(&mut self.upload, request)?;
+        self.upload.request(&request)?;
         let mut reader = Reader::new(&mut self.upload);
         if Self::acknowledgments(&mut reader, haves, common)? {
             common.clear();
@@ -532,10 +534,9 @@ impl<H: HashKind> Session<H> {
         if filter.is_some() && !self.supports_filter() {
             return Err(unsupported("server lacks filter support"));
         }
-        self.caps.request(
-            &mut self.upload,
-            protocol::fetch_with(wants, haves, Round::Negotiate, &[], None, filter, &self.pack)?,
-        )?;
+        let header = self.caps.header(super::Command::Fetch)?;
+        let request = protocol::fetch_with(header, wants, haves, Round::Negotiate, (&[], None), filter, &self.pack)?;
+        self.upload.request(&request)?;
         let mut reader = Reader::new(&mut self.upload);
         reader.banded = self.pack.uri_origin.is_some();
         if !Self::acknowledgments(&mut reader, haves, common)? {
@@ -962,7 +963,8 @@ mod tests {
         session.want_ref(b"HEAD")?;
         session.want_ref(b"HEAD")?;
         session.want_ref(b"refs/heads/main")?;
-        let request = protocol::fetch_with::<Sha1>(&[], &[], Round::Done, &[], None, None, &session.pack)?;
+        let header = session.caps.header(crate::session::Command::Fetch)?;
+        let request = protocol::fetch_with::<Sha1>(header, &[], &[], Round::Done, (&[], None), None, &session.pack)?;
         let request = String::from_utf8(request).unwrap();
         assert_eq!(request.matches("want-ref ").count(), 2);
         assert!(request.contains("want-ref HEAD\n"));

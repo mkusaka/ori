@@ -63,7 +63,7 @@ pub fn advertise<H: HashKind>(bytes: &[u8]) -> io::Result<Advertisement<'_, H>> 
     }
 }
 
-pub(crate) fn begin<H: HashKind>(command: &[u8]) -> io::Result<Vec<u8>> {
+fn begin<H: HashKind>(command: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     Packet::Data(command).encode(&mut out)?;
     Packet::Data(format!("object-format={}\n", H::FORMAT.name()).as_bytes()).encode(&mut out)?;
@@ -71,11 +71,10 @@ pub(crate) fn begin<H: HashKind>(command: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 pub fn ls_refs<H: HashKind>(unborn: bool) -> io::Result<Vec<u8>> {
-    ls_refs_with::<H>(unborn, &[])
+    ls_refs_with(begin::<H>(b"command=ls-refs\n")?, unborn, &[])
 }
 
-pub(crate) fn ls_refs_with<H: HashKind>(unborn: bool, prefixes: &[u8]) -> io::Result<Vec<u8>> {
-    let mut out = begin::<H>(b"command=ls-refs\n")?;
+pub(crate) fn ls_refs_with(mut out: Vec<u8>, unborn: bool, prefixes: &[u8]) -> io::Result<Vec<u8>> {
     Packet::Data(b"peel\n").encode(&mut out)?;
     Packet::Data(b"symrefs\n").encode(&mut out)?;
     if unborn {
@@ -115,7 +114,7 @@ pub enum Round {
     Done,
 }
 pub fn fetch<H: HashKind>(wants: &[Id<H>], haves: &[Id<H>], round: Round) -> io::Result<Vec<u8>> {
-    fetch_with(wants, haves, round, &[], None, None, &PackOptions::default())
+    fetch_with(begin::<H>(b"command=fetch\n")?, wants, haves, round, (&[], None), None, &PackOptions::default())
 }
 
 #[derive(Clone, Debug)]
@@ -292,18 +291,17 @@ impl PackOptions {
 }
 
 pub(crate) fn fetch_with<H: HashKind>(
+    mut out: Vec<u8>,
     wants: &[Id<H>],
     haves: &[Id<H>],
     round: Round,
-    shallow: &[Id<H>],
-    depth: Option<Depth>,
+    (shallow, depth): (&[Id<H>], Option<Depth>),
     filter: Option<BlobFilter>,
     options: &PackOptions,
 ) -> io::Result<Vec<u8>> {
     if wants.is_empty() && options.wanted.is_empty() {
         return Err(invalid("fetch needs a want"));
     }
-    let mut out = begin::<H>(b"command=fetch\n")?;
     if options.thin {
         Packet::Data(b"thin-pack\n").encode(&mut out)?;
     }
@@ -523,7 +521,9 @@ mod tests {
             ..Default::default()
         };
         let depth = Depth::Relative(2u32.try_into().unwrap());
-        let wire = fetch_with(&[id], &[id], Round::Done, &[id], Some(depth), Some(BlobFilter::OMIT), &options)?;
+        let header = begin::<Sha1>(b"command=fetch\n")?;
+        let wire =
+            fetch_with(header, &[id], &[id], Round::Done, (&[id], Some(depth)), Some(BlobFilter::OMIT), &options)?;
         let mut rest = wire.as_slice();
         let mut args = Vec::new();
         while !rest.is_empty() {
@@ -576,7 +576,8 @@ mod tests {
         let mut options = PackOptions::default();
         options.wanted.insert(b"refs/heads/main".to_vec(), Vec::new());
         let id = Id::<Sha1>::from_hex(&[b'1'; 40]).unwrap();
-        let request = fetch_with(&[id], &[], Round::Done, &[], None, None, &options)?;
+        let header = begin::<Sha1>(b"command=fetch\n")?;
+        let request = fetch_with(header, &[id], &[], Round::Done, (&[], None), None, &options)?;
         let text = std::str::from_utf8(&request).unwrap();
         assert!(text.contains("want-ref refs/heads/main\n"));
         assert!(text.contains(&format!("want {id}\n")));

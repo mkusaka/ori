@@ -1,4 +1,4 @@
-use super::{Greeting, Negotiated, invalid, line, protocol};
+use super::{Command, Greeting, Negotiated, invalid, line};
 use crate::packet::{Packet, Reader};
 use fori_core::{HashKind, Id, ObjectKind};
 use std::io::{self, BufReader};
@@ -15,7 +15,7 @@ impl Negotiated {
         if self.format() != H::FORMAT || ids.is_empty() || ids.len() > 10000 {
             return Err(invalid("invalid object-info request"));
         }
-        let mut request = protocol::begin::<H>(b"command=object-info\n")?;
+        let mut request = self.caps.header(Command::ObjectInfo)?;
         Packet::Data(b"size\n").encode(&mut request)?;
         Packet::Data(b"type\n").encode(&mut request)?;
         let mut oid = Vec::with_capacity(70);
@@ -27,7 +27,7 @@ impl Negotiated {
             Packet::Data(&oid).encode(&mut request)?;
         }
         Packet::Flush.encode(&mut request)?;
-        self.caps.request(&mut self.upload, request)?;
+        self.upload.request(&request)?;
         let mut reader = Reader::new(BufReader::new(&mut self.upload));
         if line(&mut reader)? != Some(b"size") || line(&mut reader)? != Some(b"type") {
             return Err(invalid("unexpected object-info fields"));

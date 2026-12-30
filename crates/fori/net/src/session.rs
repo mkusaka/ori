@@ -64,27 +64,48 @@ struct Capabilities {
     options: Vec<u8>,
 }
 
+const AGENT: &[u8] = concat!("agent=fori/", env!("CARGO_PKG_VERSION")).as_bytes();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Command {
+    List,
+    Fetch,
+    ObjectInfo,
+    BundleUri,
+}
+
 impl Capabilities {
-    fn request(&self, upload: &mut Channel, mut request: Vec<u8>) -> io::Result<()> {
-        if self.client_sid.is_some() || !self.options.is_empty() || !self.accepted_promisors.is_empty() {
-            let (first, remaining) = crate::packet::parse(&request)?;
-            if matches!(first, Packet::Data(line) if line.starts_with(b"command=")) {
-                let offset = request.len().saturating_sub(remaining.len());
-                let mut capability = Vec::new();
-                if let Some(sid) = self.client_sid {
-                    Packet::Data(format!("session-id={sid}").as_bytes()).encode(&mut capability)?;
-                }
-                if matches!(first, Packet::Data(b"command=ls-refs\n" | b"command=fetch\n")) {
-                    if !self.accepted_promisors.is_empty() {
-                        Packet::Data(&[b"promisor-remote=".as_slice(), &self.accepted_promisors].concat())
-                            .encode(&mut capability)?;
-                    }
-                    capability.extend_from_slice(&self.options);
-                }
-                request.splice(offset..offset, capability);
-            }
+    fn header(&self, command: Command) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        // Git connect.c sends bundle-uri after capabilities, unlike the other commands.
+        match command {
+            Command::List => Packet::Data(b"command=ls-refs\n").encode(&mut out)?,
+            Command::Fetch => Packet::Data(b"command=fetch").encode(&mut out)?,
+            Command::ObjectInfo => Packet::Data(b"command=object-info").encode(&mut out)?,
+            Command::BundleUri => (),
         }
-        upload.request(&request)
+        if self.agent {
+            Packet::Data(AGENT).encode(&mut out)?;
+        }
+        if matches!(command, Command::Fetch | Command::ObjectInfo) {
+            if let Some(sid) = self.client_sid {
+                Packet::Data(format!("session-id={sid}").as_bytes()).encode(&mut out)?;
+            }
+            out.extend_from_slice(&self.options);
+        }
+        if let Some(format) = self.format {
+            Packet::Data(format!("object-format={}", format.name()).as_bytes()).encode(&mut out)?;
+        }
+        if matches!(command, Command::List | Command::Fetch) && !self.accepted_promisors.is_empty() {
+            Packet::Data(&[b"promisor-remote=".as_slice(), &self.accepted_promisors].concat()).encode(&mut out)?;
+        }
+        match command {
+            Command::List => out.extend_from_slice(&self.options),
+            Command::BundleUri => Packet::Data(b"command=bundle-uri\n").encode(&mut out)?,
+            _ => (),
+        }
+        Packet::Delimiter.encode(&mut out)?;
+        Ok(out)
     }
 
     fn record(&mut self, line: &[u8]) -> io::Result<()> {
@@ -159,6 +180,38 @@ impl Capabilities {
         }
         Ok(())
     }
+}
+
+#[test]
+fn metadata_headers_use_only_negotiated_fields() -> io::Result<()> {
+    let mut caps = Capabilities::default();
+    assert_eq!(caps.header(Command::ObjectInfo)?, b"0017command=object-info0001");
+    caps.record(b"agent=peer/1")?;
+    caps.record(b"object-format=sha256")?;
+    caps.client_sid = Some("local");
+    caps.accepted_promisors = b"trusted".as_slice().into();
+    Packet::Data(b"server-option=first").encode(&mut caps.options)?;
+    for (command, fields) in [
+        (
+            Command::ObjectInfo,
+            vec![
+                b"command=object-info".as_slice(),
+                AGENT,
+                b"session-id=local",
+                b"server-option=first",
+                b"object-format=sha256",
+            ],
+        ),
+        (Command::BundleUri, vec![AGENT, b"object-format=sha256", b"command=bundle-uri\n"]),
+    ] {
+        let mut expected = Vec::new();
+        for field in fields {
+            Packet::Data(field).encode(&mut expected)?;
+        }
+        Packet::Delimiter.encode(&mut expected)?;
+        assert_eq!(caps.header(command)?, expected);
+    }
+    Ok(())
 }
 
 enum Greeting {
@@ -405,7 +458,8 @@ impl Negotiated {
                     fori_core::Error::invalid("server doesn't support 'ls-refs'"),
                 ));
             }
-            self.caps.request(&mut self.upload, protocol::ls_refs_with::<H>(self.caps.unborn, prefixes)?)?;
+            let header = self.caps.header(Command::List)?;
+            self.upload.request(&protocol::ls_refs_with(header, self.caps.unborn, prefixes)?)?;
         }
         let mut reader = Reader::new(BufReader::new(&mut self.upload));
         let mut shallow = Vec::new();
@@ -487,9 +541,9 @@ impl<H: HashKind> Session<H> {
         if self.legacy || !self.caps.bundle_uri {
             return Ok(Vec::new());
         }
-        let mut request = protocol::begin::<H>(b"command=bundle-uri\n")?;
+        let mut request = self.caps.header(Command::BundleUri)?;
         Packet::Flush.encode(&mut request)?;
-        self.caps.request(&mut self.upload, request)?;
+        self.upload.request(&request)?;
         let mut reader = Reader::new(&mut self.upload);
         let mut lines = Vec::new();
         let mut remaining = 1usize << 20;
