@@ -27,6 +27,46 @@ fn encoded(version: u32, rows: &[(&[u8], u8)]) -> Result<Vec<u8>> {
 }
 
 #[test]
+fn extension_payloads_stop_before_the_trailer_and_split_monitors_wait() -> Result<()> {
+    use fori_core::{Reason, Sha256};
+
+    fn parse<H: HashKind>(extensions: &[u8]) -> Result<Index<H>> {
+        let mut bytes = b"DIRC\0\0\0\x02\0\0\0\0".to_vec();
+        bytes.extend_from_slice(extensions);
+        encode::finish::<H>(&mut bytes, 0, false)?;
+        Index::parse(bytes)
+    }
+
+    fn check<H: HashKind>() -> Result<()> {
+        let mut data = b"TEST\0\0\0\x01xsdir\0\0\0\0link".to_vec();
+        data.extend_from_slice(&(H::LEN as u32).to_be_bytes());
+        let base = parse::<H>(b"")?;
+        data.extend_from_slice(base.checksum().as_bytes());
+        let end = data.len();
+        // A missing payload byte cannot come from the checksum trailer.
+        assert!(parse::<H>(&data[..end - 1]).is_err());
+        assert!(parse::<H>(&data)?.expand_split(&base)?.is_empty());
+        data.extend_from_slice(b"FSMN\0\0\0\x01!");
+        let split = parse::<H>(&data)?;
+        assert_eq!(split.extension(b"sdir"), Some(b"".as_slice()));
+        assert_eq!(split.extension(b"link"), Some(&data[end - H::LEN..end]));
+        assert_eq!(split.extension(b"FSMN"), Some(b"!".as_slice()));
+        assert!(split.monitor.is_none());
+        assert!(split.expand_split(&base).is_err());
+        assert!(parse::<H>(&data[end..]).is_err());
+        Ok(())
+    }
+
+    check::<Sha1>()?;
+    check::<Sha256>()?;
+    let short = b"link\0\0\0\x01!";
+    assert!(matches!(parse::<Sha1>(short), Err(e) if matches!(e.reason(), Reason::Corrupt(_))));
+    let both = b"link\0\0\0\x01!sdir\0\0\0\x01!";
+    assert!(matches!(parse::<Sha1>(both), Err(e) if matches!(e.reason(), Reason::Unsupported(_))));
+    Ok(())
+}
+
+#[test]
 fn sparse_prefix_excludes_descendants_but_not_later_siblings() -> Result<()> {
     let tree = Entry::<Sha1> {
         path: b"p/a/",
