@@ -12982,9 +12982,14 @@ def refused_push_exchange(r, command, feature, case):
     r.setup('config', 'user.signingKey', 'fixture')
     r.setup('config', 'gpg.program', './decline')
     flags = ['--exec=./receiver']
-    if feature in ('signed', 'both'):
+    if feature == 'atomic':
+        r.setup('-C', peer, 'config', 'receive.advertiseAtomic', 'false')
+        flags.append('--atomic')
+    if feature in ('signed', 'both') or case == 'signed':
         flags.append('--signed')
-    if feature in ('option', 'both'):
+    if case == 'optional':
+        flags.append('--signed=if-asked')
+    if feature in ('option', 'both') or case == 'option':
         flags.append('--push-option=review')
     if case == 'status':
         flags.append('--helper-status' if command == 'send-pack' else '--porcelain')
@@ -13004,6 +13009,108 @@ def refused_push_exchange(r, command, feature, case):
     assert before == r.setup('-C', peer, 'for-each-ref')
     assert not r.setup('for-each-ref', 'refs/remotes/')
     r.setup('-C', peer, 'fsck', '--strict')
+
+
+def atomic_selection(r, command, case):
+    upstream_peer(r)
+    peer = '../peer'
+    r.setup('-C', peer, 'config', 'receive.advertiseAtomic', 'false')
+    tip = r.setup('rev-parse', 'main').strip()
+    zero = b'0'*len(tip)
+    specs = [':']
+    feed = []
+    if case != 'empty':
+        r.setup('branch', 'old')
+        if case in ('reject', 'mixed'):
+            r.setup('commit', '--allow-empty', '-qm', 'advance')
+        r.setup('send-pack', peer, 'main')
+    if case in ('reject', 'mixed'):
+        specs = ['old:main']
+        if case == 'mixed':
+            specs.append('old:other')
+            feed = [b'refs/heads/old', tip, b'refs/heads/other', zero]
+    elif case == 'delete':
+        specs = [':main']
+        feed = [b'(delete)', zero, b'refs/heads/main', tip]
+    elif case == 'excluded':
+        specs.append('^refs/heads/*')
+    elif case == 'unmatched':
+        specs = ['refs/heads/absent*:refs/heads/absent*']
+    before = r.setup('-C', peer, 'for-each-ref')
+    record_push_input(r)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\n').chmod(0o755)
+    r.write('../peer/hooks/pre-receive', b'#!/bin/sh\ncat >input\nexit 1\n').chmod(0o755)
+    yield step(command, '--atomic', '--exec=./receiver', peer, *specs)
+    assert (r.root/'calls').read_bytes() == b'call\n'
+    assert (r.root/'received').read_bytes() == b''
+    if command == 'push':
+        assert (r.root/'seen').read_bytes().split() == feed
+    else:
+        assert not (r.root/'seen').exists()
+    assert not (r.root/peer/'input').exists()
+    assert r.setup('-C', peer, 'for-each-ref') == before
+    assert not r.setup('for-each-ref', 'refs/remotes/')
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
+def atomic_urls(r, position, case):
+    push_series(r, ('first', 'second', 'publish'))
+    peer = '../'+position
+    r.setup('-C', peer, 'config', 'receive.advertiseAtomic', 'false')
+    r.setup('branch', 'old')
+    if case == 'reject':
+        r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('send-pack', peer, 'main')
+    before = r.setup('-C', peer, 'for-each-ref')
+    flags = ['--atomic', '--porcelain', '--no-verify']
+    if case == 'dry':
+        flags.append('--dry-run')
+    yield step('push', *flags, 'pair', 'old:main')
+    assert not (r.root/'seen').exists()
+    assert r.setup('-C', peer, 'for-each-ref') == before
+    assert not r.setup('-C', '../publish', 'for-each-ref')
+    if position == 'second' and case != 'dry':
+        tip = r.setup('rev-parse', 'old')
+        assert r.setup('-C', '../first', 'rev-parse', 'main') == tip
+        assert r.setup('rev-parse', 'pair/main') == tip
+    else:
+        assert not r.setup('for-each-ref', 'refs/remotes/')
+        other = '../first' if position == 'second' else '../second'
+        assert not r.setup('-C', other, 'for-each-ref')
+    for target in ('../first', '../second', '../publish'):
+        r.setup('-C', target, 'fsck', '--strict')
+
+
+def atomic_only(r, case):
+    parent, child = '../parent.git', '../child.git'
+    args = child_capability_setup(r, 'option', case)
+    args[1] = '--recurse-submodules=only'
+    if case != 'option':
+        args.insert(1, '--atomic')
+    r.setup('-C', parent, 'config', 'receive.advertiseAtomic', 'false')
+    r.setup('-C', parent, 'config', 'receive.advertisePushOptions', 'false')
+    r.setup('-C', child, 'config', 'receive.advertiseAtomic', 'false')
+    push_option_receipt(r, child, case != 'missing')
+    r.setup('config', 'remote.origin.receivepack', './receiver')
+    record_push_input(r)
+    yield step(*args)
+    sent = case in ('normal', 'option', 'no-verify')
+    expected = [] if case == 'no-verify' else ['parent']
+    if case != 'parent-veto':
+        expected.append('child')
+    assert (r.root/'events').read_text().splitlines() == expected
+    assert (r.root/'calls').read_bytes() == b'call\n'
+    assert (r.root/'received').read_bytes() == (b'' if case in ('child-veto', 'missing') else b'0000')
+    assert not (r.root/parent/'input').exists()
+    if sent:
+        assert (r.root/child/'receipt').read_bytes() == b'1|review|\n'
+    else:
+        assert not (r.root/child/'input').exists()
+    for repo, peer in (('.', parent), ('sub', child)):
+        tip = r.setup('-C', repo, 'rev-parse', 'HEAD' if repo == 'sub' and sent else 'HEAD^')
+        assert r.setup('-C', repo, 'rev-parse', 'origin/main') == tip
+        assert r.setup('-C', peer, 'rev-parse', 'main') == tip
+        r.setup('-C', peer, 'fsck', '--strict')
 
 
 def refused_parent_exchange(r, feature, case):
@@ -14261,6 +14368,53 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'send-pack.invalid-option': lambda r: send_invalid_status(r, 'option'),
          'send-pack.invalid-quiet': lambda r: send_invalid_status(r, 'quiet', helper=False),
          'send-pack.invalid-verbose': lambda r: send_invalid_status(r, 'verbose', helper=False),
+         'push.atomic-missing': lambda r: refused_push_exchange(r, 'push', 'atomic', 'normal'),
+         'push.atomic-same': lambda r: refused_push_exchange(r, 'push', 'atomic', 'same'),
+         'push.atomic-dry': lambda r: refused_push_exchange(r, 'push', 'atomic', 'dry-run'),
+         'push.atomic-ssh': lambda r: refused_push_exchange(r, 'push', 'atomic', 'ssh'),
+         'push.atomic-masked': lambda r: refused_push_exchange(r, 'push', 'atomic', 'masked'),
+         'push.atomic-exit': lambda r: refused_push_exchange(r, 'push', 'atomic', 'exit'),
+         'push.atomic-status': lambda r: refused_push_exchange(r, 'push', 'atomic', 'status'),
+         'push.atomic-signed': lambda r: refused_push_exchange(r, 'push', 'atomic', 'signed'),
+         'push.atomic-optional': lambda r: refused_push_exchange(r, 'push', 'atomic', 'optional'),
+         'push.atomic-option': lambda r: refused_push_exchange(r, 'push', 'atomic', 'option'),
+         'push.atomic-veto': lambda r: refused_push_exchange(r, 'push', 'atomic', 'veto'),
+         'push.atomic-no-verify': lambda r: refused_push_exchange(r, 'push', 'atomic', 'no-verify'),
+         'push.atomic-empty': lambda r: atomic_selection(r, 'push', 'empty'),
+         'push.atomic-unmatched': lambda r: atomic_selection(r, 'push', 'unmatched'),
+         'push.atomic-excluded': lambda r: atomic_selection(r, 'push', 'excluded'),
+         'push.atomic-reject': lambda r: atomic_selection(r, 'push', 'reject'),
+         'push.atomic-mixed': lambda r: atomic_selection(r, 'push', 'mixed'),
+         'push.atomic-delete': lambda r: atomic_selection(r, 'push', 'delete'),
+         'push.atomic-urls-first': lambda r: atomic_urls(r, 'first', 'same'),
+         'push.atomic-urls-middle': lambda r: atomic_urls(r, 'second', 'same'),
+         'push.atomic-urls-first-reject': lambda r: atomic_urls(r, 'first', 'reject'),
+         'push.atomic-urls-middle-reject': lambda r: atomic_urls(r, 'second', 'reject'),
+         'push.atomic-urls-first-dry': lambda r: atomic_urls(r, 'first', 'dry'),
+         'push.atomic-urls-middle-dry': lambda r: atomic_urls(r, 'second', 'dry'),
+         'push.atomic-only': lambda r: atomic_only(r, 'normal'),
+         'push.atomic-only-option': lambda r: atomic_only(r, 'option'),
+         'push.atomic-only-missing': lambda r: atomic_only(r, 'missing'),
+         'push.atomic-only-dry': lambda r: atomic_only(r, 'dry-run'),
+         'push.atomic-only-parent-veto': lambda r: atomic_only(r, 'parent-veto'),
+         'push.atomic-only-child-veto': lambda r: atomic_only(r, 'child-veto'),
+         'push.atomic-only-no-verify': lambda r: atomic_only(r, 'no-verify'),
+         'send-pack.atomic-missing': lambda r: refused_push_exchange(r, 'send-pack', 'atomic', 'normal'),
+         'send-pack.atomic-same': lambda r: refused_push_exchange(r, 'send-pack', 'atomic', 'same'),
+         'send-pack.atomic-dry': lambda r: refused_push_exchange(r, 'send-pack', 'atomic', 'dry-run'),
+         'send-pack.atomic-ssh': lambda r: refused_push_exchange(r, 'send-pack', 'atomic', 'ssh'),
+         'send-pack.atomic-masked': lambda r: refused_push_exchange(r, 'send-pack', 'atomic', 'masked'),
+         'send-pack.atomic-exit': lambda r: refused_push_exchange(r, 'send-pack', 'atomic', 'exit'),
+         'send-pack.atomic-status': lambda r: refused_push_exchange(r, 'send-pack', 'atomic', 'status'),
+         'send-pack.atomic-signed': lambda r: refused_push_exchange(r, 'send-pack', 'atomic', 'signed'),
+         'send-pack.atomic-optional': lambda r: refused_push_exchange(r, 'send-pack', 'atomic', 'optional'),
+         'send-pack.atomic-option': lambda r: refused_push_exchange(r, 'send-pack', 'atomic', 'option'),
+         'send-pack.atomic-empty': lambda r: atomic_selection(r, 'send-pack', 'empty'),
+         'send-pack.atomic-unmatched': lambda r: atomic_selection(r, 'send-pack', 'unmatched'),
+         'send-pack.atomic-excluded': lambda r: atomic_selection(r, 'send-pack', 'excluded'),
+         'send-pack.atomic-reject': lambda r: atomic_selection(r, 'send-pack', 'reject'),
+         'send-pack.atomic-mixed': lambda r: atomic_selection(r, 'send-pack', 'mixed'),
+         'send-pack.atomic-delete': lambda r: atomic_selection(r, 'send-pack', 'delete'),
          'send-pack.refused-signed': lambda r: refused_push_exchange(r, 'send-pack', 'signed', 'normal'),
          'send-pack.refused-option': lambda r: refused_push_exchange(r, 'send-pack', 'option', 'normal'),
          'send-pack.refused-both': lambda r: refused_push_exchange(r, 'send-pack', 'both', 'normal'),

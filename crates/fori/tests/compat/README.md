@@ -255,6 +255,8 @@ With `FORI_GIT` and `FORI` set, run `python3 -B filter_files_controls.py` here f
 
 Use `run.py --filter '^(push|send-pack)\.refused-'` with both Git and the candidate. The receiver records its input before running the normal protocol. Missing required capabilities must leave the input empty, not `0000`, even during a dry run or when a wrapper masks the receiver exit. A local hook veto still sends `0000`. A failed child closes the parent connection, while a parent veto skips the child. A fatal URL stops its remaining URLs, not independent members of a remote group.
 
+Use `--filter '^(push|send-pack)\.atomic-'` with `receive.advertiseAtomic=false` fixtures to distinguish empty selections from current or rejected refs. Check that an incapable URL stops later publications without undoing earlier receipts. In child-only mode, the parent must receive no commands and the child must receive the requested push option, not an atomic request inherited from the parent.
+
 In recursive failures, the child receiver’s EOF diagnostic can arrive before or after the parent reports the failed submodule. Inspect the two raw stderr files from `--keep` alongside the recorded input, hook feeds, exit status and tips.
 
 ## Check late receiver exits

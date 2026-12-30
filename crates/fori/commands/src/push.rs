@@ -1202,16 +1202,16 @@ fn push_url<H: HashKind>(
     };
     // Git dies before sending a flush. Keep the fatal result even when the
     // receiver reports the EOF as a nonzero exit, but surface real wait errors.
-    let fatal = |session: Download<H>, message: &'static str| {
+    let fatal = |session: Download<H>, error: Error| {
         if direct()?
             && let Download::Wire(wire) = session
         {
-            eprintln!("fatal: {message}");
+            eprintln!("fatal: {error}");
             receiver_code(wire.abort_push())?;
             Ok(ExitStatus::Fatal)
         } else {
             session.finish().map_err(transfer::transport_error)?;
-            Err(Error::invalid(message))
+            Err(error)
         }
     };
     if order.len() != plan.rows.len() || !plan.errors.is_empty() {
@@ -1319,11 +1319,25 @@ fn push_url<H: HashKind>(
     } else {
         revision::minimum(&ctx.repo.config, &store)?
     };
-    if rows.iter().any(|r| r.decision.send())
-        && let Download::Wire(wire) = &session
-    {
-        wire.check_push(opts.atomic, rows.iter().any(|r| r.decision.send() && r.change.new.is_null()))
-            .map_err(transfer::transport_error)?;
+    // send-pack checks capabilities for the entire ref list, even if no row
+    // will be sent. An empty list and a child-only parent never reach that check.
+    let empty = rows.is_empty() && destinations().next().is_none();
+    let child_only = opts.recursion == Recursion::Only && matches!(&session, Download::Wire(_)) && direct()?;
+    let mut atomic_error = None;
+    if let Download::Wire(wire) = &session {
+        let atomic = opts.atomic && !child_only;
+        let direct_atomic = atomic && !empty && direct()?;
+        if direct_atomic || rows.iter().any(|r| r.decision.send()) {
+            let deleting = rows.iter().any(|r| r.decision.send() && r.change.new.is_null());
+            if direct_atomic && !opts.preview {
+                // Only the atomic refusal can yield to a veto, never protocol or deletion checks.
+                wire.check_push(false, deleting).map_err(transfer::transport_error)?;
+                atomic_error = wire.check_push(true, false).err().map(transfer::transport_error);
+            } else {
+                // A fatal preview truncates the URL list even for an up-to-date peer.
+                wire.check_push(atomic, deleting).map_err(transfer::transport_error)?;
+            }
+        }
     }
     let required =
         fori_net::session::HelperPushOptions { force_if_includes: helper_options && includes, values: push_options };
@@ -1434,17 +1448,20 @@ fn push_url<H: HashKind>(
         Some(children::Plan::Ready(plan)) => Some(plan),
         None => None,
     };
-    // send_pack checks for an empty ref list before testing capabilities.
-    // A direct receiver sees EOF here, unlike an ordinary up-to-date flush.
-    let empty = rows.is_empty() && destinations().next().is_none();
-    // A veto is recoverable even if the receiver lacks a requested feature.
-    if (!empty || opts.depth != 0)
-        && let Some(message) = capability_error
-    {
-        return fatal(session, message);
-    }
+    // send-pack diagnoses signing before atomicity, then push options.
     if !empty && nonce.is_none() && opts.signed == Signing::IfAsked {
         eprintln!("warning: not sending a push certificate since the receiving end does not support --signed push");
+    }
+    if let Some(error) = atomic_error
+        && !(nonce.is_none() && opts.signed == Signing::Required)
+    {
+        return fatal(session, error);
+    }
+    if !child_only
+        && (!empty || opts.depth != 0)
+        && let Some(message) = capability_error
+    {
+        return fatal(session, Error::invalid(message));
     }
     if opts.atomic
         && opts.recursion != Recursion::Only
@@ -1541,7 +1558,7 @@ fn push_url<H: HashKind>(
         session = before_send(session)?;
         let published = match plan.publish(ctx, opts.dry) {
             Ok(ExitStatus::Success) => Ok(()),
-            Ok(_) => return fatal(session, "failed to push all needed submodules"),
+            Ok(_) => return fatal(session, Error::invalid("failed to push all needed submodules")),
             Err(error) => Err(error),
         };
         session = checked(session, published)?;
