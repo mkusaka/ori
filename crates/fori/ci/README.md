@@ -58,12 +58,31 @@ number of green jobs. Each report lists closed assigned jobs longest first:
 - Optional full timestamped logs named `JOB_ID.log` beside the JSON give
   estimates within the first native action. These are **not additional**
   seconds. Recognized command groups end at the next group; the last group
-  in a truncated log has no estimate. Restore duration does not prove a hit.
+  in a truncated log has no estimate. `git-hit`, `rust-hit`, `git-miss` and
+  `rust-miss` are seconds in cache actions with explicit restore or miss
+  messages matching the requested key. A lookup alone is not a successful
+  restore. Unresolved groups remain `restore`. A hit does not imply a warm
+  compiler, correct Git installation or successful test.
+- On Linux, `packages` measures the start of `upstream.sh` through package
+  installation, including index refresh. `git` measures the remaining build
+  or verification. Older logs and failed installs without the completion
+  marker keep both costs together under `git`.
 
 `partial` excludes live or unassigned jobs from totals and requests review
 (exit 1). `closed` describes timestamps, not success or coverage. A snapshot
 can predate the creation of downstream jobs. The combined peak sweeps all
 closed intervals together, not the sum of independent pool maxima.
+
+### Native setup
+
+Only lint needs the optional Rust formatter and linter. Linux functional
+checks can set `FORI_FUNCTIONAL_ONLY: 'true'` to retain Git dependencies and
+`strace` without installing Valgrind and kernel tools. This also applies to
+Git setup after mixed client transfers. Leave it unset for work counts,
+profiles, search measurements and overlap metrics, including consumers that
+restore static clients. Git cache hits still require runtime dependencies
+and verification. Changing `upstream.sh` invalidates the Git installation
+cache; compare like-for-like cold and warm jobs separately.
 
 ## Replay a machine limit before launching a batch
 

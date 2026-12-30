@@ -25,6 +25,8 @@ concurrency:
   group: fori-mixed-${{ github.ref }}-${{ inputs.part || 'push' }}
   cancel-in-progress: true
 env:
+  # Includes Git setup after same-run transfers, not just the producers.
+  FORI_FUNCTIONAL_ONLY: 'true'
   RUSTUP_TOOLCHAIN: 1.100.1
   FORI: ${{ github.workspace }}/crates/fori/target/release/fori
   SUITE: crates/fori/tests/compat

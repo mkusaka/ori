@@ -47,6 +47,26 @@ class Timings(unittest.TestCase):
                             '2026-01-01T01:00:15.0000000Z ##[group]Run actions/cache@outside\n')
             self.assertEqual(native_times(path)['build'], 3)
 
+    def test_cache_decisions_and_packages_partition_closed_groups(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / '1.log'
+            messages = ['##[group]Run ./crates/fori/ci', '##[group]Run actions/cache@pin',
+                        '  key: fori-git-a', 'Cache restored from key: fori-git-a',
+                        '##[group]Run bash crates/fori/ci/upstream.sh', 'Linux dependencies installed',
+                        '##[group]Run actions/cache@pin', '  key: fori-rust-b',
+                        'Cache not found for input keys: fori-rust-b', '##[group]Run tests']
+
+            def replay(lines):
+                path.write_text(''.join(f'2026-01-01T01:00:{i:02}Z {line}\n' for i, line in enumerate(lines)))
+                return native_times(path)
+
+            self.assertEqual(replay(messages), {'wrapper': 1, 'git-hit': 3, 'packages': 1,
+                                                'git': 1, 'rust-miss': 3})
+            self.assertEqual(replay(messages[:6]), {'wrapper': 1, 'git-hit': 3})
+            messages[3] = 'Cache hit for: fori-git-a'
+            messages[8] = 'Cache restored from key: fori-rust-other'
+            self.assertEqual(replay(messages), {'wrapper': 1, 'restore': 6, 'packages': 1, 'git': 1})
+
     def test_partial_snapshot_separates_wait_and_overlapping_pool_minutes(self):
         with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as output:
             path = Path(tmp) / 'jobs.json'

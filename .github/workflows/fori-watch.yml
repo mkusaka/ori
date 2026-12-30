@@ -26,6 +26,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./crates/fori/ci
+        env:
+          FORI_FUNCTIONAL_ONLY: 'true'
       - working-directory: crates/fori
         run: |
           cargo build --locked --release -p fori-watch
