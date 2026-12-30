@@ -1665,6 +1665,119 @@ def check_index_virtual_tree(repo, tool, case):
     check_duplicate_receipts(repo, tool, case, data, entries, entries, {tree})
 
 
+def check_empty_walk(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    empty = git('mktree').strip()
+    other = git('hash-object', '-w', '--stdin', data=b'other').strip()
+    parent = git('mktree', data=b'040000 tree ' + empty + b'\td\n').strip()
+    commit = git('commit-tree', empty.decode(), '-m', 'empty').strip()
+    git('tag', '-a', 'empty', '-m', 'empty', empty.decode())
+    tag = git('rev-parse', 'empty').strip()
+    rows = [empty, other]
+    if case.endswith('-boundary'):
+        rows.append(parent)
+    name = git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(rows) + b'\n').strip().decode()
+    donor = directory / f'pack-{name}.pack'
+    os.utime(donor, (1500000000,) * 2)
+    donor.with_suffix('.promisor').write_bytes(b'peer\n')
+    if case.endswith('-midx'):
+        git('multi-pack-index', 'write')
+    git('prune-packed')
+    before = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+    flags = ['--revs', '--exclude-promisor-objects-best-effort']
+    for root in (empty, parent, commit, tag):
+        expected = [] if root == parent and parent in rows else sorted({root, empty})
+        assert pack_members(repo, tool, *flags, data=root + b'\n') == expected
+    # Both the root and a descendant can name the same in-memory tree.
+    assert pack_members(repo, tool, *flags, data=empty + b'\n' + commit + b'\n') == sorted([empty, commit])
+    assert before == {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+    git('fsck', '--strict', '--full')
+
+
+def check_empty_retry(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    empty = git('mktree').strip()
+    entries = [empty]
+    tree = empty
+    if case.startswith('index-empty-dir'):
+        names = (b'a', b'b', b'c') if case.endswith('-shared') else (b'd',)
+        body = b''.join(b'040000 tree ' + empty + b'\t' + name + b'\n' for name in names)
+        tree = git('mktree', data=body).strip()
+        entries.append(tree)
+    commits = []
+    for i in range(4):
+        parents = ['-p', commits[-1].decode()] if commits else []
+        commits.append(git('commit-tree', tree.decode(), '-m', str(i), *parents).strip())
+    entries.extend(commits)
+    if case.startswith('index-empty-tag'):
+        git('tag', '-a', 'empty', '-m', 'empty', empty.decode())
+        entries.append(git('rev-parse', 'empty').strip())
+    incoming = entries.copy()
+    expected = {empty, *commits[:-1]}
+    retry = {empty}
+    if case.endswith('-external'):
+        incoming.remove(empty)
+    elif case.endswith('-split'):
+        incoming.remove(commits[0])
+    elif case.endswith('-tip'):
+        incoming = commits[-1:]
+        if tree != empty:
+            # The empty directory is only reachable through a local tree,
+            # not an outgoing lookup in the incoming tip itself.
+            expected.add(tree)
+            retry = None
+    data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(reversed(incoming)) + b'\n')
+    if case.endswith('-fresh'):
+        for oid in entries:
+            name = oid.decode()
+            (directory.parent / name[:2] / name[2:]).unlink()
+        expected = {empty}
+        retry = None
+    if case.endswith('-alternate'):
+        # A verified singleton in an alternate is not a local receipt.
+        keep = repo.root / 'borrowed/pack'
+        keep.mkdir(parents=True)
+        name = git('pack-objects', 'borrowed/pack/pack', data=empty + b'\n').strip().decode()
+        marker = keep / f'pack-{name}.promisor'
+        marker.write_bytes(b'peer\n')
+        os.utime(marker.with_suffix('.pack'), (1500000000,) * 2)
+        repo.write('.git/objects/info/alternates', b'../../borrowed\n')
+        before = {p: (p.stat().st_ino, p.read_bytes()) for p in keep.iterdir()}
+    if case.endswith(('-packed', '-marked', '-singleton', '-midx')):
+        rows = [empty] if case.endswith('-singleton') else entries
+        name = git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(rows) + b'\n').strip().decode()
+        pack = directory / f'pack-{name}.pack'
+        os.utime(pack, (1500000000,) * 2)
+        if case.endswith(('-marked', '-singleton')):
+            pack.with_suffix('.promisor').touch()
+            if case.endswith('-marked'):
+                expected = {empty}
+            retry = None
+        if case.endswith('-midx'):
+            git('multi-pack-index', 'write')
+            retry = None
+        git('prune-packed')
+    check_duplicate_receipts(repo, tool, case, data, entries, incoming, expected, retry=retry)
+    if case.endswith('-alternate'):
+        assert before == {p: (p.stat().st_ino, p.read_bytes()) for p in keep.iterdir()}
+
+
+def check_empty_unreferenced(repo, tool, case):
+    git = repo.setup
+    empty = git('mktree').strip()
+    blob = git('hash-object', '-w', '--stdin', data=b'').strip()
+    # A zero-length blob and the presence of an empty tree in the incoming
+    # pack are not themselves outgoing tree lookups.
+    tree = git('mktree', data=b'100644 blob ' + blob + b'\tf\n').strip()
+    entries = [empty, blob, tree]
+    if case.endswith('-commit'):
+        entries.append(git('commit-tree', tree.decode(), '-m', 'nonempty').strip())
+    data = git('pack-objects', '--stdout', data=b'\n'.join(entries) + b'\n')
+    check_duplicate_receipts(repo, tool, case, data, entries, entries, set(), empty_pack=case.endswith('-commit'))
+
+
 def check_index_midx(repo, tool, case):
     git = repo.setup
     directory = repo.root / '.git/objects/pack'
@@ -1756,7 +1869,8 @@ def check_index_midx(repo, tool, case):
         assert len(list((directory / 'multi-pack-index.d').glob('*.midx'))) == len(donors)
     else:
         assert (directory / 'multi-pack-index').is_file()
-    check_duplicate_receipts(repo, tool, case, data, entries, incoming, expected)
+    retry = {blob, tree} if case == 'index-midx-retry' else None
+    check_duplicate_receipts(repo, tool, case, data, entries, incoming, expected, retry=retry)
     git('-c', 'core.multiPackIndex=true', 'multi-pack-index', 'verify')
 
 
@@ -1806,10 +1920,10 @@ def check_index_duplicate(repo, tool, case):
             (directory.parent / name[:2] / name[2:]).unlink()
         if case == 'index-duplicate-fresh':
             protected.clear()
-    check_duplicate_receipts(repo, tool, case, data, entries, incoming, protected, tree if empty else None)
+    check_duplicate_receipts(repo, tool, case, data, entries, incoming, protected, retry={tree} if empty else None)
 
 
-def check_duplicate_receipts(repo, tool, case, data, entries, incoming, protected, empty_tree=None, *, empty_pack=False):
+def check_duplicate_receipts(repo, tool, case, data, entries, incoming, protected, *, retry=None, empty_pack=False):
     git = repo.setup
     directory = repo.root / '.git/objects/pack'
     digest = data[-hashlib.new(repo.algo).digest_size:].hex()
@@ -1834,7 +1948,7 @@ def check_duplicate_receipts(repo, tool, case, data, entries, incoming, protecte
     if case.startswith('index-tag-'):
         args.append('--rev-index')
     # Exercise both possible output versions and a further retry.
-    for attempt in range(4 if case.startswith('index-midx-') else 2):
+    for attempt in range(4 if retry or case.startswith(('index-midx-', 'index-empty-')) else 2):
         code, out, err = repo.call(tool, args, data)
         assert (code, out) == (0, b'pack\t' + digest.encode() + b'\n'), (code, out, err)
         assert primary.with_suffix('.pack').read_bytes() == data
@@ -1850,11 +1964,8 @@ def check_duplicate_receipts(repo, tool, case, data, entries, incoming, protecte
             elif idx not in before:
                 assert idx.with_suffix('.promisor').read_bytes() == b''
                 extra.append(ids)
-        if case == 'index-midx-retry' and attempt:
-            assert len(extra) == 2 and set(entries[:2]) in extra and protected in extra, extra
-        elif empty_tree and attempt and tool == repo.git:
-            # Git also repacks its virtual tree by itself on the second write.
-            assert len(extra) == 2 and {empty_tree} in extra and protected in extra, extra
+        if retry and attempt:
+            assert len(extra) == 2 and retry in extra and protected in extra, extra
         else:
             assert extra == ([protected] if protected or empty_pack else []), (case, attempt, extra, protected)
         after = inventory()
@@ -1867,7 +1978,7 @@ def check_duplicate_receipts(repo, tool, case, data, entries, incoming, protecte
         if not attempt:
             first = after
             git('prune-packed')
-        elif case == 'index-midx-retry' and attempt == 1:
+        elif retry and attempt == 1:
             assert first.keys() <= after.keys()
             if tool != repo.git:
                 assert first.items() <= after.items()
@@ -6854,6 +6965,26 @@ def main():
                   'index-mixed-repeat',
                   'index-mixed-grow',
                   'index-mixed-large',
+                  'pack-empty-marked',
+                  'pack-empty-midx',
+                  'pack-empty-boundary',
+                  'index-empty-external',
+                  'index-empty-split',
+                  'index-empty-tip',
+                  'index-empty-packed',
+                  'index-empty-marked',
+                  'index-empty-singleton',
+                  'index-empty-midx',
+                  'index-empty-tag',
+                  'index-empty-tag-external',
+                  'index-empty-dir',
+                  'index-empty-dir-external',
+                  'index-empty-dir-tip',
+                  'index-empty-dir-fresh',
+                  'index-empty-dir-shared',
+                  'index-empty-alternate',
+                  'index-empty-unreferenced',
+                  'index-empty-unreferenced-commit',
                   'index-virtual-root',
                   'index-virtual-chain',
                   'index-virtual-absent',
@@ -7011,6 +7142,12 @@ def main():
                 check_delta_protection(repo, args.fori.resolve(), case)
             elif case.startswith('index-mixed-'):
                 check_index_mixed(repo, args.fori.resolve(), case)
+            elif case.startswith('pack-empty-'):
+                check_empty_walk(repo, args.fori.resolve(), case)
+            elif case.startswith('index-empty-unreferenced'):
+                check_empty_unreferenced(repo, args.fori.resolve(), case)
+            elif case.startswith('index-empty-'):
+                check_empty_retry(repo, args.fori.resolve(), case)
             elif case.startswith('index-virtual-'):
                 check_index_virtual_tree(repo, args.fori.resolve(), case)
             elif case.startswith('index-midx-'):

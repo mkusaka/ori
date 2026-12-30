@@ -991,11 +991,11 @@ pub(super) fn cruft_closure<H: HashKind>(
 struct Protection<H: HashKind> {
     incoming: HashSet<Id<H>>,
     pending: HashSet<Id<H>>,
-    indexed_copies: Vec<(crate::prune_packed::Pack<H>, crate::prune_packed::Stamp)>,
+    candidates: Vec<(crate::prune_packed::Pack<H>, crate::prune_packed::Stamp)>,
 }
 
-// A MIDX can keep selecting an ordinary pack even after a successful
-// receive. Reuse only an exact, still marked group, not a union of packs.
+// MIDX and in-memory lookups can keep winning after a successful receive.
+// Reuse only an exact, still marked group, not a union of packs.
 fn already_protected<H: HashKind>(
     packs: &[(crate::prune_packed::Pack<H>, crate::prune_packed::Stamp)],
     copies: &[Id<H>],
@@ -1031,7 +1031,8 @@ fn marked_members<H: HashKind>(
     protection: &mut Protection<H>,
 ) -> Result<(HashSet<Id<H>>, bool)> {
     use crate::prune_packed::{Stamp, midx_catalogs};
-    let Protection { incoming, pending, indexed_copies } = protection;
+    let Protection { incoming, pending, candidates } = protection;
+    let empty_tree = fori_core::hash_object(ObjectKind::Tree, b"")?;
     let mut marked = HashSet::new();
     let mut skip_empty = false;
     // Apply the lowest priority copies first. A local pack beats any
@@ -1113,11 +1114,18 @@ fn marked_members<H: HashKind>(
             if !unchanged || marker != Stamp::get(&pack.path.with_extension("promisor"))? {
                 return Err(Error::invalid("promisor source changed during enumeration"));
             }
-            if indexed && let Some(marker) = marker {
-                indexed_copies.push((pack, marker));
+            if let Some(marker) = marker
+                && (indexed || (expand && pack.catalog.find(&empty_tree)?.is_some()))
+            {
+                candidates.push((pack, marker));
             }
         }
     }
+    // Git consults its in-memory empty tree before any physical source.
+    // Let the walk reach it even through a marked or incoming copy.
+    marked.remove(&empty_tree);
+    incoming.remove(&empty_tree);
+    pending.remove(&empty_tree);
     Ok((marked, skip_empty))
 }
 
@@ -1130,11 +1138,11 @@ pub(super) fn local_dependencies<H: HashKind>(
 ) -> Result<Option<Vec<Id<H>>>> {
     let incoming: HashSet<_> = incoming.collect();
     let pending = roots.iter().copied().filter(|id| incoming.contains(id)).collect();
-    let mut protection = Protection { incoming, pending, indexed_copies: Vec::new() };
+    let mut protection = Protection { incoming, pending, candidates: Vec::new() };
     let (marked, skip_empty) = marked_members(store, midx, &mut protection)?;
-    let Protection { incoming: mut seen, mut pending, indexed_copies } = protection;
+    let Protection { incoming: mut seen, mut pending, candidates } = protection;
     // A local lookup can start Git's child even if every root is an
-    // incoming tree. Only the virtual empty tree survives that boundary.
+    // incoming tree. The virtual empty tree is handled by the walk.
     let mut copies = Vec::new();
     let mut tree_root = false;
     if !pending.is_empty() {
@@ -1142,7 +1150,7 @@ pub(super) fn local_dependencies<H: HashKind>(
         for id in &roots {
             if pending.remove(id) {
                 match reader.stored_header(id)? {
-                    (ObjectKind::Tree, size) if size != 0 => tree_root = true,
+                    (ObjectKind::Tree, _) => tree_root = true,
                     _ => copies.push(*id),
                 }
             }
@@ -1170,7 +1178,7 @@ pub(super) fn local_dependencies<H: HashKind>(
             }
         }
     }
-    if !copies.is_empty() && already_protected(&indexed_copies, &copies)? {
+    if !copies.is_empty() && already_protected(&candidates, &copies)? {
         return Ok(None);
     }
     // None skips publication. Some([]) installs one marked zero-row pack.

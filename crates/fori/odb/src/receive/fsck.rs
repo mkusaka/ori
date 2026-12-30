@@ -465,7 +465,7 @@ impl<H: HashKind> Resolver<'_, H> {
                 if expected == ObjectKind::Tree && id == store.empty_tree {
                     // Git's in-memory tree is available even in an empty store
                     // and survives a refresh caused by another missing edge.
-                    virtual_tree |= options.promisor.is_some() && kind != ObjectKind::Tree;
+                    virtual_tree |= options.promisor.is_some();
                 } else if outgoing && (all_local || order.is_some()) {
                     let copy = local.get_mut(index).ok_or_else(invalid)?;
                     if matches!(copy, CopyState::Absent) {

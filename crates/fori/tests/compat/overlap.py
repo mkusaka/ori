@@ -2021,6 +2021,8 @@ def filter_peer(r):
         check(original.exists() and (dest / 'peer').exists(), 'retired after loss of external index')
 
 
+@case('index-empty-before')
+@case('index-empty-after')
 @case('index-midx-before')
 @case('index-midx-after')
 @case('index-zero-before')
@@ -2039,7 +2041,21 @@ def index_duplicate(r):
     # The native protection index must become visible before the incoming
     # one, while its own pin is live.
     donors = {}
-    if r.name.startswith('index-zero-'):
+    if r.name.startswith('index-empty-'):
+        # A marked donor already contains the empty tree, but its in-memory
+        # lookup still requires a separate singleton before this receive.
+        empty = r.git('mktree')
+        other = r.git('hash-object -w --stdin', b'other')
+        name = r.git('pack-objects .git/objects/pack/pack', empty + b'\n' + other + b'\n').decode()
+        donor = r.packs / f'pack-{name}.pack'
+        os.utime(donor, (1500000000,) * 2)
+        donor.with_suffix('.promisor').write_bytes(b'prior\n')
+        r.git('prune-packed')
+        donors = {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.iterdir()}
+        tree = r.git('mktree', b'040000 tree ' + empty + b'\td\n')
+        data = r.run('pack-objects --stdout', tree + b'\n' + empty + b'\n')
+        protected = {empty}
+    elif r.name.startswith('index-zero-'):
         # The root commit has a stored tree but no parents. Its protection
         # pack has no rows, yet must follow the same index-last protocol.
         data = r.run('pack-objects --stdout --revs', r.a.encode() + b'\n')
@@ -2118,13 +2134,24 @@ def index_duplicate(r):
     check(primary.exists() and primary.with_suffix('.pack').read_bytes() == data.stdout, 'wrong incoming pack')
     if donors:
         for path, saved_donor in donors.items():
-            check((path.stat().st_ino, path.read_bytes()) == saved_donor, 'indexed donor changed')
-        r.git('multi-pack-index verify')
+            check((path.stat().st_ino, path.read_bytes()) == saved_donor, 'protection donor changed')
+        if r.name.startswith('index-midx-'):
+            r.git('multi-pack-index verify')
     extra, = set(r.packs.glob('*.idx')) - {primary} - donors.keys()
     rows = r.git('show-index', extra.read_bytes()).splitlines()
     check(len(rows) == len(protected) and {row.split()[1] for row in rows} == protected,
           'wrong protected parents')
     check(extra.with_suffix('.promisor').read_bytes() == b'', 'wrong protected marker')
+    if r.name.startswith('index-empty-'):
+        r.git(['verify-pack', extra])
+        # After a failed first attempt, the replacement pin may still own
+        # the original destination. Reuse the successful retry, not that pin.
+        if r.exe != GIT:
+            inventory = {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.iterdir()}
+            again = r.run(cmd, data.stdout, r.exe)
+            check(not again.returncode and again.stdout == receipt, 'singleton replay failed')
+            check(inventory == {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.iterdir()},
+                  'singleton replay changed the pack inventory')
     if r.name.startswith('index-zero-'):
         r.git(['verify-pack', extra])
         body = extra.with_suffix('.pack').read_bytes()
