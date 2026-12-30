@@ -142,6 +142,12 @@ fn follow_rename<H: HashKind>(
     Ok(())
 }
 
+// Compare the intended entries after post-index-change but before rerere can stage a resolution.
+pub(super) struct Publication<'a, H: HashKind> {
+    pub(super) progress: Progress,
+    pub(super) verify: &'a dyn Fn(&fori_index::Image<H>) -> Result<()>,
+}
+
 pub(crate) enum MailResult {
     Direct(ExitStatus),
     ThreeWay(ExitStatus, Progress),
@@ -408,11 +414,16 @@ impl<'a> MailPatch<'a> {
         Ok(Self { opts, fallback, patches: Ok(patches) })
     }
     pub(crate) fn apply<H: HashKind>(self, ctx: &Context<'_>) -> Result<ExitStatus> {
-        match self.apply_mail::<H>(ctx, b"")? {
+        match self.apply_mail::<H>(ctx, b"", |_| Ok(()))? {
             MailResult::Direct(status) | MailResult::ThreeWay(status, _) => Ok(status),
         }
     }
-    pub(crate) fn apply_mail<H: HashKind>(self, ctx: &Context<'_>, subject: &[u8]) -> Result<MailResult> {
+    pub(crate) fn apply_mail<H: HashKind>(
+        self,
+        ctx: &Context<'_>,
+        subject: &[u8],
+        verify: impl Fn(&fori_index::Image<H>) -> Result<()>,
+    ) -> Result<MailResult> {
         let patches = match self.patches {
             Ok(patches) => patches,
             Err(error) => {
@@ -424,15 +435,16 @@ impl<'a> MailPatch<'a> {
             eprintln!("error: No valid patches in input (allow with \"--allow-empty\")");
             return Ok(MailResult::Direct(ExitStatus::Failure));
         }
-        let status = execute::<H>(ctx, self.opts, &patches, None)?;
+        let mut publication = Publication { progress: Progress::default(), verify: &verify };
+        let am = self.opts.am;
+        let status = execute::<H>(ctx, self.opts, &patches, am.then_some(&mut publication))?;
         if status == ExitStatus::Failure
             && let Some(mut opts) = self.fallback
         {
             opts.mail_subject = Some(subject.to_vec());
             opts.quiet = true;
-            let mut progress = Progress::default();
-            let status = execute::<H>(ctx, opts, &patches, Some(&mut progress))?;
-            return Ok(MailResult::ThreeWay(status, progress));
+            let status = execute::<H>(ctx, opts, &patches, am.then_some(&mut publication))?;
+            return Ok(MailResult::ThreeWay(status, publication.progress));
         }
         Ok(MailResult::Direct(status))
     }

@@ -780,6 +780,125 @@ def retarget(repo, client):
     assert not (repo.root / '.git/HEAD.lock').exists()
 
 
+def staged_callbacks(repo, client):
+    repo.write('p', b'a\nb\nc\nd\n')
+    repo.setup('add', 'p')
+    repo.setup('commit', '-qm', 'base')
+    base = repo.setup('rev-parse', 'HEAD').strip().decode()
+    repo.write('p', b'incoming\nb\nc\nd\n')
+    repo.setup('commit', '-qam', 'first')
+    repo.write('q', b'second\n')
+    repo.setup('add', 'q')
+    repo.setup('commit', '-qm', 'second')
+    mail = repo.setup('format-patch', '--stdout', '-2')
+    git = repo.root / '.git'
+    journal = git / 'rebase-apply'
+    for i, (ref, phase) in enumerate([
+        ('ORIG_HEAD', 'prepared'), ('ORIG_HEAD', 'committed'),
+        ('refs/heads/main', 'prepared'), ('refs/heads/main', 'committed'),
+        ('refs/heads/main', 'veto'), ('index', 'direct'), ('index', 'merge'),
+        ('index', 'replace'), ('index', 'mode'), ('index', 'intent'),
+        ('index', 'record'), ('REBASE_HEAD', 'committed'),
+    ]):
+        repo.setup('reset', '--hard', base)
+        if phase == 'merge':
+            repo.write('p', b'a\nb\nc\nlocal\n')
+            repo.setup('commit', '-qam', 'local')
+        head = repo.setup('rev-parse', 'HEAD')
+        repo.write('peer', b'peer\n')
+        hook = 'post-index-change' if ref == 'index' else 'reference-transaction'
+        if phase == 'record':
+            repo.write('.git/hooks/pre-applypatch', b'#!/bin/sh\ntouch .git/record\n').chmod(0o755)
+            guard = 'test -f .git/record'
+        elif ref == 'index':
+            guard = 'test -f .git/rebase-apply/' + ('patch-merge-index' if phase == 'merge' else 'patch')
+        else:
+            when = 'prepared' if phase == 'veto' else phase
+            guard = f'test "$1" = {when} && grep -q " {ref}$"'
+            if ref == 'REBASE_HEAD':
+                guard += ' && test -f .git/rebase-apply/patch'
+        action = {'replace': 'cp peer p && git add p', 'mode': 'git update-index --chmod=+x p',
+                  'intent': 'git add -N peer'}.get(phase, 'git add peer && rm peer')
+        script = (f'#!/bin/sh\nset -e\n{guard} || exit 0\ntest ! -f .git/ran || exit 0\n'
+                  f'touch .git/ran\n{action}\nexit {int(phase == "veto")}\n')
+        path = repo.write('.git/hooks/' + hook, script.encode())
+        path.chmod(0o755)
+        code, _, err = repo.call(client, ['am', '-3'] if phase == 'merge' else ['am'], mail)
+        path.unlink()
+        if phase == 'record':
+            (git / 'hooks/pre-applypatch').unlink()
+        assert code == 128 and err and (git / 'ran').exists(), (ref, phase, code, err)
+        (git / 'ran').unlink()
+        assert (journal / 'dirtyindex').read_bytes() == b't\n' and (journal / 'next').read_bytes() == b'1\n'
+        if ref in ('refs/heads/main', 'REBASE_HEAD') and phase == 'committed':
+            assert repo.setup('log', '-1', '--format=%s') == b'first\n'
+        else:
+            assert repo.setup('rev-parse', 'HEAD') == head
+        assert not repo.setup('ls-tree', 'HEAD', 'peer', 'q') and not (repo.root / 'q').exists()
+        if phase == 'replace':
+            assert repo.setup('show', ':p') == b'peer\n'
+        elif phase == 'mode':
+            assert repo.setup('ls-files', '-s', 'p').startswith(b'100755 ')
+        elif phase == 'intent':
+            assert repo.setup('ls-files', 'peer') == b'peer\n' and repo.setup('show', ':peer') == b''
+        else:
+            assert repo.setup('show', ':peer') == b'peer\n' and not (repo.root / 'peer').exists()
+        before = repo.setup('ls-files', '-s'), repo.setup('rev-parse', 'HEAD')
+        assert repo.call(client if i % 2 else repo.git, ['am', '--abort'])[0] == 0 and not journal.exists()
+        assert before == (repo.setup('ls-files', '-s'), repo.setup('rev-parse', 'HEAD'))
+        assert not (git / 'index.lock').exists() and not (git / 'rebase-apply.lock').exists()
+
+
+def restore_refresh(repo, client):
+    mail, base = series(repo)
+    git = repo.root / '.git'
+    for action in ('--abort', '--skip'):
+        repo.setup('reset', '--hard', base.strip().decode())
+        assert repo.call(client, ['am'], mail + mail)[0] == 128
+        head = repo.setup('rev-parse', 'HEAD')
+        repo.write('peer', b'only staged\n')
+        os.utime(repo.root / 'p', (1000000000, 1000000000))
+        hook = repo.write('.git/hooks/post-index-change', b'#!/bin/sh\nset -e\n'
+                          b'test -f peer || exit 0\ngit -c core.hooksPath=/dev/null add peer\nrm peer\n')
+        hook.chmod(0o755)
+        code, _, err = repo.call(client, ['am', action])
+        hook.unlink()
+        assert code == 128 and b'index changed during am' in err, (action, code, err)
+        assert not (repo.root / 'peer').exists() and (git / 'rebase-apply/dirtyindex').is_file()
+        assert repo.call(client, ['am', '--abort'])[0] == 0
+        assert repo.setup('rev-parse', 'HEAD') == head and repo.setup('show', ':peer') == b'only staged\n'
+
+
+def transaction_boundaries(repo, client):
+    mail, base = series(repo)
+    git = repo.root / '.git'
+    journal = git / 'rebase-apply'
+    repo.write('peer', b'peer\n')
+    path = repo.write('.git/hooks/reference-transaction', b'#!/bin/sh\nset -e\n'
+                      b'test "$1" = prepared && grep -q " REBASE_HEAD$" || exit 0\ngit add peer\n')
+    path.chmod(0o755)
+    code, _, err = repo.call(client, ['am'], mail)
+    assert code == 128 and err and not journal.exists() and repo.setup('show', ':peer') == b'peer\n'
+    assert repo.setup('rev-parse', 'HEAD') == base and (repo.root / 'p').read_bytes() == b'base\n'
+    path.unlink()
+    repo.setup('reset', '--hard', 'HEAD')
+    assert repo.call(client, ['am'], mail + mail)[0] == 128
+    head = repo.setup('rev-parse', 'HEAD')
+    repo.write('peer', b'only staged\n')
+    path = repo.write('.git/hooks/reference-transaction', b'#!/bin/sh\nset -e\n'
+                      b'test "$1" = prepared && grep -q " refs/heads/main$" || exit 0\ngit add peer\nrm peer\n')
+    path.chmod(0o755)
+    assert repo.call(client, ['am', '--abort'])[0] == 128 and (journal / 'dirtyindex').is_file()
+    path.unlink()
+    assert repo.call(client, ['am', '--abort'])[0] == 0 and not journal.exists()
+    assert repo.setup('rev-parse', 'HEAD') == head and repo.setup('show', ':peer') == b'only staged\n'
+    repo.setup('reset', '--hard', base.strip().decode())
+    repo.setup('update-ref', 'REBASE_HEAD', 'HEAD')
+    repo.write('.git/hooks/reference-transaction', b'#!/bin/sh\ncat >/dev/null\n').chmod(0o755)
+    assert repo.call(client, ['am'], mail)[0] == 0
+    assert repo.setup('rev-parse', 'REBASE_HEAD') == base
+
+
 def merge_index_peer(repo, client):
     repo.write('p', b'a\nb\nc\nd\n')
     repo.setup('add', '.')
@@ -943,6 +1062,9 @@ if __name__ == '__main__':
             interactive(Repo(Path(directory) / action, args.upstream, 'sha1-files'), client, action)
         journal_versions(Repo(Path(directory) / 'versions', args.upstream, 'sha256-reftable'), client)
         merge_index_peer(Repo(Path(directory) / 'merge-index', args.upstream, 'sha1-files'), client)
+        staged_callbacks(Repo(Path(directory) / 'staged-callbacks', args.upstream, 'sha256-reftable'), client)
+        transaction_boundaries(Repo(Path(directory) / 'transactions', args.upstream, 'sha1-files'), client)
+        restore_refresh(Repo(Path(directory) / 'restore-refresh', args.upstream, 'sha1-files'), client)
         for hook in ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'reference-transaction'):
             hooks(Repo(Path(directory) / hook, args.upstream, 'sha256-reftable'), client, hook)
         hooks(Repo(Path(directory) / 'abort', args.upstream, 'sha1-files'), client, 'reference-transaction', True)

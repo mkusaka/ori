@@ -963,7 +963,7 @@ fn execute<H: HashKind>(
     ctx: &Context<'_>,
     mut options: Options,
     patches: &[parse::Patch<'_>],
-    mut progress: Option<&mut mail::Progress>,
+    mut publication: Option<&mut mail::Publication<'_, H>>,
 ) -> Result<ExitStatus> {
     let root = if options.target == Target::Cached && !options.reject { &ctx.cwd } else { ctx.root()? };
     let mut index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
@@ -1079,10 +1079,10 @@ fn execute<H: HashKind>(
     if plan.rejected_base {
         index::save_mail_ancestor(ctx, &store, patches)?;
     }
-    if let Some(progress) = progress.as_deref_mut()
+    if let Some(receipt) = publication.as_deref_mut()
         && !plan.failed
     {
-        *progress = std::mem::take(&mut plan.progress);
+        receipt.progress = std::mem::take(&mut plan.progress);
     }
     // Rerere needs both the published stages and worktree conflict markers.
     let rerere = target != Target::Cached
@@ -1096,8 +1096,9 @@ fn execute<H: HashKind>(
         if !options.am && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
             crate::sparse_checkout::expansion_advice(ctx);
         }
-        return plan
-            .finish(root, &options, |changes| index::publish_sparse(ctx, index, &store, &options, changes, &rules));
+        return plan.finish(root, &options, |changes| {
+            index::publish_sparse(ctx, index, &store, &options, changes, &rules, publication)
+        });
     }
     // Prepare the auxiliary image before any checkout (even --check can restore a missing file).
     let ancestor = if let Some(path) = &options.ancestor
@@ -1156,10 +1157,14 @@ fn execute<H: HashKind>(
         })
     {
         let updates = crate::working::Updates::for_image(held.base());
+        let expected = publication.as_ref().map(|_| updates.project(ctx, held.base())).transpose()?;
         held.check(ctx, updates)?.publish(ctx)?;
+        if let (Some(receipt), Some(image)) = (&publication, expected) {
+            (receipt.verify)(&image)?;
+        }
     }
     let status = plan.finish(root, &options, |changes| {
-        index::publish(ctx, locked, &store, &options, changes, patches, progress)?;
+        index::publish(ctx, locked, &store, &options, changes, patches, publication)?;
         if rerere {
             crate::rerere::record::<H>(ctx)?;
         }

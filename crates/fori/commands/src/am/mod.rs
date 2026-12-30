@@ -498,7 +498,7 @@ fn execute<'a, H: HashKind>(
                     }
                     let committer = ctx.repo.config.committer()?;
                     refs::log_policy(ctx)?;
-                    restore(ctx, &objects, &*refs, head, &resolved.name, original)?;
+                    restore(ctx, &objects, &*refs, head, &resolved.name, original, state)?;
                     if let Some(before) = head {
                         let edit = Edit {
                             name: RefName::new(b"HEAD")?,
@@ -507,7 +507,8 @@ fn execute<'a, H: HashKind>(
                             follow: Follow::Dereference,
                             message: b"am --abort",
                         };
-                        publish_head(ctx, refs.as_ref(), state, &resolved.name, edit, &committer)?;
+                        let before = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+                        publish_head(ctx, refs.as_ref(), state, &resolved.name, edit, &committer, &before)?;
                     }
                 } else if opts.action == Action::Abort && state.interrupted() {
                     return Err(Error::invalid("state changed while preparing interrupted am"));
@@ -697,9 +698,15 @@ fn execute<'a, H: HashKind>(
     {
         return Err(Error::invalid("state changed while preparing interrupted am"));
     }
-    if current.is_some() && opts.action != Action::Skip && !collapsed {
+    if let Some(state) = &current
+        && opts.action != Action::Skip
+        && !collapsed
+    {
         // Sparse mail validates content after expansion; a full scan rejects materialized directories.
-        refresh(ctx, &objects)?;
+        let before = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let result = refresh(ctx, &objects);
+        state.check_snapshot(ctx, &before)?;
+        result?;
     }
     if record_resolution {
         crate::rerere::record::<H>(ctx)?;
@@ -727,11 +734,21 @@ fn execute<'a, H: HashKind>(
             follow: Follow::NoDeref,
             message: b"",
         };
+        if let Some(edit) = rebase_reset(ctx, refs.as_ref())? {
+            let before = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+            refs::publish(ctx, refs.as_ref(), &[edit], false)?;
+            check_start()?;
+            let tip = refs.resolve(RefName::new(b"HEAD")?)?;
+            if tip.id != head || tip.name != resolved.name || !same_index(ctx, &before.index)? {
+                return Err(Error::invalid("repository changed while preparing am"));
+            }
+        }
         // An empty series has no recoverable first letter. Never publish invalid counters.
         if raw_letters.is_empty() && dirty.is_empty() {
             refs::publish_with(ctx, refs.as_ref(), &[original], false, no_journal)?;
             return finish(ctx, ExitStatus::Success);
         }
+        let before = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let state = State::begin(ctx, refs.as_ref(), head, &raw_letters, &opts, three, original)?;
         if !dirty.is_empty() {
             sequence::Apply::save(ctx, "dirtyindex", b"t\n")?;
@@ -740,6 +757,7 @@ fn execute<'a, H: HashKind>(
                 String::from_utf8_lossy(&dirty.join(&b' '))
             )));
         }
+        state.check_snapshot(ctx, &before)?;
         state
     };
     let session = Session {
@@ -774,6 +792,7 @@ fn restore<H: HashKind>(
     head: Option<Id<H>>,
     branch: &[u8],
     target: Option<Id<H>>,
+    state: &State,
 ) -> Result<()> {
     let tree = match target {
         Some(id) => revision::tree(objects, id, &mut Vec::new())?,
@@ -879,8 +898,14 @@ fn restore<H: HashKind>(
             return Err(Error::invalid("index changed while restoring am"));
         }
         drop(snapshot);
-    } else if let Some(path) = sequence::refresh_snapshot(ctx, objects, snapshot)?.blocked {
-        return Err(Reason::Locked(path).into());
+    } else {
+        // A refresh hook can leave the only copy of a peer edit in the index.
+        let before = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let result = sequence::refresh_snapshot(ctx, objects, snapshot);
+        state.check_snapshot(ctx, &before)?;
+        if let Some(path) = result?.blocked {
+            return Err(Reason::Locked(path).into());
+        }
     }
     if let Some(tree) = pending {
         tree.objects.commit()?;
@@ -899,6 +924,72 @@ enum Step<'a> {
     Empty,
     Patch(Box<MailPatch<'a>>),
 }
+// Git clears REBASE_HEAD at setup and each advance. Only the transaction
+// hooks observe an absent ref; a pre-existing ref is not ours to delete.
+fn rebase_reset<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>) -> Result<Option<Edit<'static, H>>> {
+    let hooks = fori_repo::Hooks::new(&ctx.repo)?;
+    let event = "reference-transaction";
+    if hooks.configured(event)?.next().is_none() && hooks.find(event).is_none() {
+        return Ok(None);
+    }
+    let name = RefName::new(b"REBASE_HEAD")?;
+    Ok(refs.read(name)?.is_none().then_some(Edit {
+        name,
+        expected: Expected::Missing,
+        change: Change::Delete,
+        follow: Follow::NoDeref,
+        message: b"",
+    }))
+}
+
+fn same_index<H: HashKind>(ctx: &Context<'_>, expected: &fori_index::Image<H>) -> Result<bool> {
+    let mut after = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if after.index.has_sparse_directories() && !expected.has_sparse_directories() {
+        after = crate::sparse_checkout::expand_snapshot(ctx, after)?.0;
+    }
+    let actual = &after.index;
+    if expected.slots().len() != actual.slots().len() {
+        return Ok(false);
+    }
+    for (left, right) in expected.slots().zip(actual.slots()) {
+        let old = expected.entry(left)?;
+        let new = actual.entry(right)?;
+        if old.path != new.path
+            || old.id != new.id
+            || old.mode != new.mode
+            || old.stage != new.stage
+            || old.flags.intent_to_add != new.flags.intent_to_add
+            || old.flags.skip_worktree != new.flags.skip_worktree
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+impl State {
+    fn check_snapshot<H: HashKind>(&self, ctx: &Context<'_>, before: &Snapshot<H>) -> Result<()> {
+        if before.unchanged(&ctx.repo.layout.index_file) {
+            return Ok(());
+        }
+        self.check_index(ctx, &before.index)
+    }
+
+    fn check_index<H: HashKind>(&self, ctx: &Context<'_>, expected: &fori_index::Image<H>) -> Result<()> {
+        let error = match same_index(ctx, expected) {
+            Ok(true) => return Ok(()),
+            Ok(false) => Error::invalid("index changed during am"),
+            Err(err) => err,
+        };
+        // Both clients must leave the peer's staged paths alone on abort.
+        self.position()?;
+        if !self.dirty_index()? {
+            sequence::Apply::save(ctx, "dirtyindex", b"t\n")?;
+        }
+        Err(error)
+    }
+}
+
 fn publish_head<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
@@ -906,16 +997,23 @@ fn publish_head<H: HashKind>(
     branch: &[u8],
     edit: Edit<'_, H>,
     committer: &[u8],
+    before: &Snapshot<H>,
 ) -> Result<()> {
     // The expected ID alone also matches a different branch at the same tip.
     let edits = [edit];
     let mut update = refs::Move::checked(ctx, &edits, committer, refs::log_policy(ctx)?)?;
-    let prepared = update.prepare(refs)?;
-    if refs.resolve(edit.name)?.name != branch {
-        return Err(Error::invalid("HEAD changed during am"));
-    }
-    state.active()?;
-    prepared.commit()
+    let result = (|| {
+        let prepared = update.prepare(refs)?;
+        state.check_snapshot(ctx, before)?;
+        if refs.resolve(edit.name)?.name != branch {
+            return Err(Error::invalid("HEAD changed during am"));
+        }
+        state.active()?;
+        prepared.commit()
+    })();
+    // The committed or aborted callback can stage files too, including on veto.
+    state.check_snapshot(ctx, before)?;
+    result
 }
 
 struct Session<'a, H: HashKind> {
@@ -966,37 +1064,8 @@ impl<H: HashKind> Session<'_, H> {
         let before = self.state.checkpoint(editing)?;
         let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let result = wait(ctx);
-        let path = &ctx.repo.layout.index_file;
         // Protect peer staging on abort even when the same hook edited the patch.
-        if !index.unchanged(path) {
-            // A read-only hook can refresh stat data without changing the staged tree.
-            let after = Snapshot::<H>::read(path)?;
-            let a = &index.index;
-            let b = &after.index;
-            let mut changed = a.slots().len() != b.slots().len();
-            for (left, right) in a.slots().zip(b.slots()) {
-                let old = a.entry(left)?;
-                let new = b.entry(right)?;
-                if old.path != new.path
-                    || old.id != new.id
-                    || old.mode != new.mode
-                    || old.stage != new.stage
-                    || old.flags.intent_to_add != new.flags.intent_to_add
-                    || old.flags.skip_worktree != new.flags.skip_worktree
-                {
-                    changed = true;
-                    break;
-                }
-            }
-            if changed {
-                // Both clients must leave the peer's staged paths alone on abort.
-                self.state.position()?;
-                if !self.state.dirty_index()? {
-                    sequence::Apply::save(ctx, "dirtyindex", b"t\n")?;
-                }
-                return Err(Error::invalid("index changed during am"));
-            }
-        }
+        self.state.check_snapshot(ctx, &index)?;
         if self.state.checkpoint(editing)? != before {
             return Err(Error::invalid("mail state changed during am"));
         }
@@ -1064,6 +1133,19 @@ impl<H: HashKind> Session<'_, H> {
         }
         Ok(true)
     }
+    fn advance(&mut self, ctx: &Context<'_>) -> Result<()> {
+        if let Some(edit) = rebase_reset(ctx, self.refs)? {
+            // Skips can lack the author and message required by an editor checkpoint.
+            self.check_head()?;
+            self.state.active()?;
+            let before = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+            let result = refs::publish(ctx, self.refs, &[edit], false);
+            self.state.check_snapshot(ctx, &before)?;
+            self.check_head()?;
+            result?;
+        }
+        self.state.advance(ctx, self.head)
+    }
     fn play(
         mut self,
         ctx: &mut Context<'_>,
@@ -1072,9 +1154,9 @@ impl<H: HashKind> Session<'_, H> {
         invalid: Option<Error>,
     ) -> Result<ExitStatus> {
         if opts.action == Action::Skip {
-            restore(ctx, self.objects, self.refs, self.head, self.branch, self.head)?;
+            restore(ctx, self.objects, self.refs, self.head, self.branch, self.head, &self.state)?;
             if self.state.last != 0 {
-                self.state.advance(ctx, self.head)?;
+                self.advance(ctx)?;
             }
         }
         let mut interactive = opts.interactive;
@@ -1088,20 +1170,20 @@ impl<H: HashKind> Session<'_, H> {
             if !resume && !matches!(patch, Step::FolderMetadata) {
                 self.state.prepare(ctx, letter)?;
                 if !self.prompt(ctx, &mut message, &mut interactive)? {
-                    self.state.advance(ctx, self.head)?;
+                    self.advance(ctx)?;
                     continue;
                 }
             }
             let patch = match patch {
                 Step::FolderMetadata => {
-                    self.state.advance(ctx, self.head)?;
+                    self.advance(ctx)?;
                     continue;
                 }
                 Step::DropEmpty => {
                     if !quiet {
                         ctx.line(&[b"Skipping: ".as_slice(), letter.subject()].concat())?;
                     }
-                    self.state.advance(ctx, self.head)?;
+                    self.advance(ctx)?;
                     continue;
                 }
                 Step::KeepEmpty => None,
@@ -1127,7 +1209,7 @@ impl<H: HashKind> Session<'_, H> {
                 if !quiet {
                     ctx.line(&[b"Applying: ".as_slice(), subject].concat())?;
                 }
-                let status = match patch.apply_mail::<H>(ctx, subject)? {
+                let status = match patch.apply_mail::<H>(ctx, subject, |image| self.state.check_index(ctx, image))? {
                     MailResult::Direct(status) => status,
                     MailResult::ThreeWay(status, progress) => {
                         if let Some(stamp) = progress.merge_index {
@@ -1147,7 +1229,7 @@ impl<H: HashKind> Session<'_, H> {
                                 if !quiet {
                                     ctx.line(b"No changes -- Patch already applied.")?;
                                 }
-                                self.state.advance(ctx, self.head)?;
+                                self.advance(ctx)?;
                                 continue;
                             }
                         }
@@ -1169,7 +1251,7 @@ impl<H: HashKind> Session<'_, H> {
                 ctx.line(&[label, letter.subject()].concat())?;
             }
             if resume && !self.prompt(ctx, &mut message, &mut interactive)? {
-                self.state.advance(ctx, self.head)?;
+                self.advance(ctx)?;
                 if self.state.next <= self.state.last {
                     return Err(Error::invalid("Dirty index: cannot apply patches"));
                 }
@@ -1180,7 +1262,7 @@ impl<H: HashKind> Session<'_, H> {
             }
             self.record(ctx, letter, &message, keep_empty, opts.action == Action::AllowEmpty && i == 0)?;
             self.hook(ctx, Hook::PostApplyPatch, "post-applypatch")?;
-            self.state.advance(ctx, self.head)?;
+            self.advance(ctx)?;
         }
         if let Some(error) = invalid {
             return Err(error);
@@ -1196,14 +1278,18 @@ impl<H: HashKind> Session<'_, H> {
         keep_empty: bool,
         allow_empty: bool,
     ) -> Result<()> {
+        let before = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let locked = LockedIndex::<H>::take(ctx)?;
+        self.state.check_snapshot(ctx, &before)?;
         if locked.base().index.conflicts().next().is_some() {
             return Err(Error::invalid("unmerged paths"));
         }
         let updates = Updates::for_image(locked.base());
         let mut checked = locked.check(ctx, updates)?;
         let tree = checked.tree(ctx, self.objects)?;
-        checked.refresh(ctx)?;
+        let refreshed = checked.refresh(ctx);
+        self.state.check_snapshot(ctx, &before)?;
+        refreshed?;
         if let Some(head) = self.head
             && revision::tree(self.objects, head, &mut Vec::new())? == tree
         {
@@ -1245,7 +1331,7 @@ impl<H: HashKind> Session<'_, H> {
             follow: Follow::Dereference,
             message: &message,
         };
-        publish_head(ctx, self.refs, &self.state, self.branch, edit, &committer)?;
+        publish_head(ctx, self.refs, &self.state, self.branch, edit, &committer, &before)?;
         self.head = Some(id);
         Ok(())
     }

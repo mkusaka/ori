@@ -983,6 +983,27 @@ def observe_thread(r, args, stdout):
 am_selection.observe = observe_thread
 
 
+def am_index_refresh(r):
+    r.write('p', b'base\n')
+    r.setup('add', 'p')
+    r.setup('commit', '-qm', 'base')
+    for name in ('one', 'two'):
+        r.write('p', name.encode() + b'\n')
+        r.setup('commit', '-qam', name)
+    mail = r.setup('format-patch', '--stdout', '-2')
+    r.setup('reset', '--hard', 'HEAD~2')
+    # A new index inode alone does not mean someone changed the staged tree.
+    r.write('.git/hooks/reference-transaction', b'#!/bin/sh\nset -e\necho "$1" >>.git/seen\n'
+            b'cut -d" " -f3 >>.git/seen\n'
+            b'cp .git/index .git/refreshed && mv .git/refreshed .git/index\n').chmod(0o755)
+    yield step('am', data=mail)
+    seen = (r.root / '.git/seen').read_bytes().splitlines()
+    assert seen.count(b'prepared') == seen.count(b'committed') == 6
+    assert seen.count(b'REBASE_HEAD') == 9
+    assert r.setup('log', '-2', '--format=%s') == b'two\none\n'
+    assert not (r.root / '.git/rebase-apply').exists()
+
+
 def am_hook_edits(r):
     r.write('p', b'base\n')
     r.setup('add', 'p')
@@ -3649,6 +3670,7 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.am-bare-member': am_bare_member,
          'patches.am-selection': am_selection,
          'patches.am-hook-edits': am_hook_edits,
+         'patches.am-index-refresh': am_index_refresh,
          'patches.am-attributes': am_attributes,
          'patches.am-rules-same': lambda r: am_rule_change(r, same=True),
          'patches.am-rules-later': am_rule_change,

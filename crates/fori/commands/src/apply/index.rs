@@ -675,6 +675,7 @@ pub(super) fn publish_sparse<H: HashKind>(
     opts: &Options,
     changes: &[Change],
     rules: &crate::sparse_checkout::Rules,
+    publication: Option<&mut super::mail::Publication<'_, H>>,
 ) -> Result<()> {
     let mut trees = SparseTrees::new(store);
     let mut updates = Updates::for_image(&base);
@@ -708,7 +709,7 @@ pub(super) fn publish_sparse<H: HashKind>(
         updates.push(&change.name, action);
     }
     let mut replaced = false;
-    let result = trees.publish(ctx, base, updates, rules, || {
+    let result = trees.publish_image(ctx, base, updates, rules, || {
         if opts.target != Target::Both {
             return Ok(Vec::new());
         }
@@ -719,7 +720,11 @@ pub(super) fn publish_sparse<H: HashKind>(
     if replaced && result.is_err() {
         advise(changes, opts.am, true);
     }
-    result
+    let image = result?;
+    if let Some(receipt) = publication {
+        (receipt.verify)(&image)?;
+    }
+    Ok(())
 }
 
 impl<H: HashKind> SparseTrees<'_, H> {
@@ -731,6 +736,17 @@ impl<H: HashKind> SparseTrees<'_, H> {
         rules: &crate::sparse_checkout::Rules,
         apply: impl FnOnce() -> Result<Vec<(Vec<u8>, fori_index::StatData)>>,
     ) -> Result<()> {
+        self.publish_image(ctx, base, updates, rules, apply).map(drop)
+    }
+
+    fn publish_image(
+        self,
+        ctx: &Context<'_>,
+        base: Snapshot<H>,
+        updates: Updates<H>,
+        rules: &crate::sparse_checkout::Rules,
+        apply: impl FnOnce() -> Result<Vec<(Vec<u8>, fori_index::StatData)>>,
+    ) -> Result<fori_index::Image<H>> {
         let image = updates.project(ctx, &base)?;
         let plan = image.splice(&[], &Default::default())?.discard_tree();
         let (_, payload) = fori_diff::trees_for_splice(&self, &plan)?;
@@ -740,7 +756,8 @@ impl<H: HashKind> SparseTrees<'_, H> {
         checked.publish_paths_with_tree(ctx, Some(&payload), Some(|dir: &[u8]| !rules.includes(dir)), || {
             self.commit()?;
             apply()
-        })
+        })?;
+        Ok(image)
     }
 }
 
@@ -762,7 +779,7 @@ pub(super) fn publish<H: HashKind>(
     opts: &Options,
     changes: &[Change],
     patches: &[Patch<'_>],
-    progress: Option<&mut super::mail::Progress>,
+    mut publication: Option<&mut super::mail::Publication<'_, H>>,
 ) -> Result<()> {
     let root = if opts.target == Target::Cached { &ctx.cwd } else { ctx.root()? };
     if opts.target == Target::Worktree && !opts.intent {
@@ -931,6 +948,7 @@ pub(super) fn publish<H: HashKind>(
             merged_root = Some(id);
         }
     }
+    let expected = publication.as_ref().map(|_| updates.project(ctx, locked.base())).transpose()?;
     let checked = locked.check(ctx, updates)?;
     let mut replaced = false;
     let edit = || {
@@ -943,9 +961,9 @@ pub(super) fn publish<H: HashKind>(
         if let Some(bytes) = incoming {
             crate::effects::sequence::Apply::save(ctx, "patch-merge-index", &bytes)?;
             // The index publication below can run a post-index-change hook.
-            if let Some(progress) = progress {
+            if let Some(receipt) = &mut publication {
                 let path = crate::effects::sequence::Apply::at(ctx).path().join("patch-merge-index");
-                progress.merge_index = Some(
+                receipt.progress.merge_index = Some(
                     crate::prune_packed::Stamp::get(&path)?.ok_or_else(|| Error::invalid("missing am merge index"))?,
                 );
             }
@@ -964,8 +982,12 @@ pub(super) fn publish<H: HashKind>(
         if replaced && result.is_err() {
             advise(changes, opts.am, sparse);
         }
-        result
+        result?;
     } else {
-        checked.publish_after(ctx, || edit().map(|_| ()))
+        checked.publish_after(ctx, || edit().map(|_| ()))?;
     }
+    if let (Some(receipt), Some(image)) = (publication, expected) {
+        (receipt.verify)(&image)?;
+    }
+    Ok(())
 }
