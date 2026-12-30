@@ -2652,6 +2652,44 @@ def worktree_move_destination(r):
         yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_remove_access(r):
+    seed(r)
+    root = r.base / 'linked'
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    (root / 'a').chmod(0o444)
+    (root / 'empty').mkdir()
+    (root / 'empty').chmod(0o555)
+    yield step('worktree', 'remove', '../linked')
+    assert not root.exists()
+    assert not (r.root / '.git/worktrees/linked').exists()
+    r.setup('worktree', 'add', '-q', '--no-checkout', '--detach', '../linked')
+    yield step('worktree', 'remove', '--force', '../linked')
+    assert not root.exists()
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_remove_tree(r):
+    seed(r)
+    root = r.base / 'linked'
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    outside = r.base / 'outside'
+    outside.mkdir()
+    (outside / 'keep').write_bytes(b'outside\n')
+    (root / 'local/deep').mkdir(parents=True)
+    (root / 'local/deep/pending').write_bytes(b'staged\n')
+    r.setup('-C', '../linked', 'add', 'local/deep/pending')
+    (root / 'local/deep/pending').write_bytes(b'unstaged\n')
+    (root / 'local/deep/link').symlink_to('../../../outside')
+    assert (root / 'local/deep/link/keep').read_bytes() == b'outside\n'
+    (root / 'private').write_bytes(b'untracked\n')
+    yield step('worktree', 'remove', '../linked')
+    assert r.setup('-C', '../linked', 'show', ':local/deep/pending') == b'staged\n'
+    yield step('worktree', 'remove', '--force', '../linked')
+    assert not root.exists()
+    assert (outside / 'keep').read_bytes() == b'outside\n'
+    yield step('worktree', 'list', '--porcelain')
+
+
 def worktree_remove_refresh(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '-b', 'topic', '../linked')
@@ -5253,6 +5291,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.readonly-parent': worktree_readonly_parent,
          'worktree.destination-reuse': worktree_destination_reuse,
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
+         'worktree.remove-access': worktree_remove_access, 'worktree.remove-tree': worktree_remove_tree,
          'worktree.literal-suffix': worktree_literal_suffix,
          'worktree.folded-suffix': worktree_folded_suffix,
          'worktree.selection-options': worktree_selection_options,

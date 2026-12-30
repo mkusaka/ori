@@ -494,6 +494,11 @@ pub(crate) struct LinkedRoot {
 }
 
 impl LinkedRoot {
+    pub(crate) fn contents(&self, registration: &Retirement<'_>) -> Result<super::clean::Contents> {
+        let dir = self.root.try_clone().map_err(|e| Error::io("pin worktree", &registration.wt.root, e))?.into();
+        super::clean::Contents::linked(&dir, &registration.directory)
+    }
+
     pub(crate) fn check(&self, wt: &Registration) -> Result<()> {
         if canonical(&wt.root)? != wt.root
             || !unchanged(&wt.root, &self.root)
@@ -594,13 +599,21 @@ impl<'a> OwnedRegistration<'a> {
     }
 }
 impl Reserved<'_> {
-    pub(crate) fn remove(self, pins: LinkedRoot, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    pub(crate) fn remove(
+        self,
+        pins: LinkedRoot,
+        contents: super::clean::Contents,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let wt = self.source.wt;
         self.check()?;
         pins.check(wt)?;
         let dir = pins.root.try_clone().map_err(|e| Error::io("pin", &wt.root, e))?.into();
-        let contents = super::clean::Contents::linked(&dir, &self.source.directory)?;
         check()?;
+        // A refresh hook or a peer can change the checkout while we reserve its metadata.
+        if super::clean::Contents::linked(&dir, &self.source.directory)? != contents {
+            return Err(Error::invalid("worktree contents changed during removal"));
+        }
         self.check()?;
         pins.check(wt)?;
         // Keep the gitfile until every inventoried checkout entry is gone.

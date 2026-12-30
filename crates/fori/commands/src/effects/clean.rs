@@ -37,6 +37,7 @@ impl Identity {
     }
 }
 
+#[derive(PartialEq, Eq)]
 struct Entry {
     name: Range<usize>,
     id: Identity,
@@ -46,6 +47,7 @@ struct Entry {
 
 /// Preorder, with a terminator for each directory. Names are single
 /// components from readdir, not paths supplied by the user.
+#[derive(PartialEq, Eq)]
 pub(crate) struct Contents {
     root: Identity,
     names: Vec<u8>,
@@ -58,6 +60,7 @@ pub(crate) enum Scope<'a> {
     DoubleForce,
     // The caller owns the top-level gitfile and absorbs embedded storage first.
     Submodule(&'a [&'a [u8]]),
+    Linked,
 }
 
 impl Contents {
@@ -82,7 +85,7 @@ impl Contents {
     pub(super) fn linked(dir: &OwnedFd, registration: &std::fs::File) -> Result<Self> {
         let root = Identity::of(fs::fstat(dir).map_err(|e| Error::io("stat", ".", e.into()))?);
         let git = fs::fstat(registration).map_err(|e| Error::io("stat", "worktree registration", e.into()))?;
-        Self::inventory(dir, root, Scope::Submodule(&[]), git)?
+        Self::inventory(dir, root, Scope::Linked, git)?
             .ok_or_else(|| Error::invalid("unsafe or busy worktree contents"))
     }
 
@@ -91,7 +94,7 @@ impl Contents {
         let cwd = fs::stat(".").map_err(|e| Error::io("stat", ".", e.into()))?;
         let protected = [(i128::from(cwd.st_dev), cwd.st_ino), (i128::from(git.st_dev), git.st_ino)];
         if !plan.collect(dir, root, scope, &protected, 0, &mut Vec::new())?
-            || plan.entries.len() <= 1 && !matches!(scope, Scope::Submodule(_))
+            || plan.entries.len() <= 1 && !matches!(scope, Scope::Submodule(_) | Scope::Linked)
         {
             return Ok(None);
         }
@@ -113,6 +116,7 @@ impl Contents {
         }
         let entries = Dir::read_from(dir).map_err(|e| Error::io("read directory", ".", e.into()))?;
         let mut marker = depth != 0;
+        let mut check_access = matches!(scope, Scope::Linked);
         for entry in entries {
             let entry = entry.map_err(|e| Error::io("read directory", ".", e.into()))?;
             let bytes = entry.file_name().to_bytes();
@@ -122,7 +126,13 @@ impl Contents {
             if self.entries.len() >= 100_000 || self.names.len() > 8 * 1024 * 1024 || bytes.ends_with(b".lock") {
                 return Ok(false);
             }
-            if let Scope::Submodule(_) = scope {
+            // Only a nonempty directory needs write access to unlink its children.
+            if check_access {
+                fs::accessat(dir, ".", fs::Access::WRITE_OK | fs::Access::EXEC_OK, AtFlags::EACCESS)
+                    .map_err(|e| Error::io("clear worktree directory", OsStr::from_bytes(prefix), e.into()))?;
+                check_access = false;
+            }
+            if let Scope::Submodule(_) | Scope::Linked = scope {
                 if depth == 0 && bytes == b".git" {
                     marker = true;
                     continue;

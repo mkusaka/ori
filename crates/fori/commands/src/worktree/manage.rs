@@ -628,7 +628,21 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
             ))
         })?;
     } else {
+        let accessible = || {
+            let parent = wt.root.parent().ok_or_else(|| Error::invalid("invalid worktree parent"))?;
+            let common = &ctx.repo.layout.common_dir;
+            writable(parent)?;
+            writable(&wt.root)?;
+            retirement_parent(common)?;
+            if device(parent)? != device(&wt.root)? || device(common)? != device(&wt.dir)? {
+                return Err(Error::invalid("cannot remove a mounted worktree or registration"));
+            }
+            Ok(())
+        };
+        accessible()?;
+        pins.check(wt)?;
         let mut retirement = Retirement::plan(wt, registration, ctx.repo.layout.ref_storage)?;
+        let contents = pins.contents(&retirement)?;
         if force == 0 {
             if dirty(ctx, wt, true)? {
                 return Err(Error::invalid(format!(
@@ -640,11 +654,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
         }
         let source = retirement.reserve(force)?;
         // The first refresh can run a hook or race an edit. Recheck without writing another index.
-        source.remove(pins, || {
+        source.remove(pins, contents, || {
             if force == 0 && dirty(ctx, wt, false)? {
                 return Err(Error::invalid("worktree changed during removal"));
             }
-            Ok(())
+            accessible()
         })?;
     }
     Ok(ExitStatus::Success)

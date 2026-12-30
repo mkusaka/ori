@@ -1088,6 +1088,64 @@ def destination_peer(base, trace, table, command, change):
     print('Verified destination peer', 'reftable' if table else 'files', command, change, flush=True)
 
 
+def removal_peer(base, trace, table, change):
+    r = Repo(base, FORI, trace, table)
+    r.git('worktree add -q --detach ../parent/linked HEAD')
+    root = base/'parent/linked'
+    admin = r.dot/'worktrees/linked'
+    nested = root/'local'
+    nested.mkdir()
+    (nested/'private').write_bytes(b'original\n')
+    (root/'one').write_bytes(b'staged\n')
+    r.git('-C ../parent/linked add one')
+    (root/'one').write_bytes(b'not staged\n')
+    dirs = {'parent': root.parent, 'registry': admin.parent, 'nested': nested}
+    blocked = dirs.get(change)
+    if blocked:
+        mode = blocked.stat().st_mode
+        try:
+            blocked.chmod(0o555)
+            if os.access(blocked, os.W_OK):
+                return
+        finally:
+            blocked.chmod(mode)
+
+    def snapshot():
+        paths = [admin/'index', admin/'gitdir', root/'.git', root/'one', root/'two', nested/'private']
+        if change == 'export':
+            paths.append(root/'export/one')
+        return [(p.stat().st_ino, p.read_bytes()) for p in paths]
+
+    saved = []
+
+    def peer():
+        if blocked:
+            blocked.chmod(0o555)
+        elif change == 'edit':
+            (nested/'private').write_bytes(b'new peer contents\n')
+        elif change == 'replace':
+            replacement = base/'replacement'
+            replacement.write_bytes((root/'one').read_bytes())
+            replacement.replace(root/'one')
+        saved.append(snapshot())
+
+    other = '-C ../parent/linked checkout-index --prefix=export/ -- one' if change == 'export' else 'rev-parse HEAD'
+    try:
+        result = r.overlap('worktree remove --force ../parent/linked', 'after-create worktrees/linked/index.lock',
+                           other, pause_candidate=True, held=['worktrees/linked/gitdir.lock', 'worktrees/linked/index.lock'],
+                           receipt=peer, success=(False, True))
+        check(result == (128, 0) and not r.errors, (change, result, r.errors))
+        check(saved == [snapshot()], ('changed checkout during refused removal', change))
+    finally:
+        if blocked and blocked.exists():
+            blocked.chmod(mode)
+    check(not list(admin.rglob('*.lock')), 'leaked worktree removal lock')
+    check(r.git('-C ../parent/linked show :one') == b'staged', 'lost staged file')
+    r.git('fsck --full --strict')
+    retry = r.run('worktree remove --force ../parent/linked', exe=FORI)
+    check(not retry.returncode and not root.exists() and not admin.exists(), ('remove retry', change, retry.stderr))
+
+
 def registration_access_peer(r, command, args):
     admin = r.dot/'worktrees'
     files = [r.dot/'config', admin/'held/index', admin/'held/gitdir']
@@ -1275,6 +1333,8 @@ def retire_refs(base, trace, table):
             destination_peer(base/command/change, trace, table, command, change)
     for change in ('lock', 'source-lock', 'last-rename'):
         destination_peer(base/'move'/change, trace, table, 'move', change)
+    for change in ('edit', 'replace', 'export', 'parent', 'registry', 'nested'):
+        removal_peer(base/'remove'/change, trace, table, change)
     print('PASS worktree retirement preserved private refs and logs', backend, flush=True)
 
 

@@ -26,6 +26,8 @@ fn main() -> Test {
         Fixture::new(hash)?.amend_notes()?;
         Fixture::new(hash)?.linked_paths(hash)?;
         Fixture::new(hash)?.remove_after_refresh()?;
+        Fixture::new(hash)?.remove_after_ignored_edit()?;
+        Fixture::new(hash)?.blocked_worktree_removal()?;
         Fixture::new(hash)?.worktree_expiry()?;
         Fixture::new(hash)?.worktree_cutoff_range()?;
         Fixture::new(hash)?.worktree_add_preflight()?;
@@ -1029,6 +1031,75 @@ echo post >>.git/seen"#,
         assert!(report.contains("worktrees/east:") && report.contains("worktrees/north:"));
         assert!(!report.contains("worktrees/west:"));
         assert_eq!(fs::read_dir(self.dir.join(".git/worktrees"))?.count(), 3);
+        Ok(())
+    }
+
+    fn remove_after_ignored_edit(&self) -> Test {
+        self.setup(&["worktree", "add", "-q", "--detach", "linked"])?;
+        self.write(".git/info/exclude", b"local\n")?;
+        self.write("linked/local", b"before\n")?;
+        fs::File::open(self.dir.join("linked/a"))?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        self.install("post-index-change", "echo 'written by hook' >\"$HOME/linked/local\"")?;
+        let out = self.command(true)?.args(["worktree", "remove", "linked"]).output()?;
+        assert_eq!(out.status.code(), Some(128), "{out:?}");
+        assert_eq!(fs::read(self.dir.join("linked/local"))?, b"written by hook\n");
+        assert_eq!(self.setup(&["-C", "linked", "show", ":a"])?.stdout, b"one\n");
+        assert!(self.setup(&["-C", "linked", "status", "--porcelain"])?.stdout.is_empty());
+        Ok(())
+    }
+
+    fn blocked_worktree_removal(&self) -> Test {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        self.setup(&["worktree", "add", "-q", "--detach", "parent/linked"])?;
+        let root = self.dir.join("parent/linked");
+        let admin = self.dir.join(".git/worktrees/linked");
+        let check = |path: &str, force: bool| -> Test {
+            let snapshot = || -> Test<Vec<_>> {
+                let mut files = vec![root.join(".git"), root.join("a"), admin.join("index"), admin.join("gitdir")];
+                if force {
+                    files.extend([root.join("private"), root.join("local/deep/change")]);
+                }
+                files.iter().map(|p| Ok((p.metadata()?.ino(), fs::read(p)?))).collect()
+            };
+            let before = snapshot()?;
+            let path = self.dir.join(path);
+            let mode = path.metadata()?.permissions();
+            let mut cmd = self.command(true)?;
+            cmd.args(["worktree", "remove"]);
+            if force {
+                cmd.arg("--force");
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o555))?;
+            let blocked = rustix::fs::access(&path, rustix::fs::Access::WRITE_OK).is_err();
+            let out = blocked.then(|| cmd.arg("parent/linked").output());
+            fs::set_permissions(&path, mode)?;
+            if let Some(out) = out {
+                let out = out?;
+                assert_eq!(out.status.code(), Some(128), "{path:?}: {out:?}");
+                assert_eq!(snapshot()?, before, "{path:?}");
+                for name in ["index.lock", "gitdir.lock", "HEAD.lock"] {
+                    assert!(!admin.join(name).exists());
+                }
+            }
+            Ok(())
+        };
+        fs::File::open(root.join("a"))?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        let dirs = ["parent", "parent/linked", ".git", ".git/worktrees"];
+        for path in dirs {
+            check(path, false)?;
+        }
+        self.write("parent/linked/a", b"only staged\n")?;
+        self.setup(&["-C", "parent/linked", "add", "a"])?;
+        self.write("parent/linked/a", b"unstaged\n")?;
+        self.write("parent/linked/private", b"untracked\n")?;
+        fs::create_dir_all(root.join("local/deep"))?;
+        self.write("parent/linked/local/deep/change", b"nested\n")?;
+        for path in dirs.into_iter().chain(["parent/linked/local", "parent/linked/local/deep"]) {
+            check(path, true)?;
+        }
+        assert_eq!(self.setup(&["-C", "parent/linked", "show", ":a"])?.stdout, b"only staged\n");
+        self.driver(&["worktree", "remove", "--force", "parent/linked"])?;
+        assert!(!root.exists() && !admin.exists());
         Ok(())
     }
 
