@@ -313,7 +313,7 @@ impl Pieces {
             |pieces| {
                 let Ok(patch) = pieces.assemble() else { return Ok(false) };
                 if let Some(stage) = stage {
-                    return Ok(stage.apply(old, &patch, pieces, true, None)?.is_some());
+                    return Ok(stage.apply(old, &patch, super::Target::Check(pieces), None)?.is_some());
                 }
                 Ok(crate::apply::selected(old, &patch, false, true).is_ok_and(|image| image.is_some()))
             },

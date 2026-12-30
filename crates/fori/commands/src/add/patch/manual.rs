@@ -53,7 +53,7 @@ pub(super) fn choose<'a, H: HashKind>(
             }
         }
         let chosen = file.pieces.assemble()?;
-        let Some(data) = file.stage.apply(&old, &chosen, &file.pieces, false, None)? else { continue };
+        let Some(data) = file.stage.apply(&old, &chosen, super::Target::Stage(&file.pieces), None)? else { continue };
         let mode = if file.pieces.mode_selected() || file.old.is_none() || file.work_mode == 0 && data.is_empty() {
             file.work_mode
         } else {

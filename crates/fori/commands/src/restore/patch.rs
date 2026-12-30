@@ -964,6 +964,7 @@ pub(crate) struct WhitespaceErrors {
 impl WhitespaceErrors {
     pub(crate) fn collect(
         rules: &Rules,
+        source: &[u8],
         header_lines: usize,
         hunks: &[u8],
         forward: bool,
@@ -983,7 +984,8 @@ impl WhitespaceErrors {
         let mut record = |number: usize, message: &str, text: &[u8]| -> Result<()> {
             errors.count += 1;
             if all || errors.count <= 5 {
-                writeln!(errors.details, "<stdin>:{number}: {message}.").map_err(output_error)?;
+                errors.details.extend_from_slice(source);
+                writeln!(errors.details, ":{number}: {message}.").map_err(output_error)?;
                 errors.details.extend_from_slice(text);
             }
             Ok(())
@@ -1155,7 +1157,7 @@ impl CheckoutEdit<'_> {
             return Ok(false);
         }
         let lines = memchr::memchr_iter(b'\n', self.header).count();
-        let errors = WhitespaceErrors::collect(&self.rules, lines, &hunks, self.forward, blank, self.all)?;
+        let errors = WhitespaceErrors::collect(&self.rules, b"<stdin>", lines, &hunks, self.forward, blank, self.all)?;
         let policy = self.rules.whitespace;
         errors.report(if policy == Whitespace::Fix { Whitespace::Warn } else { policy })?;
         Ok(policy != Whitespace::Error || errors.count == 0)
@@ -1327,7 +1329,7 @@ fn interact<H: HashKind>(
                 WhitespaceErrors::default()
             } else {
                 let lines = memchr::memchr_iter(b'\n', &header).count();
-                WhitespaceErrors::collect(&rules, lines, &hunks, forward, blank, all)?
+                WhitespaceErrors::collect(&rules, b"<stdin>", lines, &hunks, forward, blank, all)?
             };
             // Combined mode checks both destinations first; only explicit policies diagnose checks.
             if both && explicit {

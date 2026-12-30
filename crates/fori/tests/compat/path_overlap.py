@@ -893,9 +893,65 @@ def stash_reservation_closes(base):
         print('PASS stash reservation close EIO', name, site, flush=True)
 
 
+def edited_file_peers(base):
+    for case in ('lock', 'writer', 'failed', 'redirect', 'worktree', 'success', 'vacant', 'arrival'):
+        r = Repo(base/case, FORI, {}, False)
+        (r.root/'one').write_bytes(b'changed\n')
+        (r.root/'two').write_bytes(b'peer contents\n')
+        index = r.dot/'index'
+        before = index.read_bytes()
+        lock = r.dot/'index.lock'
+        reserved = r.dot/'ADD_EDIT.patch'
+        if case not in ('vacant', 'arrival'):
+            reserved.write_bytes(b'peer draft')
+        editor = r.base/'editor'
+        editor.write_text('''#!/bin/sh
+set -e
+printf '%s' "$1" >../draft
+cp "$1" ../review
+case "$CASE" in
+    lock) printf peer >.git/index.lock ;;
+    writer) "$PEER" add two; cp .git/index ../published ;;
+    failed) exit 1 ;;
+    redirect) sed 's|a/one|a/two|g;s|b/one|b/two|g' ../review >"$1" ;;
+    worktree) printf later >one ;;
+    arrival) ln -s ../two .git/ADD_EDIT.patch; printf '+bad  \\n' >>"$1" ;;
+    vacant) printf '+bad  \\n' >>"$1" ;;
+esac
+''')
+        editor.chmod(0o755)
+        r.env.update(GIT_EDITOR='../editor', CASE=case, PEER=str(GIT))
+        result = r.run('-c apply.whitespace=error stage -e one', exe=FORI)
+        draft = Path((r.base/'draft').read_text())
+        check(reserved != draft, case)
+        if case == 'arrival':
+            check(reserved.is_symlink() and os.readlink(reserved) == '../two', case)
+        elif case != 'vacant':
+            check(reserved.read_bytes() == b'peer draft', case)
+        if case in ('success', 'worktree'):
+            check(result.returncode == 0 and r.git('show :one') == b'changed', (case, result.stderr))
+            check(not draft.exists(), case)
+        else:
+            expected = (r.base/'published').read_bytes() if case == 'writer' else before
+            check(result.returncode == 128 and index.read_bytes() == expected, (case, result.stderr))
+            if case == 'vacant':
+                check(not draft.exists() and b'could not apply' in result.stderr, case)
+                draft = reserved
+            else:
+                check(os.fsencode(draft) in result.stderr, case)
+            if case in ('vacant', 'arrival'):
+                check(draft.read_bytes() == (r.base/'review').read_bytes() + b'+bad  \n', case)
+            check(b'+changed' in draft.read_bytes() and draft.stat().st_mode & 0o077 == 0, case)
+        check(lock.read_bytes() == b'peer' if case == 'lock' else not lock.exists(), case)
+        check((r.root/'one').read_bytes() == (b'later' if case == 'worktree' else b'changed\n'), case)
+        check((r.root/'two').read_bytes() == b'peer contents\n', case)
+        r.git('fsck --strict')
+
+
 def replaced_hunk(base):
-    for kind in ('symlink', 'fifo', 'regular'):
-        r = Repo(base/kind, FORI, {}, False)
+    edited_file_peers(base/'standalone')
+    for option, kind in ((opt, save) for opt in ('-p', '-e') for save in ('symlink', 'fifo', 'regular')):
+        r = Repo(base/option/kind, FORI, {}, False)
         (r.root/'one').write_bytes(b'changed\n')
         index = (r.dot/'index').read_bytes()
         editor = r.base/'editor'
@@ -911,10 +967,11 @@ esac
 ''')
         editor.chmod(0o755)
         r.env.update(GIT_EDITOR='../editor', SAVE=kind)
-        result = r.run('add -p one', b'e\n', exe=FORI)
+        result = r.run(f'add {option} one', b'e\n', exe=FORI)
         draft = Path((r.base/'draft').read_text())
         if kind == 'regular':
             check(result.returncode == 0 and r.git('show :one') == b'changed', (kind, result.stderr))
+            check(draft.read_bytes() == (r.base/'original').read_bytes(), ('lost replacement', kind))
         else:
             check(result.returncode == 128 and (r.dot/'index').read_bytes() == index, (kind, result.stderr))
             check(draft.is_symlink() if kind == 'symlink' else draft.is_fifo(), ('lost replacement', kind))

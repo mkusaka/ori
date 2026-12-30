@@ -39,7 +39,23 @@ impl Message {
         Ok((file.close()?, original))
     }
 
+    pub(crate) fn recover_patch(dir: &Path, bytes: &[u8]) -> Result<()> {
+        Self::patch(dir, bytes)?.0.persist_new(&dir.join("ADD_EDIT.patch"))
+    }
+
     pub(crate) fn read_patch(draft: fori_core::ClosedTemp, original: std::fs::Metadata) -> Result<Vec<u8>> {
+        let (bytes, owned) = Self::patch_bytes(&draft, original)?;
+        if owned.is_none() {
+            // An atomic save replaces the inode; its name is never ours to unlink.
+            draft.keep();
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn patch_bytes(
+        draft: &fori_core::ClosedTemp,
+        original: std::fs::Metadata,
+    ) -> Result<(Vec<u8>, Option<std::fs::Metadata>)> {
         use std::os::unix::fs::MetadataExt;
         let identity = |m: &std::fs::Metadata| (m.dev(), m.ino());
         let path = draft.path();
@@ -49,10 +65,9 @@ impl Message {
             if identity(&current) != identity(&opened) {
                 return Err(Error::invalid("edited patch replaced during read"));
             }
-            // A successful atomic save is expected, but its replacement is never ours to unlink.
-            draft.keep();
+            return Ok((bytes, None));
         }
-        Ok(bytes)
+        Ok((bytes, Some(opened)))
     }
 
     pub(crate) fn discard_tag(ctx: &Context<'_>) {

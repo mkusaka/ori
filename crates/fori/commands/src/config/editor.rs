@@ -21,7 +21,7 @@ pub(crate) fn comment_prefix(config: &fori_repo::Config) -> Result<&[u8]> {
     Ok(if prefix.eq_ignore_ascii_case(b"auto") { b"#" } else { prefix })
 }
 
-fn program(config: &fori_repo::Config) -> Result<OsString> {
+pub(crate) fn program(config: &fori_repo::Config) -> Result<OsString> {
     crate::var::editor(config)
         .map(OsString::from_vec)
         .ok_or_else(|| Error::invalid("Terminal is dumb, but EDITOR unset"))

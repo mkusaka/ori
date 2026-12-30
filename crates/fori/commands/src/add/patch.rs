@@ -3,6 +3,7 @@
 mod manual;
 pub(crate) mod paint;
 pub(crate) mod pieces;
+mod standalone;
 use super::{Context, ExitStatus, Snapshot, working};
 use crate::{
     apply::{Whitespace, space::Style},
@@ -112,9 +113,16 @@ pub(super) fn select<H: HashKind>(
     if matches!(mode, Mode::Configured(settings) if !settings.manual) {
         crate::stage::needs_merge(ctx.out, &base.index)?;
     }
-    match plan(ctx, base, specs, mode) {
-        Ok(Some(checked)) => checked.publish(ctx)?,
-        Ok(None) => (),
+    let mut draft = None;
+    let result = plan_with_draft(ctx, base, specs, mode, &mut draft)
+        .and_then(|checked| checked.map_or(Ok(()), |checked| checked.publish(ctx)));
+    if let Some(draft) = draft
+        && let Err(error) = draft.finish(ctx, result.is_ok())
+    {
+        eprintln!("error: could not save ADD_EDIT.patch: {error}");
+    }
+    match result {
+        Ok(()) => (),
         Err(e) if matches!(e.reason(),fori_core::Reason::Invalid(s) if s=="unknown diff algorithm") => {
             eprintln!(
                 "error: option diff-algorithm accepts \"myers\", \"minimal\", \"patience\" and \"histogram\"\nerror: could not parse diff"
@@ -132,6 +140,16 @@ pub(crate) fn plan<H: HashKind>(
     specs: &[Vec<u8>],
     mode: Mode,
 ) -> Result<Option<working::CheckedIndex<H>>> {
+    plan_with_draft(ctx, base, specs, mode, &mut None)
+}
+
+fn plan_with_draft<H: HashKind>(
+    ctx: &mut Context<'_>,
+    base: Snapshot<H>,
+    specs: &[Vec<u8>],
+    mode: Mode,
+    draft: &mut Option<standalone::Draft>,
+) -> Result<Option<working::CheckedIndex<H>>> {
     if base.index.extension(b"sdir").is_some() {
         return Err(Error::unsupported("patch on sparse index"));
     }
@@ -139,6 +157,9 @@ pub(crate) fn plan<H: HashKind>(
     let mut paint = paint::Paint::new(ctx)?;
     let style = Style::parse(ctx.repo.config.get("core.whitespace").unwrap_or_default())?;
     let mut unified = configured(ctx)?;
+    if mode == Mode::Edit {
+        unified.context = 7;
+    }
     let manual = if let Mode::Configured(settings) | Mode::Picked(settings) = mode {
         settings.apply(&mut unified);
         settings.manual
@@ -237,7 +258,8 @@ pub(crate) fn plan<H: HashKind>(
                 (0, Default::default())
             }
         };
-        if old == new && work_mode == e.mode && !e.flags.intent_to_add {
+        let addition = e.flags.intent_to_add && mode != Mode::Edit;
+        if old == new && work_mode == e.mode && !addition {
             continue;
         }
         if old != new && (is_binary(&old) || is_binary(&new)) {
@@ -250,19 +272,26 @@ pub(crate) fn plan<H: HashKind>(
         };
         workspace.unified(&old, &new, unified, &mut patch)?;
         let (mut header, a, b) = file_header(e.path, high);
+        let change_mode = (file.is_some() && !addition && work_mode != e.mode)
+            .then(|| format!("old mode {:o}\nnew mode {work_mode:o}\n", e.mode).into_bytes());
+        if mode == Mode::Edit
+            && let Some(lines) = &change_mode
+        {
+            header.extend_from_slice(lines);
+        }
         if file.is_none() {
             writeln!(header, "deleted file mode {:o}", e.mode).map_err(output_error)?;
         }
-        if e.flags.intent_to_add {
+        if addition {
             writeln!(header, "new file mode {work_mode:o}").map_err(output_error)?;
         }
-        if file.is_none() || e.flags.intent_to_add || old != new {
+        if file.is_none() || addition || old != new {
             let old_hex = e.id.hex();
             let new_hex = id.hex();
             let before = revision::abbreviated(&store, e.id, &old_hex, minimum)?;
             let after = revision::abbreviated(&store, id, &new_hex, minimum)?;
             header.extend_from_slice(b"index ");
-            if e.flags.intent_to_add {
+            if addition {
                 header.extend(std::iter::repeat_n(b'0', before.len()));
             } else {
                 header.extend_from_slice(before);
@@ -273,34 +302,35 @@ pub(crate) fn plan<H: HashKind>(
             } else {
                 header.extend_from_slice(after);
             }
-            if file.is_some() && !e.flags.intent_to_add && work_mode == e.mode {
+            if file.is_some() && !addition && work_mode == e.mode {
                 write!(header, " {:o}", e.mode).map_err(output_error)?;
             }
             header.push(b'\n');
         }
         if !patch.is_empty() {
-            patch_labels(&mut header, (!e.flags.intent_to_add).then_some(&a), file.map(|_| b.as_slice()));
+            patch_labels(&mut header, (!addition).then_some(&a), file.map(|_| b.as_slice()));
         }
         shown = true;
         let mut new_mode = e.mode;
+        let style = style.resolve(cleaner.indexed_attributes(e.path)?.get(b"whitespace"))?;
         let data = if mode == Mode::Edit {
-            header.extend_from_slice(&patch);
-            let edited = crate::config::editor::edit(ctx, "ADD_EDIT.patch", &header)?;
-            let start = edited
-                .windows(4)
-                .position(|s| s == b"\n@@ ")
-                .map(|n| n.saturating_add(1))
-                .ok_or_else(|| Error::invalid("no patch hunks"))?;
-            let chosen = edited.get(start..).ok_or_else(|| Error::invalid("edited patch"))?;
-            if chosen == patch {
-                new.clone()
-            } else {
-                crate::apply::selected(&old, chosen, false, true)?
-                    .ok_or_else(|| Error::invalid("patch does not apply"))?
+            let edit = standalone::Patch {
+                path: e.path,
+                header,
+                patch: &patch,
+                old: &old,
+                style,
+                mode: change_mode.as_deref(),
+            };
+            let (bytes, chmod) = edit.apply(ctx, draft)?;
+            if chmod {
+                new_mode = work_mode;
             }
+            if file.is_none() && !bytes.is_empty() {
+                return Err(Error::invalid("removal patch leaves file contents"));
+            }
+            bytes
         } else {
-            let change_mode = (file.is_some() && !e.flags.intent_to_add && work_mode != e.mode)
-                .then(|| format!("old mode {:o}\nnew mode {work_mode:o}\n", e.mode).into_bytes());
             let prompt = if file.is_none() {
                 "Stage deletion"
             } else if e.flags.intent_to_add {
@@ -308,7 +338,6 @@ pub(crate) fn plan<H: HashKind>(
             } else {
                 "Stage this hunk"
             };
-            let style = style.resolve(cleaner.indexed_attributes(e.path)?.get(b"whitespace"))?;
             let stage = Stage::new(&ctx.repo.config, e.path, &header, style)?;
             paint.set_style(style);
             let mut pieces = Pieces::new(&patch, change_mode, prompt, file.is_some() && !patch.is_empty());
@@ -351,7 +380,7 @@ pub(crate) fn plan<H: HashKind>(
                 continue;
             }
             let full = (chosen == patch).then_some(new.as_slice());
-            let Some(bytes) = stage.apply(&old, &chosen, &pieces, false, full)? else { continue };
+            let Some(bytes) = stage.apply(&old, &chosen, Target::Stage(&pieces), full)? else { continue };
             bytes
         };
         if file.is_none() && data.is_empty() {
@@ -365,6 +394,13 @@ pub(crate) fn plan<H: HashKind>(
     drop(cleaner);
     if !pending.is_empty() {
         selected = manual::choose(ctx, pending, &mut input)?;
+    }
+    if !shown && mode == Mode::Edit {
+        if binary {
+            return Err(Error::unsupported("binary patch editor"));
+        }
+        standalone::edit(ctx, draft, &[])?;
+        return Err(Error::invalid("no valid patches in input"));
     }
     if !shown {
         paint.error(ctx.out, &[if binary { b"Only binary files changed." } else { b"No changes." }])?;
@@ -433,6 +469,12 @@ pub(crate) struct Stage<'a> {
     all: bool,
 }
 
+enum Target<'a> {
+    Stage(&'a Pieces),
+    Check(&'a Pieces),
+    File(&'a [u8]),
+}
+
 impl<'a> Stage<'a> {
     fn new(config: &fori_repo::Config, path: &'a [u8], header: &[u8], style: Style) -> Result<Self> {
         let option = config.get("apply.whitespace");
@@ -441,19 +483,13 @@ impl<'a> Stage<'a> {
         Ok(Self { path, header_lines, style, policy, all: option == Some(b"error-all") })
     }
 
-    fn apply(
-        self,
-        old: &[u8],
-        hunks: &[u8],
-        pieces: &Pieces,
-        check: bool,
-        full: Option<&[u8]>,
-    ) -> Result<Option<Vec<u8>>> {
+    fn apply(self, old: &[u8], hunks: &[u8], target: Target<'_>, full: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
         use crate::apply::{Rules, selected_with_rules};
         use crate::restore::patch::WhitespaceErrors;
         if hunks.is_empty() {
             return Ok(Some(old.to_vec()));
         }
+        let check = matches!(target, Target::Check(_));
         let policy = self.policy.unwrap_or(if check { Whitespace::Ignore } else { Whitespace::Warn });
         let mut rules = Rules { whitespace: policy, style: self.style, zero: full.is_some(), ..Rules::default() };
         // Keep the full-image shortcut unless correction or an EOF check needs the applied range.
@@ -467,6 +503,10 @@ impl<'a> Stage<'a> {
         } else {
             match selected_with_rules(old, hunks, false, true, &rules)? {
                 Ok(image) => image,
+                Err(position) if matches!(target, Target::File(_)) => {
+                    crate::restore::patch::index_failure(self.path, Some(position))?;
+                    return Ok(None);
+                }
                 Err(_) if check => return Ok(None),
                 Err(_) => return Err(Error::invalid("patch does not apply")),
             }
@@ -476,10 +516,18 @@ impl<'a> Stage<'a> {
             rules.whitespace = Whitespace::Warn;
         }
         // The old/new mode lines are part of the applied patch only if selected.
-        let lines = self.header_lines + if pieces.mode_selected() { 2 } else { 0 };
-        let errors = WhitespaceErrors::collect(&rules, lines, hunks, true, blank, self.all)?;
+        let (source, lines) = match target {
+            Target::Stage(pieces) | Target::Check(pieces) => {
+                (b"<stdin>".as_slice(), self.header_lines + if pieces.mode_selected() { 2 } else { 0 })
+            }
+            Target::File(source) => (source, self.header_lines),
+        };
+        let errors = WhitespaceErrors::collect(&rules, source, lines, hunks, true, blank, self.all)?;
         errors.report(if check && policy == Whitespace::Fix { Whitespace::Warn } else { policy })?;
         if policy == Whitespace::Error && errors.count != 0 {
+            if matches!(target, Target::File(_)) {
+                return Ok(None);
+            }
             let cached = if check { " --cached" } else { "" };
             writeln!(io::stderr().lock(), "error: 'git apply{cached}' failed").map_err(output_error)?;
             return Ok(None);
