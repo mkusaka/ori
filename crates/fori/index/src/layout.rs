@@ -6,6 +6,7 @@ use super::{
 use fori_core::{Error, HashKind, Id, Result};
 use std::ops::Range;
 
+pub(super) mod bounds;
 mod name;
 
 #[derive(Clone, Copy)]
@@ -147,7 +148,7 @@ impl Layout {
                 .and_then(|s| s.path(names).ok())
                 .and_then(|p| p.get(..d.len as usize))
                 .unwrap_or_default();
-            prefix.iter().cmp(dir.iter().chain(std::iter::once(&b'/')))
+            bounds::directory(prefix, dir.len(), |head| head.cmp(dir))
         });
         if let Ok(i) = found
             && let Some(d) = self.directories.get(i)
@@ -155,12 +156,14 @@ impl Layout {
             return d.first as usize..d.end as usize;
         }
         let at = self.rows.partition_point(|s| {
-            s.path(names).is_ok_and(|p| p.iter().cmp(dir.iter().chain(std::iter::once(&b'/'))).is_lt())
+            s.path(names).is_ok_and(|p| bounds::directory(p, dir.len(), |head| head.cmp(dir)).is_lt())
         });
         if self.directories.is_empty() {
-            let below = self.rows.get(at..).unwrap_or_default().partition_point(|s| {
-                s.path(names).is_ok_and(|p| p.strip_prefix(dir).is_some_and(|rest| rest.starts_with(b"/")))
-            });
+            let below = self
+                .rows
+                .get(at..)
+                .unwrap_or_default()
+                .partition_point(|s| s.path(names).is_ok_and(|p| bounds::below(p, dir.len(), |head| head == dir)));
             return at..at + below;
         }
         at..at

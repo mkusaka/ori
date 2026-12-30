@@ -91,6 +91,7 @@ BITMAP_DIRTY = "crates/fori/index/src/bitmap/dirty.rs"
 BITMAP_EVIDENCE = "crates/fori/index/src/bitmap/evidence.rs"
 MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
+INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -642,6 +643,25 @@ PROOFS = [
         ("exact", INDEX_CURSOR, "actual == stage && same_path()", "actual == stage", "postcondition not satisfied"),
         ("exact", INDEX_CURSOR, "actual == stage && same_path()", "actual == stage && !same_path()", "postcondition not satisfied"),
         ("exact", INDEX_CURSOR, "actual == stage && same_path()", "same_path() && actual == stage",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+    ]),
+    ("F25", "verus", "compat/verify/fori_bounds.rs", set(), [
+        ("before", INDEX_BOUNDS, "matches!(order, Ordering::Less)", "matches!(order, Ordering::Greater)",
+         "postcondition not satisfied"),
+        ("before", INDEX_BOUNDS, "matches!(order, Ordering::Equal)", "true", "postcondition not satisfied"),
+        ("before", INDEX_BOUNDS, "& (actual < stage)", "& (actual <= stage)", "postcondition not satisfied"),
+        ("before", INDEX_BOUNDS, "& (actual < stage)", "& (stage < actual)", "postcondition not satisfied"),
+        ("directory", INDEX_BOUNDS, "split_at(n.min(name.len()))", "split_at(0)",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("directory", INDEX_BOUNDS, "None => Ordering::Less", "None => Ordering::Equal", "postcondition not satisfied"),
+        ("directory", INDEX_BOUNDS, "byte < b'/'", "byte <= b'/'", "postcondition not satisfied"),
+        ("directory", INDEX_BOUNDS, "Some(&b'/') if tail.len() == 1", "Some(&b'/')", "postcondition not satisfied"),
+        ("directory", INDEX_BOUNDS, "Some(&b'/') if tail.len() == 1", "Some(_) if tail.len() == 1", "postcondition not satisfied"),
+        ("directory", INDEX_BOUNDS, "Some(_) => Ordering::Greater", "Some(_) => Ordering::Less", "postcondition not satisfied"),
+        ("directory", INDEX_BOUNDS, "order => order,", "_ => Ordering::Less,", "postcondition not satisfied"),
+        ("below", INDEX_BOUNDS, "Some(b'/')", "Some(b'.')", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("below", INDEX_BOUNDS, "&& matches(&name[..n])", "&& !matches(&name[..n])", "postcondition not satisfied"),
+        ("below", INDEX_BOUNDS, "&& matches(&name[..n])", "&& matches(name)",
          r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [

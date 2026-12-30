@@ -169,6 +169,39 @@ fn cursor_misses_consume_candidates_but_errors_preserve_position() -> Result<()>
 }
 
 #[test]
+fn virtual_slash_bounds_match_materialized_keys() -> Result<()> {
+    let rows: &[(&[u8], u8)] = &[
+        (b"a", 1),
+        (b"a", 3),
+        (b"a.", 0),
+        (b"a/b", 0),
+        (b"a/b.c", 0),
+        (b"a/b/d", 0),
+        (b"a/b0", 0),
+        (b"a/\xff", 0),
+        (b"a0", 0),
+        (b"\xff/x", 0),
+    ];
+    let full = entries(4, rows)?;
+    let compact = Image::<Sha1>::open_for_diff(full.as_bytes().to_vec())?;
+    for key in [b"0".as_slice(), b"a", b"a.", b"a/b", b"a/b.", b"a/b/d", b"a/\xff", b"a0", b"\xff", b"\xff/x"] {
+        let mut prefix = key.to_vec();
+        prefix.push(b'/');
+        let first = rows.iter().take_while(|(name, _)| *name < prefix.as_slice()).count();
+        let count = rows.iter().filter(|(name, _)| name.starts_with(&prefix)).count();
+        for image in [&full, &compact] {
+            assert_eq!(image.directory(key), first..first + count);
+            assert_eq!(image.directory(&prefix), first..first + count);
+            for stage in 0..=4 {
+                let expected = rows.iter().take_while(|&&row| row < (key, stage)).count();
+                assert_eq!(image.lower(key, stage), expected);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn order_and_directory_bounds() -> Result<()> {
     for version in [2, 3, 4] {
         for (a, b) in [(1, 1), (3, 2), (0, 1)] {

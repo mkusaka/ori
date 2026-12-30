@@ -195,7 +195,9 @@ impl<H: HashKind> Index<H> {
     }
     fn lower(&self, path: &[u8], stage: u8) -> usize {
         let names = self.names();
-        self.layout.rows.partition_point(|s| s.path(names).is_ok_and(|p| (p, s.stage()) < (path, stage)))
+        self.layout
+            .rows
+            .partition_point(|s| s.path(names).is_ok_and(|p| layout::bounds::before(p.cmp(path), s.stage(), stage)))
     }
 }
 
