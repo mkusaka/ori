@@ -7,6 +7,36 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+fn reverse_marks(count: usize) -> Vec<u64> {
+    vec![0; count.div_ceil(64)]
+}
+
+// RIDX entries are global, but each layer must permute only its own rows.
+fn visit_reverse(reverse: &[u8], base: usize, mut visit: impl FnMut(usize) -> Result<()>) -> Result<()> {
+    let (rows, tail) = reverse.as_chunks::<4>();
+    if !tail.is_empty() {
+        return Err(invalid());
+    }
+    let mut seen = reverse_marks(rows.len());
+    for row in rows {
+        let local = (u32::from_be_bytes(*row) as usize).checked_sub(base).ok_or_else(invalid)?;
+        if local >= rows.len() {
+            return Err(invalid());
+        }
+        let word = seen.get_mut(local / 64).ok_or_else(invalid)?;
+        let bit = 1u64 << (local % 64);
+        if *word & bit != 0 {
+            return Err(invalid());
+        }
+        *word |= bit;
+        visit(local)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
+
 impl<H: HashKind> ObjectStore<H> {
     /// Verify the on-disk MIDX against its constituent pack indexes, not
     /// against global object lookups (which might hit another copy).
@@ -140,7 +170,11 @@ impl<H: HashKind> ObjectStore<H> {
         let mut packs = Vec::new();
         let mut prefix = 0usize;
         for layer in &midx.layers {
-            packs.extend(Self::verify_layer(layer, indexes, &dir, &mut visit)?.into_iter().map(&member));
+            packs.extend(
+                Self::verify_layer(layer, indexes, &dir, &mut |id, index, _| visit(id, index))?
+                    .into_iter()
+                    .map(&member),
+            );
             let data = layer.data.all()?;
             if let Some(order) = order.as_deref_mut() {
                 let names = data.get(layer.names.clone()).ok_or_else(invalid)?;
@@ -184,7 +218,7 @@ impl<H: HashKind> ObjectStore<H> {
                 continue;
             }
             let mut names = Vec::new();
-            Self::verify_layer(layer, indexes, &dir, &mut |id, _| names.push(id))?;
+            Self::verify_layer(layer, indexes, &dir, &mut |id, _, _| names.push(id))?;
             return Ok(names);
         }
         Err(invalid())
@@ -207,9 +241,9 @@ impl<H: HashKind> ObjectStore<H> {
         let slot = layer.preferred_slot(0)?.ok_or_else(invalid)?;
         let data = layer.data.all()?;
         let first = layer.packs.get(slot).copied().flatten().ok_or_else(invalid)?;
-        let preferred = indexes.get(first).ok_or_else(invalid)?;
-        Self::verify_layer(layer, indexes, dir, &mut |id, index| {
-            visit(id, index.checksum(), index.path == preferred.path);
+        indexes.get(first).ok_or_else(invalid)?;
+        Self::verify_layer(layer, indexes, dir, &mut |id, index, pack| {
+            visit(id, index.checksum(), pack == first);
         })?;
         let binding =
             Id::from_bytes(data.get(data.len().saturating_sub(H::LEN)..).ok_or_else(invalid)?).ok_or_else(invalid)?;
@@ -228,22 +262,25 @@ impl<H: HashKind> ObjectStore<H> {
         if midx.incremental {
             return Err(invalid());
         }
-        let mut unused = layer
-            .packs
-            .iter()
-            .map(|slot| Ok(indexes.get(slot.ok_or_else(invalid)?).ok_or_else(invalid)?.path.clone()))
-            .collect::<Result<std::collections::HashSet<_>>>()?;
-        Self::verify_layer(layer, indexes, dir, &mut |_, index| {
-            unused.remove(&index.path);
+        // Equal full paths share the first catalog slot, even for duplicate PNAM entries.
+        let mut unused = std::collections::HashSet::with_capacity(layer.packs.len());
+        for slot in &layer.packs {
+            let pack = slot.ok_or_else(invalid)?;
+            indexes.get(pack).ok_or_else(invalid)?;
+            unused.insert(pack);
+        }
+        Self::verify_layer(layer, indexes, dir, &mut |_, _, pack| {
+            unused.remove(&pack);
         })?;
-        Ok((layer.packs.len(), unused))
+        let paths = unused.into_iter().map(|pack| Ok(indexes.get(pack).ok_or_else(invalid)?.path.clone()));
+        Ok((layer.packs.len(), paths.collect::<Result<_>>()?))
     }
 
     fn verify_layer<'a>(
         midx: &Layer,
         indexes: &'a [super::Slot<H>],
         dir: &Path,
-        visit: &mut impl FnMut(Id<H>, &PackIndex<H>),
+        visit: &mut impl FnMut(Id<H>, &PackIndex<H>, usize),
     ) -> Result<Vec<&'a PackIndex<H>>> {
         let end = midx.data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
         let (body, checksum) = midx.data.all()?.split_at(end);
@@ -296,7 +333,7 @@ impl<H: HashKind> ObjectStore<H> {
                         "incorrect object offset for oid[{cursor}] = {id}: {offset:x} != {actual:x}"
                     )));
                 }
-                visit(id, index);
+                visit(id, index, pack);
                 last = Some(id);
                 cursor += 1;
             }
@@ -551,19 +588,12 @@ impl<H: HashKind> PackIndex<H> {
 }
 
 impl Layer {
-    fn visit_reverse(&self, base: usize, mut visit: impl FnMut(usize) -> Result<()>) -> Result<Option<usize>> {
+    fn visit_reverse(&self, base: usize, visit: impl FnMut(usize) -> Result<()>) -> Result<Option<usize>> {
         let Some(reverse) = self.optional_chunk(b"RIDX", self.count.checked_mul(4).ok_or_else(invalid)?)? else {
             return Ok(None);
         };
         // RIDX rows are global, but OOFF and pack slots are layer-local.
-        let mut seen = vec![false; self.count];
-        for row in reverse.as_chunks::<4>().0 {
-            let local = (u32::from_be_bytes(*row) as usize).checked_sub(base).ok_or_else(invalid)?;
-            if std::mem::replace(seen.get_mut(local).ok_or_else(invalid)?, true) {
-                return Err(invalid());
-            }
-            visit(local)?;
-        }
+        visit_reverse(reverse, base, visit)?;
         Ok(Some(word(reverse, 0)?.checked_sub(base).ok_or_else(invalid)?))
     }
 

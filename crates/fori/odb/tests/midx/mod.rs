@@ -101,6 +101,72 @@ fn alternate_layers_keep_global_slots_across_unindexed_stores_and_refresh() -> T
 }
 
 #[test]
+fn bitmap_sources_and_expiry_distinguish_equal_pack_checksums() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::new::<H>("bitmap-owners")?;
+        let objects = repo.objects().canonicalize()?;
+        let dir = objects.join("pack");
+        let mut shared = Vec::new();
+        for i in 0..3u8 {
+            shared.extend(repo.git(&["hash-object", "-w", "--stdin"], &[i]));
+        }
+        let extra = repo.git(&["hash-object", "-w", "--stdin"], b"extra");
+        let extra_id = fori_core::Id::<H>::parse(extra.trim_ascii_end())?;
+        let pack = |prefix: &str, ids: &[u8]| -> Result<_, Box<dyn std::error::Error>> {
+            let sum = repo.git(&["pack-objects", &format!(".git/objects/pack/{prefix}")], ids);
+            let stem = format!("{prefix}-{}", std::str::from_utf8(sum.trim_ascii_end())?);
+            let path = dir.join(&stem).with_extension("pack");
+            let index = PackIndex::<H>::parse(path.clone(), fs::read(path.with_extension("idx"))?)?;
+            Ok((stem, path, index))
+        };
+        let a = pack("pack-a", &shared)?;
+        let z = pack("pack-z", &shared)?;
+        shared.extend(extra);
+        let mixed = pack("pack-m", &shared)?;
+        assert_eq!(a.2.checksum(), z.2.checksum());
+        let target = dir.join("multi-pack-index");
+        for (preferred, unused) in [(&z, &a), (&a, &z)] {
+            let (image, inverse) = PackIndex::encode_bitmapped_multi_pack_index(
+                [&mixed.2, &a.2, &z.2].into_iter(),
+                2,
+                preferred.0.as_bytes(),
+            )?;
+            fs::write(&target, image)?;
+            repo.git(&["multi-pack-index", "verify"], &[]);
+            let store = ObjectStore::<H>::open(&objects, &Default::default())?;
+            let mut names = Vec::new();
+            let (_, count) = store.visit_bitmap_sources(&dir, |id, sum, first| {
+                assert_eq!(first, id != extra_id);
+                assert_eq!(sum, if first { preferred.2.checksum() } else { mixed.2.checksum() });
+                names.push(id);
+            })?;
+            assert_eq!(count, 4);
+            assert_eq!(names.len(), count);
+            let mut order = Vec::new();
+            store.visit_multi_pack_base(&objects, None, Some(&mut order), |_, _| {}, |_, _| {})?;
+            assert_eq!(order.len(), count);
+            assert_eq!(order.last(), Some(&extra_id));
+            assert_eq!(inverse.len(), count);
+            for (id, row) in order.iter().zip(inverse) {
+                assert_eq!(names.get(row), Some(id));
+            }
+            // Flat RIDX positions cannot be appended as a second incremental layer.
+            let mut prior = order.clone();
+            assert!(store.visit_multi_pack_base(&objects, None, Some(&mut prior), |_, _| {}, |_, _| {}).is_err());
+            assert_eq!(prior, order);
+            let (packs, paths) = store.unused_multi_pack_paths(&dir)?;
+            assert_eq!(packs, 3);
+            assert_eq!(paths.len(), 1);
+            assert!(paths.contains(&unused.1));
+            fs::remove_file(&target)?;
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn write_and_verify() -> Test {
     compare::<Sha1>()?;
     compare::<Sha256>()
