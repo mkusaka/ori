@@ -226,20 +226,24 @@ fn subject(s: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(line.trim_ascii_end());
     }
 }
-fn expand(line: &[u8], tabs: usize, out: &mut Vec<u8>) {
-    if tabs == 0 || !line.contains(&b'\t') {
-        out.extend_from_slice(line);
-        return;
+fn expand(mut line: &[u8], tabs: usize, out: &mut Vec<u8>) {
+    // Git pretty.c:strbuf_add_tabexpand leaves the rest of this line intact
+    // once a segment has no defined display width.
+    while tabs != 0
+        && let Some(at) = memchr::memchr(b'\t', line)
+    {
+        let (text, rest) = line.split_at(at);
+        let Ok(text) = std::str::from_utf8(text) else { break };
+        let Some(width) =
+            text.chars().try_fold(0, |width, c| (!c.is_control()).then(|| width + crate::shortlog::wrap::cell(c)))
+        else {
+            break;
+        };
+        out.extend_from_slice(text.as_bytes());
+        out.extend(std::iter::repeat_n(b' ', tabs - width % tabs));
+        line = &rest[1..];
     }
-    for part in line.split_inclusive(|&c| c == b'\t') {
-        if let Some(text) = part.strip_suffix(b"\t") {
-            out.extend_from_slice(text);
-            let width = std::str::from_utf8(text).map_or(text.len(), |s| s.chars().count());
-            out.extend(std::iter::repeat_n(b' ', tabs - width % tabs));
-        } else {
-            out.extend_from_slice(part);
-        }
-    }
+    out.extend_from_slice(line);
 }
 
 pub(crate) fn indent(msg: &[u8], tabs: usize, out: &mut Vec<u8>) {

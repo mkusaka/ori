@@ -1571,6 +1571,33 @@ def object_rows(r):
     yield step('rev-list', '--objects', '--pretty=short', '--use-bitmap-index', 'HEAD')
 
 
+def pretty_tab_cells(r):
+    seed(r)
+    message = '\u754c\twide\te\u0301\tnarrow\n\n\u0301\tzero\n\u754c\u754c\tstop\n'.encode()
+    r.setup('commit', '--allow-empty', '-qF', '-', data=message)
+    for command in [('log', '-1'), ('show', '-s')]:
+        for option in ('--expand-tabs=4', '--expand-tabs', '--no-expand-tabs'):
+            yield step(*command, '--pretty=medium', option, 'HEAD')
+
+
+def pretty_tab_controls(r):
+    seed(r)
+    message = b'head\tpart\x01\tkeep\ttabs\n\nnext\tline\n\x1b[31mred\tx\nend\ttext\n'
+    r.setup('commit', '--allow-empty', '-qF', '-', data=message)
+    for style in ('medium', 'full', 'fuller'):
+        yield step('log', '-1', '--pretty=' + style, '--expand-tabs=4')
+        yield step('show', '-s', '--pretty=' + style)
+
+
+def pretty_tab_encoding(r):
+    seed(r)
+    r.setup('config', 'i18n.commitEncoding', 'ISO-8859-1')
+    r.setup('commit', '--allow-empty', '-qF', '-', data=b'caf\xe9\tline\tagain\n\nbody\ttext\n')
+    for charset in ('none', 'ISO-8859-1', 'UTF-8'):
+        yield step('log', '-1', '--pretty=medium', '--encoding=' + charset)
+        yield step('show', '-s', '--pretty=medium', '--encoding=' + charset)
+
+
 def pretty_headers(r):
     seed(r)
     r.setup('config', 'i18n.commitEncoding', 'ISO-8859-1')
@@ -1942,6 +1969,83 @@ def missing_loose(r, name):
         yield
     finally:
         hidden.rename(path)
+
+
+def grouped_objects(r):
+    omission_history(r)
+    r.setup('tag', '-a', 'filetag', '-m', 'file', 'HEAD:dir/large')
+    r.setup('tag', '-a', 'tree-tag', '-m', 'tree', 'HEAD:dir')
+    r.setup('tag', 'plain', 'HEAD:dir/tiny')
+    for key, rev in [('notes/one', 'HEAD:dir'), ('notes/two', 'HEAD:dir/tiny'),
+                     ('notes/three', 'nested'), ('remotes/up/one', 'filetag'), ('custom/abc', 'HEAD:aa')]:
+        r.setup('update-ref', 'refs/' + key, rev)
+
+
+def group_pending(r):
+    grouped_objects(r)
+    for group in ['--all', '--tags=f*', '--tags=tree-*', '--tags=n*', '--remotes=up',
+                  '--glob=refs/notes/*', '--glob=custom', '--glob=tags/*']:
+        yield step('rev-list', '--objects', group)
+        yield step('rev-list', '--objects', '--count', group)
+    yield step('rev-list', '--objects', '-z', '--tags=f*', '--tags=tree-*')
+
+
+def group_exclusions(r):
+    grouped_objects(r)
+    for args in [('--exclude=file*', '--tags'), ('--exclude=refs/tags/*', '--all'),
+                 ('--exclude=refs/notes/t*', '--glob=refs/notes/*'), ('--tags', '--not', '--tags=f*'),
+                 ('HEAD', '--not', '--glob=refs/notes/one*'), ('--exclude=tree-*', '--tags', '--tags=tree-*')]:
+        yield step('rev-list', '--objects', *args)
+        yield step('rev-list', '--objects', '--no-object-names', *args)
+
+
+def group_filters(r):
+    grouped_objects(r)
+    r.setup('pack-refs', '--all')
+    for group in ['--tags', '--tags=tree-*', '--remotes', '--glob=custom']:
+        for spec in ['tree:0', 'blob:none']:
+            yield step('rev-list', '--objects', '--filter-print-omitted', '--filter=' + spec, group)
+            yield step('rev-list', '--objects', '--filter-provided-objects', '--filter=' + spec, group)
+
+
+def dangling_history(r):
+    omission_history(r)
+    orphan = r.setup('commit-tree', 'HEAD^{tree}', '-m', 'orphan').strip().decode()
+    r.setup('branch', 'bad', orphan)
+    r.setup('tag', 'reg', orphan)
+    r.setup('tag', '-a', 'annot', '-m', 'annot', orphan)
+    return missing_loose(r, orphan)
+
+
+def missing_named(r):
+    with dangling_history(r):
+        for args in [('bad',), ('refs/heads/bad', 'HEAD'), ('reg',), ('^bad', 'HEAD')]:
+            yield step('rev-list', '--missing=print-info', *args)
+            yield step('rev-list', '--objects', '--missing=allow-promisor', '--count', *args)
+            yield step('rev-list', '--objects', '--missing=print', '-z', *args)
+
+
+def missing_groups(r):
+    with dangling_history(r):
+        for group in ['--all', '--branches', '--branches=b*', '--tags', '--glob=heads/*']:
+            yield step('rev-list', '--missing=print-info', '--missing-only', group)
+            yield step('rev-list', '--objects', '--missing=allow-any', group)
+        yield step('rev-list', '--missing=print', '--exclude=bad', '--branches')
+
+
+def missing_tag_target(r):
+    with dangling_history(r):
+        for args in [('annot',), ('--tags=a*',), ('HEAD', '^annot')]:
+            for action in ['print-info', 'allow-promisor']:
+                yield step('rev-list', '--missing=' + action, *args)
+                yield step('rev-list', '--objects', '--missing=' + action, *args)
+
+
+def missing_range(r):
+    with dangling_history(r):
+        for name in ['bad..HEAD', 'HEAD..bad']:
+            yield step('rev-list', '--missing=print', name)
+            yield step('rev-list', '--objects', '--missing=allow-any', name)
 
 
 def missing_commit_walk(r):
@@ -2856,6 +2960,9 @@ cases = {
     'revision.reflog-formats': reflog_formats,
     'revision.history-options': history_options,
     'revision.bisect-mailmap': bisect_mailmap,
+    'revision.pretty-tab-cells': pretty_tab_cells,
+    'revision.pretty-tab-controls': pretty_tab_controls,
+    'revision.pretty-tab-encoding': pretty_tab_encoding,
     'revision.pretty-headers': pretty_headers,
     'revision.pretty-rows': pretty_rows,
     'revision.rename-limits': rename_limits,
@@ -2902,6 +3009,13 @@ cases = {
     'revision.omitted-missing': omitted_missing,
     'revision.missing-counts': missing_counts,
     'revision.missing-parents': missing_parents,
+    'revision.group-pending': group_pending,
+    'revision.group-exclusions': group_exclusions,
+    'revision.group-filters': group_filters,
+    'revision.missing-named': missing_named,
+    'revision.missing-groups': missing_groups,
+    'revision.missing-tag-target': missing_tag_target,
+    'revision.missing-range': missing_range,
     'revision.missing-commit-walk': missing_commit_walk,
     'revision.missing-commit-limits': missing_commit_limits,
     'revision.missing-tip-ids': missing_tip_ids,

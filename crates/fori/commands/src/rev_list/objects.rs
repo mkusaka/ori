@@ -148,11 +148,11 @@ impl<'p, H: HashKind> Objects<'p, H> {
             ids: None,
         };
         let mut buf = Vec::new();
-        let mut inverted = false;
         // Aggressive hints include even positive tips hidden by another
         // argument. Git appends these in command-line order after real edges.
         let mut explicit = Vec::new();
         for (index, &arg) in list.revs.iter().enumerate() {
+            let inverted = range.inverted();
             if arg == b"--indexed-objects" {
                 let index = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?.index;
                 let mut indexed = Vec::new();
@@ -195,6 +195,58 @@ impl<'p, H: HashKind> Objects<'p, H> {
             // A revision naming a tree or blob belongs to the pending
             // object list, never the commit queue. Process exclusions
             // first, regardless of the order in which tips were given.
+            let mut add = |range: &mut ranges::Range<H>, id: Id<H>, excluded: bool, path: Vec<u8>| -> Result<()> {
+                let kind = match history.tip_kind(id) {
+                    Ok(kind) => kind,
+                    Err(err) => {
+                        result.report.missing_tip(err, id, excluded)?;
+                        return Ok(());
+                    }
+                };
+                let (target, target_kind) = if kind == ObjectKind::Tag {
+                    match fori_history::peel_with(store, id, fori_history::Peel::Tags, &mut buf, |member| {
+                        if !excluded && list.selection.is_some() && !list.filter_provided {
+                            result.provided.insert(member);
+                        }
+                    }) {
+                        Ok(target) => target,
+                        Err(err) => {
+                            if result.report.missing_tip(err, id, excluded)? && !excluded {
+                                result.named(id);
+                            }
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    (id, kind)
+                };
+                if kind != ObjectKind::Commit {
+                    if excluded {
+                        result.exclude(store, id, &mut buf)?;
+                    } else if kind == ObjectKind::Tag {
+                        result.named(id);
+                    } else {
+                        if list.verify && kind == ObjectKind::Blob && result.provided.insert(id) {
+                            Self::verify_one(store, id, kind, true)?;
+                        }
+                        result.direct.push((id, Some(kind), path));
+                    }
+                }
+                if target_kind == ObjectKind::Commit {
+                    if list.aggressive {
+                        explicit.push(target);
+                    }
+                    if excluded {
+                        range.negative.push(target);
+                    } else {
+                        range.tips.push(target);
+                    }
+                }
+                Ok(())
+            };
+            if arg.starts_with(b"-") && range.group(ctx, arg, |range, id, _| add(range, id, inverted, Vec::new()))? {
+                continue;
+            }
             let name = arg.strip_prefix(b"^").unwrap_or(arg);
             if !name.starts_with(b"-")
                 && !name.starts_with(b":/")
@@ -202,76 +254,10 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 && (ranges::object_path(name)
                     || (!name.ends_with(b"^!") && !name.ends_with(b"^@") && ranges::parent_range(name)?.is_none()))
             {
-                if result.report.tip(store, name)? {
-                    continue;
-                }
                 let rev = revision::resolve::<H>(ctx, name).map_err(|err| list.range_error(index, arg, err))?;
-                let kind = history.tip_kind(rev.id)?;
-                if kind == ObjectKind::Tag {
-                    let excluded = inverted ^ arg.starts_with(b"^");
-                    let (target, target_kind) =
-                        match fori_history::peel_with(store, rev.id, fori_history::Peel::Tags, &mut buf, |id| {
-                            if !excluded && list.selection.is_some() && !list.filter_provided {
-                                result.provided.insert(id);
-                            }
-                        }) {
-                            Ok(target) => target,
-                            Err(e)
-                                if !excluded
-                                    && list.missing != Missing::Error
-                                    && matches!(e.reason(), fori_core::Reason::Missing(_)) =>
-                            {
-                                // The tag itself still has to be emitted. Its
-                                // missing target will be reported in finish.
-                                result.named(rev.id);
-                                continue;
-                            }
-                            Err(e) => return Err(e),
-                        };
-                    if excluded {
-                        result.exclude(store, rev.id, &mut buf)?;
-                    } else {
-                        result.named(rev.id);
-                    }
-                    if target_kind == ObjectKind::Commit {
-                        if list.aggressive {
-                            explicit.push(target);
-                        }
-                        if excluded {
-                            range.negative.push(target);
-                        } else {
-                            range.tips.push(target);
-                        }
-                    }
-                    continue;
-                }
-                if kind == ObjectKind::Commit {
-                    if list.aggressive {
-                        explicit.push(rev.id);
-                    }
-                    if inverted ^ arg.starts_with(b"^") {
-                        range.negative.push(rev.id);
-                    } else {
-                        range.tips.push(rev.id);
-                    }
-                    continue;
-                }
-                if matches!(kind, ObjectKind::Tree | ObjectKind::Blob) {
-                    if inverted ^ arg.starts_with(b"^") {
-                        if kind == ObjectKind::Tree {
-                            result.tree(store, rev.id, &mut buf)?;
-                        } else {
-                            result.visit(rev.id, kind)?;
-                        }
-                    } else {
-                        let path = if rev.mode.is_some() { object_path(ctx, name)? } else { Vec::new() };
-                        if list.verify && kind == ObjectKind::Blob && result.provided.insert(rev.id) {
-                            Self::verify_one(store, rev.id, kind, true)?;
-                        }
-                        result.direct.push((rev.id, Some(kind), path));
-                    }
-                    continue;
-                }
+                let path = if rev.mode.is_some() { object_path(ctx, name)? } else { Vec::new() };
+                add(range, rev.id, inverted ^ arg.starts_with(b"^"), path)?;
+                continue;
             }
             let (before, excluded) = (range.tips.len(), range.negative.len());
             let endpoints =
@@ -281,7 +267,6 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 explicit.extend(range.tips.iter().skip(before));
             }
             if arg == b"--not" {
-                inverted = !inverted;
                 continue;
             }
             // The commit walk peels range ends, but --objects must also
@@ -314,20 +299,8 @@ impl<'p, H: HashKind> Objects<'p, H> {
             if inverted {
                 continue;
             }
-            match arg {
-                b"--all" | b"--tags" => {
-                    let refs = range.references(ctx)?;
-                    ranges::ref_pages(&*refs, b"refs/tags/", |page| {
-                        for row in page.rows() {
-                            result.named(row.id);
-                        }
-                        Ok(())
-                    })?;
-                }
-                _ if !arg.starts_with(b"-") && !arg.windows(2).any(|p| p == b"..") && !arg.starts_with(b":/") => {
-                    result.named(revision::resolve(ctx, arg)?.id)
-                }
-                _ => {}
+            if !arg.starts_with(b"-") && !arg.windows(2).any(|p| p == b"..") && !arg.starts_with(b":/") {
+                result.named(revision::resolve(ctx, arg)?.id);
             }
         }
         if !range.negative.is_empty() || boundary.is_some() {
@@ -811,7 +784,11 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 self.path.clear();
                 id = tag.target;
                 if self.missing != Missing::Error && !present(store, &id)? {
-                    self.report.link(store, id, tag.kind, &[])?;
+                    if self.boundary.is_some() {
+                        self.report.link(store, id, tag.kind, &[])?;
+                    } else {
+                        self.report.record_tip(id);
+                    }
                     break;
                 }
             }

@@ -422,6 +422,16 @@ impl<'a> Listing<'a> {
         {
             return self.invalid_revision(index, arg);
         }
+        if self.missing != objects::Missing::Error
+            && !self.exclude_promisor
+            && matches!(err.reason(), fori_core::Reason::Missing(_))
+            && let Some((_, _, symmetric)) = ranges::dots(arg)
+            && !ranges::object_path(arg)
+            && !revision::message_search(arg)
+        {
+            let kind = if symmetric { "symmetric difference expression" } else { "revision range" };
+            return Error::invalid(format!("Invalid {kind} {}", String::from_utf8_lossy(arg)));
+        }
         if self.exclude_promisor
             && arg.windows(3).any(|w| w == b"...")
             && let fori_core::Reason::Missing(id) = err.reason()
@@ -1160,9 +1170,6 @@ fn show<H: HashKind>(
                 ignore_missing = true;
                 continue;
             }
-            if report.tip(&store, arg.strip_prefix(b"^").unwrap_or(arg))? {
-                continue;
-            }
             if ignore_missing && !arg.starts_with(b"-") {
                 // Limit the exemption to an absent explicit object, never
                 // missing parents, broken tags, or corrupt object contents.
@@ -1175,6 +1182,35 @@ fn show<H: HashKind>(
             }
             if range.exclusions.incompatible(arg) {
                 return usage_error();
+            }
+            if list.missing != objects::Missing::Error && !list.exclude_promisor {
+                let mut buf = Vec::new();
+                let mut add = |range: &mut ranges::Range<H>, id, negative| -> Result<()> {
+                    match ranges::peel(&store, id, &mut buf) {
+                        Ok(commit) => range.side(negative).extend(commit),
+                        Err(err) => {
+                            report.missing_tip(err, id, range.inverted() ^ negative)?;
+                        }
+                    }
+                    Ok(())
+                };
+                if arg.starts_with(b"-") {
+                    if range.group(ctx, arg, |range, id, _| add(range, id, false))? {
+                        continue;
+                    }
+                } else {
+                    let name = arg.strip_prefix(b"^").unwrap_or(arg);
+                    if ranges::dots(name).is_none() && !name.iter().any(|b| matches!(b, b'^' | b'~' | b':')) {
+                        let rev = if checking {
+                            revision::resolve_as(ctx, name, revision::ambiguity::Hint::Committish, false)
+                        } else {
+                            revision::display_commit(ctx, name, &store)
+                        }
+                        .map_err(|err| list.range_error(index, arg, err))?;
+                        add(&mut range, rev.id, name != arg)?;
+                        continue;
+                    }
+                }
             }
             if list.patterns.is_some() || list.quiet {
                 range.add(ctx, &store, &mut history, arg)

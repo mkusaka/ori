@@ -1,4 +1,4 @@
-use super::{Listing, objects::Missing, objects::present, output_error, promisor::Boundary};
+use super::{Listing, objects::Missing, output_error, promisor::Boundary};
 use crate::Context;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_odb::ObjectStore;
@@ -36,19 +36,26 @@ impl<H: HashKind> Report<H> {
 
     // Git revision.c records absent tips before builtin/rev-list.c checks links.
     // A bare ID is not a promise and must not exempt a later typed edge.
-    pub(super) fn tip(&mut self, store: &ObjectStore<H>, name: &[u8]) -> Result<bool> {
-        if self.action == Missing::Error {
-            return Ok(false);
-        }
-        let Some(id) = Id::<H>::from_hex(name) else { return Ok(false) };
-        if present(store, &id)? {
-            return Ok(false);
-        }
+    pub(super) fn record_tip(&mut self, id: Id<H>) {
         if matches!(self.action, Missing::Print | Missing::Info) {
             let serial = self.entries.len();
             self.entries.entry(id).or_insert(Entry { serial, info: Vec::new() });
         }
-        Ok(true)
+    }
+
+    // Git revision.c:handle_commit stops at an absent tag target. An
+    // uninteresting tag doesn't contribute a missing target to the report.
+    pub(super) fn missing_tip(&mut self, error: Error, named: Id<H>, excluded: bool) -> Result<bool> {
+        if self.action != Missing::Error
+            && let fori_core::Reason::Missing(hex) = error.reason()
+            && let Some(id) = Id::<H>::from_hex(hex.as_bytes())
+        {
+            if !excluded || named == id {
+                self.record_tip(id);
+            }
+            return Ok(named != id);
+        }
+        Err(error)
     }
 
     pub(super) fn link(&mut self, store: &ObjectStore<H>, id: Id<H>, kind: ObjectKind, path: &[u8]) -> Result<()> {

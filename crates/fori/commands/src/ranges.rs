@@ -282,53 +282,58 @@ pub(crate) fn other_heads<H: HashKind>(
     Ok(())
 }
 
-fn refs<H: HashKind>(
-    ctx: &Context<'_>,
-    store: &ObjectStore<H>,
-    prefix: &[u8],
-    glob: Option<&[u8]>,
-    access: Access,
-    exclusions: &groups::Exclusions,
-    mut labels: Option<&mut std::collections::HashMap<Id<H>, Vec<u8>>>,
-) -> Result<Vec<Id<H>>> {
-    let pattern = glob.map(|g| groups::pattern(prefix, g));
-    let refs = access.refs::<H>(ctx)?;
-    let mut tips = Vec::new();
-    let mut buf = Vec::new();
-    ref_pages(refs.as_ref(), prefix, |page| {
-        for row in page.rows() {
-            let name = if prefix == b"refs/" { row.name } else { row.name.strip_prefix(prefix).unwrap_or(row.name) };
-            if pattern.as_ref().is_some_and(|p| !p.matches(row.name)) || exclusions.excludes(name) {
-                continue;
-            }
-            let id = if let fori_refs::Peel::Peeled(id) = row.peel { id } else { row.id };
-            if let Some(commit) = peel(store, id, &mut buf)? {
-                if let Some(labels) = &mut labels {
-                    labels.entry(commit).or_insert_with(|| row.name.strip_prefix(prefix).unwrap_or(row.name).to_vec());
+impl<H: HashKind> Range<H> {
+    // Walk the selected rows once. Object listings need the named ID, not just
+    // the commit or cached peel used by ordinary range consumers.
+    pub(super) fn group(
+        &mut self,
+        ctx: &Context<'_>,
+        arg: &[u8],
+        mut visit: impl FnMut(&mut Self, Id<H>, Option<(&[u8], &[u8], Id<H>)>) -> Result<()>,
+    ) -> Result<bool> {
+        let mut parts = arg.splitn(2, |&b| b == b'=');
+        let key = parts.next().unwrap_or_default();
+        let glob = parts.next();
+        let prefix: &[u8] = match key {
+            b"--glob" if glob.is_some() => b"refs/",
+            b"--all" if glob.is_none() => b"refs/",
+            b"--branches" => b"refs/heads/",
+            b"--tags" => b"refs/tags/",
+            b"--remotes" => b"refs/remotes/",
+            _ => return Ok(false),
+        };
+        let exclusions = std::mem::take(&mut self.exclusions);
+        let pattern = glob.map(|g| groups::pattern(prefix, g));
+        let refs = self.access.refs::<H>(ctx)?;
+        ref_pages(refs.as_ref(), prefix, |page| {
+            for row in page.rows() {
+                let name =
+                    if prefix == b"refs/" { row.name } else { row.name.strip_prefix(prefix).unwrap_or(row.name) };
+                if pattern.as_ref().is_some_and(|p| !p.matches(row.name)) || exclusions.excludes(name) {
+                    continue;
                 }
-                tips.push(commit);
-            } else if matches!(access, Access::Replay) {
-                return Err(Error::invalid(format!("{}: expected a commit", String::from_utf8_lossy(row.name))));
-            }
-        }
-        Ok(())
-    })?;
-    if prefix == b"refs/"
-        && glob.is_none()
-        && !exclusions.excludes(b"HEAD")
-        && let Some(id) = refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id
-    {
-        tips.push(id);
-    }
-    if prefix == b"refs/" && glob.is_none() && matches!(access, Access::Display) {
-        other_heads(ctx, &*refs, |name, id| {
-            if !exclusions.excludes(name) {
-                tips.push(id);
+                let id = if let fori_refs::Peel::Peeled(id) = row.peel { id } else { row.id };
+                visit(self, row.id, Some((row.name, prefix, id)))?;
             }
             Ok(())
         })?;
+        if prefix == b"refs/"
+            && glob.is_none()
+            && !exclusions.excludes(b"HEAD")
+            && let Some(id) = refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id
+        {
+            visit(self, id, None)?;
+        }
+        if prefix == b"refs/" && glob.is_none() && matches!(self.access, Access::Display) {
+            other_heads(ctx, &*refs, |name, id| {
+                if !exclusions.excludes(name) {
+                    visit(self, id, None)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(true)
     }
-    Ok(tips)
 }
 
 pub(super) fn dots(arg: &[u8]) -> Option<(&[u8], &[u8], bool)> {
@@ -473,8 +478,8 @@ impl<H: HashKind> Range<H> {
         Self { access: Access::Quiet, ..Default::default() }
     }
 
-    pub(crate) fn references(&self, ctx: &Context<'_>) -> Result<Box<dyn RefStore<H>>> {
-        self.access.refs(ctx)
+    pub(super) fn inverted(&self) -> bool {
+        self.inverted
     }
 
     pub(super) fn side(&mut self, negative: bool) -> &mut Vec<Id<H>> {
@@ -540,7 +545,7 @@ impl<H: HashKind> Range<H> {
         let mut parts = arg.splitn(2, |&b| b == b'=');
         let key = parts.next().unwrap_or_default();
         let glob = parts.next();
-        let prefix: &[u8] = match key {
+        match key {
             b"--not" if glob.is_none() => {
                 self.inverted = !self.inverted;
                 return Ok(None);
@@ -583,17 +588,28 @@ impl<H: HashKind> Range<H> {
                 self.exclusions.push(ctx, arg)?;
                 return Ok(None);
             }
-            b"--glob" if glob.is_some() => b"refs/",
-            b"--all" if glob.is_none() => b"refs/",
-            b"--branches" => b"refs/heads/",
-            b"--tags" => b"refs/tags/",
-            b"--remotes" => b"refs/remotes/",
-            _ if arg.starts_with(b"-") => return Err(Error::unsupported("revision option")),
-            _ => b"",
-        };
-        if !prefix.is_empty() {
-            let tips = refs(ctx, store, prefix, glob, self.access, &self.exclusions, self.labels.as_mut())?;
-            self.exclusions = groups::Exclusions::default();
+            _ => (),
+        }
+        if arg.starts_with(b"-") {
+            let mut tips = Vec::new();
+            let mut buf = Vec::new();
+            if !self.group(ctx, arg, |range, named, row| {
+                let Some((name, prefix, id)) = row else {
+                    tips.push(named);
+                    return Ok(());
+                };
+                if let Some(commit) = peel(store, id, &mut buf)? {
+                    if let Some(labels) = &mut range.labels {
+                        labels.entry(commit).or_insert_with(|| name.strip_prefix(prefix).unwrap_or(name).to_vec());
+                    }
+                    tips.push(commit);
+                } else if matches!(range.access, Access::Replay) {
+                    return Err(Error::invalid(format!("{}: expected a commit", String::from_utf8_lossy(name))));
+                }
+                Ok(())
+            })? {
+                return Err(Error::unsupported("revision option"));
+            }
             self.side(false).extend(tips);
         } else if let Some((first, last, symmetric)) = dots(arg) {
             let pair = walk_with(ctx, store, history, first, self.access).and_then(|left| {
