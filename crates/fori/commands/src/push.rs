@@ -451,24 +451,11 @@ fn push_many<'a, 'b, H: HashKind>(
     mut send: impl FnMut(&'b [u8], Options<'a, H>, &mut Receipts, &mut Preflight<H>) -> Result<ExitStatus>,
 ) -> Result<ExitStatus> {
     if opts.preview || !opts.multiple {
-        let mut remaining = targets.clone().peekable();
-        while let Some(name) = remaining.next() {
-            let defer_atomic = opts.atomic
-                && match opts.recursion {
-                    Recursion::No => !opts.no_verify,
-                    Recursion::Check => true,
-                    // Don't discover additional child receivers on a failed intermediate URL.
-                    Recursion::Demand => opts.dry && remaining.peek().is_none(),
-                    Recursion::Only => false,
-                };
+        for name in targets.clone() {
             let mut nested = Preflight {
                 targets: Vec::new(),
-                url: (!group && opts.depth == 0 && (opts.recursion != Recursion::No || defer_atomic))
-                    .then(Box::default),
+                url: (!group && opts.depth == 0 && (opts.recursion != Recursion::No || opts.atomic)).then(Box::default),
             };
-            if let Some(saved) = &mut nested.url {
-                saved.defer_atomic = defer_atomic;
-            }
             let status = send(name, Options { preview: true, multiple: true, ..opts.clone() }, out, &mut nested);
             if let Err(e) = &status
                 && matches!(e.reason(), fori_core::Reason::Unsupported(_))
@@ -1367,7 +1354,8 @@ fn push_url<H: HashKind>(
     // will be sent. An empty list and a child-only parent never reach that check.
     let empty = rows.is_empty() && destinations().next().is_none();
     let child_only = opts.recursion == Recursion::Only && matches!(&session, Download::Wire(_)) && direct()?;
-    let defer_atomic = preview.as_deref().is_some_and(|saved| saved.defer_atomic);
+    // Even without a hook, signing diagnostics must precede the atomic refusal.
+    let defer_atomic = opts.atomic && opts.depth == 0 && preview.is_some();
     let mut atomic_error = None;
     if let Download::Wire(wire) = &session {
         let atomic = opts.atomic && !child_only;
@@ -1387,6 +1375,11 @@ fn push_url<H: HashKind>(
     if defer_atomic && let Some(saved) = preview.as_deref_mut() {
         if opts.preview {
             saved.atomic_error = atomic_error.take();
+        }
+        // An already refused parent can run its hook but must not discover or
+        // publish child updates. A dry run still needs the child's own verdict.
+        if saved.atomic_error.is_some() && opts.recursion == Recursion::Demand && !opts.dry {
+            child_specs = None;
         }
         // Successful nonrecursive previews do not pin unrelated ref selections.
         if saved.atomic_error.is_none() && opts.recursion == Recursion::No {

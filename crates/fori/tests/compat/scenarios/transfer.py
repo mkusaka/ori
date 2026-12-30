@@ -13743,6 +13743,73 @@ def demand_dry_exchange(r, feature, case):
     r.setup('-C', 'sub', 'fsck', '--strict')
 
 
+def atomic_skip_signing(r, mode, case):
+    push_series(r, ('first',))
+    r.setup('-C', '../first', 'config', 'receive.advertiseAtomic', 'false')
+    ssh_script(r)
+    r.env['REQUEST_LOG'] = str(r.root/'requested')
+    r.setup('config', '--add', 'remote.pair.pushurl', 'fixture:../unused')
+    flags = ['--atomic', '--no-verify', '--signed='+mode]
+    if case == 'current':
+        r.setup('send-pack', '../first', 'main')
+    elif case == 'option':
+        flags.extend(['-o', 'review'])
+    elif case == 'dry':
+        flags.append('--dry-run')
+    before = r.setup('-C', '../first', 'for-each-ref')
+    yield step('push', *flags, 'pair', 'main')
+    assert not (r.root/'seen').exists() and not (r.root/'requested').exists()
+    assert r.setup('-C', '../first', 'for-each-ref') == before
+    assert not r.setup('for-each-ref', 'refs/remotes/')
+    r.setup('-C', '../first', 'fsck', '--strict')
+
+
+def atomic_demand_url(r, case, *flags):
+    # The first incapable receiver is also the last one eligible for discovery.
+    feature = 'option' if case == 'option' else 'plain'
+    mode = 'no-verify' if case == 'skip-veto' else case
+    for args, data in push_child_capability(r, feature, mode):
+        if case == 'skip-veto':
+            r.write('sub/.git/hooks/pre-push', b'#!/bin/sh\ncat >feed\necho child >>../events\nexit 1\n').chmod(0o755)
+        peer = '../parent.git'
+        r.setup('-C', peer, 'config', 'receive.advertiseAtomic', 'false')
+        if feature == 'option':
+            r.setup('-C', peer, 'config', 'receive.advertisePushOptions', 'false')
+            r.setup('-C', '../child.git', 'config', 'receive.advertisePushOptions', 'true')
+        ssh_script(r)
+        r.env['REQUEST_LOG'] = str(r.root/'requested')
+        r.setup('config', '--add', 'remote.origin.pushurl', peer)
+        r.setup('config', '--add', 'remote.origin.pushurl', 'fixture:../unused')
+        yield step('push', '--atomic', '--dry-run', *flags, *args[1:], data=data)
+    assert not (r.root/'requested').exists()
+
+
+def atomic_demand_covered(r, *flags):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    parent, child = '../parent.git', '../child.git'
+    r.setup('-C', 'sub', 'push', '-q', 'origin', 'main')
+    r.setup('-C', parent, 'config', 'receive.advertiseAtomic', 'false')
+    r.setup('config', '--add', 'remote.origin.pushurl', parent)
+    r.setup('config', '--add', 'remote.origin.pushurl', 'fixture:../unused')
+    ssh_script(r)
+    r.env['REQUEST_LOG'] = str(r.root/'requested')
+    r.write('sub/.git/hooks/pre-push', b'#!/bin/sh\ntouch ../child-called\nexit 1\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\necho "$2" >>events\ncat >feed\n').chmod(0o755)
+    yield step('push', '--atomic', '--recurse-submodules=on-demand', *flags, 'origin', 'main')
+    old, tip = r.setup('rev-parse', 'main^'), r.setup('rev-parse', 'main')
+    if '--no-verify' in flags:
+        assert not (r.root/'events').exists() and not (r.root/'feed').exists()
+    else:
+        assert (r.root/'events').read_bytes() == b'../parent.git\n'
+        assert (r.root/'feed').read_bytes().split() == [b'refs/heads/main', tip.strip(), b'refs/heads/main', old.strip()]
+    assert not (r.root/'child-called').exists() and not (r.root/'requested').exists()
+    assert r.setup('-C', parent, 'rev-parse', 'main') == r.setup('rev-parse', 'origin/main') == old
+    assert r.setup('-C', child, 'rev-parse', 'main') == r.setup('-C', 'sub', 'rev-parse', 'main')
+    for repo in (parent, child, 'sub'):
+        r.setup('-C', repo, 'fsck', '--strict')
+
+
 def demand_dry_last(r, case):
     from .nested import recursive_push
     next(recursive_push(r))
@@ -15286,6 +15353,30 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.refused-veto': lambda r: refused_push_exchange(r, 'push', 'option', 'veto'),
          'push.refused-no-verify': lambda r: refused_push_exchange(r, 'push', 'signed', 'no-verify'),
          'push.refused-parent-sign': lambda r: refused_parent_exchange(r, 'signed', 'normal'),
+         'push.atomic-skip-required': lambda r: atomic_skip_signing(r, 'yes', 'normal'),
+         'push.atomic-skip-required-current': lambda r: atomic_skip_signing(r, 'yes', 'current'),
+         'push.atomic-skip-required-option': lambda r: atomic_skip_signing(r, 'yes', 'option'),
+         'push.atomic-skip-required-dry': lambda r: atomic_skip_signing(r, 'yes', 'dry'),
+         'push.atomic-skip-optional': lambda r: atomic_skip_signing(r, 'if-asked', 'normal'),
+         'push.atomic-skip-optional-current': lambda r: atomic_skip_signing(r, 'if-asked', 'current'),
+         'push.atomic-skip-optional-option': lambda r: atomic_skip_signing(r, 'if-asked', 'option'),
+         'push.atomic-skip-optional-dry': lambda r: atomic_skip_signing(r, 'if-asked', 'dry'),
+         'push.atomic-demand-dry': lambda r: atomic_demand_url(r, 'normal'),
+         'push.atomic-demand-skip': lambda r: atomic_demand_url(r, 'no-verify'),
+         'push.atomic-demand-quiet': lambda r: atomic_demand_url(r, 'quiet'),
+         'push.atomic-demand-verbose': lambda r: atomic_demand_url(r, 'verbose'),
+         'push.atomic-demand-porcelain': lambda r: atomic_demand_url(r, 'porcelain'),
+         'push.atomic-demand-signed': lambda r: atomic_demand_url(r, 'normal', '--signed'),
+         'push.atomic-demand-optional': lambda r: atomic_demand_url(r, 'normal', '--signed=if-asked'),
+         'push.atomic-demand-option': lambda r: atomic_demand_url(r, 'option'),
+         'push.atomic-demand-veto': lambda r: atomic_demand_url(r, 'child-veto'),
+         'push.atomic-demand-skip-veto': lambda r: atomic_demand_url(r, 'skip-veto'),
+         'push.atomic-demand-signed-veto': lambda r: atomic_demand_url(r, 'child-veto', '--signed'),
+         'push.atomic-demand-optional-veto': lambda r: atomic_demand_url(r, 'child-veto', '--signed=if-asked'),
+         'push.atomic-demand-live': lambda r: atomic_demand_covered(r),
+         'push.atomic-demand-live-skip': lambda r: atomic_demand_covered(r, '--no-verify'),
+         'push.atomic-demand-live-signed': lambda r: atomic_demand_covered(r, '--signed'),
+         'push.atomic-demand-live-optional': lambda r: atomic_demand_covered(r, '--signed=if-asked'),
          'push.demand-dry-atomic': lambda r: demand_dry_exchange(r, 'atomic', 'normal'),
          'push.demand-dry-atomic-config': lambda r: demand_dry_exchange(r, 'atomic', 'configured'),
          'push.demand-dry-atomic-veto': lambda r: demand_dry_exchange(r, 'atomic', 'child-veto'),

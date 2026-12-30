@@ -153,7 +153,6 @@ pub(super) struct Preview<H: HashKind> {
     required: Vec<Id<H>>,
     pub(super) sole_child: bool,
     pub(super) capability_error: Option<&'static str>,
-    pub(super) defer_atomic: bool,
     pub(super) atomic_error: Option<Error>,
     // Different URLs of one remote need not advertise the same destinations.
     selections: VecDeque<HashMap<Vec<u8>, Command<H>>>,
