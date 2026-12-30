@@ -144,6 +144,7 @@ pub(crate) struct Plan<H: HashKind> {
     names: Vec<u8>,
     claimed: HashSet<Vec<u8>>,
     pending: Vec<(Candidate<H>, bool)>,
+    tags: Vec<Candidate<H>>,
     // Hooks and status show the submitted name. Branch setup follows its target.
     pub symbolic: HashMap<Vec<u8>, Vec<u8>>,
     pub rows: Vec<Candidate<H>>,
@@ -159,9 +160,14 @@ impl<H: HashKind> Plan<H> {
         RefName::qualified(dst)?;
         let start = self.names.len();
         self.names.extend_from_slice(src);
-        let split = self.names.len();
-        self.names.extend_from_slice(dst);
-        Ok(Candidate { source: start..split, dest: split..self.names.len(), id, force })
+        let source = start..self.names.len();
+        let dest = if src == dst {
+            source.clone()
+        } else {
+            self.names.extend_from_slice(dst);
+            source.end..self.names.len()
+        };
+        Ok(Candidate { source, dest, id, force })
     }
 
     fn add(&mut self, src: &[u8], dst: &[u8], id: Id<H>, force: bool) -> Result<()> {
@@ -235,47 +241,66 @@ impl<H: HashKind> Plan<H> {
 
     pub(crate) fn follow_tags(
         &mut self,
-        ctx: &Context<'_>,
         store: &ObjectStore<H>,
-        refs: &dyn RefStore<H>,
+        history: &mut History<'_, H>,
         remote: &HashMap<&[u8], Id<H>>,
     ) -> Result<()> {
-        // Walk from the tips the destination would have, not every local head.
+        if self.tags.is_empty() {
+            return Ok(());
+        }
+        // remote.c:add_missing_tags keeps the advertised tip for a deletion,
+        // but even a deletion of an absent tag reserves its destination.
+        let candidates = std::mem::take(&mut self.tags);
         let mut tips = remote.clone();
         for row in &self.rows {
-            if !row.id.is_null() {
-                tips.insert(self.name(&row.dest)?, row.id);
+            let name = self.name(&row.dest)?;
+            if row.id.is_null() {
+                tips.entry(name).or_insert(row.id);
+            } else {
+                tips.insert(name, row.id);
             }
         }
         let mut buf = Vec::new();
+        let mut peeled = HashMap::new();
         let mut tags = Vec::new();
-        crate::ranges::ref_pages(refs, b"refs/tags/", |page| {
-            for row in page.rows() {
-                if !tips.contains_key(row.name)
-                    && store.header(&row.id)?.0 == ObjectKind::Tag
-                    && let Some(commit) = crate::ranges::peel(store, row.id, &mut buf)?
-                {
-                    tags.push((row.name.to_vec(), row.id, commit));
-                }
+        for row in candidates {
+            if tips.contains_key(self.name(&row.dest)?) {
+                continue;
             }
-            Ok(())
-        })?;
+            let commit = match peeled.entry(row.id) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    *entry.insert(optional_commit(store, row.id, &mut buf)?)
+                }
+            };
+            // A lightweight tag already names the commit itself.
+            if let Some(target) = commit
+                && target != row.id
+            {
+                tags.push((row, target));
+            }
+        }
         if tags.is_empty() {
             return Ok(());
         }
         let mut roots = Vec::new();
+        let mut unique = HashSet::new();
         for id in tips.into_values() {
-            if store.stored(&id)?
-                && let Some(commit) = crate::ranges::peel(store, id, &mut buf)?
+            if !id.is_null()
+                && unique.insert(id)
+                && let Some(commit) = optional_commit(store, id, &mut buf)?
             {
                 roots.push(commit);
             }
         }
-        let mut history = crate::ranges::history(ctx, store)?;
-        let seen = history.ancestors(&roots, None)?;
-        for (name, id, commit) in tags {
+        let stop = match tags.as_slice() {
+            [(_, target)] => Some(history.position(*target)?),
+            _ => None,
+        };
+        let seen = history.ancestors(&roots, stop)?;
+        for (row, commit) in tags {
             if seen.contains(&history.position(commit)?) {
-                self.add(&name, &name, id, false)?;
+                self.rows.push(row);
             }
         }
         Ok(())
@@ -342,13 +367,27 @@ impl<H: HashKind> Plan<H> {
 
     // Save only selected local rows. Matching ':' and explicit destination
     // precedence need the advertisement, not another scan of the local refs.
-    pub(crate) fn select(&mut self, refs: &dyn RefStore<H>, patterns: &Patterns<'_>, mirror: bool) -> Result<()> {
-        if !mirror && patterns.maps.is_empty() && patterns.matching.is_none() {
+    pub(crate) fn select(
+        &mut self,
+        refs: &dyn RefStore<H>,
+        patterns: &Patterns<'_>,
+        mirror: bool,
+        follow_tags: bool,
+    ) -> Result<()> {
+        let mapped_refs = mirror || !patterns.maps.is_empty() || patterns.matching.is_some();
+        if !mapped_refs && !follow_tags {
             return Ok(());
         }
+        let prefix = if mapped_refs { b"refs/".as_slice() } else { b"refs/tags/" };
         let mut mapped = Vec::new();
-        crate::ranges::ref_pages(refs, b"refs/", |page| {
+        crate::ranges::ref_pages(refs, prefix, |page| {
             for row in page.rows() {
+                // Keep the original tag object, not a peeled ID or a name to
+                // look up after a receiver or another writer has moved it.
+                if follow_tags && row.name.starts_with(b"refs/tags/") {
+                    let tag = self.candidate(row.name, row.name, row.id, false)?;
+                    self.tags.push(tag);
+                }
                 if mirror {
                     self.add(row.name, row.name, row.id, true)?;
                 } else if let Some((mode, matching)) = patterns.mapping(row.name, false, &mut mapped)? {
@@ -622,6 +661,15 @@ fn tracking_lease_pins_tip_or_absence_but_not_explicit_expectations() -> Result<
     Ok(())
 }
 
+// Missing optional evidence cannot justify a lease or an implicit tag.
+// Required updates still go through the normal object and pack checks.
+fn optional_commit<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<Option<Id<H>>> {
+    match crate::ranges::peel(store, id, buf) {
+        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => Ok(None),
+        result => result,
+    }
+}
+
 /// remote.c:is_reachable_in_reflog. Check a tracking lease against local
 /// history through the first entry predating the remote-tracking update.
 pub(crate) fn includes<H: HashKind>(
@@ -637,11 +685,7 @@ pub(crate) fn includes<H: HashKind>(
         return Ok(false);
     }
     let mut scratch = Vec::new();
-    let mut commit = |id| match crate::ranges::peel(store, id, &mut scratch) {
-        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => Ok(None),
-        result => result,
-    };
-    let Some(remote) = commit(old)? else { return Ok(false) };
+    let Some(remote) = optional_commit(store, old, &mut scratch)? else { return Ok(false) };
     let since = if refs.reflog_exists(tracking)? {
         refs.reflog(tracking)?.entries().next_back().map_or(0, |e| e.timestamp)
     } else {
@@ -650,7 +694,7 @@ pub(crate) fn includes<H: HashKind>(
     let mut tips = Vec::new();
     for entry in refs.reflog(local)?.entries().rev() {
         if !entry.new.is_null()
-            && let Some(tip) = commit(entry.new)?
+            && let Some(tip) = optional_commit(store, entry.new, &mut scratch)?
         {
             if tip == remote {
                 return Ok(true);
