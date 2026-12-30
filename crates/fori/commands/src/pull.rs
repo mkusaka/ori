@@ -28,22 +28,33 @@ struct Options {
     autostash: Option<bool>,
     dry: bool,
     verify_initial: bool,
+    rebase_summary: Option<OsString>,
 }
 
-fn rebase_mode(value: Option<&[u8]>, interactive: &mut bool) -> Result<bool> {
-    *interactive = matches!(value, Some(b"interactive" | b"i"));
-    match value {
-        _ if *interactive => Ok(true),
-        Some(b"merges" | b"m") => Err(Error::unsupported("pull rebase mode")),
-        _ => fori_repo::config_boolean(value),
-    }
+#[derive(Clone, Copy, PartialEq)]
+enum Rebase {
+    Off,
+    Plain,
+    Interactive,
+    Merges,
+}
+
+fn rebase_mode(value: Option<&[u8]>) -> Result<Rebase> {
+    Ok(match value {
+        Some(b"interactive" | b"i") => Rebase::Interactive,
+        Some(b"merges" | b"m") => Rebase::Merges,
+        _ if fori_repo::config_boolean(value)? => Rebase::Plain,
+        _ => Rebase::Off,
+    })
 }
 
 impl Options {
     fn parse(ctx: &Context<'_>, flags: Vec<OsString>, branch: Option<&[u8]>) -> Result<Option<Self>> {
         let mut opts = Self { recurse: ctx.repo.config.boolean("submodule.recurse", false)?, ..Self::default() };
-        let mut interactive = false;
-        let mut quiet = false;
+        let mut mode = None;
+        let mut verbosity = None;
+        let mut stat = None;
+        let mut strategies = Vec::new();
         let mut unrelated = false;
         let mut cleanup = None;
         let mut strategy_options = Vec::new();
@@ -53,7 +64,7 @@ impl Options {
         for arg in flags {
             match arg.as_bytes() {
                 b"--quiet" | b"--no-quiet" | b"--verbose" | b"--no-verbose" => {
-                    quiet = arg == "--quiet";
+                    verbosity = matches!(arg.as_bytes(), b"--quiet" | b"--verbose").then(|| arg.clone());
                     opts.fetch.push(arg);
                 }
                 b"--no-recurse-submodules" => {
@@ -67,10 +78,8 @@ impl Options {
                 b"--ff-only" => opts.ff = Some(Ff::Only),
                 b"--no-ff" => opts.ff = Some(Ff::Never),
                 b"--ff" => opts.ff = Some(Ff::Allow),
-                b"--rebase" | b"--no-rebase" => {
-                    interactive = false;
-                    opts.rebase = Some(arg != "--no-rebase");
-                }
+                b"--rebase" => mode = Some(Rebase::Plain),
+                b"--no-rebase" => mode = Some(Rebase::Off),
                 b"--autostash" => opts.autostash = Some(true),
                 b"--no-autostash" => opts.autostash = Some(false),
                 b"--dry-run" | b"--no-dry-run" => opts.dry = arg == "--dry-run",
@@ -87,17 +96,9 @@ impl Options {
                 | b"--summary"
                 | b"--no-summary"
                 | b"--compact-summary"
-                | b"--no-compact-summary"
-                | b"--squash"
-                | b"--no-squash"
-                | b"--commit"
-                | b"--no-commit"
-                | b"--no-edit"
-                | b"--edit"
-                | b"--log"
-                | b"--no-log"
-                | b"--verify"
-                | b"--no-verify" => opts.merge.push(arg),
+                | b"--no-compact-summary" => stat = Some(arg),
+                b"--squash" | b"--no-squash" | b"--commit" | b"--no-commit" | b"--no-edit" | b"--edit" | b"--log"
+                | b"--no-log" | b"--verify" | b"--no-verify" => opts.merge.push(arg),
                 b"--signoff" | b"--no-signoff" => {
                     opts.merge.push(arg.clone());
                     opts.rebase_args.push(arg);
@@ -111,11 +112,11 @@ impl Options {
                 b"--no-strategy" => (),
                 b"--no-strategy-option" => strategy_options.clear(),
                 raw if raw.starts_with(b"--strategy-option=") => strategy_options.push(arg),
-                raw if raw.starts_with(b"--strategy=") || raw.starts_with(b"--log=") => opts.merge.push(arg),
+                raw if raw.starts_with(b"--strategy=") => strategies.push(arg),
+                raw if raw.starts_with(b"--log=") => opts.merge.push(arg),
                 raw if let Some(value) = raw.strip_prefix(b"--rebase=") => {
-                    opts.rebase = Some(match rebase_mode(Some(value), &mut interactive) {
+                    mode = Some(match rebase_mode(Some(value)) {
                         Ok(mode) => mode,
-                        Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_)) => return Err(e),
                         Err(_) => {
                             eprintln!("error: invalid value for '--rebase'");
                             return Ok(None);
@@ -130,15 +131,26 @@ impl Options {
                 _ => after_jobs.push(arg),
             }
         }
-        if quiet {
-            opts.merge.push("--quiet".into());
-            opts.rebase_args.push("--quiet".into());
+        // Both children see verbosity before diffstat and the ordered strategy list.
+        if let Some(arg) = verbosity {
+            opts.merge.push(arg.clone());
+            opts.rebase_args.push(arg);
+        }
+        if let Some(arg) = stat {
+            opts.merge.push(arg.clone());
+            if matches!(arg.as_bytes(), b"--stat" | b"--no-stat") {
+                opts.rebase_args.push(arg);
+            } else {
+                opts.rebase_summary = Some(arg);
+            }
         }
         if unrelated {
             opts.merge.push("--allow-unrelated-histories".into());
         }
         opts.merge.extend(cleanup);
-        opts.merge.extend(strategy_options);
+        strategies.extend(strategy_options);
+        opts.rebase_args.extend(strategies.iter().cloned());
+        opts.merge.extend(strategies);
         opts.fetch.extend(jobs);
         opts.fetch.extend(after_jobs);
         opts.fetch.extend(refmap);
@@ -150,26 +162,26 @@ impl Options {
             && let Some(value) = config.raw("pull.ff")
         {
             opts.ff = Some(match value {
-                Some(b"only") if opts.rebase.is_none() => Ff::Only,
+                Some(b"only") if mode.is_none() => Ff::Only,
                 Some(b"only") => Ff::Allow,
                 _ if fori_repo::config_boolean(value)? => Ff::Allow,
                 _ => Ff::Never,
             });
         }
-        if opts.rebase.is_none() {
+        if mode.is_none() {
             let setting = branch
-                .and_then(|name| {
-                    let key = [b"branch.".as_slice(), name, b".rebase"].concat();
-                    config.entries().rev().find(|(_, k, _)| *k == key).map(|(_, _, v)| v)
-                })
+                .and_then(|name| config.branch_values(name, b".rebase").next_back())
                 .or_else(|| config.raw("pull.rebase"));
-            opts.rebase = setting.map(|value| rebase_mode(value, &mut interactive)).transpose()?;
+            mode = setting.map(rebase_mode).transpose()?;
         }
+        // --ff-only rules out replay, not the pre-fetch rebase checks or stash policy.
+        opts.rebase = mode.map(|mode| mode != Rebase::Off);
+        let interactive = mode == Some(Rebase::Interactive);
         if interactive {
             opts.rebase_args.push("--interactive".into());
         }
-        if opts.ff == Some(Ff::Only) {
-            opts.rebase = Some(false);
+        if mode == Some(Rebase::Merges) && opts.ff != Some(Ff::Only) && !opts.dry {
+            return Err(Error::unsupported("pull rebase mode"));
         }
         if opts.autostash.is_none() {
             let fallback = if opts.rebase == Some(true) { "rebase.autostash" } else { "merge.autostash" };
@@ -185,7 +197,7 @@ impl Options {
                 .into(),
             );
         }
-        if opts.rebase == Some(true) {
+        if opts.rebase == Some(true) && opts.ff != Some(Ff::Only) {
             opts.merge.push("--ff-only".into());
         }
         // Merge records ORIG_HEAD before creating MERGE_AUTOSTASH. Rebase
@@ -200,6 +212,12 @@ impl Options {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     ctx.root()?;
+    // git_pull_config validates every declaration, even if superseded or overridden by CLI.
+    for (_, key, value) in ctx.repo.config.entries() {
+        if matches!(key, b"rebase.autostash" | b"pull.autostash" | b"submodule.recurse") {
+            crate::transfer::config::boolean(key, value)?;
+        }
+    }
     if let Some(status) = fetch::long::completion(fetch::long::Command::Pull, ctx.out, args)? {
         return Ok(status);
     }
@@ -365,7 +383,8 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     }
     let mut fork = None;
     let mut apply = false;
-    if opts.rebase == Some(true) {
+    let replay = opts.rebase == Some(true) && opts.ff != Some(Ff::Only);
+    if replay {
         if !opts.dry
             && let Some(tip) = head.id
         {
@@ -373,9 +392,9 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         }
         opts.rebase_args.extend(["--onto".into(), "FETCH_HEAD".into(), "FETCH_HEAD".into()]);
         apply = rebase::preflight_pull(ctx, &opts.rebase_args)?;
-        if !clean_for_rebase(ctx, head.id, opts.autostash == Some(true))? {
-            return Ok(ExitStatus::Fatal);
-        }
+    }
+    if opts.rebase == Some(true) && !clean_for_rebase(ctx, head.id, opts.autostash == Some(true))? {
+        return Ok(ExitStatus::Fatal);
     }
     // A single explicit src:current is both a fetch destination and the
     // merge candidate. Do not relax protection for unrelated worktrees.
@@ -398,7 +417,10 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         if opts.recurse || update_current || head.id.is_none() || opts.autostash == Some(true) {
             return Err(Error::unsupported("sparse pull requires ordinary fast-forward"));
         }
-        if opts.rebase == Some(true) && opts.rebase_args.first().is_some_and(|s| s == "--no-autostash") && !apply {
+        // Display flags do not change the sparse replay plan.
+        let first =
+            opts.rebase_args.iter().find(|arg| !matches!(arg.as_bytes(), b"--stat" | b"--no-stat" | b"--verbose"));
+        if replay && first.is_some_and(|s| s == "--no-autostash") && !apply {
             fetch::Integration::Rebase
         } else {
             fetch::Integration::MergeGitlinks
@@ -422,7 +444,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         let mut mode = fetch::Integration::None;
         for slot in index.index.slots() {
             if index.index.entry(slot)?.mode == 0o160000 {
-                mode = if !update_current && opts.rebase != Some(true) && opts.autostash != Some(true) {
+                mode = if !update_current && !replay && opts.autostash != Some(true) {
                     fetch::Integration::MergeGitlinks
                 } else {
                     fetch::Integration::ProtectGitlinks
@@ -431,7 +453,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             }
         }
         mode
-    } else if opts.rebase == Some(true) && opts.autostash != Some(true) {
+    } else if replay && opts.autostash != Some(true) {
         fetch::Integration::Rebase
     } else {
         fetch::Integration::Merge
@@ -541,7 +563,16 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             return Err(divergent(&colors));
         }
     }
-    if opts.rebase == Some(true) && !forward {
+    if replay && !forward {
+        // Summary flags are accepted by merge, but not by the rebase child.
+        if let Some(summary) = &opts.rebase_summary {
+            // The fetch succeeded even though no replay will start.
+            if let Some(fetch) = deferred {
+                fetch.publish_pull(ctx).map_err(after_fetch)?;
+            }
+            eprintln!("error: unknown option `{}'", &summary.to_string_lossy()[2..]);
+            return Ok(ExitStatus::Usage);
+        }
         if opts
             .merge
             .iter()

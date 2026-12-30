@@ -5339,6 +5339,133 @@ def pull_nonlinear(r):
     yield step('log', '--format=%s', 'incoming..')
 
 
+def pull_config_guard(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.write('gate', b'#!/bin/sh\ntouch called\nexit 1\n').chmod(0o755)
+    r.setup('config', 'remote.up.uploadpack', './gate')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    for key in ['rebase.autoStash', 'pull.autoStash', 'submodule.recurse']:
+        yield step('-c', key+'=bad', '-c', key+'=false', 'pull', '--no-autostash', '--no-rebase', 'up', 'main')
+        yield step('-c', key+'=bad', 'pull', '--git-completion-helper')
+        assert not (r.root/'called').exists() and receipt.read_bytes() == b'previous\n'
+    yield step('-c', 'pull.autoStash=first', '-c', 'rebase.autoStash=second', 'pull', '--bad')
+
+
+def pull_ff_guard(r):
+    import os
+    seed(r)
+    # Keep the cached size independent of Git's racy-clean timestamp window.
+    os.utime(r.root/'a', (1550000000,) * 2)
+    r.setup('add', 'a')
+    r.setup('remote', 'add', 'up', '.')
+    r.write('gate', b'#!/bin/sh\ntouch called\nexit 1\n').chmod(0o755)
+    r.setup('config', 'remote.up.uploadpack', './gate')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    os.utime(r.write('a', b'dirty\n'), (1550000010,) * 2)
+    for args in [('--rebase', '--ff-only'), ('--ff-only', '--rebase', '--dry-run'), ('--rebase=m', '--ff-only')]:
+        yield step('pull', *args, 'up', 'main')
+        assert not (r.root/'called').exists() and receipt.read_bytes() == b'previous\n'
+    r.setup('add', 'a')
+    r.setup('config', 'branch.main.rebase', 'true')
+    r.setup('config', 'pull.ff', 'only')
+    r.setup('config', 'merge.autoStash', 'true')
+    yield step('pull', 'up', 'main')
+    r.write('a', b'more changes\n')
+    yield step('pull', '--ff-only', 'up', 'main')
+    assert not (r.root/'called').exists() and receipt.read_bytes() == b'previous\n'
+    assert r.setup('show', ':a') == b'dirty\n' and (r.root/'a').read_bytes() == b'more changes\n'
+
+
+def pull_ff_stash(r):
+    import os
+    seed(r)
+    os.utime(r.root/'a', (1550000000,) * 2)
+    r.setup('add', 'a')
+    r.setup('checkout', '-qb', 'incoming')
+    r.write('other', b'incoming\n')
+    r.setup('add', 'other')
+    r.setup('commit', '-qm', 'incoming')
+    r.setup('checkout', '-q', 'main')
+    r.write('a', b'unsaved\n')
+    r.setup('config', 'pull.rebase', 'true')
+    r.setup('config', 'rebase.autoStash', 'true')
+    r.setup('config', 'merge.autoStash', 'false')
+    yield step('-c', 'pull.autoStash=false', 'pull', '--ff-only', '.', 'incoming')
+    assert not (r.root/'.git/FETCH_HEAD').exists()
+    yield step('pull', '--ff-only', '.', 'incoming')
+    assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'incoming')
+    assert (r.root/'a').read_bytes() == b'unsaved\n' and not (r.root/'.git/MERGE_AUTOSTASH').exists()
+
+
+def pull_mode_reset(r):
+    seed(r)
+    r.setup('branch', 'other')
+    yield step('pull', '--rebase=merges', '--no-rebase', '.', 'other')
+    yield step('pull', '-rm', '--rebase=false', '.', 'other')
+    yield step('-c', 'pull.rebase=merges', 'pull', '--ff-only', '.', 'other')
+    yield step('pull', '--rebase=merges', '--ff-only', '.', 'other', 'main')
+    yield step('pull', '--rebase=merges', '--dry-run', '.', 'main')
+
+
+def pull_replay_strategy(r, args, result):
+    seed(r)
+    r.setup('checkout', '-qb', 'incoming')
+    r.write('a', b'other\n')
+    r.setup('commit', '-qam', 'incoming')
+    r.setup('checkout', '-q', 'main')
+    r.write('a', b'here\n')
+    r.setup('commit', '-qam', 'mine')
+    yield step('pull', '--rebase', *args, '.', 'incoming')
+    replay = r.root/'.git/rebase-merge'
+    if result == 'conflict':
+        assert r.setup('ls-files', '-u') and (replay/'strategy').read_bytes() == b'ort\n'
+        assert (replay/'strategy_opts').read_bytes() == b'"no-renames"\n'
+        yield step('rebase', '--abort')
+        assert r.setup('log', '-1', '--format=%s') == b'mine\n'
+    else:
+        assert (r.root/'a').read_bytes() == result and not replay.exists()
+        tip = 'HEAD^' if result == b'here\n' else 'HEAD'
+        assert r.setup('rev-parse', tip) == r.setup('rev-parse', 'incoming')
+    r.setup('fsck', '--strict')
+
+
+def pull_sparse_stat(r):
+    seed(r)
+    for name in ['in/local', 'in/upstream', 'out/skip']:
+        r.write(name, b'base\n')
+    r.setup('add', 'in', 'out')
+    r.setup('commit', '-qm', 'base')
+    r.setup('checkout', '-qb', 'incoming')
+    r.write('in/upstream', b'incoming\n')
+    r.setup('commit', '-qam', 'incoming')
+    r.setup('checkout', '-q', 'main')
+    r.write('in/local', b'local\n')
+    r.setup('commit', '-qam', 'local')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    yield step('pull', '--rebase', '--stat', '.', 'incoming')
+    assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'incoming')
+    assert not (r.root/'out').exists() and (r.root/'in/local').read_bytes() == b'local\n'
+
+
+def pull_replay_summary(r, apply=False):
+    seed(r)
+    if apply:
+        r.setup('config', 'rebase.backend', 'apply')
+    r.setup('checkout', '-qb', 'incoming')
+    r.setup('commit', '--allow-empty', '-qm', 'one')
+    r.setup('checkout', '-q', 'main')
+    yield step('pull', '--rebase', '--summary', '.', 'incoming')
+    assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'incoming')
+    r.setup('commit', '--allow-empty', '-qm', 'two')
+    r.setup('checkout', '-q', 'incoming')
+    r.setup('commit', '--allow-empty', '-qm', 'three')
+    r.setup('checkout', '-q', 'main')
+    yield step('pull', '--rebase', '--compact-summary', '.', 'incoming')
+    assert r.setup('log', '-1', '--format=%s') == b'two\n'
+    assert r.setup('rev-parse', 'FETCH_HEAD') == r.setup('rev-parse', 'incoming')
+
+
 def pull_rebase_verify(r):
     seed(r)
     r.setup('checkout', '-qb', 'side')
@@ -9240,6 +9367,18 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.symbolic-source': push_symbolic_source,
          'push.rewrite-upstream': push_rewrite_upstream,
          'pull.rebase-verify': pull_rebase_verify,
+         'pull.config-guard': pull_config_guard,
+         'pull.ff-guard': pull_ff_guard,
+         'pull.ff-stash': pull_ff_stash,
+         'pull.mode-reset': pull_mode_reset,
+         'pull.replay-ours': lambda r: pull_replay_strategy(r, ['-Xtheirs', '-Xours'], b'other\n'),
+         'pull.replay-theirs': lambda r: pull_replay_strategy(r, ['-s', 'ort', '-Xours', '-Xtheirs'], b'here\n'),
+         'pull.replay-journal': lambda r: pull_replay_strategy(r, ['-Xours', '--no-strategy-option', '-Xno-renames'], 'conflict'),
+         'pull.replay-stat': lambda r: pull_replay_strategy(r, ['--summary', '--stat', '-Xtheirs'], b'here\n'),
+         'pull.replay-verbose': lambda r: pull_replay_strategy(r, ['-qv', '-Xtheirs'], b'here\n'),
+         'pull.replay-summary': pull_replay_summary,
+         'pull.replay-apply-summary': lambda r: pull_replay_summary(r, apply=True),
+         'pull.sparse-stat': pull_sparse_stat,
          'pull.options': pull_options,
          'pull.rejected-options': pull_rejected_options,
          'pull.prefixes': pull_prefixes,
