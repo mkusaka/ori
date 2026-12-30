@@ -30,12 +30,9 @@ pub(crate) struct Patterns<'a> {
 }
 
 impl<'a> Patterns<'a> {
-    pub(crate) fn parse<H: HashKind>(&mut self, raw: &'a [u8], delete: bool) -> Result<bool> {
+    pub(crate) fn parse<H: HashKind>(&mut self, raw: &'a [u8]) -> Result<bool> {
         let invalid = || Error::invalid(format!("invalid refspec '{}'", String::from_utf8_lossy(raw)));
         if let Some(source) = raw.strip_prefix(b"^") {
-            if delete {
-                return Err(Error::invalid(format!("invalid refspec ':{}'", String::from_utf8_lossy(raw))));
-            }
             if source.is_empty() || Id::<H>::from_hex(source).is_some() {
                 return Err(invalid());
             }
@@ -55,9 +52,6 @@ impl<'a> Patterns<'a> {
         }
         if value != b":" && !value.contains(&b'*') {
             return Ok(false);
-        }
-        if delete {
-            return Err(invalid());
         }
         if value == b":" {
             if self.matching.is_none() || mode == Mode::Force {
@@ -349,17 +343,11 @@ impl<H: HashKind> Plan<H> {
         refs: &dyn RefStore<H>,
         remote: &HashMap<&[u8], Id<H>>,
         raw: &[u8],
-        delete: bool,
     ) -> Result<()> {
         let force = raw.starts_with(b"+");
         let value = raw.strip_prefix(b"+").unwrap_or(raw);
-        if delete && (force || value.contains(&b':')) {
-            return Err(Error::invalid("invalid deletion refspec"));
-        }
         // The source revision may itself contain a colon (HEAD:path).
-        let (src, dst) = if delete {
-            (&b""[..], Some(value))
-        } else if let Some(at) = value.iter().rposition(|&c| c == b':') {
+        let (src, dst) = if let Some(at) = value.iter().rposition(|&c| c == b':') {
             (&value[..at], Some(&value[at + 1..]))
         } else {
             (value, None)

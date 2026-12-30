@@ -4164,6 +4164,122 @@ def push_repo_option(r):
     assert not r.setup('-C', '../other', 'for-each-ref', 'refs/heads/topic')
 
 
+def push_invalid_refspecs(r):
+    upstream_peer(r)
+    r.setup('config', 'remote.origin.receivepack', 'touch contacted; git-receive-pack')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch checked\n').chmod(0o755)
+    for bad in ('main:@', 'main:', 'main:bad..name', 'HEAD~', 'main^{}', '', '+'):
+        yield step('push', '-u', '--porcelain', 'origin', 'main:first', bad)
+        assert not (r.root / 'contacted').exists() and not (r.root / 'checked').exists()
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    assert b'branch.main.' not in r.setup('config', '--local', '--list')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    yield step('push', '--porcelain', 'origin', 'HEAD~:refs/heads/base', '@:next')
+    assert (r.root / 'contacted').exists() and (r.root / 'checked').exists()
+    assert r.setup('-C', '../peer', 'rev-parse', 'base', 'next') == r.setup('rev-parse', 'HEAD^', 'HEAD')
+
+
+def push_invalid_deletions(r):
+    upstream_peer(r)
+    r.setup('tag', 'v1')
+    r.setup('push', '-q', 'origin', 'main:topic', 'tag', 'v1')
+    r.setup('config', 'remote.origin.receivepack', 'touch contacted; git-receive-pack')
+    for bad in (('',), (':topic',), ('topic:other',), ('bad..name',), ('tag', 'v*'), ('tag',)):
+        yield step('push', '--porcelain', '--delete', 'origin', 'topic', *bad)
+        assert not (r.root / 'contacted').exists()
+    assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(refname)') == b'refs/heads/topic\nrefs/tags/v1\n'
+    yield step('push', '--porcelain', '-qd', 'origin', 'topic', 'tag', 'v1')
+    assert (r.root / 'contacted').exists() and not r.setup('-C', '../peer', 'for-each-ref')
+
+
+def push_literal_delete(r):
+    upstream_peer(r)
+    r.setup('push', '-q', 'origin', 'main:topic', 'main:refs/heads/+topic')
+    yield step('push', '--delete', '--porcelain', 'origin', '+topic')
+    assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(refname)') == b'refs/heads/topic\n'
+    assert r.setup('for-each-ref', '--format=%(refname)', 'refs/remotes') == b'refs/remotes/origin/topic\n'
+
+
+def push_tag_patterns(r):
+    upstream_peer(r)
+    for tag in ('v1', 'v2', 'draft'):
+        r.setup('tag', tag)
+    r.setup('config', 'remote.origin.push', 'refs/tags/*:refs/tags/mapped/*')
+    yield step('push', '--porcelain', 'origin', 'tag', 'v*', '^refs/tags/v2', 'main:next')
+    assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(refname)') == b'refs/heads/next\nrefs/tags/v1\n'
+    yield step('push', '--porcelain', 'origin', 'tag', 'draft', 'tag', 'v2:refs/tags/published')
+    assert r.setup('-C', '../peer', 'tag', '--list') == b'draft\npublished\nv1\n'
+    yield step('push', '--porcelain', 'origin', 'v2')
+    assert r.setup('-C', '../peer', 'rev-parse', 'refs/tags/mapped/v2') == r.setup('rev-parse', 'v2')
+
+
+def push_tag_receiver(r):
+    upstream_peer(r)
+    r.setup('tag', 'v1')
+    r.setup('config', 'remote.origin.receivepack', 'touch contacted; git-receive-pack')
+    yield step('push', 'origin', 'tag', 'v1:')
+    assert not (r.root / 'contacted').exists()
+    yield step('push', '--porcelain', 'origin', 'tag', 'v1:refs/tags/copied', 'tag', '*')
+    assert (r.root / 'contacted').exists()
+    assert r.setup('-C', '../peer', 'tag', '--list') == b'copied\nv1\n'
+
+
+def push_short_flags(r):
+    upstream_peer(r)
+    yield step('push', '--porcelain', 'origin', '-qun', 'main:preview')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    assert b'branch.main.' not in r.setup('config', '--local', '--list')
+    yield step('push', '-qfu', 'origin', '--porcelain', 'main:publish')
+    assert r.setup('config', 'branch.main.merge') == b'refs/heads/publish\n'
+    assert r.setup('rev-parse', '@{u}') == r.setup('rev-parse', 'HEAD')
+    yield step('push', '-fnz', 'origin', 'main:blocked')
+    assert not r.setup('-C', '../peer', 'for-each-ref', 'refs/heads/blocked')
+
+
+def push_cluster_value(r):
+    upstream_peer(r)
+    r.setup('-C', '../peer', 'config', 'receive.advertisePushOptions', 'true')
+    r.write('../peer/hooks/pre-receive', b'''#!/bin/sh
+cat >/dev/null
+echo "$GIT_PUSH_OPTION_COUNT:$GIT_PUSH_OPTION_0:$GIT_PUSH_OPTION_1" >>options
+''').chmod(0o755)
+    yield step('push', '-qonf', 'origin', '-qo', '--dry-run', 'main')
+    assert (r.base / 'peer/options').read_bytes() == b'2:nf:--dry-run\n'
+    yield step('push', '-qnoother', 'origin', 'main:preview')
+    assert not r.setup('-C', '../peer', 'for-each-ref', 'refs/heads/preview')
+    assert (r.base / 'peer/options').read_bytes() == b'2:nf:--dry-run\n'
+
+
+def push_dash_operand(r):
+    upstream_peer(r)
+    r.setup('update-ref', 'refs/heads/-', 'HEAD')
+    r.setup('update-ref', 'refs/heads/-n', 'HEAD')
+    yield step('push', '--porcelain', 'origin', '-')
+    yield step('push', '-q', '--', 'origin', '-n')
+    assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(refname)') == b'refs/heads/-\nrefs/heads/-n\n'
+
+
+def send_short_flags(r):
+    upstream_peer(r)
+    yield step('send-pack', '-qnf', '--remote', 'origin', '../peer', 'main:refs/heads/preview')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    yield step('send-pack', '-qfu', '../peer', 'main:refs/heads/blocked')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    yield step('send-pack', '--remote', 'origin', '-qf', '../peer', 'main')
+    assert r.setup('rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+
+
+def push_verbosity_reset(r):
+    upstream_peer(r)
+    yield step('push', '-q', '--no-quiet', '--porcelain', 'origin', 'main')
+    assert r.setup('rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+    yield step('push', '-vv', '--no-verbose', 'origin', 'main')
+    for flags in (('-v',), ('-vv',), ('-q', '--no-quiet'), ('-v', '--no-verbose')):
+        yield step('send-pack', *flags, '--remote=origin', '../peer', 'main')
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+
+
 def push_option_reset(r):
     upstream_peer(r)
     r.setup('config', 'push.pushOption', 'default')
@@ -5578,6 +5694,16 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.reset-selections': push_reset_selections,
          'push.repo-option': push_repo_option,
          'push.option-reset': push_option_reset,
+         'push.invalid-refspecs': push_invalid_refspecs,
+         'push.invalid-deletions': push_invalid_deletions,
+         'push.literal-delete': push_literal_delete,
+         'push.tag-patterns': push_tag_patterns,
+         'push.tag-receiver': push_tag_receiver,
+         'push.short-flags': push_short_flags,
+         'push.cluster-value': push_cluster_value,
+         'push.dash-operand': push_dash_operand,
+         'push.send-short-flags': send_short_flags,
+         'push.verbosity-reset': push_verbosity_reset,
          'transfer.usage': transfer_usage,
          'pull.apply-forward': pull_apply_forward,
          'pull.apply-replay': pull_apply_replay,

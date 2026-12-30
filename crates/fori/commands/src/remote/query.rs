@@ -246,8 +246,8 @@ fn pushes<H: HashKind>(
         let force = raw.starts_with(b"+");
         let spec = raw.strip_prefix(b"+").or_else(|| raw.strip_prefix(b"^")).unwrap_or(raw);
         if list.is_some() {
-            if !patterns.parse::<H>(raw, false)? {
-                plan.expand(ctx, &*store, &advertised, raw, false)?;
+            if !patterns.parse::<H>(raw)? {
+                plan.expand(ctx, &*store, &advertised, raw)?;
             }
         } else if spec == b":" {
             rows.push((b"(matching)".as_slice(), b"(matching)".as_slice(), force, None));
