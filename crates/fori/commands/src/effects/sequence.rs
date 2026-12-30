@@ -154,6 +154,7 @@ pub(crate) use apply::Apply;
 mod session;
 pub(crate) use session::{RebaseDir, after_switch, bisect_checked, reset_bisect};
 mod cleanup;
+pub(super) use cleanup::remove_checked;
 pub(crate) use cleanup::{check_journal, retire_rebase_checked};
 pub(crate) mod resolution;
 mod todo;
@@ -275,14 +276,17 @@ pub(crate) fn operation_head<H: HashKind>(
     name: &[u8],
     id: Option<fori_core::Id<H>>,
 ) -> Result<()> {
-    let edit = Edit {
+    refs::publish(ctx, store, &[operation_edit(name, id)?], false)
+}
+
+fn operation_edit<H: HashKind>(name: &[u8], id: Option<Id<H>>) -> Result<Edit<'_, H>> {
+    Ok(Edit {
         name: RefName::new(name)?,
         expected: Expected::Any,
         follow: Follow::NoDeref,
         change: id.map_or(Change::Delete, Change::Set),
         message: b"",
-    };
-    refs::publish(ctx, store, &[edit], false)
+    })
 }
 
 pub(crate) fn begin(ctx: &Context<'_>) -> Result<()> {
@@ -293,20 +297,38 @@ pub(crate) fn begin(ctx: &Context<'_>) -> Result<()> {
 /// An ordinary commit consumes the operation ref, not the remaining
 /// series. Only the replay loop updates abort-safety after a step.
 pub(crate) fn finish_pick<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, pick: bool) -> Result<()> {
+    finish_pick_checked(ctx, store, pick, || Ok(()), || Ok(()))
+}
+
+pub(super) fn finish_pick_checked<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    pick: bool,
+    before: impl FnOnce() -> Result<()>,
+    after: impl Fn() -> Result<()>,
+) -> Result<()> {
     let name: &[u8] = if pick { b"CHERRY_PICK_HEAD" } else { b"REVERT_HEAD" };
-    operation_head(ctx, store, name, None)?;
+    // Preserve the zero old-ID hook input; validate the observed ID under the prepared reservation.
+    refs::publish_with(ctx, store, &[operation_edit(name, None)?], false, before)?;
+    after()?;
     if todo::last_pick(ctx)? {
-        forget(ctx)?;
+        forget_checked(ctx, after)?;
     }
     Ok(())
 }
 
 pub(crate) fn forget(ctx: &Context<'_>) -> Result<()> {
+    forget_checked(ctx, || Ok(()))
+}
+
+fn forget_checked(ctx: &Context<'_>, check: impl FnOnce() -> Result<()>) -> Result<()> {
     let dir = ctx.repo.layout.git_dir.join("sequencer");
     if !dir.try_exists().map_err(|e| fori_core::Error::io("stat", &dir, e))? {
-        return Ok(());
+        return check();
     }
-    cleanup::retire(&dir, Some(&["todo", "head", "opts", "abort-safety"]))
+    let journal = cleanup::inspect(&dir, Some(&["todo", "head", "opts", "abort-safety"]))?;
+    check()?;
+    journal.retire()
 }
 
 pub(crate) fn set_operation<H: HashKind>(
