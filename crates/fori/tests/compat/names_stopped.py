@@ -705,6 +705,57 @@ def paired_cleanup(base, trace):
     r.git('fsck --full --strict')
 
 
+def verify_guard_hooks(base, trace, algorithm):
+    # A no-op deletion (including commit's AUTO_MERGE cleanup) or verification
+    # finishes without publishing a table. Keep the native close error visible.
+    r = Repo(base, FORI, trace, True, algorithm=algorithm)
+    r.git('worktree add -qb topic ../linked')
+    common = r.dot / 'reftable'
+    private = r.dot / 'worktrees/linked/reftable'
+    hook = r.dot / 'hooks/reference-transaction'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_bytes(b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n')
+    hook.chmod(0o755)
+    zero = '0' * len(r.b)
+
+    def image():
+        return {p: (p.stat().st_ino, p.read_bytes()) for d in (common, private) for p in d.iterdir()}
+
+    def inject(exe, command, data, lock):
+        events, hit = base / 'events', base / 'hit'
+        events.write_bytes(b'')
+        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP='close', OV_IO_LEAF=str(lock),
+                        OV_IO_NTH='1', OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
+            result = r.run(command, data=data, exe=exe)
+        check(hit.is_dir() and not result.stdout and image() == original, (command, result))
+        hit.rmdir()
+        if exe != r.upstream:
+            check(b'cannot close' in result.stderr and b'published' not in result.stderr, result)
+        return result
+
+    original = image()
+    for command, data, row, status in (
+            ('update-ref --no-deref -d AUTO_MERGE', b'', f'{zero} {zero} AUTO_MERGE\n', 1),
+            ('update-ref --stdin', f'verify refs/heads/main {r.b}\n'.encode(), f'{r.b} {zero} refs/heads/main\n', 128)):
+        for exe in (r.upstream, FORI):
+            result = inject(exe, command, data, common / 'tables.list.lock')
+            check(result.returncode == (0 if exe == r.upstream else status), result)
+            record = r.root / 'trace'
+            expected = ''.join(phase + '\n' + row for phase in ('preparing', 'prepared', 'committed'))
+            check(record.read_bytes() == expected.encode(), (command, record.read_bytes()))
+            record.unlink()
+    if FORI != r.upstream:
+        # Even a staged write on the other stack must not commit on guard failure.
+        edits = [b'create refs/heads/new HEAD\n', b'verify refs/bisect/absent\n']
+        for order in (edits, edits[::-1]):
+            result = inject(FORI, '-C ../linked update-ref --stdin', b''.join(order), private / 'tables.list.lock')
+            record = base / 'linked/trace'
+            phases = [line for line in record.read_bytes().splitlines() if b' ' not in line]
+            check(result.returncode == 128 and phases == [b'preparing', b'prepared'], (result, phases))
+            record.unlink()
+    r.git('fsck --full --strict')
+
+
 def compaction_hooks(base, trace, algorithm):
     # A visible append is not enough for Git to run the committed hook.
     seed = Repo(base / 'seed', FORI, trace, True, algorithm=algorithm)
@@ -1241,6 +1292,110 @@ def compaction_input(base, trace, target):
     r.git('fsck --full --strict')
 
 
+def compaction_retirement(base, trace, algorithm, case):
+    r = Repo(base, FORI, trace.copy(), True, algorithm=algorithm)
+    if FORI == r.upstream:
+        return  # Native retirement and retry boundaries.
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('pack-refs --all')
+    r.git('branch topic HEAD^')
+    directory = r.dot / 'reftable'
+    listing = directory / 'tables.list'
+    original = listing.read_bytes()
+    first, last = [directory / name for name in original.decode().splitlines()]
+    saved = first.read_bytes()
+    if case == 'automatic':
+        del r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION']
+        r.git('config reftable.geometricFactor 255')
+
+    def remember_append():
+        nonlocal original
+        appended = listing.read_bytes()
+        check(appended.startswith(original) and len(appended.splitlines()) == 3, appended)
+        original = appended
+        r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+
+    foreign = base / 'foreign'
+    expected = {}
+    point = 'after-rename tables.list'
+    hit = base / 'fault'
+    if case.startswith('retry-'):
+        events = base / 'events'
+        events.touch()
+        r.trace.update(OV_IO_UNLINK='1', OV_IO_OP='unlink', OV_IO_NTH='1', OV_IO_LEAF=str(first),
+                       OV_IO_LOG=str(events), OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit))
+        point = 'failed-unlink ' + first.name
+    elif case == 'between':
+        point = 'after-unlink ' + first.name
+
+    def image():
+        return {p.name: (p.lstat().st_ino, p.lstat().st_mode,
+                         None if case == 'fifo' and p == listing else p.read_bytes())
+                for p in directory.iterdir() if not p.name.endswith('.lock')}
+
+    def peer():
+        compacted, = listing.read_text().splitlines()
+        check(compacted not in (first.name, last.name), compacted)
+        if case in ('restore', 'between', 'retry-restore', 'automatic'):
+            if case == 'between':
+                check(not first.exists(), first)
+                first.write_bytes(saved)
+            foreign.write_bytes(original)
+            foreign.replace(listing)
+            r.git('update-ref -m peer refs/heads/peer HEAD')
+        elif case in ('member', 'guard'):
+            path = last if case == 'member' else last.with_name(last.name + '.lock')
+            stamp = path.stat()
+            foreign.write_bytes(path.read_bytes())
+            os.utime(foreign, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            path.unlink()
+            path.hardlink_to(foreign)
+        elif case == 'append':
+            r.git('update-ref -m peer refs/heads/peer HEAD')
+        elif case != 'retry-clean':
+            if case == 'fifo':
+                os.mkfifo(foreign)
+            elif case == 'symlink':
+                target = base / 'target'
+                target.write_bytes(listing.read_bytes())
+                foreign.symlink_to(target)
+            else:
+                tail = {'partial': b'partial.ref', 'retry-partial': b'partial.ref', 'missing': b'missing.ref\n',
+                        'blank': b'\n', 'oversized': b'x' * 4096 + b'.ref\n'}
+                foreign.write_bytes(b'' if case == 'empty' else listing.read_bytes() + tail[case])
+            foreign.replace(listing)
+        expected.update(image())
+        if case in ('append', 'retry-clean', 'member', 'guard'):
+            del expected[first.name]
+            if case not in ('member', 'guard'):
+                del expected[last.name]
+
+    if case == 'automatic':
+        status = r.overlap('update-ref -m writer refs/heads/writer HEAD', point, 'rev-parse HEAD',
+                           pause_candidate=True, receipt=remember_append, next_gate=('tables.list', peer))
+        check(r.oid('writer') == r.b and r.git('reflog show --format=%gs writer').strip() == b'writer', case)
+    else:
+        status = r.overlap('pack-refs --all', point, 'rev-parse HEAD', pause_candidate=True, receipt=peer,
+                           held=('reftable/' + last.name + '.lock',))
+    check(status == (0, 0) and not r.errors, (case, status, r.errors, r.gated_stderr))
+    check(hit.is_dir() == case.startswith('retry-'), case)
+    actual = image()
+    check(actual == expected, (case, expected.keys() - actual.keys(), actual.keys() - expected.keys(), r.gated_stderr))
+    if case == 'guard':
+        guard = last.with_name(last.name + '.lock')
+        check(guard.samefile(foreign) and b'retaining compaction input' in r.gated_stderr, case)
+        guard.unlink()
+    check(not list(directory.glob('*.lock')), case)
+    if case in ('restore', 'between', 'retry-restore', 'append', 'automatic'):
+        check(r.oid('peer') == r.b and r.git('reflog show --format=%gs peer').strip() == b'peer', case)
+    elif case not in ('member', 'guard', 'retry-clean'):
+        check(b'retaining compaction inputs' in r.gated_stderr, (case, r.gated_stderr))
+        listing.unlink()
+        listing.write_bytes(original)
+    check(r.oid('topic') == r.a and r.oid('main') == r.b, case)
+    r.git('fsck --full --strict')
+
+
 def compaction_suffix(base, trace, duplicate):
     r = Repo(base, FORI, trace, True)
     r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
@@ -1249,9 +1404,14 @@ def compaction_suffix(base, trace, duplicate):
     listing = directory / 'tables.list'
     original = listing.read_bytes()
     last = original.splitlines(keepends=True)[-1]
+    member = directory / os.fsdecode(last[:-1])
+    alias = directory / 'peer.ref'
+    extra = b'peer.ref\n' if duplicate == 'alias' else last
 
     def repeat():
-        listing.write_bytes(original + last)
+        if duplicate == 'alias':
+            alias.hardlink_to(member)
+        listing.write_bytes(original + extra)
 
     # A real append while the list is unlocked must remain eligible for compaction.
     r.overlap('pack-refs --all', 'after-unlink tables.list.lock',
@@ -1259,8 +1419,11 @@ def compaction_suffix(base, trace, duplicate):
               pause_candidate=True, receipt=repeat if duplicate else None, success=(not duplicate, True))
     check(not r.errors, r.errors)
     if duplicate:
-        check(listing.read_bytes() == original + last, 'compacted a repeated member')
+        check(listing.read_bytes() == original + extra, 'compacted a repeated member')
         listing.write_bytes(original)
+        if duplicate == 'alias':
+            check(alias.samefile(member), 'replaced peer table')
+            alias.unlink()
     else:
         check(r.oid('peer') == r.b and len(listing.read_bytes().splitlines()) == 2, 'lost appended table')
     check({p.name for p in directory.glob('*.ref')} == set(listing.read_text().splitlines()), 'stale tables')
@@ -2061,6 +2224,10 @@ if __name__ == '__main__':
             for change in ('contend', 'guard', 'target', 'source', 'backup', 'branch-log', 'backup-log',
                            'packed', 'directory'):
                 rewrite_peer(root / 'rewrite-peer' / algo / change, injection, algo, change)
+            for case in ('restore', 'between', 'retry-restore', 'automatic', 'append', 'retry-clean', 'member', 'guard',
+                         'fifo', 'symlink', 'partial', 'retry-partial', 'empty', 'missing', 'blank', 'oversized'):
+                compaction_retirement(root / 'retire' / algo / case, injection, algo, case)
+            verify_guard_hooks(root / 'verify-guard' / algo, injection, algo)
             compaction_hooks(root / 'compact-hooks' / algo, injection, algo)
             late_compaction(root / 'late-compact' / algo, injection, algo)
             late_compaction_peer(root / 'late-peer' / algo, injection, algo)
@@ -2109,7 +2276,7 @@ if __name__ == '__main__':
             disputed_list(root / 'disputed' / case, trace, case)
         for target in ('member', 'lock'):
             compaction_input(root / 'input' / target, trace, target)
-        for duplicate in (False, True):
+        for duplicate in (False, True, 'alias'):
             compaction_suffix(root / f'suffix-{duplicate}', trace, duplicate)
         collapse_replacement(root / 'collapse-peer', trace)
         expansion_replacement(root / 'expand-peer', trace)

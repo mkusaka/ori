@@ -132,48 +132,55 @@ impl Drop for Installed {
     }
 }
 
-impl Installed {
-    // A failed publication can leave a peer's path here. Never follow it,
-    // wait for a pipe writer or treat a partial list as authority to unlink.
-    fn inspect_list<T>(&self, inspect: impl FnOnce(&mut dyn Read, u64, &Path) -> Result<T>) -> Result<T> {
-        let path = self.lock_path.with_file_name("tables.list");
-        let read = |e| Error::io("inspect live tables.list", &path, e);
-        let (file, stamp) = fori_core::open_regular(&path).map_err(read)?;
-        let mut input = (&file).take(stamp.len().saturating_add(1));
-        let result = inspect(&mut input, stamp.len(), &path)?;
-        if input.limit() != 1 || !crate::files::same_generation(&stamp, &path.symlink_metadata().map_err(read)?) {
-            return Err(Error::invalid("tables.list changed during inspection"));
-        }
-        Ok(result)
+// A peer may have replaced the list. Never follow it, wait for a pipe
+// writer or treat a partial list as authority to unlink.
+fn inspect_list(path: &Path, inspect: impl FnOnce(&mut dyn Read, u64, &Path) -> Result<()>) -> Result<fs::Metadata> {
+    let read = |e| Error::io("inspect live tables.list", path, e);
+    let (file, stamp) = fori_core::open_regular(path).map_err(read)?;
+    let mut input = (&file).take(stamp.len().saturating_add(1));
+    inspect(&mut input, stamp.len(), path)?;
+    if input.limit() != 1 || !crate::files::same_generation(&stamp, &path.symlink_metadata().map_err(read)?) {
+        return Err(Error::invalid("tables.list changed during inspection"));
     }
+    Ok(stamp)
+}
 
-    // A peer can append more than we compacted away. Bound memory by one
-    // component, not by the size of either version of our own manifest.
+// A peer can append more than we compacted away. Bound memory by one
+// component, not by the size of either version of our own manifest.
+pub(super) fn visit_list(path: &Path, mut visit: impl FnMut(&str) -> Result<()>) -> Result<fs::Metadata> {
+    inspect_list(path, |input, _, list| {
+        let mut reader = BufReader::new(input);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            // A partial or implausibly long component is not authority to unlink.
+            reader
+                .by_ref()
+                .take(4096)
+                .read_until(b'\n', &mut line)
+                .map_err(|e| Error::io("inspect live tables.list", list, e))?;
+            if line.is_empty() {
+                return Ok(());
+            }
+            if !line.ends_with(b"\n") {
+                return Err(Error::corrupt("oversized or unterminated reftable list entry"));
+            }
+            // Readers tolerate blank lines, but padding is not evidence of a valid peer append.
+            let name = super::list_names(&line, false)?.next().ok_or_else(|| Error::corrupt("empty table name"))?;
+            visit(name)?;
+        }
+    })
+}
+
+impl Installed {
     fn listed(&self, path: &Path) -> Result<bool> {
         let member = path.file_name().ok_or_else(|| Error::invalid("missing table name"))?.as_encoded_bytes();
-        self.inspect_list(|input, _, list| {
-            let mut reader = BufReader::new(input);
-            let mut line = Vec::new();
-            let mut found = false;
-            loop {
-                line.clear();
-                // A partial or implausibly long component is not authority to unlink.
-                reader
-                    .by_ref()
-                    .take(4096)
-                    .read_until(b'\n', &mut line)
-                    .map_err(|e| Error::io("inspect live tables.list", list, e))?;
-                if line.is_empty() {
-                    return Ok(found);
-                }
-                if !line.ends_with(b"\n") {
-                    return Err(Error::corrupt("oversized or unterminated reftable list entry"));
-                }
-                // Readers tolerate blank lines, but padding is not evidence of a valid peer append.
-                let name = super::list_names(&line, false)?.next().ok_or_else(|| Error::corrupt("empty table name"))?;
-                found |= name.as_bytes().eq_ignore_ascii_case(member) || fori_core::hfs_alias(name.as_bytes(), member);
-            }
-        })
+        let mut found = false;
+        visit_list(&self.lock_path.with_file_name("tables.list"), |name| {
+            found |= name.as_bytes().eq_ignore_ascii_case(member) || fori_core::hfs_alias(name.as_bytes(), member);
+            Ok(())
+        })?;
+        Ok(found)
     }
 
     fn rollback(&self) -> Result<()> {
@@ -197,7 +204,7 @@ impl Installed {
     }
 
     fn check_tables(&self, original: &[u8]) -> Result<()> {
-        self.inspect_list(|input, len, list| {
+        inspect_list(&self.lock_path.with_file_name("tables.list"), |input, len, list| {
             let changed = || Error::invalid("tables.list changed during reference publication");
             if len != original.len() as u64 {
                 return Err(changed());
@@ -271,9 +278,16 @@ impl TablePrepared<'_> {
         // A linked HEAD log and its shared branch must both be ready before either list moves.
         let mut additions = Vec::new();
         let mut guards = Vec::new();
+        let read_only = self.publications.iter().all(|p| matches!(p, Pending::Verify(_)));
+        let mut cleanup = Ok(());
         for pending in self.publications.drain(..) {
             match pending {
-                Pending::Verify(lock) => guards.push(lock.close()?),
+                // Only a transaction with no writes has already finished at guard release.
+                Pending::Verify(lock) => match lock.close() {
+                    Ok(guard) => guards.push(guard),
+                    Err(error) if read_only => cleanup = cleanup.and(Err(error)),
+                    Err(error) => return Err(error),
+                },
                 Pending::Write { dir, list, prefix, min, index, bytes } => {
                     let publication = stage(&dir, min, index, &bytes, self.settings.sync)?;
                     let installed = publication.prepare(list, &prefix, ListEdit::Append(None), self.settings)?;
@@ -307,7 +321,7 @@ impl TablePrepared<'_> {
         if finished {
             let _ = notify(&mut hook, Phase::Committed, &self.lines);
         }
-        late.map_err(Error::after_ref_publication)
+        late.map_err(Error::after_ref_publication).and(cleanup)
     }
 }
 

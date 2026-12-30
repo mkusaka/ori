@@ -1,6 +1,6 @@
 use super::{Reftable, Settings, Snapshot, encode::Delta, write::stage};
 use fori_core::{Error, FileMode, HashKind, Lock, Result};
-use std::{cmp::Reverse, fs, io::Write, ops::Range, path::Path};
+use std::{cmp::Reverse, collections::BTreeSet, fs, io::Write, ops::Range, path::Path};
 
 // Git reftable/stack.c:suggest_compaction_segment, default factor two.
 fn segment(sizes: &[u64], factor: u8) -> Option<Range<usize>> {
@@ -190,10 +190,13 @@ fn compact_prefix<H: HashKind>(
     let lock = settings.timeout.take(&path)?;
     let latest = super::read_list(&path)?;
     let current: Vec<_> = super::list_names(&latest, false)?.collect();
-    // A repeated member outside the segment would still be live when we retire it.
-    let mut seen = std::collections::BTreeSet::new();
-    if current.iter().any(|name| !seen.insert(*name)) {
-        return Err(invalid());
+    // A second spelling of an input outside the segment would remain live.
+    let mut seen = BTreeSet::new();
+    for name in &current {
+        let (dev, ino, ..) = generation(&dir.join(name)).ok_or_else(invalid)?;
+        if !seen.insert((dev, ino)) {
+            return Err(invalid());
+        }
     }
     let Some(start) = current.windows(selected.len()).position(|window| window == selected) else {
         return if background { lock.close().map(drop) } else { Err(Error::invalid("compaction input changed")) };
@@ -220,11 +223,38 @@ fn compact_prefix<H: HashKind>(
     };
     let edit = super::write::ListEdit::Compact { prefix: &prefix, suffix, check_inputs: &check_inputs };
     publication.publish(lock, &latest, edit, settings)?;
-    for (name, original) in selected.iter().zip(inputs) {
+    // The list lock is gone. Recheck adoption once per live generation, even
+    // on the first unlink. A peer may have restored the original manifest.
+    let mut stamp = None;
+    let mut adopted = BTreeSet::new();
+    for ((name, original), (guard, owner)) in selected.iter().zip(inputs).zip(held.iter().rev()) {
         let file = dir.join(name);
-        // Retry a transient unlink only while the same table is retired.
-        for attempt in 0..2 {
-            if attempt != 0 && !fs::read_to_string(&path).is_ok_and(|list| !list.lines().any(|s| s == *name)) {
+        for _ in 0..2 {
+            if !stamp
+                .as_ref()
+                .is_some_and(|old| path.symlink_metadata().is_ok_and(|m| crate::files::same_generation(old, &m)))
+            {
+                adopted.clear();
+                let live = super::write::visit_list(&path, |entry| {
+                    let (dev, ino, ..) = generation(&dir.join(entry)).ok_or_else(invalid)?;
+                    if seen.contains(&(dev, ino)) {
+                        adopted.insert((dev, ino));
+                    }
+                    Ok(())
+                });
+                match live.and_then(|m| if m.len() == 0 { Err(invalid()) } else { Ok(m) }) {
+                    Ok(m) => stamp = Some(m),
+                    Err(error) => {
+                        let _ = writeln!(std::io::stderr(), "warning: retaining compaction inputs: {error}");
+                        return Ok(());
+                    }
+                }
+            }
+            if adopted.contains(&(original.0, original.1)) {
+                break;
+            }
+            if let Err(error) = crate::publish::check_draft(guard.path(), owner) {
+                let _ = writeln!(std::io::stderr(), "warning: retaining compaction input {name}: {error}");
                 break;
             }
             if generation(&file) != Some(original) {
