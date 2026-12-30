@@ -44,13 +44,14 @@ pub(crate) fn optional(path: &Path) -> Result<Vec<u8>> {
 enum Access {
     #[default]
     Strict,
+    Replay,
     Display,
 }
 
 impl Access {
     fn refs<H: HashKind>(self, ctx: &Context<'_>) -> Result<Box<dyn RefStore<H>>> {
         match self {
-            Self::Strict => revision::refs(&ctx.repo.layout),
+            Self::Strict | Self::Replay => revision::refs(&ctx.repo.layout),
             Self::Display => revision::display_refs(&ctx.repo.layout),
         }
     }
@@ -251,6 +252,8 @@ fn refs<H: HashKind>(
                     labels.entry(commit).or_insert_with(|| row.name.strip_prefix(prefix).unwrap_or(row.name).to_vec());
                 }
                 tips.push(commit);
+            } else if matches!(access, Access::Replay) {
+                return Err(Error::invalid(format!("{}: expected a commit", String::from_utf8_lossy(row.name))));
             }
         }
         Ok(())
@@ -358,7 +361,7 @@ fn walk_with<H: HashKind>(
         return peel(store, id, &mut Vec::new())?.ok_or_else(|| Error::invalid("expected commit"));
     }
     let resolve = |name: &[u8]| match access {
-        Access::Strict => commit(ctx, store, name),
+        Access::Strict | Access::Replay => commit(ctx, store, name),
         Access::Display => display_commit(ctx, store, name),
     };
     if let Some(at) = arg.iter().position(|&c| c == b'~') {
@@ -391,6 +394,11 @@ pub(crate) struct Range<H: HashKind> {
 }
 
 impl<H: HashKind> Range<H> {
+    // Unlike a listing, replay must reject the entire group before applying its first commit.
+    pub(crate) fn replay() -> Self {
+        Self { access: Access::Replay, ..Default::default() }
+    }
+
     pub(crate) fn display() -> Self {
         Self { access: Access::Display, ..Default::default() }
     }
