@@ -26,13 +26,14 @@ def records(kind=SHA1):
         def trial(event, revision='HEAD~ HEAD', error=5, **options):
             rows.append(f'verified linked update-ref {target} {revision} {(*event, error)} {options}')
 
-        moves = {first: ('rename', 3, first + 'tables.list'), second: ('rename', 4, second + 'tables.list')}
+        moves = {first: ('rename', 1, first + 'tables.list'), second: ('rename', 2, second + 'tables.list')}
         for root in (MAIN, LINKED):
-            trial(('write', 5, root + 'tmp'))
-            trial(('close', 2, root + 'tmp'))
-            trial(('write', 6, root + 'tables.list.lock'))
-            trial(('close', 4, root + 'tables.list.lock'))
-            trial(('link', 2, root + '0x000000000005-0x000000000005-#.ref'))
+            trial(('write', 1 if root == first else 5, root + 'tmp'))
+            trial(('close', 1 if root == MAIN else (2 if root == first else 4), root + 'tmp'))
+            trial(('write', 2 if root == first else 6, root + 'tables.list.lock'))
+            trial(('close', 1 if root == first else 3, root + 'tables.list.lock'))
+            member = '0x000000000005-0x000000000005-#.ref' if root == MAIN else '0x000000000004-0x000000000004-#.ref'
+            trial(('link', 1 if root == first else 2, root + member))
             trial(moves[root])
         for root in (MAIN, LINKED):
             trial(moves[root], fixed)
@@ -40,9 +41,9 @@ def records(kind=SHA1):
             trial(moves[second], fixed, race=(moves[first], '-c reftable.lockTimeout=0 ' + cmd))
         trial(moves[second], fixed, 28, restore=moves[first])
         for root in (MAIN, LINKED):
-            trial(('fsync', 1, root + 'tmp'))
-            trial(('fsync', 2, root + 'tables.list.lock'))
-            trial(('unlink', 1, root + 'tmp'))
+            trial(('fsync', 1 if root == first else 3, root + 'tmp'))
+            trial(('fsync', 2 if root == first else 4, root + 'tables.list.lock'))
+            trial(('unlink', 1 if root == first else 2, root + 'tmp'))
         trial(('write', 9, first + 'tables.list.new'))
         trial(('fsync', 5, first + 'tables.list.new'))
         trial(('close', 5, first + 'tables.list.new'))
@@ -70,10 +71,10 @@ class LinkedResults(unittest.TestCase):
 
     def test_rejected_substitutions_even_with_correct_totals(self):
         for i, old, new in [(1, 'first', 'candidate'), (4, '5,', '0,'), (5, 'tmp', 'tables.list.lock'),
-                            (8, '#.ref', 'other.ref'), (9, '4,', '2,'), (10, LINKED, MAIN),
-                            (16, 'a'*40, 'b'*40), (17, 'a'*40, '0'*40), (18, '4,', '5,'),
+                            (8, '#.ref', 'other.ref'), (9, '2,', '1,'), (10, LINKED, MAIN),
+                            (16, 'a'*40, 'b'*40), (17, 'a'*40, '0'*40), (18, '2,', '5,'),
                             (19, 'worktree/peer', 'heads/peer'), (20, '28)', '5)'),
-                            (20, '3,', '2,'), (21, 'fsync', 'write'), (27, '.new', '.prev'),
+                            (20, '1,', '2,'), (21, 'fsync', 'write'), (27, '.new', '.prev'),
                             (31, 'unlink', 'link'), (36, 'refs/heads/linked', 'HEAD')]:
             rows = records()
             self.assertIn(old, rows[i])
@@ -82,6 +83,22 @@ class LinkedResults(unittest.TestCase):
                 inspect(rows, SHA1)
         with self.assertRaises(ValueError):
             inspect(records(SHA1), SHA256)
+
+    def test_later_hits_and_wrong_ranges_do_not_count_as_first_additions(self):
+        for kind in (SHA1, SHA256):
+            rows = records(kind)
+            for i, row in enumerate(rows):
+                if 'update-ref' not in row:
+                    continue
+                prefix, _, rest = row.partition("', ")
+                ordinal, _, tail = rest.partition(', ')
+                shifted = f"{prefix}', {int(ordinal)+1}, {tail}"
+                with self.subTest(i=i, kind=kind), self.assertRaisesRegex(ValueError, 'shifted'):
+                    inspect(rows[:i] + [shifted] + rows[i+1:], kind)
+                if '#.ref' in row:
+                    wrong = row.replace('0x00000000000', '0x00000000001', 1)
+                    with self.assertRaisesRegex(ValueError, 'shifted'):
+                        inspect(rows[:i] + [wrong] + rows[i+1:], kind)
 
     def test_failed_restoration_is_not_a_single_rename_failure(self):
         lines = writer_log()

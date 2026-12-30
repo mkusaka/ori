@@ -1,5 +1,6 @@
 """Error-site replay for faults.py. Never count an unobserved injection."""
 from collections import Counter
+from contextlib import nullcontext
 import errno
 import json
 import os
@@ -13,6 +14,7 @@ import tempfile
 import clone_faults
 import gc_faults
 import late_retry
+import linked_sites
 import module_guard
 import module_retirement
 import push_faults
@@ -1174,6 +1176,11 @@ def linked_prefix(r, original, first, second, phase):
     return additions
 
 
+def linked_error(action, path, code):
+    return (b"cannot "+action+b" '"+os.fsencode(path)+b"': "
+            +os.strerror(code).encode()+f' (os error {code})'.encode())
+
+
 def linked_receipts(stderr, paths):
     # Expected generations come from the writer, not a restat after the failed restore.
     import hashlib
@@ -1189,6 +1196,10 @@ def linked_receipts(stderr, paths):
                         f' dev={meta.st_dev} ino={meta.st_ino} sha256={digest}'.encode())
     if [line for line in lines if line.startswith(b'warning: expected ')] != expected:
         raise RuntimeError(('wrong linked recovery generations', stderr[:480]))
+    restore = b'warning: rollback failed: '+linked_error(b'restore tables.list', paths[1], errno.ENOSPC)
+    failure = b'fatal: '+linked_error(b'rename to', paths[2], errno.ENOSPC)
+    if stderr != b'\n'.join([restore, warning+os.fsencode(paths[0]), *expected, failure, b'']):
+        raise RuntimeError('wrong linked rollback or publication error')
 
 
 def offline_linked_copy(r, original, split, paths, old):
@@ -1281,6 +1292,30 @@ def linked_damage(opts, target, change):
         if codes != (128, 0) or r.errors or any(checks) or current != original:
             delta = sorted(str(k) for k in original.keys() | current.keys() if original.get(k) != current.get(k))
             raise RuntimeError(('linked damage', codes, 'fsck', checks, r.errors, delta, r.gated_stderr[:180]))
+
+
+def linked_trace(target, sync, events, site):
+    expected = linked_sites.publication(target, sync)
+    if site:
+        op, nth, path, _ = site
+        local = unordered_leaf(op, path)
+        expected = [e for e in expected if e[0] == op and (not local or e[2] == path)][:nth]
+        if not expected or expected[-1] != site[:3] or any(e[2] == path for e in expected[:-1]):
+            raise RuntimeError(('wrong linked injection site', site))
+    if events[:len(expected)] != expected:
+        raise RuntimeError(('shifted linked publication', target, site, events[:len(expected)]))
+
+
+def linked_discard(result, path, original, target, old, new):
+    # The saved list is a hard link to the original, not a copy of its contents.
+    if physical_tree(path.parent).get(Path(path.name)) != original:
+        raise RuntimeError('replaced retained linked backup')
+    error = linked_error(b'remove saved tables.list', path, errno.EIO)
+    warning = b'warning: both reference stacks were published; do not repeat the update: '+error+b'\n'
+    if target == 'HEAD':
+        warning += f'warning: HEAD was updated to {new} (previously {old}); do not retry\n'.encode()
+    if result.returncode != 128 or result.stdout or result.stderr != warning+b'fatal: '+error+b'\n':
+        raise RuntimeError(('unreported committed linked update', result.returncode, result.stderr[:240]))
 
 
 def linked_update_sites(events):
@@ -1417,15 +1452,12 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
         old = logs()
         before = snapshot(same_fixture=True)
         discard = site and site[0] == 'unlink' and site[2].endswith('/tables.list.prev')
-        if discard:
-            path = r.root/site[2]
-            original = path.with_suffix('')
-            backup = original.stat().st_mode, original.read_bytes()
         if restore:
             prev = r.root/(restore[2] + '.prev')
             original = (r.root/restore[2]).read_bytes()
             physical = physical_tree(r.base)
             result, events = paired_rename(opts.trace_env, r.root, overlap.argv(r.exe, cmd), r.env, restore, site[:3])
+            linked_trace(target, sync, events, site)
             check()
             current = snapshot(same_fixture=True)
             if (result.returncode != 128 or current != before or logs() != old or r.oid('linked') != r.b
@@ -1452,16 +1484,26 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
         elif race:
             move, peer = race
             result, events = linked_peer(r, opts.trace_env, cmd, move, site, peer)
+            linked_trace(target, sync, events, site)
         else:
             env = dict(r.env, OV_IO_UNLINK='1') if sync else r.env
-            result, events = run(opts.trace_env, r.base, r.root, overlap.argv(r.exe, cmd), env, b'', site, 'update-ref')
-        if discard:
-            # The transaction is already visible. Never repeat the update to clean up its backup.
-            warning = b'warning: both reference stacks were published; do not repeat the update:'
-            if result.returncode != 128 or not any(line.startswith(warning) and os.fsencode(path) in line
-                                                   for line in result.stderr.splitlines()):
-                raise RuntimeError(('unreported committed linked update', result.returncode, result.stderr[:240]))
-        elif site:
+            if discard:
+                path = r.root/site[2]
+                admin = 'worktrees/linked' if target == 'HEAD' else ''
+                backup = before['raw stack '+admin][Path('tables.list')]
+            # Pin the old list across publication so a replacement cannot reuse its inode.
+            with path.with_suffix('').open('rb') if discard else nullcontext() as pin:
+                if discard:
+                    meta = os.fstat(pin.fileno())
+                    if (meta.st_dev, meta.st_ino, meta.st_mode, meta.st_nlink, pin.read()) != backup or meta.st_nlink != 1:
+                        raise RuntimeError('changed original linked manifest')
+                result, events = run(opts.trace_env, r.base, r.root, overlap.argv(r.exe, cmd), env, b'', site, 'update-ref')
+                if site or opts.fori != opts.upstream:
+                    linked_trace(target, sync, events, site)
+                if discard:
+                    linked_discard(result, path, backup, target, r.b, r.a)
+        # Both lists moved on a discard failure. Never repeat that update.
+        if site and not discard:
             check()
             now = logs()
             tip = r.oid('linked')
@@ -1475,7 +1517,7 @@ def linked_update(opts, target, revision, site=None, clean=None, *, sync=False, 
         image = snapshot(same_fixture=False)
         if discard:
             name = 'repo/' + site[2]
-            if image.pop(name) != backup:
+            if image.pop(name) != (backup[2], backup[4]):
                 raise RuntimeError('retained backup differs from original manifest')
         changed = sorted(k for k in clean.keys() | image.keys() if clean.get(k) != image.get(k)) if site else []
         records = linked_records(image)

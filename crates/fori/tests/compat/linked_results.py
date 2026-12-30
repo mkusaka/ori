@@ -6,16 +6,12 @@ import re
 from zipfile import BadZipFile
 
 from io_delta import logs, read_log
+from linked_sites import BRANCH, COMMON, PRIVATE, publication
 
-
-COMMON = '.git/reftable/'
-PRIVATE = '.git/worktrees/linked/reftable/'
-BRANCH = 'refs/heads/linked'
 RELATIVE = 'HEAD~ HEAD'
 PEERS = ('update-ref refs/heads/peer HEAD', '-C ../linked update-ref refs/worktree/peer HEAD')
 KINDS = ('sha1-reftable', 'sha256-reftable')
 UPDATE = re.compile(r"(HEAD~ HEAD|[0-9a-f]+) \('([a-z]+)', ([1-9][0-9]*), '([^']+)', (5|28)\) (.+)")
-MEMBER = re.compile(r'0x[0-9a-f]{12}-0x[0-9a-f]{12}-#\.ref')
 
 
 def require(condition, message):
@@ -55,9 +51,10 @@ def inspect(rows, kind):
             require(revision == RELATIVE, 'expected relative revision')
         require(action == op and int(code) == error, f'{target}: wrong {group} operation or error')
         if leaf == 'member':
-            require(path.startswith(directory) and MEMBER.fullmatch(path[len(directory):]), 'wrong table member')
+            require(path.startswith(directory) and path.endswith('.ref'), 'wrong table member')
         else:
             require(path == directory + leaf, f'{target}: wrong {group} path')
+        require(first_hit.get((op, path)) == int(ordinal), f'{target}: shifted {group} site')
         # Compare the producer's literal dictionary. Never evaluate archived commands or diagnostics.
         expected = repr(extra or {})
         if red:
@@ -69,6 +66,9 @@ def inspect(rows, kind):
     for target in ('HEAD', BRANCH):
         # The first list depends on whether the edit names HEAD or the shared branch.
         first, second = (PRIVATE, COMMON) if target == 'HEAD' else (COMMON, PRIVATE)
+        first_hit = {}
+        for op, n, path in publication(target, True):
+            first_hit.setdefault((op, path), n)
         for change in ('candidate', 'first', 'second', 'list'):
             body, red = receipt('draft-' + change, 'draft check')
             name, _, detail = body.partition(' ')
