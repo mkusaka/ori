@@ -691,7 +691,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     if not oracle and (p.returncode != 128 or volume_files != volume_input):
                         raise RuntimeError(('unexpected candidate volume interruption', writer, p.returncode, first_volume))
             else:
+                if gc_pack is not None:
+                    env = dict(env, OV_IO_GC_DRAFTS='1')
                 p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
+                if gc_pack is not None and io_site:
+                    gc_faults.check_drafts(r, events, gc_pack, io_site)
                 if writer == 'push' and (io_site or not p.returncode):
                     io_errors.push_closes(opts.push_closes, r.exe, events, io_site)
                     if io_site and io_site[::2] == ('close', push_faults.LOCK):
@@ -1102,6 +1106,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         baseline.update(image)
                         if gc_pack is not None:
                             gc_pack.update(gc_faults.pack_image(r))
+                            gc_faults.check_drafts(r, events, gc_pack, None)
                     elif receiver_close:
                         push_faults.received_retry(r, baseline, rejected, log_pin, retry, image)
                         if not oracle:

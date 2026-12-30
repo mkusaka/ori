@@ -1,5 +1,6 @@
 """Bind each GC fault to the last successful expiry manifest replacement."""
 import os
+import re
 import stat
 from types import SimpleNamespace
 
@@ -168,6 +169,52 @@ def pack_image(repo):
 
 
 ADS = ('info/refs', 'objects/info/packs', 'objects/info/commit-graph')
+
+
+def check_drafts(repo, events, pack, site):
+    # Fault traces contain only the selected operation. Check through the
+    # actual hit, not later cleanup calls, which can use the same descriptor.
+    from io_errors import records
+    if site and site[2] != '.git/objects/pack/tmp':
+        return
+    sizes = {name.rsplit('.', 1)[1]: len(data) for name, (_, data) in pack.items()}
+    roles = ('pack', 'rev', 'idx')
+    if len(pack) != 3 or set(sizes) != set(roles) or len(set(sizes.values())) != 3:
+        raise RuntimeError('ambiguous GC draft lengths')
+    expected = [('write', 24+i, role) for i, role in enumerate(roles)]
+    for i, role in enumerate(roles):
+        expected.extend([('fsync', 1+i, role), ('close', 20+i, role)])
+    expected.extend([('write', 27, 'keep'), ('write', 28, 'keep'), ('close', 23, 'keep')])
+    if site:
+        expected = [row for row in expected if row[0] == site[0] and row[1] <= site[1]]
+    names = {}
+    pid = None
+    seen = 0
+    raw = records(repo.base/'io.log', repo.root)
+    for (op, nth, target), (tag, path) in zip(events, raw, strict=True):
+        if target != '.git/objects/pack/tmp':
+            continue
+        if seen >= len(expected) or (op, nth) != expected[seen][:2]:
+            raise RuntimeError(('shifted GC draft operation', op, nth))
+        role = expected[seen][2]
+        match = re.fullmatch(r'\.git/objects/pack/tmp_fori_([1-9][0-9]*)_[0-9]+', path)
+        if not match or (pid and pid != match[1]):
+            raise RuntimeError(('unexpected GC draft path', path))
+        pid = match[1]
+        if names.setdefault(role, path) != path or len(set(names.values())) != len(names):
+            raise RuntimeError(('changed GC draft identity', role, path))
+        if role == 'keep':
+            message = len('fori repack in progress pid ' + pid)
+            size = {27: message, 28: 1, 23: message + 1}[nth]
+        else:
+            size = sizes[role]
+        if tag != f'{op}:{size}':
+            raise RuntimeError(('wrong GC draft length', role, op, nth, size, tag))
+        seen += 1
+        if site and (op, nth, target) == site[:3]:
+            break
+    if seen != len(expected) or (site and (not seen or expected[-1][:2] != site[:2])):
+        raise RuntimeError(('incomplete GC draft trace', site, seen))
 
 
 def storage_plan(events, clean, pack):

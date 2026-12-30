@@ -15,7 +15,7 @@ __attribute__((constructor)) static void configure_send(void) {
 
 /* One independent O_APPEND description per event. Its offset after write
  * gives a unique ordinal even when several threads or helpers race. */
-static int event(const char *op, const char *path) {
+static int event_size(const char *op, const char *path, off_t bytes) {
     int saved = errno;
     const char *log = getenv("OV_IO_LOG"), *wanted = getenv("OV_IO_OP");
     if (!log) return 0;
@@ -41,7 +41,8 @@ static int event(const char *op, const char *path) {
     }
     if (getenv("OV_IO_REDACT")) path = "matched";
     char row[1024] = {0};
-    int n = snprintf(row,sizeof row,"%s %s",op,path);
+    int n = bytes < 0 ? snprintf(row,sizeof row,"%s %s",op,path) :
+                        snprintf(row,sizeof row,"%s:%lld %s",op,(long long)bytes,path);
     if (n < 0 || n >= sizeof row) _exit(125);
     int fd = REAL(open)(log,O_WRONLY|O_APPEND|O_CLOEXEC);
     if (fd < 0 || REAL(write)(fd,row,sizeof row) != sizeof row) _exit(125);
@@ -69,8 +70,12 @@ static int event(const char *op, const char *path) {
     return 0;
 }
 
+static int event(const char *op, const char *path) {
+    return event_size(op,path,-1);
+}
+
 static void gate(const char *, const char *);
-static int descriptor(const char *op, int fd) {
+static int descriptor_size(const char *op, int fd, off_t bytes) {
     int saved = errno;
     struct stat st;
     char path[PATH_MAX];
@@ -123,11 +128,22 @@ static int descriptor(const char *op, int fd) {
         }
     }
 #endif
+    /* One record per call, including the attempted length on a failed write.
+     * Never copy the caller's buffer into the trace. */
+    if (getenv("OV_IO_GC_DRAFTS") && strstr(path,"/.git/objects/pack/tmp_fori_")) {
+        if (!strcmp(op,"close") || !strcmp(op,"fsync")) bytes = st.st_size;
+        errno = saved;
+        return event_size(op,path,bytes);
+    }
     if (!strcmp(op,"close") && getenv("OV_INDEX_CLOSE")) gate("index-close",path);
     /* The driver rewrites the same temporary the parent just prepared. */
     const char *output = getenv("OV_IO_DRIVER_OUTPUT");
     errno = saved;
     return event(op,output && !strcmp(output,path) ? "driver-output" : path);
+}
+
+static int descriptor(const char *op, int fd) {
+    return descriptor_size(op,fd,-1);
 }
 
 /* Git's uic_printf compares existing output with fwrite and formats stale
@@ -175,10 +191,14 @@ WRAP(fclose)(FILE *stream) {
 #else
 #define BYTES(f) ssize_t f
 #endif
-#define DATA(f,type,size) BYTES(f)(int fd, type data, size n) { \
-    if (descriptor("write",fd)) return -1; return REAL(f)(fd,data,n); } RECORD(f)
-DATA(write,const void *,size_t)
-DATA(writev,const struct iovec *,int)
+BYTES(write)(int fd, const void *data, size_t n) {
+    if (descriptor_size("write",fd,(off_t)n)) return -1;
+    return REAL(write)(fd,data,n);
+} RECORD(write)
+BYTES(writev)(int fd, const struct iovec *data, int n) {
+    if (descriptor("write",fd)) return -1;
+    return REAL(writev)(fd,data,n);
+} RECORD(writev)
 #define POSITIONED(f,type,size,offset) BYTES(f)(int fd, type data, size n, offset at) { \
     if (descriptor("write",fd)) return -1; return REAL(f)(fd,data,n,at); } RECORD(f)
 POSITIONED(pwrite,const void *,size_t,off_t)

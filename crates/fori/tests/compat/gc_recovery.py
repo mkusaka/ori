@@ -195,10 +195,11 @@ def run(base, algo):
     pins = late.pin_sites(base, seed, trace, command, data)
 
     def inject(repo, site=None, full=False):
-        env = repo.env
-        if repo.exe == GIT:
-            env = dict(env, OV_IO_SERVER_INFO='1')
-        return io_errors.run(trace, repo.base, repo.root, argv(repo.exe, command), env, data, site, WRITER, full=full)
+        env = dict(repo.env, OV_IO_SERVER_INFO='1') if repo.exe == GIT else dict(repo.env, OV_IO_GC_DRAFTS='1')
+        proc, events = io_errors.run(trace, repo.base, repo.root, argv(repo.exe, command), env, data, site, WRITER, full=full)
+        if site and repo.exe != GIT:
+            gc_faults.check_drafts(repo, events, pack, site)
+        return proc, events
 
     clean = Repo(base/'clean', FORI, {}, True, seed=seed)
     control = Repo(base/'control', GIT, {}, True, seed=seed)
@@ -206,6 +207,8 @@ def run(base, algo):
     other, git = inject(control)
     baseline = writers.retry_state(clean, algo)
     check(not proc.returncode and not other.returncode, 'failed clean GC')
+    pack = gc_faults.pack_image(clean)
+    gc_faults.check_drafts(clean, native, pack, None)
     reference = writers.retry_state(control, algo)
     outputs = completed(clean, baseline)
     check(completed(control, reference) == outputs and expiry.stack(control) == expiry.stack(clean),

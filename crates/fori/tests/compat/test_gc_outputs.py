@@ -1,4 +1,5 @@
 """Full GC storage comparisons across independently encoded packs."""
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -10,10 +11,115 @@ from unittest.mock import patch
 import zlib
 
 import gc_faults
+import io_errors
 import late_retry
 import overlap
 import retry_tables
 import writers
+
+
+class Drafts(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.repo = SimpleNamespace(base=base, root=base/'repo')
+        self.log = base/'io.log'
+        self.pack = {'pack-one.'+ext: (0o100444, bytes(size))
+                     for ext, size in [('pack', 428), ('rev', 76), ('idx', 1240)]}
+        self.paths = [f'.git/objects/pack/tmp_fori_123_{i}' for i in range(4)]
+        pack, rev, idx, keep = self.paths
+        self.rows = [('write:428', pack), ('write:76', rev), ('write:1240', idx),
+                     ('fsync:428', pack), ('close:428', pack), ('fsync:76', rev), ('close:76', rev),
+                     ('fsync:1240', idx), ('close:1240', idx), ('write:31', keep), ('write:1', keep),
+                     ('close:32', keep)]
+
+    def trace(self, rows, selected=None):
+        prefix = [('write', 'other')]*23 + [('close', 'other')]*19
+        records = [row for row in prefix + rows if not selected or row[0].partition(':')[0] == selected]
+        self.log.write_bytes(b''.join(f'{op} {name}'.encode().ljust(1024, b'\0') for op, name in records))
+        return list(io_errors.sites(self.log, self.repo.root, 'gc-full'))
+
+    def test_interposer_records_attempt_not_result_and_stays_opt_in(self):
+        base, root = self.repo.base, self.repo.root
+        trace = overlap.build_trace(base, io_errors=True)
+        exe = io_errors.build_control(base)
+        draft = root/self.paths[0]
+        draft.parent.mkdir(parents=True)
+        draft.touch()
+        args = [exe, 'writeback', draft]
+        env = dict(os.environ, OV_IO_GC_DRAFTS='1')
+        for settings, tags in [(os.environ, ['write', 'close']), (env, ['write:10', 'close:10'])]:
+            proc, events = io_errors.run(trace, base, root, args, settings, b'', None, 'gc-full')
+            proc.check_returncode()
+            self.assertEqual([op for op, _ in io_errors.records(self.log, root)], tags)
+            self.assertEqual(events, [(op, 1, '.git/objects/pack/tmp') for op in ('write', 'close')])
+        hit = (*events[0], errno.ENOSPC)
+        proc, events = io_errors.run(trace, base, root, args, env, b'', hit, 'gc-full', full=True)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(draft.read_bytes(), b'')
+        self.assertEqual(events, [hit[:3]])
+        self.assertEqual(list(io_errors.records(self.log, root)), [('write:10', self.paths[0])])
+
+    def test_clean_trace_and_each_filtered_cut(self):
+        events = self.trace(self.rows)
+        gc_faults.check_drafts(self.repo, events, self.pack, None)
+        for event in events[-12:]:
+            op, nth, _ = event
+            filtered = self.trace(self.rows, op)
+            self.assertEqual(filtered[nth-1], event)
+            gc_faults.check_drafts(self.repo, filtered[:nth], self.pack, (*event, 5))
+
+    def test_normalized_trace_cannot_distinguish_swapped_drafts(self):
+        events = self.trace(self.rows)
+        for i, j in [(0, 1), (1, 2), (3, 5), (4, 8), (9, 10)]:
+            rows = self.rows.copy()
+            rows[i], rows[j] = rows[j], rows[i]
+            self.assertEqual(events, self.trace(rows))
+            with self.assertRaisesRegex(RuntimeError, 'GC draft'):
+                gc_faults.check_drafts(self.repo, events, self.pack, None)
+            op, nth, target = events[42+i]
+            filtered = self.trace(rows, op)
+            with self.assertRaisesRegex(RuntimeError, 'GC draft'):
+                gc_faults.check_drafts(self.repo, filtered, self.pack, (op, nth, target, 28))
+
+    def test_right_length_on_wrong_name_is_not_a_witness(self):
+        for i, name in [(1, self.paths[0]), (5, self.paths[2]), (7, self.paths[2]+'0'),
+                        (10, self.paths[0]), (11, self.paths[3].replace('123', '321'))]:
+            rows = self.rows.copy()
+            rows[i] = rows[i][0], name
+            with self.assertRaisesRegex(RuntimeError, 'GC draft'):
+                gc_faults.check_drafts(self.repo, self.trace(rows), self.pack, None)
+
+    def test_git_self_requires_all_three_git_drafts_and_never_substitutes_for_native(self):
+        git = [('write', i, f'.git/objects/pack/tmp_{ext}_#')
+               for i, ext in enumerate(('pack', 'pack', 'idx', 'idx', 'rev', 'rev'), 17)]
+        trials = list(io_errors.replays('gc-full', git, git_self=True))
+        self.assertEqual([site for site, _, full in trials if full], git)
+        self.assertEqual([site for site, _, full in trials if not full], git)
+        for i in (0, 2, 4):
+            with self.assertRaisesRegex(RuntimeError, 'missing full disk target'):
+                list(io_errors.replays('gc-full', git[:i] + git[i+2:], git_self=True))
+        with self.assertRaisesRegex(RuntimeError, 'missing full disk target'):
+            list(io_errors.replays('gc-full', git))
+
+    def test_size_tags_are_only_for_pack_drafts(self):
+        for tag, path in [('close:0', '.git/index.lock'), ('link:1', self.paths[0]),
+                          ('write:-1', self.paths[0]), ('fsync:', self.paths[1])]:
+            with self.assertRaisesRegex(RuntimeError, 'invalid GC draft record'):
+                self.trace([(tag, path)])
+
+    def test_missing_or_ambiguous_measurement(self):
+        for i, tag in [(0, 'write'), (2, 'write:0'), (3, 'fsync:427'), (11, 'close:31')]:
+            rows = self.rows.copy()
+            rows[i] = tag, rows[i][1]
+            with self.assertRaisesRegex(RuntimeError, 'wrong GC draft length'):
+                gc_faults.check_drafts(self.repo, self.trace(rows), self.pack, None)
+        with self.assertRaisesRegex(RuntimeError, 'incomplete GC draft trace'):
+            gc_faults.check_drafts(self.repo, self.trace(self.rows[:-1]), self.pack, None)
+        self.pack['pack-one.idx'] = self.pack['pack-one.rev']
+        with self.assertRaisesRegex(RuntimeError, 'ambiguous GC draft lengths'):
+            gc_faults.check_drafts(self.repo, self.trace(self.rows), self.pack, None)
 
 
 class Publication(unittest.TestCase):

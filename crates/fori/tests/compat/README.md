@@ -109,6 +109,8 @@ For runs with `driver_recovery.py`, add `--require-driver-recovery` to `--requir
 
 ## Check GC expiry before retry
 
+The native reftable fixture collapses four pack drafts to the same `tmp` site. Before accepting a fault there, check the raw trace. `OV_IO_GC_DRAFTS` records attempted write lengths, even for failed calls, and file sizes at sync and close. The clean pack, reverse index and index must have distinct lengths, in that order at writes 24–26, syncs 1–3 and closes 20–22. The private pin uses writes 27–28 (message and newline) and close 23. Check the original draft names across operations in the clean trace and the selected operation through the actual hit in each filtered trace. These lengths distinguish the fixture's operations, not file contents; the publication, pin and retry checks remain mandatory. No file data is logged.
+
 Run `python3 -B gc_results.py DIRECTORY PLATFORM` on the saved writer archives after verifying their digests. It checks the first expiry image at each of the 189 ordinary sites per reftable hash, including pack counts before and after a persistent full disk. It also checks each successful late retry against its expected Git target. Native graph write 31 must pair with Git write 27, not 23. The command exits nonzero for incomplete evidence **or** ordinary failures.
 
 `io_delta.py --require-plan PLATFORM --require-gc-recovery` reports missing or misplaced controls separately. Require the server write control, the 36 earlier stops in native trace order, the six private trials and the final counts per hash. Use the reader from the tested revision for older logs.

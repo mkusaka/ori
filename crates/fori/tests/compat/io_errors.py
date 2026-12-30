@@ -145,6 +145,10 @@ def sites(log, root, writer=None):
             yield op, counts[op], trailer_faults.target(op, path)
             continue
         if writer == 'gc-full':
+            if ':' in op:
+                if not (path.startswith('.git/objects/pack/tmp_fori_') and re.fullmatch(r'(write|fsync|close):[0-9]+', op)):
+                    raise RuntimeError(('invalid GC draft record', op, path))
+                op = op.partition(':')[0]
             path = re.sub(r'^(\.git/(?:objects/pack/tmp_(?:pack|idx|rev)|info/refs|objects/info/packs)_)\w{6}$',
                           r'\1#', path)
         path = re.sub(r'/tmp_objdir-incoming-\w+/', '/tmp_objdir-incoming/', path)
@@ -932,16 +936,19 @@ def compare(code, retry_error, peer, git, counts):
             raise RuntimeError(('Git retry succeeded', peer, retry_error))
 
 
-def replays(writer, events):
+def replays(writer, events, *, git_self=False):
     sites = list(zip(events, purposes(events, writer), strict=True))
     writes = [row for row in sites if row[0][0] == 'write']
     # Keep every ordinal: successive writes to one file can fail differently.
     if writer in FULL_DISK:
         if len(writes) < 3:
             raise RuntimeError(('no mid-command write', writer))
-        targets = [row for row in writes if row[0][2] == FULL_DISK[writer]]
-        if not targets:
-            raise RuntimeError(('missing full disk target', writer, FULL_DISK[writer]))
+        required = [FULL_DISK[writer]]
+        if git_self and writer == 'gc-full':
+            required = [f'.git/objects/pack/tmp_{ext}_#' for ext in ('pack', 'idx', 'rev')]
+        for target in required:
+            if not any(row[0][2] == target for row in writes):
+                raise RuntimeError(('missing full disk target', writer, target))
     for site, purpose in writes:
         yield site, purpose, True
     for event, purpose in sites:
@@ -1905,7 +1912,7 @@ def effects(opts, trial):
                     if phases not in ([1, 2], [('pre', 1), 1, 2]):
                         raise RuntimeError(('missing staged or cache-tree index publication', phases))
                 staged_mail = opts.fori != opts.upstream and mail_faults.staged(writer, candidate)
-                trials = list(replays(writer, candidate))
+                trials = list(replays(writer, candidate, git_self=opts.fori == opts.upstream))
                 events = [event for event, _, _ in trials]
                 if not any(op == 'close' for op, _, _ in events) and not descriptor_free(writer, events):
                     raise RuntimeError('no writable close to inject')
