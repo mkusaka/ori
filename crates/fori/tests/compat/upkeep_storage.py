@@ -1069,6 +1069,35 @@ def check_index_promisor(repo, tool):
     git('fsck', '--full', '--strict')
 
 
+def check_index_virtual_tree(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects'
+    tree = git('mktree').strip()
+    entries = [tree]
+    if case == 'index-virtual-tag':
+        git('tag', '-a', 'empty', '-m', 'empty', tree.decode())
+        tag = git('rev-parse', 'empty').strip()
+        git('update-ref', '-d', 'refs/tags/empty', tag.decode())
+        entries.append(tag)
+    else:
+        for i in range(4 if case == 'index-virtual-chain' else 1):
+            parent = ['-p', entries[-1].decode()] if i else []
+            entries.append(git('commit-tree', tree.decode(), '-m', str(i), *parent).strip())
+    data = git('pack-objects', '--stdout', data=b'\n'.join(reversed(entries)) + b'\n')
+    remove = [tree] if case == 'index-virtual-absent' else entries
+    for oid in remove:
+        name = oid.decode()
+        (directory / name[:2] / name[2:]).unlink()
+    # Exercise the receiver's empty-store fast path, not just missing files
+    # in existing fanout directories.
+    for prefix in {oid[:2].decode() for oid in remove}:
+        fanout = directory / prefix
+        if not any(fanout.iterdir()):
+            fanout.rmdir()
+    assert objects(repo) == set(entries) - set(remove)
+    check_duplicate_receipts(repo, tool, case, data, entries, entries, {tree})
+
+
 def check_index_duplicate(repo, tool, case):
     git = repo.setup
     directory = repo.root / '.git/objects/pack'
@@ -1632,11 +1661,14 @@ def check_index_tag_copy(repo, tool, case):
     git('config', 'remote.origin.promisor', 'true')
     blob = git('hash-object', '-w', '--stdin', data=b'tagged content').strip()
     entries = [blob]
-    if case in ('index-tag-commit', 'index-tag-tree', 'index-tag-shared'):
+    if case == 'index-tag-return-empty':
+        entries.append(git('mktree').strip())
+    if case in ('index-tag-commit', 'index-tag-tree', 'index-tag-shared',
+                'index-tag-return-commit', 'index-tag-return-tree'):
         other = git('hash-object', '-w', '--stdin', data=b'untagged').strip()
         tree = git('mktree', data=b'100644 blob ' + blob + b'\ta\n100644 blob ' + other + b'\tb\n').strip()
         entries.extend([other, tree])
-        if case != 'index-tag-tree':
+        if not case.endswith('-tree'):
             entries.append(git('commit-tree', tree.decode(), '-m', 'tagged').strip())
 
     def annotate(name, target):
@@ -1646,6 +1678,9 @@ def check_index_tag_copy(repo, tool, case):
         entries.append(oid)
         return oid
 
+    if case.startswith('index-tag-return-'):
+        check_tag_return(repo, tool, case, entries, annotate)
+        return
     target = entries[-1]
     inner = annotate('inner', target)
     protected = {target}
@@ -1681,6 +1716,86 @@ def check_index_tag_copy(repo, tool, case):
             protected.clear()
         git('prune-packed')
 
+    check_duplicate_receipts(repo, tool, case, data, entries, incoming, protected)
+
+
+def check_tag_return_types(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects'
+    packs = directory / 'pack'
+    target = git('hash-object', '-w', '--stdin', data=b'tagged').strip()
+
+    def tag(oid, kind, label):
+        body = (b'object ' + oid + b'\ntype ' + kind + b'\ntag ' + label +
+                b'\ntagger A <a@example.org> 1700000000 +0000\n\nmsg\n')
+        return git('hash-object', '--literally', '-t', 'tag', '-w', '--stdin', data=body).strip()
+
+    wrong = b'tree' if case.endswith('-tree-type') else b'commit'
+    inner = tag(target, wrong, b'inner')
+    outer = tag(inner, b'tag', b'outer')
+    incoming = [target, outer]
+    if case.endswith('-conflict'):
+        # The same target has two different declarations on the local side.
+        valid = tag(target, b'blob', b'valid')
+        incoming.append(tag(valid, b'tag', b'other'))
+    if case.endswith('-selected'):
+        # Already queued by a direct edge: deduplication must not skip validation.
+        incoming.append(tag(target, b'blob', b'direct'))
+    data = git('pack-objects', '--stdout', data=b'\n'.join(incoming) + b'\n')
+    digest = data[-hashlib.new(repo.algo).digest_size:].hex()
+    donor = directory / inner[:2].decode() / inner[2:].decode()
+    saved = donor.stat().st_ino, donor.read_bytes()
+    code, out, err = repo.call(tool, ['index-pack', '--stdin', '--promisor'], data)
+    assert code == 128, (case, code, out, err)
+    assert (donor.stat().st_ino, donor.read_bytes()) == saved
+    if tool == repo.git:
+        # Git invokes the dependency walk after reporting its primary pack.
+        assert out == b'pack\t' + digest.encode() + b'\n'
+        assert (packs / f'pack-{digest}.pack').read_bytes() == data
+        assert (packs / f'pack-{digest}.promisor').read_bytes() == b''
+    else:
+        assert not out and not list(packs.iterdir()), (out, err)
+
+
+def check_tag_return(repo, tool, case, entries, annotate):
+    # The outer tag and terminal target arrive together, but the intervening
+    # tag is only available in the receiver's object store.
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    target = entries[-1]
+    protected = set() if case.endswith('-tree') else {target}
+    if case.endswith('-nested'):
+        target = annotate('again', target)
+        protected.add(target)
+    inner = annotate('inner', target)
+    local = {inner}
+    annotate('outer', inner)
+    if case.endswith('-shared'):
+        second = annotate('second', target)
+        local.add(second)
+        annotate('other', second)
+    elif case.endswith('-direct'):
+        annotate('direct', target)
+    elif case.endswith('-deep'):
+        # More than one intervening tag, with the same endpoint.
+        local.add(annotate('middle', inner))
+        annotate('deep', entries[-1])
+    protected.update(local)
+    incoming = [oid for oid in entries if oid not in local]
+    data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(reversed(incoming)) + b'\n')
+    if case.endswith('-empty'):
+        name = target.decode()
+        (directory.parent / name[:2] / name[2:]).unlink()
+    if case.endswith(('-packed', '-marked')):
+        peer = git('hash-object', '-w', '--stdin', data=b'unrelated').strip()
+        entries.append(peer)
+        source = git('pack-objects', '.git/objects/pack/pack', data=inner + b'\n' + peer + b'\n').strip().decode()
+        pack = directory / f'pack-{source}.pack'
+        os.utime(pack, (1500000000, 1500000000))
+        if case.endswith('-marked'):
+            pack.with_suffix('.promisor').write_bytes(b'peer\n')
+            protected.clear()
+        git('prune-packed')
     check_duplicate_receipts(repo, tool, case, data, entries, incoming, protected)
 
 
@@ -5947,6 +6062,24 @@ def main():
                   'pack-promisor-alternate',
                   'pack-promisor-boundaries',
                   'index-promisor-tag',
+                  'index-tag-return-type',
+                  'index-tag-return-tree-type',
+                  'index-tag-return-conflict',
+                  'index-tag-return-selected',
+                  'index-virtual-root',
+                  'index-virtual-chain',
+                  'index-virtual-absent',
+                  'index-virtual-tag',
+                  'index-tag-return-empty',
+                  'index-tag-return-blob',
+                  'index-tag-return-commit',
+                  'index-tag-return-tree',
+                  'index-tag-return-nested',
+                  'index-tag-return-shared',
+                  'index-tag-return-direct',
+                  'index-tag-return-deep',
+                  'index-tag-return-packed',
+                  'index-tag-return-marked',
                   'index-tag-validation',
                   'index-tag-blob',
                   'index-tag-chain',
@@ -6068,6 +6201,8 @@ def main():
                 check_auto_temp(repo, args.fori.resolve())
             elif case == 'index-promisor':
                 check_index_promisor(repo, args.fori.resolve())
+            elif case.startswith('index-virtual-'):
+                check_index_virtual_tree(repo, args.fori.resolve(), case)
             elif case.startswith('index-duplicate-'):
                 check_index_duplicate(repo, args.fori.resolve(), case)
             elif case == 'index-local-links':
@@ -6101,6 +6236,9 @@ def main():
                 check_pack_promisor_alternate(repo, args.fori.resolve())
             elif case == 'pack-promisor-boundaries':
                 check_pack_promisor_boundaries(repo, args.fori.resolve())
+            elif case in ('index-tag-return-type', 'index-tag-return-tree-type',
+                          'index-tag-return-conflict', 'index-tag-return-selected'):
+                check_tag_return_types(repo, args.fori.resolve(), case)
             elif case == 'index-tag-validation':
                 check_index_tag_validation(repo, args.fori.resolve())
             elif case.startswith('index-tag-'):

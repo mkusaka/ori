@@ -2064,18 +2064,25 @@ def index_duplicate(r):
     check(extra.with_suffix('.promisor').read_bytes() == b'', 'wrong protected marker')
 
 
+@case('index-tag-return-protection')
+@case('index-tag-return-incoming')
 @case('index-tag-protection')
 @case('index-tag-incoming')
 def index_tag_promise(r):
     blob = r.git('hash-object -w --stdin', b'tag target')
     r.git('tag -a annotated -m tag ' + blob.decode())
     tag = r.git('rev-parse annotated')
+    protected = {blob}
+    if r.name.startswith('index-tag-return-'):
+        protected.add(tag)
+        r.git('tag -a outer -m outer annotated')
+        tag = r.git('rev-parse outer')
     pack = r.run('pack-objects --stdout', tag + b'\n' + blob + b'\n')
     pack.check_returncode()
     digest = pack.stdout[-len(tag)//2:].hex()
     primary = r.packs / f'pack-{digest}.idx'
     native = r.exe != GIT
-    late = native and r.name == 'index-tag-incoming'
+    late = native and r.name.endswith('-incoming')
     saved = []
 
     def replace():
@@ -2116,7 +2123,8 @@ def index_tag_promise(r):
     extra, = set(r.packs.glob('*.idx')) - {primary}
     check(extra.with_suffix('.promisor').read_bytes() == b'', 'wrong dependency marker')
     rows = r.git('show-index', extra.read_bytes()).splitlines()
-    check(len(rows) == 1 and rows[0].split()[1] == blob, 'wrong tag protection membership')
+    check(len(rows) == len(protected) and {row.split()[1] for row in rows} == protected,
+          'wrong tag protection membership')
     check(not list(r.packs.glob('*.keep')), 'left tag protection pin')
 
 

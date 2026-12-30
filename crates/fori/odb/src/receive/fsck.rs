@@ -429,6 +429,7 @@ impl<H: HashKind> Resolver<'_, H> {
         let mut special = BTreeSet::new();
         let suppressed = Fsck { suppress: true, ..Default::default() };
         let mut all_local = !local.is_empty();
+        let mut virtual_tree = false;
         let mut check = |links: &mut C, kind, source: &Id<H>, id, expected| {
             if !options.strict && !fetch {
                 return Ok(());
@@ -439,13 +440,16 @@ impl<H: HashKind> Resolver<'_, H> {
                 }
                 // A missing target can refresh Git's pack list. A tag's blob
                 // is an explicit lookup, unlike a tree's direct blob entry.
-                if all_local && (kind == ObjectKind::Tag || expected != ObjectKind::Blob) {
+                if expected == ObjectKind::Tree && id == store.empty_tree {
+                    // Git's in-memory tree is available even in an empty store
+                    // and survives a refresh caused by another missing edge.
+                    virtual_tree |= options.promisor.is_some() && kind != ObjectKind::Tree;
+                } else if all_local && (kind == ObjectKind::Tag || expected != ObjectKind::Blob) {
                     let copy = local.get_mut(index).ok_or_else(invalid)?;
                     if matches!(copy, CopyState::Absent) {
                         all_local = false;
-                    } else if kind != ObjectKind::Tree && (expected != ObjectKind::Tree || id == store.empty_tree) {
-                        // The child walk emits explicit parents and tag targets
-                        // but stops at marked trees, except the virtual empty tree.
+                    } else if kind != ObjectKind::Tree && expected != ObjectKind::Tree {
+                        // The child walk emits explicit parents and tag targets but stops at marked trees.
                         *copy = CopyState::Protect;
                     }
                 }
@@ -490,6 +494,9 @@ impl<H: HashKind> Resolver<'_, H> {
         }
         if fsck {
             self.check_special(store, items, special, &options.fsck, options.promisor.is_some())?;
+        }
+        if virtual_tree {
+            links.local_link(&store.empty_tree);
         }
         if all_local {
             for (item, copy) in items.iter().zip(local) {

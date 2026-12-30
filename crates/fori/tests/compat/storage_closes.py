@@ -224,6 +224,60 @@ def check_pack(root, trace, seed, mode):
             print('PASS', mode, ext, *target, errno.errorcode[error], '128, receipts intact, retry 0')
 
 
+def tag_return_trial(base, trace, seed, tool, site=None):
+    r = Repo(base, tool, trace, False, seed)
+    blob = r.git('hash-object -w --stdin', b'tagged')
+    r.git('tag -a inner -m inner ' + blob.decode())
+    inner = r.git('rev-parse inner')
+    r.git('tag -a outer -m outer inner')
+    outer = r.git('rev-parse outer')
+    pack = r.run('pack-objects --stdout', outer + b'\n' + blob + b'\n')
+    pack.check_returncode()
+    digest = pack.stdout[-len(blob)//2:].hex()
+    main = r.packs / f'pack-{digest}.idx'
+    cmd = 'index-pack --stdin --rev-index --promisor=tag'
+    env = dict(r.env, OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
+    result, events = io_errors.run(trace, base, r.root, argv(tool, cmd), env, pack.stdout, site, 'storage')
+    if site:
+        check_release_error(r, result, site)
+        # The index link succeeded. On retry the protected tag is now a
+        # marked root, so its previously published pack must stand on its own.
+        before = {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.iterdir()}
+        check(main.exists() == (site[1] == 9), ('wrong publication stage', site))
+        check(not list(r.packs.glob('*.keep')) and not list(r.packs.glob('tmp*')), before.keys())
+        check(all(p.stat().st_nlink == 1 for p in before), ('unreleased draft', site))
+        r.git('fsck --strict --full')
+        result = r.run(cmd, pack.stdout, tool)
+        check(all((p.stat().st_ino, p.read_bytes()) == image for p, image in before.items()), 'lost tag receipt')
+    check(not result.returncode and result.stdout == f'pack\t{digest}\n'.encode(), result)
+    dependency, = set(r.packs.glob('*.idx')) - {main}
+    check(main.with_suffix('.pack').read_bytes() == pack.stdout, 'changed incoming pack')
+    for path, ids, marker in ((main, {outer, blob}, b'tag\n'), (dependency, {inner, blob}, b'')):
+        check(path.with_suffix('.promisor').read_bytes() == marker, 'changed promise')
+        rows = r.git('show-index', path.read_bytes()).splitlines()
+        check(len(rows) == len(ids) and {row.split()[1] for row in rows} == ids, 'wrong tag membership')
+        r.git(['verify-pack', path])
+    check(not list(r.packs.glob('*.keep')), 'left temporary tag guard')
+    r.git('fsck --strict --full')
+    return events
+
+
+def check_tag_return(root, trace, seed):
+    tag_return_trial(root / 'tag-git', trace, seed, GIT)
+    print('PASS tag-return Git pack membership')
+    if FORI == GIT:
+        return
+    events = tag_return_trial(root / 'tag', trace, seed, FORI)
+    edges = [event for event in events if event[0] in ('link', 'unlink')]
+    targets = [second for first, second in zip(edges, edges[1:])
+               if first[0] == 'link' and first[2].endswith('.idx') and second[0] == 'unlink']
+    check(targets == [('unlink', n, '.git/objects/pack/tmp') for n in (5, 9)], edges)
+    for target in targets:
+        for error in (errno.EIO, errno.ENOSPC, errno.EACCES):
+            tag_return_trial(root / f'tag-{target[1]}-{error}', trace, seed, FORI, (*target, error))
+            print('PASS tag-return', *target, errno.errorcode[error], '128, receipts intact, retry 0')
+
+
 def spool_trial(base, trace, seed, tool, mode, site=None):
     r = Repo(base, tool, trace, False, seed)
     named = mode == 'named'
@@ -401,6 +455,7 @@ if __name__ == '__main__':
         require_dynamic(FORI, trace, root)
         for mode in ('publish', 'adopt'):
             check_pack(root, trace, seed, mode)
+        check_tag_return(root, trace, seed)
         for mode in ('named', 'loose'):
             check_spool(root, trace, seed, mode)
         for mode in ('split-named', 'split-cruft', 'split-filter'):

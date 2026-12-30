@@ -3,7 +3,7 @@ use filter::Filters;
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_history::{History, Tag};
 use fori_odb::{ObjectStore, PackOptions};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, BufRead};
 use std::os::unix::ffi::OsStrExt;
@@ -775,7 +775,7 @@ fn select<H: HashKind>(
             None if plan.best_effort => {
                 marked =
                     marked_members(store, ctx.repo.config.boolean("core.multipackindex", true)?, &mut HashSet::new())?;
-                Walk::BestEffort(&marked)
+                Walk::BestEffort { marked: &marked, tagged: None }
             }
             Some(filter) => Walk::Filtered(filter),
             None if plan.unpacked => Walk::Unpacked,
@@ -1070,13 +1070,28 @@ pub(super) fn local_dependencies<H: HashKind>(
         !seen.contains(id) && !marked.contains(id)
     });
     let mut history = History::new(store, Default::default());
-    copies.extend(walk(store, &mut history, &roots, &mut seen, None, |_| Ok(true), Walk::BestEffort(&marked))?);
+    let mut tagged = BTreeMap::new();
+    let mode = Walk::BestEffort { marked: &marked, tagged: Some(&mut tagged) };
+    copies.extend(walk(store, &mut history, &roots, &mut seen, None, |_| Ok(true), mode)?);
+    if !tagged.is_empty() {
+        // A seen target was either in the incoming pack or already selected
+        // by another root. Never emit the latter twice.
+        for id in &copies {
+            tagged.remove(id);
+        }
+        let empty_tree = fori_core::hash_object(ObjectKind::Tree, b"")?;
+        for (id, kind) in tagged {
+            if kind.is_some_and(|kind| kind != ObjectKind::Tree || id == empty_tree) {
+                copies.push(id);
+            }
+        }
+    }
     Ok(copies)
 }
 
 enum Walk<'a, H: HashKind> {
     Required,
-    BestEffort(&'a HashSet<Id<H>>),
+    BestEffort { marked: &'a HashSet<Id<H>>, tagged: Option<&'a mut BTreeMap<Id<H>, Option<ObjectKind>>> },
     Filtered(&'a Filters),
     Unpacked,
     Sparse,
@@ -1184,7 +1199,28 @@ fn walk<H: HashKind>(
                         result.push(id);
                     }
                     reader.read(&id, &mut bytes)?;
-                    id = Tag::<H>::parse(&bytes)?.target;
+                    let tag = Tag::<H>::parse(&bytes)?;
+                    id = tag.target;
+                    // A local tag may point back into the incoming pack. Git
+                    // peels through that edge but stops at a newly marked tree.
+                    if let Walk::BestEffort { marked, tagged: Some(tagged) } = &mut mode
+                        && seen.contains(&id)
+                        && !marked.contains(&id)
+                    {
+                        use std::collections::btree_map::Entry;
+                        let actual = match tagged.entry(id) {
+                            Entry::Occupied(entry) => *entry.get(),
+                            Entry::Vacant(entry) => *entry.insert(match reader.stored_header(&id) {
+                                Ok((kind, _)) => Some(kind),
+                                // New targets are unreadable until the incoming index is published.
+                                Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => None,
+                                Err(e) => return Err(e),
+                            }),
+                        };
+                        if actual.is_some_and(|kind| kind != tag.kind) {
+                            return Err(Error::corrupt("object link type mismatch"));
+                        }
+                    }
                 }
             }
         }
@@ -1223,7 +1259,7 @@ fn walk<H: HashKind>(
         }
         // Git's commit inclusion callback gates parent expansion, not the
         // commit itself or its tree. The tree callback gates the whole subtree.
-        if !matches!(mode, Walk::Boundary) && !matches!(mode, Walk::BestEffort(marked) if marked.contains(&id)) {
+        if !matches!(mode, Walk::Boundary) && !matches!(mode, Walk::BestEffort { marked, .. } if marked.contains(&id)) {
             commits.extend(commit.parents.iter().copied());
         }
     }
@@ -1245,7 +1281,7 @@ fn walk<H: HashKind>(
             continue;
         }
         let first = seen.insert(tree);
-        if matches!(mode, Walk::BestEffort(marked) if marked.contains(&tree)) {
+        if matches!(mode, Walk::BestEffort { marked, .. } if marked.contains(&tree)) {
             continue;
         }
         if !first && !sparse_trees.contains_key(&tree) {
@@ -1327,7 +1363,7 @@ fn walk<H: HashKind>(
                             }
                         }
                     }
-                    if matches!(mode, Walk::BestEffort(_)) {
+                    if matches!(mode, Walk::BestEffort { .. }) {
                         match reader.stored_header(&item.id) {
                             Ok((ObjectKind::Blob, _)) => (),
                             Ok(_) => return Err(Error::corrupt("expected blob")),
