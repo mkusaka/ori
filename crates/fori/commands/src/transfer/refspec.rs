@@ -1,6 +1,6 @@
 //! A refspec binds at most one wildcard. Captures may include slashes, but the
 //! substituted destination must still be a valid reference in its own right.
-use fori_core::{Error, Result};
+use fori_core::{Error, Format, Result};
 use fori_refs::RefName;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +41,12 @@ fn check(name: &[u8]) -> Result<()> {
     }
 }
 
+pub(crate) fn invalid(raw: &[u8]) -> Error {
+    let text: String =
+        String::from_utf8_lossy(raw).chars().map(|c| if c.is_ascii_control() { '?' } else { c }).collect();
+    Error::invalid(format!("invalid refspec '{text}'"))
+}
+
 /// A push source paired with an explicit destination can be a revision
 /// expression. Wildcards must instead map a reference pattern to a pattern.
 pub(crate) fn check_push(raw: &[u8]) -> Result<()> {
@@ -74,6 +80,10 @@ pub(crate) fn check_push(raw: &[u8]) -> Result<()> {
 
 impl<'a> Spec<'a> {
     pub(crate) fn fetch(raw: &'a [u8]) -> Result<Self> {
+        Self::fetch_in(raw, None)
+    }
+
+    pub(crate) fn fetch_in(raw: &'a [u8], format: Option<Format>) -> Result<Self> {
         let (mode, rest) = match raw {
             [b'+', rest @ ..] => (Mode::Force, rest),
             [b'^', rest @ ..] => (Mode::Exclude, rest),
@@ -83,10 +93,14 @@ impl<'a> Spec<'a> {
         let source = fields.next().unwrap_or_default();
         let destination = fields.next();
         if mode == Mode::Exclude {
-            if source.is_empty()
-                || destination.is_some()
-                || matches!(source.len(), 40 | 64) && source.iter().all(u8::is_ascii_hexdigit)
-            {
+            // A hex name of the other width is a ref, not an exact object ID.
+            // Callers without repository context conservatively reject both.
+            let full_width = match format {
+                Some(Format::Sha1) => source.len() == 40,
+                Some(Format::Sha256) => source.len() == 64,
+                None => matches!(source.len(), 40 | 64),
+            };
+            if source.is_empty() || destination.is_some() || full_width && source.iter().all(u8::is_ascii_hexdigit) {
                 return Err(Error::invalid("invalid negative fetch refspec"));
             }
         } else if source.contains(&b'*') != destination.is_some_and(|d| d.contains(&b'*')) {

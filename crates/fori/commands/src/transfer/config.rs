@@ -234,21 +234,97 @@ pub(crate) fn fetch_remote<'a>(
     optional_remote(config, layout, requested)?.ok_or_else(|| Error::invalid("no remote configured"))
 }
 
+pub(crate) fn boolean(key: &[u8], value: Option<&[u8]>) -> Result<bool> {
+    fori_repo::config_boolean(value).map_err(|_| {
+        Error::invalid(format!(
+            "bad boolean config value '{}' for '{}'",
+            String::from_utf8_lossy(value.unwrap_or_default()),
+            String::from_utf8_lossy(key)
+        ))
+    })
+}
+
+// Git remote.c stores both spellings in one flag. Explicit --multiple ignores it.
+pub(crate) fn fetch_all_names(config: &Config) -> Result<Vec<&[u8]>> {
+    let mut skipped = BTreeSet::new();
+    for (_, key, value) in config.entries() {
+        let Some(rest) = key.strip_prefix(b"remote.") else { continue };
+        let Some(name) = rest.strip_suffix(b".skipfetchall").or_else(|| rest.strip_suffix(b".skipdefaultupdate"))
+        else {
+            continue;
+        };
+        if boolean(key, value)? {
+            skipped.insert(name);
+        } else {
+            skipped.remove(name);
+        }
+    }
+    Ok(ordered_names(config).filter(|name| !skipped.contains(name)).collect())
+}
+
+fn check_mapping(layout: Option<&Layout>, field: &[u8], raw: &[u8]) -> Result<()> {
+    let result = if field == b"push" && !raw.starts_with(b"^") {
+        super::refspec::check_push(raw)
+    } else {
+        super::refspec::Spec::fetch_in(raw, layout.map(|l| l.format)).map(|_| ())
+    };
+    result.map_err(|_| super::refspec::invalid(raw))
+}
+
 // Report declarations during remote resolution, including --get-url and
 // command-line overrides. Opening another connection must not repeat them.
 pub(crate) fn check_services(config: &Config, layout: Option<&Layout>) -> Result<()> {
     let mut seen = BTreeSet::new();
     for (i, (source, key, value)) in config.entries().enumerate() {
-        let Some(rest) = key.strip_prefix(b"remote.") else { continue };
-        let Some(dot) = rest.iter().rposition(|&b| b == b'.') else { continue };
-        let field = &rest[dot + 1..];
-        // Check transport lists before multi-remote fetch can truncate FETCH_HEAD.
-        let service = matches!(field, b"uploadpack" | b"receivepack");
-        if dot == 0 || !service && !matches!(field, b"serveroption" | b"negotiationrestrict" | b"negotiationinclude") {
-            continue;
-        }
+        // Parse the first and last separator only: subsection names can contain dots.
+        let mut parts = key.splitn(2, |&b| b == b'.');
+        let (Some(section), Some(rest)) = (parts.next(), parts.next()) else { continue };
+        let mut parts = rest.rsplitn(2, |&b| b == b'.');
+        let field = parts.next().unwrap_or_default();
+        let service = match (section, parts.next(), field) {
+            (b"remote", None, b"pushdefault") => false,
+            (b"url", Some(_), b"insteadof" | b"pushinsteadof") => false,
+            (_, None | Some(b""), _) => continue,
+            (b"branch", _, b"remote" | b"pushremote" | b"merge") => false,
+            (b"remote", _, b"fetch" | b"push") => {
+                if let Some(raw) = value {
+                    check_mapping(layout, field, raw)?;
+                    continue;
+                }
+                false
+            }
+            (b"remote", _, b"mirror" | b"skipdefaultupdate" | b"skipfetchall" | b"prune" | b"prunetags") => {
+                boolean(key, value)?;
+                continue;
+            }
+            (b"remote", _, b"tagopt") => {
+                if value.is_none() {
+                    eprintln!("warning: missing value for '{}'", String::from_utf8_lossy(key));
+                }
+                continue;
+            }
+            (b"remote", _, b"uploadpack" | b"receivepack") => true,
+            (
+                b"remote",
+                _,
+                b"url"
+                | b"pushurl"
+                | b"proxy"
+                | b"proxyauthmethod"
+                | b"vcs"
+                | b"serveroption"
+                | b"negotiationrestrict"
+                | b"negotiationinclude",
+            ) => false,
+            _ => continue,
+        };
         if value.is_none() {
-            let key = String::from_utf8_lossy(key);
+            // A rewrite subsection can contain URL credentials or a query.
+            let key = if section == b"url" && key.iter().any(|c| matches!(c, b'@' | b'?')) {
+                format!("url.<redacted>.{}", String::from_utf8_lossy(field)).into()
+            } else {
+                String::from_utf8_lossy(key)
+            };
             eprintln!("error: missing value for '{key}'");
             if let (Some(path), Some(line)) = (&source.file, config.entry_line(i)) {
                 let path = layout
@@ -318,12 +394,9 @@ pub(crate) fn remote_for_head<'a>(
     for (_, key, value) in config.entries() {
         let Some(suffix) = key.strip_prefix(b"remote.").and_then(|k| k.strip_prefix(remote)) else { continue };
         let Some(raw) = value else { continue };
-        let result = match suffix {
-            b".push" => super::refspec::check_push(raw),
-            b".fetch" => super::refspec::Spec::fetch(raw).map(|_| ()),
-            _ => continue,
-        };
-        result.map_err(|_| Error::invalid(format!("invalid refspec '{}'", String::from_utf8_lossy(raw))))?;
+        if matches!(suffix, b".push" | b".fetch") {
+            check_mapping(local.map(|(layout, _)| layout), &suffix[1..], raw)?;
+        }
     }
     if let Some((layout, _)) = local
         && values(config, remote, b".url")?.is_empty()

@@ -3,7 +3,7 @@
 use super::{
     Context, Error, HashKind, Id, ObjectStore, Options, Pending, RefName, Request, Result, config, effects, transfer,
 };
-use crate::fetch::Spec;
+use crate::fetch::explicit_spec;
 use std::path::{Path, PathBuf};
 
 pub(crate) enum UpdateTarget<H: HashKind> {
@@ -64,8 +64,9 @@ pub(crate) fn prepare_update<H: HashKind>(child: &Context<'_>, target: UpdateTar
     if !config::names(cfg).contains(remote.name) {
         return Err(Error::invalid("missing configured submodule remote"));
     }
-    let configured = remote.field(cfg, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
-    let opts = Options { default_mode: Some(super::super::configured(child, None)?), ..Default::default() };
+    let configured = remote.field(cfg, b".fetch")?.into_iter().map(explicit_spec::<H>).collect::<Result<Vec<_>>>()?;
+    let mut opts = Options::default();
+    opts.configure(cfg)?;
     let observed = transfer::updates::tracking(&*effects::refs::store::<H>(child)?, &[], &configured)?;
     let follow = opts.follow_head::<H>(child, &remote, &[], &configured)?;
     let request = Request { action: b"fetch", opts, remote: &remote, specs: Vec::new(), configured, observed, follow };
