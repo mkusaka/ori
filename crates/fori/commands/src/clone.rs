@@ -56,7 +56,6 @@ struct Options<'a> {
     advertised: Vec<(Vec<u8>, Vec<u8>)>,
     dissociate: bool,
     borrowed: bool,
-    references: Vec<(&'a Path, bool)>,
     alternates: Vec<PathBuf>,
     family: Option<fori_net::process::Family>,
     upload: Option<&'a OsStr>,
@@ -155,6 +154,8 @@ fn prepare<'a>(
     let mut depth = None;
     let mut since = None;
     let mut exclusions = Vec::new();
+    let mut required_refs = Vec::new();
+    let mut optional_refs = Vec::new();
     let mut args = args.iter().map(|s| s.as_bytes());
     // Options can follow the source URL. Only -- ends option parsing.
     let mut operands = Vec::with_capacity(2);
@@ -209,9 +210,8 @@ fn prepare<'a>(
                 opts.settings.push((name, value));
             }
             b"--bundle-uri" => opts.bundle_uri = Some(required()?),
-            b"--reference" | b"--reference-if-able" => {
-                opts.references.push((path(required()?), key == b"--reference-if-able"))
-            }
+            b"--reference" => required_refs.push(path(required()?)),
+            b"--reference-if-able" => optional_refs.push(path(required()?)),
             b"--separate-git-dir" => opts.init.separate = Some(path(required()?)),
             b"--filter" => {
                 let raw = required()?;
@@ -252,6 +252,8 @@ fn prepare<'a>(
             b"--no-depth" => depth = None,
             b"--no-shallow-since" => since = None,
             b"--no-shallow-exclude" => exclusions.clear(),
+            b"--no-reference" => required_refs.clear(),
+            b"--no-reference-if-able" => optional_refs.clear(),
             b"--no-filter" => {
                 opts.filter = None;
                 opts.auto_filter = false;
@@ -333,6 +335,11 @@ fn prepare<'a>(
     }
     let recursive = !opts.active.is_empty();
     if recursive {
+        if !required_refs.is_empty() && !optional_refs.is_empty() {
+            return Err(Error::invalid(
+                "clone --recursive is not compatible with both --reference and --reference-if-able",
+            ));
+        }
         opts.active.sort_unstable();
         opts.active.dedup();
         if config.pathspec(b"", &opts.active)?.needs_attributes() {
@@ -498,6 +505,19 @@ fn prepare<'a>(
         // Check transport policy before announcing the clone.
         transfer::check_url(config, &url)?;
     }
+    // Git collects required references first, then optional ones, then source alternates.
+    let mut references = Vec::new();
+    for (names, optional) in [(required_refs, false), (optional_refs, true)] {
+        if recursive && !names.is_empty() {
+            opts.settings.push((b"submodule.alternatelocation", b"superproject"));
+            opts.settings.push((b"submodule.alternateerrorstrategy", if optional { b"info" } else { b"die" }));
+        }
+        for name in names {
+            if let Some(root) = reference::locate(cwd, name, optional)? {
+                references.push((name, root));
+            }
+        }
+    }
     if let Endpoint::Local(dir) = endpoint {
         let dir = cwd.join(dir);
         url = dir.as_os_str().as_bytes().to_vec();
@@ -591,7 +611,7 @@ fn prepare<'a>(
                     reference::inherited(&layout.objects_dir, &mut opts.alternates)?;
                 }
                 // A borrowed store needs the reachable closure; without one, preserve normal local copy checks.
-                if opts.dissociate && (!opts.references.is_empty() || !opts.alternates.is_empty()) {
+                if opts.dissociate && (!references.is_empty() || !opts.alternates.is_empty()) {
                     opts.borrowed = !opts.alternates.is_empty();
                     opts.alternates.clear();
                     local = None;
@@ -675,7 +695,7 @@ fn prepare<'a>(
     if opts.auto_filter && opts.filter.is_none() {
         return Err(Error::invalid("--filter=auto requires a negotiated promisor"));
     }
-    if !opts.references.is_empty() {
+    if !references.is_empty() {
         if local.is_none()
             && !opts.dissociate
             && (opts.depth.is_some()
@@ -685,23 +705,18 @@ fn prepare<'a>(
         {
             return Err(Error::unsupported("non-local clone reference with partial history or custom enumeration"));
         }
-        if recursive {
-            let optional = opts.references[0].1;
-            if opts.references.iter().any(|(_, mode)| *mode != optional) {
-                return Err(Error::invalid("cannot pass both --reference and --reference-if-able"));
-            }
-            opts.settings.push((b"submodule.alternatelocation", b"superproject"));
-            opts.settings.push((b"submodule.alternateerrorstrategy", if optional { b"info" } else { b"die" }));
-        }
         let source_args = reference::protected(cwd, config, overrides);
         let mut dirs = Vec::new();
-        for &(reference, optional) in &opts.references {
-            if let Some(dir) = reference::resolve(cwd, &source_args, reference, optional, format)? {
-                if opts.dissociate {
-                    opts.borrowed = true;
-                } else {
-                    dirs.push(dir);
-                }
+        for (name, root) in references {
+            // A helper or concurrent writer could have redirected the reference during discovery.
+            let dir = root.join("objects");
+            if reference::resolve(cwd, &source_args, name, false, format)?.as_ref() != Some(&dir) {
+                return Err(Error::invalid("clone reference changed during discovery"));
+            }
+            if opts.dissociate {
+                opts.borrowed = true;
+            } else {
+                dirs.push(dir);
             }
         }
         opts.alternates.splice(..0, dirs);

@@ -20,13 +20,16 @@ pub(super) fn protected(cwd: &Path, config: &Config, overrides: &[OsString]) -> 
     args
 }
 
-pub(super) fn resolve(
-    cwd: &Path,
-    args: &[OsString],
-    name: &Path,
-    optional: bool,
-    format: Format,
-) -> Result<Option<PathBuf>> {
+// Match compute_alternate_path before contacting a service. Only known unusable
+// references are optional; discovery, permissions and format errors remain fatal.
+pub(super) fn locate(cwd: &Path, name: &Path, optional: bool) -> Result<Option<PathBuf>> {
+    let skip = |reason: String| {
+        if !optional {
+            return Err(Error::invalid(reason));
+        }
+        eprintln!("info: Could not add alternate for '{}': {reason}", name.display());
+        Ok(None)
+    };
     let dir = cwd.join(name);
     let git = if dir.is_dir() { Repository::resolve_git_dir(cwd, &dir.join(".git"))? } else { None };
     let git = match git {
@@ -34,24 +37,41 @@ pub(super) fn resolve(
         None => Repository::resolve_git_dir(cwd, &dir)?,
     };
     let Some(git) = git else {
-        if optional {
-            eprintln!(
-                "info: Could not add alternate for '{}': reference repository '{}' is not a local repository.",
-                name.display(),
-                name.display()
-            );
-            return Ok(None);
+        if let Some(parent) = dir.parent()
+            && !parent.try_exists().map_err(|e| Error::io("inspect", parent, e))?
+        {
+            return skip(format!("path '{}' does not exist", name.display()));
         }
-        return Err(Error::invalid(format!("reference repository '{}' is not a local repository.", name.display())));
+        return skip(format!("reference repository '{}' is not a local repository.", name.display()));
     };
     let root = git.canonicalize().map_err(|e| Error::io("resolve", &git, e))?;
+    for (marker, reason) in [
+        ("commondir", "as a linked checkout is not supported yet."),
+        ("shallow", "is shallow"),
+        ("info/grafts", "is grafted"),
+    ] {
+        let file = root.join(marker);
+        if file.try_exists().map_err(|e| Error::io("inspect", &file, e))? {
+            return skip(format!("reference repository '{}' {reason}", name.display()));
+        }
+    }
+    Ok(Some(root))
+}
+
+pub(super) fn resolve(
+    cwd: &Path,
+    args: &[OsString],
+    name: &Path,
+    optional: bool,
+    format: Format,
+) -> Result<Option<PathBuf>> {
+    let Some(root) = locate(cwd, name, optional)? else { return Ok(None) };
     let layout = Repository::discover(&root, args)?.layout;
     if layout.git_dir != root
+        || layout.common_dir != root
         || layout.format != format
         || layout.partial_clone.is_some()
         || layout.objects_dir != layout.common_dir.join("objects")
-        || layout.common_dir.join("shallow").exists()
-        || layout.common_dir.join("info/grafts").exists()
     {
         return Err(Error::unsupported("nonstandard, shallow or incompatible clone reference"));
     }

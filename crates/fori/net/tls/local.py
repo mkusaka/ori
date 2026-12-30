@@ -70,6 +70,36 @@ def probe_sections():
     print('fetch-only v2 peer: probe, listing refusal, four section names and three markers passed')
 
 
+def reference_guards():
+    for name in ['first-store', 'next-store']:
+        run('init', '-q', '--bare', name)
+    url = (root / 'src').as_uri()
+    link = root / 'borrow'
+    link.symlink_to('first-store')
+    # Change only the reference path while the server advertises its format.
+    service = root / 'swap-reference'
+    service.write_text('''#!/bin/sh
+set -e
+rm "$HOME/borrow"
+ln -s next-store "$HOME/borrow"
+exec git-upload-pack "$@"
+''')
+    service.chmod(0o700)
+    err = run('clone', '-q', '--reference-if-able=borrow', '--upload-pack=' + str(service), url, 'redirected',
+              exe=cli, fail=True)
+    assert link.resolve() == (root / 'next-store').resolve() and not (root / 'redirected').exists()
+    assert b'clone reference changed during discovery' in err, err[:200]
+    run('clone', '-q', '--reference=borrow', url, 'stable', exe=cli)
+    paths = (root / 'stable/.git/objects/info/alternates').read_text().splitlines()
+    assert paths == [str((link / 'objects').resolve())]
+    run('-C', 'stable', 'fsck', '--strict')
+    run('init', '-q', '--object-format=sha256', 'wide-reference')
+    for option in ['--reference', '--reference-if-able']:
+        run('clone', option, 'wide-reference', 'src', 'wrong-format', exe=cli, fail=True)
+        assert not (root / 'wrong-format').exists()
+    print('reference redirection and incompatible hashes refused; stable retry verified')
+
+
 def progress():
     # A quiet client can still ask the server for progress. Check the actual
     # counters separately from the request packets in the compatibility tests.
@@ -236,6 +266,7 @@ if __name__ == '__main__':
         run('-C', 'src', 'add', 'file')
         run('-C', 'src', 'commit', '-qm', 'base')
         probe_sections()
+        reference_guards()
         progress()
         parent = run('-C', 'src', 'rev-parse', 'HEAD')
         run('-C', 'src', 'checkout', '-q', '--detach')
