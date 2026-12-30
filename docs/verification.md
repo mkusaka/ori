@@ -640,6 +640,31 @@ untracked-cache counts describe a valid tree. Controls change the recursion,
 bias, flags, payload, overflow handling, termination test and cursor update.
 Rust tests check fixed encodings across group boundaries and the error cursor.
 
+### F19 — index EWAH markers and literal boundaries
+
+`compat/verify/fori_bitmap.rs` imports `crates/fori/index/src/bitmap/marker.rs`.
+The index bitmap reader serves split-index deletions and replacements, filesystem
+monitor state and the untracked cache. The writer uses the same marker layout.
+
+* `pack` encodes one fill bit, a 32-bit run length and a 31-bit literal count.
+  The harness derives the field bounds from the writer's 32-bit bit count, given
+  that the run and literals fit in the supplied words and at most 64 trailing bits
+  were discounted. It checks both counts and the fill through `decode`.
+* `capacity` rounds the bit count up to whole words without adding 63 in machine
+  arithmetic. `decode` accepts exactly when the current word count, run and
+  literals fit that budget and the encoded input has eight bytes per literal.
+  It returns the run end, fill word, exact literal bytes and unconsumed suffix
+  before any expansion. The harness composes two such steps separated by the
+  next eight-byte control word and checks the cumulative bound and byte spans.
+* `complete` requires the recorded last marker to match the observed position,
+  exact word count and zero unused high bits in a partial final word.
+
+The caller supplies the marker values, positions, bounded bitmap input and bit
+limit. The proof does not cover byte-order conversion, run discovery, vector
+operations, the entire stream loop or which index rows the bits represent.
+Controls change field boundaries, overflow and capacity checks, literal slicing,
+fill selection, final marker position and partial-word handling.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

@@ -85,6 +85,7 @@ DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
 INDEX_VARINT = "crates/fori/index/src/varint.rs"
+BITMAP_MARKER = "crates/fori/index/src/bitmap/marker.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -518,6 +519,27 @@ PROOFS = [
         ("decode", INDEX_VARINT, "return Some(n);", "return None;", "postcondition not satisfied"),
         ("decode", INDEX_VARINT, "n = n.checked_add(1)?;", "n = n.checked_add(0)?;", "invariant not satisfied at end of loop body"),
         ("decode", INDEX_VARINT, "n = n.checked_add(1)?;", "n = n.saturating_add(1);", "invariant not satisfied at end of loop body"),
+    ]),
+    ("F19", "verus", "compat/verify/fori_bitmap.rs", set(), [
+        ("pack", BITMAP_MARKER, "(literals as u64) << 33", "(literals as u64) << 32", "postcondition not satisfied"),
+        ("pack", BITMAP_MARKER, "(run as u64) << 1", "(run as u64) << 2", "postcondition not satisfied"),
+        ("pack", BITMAP_MARKER, "| ones as u64;", "| (!ones) as u64;", "postcondition not satisfied"),
+        ("decode", BITMAP_MARKER, "((word >> 1) & 0xffff_ffff) as usize", "((word >> 1) & 0x7fff_ffff) as usize",
+         "postcondition not satisfied"),
+        ("decode", BITMAP_MARKER, "(word >> 33) as usize", "(word >> 34) as usize", "postcondition not satisfied"),
+        ("decode", BITMAP_MARKER, "used.checked_add(run)?", "used.saturating_add(run)", "postcondition not satisfied"),
+        ("decode", BITMAP_MARKER, "end.checked_add(literals)? > capacity", "end > capacity", "postcondition not satisfied"),
+        ("decode", BITMAP_MARKER, "end.checked_add(literals)? > capacity", "end.checked_add(literals)? >= capacity",
+         "postcondition not satisfied"),
+        ("decode", BITMAP_MARKER, "literals > input.len() / 8", "literals >= input.len() / 8", "postcondition not satisfied"),
+        ("decode", BITMAP_MARKER, "let size = literals * 8;", "let size = literals * 4;", "postcondition not satisfied"),
+        ("decode", BITMAP_MARKER, "if word & 1 == 0 { 0 }", "if word & 1 != 0 { 0 }", "postcondition not satisfied"),
+        ("decode", BITMAP_MARKER, "}, bytes, rest))", "}, bytes, input))", "postcondition not satisfied"),
+        ("capacity", BITMAP_MARKER, "bits / 64 + (!bits.is_multiple_of(64)) as usize", "bits / 64", "postcondition not satisfied"),
+        ("complete", BITMAP_MARKER, "marker != last || words.len()", "words.len()", "postcondition not satisfied"),
+        ("complete", BITMAP_MARKER, "words.len() != capacity(bits)", "words.len() > capacity(bits)", "postcondition not satisfied"),
+        ("complete", BITMAP_MARKER, "bits.is_multiple_of(64) || matches!", "matches!", "postcondition not satisfied"),
+        ("complete", BITMAP_MARKER, "word >> (bits % 64) == 0)", "word >> (bits % 64) <= 1)", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
