@@ -521,27 +521,30 @@ fn finish_collection<H: HashKind>(
     crate::maintenance::preflight_refs::<H>(ctx)?;
     let bytes =
         u64::try_from(cfg.integer("gc.bigpackthreshold", 0)?).map_err(|_| Error::invalid("gc.bigPackThreshold"))?;
-    let bases = match (opts.auto, opts.keep_largest) {
-        (false, Some(true)) => repack::BasePacks::Largest,
-        (false, Some(false)) => repack::BasePacks::None,
-        _ if bytes == 0 => repack::BasePacks::None,
-        _ => repack::BasePacks::Threshold {
-            bytes,
-            auto_limit: if opts.auto { usize::try_from(cfg.integer("gc.autopacklimit", 50)?).ok() } else { None },
-        },
+    let auto_limit =
+        if opts.auto && bytes != 0 { usize::try_from(cfg.integer("gc.autopacklimit", 50)?).ok() } else { None };
+    let prepare = |ctx: &Context<'_>, plan_expiry| {
+        let bases = match (opts.auto, opts.keep_largest) {
+            (false, Some(true)) => repack::BasePacks::Largest,
+            (false, Some(false)) => repack::BasePacks::None,
+            _ if bytes == 0 => repack::BasePacks::None,
+            _ => repack::BasePacks::Threshold { bytes, auto_limit },
+        };
+        let limit = opts.cruft.then_some(opts.cruft_limit);
+        repack::gc::<H>(ctx, full, limit, opts.aggressive, opts.expiry, plan_expiry, bases)
     };
+    let mut plan_expiry = expire_logs;
     // Precious repositories still maintain refs, reflogs and the commit graph.
-    let objects = if precious {
+    let mut objects = if precious {
         None
     } else if retain {
         Some((repack::retain_loose::<H>(ctx)?, prune::Horizon::empty(), Vec::new()))
     } else {
         let horizon = prune::Horizon::<H>::capture(ctx, opts.expiry, opts.archive)?;
-        let limit = opts.cruft.then_some(opts.cruft_limit);
-        // A manual companion must finish before collection in either order.
-        // Automatic companions can still be skipped on a later eligibility check.
-        let plan_expiry = expire_logs || invocation.is_some_and(|task| !task.auto && task.expires_with_gc());
-        let prepared = repack::gc::<H>(ctx, full, limit, opts.aggressive, opts.expiry, plan_expiry, bases)?;
+        if !expire_logs && let Some(task) = invocation {
+            plan_expiry = task.plans_expiry::<H>(ctx)?;
+        }
+        let prepared = prepare(ctx, plan_expiry)?;
         let temporary = stale_temporaries(&ctx.repo.layout.objects_dir, opts.expiry)?;
         Some((prepared, horizon, temporary))
     };
@@ -593,7 +596,7 @@ fn finish_collection<H: HashKind>(
     if opts.auto && !opts.quiet && !auto_task {
         announce(opts.detach.unwrap_or(ctx.repo.config.boolean("gc.autodetach", true)?));
     }
-    if let Some(task) = invocation
+    if let Some(mut task) = invocation
         && task.foreground_with_gc::<H>(ctx, false)? != ExitStatus::Success
     {
         return Ok(ExitStatus::Failure);
@@ -620,10 +623,23 @@ fn finish_collection<H: HashKind>(
         }
     }
     drop(foreground);
-    if let Some(task) = invocation
-        && task.foreground_with_gc::<H>(ctx, true)? != ExitStatus::Success
-    {
-        return Ok(ExitStatus::Failure);
+    if let Some(mut task) = invocation {
+        if task.foreground_with_gc::<H>(ctx, true)? != ExitStatus::Success {
+            return Ok(ExitStatus::Failure);
+        }
+        // A hook can change HEAD eligibility. Use actual surviving logs, never a skipped cut.
+        if !expire_logs
+            && !retain
+            && plan_expiry != task.expires_with_gc()
+            && let Some((prepared, ..)) = &mut objects
+        {
+            check_roots(ctx)?;
+            prepared.check_sources()?;
+            *prepared = prepare(ctx, false).map_err(|err| match err.reason() {
+                fori_core::Reason::Unsupported(_) => Error::invalid("repository changed during maintenance"),
+                _ => err,
+            })?;
+        }
     }
     let log_lock = if invocation.is_some_and(|task| task.child) {
         background::release(None)?

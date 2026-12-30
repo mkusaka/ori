@@ -1,5 +1,7 @@
 """Check that GC plans and writes agree on whether to expire reflog-only roots."""
 import argparse
+import json
+from itertools import permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -106,7 +108,13 @@ def exercise(base, table, tool, fixture_data, case):
     # Task GC collects after the ordered foreground tasks. A separate expiry
     # must not be suppressed even when GC itself skips its internal pass.
     collects = action.startswith(GC) or '--task=gc' in action
-    for oid, keep in [(saved, bool(cache_rows) or not collects), (control, not collects)]:
+    check_objects(r, fixture_data, case, cache_rows, collects)
+    return after
+
+
+def check_objects(r, fixture_data, case, cache_rows, collects, *, protected=False):
+    seed, saved, control = fixture_data
+    for oid, keep in [(saved, bool(cache_rows) or not collects), (control, protected or not collects)]:
         expected = seed.run(['cat-file', 'commit', oid]).stdout if keep else None
         for reader in (GIT, FORI):
             p = r.run(['cat-file', 'commit', oid], exe=reader)
@@ -118,7 +126,130 @@ def exercise(base, table, tool, fixture_data, case):
         check(r.oid('cache@{1}') == saved, (case, 'wrong surviving receipt'))
         r.git(['update-ref', 'refs/heads/recovered', saved])
     r.git('fsck --strict --full --no-dangling')
-    return after
+
+
+def companion(base, table, tool, data, order, mode):
+    seed, saved, control = data
+    r = Repo(base, tool, {}, table, seed=seed)
+    sources = packed(r, saved, control)
+    r.git('config gc.HEAD.reflogExpire all')
+    r.git('config gc.packRefs false')
+    limit = {'disabled': 0, 'forced': -1, 'below': 4, 'append': 4}.get(mode, 3)
+    r.git(f'config maintenance.reflog-expire.auto {limit}')
+    action = 'maintenance run --quiet --no-detach --auto ' + ' '.join('--task=' + t for t in order)
+    args = command(EPOCH, EPOCH, action)
+    query = command(EPOCH, EPOCH, 'maintenance is-needed --auto --task=reflog-expire')
+    before = rows(r, table)
+    refs = r.git('show-ref')
+    case = (order, mode, tool.name)
+    due = mode not in ('disabled', 'below', 'append')
+    q = r.run(query, exe=tool)
+    check(q.returncode == int(not due) and not q.stdout and not q.stderr, (case, 'wrong pressure'))
+    check(rows(r, table) == before, (case, 'query edited logs'))
+    # Only the deferred condition is sensitive to changes from the scheduling hook.
+    hook = r.dot / 'hooks/pre-auto-gc'
+    hook.parent.mkdir(exist_ok=True)
+    edit = {
+        'remove': 'git reflog expire --expire=all HEAD',
+        'protect': 'git reflog expire --expire=all HEAD\n'
+                   f'git reflog write refs/heads/main {control} "$(git rev-parse HEAD)" peer',
+        'append': 'id=$(git rev-parse HEAD)\ngit reflog write HEAD "$id" "$id" extra',
+        'veto': 'exit 1',
+    }.get(mode, ':')
+    hook.write_text('#!/bin/sh\nset -e\ntest -f .git/objects/maintenance.lock\n'
+                    'if test -f calls; then echo background >>calls; exit 0; fi\n'
+                    'echo foreground >calls\n' + edit + '\n')
+    hook.chmod(0o755)
+    held = mode == 'held'
+    if held:
+        (r.dot / 'objects/maintenance.lock').write_bytes(b'peer')
+    if mode == 'busy':
+        (r.dot / 'gc.pid').write_bytes(b'1 other-host')
+    peer = locks(r), private_stamp(r.dot / 'gc.pid', optional=True)
+    trace = base / 'events'
+    r.env['GIT_TRACE2_EVENT'] = str(trace)
+    p = r.run(args, exe=tool)
+    del r.env['GIT_TRACE2_EVENT']
+    check(not p.returncode and not p.stdout and not p.stderr, (case, 'status', p.returncode))
+    check(peer == (locks(r), private_stamp(r.dot / 'gc.pid', optional=True)), (case, 'peer changed'))
+    check(refs == r.git('show-ref'), (case, 'ref changed'))
+    ran = mode not in ('held', 'veto')
+    withdrawn = mode in ('remove', 'protect')
+    cut = ran and not withdrawn and mode not in ('below', 'disabled')
+    collects = ran and mode != 'busy'
+    calls = r.root / 'calls'
+    expected = b'' if held else b'foreground\n' + b'background\n' * ran
+    check((calls.read_bytes() if calls.exists() else b'') == expected, (case, 'hook order'))
+    regions = [(e['category'], e['label']) for e in map(json.loads, trace.read_text().splitlines())
+               if e['event'] == 'region_enter' and e.get('category') in ('maintenance', 'maintenance foreground')]
+    foreground = [label for category, label in regions if category == 'maintenance foreground']
+    check(foreground == [t for t in order if t in foreground], (case, 'foreground order'))
+    check(foreground.count('reflog-expire') == int(cut) and foreground.count('gc') == int(ran),
+          (case, 'wrong foreground selection', foreground))
+    check(regions.count(('maintenance', 'gc')) == int(ran), (case, 'background selection'))
+    remaining = sources.intersection(r.packs.glob('*.idx'))
+    check(remaining == (set() if collects else sources), (case, 'wrong pack retirement'))
+    after = rows(r, table)
+    if not cut and not withdrawn:
+        check(after == before, (case, 'unexpected physical log change'))
+    check(len(r.git('reflog show cache').splitlines()) == (0 if cut else 2), (case, 'cache rows'))
+    protected = mode == 'protect'
+    check(len(r.git('reflog show main').splitlines()) == 3 + protected, (case, 'main rows'))
+    if withdrawn or mode == 'append':
+        check(r.run(query, exe=tool).returncode == 1, (case, 'HEAD still due'))
+    check_objects(r, data, case, not cut, collects, protected=protected)
+    return after, regions
+
+
+def companions(base, kind, data):
+    table = kind.endswith('reftable')
+    first = ('reflog-expire', 'gc')
+    last = first[::-1]
+    cases = [(order, 'threshold') for order in permutations((*first, 'pack-refs'))]
+    cases += [(order, mode) for order in (first, last)
+              for mode in ('threshold', 'forced', 'disabled', 'below', 'veto', 'held', 'busy')]
+    cases += [(last, 'remove'), (last, 'append'), (last, 'protect')]
+    for i, (order, mode) in enumerate(cases):
+        expected = companion(base / f'git-{i}', table, GIT, data, order, mode)
+        actual = companion(base / f'candidate-{i}', table, FORI, data, order, mode)
+        check(expected == actual, (kind, order, mode, 'physical logs or task trace differ'))
+        print('PASS automatic GC limits', kind, *order, mode, flush=True)
+
+
+def blocked(base, table, data, first):
+    seed, saved, control = data
+    r = Repo(base, FORI, {}, table, seed=seed)
+    packed(r, saved, control)
+    r.git('config gc.packRefs false')
+    r.git('config maintenance.reflog-expire.auto -1')
+    action = EXPIRE + ' --task=gc' if first else TASK + ' --task=reflog-expire'
+    args = command(EPOCH, EPOCH, action + ' --auto')
+    lock = r.dot / ('reftable/tables.list.lock' if table else 'refs/heads/cache.lock')
+    before = rows(r, table)[b'refs/heads/cache']
+    lock.write_bytes(b'other writer')
+    peer = locks(r)
+
+    def packs():
+        return {p: private_stamp(p) for p in r.packs.iterdir() if p.is_file()}
+
+    original = packs()
+    p = r.run(args, exe=FORI)
+    check(p.returncode == 1 and b"task 'reflog-expire' failed" in p.stderr, ('expiry lock', p.returncode))
+    check(locks(r) == peer and not (r.dot / 'gc.pid').exists(), 'changed peer or leaked collector')
+    check(original == packs(), 'used unconfirmed cut')
+    check(r.oid('cache@{1}') == saved, 'unreadable protected receipt')
+    for oid in (saved, control):
+        expected = seed.run(['cat-file', 'commit', oid]).stdout
+        for reader in (GIT, FORI):
+            p = r.run(['cat-file', 'commit', oid], exe=reader)
+            check(not p.returncode and p.stdout and p.stdout == expected, 'changed packed object')
+    check(locks(r) == peer, 'peer changed before release')
+    lock.unlink()
+    check(before == rows(r, table)[b'refs/heads/cache'], 'changed locked reflog')
+    p = r.run(args, exe=FORI)
+    check(not p.returncode and not locks(r) and not r.git('reflog show cache'), 'failed expiry retry')
+    check_objects(r, data, 'retry', False, True)
+    print('PASS automatic GC blocked expiry', 'first' if first else 'last', flush=True)
 
 
 def invalid(base, table, tool, seed):
@@ -136,7 +267,7 @@ def invalid(base, table, tool, seed):
     print('PASS GC limit preflight', tool.name, count, flush=True)
 
 
-def compare(base, kind):
+def compare(base, kind, native):
     data = fixture(base / 'seed', kind)
     table = kind.endswith('reftable')
     for index, tool in enumerate((GIT, FORI)):
@@ -146,10 +277,16 @@ def compare(base, kind):
         actual = exercise(base / case / 'candidate', table, FORI, data, case)
         check(expected == actual, (case, 'physical log mismatch'))
         print('PASS GC limits', kind, case, flush=True)
+    companions(base / 'companions', kind, data)
+    if native:
+        for first in (True, False):
+            blocked(base / f'blocked-{first}', table, data, first)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kind', required=True, choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'])
+    parser.add_argument('--native', action='store_true', help='also check failed expiry before collection')
+    args = parser.parse_args()
     with TemporaryDirectory() as tmp:
-        compare(Path(tmp).resolve(), parser.parse_args().kind)
+        compare(Path(tmp).resolve(), args.kind, args.native)

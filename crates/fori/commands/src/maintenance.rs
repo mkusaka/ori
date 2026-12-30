@@ -774,8 +774,17 @@ pub(super) struct Invocation {
     pub(super) companion: Option<GcTask>,
 }
 impl Invocation {
+    // Only an unsampled task following GC still has a pending scheduling decision.
+    pub(super) fn plans_expiry<H: fori_core::HashKind>(self, ctx: &Context<'_>) -> Result<bool> {
+        let Some(GcTask::Foreground { tasks, sampled }) = self.companion else { return Ok(false) };
+        if self.auto && !sampled && tasks.contains(&Some((Task::Expire, true))) {
+            return expire_due::<H>(ctx);
+        }
+        Ok(self.expires_with_gc())
+    }
+
     pub(super) fn foreground_with_gc<H: fori_core::HashKind>(
-        self,
+        &mut self,
         ctx: &mut Context<'_>,
         after: bool,
     ) -> Result<ExitStatus> {
@@ -793,6 +802,7 @@ impl Invocation {
                     *slot = None;
                 }
             }
+            self.companion = Some(GcTask::Foreground { tasks, sampled });
         }
         for (task, phase) in tasks.into_iter().flatten() {
             if phase != after {
@@ -800,7 +810,7 @@ impl Invocation {
             }
             let status = match task {
                 Task::PackRefs => pack_refs_task(ctx, self.auto),
-                Task::Expire => expire_task(ctx, self),
+                Task::Expire => expire_task(ctx, *self),
                 _ => Err(Error::invalid("invalid foreground gc task")),
             }
             .map_err(changed)?;
