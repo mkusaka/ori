@@ -748,6 +748,45 @@ fn untracked_all_invalidates_only_the_containing_directory() -> Result<()> {
 }
 
 #[test]
+fn shifted_v4_blocks_rewrite_old_and_new_boundaries() -> Result<()> {
+    let rows: &[(&[u8], u8)] = &[
+        (b"dir/a", 0),
+        (b"dir/b", 0),
+        (b"dir/c", 0),
+        (b"dir/d", 0),
+        (b"dir/e", 0),
+        (b"dir/f", 0),
+        (b"dir/g", 0),
+        (b"dir/h", 0),
+    ];
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let mut bytes = Vec::new();
+    entries(4, rows)?.splice(&[], &options)?.with_acceleration(true, 3).write(None, &mut bytes)?;
+    let original = Index::<Sha1>::parse(bytes)?;
+    assert_eq!(original.blocks()?, [0, 3, 6]);
+
+    // Removing the first row moves both old restart rows into block interiors.
+    let mut shifted = Vec::new();
+    let offsets = original
+        .splice(&[Edit::Remove(b"dir/a")], &options)?
+        .with_acceleration(true, 3)
+        .write_with_offsets(None, &mut shifted)?;
+    let mut fresh = Vec::new();
+    entries(4, &rows[1..])?.splice(&[], &options)?.with_acceleration(true, 3).write(None, &mut fresh)?;
+    assert_eq!(shifted, fresh);
+    let result = Index::<Sha1>::parse(shifted)?;
+    assert_eq!(result.blocks()?, [0, 3, 6]);
+    assert_eq!(offsets.len(), 7);
+    for (i, offset) in offsets.into_iter().enumerate() {
+        assert_eq!(offset as usize, result.offset(i)?);
+        assert_eq!(result.row(i)?.path, rows[i + 1].0);
+        let name = offset as usize + 40 + Sha1::LEN + 2;
+        assert_eq!(result.as_bytes()[name], [0, 1, 1, 5, 1, 1, 5][i]);
+    }
+    Ok(())
+}
+
+#[test]
 fn reusable_storage() -> Result<()> {
     let id = hash_object::<Sha1>(ObjectKind::Blob, b"test")?;
     for version in [2u32, 3, 4] {
