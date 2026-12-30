@@ -76,7 +76,8 @@ fn execute(mut site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
     let (listing, usage, names) = match args.first().map(|a| a.as_bytes()) {
         Some(b"run") => (false, RUN, RUN_NAMES),
         Some(b"list") => (true, LIST, LIST_NAMES),
-        Some(b"-h" | b"--help" | b"--help-all") => return crate::help::usage(out, b"hook"),
+        Some([b'-', b'h', ..] | b"--help" | b"--help-all") => return crate::help::usage(out, b"hook"),
+        Some(word) if crate::options::short_typo(word, &[]) => return Ok(ExitStatus::Usage),
         other => {
             match other {
                 None | Some(b"--" | b"--end-of-options") => eprintln!("error: need a subcommand"),
@@ -142,6 +143,9 @@ fn execute(mut site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
             }
             [b'-', b'j', tail @ ..] if !listing => (b"jobs".as_slice(), true, (!tail.is_empty()).then_some(tail)),
             [b'-', flags @ ..] if !flags.is_empty() => {
+                if crate::options::short_typo(arg.as_bytes(), names) {
+                    return Ok(ExitStatus::Usage);
+                }
                 for &flag in flags {
                     match flag {
                         b'z' if listing => end = 0,
@@ -176,17 +180,22 @@ fn execute(mut site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
                 let short = arg.as_bytes().starts_with(b"-j");
                 let value = value.or_else(|| args.next().map(OsStr::as_bytes));
                 let flag = if short { "switch `j'" } else { "option `jobs'" };
-                let Some(n) = value.and_then(|v| fori_repo::config_integer(v).ok()) else {
-                    let reason = match value {
-                        None => "requires a value",
-                        Some([]) => "expects a numerical value",
-                        Some(_) => "expects an integer value with an optional k/m/g suffix",
+                let Some(value) = value else {
+                    eprintln!("error: {flag} requires a value");
+                    return Ok(ExitStatus::Usage);
+                };
+                let Ok(n) = fori_repo::config_integer(value) else {
+                    let reason = if value.is_empty() {
+                        "a numerical value"
+                    } else {
+                        "an integer value with an optional k/m/g suffix"
                     };
-                    eprintln!("error: {flag} {reason}");
+                    eprintln!("error: {flag} expects {reason}");
                     return Ok(ExitStatus::Usage);
                 };
                 let Ok(n) = i32::try_from(n) else {
-                    eprintln!("error: value {n} for {flag} not in range [{},{}]", i32::MIN, i32::MAX);
+                    let raw = String::from_utf8_lossy(value);
+                    eprintln!("error: value {raw} for {flag} not in range [{},{}]", i32::MIN, i32::MAX);
                     return Ok(ExitStatus::Usage);
                 };
                 jobs = n;

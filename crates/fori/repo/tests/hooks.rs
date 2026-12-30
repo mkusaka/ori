@@ -31,6 +31,26 @@ fn custom_events_are_single_components() {
 }
 
 #[test]
+fn standalone_job_precedence() -> fori_core::Result<()> {
+    use fori_repo::{Config, Scope, Source};
+
+    for (global, event, parallel, expected) in
+        [("3", "2", true, 2), ("3", "0", true, 3), ("0", "-2", true, 1), ("3", "2", false, 1)]
+    {
+        let mut config = Config::default();
+        let values = format!(
+            "[hook]\njobs = 5\njobs = {global}\n[hook \"pre-push\"]\njobs = 4\njobs = {event}\n\
+             [hook \"check\"]\nevent = pre-push\ncommand = check\nparallel = {parallel}\n"
+        );
+        config.parse(Source { scope: Scope::Global, file: None }, values.as_bytes())?;
+        let hooks = Hooks::standalone_run(&config, "pre-push", 0)?;
+        assert_eq!(hooks.explicit_jobs("pre-push", 0), expected);
+        assert_eq!(hooks.explicit_commands("pre-push").count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn order() {
     let git = env::var_os("FORI_GIT")
         .map(Into::into)

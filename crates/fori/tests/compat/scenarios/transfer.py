@@ -9127,6 +9127,78 @@ def hook_usage(r):
     assert not (r.root/'called').exists()
 
 
+def hook_standalone_jobs(r, settings, options=(), *, runs=False, event='pre-push', mode='normal'):
+    r.cwd = r.base
+    if mode != 'missing':
+        config = f'[hook "record"]\n event = {event}\n command = cat >seen\n parallel = true\n'
+        if mode == 'file':
+            config += '[hook]\n jobs = invalid\n'
+        r.env['GIT_CONFIG_GLOBAL'] = str(r.write('global', config.encode()))
+    r.write('feed', b'payload\0line\n')
+    args = []
+    for setting in settings:
+        args.extend(['-c', setting])
+    args.extend(['hook', 'run', '--to-stdin=feed', *options, event])
+    yield step(*args)
+    if runs:
+        assert (r.base/'seen').read_bytes() == b'payload\0line\n'
+    else:
+        assert not (r.base/'seen').exists()
+    r.cwd = r.root
+
+
+def hook_standalone_scopes(r, source):
+    r.cwd = r.base
+    r.env['GIT_CONFIG_GLOBAL'] = str(r.write('global', b'[hook "base"]\n event = pre-push\n command = echo base >>seen\n'))
+    changes = ['hook.extra.event=pre-push', 'hook.extra.command=echo extra >>seen', 'hook.base.enabled=false']
+    args = []
+    if source == 'cli':
+        for option in changes:
+            args.extend(['-c', option])
+    else:
+        r.env['GIT_CONFIG_COUNT'] = str(len(changes))
+        for i, option in enumerate(changes):
+            key, value = option.split('=', 1)
+            r.env[f'GIT_CONFIG_KEY_{i}'] = key
+            r.env[f'GIT_CONFIG_VALUE_{i}'] = value
+    yield step(*args, 'hook', 'list', '--show-scope', '-z', 'pre-push')
+    assert not (r.base/'seen').exists()
+    yield step(*args, 'hook', 'run', 'pre-push')
+    assert (r.base/'seen').read_bytes() == b'extra\n'
+    r.cwd = r.root
+    yield step(*args, 'hook', 'list', '--show-scope', '-z', 'pre-push')
+    yield step(*args, 'hook', 'run', 'pre-push')
+    assert (r.root/'seen').read_bytes() == b'extra\n'
+
+
+def hook_standalone_list(r):
+    r.cwd = r.base
+    yield step('-c', 'hook.one.event=pre-push', 'hook', 'list', 'pre-push')
+    yield step('-c', 'hook.jobs=bad', '-c', 'hook.one.event=pre-push', '-c', 'hook.one.command=touch seen',
+               'hook', 'list', '--show-scope', 'pre-push')
+    assert not (r.base/'seen').exists()
+    r.cwd = r.root
+
+
+def hook_cli_spelling(r, command):
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\nprintf "%s\\n" "$@" >seen\n').chmod(0o755)
+    if command == 'top':
+        for word in ('-help', '-hh', '-no-run', '-no-list'):
+            yield step('hook', word)
+    elif command == 'list':
+        for word in ('-show', '-show-scope', '-allow', '-no-show', '-zh', '-zz'):
+            yield step('hook', 'list', 'pre-push', word)
+    elif command == 'jobs':
+        for word in ('-j4g', '--jobs=-3G', '--j=0x80000000', '-j-2147483649', '-jobs', '-j', '--jobs='):
+            yield step('hook', 'run', 'pre-push', word)
+    else:
+        for word in ('-ignore', '-ignore-missing', '-allow', '-no-ignore', '-to-stdin', '-no-jobs'):
+            yield step('hook', 'run', 'pre-push', word)
+    assert not (r.root/'seen').exists()
+    yield step('hook', 'run', 'pre-push', '--', '-ignore', '-no-jobs', '-j4g')
+    assert (r.root/'seen').read_bytes() == b'-ignore\n-no-jobs\n-j4g\n'
+
+
 def hook_job_options(r):
     r.setup('config', 'hook.check.event', 'pre-push')
     r.setup('config', 'hook.check.command', 'echo ran >>seen')
@@ -15340,6 +15412,33 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'hook.parallel': hook_parallel,
          'hook.config-jobs': hook_config_jobs,
          'hook.job-options': hook_job_options,
+         'hook.standalone-invalid': lambda r: hook_standalone_jobs(r, ['hook.jobs=bad']),
+         'hook.standalone-invalid-event': lambda r: hook_standalone_jobs(r, ['hook.pre-push.jobs=bad']),
+         'hook.standalone-empty': lambda r: hook_standalone_jobs(r, ['hook.jobs=']),
+         'hook.standalone-bare': lambda r: hook_standalone_jobs(r, ['hook.jobs']),
+         'hook.standalone-range': lambda r: hook_standalone_jobs(r, ['hook.jobs=2g']),
+         'hook.standalone-file': lambda r: hook_standalone_jobs(r, [], mode='file'),
+         'hook.standalone-shadow': lambda r: hook_standalone_jobs(r, ['hook.jobs=bad', 'hook.jobs=1'], runs=True),
+         'hook.standalone-last': lambda r: hook_standalone_jobs(r, ['hook.jobs=2', 'hook.jobs=bad']),
+         'hook.standalone-global-first': lambda r: hook_standalone_jobs(r, ['hook.pre-push.jobs=1', 'hook.jobs=bad']),
+         'hook.standalone-unrelated': lambda r: hook_standalone_jobs(r, ['hook.other.jobs=bad'], runs=True),
+         'hook.standalone-disabled': lambda r: hook_standalone_jobs(r, ['hook.jobs=bad', 'hook.record.enabled=false']),
+         'hook.standalone-absent': lambda r: hook_standalone_jobs(r, ['hook.jobs=bad'], mode='missing'),
+         'hook.standalone-ignore': lambda r: hook_standalone_jobs(r, ['hook.jobs=bad'], ['--ignore-missing'], mode='missing'),
+         'hook.standalone-explicit': lambda r: hook_standalone_jobs(r, ['hook.jobs=bad'], ['-j1'], runs=True),
+         'hook.standalone-parallel': lambda r: hook_standalone_jobs(r, ['hook.pre-push.jobs=bad'], ['-j2'], runs=True),
+         'hook.standalone-zero': lambda r: hook_standalone_jobs(r, ['hook.jobs=bad'], ['-j0']),
+         'hook.standalone-reset': lambda r: hook_standalone_jobs(r, ['hook.jobs=bad'], ['-j2', '--no-jobs']),
+         'hook.standalone-nonpositive': lambda r: hook_standalone_jobs(r, ['hook.jobs=0', 'hook.pre-push.jobs=-2'], runs=True),
+         'hook.standalone-event': lambda r: hook_standalone_jobs(r, ['hook.jobs=1', 'hook.pre-push.jobs=2'], runs=True),
+         'hook.standalone-custom': lambda r: hook_standalone_jobs(r, ['hook.QA.check.jobs=bad'], ['--allow-unknown-hook-name'], event='QA.check'),
+         'hook.standalone-cli': lambda r: hook_standalone_scopes(r, 'cli'),
+         'hook.standalone-env': lambda r: hook_standalone_scopes(r, 'env'),
+         'hook.standalone-list': hook_standalone_list,
+         'hook.spelling-top': lambda r: hook_cli_spelling(r, 'top'),
+         'hook.spelling-run': lambda r: hook_cli_spelling(r, 'run'),
+         'hook.spelling-list': lambda r: hook_cli_spelling(r, 'list'),
+         'hook.spelling-jobs': lambda r: hook_cli_spelling(r, 'jobs'),
          'hook.arguments': hook_arguments,
          'hook.option-inputs': hook_option_inputs,
          'hook.list-options': hook_list_options,

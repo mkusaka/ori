@@ -142,7 +142,7 @@ impl crate::Standalone<'_> {
         let event = Hook::Explicit(name, args, file);
         Dispatch { name: name.name(), args, event, input: None, veto: true }.run(
             &self.cwd,
-            Hooks::standalone(&self.config)?,
+            Hooks::standalone_run(&self.config, name.name(), name.jobs)?,
             |_| {},
         )
     }

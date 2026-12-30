@@ -112,6 +112,43 @@ fn needs_value(key: &[u8]) -> bool {
     key.contains(&b'.') && !key.ends_with(b".enabled") && !key.ends_with(b".parallel")
 }
 
+fn job_count(value: i32) -> Option<usize> {
+    match value {
+        -1 => Some(std::thread::available_parallelism().map_or(1, usize::from)),
+        1.. => Some(value as usize),
+        _ => None,
+    }
+}
+
+// Unlike the in-repository cache, Git's standalone fallback reads the last
+// value of each applicable key as a required integer, even for an absent hook.
+fn standalone_jobs(config: &Config, event: &str) -> Result<usize> {
+    let mut jobs = 1;
+    for key in ["hook.jobs", &format!("hook.{event}.jobs")] {
+        let Some(raw) = config.raw(key) else { continue };
+        let raw = raw.unwrap_or_default();
+        let invalid = |why: &str| {
+            let file = config
+                .entries()
+                .rev()
+                .find(|(_, k, _)| *k == key.as_bytes())
+                .and_then(|(source, _, _)| source.file.as_ref())
+                .map(|path| format!(" in file {}", path.display()))
+                .unwrap_or_default();
+            let value = String::from_utf8_lossy(raw);
+            Error::invalid(format!("bad numeric config value '{value}' for '{key}'{file}: {why}"))
+        };
+        let n = crate::config::integer(raw).map_err(|_| invalid("invalid unit"))?;
+        let n = i32::try_from(n).map_err(|_| invalid("out of range"))?;
+        if let Some(count) = job_count(n) {
+            jobs = count;
+        } else {
+            eprintln!("warning: {key} must be a positive integer or -1, ignoring: {n}");
+        }
+    }
+    Ok(jobs)
+}
+
 impl<'a> Hooks<'a> {
     /// Explicit custom events must still be a single hook-directory entry.
     pub fn valid_name(name: &str) -> bool {
@@ -127,13 +164,21 @@ impl<'a> Hooks<'a> {
             Some(path) => layout.worktree.as_ref().unwrap_or(&layout.git_dir).join(path),
             None => layout.common_dir.join("hooks"),
         };
-        Self::load(Some(directory), &repo.config, Some(repo))
+        Self::load(Some(directory), &repo.config, Some(repo), None)
     }
-    /// Without a repository only configuration can supply hook commands.
+    /// Without a repository, `hook list` reads only system and global configuration.
     pub fn standalone(config: &'a Config) -> Result<Self> {
-        Self::load(None, config, None)
+        Self::load(None, config, None, None)
     }
-    fn load(directory: Option<PathBuf>, config: &'a Config, repo: Option<&'a Repository>) -> Result<Self> {
+    pub fn standalone_run(config: &'a Config, event: &str, requested: usize) -> Result<Self> {
+        Self::load(None, config, None, Some((event, requested)))
+    }
+    fn load(
+        directory: Option<PathBuf>,
+        config: &'a Config,
+        repo: Option<&'a Repository>,
+        standalone_run: Option<(&str, usize)>,
+    ) -> Result<Self> {
         let mut registrations = Registrations::default();
         let mut commands = HashMap::new();
         let mut disabled = HashSet::new();
@@ -142,6 +187,9 @@ impl<'a> Hooks<'a> {
         let mut parallel = HashSet::new();
         for (index, (source, key, v)) in config.entries().enumerate() {
             let Some(key) = key.strip_prefix(b"hook.") else { continue };
+            if repo.is_none() && standalone_run.is_none() && !matches!(source.scope, Scope::Global | Scope::System) {
+                continue;
+            }
             if v.is_none() && needs_value(key) {
                 let key = String::from_utf8_lossy(key);
                 eprintln!("error: missing value for 'hook.{key}'");
@@ -162,16 +210,12 @@ impl<'a> Hooks<'a> {
                 let Some(value) = v else { continue };
                 let event = key.strip_suffix(b".jobs").unwrap_or_default();
                 let parsed = crate::config::integer(value).ok().and_then(|n| i32::try_from(n).ok());
-                let count = match parsed {
-                    Some(-1) => std::thread::available_parallelism().map_or(1, usize::from),
-                    Some(n @ 1..) => n as usize,
-                    _ => {
-                        let key = String::from_utf8_lossy(key);
-                        let value = String::from_utf8_lossy(value);
-                        let constraint = if parsed.is_some() { "a positive integer or -1" } else { "an integer" };
-                        eprintln!("warning: hook.{key} must be {constraint}, ignoring: '{value}'");
-                        continue;
-                    }
+                let Some(count) = parsed.and_then(job_count) else {
+                    let key = String::from_utf8_lossy(key);
+                    let value = String::from_utf8_lossy(value);
+                    let constraint = if parsed.is_some() { "a positive integer or -1" } else { "an integer" };
+                    eprintln!("warning: hook.{key} must be {constraint}, ignoring: '{value}'");
+                    continue;
                 };
                 if jobs.insert(event, count).is_none() && !event.is_empty() {
                     job_names.push(event);
@@ -240,6 +284,11 @@ impl<'a> Hooks<'a> {
                 );
             }
         }
+        // Outside a repository Git discards the temporary jobs cache. Keep
+        // the serial overrides below, but not a shadowed positive setting.
+        if standalone_run.is_some() {
+            jobs.clear();
+        }
         let mut hooks = Self { directory, repo, disabled, disabled_events, jobs, events, parallel };
         for event in order {
             for entry in hooks.events.get_mut(event).into_iter().flatten() {
@@ -262,6 +311,9 @@ impl<'a> Hooks<'a> {
                     entry.command = Some(*cmd);
                 }
             }
+        }
+        if let Some((event, 0)) = standalone_run {
+            hooks.jobs.insert(b"", standalone_jobs(config, event)?);
         }
         Ok(hooks)
     }
