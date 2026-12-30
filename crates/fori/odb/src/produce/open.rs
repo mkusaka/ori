@@ -9,8 +9,9 @@ use crate::{
 };
 use fori_core::{Error, FileMode, HashKind, Id, ObjectHasher, ObjectKind, Result, TempFile, hash_object};
 mod catalog;
+use crate::DraftWriter;
 use catalog::Catalog;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use zlib_rs::{Deflate, DeflateConfig, DeflateFlush, Status};
 
@@ -34,7 +35,7 @@ fn stamp(path: &Path) -> Result<PackStamp> {
 const TINY: usize = 49;
 
 struct Sink {
-    file: BufWriter<TempFile>,
+    file: DraftWriter<TempFile>,
     crc: crc32fast::Hasher,
 }
 impl Write for Sink {
@@ -88,7 +89,7 @@ impl<H: HashKind> ObjectStore<H> {
         let permissions = probe.file().metadata().map_err(failure)?.permissions();
         crate::discard_pack_draft(probe)?;
         let temp = TempFile::new(&self.root.join("pack"), FileMode::Private)?;
-        let sink = Sink { file: BufWriter::with_capacity(65536, temp), crc: Default::default() };
+        let sink = Sink { file: DraftWriter::with_capacity(65536, temp), crc: Default::default() };
         let mut out = Output::start(sink, 0, options.version_three)?;
         // Rehash once the count is known, as when completing a thin pack.
         out.hash = None;
@@ -380,7 +381,7 @@ impl<H: HashKind> OpenPack<'_, H> {
             return Err(invalid());
         }
         if self.is_empty() {
-            crate::discard_pack_draft(self.out.sink.file.into_parts().0)?;
+            crate::discard_pack_draft(self.out.sink.file.discard_buffer())?;
             return Ok(None);
         }
         self.out.sink.flush().map_err(failure)?;
@@ -414,7 +415,7 @@ impl<H: HashKind> OpenPack<'_, H> {
             staged += 1;
             Ok(())
         })?;
-        crate::discard_pack_draft(self.out.sink.file.into_inner().map_err(|e| failure(e.into_error()))?)?;
+        crate::discard_pack_draft(self.out.sink.file.discard_buffer())?;
         loose.commit()?;
         Ok(None)
     }
@@ -432,7 +433,7 @@ impl<H: HashKind> OpenPack<'_, H> {
         {
             return Err(Error::invalid("invalid open pack installation options"));
         }
-        let temp = self.out.sink.file.into_inner().map_err(|e| failure(e.into_error()))?;
+        let temp = self.out.sink.file.finish().map_err(failure)?;
         let count = self.entries.len();
         let checksum = seal(temp.file(), count, self.out.pos)?;
         temp.file().set_permissions(self.permissions).map_err(failure)?;

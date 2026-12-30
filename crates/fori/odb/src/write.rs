@@ -304,7 +304,7 @@ impl<H: HashKind> ObjectStore<H> {
         if level != 1 || !tiny::encode(kind, data, &mut temp)? {
             let z = compressor.get_or_insert_with(|| Deflate::new(level, true, 15));
             let result = (|| {
-                let mut out = io::BufWriter::new(&mut temp);
+                let mut out = crate::DraftWriter::new(&mut temp);
                 compress(z, kind.header(data.len() as u64, &mut [0; 32]), &mut out)?;
                 if !data.is_empty() {
                     compress(z, data, &mut out)?;
@@ -587,7 +587,7 @@ impl<H: HashKind> Transaction<'_, H> {
     ) -> Result<Id<H>> {
         let mut temp = TempFile::new(self.private_dir()?, FileMode::ReadOnly)?;
         let mut z = Deflate::new(self.store.options.compression.unwrap_or(1), true, 15);
-        let mut out = io::BufWriter::new(&mut temp);
+        let mut out = crate::DraftWriter::new(&mut temp);
         compress(&mut z, kind.header(size, &mut [0; 32]), &mut out)?;
         let mut hash = ObjectHasher::<H>::new(kind, size);
         let mut buf = [0; 32768];

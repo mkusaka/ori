@@ -2,18 +2,19 @@
 //! ID order. Split the reverse permutation into fixed-size blocks rather
 //! than keeping four bytes of RAM for every object in an unbounded input.
 use super::{Run, failure, invalid};
+use crate::DraftWriter;
 use fori_core::{FileDigest, FileMode, HashKind, Id, Result, TempFile};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 
 struct Sidecar<H: HashKind> {
-    writer: BufWriter<TempFile>,
+    writer: DraftWriter<TempFile>,
     hash: H::File,
 }
 impl<H: HashKind> Sidecar<H> {
     fn new(dir: &Path) -> Result<Self> {
         let file = TempFile::new(dir, FileMode::ReadOnly)?;
-        Ok(Self { writer: BufWriter::with_capacity(65536, file), hash: Default::default() })
+        Ok(Self { writer: DraftWriter::with_capacity(65536, file), hash: Default::default() })
     }
     fn push(&mut self, bytes: &[u8]) -> Result<()> {
         self.writer.write_all(bytes).map_err(failure)?;
@@ -23,7 +24,7 @@ impl<H: HashKind> Sidecar<H> {
     fn finish(mut self, checksum: Id<H>) -> Result<TempFile> {
         self.push(checksum.as_bytes())?;
         self.writer.write_all(self.hash.finish().as_bytes()).map_err(failure)?;
-        self.writer.into_inner().map_err(|e| failure(e.into_error()))
+        self.writer.finish().map_err(failure)
     }
 }
 impl Run {

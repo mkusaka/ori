@@ -1,11 +1,11 @@
 use super::{ObjectStore, PackOptions, RepackReceipt, invalid};
+use crate::DraftWriter;
 use crate::{
     PackIndex, ReceiveOptions, ReceivedPack,
     receive::{build_sidecars, install_index_files},
     write::shared,
 };
 use fori_core::{Error, HashKind, Id, Result};
-use std::io::BufWriter;
 use std::{fs::File, os::unix::fs::MetadataExt, thread};
 
 impl<H: HashKind> ObjectStore<H> {
@@ -172,7 +172,7 @@ impl<H: HashKind> ObjectStore<H> {
         let mut levels = [9, 1, 0].into_iter();
         let (temp, checksum, rows, path, before) = loop {
             let mut temp = self.pack_temp()?;
-            let sink = BufWriter::with_capacity(65536, &mut temp);
+            let sink = DraftWriter::with_capacity(65536, &mut temp);
             let result = self.pack_ids(ids, &[], &Default::default(), encoding, sink, Some(sources))?;
             let rows = result.rows.filter(|rows| rows.len() == ids.len()).ok_or_else(invalid)?;
             let before = temp.file().metadata().map_err(|e| Error::io("stat", temp.path(), e))?;

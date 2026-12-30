@@ -154,6 +154,12 @@ fn loose_bodies_respect_both_limits() -> Result<()> {
     Ok(())
 }
 
+fn delta_spool(workers: usize) -> Result<(fori_core::TempFile, super::flight::Producer<Sha1>)> {
+    let file = fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private)?;
+    let producer = super::flight::Producer::new(file.file(), workers, 512)?;
+    Ok((file, producer))
+}
+
 #[test]
 fn loose_delta_uses_resolved_body_in_wire_order() -> Result<()> {
     let mut pack = b"PACK\0\0\0\x02\0\0\0\x02\x74".to_vec();
@@ -163,14 +169,47 @@ fn loose_delta_uses_resolved_body_in_wire_order() -> Result<()> {
     pack.extend(compressed(b"a")?);
     checksum::<Sha1>(&mut pack);
     for workers in [1, 4] {
-        let mut file = fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private)?;
-        let mut sender = super::flight::Producer::<Sha1>::new(file.file(), workers, 512)?;
+        let (mut file, mut sender) = delta_spool(workers)?;
         let batch = super::scan_pages(pack.as_slice(), &mut file, false, Some(&mut sender), true)?;
         sender.close()?.finish()?;
         let slots = batch.loose.ok_or_else(super::invalid)?;
         assert_eq!(slots.first().and_then(|s| s.get()).map(Vec::as_slice), Some(b"b".as_slice()));
         assert_eq!(slots.last().and_then(|s| s.get()).map(Vec::as_slice), Some(b"a".as_slice()));
     }
+    Ok(())
+}
+
+#[test]
+fn failed_last_consume_stops_before_delta_page_flush() -> Result<()> {
+    struct RejectWrite(usize);
+    impl io::Write for RejectWrite {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            self.0 += 1;
+            Err(if self.0 == 1 { io::ErrorKind::StorageFull } else { io::ErrorKind::Other }.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    // A stored block crosses the 64 KiB spool boundary on the last
+    // inflate. consume cannot report the failed spill directly.
+    let body = vec![b'a'; 65536];
+    let mut pack = b"PACK\0\0\0\x02\0\0\0\x02\x76".to_vec();
+    pack.extend_from_slice(hash_object::<Sha1>(ObjectKind::Blob, &body)?.as_bytes());
+    pack.extend(compressed(&[0x80, 0x80, 4, 1, 1, b'b'])?);
+    pack.extend([0xb0, 0x80, 0x20]);
+    let mut z = Deflate::new(0, true, 15);
+    compress(&mut z, &body, &mut pack)?;
+    compress(&mut z, &[], &mut pack)?;
+    checksum::<Sha1>(&mut pack);
+    scan::<Sha1>(&pack[..], io::sink(), false)?;
+    let (_file, mut sender) = delta_spool(2)?;
+    let mut target = RejectWrite(0);
+    let result = super::scan_pages(&pack[..], &mut target, false, Some(&mut sender), false);
+    assert_eq!(target.0, 1);
+    let Err(error) = result else { panic!("accepted failed spill") };
+    assert!(matches!(error.reason(), Reason::Io { source, .. } if source.kind() == io::ErrorKind::StorageFull));
+    assert!(sender.close()?.finish()?.is_none());
     Ok(())
 }
 

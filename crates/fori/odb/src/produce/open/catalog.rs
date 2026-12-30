@@ -5,13 +5,14 @@ mod index;
 #[cfg(test)]
 mod tests;
 use super::{Slot, failure, invalid};
+use crate::DraftWriter;
 use crate::{
     ReceiveOptions, ReceivedPack,
     receive::{Row, install_index_files, install_rows},
 };
 use fori_core::{FileMode, HashKind, Id, Result, TempFile};
 use std::collections::HashMap;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
@@ -74,7 +75,7 @@ impl Run {
         let mut right = other.iter()?;
         let mut a = left.next().transpose()?;
         let mut b = right.next().transpose()?;
-        let mut writer = BufWriter::with_capacity(65536, out.file_mut());
+        let mut writer = DraftWriter::with_capacity(65536, out.file_mut());
         loop {
             let row = match (a, b) {
                 (None, None) => break,
@@ -223,7 +224,7 @@ impl<H: HashKind> Catalog<H> {
         })?;
         rows.sort_unstable();
         let mut file = TempFile::new(dir, FileMode::Private)?;
-        let mut writer = BufWriter::with_capacity(65536, file.file_mut());
+        let mut writer = DraftWriter::with_capacity(65536, file.file_mut());
         for row in &rows {
             writer.write_all(&row.0).map_err(failure)?;
         }

@@ -3,10 +3,11 @@ use super::{
     loose::Decoder,
     pack::{self, Entry, Region},
 };
+use crate::DraftWriter;
 use fori_core::{Error, HashKind, Id, ObjectDigest, ObjectHasher, ObjectKind, Result, hash_object};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -122,7 +123,7 @@ fn io_error(e: io::Error) -> Error {
 // Only bytes consumed by the inflater belong in the current entry's CRC.
 struct Incoming<H: HashKind, R, W: Write> {
     input: BufReader<R>,
-    file: BufWriter<W>,
+    file: DraftWriter<W>,
     hash: H::Object,
     crc: crc32fast::Hasher,
     pos: u64,
@@ -191,7 +192,7 @@ fn scan_pages<H: HashKind>(
 ) -> Result<Batch<H>> {
     let mut stream = Incoming::<H, _, _> {
         input: BufReader::with_capacity(65536, input),
-        file: BufWriter::with_capacity(65536, temp),
+        file: DraftWriter::with_capacity(65536, temp),
         hash: H::Object::default(),
         crc: crc32fast::Hasher::new(),
         pos: 0,
@@ -248,6 +249,10 @@ fn scan_pages<H: HashKind>(
             }
         }
         state = Some(decoder.state());
+        // The last consume can fail without another fill_buf before handoff.
+        if let Some(e) = stream.error.take() {
+            return Err(io_error(e));
+        }
         if left != 0 {
             return Err(invalid());
         }
@@ -282,9 +287,6 @@ fn scan_pages<H: HashKind>(
             sender.send(std::mem::take(&mut items), &loose)?;
             page_start = stream.pos;
         }
-    }
-    if let Some(e) = stream.error {
-        return Err(io_error(e));
     }
     let checksum = stream.hash.finish()?;
     let mut trailer = H::Bytes::default();

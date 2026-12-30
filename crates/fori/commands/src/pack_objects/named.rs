@@ -4,7 +4,7 @@ use fori_core::{Error, FileMode, HashKind, Result, TempFile};
 use fori_odb::{ObjectStore, PackStats, ReceiveOptions};
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::io::{BufWriter, Seek, Write};
+use std::io::{Seek, Write};
 
 pub(super) fn write<H: HashKind>(
     ctx: &mut Context<'_>,
@@ -59,7 +59,7 @@ pub(super) fn write<H: HashKind>(
         loop {
             let (ids, rest) = remaining.split_at(count);
             let mut file = TempFile::new(&ctx.repo.layout.objects_dir, FileMode::ReadOnly)?;
-            let mut output = BufWriter::new(&mut file);
+            let mut output = fori_odb::DraftWriter::new(&mut file);
             let (checksum, stats) =
                 match store.write_named_pack_stats(ids, &[], &selection.hints.names, &encoding, &mut output) {
                     Ok(written) => written,
@@ -67,7 +67,7 @@ pub(super) fn write<H: HashKind>(
                         // Discard the entire unpublished attempt. Rebuild from verified
                         // objects, which may have intact copies outside the damaged pack.
                         eprintln!("warning: cannot reuse packed data: {err}");
-                        drop(output.into_parts());
+                        drop(output);
                         fori_odb::discard_pack_draft(file)?;
                         encoding.reuse_objects = false;
                         encoding.reuse_deltas = false;

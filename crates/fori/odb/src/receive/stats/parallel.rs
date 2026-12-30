@@ -11,7 +11,7 @@ use crate::{
 use fori_core::{Error, HashKind, ObjectDigest, ObjectHasher, ObjectKind, Result, hash_object};
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader, BufWriter, Read},
+    io::{self, BufRead, BufReader, Read},
     os::unix::fs::FileExt,
     sync::{Mutex, mpsc},
     thread,
@@ -213,7 +213,7 @@ impl<'a> Page<'a> {
 fn stream<H: HashKind>(file: &File, offset: u64, end: u64, hash: &mut H::Object) -> Result<Item<H>> {
     let mut input = Incoming::<H, _, _> {
         input: BufReader::with_capacity(65536, pack::Region { file, pos: offset, end }),
-        file: BufWriter::new(io::sink()),
+        file: crate::DraftWriter::new(io::sink()),
         hash: std::mem::take(hash),
         crc: crc32fast::Hasher::new(),
         pos: offset,

@@ -1407,7 +1407,7 @@ fn install_loose_batch<H: HashKind>(
     let dir = ctx.repo.layout.objects_dir.join("pack");
     let mut file = TempFile::new(&dir, FileMode::ReadOnly)?;
     let checksum = {
-        let mut out = io::BufWriter::new(&mut file);
+        let mut out = fori_odb::DraftWriter::new(&mut file);
         let sum = store.write_pack(ids, &[], pack, &mut out)?;
         out.flush().map_err(|e| Error::io("flush pack", &dir, e))?;
         sum

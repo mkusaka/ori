@@ -13,6 +13,8 @@ pub use bitmap::{
 mod compat;
 pub use compat::CompatMap;
 mod delta;
+mod draft;
+pub use draft::DraftWriter;
 mod index;
 pub use index::Index as PackIndex;
 mod loose;
