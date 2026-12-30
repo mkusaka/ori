@@ -736,54 +736,100 @@ impl Reserved<'_> {
         self.erase()
     }
 }
+// Parsing trims trailing whitespace, but publication must compare the exact
+// image and generation originally inspected, including an absent target.
+#[derive(PartialEq, Eq)]
+pub(crate) struct RepairLink {
+    path: PathBuf,
+    parent: (u64, u64),
+    original: Option<(Stamp, Vec<u8>)>,
+}
+
+impl RepairLink {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
+        let parent = path.parent().ok_or_else(|| Error::invalid("missing repair directory"))?;
+        let dir = parent.symlink_metadata().map_err(|e| Error::io("inspect repair directory", parent, e))?;
+        if !dir.is_dir() || canonical(parent)? != parent {
+            return Err(Error::invalid("unsafe repair directory"));
+        }
+        let original = if let Some(stamp) = Stamp::get(path)? {
+            let (bytes, meta) = crate::bounded::Budget::new((1 << 20) - 1).regular_file(path)?;
+            if bytes.contains(&0) || Stamp::from_metadata(&meta) != stamp || !stamp.matches(path) {
+                return Err(Error::invalid("invalid or changed worktree link"));
+            }
+            Some((stamp, bytes))
+        } else {
+            None
+        };
+        Ok(Self { path: path.to_owned(), parent: (dir.dev(), dir.ino()), original })
+    }
+
+    pub(crate) fn data(&self) -> Option<&[u8]> {
+        self.original.as_ref().map(|(_, bytes)| bytes.trim_ascii_end())
+    }
+
+    pub(crate) fn preflight(&self) -> Result<()> {
+        let parent = self.path.parent().ok_or_else(|| Error::invalid("missing repair directory"))?;
+        crate::worktree::writable(parent)?;
+        let lock = self.path.with_added_extension("lock");
+        match lock.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::io("inspect repair lock", &lock, e)),
+            Ok(_) => Err(fori_core::Reason::Locked(lock).into()),
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        if Self::read(&self.path)? != *self {
+            return Err(Error::invalid("worktree link changed during repair"));
+        }
+        Ok(())
+    }
+
+    fn install(&self, lock: fori_core::ClosedLock) -> Result<()> {
+        self.check()?;
+        if self.original.is_none() { lock.commit_new() } else { lock.commit() }
+    }
+}
+
 pub(crate) struct Repair {
     lock: Lock,
     registration: Lock,
-    file: PathBuf,
-    pointer: PathBuf,
-    previous: Option<Vec<u8>>,
-    back: Option<Vec<u8>>,
+    file: RepairLink,
+    pointer: RepairLink,
 }
 impl Repair {
-    pub(crate) fn take(root: &Path, dir: &Path, previous: Option<Vec<u8>>, back: Option<Vec<u8>>) -> Result<Self> {
-        let file = root.join(".git");
-        let pointer = dir.join("gitdir");
-        let lock = Lock::take(&file, FileMode::Normal)?;
-        let registration = Lock::take(&pointer, FileMode::Normal)?;
-        if canonical(root)? != root
-            || canonical(dir)? != dir
-            || link_data(&file)? != previous
-            || link_data(&pointer)? != back
-        {
-            return Err(Error::invalid("worktree link changed during repair"));
-        }
-        Ok(Self { lock, registration, file, pointer, previous, back })
+    pub(crate) fn take(file: RepairLink, pointer: RepairLink) -> Result<Self> {
+        file.check()?;
+        pointer.check()?;
+        let lock = Lock::take(&file.path, FileMode::Normal)?;
+        lock.protect_empty()?;
+        let registration = Lock::take(&pointer.path, FileMode::Normal)?;
+        registration.protect_empty()?;
+        file.check()?;
+        pointer.check()?;
+        Ok(Self { lock, registration, file, pointer })
     }
     pub(crate) fn publish(self, backlink: Vec<u8>, target: Vec<u8>) -> Result<()> {
-        let Self { mut lock, mut registration, file, pointer, previous, back } = self;
-        lock.file_mut()
-            .write_all(&[b"gitdir: ".as_slice(), &target, b"\n"].concat())
-            .map_err(|e| Error::io("repair worktree link", &file, e))?;
-        registration
-            .file_mut()
-            .write_all(&[backlink.as_slice(), b"\n"].concat())
-            .map_err(|e| Error::io("repair worktree link", &pointer, e))?;
-        if !unchanged(lock.path(), lock.file())
-            || !unchanged(registration.path(), registration.file())
-            || link_data(&file)? != previous
-            || link_data(&pointer)? != back
-        {
-            return Err(Error::invalid("worktree link changed during repair"));
-        }
-        lock.commit()?;
-        if !unchanged(registration.path(), registration.file())
-            || link_data(&pointer)? != back
-            || link_data(&file)?.as_deref() != Some(&[b"gitdir: ".as_slice(), &target].concat())
-        {
-            return Err(Error::invalid("worktree changed before backlink repair"));
-        }
-        registration.commit()?;
-        Ok(())
+        let Self { mut lock, mut registration, file, pointer } = self;
+        let front = [b"gitdir: ".as_slice(), &target, b"\n"].concat();
+        let back = [backlink.as_slice(), b"\n"].concat();
+        lock.protect_empty()?;
+        let written = lock.file_mut().write_all(&front);
+        let (lock, front_meta) = super::seal_draft(lock, &front, "inspect repair draft")?;
+        written.map_err(|e| Error::io("repair worktree link", &file.path, e))?;
+        registration.protect_empty()?;
+        let written = registration.file_mut().write_all(&back);
+        let (registration, back_meta) = super::seal_draft(registration, &back, "inspect repair draft")?;
+        written.map_err(|e| Error::io("repair worktree link", &pointer.path, e))?;
+        let _published = fori_core::pin_verified_file(lock.path(), &front_meta, &front)?;
+        fori_core::verify_file(registration.path(), &back_meta, &back)?;
+        pointer.check()?;
+        file.install(lock)?;
+        // Do not roll back over a peer that took ownership after the first rename.
+        fori_core::verify_file(&file.path, &front_meta, &front)
+            .and_then(|()| pointer.install(registration))
+            .map_err(|e| Error::invalid(format!("gitfile published; check backlink {}: {e}", pointer.path.display())))
     }
 }
 fn needs_lf(reason: &[u8]) -> bool {
@@ -818,12 +864,25 @@ fn a_foreign_lock_pin_stops_both_finish_and_cleanup() -> std::result::Result<(),
 }
 
 #[test]
+fn repair_preserves_a_draft_edited_before_sealing() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let stage = super::claim::Claimed::scratch(None)?;
+    let mut lock = Lock::take(&stage.path().join("gitdir"), FileMode::Normal)?;
+    lock.protect_empty()?;
+    lock.write_all(b"ours\n")?;
+    let path = lock.path().to_owned();
+    fs::write(&path, b"peer\n")?;
+    assert!(super::seal_draft(lock, b"ours\n", "inspect repair draft").is_err());
+    assert_eq!(fs::read(path)?, b"peer\n");
+    Ok(())
+}
+
+#[test]
 fn repair_rechecks_backlink_under_lock() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let stage = super::claim::Claimed::scratch(None)?;
     let root = stage.path();
     let admin = root.join("admin");
     fs::create_dir(&admin)?;
-    let repair = Repair::take(root, &admin, None, None)?;
+    let repair = Repair::take(RepairLink::read(&root.join(".git"))?, RepairLink::read(&admin.join("gitdir"))?)?;
     fs::write(admin.join("gitdir"), b"peer\n")?;
     assert!(repair.publish(b".git".to_vec(), b"admin".to_vec()).is_err());
     assert!(!root.join(".git").exists());

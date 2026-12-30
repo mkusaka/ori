@@ -86,10 +86,14 @@ fn per_tree_config(dir: &Path) -> Result<Option<(fori_repo::Config, Vec<u8>)>> {
 }
 
 pub(crate) fn registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
-    enumerate(ctx, None)
+    enumerate(ctx, None, read)
 }
 
-fn enumerate(ctx: &Context<'_>, prune: Option<bool>) -> Result<Vec<Registration>> {
+fn enumerate(
+    ctx: &Context<'_>,
+    prune: Option<bool>,
+    mut read_backlink: impl FnMut(&Path) -> Result<Option<Vec<u8>>>,
+) -> Result<Vec<Registration>> {
     let pruning = prune.is_some();
     let layout = &ctx.repo.layout;
     let dir = layout.common_dir.clone();
@@ -165,7 +169,7 @@ fn enumerate(ctx: &Context<'_>, prune: Option<bool>) -> Result<Vec<Registration>
             }
             Some(link)
         } else {
-            read(&dir.join("gitdir"))?
+            read_backlink(&dir.join("gitdir"))?
         };
         let Some(link) = link else { continue };
         if link.is_empty() {

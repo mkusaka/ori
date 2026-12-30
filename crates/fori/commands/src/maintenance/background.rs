@@ -235,7 +235,7 @@ impl Diagnostic {
             }
             Ok(())
         });
-        let (lock, meta) = crate::gc::seal_draft(lock, &expected)?;
+        let (lock, meta) = crate::effects::seal_draft(lock, &expected, "inspect GC draft")?;
         written.map_err(|e| Error::io("write GC diagnostic", lock.path(), e))?;
         if meta.len() != expected.len() as u64 {
             return Err(Error::invalid("gc.log draft changed during collection"));

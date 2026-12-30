@@ -8,9 +8,9 @@ use fori_core::{Error, FileMode, Format, HashKind, Lock, Result, Sha1, Sha256};
 use rustix::process::{Pid, test_kill_process};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -861,35 +861,6 @@ fn active(path: &Path, host: &[u8]) -> Result<Option<Error>> {
     ))))
 }
 
-// A failed write owns at most the prefix advanced by the writer's descriptor.
-fn check_draft(lock: &Lock, expected: &[u8]) -> Result<Stamp> {
-    let inspect = |e| Error::io("inspect GC draft", lock.path(), e);
-    let changed = || Error::invalid(format!("GC draft changed: '{}'", lock.path().display()));
-    let mut file = lock.file();
-    let meta = file.metadata().map_err(inspect)?;
-    let stamp = Stamp::from_metadata(&meta);
-    let written = file.stream_position().map_err(inspect)?;
-    if meta.nlink() != 1 || stamp.len != written || written > expected.len() as u64 {
-        return Err(changed());
-    }
-    let mut actual = vec![0; written as usize];
-    file.read_exact_at(&mut actual, 0).map_err(inspect)?;
-    if actual != expected[..actual.len()] || !stamp.matches(lock.path()) {
-        return Err(changed());
-    }
-    Ok(stamp)
-}
-
-pub(crate) fn seal_draft(lock: Lock, expected: &[u8]) -> Result<(fori_core::ClosedLock, std::fs::Metadata)> {
-    match check_draft(&lock, expected) {
-        Ok(stamp) => lock.close_sealed_if(|meta| Stamp::from_metadata(meta) == stamp),
-        Err(err) => {
-            lock.close_disputed()?;
-            Err(err)
-        }
-    }
-}
-
 enum Collector {
     Owned(Guard),
     Busy(Error),
@@ -934,7 +905,7 @@ impl Guard {
             .and_then(|()| lock.write_all(host))
             .map_err(|e| Error::io("write gc.pid", path, e));
         // On a write error only the prefix actually written is ours to retire.
-        let (lock, meta) = seal_draft(lock, &expected)?;
+        let (lock, meta) = crate::effects::seal_draft(lock, &expected, "inspect GC draft")?;
         result?;
         if previous.is_some() {
             if Stamp::get(path)? != previous {

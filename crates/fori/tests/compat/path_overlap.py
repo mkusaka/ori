@@ -2325,6 +2325,207 @@ def prune_batch(base, trace, table, change):
     r.git('fsck --full --strict')
 
 
+def repair_peer(base, trace, table, phase, side, change):
+    r = Repo(base, FORI, trace, table)
+    root, admin = base/'linked', r.dot/'worktrees/linked'
+    r.git('worktree add -q --detach ../linked HEAD')
+    (root/'draft').write_bytes(b'saved\n')
+    r.git('-C ../linked add draft')
+    r.git('-C ../linked update-ref refs/worktree/peer HEAD^')
+    file, pointer = root/'.git', admin/'gitdir'
+    links = [file, pointer]
+    locks = [root/'.git.lock', admin/'gitdir.lock']
+    victim = (locks if change == 'draft' else links)[side]
+    if change == 'create':
+        victim.unlink()
+    index = admin/'index'
+
+    def image(path):
+        return (path.stat().st_ino, path.read_bytes()) if path.exists() else None
+
+    before = [image(p) for p in links]
+    saved = image(index)
+    receipt = []
+
+    def peer():
+        check(not receipt and locks[1].is_file(), 'missed backlink reservation')
+        if change == 'replace':
+            shutil.copy2(victim, base/'new')
+            (base/'new').replace(victim)
+        elif change == 'space':
+            with victim.open('ab') as out:
+                out.write(b' \t\n')
+        elif change in ('draft', 'create'):
+            victim.write_bytes(b'peer draft\n')
+        elif change == 'other':
+            r.git('update-ref refs/heads/side HEAD^')
+        receipt.append((image(victim), [image(p) for p in links]))
+
+    command = 'worktree repair --relative-paths'
+    if change == 'create' and side:
+        command += ' ../linked'
+    if phase == 'take':
+        status, other = r.overlap(command, 'after-create worktrees/linked/gitdir.lock', 'rev-parse HEAD',
+                                  pause_candidate=True, held=['worktrees/linked/gitdir.lock'], receipt=peer,
+                                  success=(change == 'other', True))
+        check(not other and not r.errors, ('repair gate', r.errors))
+        err = r.gated_stderr
+    else:
+        gates = base/'gates'
+        gates.mkdir()
+        env = dict(r.env, **trace, OV_MOVE_DIR=str(gates))
+        stop = {'format': ('rename-after-', 'config'), 'between': ('rename-after-', '.git'),
+                'install': ('rename-before-', victim.name)}[phase]
+        with subprocess.Popen(argv(FORI, command), cwd=r.root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                deadline = time.monotonic() + TIMEOUT
+                while proc.poll() is None:
+                    check(time.monotonic() < deadline, 'repair publication timeout')
+                    for marker in gates.iterdir():
+                        if marker.name.startswith(stop[0]) and Path(os.readlink(marker)).name == stop[1]:
+                            peer()
+                        marker.unlink()
+                    time.sleep(.002)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                _, err = proc.communicate(timeout=TIMEOUT)
+        status = proc.returncode
+    check(len(receipt) == 1 and image(index) == saved, ('missed repair or changed index', phase, side, change))
+    if change == 'other':
+        check(not status and r.oid('side') == r.a, ('unrelated edit refused', err))
+    else:
+        check(status == 128 and image(victim) == receipt[0][0], ('overwrote repair peer', phase, side, change, status, err))
+        check([image(p) for p in links] == receipt[0][1], 'published another link after conflict')
+        if phase == 'between' or (phase == 'install' and side):
+            check(b'gitfile published' in err and os.fsencode(pointer) in err, ('unreported partial repair', err))
+        else:
+            check(receipt[0][1][1-side] == before[1-side], 'changed second link before publication')
+        if change == 'draft':
+            victim.unlink()
+        elif change == 'create':
+            victim.unlink()
+        elif change == 'space':
+            victim.write_bytes(receipt[0][0][1][:-3])
+    check(not any(p.exists() for p in locks), 'repair lock leaked')
+    # Retry only after verifying the peer and removing deliberate obstructions.
+    r.git('worktree repair --relative-paths ../linked' if file.exists() else 'worktree repair --relative-paths')
+    check(r.git('show :draft', cwd=root) == b'saved', 'lost staged work during repair')
+    check(r.git('rev-parse refs/worktree/peer', cwd=root).decode() == r.a, 'lost private ref during repair')
+    r.git('fsck --full --strict', cwd=root)
+    r.git('fsck --full --strict')
+
+
+def repair_batch(base, trace, table, side, blocked):
+    r = Repo(base, FORI, trace, table)
+    for name in ('first', 'last'):
+        r.git('worktree add -q --detach ../' + name + ' HEAD')
+    paths = []
+    # Repair plans are ordered by checkout path, not directory enumeration order.
+    for admin in sorted((r.dot/'worktrees').iterdir()):
+        paths.extend([base/admin.name/'.git', admin/'gitdir'])
+    target = paths[-2 + side]
+    lock = target.with_name(target.name + '.lock')
+    if blocked == 'later':
+        changed = []
+
+        def peer():
+            shutil.copy2(target, base/'new')
+            (base/'new').replace(target)
+            changed.append([(p.stat().st_ino, p.read_bytes()) for p in paths[-2:]])
+
+        held = 'worktrees/first/gitdir.lock'
+        status = r.overlap('worktree repair --relative-paths', 'after-create ' + held, 'rev-parse HEAD',
+                           pause_candidate=True, held=[held], receipt=peer, success=(False, True))
+        check(status == (128, 0) and not r.errors, ('later repair gate', status, r.errors))
+        check(changed == [[(p.stat().st_ino, p.read_bytes()) for p in paths[-2:]]], 'replaced later peer')
+        check(paths[0].read_bytes().startswith(b'gitdir: ../'), 'missed earlier repair')
+        r.git('fsck --full --strict')
+        return
+    if blocked == 'permission':
+        target.parent.chmod(0o555)
+        if os.access(target.parent, os.W_OK):
+            target.parent.chmod(0o755)
+            print('Cannot exercise repair permission denial with writable mode 0555')
+            return
+    elif blocked == 'dangling':
+        lock.symlink_to('absent')
+    else:
+        lock.write_bytes(b'peer\n')
+    paths.append(r.dot/'config')
+    def image():
+        return [(p.stat().st_ino, p.read_bytes()) for p in paths]
+    before = image()
+    try:
+        result = r.run('worktree repair --relative-paths', exe=FORI)
+        check(result.returncode == 128 and image() == before, ('partial repair batch', blocked, side, result.stderr))
+        if blocked == 'dangling':
+            check(os.readlink(lock) == 'absent', 'removed foreign symlink')
+        elif blocked == 'lock':
+            check(lock.read_bytes() == b'peer\n', 'lost foreign lock')
+    finally:
+        if blocked == 'permission':
+            target.parent.chmod(0o755)
+        else:
+            lock.unlink()
+    result = r.run('worktree repair --relative-paths', exe=FORI)
+    check(not result.returncode and all(not p.read_bytes().startswith((b'gitdir: /', b'/')) for p in paths[:-1]),
+          ('repair retry failed', result.stderr))
+    r.git('fsck --full --strict')
+
+
+def repair_duplicate(base, trace, table):
+    r = Repo(base, FORI, trace, table)
+    r.git('worktree add -q --detach ../linked HEAD')
+    admin = r.dot/'worktrees/linked'
+    duplicate = admin.parent/'duplicate'
+    shutil.copytree(admin, duplicate)
+    link = base/'linked/.git'
+    link.unlink()
+    paths = [r.dot/'config', admin/'gitdir', duplicate/'gitdir']
+    before = [(p.stat().st_ino, p.read_bytes()) for p in paths]
+    result = r.run('worktree repair --relative-paths', exe=FORI)
+    check(result.returncode == 128 and not link.exists(), ('ambiguous repair', result.stderr))
+    check(before == [(p.stat().st_ino, p.read_bytes()) for p in paths], 'changed ambiguous registration')
+    shutil.rmtree(duplicate)
+    result = r.run('worktree repair --relative-paths', exe=FORI)
+    check(not result.returncode and link.is_file(), ('unambiguous repair failed', result.stderr))
+    r.git('fsck --full --strict')
+
+
+def repair_descriptors(base, trace, table):
+    r = Repo(base, FORI, trace, table)
+    r.git('worktree add -q --no-checkout --detach ../linked HEAD')
+    admin = r.dot/'worktrees/linked'
+    for i in range(48):
+        copy = admin.parent/str(i)
+        shutil.copytree(admin, copy)
+        root = base/str(i)
+        root.mkdir()
+        (copy/'gitdir').write_bytes(os.fsencode(root/'.git') + b'\n')
+        (root/'.git').write_bytes(b'gitdir: ' + os.fsencode(copy) + b'\n')
+    limited(r, 'worktree repair --relative-paths', cap=48)
+    for directory in admin.parent.iterdir():
+        check(not os.path.isabs((directory/'gitdir').read_bytes().strip()), 'missed repair under descriptor limit')
+        check((base/directory.name/'.git').read_bytes().startswith(b'gitdir: ../'), 'missed gitfile')
+    r.git('fsck --full --strict')
+
+
+def repair_peers(base, trace, table):
+    repair_descriptors(base/'descriptors', trace, table)
+    repair_duplicate(base/'duplicate', trace, table)
+    for side in (0, 1):
+        for phase in ('take', 'format', 'between'):
+            for change in ('replace', 'space', 'draft', 'other'):
+                if phase == 'between' and change == 'draft' and not side:
+                    continue
+                repair_peer(base/phase/str(side)/change, trace, table, phase, side, change)
+        repair_peer(base/'install'/str(side), trace, table, 'install', side, 'create')
+        for blocked in ('lock', 'permission', 'dangling', 'later'):
+            repair_batch(base/'batch'/str(side)/blocked, trace, table, side, blocked)
+
+
 def retirement_collision(base, trace, table):
     r = Repo(base, FORI, trace, table)
     root, offline = base/'linked', base/'offline'
@@ -2576,6 +2777,7 @@ def retire_refs(base, trace, table):
         pending_metadata(base/'table-draft', trace, table, 'reftable/peer.ref', 'prepared')
     for change in ('config.worktree.lock', 'sequencer/todo'):
         pending_metadata(base/'veto'/change, trace, table, change, 'prepared')
+    repair_peers(base/'repair', trace, table)
     private_history_peers(base/'history', trace, table)
     cleanup_peers(base/'cleanup', trace, table)
     if not table:

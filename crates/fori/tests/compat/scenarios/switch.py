@@ -3797,6 +3797,25 @@ def worktree_repair_main(r):
     yield step('worktree', 'list', '--porcelain')
 
 
+def worktree_repair_batch(r):
+    seed(r)
+    for name in ('first', 'second'):
+        r.setup('worktree', 'add', '-q', '--detach', '../' + name)
+        r.setup('-C', '../' + name, 'update-ref', 'refs/worktree/keep', 'HEAD')
+    (r.base / 'first/.git').unlink()
+    second = r.root / '.git/worktrees/second/gitdir'
+    second.unlink()
+    yield step('worktree', 'repair', '--relative-paths', '../second')
+    for name in ('first', 'second'):
+        link = r.base / name / '.git'
+        back = r.root / '.git/worktrees' / name / 'gitdir'
+        assert link.read_bytes().startswith(b'gitdir: ../') and not os.path.isabs(back.read_bytes().rstrip())
+        assert (back.parent / os.fsdecode(back.read_bytes().rstrip())).resolve() == link.resolve()
+        assert r.setup('-C', '../' + name, 'rev-parse', 'refs/worktree/keep') == r.setup('rev-parse', 'HEAD')
+    yield step('worktree', 'repair', '--no-relative-paths', '../second', '../first', '../second')
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
 def worktree_repair_options(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '--detach', '../linked')
@@ -6738,6 +6757,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.conflict-extras': stash_conflict_extras, 'stash.empty-dirs': stash_empty_dirs,
          'worktree.remote': worktree_remote, 'worktree.failure': worktree_failure, 'worktree.reuse': worktree_reuse, 'switch.sparse': sparse, 'worktree.repair': worktree_repair,
          'worktree.repair-main': worktree_repair_main,
+         'worktree.repair-batch': worktree_repair_batch,
          'worktree.repair-options': worktree_repair_options,
          'worktree.repair-dash': worktree_repair_dash,
          'worktree.repair-relative': worktree_repair_relative,

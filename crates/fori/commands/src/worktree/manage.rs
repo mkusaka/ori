@@ -1,7 +1,7 @@
 use super::{Context, Error, ExitStatus, HashKind, Registration, Result, fs, read, registrations};
 use crate::effects::registration::{
-    LinkedRoot, OwnedRegistration, Repair, Reserved, Retirement, canonical, link_data, linked_dir, ownership, pin,
-    unchanged,
+    LinkedRoot, OwnedRegistration, Repair, RepairLink, Reserved, Retirement, canonical, link_data, linked_dir,
+    ownership, pin, unchanged,
 };
 use crate::stage::Snapshot;
 use std::{
@@ -314,7 +314,7 @@ fn dirty(ctx: &Context<'_>, wt: &Registration, refresh: bool) -> Result<bool> {
     Ok(status != ExitStatus::Success || output.0)
 }
 pub(super) fn prune(ctx: &Context<'_>, dry: bool, verbose: bool, expiry: u64) -> Result<ExitStatus> {
-    let trees = super::enumerate(ctx, Some(dry || verbose))?;
+    let trees = super::enumerate(ctx, Some(dry || verbose), read)?;
     let mut roots = std::collections::HashMap::new();
     for wt in &trees {
         *roots.entry(&wt.root).or_insert(0usize) += 1;
@@ -388,14 +388,29 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
         Ok(options) => options,
         Err(status) => return Ok(status),
     };
-    let trees = registrations(ctx)?;
     if cmd == b"repair" {
+        // Keep the very image that selected the checkout, not a later reread.
+        let mut backlinks = std::collections::BTreeMap::new();
+        let trees = super::enumerate(ctx, None, |path| {
+            let image = RepairLink::read(path)?;
+            let data = image.data().map(<[u8]>::to_vec);
+            backlinks.insert(path.to_owned(), image);
+            Ok(data)
+        })?;
         let relative = relative.unwrap_or(ctx.repo.config.boolean("worktree.userelativepaths", false)?);
         let mut explicit = std::collections::BTreeMap::new();
         let mut inspected = std::collections::BTreeMap::new();
+        let mut order = std::collections::BTreeMap::new();
+        let mut by_dir = std::collections::BTreeMap::new();
+        let mut roots = std::collections::BTreeMap::new();
+        for wt in &trees {
+            by_dir.insert(&wt.dir, wt);
+            *roots.entry(&wt.root).or_insert(0usize) += 1;
+        }
         let mut invalid = false;
         let base = ctx.repo.layout.worktree.as_ref().unwrap_or(&ctx.cwd);
         if paths.is_empty() && ctx.repo.layout.git_dir != ctx.repo.layout.common_dir {
+            order.insert(ctx.repo.layout.git_dir.clone(), 0);
             explicit.insert(ctx.repo.layout.git_dir.clone(), canonical(ctx.root()?)?);
         }
         for arg in paths {
@@ -414,7 +429,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
                 invalid = true;
                 continue;
             }
-            let data = link_data(&file)?.unwrap_or_default();
+            let image = RepairLink::read(&file)?;
+            let data = image.data().unwrap_or_default();
             let Some(target) = data.strip_prefix(b"gitdir: ").filter(|s| !s.is_empty()) else {
                 eprintln!("error: unable to locate repository; .git file broken: {}", file.display());
                 invalid = true;
@@ -437,7 +453,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
             // A moved pair can still name the previous common directory.
             // Never redirect a live link on just a matching worktree id.
             if old != dir && !old.canonicalize().is_ok_and(|path| path == dir) {
-                let Some(wt) = trees.iter().find(|wt| wt.dir == dir) else {
+                let Some(wt) = by_dir.get(&dir) else {
                     return Err(Error::invalid("unrelated worktree gitfile"));
                 };
                 if (exists(&old)? || exists(&wt.root)?) && !copied_pair(&old, &wt.root, &dir, &root)? {
@@ -447,7 +463,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
             if explicit.get(&dir).is_some_and(|prior| *prior != root) {
                 return Err(Error::invalid("conflicting worktree repair paths"));
             }
-            inspected.insert(dir.clone(), data);
+            if inspected.get(&dir).is_some_and(|prior| prior != &image) {
+                return Err(Error::invalid("worktree link changed during repair"));
+            }
+            order.entry(dir.clone()).or_insert(explicit.len());
+            inspected.insert(dir.clone(), image);
             explicit.insert(dir, root);
         }
         if invalid {
@@ -455,11 +475,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
         }
         let mut format = super::add::link_format(ctx, relative)?;
         let mut changes = Vec::new();
+        let mut destinations = std::collections::BTreeSet::new();
         // A main worktree move leaves linked roots in place but their
         // gitfiles still name the former common directory. Do not overwrite
         // an unrelated registration, even if the worktree id is the same.
         let known = trees.iter().filter(|wt| !wt.main).map(|wt| (&wt.dir, &wt.root));
-        let missing = explicit.iter().filter(|(dir, _)| !trees.iter().any(|wt| wt.dir == **dir));
+        let missing = explicit.iter().filter(|(dir, _)| !by_dir.contains_key(*dir));
         for (dir, registered) in known.chain(missing) {
             let selected = explicit.get(dir);
             let root = selected.unwrap_or(registered);
@@ -475,27 +496,30 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
             }
             let file = root.join(".git");
             let pointer = dir.join("gitdir");
-            let back = link_data(&pointer)?;
+            let backlink = backlinks.remove(&pointer).ok_or_else(|| Error::invalid("unregistered worktree"))?;
+            let back = backlink.data();
             if file.symlink_metadata().is_ok_and(|m| !m.is_file()) {
                 eprintln!("error: .git is not a file: {}", root.display());
                 return Ok(ExitStatus::Failure);
             }
-            let data = link_data(&file)?;
-            if inspected.get(dir).is_some_and(|prior| data.as_ref() != Some(prior)) {
+            let gitfile = RepairLink::read(&file)?;
+            if inspected.get(dir).is_some_and(|prior| prior != &gitfile) {
                 return Err(Error::invalid("worktree link changed during repair"));
             }
             let mut misplaced = None;
+            let mut priority = order.get(dir).copied().unwrap_or(usize::MAX);
             let reason = if back.is_none() && selected.is_some() {
                 Some(("gitdir unreadable", pointer))
             } else if selected.is_some()
-                && back.as_deref().is_some_and(|b| Path::new(OsStr::from_bytes(b)).is_relative() != relative)
+                && back.is_some_and(|b| Path::new(OsStr::from_bytes(b)).is_relative() != relative)
             {
                 Some(("gitdir absolute/relative path mismatch", pointer))
             } else if root != registered {
                 Some(("gitdir incorrect", pointer))
             } else {
+                priority = usize::MAX;
                 let broken = (".git file broken", root.clone());
-                if let Some(data) = &data {
+                if let Some(data) = gitfile.data() {
                     let link =
                         data.strip_prefix(b"gitdir: ").ok_or_else(|| Error::invalid("invalid worktree gitfile"))?;
                     let path = Path::new(OsStr::from_bytes(link));
@@ -506,7 +530,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
                     } else if !exists(&old)? {
                         Some(broken)
                     } else if selected.is_none()
-                        && trees.iter().filter(|wt| wt.root == *root).count() == 1
+                        && roots.get(root) == Some(&1)
                         && misplaced_link::<H>(ctx, root, dir, &old)?
                     {
                         misplaced = Some(old);
@@ -519,11 +543,18 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
                 }
             };
             if let Some(reason) = reason {
-                changes.push((root, dir, data, back, reason, misplaced));
+                if !destinations.insert(root) {
+                    return Err(Error::invalid("conflicting worktree repair destinations"));
+                }
+                gitfile.preflight()?;
+                backlink.preflight()?;
+                changes.push((priority, root, dir, gitfile, backlink, reason, misplaced));
             }
         }
-        for (root, dir, previous, back, (reason, label), misplaced) in changes {
-            let repair = Repair::take(root, dir, previous, back)?;
+        // Git repairs explicit backlinks in argument order before scanning gitfiles.
+        changes.sort_by_key(|change| change.0);
+        for (_, root, dir, gitfile, backlink, (reason, label), misplaced) in changes {
+            let repair = Repair::take(gitfile, backlink)?;
             if let Some(other) = misplaced
                 && !misplaced_link::<H>(ctx, root, dir, &other)?
             {
@@ -538,6 +569,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
         }
         return Ok(ExitStatus::Success);
     }
+    let trees = registrations(ctx)?;
     let src = paths[0];
     let dest = paths.get(1).copied();
     let wt = super::selection::lookup(ctx, &trees, src)?;
