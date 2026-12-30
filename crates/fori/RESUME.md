@@ -4,6 +4,8 @@ Start at the repository root on macOS or Linux. Read [HANDOFF.md](HANDOFF.md) be
 
 For new overlap archives, run `python3 -B crates/fori/tests/compat/overlap_results.py ARCHIVE.zip` at the tested revision. Check the workflow result separately. The pair summary does not cover path writers or transport interruptions, and older archives lack transport exit records.
 
+Compare saved writer-error archives with `python3 -B crates/fori/tests/compat/io_delta.py BEFORE AFTER`. Match each directory to its tested revision and verify all expected shards independently. A vanished failure without an exact positive site receipt is not a confirmed repair.
+
 ## Build and smoke test
 
 Use Bash, Python, rustup and native build tools. Match the [CI toolchain](../../.github/workflows/fori.yml). Run Cargo inside `crates/fori` so it reads the [target configuration](.cargo/config.toml).

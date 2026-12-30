@@ -1525,12 +1525,14 @@ def effects(opts, trial):
                 print('FAIL', writer, 'baseline', repr(exc), flush=True)
                 continue
             print(writer, opts.kind, 'baseline', dict(Counter(s[0] for s in candidate)), flush=True)
+            print('site trials', writer, sum(1 if full else len(ERRORS) for _, _, full in trials))
             upstream = None
             retries = Counter()
             for (op, nth, path), purpose, full in trials:
                 for error in ((errno.ENOSPC,) if full else ERRORS):
                     planned += 1
                     site = (op, nth, path, error)
+                    label = 'full disk' if full else errno.errorcode[error]
                     try:
                         diagnostics = []
                         retirement = writer == 'linked-remove' and retired_unlink(op, path)
@@ -1640,6 +1642,7 @@ def effects(opts, trial):
                                     if diagnostics:
                                         raise RuntimeError(('missing recovery location', diagnostics))
                                     passed += 1
+                                    print('verified site', writer, label, site)
                                     continue
                                 action, target, reason = equivalent
                                 match, = [s for s, _ in upstream if s[0] == action and s[2] == target]
@@ -1655,7 +1658,9 @@ def effects(opts, trial):
                         passed += 1
                     except Exception as exc:
                         failures += 1
-                        print('FAIL', writer, 'full disk' if full else errno.errorcode[error], site, repr(exc), flush=True)
+                        print('FAIL', writer, label, site, repr(exc), flush=True)
+                    else:
+                        print('verified site', writer, label, site)
             if retries:
                 print(writer, 'retry counts', dict(retries), flush=True)
     print('I/O writers', len(opts.effects), 'planned', planned, 'passed', passed, 'failures', failures)
