@@ -128,8 +128,13 @@ on one system does not block samples on the other. Check that the SHA-256
 printed by each restore matches that system's producer. Each sample still
 installs its own Git and runs on a separate hosted machine. Compact runs
 use three Linux and two Mac slots. The APFS-only plan omits Linux entirely.
-The join publishes available summaries before checking the planned artifact
-names and platform verdicts. A partial summary is not an acceptance result.
+The join checks the exact artifact names and both platform verdicts before
+reporting. It includes only planned, nonempty sample files. If one platform's
+join fails, its partial table is discarded and the other join still runs.
+A failed download suppresses both tables because files may be truncated.
+Missing or extra artifacts, a failed matrix or a failed join keep the job
+red and mark the summary as diagnostic. The APFS-only plan does not require
+a Linux table. A successful join is not a performance acceptance result.
 
 ### Complete revision
 

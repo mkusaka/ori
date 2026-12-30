@@ -1,12 +1,17 @@
 """Check downloaded benchmark inventory separately from the statistical summary."""
+import argparse
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryFile
 
 
-def check(root, replicas, shards, results):
+def inventory(root, replicas, shards, results):
     expected = {
-        f"raw-{replica['os']}-{replica['job']}-{shard['id']}"
+        f"raw-{replica['os']}-{replica['job']}-{shard['id']}": replica['os']
         for replica in replicas for shard in shards
     }
     if not expected or len(expected) != len(replicas) * len(shards):
@@ -20,22 +25,83 @@ def check(root, replicas, shards, results):
         required = 'success' if system in systems else 'skipped'
         if result != required:
             errors.append(f'{system}: expected {required}, got {result}')
-    for name in sorted(expected - found):
+    panels = {system: [] for system in systems}
+    for name in sorted(expected.keys() - found):
         errors.append(f'missing: {name}')
-    for name in sorted(found - expected):
+    for name in sorted(found - expected.keys()):
         errors.append(f'unplanned: {name}')
-    for name in sorted(expected & found):
+    for name in sorted(expected.keys() & found):
         path = root / name / 'samples.json'
         if not path.is_file() or not path.stat().st_size:
             errors.append(f'missing or empty: {path}')
+        else:
+            panels[expected[name]].append(path)
+    return panels, errors
+
+
+def check(root, replicas, shards, results):
+    panels, errors = inventory(root, replicas, shards, results)
     if errors:
         raise ValueError('\n'.join(errors))
-    print(f'{len(expected)} planned benchmark samples present')
+    print(f'{sum(map(len, panels.values()))} planned benchmark samples present')
+
+
+def join_panels(output, panels, results, errors):
+    for system in results:
+        if system not in panels:
+            continue
+        files = panels[system]
+        print(f'\n## {system}\n', file=output)
+        if not files:
+            print('No planned samples returned.', file=output)
+            continue
+        # Never splice a failed join's partial table into the published report.
+        output.flush()
+        start = output.tell()
+        proc = subprocess.run([sys.executable, Path(__file__).with_name('join.py'), *files], stdout=output)
+        if proc.returncode:
+            errors.append(f'{system}: join exited {proc.returncode}')
+            output.seek(start)
+            output.truncate()
+            print('Join failed. See the job log and raw samples.', file=output)
+
+
+def summarize(root, replicas, shards, results, commit, ref, download):
+    panels, errors = inventory(root, replicas, shards, results)
+    with TemporaryFile(mode='w+') as tables:
+        if download == 'success':
+            join_panels(tables, panels, results, errors)
+        else:
+            errors.append(f'artifact download: {download}')
+            print('Artifact download incomplete. No statistics calculated.', file=tables)
+        header(commit, ref, errors)
+        tables.seek(0)
+        shutil.copyfileobj(tables, sys.stdout)
+    return int(bool(errors))
+
+
+def header(commit, ref, errors):
+    print(f'Commit: {commit}')
+    if errors:
+        print('\n**Incomplete benchmark run. Diagnostic only; do not use for acceptance.**')
+        for error in errors:
+            print(error, file=sys.stderr)
+    if ref.startswith('fori-ci/bench-hour-perf13-'):
+        print('Diagnostic only: two jobs per OS, not five independent replicas.')
+    elif ref.startswith('fori-ci/ops-compact-status-'):
+        print('Preliminary 95% intervals: 3 Linux jobs, 2 macOS jobs per panel; not five independent replicas.')
+    print()
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--summary', action='store_true')
     try:
-        check(Path.cwd(), json.loads(os.environ['REPLICAS']), json.loads(os.environ['SHARDS']),
-              {'ubuntu-24.04-arm': os.environ['LINUX'], 'macos-26': os.environ['MACOS']})
+        inputs = (Path.cwd(), json.loads(os.environ['REPLICAS']), json.loads(os.environ['SHARDS']),
+                  {'ubuntu-24.04-arm': os.environ['LINUX'], 'macos-26': os.environ['MACOS']})
+        if parser.parse_args().summary:
+            sys.exit(summarize(*inputs, os.environ['GITHUB_SHA'], os.environ['GITHUB_REF_NAME'],
+                               os.environ['DOWNLOAD']))
+        check(*inputs)
     except ValueError as error:
         raise SystemExit(str(error))
