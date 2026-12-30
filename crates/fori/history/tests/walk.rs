@@ -81,6 +81,55 @@ impl Repo {
 }
 
 #[test]
+fn graph_threshold_counts_new_names_without_losing_parent_validation() -> Test {
+    use fori_core::ObjectKind;
+    use fori_history::encode_commit;
+
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::init::<H>()?;
+        let store = repo.store::<H>()?;
+        let tree = store.write(ObjectKind::Tree, b"")?;
+        let who = b"A <a@b> 1700000000 +0000";
+        let commit = |parents: &[Id<H>], tag: u8| {
+            store.write(ObjectKind::Commit, &encode_commit(tree, parents, who, who, &[tag, b'\n']))
+        };
+        let root = commit(&[], 1)?;
+        let base = commit(&[root], 2)?;
+        let left = commit(&[base], 3)?;
+        let right = commit(&[base], 4)?;
+        let merge = commit(&[right, left, right, base], 5)?;
+        let tip = commit(&[merge], 6)?;
+        let base_bytes = Graph::encode_layer(&store, &[base], None, true, None)?.ok_or("base")?.bytes;
+        let graph = Graph::<H>::parse(base_bytes).ok_or("base graph")?;
+        let tips = [base, tip, left, root, left, tip];
+        for (prior, expected) in [(Some(&graph), 4), (None, 6)] {
+            for limit in 0..=8 {
+                assert_eq!(Graph::needs_layer(&store, &tips, prior, limit)?, expected >= limit);
+            }
+            let full = Graph::encode_layer(&store, &tips, prior, true, None)?.ok_or("full")?;
+            assert_eq!(full.count, expected);
+        }
+        // Reaching the threshold in a callback does not excuse a malformed
+        // parent later in the same commit, or force a read of its parents.
+        let bad = store.write(
+            ObjectKind::Commit,
+            format!("tree {tree}\nparent {base}\nparent {}\n\n", "z".repeat(2 * H::LEN)).as_bytes(),
+        )?;
+        let wrong = commit(&[tree], 7)?;
+        assert!(Graph::needs_layer(&store, &[wrong], None, 2)?);
+        for (start, limit, offender) in [(bad, 2, bad), (wrong, 3, tree)] {
+            let threshold = Graph::needs_layer(&store, &[start], None, limit).unwrap_err();
+            let full = Graph::encode_layer(&store, &[start], None, true, None).err().ok_or("expected refusal")?;
+            assert_eq!(threshold.to_string(), full.to_string());
+            assert!(threshold.to_string().contains(&offender.to_string()));
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn counts_follow_verified_parents_without_needing_dates() -> Test {
     use fori_core::ObjectKind;
     fn check<H: HashKind>() -> Test {

@@ -4,11 +4,13 @@ use super::{Graph, HIGH, Layer, NONE};
 use crate::Commit;
 use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
 use fori_odb::ObjectStore;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
 
+#[cfg(test)]
+mod discovery_tests;
 #[cfg(test)]
 mod parent_tests;
 
@@ -68,6 +70,8 @@ impl<H: HashKind> Layer<H> {
 
 impl<H: HashKind> Graph<H> {
     fn position(&self, id: Id<H>) -> Option<usize> {
+        #[cfg(test)]
+        discovery_tests::SEARCHES.set(discovery_tests::SEARCHES.get() + 1);
         self.layers.iter().rev().find_map(|layer| layer.start.checked_add(layer.locate(id)?))
     }
 
@@ -135,14 +139,22 @@ mod generation_tests;
 
 impl<'a, H: HashKind> Plan<'a, H> {
     fn intern(&mut self, slots: &mut HashMap<Id<H>, u32>, id: Id<H>) -> Result<u32> {
-        if let Some(&pos) = slots.get(&id) {
+        // Each new row owns one slot. Bound the additional base hits so
+        // scanning many already-covered refs cannot rebuild the base index.
+        let cache_base = slots.len().saturating_sub(self.rows.len()) < 64;
+        let vacant = match slots.entry(id) {
+            Entry::Occupied(slot) => return Ok(*slot.get()),
+            Entry::Vacant(slot) => slot,
+        };
+        if let Some(pos) = self.base.and_then(|base| base.position(id)) {
+            let pos = u32::try_from(pos).map_err(|_| too_large())?;
+            if cache_base {
+                vacant.insert(pos);
+            }
             return Ok(pos);
         }
-        if let Some(pos) = self.base.and_then(|base| base.position(id)) {
-            return u32::try_from(pos).map_err(|_| too_large());
-        }
         let pos = self.start.checked_add(self.rows.len()).filter(|&n| n < NONE as usize).ok_or_else(too_large)? as u32;
-        slots.insert(id, pos);
+        vacant.insert(pos);
         self.rows.push(Row {
             id,
             tree: Id::null(),
@@ -157,6 +169,8 @@ impl<'a, H: HashKind> Plan<'a, H> {
     fn discover(store: &ObjectStore<H>, tips: &[Id<H>], base: Option<&'a Graph<H>>, limit: usize) -> Result<Self> {
         let start = base.and_then(|graph| graph.layers.last()).map_or(0, |layer| layer.end);
         let mut plan = Self { base, start, rows: Vec::new(), edges: Vec::new(), order: Vec::new() };
+        // A finite maintenance threshold consumes only the new row count.
+        let building = limit == usize::MAX;
         let mut slots = HashMap::new();
         for &tip in tips {
             plan.intern(&mut slots, tip)?;
@@ -177,22 +191,26 @@ impl<'a, H: HashKind> Plan<'a, H> {
                 Err(err) => return Err(err),
             }
             let first = plan.edges.len();
-            let commit = Commit::<H>::collect(&buf, true, |parent| {
+            let commit = Commit::<H>::collect(&buf, building, |parent| {
                 if plan.rows.len() >= limit {
                     return Ok(());
                 }
                 let slot = plan.intern(&mut slots, parent)?;
-                plan.edges.push(slot);
+                if building {
+                    plan.edges.push(slot);
+                }
                 Ok(())
             })
             .map_err(|err| if matches!(err.reason(), fori_core::Reason::Corrupt(_)) { parse_error() } else { err })?;
             if plan.rows.len() >= limit {
                 return Ok(plan);
             }
-            let row = plan.rows.get_mut(cursor).ok_or_else(invalid)?;
-            row.tree = commit.tree;
-            row.time = commit.time;
-            row.parents = first..plan.edges.len();
+            if building {
+                let row = plan.rows.get_mut(cursor).ok_or_else(invalid)?;
+                row.tree = commit.tree;
+                row.time = commit.time;
+                row.parents = first..plan.edges.len();
+            }
             cursor += 1;
         }
         Ok(plan)

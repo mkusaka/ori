@@ -115,6 +115,54 @@ fn limited_rewrites_keep_cached_filters_out_of_the_new_budget() -> Test {
     Ok(())
 }
 
+#[test]
+fn automatic_layer_threshold_matches_git_with_shared_base_refs() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-threshold-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let repo = Fixture(dir);
+    let date = "@1700000000 +0000";
+    repo.git(&["init", "-q", "-b", "main", "--object-format=sha1", "--ref-format=files"], date)?;
+    let tree = repo.git(&["write-tree"], date)?;
+    let root = repo.git(&["commit-tree", &tree, "-m", "root"], date)?;
+    for name in ["HEAD", "refs/heads/base", "refs/heads/alias"] {
+        repo.git(&["update-ref", name, &root], date)?;
+    }
+    repo.git(&["commit-graph", "write", "--reachable", "--split=no-merge"], date)?;
+    let objects = repo.0.join(".git/objects");
+    let store = ObjectStore::<Sha1>::open(&objects, &Default::default())?;
+    let base = Graph::<Sha1>::open_for_walk(&objects).ok_or("base")?;
+    let root_id = Id::parse(root.as_bytes())?;
+    let mut tips = vec![root_id, root_id, root_id];
+    for name in ["left", "right"] {
+        let tip = repo.git(&["commit-tree", &tree, "-m", name, "-p", &root], date)?;
+        repo.git(&["update-ref", &format!("refs/heads/{name}"), &tip], date)?;
+        tips.push(Id::parse(tip.as_bytes())?);
+    }
+    for limit in [3, 2] {
+        let needed = Graph::needs_layer(&store, &tips, Some(&base), limit)?;
+        repo.git(
+            &[
+                "-c",
+                "maintenance.auto=true",
+                "-c",
+                &format!("maintenance.commit-graph.auto={limit}"),
+                "maintenance",
+                "run",
+                "--auto",
+                "--no-detach",
+                "--task=commit-graph",
+            ],
+            date,
+        )?;
+        let graph = Graph::<Sha1>::open(&objects).ok_or("updated graph")?;
+        assert_eq!(needed, limit == 2);
+        assert_eq!(graph.commit_ids().count(), if needed { 3 } else { 1 });
+        assert!(!Graph::needs_layer(&store, &tips, Some(&graph), limit)?);
+    }
+    repo.git(&["commit-graph", "verify"], date)?;
+    Ok(())
+}
+
 fn compare<H: HashKind>(backend: &str) -> Test {
     let name = H::FORMAT.name();
     let dir = std::env::temp_dir().join(format!("fori-graph-{name}-{}", std::process::id()));

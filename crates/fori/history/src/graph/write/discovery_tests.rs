@@ -1,0 +1,79 @@
+use super::{Generation, Graph, HashKind, Id, Plan, Row};
+use fori_core::{Sha1, Sha256};
+use fori_odb::ObjectStore;
+use std::collections::HashMap;
+
+type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+thread_local! {
+    pub(super) static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn id<H: HashKind>(n: u32) -> Id<H> {
+    let mut bytes = H::Bytes::default();
+    bytes.as_mut().last_chunk_mut::<4>().expect("id width").copy_from_slice(&n.to_be_bytes());
+    Id::from_bytes(bytes.as_ref()).expect("id width")
+}
+
+fn layer<H: HashKind>(base: Option<&Graph<H>>, first: u32, count: u32) -> Test<Vec<u8>> {
+    let start = base.map_or(0, |graph| graph.commit_ids().count());
+    let rows = (0..count)
+        .map(|i| Row {
+            id: id::<H>(first + i),
+            tree: id::<H>(1000),
+            time: 1,
+            generation: Generation { level: 1, date: 1 },
+            parents: 0..0,
+            position: start as u32 + i,
+        })
+        .collect();
+    let plan = Plan { base, start, rows, edges: Vec::new(), order: (0..count as usize).collect() };
+    Ok(plan.encode(true, None)?.bytes)
+}
+
+#[test]
+fn repeated_base_tips_do_not_consume_the_threshold_or_repeat_searches() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let store = ObjectStore::<H>::standalone()?;
+        let base = Graph::parse(layer::<H>(None, 1, 96)?).ok_or("base")?;
+        let mut tips: Vec<_> = (0..256).map(|i| id::<H>(1 + i % 4)).collect();
+        SEARCHES.set(0);
+        assert!(!Graph::needs_layer(&store, &tips, Some(&base), 1)?);
+        eprintln!("{} 256 repeated tips: {} base searches", H::FORMAT.name(), SEARCHES.get());
+        assert_eq!(SEARCHES.get(), 4);
+        tips.extend([id(97), id(97), id(98)]);
+        assert!(Graph::needs_layer(&store, &tips, Some(&base), 2)?);
+        assert!(Graph::needs_layer(&store, &tips, Some(&base), 3).is_err());
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
+fn cached_positions_stay_global_and_local_to_one_discovery() -> Test {
+    let mut graph = Graph::<Sha256>::parse(layer::<Sha256>(None, 101, 96)?).ok_or("base")?;
+    let upper = layer(Some(&graph), 1, 96)?;
+    graph.layers.push(super::Layer::parse(upper, &graph.layers).ok_or("upper")?);
+    let mut plan = Plan { base: Some(&graph), start: 192, rows: Vec::new(), edges: Vec::new(), order: Vec::new() };
+    let mut slots = HashMap::new();
+    for _ in 0..2 {
+        for rank in 0..96u32 {
+            assert_eq!(plan.intern(&mut slots, id(101 + rank))?, rank);
+            assert_eq!(plan.intern(&mut slots, id(1 + rank))?, 96 + rank);
+            assert_eq!(plan.intern(&mut slots, id(201 + rank))?, 192 + rank);
+        }
+    }
+    assert_eq!(plan.rows.len(), 96);
+    assert_eq!(slots.len(), 96 + 64);
+    for (i, row) in plan.rows.iter().enumerate() {
+        assert_eq!(row.id, id(201 + i as u32));
+        assert_eq!(row.position, 192 + i as u32);
+    }
+    let replacement = Graph::<Sha256>::parse(layer::<Sha256>(None, 1, 96)?).ok_or("replacement")?;
+    let mut next = Plan { base: Some(&replacement), start: 96, rows: Vec::new(), edges: Vec::new(), order: Vec::new() };
+    let mut fresh = HashMap::new();
+    assert_eq!(next.intern(&mut fresh, id(1))?, 0);
+    assert_eq!(next.intern(&mut fresh, id(101))?, 96);
+    Ok(())
+}
