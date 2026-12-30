@@ -89,6 +89,7 @@ INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
 INDEX_FIXED = "crates/fori/index/src/fixed.rs"
 INDEX_PLAIN = "crates/fori/index/src/plain.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
+INDEX_CONVERT = "crates/fori/index/src/emit/convert.rs"
 INDEX_OUTPUT = "crates/fori/index/src/emit/output.rs"
 INDEX_WALK = "crates/fori/index/src/offsets/walk.rs"
 INDEX_EOIE = "crates/fori/index/src/offsets/eoie.rs"
@@ -1181,6 +1182,22 @@ PROOFS = [
         ("finish", INDEX_OUTPUT, "out.truncate(start)", "out.truncate(0)", "postcondition not satisfied"),
         ("finish", INDEX_OUTPUT, "out.truncate(start)", "out.truncate(out.len())", "postcondition not satisfied"),
         ("finish", INDEX_OUTPUT, "    result\n}", "    Ok(())\n}", "postcondition not satisfied"),
+    ]),
+    ("F54", "verus", "compat/verify/fori_convert.rs", set(), [
+        ("rows", INDEX_CONVERT, "let mut i = first", "let mut i = end", "invariant not satisfied before loop"),
+        ("rows", INDEX_CONVERT, "while i < end", "while i < end && end - i > 1", "assertion failed"),
+        ("rows", INDEX_CONVERT, "while i < end", "while i <= end", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("rows", INDEX_CONVERT, "let full = restart && i == first", "let full = restart", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("rows", INDEX_CONVERT, "let full = restart && i == first", "let full = i == first", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("rows", INDEX_CONVERT, "let full = restart && i == first", "let full = restart && i == 0", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("rows", INDEX_CONVERT, "step(i, prior, full)", "step(first, prior, full)", "assertion failed"),
+        ("rows", INDEX_CONVERT, "step(i, prior, full)", "step(i, previous, full)", "assertion failed"),
+        ("rows", INDEX_CONVERT, "Ok(path) => path", "Ok(_) => prior", "assertion failed"),
+        ("rows", INDEX_CONVERT, "return Err(e);", "return Ok(prior);", "postcondition not satisfied"),
+        ("rows", INDEX_CONVERT, "prior = next;", "prior = previous;", "invariant not satisfied at end of loop body"),
+        ("rows", INDEX_CONVERT, "i += 1;", "i = end;", "invariant not satisfied at end of loop body"),
+        ("rows", INDEX_CONVERT, "i += 1;", "i += 0;", "decreases not satisfied at end of loop"),
+        ("rows", INDEX_CONVERT, "    Ok(prior)\n}", "    Ok(previous)\n}", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

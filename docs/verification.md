@@ -1414,6 +1414,27 @@ restores exactly the prefix and propagates the original error. This assumes
 emission did not change or remove earlier bytes. The proof does not cover
 all emission paths, row decoding, allocation, panics or on-disk publication.
 
+### F54 — splice version conversion and predecessor handoff
+
+`compat/verify/fori_convert.rs` imports the production loop in
+`index/src/emit/convert.rs`. `Splice::emit` calls `rows` when a raw run
+changes between plain and compressed path encoding. The loop supplies
+successive source ordinals and the preceding path to the row writer. Only
+the first row gets the run's restart flag. Even a restart needs the prior
+path to compute the strip count. An empty range retains the incoming path.
+
+The recursive `chain` contract relates the result to the writer's allowed
+transitions. Given an ordered range and a writer callable at those ordinals,
+the loop terminates. If the writer returns the source path on each correctly
+formed call up to a designated failure, the harness proves that the result
+is that error when in range, otherwise the last path or the initial path.
+A concrete writer rejects stale predecessors and incorrect restart flags;
+the proof covers arbitrary path identifiers, including repeated ones.
+
+This checks the loop and error propagation, not the writer's side effects.
+Row lookup, offset recording, encoded bytes, the caller's choice of run
+boundaries and rollback of the complete candidate are outside this proof.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

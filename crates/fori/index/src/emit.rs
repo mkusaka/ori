@@ -1,3 +1,4 @@
+mod convert;
 pub(super) mod output;
 use super::{
     HashKind, Index, Splice, UntrackedBuilder, UntrackedCache, decode::bad, encode, offsets::raw, splice::Source,
@@ -70,14 +71,14 @@ impl<H: HashKind> Splice<'_, H> {
                         let mut first = pos;
                         let cursor = pos + len;
                         if self.compressed != (index.version == 4) {
-                            for n in first..cursor {
+                            previous = convert::rows(first, cursor, previous, restart, |n, prior, full| {
                                 if let Some(v) = &mut offsets {
                                     output::mark(v, start, out.len()).ok_or_else(bad)?;
                                 }
                                 let e = index.row(n)?;
-                                encode::entry_at(out, e, self.compressed, previous, restart && n == first)?;
-                                previous = e.path;
-                            }
+                                encode::entry_at(out, e, self.compressed, prior, full)?;
+                                Ok::<_, fori_core::Error>(e.path)
+                            })?;
                             return Ok::<_, fori_core::Error>(len);
                         }
                         if self.compressed {
