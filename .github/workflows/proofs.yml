@@ -47,6 +47,8 @@ on:
       - 'crates/fori/index/src/layout/compressed.rs'
       - 'crates/fori/index/src/layout/uncompressed.rs'
       - 'crates/fori/index/src/layout/header.rs'
+      - 'crates/fori/index/src/layout/arena.rs'
+      - 'crates/fori/index/src/layout/scan.rs'
       - 'crates/fori/index/src/extension.rs'
       - 'crates/fori/index/src/dispatch.rs'
       - 'crates/fori/index/src/sections.rs'

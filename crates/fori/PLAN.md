@@ -2,6 +2,8 @@
 
 [DESIGN.md](DESIGN.md#goal-fixed) sets the goal. [STATUS.md](STATUS.md) separates measurements from later changes.
 
+Recheck the four [remaining first-write differences](https://github.com/mkusaka/ori/actions/runs/52713461237) after an I/O error at `rebase-merge/done.lock` (write 18 with files, 19 with reftable). Compare `end`, the backup, the remaining todo and the staged tree after both clients refuse to continue. Verify that a later retry cannot skip the missing pick. Do not treat a matching exit status or a shorter total as proof of recovery.
+
 Repeat the macOS packaging check from [job 162856264670](https://github.com/mkusaka/ori/actions/runs/52627212723/job/162856264670) using the system shell. Reject the wrong platform and Git version before testing restored clients. Compare both index timestamp cases for `trace.ignored-link` against Git itself before interpreting native differences.
 
 Recheck `MERGE_MSG.lock` after repairing `rebase --skip`. In [run 52617250460](https://github.com/mkusaka/ori/actions/runs/52617250460) at `eb607d4a`, eight skip trials still returned 0 for fori and 1 for Git. Check the peer lock and remaining picks with both clients as producers. Compare recovery actions by repository format, case, producer, phase, write number, path, fault and action. Track lost actions even when they previously matched. If a run lacks a trial, compare its successor against the last complete run as well. Keep exceptions, missing trials and classified differences separate from equality. For each previously unexplained action, check both recovery exits: a successful abort and a matched refusal to continue are different outcomes. Verify Git helpers and templates on runners that download the tools.

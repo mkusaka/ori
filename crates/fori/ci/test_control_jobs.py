@@ -167,6 +167,32 @@ if __name__ == '__main__':
             self.assertEqual(stale.read_text(), 'old')
 
 
+class RunnerPlacement(unittest.TestCase):
+    def test_arm_readers_do_not_move_measurements_or_x64_clients(self):
+        bench = (ROOT / '.github/workflows/fori-bench.yml').read_text()
+
+        def runner(workflow, job):
+            lines = workflow.split(f'\n  {job}:\n', 1)[1].splitlines()
+            for line in lines:
+                if line.startswith('    runs-on: '):
+                    return line.removeprefix('    runs-on: ')
+                if line and not line.startswith('    '):
+                    break
+            self.fail(f'missing runner for {job}')
+
+        self.assertEqual(runner(bench, 'plan'), "&reader ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}")
+        for job in ('hour-linux', 'join'):
+            self.assertEqual(runner(bench, job), '*reader')
+        self.assertEqual(runner(bench, 'linux-tools'), 'ubuntu-24.04-arm')
+        self.assertEqual(runner(bench, 'macos-tools'), 'macos-26')
+        for job in ('sample', 'sample-macos'):
+            self.assertEqual(runner(bench, job), '${{ matrix.replica.os }}')
+        self.assertEqual(runner(WORKFLOW, 'count-plan'), 'ubuntu-24.04-arm')
+        self.assertIn("vars.FORI_LINUX_X64 || 'ubuntu-24.04'", runner(WORKFLOW, 'static-tools'))
+        for job in ('faults', 'counts'):
+            self.assertEqual(runner(WORKFLOW, job), '*linux-x64')
+
+
 class RestoredChecks(unittest.TestCase):
     overlap = WORKFLOW.split('steps: &overlap-steps\n')[1].split('\n  overlap-macos:')[0]
     faults = WORKFLOW.split('\n  faults:\n')[1].split('\n  count-plan:')[0]
@@ -351,6 +377,15 @@ class RestoredChecks(unittest.TestCase):
 
 
 class ControlJobs(unittest.TestCase):
+    def test_main_checks_the_mixed_io_feature_graph_in_one_invocation(self):
+        mixed = (ROOT / '.github/workflows/fori-mixed.yml').read_text().split('\n  io-linux-tools:\n')[1]
+        selection = '-p fori -p fori-net --bins --features fori-net/plain-http'
+        self.assertIn(f'cargo build --locked --release {selection}\n', mixed.split('\n  io-macos-tools:')[0])
+        step = LINT.split('Check the CLI and plain HTTP helper together\n')[1].split('\n      - ', 1)[0]
+        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", step)
+        self.assertIn('working-directory: crates/fori', step)
+        self.assertTrue(step.endswith(f'run: cargo check --locked {selection}'))
+
     def test_exactly_one_owner_for_each_selected_test_platform(self):
         # PR controls mirror tests. Only the single primary Linux job owns main controls.
         self.assertIn('os: &systems', TESTS)

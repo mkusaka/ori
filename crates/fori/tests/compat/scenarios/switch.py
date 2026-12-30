@@ -1,6 +1,6 @@
 import os
 from contextlib import ExitStack
-from functools import wraps
+from functools import partial, wraps
 
 from . import seed, step
 
@@ -180,7 +180,7 @@ def read_tree(r):
     yield step('read-tree', '--empty')
 
 
-def pin_replaced(fn):
+def pin_replaced(fn, *, name='a'):
     # A stale index entry must not accidentally match the new inode after
     # unlink/recreate. Keep the old inodes alive on both sides until the
     # scenario ends; still compare every index stat field in state.py.
@@ -188,7 +188,7 @@ def pin_replaced(fn):
     def run(r):
         with ExitStack() as held:
             for instruction in fn(r):
-                path = r.root / 'a'
+                path = r.root / name
                 if path.is_file():
                     held.enter_context(path.open('rb'))
                 yield instruction
@@ -658,6 +658,8 @@ def index_stage_refresh(r, case):
                          for n, body in enumerate(bodies, 1)], sizes
 
 
+# Stages 3 and 1 have equal size. Inode reuse within a clock tick can make Git zero stage 3's cached size.
+@partial(pin_replaced, name='conflict')
 def index_stage_cycle(r):
     seed(r)
     data = [b'first\n', b'second\n', b'third\n']
@@ -671,7 +673,7 @@ def index_stage_cycle(r):
         assert r.setup('ls-files', '-u') == b''.join(rows)
         debug = r.setup('ls-files', '--debug', 'conflict').split(b'conflict\n')[1:]
         for n, prior in cached.items():
-            assert debug[n - 1] == prior
+            assert debug[n - 1] == prior, (stage, n, prior, debug[n - 1])
         cached[stage] = debug[stage - 1]
         assert b'  size: %d\t' % len(data[stage - 1]) in cached[stage]
 

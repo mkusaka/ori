@@ -226,6 +226,26 @@ def result_controls(git):
             result, detail = compare(Path(directory), git, git, kind, scenario, row)
             return dict(row, result=result, detail=detail)
 
+    # Check the pin at each replacement without depending on inode reuse or clock resolution.
+    with tempfile.TemporaryDirectory() as directory:
+        repo = Repo(Path(directory), git, 'sha256-reftable')
+        conflict = repo.root / 'conflict'
+        opened = []
+        original = Path.open
+
+        def observe(path, *args, **kwargs):
+            stream = original(path, *args, **kwargs)
+            if path == conflict:
+                opened.append(stream)
+            return stream
+
+        with patch.object(Path, 'open', observe):
+            for args, data in cases['checkout-index.stage-cycle'](repo):
+                if conflict.exists():
+                    assert any(not f.closed and os.path.samestat(os.fstat(f.fileno()), conflict.stat()) for f in opened)
+                repo.setup(*args, data=data)
+        assert opened and all(f.closed for f in opened)
+
     row = trial(broken)
     assert row['result'] == 'failed' and 'post-command assertion' in row['detail']
     assert row['steps'] == 1 and set(row['fsck']) == {'upstream', 'candidate'}

@@ -2,6 +2,8 @@
 
 Start at the repository root on macOS or Linux. Read [HANDOFF.md](HANDOFF.md) before testing. Use disposable repositories: [the latest repairs](STATUS.md#open-safety-problems) are not confirmed on Linux yet.
 
+Before running the mixed I/O tests, check both binaries in one invocation from `crates/fori`: `cargo check --locked -p fori -p fori-net --bins --features fori-net/plain-http`. Separate builds missed a type error in `prune` that appeared only with the combined dependency graph. This checks types, not the Linux release link or the runtime interception of writes.
+
 For a recursive submodule update difference, [inspect the parent tables](tests/compat/README.md#inspect-recursive-update-tables) in `run.json`. The first differing filename alone cannot distinguish a changed reference from a different compaction decision.
 
 For new overlap archives, run `python3 -B crates/fori/tests/compat/overlap_results.py ARCHIVE.zip` at the tested revision. Check the workflow result separately. The pair summary does not cover path writers, transport interruptions, stopped branches, reference pairs or trace controls. Require all six logs, including `trace-gates.txt`. Compare each path schedule with its announced stop count and require the individual destination changes before the worktree retirement summaries. Earlier archives lack some of these records.

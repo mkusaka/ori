@@ -68,6 +68,11 @@ jobs:
       - if: ${{ !cancelled() }}
         working-directory: crates/fori
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Match the mixed I/O feature graph without linking a second set of clients.
+      - name: Check the CLI and plain HTTP helper together
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.source.outcome == 'success' }}
+        working-directory: crates/fori
+        run: cargo check --locked -p fori -p fori-net --bins --features fori-net/plain-http
       - if: ${{ !cancelled() }}
         run: python3 -B -m unittest discover -s crates/fori/ci -p test_control_jobs.py -v
       # Keep the main workspace test path short. Run controls even after lint failures.
@@ -669,7 +674,7 @@ jobs:
   count-plan:
     # Only this hosted job needs a token for artifacts from earlier runs.
     if: *counts
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
       actions: read

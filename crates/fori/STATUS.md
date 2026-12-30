@@ -2,6 +2,10 @@
 
 ## Open safety problems
 
+[Interrupted sequences at `985aeb2d`](https://github.com/mkusaka/ori/actions/runs/52713461237) covered all 48 traces, 9,468 injections and the same 40,730 recovery actions as `d94d8dc3`. Of the previous 150 unexplained differences, 146 now matched Git's refusal and resulting state. The remaining four were all `rebase --continue` after fori failed the first `done.lock` write. Both clients returned 1 with staged changes, but Git recorded two picks in `rebase-merge/end` and fori retained three. This happened in both hashes and both backends.
+
+[The writer run at `9a820d9e`](https://github.com/mkusaka/ori/actions/runs/52716606164) supplied no Linux trial results. The combined CLI and HTTP helper build failed before the volume and writer tests. `4f0d5262` fixed the expiry comparisons in `prune`. A successful build alone does not confirm recovery.
+
 [Interrupted sequences at `d94d8dc3`](https://github.com/mkusaka/ori/actions/runs/52706540015) completed all 48 traces, including the four native detach guards. All 40,730 actions from `51ff8a34` were present, including the 1,760 missing at `9a64ccec`. Another 128 apply-backend skips during continuation matched Git's refusal and resulting state. The remaining 150 unexplained differences all returned 1 on both sides: 122 after the branch moved, 24 skips during startup and four continuations after the first interrupted `done.lock` write.
 
 [Interrupted sequences at `9a64ccec`](https://github.com/mkusaka/ori/actions/runs/52699826785) produced 44 complete traces out of 48. In all four formats, the native detach guard stopped before recording any writes: the client rejected a changed apply journal but omitted the saved autostash commit ID from its warning. The missing traces leave 1,760 actions unchecked: 1,278 previously matched and 482 had classified differences, including 410 foreign-lock checks. Of the previous 294 unexplained differences, 16 initial apply-backend skips matched Git's refusal and resulting state at the same write. The other 278 still differed.
@@ -39,6 +43,21 @@ At [`c90824a4`](https://github.com/mkusaka/ori/actions/runs/52707358757), the Li
 A local Git 2.98.0 self-comparison reproduced this split. Equal-length clone paths compressed to different sizes in the parent reflog. The starting tables had geometric weights 410 and 412. With a new table of weight 206, Git combined the first pair but left the second separate. The Linux archive did not record the starting sizes, so it cannot establish that the same threshold caused that difference.
 
 The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet the compatibility, safety and speed targets on both systems, with both hashes and reference backends.
+
+## Command safety checks
+
+At [`bfe4fd13`](https://github.com/mkusaka/ori/actions/runs/52727940381) all six checks below remain open on both platforms. The available [SHA-256 reftable self-comparison](https://github.com/mkusaka/ori/actions/runs/52727940381/job/163189887539) ran Git against Git, not fori. Its only failure was `checkout-index.stage-cycle`: the cached stat of a previous stage changed after the third checkout. Both integrity checks passed. Neither that report nor a successful lint job confirms a native repair.
+
+The [Linux arm64 jobs at `c90824a4`](https://github.com/mkusaka/ori/actions/runs/52707358757) were `163140970385` and `163140970550` for SHA-1, `163140970348` and `163140970413` for SHA-256 (files, then reftable). Each result below refers to the named comparison or writer step at that earlier revision, not the whole job.
+
+| Warning | Linux | macOS |
+|---|---|---|
+| `branch -d MAIN` aliases a checked-out `main` | Open: the test selects a path by filesystem behavior but did not record which path ran. | Open for the same reason. |
+| `branch -d main` with a local tag and branch named `topic` | Confirmed in all four jobs: `names.first-local-upstream`. | Open |
+| `branch -d HEAD` with a literal branch and a different upstream owner | Confirmed in all four jobs: `names.head-branch` and `names.head-owner`. | Open |
+| `branch -d victim` with both `slot` and `refs/heads/slot` | Confirmed in all four jobs: `names.literal-upstream`. | Open |
+| `log -L` overwrites a peer's output | Confirmed in all four writer steps, both argument orders. | Open |
+| `shortlog` overwrites a peer's output | Confirmed in all four writer steps with implicit standard input. | Open |
 
 ## Safety repairs
 
