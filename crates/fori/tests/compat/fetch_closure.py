@@ -126,7 +126,7 @@ def boundary(root, cli):
         print(case, 'both refused without publication' if missing else 'both connected')
 
 
-def packed_boundary(root, cli):
+def packed_boundary(root, cli, batch=8193):
     """Check wrong-kind refusals and valid deltas in controlled physical order."""
     reference = os.environ['FORI_GIT']
     source = root / 'damaged'
@@ -174,9 +174,25 @@ def packed_boundary(root, cli):
     # tree in a blob slot after inheriting that marker twice.
     nested = obj('tree', entry(b'40000', b'sub', sub))
     fixed = obj('tree', entry(b'40000', b'nested', nested))
-    for layout in ('whole', 'ref', 'ofs', 'deep'):
-        old_root, old, tip = advance(fixed if layout == 'deep' else sub)
-        if layout == 'deep':
+    # Put the wrong kind in the last physical range, not the caller's.
+    # Build the whole batch without spawning a process for each blob.
+    wide_payload = bytearray()
+    entries = bytearray()
+    for i in range(batch):
+        value = i.to_bytes(4, 'big')
+        oid = hashlib.new(algo, b'blob 4\0' + value).hexdigest().encode()
+        entries.extend(entry(b'100644', b'f%08d' % i, oid))
+        wide_payload.extend(b'\x34' + zlib.compress(value))
+    magic = b'PACK\0\0\0\x02'
+    data = magic + batch.to_bytes(4, 'big') + wide_payload
+    git(source, 'index-pack', '--strict', '--stdin', data=data + hashlib.new(algo, data).digest())
+    wide = obj('tree', entries + entry(b'100644', b'z', wrong))
+    for layout, subtree in [('whole', sub), ('ref', sub), ('ofs', sub), ('deep', fixed), ('wide', wide)]:
+        old_root, old, tip = advance(subtree)
+        if layout == 'wide':
+            data = magic + (batch + 5).to_bytes(4, 'big') + wide_payload + pack(old, old_root, wide, wrong, leaf)[12:-width]
+            local = data + hashlib.new(algo, data).digest()
+        elif layout == 'deep':
             local = pack(old, old_root, fixed, nested, sub, wrong, leaf)
         elif layout == 'whole':
             local = pack(old, old_root, sub, wrong, leaf)
@@ -202,9 +218,11 @@ def packed_boundary(root, cli):
                 # Force the verified frontier and its retry from the requested tip.
                 git(client, 'config', 'fetch.unpackLimit', '1')
                 git(client, 'config', 'maintenance.auto', 'false')
+            trace = client / 'trace'
+            env = dict(os.environ, GIT_TRACE2_EVENT=str(trace), FORI_TRACE_PACK_RANGES='1') if layout == 'wide' else None
             result = subprocess.run([tool, 'fetch', '--no-tags',
                                      '--upload-pack=git -c uploadpack.packObjectsHook=./send upload-pack',
-                                     '../damaged', 'main:' + dest], cwd=client, capture_output=True)
+                                     '../damaged', 'main:' + dest], cwd=client, capture_output=True, env=env)
             actual = git(client, 'for-each-ref', '--format=%(objectname)', dest).strip()
             receipt = client / '.git/FETCH_HEAD'
             if name == 'kept':
@@ -215,6 +233,11 @@ def packed_boundary(root, cli):
             else:
                 assert result.returncode == 128 and b'unexpected object type for ' + wrong in result.stderr, result
                 assert not actual and (not receipt.exists() or not receipt.read_bytes())
+                if layout == 'wide':
+                    events = [e for e in map(json.loads, trace.read_bytes().splitlines()) if '/' not in e['sid']]
+                    scanned = next(i for i, e in enumerate(events) if e.get('key') == 'pack_ordered')
+                    assert any(e.get('label') == 'boundary_retry' and e['event'] == 'region_enter'
+                               for e in events[scanned + 1:]), 'missing typed fallback after scan'
                 print(layout, name, 'wrong blob kind: exit 128, no publication')
 
     # A shared subtree can first be reached below the excluded parent or
@@ -276,6 +299,17 @@ def packed_boundary(root, cli):
         counters = {e['key']: int(e['value']) for e in scans}
         assert len(counters) == len(scans)
         return events, counters
+
+    events, counters = traced('wide-valid', obj('tree', entries), batch, wide_payload)
+    if counters is not None:
+        assert counters['scan_targets'] == batch and not counters['scan_bases'], counters
+        counts = {e['key']: int(e['value']) for e in events if e.get('key') in
+                  ('boundary_workers', 'boundary_scan_reads', 'boundary_scan_bytes', 'boundary_headers')}
+        workers = counts['boundary_workers']
+        reads = [int(e['value'].split()[1]) for e in events if e.get('key') == 'pack_ordered']
+        assert 1 <= workers <= min(4, len(reads)) and counts['boundary_headers'] == batch, counts
+        assert (len(reads), sum(reads)) == (counts['boundary_scan_reads'], counts['boundary_scan_bytes']), counts
+        print('wide valid', counts)
 
     # A requested whole blob starts the scan. Two unrequested bases lie
     # between it and their respective OFS and REF targets, all in one read.

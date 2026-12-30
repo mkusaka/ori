@@ -481,7 +481,20 @@ still show split totals, not an assumed zero refill cost.
 
 The clocked fetch also records `parse_work` for the `boundary_parse`
 region **after** the walk. Use its own `parse_us`, not the duration of
-another restored fetch. It separates two potentially overlapping costs:
+another restored fetch. `boundary_workers` includes the caller. Batches
+of 8,192 through 65,536 distinct requested offsets can use up to four
+contiguous ranges on one opened pack. Each requested header and delta
+size prefix is parsed once. A single traversal then resolves base links,
+including incidental objects and cycles across ranges. Unlike the serial
+path it cannot borrow a worker's discarded buffer for incidental bases.
+Compare base reads and total scan bytes as well as wall time. Range probes
+report ordered reads by chunk, not in physical completion order.
+
+For parallel scans `range_sum_ns` and `range_max_ns` are the sum and
+maximum of worker elapsed times. They include the caller's chunk but not
+the subsequent chain traversal. The maximum fits within `parse_us`; the
+sum may exceed it. Neither measures CPU. Serial scans report both as zero.
+The following timers are accumulated across workers in parallel mode:
 
 - `ordered_read_ns` measures the ordered scanner's bounded file reads,
   including continuations. It does not count separate base-window reads.
@@ -496,7 +509,8 @@ another restored fetch. It separates two potentially overlapping costs:
   per requested delta, not the size of the delta or the file reads.
 
 For example, 7 µs in reads and 6 µs in checks with 3 µs of nested reads
-account for 10 µs, not 13. The comparison prints reads and checks net of
+account for 10 µs, not 13. That total must fit the worker sum in parallel
+mode or the enclosing phase otherwise. The comparison prints reads and checks net of
 those reads, and suppresses all clocks for unmatched CPUs. It rejects
 partial records, mixed coverage and impossible overlaps. Older runs omit
 `parse_work`. This is a diagnostic breakdown, not a speed estimate.

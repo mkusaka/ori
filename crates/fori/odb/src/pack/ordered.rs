@@ -1,6 +1,7 @@
 //! Read ahead to known header positions, rather than guessing the stream
 //! direction from the last two misses. Random delta bases use their own window.
-use super::Region;
+use super::{Entry, Region, boundary_entry, invalid};
+use fori_core::{Error, HashKind, ObjectKind};
 use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufRead, Read};
@@ -8,6 +9,14 @@ use std::time::{Duration, Instant};
 
 const SPAN: usize = 65536;
 const PREFIX: usize = 128;
+
+pub(super) fn workers(rows: usize) -> usize {
+    // Bound both thread startup and the temporary table of parsed headers.
+    if !(8192..=65536).contains(&rows) {
+        return 1;
+    }
+    fori_core::threads(4)
+}
 
 // The prefix decoder may refill the same scan while its timer is running.
 #[derive(Default)]
@@ -17,6 +26,8 @@ pub(super) struct Work {
     compressed: Cell<u64>,
     elapsed: Cell<Duration>,
     nested: Cell<Duration>,
+    total: Cell<Duration>,
+    longest: Cell<Duration>,
 }
 
 impl Work {
@@ -31,7 +42,19 @@ impl Work {
         self.compressed.set(self.compressed.get() + bytes);
     }
 
+    fn merge(&self, other: Self) {
+        self.reads.set(self.reads.get() + other.reads.get());
+        self.prefixes.set(self.prefixes.get() + other.prefixes.get());
+        self.compressed.set(self.compressed.get() + other.compressed.get());
+        self.elapsed.set(self.elapsed.get() + other.elapsed.get());
+        self.nested.set(self.nested.get() + other.nested.get());
+        self.total.set(self.total.get() + other.total.get());
+        self.longest.set(self.longest.get().max(other.total.get()));
+    }
+
     pub(super) fn emit(&self) {
+        fori_core::trace::number("fetch", "range_sum_ns", self.total.get().as_nanos());
+        fori_core::trace::number("fetch", "range_max_ns", self.longest.get().as_nanos());
         fori_core::trace::number("fetch", "ordered_read_ns", self.reads.get().as_nanos());
         fori_core::trace::number("fetch", "prefix_read_ns", self.nested.get().as_nanos());
         fori_core::trace::number("fetch", "prefix_ns", self.elapsed.get().as_nanos());
@@ -50,12 +73,82 @@ pub(super) struct Scan<'a> {
     last: u64,
     pub(super) calls: u64,
     pub(super) bytes: u64,
+    deferred: Option<Vec<(u64, usize)>>,
 }
 
 impl<'a> Scan<'a> {
     pub(super) fn buffered(file: &'a File, end: u64) -> Self {
         let region = Region { file, pos: 0, end };
-        Self { work: None, region, buffer: vec![0; SPAN], filled: 0, used: 0, last: 0, calls: 0, bytes: 0 }
+        Self {
+            work: None,
+            region,
+            buffer: vec![0; SPAN],
+            filled: 0,
+            used: 0,
+            last: 0,
+            calls: 0,
+            bytes: 0,
+            deferred: None,
+        }
+    }
+
+    pub(super) fn parallel<H: HashKind>(
+        &mut self,
+        offsets: &[u64],
+        workers: usize,
+    ) -> fori_core::Result<Vec<Entry<H>>> {
+        let file = self.region.file;
+        let end = self.region.end;
+        let timed = self.work.is_some();
+        let run = |(positions, entries): (&[u64], &mut [Entry<H>])| {
+            let start = timed.then(Instant::now);
+            let work = timed.then(Work::default);
+            let mut scan = Scan::buffered(file, end);
+            scan.work = work.as_ref();
+            scan.deferred = super::trace_ranges().then(Vec::new);
+            let mut state = None;
+            for (row, (&pos, entry)) in positions.iter().zip(entries).enumerate() {
+                if !(12..end).contains(&pos) {
+                    return Err(invalid());
+                }
+                scan.position(pos, &positions[row + 1..]);
+                *entry = boundary_entry(&mut scan, pos, true, &mut state, work.as_ref())?;
+            }
+            if let (Some(start), Some(work)) = (start, &work) {
+                work.total.set(start.elapsed());
+            }
+            Ok((scan.calls, scan.bytes, scan.deferred, work))
+        };
+        let size = offsets.len().div_ceil(workers);
+        let mut entries = vec![Entry::Whole(ObjectKind::Tree); offsets.len()];
+        std::thread::scope(|scope| -> fori_core::Result<()> {
+            let mut chunks = offsets.chunks(size).zip(entries.chunks_mut(size));
+            let first = chunks.next().ok_or_else(invalid)?;
+            let mut handles = Vec::new();
+            for chunk in chunks {
+                handles.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || run(chunk))
+                        .map_err(|e| Error::io("start boundary scan", "pack", e))?,
+                );
+            }
+            let local = run(first);
+            let joined = handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(invalid())));
+            for result in std::iter::once(local).chain(joined) {
+                let (calls, bytes, ranges, work) = result?;
+                self.calls += calls;
+                self.bytes += bytes;
+                if let (Some(total), Some(part)) = (self.work, work) {
+                    total.merge(part);
+                }
+                // Only the main thread owns the enclosing Trace2 region.
+                for (start, n) in ranges.into_iter().flatten() {
+                    fori_core::trace::number("odb", "pack_ordered", format_args!("{start} {n}"));
+                }
+            }
+            Ok(())
+        })?;
+        Ok(entries)
     }
 
     pub(super) fn buffered_at(&self, pos: u64) -> &[u8] {
@@ -111,7 +204,9 @@ impl BufRead for Scan<'_> {
             }
             self.used = 0;
             self.filled = n;
-            if super::trace_ranges() {
+            if let Some(ranges) = &mut self.deferred {
+                ranges.push((start, n));
+            } else if super::trace_ranges() {
                 fori_core::trace::number("odb", "pack_ordered", format_args!("{start} {n}"));
             }
             self.calls += 1;
@@ -223,6 +318,8 @@ mod tests {
 
         let mut file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
         let mut data = vec![0; 24];
+        data[12] = 0x30;
+        data[13] = 0x30;
         // OFS, then empty stored blocks spanning the initial read and a continuation.
         data.extend_from_slice(b"\x64\x0c\x78\x01");
         data.extend_from_slice(&[0, 0, 0, 255, 255].repeat(900));
@@ -251,7 +348,30 @@ mod tests {
         }
         assert_eq!(work.prefixes.get(), 2);
         assert!(work.elapsed.get() >= work.nested.get());
+
+        let parallel = Work::default();
+        let mut scan = Scan::buffered(&reader, end);
+        scan.work = Some(&parallel);
+        let entries = scan.parallel::<Sha1>(&[12, 13, 24], 2)?;
+        assert_eq!(entries, [Entry::Whole(ObjectKind::Blob), Entry::Whole(ObjectKind::Blob), Entry::Ofs(12)]);
+        assert_eq!(scan.calls, 4);
+        assert_eq!(scan.bytes, 129 + end - 24);
+        assert_eq!(parallel.prefixes.get(), 1);
+        assert_eq!(parallel.compressed.get() * 2, work.compressed.get());
+        assert!(parallel.nested.get() <= parallel.reads.get().min(parallel.elapsed.get()));
+        assert!(parallel.total.get() >= parallel.reads.get() + parallel.elapsed.get() - parallel.nested.get());
+        assert!(parallel.total.get() <= parallel.longest.get() * 2);
         Ok(())
+    }
+
+    #[test]
+    fn only_large_bounded_batches_can_start_workers() {
+        for rows in [0, 8191, 65537, usize::MAX] {
+            assert_eq!(workers(rows), 1);
+        }
+        for rows in [8192, 13437, 65536] {
+            assert!((1..=4).contains(&workers(rows)));
+        }
     }
 
     #[test]

@@ -28,6 +28,7 @@ fn trace_ranges() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("FORI_TRACE_PACK_RANGES").is_some())
 }
 
+#[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) enum Entry<H: HashKind> {
     Whole(ObjectKind),
@@ -392,12 +393,16 @@ impl<H: HashKind> ObjectStore<H> {
             offsets.dedup();
             drop(sort);
             let _headers = fori_core::trace::region("fetch", "boundary_parse");
-            let Some((parsed, calls, bytes)) = blob_headers(index, &file, end, offsets)? else { return Ok(None) };
+            let workers = ordered::workers(offsets.len());
+            let Some((parsed, calls, bytes)) = blob_headers(index, &file, end, &offsets, workers)? else {
+                return Ok(None);
+            };
             if catalog.changed() || !fs::metadata(&index.path).is_ok_and(|m| stamp == m.into()) {
                 return Ok(None);
             }
             fori_core::trace::number("fetch", "boundary_direct_rows", rows);
             fori_core::trace::number("fetch", "boundary_direct_hits", hits);
+            fori_core::trace::number("fetch", "boundary_workers", workers);
             fori_core::trace::number("fetch", "boundary_scan_reads", calls);
             fori_core::trace::number("fetch", "boundary_scan_bytes", bytes);
             return Ok(Some(parsed));
@@ -520,7 +525,8 @@ fn blob_headers<H: HashKind>(
     index: &Index<H>,
     file: &File,
     end: u64,
-    offsets: Vec<u64>,
+    offsets: &[u64],
+    workers: usize,
 ) -> Result<Option<(usize, u64, u64)>> {
     let trace = trace_ranges();
     if trace {
@@ -533,6 +539,9 @@ fn blob_headers<H: HashKind>(
     let mut bases = window::Window::default();
     // Requested offsets already have dense slots. Only unrequested bases need a map.
     let Some(limit) = index.count.checked_sub(offsets.len()) else { return Ok(None) };
+    // Parse each requested prefix once. Resolve all chains together, even
+    // when a forward REF crosses a range and returns to an earlier row.
+    let entries = if workers > 1 { Some(scan.parallel::<H>(offsets, workers)?) } else { None };
     let mut marks = vec![0; offsets.len()];
     let mut extra = HashMap::new();
     let mut state = None;
@@ -560,7 +569,9 @@ fn blob_headers<H: HashKind>(
                 return Ok(None);
             }
             // Keep the ordered scan resident during out-of-order base reads.
-            let entry = if pos == start {
+            let entry = if let (Some(entries), Some(i)) = (&entries, target) {
+                entries[i]
+            } else if pos == start {
                 scan.position(pos, &offsets[row + 1..]);
                 boundary_entry::<H>(&mut scan, pos, true, &mut state, work.as_ref())?
             } else {

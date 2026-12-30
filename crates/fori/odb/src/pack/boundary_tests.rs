@@ -97,6 +97,71 @@ fn verified_body_reuses_one_lookup_without_reordering_packs() -> Test {
 }
 
 #[test]
+fn parallel_headers_validate_cross_range_links_and_all_requested_prefixes() -> Test {
+    fn compress(pack: &mut Vec<u8>, body: &[u8]) -> Result<()> {
+        let mut state = zlib_rs::Deflate::new(1, true, 15);
+        crate::write::compress(&mut state, body, pack)?;
+        crate::write::compress(&mut state, &[], pack)
+    }
+    fn check<H: HashKind>() -> Test {
+        // C and D are in the caller's range; A and B are in the worker's.
+        // D -> C -> B -> A includes a forward REF between the ranges.
+        let mut pack = b"PACK\0\0\0\x02\0\0\0\x04\x76".to_vec();
+        let c = 12;
+        pack.extend_from_slice(hash_object::<H>(ObjectKind::Blob, b"ab")?.as_bytes());
+        compress(&mut pack, &[2, 3, 0x90, 2, 1, b'c'])?;
+        let d = pack.len() as u64;
+        pack.extend([0x66, u8::try_from(d - c)?]);
+        compress(&mut pack, &[3, 4, 0x90, 3, 1, b'd'])?;
+        let a = pack.len() as u64;
+        pack.push(0x31);
+        compress(&mut pack, b"a")?;
+        let b = pack.len() as u64;
+        pack.extend([0x66, u8::try_from(b - a)?]);
+        compress(&mut pack, &[1, 2, 0x90, 1, 1, b'b'])?;
+        let end = pack.len() as u64;
+        let mut digest = H::File::default();
+        digest.update(&pack);
+        pack.extend_from_slice(digest.finish().as_bytes());
+
+        let copy = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+        let root = copy.path().with_extension("objects");
+        fs::create_dir(&root)?;
+        let store = ObjectStore::<H>::open(&root, &Default::default())?;
+        store.receive_pack(pack.as_slice(), &Default::default())?;
+        let catalog = store.indexes(true)?;
+        let index = catalog.iter().next().ok_or("missing index")?;
+        let file = copy.file();
+        file.write_all_at(&pack, 0)?;
+        let offsets = [c, d, a, b];
+        let verify = |rows: &[u64], workers| blob_headers(index, file, end, rows, workers);
+        for mask in 1..16 {
+            let rows: Vec<_> = (0..4).filter(|i| mask & (1 << i) != 0).map(|i| offsets[i]).collect();
+            let serial = verify(&rows, 1)?.ok_or("serial refusal")?;
+            let parallel = verify(&rows, 2)?.ok_or("parallel refusal")?;
+            assert_eq!(serial.0, parallel.0);
+            assert_eq!((serial.1, parallel.1), (1, rows.len().min(2) as u64));
+        }
+        // A wrong whole kind in the worker cannot be hidden by the REF.
+        file.write_all_at(&[0x21], a)?;
+        assert!(verify(&offsets, 2)?.is_none());
+        file.write_all_at(&[0x31], a)?;
+        // B -> C closes a cycle across both ranges.
+        file.write_all_at(&[u8::try_from(b - c)?], b + 1)?;
+        assert!(verify(&offsets, 2)?.is_none());
+        file.write_all_at(&[u8::try_from(b - a)?, 0], b + 1)?;
+        // An incidental base needs a kind, but targeting it also needs its prefix.
+        assert_eq!(verify(&[c, d], 2)?.ok_or("missing incidental base")?.0, 4);
+        assert!(verify(&offsets, 2).is_err());
+        assert!(verify(&[c, d, a, end], 2).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn loose_install_starts_one_fresh_boundary_snapshot() -> Test {
     fn check<H: HashKind>(retire: bool) -> Test {
         let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;

@@ -446,7 +446,8 @@ STREAM_METRICS = ('count', 'bytes', 'compressed', 'decode_ns')
 STREAM_FIELDS = tuple(f'tree_{kind}_{metric}' for kind in STREAM_TYPES for metric in STREAM_METRICS)
 REFILL_FIELDS = ('tree_refilled', 'tree_refill_calls', 'tree_refill_bytes', 'tree_refill_ns')
 WORK_FIELDS = (*WALK_FIELDS, *TREE_FIELDS, *WITNESS_FIELDS, *STREAM_FIELDS, *REFILL_FIELDS)
-PARSE_FIELDS = ('ordered_read_ns', 'prefix_ns', 'prefix_read_ns', 'prefix_count', 'prefix_compressed')
+RANGE_FIELDS = ('range_sum_ns', 'range_max_ns')
+PARSE_FIELDS = ('ordered_read_ns', 'prefix_ns', 'prefix_read_ns', 'prefix_count', 'prefix_compressed', *RANGE_FIELDS)
 SCAN_FIELDS = ('targets', 'bases', 'backward', 'forward', 'split', 'ofs', 'ref', 'prefixes')
 OFS_FIELDS = ('ofs_adjacent', 'ofs_near', 'ofs_far', 'ofs_missing')
 
@@ -507,11 +508,11 @@ def fetch_visits(events, boundary=None, ranges=None):
                 boundary.setdefault('collision_index_bytes', []).append(int(value))
         if event['event'] == 'data' and category == 'fetch':
             key = event.get('key')
-            if key in (*WORK_FIELDS, *PARSE_FIELDS) and event.get('thread') != 'main':
+            if key in (*WORK_FIELDS, *PARSE_FIELDS, 'boundary_workers') and event.get('thread') != 'main':
                 continue
-            if key in PARSE_FIELDS and active != 'boundary_parse':
+            if key in (*PARSE_FIELDS, 'boundary_workers') and active != 'boundary_parse':
                 raise ValueError('prefix work outside boundary parse')
-            if key in (*WORK_FIELDS, *PARSE_FIELDS, 'closure_objects', 'closure_reused_lookups',
+            if key in (*WORK_FIELDS, *PARSE_FIELDS, 'boundary_workers', 'closure_objects', 'closure_reused_lookups',
                        'boundary_blob_edges', 'boundary_headers',
                        'boundary_scan_reads', 'boundary_scan_bytes', 'boundary_direct_rows', 'boundary_direct_hits'):
                 value = event['value']

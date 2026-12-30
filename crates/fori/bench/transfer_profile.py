@@ -93,7 +93,7 @@ def walk_summary(row, detail, timed):
     # Compare work before combining counts, and keep both out of phase times.
     for probe in (detail, timed):
         for key in ('closure_objects', 'closure_reused_lookups', 'boundary_headers', 'boundary_blob_edges',
-                    'boundary_scan_reads', 'boundary_scan_bytes', 'boundary_direct_rows', 'boundary_direct_hits'):
+                    'boundary_scan_reads', 'boundary_scan_bytes', 'boundary_workers', 'boundary_direct_rows', 'boundary_direct_hits'):
             if not probe.get(key) or probe[key] != row.get(key):
                 raise ValueError(f'walk probe changed {key}')
     durations = [us for name, us in timed['fetch_phases_us'] if name == 'walk_objects']
@@ -168,6 +168,7 @@ def parse_summary(row, timed):
     phases = timed.get('fetch_phases_us', [])
     path = [name for name, _ in phases]
     if (path != [name for name, _ in row.get('fetch_phases_us', [])] or path.count('boundary_parse') != 1
+            or not row.get('boundary_workers') or timed.get('boundary_workers') != row['boundary_workers']
             or any(len(timed.get(k, [])) != 1 for k in bench.PARSE_FIELDS)):
         raise ValueError('expected one timed boundary parse on the original path')
     work = {key: timed[key][0] for key in bench.PARSE_FIELDS}
@@ -179,18 +180,34 @@ def parse_summary(row, timed):
 def check_parse(work, row):
     sources = row.get('pack_overlap', {}).get('sources', {})
     path = [name for name, _ in row.get('fetch_phases_us', [])]
+    fields = {*bench.PARSE_FIELDS, 'parse_us'}
+    if 'boundary_workers' not in row:
+        fields.difference_update(bench.RANGE_FIELDS)
+    workers = row.get('boundary_workers', [1])
     if (path.count('boundary_parse') != 1 or 'boundary_retry' in path
-            or not isinstance(work, dict) or set(work) != {*bench.PARSE_FIELDS, 'parse_us'}
+            or not isinstance(workers, list) or len(workers) != 1 or type(workers[0]) is not int or not 1 <= workers[0] <= 4
+            or not isinstance(work, dict) or set(work) != fields
             or any(type(n) is not int or n < 0 for n in work.values())
             or work['prefix_count'] != sources.get('prefixes')):
         raise ValueError('invalid boundary parse work')
     reads, prefixes, nested = work['ordered_read_ns'], work['prefix_ns'], work['prefix_read_ns']
     count, compressed = work['prefix_count'], work['prefix_compressed']
+    budget = (work['parse_us'] + 1) * 1000
+    total, longest = (work.get(k, 0) for k in bench.RANGE_FIELDS)
+    if workers[0] > 1:
+        # Requested reads and prefix checks are nested in worker wall times,
+        # not additive components of the enclosing main-thread duration.
+        if (not 8192 <= sources.get('targets', 0) <= 65536 or not 0 < longest <= budget
+                or not longest <= total <= workers[0] * longest):
+            raise ValueError('inconsistent parallel boundary ranges')
+        budget = total
+    elif total or longest:
+        raise ValueError('unexpected parallel boundary ranges')
     # Only requested deltas consume a prefix. total_in stops at the decoder's
     # input position, which need not include a complete compressed stream.
     if (compressed < count or not count and (compressed or prefixes)
             or nested > min(reads, prefixes)
-            or reads + prefixes - nested > (work['parse_us'] + 1) * 1000):
+            or reads + prefixes - nested > budget):
         raise ValueError('inconsistent boundary parse work')
 
 

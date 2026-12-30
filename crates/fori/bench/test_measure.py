@@ -502,6 +502,19 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
                 hour_compare.load(None, 'transfer')
             other['walk_work'] = sample['walk_work']
+            hour_compare.load(None, 'transfer')  # Legacy single-scanner clocks.
+            other.update(boundary_workers=[1], boundary_direct_rows=[0], boundary_direct_hits=[0],
+                         parse_work=dict(other['parse_work'], range_sum_ns=0, range_max_ns=0))
+            with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
+                hour_compare.load(None, 'transfer')
+            sample.update(boundary_workers=[4], boundary_direct_rows=[0], boundary_direct_hits=[0],
+                          boundary_headers=[8192], boundary_blob_edges=[8192], boundary_scan_reads=[4], boundary_scan_bytes=[131072],
+                          walk_work=dict(sample['walk_work'], walk_trees=2, walk_tree_bytes=300000),
+                          parse_work=dict(sample['parse_work'], range_sum_ns=12600, range_max_ns=4100))
+            sample['pack_overlap'] = copy.deepcopy(sample['pack_overlap'])
+            sample['pack_overlap']['sources']['targets'] = 8192
+            sample['pack_overlap']['streams']['ordered'] = dict(calls=4, bytes=131072)
+            sample['pack_overlap']['coverage']['ordered'] = 131072
             _, measured = hour_compare.load(None, 'transfer')
             for counts_only in (False, True):
                 with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -509,6 +522,8 @@ class Measurement(unittest.TestCase):
                 self.assertIn('verified trees/B 1/29', out.getvalue())
                 self.assertIn('requested prefixes/compressed B 0/0', out.getvalue())
                 self.assertEqual('ordered reads 7531 ns' in out.getvalue(), not counts_only)
+                self.assertIn('scan workers: 4', out.getvalue())
+                self.assertEqual('range sum/max 12600/4100 ns' in out.getvalue(), not counts_only)
                 self.assertIn('requested OFS rows 1/2–8/9+/unrequested 0/0/0/0', out.getvalue())
                 self.assertIn('buffered tree compressed B 25', out.getvalue())
                 self.assertIn('fixed 1/29/25', out.getvalue())
@@ -1212,7 +1227,7 @@ class Measurement(unittest.TestCase):
         done = dict(root, event='exit', code=0)
         tree = dict(root, event='data', category='odb', key='buffered_tree_bytes', value='259')
         row = dict(closure_objects=[4], closure_reused_lookups=[3], boundary_headers=[5],
-                   boundary_blob_edges=[5], boundary_scan_reads=[1], boundary_scan_bytes=[100],
+                   boundary_blob_edges=[5], boundary_scan_reads=[1], boundary_scan_bytes=[100], boundary_workers=[1],
                    boundary_direct_hits=[0], boundary_direct_rows=[0])
         ranges = row.copy()
         events = [start, tree, enter, tree, dict(tree, value=260), dict(tree, sid='root/server'),
@@ -1855,12 +1870,14 @@ class Measurement(unittest.TestCase):
         leave = dict(enter, event='region_leave', t_rel=.000010)
         done = dict(sid='client', event='exit', code=0)
         # 7000 + 6000 exceeds the enclosing clock unless the refill is counted once.
-        values = dict(ordered_read_ns=7000, prefix_ns=6000, prefix_read_ns=3000, prefix_count=2, prefix_compressed=53)
+        values = dict(ordered_read_ns=7000, prefix_ns=6000, prefix_read_ns=3000, prefix_count=2, prefix_compressed=53,
+                      range_sum_ns=0, range_max_ns=0)
         events = [dict(enter, event='data', key=k, value=str(v)) for k, v in values.items()]
         timed = {}
-        bench.fetch_visits(map(json.dumps, [start, enter, *events, dict(events[0], thread='worker'),
+        workers = dict(enter, event='data', key='boundary_workers', value='1')
+        bench.fetch_visits(map(json.dumps, [start, enter, *events, workers, dict(events[0], thread='worker'),
                                             dict(events[1], sid='client/server'), leave, done]), timed)
-        row = dict(pack_overlap=dict(sources=dict(prefixes=2)), fetch_phases_us=[['boundary_parse', 91]])
+        row = dict(pack_overlap=dict(sources=dict(prefixes=2)), fetch_phases_us=[['boundary_parse', 91]], boundary_workers=[1])
         work = tp.parse_summary(row, timed)
         self.assertEqual(work, dict(values, parse_us=10))
         for field in bench.PARSE_FIELDS:
@@ -1886,6 +1903,45 @@ class Measurement(unittest.TestCase):
         for key in ('prefix_ns', 'prefix_read_ns', 'prefix_compressed'):
             with self.assertRaises(ValueError):
                 tp.check_parse(dict(zero, **{key: 1}), empty)
+
+    def test_parallel_boundary_ranges(self):
+        import hour_compare as hc
+        import transfer_profile as tp
+
+        row = dict(pack_overlap=dict(sources=dict(prefixes=2, targets=8192)), boundary_workers=[4],
+                   fetch_phases_us=[['boundary_parse', 20]], boundary_blob_edges=[8200], boundary_headers=[8192],
+                   boundary_direct_hits=[0], boundary_direct_rows=[0], boundary_scan_reads=[8])
+        self.assertIn('scan workers: 4', hc.boundary_searches(row))
+        for workers in ([0], [5], [True], [1, 2], None):
+            with self.assertRaises(ValueError):
+                hc.boundary_searches(dict(row, boundary_workers=workers))
+        for change in (dict(boundary_headers=[8191]), dict(boundary_scan_reads=[3])):
+            with self.assertRaises(ValueError):
+                hc.boundary_searches(dict(row, **change))
+        # 25 us combined worker activity can fit inside 10 us of wall time.
+        values = dict(ordered_read_ns=20000, prefix_ns=7000, prefix_read_ns=2000, prefix_count=2, prefix_compressed=36,
+                      range_sum_ns=26000, range_max_ns=9000)
+        timed = dict({k: [v] for k, v in values.items()}, boundary_workers=[4], fetch_phases_us=[['boundary_parse', 10]])
+        work = tp.parse_summary(row, timed)
+        self.assertEqual(work, dict(values, parse_us=10))
+        for change in (dict(range_sum_ns=24999), dict(range_sum_ns=36001), dict(range_max_ns=11001),
+                       dict(range_max_ns=0), dict(range_sum_ns=True), dict(prefix_read_ns=999)):
+            with self.assertRaises(ValueError):
+                tp.check_parse(dict(work, **change), row)
+        for n in (None, [], [True], [1], [2], [5]):
+            with self.assertRaises(ValueError):
+                tp.parse_summary(row, dict(timed, boundary_workers=n))
+            with self.assertRaises(ValueError):
+                tp.check_parse(work, dict(row, boundary_workers=n))
+        legacy = {k: v for k, v in work.items() if k not in bench.RANGE_FIELDS}
+        with self.assertRaises(ValueError):
+            tp.check_parse(legacy, row)
+        del row['boundary_workers']
+        with self.assertRaises(ValueError):
+            tp.check_parse(work, row)
+        with self.assertRaises(ValueError):
+            tp.check_parse(legacy, row)
+        tp.check_parse(dict(legacy, parse_us=25), row)
 
     def test_fetch_phase_trace(self):
         import hour_compare as hc

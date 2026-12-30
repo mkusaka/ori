@@ -150,7 +150,7 @@ def check_status_age(jobs):
 
 
 def boundary_searches(row):
-    if 'boundary_direct_rows' not in row and 'boundary_direct_hits' not in row:
+    if not any(k in row for k in ('boundary_direct_rows', 'boundary_direct_hits', 'boundary_workers')):
         return ''
     rows, hits = row.get('boundary_direct_rows'), row.get('boundary_direct_hits')
     edges, headers = row.get('boundary_blob_edges', []), row.get('boundary_headers', [])
@@ -165,7 +165,16 @@ def boundary_searches(row):
                 or (count and not max(4096, parsed) <= count <= min(65535, 2 * (total - 1)))):
             raise ValueError('invalid boundary searches')
         parts.append(f'{count}/{direct}/{total - direct}')
-    return ' (index rows/direct hits/ordinary searches: ' + ' + '.join(parts) + ')'
+    text = ' (index rows/direct hits/ordinary searches: ' + ' + '.join(parts) + ')'
+    if 'boundary_workers' in row:
+        workers = row['boundary_workers']
+        reads = row.get('boundary_scan_reads', [])
+        if (not isinstance(workers, list) or not isinstance(reads, list) or not len(workers) == len(rows) == len(reads)
+                or any(type(n) is not int or not 1 <= n <= min(4, calls) or n > 1 and parsed < 8192
+                       for n, calls, parsed in zip(workers, reads, headers))):
+            raise ValueError('invalid boundary workers')
+        text += ' (scan workers: ' + ' + '.join(map(str, workers)) + ')'
+    return text
 
 
 def check_phases(row):
@@ -548,7 +557,7 @@ def transfer(root):
                               'tree_count' in row.get('walk_work', {}), 'walk_seed_trees' in row.get('walk_work', {}),
                               'walk_repeats' in row.get('pack_overlap', {}), 'tree_split_count' in row.get('walk_work', {}),
                               'ofs_adjacent' in row.get('pack_overlap', {}).get('sources', {}),
-                              'tree_refilled' in row.get('walk_work', {})))
+                              'tree_refilled' in row.get('walk_work', {}), 'boundary_workers' in row))
             elif 'pack_overlap' in row or 'walk_work' in row or 'parse_work' in row:
                 raise ValueError('unexpected pack overlap probe')
             if row['op'].startswith('fetch-'):
@@ -714,6 +723,8 @@ def compare_transfer(before, after, *, counts_only=False):
                 p = row['parse_work']
                 print(f"  requested prefixes/compressed B {p['prefix_count']}/{p['prefix_compressed']}")
                 if not counts_only:
+                    if p.get('range_sum_ns'):
+                        print(f"  range sum/max {p['range_sum_ns']}/{p['range_max_ns']} ns; reads and prefixes are worker sums")
                     reads, nested = p['ordered_read_ns'], p['prefix_read_ns']
                     exclusive = p['prefix_ns'] - nested
                     print(f"  boundary parse {p['parse_us']} µs: ordered reads {reads} ns "
