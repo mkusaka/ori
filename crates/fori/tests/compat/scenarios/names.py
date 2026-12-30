@@ -823,6 +823,123 @@ def tracking(r):
     yield step('show-ref', '--exists', 'refs/heads/main')
 
 
+def delete_upstream(r):
+    seed(r)
+    r.setup('update-ref', 'refs/remotes/origin/old', 'HEAD')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('update-ref', 'refs/remotes/origin/new', 'HEAD')
+    r.setup('branch', 'topic')
+    r.setup('config', 'branch.topic.remote', 'origin')
+    r.setup('config', 'branch.topic.merge', 'refs/heads/topic')
+    old = 'refs/heads/topic:refs/remotes/origin/old'
+    new = 'refs/heads/topic:refs/remotes/origin/new'
+    fetch = 'remote.origin.fetch'
+    r.setup('config', fetch, old)
+    r.setup('config', '--add', fetch, new)
+    # The first matching destination, not the last, decides whether -d is safe.
+    yield step('branch', '-d', 'topic')
+    yield step('show-ref', '--verify', 'refs/heads/topic')
+    r.setup('config', '--replace-all', fetch, old)
+    r.setup('config', '--add', fetch, 'refs/heads/second:refs/remotes/origin/new')
+    r.setup('config', '--add', 'branch.topic.merge', 'refs/heads/second')
+    yield step('branch', '-d', 'topic')
+    yield step('config', '--get-all', 'branch.topic.merge')
+    r.setup('config', '--replace-all', 'branch.topic.merge', 'refs/heads/topic')
+    r.setup('config', '--replace-all', fetch, new)
+    r.setup('reset', '--hard', 'HEAD~')
+    r.setup('config', '--add', fetch, '^refs/heads/topic')
+    yield step('branch', '-d', 'topic')
+    yield step('reflog', 'show', '--format=%H:%gs', 'topic')
+    r.setup('config', '--replace-all', fetch, new)
+    r.setup('config', '--unset', 'branch.topic.remote')
+    yield step('branch', '-d', 'topic')
+    yield step('show-ref', '--verify', 'refs/heads/topic')
+    # Conversely a resolved upstream can authorize deletion even if HEAD cannot.
+    r.setup('config', 'branch.topic.remote', 'origin')
+    yield step('branch', '-d', 'topic')
+    yield step('show-ref', '--exists', 'refs/heads/topic')
+
+
+def local_merge_target(r):
+    seed(r)
+    r.setup('branch', 'older')
+    r.setup('tag', 'label')
+    r.setup('update-ref', 'refs/remotes/peer', 'HEAD')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('branch', 'topic')
+    r.setup('config', 'branch.topic.remote', '.')
+    listing = ('for-each-ref', '--format=%(upstream)|%(upstream:trackshort)', 'refs/heads/topic')
+    for name in ('older', 'heads/older', 'label', 'peer'):
+        r.setup('config', 'branch.topic.merge', name)
+        yield step(*listing)
+        yield step('branch', '-d', 'topic')
+    yield step('show-ref', '--verify', 'refs/heads/topic')
+    r.setup('config', 'branch.topic.merge', 'absent')
+    yield step(*listing)
+    yield step('-c', 'branch.topic.remote', 'branch', '-d', 'topic')
+    yield step('-c', 'branch.topic.merge', 'branch', '-d', 'topic')
+    yield step('branch', '-d', 'topic')
+
+
+def tracking_status(r):
+    seed(r)
+    r.setup('update-ref', 'refs/remotes/origin/topic', 'HEAD')
+    r.setup('config', 'branch.main.merge', 'refs/heads/topic')
+    key = 'remote.origin.fetch'
+    wildcard = '+refs/heads/*:refs/remotes/origin/*'
+    negative = '^refs/heads/topic'
+    r.setup('config', key, negative)
+    r.setup('config', '--add', key, wildcard)
+    yield step('status', '--porcelain=v2', '--branch')
+    r.setup('config', 'branch.main.remote', 'origin')
+    for first, second in [(negative, wildcard), (wildcard, negative)]:
+        r.setup('config', '--replace-all', key, first)
+        r.setup('config', '--add', key, second)
+        yield step('status', '--porcelain=v2', '--branch')
+        yield step('status')
+    r.setup('config', '--replace-all', key, '+refs/heads/*-end:refs/remotes/origin/*')
+    r.setup('config', 'branch.main.merge', 'refs/heads/topic-end')
+    yield step('status', '--porcelain=v2', '--branch')
+    yield step('status')
+
+
+def tracking_maps(r):
+    seed(r)
+    r.setup('update-ref', 'refs/remotes/team/old', 'HEAD')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('update-ref', 'refs/remotes/team/area/main-tip', 'HEAD')
+    r.setup('config', 'branch.main.merge', 'refs/heads/area/main-src')
+    fmt = '--format=%(upstream)|%(upstream:remotename)|%(upstream:remoteref)|%(upstream:trackshort)'
+    listing = ('for-each-ref', fmt, 'refs/heads/main')
+    key = 'remote.team.fetch'
+    wildcard = '+refs/heads/*-src:refs/remotes/team/*-tip'
+    exact = 'refs/heads/area/main-src:refs/remotes/team/old'
+    exclude = '^refs/heads/area/*'
+    r.setup('config', key, wildcard)
+    yield step(*listing)
+    r.setup('config', 'branch.main.remote', 'team')
+    yield step(*listing)
+    yield step('rev-parse', '--symbolic-full-name', '@{upstream}')
+    r.setup('config', '--add', key, exact)
+    yield step(*listing)
+    r.setup('config', '--replace-all', key, exact)
+    r.setup('config', '--add', key, wildcard)
+    yield step(*listing)
+    r.setup('config', '--add', key, exclude)
+    yield step(*listing)
+    r.setup('config', '--replace-all', key, exclude)
+    r.setup('config', '--add', key, wildcard)
+    yield step(*listing)
+    yield step('branch', '--track', 'blocked', 'team/area/main-tip')
+    yield step('show-ref', '--exists', 'refs/heads/blocked')
+    r.setup('config', '--replace-all', key, wildcard)
+    yield step('branch', '--track', 'allowed', 'team/area/main-tip')
+    yield step('config', 'branch.allowed.merge')
+    r.setup('config', '--add', key, 'refs/heads/other:refs/remotes/team/area/main-tip')
+    yield step('branch', '--track', 'first', 'team/area/main-tip')
+    yield step('config', 'branch.first.merge')
+
+
 def auto_tracking(r):
     seed(r)
     r.setup('config', 'branch.autoSetupMerge', 'always')
@@ -1588,6 +1705,10 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.relocate': relocate, 'names.long-log': long_log, 'names.merge-start': merge_start,
          'names.verified-tags': verified_tags, 'names.signatures': signatures, 'names.linked': linked, 'names.operations': operations, 'names.reflogs': reflogs, 'names.config-failures': config_failures, 'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,
          'names.tracking': tracking, 'names.auto-tracking': auto_tracking,
+         'names.delete-upstream': delete_upstream,
+         'names.local-merge-target': local_merge_target,
+         'names.tracking-maps': tracking_maps,
+         'names.tracking-status': tracking_status,
          'names.config-selection': config_selection, 'names.config-inputs': config_inputs, 'names.config': configuration, 'names.config-file': config_file, 'names.tags': tags, 'names.validation': validation, 'names.listing': listing, 'names.branches': branches,
          'names.ref-colours': ref_colours,
          'names.base-sort': base_sort,

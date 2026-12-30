@@ -925,6 +925,34 @@ def branch_races(base, trace, table, algorithm):
             check(r.git('symbolic-ref HEAD') == b'refs/heads/topic' and r.oid() == r.b, 'lost checkout')
         check(r.run('show-ref --verify --quiet refs/heads/moved').returncode == 1, 'published stale rename')
 
+    # The branch tip can stay fixed while the evidence that it was merged changes.
+    for name in ('upstream', 'appears', 'fallback', 'shorthand'):
+        r = Repo(base / name, FORI, trace, table, algorithm=algorithm)
+        r.git('branch topic')
+        r.git('branch sibling')
+        remote = 'refs/remotes/team/main'
+        if name == 'shorthand':
+            remote = 'refs/tags/late'
+            r.git('config branch.topic.remote .')
+            r.git('config branch.topic.merge late')
+        elif name != 'fallback':
+            r.git('config remote.team.fetch refs/heads/*:refs/remotes/team/*')
+            r.git('config branch.topic.remote team')
+            r.git('config branch.topic.merge refs/heads/main')
+        if name == 'upstream':
+            r.git(f'update-ref {remote} HEAD')
+        peer = 'refs/heads/main' if name == 'fallback' else remote
+        config = (r.dot / 'config').read_bytes()
+        logs = 'reflog show --format=%H:%gs '
+        before = [r.git(logs + branch) for branch in ('topic', 'sibling')]
+        r.overlap('branch -d topic sibling', gate, f'update-ref {peer} {r.a}',
+                  pause_candidate=True, success=(False, True))
+        check(not r.errors and r.oid(peer) == r.a, (name, r.errors))
+        check(r.oid('topic') == r.oid('sibling') == r.b, name)
+        check([r.git(logs + branch) for branch in ('topic', 'sibling')] == before, name)
+        check((r.dot / 'config').read_bytes() == config, name)
+        r.git('fsck --full --strict')
+
     # Even when both names point at the same commit, the checkout destination can disappear.
     for name, command in (('move', 'branch -m topic moved'), ('drop', 'branch -D topic')):
         r = Repo(base / name, FORI, trace, table, algorithm=algorithm)

@@ -1,4 +1,4 @@
-use crate::{Context, ExitStatus, config, revision, transfer::refspec::Spec};
+use crate::{Context, ExitStatus, config, for_each_ref::tracking::FetchMap, revision};
 use fori_core::{Error, HashKind, Result};
 use fori_refs::{RefName, RefStore};
 use fori_repo::Config;
@@ -49,24 +49,31 @@ pub(super) fn mappings<'a>(
 ) -> Result<Option<(&'a [u8], Vec<u8>)>> {
     let mut found: Option<(&[u8], Vec<u8>)> = None;
     let mut ambiguous = Vec::new();
+    let mut owners = Vec::new();
+    let mut groups = std::collections::BTreeMap::new();
     for (owner, value) in config.remote_fields(b".fetch") {
         if remote.is_some_and(|r| r != owner) {
             continue;
         }
-        let spec = Spec::fetch(value.ok_or_else(|| Error::invalid("empty remote fetch refspec"))?)?;
-        let Some(dst) = spec.destination else { continue };
-        let spec =
-            if remote.is_none() { Spec { source: dst, destination: Some(spec.source), mode: spec.mode } } else { spec };
-        let Some(expanded) = spec.mapped(name)? else { continue };
+        groups
+            .entry(owner)
+            .or_insert_with(|| {
+                owners.push(owner);
+                FetchMap::new(remote.is_none())
+            })
+            .add(value)?;
+    }
+    for owner in owners {
+        let Some(specs) = groups.get(owner) else { continue };
+        let Some(expanded) = specs.lookup(name) else { continue };
+        RefName::new(&expanded)?;
         if let Some((previous, _)) = &found
             && *previous != owner
         {
             if ambiguous.is_empty() {
                 ambiguous.push(*previous);
             }
-            if !ambiguous.contains(&owner) {
-                ambiguous.push(owner);
-            }
+            ambiguous.push(owner);
         }
         found = Some((owner, expanded));
     }
@@ -290,21 +297,4 @@ pub(super) fn update<H: HashKind>(
         })?;
     }
     Ok(ExitStatus::Success)
-}
-
-pub(super) fn upstream<H: HashKind>(
-    config: &Config,
-    store: &dyn RefStore<H>,
-    name: &[u8],
-) -> Result<Option<fori_core::Id<H>>> {
-    let Some(merge) = field(config, name, b".merge") else { return Ok(None) };
-    let remote = field(config, name, b".remote").unwrap_or(b"origin");
-    let target = if remote == b"." {
-        merge.to_vec()
-    } else if let Some((_, target)) = mappings(config, Some(remote), merge)? {
-        target
-    } else {
-        return Ok(None);
-    };
-    Ok(store.resolve(RefName::new(&target)?)?.id)
 }

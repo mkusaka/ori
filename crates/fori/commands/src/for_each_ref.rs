@@ -534,7 +534,7 @@ fn list<H: HashKind>(
     }
     let objects = Objects { store: &store, minimum, mailmap, raw: Vec::new(), loaded: None };
     let needs_tracking = q.format.has(b"upstream") || q.sorts.iter().any(|s| s.atom.key == b"upstream");
-    let tracking = if needs_tracking { tracking::read(&ctx.repo.config)? } else { Vec::new() };
+    let tracking = if needs_tracking { tracking::read_with(&ctx.repo.config, &*refs)? } else { Vec::new() };
     let mut worktrees = std::collections::BTreeMap::new();
     if branches.is_some() || q.format.has(b"worktreepath") || q.sorts.iter().any(|s| s.atom.key == b"worktreepath") {
         for wt in crate::worktree::registrations(ctx)? {

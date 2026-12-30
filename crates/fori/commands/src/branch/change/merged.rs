@@ -63,7 +63,7 @@ pub(super) fn run<H: HashKind>(
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
     let mut history = ranges::history(ctx, &objects)?;
     let config = &ctx.repo.config;
-    let tracking = for_each_ref::tracking::read(config)?;
+    let tracking = for_each_ref::tracking::read_with(config, store)?;
     let mut selected = BTreeMap::new();
     let mut bases = BTreeMap::new();
     for row in &tracking {
