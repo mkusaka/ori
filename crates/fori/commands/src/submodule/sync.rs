@@ -2,8 +2,8 @@
 //! memory and lock every config before publishing the first one.
 use super::children::{Check, Child};
 use super::{foreach, url};
-use crate::{Context, effects::submodule::Configs, rev_parse};
-use fori_core::{Error, HashKind, Result};
+use crate::{Context, effects::submodule::Configs, prune_packed::Stamp, rev_parse, stage::Snapshot};
+use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -20,7 +20,13 @@ pub(super) struct Inputs {
 
 impl Inputs {
     pub(super) fn capture(ctx: &Context<'_>) -> Result<Self> {
-        Ok(Self { files: super::fresh::Parent::capture(ctx)?, branch: url::branch(&ctx.repo.layout)? })
+        let mut inputs = Self::configuration(&ctx.repo.layout)?;
+        inputs.files.watch(ctx.root()?.join(".gitmodules"))?;
+        Ok(inputs)
+    }
+
+    pub(super) fn configuration(layout: &fori_repo::Layout) -> Result<Self> {
+        Ok(Self { files: super::fresh::Parent::configuration(layout)?, branch: url::branch(layout)? })
     }
 
     fn check(&self, layout: &fori_repo::Layout) -> Result<()> {
@@ -33,8 +39,71 @@ impl Inputs {
     }
 }
 
+// Sync never writes the index. Keep its mapping inputs, not stat data or
+// unrelated staged files. A collapsed directory stands for its hidden links.
+#[derive(PartialEq)]
+struct Binding {
+    path: Vec<u8>,
+    stage: u8,
+    mode: u32,
+    id: Vec<u8>,
+    flags: fori_index::Flags,
+}
+
+pub(super) struct Bindings {
+    file: PathBuf,
+    format: Format,
+    stamp: Option<Stamp>,
+    target: Option<Vec<u8>>,
+    entries: Vec<Binding>,
+}
+
+impl Bindings {
+    fn capture<H: HashKind>(file: &Path, snapshot: &Snapshot<H>, target: Option<&[u8]>) -> Result<Self> {
+        let stamp = snapshot.metadata.as_ref().map(Stamp::from_metadata);
+        let mut entries = Vec::new();
+        for slot in snapshot.index.slots() {
+            let e = snapshot.index.entry(slot)?;
+            let relevant = match target {
+                Some(path) => e.path == path || (e.mode == 0o040000 && path.starts_with(e.path)),
+                None => matches!(e.mode, 0o160000 | 0o040000),
+            };
+            if relevant || e.path == b".gitmodules" {
+                entries.push(Binding {
+                    path: e.path.to_vec(),
+                    stage: e.stage,
+                    mode: e.mode,
+                    id: e.id.as_bytes().to_vec(),
+                    flags: e.flags,
+                });
+            }
+        }
+        if Stamp::get(file)? != stamp {
+            return Err(Error::invalid("index changed while reading submodule mapping"));
+        }
+        Ok(Self { file: file.to_owned(), format: H::FORMAT, stamp, target: target.map(<[u8]>::to_vec), entries })
+    }
+
+    fn read(file: &Path, format: Format, target: Option<&[u8]>) -> Result<Self> {
+        match format {
+            Format::Sha1 => Self::capture(file, &Snapshot::<Sha1>::read_for_lookup(file)?, target),
+            Format::Sha256 => Self::capture(file, &Snapshot::<Sha256>::read_for_lookup(file)?, target),
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        if Stamp::get(&self.file)? != self.stamp
+            && Self::read(&self.file, self.format, self.target.as_deref())?.entries != self.entries
+        {
+            return Err(Error::invalid("staged submodule mapping changed during sync"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Plan {
+    pub(super) indexes: Vec<Bindings>,
     pub(super) children: Vec<(fori_repo::Layout, Inputs)>,
     pub(super) unpopulated: Vec<PathBuf>,
     pub(super) edits: BTreeMap<PathBuf, Edits>,
@@ -45,6 +114,11 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn watch_mapping(&mut self, layout: &fori_repo::Layout, path: &[u8]) -> Result<()> {
+        self.indexes.push(Bindings::read(&layout.index_file, layout.format, Some(path))?);
+        Ok(())
+    }
+
     pub(super) fn add<H: HashKind>(
         &mut self,
         ctx: &Context<'_>,
@@ -82,12 +156,7 @@ impl Plan {
         let session = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::Exclusive)?;
         let mut sink = std::io::sink();
         let child = session.context(ctx.cwd.clone(), &mut sink);
-        let inputs = if self.recursive {
-            Inputs::capture(&child)?
-        } else {
-            let layout = &child.repo.layout;
-            Inputs { files: super::fresh::Parent::configuration(layout)?, branch: url::branch(layout)? }
-        };
+        let inputs = if self.recursive { Inputs::capture(&child)? } else { Inputs::configuration(&child.repo.layout)? };
         let remote = url::remote_for_branch(&child.repo, &inputs.branch)?;
         if remote.is_empty() || remote.iter().any(u8::is_ascii_control) {
             return Err(Error::invalid("invalid submodule remote"));
@@ -119,7 +188,10 @@ impl Plan {
         base: Option<&[u8]>,
         depth: u8,
     ) -> Result<bool> {
-        let (snapshot, _) = crate::sparse_checkout::read_expanded::<H>(ctx)?;
+        let file = &ctx.repo.layout.index_file;
+        let snapshot = Snapshot::<H>::read(file)?;
+        self.indexes.push(Bindings::capture(file, &snapshot, None)?);
+        let (snapshot, _) = crate::sparse_checkout::expand_snapshot(ctx, snapshot)?;
         let manifest = super::mapping::load(ctx, &snapshot)?;
         let modules = super::mapping::by_path(&manifest)?;
         let mut selection = super::Selection::new(ctx, paths)?;
@@ -139,6 +211,9 @@ impl Plan {
 
     pub(super) fn prepare(&self, ctx: &Context<'_>, parent: Option<Inputs>) -> Result<Configs> {
         let configs = Configs::sync(&self.edits)?;
+        for index in &self.indexes {
+            index.check()?;
+        }
         for (layout, inputs) in &self.children {
             inputs.check(layout)?;
         }

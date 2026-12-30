@@ -1,6 +1,6 @@
 //! Reuse the retained repository without consulting its old worktree or
 //! running a clone. A missing target is fetched into private storage.
-use super::{Context, Error, HashKind, Id, Path, Repository, Result, revision, switch};
+use super::{Context, Error, HashKind, Id, Parent, Path, Repository, Result, Stamp, revision, settings, stage, switch};
 use crate::{
     effects::{claim::Claimed, gitlink},
     fetch::submodules::{PreparedUpdate, PublishedTarget, UpdateTarget, prepare_update},
@@ -9,7 +9,8 @@ use crate::{
 use std::{ffi::OsString, io};
 
 pub(super) struct Retained<H: HashKind> {
-    head: Id<H>,
+    head: fori_refs::Resolved<H>,
+    inputs: Parent,
     identity: (u64, u64),
     former: Option<Vec<u8>>,
     fetch: Option<Box<PreparedUpdate<H>>>,
@@ -18,6 +19,9 @@ pub(super) struct Retained<H: HashKind> {
 fn identity(admin: &Path) -> Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let meta = admin.symlink_metadata().map_err(|e| Error::io("inspect", admin, e))?;
+    if !meta.is_dir() {
+        return Err(Error::invalid("expected retained submodule directory"));
+    }
     Ok((meta.dev(), meta.ino()))
 }
 
@@ -40,6 +44,8 @@ impl<H: HashKind> Retained<H> {
                 Ok(_) => return Err(Error::unsupported("busy or shared retained submodule")),
             }
         }
+        let config = admin.join("config");
+        let before = Stamp::get(&config)?;
         let mut repo = Repository::discover_absorbed(admin, overrides)?;
         let expected = crate::rev_parse::relative(admin, dir);
         // A moved gitlink can retain the original name-based backpointer.
@@ -67,12 +73,19 @@ impl<H: HashKind> Retained<H> {
         {
             return Err(Error::unsupported("retained submodule layout or checkout policy"));
         }
-        let head =
-            revision::head::<H>(&repo.layout)?.id.ok_or_else(|| Error::unsupported("unborn retained submodule"))?;
+        let mut inputs = Parent::configuration(&repo.layout)?;
+        inputs.watch(repo.layout.index_file.clone())?;
+        if repo.layout.git_dir != admin || repo.layout.common_dir != admin || Stamp::get(&config)? != before {
+            return Err(Error::invalid("retained repository changed during discovery"));
+        }
+        let resolved = revision::head::<H>(&repo.layout)?;
+        let head = resolved.id.ok_or_else(|| Error::unsupported("unborn retained submodule"))?;
         let scratch = Claimed::scratch(Some(original.0))?;
         repo.layout.worktree = Some(scratch.path().to_owned());
         let mut sink = io::sink();
         let mut child = children::context(repo, scratch.path().to_owned(), overrides, &mut sink);
+        // The missing worktree says nothing about edits staged in the retained index.
+        Self::check_index(&child, head)?;
         let fetch = if child.objects::<H>()?.contains(&target)? {
             None
         } else {
@@ -105,7 +118,26 @@ impl<H: HashKind> Retained<H> {
             )?;
         }
         switch::check_submodule_update(&child, &store, head, target, true)?;
-        Ok(Self { head, identity, fetch, former })
+        inputs.check_files()?;
+        Ok(Self { head: resolved, identity, inputs, fetch, former })
+    }
+
+    fn check_index(child: &Context<'_>, head: Id<H>) -> Result<()> {
+        let index = stage::Snapshot::<H>::read(&child.repo.layout.index_file)?;
+        if index.metadata.is_none() {
+            return Ok(());
+        }
+        for slot in index.index.slots() {
+            let entry = index.index.entry(slot)?;
+            if entry.stage != 0 || entry.flags.skip_worktree || entry.flags.assume_valid || entry.flags.intent_to_add {
+                return Err(Error::unsupported("special retained submodule index"));
+            }
+        }
+        let objects = child.objects::<H>()?;
+        let tree = revision::tree(&objects, head, &mut Vec::new())?;
+        fori_diff::staged(&stage::Store(&objects), Some(tree), &index.index, fori_diff::Intent::Show, |_| {
+            Err(Error::unsupported("staged changes in retained submodule"))
+        })
     }
 
     pub(super) fn open(
@@ -114,8 +146,9 @@ impl<H: HashKind> Retained<H> {
         path: &[u8],
         admin: &Path,
     ) -> Result<(Repository, std::path::PathBuf)> {
+        self.inputs.check_files()?;
         let repo = Repository::discover_absorbed(admin, &ctx.overrides)?;
-        if identity(admin)? != self.identity || revision::head::<H>(&repo.layout)?.id != Some(self.head) {
+        if identity(admin)? != self.identity || revision::head::<H>(&repo.layout)? != self.head {
             return Err(Error::invalid("retained repository changed before checkout"));
         }
         let prior = super::mapping::directory(ctx.root()?, self.former.as_deref().unwrap_or(path))?;
@@ -130,7 +163,9 @@ impl<H: HashKind> Retained<H> {
         {
             crate::effects::bootstrap::directory(parent)?;
         }
+        self.inputs.check_files()?;
         let cwd = gitlink::reconnect(ctx, path, &repo)?;
+        let previous = repo;
         let repo = Repository::discover_child(&cwd, &ctx.overrides)?;
         // During add the new name is not in .gitmodules yet. Compare the pinned admin directly.
         if repo.layout.git_dir != admin
@@ -138,27 +173,45 @@ impl<H: HashKind> Retained<H> {
             || repo.layout.worktree.as_ref() != Some(&cwd)
             || cwd.join(".git").is_symlink()
             || identity(admin)? != self.identity
+            || repo.config.get("core.worktree") != Some(&crate::rev_parse::relative(admin, &cwd))
+            || !settings(&previous.config).eq(settings(&repo.config))
+            || revision::head::<H>(&repo.layout)? != self.head
         {
             return Err(Error::invalid("retained submodule changed during reconnect"));
         }
         Ok((repo, cwd))
     }
 
-    pub(super) fn connect<'a>(self, ctx: &'a mut Context<'_>, path: &[u8], admin: &Path) -> Result<Context<'a>> {
+    pub(super) fn install(mut self, ctx: &mut Context<'_>, path: &[u8], admin: &Path, target: Id<H>) -> Result<()> {
         let (repo, cwd) = self.open(ctx, path, admin)?;
-        let mut child = children::context(repo, cwd, &ctx.overrides, ctx.out);
-        if let Some(fetch) = self.fetch
-            && let PublishedTarget::Mismatch(_) = fetch.publish(&mut child)?
-        {
-            return Err(Error::invalid("retained submodule fetch did not publish the prepared checkout"));
+        let root = identity(&cwd)?;
+        self.inputs.watch(cwd.join(".git"))?;
+        let mut child = children::context(repo, cwd.clone(), &ctx.overrides, ctx.out);
+        self.inputs.registered(&child)?;
+        let verify = |repo: &Repository| {
+            self.inputs.check(repo)?;
+            if identity(&cwd)? != root
+                || identity(admin)? != self.identity
+                || revision::head::<H>(&repo.layout)? != self.head
+            {
+                return Err(Error::invalid("retained submodule changed before checkout"));
+            }
+            let inspect = |e| Error::io("inspect", &cwd, e);
+            for entry in std::fs::read_dir(&cwd).map_err(inspect)? {
+                if entry.map_err(inspect)?.file_name() != ".git" {
+                    return Err(Error::invalid("retained submodule destination changed before checkout"));
+                }
+            }
+            Ok(())
+        };
+        verify(&child.repo)?;
+        if let Some(fetch) = self.fetch {
+            if let PublishedTarget::Mismatch(_) = fetch.publish(&mut child)? {
+                return Err(Error::invalid("retained submodule fetch did not publish the prepared checkout"));
+            }
+            verify(&child.repo)?;
         }
-        Ok(child)
-    }
-
-    pub(super) fn install(self, ctx: &mut Context<'_>, path: &[u8], admin: &Path, target: Id<H>) -> Result<()> {
-        let mut child = self.connect(ctx, path, admin)?;
-        let args = ["-q".into(), "--detach".into(), "-f".into(), target.to_string().into()];
-        if switch::checkout(&mut child, &args)? != crate::ExitStatus::Success {
+        if switch::checkout_reconnected(&mut child, target.hex().as_bytes(), &verify)? != crate::ExitStatus::Success {
             return Err(Error::invalid("unable to checkout retained submodule"));
         }
         Ok(())

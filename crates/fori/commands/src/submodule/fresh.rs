@@ -41,22 +41,28 @@ pub(super) struct Parent(Vec<(PathBuf, Option<Stamp>)>);
 impl Parent {
     pub(super) fn capture(ctx: &Context<'_>) -> Result<Self> {
         let mut inputs = Self::configuration(&ctx.repo.layout)?;
-        for path in [ctx.repo.layout.index_file.clone(), ctx.root()?.join(".gitmodules")] {
-            let stamp = Stamp::get(&path)?;
-            inputs.0.push((path, stamp));
-        }
+        inputs.watch(ctx.repo.layout.index_file.clone())?;
+        inputs.watch(ctx.root()?.join(".gitmodules"))?;
         Ok(inputs)
     }
 
     pub(super) fn configuration(layout: &fori_repo::Layout) -> Result<Self> {
-        let mut inputs = Vec::new();
-        for path in
-            [layout.common_dir.join("config"), layout.git_dir.join("config.worktree"), layout.git_dir.join("HEAD")]
-        {
-            let stamp = Stamp::get(&path)?;
-            inputs.push((path, stamp));
-        }
-        Ok(Self(inputs))
+        let mut inputs = Self::configs(layout)?;
+        inputs.watch(layout.git_dir.join("HEAD"))?;
+        Ok(inputs)
+    }
+
+    pub(super) fn configs(layout: &fori_repo::Layout) -> Result<Self> {
+        let mut inputs = Self(Vec::new());
+        inputs.watch(layout.common_dir.join("config"))?;
+        inputs.watch(layout.git_dir.join("config.worktree"))?;
+        Ok(inputs)
+    }
+
+    pub(super) fn watch(&mut self, path: PathBuf) -> Result<()> {
+        let stamp = Stamp::get(&path)?;
+        self.0.push((path, stamp));
+        Ok(())
     }
 
     // Init writes the common config. Do not adopt a new index or manifest with it.
@@ -74,18 +80,27 @@ impl Parent {
         self.check_layout(&repo.layout)
     }
 
-    pub(super) fn check_layout(&self, layout: &fori_repo::Layout) -> Result<()> {
+    fn check_files(&self) -> Result<()> {
         for (path, stamp) in &self.0 {
             if Stamp::get(path)? != *stamp {
                 return Err(Error::invalid("superproject changed during submodule update"));
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn check_layout(&self, layout: &fori_repo::Layout) -> Result<()> {
+        self.check_files()?;
         let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing superproject root"))?;
         if Repository::resolve_child_git_dir(root)?.as_ref() != Some(&layout.git_dir) {
             return Err(Error::invalid("superproject gitdir changed during submodule update"));
         }
         Ok(())
     }
+}
+
+fn settings(config: &Config) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
+    config.entries().filter(|(_, k, _)| *k != b"core.worktree").map(|(_, k, v)| (k, v))
 }
 
 fn local_path(config: &Config, cwd: &Path, source: &[u8]) -> Result<PathBuf> {
@@ -233,7 +248,6 @@ impl<H: HashKind> Fresh<H> {
                 .pop()
                 .filter(Self::retained)
                 .ok_or_else(|| Error::invalid("retained submodule disappeared"))?;
-            plan.clean_index(ctx)?;
             return Ok((plan, target));
         }
         let src = local_path(&config, &ctx.cwd, source)?;
@@ -641,47 +655,17 @@ impl<H: HashKind> Fresh<H> {
         Ok(())
     }
 
-    fn clean_index(&self, ctx: &Context<'_>) -> Result<stage::Snapshot<H>> {
-        let retained = Repository::discover_absorbed(&self.admin, &ctx.overrides)?;
-        let head =
-            revision::head::<H>(&retained.layout)?.id.ok_or_else(|| Error::invalid("unborn retained submodule"))?;
-        if retained.layout.index_file.is_symlink() {
-            return Err(Error::invalid("symbolic retained index"));
-        }
-        let index = stage::Snapshot::<H>::read(&retained.layout.index_file)?;
-        if index.metadata.is_some() {
-            for slot in index.index.slots() {
-                let entry = index.index.entry(slot)?;
-                if entry.stage != 0
-                    || entry.flags.skip_worktree
-                    || entry.flags.assume_valid
-                    || entry.flags.intent_to_add
-                {
-                    return Err(Error::unsupported("special retained submodule index"));
-                }
-            }
-            let mut sink = io::sink();
-            let child = super::children::context(retained, self.dir.clone(), &ctx.overrides, &mut sink);
-            let objects = child.objects::<H>()?;
-            let tree = revision::tree(&objects, head, &mut Vec::new())?;
-            fori_diff::staged(&stage::Store(&objects), Some(tree), &index.index, fori_diff::Intent::Show, |_| {
-                Err(Error::unsupported("staged changes in retained submodule"))
-            })?;
-        }
-        Ok(index)
-    }
-
     pub(super) fn reconnect_command(self, ctx: &mut Context<'_>) -> Result<(Repository, PathBuf, Id<H>)> {
         let Source::Retained(plan) = &self.source else {
             return Err(Error::unsupported("custom update requiring a new clone"));
         };
-        let index = self.clean_index(ctx)?;
         if locations(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
             != (self.dir.clone(), self.admin.clone())
         {
             return Err(Error::invalid("retained submodule destination changed"));
         }
         let index_file = self.admin.join("index");
+        let index = stage::Snapshot::<H>::read(&index_file)?;
         let (repo, cwd) =
             crate::effects::gitlink::reset_index(&index_file, &index, || plan.open(ctx, &self.path, &self.admin))?;
         Ok((repo, cwd, self.target))
@@ -778,9 +762,6 @@ impl<H: HashKind> Fresh<H> {
         }
         let current = Repository::discover_child(root, &ctx.overrides)?;
         // Clone relativizes core.worktree after discovery. Compare its resolved path instead.
-        fn settings(config: &Config) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
-            config.entries().filter(|(_, k, _)| *k != b"core.worktree").map(|(_, k, v)| (k, v))
-        }
         if current.layout.git_dir != layout.git_dir
             || current.layout.common_dir != layout.common_dir
             || current.layout.worktree != layout.worktree

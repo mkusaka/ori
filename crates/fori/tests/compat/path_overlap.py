@@ -1559,8 +1559,15 @@ def sync_peer(base, trace, table, action, case, seed):
     if case == 'populate':
         (r.root/'sub/.git').rename(base/'pointer')
         gate = 'after-create /.git/config.lock'
-    if action == 'set-branch' or case == 'empty-manifest':
+    if case.startswith('inactive-'):
+        r.git('config submodule.sub.active false')
+    if action == 'set-branch' or case == 'empty-manifest' or case.startswith('inactive-'):
         gate = 'after-create /.gitmodules.lock'
+    nested = case.startswith('nested-')
+    peer_index = child.with_name('index') if nested else r.dot/'index'
+    if case in ('refresh', 'nested-refresh'):
+        os.utime(r.root/('sub/one' if nested else 'one'), (1700000000, 1700000000))
+    initial = peer_index.stat().st_ino
     if case == 'private':
         manifest.chmod(0o600)
     if case.startswith('late-'):
@@ -1568,7 +1575,7 @@ def sync_peer(base, trace, table, action, case, seed):
     saved = []
 
     def image():
-        paths = [manifest, parent, child, r.dot/'index', r.root/'sub/.git']
+        paths = [manifest, parent, child, r.dot/'index', r.root/'sub/.git', child.with_name('index')]
         if draft:
             paths.append(draft)
         return [(path, path.stat().st_ino, path.read_bytes()) for path in paths]
@@ -1590,8 +1597,20 @@ def sync_peer(base, trace, table, action, case, seed):
         elif case in ('head', 'child-head'):
             prefix = '-C sub ' if case == 'child-head' else ''
             r.git(prefix + 'symbolic-ref HEAD refs/heads/peer')
-        elif case == 'index':
+        elif case in ('index', 'inactive-index'):
             r.git('update-index --cacheinfo 160000,' + r.a + ',sub')
+        elif case == 'staged-manifest':
+            r.git('update-index --force-remove .gitmodules')
+        elif case == 'inactive-config':
+            r.git('config submodule.sub.active true')
+        elif case in ('refresh', 'nested-refresh'):
+            r.git(('-C sub ' if nested else '') + 'checkout -- one')
+            check(peer_index.stat().st_ino != initial, 'missing peer index refresh')
+        elif case == 'nested-link':
+            r.git('-C sub update-index --add --cacheinfo 160000,' + r.a + ',nested')
+        elif case == 'stage-other':
+            (r.root/'one').write_bytes(b'peer\n')
+            r.git('add one')
         elif case == 'populate':
             (base/'pointer').rename(r.root/'sub/.git')
         elif case == 'gitfile':
@@ -1603,11 +1622,14 @@ def sync_peer(base, trace, table, action, case, seed):
         saved.append(image())
 
     result = r.overlap('submodule ' + command, gate, 'rev-parse HEAD', pause_candidate=True,
-                       receipt=peer, success=(case in ('unrelated', 'private'), True))
+                       receipt=peer, success=(case in ('unrelated', 'private', 'refresh', 'nested-refresh', 'stage-other'), True))
     check(len(saved) == 1 and not result[1], ('missed sync gate', case, result, r.errors))
     if case == 'private':
         check(not result[0] and not manifest.stat().st_mode & 0o077, 'public manifest')
         check(r.git('config -f .gitmodules submodule.sub.branch') == b'topic', 'missing branch edit')
+    elif case in ('refresh', 'nested-refresh', 'stage-other'):
+        check(not result[0] and all(b'changed' in p.read_bytes() for p in (manifest, parent, child)), (case, result))
+        check(saved[0][3:] == image()[3:], 'overwrote peer index or pointer')
     elif case == 'unrelated':
         check(not result[0] and all(b'changed' in p.read_bytes() for p in (parent, child)), ('sync control', result))
         check(r.oid('unrelated') == r.b, 'lost unrelated ref')
@@ -1634,12 +1656,113 @@ def sync_peers(base, trace, table):
     for action in ('set-url', 'sync'):
         if action == 'sync':
             seed.git('config -f .gitmodules submodule.sub.url ../changed')
+            for case in ('nested-refresh', 'nested-link'):
+                sync_peer(base/action/case, trace, table, action, case, seed)
         else:
-            for case in ('manifest-draft', 'empty-manifest'):
+            for case in ('manifest-draft', 'empty-manifest', 'inactive-index', 'inactive-config'):
                 sync_peer(base/action/case, trace, table, action, case, seed)
         for case in ('parent-draft', 'empty-config', 'manifest', 'replace', 'parent', 'child', 'head',
-                     'child-head', 'index', 'gitfile', 'populate', 'late-child', 'late-draft', 'unrelated'):
+                     'child-head', 'index', 'gitfile', 'populate', 'late-child', 'late-draft', 'unrelated',
+                     'refresh', 'stage-other', 'staged-manifest'):
             sync_peer(base/action/case, trace, table, action, case, seed)
+
+
+def retained_peer(base, trace, table, seed, case):
+    r = Repo(base/case, FORI, trace, table, seed=seed)
+    root = r.root/'sub'
+    admin = r.dot/'modules/sub'
+    index = admin/'index'
+    offline = '--git-dir=.git/modules/sub --work-tree=sub '
+    check(r.git(offline + 'rev-parse --show-ref-format') == seed.env['GIT_DEFAULT_REF_FORMAT'].encode(), case)
+    command = '-c protocol.file.allow=always submodule update --init --force sub'
+
+    def image(path):
+        return (path.stat().st_ino, path.read_bytes()) if path.exists() else None
+
+    def state():
+        symbolic = r.run(offline + 'symbolic-ref -q HEAD')
+        check(symbolic.returncode == (0 if symbolic.stdout else 1), (case, symbolic.stderr))
+        return (image(index), image(admin/'config'), image(root/'.git'), image(root/'one'),
+                image(root/'peer'), r.git(offline + 'rev-parse HEAD'), symbolic.stdout)
+
+    if case in ('staged', 'deleted', 'special'):
+        if case == 'staged':
+            r.git(offline + 'update-index --add --cacheinfo 100644,' + r.git(offline + 'rev-parse HEAD:one').decode() + ',new')
+        elif case == 'deleted':
+            r.git(offline + 'update-index --force-remove one')
+        else:
+            r.git(offline + 'update-index --skip-worktree one')
+        before = state(), image(r.dot/'config')
+        result = r.run(command, exe=FORI)
+        check(result.returncode == 128 and (state(), image(r.dot/'config')) == before, (case, result.returncode))
+    else:
+        clean = index.read_bytes()
+        r.git(offline + 'update-index --force-remove one')
+        staged = index.read_bytes()
+        index.write_bytes(clean)
+        saved = []
+        phase, change = case.split('-')
+        tracking = 'reftable/tables.list' if table else 'refs/remotes/origin/main'
+        point = {'init': 'after-create /.git/config.lock', 'connect': 'after-rename modules/sub/config',
+                 'fetch': 'rename modules/sub/' + tracking, 'checkout': 'after-create modules/sub/index.lock'}[phase]
+
+        def edit():
+            if change == 'stage':
+                r.git(offline + 'update-index --force-remove one')
+            elif change == 'index':
+                index.write_bytes(staged)
+            elif change == 'replace':
+                draft = admin/'peer-index'
+                draft.write_bytes(clean)
+                draft.replace(index)
+            elif change == 'file':
+                (root/'one').write_bytes(b'peer bytes\n')
+            elif change == 'extra':
+                (root/'peer').write_bytes(b'untracked\n')
+            elif change == 'config':
+                r.git(offline + 'config test.owner peer')
+            elif change == 'attach':
+                r.git(offline + 'branch peer HEAD')
+                r.git(offline + 'symbolic-ref HEAD refs/heads/peer')
+            elif change == 'pointer':
+                dot = root/'.git'
+                tmp = root/'alternate'
+                tmp.write_bytes(dot.read_bytes())
+                tmp.replace(dot)
+            saved.append(state())
+
+        ok = change == 'unchanged'
+        result = r.overlap(command, point, 'rev-parse :sub', pause_candidate=True, receipt=edit,
+                           held=['modules/sub/index.lock'] if phase == 'checkout' else [], success=(ok, True))
+        check(result == (0 if ok else 128, 0) and not r.errors, (case, result, r.errors))
+        if ok:
+            check(r.git('-C sub rev-parse HEAD') == r.git('rev-parse :sub') and
+                  (root/'one').read_bytes() == r.git('show :one') + b'\n', case)
+        else:
+            check(saved == [state()] and not (root/'two').exists(), (case, 'changed retained checkout'))
+    check(not list(r.dot.rglob('*.lock')) and not (root/'.git.lock').exists(), case)
+    r.git('fsck --strict')
+    r.git(offline + 'fsck --strict')
+    print('PASS retained submodule peer', table, case, flush=True)
+
+
+def retained_peers(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table)
+    seed.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
+    seed.git('clone -q . ../origin')
+    seed.git('-c protocol.file.allow=always submodule add -q ../origin sub')
+    seed.git('commit -qm register')
+    seed.git('submodule deinit -q sub')
+    for case in ('staged', 'deleted', 'special', 'init-stage', 'init-attach', 'init-config', 'init-unchanged',
+                 'connect-stage', 'connect-file', 'connect-extra', 'connect-attach', 'connect-unchanged',
+                 'checkout-index', 'checkout-replace', 'checkout-file', 'checkout-extra', 'checkout-attach',
+                 'checkout-config', 'checkout-pointer', 'checkout-unchanged'):
+        retained_peer(base, trace, table, seed, case)
+    seed.git('-C ../origin commit --allow-empty -qm incoming')
+    incoming = seed.git('-C ../origin rev-parse HEAD').decode()
+    seed.git('update-index --cacheinfo 160000,' + incoming + ',sub')
+    for case in ('fetch-file', 'fetch-stage', 'fetch-unchanged'):
+        retained_peer(base, trace, table, seed, case)
 
 
 def local_siblings(base, trace, table):
@@ -3574,6 +3697,7 @@ def main():
                 deinit_peers(base/('deinit-' + backend), trace, backend == 'reftable')
                 sync_peers(base/('sync-' + backend), trace, backend == 'reftable')
                 registration_peers(base/('registration-' + backend), trace, backend == 'reftable')
+                retained_peers(base/('retained-' + backend), trace, backend == 'reftable')
                 local_siblings(base/('local-' + backend), trace, backend == 'reftable')
         seed = Repo(base/'seed', GIT, {}, False)
         for left in (FORI, GIT):

@@ -28,6 +28,8 @@ pub(super) mod nested;
 mod sparse;
 pub(super) use sparse::target as sparse_target;
 
+type ReconnectCheck<'a> = &'a dyn Fn(&fori_repo::Repository) -> Result<()>;
+
 #[derive(Default)]
 struct Options<'a> {
     name: Option<&'a [u8]>,
@@ -50,6 +52,7 @@ struct Options<'a> {
     recurse: bool,
     bisect: Option<Bisect>,
     ignore_other_worktrees: bool,
+    reconnected: Option<ReconnectCheck<'a>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,6 +85,27 @@ pub(super) fn bisect(ctx: &mut Context<'_>, name: &[u8], phase: Bisect) -> Resul
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     parse(ctx, args, false)
+}
+
+// Reconnected submodules need a forced checkout but must still own the empty destination under index.lock.
+pub(crate) fn checkout_reconnected(
+    ctx: &mut Context<'_>,
+    target_hex: &[u8],
+    verify: ReconnectCheck<'_>,
+) -> Result<ExitStatus> {
+    checked_switch(
+        ctx,
+        Options {
+            name: Some(target_hex),
+            checkout: true,
+            quiet: true,
+            detach: true,
+            force: true,
+            discard: true,
+            reconnected: Some(verify),
+            ..Default::default()
+        },
+    )
 }
 
 pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -834,6 +858,9 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             check_destination(&*store, edit.name, target.id)?;
             release(reserve(edit)?)?;
         }
+        if let Some(reconnected) = opts.reconnected {
+            reconnected(&ctx.repo)?;
+        }
         Ok(())
     };
     let mut unresolved = None;
@@ -848,7 +875,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         overlay: None,
         changes: report.then_some(&mut changes),
         destination: Some((target.id, target.branch.as_deref())),
-        verify: if opts.create.is_none() && verify.is_some() { Some(&check) } else { None },
+        verify: if opts.create.is_none() && (verify.is_some() || opts.reconnected.is_some()) {
+            Some(&check)
+        } else {
+            None
+        },
         retry: opts.merge.then_some(&mut retry),
         preserve_ignored: opts.preserve_ignored && !opts.force,
     };

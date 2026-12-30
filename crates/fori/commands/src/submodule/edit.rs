@@ -1,11 +1,12 @@
 //! Manifest-only edits never stage the edited file. A URL change also
 //! synchronizes the superproject registration when the module is active.
 use super::mapping;
-use crate::effects::submodule::Manifest;
 use crate::{
     Context, ExitStatus,
     config::{self, Matcher, Outcome, Request},
+    effects::submodule::Manifest,
     output_error,
+    prune_packed::Stamp,
 };
 use fori_core::{Error, Result};
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
@@ -75,7 +76,7 @@ pub(super) fn run(
     let root = ctx.root()?;
     mapping::directory(root, path)?;
     let file = root.join(".gitmodules");
-    let stamp = crate::prune_packed::Stamp::get(&file)?.ok_or_else(|| Error::invalid("missing .gitmodules"))?;
+    let stamp = Stamp::get(&file)?.ok_or_else(|| Error::invalid("missing .gitmodules"))?;
     let (bytes, permissions) = mapping::contents(root)?.ok_or_else(|| Error::invalid("missing .gitmodules"))?;
     let manifest = mapping::parse(&bytes)?;
     let modules = mapping::by_path(&manifest)?;
@@ -87,8 +88,10 @@ pub(super) fn run(
     })?;
     let name = std::str::from_utf8(module.name).map_err(|_| Error::unsupported("non-UTF-8 module name"))?;
     let key = format!("submodule.{name}.{}", if url { "url" } else { "branch" });
-    let parent = url.then(|| super::sync::Inputs::capture(ctx)).transpose()?;
     let sync = url && super::Selection::new(ctx, &[])?.active(ctx, module.name, path)?;
+    let layout = &ctx.repo.layout;
+    let parent = sync.then(|| super::sync::Inputs::configuration(layout)).transpose()?;
+    let inactive = (url && !sync).then(|| super::fresh::Parent::configs(layout)).transpose()?;
     let mut updated = Vec::new();
     let req = Request::Pair { key: key.as_bytes(), value, matcher: Matcher::Any, all: false, append: false };
     if config::edit::rewrite(&bytes, req, &mut updated)? != Outcome::Changed {
@@ -96,6 +99,9 @@ pub(super) fn run(
     }
     mapping::by_path(&mapping::parse(&updated)?)?;
     let mut plan = super::sync::Plan { quiet, ..Default::default() };
+    if url {
+        plan.watch_mapping(layout, path)?;
+    }
     if sync && let Some(raw) = value {
         match ctx.repo.layout.format {
             fori_core::Format::Sha1 => plan.add::<fori_core::Sha1>(ctx, path, module.name, raw, None, 0)?,
@@ -114,6 +120,14 @@ pub(super) fn run(
         Err(e) => return Err(e),
     };
     let configs = plan.prepare(ctx, parent)?;
+    if let Some(inputs) = inactive {
+        // No remote was selected, but switching branches can change conditional includes.
+        let current = fori_repo::Repository::discover(root, &ctx.overrides)?;
+        if current.layout.git_dir != layout.git_dir || !super::update::same_config(&ctx.repo.config, &current.config) {
+            return Err(Error::invalid("configuration changed during submodule edit"));
+        }
+        inputs.check(&ctx.repo)?;
+    }
     if !stamp.matches(&file) {
         return Err(Error::invalid(".gitmodules changed during edit"));
     }
