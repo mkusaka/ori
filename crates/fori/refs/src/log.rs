@@ -24,6 +24,11 @@ impl<H: HashKind> SelectedEntry<H> {
 #[derive(Debug)]
 pub enum LogCut<H: HashKind> {
     Entry(SelectedEntry<H>),
+    Witnessed {
+        cut: Box<Self>,
+        reported: Vec<u8>,
+        target: Option<Target<H>>,
+    },
     Before(u64),
     All,
     /// Remove the log itself, including any empty marker, but never the reference.
@@ -40,6 +45,50 @@ pub enum LogCut<H: HashKind> {
 }
 
 impl<H: HashKind> LogCut<H> {
+    /// Bind a reported decision to the exact visible log and immediate ref under the writer lock.
+    /// Pass `RefStore::read`, not a resolved tip: even an equal-ID redirect changes the target.
+    pub fn with_witness(self, log: Reflog<H>, target: Option<Target<H>>) -> Self {
+        Self::Witnessed { cut: Box::new(self), reported: log.0, target }
+    }
+
+    pub(crate) fn witnessed(&self) -> bool {
+        match self {
+            Self::Witnessed { .. } => true,
+            Self::Stale { expiry, .. } => expiry.witnessed(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn verify_witness<'a>(
+        &self,
+        lines: impl Iterator<Item = &'a [u8]> + Clone,
+        current: Option<&Target<H>>,
+    ) -> Result<&Self> {
+        match self {
+            Self::Witnessed { cut, reported, target } => {
+                if !lines.clone().eq(reported.split_inclusive(|&b| b == b'\n')) {
+                    return Err(Error::invalid("reflog changed before update"));
+                }
+                // Packing can add or discard a cached peel without changing the ref.
+                let same = match (target.as_ref(), current) {
+                    (Some(Target::Direct(a, _)), Some(Target::Direct(b, _))) => a == b,
+                    (Some(Target::Symbolic(a)), Some(Target::Symbolic(b))) => a == b,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    return Err(Error::invalid("reflog target changed before update"));
+                }
+                cut.verify_witness(lines, current)
+            }
+            Self::Stale { expiry, .. } => {
+                expiry.verify_witness(lines, current)?;
+                Ok(self)
+            }
+            _ => Ok(self),
+        }
+    }
+
     pub(crate) fn check_locked<'a>(
         &self,
         name: RefName<'_>,
@@ -68,6 +117,7 @@ impl<H: HashKind> LogCut<H> {
     pub fn removes(&self, position: usize, entry: &LogEntry<'_, H>) -> bool {
         match self {
             Self::Entry(selected) => position == selected.ordinal,
+            Self::Witnessed { cut, .. } => cut.removes(position, entry),
             Self::Before(cutoff) => entry.timestamp < *cutoff,
             Self::All | Self::Drop => true,
             Self::Stale { expiry, broken } => {
@@ -207,12 +257,27 @@ impl<H: HashKind> Files<H> {
         crate::publish::check_path(&reference, name, false)?;
         crate::publish::check_path(&path, name, true)?;
         let mut hold = self.loose_timeout.take_loose(&reference, name, false, self.shared)?;
+        let output_lock = || fori_core::Lock::take(&path, fori_core::FileMode::Normal);
+        // Read the witnessed image only after both locks, and rewrite that same image.
+        let mut locked = None;
+        let cut = if cut.witnessed() {
+            let lock = output_lock()?;
+            let log = self.reflog(name)?;
+            let action = cut.verify_witness(log.0.split_inclusive(|&b| b == b'\n'), self.read(name)?.as_ref())?;
+            locked = Some((lock, log));
+            action
+        } else {
+            &cut
+        };
         if matches!(cut, LogCut::Drop) {
             if !path.try_exists().map_err(|e| Error::io("inspect reflog", &path, e))? {
                 return Ok(());
             }
             let _reference = hold.close()?;
-            let guard = fori_core::Lock::take(&path, fori_core::FileMode::Normal)?.close()?;
+            let guard = match locked {
+                Some((lock, _)) => lock.close()?,
+                None => fori_core::Lock::take(&path, fori_core::FileMode::Normal)?.close()?,
+            };
             match fs::remove_file(&path) {
                 Ok(()) => crate::published(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -223,12 +288,14 @@ impl<H: HashKind> Files<H> {
             crate::publish::prune(&path, name.as_bytes().split(|b| *b == b'/').count());
             return Ok(());
         }
-        let log = match self.reflog(name) {
-            Ok(log) => log,
-            Err(e) if e.is_not_found() && !matches!(cut, LogCut::Entry(_)) => return Ok(()),
-            Err(e) => return Err(e),
+        let (mut output, log) = match locked {
+            Some(pair) => pair,
+            None => match self.reflog(name) {
+                Ok(log) => (output_lock()?, log),
+                Err(e) if e.is_not_found() && !matches!(cut, LogCut::Entry(_)) => return Ok(()),
+                Err(e) => return Err(e),
+            },
         };
-        let mut output = fori_core::Lock::take(&path, fori_core::FileMode::Normal)?;
         let lines = log.0.split_inclusive(|b| *b == b'\n');
         let cleanup = cut.check_locked(name, lines.clone(), || {
             Ok(match self.read(name)? {

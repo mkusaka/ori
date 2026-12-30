@@ -704,7 +704,7 @@ impl<H: HashKind> Reftable<H> {
         let name = name.as_bytes();
         // Expiry may have listed the log before a final drop. Tombstones alone are not an empty-log marker.
         let Some(records) = snapshot.logs.get(name).filter(|records| !records.is_empty()) else {
-            return if matches!(cut, crate::LogCut::Entry(_)) {
+            return if cut.witnessed() || matches!(cut, crate::LogCut::Entry(_)) {
                 Err(Error::invalid("reflog disappeared before deletion"))
             } else {
                 Ok(())
@@ -716,6 +716,7 @@ impl<H: HashKind> Reftable<H> {
             let entry = crate::log::parse::<H>(line)?;
             (!entry.old.is_null() || !entry.new.is_null()).then_some(line.as_slice())
         });
+        let cut = cut.verify_witness(visible.clone(), snapshot.refs.get(name).map(|(_, target)| target))?;
         let cleanup = cut.check_locked(crate::RefName::new(name)?, visible, || {
             Ok(match snapshot.refs.get(name) {
                 Some((_, Target::Direct(id, _))) => Some(*id),
@@ -757,7 +758,7 @@ impl<H: HashKind> Reftable<H> {
             && matches!(snapshot.refs.get(name), Some((_, Target::Direct(..))))
         {
             // A concurrent append can change which entry survives the cut.
-            let peel = if let crate::LogCut::Entry(selected) = &cut
+            let peel = if let crate::LogCut::Entry(selected) = cut
                 && let Some((tag, target)) = selected.peeled
                 && tag == id
             {

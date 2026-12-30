@@ -58,6 +58,125 @@ fn check<H: HashKind>(algo: &str, tables: bool) -> Test {
     Ok(())
 }
 
+fn witnessed<H: HashKind>(algo: &str, tables: bool) -> Test {
+    let repo = fixture(algo, tables, "witnessed-cut")?;
+    let dir = repo.0.join(".git");
+    let store: Box<dyn RefStore<H>> =
+        if tables { Box::new(Reftable::<H>::new(&dir)) } else { Box::new(Files::<H>::new(&dir, &dir)) };
+    let name = RefName::new(b"refs/heads/topic")?;
+    repo.git(&["branch", "topic"]);
+    repo.git(&["branch", "twin"]);
+    let report =
+        |cut: LogCut<H>| -> fori_core::Result<_> { Ok(cut.with_witness(store.reflog(name)?, store.read(name)?)) };
+    let image = || -> std::io::Result<_> {
+        let mut files = std::collections::BTreeMap::new();
+        let mut pending = vec![dir.clone()];
+        while let Some(path) = pending.pop() {
+            for item in fs::read_dir(path)? {
+                let item = item?;
+                if item.file_type()?.is_dir() {
+                    pending.push(item.path());
+                } else {
+                    files.insert(item.path(), fs::read(item.path())?);
+                }
+            }
+        }
+        Ok(files)
+    };
+    let reject = |cut, update, message: &str| -> Test {
+        let before = image()?;
+        let result = if update { store.prune_log_update(name, cut, true) } else { store.prune_log(name, cut, false) };
+        let error = result.expect_err("stale decision must not be published");
+        assert!(!error.is_ref_published());
+        assert!(error.to_string().contains(message), "{error}");
+        assert_eq!(image()?, before);
+        Ok(())
+    };
+
+    // A log-only peer changes neither the branch nor the selected entry.
+    let tip = repo.git(&["rev-parse", "main"]);
+    let tip = std::str::from_utf8(tip.trim_ascii())?;
+    let log_only = report(store.reflog(name)?.delete_cut(0)?)?;
+    repo.git(&["reflog", "write", "refs/heads/topic", tip, tip, "extra"]);
+    reject(log_only, true, "reflog changed")?;
+    repo.git(&["reflog", "delete", "topic@{0}"]);
+
+    // Git finishes an append after the command's last read, before the backend takes its lock.
+    let expire = report(LogCut::All)?;
+    let drop_log = report(LogCut::Drop)?;
+    let selected = report(store.reflog(name)?.delete_cut(0)?)?;
+    let stale = LogCut::Stale { expiry: Box::new(report(LogCut::Before(0))?), broken: Default::default() };
+    repo.git(&["update-ref", "-m", "peer", "refs/heads/topic", "side"]);
+    for cut in [expire, drop_log, selected, stale] {
+        reject(cut, false, "reflog changed")?;
+    }
+
+    // The visible rows can be restored byte-for-byte without restoring the tip.
+    let remove = report(store.reflog(name)?.delete_cut(0)?)?;
+    repo.git(&["update-ref", "-m", "advance", "refs/heads/topic", "main"]);
+    repo.git(&["reflog", "delete", "topic@{0}"]);
+    reject(remove, true, "reflog target changed")?;
+    for target in ["refs/heads/main", "refs/heads/twin"] {
+        let expire = report(LogCut::All)?;
+        repo.git(&["symbolic-ref", "-m", "redirect", "refs/heads/topic", target]);
+        repo.git(&["reflog", "delete", "topic@{0}"]);
+        reject(expire, true, "reflog target changed")?;
+    }
+    let drop_log = report(LogCut::Drop)?;
+    repo.git(&["update-ref", "--no-deref", "-m", "direct", "refs/heads/topic", "main"]);
+    repo.git(&["reflog", "delete", "topic@{0}"]);
+    reject(drop_log, false, "reflog target changed")?;
+
+    // An edit to an unselected row matters, even with identical tip, count and selected entry.
+    let first = report(store.reflog(name)?.delete_cut(1)?)?;
+    let replaced = store.reflog(name)?.delete_cut(0)?;
+    repo.git(&["reflog", "delete", "topic@{0}"]);
+    repo.git(&["update-ref", "-m", "replacement", "refs/heads/topic", "side"]);
+    repo.git(&["update-ref", "-m", "advance", "refs/heads/topic", "main"]);
+    repo.git(&["reflog", "delete", "topic@{0}"]);
+    reject(first, true, "reflog changed")?;
+    // A fresh report cannot authorize a stale selection made before it.
+    reject(report(replaced)?, true, "reflog entry changed")?;
+
+    // Neither a new unrelated generation nor packing invalidates an unchanged report.
+    let remove = report(store.reflog(name)?.delete_cut(0)?)?;
+    repo.git(&["branch", "unrelated"]);
+    repo.git(&["pack-refs", "--all"]);
+    store.prune_log_update(name, remove, true)?;
+    assert_eq!(store.reflog(name)?.entries().count(), 1);
+    assert_eq!(store.resolve(name)?.id, store.resolve(RefName::new(b"refs/heads/main")?)?.id);
+    store.prune_log(name, report(LogCut::All)?, false)?;
+    assert!(store.reflog_exists(name)?);
+    assert_eq!(store.reflog(name)?.entries().count(), 0);
+    let disappeared = report(LogCut::All)?;
+    store.prune_log(name, report(LogCut::Drop)?, false)?;
+    assert!(!store.reflog_exists(name)?);
+    reject(disappeared, false, "reflog")?;
+    assert!(!store.reflog_exists(name)?);
+
+    // Absence is an expectation, not a request to skip the target comparison.
+    repo.git(&["branch", "-D", "topic"]);
+    repo.git(&["reflog", "write", "refs/heads/topic", tip, tip, "orphan"]);
+    assert!(store.read(name)?.is_none());
+    let orphan = report(LogCut::All)?;
+    store.prune_log_update(name, report(LogCut::Before(0))?, false)?;
+    assert!(store.read(name)?.is_none());
+    repo.git(&["branch", "topic"]);
+    repo.git(&["reflog", "delete", "topic@{0}"]);
+    reject(orphan, true, "reflog target changed")?;
+    repo.git(&["fsck", "--full", "--strict"]);
+    Ok(())
+}
+
+#[test]
+fn reported_reflog_and_immediate_target_must_match_under_lock() -> Test {
+    for tables in [false, true] {
+        witnessed::<Sha1>("sha1", tables)?;
+        witnessed::<Sha256>("sha256", tables)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn expiry_after_last_stash_does_not_recreate_log() -> Test {
     let repo = fixture("sha1", true, "expiry-after-drop")?;
