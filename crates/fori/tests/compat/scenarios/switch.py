@@ -216,6 +216,41 @@ def patch_sources(r):
     assert r.setup('show', ':dir/file') == b'parent\n'
 
 
+def restore_missing_rules(r, interactive):
+    import shutil
+    r.write('dir/.gitattributes', b'*.txt text eol=crlf\n')
+    r.write('dir/deep/.gitattributes', b'b.txt text eol=lf\n')
+    for name in ('dir/deep/a.txt', 'dir/deep/b.txt', 'dir/deep/c.txt', 'other/a.txt'):
+        r.write(name, b'line\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'nested rules')
+    shutil.rmtree(r.root/'dir')
+    (r.root/'other/a.txt').unlink()
+    args = ('-p',) if interactive else ()
+    yield step('restore', *args, '--', 'dir/deep/a.txt', 'dir/deep/b.txt', 'dir/deep/c.txt', 'other/a.txt', data=b'y\n' * 4)
+    for name in ('dir/deep/a.txt', 'dir/deep/c.txt'):
+        assert (r.root/name).read_bytes() == (b'line\n' if interactive else b'line\r\n')
+    assert (r.root/'dir/deep/b.txt').read_bytes() == (r.root/'other/a.txt').read_bytes() == b'line\n'
+    assert not (r.root/'dir/.gitattributes').exists()
+    assert not (r.root/'dir/deep/.gitattributes').exists()
+
+
+def patch_missing_parent(r, command):
+    seed(r)
+    r.write('nested/sub/file', b'new\n')
+    r.setup('add', 'nested')
+    r.setup('commit', '-qm', 'nested addition')
+    r.setup('tag', 'addition')
+    r.setup('reset', '--hard', 'HEAD^')
+    r.write('.git/info/attributes', b'nested/** text eol=crlf\n')
+    args = ('addition',) if command == 'checkout' else ('-SW', '--source=addition')
+    assert not (r.root/'nested').exists()
+    yield step(command, '-p', *args, '--', 'nested', data=b'y\n')
+    assert (r.root/'nested/sub/file').read_bytes() == b'new\r\n'
+    assert r.setup('show', ':nested/sub/file') == b'new\n'
+    yield step('status', '--porcelain=v2', '-z')
+
+
 def patch_empty(r):
     seed(r)
     r.write('empty', b'')
@@ -3861,6 +3896,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.patch-hardlinks': lambda r: patch_hardlinks(r, 'checkout'),
          'checkout.patch': lambda r: patch_hunks(r, 'checkout'),
          'checkout.patch-sources': patch_sources, 'checkout.patch-empty': patch_empty,
+         'checkout.patch-parent': lambda r: patch_missing_parent(r, 'checkout'),
+         'restore.patch-parent': lambda r: patch_missing_parent(r, 'restore'),
+         'restore.missing-rules': lambda r: restore_missing_rules(r, False),
+         'restore.patch-missing-rules': lambda r: restore_missing_rules(r, True),
          'checkout.patch-invalid': patch_invalid, 'checkout.merge-style': lambda r: local_merge(r, True, True),
          'stash.legacy': stash_legacy, 'stash.labels': stash_labels, 'clean.root': clean_root,
          'stash.patch-scope': stash_patch_scope, 'stash.intent': stash_intent,

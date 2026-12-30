@@ -1,8 +1,11 @@
 """Stop either writer while a branch checkout races a destination change."""
+import os
 from pathlib import Path
+import subprocess
+import time
 from tempfile import TemporaryDirectory
 
-from overlap import FORI, GIT, Repo, build_trace, check, require_dynamic
+from overlap import FORI, GIT, TIMEOUT, Repo, argv, build_trace, check, require_dynamic
 
 
 def destination(base, trace, algorithm, table, checkout_first, peer):
@@ -79,13 +82,14 @@ def read_tree_editor(base, trace):
 
 
 def patch_filters(base, trace):
-    for case in ('rules', 'failure', 'peer', 'index', 'process'):
+    for case in ('rules', 'new-rule', 'failure', 'peer', 'index', 'process'):
         r = Repo(base/case, FORI, trace, False)
         one, two = r.root/'one', r.root/'two'
         one.write_bytes(b'first edit\n')
         two.write_bytes(b'second edit\n')
         rules = r.dot/'info/attributes'
-        rules.write_text('* filter=view\n')
+        if case != 'new-rule':
+            rules.write_text('* filter=view\n')
         r.git('config filter.view.required true')
         r.git('config filter.view.clean cat')
         action = {'failure': 'exit 1', 'peer': 'echo peer >one',
@@ -96,7 +100,7 @@ def patch_filters(base, trace):
         cmd = 'restore -p -- one two'
         answers = b'y\ny\n'
         calls = r.dot/'calls'
-        if case == 'rules':
+        if case in ('rules', 'new-rule'):
             r.overlap(cmd, 'after-create index.lock', 'rev-parse HEAD', stdin=answers, pause_candidate=True,
                       held=['index.lock'], receipt=lambda: rules.write_text('* text eol=crlf\n'), success=(False, True))
             check(not r.errors and not calls.exists(), (case, r.errors))
@@ -115,6 +119,39 @@ def patch_filters(base, trace):
         r.git('fsck --strict')
 
 
+def patch_editor(r, cmd, edit):
+    # Exclusive descriptor-relative retirement reports a move boundary, not unlink.
+    gates = r.base/'moves'
+    gates.mkdir()
+    env = dict(r.env, **r.trace, OV_MOVE_DIR=str(gates))
+    stopped = False
+    with subprocess.Popen(argv(FORI, cmd), cwd=r.root, env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            proc.stdin.write(b'y\ny\n')
+            proc.stdin.close()
+            deadline = time.monotonic() + TIMEOUT
+            while proc.poll() is None:
+                check(time.monotonic() < deadline, 'patch retirement timeout')
+                for marker in gates.iterdir():
+                    if marker.name.startswith('rename-after-') and Path(os.readlink(marker)).name == '0':
+                        check(not stopped and not (r.root/'one').exists(), 'missed first retirement')
+                        saved, = r.dot.glob('.fori-stage-*/0')
+                        check(saved.read_bytes() == b'first edit\n' and (r.root/'two').read_bytes() == b'second edit\n', cmd)
+                        lock = r.dot/'index.lock'
+                        held = lock.stat()
+                        check(r.git('rev-parse HEAD').decode() == r.b and os.path.samestat(held, lock.stat()), cmd)
+                        edit()
+                        stopped = True
+                    marker.unlink()
+                time.sleep(.002)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=TIMEOUT)
+    check(stopped and proc.returncode == 128 and not list(r.dot.glob('.fori-stage-*')), cmd)
+
+
 def path_editor(base, trace):
     for i, (cmd, change) in enumerate((
         ('restore .', 'replace'),
@@ -123,7 +160,7 @@ def path_editor(base, trace):
         ('restore -m -- one two', 'conflict'),
         ('reset --hard HEAD', 'create'),
         ('restore -- one two', 'later'),
-        ('restore -p -- one two', 'later'),
+        ('restore -p -- one two', 'retired'),
     )):
         r = Repo(base/str(i), FORI, trace, False)
         one, two = r.root/'one', r.root/'two'
@@ -144,9 +181,12 @@ def path_editor(base, trace):
             else:
                 two.write_bytes(b'editor after planning\n')
 
-        point = 'after-unlink one' if change == 'later' else 'after-create index.lock'
-        r.overlap(cmd, point, 'rev-parse HEAD', stdin=b'y\ny\n', pause_candidate=True,
-                  held=['index.lock'], receipt=edit, success=(False, True))
+        if change == 'retired':
+            patch_editor(r, cmd, edit)
+        else:
+            point = 'after-unlink one' if change == 'later' else 'after-create index.lock'
+            r.overlap(cmd, point, 'rev-parse HEAD', stdin=b'y\ny\n', pause_candidate=True,
+                      held=['index.lock'], receipt=edit, success=(False, True))
         check(two.is_symlink() if change == 'link' else two.read_bytes() == b'editor after planning\n', cmd)
         if change != 'later':
             check(one.read_bytes() == b'first edit\n', (cmd, 'partial removal'))

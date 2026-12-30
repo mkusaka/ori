@@ -1103,6 +1103,11 @@ impl Worktree {
         drop(probe);
         let mut expected = plan.expected.iter().copied();
         let mut removed_links = std::collections::HashMap::new();
+        // Keep the original parent when a sibling will be written beneath it.
+        // Recovery cannot treat a newly created directory as the retired input's parent.
+        if self.preimages.is_some() {
+            directories.extend(plan.directories.iter().map(|p| p.as_bytes()));
+        }
         // An explicitly planned directory must reach its own identity check.
         let planned = |parent: &[u8]| directories.contains(parent);
         for name in plan.prune_only.iter().rev() {
