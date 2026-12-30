@@ -66,20 +66,9 @@ fn template<H: HashKind>(
         }
         text.extend_from_slice(PICK_ADVICE);
     }
-    text.push(b'\n');
-    if cleanup == Cleanup::Scissors {
-        if !pick {
-            crate::commit::append_cut(text, b"#");
-        }
-    } else {
-        text.extend_from_slice(
-            b"# Please enter the commit message for your changes. Lines starting\n# with '#' will be ",
-        );
-        text.extend_from_slice(if cleanup == Cleanup::Strip {
-            b"ignored, and an empty message aborts the commit.\n"
-        } else {
-            b"kept; you may remove them yourself if you want to.\n# An empty message aborts the commit.\n"
-        });
+    message::instructions(text, cleanup);
+    if !pick && cleanup == Cleanup::Scissors {
+        crate::commit::append_cut(text, b"#");
     }
     text.extend_from_slice(b"#\n");
     if pick && let Some(end) = author.iter().rposition(|b| *b == b'>') {
@@ -202,27 +191,16 @@ pub(super) fn commit<H: HashKind>(
             Cleanup::Verbatim
         })
     };
-    let mut text = if edited && cleanup != Cleanup::Verbatim {
-        let mut draft = Vec::new();
-        editor::strip(&pending.text, None, &mut draft);
-        draft
-    } else {
-        pending.text.clone()
-    };
+    let mut text =
+        if edited && cleanup != Cleanup::Verbatim { message::draft(&pending.text) } else { pending.text.clone() };
     if edited {
         let start = text.len();
         template(ctx, machine, ready.tip, pending.source, &author, &mut text)?;
         message::comment_instructions(&mut text, start, editor::comment(ctx)?);
     }
     let Some(mut text) = prepare(ctx, text, edited)? else { return Ok(Progress::Stopped) };
-    if edited && cleanup == Cleanup::Scissors {
-        text.truncate(crate::commit::cut_at(&text, editor::comment(ctx)?));
-    }
-    if cleanup != Cleanup::Verbatim {
-        let comment = if cleanup == Cleanup::Strip { Some(editor::comment(ctx)?) } else { None };
-        editor::strip(&std::mem::take(&mut text), comment, &mut text);
-    }
-    if edited && (text.is_empty() || (cleanup != Cleanup::Verbatim && crate::commit::message_is_empty(&text))) {
+    message::clean(&mut text, cleanup, editor::comment(ctx)?, edited);
+    if edited && message::empty(&text, cleanup) {
         eprintln!("Aborting commit due to empty commit message.");
         return Ok(Progress::Stopped);
     }
@@ -233,7 +211,7 @@ pub(super) fn commit<H: HashKind>(
         crate::commit::insert_signature(&mut body, &signature, H::FORMAT)?;
     }
     let id = machine.objects.write(ObjectKind::Commit, &body)?;
-    let title = message::subject(&text);
+    let title = message::reflog_title(&text);
     let log = [machine.action.command().as_bytes(), b": ", title].concat();
     let head = RefName::new(b"HEAD")?;
     let edit = Edit {

@@ -1089,6 +1089,111 @@ def comment_cut(command):
     return run
 
 
+def merge_cleanup(mode, status):
+    def run(r):
+        divergence(r, False)
+        parents = r.setup('rev-parse', 'main', 'topic').splitlines()
+        r.setup('merge', '--no-commit', 'topic')
+        r.setup('config', 'core.commentString', '//')
+        r.setup('config', 'commit.status', str(status).lower())
+        if mode != 'unset':
+            r.setup('config', 'commit.cleanup', mode)
+        raw = b'\n\n  heading  \nsecond\n\n\n// note  \n# keep  \n\n\nbody  '
+        normalized = b'  heading\nsecond\n\n// note\n# keep\n\nbody\n'
+        r.write('.git/MERGE_MSG', raw)
+        r.env['GIT_EDITOR'] = ':'
+        yield step('merge', '--continue')
+        draft = (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+        expected = raw if mode == 'verbatim' else normalized
+        if status:
+            assert draft.startswith(expected+b'//')
+            assert draft.count(b'//'+CUT_LINE) == (mode == 'scissors')
+            assert (b'will be kept;' in draft) == (mode in ('whitespace', 'verbatim'))
+        else:
+            assert draft == expected
+        body = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+        if mode in ('unset', 'strip', 'default'):
+            assert body == normalized.replace(b'// note\n', b'')
+        elif mode == 'verbatim':
+            assert body == draft
+        elif mode == 'scissors' or not status:
+            assert body == normalized
+        else:
+            assert body.startswith(normalized) and b'will be kept;' in body
+        assert r.setup('rev-parse', 'HEAD^1', 'HEAD^2').splitlines() == parents
+        assert not (r.root/'.git/MERGE_HEAD').exists()
+    return run
+
+
+def merge_cleanup_hook(mode):
+    def run(r):
+        divergence(r, True)
+        interrupted(r, 'merge', 'topic')
+        r.write('file', b'resolved\n')
+        r.setup('add', 'file')
+        r.setup('config', 'commit.cleanup', mode)
+        r.setup('config', 'commit.status', 'false')
+        raw = b'\nmessage   \n\n\n# source  \n'
+        r.write('.git/MERGE_MSG', raw)
+        r.write('.git/hooks/prepare-commit-msg', b'''#!/bin/sh
+cp "$1" prepared && printf '# hook  \\n' >>"$1"
+''').chmod(0o755)
+        r.env['GIT_EDITOR'] = 'printf "edited  \\n" >>'
+        yield step('merge', '--continue')
+        before = raw if mode == 'verbatim' else b'message\n\n# source\n'
+        assert (r.root/'prepared').read_bytes() == before
+        edited = before+b'# hook  \nedited  \n'
+        assert (r.root/'.git/COMMIT_EDITMSG').read_bytes() == edited
+        expected = b'message\n\n# source\n# hook\nedited\n'
+        if mode == 'strip':
+            expected = b'message\n\nedited\n'
+        assert r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1] == (edited if mode == 'verbatim' else expected)
+    return run
+
+
+def merge_cleanup_retry(mode):
+    def run(r):
+        divergence(r, False)
+        r.setup('merge', '--no-commit', 'topic')
+        r.setup('config', 'commit.status', 'false')
+        r.setup('config', 'commit.cleanup', mode)
+        original = r.setup('rev-parse', 'HEAD', 'MERGE_HEAD')
+        staged = r.setup('ls-files', '-s')
+        raw = {'verbatim': b'', 'strip': b'# comment\n', 'invalid': b'good\n'}[mode]
+        r.write('.git/MERGE_MSG', raw)
+        r.env['GIT_EDITOR'] = ':'
+        yield step('merge', '--continue')
+        assert r.setup('rev-parse', 'HEAD', 'MERGE_HEAD') == original
+        assert r.setup('ls-files', '-s') == staged and (r.root/'.git/MERGE_MSG').read_bytes() == raw
+        r.setup('config', 'commit.cleanup', 'verbatim')
+        r.write('.git/MERGE_MSG', SIGNOFF_ONLY)
+        yield step('merge', '--continue')
+        assert r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1] == SIGNOFF_ONLY
+    return run
+
+
+def edited_verbatim_log(command):
+    def run(r):
+        divergence(r, False)
+        r.setup('config', 'commit.cleanup', 'verbatim')
+        r.env['GIT_EDITOR'] = "printf '\\n  line one  \\nline two\\n' >"
+        yield step(command, '-e', 'topic' if command == 'cherry-pick' else 'HEAD')
+        assert r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1] == b'\n  line one  \nline two\n'
+        assert r.setup('reflog', '-1', '--format=%gs').endswith(b':\n')
+    return run
+
+
+def merge_cleanup_cut(r):
+    divergence(r, False)
+    r.setup('merge', '--no-commit', 'topic')
+    r.setup('config', 'commit.cleanup', 'scissors')
+    r.write('.git/MERGE_MSG', b'merge\n#'+CUT_LINE.rstrip()+b'   \nextra\n')
+    r.env['GIT_EDITOR'] = ':'
+    yield step('merge', '--continue')
+    assert (r.root/'.git/COMMIT_EDITMSG').read_bytes().startswith(b'merge\n#'+CUT_LINE+b'extra\n#'+CUT_LINE)
+    assert r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1] == b'merge\n'
+
+
 def scissors_continue(mode):
     def run(r):
         divergence(r, mode != 'clean')
@@ -4839,6 +4944,69 @@ def range_skip(r):
     yield step('cherry-pick', '--skip')
 
 
+def unverified_progress(name, step_number, repos, args, a, b, before, candidate):
+    """Prove a specific refusal, never equality. Run all recovery commands on copies."""
+    import copy
+    import shutil
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    if (name, step_number) not in (('sequence.todo-lock', 2), ('sequence.range-nil-reset', 1)):
+        return False
+    left, right = repos
+    if args != ('cherry-pick', '--continue') or a[0] != 0 or b[:2] != (128, b'') or right.state(raw=True) != before:
+        return False
+    origin = name == 'sequence.range-nil-reset'
+    source = right.setup('rev-parse', 'topic^').strip()
+    manual = (b'-x ' if origin else b'') + source
+    expected_error = (b'fatal: cannot verify the pending pick was committed: pick ' + source +
+                      b". Save edits and inspect 'git status'.\nUse 'git cherry-pick --skip' to omit this row, "
+                      b"run 'git cherry-pick " + manual + b"' by hand then 'git cherry-pick --continue', "
+                      b"or use 'git cherry-pick --abort'\n")
+    if b[2] != expected_error:
+        return False
+    # Neither the reset nor a failed skip advanced the current row at the starting tip.
+    start = right.setup('rev-parse', 'HEAD')
+    todo = (b'pick ' + right.setup('rev-parse', '--short', 'topic^').strip() + b' topic\n' +
+            b'pick ' + right.setup('rev-parse', '--short', 'topic').strip() + b' second\n')
+    journal = {'head': start, 'abort-safety': start, 'todo': todo}
+    if origin:
+        journal['opts'] = b'[options]\n\trecord-origin = true\n'
+    if {p.name: p.read_bytes() for p in (right.root/'.git/sequencer').iterdir()} != journal:
+        return False
+    if right.call(right.git, ('rev-parse', '--verify', '--quiet', 'CHERRY_PICK_HEAD')) != (1, b'', b''):
+        return False
+
+    def clone(base):
+        repo = copy.copy(right)
+        repo.base = base
+        repo.env = dict(right.env, HOME=str(base))
+        repo.root = repo.cwd = shutil.copytree(right.root, base/'repo', symlinks=True)
+        return repo
+
+    with TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        # Build the expected Git result without --continue or any progress inference.
+        tail = clone(base/'tail')
+        tail.setup('cherry-pick', '--quit')
+        pick = ('cherry-pick', '-x', 'topic') if origin else ('cherry-pick', 'topic')
+        if tail.call(tail.git, pick) != a or tail.state() != left.state():
+            return False
+        end = tail.setup('rev-parse', 'HEAD')
+        if end == start or tail.setup('rev-parse', 'HEAD^') != start:
+            return False
+        for action, target in (('--abort', start), ('--skip', end)):
+            git, native = clone(base/('git'+action)), clone(base/('native'+action))
+            command = ('cherry-pick', action)
+            expected = git.call(git.git, command)
+            if expected[0] != 0 or native.call(candidate, command) != expected or native.state() != git.state():
+                return False
+            if native.setup('rev-parse', 'HEAD', 'main') != target*2 or (native.root/'.git/sequencer').exists():
+                return False
+            native.setup('fsck', '--strict')
+    return right.state(raw=True) == before
+
+
 def range_nil_reset(r):
     range_stop(r)
     r.setup('checkout', 'HEAD', '--', 'file')
@@ -5288,6 +5456,13 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.last-pick': last_pick,
          'sequence.revert-continue': resolved('revert'), 'merge.continue': resolved('merge'),
          **{'merge.continue-scissors-' + k: scissors_continue(k) for k in ('clean', 'conflict', 'late')},
+         **{'merge.cleanup-status-'+k: merge_cleanup(k, True) for k in ('unset', 'default', 'strip', 'whitespace', 'verbatim', 'scissors')},
+         **{'merge.cleanup-plain-'+k: merge_cleanup(k, False) for k in ('unset', 'default', 'strip', 'whitespace', 'verbatim', 'scissors')},
+         **{'merge.cleanup-hook-'+k: merge_cleanup_hook(k) for k in ('strip', 'whitespace', 'verbatim', 'scissors')},
+         **{'merge.cleanup-retry-'+k: merge_cleanup_retry(k) for k in ('strip', 'invalid', 'verbatim')},
+         'merge.cleanup-cut': merge_cleanup_cut,
+         'sequence.cleanup-log-pick': edited_verbatim_log('cherry-pick'),
+         'sequence.cleanup-log-revert': edited_verbatim_log('revert'),
          **{'sequence.comment-pick-'+k: comment_resolution('cherry-pick', k) for k in ('plain', 'scissors', 'git')},
          **{'sequence.comment-revert-'+k: comment_resolution('revert', k) for k in ('plain', 'scissors', 'git')},
          **{'merge.comment-resolve-'+k: comment_resolution('merge', k) for k in ('plain', 'scissors', 'git', 'flag', 'override')},

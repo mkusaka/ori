@@ -1,5 +1,5 @@
 use super::{Action, Replay};
-use crate::Context;
+use crate::{Context, commit::Cleanup, config::editor};
 use fori_core::{HashKind, Id, Result};
 use fori_history::Commit;
 
@@ -12,6 +12,11 @@ pub(super) fn body(mut message: &[u8]) -> &[u8] {
         message = &message[line.len()..];
     }
     message
+}
+
+// Git update_head_with_reflog takes the first physical line, even when blank.
+pub(super) fn reflog_title(message: &[u8]) -> &[u8] {
+    message.split(|&b| b == b'\n').next().unwrap_or_default()
 }
 
 pub(super) fn subject(message: &[u8]) -> &[u8] {
@@ -69,6 +74,41 @@ pub(super) fn prepare<H: HashKind>(
             Ok(text)
         }
     }
+}
+
+// Git builtin/commit.c: prepare the editor input without stripping user comments.
+pub(super) fn draft(raw: &[u8]) -> Vec<u8> {
+    let mut text = Vec::new();
+    editor::strip(raw, None, &mut text);
+    text
+}
+
+pub(super) fn instructions(text: &mut Vec<u8>, cleanup: Cleanup) {
+    text.push(b'\n');
+    if cleanup != Cleanup::Scissors {
+        text.extend_from_slice(
+            b"# Please enter the commit message for your changes. Lines starting\n# with '#' will be ",
+        );
+        text.extend_from_slice(if cleanup == Cleanup::Strip {
+            b"ignored, and an empty message aborts the commit.\n"
+        } else {
+            b"kept; you may remove them yourself if you want to.\n# An empty message aborts the commit.\n"
+        });
+    }
+}
+
+pub(super) fn clean(text: &mut Vec<u8>, cleanup: Cleanup, prefix: &[u8], edited: bool) {
+    if edited && cleanup == Cleanup::Scissors {
+        text.truncate(crate::commit::cut_at(text, prefix));
+    }
+    if cleanup != Cleanup::Verbatim {
+        let comment = (cleanup == Cleanup::Strip).then_some(prefix);
+        editor::strip(&std::mem::take(text), comment, text);
+    }
+}
+
+pub(super) fn empty(text: &[u8], cleanup: Cleanup) -> bool {
+    text.is_empty() || (cleanup != Cleanup::Verbatim && crate::commit::message_is_empty(text))
 }
 
 pub(super) fn comment_instructions(text: &mut Vec<u8>, start: usize, prefix: &[u8]) {

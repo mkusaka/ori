@@ -97,22 +97,24 @@ fn template<H: HashKind>(
     objects: &ObjectStore<H>,
     tip: Id<H>,
     branch: &[u8],
-    scissors: bool,
+    cleanup: commit::Cleanup,
     text: &mut Vec<u8>,
 ) -> Result<()> {
+    let prefix = editor::comment(ctx)?;
+    // Git checks the original MERGE_MSG for a cut before normalizing the editor input.
+    let add_cut = cleanup == commit::Cleanup::Scissors && commit::cut_at(text, prefix) == text.len();
+    if cleanup != commit::Cleanup::Verbatim {
+        *text = message::draft(text);
+    }
     if !ctx.repo.config.boolean("commit.status", true)? {
         return Ok(());
     }
-    let prefix = editor::comment(ctx)?;
-    // A conflicting merge may already have inserted a cut ahead of the conflict list.
-    if scissors && commit::cut_at(text, prefix) == text.len() {
+    if add_cut {
         commit::append_cut(text, prefix);
     }
     let start = text.len();
-    text.extend_from_slice(b"#\n# It looks like you may be committing a merge.\n# If this is not correct, please run\n#\tgit update-ref -d MERGE_HEAD\n# and try again.\n\n\n");
-    if !scissors {
-        text.extend_from_slice(b"# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n");
-    }
+    text.extend_from_slice(b"#\n# It looks like you may be committing a merge.\n# If this is not correct, please run\n#\tgit update-ref -d MERGE_HEAD\n# and try again.\n\n");
+    message::instructions(text, cleanup);
     text.extend_from_slice(b"#\n# ");
     if let Some(name) = branch.strip_prefix(b"refs/heads/") {
         text.extend_from_slice(b"On branch ");
@@ -272,9 +274,7 @@ fn replay_draft(ctx: &Context<'_>, action: Action) -> Result<(Source, Vec<u8>)> 
     } else {
         return Ok((if action == Action::Pick { Source::Pick } else { Source::Blank }, Vec::new()));
     };
-    let mut text = Vec::new();
-    editor::strip(&raw, None, &mut text);
-    Ok((source, text))
+    Ok((source, message::draft(&raw)))
 }
 
 pub(super) fn finish<H: HashKind>(
@@ -287,12 +287,10 @@ pub(super) fn finish<H: HashKind>(
     let Ready { tip, tree } = ready;
     let config = &ctx.repo.config;
     editor::comment(ctx)?;
-    let scissors = matches!(kind, Kind::Merge(..)) && config.get("commit.cleanup") == Some(b"scissors");
-    if config.boolean("commit.gpgsign", false)?
-        || config.get("i18n.commitencoding").is_some()
-        // Noninteractive continue supplies --cleanup=strip to the commit child.
-        || (matches!(kind, Kind::Merge(..)) && !scissors && config.get("commit.cleanup").is_some())
-    {
+    // Noninteractive cherry-pick and revert continuations force --cleanup=strip.
+    let editing = matches!(kind, Kind::Merge(..));
+    let cleanup = if editing { super::edited_cleanup(ctx)? } else { commit::Cleanup::Strip };
+    if config.boolean("commit.gpgsign", false)? || config.get("i18n.commitencoding").is_some() {
         return Err(Error::unsupported("resolution configuration"));
     }
     let head = RefName::new(b"HEAD")?;
@@ -315,11 +313,10 @@ pub(super) fn finish<H: HashKind>(
     let mut parents = std::slice::from_ref(&tip);
     let mut author = config.author()?;
     let committer = config.committer()?;
-    let editing = matches!(kind, Kind::Merge(..));
     let action = match kind {
         Kind::Merge(ref next, _) => {
             parents = next;
-            template(ctx, objects, tip, &branch.name, scissors, &mut text)?;
+            template(ctx, objects, tip, &branch.name, cleanup, &mut text)?;
             b"commit (merge)".as_slice()
         }
         Kind::Replay(Action::Pick, source) => {
@@ -380,20 +377,15 @@ pub(super) fn finish<H: HashKind>(
         return Ok(None);
     }
     let template = matches!(source, Source::Template).then(|| std::mem::take(&mut text));
-    text.clear();
-    let mut edited =
+    text =
         if editing { draft.read()? } else { crate::effects::message::Message::budget().regular_file(draft.path())?.0 };
     let prefix = editor::comment(ctx)?;
-    if scissors {
-        edited.truncate(commit::cut_at(&edited, prefix));
-    }
-    let comment = (!scissors).then_some(prefix);
-    editor::strip(&edited, comment, &mut text);
-    if commit::message_is_empty(&text) {
+    message::clean(&mut text, cleanup, prefix, editing);
+    if message::empty(&text, cleanup) {
         eprintln!("Aborting commit due to empty commit message.");
         return Ok(None);
     }
-    if template.is_some_and(|initial| commit::untouched(&text, &initial, comment)) {
+    if template.is_some_and(|initial| commit::untouched(&text, &initial, Some(prefix))) {
         eprintln!("Aborting commit; you did not edit the message.");
         return Ok(None);
     }
@@ -403,7 +395,7 @@ pub(super) fn finish<H: HashKind>(
         return Err(Error::invalid("MERGE_HEAD changed during commit"));
     }
     let id = record::write(ctx, objects, tree, parents, &author, &text)?;
-    let title = message::subject(&text);
+    let title = message::reflog_title(&text);
     let log = [action, b": ", title].concat();
     let edit = Edit {
         name: head,
@@ -418,15 +410,15 @@ pub(super) fn finish<H: HashKind>(
     }
     ctx.hook(Hook::PostCommit)?;
     ctx.author_env = None;
+    let mut subject = Vec::new();
+    crate::pretty::commit_subject(&text, &mut subject);
     if editing {
         let hex = id.hex();
         let short = revision::abbreviated(objects, id, &hex, revision::minimum(&ctx.repo.config, objects)?)?;
         let name = branch.name.strip_prefix(b"refs/heads/").unwrap_or(b"detached HEAD");
-        ctx.line(&[b"[".as_slice(), name, b" ", short, b"] ", title].concat())?;
+        ctx.line(&[b"[".as_slice(), name, b" ", short, b"] ", &subject].concat())?;
     } else {
         let date = if matches!(kind, Kind::Replay(Action::Pick, _)) { author.as_slice() } else { b"" };
-        let mut subject = Vec::new();
-        crate::pretty::commit_subject(&text, &mut subject);
         record::summary(ctx, objects, Some(old), tree, id, date, &subject)?;
     }
     Ok(Some(id))
