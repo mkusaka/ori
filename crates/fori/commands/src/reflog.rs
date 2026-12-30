@@ -580,11 +580,14 @@ fn prune<H: HashKind>(
                     cut
                 }
             };
-            let cut = match &mut stale {
+            let mut cut = match &mut stale {
                 Some(check) => check.cut(refs, name, cut)?,
                 None => cut,
             };
             if verbose && refs.reflog_exists(name)? {
+                // A peer can advance a branch and restore the same rows while
+                // stdout blocks. Bind both observations to the locked edit.
+                let target = (!dry_run).then(|| refs.read(name)).transpose()?;
                 let log = refs.reflog(name)?;
                 let mut previous = fori_core::Id::null();
                 for (pos, entry) in log.checked_entries().enumerate() {
@@ -603,6 +606,10 @@ fn prune<H: HashKind>(
                         b"prune "
                     };
                     ctx.line(&[status, entry.message].concat())?;
+                }
+                if let Some(target) = target {
+                    ctx.out.flush().map_err(crate::output_error)?;
+                    cut = cut.with_witness(log, target);
                 }
             }
             if !dry_run
