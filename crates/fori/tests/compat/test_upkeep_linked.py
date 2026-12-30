@@ -70,6 +70,44 @@ class ToolPrefix(unittest.TestCase):
             self.assertFalse((root / 'env').exists())
             self.assertFalse((root / 'output').exists())
 
+    def test_shared_release_pack_is_private_and_preserves_the_timing_bundle(self):
+        script = Path(__file__).resolve().with_name('upkeep_install.sh')
+        with TemporaryDirectory(prefix='shared release ') as tmp:
+            root = Path(tmp).resolve()
+            home = root / 'home'
+            marker = home / 'fori-work/upstream-install/marker'
+            marker.parent.mkdir(parents=True)
+            marker.write_text('pinned')
+            binary = root / 'native'
+            binary.write_bytes(b'hosted executable')
+            binary.chmod(0o755)
+            link = root / 'release-link'
+            link.symlink_to(binary)
+            for name in ('fori', 'git-prefix', 'bench-client.tar'):
+                (root / name).write_text('untouched')
+            env = dict(os.environ, HOME=str(home), RUNNER_TEMP=str(root), FORI=str(link),
+                       GITHUB_ENV=str(root / 'environment'), GITHUB_OUTPUT=str(root / 'outputs'))
+            pack = ['bash', script, '--pack-release']
+            subprocess.run(pack, cwd=root, env=env, check=True)
+            archive = root / 'release-tools.tgz'
+            expected = archive.read_bytes()
+            self.assertNotEqual(subprocess.run(pack, cwd=root, env=env).returncode, 0)
+            self.assertEqual(archive.read_bytes(), expected)
+            for name in ('fori', 'git-prefix', 'bench-client.tar'):
+                self.assertEqual((root / name).read_text(), 'untouched')
+            self.assertTrue(link.is_symlink())
+            marker.unlink()
+            marker.parent.rmdir()
+            subprocess.run(['bash', script, '--release'], cwd=root, env=env, check=True)
+            installed = Path((root / 'environment').read_text().strip().removeprefix('FORI='))
+            self.assertFalse(installed.is_symlink())
+            self.assertEqual(installed.read_bytes(), binary.read_bytes())
+            self.assertEqual(marker.read_text(), 'pinned')
+            archive.unlink()
+            archive.symlink_to(root / 'missing')
+            self.assertNotEqual(subprocess.run(pack, cwd=root, env=env).returncode, 0)
+            self.assertFalse((root / 'missing').exists())
+
     def test_release_requires_its_own_executable_before_installing_git(self):
         with TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -145,7 +183,9 @@ class RecoveryPlatform(unittest.TestCase):
         root = Path(__file__).resolve().parents[4]
         workflow = (root / '.github/workflows/fori-upkeep.yml').read_text()
         ordinary = "!startsWith(github.ref_name, 'fori-ci/upkeep-mac-')"
-        self.assertIn('release:\n    if: &ordinary ${{ ' + ordinary + ' }}', workflow)
+        self.assertIn('release:\n    if: ${{ ' + ordinary +
+                      ' && (vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM) }}', workflow)
+        self.assertIn('random-macos:\n    if: ${{ ' + ordinary + ' }}', workflow)
         self.assertIn('hosted-release:\n    if: ${{ ' + ordinary + ' && !vars.FORI_LINUX_X64 }}', workflow)
         for name in ('random', 'storage', 'stress', 'hosted-stress'):
             producer = 'hosted-release' if name == 'hosted-stress' else 'release'

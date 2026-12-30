@@ -3,7 +3,7 @@
 set -euo pipefail
 case ${1:-} in
   ''|--pack-linked) archive=linked-tools.tgz; client=linked-fori ;;
-  --release) archive=release-tools.tgz; client=fori ;;
+  --release|--pack-release) archive=release-tools.tgz; client=fori ;;
   *) exit 2 ;;
 esac
 work=$HOME/fori-work
@@ -13,15 +13,17 @@ local_git=false
 if [[ $client == linked-fori && ${UPKEEP_SYSTEM:-Linux} == Darwin ]]; then
   local_git=true
 fi
-if [[ ${1:-} == --pack-linked ]]; then
-  test -x "$FORI"
+if [[ ${1:-} == --pack-* ]]; then
+  [[ -f $FORI && -x $FORI ]] || exit 1
   cp -L "$FORI" "$stage/$client"
-  if $local_git; then
-    tar -czf "$archive" -C "$stage" "$client"
-  else
+  members=(-C "$stage" "$client")
+  if ! $local_git; then
     printf '%s' "$HOME" | git hash-object --stdin > "$stage/git-prefix"
-    tar -czf "$archive" -C "$stage" git-prefix "$client" -C "$work" upstream-install
+    members=(-C "$stage" git-prefix "$client" -C "$work" upstream-install)
   fi
+  [[ ! -e $archive && ! -L $archive ]] || exit 1
+  set -o noclobber
+  tar -czf - "${members[@]}" > "$archive"
   exit 0
 fi
 if $local_git; then

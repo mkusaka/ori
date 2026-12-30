@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -110,11 +111,50 @@ if any(Path(path).parent.name == os.getenv('FAIL') for path in sys.argv[1:]):
         self.assertFalse(lines)
         self.assertEqual(errors.count('invalid client receipt'), 10)
 
+    def test_shared_uploads_do_not_gate_each_other_on_job_success(self):
+        workflow = (FORI.parents[1] / '.github/workflows/fori-upkeep.yml').read_text()
+        producer, rest = workflow.split('\n  bench-tools:', 1)[1].split('\n  bench:', 1)
+        self.assertIn('measurement: ${{ steps.measurement.outcome }}', producer)
+        self.assertIn('functional: ${{ steps.functional.outcome }}', producer)
+        self.assertIn("!cancelled() && steps.native.outcome == 'success' && runner.os == 'Linux' "
+                      '&& !vars.FORI_LINUX_X64 && !vars.FORI_LINUX_ARM }}', producer)
+        self.assertIn("!cancelled() && steps.bundle.outcome == 'success' }}", producer)
+        self.assertIn("!cancelled() && needs.bench-tools.outputs.measurement == 'success' }}", rest)
+        self.assertIn("!cancelled() && needs.bench-tools.outputs.functional == 'success' }}", workflow)
+        order = ['- id: native', '- id: package', '- id: measurement', '- id: bundle',
+                 'run: *pack-release', '- id: functional', 'with: *release-artifact']
+        positions = [producer.index(token) for token in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(producer.count('uses: ./crates/fori/ci'), 1)
+        self.assertIn('run: &pack-release bash "$SUITE/upkeep_install.sh" --pack-release', workflow)
+        self.assertIn('with: &release-artifact\n          name: upkeep-release-${{ runner.arch }}', workflow)
+
+    def test_hosted_consumers_keep_the_same_matrices_and_step_lists(self):
+        workflow = (FORI.parents[1] / '.github/workflows/fori-upkeep.yml').read_text()
+        for name, minutes in [('random', 45), ('storage', 25)]:
+            with self.subTest(name=name):
+                jobs = workflow.split(f'\n  {name}:\n', 1)[1]
+                native, hosted = jobs.split(f'\n  {name}-hosted:\n', 1)
+                hosted = re.split(r'\n  \S', hosted, maxsplit=1)[0]
+                self.assertIn('needs: release', native)
+                self.assertIn(f'strategy: &{name}-matrix', native)
+                self.assertIn(f'steps: &{name}-steps', native)
+                self.assertIn('fail-fast: false', native)
+                self.assertIn('needs: bench-tools', hosted)
+                self.assertIn('runs-on: ubuntu-24.04-arm', hosted)
+                self.assertIn(f'timeout-minutes: {minutes}', hosted)
+                self.assertIn(f'strategy: *{name}-matrix', hosted)
+                self.assertIn(f'steps: *{name}-steps', hosted)
+                gate = '&shared-release' if name == 'random' else '*shared-release'
+                self.assertIn('if: ' + gate, hosted)
+
     def test_hosted_build_is_shared_but_sample_machines_are_not(self):
         workflow = (FORI.parents[1] / '.github/workflows/fori-upkeep.yml').read_text()
         producer, rest = workflow.split('\n  bench-tools:', 1)[1].split('\n  bench:', 1)
         samples, summary = rest.split('\n  summary:', 1)
-        self.assertNotIn('vars.', producer + samples)
+        timing, functional = producer.split('      - id: bundle', 1)
+        self.assertNotIn('vars.', timing + samples)
+        self.assertIn("runner.os == 'Linux' && !vars.FORI_LINUX_X64 && !vars.FORI_LINUX_ARM", functional)
         self.assertIn("runs-on: &bench-host ${{ startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && "
                       "'macos-26' || 'ubuntu-24.04-arm' }}", producer)
         self.assertIn('compat_clients.sh pack-bench', producer)

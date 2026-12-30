@@ -387,6 +387,32 @@ class CompatibilityClients(unittest.TestCase):
         self.transfer('pack-bench', '', success=False)
         self.assertFalse((self.root / 'bench-client.tar').exists())
 
+    def test_upkeep_arm_build_supplies_independent_timing_and_functional_bundles(self):
+        host = self.static_fixture('aarch64-unknown-linux-gnu')
+        (self.root / 'rustc').write_text('#!/bin/sh\necho "host: $HOST_TRIPLE"\n')
+        self.cli.write_text('shared release')
+        manifest = self.transfer('pack-bench', host, system='Linux', arch='ARM64')
+        digest = (self.root / 'outputs').read_bytes()
+        home = self.root / 'home'
+        git = home / 'fori-work/upstream-install/bin/git'
+        git.parent.mkdir(parents=True)
+        git.write_text('pinned')
+        script = Path(__file__).with_name('upkeep_install.sh').resolve()
+        env = dict(os.environ, HOME=str(home), RUNNER_TEMP=str(self.root), FORI=str(self.cli),
+                   GITHUB_ENV=str(self.root / 'exports'), GITHUB_OUTPUT=str(self.root / 'outputs'))
+        subprocess.run(['bash', script, '--pack-release'], cwd=self.root, env=env, check=True)
+        self.assertEqual((self.root / 'outputs').read_bytes(), digest)
+        shutil.rmtree(self.target)
+        shutil.rmtree(home)
+        restored = self.transfer('restore-bench', host, system='Linux', arch='ARM64')
+        self.assertEqual(restored.splitlines()[0], manifest.strip())
+        self.assertFalse(git.exists())
+        subprocess.run(['bash', script, '--release'], cwd=self.root, env=env, check=True)
+        functional = Path((self.root / 'exports').read_text().strip().removeprefix('FORI='))
+        self.assertEqual(git.read_text(), 'pinned')
+        self.assertEqual(functional.read_bytes(), self.cli.read_bytes())
+        self.assertFalse(functional.samefile(self.cli))
+
     def test_bench_linux_arm_keeps_the_static_guard_without_helper_binaries(self):
         host = self.static_fixture('aarch64-unknown-linux-gnu')
         (self.root / 'rustc').write_text('#!/bin/sh\necho "host: $HOST_TRIPLE"\n')
