@@ -67,6 +67,12 @@ pub(crate) enum Request<'a> {
         old: &'a [u8],
         new: &'a [u8],
     },
+    RemoveBranches {
+        path: &'a Path,
+        expected: &'a Config,
+        selected: &'a std::collections::BTreeSet<&'a [u8]>,
+        absent: &'a dyn Fn() -> Result<()>,
+    },
     AddSection {
         name: &'a [u8],
         fields: &'a [(&'a [u8], &'a [Vec<u8>])],
@@ -249,6 +255,20 @@ pub(crate) fn rewrite_annotated(
                 }
             }
             return Ok(Outcome::Changed);
+        }
+        Request::RemoveBranches { path, expected, selected, absent } => {
+            let mut current = Config::default();
+            current.parse(Source { scope: Scope::Local, file: None }, bytes)?;
+            let chosen = |key: &[u8]| key.rsplitn(2, |&b| b == b'.').nth(1).is_some_and(|s| selected.contains(s));
+            let original = expected.entries().filter_map(|(src, key, value)| {
+                (src.scope == Scope::Local && src.file.as_deref() == Some(path) && chosen(key)).then_some((key, value))
+            });
+            let locked = current.entries().filter_map(|(_, key, value)| chosen(key).then_some((key, value)));
+            if !original.eq(locked) {
+                return Err(Error::invalid("branch configuration changed during cleanup"));
+            }
+            absent()?;
+            return rewrite_sections(bytes, |name| selected.contains(name), None, false, out);
         }
         Request::Section { old, new } => return rewrite_section(bytes, old, new, false, out),
         Request::Copy { old, new } => return rewrite_section(bytes, old, Some(new), true, out),
@@ -541,10 +561,20 @@ fn rewrite_section(bytes: &[u8], old: &[u8], new: Option<&[u8]>, copy: bool, out
     if let Some(new) = new {
         section_name(new)?;
     }
+    rewrite_sections(bytes, |section| section == name, new, copy, out)
+}
+
+fn rewrite_sections(
+    bytes: &[u8],
+    selected: impl Fn(&[u8]) -> bool,
+    new: Option<&[u8]>,
+    copy: bool,
+    out: &mut Vec<u8>,
+) -> Result<Outcome> {
     let mut cursor = 0;
     for span in sections(bytes, |_, _| false)? {
         // Section commands match physical headers, not the decoded first key.
-        if span.name != name || span.header.start == 3 && bytes.starts_with(b"\xef\xbb\xbf") {
+        if !selected(&span.name) || span.header.start == 3 && bytes.starts_with(b"\xef\xbb\xbf") {
             continue;
         }
         out.extend_from_slice(bytes.get(cursor..span.header.start).ok_or_else(invalid)?);

@@ -1101,6 +1101,115 @@ def overwrite_races(base, trace, table, algorithm):
         check(not list(r.dot.rglob('*.lock')), case)
 
 
+def source_veto(base, trace, algorithm):
+    for phase in ('preparing', 'prepared'):
+        r = Repo(base / phase, FORI, trace, False, algorithm=algorithm)
+        hook = r.dot / 'hooks/reference-transaction'
+        hook.write_text('#!/bin/sh\ncat >>trace\ntest "$1" != ' + phase + '\n')
+        hook.chmod(0o755)
+        log = r.dot / 'logs/refs/heads/main'
+        before = r.snapshot(), log.read_bytes()
+        p = r.run('branch -m main moved', exe=FORI)
+        error = f"fatal: in '{phase}' phase, update aborted by the reference-transaction hook\n"
+        check(p.returncode == 128 and p.stderr == error.encode(), p)
+        check(b' HEAD\n' not in (r.root / 'trace').read_bytes(), phase)
+        check(before == (r.snapshot(), log.read_bytes()) and not r.errors, (phase, r.errors))
+        check(not list(r.dot.rglob('*.lock')) and not (r.dot / 'logs/refs/.tmp-renamed-log').exists(), phase)
+
+
+def deletion_config(base, trace, table, algorithm):
+    gate = 'create ' + ('tables.list.lock' if table else 'refs/heads/topic.lock')
+    ordinary = 'branch -d topic twin'
+    bulk = 'branch --delete-merged main'
+    for case, command, peer in (
+        ('merge', ordinary, 'config branch.topic.merge refs/heads/older'),
+        ('remote', ordinary, 'config branch.topic.remote team'),
+        ('mapping', ordinary, 'config remote.team.fetch refs/heads/main:refs/remotes/team/older'),
+        ('include', ordinary, 'config --file ../upstream branch.topic.merge refs/heads/older'),
+        ('worktree', ordinary, 'config --worktree branch.topic.merge refs/heads/older'),
+        ('force', 'branch -D topic twin', 'config branch.topic.description peer'),
+        ('veto', bulk, 'config branch.topic.deleteMerged false'),
+        ('dependent', bulk, 'config branch.survivor.merge refs/heads/topic'),
+        ('unset', bulk, 'config --unset branch.twin.merge'),
+        ('unrelated', ordinary, 'config branch.survivor.description peer'),
+        ('late-key', ordinary, 'config branch.twin.description peer'),
+        ('late-value', bulk, 'config --add branch.topic.merge refs/heads/main'),
+        ('late-reborn', ordinary, 'branch topic HEAD~'),
+        ('late-other', bulk, 'config branch.survivor.description peer'),
+    ):
+        r = Repo(base / case, FORI, trace, table, algorithm=algorithm)
+        r.git('branch older HEAD~')
+        r.git('branch survivor')
+        r.git('branch --track topic main')
+        r.git('branch --track twin main')
+        if case in ('remote', 'mapping'):
+            r.git('update-ref refs/remotes/team/older HEAD~')
+            r.git('update-ref refs/remotes/team/main ' + ('HEAD' if case == 'mapping' else 'HEAD~'))
+            r.git('config remote.team.fetch refs/heads/*:refs/remotes/team/*')
+            if case == 'mapping':
+                r.git('config branch.topic.remote team')
+        if case in ('include', 'worktree'):
+            r.git('config --unset branch.topic.merge')
+            if case == 'include':
+                r.git('config include.path ../../upstream')
+                r.git('config --file ../upstream branch.topic.merge refs/heads/main')
+            else:
+                r.git('config extensions.worktreeConfig true')
+                r.git('config --worktree branch.topic.merge refs/heads/main')
+        if case == 'dependent':
+            r.git('config branch.survivor.remote .')
+        late = case.startswith('late-')
+        success = case in ('unrelated', 'late-other')
+        saved = []
+
+        def state():
+            files = [r.dot / 'config', r.dot / 'config.worktree', r.base / 'upstream']
+            for directory in ('logs', 'refs', 'reftable'):
+                files.extend((r.dot / directory).rglob('*'))
+            return {p: p.read_bytes() for p in files if p.is_file() and not p.name.endswith('.lock')}
+
+        status = r.overlap(command, 'create config.lock' if late else gate, peer, pause_candidate=True,
+                           success=(success, True), receipt=lambda: saved.append(state()))
+        check(status == (0 if success else 128, 0) and not r.errors, (case, status, r.errors))
+        if success:
+            check(r.git('config branch.survivor.description') == b'peer', case)
+            check(r.run('config --get-regexp ^branch[.](topic|twin)[.]').returncode == 1, case)
+        else:
+            check(saved == [state()], case)
+        for branch in ('topic', 'twin'):
+            if case == 'late-reborn' and branch == 'topic':
+                check(r.oid(branch) == r.a, case)
+            elif late or success:
+                check(r.run('show-ref --verify --quiet refs/heads/' + branch).returncode == 1, case)
+            else:
+                check(r.oid(branch) == r.b, case)
+        check(not list(r.dot.rglob('*.lock')), case)
+        r.git('fsck --full --strict')
+
+
+    # Keep all sections if the committed hook rewrites even one multivalued key.
+    for change, replacement in (('empty', b'flag =\nflag = second\n'),
+                                ('order', b'flag = second\nflag\n'),
+                                ('remove', b'flag\n')):
+        r = Repo(base / change, FORI, trace, table, algorithm=algorithm)
+        r.git('branch --track topic main')
+        r.git('branch --track twin main')
+        config = r.dot / 'config'
+        prefix = config.read_bytes() + b'[branch "twin"]\n'
+        config.write_bytes(prefix + b'flag\nflag = second\n')
+        peer = prefix + replacement
+        (r.root / 'peer').write_bytes(peer)
+        hook = r.dot / 'hooks/reference-transaction'
+        hook.write_bytes(b'#!/bin/sh\ncat >/dev/null\nif test "$1" = committed; then mv peer .git/config; fi\n')
+        hook.chmod(0o755)
+        p = r.run(ordinary, exe=FORI)
+        check(p.returncode == 128 and not p.stdout and b'branch deletion was published' in p.stderr, p)
+        check(b'branch configuration changed during cleanup' in p.stderr, p)
+        check(config.read_bytes() == peer and not list(r.dot.rglob('*.lock')), change)
+        check(r.git('for-each-ref --format=%(refname) refs/heads') == b'refs/heads/main', change)
+        r.git('fsck --full --strict')
+
+
 def branch_races(base, trace, table, algorithm):
     gate = 'create ' + ('tables.list.lock' if table else 'refs/heads/topic.lock')
     for name, command, peer in (
@@ -1236,6 +1345,7 @@ if __name__ == '__main__':
         for target in ('suffix', 'log', 'guard', 'before-publish'):
             append_peer(root / 'append-peer' / target, injection, target)
         for algo in ('sha1', 'sha256'):
+            source_veto(root / 'source-veto' / algo, injection, algo)
             late_compaction(root / 'late-compact' / algo, injection, algo)
             late_compaction_peer(root / 'late-peer' / algo, injection, algo)
             for writer in ('push', 'history', 'commit-amend', 'commit-staged'):
@@ -1280,6 +1390,7 @@ if __name__ == '__main__':
         for algo in ('sha1', 'sha256'):
             pop_close(root / f'pop-{algo}', injection, algo)
             for tables in (False, True):
+                deletion_config(root / f'delete-config-{algo}-{tables}', trace, tables, algo)
                 branch_races(root / f'{algo}-{tables}', trace, tables, algo)
                 overwrite_races(root / f'overwrite-{algo}-{tables}', trace, tables, algo)
         print('Stopped branch changes passed in all four formats')

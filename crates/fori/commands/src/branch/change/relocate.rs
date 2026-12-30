@@ -146,7 +146,8 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
             message: &message,
         };
         let before = Target::Symbolic(old.clone());
-        if let Err(error) = refs::publish_observed(ctx, &*store, edit, &ctx.repo.config.reflog_ident()?, Some(&before))
+        if let Err(error) =
+            refs::try_publish_observed(ctx, &*store, edit, &ctx.repo.config.reflog_ident()?, Some(&before))?
         {
             if error.is_ref_published() {
                 if let Some(previous) = late.replace(error) {

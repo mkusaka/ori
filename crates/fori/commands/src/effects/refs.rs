@@ -570,13 +570,24 @@ pub(crate) fn publish_observed<H: HashKind>(
     committer: &[u8],
     before: Option<&fori_refs::Target<H>>,
 ) -> Result<()> {
+    try_publish_observed(ctx, refs, edit, committer, before)?
+}
+
+/// Branch relocation can collect ordinary HEAD write errors, but a veto must stop it immediately.
+pub(crate) fn try_publish_observed<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    edit: Edit<'_, H>,
+    committer: &[u8],
+    before: Option<&fori_refs::Target<H>>,
+) -> Result<Result<()>> {
     let check = || {
         if refs.read(edit.name)?.as_ref() != before {
             return Err(Error::invalid("reference changed during operation"));
         }
         Ok(())
     };
-    Move::checked(ctx, &[edit], committer, log_policy(ctx)?)?.apply(refs, check, || Ok(()))
+    try_publish_checked(ctx, refs, &[edit], committer, check)
 }
 
 pub(crate) fn publish_as<H: HashKind>(

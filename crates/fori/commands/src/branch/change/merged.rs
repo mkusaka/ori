@@ -96,7 +96,7 @@ pub(super) fn run<H: HashKind>(
     selected.retain(|name, _| !protected.contains(name));
     if !opts.dry && !selected.is_empty() {
         let names: Vec<_> = selected.values().map(|(name, ..)| refs::UnconditionalDelete(name.clone())).collect();
-        if !refs::delete_names(ctx, store, &names, || {
+        if !super::deletion::publish(ctx, store, &names, opts, || {
             let current = for_each_ref::tracking::read_with(config, store)?;
             let mut check = List::default();
             check.fork(config, store, &opts.merged, &current)?;
@@ -125,9 +125,6 @@ pub(super) fn run<H: HashKind>(
             Ok(())
         })? {
             return Ok(ExitStatus::Failure);
-        }
-        for name in selected.keys() {
-            config::remove_local(ctx, &[b"branch.".as_slice(), name].concat())?;
         }
         for name in protected {
             if bases.get(name).is_some_and(|base| selected.contains_key(base)) {
