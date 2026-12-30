@@ -93,6 +93,8 @@ pub fn append_entry<H: HashKind>(out: &mut Vec<u8>, entry: TreeEntry<'_, H>) -> 
 // Include the space in every fast match: a longer octal mode may
 // start with a canonical spelling and normalize to a different kind.
 fn tree_mode(data: &[u8]) -> Result<(u32, &[u8])> {
+    #[cfg(test)]
+    walk::PARSES.set(walk::PARSES.get() + 1);
     if let Some((digits, rest)) = data.split_first_chunk::<7>() {
         match digits {
             b"100644 " => return Ok((0o100644, rest)),

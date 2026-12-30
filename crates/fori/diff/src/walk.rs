@@ -2,6 +2,13 @@ use super::{Change, DIRECTORY, ReadTrees, TreeEntry, TreeIter, bad, base_name_co
 use fori_core::{Error, HashKind, Id, Result};
 use std::cmp::Ordering;
 
+#[cfg(test)]
+mod resume_tests;
+#[cfg(test)]
+thread_local! {
+    pub(super) static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) const DEFAULT_DEPTH: usize = 2048;
 
 pub fn tree_to_tree<H: HashKind>(
@@ -53,8 +60,8 @@ pub(super) type Buffers = (Vec<u8>, Vec<u8>);
 
 struct Frame {
     buffers: Buffers,
-    left: usize,
-    right: usize,
+    left: Cursor,
+    right: Cursor,
     base: usize,
 }
 
@@ -76,11 +83,9 @@ impl Frame {
         if let Some(id) = new {
             store.read_tree(id, right)?;
         }
-        Ok(Self { left: left.len(), right: right.len(), buffers, base })
+        Ok(Self { left: Cursor::new(left), right: Cursor::new(right), buffers, base })
     }
 
-    // Keep iterators borrowed only until descent. The offsets refer to the
-    // next unconsumed entries, already checked against their predecessors.
     fn visit<H: HashKind>(
         &mut self,
         path: &mut Vec<u8>,
@@ -90,8 +95,8 @@ impl Frame {
         show_directories: bool,
         descend: &impl Fn(&[u8]) -> bool,
     ) -> Result<Option<Pair<H>>> {
-        let mut left = Side::resume(&self.buffers.0, &mut self.left, display_duplicates)?;
-        let mut right = Side::resume(&self.buffers.1, &mut self.right, display_duplicates)?;
+        let mut left = self.left.resume(&self.buffers.0, display_duplicates)?;
+        let mut right = self.right.resume(&self.buffers.1, display_duplicates)?;
         loop {
             let order = match (left.head, right.head) {
                 (None, None) => return Ok(None),
@@ -112,6 +117,8 @@ impl Frame {
                 emit(Change { unmerged: false, path, before: before.map(|e| e.item), after: after.map(|e| e.item) })?;
             }
             if visit {
+                self.left = left.suspend();
+                self.right = right.suspend();
                 path.push(b'/');
                 return Ok(Some((before.map(|e| e.item.id), after.map(|e| e.item.id))));
             }
@@ -119,22 +126,54 @@ impl Frame {
     }
 }
 
+// The frame owns immutable buffers across descent. Save the checked
+// lookahead by length, not by reference or a second copy of its ID.
+struct Cursor {
+    remaining: usize,
+    name_len: usize,
+    mode: u32,
+}
+
+impl Cursor {
+    fn new(bytes: &[u8]) -> Self {
+        Self { remaining: bytes.len(), name_len: 0, mode: 0 }
+    }
+
+    fn resume<'a, H: HashKind>(&self, bytes: &'a [u8], display_duplicates: bool) -> Result<Side<'a, H>> {
+        let start = bytes.len().checked_sub(self.remaining).ok_or_else(bad)?;
+        let mut iter = TreeIter::new(bytes.get(start..).ok_or_else(bad)?);
+        iter.display_duplicates = display_duplicates;
+        let head = if self.mode == 0 {
+            iter.next().transpose()?
+        } else {
+            let oid = start.checked_sub(H::LEN).ok_or_else(bad)?;
+            let end = oid.checked_sub(1).ok_or_else(bad)?;
+            let begin = end.checked_sub(self.name_len).ok_or_else(bad)?;
+            let name = bytes.get(begin..end).ok_or_else(bad)?;
+            let id = Id::from_bytes(bytes.get(oid..start).ok_or_else(bad)?).ok_or_else(bad)?;
+            iter.previous = Some((name, self.mode));
+            Some(TreeEntry { name, item: super::Item { mode: self.mode, id } })
+        };
+        Ok(Side { iter, head })
+    }
+}
+
 struct Side<'a, H: HashKind> {
     iter: TreeIter<'a, H>,
     head: Option<TreeEntry<'a, H>>,
-    remaining: &'a mut usize,
 }
 impl<'a, H: HashKind> Side<'a, H> {
-    fn resume(bytes: &'a [u8], remaining: &'a mut usize, display_duplicates: bool) -> Result<Self> {
-        let start = bytes.len().checked_sub(*remaining).ok_or_else(bad)?;
-        let mut iter = TreeIter::new(bytes.get(start..).ok_or_else(bad)?);
-        iter.display_duplicates = display_duplicates;
-        let head = iter.next().transpose()?;
-        Ok(Self { iter, head, remaining })
+    fn suspend(self) -> Cursor {
+        let mut cursor = Cursor::new(self.iter.data);
+        if let Some(head) = self.head {
+            cursor.name_len = head.name.len();
+            cursor.mode = head.item.mode;
+        }
+        cursor
     }
+
     fn take(&mut self) -> Result<Option<TreeEntry<'a, H>>> {
         let head = self.head;
-        *self.remaining = self.iter.data.len();
         self.head = self.iter.next().transpose()?;
         Ok(head)
     }
