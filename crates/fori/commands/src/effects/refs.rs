@@ -362,7 +362,7 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
             return;
         }
         match (edit.change, edit.expected, edit.follow) {
-            (Change::Set(id), Expected::Id(old), _) => {
+            (Change::Set(id), Expected::Id(old) | Expected::Direct(old), _) => {
                 eprintln!("warning: HEAD was updated to {id} (previously {old}); do not retry");
             }
             (Change::Symbolic(name), Expected::Any, Follow::NoDeref) => {

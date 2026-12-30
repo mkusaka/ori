@@ -1,4 +1,4 @@
-use super::{Action, Journal, Options, Ready, Replay, Request, prepare, update};
+use super::{Action, Journal, Options, Ready, Replay, Request, prepare};
 use crate::{
     Context, ExitStatus,
     effects::{refs, sequence as state},
@@ -7,7 +7,7 @@ use crate::{
     stage, switch,
 };
 use fori_core::{Error, HashKind, Id, Result};
-use fori_refs::{Change, Expected, RefName};
+use fori_refs::RefName;
 
 // Unlike a conflict, a stop on a newly empty patch retains CHERRY_PICK_HEAD.
 // Delete it before the reset cleanup, even when the next command is another pick.
@@ -184,7 +184,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         None
     };
     let destination = target.map(|name| refs.resolve(name)).transpose()?;
-    let moved = destination.as_ref().is_some_and(|dest| dest.id != Some(original));
+    let moved = destination.as_ref().is_some_and(|dest| dest.name != branch || dest.id != Some(original));
     if (attached && initial.is_none()) || moved {
         eprintln!("error: branch changed during rebase");
         if moved && head.id.is_some() && destination.is_some_and(|dest| dest.id == head.id) {
@@ -222,15 +222,10 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         let dest = if target.is_some() { branch } else { hex.as_bytes() };
         let log = [action.as_ref(), b" (abort): returning to ", dest].concat();
         super::check_checkout(&*refs, &head.name, tip)?;
-        if let Some(target) = target {
-            update(ctx, &*refs, branch, Expected::Id(original), Change::Set(original), &log)?;
-            super::check_checkout(&*refs, &head.name, tip)?;
-            let expected = if reattach { Expected::Symbolic(RefName::new(&head.name)?) } else { Expected::Direct(tip) };
-            update(ctx, &*refs, b"HEAD", expected, Change::Symbolic(target), &log)?;
-        } else {
-            update(ctx, &*refs, b"HEAD", Expected::Direct(tip), Change::Set(original), &log)?;
+        if target.is_some() {
+            super::update_direct(ctx, &*refs, (&head.name, tip), branch, Some(original), original, &log)?;
         }
-        super::check_checkout(&*refs, branch, original)?;
+        super::move_checkout(ctx, &*refs, (&head.name, tip), target, original, &log)?;
         clear_pick(ctx, &*refs)?;
         state::operation_head(ctx, &*refs, b"REBASE_HEAD", None)?;
         state::finish_merge(ctx, &*refs)?;
@@ -565,6 +560,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         &request,
         super::Original {
             original,
+            previous_orig: None,
             checkout: Ready { tip, tree: base },
             checkout_name: &head.name,
             saved,

@@ -178,6 +178,13 @@ def check_retry(base, trace, kind):
         for event in ('replace', 'remove', 'lock', 'rewrite', 'insert'):
             check_saved_receipt(base/backend/event, kind, backend, event)
         check_saved_retirement(base/backend/'retire', kind, backend)
+        for action in ('--abort', '--continue', '--skip'):
+            check_rebase_redirect(base/backend/'redirect'/action, kind, action, backend)
+    for event in ('pre-orig', 'orig', 'detach', 'detached', 'pick', 'picked', 'finish', 'symbolic', 'return',
+                  'update', 'label'):
+        check_rebase_redirect(base/'redirect'/event, kind, event)
+    for event in ('create', 'replace', 'symbolic', 'alias', 'abort'):
+        check_rebase_origin(base/'origin'/event, kind, event)
     check_checkout_hook(base/'checkout', kind)
     for event in ('preparing', 'committed', 'lock', 'staged'):
         check_forward_checkout(base/'pick-forward'/event, kind, event)
@@ -201,6 +208,45 @@ def check_retry(base, trace, kind):
     if kind.endswith('-files'):
         check_pop_drop_lock(base/'drop', kind)
         check_attached_skip(base/'detach', trace, kind)
+    else:
+        check_rebase_compaction(base/'compaction', trace, kind)
+
+
+def check_rebase_compaction(base, trace, kind):
+    seed = overlap.Repo(base/'seed', TOOLS[0], {}, True, algorithm=kind.split('-')[0])
+    seed.git('switch -qc source')
+    (seed.root/'note').write_bytes(b'input\n')
+    seed.git('add note')
+    seed.git('commit -qm incoming')
+    seed.git('switch -q main')
+    (seed.root/'note').write_bytes(b'other\n')
+    seed.git('add note')
+    seed.git('commit -qm changed')
+    assert seed.run('rebase source').returncode == 1
+    (seed.root/'note').write_bytes(b'resolved\n')
+    seed.git('add note')
+    old, original = seed.oid(), seed.oid('main')
+
+    def run(name, site=None):
+        r = overlap.Repo(base/name, TOOLS[1], {}, True, seed=seed)
+        args = [TOOLS[1], 'rebase', '--continue']
+        p, events = io_errors.run(trace, r.base, r.root, args, r.env, b'', site, 'rebase')
+        return r, p, events
+
+    clean, p, events = run('clean')
+    p.check_returncode()
+    # First publish detached HEAD, then compact a range ending in that generation.
+    links = [i for i, (op, _, path) in enumerate(events) if op == 'link' and path.endswith('.ref')]
+    first, last = (events[i][2].split('/')[-1].split('-')[:2] for i in links[:2])
+    assert first[0] == first[1] == last[1] and last[0] < last[1], (first, last)
+    site = next(e for e in reversed(events[links[0]:links[1]]) if e[0] == 'write' and e[2] == '.git/reftable/tmp')
+    warning = f'HEAD was updated to {clean.oid()} (previously {old}); do not retry'.encode()
+    for fault in (errno.EIO, errno.ENOSPC):
+        r, p, _ = run(str(fault), (*site, fault))
+        assert p.returncode == 128 and p.stderr.count(warning) == 1 and b'compaction failed' in p.stderr, p.stderr
+        assert r.oid() == clean.oid() and r.oid('main') == original and r.oid('HEAD@{1}') == old
+        assert (r.dot/'rebase-merge').is_dir() and r.git('show :note') == b'resolved'
+        r.git('fsck --full --strict')
 
 
 def check_attached_skip(base, trace, kind):
@@ -252,6 +298,110 @@ def check_replay_locks(base, kind, name):
     assert (r.root/'file').read_bytes() == b'resolution\n'
     assert (r.root/'three').exists() == (name != 'revert')
     r.setup('fsck', '--strict')
+
+
+def check_rebase_origin(base, kind, event):
+    r = Repo(base, TOOLS[0], kind)
+    divergence(r, event == 'abort')
+    args = ['rebase', 'topic']
+    if event == 'abort':
+        assert r.call(TOOLS[0], args)[0] == 1
+        r.setup('branch', 'peer', 'main')
+        r.setup('symbolic-ref', 'refs/heads/main', 'refs/heads/peer')
+        args = ['rebase', '--abort']
+    elif event == 'alias':
+        r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/main')
+        args.append('alias')
+    elif event == 'symbolic':
+        r.setup('symbolic-ref', 'ORIG_HEAD', 'refs/heads/topic')
+    else:
+        if event == 'replace':
+            r.setup('update-ref', 'ORIG_HEAD', 'main~')
+        else:
+            r.setup('update-ref', '-d', 'ORIG_HEAD')
+        r.write('.git/hooks/pre-rebase', b'#!/bin/sh\ngit update-ref ORIG_HEAD topic\n').chmod(0o755)
+    before = r.state(raw=True)
+    code, _, err = r.call(TOOLS[1], args)
+    assert code, (event, err)
+    if event in ('create', 'replace'):
+        assert r.setup('rev-parse', 'ORIG_HEAD') == r.setup('rev-parse', 'topic')
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+        assert b'ORIG_HEAD changed' in err and not (r.root/'.git/rebase-merge').exists(), err
+        assert r.setup('status', '--porcelain') == b'' and (r.root/'file').read_bytes() == b'main\n'
+    else:
+        assert r.state(raw=True) == before, (event, err)
+    r.setup('fsck', '--full', '--strict')
+
+
+def check_rebase_redirect(base, kind, event, backend=None):
+    r = Repo(base, TOOLS[0], kind)
+    if backend:
+        args, data = series(r, backend)
+        assert r.call(TOOLS[0], args, data)[0] == 1
+        if event == '--continue':
+            r.write('file', b'resolution\n')
+            r.setup('add', 'file')
+        args = ['rebase', event]
+        branch = 'topic'
+    else:
+        divergence(r, event == 'label')
+        args = ['rebase', 'topic']
+        branch = 'main'
+        if event == 'label':
+            assert r.call(TOOLS[0], ['rebase', '--rebase-merges', 'topic'])[0] == 1
+            args = ['rebase', '--quit']
+        if event == 'update':
+            r.setup('branch', 'mid')
+            r.setup('branch', 'tail')
+            args.insert(1, '--update-refs')
+    old = r.setup('rev-parse', branch)
+    log = r.setup('reflog', 'show', '--format=%H', branch)
+    onto = r.setup('rev-parse', 'topic').strip()
+    phase = b'committed' if event in ('orig', 'detached', 'picked') else b'preparing'
+    pattern = {
+        'pre-orig': b' ORIG_HEAD', 'orig': b' ORIG_HEAD', 'detach': b' '+onto+b' HEAD', 'detached': b' '+onto+b' HEAD',
+        'pick': b'^'+onto+b' .* HEAD', 'picked': b'^'+onto+b' .* HEAD',
+        'finish': b' refs/heads/main', 'symbolic': b' refs/heads/main', 'return': b' ref:refs/heads/main HEAD',
+        'update': b' refs/heads/mid', 'label': b' refs/rewritten/onto', '--abort': b' refs/heads/topic',
+        '--continue': b' HEAD', '--skip': b' HEAD',
+    }[event]
+    replace = {'symbolic': 'refs/heads/main', 'update': 'refs/heads/mid', 'label': 'refs/rewritten/onto'}.get(event)
+    if event == 'pre-orig':
+        r.setup('update-ref', '-d', 'ORIG_HEAD')
+    if replace:
+        # A direct ref and a symbolic ref to the same commit are not interchangeable.
+        r.setup('tag', 'original', replace)
+        action = b'git symbolic-ref '+replace.encode()+b' refs/tags/original'
+    elif event == 'return':
+        action = b'git update-ref refs/heads/main topic'
+    else:
+        action = b'git update-ref refs/heads/peer HEAD && git symbolic-ref HEAD refs/heads/peer'
+    r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+test "$1" = %s && grep -q '%s$' && mkdir .git/fired 2>/dev/null || exit 0
+%s && git rev-parse HEAD >.git/fired/head
+''' % (phase, pattern, action)).chmod(0o755)
+    code, _, err = r.call(TOOLS[1], args)
+    fired = r.root/'.git/fired/head'
+    assert code and fired.is_file(), (event, backend, code, err)
+    if replace:
+        assert r.setup('symbolic-ref', replace) == b'refs/tags/original\n', err
+        if event == 'update':
+            assert r.setup('rev-parse', 'tail') == r.setup('rev-parse', 'main') != old
+    elif event == 'return':
+        assert r.setup('rev-parse', 'main').strip() == onto
+        assert r.call(TOOLS[0], ['symbolic-ref', '-q', 'HEAD'])[0] == 1
+    else:
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/peer\n', err
+        assert r.setup('rev-parse', 'peer') == fired.read_bytes()
+        assert r.setup('reflog', 'show', '--format=%H', 'peer') == fired.read_bytes()
+        assert r.setup('rev-parse', branch) == old and r.setup('reflog', 'show', '--format=%H', branch) == log
+        if event == 'pre-orig':
+            assert r.call(TOOLS[0], ['rev-parse', '--verify', 'ORIG_HEAD'])[0]
+        if event in ('detached', 'picked'):
+            assert fired.read_bytes().strip() in err and b'Do not replay' in err, err
+    journal = r.root/'.git'/('rebase-apply' if backend == 'apply' else 'rebase-merge')
+    assert journal.is_dir() and not list((r.root/'.git').rglob('*.lock')), (event, err)
+    r.setup('fsck', '--full', '--strict')
 
 
 def check_return_lock(base, kind, backend):

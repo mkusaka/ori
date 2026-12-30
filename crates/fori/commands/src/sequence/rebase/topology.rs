@@ -224,7 +224,7 @@ impl<H: HashKind> Labels<H> {
     }
     pub(super) fn finish(self, ctx: &Context<'_>, store: &dyn RefStore<H>) -> Result<()> {
         for (full, id) in self.list {
-            update(ctx, store, &full, Expected::Id(id), Change::Delete, b"")?;
+            update(ctx, store, &full, Expected::Direct(id), Change::Delete, b"")?;
         }
         Ok(())
     }
