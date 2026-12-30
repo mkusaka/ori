@@ -142,16 +142,27 @@ impl<H: HashKind> Index<H> {
             let mut previous = None;
             for row in start..end {
                 let name = rows.next().and_then(|row| row.get(..H::LEN)).ok_or_else(invalid)?;
-                if name.first() != Some(&bucket) || previous.is_some_and(|prev| prev >= name) {
+                // As in a fanout lookup, compare suffixes only on a first-word tie.
+                let key =
+                    name.split_first_chunk::<8>().map_or((0, name), |(word, rest)| (u64::from_be_bytes(*word), rest));
+                if name.first() != Some(&bucket) || previous.is_some_and(|prev| prev >= key) {
                     return Err(invalid());
                 }
                 visit(row, name);
-                previous = Some(name);
+                previous = Some(key);
             }
             start = end;
         }
         Ok(())
     }
+    // Only borrow the checked v2 column. Large slots stay lazy so errors
+    // remain in request order and a missing name can terminate the batch.
+    fn offset_words<'a>(&self, data: &'a [u8]) -> Option<(usize, &'a [[u8; 4]])> {
+        let at = self.offsets?;
+        let bytes = data.get(at..)?.get(..4 * self.count)?;
+        Some((at, bytes.as_chunks::<4>().0))
+    }
+
     /// Resolve the rest of a single-pack boundary batch. Return rows indexed
     /// and exact direct hits, or None for a missing object.
     pub(super) fn boundary_offsets(&self, ids: &[Id<H>], offsets: &mut Vec<u64>) -> Result<Option<(usize, usize)>> {
@@ -162,17 +173,26 @@ impl<H: HashKind> Index<H> {
         {
             // Do not bypass lower_bound on duplicate, unsorted or misplaced
             // names. A failed ordering proof just leaves the normal search.
-            let names = self.bytes.all()?;
-            self.visit_names(names, |row, name| rows.record(row, name)).ok().map(|_| (rows, &names[self.first..]))
+            let data = self.bytes.all()?;
+            self.visit_names(data, |row, name| rows.record(row, name))
+                .ok()
+                .map(|_| (rows, &data[self.first..], self.offset_words(data)))
         } else {
             None
         };
         let mut hits = 0;
         for id in ids {
-            if let Some((rows, names)) = &direct
+            if let Some((rows, names, words)) = &direct
                 && let Some(row) = rows.find(names, self.stride, id.as_bytes())
             {
-                offsets.push(self.offset(row)?);
+                let offset = match words {
+                    Some((table, words)) => {
+                        let word = *words.get(row).ok_or_else(invalid)?;
+                        self.v2_offset(*table, u32::from_be_bytes(word) as usize)?
+                    }
+                    None => self.offset(row)?,
+                };
+                offsets.push(offset);
                 hits += 1;
             } else {
                 let Some(offset) = self.find(id)? else { return Ok(None) };
@@ -319,7 +339,9 @@ impl<H: HashKind> Index<H> {
             return Err(invalid());
         }
         let Some(table) = self.offsets else { return Ok(self.bytes.word(self.first - 4 + i * self.stride)? as u64) };
-        let off = self.bytes.word(table + i * 4)?;
+        self.v2_offset(table, self.bytes.word(table + i * 4)?)
+    }
+    fn v2_offset(&self, table: usize, off: usize) -> Result<u64> {
         if off < 0x8000_0000 {
             return Ok(off as u64);
         }

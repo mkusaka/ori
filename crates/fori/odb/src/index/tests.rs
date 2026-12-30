@@ -3,6 +3,7 @@ use crate::midx::MultiIndex;
 use fori_core::{Sha1, Sha256};
 use std::fs;
 
+mod dense;
 mod inline;
 mod physical;
 
