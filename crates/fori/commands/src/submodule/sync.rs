@@ -17,6 +17,7 @@ pub(crate) type Edits = Vec<(Vec<u8>, Vec<u8>)>;
 pub(super) struct Plan {
     pub(super) edits: BTreeMap<PathBuf, Edits>,
     pub messages: Vec<u8>,
+    pub super_prefix: Vec<u8>,
     pub quiet: bool,
     pub recursive: bool,
 }
@@ -46,6 +47,7 @@ impl Plan {
         let dir = super::mapping::directory(root, path)?;
         if !self.quiet {
             self.messages.extend_from_slice(b"Synchronizing submodule url for '");
+            self.messages.extend_from_slice(&self.super_prefix);
             self.messages.extend_from_slice(&rev_parse::relative(&ctx.cwd, &dir));
             self.messages.extend_from_slice(b"'\n");
         }

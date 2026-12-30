@@ -60,13 +60,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, mut args: &[OsString]) -> Result<ExitSt
     dispatch(ctx, args, quiet, cached, false)
 }
 
-fn dispatch(
-    ctx: &mut Context<'_>,
-    args: &[OsString],
-    mut quiet: bool,
-    mut cached: bool,
-    helper: bool,
-) -> Result<ExitStatus> {
+fn dispatch(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, cached: bool, helper: bool) -> Result<ExitStatus> {
     if !ctx.cwd.starts_with(ctx.root()?) {
         eprintln!("fatal: git-submodule cannot be used without a working tree.");
         return Ok(ExitStatus::Failure);
@@ -88,44 +82,16 @@ fn dispatch(
         b"sync" => Operation::Sync,
         _ => return options::usage(),
     };
-    let mut recursive = false;
-    let mut super_prefix = Vec::new();
-    let mut paths = Vec::new();
-    let mut iter = rest.iter();
-    // The script forwards all remaining operands after an implicit `--`.
-    while let Some(arg) = iter.next() {
-        match arg.as_bytes() {
-            b"-q" | b"--quiet" => quiet = true,
-            b"--cached" if op == Operation::Status => cached = true,
-            b"--recursive" if op != Operation::Init => recursive = true,
-            b"--" => break,
-            v if helper && op == Operation::Status && v.starts_with(b"-") => match v {
-                b"--no-quiet" => quiet = false,
-                b"--no-cached" => cached = false,
-                b"--no-recursive" => recursive = false,
-                b"--no-super-prefix" => super_prefix.clear(),
-                b"--super-prefix" => {
-                    let Some(value) = iter.next() else {
-                        eprintln!("error: option `super-prefix' requires a value");
-                        return Ok(ExitStatus::Usage);
-                    };
-                    super_prefix = value.as_bytes().to_vec();
-                }
-                _ if let Some(value) = v.strip_prefix(b"--super-prefix=") => super_prefix = value.to_vec(),
-                _ => return status::usage(ctx, v),
-            },
-            v if v.starts_with(b"-") => return options::usage(),
-            _ => {
-                paths.push(arg.clone());
-                if !helper {
-                    break;
-                }
-            }
-        }
+    let options::Arguments { quiet, cached, recursive, super_prefix, operands: paths, .. } =
+        match options::parse(ctx, action, rest, helper, quiet, cached)? {
+            Ok(options) => options,
+            Err(status) => return Ok(status),
+        };
+    if !super_prefix.is_empty() && !ctx.repo.layout.prefix.is_empty() {
+        return Err(Error::unsupported("submodule with both prefix and super-prefix"));
     }
-    paths.extend(iter.cloned());
     if op == Operation::Sync {
-        let mut plan = sync::Plan { quiet, recursive, ..Default::default() };
+        let mut plan = sync::Plan { quiet, recursive, super_prefix, ..Default::default() };
         let matched = match ctx.repo.layout.format {
             Format::Sha1 => plan.visit::<Sha1>(ctx, &paths, None, 0)?,
             Format::Sha256 => plan.visit::<Sha256>(ctx, &paths, None, 0)?,
@@ -136,9 +102,6 @@ fn dispatch(
         plan.prepare()?.publish()?;
         ctx.out.write_all(&plan.messages).map_err(output_error)?;
         return Ok(ExitStatus::Success);
-    }
-    if !super_prefix.is_empty() && !ctx.repo.layout.prefix.is_empty() {
-        return Err(Error::unsupported("submodule status with both prefix and super-prefix"));
     }
     let mut listing = status::Listing { quiet, cached, recursive, super_prefix, ..Default::default() };
     let matched = match ctx.repo.layout.format {

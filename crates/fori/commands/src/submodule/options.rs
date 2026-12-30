@@ -1,24 +1,148 @@
 //! The submodule script checks syntax before passing the last option values to the helper.
 use super::{Context, Error, ExitStatus, Result, output_error};
-use std::io::Write;
+use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
-pub(super) fn helper_usage(ctx: &mut Context<'_>, arg: &[u8], usage: &str, flags: &[&[u8]]) -> Result<ExitStatus> {
-    if arg == b"-h" {
-        ctx.out.write_all(usage.as_bytes()).map_err(output_error)?;
-        return Ok(ExitStatus::Success);
-    }
-    if let Some(long) = arg.strip_prefix(b"--") {
-        let key = long.split(|&c| c == b'=').next().unwrap_or_default();
-        if key.len() < long.len() && flags.contains(&key) {
-            eprintln!("error: option `{}' takes no value", String::from_utf8_lossy(key));
-            return Ok(ExitStatus::Usage);
+pub(super) const DEINIT: &str = "usage: git submodule deinit [--quiet] [-f | --force] [--all | [--] [<path>...]]
+
+    -q, --[no-]quiet      suppress submodule status output
+    -f, --[no-]force      remove submodule working trees even if they contain local changes
+    --[no-]all            unregister all submodules\n\n";
+
+#[derive(Default)]
+pub(super) struct Arguments {
+    pub quiet: bool,
+    pub cached: bool,
+    pub recursive: bool,
+    pub all: bool,
+    pub force: bool,
+    pub super_prefix: Vec<u8>,
+    pub operands: Vec<OsString>,
+}
+
+pub(super) fn parse(
+    ctx: &mut Context<'_>,
+    action: &[u8],
+    args: &[OsString],
+    helper: bool,
+    quiet: bool,
+    cached: bool,
+) -> Result<std::result::Result<Arguments, ExitStatus>> {
+    let (help, names): (&str, &[&str]) = match action {
+        b"init" => (
+            "usage: git submodule init [<options>] [<path>]\n\n    -q, --[no-]quiet      suppress output for initializing a submodule\n\n",
+            &["quiet"],
+        ),
+        b"deinit" => (DEINIT, &["quiet", "force", "all"]),
+        b"status" => (super::status::USAGE, &["super-prefix", "quiet", "cached", "recursive"]),
+        b"sync" => (
+            "usage: git submodule sync [--quiet] [--recursive] [<path>]
+
+    -q, --[no-]quiet      suppress output of synchronizing submodule url
+    --[no-]recursive      recurse into nested submodules\n\n",
+            &["super-prefix", "quiet", "recursive"],
+        ),
+        b"foreach" => (super::foreach::USAGE, &["super-prefix", "quiet", "recursive"]),
+        _ => return usage().map(Err),
+    };
+    let mut parsed = Arguments { quiet, cached, ..Default::default() };
+    let mut iter = args.iter();
+    // The script stops at the first operand. Direct helpers intermix flags until --.
+    while let Some(arg) = iter.next() {
+        let bytes = arg.as_bytes();
+        if bytes == b"--" && (helper || action != b"foreach") {
+            break;
         }
-        eprintln!("error: unknown option `{}'", String::from_utf8_lossy(long));
-    } else if let Some(&flag) = arg.get(1) {
-        eprintln!("error: unknown switch `{}'", char::from(flag));
+        if !bytes.starts_with(b"-") || (helper && bytes == b"-") {
+            parsed.operands.push(arg.clone());
+            if !helper {
+                break;
+            }
+            continue;
+        }
+        if !helper {
+            match bytes {
+                b"-q" | b"--quiet" => parsed.quiet = true,
+                b"-f" | b"--force" if action == b"deinit" => parsed.force = true,
+                b"--all" if action == b"deinit" => parsed.all = true,
+                b"--cached" if action == b"status" => parsed.cached = true,
+                b"--recursive" if names.contains(&"recursive") => parsed.recursive = true,
+                _ => return usage().map(Err),
+            }
+            continue;
+        }
+        if matches!(bytes, b"--help" | b"--help-all") {
+            if bytes == b"--help-all" && names.contains(&"super-prefix") {
+                let full = help.replace("\n\n    -q", "\n\n    --[no-]super-prefix <prefix>\n                          prefixed path to initial superproject\n    -q");
+                ctx.out.write_all(full.as_bytes()).map_err(output_error)?;
+            } else {
+                ctx.out.write_all(help.as_bytes()).map_err(output_error)?;
+            }
+            return Ok(Err(ExitStatus::Success));
+        }
+        let Some(long) = bytes.strip_prefix(b"--") else {
+            for &flag in &bytes[1..] {
+                match flag {
+                    b'q' => parsed.quiet = true,
+                    b'f' if action == b"deinit" => parsed.force = true,
+                    b'h' => {
+                        ctx.out.write_all(help.as_bytes()).map_err(output_error)?;
+                        return Ok(Err(ExitStatus::Success));
+                    }
+                    _ => {
+                        eprint!("error: unknown switch `{}'\n{help}", char::from(flag));
+                        return Ok(Err(ExitStatus::Usage));
+                    }
+                }
+            }
+            continue;
+        };
+        let mut parts = long.splitn(2, |&b| b == b'=');
+        let key = parts.next().unwrap_or_default();
+        let value = parts.next();
+        let negative = matches!(key, b"n" | b"no") || key.starts_with(b"no-");
+        let prefix = if negative { key.strip_prefix(b"no-").unwrap_or_default() } else { key };
+        // Git reports the last two matching options, in declaration order.
+        let mut matches = names
+            .iter()
+            .rev()
+            .copied()
+            .filter(|n| (negative || !prefix.is_empty()) && n.as_bytes().starts_with(prefix));
+        let Some(name) = matches.next() else {
+            eprint!("error: unknown option `{}'\n{help}", String::from_utf8_lossy(long));
+            return Ok(Err(ExitStatus::Usage));
+        };
+        if let Some(previous) = if key == b"no-" { Some(name) } else { matches.next() } {
+            let no = if negative { "no-" } else { "" };
+            eprint!(
+                "error: ambiguous option: {} (could be --{no}{previous} or --{no}{name})\n{help}",
+                String::from_utf8_lossy(key)
+            );
+            return Ok(Err(ExitStatus::Usage));
+        }
+        if name == "super-prefix" && !negative {
+            let Some(value) = value.or_else(|| iter.next().map(|v| v.as_bytes())) else {
+                eprintln!("error: option `super-prefix' requires a value");
+                return Ok(Err(ExitStatus::Usage));
+            };
+            parsed.super_prefix = value.to_vec();
+        } else if value.is_some() {
+            let no = if negative { "no-" } else { "" };
+            eprintln!("error: option `{no}{name}' takes no value");
+            return Ok(Err(ExitStatus::Usage));
+        } else {
+            match name {
+                "quiet" => parsed.quiet = !negative,
+                "force" => parsed.force = !negative,
+                "all" => parsed.all = !negative,
+                "cached" => parsed.cached = !negative,
+                "recursive" => parsed.recursive = !negative,
+                "super-prefix" => parsed.super_prefix.clear(),
+                _ => return usage().map(Err),
+            }
+        }
     }
-    std::io::stderr().write_all(usage.as_bytes()).map_err(output_error)?;
-    Ok(ExitStatus::Usage)
+    parsed.operands.extend(iter.cloned());
+    Ok(Ok(parsed))
 }
 
 pub(super) fn usage() -> Result<ExitStatus> {
