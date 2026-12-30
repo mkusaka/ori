@@ -90,6 +90,56 @@ fn spill_refill_handles_a_single_record_larger_than_the_window() -> Test {
 }
 
 #[test]
+fn a_sibling_block_must_advance_the_key_even_after_parking() -> Test {
+    use super::super::Input;
+    use crate::table::Snapshot;
+
+    let bytes = records::<Sha1>()?.encode(1, 1, Settings { block_size: 256, ..Settings::default() })?;
+    let original = open::<Sha1>(&bytes, None)?;
+    let root = usize::try_from(original.index)?;
+    Snapshot::<Sha1>::default().apply(&bytes)?;
+    for (sibling, kind) in [(256, b'r'), (root + 256, b'i')] {
+        let mut damaged = bytes.clone();
+        assert_eq!(damaged[sibling], kind);
+        let mut record = Input(&damaged[sibling + 4..]);
+        assert_eq!(record.len()?, 0);
+        let len = record.len()? >> 3;
+        let start = damaged.len() - record.0.len();
+        let first = b"refs/heads/topic-0000";
+        assert!(record.take(len)? > first.as_slice());
+        damaged[start..start + len].copy_from_slice(first);
+        let error = Snapshot::<Sha1>::default().apply(&damaged).expect_err("unordered sibling");
+        assert!(error.to_string().contains("reftable key"), "{error}");
+        let mut pins = Pins::default();
+        let inline = open::<Sha1>(&damaged, Some(&mut pins))?;
+        pins.memory = 4 * 1024 * 1024;
+        let spill = open::<Sha1>(&damaged, Some(&mut pins))?;
+        let disk = open::<Sha1>(&damaged, None)?;
+        let mut cursor = Cursor::<Sha1>::default();
+        for table in [&disk, &inline, &spill] {
+            let failed = if kind == b'i' {
+                cursor.seek(table, b"refs/z", false)
+            } else {
+                assert!(cursor.seek(table, first, false)?);
+                loop {
+                    cursor.park(table)?;
+                    match cursor.advance(table) {
+                        Ok(true) => continue,
+                        other => break other,
+                    }
+                }
+            };
+            let error = failed.expect_err("cursor accepted reversed sibling");
+            assert!(error.to_string().contains("reftable key"), "{error}");
+            // A fresh seek is independent, including after a failed scan.
+            assert!(cursor.seek(&original, first, false)?);
+            assert_eq!(cursor.key, first);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_later_root_block_cannot_descend_to_its_first_sibling() -> Test {
     use super::super::Input;
     let mut bytes = records::<Sha1>()?.encode(1, 1, Settings { block_size: 256, ..Settings::default() })?;

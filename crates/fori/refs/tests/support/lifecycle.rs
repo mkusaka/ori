@@ -275,6 +275,84 @@ fn table_ranges<H: HashKind>(algo: &str) -> Test {
     Ok(())
 }
 
+#[test]
+fn unordered_keys_cannot_be_published_or_compacted_away() -> Test {
+    for restart in [1, 16] {
+        key_order::<Sha1>("sha1", restart)?;
+        key_order::<Sha256>("sha256", restart)?;
+    }
+    Ok(())
+}
+
+fn key_order<H: HashKind>(algo: &str, restart: usize) -> Test {
+    use fori_refs::{LogCut, Query, RefPage};
+    let repo = fixture(algo, true, "key-order")?;
+    let root = repo.0.join(".git");
+    let dir = root.join("reftable");
+    repo.git(&["pack-refs", "--all"]);
+    let mut child = repo
+        .command(&[
+            "-c",
+            &format!("reftable.restartInterval={restart}"),
+            "-c",
+            "core.logAllRefUpdates=false",
+            "update-ref",
+            "--stdin",
+        ])
+        .env("GIT_TEST_REFTABLE_AUTOCOMPACTION", "0")
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or("stdin")?;
+    writeln!(input, "create refs/heads/za HEAD^\ncreate refs/heads/zb HEAD")?;
+    drop(input);
+    assert!(child.wait()?.success());
+    let manifest = fs::read_to_string(dir.join("tables.list"))?;
+    assert_eq!(manifest.lines().count(), 2);
+    let path = dir.join(manifest.lines().last().ok_or("second table")?);
+    let bytes = fs::read(&path)?;
+    let expected = repo.git(&["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/z*"]);
+    let backend = || Reftable::<H>::new(&root);
+    assert_eq!(super::listing(&backend(), b"refs/heads/z", true)?, expected);
+    let name = RefName::new(b"refs/heads/main")?;
+    let id = Id::parse(repo.git(&["rev-parse", "HEAD^"]).trim_ascii())?;
+    let edits =
+        [Edit { name, change: Change::Set(id), expected: Expected::Any, follow: Follow::NoDeref, message: b"move" }];
+    // Both records are direct. The second key ends immediately before its
+    // update delta and ID, followed by the restart offsets and count.
+    let count = if restart == 1 { 2 } else { 1 };
+    let end = bytes.len() - (if H::LEN == 20 { 68 } else { 72 });
+    let last = end - (3 * count + 2) - H::LEN - 2;
+    assert_eq!(bytes[last], b'b');
+    assert_eq!(bytes.windows(b"refs/heads/zb".len()).any(|s| s == b"refs/heads/zb"), restart == 1);
+    for replacement in *b"a0" {
+        let mut damaged = bytes.clone();
+        damaged[last] = replacement;
+        fs::write(&path, &damaged)?;
+        let before = super::table_image(&[&dir], None)?;
+        let store = backend();
+        let error = store.verify(std::path::Path::new(""), |_| {}).expect_err("accepted key order");
+        assert!(error.to_string().contains("reftable key"), "{error}");
+        let mut page = RefPage::default();
+        let view = backend().for_display()?;
+        assert!(view.read_batch(Query::Prefix { prefix: b"refs/heads/z", after: None }, &mut page).is_err());
+        assert!(
+            store
+                .prepare(Transaction { edits: &edits, committer: IDENT, logs: LogPolicy::Normal, hook: None })
+                .is_err()
+        );
+        assert!(store.prune_log(name, LogCut::All, false).is_err());
+        assert!(store.pack_refs().is_err());
+        assert_eq!(super::table_image(&[&dir], None)?, before);
+        assert!(!dir.join("tables.list.lock").exists());
+        drop(view);
+        fs::write(&path, &bytes)?;
+    }
+    backend().pack_refs()?;
+    assert_eq!(super::listing(&backend(), b"refs/heads/z", true)?, expected);
+    repo.git(&["fsck", "--full", "--strict"]);
+    Ok(())
+}
+
 fn log_creation<H: HashKind>(algo: &str, tables: bool) -> Test {
     let ours = fixture(algo, tables, "logs")?;
     let git = fixture(algo, tables, "logs-control")?;

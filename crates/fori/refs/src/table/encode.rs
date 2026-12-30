@@ -346,3 +346,37 @@ impl<H: HashKind> Delta<H> {
         Ok(out)
     }
 }
+
+#[test]
+fn log_order_uses_the_whole_key_across_compressed_blocks() -> Result<()> {
+    use super::Snapshot;
+    use fori_core::Sha1;
+
+    // Bypass Delta's sorted map to exercise malformed on-disk log streams.
+    // A log-only table has the same zero footer offsets with one or two blocks.
+    for size in [64, 256] {
+        let settings =
+            Settings { block_size: size, restart_interval: if size == 64 { 1 } else { 16 }, ..Settings::default() };
+        for (indices, valid) in [([2u64, 1], true), ([2, 2], false), ([1, 2], false)] {
+            let mut bytes = Delta::<Sha1>::default().encode(1, 2, settings)?;
+            let footer = bytes.split_off(24);
+            let mut section = Section::new(b'g', 28, settings);
+            for index in indices {
+                let mut key = b"refs/heads/topic\0".to_vec();
+                key.extend_from_slice(&(!index).to_be_bytes());
+                section.record(&mut bytes, &key, 0, |_| Ok(()))?;
+            }
+            assert_eq!(section.index.len(), usize::from(size == 64));
+            assert_eq!(section.finish(&mut bytes)?, 0);
+            bytes.extend_from_slice(&footer);
+            let result = Snapshot::<Sha1>::default().apply(&bytes);
+            if valid {
+                result?;
+            } else {
+                let error = result.expect_err("accepted duplicate or reversed log key");
+                assert!(error.to_string().contains("reftable key"), "{error}");
+            }
+        }
+    }
+    Ok(())
+}

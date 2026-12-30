@@ -87,6 +87,18 @@ pub(super) fn check_range(previous: Option<u64>, min: u64, max: u64) -> Result<(
     Ok(())
 }
 
+// Both keys share the retained prefix. Compare the tails before rebuilding
+// in place, so a duplicate cannot silently replace an earlier map entry.
+fn next_key(key: &mut Vec<u8>, prefix: usize, suffix: &[u8]) -> Result<()> {
+    if key.get(prefix..).ok_or_else(bad)? >= suffix {
+        return Err(Error::corrupt("duplicate or out-of-order reftable key"));
+    }
+    if !seek::block::rebuild(key, prefix, suffix) {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 struct Layout {
     blocks: std::collections::BTreeMap<u64, u8>,
     object_len: usize,
@@ -174,7 +186,7 @@ impl<H: HashKind> Snapshot<H> {
         Ok(())
     }
 
-    fn block(&mut self, kind: u8, payload: &[u8], base: usize, layout: &Layout) -> Result<()> {
+    fn block(&mut self, kind: u8, payload: &[u8], base: usize, layout: &Layout, key: &mut Vec<u8>) -> Result<()> {
         let (body, count) = payload.split_last_chunk::<2>().ok_or_else(bad)?;
         let count = usize::from(u16::from_be_bytes(*count));
         let end = seek::block::records_end(body.len(), count).ok_or_else(bad)?;
@@ -185,7 +197,6 @@ impl<H: HashKind> Snapshot<H> {
             return Err(bad());
         }
         let mut input = Input(records);
-        let mut key = Vec::new();
         while !input.0.is_empty() {
             let offset = base.checked_add(end.checked_sub(input.0.len()).ok_or_else(bad)?).ok_or_else(bad)?;
             let prefix = input.len()?;
@@ -196,10 +207,8 @@ impl<H: HashKind> Snapshot<H> {
                 next = if restarts.0.is_empty() { None } else { Some(restarts.u24()?) };
             }
             let value = input.len()?;
-            if !seek::block::rebuild(&mut key, prefix, input.take(value >> 3)?) {
-                return Err(bad());
-            }
-            self.record(kind, value & 7, &key, &mut input, layout)?;
+            next_key(key, prefix, input.take(value >> 3)?)?;
+            self.record(kind, value & 7, key, &mut input, layout)?;
         }
         if next.is_some() {
             return Err(bad());
@@ -245,10 +254,21 @@ impl<H: HashKind> Snapshot<H> {
         let mut layout = Layout { blocks: Default::default(), object_len: (objects & 31) as usize, min };
         let mut blocks = Input(body);
         let mut skip = header;
+        let mut reference = Vec::new();
+        let mut object = Vec::new();
+        let mut log = Vec::new();
+        let mut index = Vec::new();
+        let mut root = false;
         while !blocks.0.is_empty() {
             let pos = body.len().checked_sub(blocks.0.len()).ok_or_else(bad)? as u64;
             blocks.take(skip)?;
             let kind = blocks.byte()?;
+            // Only the top level has an explicit start. Its siblings continue
+            // one key stream; lower levels may repeat keys across levels.
+            if kind != b'i' || !root {
+                index.clear();
+                root = kind == b'i' && [ref_index, obj_index, log_index].contains(&pos);
+            }
             let len = blocks.u24()?;
             let base = skip.checked_add(4).ok_or_else(bad)?;
             let n = len.checked_sub(base).ok_or_else(bad)?;
@@ -264,9 +284,15 @@ impl<H: HashKind> Snapshot<H> {
                     return Err(bad());
                 }
                 blocks.take(usize::try_from(z.total_in()).map_err(|_| bad())?)?;
-                self.block(kind, out.get(..n).ok_or_else(bad)?, base, &layout)?;
+                self.block(kind, out.get(..n).ok_or_else(bad)?, base, &layout, &mut log)?;
             } else {
-                self.block(kind, blocks.take(n)?, base, &layout)?;
+                let key = match kind {
+                    b'r' => &mut reference,
+                    b'o' => &mut object,
+                    b'i' => &mut index,
+                    _ => return Err(bad()),
+                };
+                self.block(kind, blocks.take(n)?, base, &layout, key)?;
                 if blocks.0.first() == Some(&0) {
                     let pad = size.checked_sub(len).ok_or_else(bad)?;
                     if blocks.take(pad)?.iter().any(|b| *b != 0) {

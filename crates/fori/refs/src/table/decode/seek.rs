@@ -161,7 +161,6 @@ impl<H: HashKind> Cursor<H> {
         for _ in 0..n {
             prev = Some(block::restart(body, self.end, prev, base, offsets.u24()?).ok_or_else(bad)?);
         }
-        self.key.clear();
         self.at = 0;
         Ok(kind)
     }
@@ -208,9 +207,7 @@ impl<H: HashKind> Cursor<H> {
         let prefix = input.len()?;
         let value = input.len()?;
         let suffix = input.take(value >> 3)?;
-        if !block::rebuild(&mut self.key, prefix, suffix) {
-            return Err(bad());
-        }
+        super::next_key(&mut self.key, prefix, suffix)?;
         let tag = value & 7;
         let delta = input.var()?;
         if matches!(kind, Record::Index) {
@@ -242,6 +239,8 @@ impl<H: HashKind> Cursor<H> {
     pub(in crate::table) fn seek(&mut self, t: &Table, key: &[u8], display_exact: bool) -> Result<bool> {
         let mut pos = t.index;
         loop {
+            // Reset on a fresh seek or descent, not a sequential block transition.
+            self.key.clear();
             match self.load(t, pos)? {
                 b'r' => break,
                 b'g' if pos == 0 => return Ok(false),
