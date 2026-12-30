@@ -33,6 +33,12 @@ Scenarios are paired generators. Each `scenarios/*.py` module whose name does no
 
 `together.py` checks both alternating schedules against upstream, then concurrent disjoint adds against a serial replay of successes. It also pauses status in a clean filter, stages `b` with upstream and verifies the refresh does not lose the concurrent add. Raise `--writers` and `--steps` in CI. `faults.py` uses timed process-group kills on macOS and Linux. Linux also needs `strace` with syscall injection and permission to trace children. It injects at traced mutation syscall entry for the main writer, not its descendants. Use `--command commit` or `--command index-pack` for commit or pack recovery. Stale locks in the disposable fixture are reported and removed before upstream recovery. Both scripts take `--kind` for one repository kind.
 
+## Inspect recursive update tables
+
+For `submodule.recursive-names` on reftable, `results.py` shows the parent module's stack in `tables.list` order before and after the first command. The corresponding `run.json` row contains `parent_tables.before` and `parent_tables.after`, each with `upstream` and `candidate` arrays. Each table has its update range, physical bytes, geometric weight, references `[update, name, type]` and logs `[update, name, message]` in record order. A null message marks a deletion. Clone messages use `<ROOT>`; sizes come from the original bytes, not the normalized message.
+
+Compare the starting stacks first. Equal-length clone URLs can compress differently. Git excludes the footer and all but one header byte from each weight. For two tables with the default factor, the older weight must be **less than** twice the newer weight to trigger compaction. A combined final table does not reveal the size of an intermediate write. Different sizes alone are not a failure; differing ranges or records still are. Use the original revision's reader for reports without these diagnostics.
+
 ## Compare writer I/O failures
 
 For runs that emit `site targets`, use `python3 -B io_delta.py BEFORE AFTER --require-targets` at the later revision. The flag rejects a missing target inventory in AFTER, including a log with every target line removed. Without the flag, logs containing target lines are still checked, but older logs without them remain readable.
@@ -80,6 +86,8 @@ For a failed pending merge, verify the published `AUTO_MERGE` tree, original ind
 An amend or pull can finish before closing the final absent `AUTO_MERGE` guard. Identify that close from the complete reftable trace after the last manifest install. Require the specific native close warning, both statuses zero, complete clean first images and matching retry images. Count `paired cleanup warning` separately from required compaction errors; an earlier lock close is not this guard.
 
 For mixed runs that include the separate GC recovery controls, add `--require-gc-recovery` to `--require-plan PLATFORM`. In each reftable format, match 36 one-shot faults where the native command stops earlier than Git and six private pin faults with no Git counterpart. The reader checks the two printed sites, errno and persistence against the expected mapping and the native writer targets. The summary must follow the individual receipts before the ordinary baselines. Neither class is a matching Git retry. Keep the ordinary failure counts and inspect both interrupted states independently. The standalone upkeep step cannot substitute for this evidence.
+
+For runs with `driver_recovery.py`, add `--require-driver-recovery` to `--require-plan PLATFORM`. In each reftable log assigned `merge-driver`, require the three `Driver recovery preserved output` records and their count before the ordinary baselines. Native persistent writes 17, 18 and 19 pair with Git writes 16, 19 and 19 respectively. The last two interrupt the same Git list write. These controls test recovery with the driver's output present. They do not turn an ordinary retry difference into a pass or count as verified late Git retries. Do not require them from earlier runs.
 
 ## Check GC expiry before retry
 

@@ -36,6 +36,8 @@ A separate local upstream case still deleted a branch at `7052643f` in disposabl
 
 At [`c90824a4`](https://github.com/mkusaka/ori/actions/runs/52707358757), the Linux arm64 comparisons matched Git on `names.head-branch`, `names.head-owner`, `names.literal-upstream` and `names.first-local-upstream` in all four formats. Both Linux overlap archives verified 341 pairs. The SHA-1 reftable comparison still differed on `submodule.recursive-names`: after `submodule update --recursive`, the parent module had an unexpected table covering updates 1–5. Both integrity checks passed.
 
+A local Git 2.98.0 self-comparison reproduced this split. Equal-length clone paths compressed to different sizes in the parent reflog. The starting tables had geometric weights 410 and 412. With a new table of weight 206, Git combined the first pair but left the second separate. The Linux archive did not record the starting sizes, so it cannot establish that the same threshold caused that difference.
+
 The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet the compatibility, safety and speed targets on both systems, with both hashes and reference backends.
 
 ## Safety repairs

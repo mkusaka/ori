@@ -3,6 +3,45 @@ import struct
 import zlib
 
 
+def geometric_weight(size, version):
+    # Git subtracts the footer and all but one byte of the header.
+    header = 24 if version == 1 else 28
+    return size - (header + 44) - (header - 1)
+
+
+def parent_stack(state, sizes):
+    """Describe the recursive update's parent, without changing comparable state."""
+    root = 'outer/.git/modules/parent/reftable/'
+    listing = state.get(root + 'tables.list')
+    if not isinstance(listing, tuple) or not isinstance(listing[1], bytes):
+        return {'error': 'missing parent table list'}
+    stack = []
+    seen = set()
+    for name in listing[1].splitlines():
+        path = root + name.decode('ascii', 'replace')
+        if path in seen:
+            return {'error': 'duplicate parent table', 'position': len(stack)}
+        seen.add(path)
+        entry = state.get(path)
+        if path not in sizes or not isinstance(entry, tuple) or not isinstance(entry[1], dict):
+            return {'error': 'missing or invalid parent table', 'position': len(stack)}
+        data = entry[1]
+        weight = geometric_weight(sizes[path], data['version'])
+        first, last = data['range']
+        refs, logs = [], []
+        for key, value in data.items():
+            if not isinstance(key, tuple):
+                continue
+            ref = key[1].decode('utf-8', 'backslashreplace')
+            if key[0] == 'ref':
+                refs.append([first + value[0], ref, value[1]])
+            else:
+                message = None if value is None else value[-1].decode('utf-8', 'backslashreplace')
+                logs.append([key[2], ref, message])
+        stack.append(dict(range=[first, last], bytes=sizes[path], weight=weight, refs=refs, logs=logs))
+    return stack
+
+
 # Adapted from compat/state/snapshot.py (Reader and parse_reftable).
 class Reader:
     def __init__(self, data):

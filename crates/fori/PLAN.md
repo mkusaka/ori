@@ -8,6 +8,8 @@ Recheck `MERGE_MSG.lock` after repairing `rebase --skip`. In [run 52617250460](h
 
 For injected errors, compare each ordinary site with the same platform, format, writer, fault mode, operation, ordinal, path and errno. Check the numbered archives against each revision's writer assignments. Reconcile new and missing receipts against the uninterrupted trace before comparing failure counts. Count late retries after reftable publication separately. Compare Git and native command retries from equivalent interrupted images, not just the results of maintenance. Separate a newly checked recovery image from a newly broken operation. Inspect linked-table damage and failed compensation separately: a successful single-fault retry does not test either failure.
 
+For `submodule.recursive-names`, check both the Git self-comparison and the native comparison on each reftable format. Compare the parent update ranges and records before and after the recursive update. Keep the child checkout and integrity checks even when the final parent stack has one table.
+
 Check path writers against each live baseline. A contiguous prefix of checkpoints is not enough: removing the last stop must invalidate the archive. Require both stash reservation failures and the individual peer outcomes before crediting the path checks.
 
 For commands that consume standard input before writing a named file, hold the pipe open after the first read. Edit, replace or create the destination before EOF and check that the peer's bytes survive. Test both option orders and implicit standard input.

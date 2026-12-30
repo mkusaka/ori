@@ -275,7 +275,7 @@ def references(git, root, env):
     return refs
 
 
-def snapshot(git, base, env, algo, raw=False, held=None):
+def snapshot(git, base, env, algo, raw=False, held=None, *, table_sizes=None):
     root = base / 'repo'
     storage = object_path(algo)
     suffix = hashlib.new(algo).digest_size*2-2
@@ -341,6 +341,8 @@ def snapshot(git, base, env, algo, raw=False, held=None):
             if '/reftable/' in rel:
                 rel = TABLE.sub(rb'\1SALT.ref', rel.encode()).decode()
                 if TABLE.fullmatch(os.fsencode(path.name)):
+                    if table_sizes is not None:
+                        table_sizes[rel] = len(data)
                     try:
                         data = table(data)
                         for key, value in data.items():

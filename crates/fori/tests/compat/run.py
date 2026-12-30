@@ -15,6 +15,7 @@ import tempfile
 import traceback
 
 from state import normalize_trees, snapshot
+from tables import parent_stack
 from scenarios import Pipe, cases
 
 KINDS = [f'{a}-{r}' for a in ('sha1','sha256') for r in ('files','reftable')]
@@ -94,10 +95,10 @@ class Repo:
         path.write_bytes(data)
         return path
 
-    def state(self, raw=False):
+    def state(self, raw=False, *, table_sizes=None):
         # Trace requests concern the client, not the Git subprocesses observing it.
         env = {k: v for k, v in self.env.items() if not k.startswith('GIT_TRACE')}
-        return snapshot(self.git, self.base, env, self.algo, raw, self.held)
+        return snapshot(self.git, self.base, env, self.algo, raw, self.held, table_sizes=table_sizes)
 
     def normalize(self, value):
         return tuple(v.replace(os.fsencode(self.base), b'<ROOT>') if isinstance(v,bytes) else v for v in value)
@@ -193,6 +194,20 @@ def compare(base, git, candidate, kind, scenario, row=None):
     return result,detail
 
 
+def paired_states(repos, row, number, phase):
+    if number != 1 or row.get('scenario') != 'submodule.recursive-names' or not row['kind'].endswith('-reftable'):
+        return [r.state() for r in repos]
+    # Capture the same bytes the comparison used, before fixture cleanup.
+    states = []
+    stacks = row.setdefault('parent_tables', {}).setdefault(phase, {})
+    for side, repo in zip(('upstream', 'candidate'), repos):
+        sizes = {}
+        state = repo.state(table_sizes=sizes)
+        stacks[side] = parent_stack(state, sizes)
+        states.append(state)
+    return states
+
+
 def run_steps(base, repos, candidate, scenario, row):
     left,right = repos
     git = left.git
@@ -201,7 +216,7 @@ def run_steps(base, repos, candidate, scenario, row):
     allowed = {}
     for number in range(1,10000):
         steps = [next(stream,None) for stream in streams]
-        initial = [r.state() for r in repos]
+        initial = paired_states(repos, row, number, 'before')
         allow_error_temps(*initial,allowed)
         before = difference(*initial,'fixture')
         if before:
@@ -244,7 +259,7 @@ def run_steps(base, repos, candidate, scenario, row):
                                                          ('exit','stdout','stderr'))]
         if a != b:
             wording.append(label)
-        states = [r.state() for r in repos]
+        states = paired_states(repos, row, number, 'after')
         allow_error_temps(*states,allowed,failed=a[0]>0 and a[0]==b[0])
         deltas.append(difference(*states,'state'))
         for side, (status, _, _) in zip(('upstream', 'candidate'), outputs):

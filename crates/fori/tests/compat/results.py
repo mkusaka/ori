@@ -8,6 +8,7 @@ import re
 import zipfile
 
 from run import cases, files_only_gap, KINDS
+from tables import geometric_weight
 
 
 def load(path):
@@ -17,6 +18,49 @@ def load(path):
         if archive.namelist().count('run.json') != 1:
             raise ValueError('expected exactly one run.json')
         return json.loads(archive.read('run.json'))
+
+
+def parent_summary(row):
+    """Show physical differences without treating compressed sizes as comparable state."""
+    panel = row.get('parent_tables', {})
+    version = 1 if row['kind'] == 'sha1-reftable' else 2
+    latest = None
+    for phase in ('before', 'after'):
+        records = []
+        for side in ('upstream', 'candidate'):
+            stack = panel.get(phase, {}).get(side)
+            if not isinstance(stack, list) or not stack:
+                raise ValueError(f'missing parent stack {phase} {side}')
+            parts = []
+            previous = None
+            for item in stack:
+                first, last = item['range']
+                size, weight = item['bytes'], item['weight']
+                if (not all(type(n) is int for n in (first, last, size, weight))
+                        or first < 0 or first > last or (previous is not None and first <= previous)
+                        or weight < 1 or weight != geometric_weight(size, version)):
+                    raise ValueError(f'invalid parent table {phase} {side}')
+                previous = last
+                for field in ('refs', 'logs'):
+                    if not isinstance(item[field], list):
+                        raise ValueError(f'invalid parent {field} {phase} {side}')
+                    for update, name, value in item[field]:
+                        if (type(update) is not int or not first <= update <= last or not isinstance(name, str)
+                                or (field == 'refs' and (type(value) is not int or not 0 <= value <= 3))
+                                or (field == 'logs' and value is not None and not isinstance(value, str))):
+                            raise ValueError(f'invalid parent {field} {phase} {side}')
+                parts.append(f'{first}-{last}: {size} bytes, weight {weight}')
+            if not all(any(item[field] for item in stack) for field in ('refs', 'logs')):
+                raise ValueError(f'empty parent records {phase} {side}')
+            records.append([(t['range'], t['refs'], t['logs']) for t in stack])
+            print(f'- Parent tables {phase} ({side}): ' + '; '.join(parts))
+        if row['result'].startswith('equal'):
+            if records[0] != records[1]:
+                raise ValueError(f'contradictory parent records {phase}')
+            end = panel[phase]['upstream'][-1]['range'][1]
+            if latest is not None and end <= latest:
+                raise ValueError('recursive checkout did not advance the parent stack')
+            latest = end
 
 
 def review(rows, kind, pattern='', *, self_test=False):
@@ -60,6 +104,16 @@ def review(rows, kind, pattern='', *, self_test=False):
         raise ValueError(f'{len(pending)} missing scenarios; first: {min(pending)}')
     print(f'### {kind}: {len(rows)} scenarios, {steps} paired commands')
     print(dict(counts))
+    if kind.endswith('-reftable'):
+        for row in rows:
+            if row['scenario'] != 'submodule.recursive-names':
+                continue
+            try:
+                parent_summary(row)
+            except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                if row['result'].startswith('equal'):
+                    raise ValueError('incomplete recursive parent diagnostics') from exc
+                print('Recursive parent diagnostics incomplete')
     return int(bool(counts['different'] or counts['failed']))
 
 

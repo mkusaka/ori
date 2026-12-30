@@ -118,7 +118,21 @@ def gc_recovery(sites, markers):
         raise ValueError('missing, displaced or contradictory GC recovery evidence')
 
 
-def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=None):
+def driver_recovery(sites, markers):
+    lock = '.git/reftable/tables.list.lock'
+    temp = '.git/reftable/0x000000000001-0x00000000000b-#.temp'
+    expected = []
+    for n in (17, 18, 19):
+        site = ('write', n, '.git/reftable/tmp' if n == 17 else lock, 28)
+        peer = ('write', 16, temp, 28) if n == 17 else ('write', 19, lock, 28)
+        if ('merge-driver', 'full disk', repr(site)) not in sites:
+            raise ValueError(f'missing ordinary driver target {site}')
+        expected.append(f'Driver recovery preserved output {site} Git {peer} full True')
+    if markers != expected + ['Driver recovery counts preserved 3']:
+        raise ValueError('missing, displaced or contradictory driver recovery evidence')
+
+
+def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=None, driver=None):
     baselines = {}
     targets = {}
     refused = set()
@@ -136,6 +150,11 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
             raise ValueError('data after I/O summary')
         summary = SUMMARY.fullmatch(line)
         if summary:
+            continue
+        if driver is not None and line.startswith('Driver recovery '):
+            # Keep ordinary failures visible even if a supplemental receipt is malformed.
+            if len(driver) < 5:
+                driver.append(line if not baselines and not refused and kind.endswith('-reftable') else None)
             continue
         if gc is not None and line.startswith('GC recovery '):
             if baselines or refused or not kind.endswith('-reftable') or len(gc) >= 43:
@@ -255,7 +274,7 @@ def read_log(lines, kind, *, require_targets=False, late=None, pairs=None, gc=No
         raise ValueError('late failures exceed ordinary failures')
     count, planned, passed, failed = map(int, summary.groups())
     successes = sum(value == 'passed' for value in sites.values())
-    if targets or gc or (require_targets and baselines):
+    if targets or gc or driver or (require_targets and baselines):
         if targets.keys() != baselines.keys() or not expected:
             raise ValueError('incomplete writer target inventory')
         required = (key for writer in baselines for key in targets[writer])
@@ -327,7 +346,8 @@ def writer_plan(platform):
     return plan
 
 
-def load(directory, *, require_targets=False, require_plan=None, late=None, pairs=None, gc=None, require_gc=False):
+def load(directory, *, require_targets=False, require_plan=None, late=None, pairs=None, gc=None, require_gc=False,
+         driver=None, require_driver=False):
     selected = set()
     outcomes = {}
     other = []
@@ -337,9 +357,10 @@ def load(directory, *, require_targets=False, require_plan=None, late=None, pair
         local = set() if late is not None else None
         peers = {}
         markers = []
+        driver_markers = []
         try:
             writers, sites, extra = read_log(lines, kind, require_targets=require_targets or assigned,
-                                            late=local, pairs=peers, gc=markers)
+                                            late=local, pairs=peers, gc=markers, driver=driver_markers)
         except ValueError as exc:
             # A failed control can truncate just one format. Keep its sibling's
             # receipts, but never use any evidence from the incomplete log.
@@ -353,14 +374,18 @@ def load(directory, *, require_targets=False, require_plan=None, late=None, pair
                 # A displaced shard must not turn an earlier failure into a pass.
                 writers &= planned
                 sites = {key: result for key, result in sites.items() if key[0] in writers}
-        if markers or (require_gc and assigned and 'gc-full' in writers and kind.endswith('-reftable')):
+        for writer, required, evidence, check, verified in (
+                ('gc-full', require_gc, markers, gc_recovery, gc),
+                ('merge-driver', require_driver, driver_markers, driver_recovery, driver)):
+            if not evidence and not (required and assigned and writer in writers and kind.endswith('-reftable')):
+                continue
             try:
-                gc_recovery(sites, markers)
+                check(sites, evidence)
             except ValueError as exc:
                 other.append((name, kind, str(exc)))
             else:
-                if gc is not None:
-                    gc.add((system, kind))
+                if verified is not None:
+                    verified.add((system, kind))
         for writer in writers:
             key = (system, kind, writer)
             if key in selected:
@@ -415,15 +440,21 @@ def main():
                         help='require all assigned AFTER logs, baselines and targets for this platform')
     parser.add_argument('--details', action='store_true', help='print every site as JSON, including new positives')
     parser.add_argument('--require-gc-recovery', action='store_true', help='require separate GC controls in the AFTER plan')
+    parser.add_argument('--require-driver-recovery', action='store_true', help='require full-disk driver controls in AFTER')
     args = parser.parse_args()
+    if args.require_driver_recovery and not args.require_plan:
+        parser.error('--require-driver-recovery needs --require-plan')
     if args.require_gc_recovery and not args.require_plan:
         parser.error('--require-gc-recovery needs --require-plan')
     before = load(args.before)
     late = set()
     pairs = {}
     gc = set()
+    driver = set()
     after = load(args.after, require_targets=args.require_targets, require_plan=args.require_plan, late=late, pairs=pairs,
-                 gc=gc, require_gc=args.require_gc_recovery)
+                 gc=gc, require_gc=args.require_gc_recovery, driver=driver, require_driver=args.require_driver_recovery)
+    for platform, kind in sorted(driver):
+        print('after', platform, kind, 'driver output preserved at 3 full-disk sites; not equality')
     for platform, kind in sorted(gc):
         print('after', platform, kind, 'GC stopped earlier than Git 36, no Git counterpart 6; not equality')
     for label, (writers, sites, other) in [('before', before), ('after', after)]:

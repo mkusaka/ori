@@ -71,6 +71,27 @@ def gc_log(kind):
     return markers, lines + ['I/O writers 1 planned 90 passed 89 failures 1']
 
 
+def driver_log(kind):
+    lock = '.git/reftable/tables.list.lock'
+    paths = ['driver-output'] * 16 + ['.git/reftable/tmp', lock, lock]
+    events = [('write', n, path) for n, path in enumerate(paths, 1)]
+    lines = [f"merge-driver {kind} baseline {{'write': 19}}", 'site targets merge-driver ' + json.dumps(events),
+             'site trials merge-driver 57']
+    markers = []
+    for op, n, path in events:
+        site = (op, n, path, 28)
+        if n <= 16:
+            lines.append(f'verified site merge-driver full disk {site}')
+        else:
+            peer = (op, 16, '.git/reftable/0x000000000001-0x00000000000b-#.temp', 28) if n == 17 else (op, 19, lock, 28)
+            markers.append(f'Driver recovery preserved output {site} Git {peer} full True')
+            lines.append(f"FAIL merge-driver full disk {site} RuntimeError('retry differs from uninterrupted run')")
+    for event in events:
+        for mode, error in [('ENOSPC', 28), ('EIO', 5)]:
+            lines.append(f'verified site merge-driver {mode} {event + (error,)}')
+    return markers + ['Driver recovery counts preserved 3'], lines + ['I/O writers 1 planned 57 passed 54 failures 3']
+
+
 class Inventory(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -119,6 +140,38 @@ class Inventory(unittest.TestCase):
             with ZipFile(next(self.new.glob('*.zip')), 'w') as z:
                 z.writestr(kind + '.log', '\n'.join(bad))
             self.assertTrue(load(self.new, require_plan=ARM, require_gc=True)[2])
+
+    @patch('io_delta.io_jobs', return_value=[dict(os=ARM, shard=0, writers='sha1-reftable merge-driver')])
+    def test_driver_supplement_never_replaces_a_persistent_failure(self, jobs):
+        kind = 'sha1-reftable'
+        markers, lines = driver_log(kind)
+        for root in (self.old, self.new):
+            with ZipFile(next(root.glob('*.zip')), 'w') as z:
+                z.writestr(kind + '.log', '\n'.join((markers if root == self.new else []) + lines))
+        code, out = self.run_delta('--require-plan', ARM, '--require-driver-recovery')
+        self.assertEqual(code, 1)
+        self.assertIn('driver output preserved at 3 full-disk sites; not equality', out)
+        self.assertEqual(out.count('repeated ubuntu-24.04-arm sha1-reftable merge-driver full disk'), 3)
+        self.assertIn('verified late Git retries 0', out)
+        self.assertNotIn('separate failure', out)
+
+    @patch('io_delta.io_jobs', return_value=[dict(os=ARM, shard=0, writers='sha256-reftable merge-driver')])
+    def test_driver_sites_peers_order_and_mode_must_match_the_assigned_log(self, jobs):
+        kind = 'sha256-reftable'
+        markers, lines = driver_log(kind)
+        for bad in (lines, markers[:-1]+lines, markers+markers+lines, lines[:1]+markers+lines[1:],
+                    [markers[1], markers[0], *markers[2:]]+lines,
+                    [m.replace('full True', 'full False') for m in markers]+lines,
+                    [m.replace("Git ('write', 19", "Git ('write', 18") for m in markers]+lines,
+                    [m.replace('00b-#', '00a-#') for m in markers]+lines,
+                    markers+[line.replace('.git/reftable/tmp', 'driver-output') for line in lines]):
+            with ZipFile(next(self.new.glob('*.zip')), 'w') as z:
+                z.writestr(kind + '.log', '\n'.join(bad))
+            driver = set()
+            _, sites, other = load(self.new, require_plan=ARM, require_driver=True, driver=driver)
+            self.assertTrue(other)
+            self.assertFalse(driver)
+            self.assertEqual(sum(v != 'passed' for v in sites.values()), 3)
 
     def test_real_assignments(self):
         for platform in SYSTEMS:

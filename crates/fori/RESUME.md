@@ -2,6 +2,8 @@
 
 Start at the repository root on macOS or Linux. Read [HANDOFF.md](HANDOFF.md) before testing. Use disposable repositories: [the latest repairs](STATUS.md#open-safety-problems) are not confirmed on Linux yet.
 
+For a recursive submodule update difference, [inspect the parent tables](tests/compat/README.md#inspect-recursive-update-tables) in `run.json`. The first differing filename alone cannot distinguish a changed reference from a different compaction decision.
+
 For new overlap archives, run `python3 -B crates/fori/tests/compat/overlap_results.py ARCHIVE.zip` at the tested revision. Check the workflow result separately. The pair summary does not cover path writers, transport interruptions, stopped branches, reference pairs or trace controls. Require all six logs, including `trace-gates.txt`. Compare each path schedule with its announced stop count and require the individual destination changes before the worktree retirement summaries. Earlier archives lack some of these records.
 
 For [sequence interruptions](tests/compat/README.md#mixed-schedules), compare complete runs with `python3 -B crates/fori/tests/compat/sequence_results.py RUN_ID --before OLD_RUN_ID`. Add `--details` to inspect lost or new actions and distinguish successful recoveries from matching refusals at the same write. Check `coverage` even when all 48 traces are present. Use `--require-guards` for both the comparison and `replay_sequence_jobs.py --workload` when the current producer emits native guard receipts. Review both producer steps for every case and format, including all four native detach trials. A successful stash test does not cover the rebase redirect check.
