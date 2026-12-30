@@ -2,7 +2,7 @@
 //! unsuccessful offer. The history queue is local to this transfer.
 use super::transport_error;
 use fori_core::{Error, HashKind, Id, Result};
-use fori_history::{History, Position};
+use fori_history::{History, Overrides, Position};
 use fori_net::protocol::{BlobFilter, Depth};
 use fori_net::session::{Pack, Progress, Session};
 use fori_odb::ObjectStore;
@@ -481,7 +481,8 @@ fn probe_with<H: HashKind>(
     if algorithm == Algorithm::Noop {
         return Err(Error::unsupported("negotiation-only with noop"));
     }
-    let mut overrides = fori_history::Overrides::default();
+    let mut overrides = crate::ranges::replacements(ctx)?;
+    crate::ranges::read_grafts(ctx, &mut overrides)?;
     for id in super::shallow::read::<H>(&layout.common_dir.join("shallow"))? {
         overrides.shallow(id);
     }
@@ -591,6 +592,53 @@ fn tips<H: HashKind>(
     Ok(tips)
 }
 
+// One logical view for the cutoff, common marks, offers and ACKs. Never
+// use these substituted edges to prove physical pack connectivity.
+pub(super) struct Walk<'a, 'out, H: HashKind> {
+    ctx: &'a crate::Context<'out>,
+    store: &'a ObjectStore<H>,
+    refs: &'a dyn fori_refs::RefStore<H>,
+    shallow: &'a [Id<H>],
+    local: bool,
+    history: Option<History<'a, H>>,
+}
+
+impl<'a, 'out, H: HashKind> Walk<'a, 'out, H> {
+    pub(super) fn new(
+        ctx: &'a crate::Context<'out>,
+        store: &'a ObjectStore<H>,
+        refs: &'a dyn fori_refs::RefStore<H>,
+        shallow: &'a [Id<H>],
+        local: bool,
+    ) -> Self {
+        Self { ctx, store, refs, shallow, local, history: None }
+    }
+
+    fn overrides(&self) -> Result<Overrides<H>> {
+        // Clone/reference walks must not inherit the caller's local history.
+        let mut overrides = if self.local {
+            let mut overrides = crate::ranges::display_replacements(self.ctx, self.refs)?;
+            crate::ranges::read_grafts(self.ctx, &mut overrides)?;
+            overrides
+        } else {
+            Overrides::default()
+        };
+        // Staged fetches can already have a private cut different from disk.
+        for &id in self.shallow {
+            overrides.shallow(id);
+        }
+        Ok(overrides)
+    }
+
+    fn history(&mut self) -> Result<&mut History<'a, H>> {
+        if let Some(ref mut history) = self.history {
+            return Ok(history);
+        }
+        let history = History::new(self.store, self.overrides()?);
+        Ok(self.history.insert(history))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Known<H: HashKind> {
     pub tips: Vec<Id<H>>,
@@ -616,15 +664,14 @@ impl<H: HashKind> Known<H> {
 // Git fetch-pack.c:mark_complete_and_common_ref. Only local refs and their
 // recent ancestry mark commits complete. Presence alone is not a wire stop.
 pub(super) fn complete<H: HashKind>(
-    ctx: &crate::Context<'_>,
-    store: &ObjectStore<H>,
-    refs: &dyn fori_refs::RefStore<H>,
+    walk: &mut Walk<'_, '_, H>,
     listing: &super::map::Listing<H>,
     (wants, present): (&[Id<H>], &mut [bool]),
     verbose: bool,
     algorithm: Algorithm,
 ) -> Result<Known<H>> {
     use fori_core::{ObjectKind, Reason};
+    let store = walk.store;
     let remote = advertised_commits(store, listing)?;
     if remote.is_empty() && wants.is_empty() {
         return Ok(Known::default());
@@ -633,7 +680,7 @@ pub(super) fn complete<H: HashKind>(
     let mut roots = Vec::new();
     let mut buf = Vec::new();
     let mut chain = Vec::new();
-    for id in tips(ctx, store, refs, None, &[])? {
+    for id in tips(walk.ctx, store, walk.refs, None, &[])? {
         if complete.contains(&id) {
             continue;
         }
@@ -656,7 +703,7 @@ pub(super) fn complete<H: HashKind>(
         && !remote.is_empty()
         && (skipping || verbose || wants.iter().chain(&remote).any(|id| !complete.contains(id)))
     {
-        mark_recent(ctx, store, &roots, &remote, &mut complete, verbose)?;
+        mark_recent(walk, &roots, &remote, &mut complete, verbose)?;
     }
     for (id, found) in wants.iter().zip(present) {
         *found &= complete.contains(id);
@@ -679,8 +726,7 @@ fn advertised_commits<H: HashKind>(store: &ObjectStore<H>, listing: &super::map:
 }
 
 fn mark_recent<H: HashKind>(
-    ctx: &crate::Context<'_>,
-    store: &ObjectStore<H>,
+    walk: &mut Walk<'_, '_, H>,
     roots: &[Id<H>],
     remote: &[Id<H>],
     complete: &mut HashSet<Id<H>>,
@@ -688,7 +734,8 @@ fn mark_recent<H: HashKind>(
 ) -> Result<()> {
     use fori_core::Reason;
     // The cutoff uses the full advertisement, including names not requested.
-    let mut history = crate::ranges::history_with(ctx, store, Default::default())?;
+    let history = crate::ranges::history_with_overrides(walk.ctx, walk.store, walk.overrides()?)?;
+    let history = walk.history.insert(history);
     let mut cutoff = 0;
     for &id in remote {
         let pos = history.position(id)?;
@@ -739,8 +786,7 @@ fn mark_recent<H: HashKind>(
 // An unrestricted walk already has all local commit roots. Avoid a second
 // ref scan and tag peel when only the common offers are needed.
 pub(super) fn common_tips<H: HashKind>(
-    ctx: &crate::Context<'_>,
-    store: &ObjectStore<H>,
+    walk: &mut Walk<'_, '_, H>,
     listing: &super::map::Listing<H>,
     roots: &[Id<H>],
     algorithm: Algorithm,
@@ -748,14 +794,14 @@ pub(super) fn common_tips<H: HashKind>(
     if roots.is_empty() {
         return Ok(Known::default());
     }
-    let remote = advertised_commits(store, listing)?;
+    let remote = advertised_commits(walk.store, listing)?;
     if remote.is_empty() {
         return Ok(Known::default());
     }
     let skipping = algorithm == Algorithm::Skipping;
     let mut complete = roots.iter().copied().collect::<HashSet<_>>();
     if skipping || remote.iter().any(|id| !complete.contains(id)) {
-        mark_recent(ctx, store, roots, &remote, &mut complete, false)?;
+        mark_recent(walk, roots, &remote, &mut complete, false)?;
     }
     Ok(Known::select(remote, complete, skipping))
 }
@@ -763,26 +809,23 @@ pub(super) fn common_tips<H: HashKind>(
 // default.c:known_common marks parents before add_tip, even if a parent
 // sorts ahead of its child. Skipping waits for the queue instead.
 pub(super) fn prepend_common<H: HashKind>(
-    store: &ObjectStore<H>,
+    walk: &mut Walk<'_, '_, H>,
     mut common: Vec<Id<H>>,
     offers: &mut Vec<Id<H>>,
     algorithm: Algorithm,
-    shallow: &BTreeSet<Id<H>>,
 ) -> Result<()> {
     if common.is_empty() {
         return Ok(());
     }
     let mut seen = HashSet::new();
     if algorithm == Algorithm::Consecutive {
-        let mut history = History::new(store, Default::default());
+        let history = walk.history()?;
         let mut parents = Vec::new();
         for &id in &common {
-            if !shallow.contains(&id) {
-                let pos = history.position(id)?;
-                parents.extend_from_slice(history.get(pos)?.parents);
-                for parent in parents.drain(..) {
-                    seen.insert(history.id(parent)?);
-                }
+            let pos = history.position(id)?;
+            parents.extend_from_slice(history.get(pos)?.parents);
+            for parent in parents.drain(..) {
+                seen.insert(history.id(parent)?);
             }
         }
         common.retain(|id| !seen.contains(id));
@@ -838,11 +881,11 @@ pub(super) fn offers<H: HashKind>(
 // before local tips, then prioritizes newer commits with stable date ties.
 pub(super) fn order_legacy<H: HashKind>(
     session: &Session<H>,
-    store: &ObjectStore<H>,
+    walk: &mut Walk<'_, '_, H>,
     offers: &mut Vec<Id<H>>,
     deepening: bool,
 ) -> Result<()> {
-    let mut history = History::new(store, Default::default());
+    let history = walk.history()?;
     let mut dated = Vec::with_capacity(offers.len());
     for id in offers.drain(..) {
         let pos = history.position(id)?;
@@ -855,44 +898,32 @@ pub(super) fn order_legacy<H: HashKind>(
     Ok(())
 }
 
-// Stop both offers and ACK propagation at the same cut, even if an
-// alternate or an earlier transfer still holds the hidden parents.
-fn walk_cut<H: HashKind>(shallow: &[Id<H>]) -> fori_history::Overrides<H> {
-    let mut overrides = fori_history::Overrides::default();
-    for &id in shallow {
-        overrides.shallow(id);
-    }
-    overrides
-}
-
-fn from_tips<'a, H: HashKind>(
-    store: &'a ObjectStore<H>,
+fn from_tips<H: HashKind>(
+    history: &mut History<'_, H>,
     tips: &[Id<H>],
     known: Known<H>,
-    overrides: fori_history::Overrides<H>,
     algorithm: Algorithm,
     include: &Offers<H>,
-) -> Result<(History<'a, H>, Queue<H>)> {
-    let mut history = History::new(store, overrides);
+) -> Result<Queue<H>> {
     let mut queue =
         Queue { parsed: known.parsed, consecutive: algorithm == Algorithm::Consecutive, ..Queue::default() };
     for id in known.tips {
         let pos = history.position(id)?;
         if !queue.seen.contains_key(&pos) {
-            queue.enqueue(&mut history, pos, State { advertised: true, ..State::default() }, true)?;
+            queue.enqueue(history, pos, State { advertised: true, ..State::default() }, true)?;
             if queue.consecutive {
-                queue.mark(&mut history, pos, true)?;
+                queue.mark(history, pos, true)?;
             }
         }
     }
     for &tip in tips {
         let pos = history.position(tip)?;
-        queue.enqueue(&mut history, pos, State::default(), true)?;
+        queue.enqueue(history, pos, State::default(), true)?;
     }
     if algorithm == Algorithm::Consecutive {
-        queue.include(&mut history, include)?;
+        queue.include(history, include)?;
     }
-    Ok((history, queue))
+    Ok(queue)
 }
 
 pub(super) const INITIAL_FLUSH: usize = 16;
@@ -902,16 +933,17 @@ const PIPE_SAFE: usize = 32;
 // expose a common parent without sending the whole local history.
 pub(super) fn initial_window<H: HashKind>(
     known: Option<&Session<H>>,
-    store: &ObjectStore<H>,
+    walk: &mut Walk<'_, '_, H>,
     algorithm: Algorithm,
     tips: &mut Vec<Id<H>>,
-    shallow: &[Id<H>],
     include: &Offers<H>,
 ) -> Result<()> {
-    let (mut history, mut queue) = from_tips(store, tips, Known::default(), walk_cut(shallow), algorithm, include)?;
+    let store = walk.store;
+    let history = walk.history()?;
+    let mut queue = from_tips(history, tips, Known::default(), algorithm, include)?;
     tips.clear();
     while tips.len() < INITIAL_FLUSH.saturating_sub(include.ids.len()) {
-        let Some(id) = queue.next(&mut history, known)? else { break };
+        let Some(id) = queue.next(history, known)? else { break };
         if !include.contains(&id) && store.stored(&id)? {
             tips.push(id);
         }
@@ -921,15 +953,16 @@ pub(super) fn initial_window<H: HashKind>(
 
 fn stateful<H: HashKind>(
     mut session: Session<H>,
-    store: &ObjectStore<H>,
+    mut walk: Walk<'_, '_, H>,
     algorithm: Algorithm,
     Request { wants, shallow, depth, filter, known }: Request<'_, H>,
     tips: &[Id<H>],
     include: &Offers<H>,
     mut change: impl FnMut(Id<H>, bool) -> std::io::Result<()>,
 ) -> Result<Pack> {
-    let mut cut = walk_cut(shallow);
+    let store = walk.store;
     if let Some(depth) = depth {
+        let mut cut = walk.overrides()?;
         // Legacy upload-pack replies before the first have. Newly shallow
         // commits stop the walk; unshallowed parents are not received yet.
         session
@@ -941,8 +974,10 @@ fn stateful<H: HashKind>(
                 Ok(())
             })
             .map_err(transport_error)?;
+        walk.history = Some(History::new(store, cut));
     }
-    let (mut history, mut queue) = from_tips(store, tips, known, cut, algorithm, include)?;
+    let history = walk.history()?;
+    let mut queue = from_tips(history, tips, known, algorithm, include)?;
     let negotiation = fori_core::trace::region("fetch-pack", "negotiation_v0_v1");
     let mut haves: Vec<_> = include.iter().collect();
     let mut reply = Vec::new();
@@ -958,7 +993,7 @@ fn stateful<H: HashKind>(
         let limit = if rounds < 2 { first } else { PIPE_SAFE };
         let before = haves.len();
         while haves.len() < limit {
-            let Some(id) = queue.next(&mut history, None)? else { break };
+            let Some(id) = queue.next(history, None)? else { break };
             if !include.contains(&id) && store.stored(&id)? {
                 haves.push(id);
             }
@@ -991,7 +1026,7 @@ fn stateful<H: HashKind>(
         if end > previous {
             unanswered = 0;
             for &id in &reply[previous..end] {
-                queue.acknowledge(&mut history, id)?;
+                queue.acknowledge(history, id)?;
             }
         } else if end != 0 && unanswered > 256 {
             break;
@@ -1018,7 +1053,7 @@ pub(super) struct Request<'a, H: HashKind> {
 
 pub(super) fn start_with<H: HashKind>(
     mut session: Session<H>,
-    store: &ObjectStore<H>,
+    mut walk: Walk<'_, '_, H>,
     algorithm: Algorithm,
     request: Request<'_, H>,
     tips: &[Id<H>],
@@ -1027,7 +1062,7 @@ pub(super) fn start_with<H: HashKind>(
 ) -> Result<Pack> {
     let tips = if algorithm == Algorithm::Noop { &[][..] } else { tips };
     if session.stateful_rounds() && include.fits_legacy_batch() {
-        return stateful(session, store, algorithm, request, tips, include, change);
+        return stateful(session, walk, algorithm, request, tips, include, change);
     }
     let Request { wants, shallow, depth, filter, known } = request;
     let finish = |session: Session<H>, haves: &[Id<H>], change| {
@@ -1040,7 +1075,9 @@ pub(super) fn start_with<H: HashKind>(
         let offers: Vec<_> = include.iter().chain(tips.iter().filter(|id| !include.contains(id)).copied()).collect();
         return finish(session, &offers, change);
     }
-    let (mut history, mut queue) = from_tips(store, tips, known, walk_cut(shallow), algorithm, include)?;
+    let store = walk.store;
+    let history = walk.history()?;
+    let mut queue = from_tips(history, tips, known, algorithm, include)?;
     let mut haves = Vec::new();
     let mut reply = Vec::new();
     let mut common = Offers::default();
@@ -1058,7 +1095,7 @@ pub(super) fn start_with<H: HashKind>(
         haves.extend(include.iter());
         let before = haves.len();
         for _ in 0..batch {
-            let Some(id) = queue.next(&mut history, None)? else { break };
+            let Some(id) = queue.next(history, None)? else { break };
             // Parents may have been read from a still-private repack.
             if !include.contains(&id) && store.stored(&id)? {
                 haves.push(id);
@@ -1083,7 +1120,7 @@ pub(super) fn start_with<H: HashKind>(
         for &id in &reply {
             unanswered = 0;
             if common.insert(id)? {
-                queue.acknowledge(&mut history, id)?;
+                queue.acknowledge(history, id)?;
             }
         }
         batch = next_batch(batch);

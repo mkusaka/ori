@@ -243,6 +243,14 @@ pub(crate) fn history_with<'a, H: HashKind>(
     mut overrides: Overrides<H>,
 ) -> Result<History<'a, H>> {
     read_ancestry(ctx, &mut overrides)?;
+    history_with_overrides(ctx, store, overrides)
+}
+
+pub(super) fn history_with_overrides<'a, H: HashKind>(
+    ctx: &Context<'_>,
+    store: &'a ObjectStore<H>,
+    overrides: Overrides<H>,
+) -> Result<History<'a, H>> {
     let graph = commit_graph(ctx, &overrides)?;
     let mut history = History::with_graph(store, overrides, graph);
     if history.graph().is_some() {

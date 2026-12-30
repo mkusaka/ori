@@ -567,6 +567,11 @@ fn receive<H: HashKind>(
     }
     // A partial repository's own refs are not proof of a complete subtree.
     let stops = if options.existing_promises { &[][..] } else { &haves[..] };
+    // Use the captured cut for both the local walk and the request, without
+    // disturbing the original file order used for the publication check.
+    let shallow: Vec<_> = boundary.current().iter().copied().collect();
+    let local = matches!(options.source, Source::Fetch | Source::UpdateShallow);
+    let mut walk = negotiate::Walk::new(options.ctx, store, refs, &shallow, local && negotiate);
     let mut common = None;
     // --refetch applies a new filter to existing history: neither a local
     // tip nor a negotiated common commit implies that its blobs are present.
@@ -607,15 +612,7 @@ fn receive<H: HashKind>(
             && (plumbing.is_some() || matches!(session, Download::Wire(_)))
             && (verbose || present.contains(&true) && (plumbing.is_some() || present.contains(&false)))
         {
-            common = Some(negotiate::complete(
-                options.ctx,
-                store,
-                refs,
-                listing,
-                (&wants, &mut present),
-                verbose,
-                options.algorithm,
-            )?);
+            common = Some(negotiate::complete(&mut walk, listing, (&wants, &mut present), verbose, options.algorithm)?);
         }
         if options.borrowed && !check_objects {
             // No incoming pack can vouch for a tip satisfied entirely by the cache.
@@ -742,9 +739,9 @@ fn receive<H: HashKind>(
         match common {
             Some(ids) => ids,
             None if restricted.is_some() => {
-                negotiate::complete(options.ctx, store, refs, listing, (&[], &mut []), false, options.algorithm)?
+                negotiate::complete(&mut walk, listing, (&[], &mut []), false, options.algorithm)?
             }
-            None => negotiate::common_tips(options.ctx, store, listing, &offers, options.algorithm)?,
+            None => negotiate::common_tips(&mut walk, listing, &offers, options.algorithm)?,
         }
     } else {
         negotiate::Known::default()
@@ -752,40 +749,29 @@ fn receive<H: HashKind>(
     let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
     // Filters constrain the pack, not the history walk. Raw hydration
     // requests have no walk and clones use their own reference window.
-    let rounds = (session.supports_rounds() || session.stateful_rounds() && include.fits_legacy_batch())
-        && matches!(options.source, Source::Fetch | Source::UpdateShallow);
+    let rounds = local && (session.supports_rounds() || session.stateful_rounds() && include.fits_legacy_batch());
     let direct = !rounds
         && (filtered
             || depth.is_some()
             || !boundary.original.is_empty()
             || accept_boundary && session.supports_depth());
     if unfiltered || !rounds {
-        negotiate::prepend_common(
-            store,
-            std::mem::take(&mut known).tips,
-            &mut offers,
-            options.algorithm,
-            boundary.current(),
-        )?;
+        negotiate::prepend_common(&mut walk, std::mem::take(&mut known).tips, &mut offers, options.algorithm)?;
     }
-    // Advertise grafts in object order without disturbing the original file
-    // order used for the publication check. Never echo a server addition.
-    let shallow: Vec<_> = boundary.current().iter().copied().collect();
     let borrowed_window = options.borrowed && (depth.is_some() || filtered) && session.supports_rounds();
-    let legacy_window =
-        direct && session.stateful_rounds() && matches!(options.source, Source::Fetch | Source::UpdateShallow);
+    let legacy_window = direct && session.stateful_rounds() && local;
     let shallow_window =
         direct && !shallow.is_empty() && plumbing.is_some() && (session.supports_rounds() || session.stateful_rounds());
     let reference_window = (borrowed_window || shallow_window) && offers.len() < negotiate::INITIAL_FLUSH;
     if negotiate && (legacy_window || reference_window) {
         // A deepening fetch does not mark advertised commits complete.
         let known = (!legacy_window || depth.is_none()).then_some(&session);
-        negotiate::initial_window(known, store, options.algorithm, &mut offers, &shallow, include)?;
+        negotiate::initial_window(known, &mut walk, options.algorithm, &mut offers, include)?;
     }
     let filter = filtered.then_some(options.filter);
     let unbatched = if direct { !legacy_window && !shallow_window } else { !include.fits_legacy_batch() };
     if (session.http_legacy() || session.stateful_rounds() && unbatched) && offers.len() > 1 {
-        negotiate::order_legacy(&session, store, &mut offers, depth.is_some())?;
+        negotiate::order_legacy(&session, &mut walk, &mut offers, depth.is_some())?;
     }
     if !include.is_empty() && (unfiltered || direct) {
         offers.retain(|id| !include.contains(id));
@@ -823,7 +809,7 @@ fn receive<H: HashKind>(
     } else {
         negotiate::start_with(
             session,
-            store,
+            walk,
             options.algorithm,
             negotiate::Request { wants: &wants, known, shallow: &shallow, depth: depth.as_ref(), filter },
             &offers,

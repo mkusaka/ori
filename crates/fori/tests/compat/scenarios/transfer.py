@@ -3305,6 +3305,88 @@ def negotiation_common(r, mode):
     r.setup(*c, '--no-lazy-fetch', 'fsck', '--full', '--strict')
 
 
+def negotiation_ancestry(r, mode, version='2', *, graft=False):
+    clone_source(r)
+    tree = r.setup('rev-parse', 'HEAD:').strip().decode()
+    client = ('-C', '../client')
+    dot = r.base/'client/.git'
+
+    def commit(label, time, *parents, cwd=()):
+        r.env['GIT_COMMITTER_DATE'] = str(1700000000+time)+' +0000'
+        args = [arg for parent in parents for arg in ('-p', parent)]
+        return r.setup(*cwd, 'commit-tree', tree, '-m', label, *args).strip().decode()
+
+    chain = []
+    for i in range(6):
+        chain.append(commit(str(i), i, *chain[-1:]))
+    r.setup('update-ref', 'refs/heads/main', chain[5])
+    r.setup('init', '-qb', 'local', '../client')
+    r.setup(*client, 'fetch', '-q', '--no-tags', '../repo', 'main')
+    local = commit('local', 9, chain[4], cwd=client)
+    r.setup(*client, 'branch', 'local', local)
+    r.setup(*client, 'config', 'advice.graftFileDeprecated', 'false')
+    wanted = commit('wanted', 10, chain[5])
+    r.setup('update-ref', 'refs/heads/main', wanted)
+    target = chain[4] if mode == 'middle' else local
+    if graft:
+        parents = [chain[1], chain[3]] if mode == 'merge' else [chain[1]]
+        r.write('../client/.git/info/grafts', (' '.join([target, *parents])+'\n').encode())
+    elif mode == 'custom':
+        r.env['GIT_REPLACE_REF_BASE'] = 'refs/custom/'
+        r.setup(*client, 'update-ref', 'refs/custom/'+target, chain[2])
+    else:
+        r.setup(*client, 'replace', target, chain[2])
+    # The logical tip keeps its ID, but its parents and priority come from
+    # the replacement body. A physical replacement ref is a separate tip.
+    expected = [local, chain[1], chain[0]]
+    pack = mode == 'pack'
+    args = ['fetch-pack', '--no-progress'] if pack else ['fetch', '-q', '--no-tags', '--negotiation-tip=local']
+    if pack and not graft:
+        expected.insert(1, chain[2])
+    if mode == 'middle':
+        expected.insert(1, chain[4])
+    elif mode == 'merge':
+        expected[1:1] = [chain[3], chain[2]]
+    elif mode == 'priority':
+        args.append('--negotiation-tip='+chain[4])
+        expected = [chain[4], chain[3], local, chain[2], chain[1], chain[0]]
+    elif mode == 'probe':
+        args.append('--negotiate-only')
+    elif mode == 'depth':
+        args.append('--depth=4')
+    elif mode in ('shallow', 'cut'):
+        (dot/'shallow').write_text((local if mode == 'cut' else chain[1])+'\n')
+        expected = expected[:1 if mode == 'cut' else 2]
+    elif mode == 'skipping':
+        r.setup(*client, 'config', 'fetch.negotiationAlgorithm', 'skipping')
+        expected = [local, chain[0]]
+    elif mode == 'stage':
+        (dot/'modules').mkdir()
+        args.append('--recurse-submodules')
+    elif mode == 'disabled':
+        r.setup(*client, 'config', 'core.useReplaceRefs', 'false')
+        expected = [local, *reversed(chain[:5])]
+    elif mode == 'older':
+        # The physical parent is stored, but not COMPLETE through local.
+        r.setup('branch', 'older', chain[4])
+    before = r.setup(*client, 'for-each-ref')
+    receipt = (dot/'FETCH_HEAD').read_bytes()
+    args.append('../repo')
+    if mode != 'probe':
+        args.append('refs/heads/main' if pack else '+refs/heads/*:refs/remotes/up/*')
+    trace = yield from fetch_packets(r, *client, '-c', 'protocol.version='+version, *args)
+    prefix = b'fetch-pack> have ' if pack else b'fetch> have '
+    offered = [line.split(prefix)[1].decode() for line in trace.splitlines() if prefix in line]
+    assert offered == expected, (mode, offered, expected)
+    if mode == 'probe' or pack:
+        assert r.setup(*client, 'for-each-ref') == before and (dot/'FETCH_HEAD').read_bytes() == receipt
+    else:
+        assert r.setup(*client, 'rev-parse', 'up/main').strip().decode() == wanted
+    assert r.setup(*client, 'rev-parse', 'local').strip().decode() == local
+    assert not list(dot.rglob('*.lock')) and not list(dot.rglob('*.keep'))
+    r.setup(*client, '--no-lazy-fetch', '--no-replace-objects', 'fsck', '--full', '--strict')
+
+
 def common_frontier(r, mode, version='2'):
     clone_source(r)
     tree = r.setup('rev-parse', 'HEAD:').strip().decode()
@@ -14838,6 +14920,22 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.family-staged': lambda r: family_multiple(r, True),
          'fetch.family-child': lambda r: family_recursive(r, False),
          'fetch.family-by-id': lambda r: family_recursive(r, True),
+         'fetch.ancestry-probe': lambda r: negotiation_ancestry(r, 'probe'),
+         'fetch.ancestry-probe-graft': lambda r: negotiation_ancestry(r, 'probe', graft=True),
+         'fetch.ancestry-middle': lambda r: negotiation_ancestry(r, 'middle', '0'),
+         'fetch.ancestry-merge': lambda r: negotiation_ancestry(r, 'merge', graft=True),
+         'fetch.ancestry-priority': lambda r: negotiation_ancestry(r, 'priority'),
+         'fetch.ancestry-disabled': lambda r: negotiation_ancestry(r, 'disabled'),
+         'fetch.ancestry-custom': lambda r: negotiation_ancestry(r, 'custom'),
+         'fetch.ancestry-cut': lambda r: negotiation_ancestry(r, 'cut', graft=True),
+         'fetch.ancestry-shallow': lambda r: negotiation_ancestry(r, 'shallow'),
+         'fetch.ancestry-depth': lambda r: negotiation_ancestry(r, 'depth', '1'),
+         'fetch.ancestry-depth-graft': lambda r: negotiation_ancestry(r, 'depth', graft=True),
+         'fetch.ancestry-skipping': lambda r: negotiation_ancestry(r, 'skipping'),
+         'fetch.ancestry-stage': lambda r: negotiation_ancestry(r, 'stage'),
+         'fetch.ancestry-older': lambda r: negotiation_ancestry(r, 'older'),
+         'fetch-pack.ancestry-replace': lambda r: negotiation_ancestry(r, 'pack'),
+         'fetch-pack.ancestry-graft': lambda r: negotiation_ancestry(r, 'pack', '0', graft=True),
          'fetch.common-frontier-bridge': lambda r: common_frontier(r, 'bridge'),
          'fetch.common-frontier-all': lambda r: common_frontier(r, 'all'),
          'fetch.common-frontier-gap': lambda r: common_frontier(r, 'gap', '1'),
