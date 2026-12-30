@@ -314,7 +314,22 @@ impl Batch {
             _ => None,
         };
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
-        // Neither an object ID nor an unknown HEAD is an importable branch name.
+        // Resolve before import: the scratch bundle no longer has the helper's advertisement order.
+        let inferred = match (&selection, direct) {
+            (Some(Snapshot::All { config, .. } | Snapshot::Single { name: None, config, .. }), Some(tip))
+                if !self.helper.private.is_empty() =>
+            {
+                if !single && refs.iter().any(|r| r.name.starts_with(b"refs/heads/") && r.hex.is_empty()) {
+                    return Err(Error::unsupported("unknown branch with direct helper HEAD"));
+                }
+                let matching = refs.iter().filter_map(|r| {
+                    (r.symref.is_none() && r.hex.eq_ignore_ascii_case(&tip.hex)).then_some(r.name.as_slice())
+                });
+                crate::transfer::guess_head(config, matching)
+            }
+            _ => None,
+        };
+        let head = head.or(inferred);
         let checkout = selected
             .as_deref()
             .or(head)
@@ -326,6 +341,10 @@ impl Batch {
         let mut remaining = 64 * 1024;
         let mut expected = HashMap::new();
         let mut request = Vec::new();
+        if inferred.is_some() {
+            // HEAD has no private mapping. Only the matching branch may supply its verified tip.
+            request.extend_from_slice(b"import HEAD\n");
+        }
         for branch in refs.iter().filter(|r| r.name != b"HEAD") {
             let spec = if branch.name.starts_with(b"refs/tags/") {
                 if single && branch.name != checkout || matches!(selection, Some(Snapshot::All { skip_tags: true, .. }))

@@ -178,7 +178,7 @@ def check(root, client, fmt):
     pair('local', SIDE, True)
     if client == git:
         return
-    for mode, flags in [('plain', []), ('plain', ['--single-branch']), ('plain', ['--revision=HEAD']),
+    for mode, flags in [('unlisted', []), ('unlisted', ['--single-branch']), ('plain', ['--revision=HEAD']),
                         ('plain', ['--revision=missing']), ('plain', ['--revision='+new.decode()])]:
         result, names = invoke(client, mode, flags)
         assert result.returncode == 128 and not names and not copy.exists(), (flags, result.stderr[:180], names)

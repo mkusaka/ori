@@ -824,6 +824,7 @@ fn prepare<'a>(
                     Some(transfer::Snapshot::Revision { source: spec.source, bare: opts.init.bare })
                 } else if !opts.single {
                     Some(transfer::Snapshot::All {
+                        config,
                         bare: opts.init.bare,
                         // A mirror selects tags through refs/* even with implicit --no-tags.
                         skip_tags: !opts.mirror
@@ -832,7 +833,12 @@ fn prepare<'a>(
                             && remote.field(config, b".fetch")?.is_empty(),
                     })
                 } else if remote.field(config, b".fetch")?.is_empty() {
-                    Some(transfer::Snapshot::Single { bare: opts.init.bare, name: opts.branch, no_tags: opts.no_tags })
+                    Some(transfer::Snapshot::Single {
+                        config,
+                        bare: opts.init.bare,
+                        name: opts.branch,
+                        no_tags: opts.no_tags,
+                    })
                 } else {
                     None
                 },
@@ -956,13 +962,8 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
     if opts.revision.is_none() && listing.head.is_none() {
         let remote_head = listing.advertised().find_map(|(name, id)| (name == b"HEAD").then_some(id));
         if let Some(id) = remote_head {
-            let default = [b"refs/heads/".as_slice(), &init::default_branch(config)].concat();
-            let inferred = listing
-                .advertised()
-                .filter(|(name, oid)| name.starts_with(b"refs/heads/") && *oid == id)
-                .min_by_key(|(name, _)| (*name != default.as_slice(), *name != b"refs/heads/master"))
-                .map(|(name, _)| name.to_vec());
-            listing.head = inferred;
+            let matching = listing.advertised().filter_map(|(name, oid)| (oid == id).then_some(name));
+            listing.head = transfer::guess_head(config, matching).map(<[u8]>::to_vec);
         }
     }
     if let Some(depth) = &opts.depth

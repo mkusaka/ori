@@ -253,10 +253,19 @@ pub(crate) fn open_upload(
         .ok_or_else(|| Error::invalid(INITIAL_CONTACT))
 }
 
+// Git remote.c:guess_remote_head prefers the configured default, then master, then list order.
+pub(super) fn guess_head<'a>(config: &Config, matching: impl Iterator<Item = &'a [u8]>) -> Option<&'a [u8]> {
+    let default = crate::init::default_branch(config);
+    matching
+        .filter_map(|name| name.strip_prefix(b"refs/heads/").map(|short| (name, short)))
+        .min_by_key(|(_, short)| (*short != default, *short != b"master"))
+        .map(|(name, _)| name)
+}
+
 pub(super) enum Snapshot<'a> {
     Revision { source: &'a [u8], bare: bool },
-    All { bare: bool, skip_tags: bool },
-    Single { bare: bool, name: Option<&'a [u8]>, no_tags: bool },
+    All { bare: bool, skip_tags: bool, config: &'a Config },
+    Single { bare: bool, name: Option<&'a [u8]>, no_tags: bool, config: &'a Config },
 }
 
 pub(super) enum Request<'a> {
