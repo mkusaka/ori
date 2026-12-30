@@ -185,12 +185,12 @@ fn explicit<H: HashKind>(
     updates.push(from, working::Action::Remove);
     updates.push(dest, working::Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
     if dirty {
-        let advice = crate::advice(&ctx.repo.config, "advice.updatesparsepath")?;
+        let advice = crate::colour::Advice::new(ctx, "advice.updateSparsePath", false)?;
         let root = ctx.root()?;
         let expected = actual.ok_or_else(|| Error::invalid("missing move source"))?;
         let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
         checked.publish_after(ctx, || rename_dirty(root, from, dest, expected))?;
-        dirty_notice(ctx, dest, advice)?;
+        dirty_notice(dest, advice)?;
     } else if flags.skip_worktree {
         let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
         checked.publish_after(ctx, || {
@@ -283,17 +283,13 @@ fn rename_dirty(root: &std::path::Path, from: &[u8], dest: &[u8], expected: fori
 }
 
 // Git advice.c:advise_on_moving_dirty_path.
-fn dirty_notice(ctx: &Context<'_>, dest: &[u8], advice: bool) -> Result<()> {
+fn dirty_notice(dest: &[u8], advice: Option<crate::colour::Advice>) -> Result<()> {
     let mut err = std::io::stderr().lock();
     writeln!(err, "The following paths have been moved outside the\nsparse-checkout definition but are not sparse due to local\nmodifications.").map_err(crate::output_error)?;
     err.write_all(dest).map_err(crate::output_error)?;
     writeln!(err).map_err(crate::output_error)?;
-    if advice {
-        writeln!(err, "hint: To correct the sparsity of these paths, do the following:\nhint: * Use \"git add --sparse <paths>\" to update the index\nhint: * Use \"git sparse-checkout reapply\" to apply the sparsity rules").map_err(crate::output_error)?;
-        if ctx.repo.config.raw("advice.updatesparsepath").is_none() {
-            writeln!(err, "hint: Disable this message with \"git config set --global advice.updateSparsePath false\"")
-                .map_err(crate::output_error)?;
-        }
+    if let Some(advice) = advice {
+        advice.write(&mut err, b"To correct the sparsity of these paths, do the following:\n* Use \"git add --sparse <paths>\" to update the index\n* Use \"git sparse-checkout reapply\" to apply the sparsity rules").map_err(crate::output_error)?;
     }
     Ok(())
 }

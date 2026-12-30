@@ -712,7 +712,8 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
     // Git consults use_optional_locks() for status, not for unrelated commands.
     let optional_locks = if name == b"status" { optional_locks? } else { optional_locks.unwrap_or(true) };
     if matches!(name, b"add" | b"stage" | b"rm" | b"mv" | b"status") {
-        crate::validate_advice(&repo.config)?;
+        // mv and rm use git_default_config, not git_color_config.
+        crate::validate_advice(&repo.config, repo.layout.config_base(&cwd), !matches!(name, b"mv" | b"rm"))?;
     }
     repo.optional_locks = optional_locks;
     repo.no_replace_objects = no_replace_objects;

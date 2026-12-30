@@ -108,17 +108,13 @@ pub(super) fn advise_expansion(ctx: &Context<'_>) -> Result<bool> {
 /// Git advice.c:advise_on_updating_sparse_paths. The names are original
 /// pathspecs, separated by newlines, not the matched worktree entries.
 pub(super) fn rejected(ctx: &Context<'_>, names: &[u8]) -> Result<()> {
-    let advice = crate::advice(&ctx.repo.config, "advice.updatesparsepath")?;
+    let advice = crate::colour::Advice::new(ctx, "advice.updateSparsePath", false)?;
     let mut err = io::stderr().lock();
     writeln!(err, "The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout definition, so will not be\nupdated in the index:").map_err(output_error)?;
     err.write_all(names).map_err(output_error)?;
     writeln!(err).map_err(output_error)?;
-    if advice {
-        writeln!(err, "hint: If you intend to update such entries, try one of the following:\nhint: * Use the --sparse option.\nhint: * Disable or modify the sparsity rules.").map_err(output_error)?;
-        if ctx.repo.config.raw("advice.updatesparsepath").is_none() {
-            writeln!(err, "hint: Disable this message with \"git config set --global advice.updateSparsePath false\"")
-                .map_err(output_error)?;
-        }
+    if let Some(advice) = advice {
+        advice.write(&mut err, b"If you intend to update such entries, try one of the following:\n* Use the --sparse option.\n* Disable or modify the sparsity rules.").map_err(output_error)?;
     }
     Ok(())
 }

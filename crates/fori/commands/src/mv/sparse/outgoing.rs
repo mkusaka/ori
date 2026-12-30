@@ -31,7 +31,7 @@ pub(super) fn move_out<H: HashKind>(
     let objects = ctx.objects::<H>()?;
     let mut reader = objects.reader();
     let policy = working::policy(ctx)?;
-    let advice = crate::advice(&ctx.repo.config, "advice.updatesparsepath")?;
+    let advice = crate::colour::Advice::new(ctx, "advice.updateSparsePath", false)?;
     let mut cleaner = fori_work::Cleaner::new(&ctx.repo, index)?;
     let mut updates = working::Updates::for_image(&base);
     let mut names = Vec::new();
@@ -148,7 +148,7 @@ pub(super) fn move_out<H: HashKind>(
         Ok(())
     })?;
     if !dirty_names.is_empty() {
-        dirty_notice(ctx, &dirty_names, advice)?;
+        dirty_notice(&dirty_names, advice)?;
     }
     Ok(Some(ExitStatus::Success))
 }

@@ -243,13 +243,31 @@ impl Context<'_> {
     }
 }
 
-fn validate_advice(config: &fori_repo::Config) -> Result<()> {
+fn validate_advice(config: &fori_repo::Config, base: &std::path::Path, use_ui: bool) -> Result<()> {
     // Git validates every recognized setting before the global switch suppresses hints.
-    for (_, key, value) in config.entries() {
-        if key.starts_with(b"advice.")
+    for (index, (source, key, value)) in config.entries().enumerate() {
+        if matches!(key, b"color.advice.hint" | b"color.advice.reset") {
+            let name = String::from_utf8_lossy(key);
+            match value {
+                Some(raw) if colour::parse(raw).is_ok() => continue,
+                Some(raw) => eprintln!("error: invalid color value: {}", String::from_utf8_lossy(raw)),
+                None => eprintln!("error: missing value for '{name}'"),
+            }
+            if let (Some(path), Some(line)) = (&source.file, config.entry_line(index)) {
+                let path = path.strip_prefix(base).unwrap_or(path);
+                return Err(Error::invalid(format!(
+                    "bad config variable '{name}' in file '{}' at line {line}",
+                    path.display()
+                )));
+            }
+            return Err(Error::invalid(format!("unable to parse '{name}' from command-line config")));
+        }
+        let color = key == b"color.advice" || use_ui && key == b"color.ui";
+        if (color || key.starts_with(b"advice."))
             && let Some(raw) = value
+            && !(color && [b"auto".as_slice(), b"always", b"never"].iter().any(|v| raw.eq_ignore_ascii_case(v)))
             && fori_repo::config_boolean(value).is_err()
-            && help::CONFIG_KEYS.lines().any(|name| name.as_bytes().eq_ignore_ascii_case(key))
+            && (color || help::CONFIG_KEYS.lines().any(|name| name.as_bytes().eq_ignore_ascii_case(key)))
         {
             return Err(Error::invalid(format!(
                 "bad boolean config value '{}' for '{}'",

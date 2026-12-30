@@ -20,16 +20,19 @@ impl Context<'_> {
 
     pub(crate) fn reference_colour(&self, use_ui: bool) -> Result<Palette> {
         let config = &self.repo.config;
-        Palette::base(config, self.paging, if use_ui { config.raw("color.ui") } else { None })
+        Palette::base(config, self.paging, if use_ui { config.raw("color.ui") } else { None }, false)
     }
 }
 impl Palette {
-    fn base(config: &fori_repo::Config, paging: bool, setting: Option<Option<&[u8]>>) -> Result<Self> {
-        let pager = env::var_os("GIT_PAGER_IN_USE")
-            .is_some_and(|v| fori_repo::config_boolean(Some(v.as_encoded_bytes())).unwrap_or(false));
-        let terminal = !paging && std::io::stdout().is_terminal();
-        let interactive = terminal || paging || pager;
-        let automatic = (terminal || (paging || pager) && config.boolean("color.pager", true)?)
+    fn base(config: &fori_repo::Config, paging: bool, setting: Option<Option<&[u8]>>, stderr: bool) -> Result<Self> {
+        let pager = !stderr
+            && (paging
+                || env::var_os("GIT_PAGER_IN_USE")
+                    .is_some_and(|v| fori_repo::config_boolean(Some(v.as_encoded_bytes())).unwrap_or(false)));
+        let terminal =
+            if stderr { std::io::stderr().is_terminal() } else { !paging && std::io::stdout().is_terminal() };
+        let interactive = terminal || pager;
+        let automatic = (terminal || pager && config.boolean("color.pager", true)?)
             && env::var_os("TERM").is_some_and(|term| term != "dumb");
         let enabled = match setting {
             None => automatic,
@@ -41,10 +44,24 @@ impl Palette {
         Ok(Palette { enabled, automatic, interactive, slots: None })
     }
 
+    fn advice(config: &fori_repo::Config, use_ui: bool) -> Result<Self> {
+        let setting = config.raw("color.advice").or_else(|| if use_ui { config.raw("color.ui") } else { None });
+        let base = Self::base(config, false, setting, true)?;
+        let mut slots = Vec::new();
+        // Only these slots are recognized. Avoid rescanning config for every ignored submodule.
+        for (name, key) in [("hint", "color.advice.hint"), ("reset", "color.advice.reset")] {
+            if let Some(value) = config.raw(key) {
+                let value = value.ok_or_else(|| Error::invalid(format!("missing value for '{key}'")))?;
+                slots.push((name.as_bytes().to_vec(), parse(value)?));
+            }
+        }
+        Ok(Palette { slots: (!slots.is_empty()).then(|| Arc::from(slots)), ..base })
+    }
+
     pub(crate) fn configured(config: &fori_repo::Config, group: &str, paging: bool) -> Result<Self> {
         let key = format!("color.{group}");
         let group_value = config.raw(&key).or_else(|| if group == "diff" { config.raw("diff.color") } else { None });
-        let base = Self::base(config, paging, group_value.or_else(|| config.raw("color.ui")))?;
+        let base = Self::base(config, paging, group_value.or_else(|| config.raw("color.ui")), false)?;
         let mut slots = Vec::new();
         for (_, name, value) in config.entries() {
             let Some(slot) = name.strip_prefix(key.as_bytes()).and_then(|v| v.strip_prefix(b".")).or_else(|| {
@@ -109,6 +126,41 @@ impl Palette {
             .rev()
             .find(|(k, _)| k.eq_ignore_ascii_case(name.as_bytes()))
             .map_or(fallback, |(_, value)| value.as_slice())
+    }
+}
+
+pub(crate) struct Advice {
+    colors: Palette,
+    instructions: Option<&'static str>,
+}
+
+impl Advice {
+    pub(crate) fn new(ctx: &Context<'_>, key: &'static str, use_ui: bool) -> Result<Option<Self>> {
+        if !crate::advice(&ctx.repo.config, key)? {
+            return Ok(None);
+        }
+        let instructions = ctx.repo.config.raw(key).is_none().then_some(key);
+        Ok(Some(Self { colors: Palette::advice(&ctx.repo.config, use_ui)?, instructions }))
+    }
+
+    // Git advice.c:vadvise resets each line, including empty lines and the optional footer.
+    pub(crate) fn write(&self, out: &mut dyn std::io::Write, message: &[u8]) -> std::io::Result<()> {
+        let start = self.colors.slot("hint", b"\x1b[33m");
+        let end = self.colors.slot("reset", b"\x1b[m");
+        let mut line = |text: &[u8]| {
+            out.write_all(start)?;
+            out.write_all(if text.is_empty() { b"hint:" } else { b"hint: " })?;
+            out.write_all(text)?;
+            out.write_all(end)?;
+            out.write_all(b"\n")
+        };
+        for text in message.split_inclusive(|&b| b == b'\n') {
+            line(text.strip_suffix(b"\n").unwrap_or(text))?;
+        }
+        if let Some(key) = self.instructions {
+            line(format!("Disable this message with \"git config set --global {key} false\"").as_bytes())?;
+        }
+        Ok(())
     }
 }
 
