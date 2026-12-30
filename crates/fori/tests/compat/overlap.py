@@ -957,6 +957,52 @@ def tip_compact(r):
     r.git('rev-list --test-bitmap HEAD')
 
 
+@case('compact-pack-peer')
+@case('compact-layer-peer')
+@case('compact-output-peer')
+def compact_peer(r):
+    r.git('repack -adn')
+    first, = r.packs.glob('*.idx')
+    write = 'multi-pack-index write --incremental --bitmap'
+    r.git(write)
+    r.commit('third')
+    r.git('repack -dn')
+    r.git(write)
+    directory = r.packs / 'multi-pack-index.d'
+    chain = directory / 'multi-pack-index-chain'
+    prior = chain.read_bytes()
+    lower, upper = prior.decode().splitlines()
+    cmd = 'multi-pack-index compact --incremental --bitmap ' + lower + ' ' + upper
+    old = set(directory.glob('*.bitmap'))
+    receipts = {}
+
+    def peer():
+        check(chain.read_bytes() == prior, 'published before layer was ready')
+        r.git('multi-pack-index verify')
+        if r.exe == GIT:
+            return
+        if r.name == 'compact-pack-peer':
+            path = first
+        elif r.name == 'compact-layer-peer':
+            path = directory / ('multi-pack-index-' + upper + '.midx')
+        else:
+            path, = set(directory.glob('*.bitmap')) - old
+        tmp = r.base / 'replacement'
+        tmp.write_bytes(b'peer' if r.name == 'compact-output-peer' else path.read_bytes())
+        tmp.replace(path)
+        receipts[path] = (path.stat().st_ino, path.read_bytes())
+
+    point = 'rename multi-pack-index-chain' if r.exe == GIT else 'after-link bitmap'
+    status, _ = r.overlap(cmd, point, 'branch peer', pause_candidate=True, receipt=peer,
+                          success=(r.exe == GIT, True))
+    if r.exe != GIT:
+        check(status == 128 and chain.read_bytes() == prior, 'published past peer replacement')
+        check(receipts and all((p.stat().st_ino, p.read_bytes()) == state for p, state in receipts.items()),
+              'peer file lost')
+    r.git('multi-pack-index verify')
+    r.git('rev-list --test-bitmap HEAD')
+
+
 @case('tip-alias-keep')
 @case('tip-alias-base')
 def tip_alias_peer(r):

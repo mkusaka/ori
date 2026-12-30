@@ -12,6 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 mod chain;
+mod compact;
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut dir = None;
@@ -25,6 +26,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut preferred = None;
     let mut snapshot = None;
     let mut batch = 0;
+    let mut endpoints = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
@@ -39,19 +41,23 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 dir = Some(object_dir(&ctx.cwd, value)?);
             }
             b"--no-object-dir" => dir = None,
-            b"write" | b"verify" | b"expire" | b"repack" if action.is_none() => {
+            b"write" | b"compact" | b"verify" | b"expire" | b"repack" if action.is_none() => {
                 fori_core::trace::mode(&arg.to_string_lossy());
                 action = Some(arg.as_bytes());
             }
-            b"--incremental" | b"--no-incremental" if action == Some(b"write") => incremental = arg == "--incremental",
-            b"--no-write-chain-file" | b"--write-chain-file" if action == Some(b"write") => {
+            b"--incremental" | b"--no-incremental" if matches!(action, Some(b"write" | b"compact")) => {
+                incremental = arg == "--incremental"
+            }
+            b"--no-write-chain-file" | b"--write-chain-file" if matches!(action, Some(b"write" | b"compact")) => {
                 detached = arg == "--no-write-chain-file"
             }
-            b"--base" if action == Some(b"write") => {
+            b"--base" if matches!(action, Some(b"write" | b"compact")) => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
                 base = Some(value.as_bytes());
             }
-            value if action == Some(b"write") && value.starts_with(b"--base=") => base = value.strip_prefix(b"--base="),
+            value if matches!(action, Some(b"write" | b"compact")) && value.starts_with(b"--base=") => {
+                base = value.strip_prefix(b"--base=")
+            }
             value if action == Some(b"repack") && (value == b"--batch-size" || value.starts_with(b"--batch-size=")) => {
                 let Some(raw) = value.strip_prefix(b"--batch-size=").or_else(|| args.next().map(|s| s.as_bytes()))
                 else {
@@ -65,7 +71,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 };
                 batch = size;
             }
-            b"--bitmap" | b"--no-bitmap" if action == Some(b"write") => bitmap = arg == "--bitmap",
+            b"--bitmap" | b"--no-bitmap" if matches!(action, Some(b"write" | b"compact")) => bitmap = arg == "--bitmap",
+            value if action == Some(b"compact") && !value.starts_with(b"-") => endpoints.push(value),
             b"--refs-snapshot" if action == Some(b"write") => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
                 snapshot = Some(ctx.cwd.join(value));
@@ -93,6 +100,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Some(b"write") => {
             let options = WriteOptions { preferred, bitmap, stdin_packs, snapshot: snapshot.as_deref() };
             if incremental { Action::Layer { options, detached, base } } else { Action::Write(options) }
+        }
+        Some(b"compact") => {
+            let [from, to] = endpoints.as_slice() else { return Ok(ExitStatus::Usage) };
+            if !incremental && detached {
+                return Ok(ExitStatus::Usage);
+            }
+            Action::Compact(compact::Range { from, to, bitmap, detached, base, incremental })
         }
         Some(b"verify") => Action::Verify,
         Some(b"expire") => Action::Expire,
@@ -142,6 +156,7 @@ struct WriteOptions<'a> {
 
 enum Action<'a> {
     Write(WriteOptions<'a>),
+    Compact(compact::Range<'a>),
     Layer { options: WriteOptions<'a>, detached: bool, base: Option<&'a [u8]> },
     Verify,
     Expire,
@@ -149,6 +164,9 @@ enum Action<'a> {
 }
 
 fn dispatch<H: HashKind>(ctx: &mut Context<'_>, dir: &Path, action: Action<'_>, progress: bool) -> Result<ExitStatus> {
+    if let Action::Compact(range) = action {
+        return compact::run::<H>(ctx, dir, range);
+    }
     if let Action::Layer { options, detached, base } = action {
         let store = ctx.objects::<H>()?;
         if !store.dirs().any(|root| root == dir) {
@@ -259,20 +277,10 @@ fn write_layer<H: HashKind>(
     };
     check()?;
     // A detached writer can race a chain writer. Relink only byte-identical layers.
-    let install = |extension: &str, data: &[u8]| {
-        let path = layers.join(format!("multi-pack-index-{sum}.{extension}"));
-        if let Some(stamp) = Stamp::get(&path)? {
-            if fs::read(&path).map_err(|e| Error::io("read", &path, e))? != data || !stamp.matches(&path) {
-                return Err(Error::invalid("existing MIDX layer differs"));
-            }
-        } else {
-            Sidecar::stage(&path, None, data, sync)?.publish()?;
-        }
-        Ok(())
-    };
-    install("midx", &bytes)?;
+    let path = layers.join(format!("multi-pack-index-{sum}.midx"));
+    install_layer(&path, &bytes, sync)?;
     if let Some(data) = bitmap {
-        install("bitmap", &data)?;
+        install_layer(&path.with_extension("bitmap"), &data, sync)?;
     }
     if let Some(mut lock) = lock {
         names.extend_from_slice(sum.hex().as_bytes());
@@ -295,6 +303,17 @@ fn write_layer<H: HashKind>(
         ctx.line(sum.hex().as_bytes())?;
     }
     Ok(ExitStatus::Success)
+}
+
+fn install_layer(path: &Path, data: &[u8], sync: Option<fori_core::FsyncMethod>) -> Result<()> {
+    if let Some(stamp) = Stamp::get(path)? {
+        if fs::read(path).map_err(|e| Error::io("read", path, e))? != data || !stamp.matches(path) {
+            return Err(Error::invalid("existing MIDX layer differs"));
+        }
+    } else {
+        Sidecar::stage(path, None, data, sync)?.publish()?;
+    }
+    Ok(())
 }
 
 // Both publication locks are held. Retire the old entry point first, then
