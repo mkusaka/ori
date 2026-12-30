@@ -88,6 +88,18 @@ impl Mail {
             .find_map(|h| h.value(b"author"))
             .ok_or_else(|| Error::corrupt("missing rebase author"))?
             .to_vec();
+        let script = Self::script(buf)?;
+        let mut patch = Vec::new();
+        crate::diff_tree::LogDiff::parse(
+            ctx,
+            &["-p".into(), "--full-index".into(), "--no-renames".into(), "--default-prefix".into()],
+        )?
+        .render(machine.objects, machine.minimum, Some(step.base), original.tree, &mut patch)?;
+        budget.charge(patch.len())?;
+        Ok(Self { script, author, patch })
+    }
+
+    pub(super) fn script(buf: &[u8]) -> Result<Vec<u8>> {
         let person = Person::parse(buf, b"author ");
         let mut date = Vec::new();
         crate::for_each_ref::object::date_value(person.date, b"default", &mut date)?;
@@ -103,14 +115,7 @@ impl Mail {
             }
             script.extend_from_slice(b"'\n");
         }
-        let mut patch = Vec::new();
-        crate::diff_tree::LogDiff::parse(
-            ctx,
-            &["-p".into(), "--full-index".into(), "--no-renames".into(), "--default-prefix".into()],
-        )?
-        .render(machine.objects, machine.minimum, Some(step.base), original.tree, &mut patch)?;
-        budget.charge(patch.len())?;
-        Ok(Self { script, author, patch })
+        Ok(script)
     }
 
     pub(super) fn check_redundant<H: HashKind>(

@@ -192,12 +192,14 @@ fn completed<H: HashKind>(
 
 // A later clean mail can leave the earlier fallback's AUTO_MERGE in place.
 // Identify that patch in the series and recompute its conflict without drivers.
-fn mail_conflict<H: HashKind>(
+pub(super) fn mail_conflict<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     dir: &Path,
     count: usize,
     onto: Id<H>,
+    patch_number: usize,
+    undo: Option<&fori_index::Image<H>>,
 ) -> Result<Option<Id<H>>> {
     let mut budget = crate::bounded::Budget::new(128 << 20);
     let (labels, _) = budget.regular_file(&ctx.repo.layout.git_dir.join("MERGE_LABELS"))?;
@@ -216,6 +218,11 @@ fn mail_conflict<H: HashKind>(
         let source = super::apply::envelope::<H>(&mail)?;
         if n == count {
             let (patch, _) = budget.regular_file(&dir.join("patch"))?;
+            let mail = if patch_number == count {
+                mail
+            } else {
+                budget.regular_file(&dir.join(format!("{patch_number:04}")))?.0
+            };
             let start: usize = mail
                 .split_inclusive(|&b| b == b'\n')
                 .take_while(|line| !line.starts_with(b"diff --git "))
@@ -273,7 +280,19 @@ fn mail_conflict<H: HashKind>(
         ..merge::settings(&ctx.repo.config)?
     };
     let merged = replay([base, ours, theirs], &options, &Default::default())?;
-    let Some((path, [_, Some(_), Some(incoming)])) = merged.plan.conflicts.first_key_value() else { return Ok(None) };
+    let Some((path, stages @ [_, Some(_), Some(incoming)])) = merged.plan.conflicts.first_key_value() else {
+        return Ok(None);
+    };
+    if let Some(index) = undo {
+        let mut saved = index.resolve_undo();
+        let Some(record) = saved.next().transpose()? else { return Ok(None) };
+        if saved.next().is_some()
+            || record.path != path.as_slice()
+            || record.stages != stages.map(|entry| entry.map(|item| (item.mode, item.id)))
+        {
+            return Ok(None);
+        }
+    }
     let (index, _) = budget.regular_file(&dir.join("patch-merge-index"))?;
     let image = fori_index::Image::<H>::open_for_diff(index)?;
     let mut slots = image.slots();
@@ -335,7 +354,7 @@ pub(super) fn published<H: HashKind>(
     let labels = git.join("MERGE_LABELS");
     let (auto, marker) = if mails != 0 {
         let Some(stamp) = Stamp::get(&labels)? else { return Ok(false) };
-        let Some(auto) = mail_conflict(ctx, objects, dir, mails, onto)? else { return Ok(false) };
+        let Some(auto) = mail_conflict(ctx, objects, dir, mails, onto, mails, None)? else { return Ok(false) };
         (auto, Some(stamp))
     } else {
         (tree, None)

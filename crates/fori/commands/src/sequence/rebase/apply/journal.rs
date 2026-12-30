@@ -52,30 +52,43 @@ impl<'a> Journal<'a> {
     }
 
     pub(super) fn initial(&self, last: &[u8]) -> bool {
-        const HEADER: [&str; 17] = [
-            "head-name",
-            "orig-head",
-            "onto",
-            "abort-safety",
-            "next",
-            "last",
-            "rebasing",
-            "apply-opt",
-            "quiet",
-            "keep",
-            "messageid",
-            "quoted-cr",
-            "scissors",
-            "sign",
-            "threeway",
-            "utf8",
-            "0001",
-        ];
-        let count = self.files.len().saturating_sub(HEADER.len() - 1);
+        let count = self.files.len().saturating_sub(Self::HEADER.len() - 1);
         (1..=9999).contains(&count)
             && (last.is_empty() || last == format!("{count}\n").as_bytes())
-            && HEADER.iter().all(|&key| self.files.contains_key(key))
+            && self.series(count)
+    }
+
+    const HEADER: [&'static str; 17] = [
+        "head-name",
+        "orig-head",
+        "onto",
+        "abort-safety",
+        "next",
+        "last",
+        "rebasing",
+        "apply-opt",
+        "quiet",
+        "keep",
+        "messageid",
+        "quoted-cr",
+        "scissors",
+        "sign",
+        "threeway",
+        "utf8",
+        "0001",
+    ];
+    fn series(&self, count: usize) -> bool {
+        Self::HEADER.iter().all(|&key| self.files.contains_key(key))
             && (2..=count).all(|n| self.files.contains_key(&format!("{n:04}")))
+    }
+
+    pub(super) fn interrupted(&self, count: usize) -> bool {
+        let required = ["patch", "patch-merge-index", "rewritten"];
+        let drafts = ["author-script", "final-commit", "original-commit"];
+        let extra = drafts.iter().filter(|&&key| self.files.contains_key(key)).count();
+        self.files.len() == Self::HEADER.len() - 1 + count + required.len() + extra
+            && required.iter().all(|&key| self.files.contains_key(key))
+            && self.series(count)
     }
 
     pub(super) fn verify_mapping_lock(&self) -> Result<()> {

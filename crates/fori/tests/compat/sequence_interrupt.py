@@ -204,6 +204,7 @@ def check_retry(base, trace, kind):
         check_saved_hook(base/event, kind, 'rebase', event)
     check_apply_receipts(base/'apply', kind)
     check_apply_opening(base/'apply-opening', trace, kind)
+    check_interrupted_apply(base/'apply-interrupted', trace, kind)
     check_apply_peers(base/'apply-peers', kind)
     check_rebase_opening(base/'opening', trace, kind)
     check_rescheduled_pick(base/'rescheduled', trace, kind)
@@ -1028,8 +1029,22 @@ def opening_peer(trial, trace, r, source, cmd, gate, key, name, directory='rebas
     root = shutil.copytree(source, trial/'repo')
     target = root/'.git'/directory/key
     lock = target.with_name(key+'.lock')
+    peer = target.with_name(name)
+
+    def create():
+        with peer.open('xb') as out:
+            out.write(b'peer\n')
+
+    stopped_peer(trial, trace, r, cmd, gate, lock, create)
+    assert peer.read_bytes() == b'peer\n' and (name == key or not target.exists())
+    return root
+
+
+def stopped_peer(trial, trace, r, cmd, gate, lock, edit):
+    root = trial/'repo'
     hit, go = trial/'hit', trial/'go'
-    env = dict(r.env, **trace, OV_OP=gate, OV_PATH=directory+'/'+(lock.name if gate == 'after-create' else key),
+    path = str(lock.relative_to(root/'.git'))
+    env = dict(r.env, **trace, OV_OP=gate, OV_PATH=path if gate == 'after-create' else path.removesuffix('.lock'),
                OV_HIT=str(hit), OV_GO=str(go))
     with subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
         try:
@@ -1038,15 +1053,11 @@ def opening_peer(trial, trace, r, source, cmd, gate, key, name, directory='rebas
                 assert p.poll() is None and time.monotonic() < deadline, gate
                 time.sleep(.003)
             assert lock.exists()
-            peer = target.with_name(name)
-            with peer.open('xb') as out:
-                out.write(b'peer\n')
+            edit()
         finally:
             go.touch()
             _, err = p.communicate(timeout=15)
-    assert p.returncode == 128 and peer.read_bytes() == b'peer\n', err
-    assert not lock.exists() and (name == key or not target.exists())
-    return root
+    assert p.returncode == 128 and not lock.exists(), err
 
 
 def check_rebase_opening(base, trace, kind):
@@ -1362,6 +1373,117 @@ def check_late_apply_head(base, kind):
     assert code and b'REBASE_HEAD' in err and (r.root/'.git/rebase-apply').is_dir(), err
     assert r.setup('rev-parse', 'REBASE_HEAD') == r.setup('rev-parse', 'main')
     r.setup('fsck', '--strict')
+
+
+def check_interrupted_apply(base, trace, kind):
+    for producer, suffix in zip(TOOLS, ('', '.lock')):
+        work = base/('native' if suffix else 'git')
+        r = Repo(work/'seed', TOOLS[0], kind)
+        phase, args, data = list(phases(r, 'apply', producer))[-1]
+        assert phase == 'continue'
+        _, _, events = run(work/'probe', trace, r, producer, args, data)
+        # Stop after the resolution, while starting the next mail, and after the last pick.
+        journal = '.git/rebase-apply/'
+        cuts = [site for site in events if site[1] in (journal+'next'+suffix, journal+'original-commit'+suffix)]
+        assert len(cuts) == 3, cuts
+        for i, site in enumerate(cuts):
+            trial = work/str(i)
+            root, code, _ = run(trial, trace, r, producer, args, data, (*site, 'error'))
+            assert code and (root/'.git/MERGE_LABELS').is_file()
+            before = {p.name: p.read_bytes() for p in (root/journal).iterdir()}
+            for j, tool in enumerate(TOOLS):
+                dest = trial/str(j)
+                result, state, err = recover(dest, root, r, 'rebase', 'skip', tool)
+                assert result == 1 and b'AUTO_MERGE' not in state['references'], err
+                assert not (dest/'repo/.git/MERGE_LABELS').exists()
+                assert {p.name: p.read_bytes() for p in (dest/'repo'/journal).iterdir()} == before
+                if not j:
+                    expected = state
+                else:
+                    assert not difference(expected, state), difference(expected, state)
+            if suffix and not i:
+                check_interrupted_peers(work/'peers', trace, r, root)
+
+
+def check_interrupted_peers(base, trace, r, source):
+    cmd = [TOOLS[1], 'rebase', '--skip']
+    trial = base/'late'
+    repo = shutil.copytree(source, trial/'repo')
+    draft = repo/'.git/rebase-apply/rewritten'
+    index = repo/'.git/index'
+    old = index.read_bytes()
+    stopped_peer(trial, trace, r, cmd, 'after-create', index.with_suffix('.lock'), lambda: draft.write_bytes(b'peer\n'))
+    assert draft.read_bytes() == b'peer\n' and index.read_bytes() == old and (repo/'.git/MERGE_LABELS').exists()
+
+    trial = base/'late-labels'
+    repo = shutil.copytree(source, trial/'repo')
+    labels = repo/'.git/MERGE_LABELS'
+    auto = subprocess.check_output([r.git, 'rev-parse', 'AUTO_MERGE'], cwd=repo, env=r.env)
+    stopped_peer(trial, trace, r, cmd, 'after-create', labels.with_suffix('.lock'), lambda: labels.write_bytes(b'peer\n'))
+    assert labels.read_bytes() == b'peer\n'
+    assert subprocess.check_output([r.git, 'rev-parse', 'AUTO_MERGE'], cwd=repo, env=r.env) == auto
+
+    trial = base/'baseline'
+    repo = shutil.copytree(source, trial/'repo')
+    p, events = io_errors.run(trace, trial, repo, cmd, r.env, b'', None, 'rebase')
+    assert p.returncode == 1 and not (repo/'.git/MERGE_LABELS').exists(), p
+    for op in ('write', 'close', 'rename'):
+        trial = base/op
+        repo = shutil.copytree(source, trial/'repo')
+        path = '.git/index' if op == 'rename' else '.git/index.lock'
+        site = next(e for e in events if e[0] == op and e[2] == path)
+        logs = base/(op+'-logs')
+        logs.mkdir()
+        before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+        p, _ = io_errors.run(trace, logs, repo, cmd, r.env, b'', (*site, errno.EIO), 'rebase')
+        after = snapshot(r.git, trial, r.env, r.algo, raw=True)
+        # Creating and removing index.lock updates only the parent directory timestamps.
+        parent = ('repo/.git', 'identity')
+        assert before.pop(parent)[0] == after.pop(parent)[0]
+        assert p.returncode == 128 and before == after, (op, p)
+
+    for event in ('file', 'staged', 'auto', 'operation', 'undo', 'unrelated', 'reflog', 'labels', 'observer', 'draft',
+                  'next', 'last', 'abort-safety', '0001', '0003', 'patch', 'patch-merge-index', 'rewritten',
+                  'MERGE_LABELS.lock', 'MERGE_MSG', 'index.lock'):
+        trial = base/event
+        repo = shutil.copytree(source, trial/'repo')
+
+        def git(*args):
+            subprocess.run([r.git, *args], cwd=repo, env=r.env, check=True, capture_output=True)
+
+        if event in ('file', 'staged'):
+            (repo/'file').write_bytes(b'peer\n')
+            if event == 'staged':
+                git('add', 'file')
+        elif event == 'auto':
+            git('update-ref', 'AUTO_MERGE', 'HEAD^{tree}')
+        elif event == 'operation':
+            git('update-ref', 'REBASE_HEAD', 'main')
+        elif event == 'undo':
+            git('update-index', '--clear-resolve-undo')
+        elif event == 'unrelated':
+            blob = r.setup('rev-parse', 'main:file').strip()
+            rows = b'0 ' + b'0'*len(blob) + b'\tone\n100644 ' + blob + b' 2\tone\n'
+            subprocess.run([r.git, 'update-index', '--index-info'], input=rows, cwd=repo, env=r.env, check=True)
+            git('add', 'one')
+            git('diff', '--cached', '--exit-code')
+            undo = subprocess.check_output([r.git, 'ls-files', '--resolve-undo'], cwd=repo, env=r.env)
+            assert b'\tone\n' in undo and b'\tfile\n' in undo
+        elif event == 'reflog':
+            git('reflog', 'expire', '--expire=all', 'HEAD')
+        elif event == 'observer':
+            hook = repo/'.git/hooks/post-index-change'
+            hook.write_bytes(b'#!/bin/sh\ntouch fired\n')
+            hook.chmod(0o755)
+        elif event == 'labels':
+            (repo/'.git/MERGE_LABELS').write_bytes(b'constructed fake ancestor\nHEAD\nfirst\n')
+        elif event.endswith('.lock') or event == 'MERGE_MSG':
+            (repo/'.git'/event).write_bytes(b'peer\n')
+        else:
+            (repo/'.git/rebase-apply'/event).write_bytes(b'peer\n')
+        before = snapshot(r.git, trial, r.env, r.algo, raw=True)
+        p = subprocess.run(cmd, cwd=repo, env=r.env, capture_output=True, timeout=15)
+        assert p.returncode in (1, 128) and snapshot(r.git, trial, r.env, r.algo, raw=True) == before, (event, p)
 
 
 def check_apply_opening(base, trace, kind):

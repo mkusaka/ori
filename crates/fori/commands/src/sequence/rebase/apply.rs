@@ -10,6 +10,7 @@ use state::Apply;
 use std::path::Path;
 
 mod conflict;
+mod interrupted;
 mod journal;
 mod start;
 pub(super) use journal::Journal;
@@ -166,9 +167,15 @@ impl<H: HashKind> Session<'_, H> {
         }
         let next = revision::number(next.trim_ascii()).unwrap_or_default();
         let last = revision::number(last.trim_ascii()).unwrap_or_default();
+        let refuse = |snapshot| {
+            if skip && saved.is_none() && (1..=9999).contains(&last) {
+                self.interrupted(ctx, objects, refs, snapshot, &journal, last)?;
+            }
+            Ok(ExitStatus::Failure)
+        };
         if next == 0 || next > last || last > 9999 {
             eprintln!("error: no valid current patch in rebase-apply; verify HEAD and the original branch");
-            return Ok(ExitStatus::Failure);
+            return refuse(snapshot);
         }
         let restore = saved.map(|id| crate::pull::autostash::Saved::resume(ctx, id)).transpose()?;
         let patch = crate::am::decode_options(&required("apply-opt")?)?;
@@ -184,7 +191,7 @@ impl<H: HashKind> Session<'_, H> {
         }
         let Some(source) = read(dir, "original-commit")?.and_then(|s| Id::<H>::from_hex(s.trim_ascii())) else {
             eprintln!("error: cannot identify the current rebase-apply patch");
-            return Ok(ExitStatus::Failure);
+            return refuse(snapshot);
         };
         let active = active_mail(refs)?;
         let safety = Id::<H>::parse(required("abort-safety")?.trim_ascii())?;
@@ -213,7 +220,7 @@ impl<H: HashKind> Session<'_, H> {
         let parsed = script.as_deref().and_then(super::continue_pick::script_author);
         if parsed.is_none() && (!skip || script.is_some()) {
             eprintln!("error: missing or invalid rebase-apply author-script");
-            return Ok(ExitStatus::Failure);
+            return refuse(snapshot);
         }
         let author = parsed.as_deref().unwrap_or(author);
         let text = if skip && !moved { Vec::new() } else { required("final-commit")? };
