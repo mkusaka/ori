@@ -147,20 +147,54 @@ pub(crate) fn read(config: &Config) -> Result<Vec<Tracking<'_>>> {
 
 // Git's set_merge disambiguates a local shorthand against all ref namespaces.
 // Missing and ambiguous names retain the original spelling, not an assumed head.
-pub(crate) fn local_target<H: HashKind>(store: &dyn RefStore<H>, merge: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn local_target<H: HashKind>(config: &Config, store: &dyn RefStore<H>, merge: &[u8]) -> Result<Vec<u8>> {
+    Ok(dwim_target(config, store, merge)?.unwrap_or_else(|| merge.to_vec()))
+}
+
+pub(crate) fn dwim_target<H: HashKind>(
+    config: &Config,
+    store: &dyn RefStore<H>,
+    merge: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let warn = config.boolean("core.warnambiguousrefs", true)?;
     let mut found = None;
     for &(prefix, suffix) in crate::revision::REF_RULES {
         let candidate = [prefix, merge, suffix].concat();
         let Ok(name) = RefName::new(&candidate) else { continue };
-        if prefix.is_empty() && !name.is_root() {
+        if prefix.is_empty() && !name.is_root() && !candidate.starts_with(b"refs/") {
             continue;
         }
         let resolved = store.resolve(name)?;
-        if resolved.id.is_some() && found.replace(resolved.name).is_some() {
-            return Ok(merge.to_vec());
+        if resolved.id.is_some() {
+            if found.replace(resolved.name).is_some() {
+                return Ok(None);
+            }
+            if !warn {
+                break;
+            }
         }
     }
-    Ok(found.unwrap_or_else(|| merge.to_vec()))
+    Ok(found)
+}
+
+// A missing or ambiguous shorthand is a display label, not a path to read inside the repository.
+pub(crate) fn target_id<H: HashKind>(store: &dyn RefStore<H>, target: &[u8]) -> Result<Option<Id<H>>> {
+    let Ok(name) = RefName::new(target) else { return Ok(None) };
+    if !name.is_root() && !target.starts_with(b"refs/") {
+        return Ok(None);
+    }
+    Ok(store.resolve(name)?.id)
+}
+
+pub(crate) fn branch_target<H: HashKind>(
+    config: &Config,
+    store: &dyn RefStore<H>,
+    branch: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let Some(record) = read(config)?.into_iter().find(|t| t.branch == branch && !t.target.is_empty()) else {
+        return Ok(None);
+    };
+    Ok(Some(if record.shorthand() { local_target(config, store, record.merge)? } else { record.target }))
 }
 
 impl Tracking<'_> {
@@ -173,7 +207,7 @@ pub(crate) fn read_with<'a, H: HashKind>(config: &'a Config, store: &dyn RefStor
     let mut records = read(config)?;
     for record in &mut records {
         if record.shorthand() {
-            record.target = local_target(store, record.merge)?;
+            record.target = local_target(config, store, record.merge)?;
         }
     }
     Ok(records)

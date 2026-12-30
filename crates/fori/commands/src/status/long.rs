@@ -2,7 +2,7 @@ use super::{Options, Record, quoted};
 use crate::{Context, output_error, revision};
 use fori_core::{Error, HashKind, Result};
 use fori_odb::ObjectStore;
-use fori_refs::{RefName, Resolved};
+use fori_refs::Resolved;
 use fori_work::Untracked;
 use std::io::{self, Write};
 
@@ -81,10 +81,8 @@ pub(crate) fn tracking<H: HashKind>(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let config = &ctx.repo.config;
-    let upstream = crate::for_each_ref::tracking::read(config)?
-        .into_iter()
-        .find(|t| t.branch == name && !t.target.is_empty())
-        .map(|t| t.target);
+    let refs = revision::refs::<H>(&ctx.repo.layout)?;
+    let upstream = crate::for_each_ref::tracking::branch_target(config, &*refs, name)?;
     let comparisons = config.get("status.comparebranches");
     if upstream.is_none() && comparisons.is_none() {
         return Ok(());
@@ -116,12 +114,7 @@ pub(crate) fn tracking<H: HashKind>(
         if std::mem::replace(&mut seen[slot], true) {
             continue;
         }
-        let short = target
-            .strip_prefix(b"refs/heads/")
-            .or_else(|| target.strip_prefix(b"refs/remotes/"))
-            .or_else(|| target.strip_prefix(b"refs/"))
-            .unwrap_or(target);
-        let upstream = revision::refs::<H>(&ctx.repo.layout)?.resolve(RefName::new(target)?)?.id;
+        let (short, upstream) = super::tracking_info(&*refs, target)?;
         let short = String::from_utf8_lossy(short);
         let mut hint = "";
         if upstream.is_none() && !is_upstream {

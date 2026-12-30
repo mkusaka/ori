@@ -953,6 +953,68 @@ def branch_races(base, trace, table, algorithm):
         check((r.dot / 'config').read_bytes() == config, name)
         r.git('fsck --full --strict')
 
+    # Bulk deletion must revalidate the entire selection, including an unchanged sibling.
+    for name, peer in (
+        ('checkout', 'checkout -q topic'),
+        ('upstream', 'update-ref refs/heads/base HEAD~'),
+        ('symbolic', 'symbolic-ref refs/heads/topic refs/heads/main'),
+        ('changed', 'update-ref -m peer refs/heads/topic HEAD~'),
+        ('ambiguous', 'tag base'),
+        ('dependent', 'update-ref refs/heads/late HEAD'),
+    ):
+        r = Repo(base / ('merged-' + name), FORI, trace, table, algorithm=algorithm)
+        r.git('branch base')
+        r.git('branch --track topic base')
+        r.git('branch --track twin base')
+        r.git('config branch.late.remote .')
+        r.git('config branch.late.merge refs/heads/topic')
+        config = (r.dot / 'config').read_bytes()
+        log = 'reflog show --format=%H:%gs refs/heads/'
+        before = r.git(log + 'twin')
+        saved = []
+        r.overlap('branch --delete-merged base', gate, peer, pause_candidate=True, success=(False, True),
+                  receipt=lambda: saved.append(r.git(log + 'topic')))
+        check(not r.errors, (name, r.errors))
+        check(r.oid() == r.oid('twin') == r.b and saved == [r.git(log + 'topic')], name)
+        check(r.oid('topic') == (r.a if name == 'changed' else r.b), name)
+        check(r.git(log + 'twin') == before and (r.dot / 'config').read_bytes() == config, name)
+        if name == 'checkout':
+            check(r.git('symbolic-ref HEAD') == b'refs/heads/topic', name)
+        elif name == 'symbolic':
+            check(r.git('symbolic-ref refs/heads/topic') == b'refs/heads/main', name)
+        elif name == 'upstream':
+            check(r.oid('base') == r.a, name)
+        elif name == 'ambiguous':
+            check(r.oid('refs/tags/base') == r.b, name)
+        elif name == 'dependent':
+            check(r.oid('late') == r.b, name)
+        r.git('fsck --full --strict')
+
+    # With warnings disabled the tag wins, even when the same-named branch would allow deletion.
+    for name, peer in (('checkout', 'checkout -q topic'), ('rewind', 'update-ref refs/tags/base HEAD~')):
+        r = Repo(base / ('first-' + name), FORI, trace, table, algorithm=algorithm)
+        r.git('branch base')
+        r.git('tag base')
+        r.git('branch topic')
+        r.git('config branch.topic.remote .')
+        r.git('config branch.topic.merge base')
+        r.git('config core.warnAmbiguousRefs false')
+        log = 'reflog show --format=%H:%gs refs/heads/topic'
+        before = r.git(log)
+        config = (r.dot / 'config').read_bytes()
+        r.overlap('branch -d topic', gate, peer, pause_candidate=True, success=(False, True))
+        check(not r.errors, (name, r.errors))
+        for attempt in range(2):
+            if attempt:
+                check(r.run('branch -d topic', exe=FORI).returncode == 1, name)
+            check(r.oid('topic') == r.b and r.git(log) == before, name)
+            check((r.dot / 'config').read_bytes() == config, name)
+            if name == 'checkout':
+                check(r.git('symbolic-ref HEAD') == b'refs/heads/topic', name)
+            else:
+                check(r.oid('refs/tags/base') == r.a, name)
+        r.git('fsck --full --strict')
+
     # Even when both names point at the same commit, the checkout destination can disappear.
     for name, command in (('move', 'branch -m topic moved'), ('drop', 'branch -D topic')):
         r = Repo(base / name, FORI, trace, table, algorithm=algorithm)

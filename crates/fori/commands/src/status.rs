@@ -1303,6 +1303,25 @@ fn path(out: &mut Vec<u8>, opts: &Options, name: &[u8], scratch: &mut Vec<u8>) {
     }
 }
 
+fn tracking_info<'a, H: HashKind>(
+    refs: &dyn fori_refs::RefStore<H>,
+    target: &'a [u8],
+) -> Result<(&'a [u8], Option<Id<H>>)> {
+    use crate::for_each_ref::tracking::target_id;
+    let id = target_id(refs, target)?;
+    // Non-strict shortening: only higher-priority spellings can shadow this one.
+    'rules: for (i, &(prefix, suffix)) in revision::REF_RULES.iter().enumerate().rev() {
+        let Some(short) = target.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) else { continue };
+        for &(before, after) in &revision::REF_RULES[..i] {
+            if target_id(refs, &[before, short, after].concat())?.is_some() {
+                continue 'rules;
+            }
+        }
+        return Ok((short, id));
+    }
+    Ok((target, id))
+}
+
 fn branch<H: HashKind>(
     ctx: &Context<'_>,
     store: &fori_odb::ObjectStore<H>,
@@ -1329,16 +1348,11 @@ fn branch<H: HashKind>(
         }
         paint(out, opts.colours.slot("localbranch", b"\x1b[32m"), name.unwrap_or(b"HEAD (no branch)"));
     }
+    let refs = revision::refs::<H>(&ctx.repo.layout)?;
     if let (Some(name), Some(tip)) = (name, head.id)
-        && let Some(t) = crate::for_each_ref::tracking::read(&ctx.repo.config)?
-            .into_iter()
-            .find(|t| t.branch == name && !t.target.is_empty())
+        && let Some(target) = crate::for_each_ref::tracking::branch_target(&ctx.repo.config, &*refs, name)?
     {
-        let short = t
-            .target
-            .strip_prefix(b"refs/heads/")
-            .or_else(|| t.target.strip_prefix(b"refs/remotes/"))
-            .unwrap_or(&t.target);
+        let (short, upstream) = tracking_info(&*refs, &target)?;
         if opts.v2 {
             out.push(end);
             out.extend_from_slice(b"# branch.upstream ");
@@ -1346,7 +1360,6 @@ fn branch<H: HashKind>(
             out.extend_from_slice(b"...");
         }
         paint(out, opts.colours.slot("remotebranch", b"\x1b[31m"), short);
-        let upstream = revision::refs::<H>(&ctx.repo.layout)?.resolve(fori_refs::RefName::new(&t.target)?)?.id;
         if let Some(id) = upstream {
             if !opts.ahead_behind && id != tip {
                 if opts.v2 {

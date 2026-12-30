@@ -881,6 +881,88 @@ def local_merge_target(r):
     yield step('branch', '-d', 'topic')
 
 
+def local_tracking_status(r):
+    seed(r)
+    r.setup('tag', 'topic')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('config', 'branch.main.remote', '.')
+    for index, merge in enumerate(('topic', 'topic', 'refs/heads/topic', 'refs/tags/topic',
+                                   'refs/remotes/topic', 'unknown')):
+        if index == 1:
+            r.setup('branch', 'topic')
+        if merge == 'refs/remotes/topic':
+            r.setup('update-ref', merge, 'HEAD')
+        r.setup('config', 'branch.main.merge', merge)
+        yield step('status', '-sb')
+        yield step('status', '--porcelain=v2', '--branch')
+        yield step('status')
+
+
+def first_local_upstream(r):
+    seed(r)
+    r.setup('tag', 'topic')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('branch', 'topic')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'topic')
+    r.setup('config', 'core.warnAmbiguousRefs', 'false')
+    yield step('status', '-sb')
+    yield step('status', '--porcelain=v2', '--branch')
+    yield step('status')
+    yield step('branch', '--forked', 'topic')
+    r.setup('checkout', '--detach', '-q')
+    for _ in range(2):
+        yield step('branch', '-d', 'main')
+        yield step('show-ref', '--verify', 'refs/heads/main')
+        yield step('reflog', 'show', '--format=%H:%gs', 'refs/heads/main')
+    yield step('branch', '--delete-merged', 'refs/tags/*')
+    yield step('show-ref', '--verify', 'refs/heads/main')
+
+
+def fork_patterns(r):
+    seed(r)
+    r.setup('branch', 'dev/base')
+    r.setup('branch', '--track', 'topic', 'dev/base')
+    for pattern in ('*', 'dev?base', 'dev/*', '**/base', 'refs/heads/dev/base'):
+        yield step('branch', '--forked', pattern, '--format=%(refname)')
+        yield step('branch', '--dry-run', '--delete-merged', pattern)
+    yield step('branch', '--delete-merged', '*')
+    yield step('show-ref', '--verify', 'refs/heads/topic')
+    yield step('branch', '--delete-merged', 'dev/*')
+
+
+def merged_stack(r):
+    seed(r)
+    r.setup('branch', '--track', 'lower', 'main')
+    r.setup('branch', '--track', 'middle', 'lower')
+    r.setup('branch', '--track', 'top', 'middle')
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    selection = ('--delete-merged', 'main', '--delete-merged', 'lower')
+    yield step('branch', '--dry-run', *selection)
+    yield step('branch', *selection)
+    yield step('hash-object', 'trace')
+    yield step('for-each-ref', '--format=%(refname) %(upstream)', 'refs/heads/')
+    yield step('config', '--local', '--get-regexp', '^branch\\.')
+
+
+def fork_literal(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('branch', '--track', 'topic', 'base')
+    r.setup('tag', 'base')
+    yield step('branch', '--forked', 'base')
+    yield step('branch', '--delete-merged', 'base')
+    yield step('show-ref', '--verify', 'refs/heads/topic')
+    r.setup('tag', '-d', 'base')
+    r.setup('update-ref', 'refs/remotes/base', 'HEAD')
+    yield step('branch', '--delete-merged', 'base')
+    yield step('branch', '--forked', 'refs/heads/base', '--format=%(refname)')
+    r.setup('config', 'branch.topic.merge', 'heads/base')
+    yield step('branch', '--forked', 'heads/base', '--format=%(refname)')
+    yield step('branch', '--delete-merged', 'refs/heads/base')
+
+
 def tracking_status(r):
     seed(r)
     r.setup('update-ref', 'refs/remotes/origin/topic', 'HEAD')
@@ -1709,6 +1791,11 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.local-merge-target': local_merge_target,
          'names.tracking-maps': tracking_maps,
          'names.tracking-status': tracking_status,
+         'names.local-tracking-status': local_tracking_status,
+         'names.first-local-upstream': first_local_upstream,
+         'names.fork-patterns': fork_patterns,
+         'names.fork-literal': fork_literal,
+         'names.merged-stack': merged_stack,
          'names.config-selection': config_selection, 'names.config-inputs': config_inputs, 'names.config': configuration, 'names.config-file': config_file, 'names.tags': tags, 'names.validation': validation, 'names.listing': listing, 'names.branches': branches,
          'names.ref-colours': ref_colours,
          'names.base-sort': base_sort,
