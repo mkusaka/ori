@@ -46,7 +46,7 @@ python3 -B check_results.py "$run" ubuntu-24.04 --head "$head"
 python3 -B check_results.py "$run" macos-26 --head "$head"
 ```
 
-The first two commands check `upstream-self-sha1-files.zip` and `compat-ubuntu-24.04-arm-sha1-files.zip`. Repeat for each tested format. Without a format the last two check `overlap-ubuntu-24.04.zip` and `overlap-macos-26.zip`. The matrix assignment selects the expected log set. The platform name is not evidence of the CPU model or case folding.
+The first two commands check `upstream-self-sha1-files.zip` and `compat-ubuntu-24.04-arm-sha1-files.zip`. Replace the format with `all` to check all four formats from one pair of metadata snapshots. Without a format the last two check `overlap-ubuntu-24.04.zip` and `overlap-macos-26.zip`. The matrix assignment selects the expected log set. The platform name is not evidence of the CPU model or case folding.
 
 For a claim about folded names, add `--require-folded` to the overlap command. The same option works with `overlap_results.py` for a directory or ZIP, without verifying the job. Require all three logs from one job:
 
@@ -56,14 +56,18 @@ For a claim about folded names, add `--require-folded` to the overlap command. T
 
 Without this option the reader accepts complete distinct-name controls and reports the skipped cases. Do not count those as passes on a folding volume.
 
-The reader requires one assigned job with successful checks and upload in order. It verifies the archive size and digest and reads the same open file. It rejects reruns because the artifact manifest identifies the run but not the attempt. Incomplete, failed or filtered jobs need separate investigation with the individual readers above; never treat a missing job as a pass. The final line identifies one job and artifact, not a whole run.
+The reader verifies each assigned job, archive size and digest and reads the same open file. It rejects reruns because the artifact manifest identifies the run but not the attempt. It prints the job and artifact IDs with the **job** conclusion before reviewing the contents. A successful job can still have an incomplete archive.
+
+A failed comparison or overlap verification can supply diagnostics only if setup and upload succeeded in order. A failed job always fails review, even with a clean archive. For a failed comparison, the reader lists the affected scenarios and steps with up to 512 characters of escaped detail. For an interrupted reference schedule, count the validated prefix, not the number of log lines: a traceback can replace several rows.
+
+`all` continues after a missing, corrupt or failed panel and returns an error listing the affected formats. With `--against-self` it reviews all eight assignments independently. Only two successful reviews for the same format can establish a paired result. This does not cover overlap jobs or the whole workflow.
 
 For comparisons the reader checks the full registry, worker intervals and the five `patches.am-hg-dates` errors followed by the final `show` and both strict fscks. Add `--require-gnu-hg` only for a native GNU Linux comparison that should emit `error: invalid Date line` on both sides at every step. It also requires two exit statuses of 128 and unchanged raw candidate state per refusal. Missing observations cannot establish that result. This optional diagnostic check does not change ordinary wording classification or the paired repository checks. Do not apply it to macOS or Git self-comparisons.
 
 For a Linux native comparison, `--against-self` also verifies the same run's independent Git self-comparison for that format. Keep both ZIPs in the numbered run directory. Each must match a different successful job and upload in the same two metadata snapshots. Use the tested registry. For example:
 
 ```sh
-python3 -B check_results.py "$run" ubuntu-24.04-arm sha1-files --head "$head" \
+python3 -B check_results.py "$run" ubuntu-24.04-arm all --head "$head" \
     --against-self --require-diff-usage --require-gnu-hg
 ```
 
@@ -353,7 +357,7 @@ A linked table draft requires separate pre-retry rollback evidence for ENOSPC, E
 
 ## Deterministic overlaps
 
-Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 25 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
+Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 26 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the eleven shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
 
 The CI reviewer requires `path-overlap.txt` even when the reader runs outside a full checkout. Each of the 16 schedules announces its baseline stop count before replay. Require exactly that many contiguous checkpoints starting at one, a pass for the schedule and a final cleanup verdict. Checkpoint lines are printed before the attempted stop for diagnosis; a line without the corresponding verdict does not prove the stop succeeded. The replay must hit the same phase and, for renames, the same destination leaf. Temporary names used during cleanup can change between runs.
 
@@ -431,7 +435,7 @@ Each GF and FG trial has a separate ten-minute step, process, temporary reposito
 
 For full runs use `python3 -B tests/compat/sequence_results.py RUN_ID --before OLD_RUN_ID` from `crates/fori`, with the two numeric directories containing `jobs.json`, `artifacts.json` and the original ZIPs. For older one-job-per-trial runs use `jobs.json` and timestamped `JOB_ID.log` files. Use the original attempt and complete job and artifact lists. The reviewer checks the run, revision, step verdicts and trace inventory. It expects both faults at every advertised write and all recovery actions in every phase. Missing or contradictory traces are excluded and fail the review. An exception is a failed site, not an action result. Unclassified actions fail the current run; a later classification is distinct from equality. A missing action on either side proves neither repair nor regression. The reader cannot repeat live checks of the repository. For runs that emit `PASS native sequence guards`, add `--require-guards`. This requires a readable `sequence.stderr` in every current archive and one matching completion line in each native detach FG trial, nowhere else. A failed guard emits no completion line. The earlier run may predate these receipts.
 
-A classified refusal needs the matching diagnostic in the saved native stderr excerpt. A nonzero status or the same message from Git is not enough. This check can reject a contradictory label but cannot establish that a refused command left the repository untouched. For revisions with separate replay and ambiguity controls, use `--require-guards --require-ambiguous` with both readers. This includes the `--require-replay` checks. Inspect the tested revision to see which actions the guards exercise; a marker shared by successive revisions does not prove they tested the same cases.
+A classified refusal needs the matching diagnostic in the saved native stderr excerpt. A nonzero status or the same message from Git is not enough. For `foreign-lock`, require `Before retrying` in the native excerpt. A long temporary path can push this marker past an older producer's 140-character limit. The reader identifies the phase, write, fault and action; an incomplete excerpt still leaves the trace unverified. This check can reject a contradictory label but cannot establish that a refused command left the repository untouched. For revisions with separate replay and ambiguity controls, use `--require-guards --require-ambiguous` with both readers. This includes the `--require-replay` checks. Inspect the tested revision to see which actions the guards exercise; a marker shared by successive revisions does not prove they tested the same cases.
 
 For the hosted macOS replay subset, push `fori-ci/mixed-sequence-mac-1` at the revision under test. Use `python3 -B tests/compat/sequence_results.py MAC_RUN_ID --mac-replay --before FULL_LINUX_RUN_ID --details` from `crates/fori`. This mode requires a successful plan, a `macos-26` producer and four `macos-26` shards, each with its assigned format and trial order. It checks 32 traces: detach, rebase, cherry-pick and revert in both orders in all four formats. Both runs must include all four replay, ambiguity and native guard sets. Compare the same cases from a complete Linux baseline. The `recovery exits` rows count successes in each direction separately, even for unchanged actions. Two nonzero exits do not establish equal state. Investigate any shifted writes or changed outcomes before transferring the Linux advice. This is not evidence for the apply backend, `am`, persistent disk exhaustion or hooks that rewrite sequencer files.
 
@@ -446,6 +450,8 @@ The reference-pair step writes `names-pairs.txt`, including standard error. Requ
 `switch-stopped.txt` records both directions of the case-folded directory/file change under SIGKILL and a competing destination during directory-to-file checkout. `checkout-publication.txt` records recovery and retry in both directions. Require the completion lines as well as the individual markers. `SKIP distinct names` reports a filesystem where the spellings are distinct, not a successful folding test. Do not infer folding from the runner OS.
 
 ### Check helper transfers
+
+On Linux, `push-signing.txt` requires eight ordered SHA-1 files receipts from `push_signing.py` with OpenSSH `ssh-keygen`. Check parent signing in `check` and `on-demand`, independent child keys in `on-demand` and `only`, and stale coverage after a signed child update. The last three controls must block a changed child policy, provider and capability. The live probe checks certificates and repository state; the archive records completion, not the private keys.
 
 On both Linux and macOS, `helper-archive.txt` records two independent workflow steps: Git against itself and Git against the candidate. Each must report 13 sessions and eight routes in order. The fallback and protocol v1 refusals carry no archive bytes; the other sessions must return data. Compare the size of the same uncompressed `HEAD` archive across wire, RPC, named and file output within each run. The live producer compares the bytes. Require the native pre-contact refusals, failed sessions, preservation of an edited draft and a competing destination, and the final clean retry.
 

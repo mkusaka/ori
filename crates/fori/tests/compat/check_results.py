@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 from zipfile import BadZipFile
+import zlib
 
 from io_assignments import snapshot, zip_evidence
 import overlap_results
@@ -11,6 +12,7 @@ import results
 
 
 PLATFORMS = ('ubuntu-24.04-arm', 'ubuntu-24.04', 'macos-26')
+REVIEW_ERRORS = (AssertionError, BadZipFile, EOFError, KeyError, OSError, RuntimeError, TypeError, ValueError, zlib.error)
 
 
 def assignment(platform, kind):
@@ -40,7 +42,11 @@ def snapshots(directory, head):
            or (j['run_id'], j['run_attempt'], j['head_sha']) != (run, 1, head)
            or j['workflow_name'] != 'fori branch' for j in jobs):
         raise ValueError('wrong workflow, run, head or attempt')
-    return jobs, snapshot(directory, 'artifacts')
+    manifest = snapshot(directory, 'artifacts')
+    for rows in (jobs, manifest):
+        if any(type(row['id']) is not int or row['id'] <= 0 for row in rows):
+            raise ValueError('invalid job or artifact ID')
+    return jobs, manifest
 
 
 def evidence(jobs, manifest, name, owner, required):
@@ -55,20 +61,23 @@ def evidence(jobs, manifest, name, owner, required):
             phases.append(('upload', step['conclusion']))
         elif label in required:
             phases.append((label, step['conclusion']))
+    # A failed comparison can still publish diagnostics, never a passing verdict.
+    expected = [(label, 'success') for label in required[:-1]]
+    expected.extend([(required[-1], job['conclusion']), ('upload', 'success')])
     if (type(job['runner_id']) is not int or job['runner_id'] <= 0
-            or job['status'] != 'completed' or job['conclusion'] != 'success'
-            or phases != [(label, 'success') for label in (*required, 'upload')]):
-        raise ValueError(f'{owner}: need successful checks and publication in order')
+            or job['status'] != 'completed' or job['conclusion'] not in ('success', 'failure')
+            or phases != expected):
+        raise ValueError(f'{owner}: need setup, completed check and successful publication in order')
     artifacts = [a for a in manifest if a['name'] == name]
     if len(artifacts) != 1:
         raise ValueError(f'expected one artifact: {name}')
     artifact = artifacts[0]
     source = artifact['workflow_run']
-    if (source['id'] != job['run_id'] or source['head_sha'] != job['head_sha']
+    if (type(source['id']) is not int or source['id'] != job['run_id'] or source['head_sha'] != job['head_sha']
             or not source['head_branch'].startswith('fori-ci/check')
             or any(j['head_branch'] != source['head_branch'] for j in jobs)):
         raise ValueError(f'{name}: wrong artifact run, branch or head')
-    return job['id'], artifact
+    return job, artifact
 
 
 def hg_dates(rows, require_match, *, self_test=False):
@@ -187,12 +196,28 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
     if require_hg and (not kind or platform in ('self', 'macos-26')):
         raise ValueError('the GNU Hg diagnostic check needs a Linux native comparison')
     jobs, manifest = snapshots(directory, head)
-    native = review_job(directory, jobs, manifest, platform, kind, require_hg=require_hg,
-                        require_usage=require_usage, require_folded=require_folded)
-    if against_self:
-        control = review_job(directory, jobs, manifest, 'self', kind, require_hg=require_hg,
-                             require_usage=require_usage)
-        compare_self(native, control, kind, require_usage=require_usage)
+    errors = []
+    panels = results.KINDS if kind == 'all' else (kind,)
+    targets = (platform, 'self') if against_self else (platform,)
+    for panel in panels:
+        reports = {}
+        for target in targets:
+            try:
+                reports[target] = review_job(directory, jobs, manifest, target, panel, require_hg=require_hg,
+                                             require_usage=require_usage, require_folded=require_folded)
+            except REVIEW_ERRORS as exc:
+                if kind != 'all':
+                    raise
+                errors.append(f'{target} {panel}: {exc}')
+        if against_self and len(reports) == 2:
+            try:
+                compare_self(reports[platform], reports['self'], panel, require_usage=require_usage)
+            except ValueError as exc:
+                if kind != 'all':
+                    raise
+                errors.append(f'{panel} against Git: {exc}')
+    if errors:
+        raise ValueError('incomplete or failed panel review:\n' + '\n'.join(errors))
 
 
 def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require_usage, require_folded=False):
@@ -200,11 +225,17 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
     job, artifact = evidence(jobs, manifest, name, owner, phases)
     rows = None
     with zip_evidence(name, {name: directory / (name + '.zip')}, artifact) as (_, stream):
-        if os.fstat(stream.fileno()).st_size != artifact['size_in_bytes']:
+        if type(artifact['size_in_bytes']) is not int or os.fstat(stream.fileno()).st_size != artifact['size_in_bytes']:
             raise ValueError(f'{name}: wrong ZIP size')
+        print(f"run={directory.name} head={job['head_sha']} job={job['id']} artifact={artifact['id']} "
+              f"{name} job conclusion={job['conclusion']}")
         if kind:
             rows = results.load_zip(stream)
             if results.review(rows, kind, self_test=platform == 'self'):
+                for row in rows:
+                    if row['result'] in ('failed', 'different'):
+                        detail = str(row.get('detail', ''))[:512]
+                        print(f"{row['scenario']} step {row['steps']} {row['result']}: {detail!a}")
                 raise ValueError(f'{name}: failed or different scenarios')
             results.timings(rows)
             hg_dates(rows, require_hg, self_test=platform == 'self')
@@ -212,7 +243,8 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
                 diff_usage(rows)
         else:
             overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux', require_folded=require_folded)
-    print(f"run={directory.name} head={artifact['workflow_run']['head_sha']} job={job} artifact={artifact['id']} {name}")
+    if job['conclusion'] != 'success':
+        raise ValueError(f'{owner}: failed job despite clean archive')
     return rows
 
 
@@ -221,7 +253,8 @@ if __name__ == '__main__':
     parser.add_argument('directory', type=Path)
     parser.add_argument('--head', required=True)
     parser.add_argument('platform', choices=('self', *PLATFORMS))
-    parser.add_argument('kind', nargs='?', choices=results.KINDS, help='omit for an overlap job')
+    parser.add_argument('kind', nargs='?', choices=(*results.KINDS, 'all'),
+                        help='one format, all four formats, or omit for an overlap job')
     parser.add_argument('--require-gnu-hg', action='store_true', help='require exact invalid Date line diagnostics')
     parser.add_argument('--require-diff-usage', action='store_true', help='verify exact diff usage and option errors')
     parser.add_argument('--require-folded', action='store_true', help='require folded branch and checkout coverage')
@@ -231,5 +264,5 @@ if __name__ == '__main__':
     try:
         audit(args.directory, args.head, args.platform, args.kind, args.require_gnu_hg, args.require_diff_usage,
               require_folded=args.require_folded, against_self=args.against_self)
-    except (AssertionError, BadZipFile, KeyError, OSError, TypeError, ValueError) as exc:
+    except REVIEW_ERRORS as exc:
         parser.error(str(exc))

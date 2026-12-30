@@ -409,6 +409,7 @@ jobs:
             import-namespaces.txt
             import-tag-checkout.txt
             import-bare.txt
+            push-signing.txt
             helper-archive.txt
             damaged.txt
             damaged.jsonl
@@ -543,6 +544,14 @@ jobs:
               done
             done
             exit "$result"
+          fi
+      - name: Verify recursive push signatures and child signing policy
+        if: *checkpoints
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            python3 -Bu crates/fori/tests/compat/push_signing.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files 2>&1 | tee push-signing.txt
           fi
       - name: Check recursive clone destinations and hook recovery
         if: *checkpoints

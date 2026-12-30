@@ -77,7 +77,8 @@ def verdict(values, reason, action):
         return 'unclassified'
     if reason in REFUSALS:
         require(native, 'refusal reported as success')
-        require(any(marker in right for marker in REFUSALS[reason]), f'missing native diagnostic for {reason}')
+        if not any(marker in right for marker in REFUSALS[reason]):
+            raise ValueError(f'missing native diagnostic for {reason} ({len(right)} saved characters)')
         if reason in ('missing-head-name', 'incomplete-abort-safety'):
             require(git, 'expected Git refusal')
         if reason in ('unverified-progress', KEEPS_TOTAL):
@@ -135,7 +136,10 @@ def trace(lines, trial, *, statuses=None):
                     check_total(row)
                 for action, values in controls.items():
                     identity = site + (action,)
-                    results[identity] = verdict(values, classified.get(action), action)
+                    try:
+                        results[identity] = verdict(values, classified.get(action), action)
+                    except ValueError as exc:
+                        raise ValueError(f'{phase} write {n} {fault} {action}: {exc}') from exc
                     if statuses is not None:
                         statuses[identity] = (status, *values[:2])
     require(next(lines, None) is None, 'extra sequence rows')

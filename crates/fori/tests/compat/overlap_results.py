@@ -25,20 +25,24 @@ def pairs(lines):
 
 
 def reference_pairs(lines):
-    check(len(lines) == len(PAIRS), f'expected {len(PAIRS)} reference pairs, got {len(lines)}')
     # names_pairs.run permits a held lock, an existing fetch ref or a failed preflight.
     result = r'\((?:0, (?:0|1|128)|128, 0)\)'
     orders = re.compile(rf'\[{result}(?:, {result}){{3}}\]')
-    for number, ((first, second), line) in enumerate(zip(PAIRS, lines), 1):
+    for number, (first, second) in enumerate(PAIRS, 1):
         label = f'{number} {first} {second} '
-        check(line.startswith(label) and orders.fullmatch(line[len(label):]),
-              f'expected four results for reference pair {label.strip()}, got {line[:150]}')
+        line = lines[number-1] if number <= len(lines) else ''
+        if not line.startswith(label) or not orders.fullmatch(line[len(label):]):
+            # A traceback is not a receipt, even when it fills the remaining rows.
+            detail = lines[-1] if line.startswith('Traceback ') else line
+            raise AssertionError(f'{number-1}/{len(PAIRS)} complete; expected four results for reference pair '
+                                 f'{label.strip()}, got {detail[:512]!a}')
         # These peers do not edit the submodule mapping. Neither writer should refuse.
         if 'submodule' in (first, second):
             check(line[len(label):] == str([(0, 0)] * 4), f'wrong set-url receipt for reference pair {number}')
         # The last invocation pauses native rebase against Git pull or merge.
         if second == 'rebase' and first in ('pull', 'merge'):
             check(line.endswith(', (0, 1)]'), f'wrong rebase receipt for reference pair {number}')
+    check(len(lines) == len(PAIRS), 'unexpected output after final reference pair')
     return f'{len(PAIRS)} reference pairs, {4 * len(PAIRS)} orders'
 
 
@@ -498,6 +502,17 @@ def peer_imports(lines, pairs, refusals, peer):
     return helper_pairs(lines, pairs, guards, retry=None)
 
 
+def push_signing(lines):
+    expected = [f'sha1-files {mode} verified both signatures and blocked stale coverage'
+                for mode in ('check', 'on-demand')]
+    expected.extend(f'sha1-files {mode} verified independent child key, nonce, command and options'
+                    for mode in ('on-demand', 'only'))
+    expected.append('sha1-files blocked stale coverage after a signed child update')
+    expected.extend(f'sha1-files blocked changed child {change}' for change in ('policy', 'provider', 'capability'))
+    check(lines == expected, 'missing or unexpected recursive push signing receipts')
+    return 'sha1-files parent and child signatures, stale coverage and three child preflight refusals'
+
+
 def helper_archive(lines):
     sessions = 'wire legacy both rpc named file zip tgz tar.gz override virtual fallback v1'.split()
     routes = 'configured no-url explicit reset legacy branch rewrite override'.split()
@@ -529,7 +544,8 @@ def audit(path, runner_os='Linux', *, require_folded=False):
                'checkout-publication.txt': lambda lines: folded(lines, stopped=False, require_folded=require_folded)}
     check(runner_os in ('Linux', 'macOS'), 'unknown runner OS')
     if runner_os == 'Linux':
-        reviews.update({'import-format.txt': helper_imports, 'helper-export.txt': helper_exports,
+        reviews.update({'push-signing.txt': push_signing,
+                        'import-format.txt': helper_imports, 'helper-export.txt': helper_exports,
                         'helper-options.txt': helper_options, 'helper-ref-bytes.txt': helper_ref_bytes,
                         'export-branches.txt': export_branches, 'import-selected.txt': import_selected,
                         'import-default.txt': import_default, 'import-branches.txt': import_branches,

@@ -12,7 +12,7 @@ from overlap_results import (CASES, audit, export_branches, folded, helper_archi
                              helper_options, helper_ref_bytes, import_bare, import_branches, import_default, import_duplex,
                              import_namespaces, import_private, import_selected, import_tag_checkout, import_tags,
                              interruptions, pairs, paths,
-                             recursive_clone, reference_pairs, stopped_branches,
+                             push_signing, recursive_clone, reference_pairs, stopped_branches,
                              storage_controls, storage_schedule, trace_controls)
 from path_overlap import replay_stops
 
@@ -339,6 +339,16 @@ def registry():
             *(f'PASS {name}  ' for name in CASES), f'{len(CASES)} pairs, 0 failures, 1.0s']
 
 
+SIGNING = '''sha1-files check verified both signatures and blocked stale coverage
+sha1-files on-demand verified both signatures and blocked stale coverage
+sha1-files on-demand verified independent child key, nonce, command and options
+sha1-files only verified independent child key, nonce, command and options
+sha1-files blocked stale coverage after a signed child update
+sha1-files blocked changed child policy
+sha1-files blocked changed child provider
+sha1-files blocked changed child capability'''.splitlines()
+
+
 def references():
     rows = []
     for n, (first, second) in enumerate(PAIRS, 1):
@@ -518,6 +528,13 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'unexpected storage receipt'):
             storage_controls(rows + [rows[-1]])
 
+    def test_push_signing_requires_independent_child_controls(self):
+        push_signing(SIGNING)
+        for i, row in enumerate(SIGNING):
+            for replacement in ([], [row, row], [row.replace('sha1-files', 'sha256-reftable')], [SIGNING[i-1]]):
+                with self.subTest(i=i, replacement=replacement), self.assertRaisesRegex(AssertionError, 'signing'):
+                    push_signing(SIGNING[:i] + replacement + SIGNING[i+1:])
+
     def test_reference_schedule(self):
         rows = references()
         self.assertEqual(reference_pairs(rows), '340 reference pairs, 1360 orders')
@@ -525,6 +542,20 @@ class Evidence(unittest.TestCase):
                     [rows[1]] + rows[1:], [rows[0].replace('status add', 'add status')] + rows[1:]):
             with self.assertRaises(AssertionError):
                 reference_pairs(bad)
+
+    def test_reference_traceback_does_not_inflate_completed_count(self):
+        rows = references()[:221]
+        rows.append('Traceback (most recent call last):')
+        rows.extend(['not a result'] * 117)
+        rows.append('AssertionError: superproject changed')
+        self.assertEqual(len(rows), 340)
+        with self.assertRaisesRegex(AssertionError, '221/340 complete; .*222 checkout submodule.*superproject'):
+            reference_pairs(rows)
+        with self.assertRaisesRegex(AssertionError, '221/340 complete; .*222 checkout submodule'):
+            reference_pairs(rows[:221])
+        rows[4] = '5 unexpected pair'
+        with self.assertRaisesRegex(AssertionError, '4/340 complete; .*reference pair 5 '):
+            reference_pairs(rows)
 
     def test_four_complete_reference_results(self):
         rows = references()
@@ -743,7 +774,7 @@ class Evidence(unittest.TestCase):
                     'import-duplex.txt': duplex_rows(), 'import-tags.txt': tag_rows(),
                     'import-private.txt': private_rows(), 'import-namespaces.txt': private_rows(tags=True),
                     'helper-archive.txt': archive_rows(), 'import-tag-checkout.txt': checkout_rows(),
-                    'import-bare.txt': bare_rows()}
+                    'import-bare.txt': bare_rows(), 'push-signing.txt': SIGNING}
             with zipfile.ZipFile(root/'results.zip', 'w') as archive:
                 for name, rows in data.items():
                     (root/name).write_text('\n'.join(rows))
@@ -754,7 +785,7 @@ class Evidence(unittest.TestCase):
             for name in ('import-format.txt', 'helper-export.txt', 'helper-options.txt', 'helper-ref-bytes.txt',
                          'export-branches.txt', 'import-selected.txt', 'import-default.txt', 'import-branches.txt',
                          'import-duplex.txt', 'import-tags.txt', 'import-private.txt', 'import-namespaces.txt',
-                         'import-tag-checkout.txt', 'import-bare.txt'):
+                         'import-tag-checkout.txt', 'import-bare.txt', 'push-signing.txt'):
                 (root/name).unlink()
                 with self.assertRaisesRegex(AssertionError, name + ':'):
                     audit(root)

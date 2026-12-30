@@ -71,6 +71,122 @@ class SavedCheck(unittest.TestCase):
             (self.directory / (key + '.json')).write_text(json.dumps({'total_count': 2, key: [second, first]}))
         return path
 
+    def save_matrix(self, *, change=None):
+        jobs, artifacts = [], []
+        for kind in checks.results.KINDS:
+            for platform in (ARM, 'self'):
+                name, owner, steps = checks.assignment(platform, kind)
+                job = self.job | dict(id=100 + len(jobs), name=owner,
+                                      steps=[dict(name=s, conclusion='success') for s in (*steps, UPLOAD)])
+                row = deepcopy(self.row) | dict(kind=kind)
+                extra = change(platform, kind, job, row) if change else None
+                jobs.append(job)
+                path = self.directory / (name + '.zip')
+                with ZipFile(path, 'w') as archive:
+                    archive.writestr('run.json', json.dumps([row, extra] if extra else [row]))
+                artifacts.append(self.artifact | dict(id=200 + len(artifacts), name=name,
+                                                      size_in_bytes=path.stat().st_size,
+                                                      digest='sha256:' + sha256(path.read_bytes()).hexdigest()))
+        for key, rows in [('jobs', jobs), ('artifacts', artifacts)]:
+            (self.directory / (key + '.json')).write_text(json.dumps({'total_count': len(rows), key: rows}))
+
+    def test_review_every_assignment_from_one_snapshot(self):
+        self.save_matrix()
+        with patch.object(checks, 'snapshots', wraps=checks.snapshots) as load:
+            checks.audit(self.directory, HEAD, ARM, 'all', require_hg=True, against_self=True)
+        load.assert_called_once_with(self.directory, HEAD)
+        text = self.output.getvalue()
+        self.assertEqual(text.count('job conclusion=success'), 8)
+        self.assertEqual(text.count('checked against Git control'), 4)
+        for kind in checks.results.KINDS:
+            for platform in (ARM, 'self'):
+                self.assertIn(checks.assignment(platform, kind)[0], text)
+
+    def test_failures_do_not_hide_later_panels_or_certify_a_partial_pair(self):
+        def change(platform, kind, job, row):
+            if (platform, kind) == ('self', 'sha1-reftable'):
+                job['conclusion'] = job['steps'][-2]['conclusion'] = 'failure'
+                row.update(result='different', detail='state changed\n\x1b[31m' + 'x'*600 + 'tail')
+            if (platform, kind) == (ARM, 'sha256-files'):
+                row['steps'] = 5
+
+        self.save_matrix(change=change)
+        (self.directory / 'compat-ubuntu-24.04-arm-sha1-files.zip').unlink()
+        with self.assertRaisesRegex(ValueError, 'incomplete or failed panel review') as error:
+            checks.audit(self.directory, HEAD, ARM, 'all', against_self=True)
+        for panel in ('ubuntu-24.04-arm sha1-files', 'self sha1-reftable', 'ubuntu-24.04-arm sha256-files'):
+            self.assertIn(panel, str(error.exception))
+        text = self.output.getvalue()
+        self.assertIn('job=103 artifact=203 upstream-self-sha1-reftable job conclusion=failure', text)
+        self.assertIn(r"patches.am-hg-dates step 6 different: 'state changed\n\x1b", text)
+        self.assertNotIn('tail', text)
+        self.assertEqual(text.count('checked against Git control'), 1)
+        self.assertIn('sha256-reftable: 1 scenarios checked', text)
+        self.assertIn('upstream-self-sha1-files', text)
+        self.assertIn('upstream-self-sha256-files', text)
+
+    def test_complete_panels_still_need_matching_control_schedules(self):
+        def change(platform, kind, job, row):
+            steps = 2 if kind == KIND and platform == ARM else 3
+            return row | dict(scenario='demo', steps=steps, timing=dict(workers=1, start_ns=1, elapsed_ns=1))
+
+        self.save_matrix(change=change)
+        with patch.dict(checks.results.cases, {'demo': None}):
+            with self.assertRaisesRegex(ValueError, 'sha1-files against Git: demo: expected 3 native steps'):
+                checks.audit(self.directory, HEAD, ARM, 'all', against_self=True)
+        self.assertEqual(self.output.getvalue().count('checked against Git control'), 3)
+
+    def test_corrupt_member_does_not_hide_remaining_formats(self):
+        self.save_matrix()
+        original = checks.results.load_zip
+
+        def read(stream):
+            if stream.name.endswith('upstream-self-sha1-files.zip'):
+                raise checks.zlib.error('invalid compressed data')
+            return original(stream)
+
+        with patch.object(checks.results, 'load_zip', side_effect=read):
+            with self.assertRaisesRegex(ValueError, 'self sha1-files: invalid compressed data'):
+                checks.audit(self.directory, HEAD, 'self', 'all')
+        self.assertEqual(self.output.getvalue().count('### '), 3)
+
+    def test_comparison_failure_cannot_pass_with_clean_bytes(self):
+        def change(platform, kind, job, row):
+            if platform == ARM and kind == KIND:
+                job['conclusion'] = job['steps'][-2]['conclusion'] = 'failure'
+
+        self.save_matrix(change=change)
+        with self.assertRaisesRegex(ValueError, 'failed job despite clean archive'):
+            self.audit()
+        self.assertIn('job conclusion=failure', self.output.getvalue())
+
+    def test_failed_setup_or_upload_cannot_supply_diagnostics(self):
+        for phase in (0, 2):
+            def change(platform, kind, job, row):
+                if platform == ARM and kind == KIND:
+                    job['conclusion'] = job['steps'][phase]['conclusion'] = 'failure'
+
+            self.save_matrix(change=change)
+            with patch.object(checks.results, 'load_zip') as read:
+                with self.assertRaisesRegex(ValueError, 'successful publication'):
+                    self.audit()
+                read.assert_not_called()
+
+    def test_invalid_evidence_ids(self):
+        for key in ('jobs', 'artifacts'):
+            for invalid in (True, 12.0, 0, -1, '12'):
+                self.save()
+                path = self.directory / (key + '.json')
+                data = json.loads(path.read_bytes())
+                data[key][0]['id'] = invalid
+                path.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, 'invalid job or artifact ID'):
+                    self.audit()
+        with patch.dict(self.artifact['workflow_run'], id=76.0):
+            self.save()
+            with self.assertRaisesRegex(ValueError, 'wrong artifact run'):
+                self.audit()
+
     def test_independent_control_is_bound_to_the_same_run_format_and_upload(self):
         self.save()
         with self.assertRaisesRegex(ValueError, 'expected one job'):
@@ -370,6 +486,21 @@ class SavedCheck(unittest.TestCase):
         self.save()
         with self.assertRaisesRegex(ValueError, 'Git self-comparison'):
             checks.audit(self.directory, HEAD, 'self', KIND)
+
+    def test_failed_overlap_is_diagnosed_but_cannot_pass(self):
+        name, owner, steps = checks.assignment(ARM, None)
+        self.job.update(name=owner, conclusion='failure')
+        self.artifact['name'] = name
+        self.steps = [*steps, UPLOAD]
+        self.save()
+        self.job['steps'][-2]['conclusion'] = 'failure'
+        (self.directory / 'jobs.json').write_text(json.dumps(dict(total_count=1, jobs=[self.job])))
+        with self.assertRaisesRegex(AssertionError, 'names-pairs.txt'):
+            checks.audit(self.directory, HEAD, ARM)
+        self.assertIn('job=12 artifact=34 overlap-ubuntu-24.04-arm job conclusion=failure', self.output.getvalue())
+        with patch.object(checks.overlap_results, 'audit'):
+            with self.assertRaisesRegex(ValueError, 'failed job despite clean archive'):
+                checks.audit(self.directory, HEAD, ARM)
 
     def test_overlap_runner_is_bound_to_the_job(self):
         self.job['name'] = 'ci / overlap (macos-26)'

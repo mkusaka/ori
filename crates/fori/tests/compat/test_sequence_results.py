@@ -92,6 +92,19 @@ class SequenceResults(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read(data)
 
+    def test_clipped_lock_diagnostic_identifies_the_exact_recovery(self):
+        data = rows()
+        message = "error: '" + 'directory/' * 10 + "repo/.git/index.lock' exists: another process\nBefore retrying"
+        self.assertNotIn('Before retrying', message[:140])
+        data[2]['classified']['continue'] = 'foreign-lock'
+        control = [1, 128, '', '', message[:140]]
+        data[2]['controls']['continue'] = control
+        with self.assertRaisesRegex(ValueError, 'start write 1 kill continue: missing native diagnostic '
+                                               'for foreign-lock .*140 saved characters'):
+            read(data)
+        control[-1] = message
+        self.assertIn('foreign-lock', read(data)[1].values())
+
     def test_refusal_needs_its_own_native_diagnostic(self):
         for reason, message in [('foreign-lock', 'Before retrying'),
                                 ('unverified-progress', 'cannot verify the pending pick'),

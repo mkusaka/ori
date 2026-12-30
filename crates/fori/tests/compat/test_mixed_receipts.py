@@ -38,7 +38,7 @@ class InterruptLog(unittest.TestCase):
         inventory = before.split('FILES: &overlap-files |')[1].split('run:')[0].split()
         for name in ('overlap', 'path-overlap', 'interrupt', 'trace-gates', 'names-pairs', 'names-stopped',
                      'storage-closes', 'clone-recursive', 'switch-stopped', 'checkout-publication',
-                     'import-format', 'helper-export', 'helper-archive'):
+                     'import-format', 'helper-export', 'helper-archive', 'push-signing'):
             self.assertIn(f'tee {name}.txt', before)
             self.assertEqual(inventory.count(f'{name}.txt'), 1)
         self.assertIn('if: *checkpoints', before.rsplit('- name:', 1)[1])
@@ -63,6 +63,27 @@ class InterruptLog(unittest.TestCase):
             self.assertEqual(result.returncode, 128)
             self.assertEqual(result.stdout, f'crates/fori/{folder}/{prefix}_{suite}.py\nfailed pair\n'.encode())
             self.assertEqual((Path(tmp)/name).read_bytes(), result.stdout)
+
+    def test_push_signing_is_linux_only_and_keeps_failure_status(self):
+        workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
+        step = workflow.split('- name: Verify recursive push signatures')[1].split('- name:')[0]
+        self.assertIn('if: *checkpoints', step)
+        self.assertIn('shell: bash', step)
+        script = dedent(step.split('run: |')[1])
+        stub = '''FORI_GIT='oracle client'
+FORI='native client'
+python3() { printf '%s\\n' "$@"; echo 'signing failed' >&2; return 128; }
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/'push-signing.txt'
+            for os_name, code in [('macOS', 0), ('Linux', 128)]:
+                result = subprocess.run(['bash', '-eo', 'pipefail', '-c', stub + f'RUNNER_OS={os_name}\n' + script],
+                                        cwd=tmp, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, code)
+                self.assertEqual(log.exists(), os_name == 'Linux')
+            self.assertEqual(log.read_text().splitlines(), ['-Bu', 'crates/fori/tests/compat/push_signing.py',
+                             '--upstream', 'oracle client', '--fori', 'native client', '--kind', 'sha1-files',
+                             'signing failed'])
 
     def test_archive_helper_runs_both_clients_independently(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
