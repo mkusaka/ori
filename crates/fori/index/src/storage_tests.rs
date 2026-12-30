@@ -298,6 +298,35 @@ fn split_additions_interleave_conflict_stages_without_replacing_a_base_key() -> 
 }
 
 #[test]
+fn split_round_trip_preserves_extension_bytes_but_not_old_offsets() -> Result<()> {
+    fn check<H: HashKind>() -> Result<()> {
+        let first = b"TREE\0\0\0\x04link";
+        let last = b"REUC\0\0\0\0TREE\0\0\0\x04EOIE";
+        let mut wire = b"IEOT\0\0\0\x01!".to_vec();
+        wire.extend_from_slice(first);
+        wire.extend_from_slice(b"EOIE\0\0\0\x01?");
+        wire.extend_from_slice(last);
+        let index = parse::<H>(&wire)?;
+        let split = index.split_write(None, 100)?;
+        let base = split.base.ok_or_else(bad)?;
+        let delta = Index::<H>::parse(split.delta)?;
+        delta.verify_checksum()?;
+        assert_eq!(delta.shared_id()?, Some(base.checksum()));
+        assert_eq!(delta.extensions.len(), 4);
+        let mut expected = first.to_vec();
+        expected.extend_from_slice(last);
+        let body = &delta.as_bytes()[..delta.as_bytes().len() - H::LEN];
+        assert_eq!(&body[delta.extensions[0].payload.end..], expected);
+        let expanded = delta.expand_split(&base)?;
+        expanded.verify_checksum()?;
+        assert_eq!(expanded.as_bytes(), parse::<H>(&expected)?.as_bytes());
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<fori_core::Sha256>()
+}
+
+#[test]
 fn split_replacement_count_separates_dense_updates_from_additions() -> Result<()> {
     let base = two_word_image()?;
     let mut link = base.checksum().as_bytes().to_vec();

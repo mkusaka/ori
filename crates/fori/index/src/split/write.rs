@@ -120,12 +120,7 @@ impl<H: HashKind> Index<H> {
         delta.extend_from_slice(b"link");
         delta.extend_from_slice(&u32::try_from(link.len()).map_err(|_| bad())?.to_be_bytes());
         delta.extend_from_slice(&link);
-        for ext in &self.extensions {
-            if !matches!(&ext.tag, b"EOIE" | b"IEOT") {
-                let start = ext.payload.start.checked_sub(8).ok_or_else(bad)?;
-                delta.extend_from_slice(self.bytes.get(start..ext.payload.end).ok_or_else(bad)?);
-            }
-        }
+        super::forward::copy::<false>(&self.extensions, &self.bytes, &mut delta).ok_or_else(bad)?;
         encode::finish::<H>(&mut delta, 0, self.checksum.is_null())?;
         Ok(SplitWrite { base: fresh, delta })
     }
