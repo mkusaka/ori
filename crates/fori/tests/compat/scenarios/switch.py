@@ -5864,6 +5864,26 @@ esac
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_add_ambiguous(r):
+    seed(r)
+    r.write('next', b'next')
+    r.setup('add', 'next')
+    r.setup('commit', '-qm', 'next')
+    r.setup('branch', 'topic')
+    r.setup('tag', 'topic', 'HEAD~')
+    r.setup('branch', 'existing')
+    before = r.setup('for-each-ref')
+    log = r.setup('reflog', 'show', 'existing')
+    for args in [('-B', 'existing'), ('-qb', 'new')]:
+        yield step('worktree', 'add', '--no-checkout', *args, '../other', 'topic')
+        assert r.setup('for-each-ref') == before and r.setup('reflog', 'show', 'existing') == log
+        assert not (r.base/'other').exists() and not (r.root/'.git/worktrees').exists()
+    yield step('worktree', 'add', '--no-checkout', '-b', 'full', '../full', 'refs/heads/topic')
+    assert r.setup('rev-parse', 'full') == r.setup('rev-parse', 'HEAD')
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'worktree', 'add', '-B', 'existing', '../other', 'topic')
+    assert r.setup('rev-parse', 'existing') == r.setup('rev-parse', 'HEAD~')
+
+
 def worktree_add_branch_errors(r):
     seed(r)
     r.setup('branch', 'taken')
@@ -7309,6 +7329,54 @@ def module_helper_options(r):
     assert r.setup(*child, 'rev-parse', 'topic') == r.setup('rev-parse', ':sub')
 
 
+def module_remote_clone(r):
+    registered_child(r)
+    source = ('-C', '../child')
+    r.setup(*source, 'branch', 'earlier', 'HEAD^')
+    r.write('../child/a', b'new tip')
+    r.setup(*source, 'commit', '-qam', 'advance')
+    for branch, content in [('HEAD', b'new tip'), ('earlier', b'one')]:
+        if branch != 'HEAD':
+            r.setup('config', '-f', '.gitmodules', 'submodule.sub.branch', branch)
+            r.setup('commit', '-qam', 'choose branch')
+        dest = '../copy-' + branch
+        yield step('-c', 'protocol.file.allow=always', 'clone', '-q', '--recurse-submodules',
+                   '--remote-submodules', r.root.as_uri(), dest)
+        assert r.setup('-C', dest + '/sub', 'rev-parse', 'HEAD') == r.setup(*source, 'rev-parse', branch)
+        assert (r.base/('copy-' + branch)/'sub/a').read_bytes() == content
+
+
+def module_require_init(r):
+    registered_child(r)
+    pin = r.setup('rev-parse', ':sub')
+    helper = ('submodule--helper', 'update')
+    r.setup('submodule', 'deinit', 'sub')
+    yield step(*helper, '--require-init', 'sub', '--no-require-init')
+    assert not (r.root/'sub/.git').exists()
+    yield step(*helper, '--require-init', '--no-init', 'sub')
+    assert r.setup('-C', 'sub', 'rev-parse', 'HEAD') == pin
+    assert (r.root/'sub/a').read_bytes() == b'two'
+    r.write('sub/a', b'local')
+    yield step('submodule', 'update', '--require-init', 'sub')
+    assert (r.root/'sub/a').read_bytes() == b'local'
+    r.setup('submodule', 'deinit', '-f', 'sub')
+    yield step(*helper, '--init', '--require-init', '--no-require-init', 'sub')
+    assert r.setup('-C', 'sub', 'rev-parse', 'HEAD') == pin
+
+
+def module_require_clone(r):
+    registered_child(r)
+    pin = r.setup('rev-parse', ':sub')
+    for name, args in [('regular', ('submodule', 'update', '--require-init', 'sub')),
+                       ('staged', ('submodule--helper', 'update', 'sub', '--single-branch', '--require-init'))]:
+        r.setup('clone', '-q', r.root.as_uri(), '../' + name)
+        yield step('-C', '../' + name, '-c', 'protocol.file.allow=always', *args)
+        child = r.base/name/'sub'
+        assert (child/'a').read_bytes() == b'two'
+        assert r.setup('-C', str(child), 'rev-parse', 'HEAD') == pin
+        assert r.setup('-C', str(child), 'rev-parse', '--abbrev-ref', 'HEAD') == b'HEAD\n'
+
+
 def module_update_prefix(r):
     registered_child(r)
     helper = ('submodule--helper', 'update')
@@ -8064,6 +8132,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.helper-rejections': module_helper_rejections,
          'submodule.helper-options': module_helper_options,
          'submodule.helper-clone-options': module_helper_clone_options,
+         'submodule.remote-clone': module_remote_clone,
+         'submodule.require-init': module_require_init,
+         'submodule.require-clone': module_require_clone,
          'submodule.update-prefix': module_update_prefix,
          'submodule.recursive-prefix': module_recursive_prefix,
          'submodule.update-modes': module_update_modes,
@@ -8166,6 +8237,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.add-literal-dot': worktree_add_literal_dot,
          'worktree.add-literal-registration': worktree_add_literal_registration,
          'worktree.add-invalid-names': worktree_add_invalid_names,
+         'worktree.add-ambiguous': worktree_add_ambiguous,
          'worktree.add-branch-errors': worktree_add_branch_errors,
          'worktree.add-post-checkout': worktree_add_post_checkout,
          'worktree.add-inherit': worktree_add_inherit,

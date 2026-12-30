@@ -1817,6 +1817,100 @@ def sync_peers(base, trace, table):
             sync_peer(base/action/case, trace, table, action, case, seed)
 
 
+def initial_peer(base, trace, table, seed, staged, case):
+    r = Repo(base, FORI, trace, table, seed=seed)
+    root = r.root/'sub'
+    admin = r.dot/'modules/sub'
+    command = '-c protocol.file.allow=always submodule update --ref-format=' + seed.env['GIT_DEFAULT_REF_FORMAT'] + ' '
+    if staged:
+        command += '--single-branch '
+    offline = '--git-dir=.git/modules/sub --work-tree=sub '
+    phase, change = case.split('-')
+    saved = []
+
+    def image(paths):
+        return [(path.stat().st_ino, path.read_bytes()) if path.is_file() else None for path in paths]
+
+    if phase == 'blocked':
+        root.mkdir(exist_ok=True)
+        (root/'one').write_bytes(b'peer\n')
+        paths = [root/'one', r.dot/'config', r.dot/'index', r.root/'.gitmodules']
+        before = image(paths)
+        result = r.run(command + '--require-init sub', exe=FORI)
+        check(result.returncode == 1 and b'not an empty directory' in result.stderr
+              and image(paths) == before and not admin.exists()
+              and list(root.iterdir()) == [root/'one'], (case, result.returncode))
+        r.git('fsck --full --strict')
+        return
+
+    point = 'after-rename modules/sub/config' if staged else 'after-rename sub/.git'
+    if phase == 'locked':
+        point = 'after-create modules/sub/index.lock'
+
+    def state():
+        paths = [r.dot/'config', r.dot/'index', root/'.git', root/'one', root/'two', root/'peer', admin/'index']
+        # The ordinary clone still owns config.lock while relativizing the gitfile.
+        if staged or phase == 'locked':
+            paths.append(admin/'config')
+        return (image(paths), r.git(offline + 'symbolic-ref HEAD'), r.git(offline + 'rev-parse HEAD'))
+
+    def edit():
+        check(r.git(offline + 'rev-parse --show-ref-format') == seed.env['GIT_DEFAULT_REF_FORMAT'].encode(), case)
+        check(not (root/'one').exists() and not (admin/'index').exists(), 'not before first checkout')
+        if change == 'stage':
+            r.git(offline + 'update-index --add --cacheinfo 100644,' + r.git('rev-parse :one').decode() + ',peer')
+        elif change == 'index':
+            shutil.copyfile(seed.base/'origin/.git/index', admin/'index')
+        elif change == 'file':
+            (root/'one').write_bytes(b'peer\n')
+        elif change == 'extra':
+            (root/'peer').write_bytes(b'peer\n')
+        elif change == 'config':
+            r.git(offline + 'config test.owner peer')
+        elif change == 'pointer':
+            shutil.copyfile(root/'.git', base/'copy')
+            (base/'copy').replace(root/'.git')
+        elif change in ('attach', 'unrelated'):
+            r.git(offline + 'branch peer HEAD')
+            if change == 'attach':
+                r.git(offline + 'symbolic-ref HEAD refs/heads/peer')
+        elif change != 'unchanged':
+            raise AssertionError(change)
+        saved.append(state())
+
+    ok = change in ('unchanged', 'unrelated')
+    result = r.overlap(command + '--init sub', point, 'rev-parse :sub', pause_candidate=True, receipt=edit,
+                       held=['modules/sub/index.lock'] if phase == 'locked' else [], success=(ok, True))
+    check(result == (0 if ok else 128, 0) and not r.errors, (case, result, r.errors))
+    if ok:
+        check(r.git('-C sub rev-parse HEAD') == r.git('rev-parse :sub') and
+              r.git('-C sub rev-parse --abbrev-ref HEAD') == b'HEAD' and
+              (root/'one').read_bytes() == b'one\n' and (root/'two').read_bytes() == b'two\n', case)
+        if change == 'unrelated':
+            check(r.git('-C sub rev-parse peer') == r.git('rev-parse :sub'), 'lost unrelated branch')
+    else:
+        check(saved == [state()], ('changed initial checkout', case))
+    check(not list(r.root.rglob('*.lock')), ('checkout lock', case))
+    r.git('fsck --full --strict')
+    r.git('-C sub fsck --full --strict')
+
+
+def initial_peers(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table)
+    seed.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
+    seed.git('clone -q . ../origin')
+    seed.git('config -f .gitmodules submodule.sub.path sub')
+    seed.git('config -f .gitmodules submodule.sub.url ' + (seed.base/'origin').as_uri())
+    seed.git('add .gitmodules')
+    seed.git('update-index --add --cacheinfo 160000,' + seed.b + ',sub')
+    seed.git('commit -qm register')
+    for staged in (False, True):
+        for case in ('blocked-file', 'link-file', 'link-extra', 'link-stage', 'link-attach', 'link-unchanged',
+                     'locked-file', 'locked-extra', 'locked-index', 'locked-attach', 'locked-pointer',
+                     'locked-config', 'locked-unrelated', 'locked-unchanged'):
+            initial_peer(base/str(staged)/case, trace, table, seed, staged, case)
+
+
 def retained_peer(base, trace, table, seed, case):
     r = Repo(base/case, FORI, trace, table, seed=seed)
     root = r.root/'sub'
@@ -3848,6 +3942,7 @@ def main():
                 sync_peers(base/('sync-' + backend), trace, backend == 'reftable')
                 registration_peers(base/('registration-' + backend), trace, backend == 'reftable')
                 attached_peers(base/('attached-' + backend), trace, backend == 'reftable')
+                initial_peers(base/('initial-' + backend), trace, backend == 'reftable')
                 retained_peers(base/('retained-' + backend), trace, backend == 'reftable')
                 local_siblings(base/('local-' + backend), trace, backend == 'reftable')
         seed = Repo(base/'seed', GIT, {}, False)

@@ -557,31 +557,52 @@ fn install<'a, H: HashKind>(
     {
         return Err(Error::invalid("unexpected submodule repository"));
     }
-    crate::effects::gitlink::relativize(&child.repo)?;
-    let target = match target {
-        Target::None => return Ok(child),
-        Target::Pinned(id, fetch_depth) => {
-            if public.is_some() && policy.depth.is_some() {
-                fetch_pin(&mut child, id, fetch_depth, quiet, false)?;
-            }
-            id
+    let resolve = |repo: &Repository, name: &[u8]| {
+        crate::revision::refs::<H>(&repo.layout)?.resolve(fori_refs::RefName::qualified(name)?)
+    };
+    let mut tracking = None;
+    let id = match &target {
+        Target::None => {
+            crate::effects::gitlink::relativize(&child.repo)?;
+            return Ok(child);
         }
+        Target::Pinned(id, _) => *id,
         Target::Remote(None) => crate::revision::head::<H>(&child.repo.layout)?
             .id
             .ok_or_else(|| Error::invalid("unborn submodule remote HEAD"))?,
         Target::Remote(Some(branch)) => {
             let remote = child.repo.config.get("clone.defaultremotename").unwrap_or(b"origin");
-            let name = [b"refs/remotes/".as_slice(), remote, b"/", &branch].concat();
-            crate::revision::refs::<H>(&child.repo.layout)?
-                .resolve(fori_refs::RefName::qualified(&name)?)?
-                .id
-                .ok_or_else(|| Error::invalid("submodule remote branch not found"))?
+            let name = [b"refs/remotes/".as_slice(), remote, b"/", branch].concat();
+            let expected = resolve(&child.repo, &name)?;
+            let id = expected.id.ok_or_else(|| Error::invalid("submodule remote branch not found"))?;
+            tracking = Some((name, expected));
+            id
         }
     };
-    if switch::checkout(
-        &mut child,
-        &["-q".into(), "-f".into(), "--no-recurse-submodules".into(), "--detach".into(), target.to_string().into()],
-    )? != ExitStatus::Success
+    let checkout = crate::submodule::InitialCheckout::<H>::cloned(&child.repo)?;
+    crate::effects::gitlink::relativize(&child.repo)?;
+    let current = Repository::discover_child(&child.cwd, &child.overrides)?;
+    let checkout = checkout.linked(&child.repo, &current)?;
+    if let Target::Pinned(_, fetch_depth) = target
+        && public.is_some()
+        && policy.depth.is_some()
+    {
+        checkout.check(&child.repo)?;
+        fetch_pin(&mut child, id, fetch_depth, quiet, false)?;
+    }
+    let verify = |repo: &Repository| {
+        checkout.check(repo)?;
+        if let Some((name, expected)) = &tracking
+            && resolve(repo, name)? != *expected
+        {
+            return Err(Error::invalid("remote submodule branch changed before checkout"));
+        }
+        Ok(())
+    };
+    verify(&child.repo)?;
+    let hex = id.hex();
+    if switch::checkout_reconnected(&mut child, switch::Reconnected::Detached(hex.as_bytes()), &verify)?
+        != ExitStatus::Success
     {
         return Err(Error::invalid("submodule checkout failed"));
     }

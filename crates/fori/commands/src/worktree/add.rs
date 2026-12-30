@@ -638,12 +638,24 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         }
     }
     let mut objects = ctx.objects::<H>()?;
+    let mut ambiguous_start = false;
     let mut id = if orphan {
         create.get_or_insert(basename);
         crate::effects::index::check_write_config(ctx)?;
         fori_core::Id::null()
     } else {
-        let id = revision::resolve::<H>(ctx, start.as_bytes())
+        let resolved = if create.is_some() {
+            revision::parse_named::<H>(ctx, start.as_bytes(), revision::ambiguity::Hint::Any, true, &mut false).map(
+                |(rev, ambiguous)| {
+                    // A suffix such as ^0 selects an object, not a branch name.
+                    ambiguous_start = ambiguous && rev.name.is_some();
+                    rev
+                },
+            )
+        } else {
+            revision::resolve::<H>(ctx, start.as_bytes())
+        };
+        let id = resolved
             .map_err(|e| match e.reason() {
                 fori_core::Reason::Invalid(reason) if reason == "Needed a single revision" => {
                     Error::invalid(format!("invalid reference: {}", start.to_string_lossy()))
@@ -707,6 +719,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
                 return Ok(ExitStatus::Code(255));
             }
             Err(e) => return Err(e),
+        }
+        if ambiguous_start {
+            eprintln!("warning: refname '{}' is ambiguous.", start.to_string_lossy());
+            eprintln!("fatal: ambiguous object name: '{}'", start.to_string_lossy());
+            return Ok(ExitStatus::Code(255));
         }
     }
     if input.is_empty() {

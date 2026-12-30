@@ -89,11 +89,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 pub(crate) enum Reconnected<'a> {
     Detached(&'a [u8]),
+    Staged(&'a [u8]),
     Current,
     Branch { branch: &'a [u8], start: &'a [u8] },
 }
 
-// A forced first checkout must still own its empty destination under index.lock.
+// A first checkout must still own its empty destination under index.lock.
 pub(crate) fn checkout_reconnected(
     ctx: &mut Context<'_>,
     target: Reconnected<'_>,
@@ -109,6 +110,7 @@ pub(crate) fn checkout_reconnected(
     };
     let opts = match target {
         Reconnected::Detached(hex) => Options { name: Some(hex), detach: true, ..opts },
+        Reconnected::Staged(hex) => Options { name: Some(hex), detach: true, force: false, discard: false, ..opts },
         Reconnected::Current => opts,
         Reconnected::Branch { branch, start } => {
             Options { name: Some(start), create: Some(branch), replace: true, ..opts }

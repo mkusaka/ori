@@ -15,10 +15,11 @@ use std::{
 
 mod publish;
 mod reconnect;
+pub(crate) use reconnect::Checkout;
 
 enum Source<H: HashKind> {
     Clone(Vec<u8>),
-    Staged(claim::Claimed),
+    Staged(claim::Claimed, Box<Checkout<H>>),
     Retained(reconnect::Retained<H>),
 }
 
@@ -314,7 +315,7 @@ impl<H: HashKind> Fresh<H> {
                 let checkout = plan.checkout(&child)?;
                 (child, checkout)
             }
-            Source::Staged(_) => return Err(Error::invalid("unexpected staged add")),
+            Source::Staged(..) => return Err(Error::invalid("unexpected staged add")),
             Source::Clone(source) => {
                 let client = Standalone {
                     cwd: ctx.cwd.clone(),
@@ -328,7 +329,7 @@ impl<H: HashKind> Fresh<H> {
                     None => (self.dir, self.admin, None),
                 };
                 let child = clone::modules::checkout::<H>(client, &source, paths, quiet, None, policy, references)?;
-                let checkout = reconnect::Checkout::cloned(&child.repo)?;
+                let checkout = Checkout::cloned(&child.repo)?;
                 (child, checkout)
             }
         };
@@ -765,7 +766,8 @@ impl<H: HashKind> Fresh<H> {
             },
         )?;
         crate::config::set_local(&child, b"core.worktree", None)?;
-        self.source = Source::Staged(staging);
+        let checkout = Checkout::cloned(&child.repo)?;
+        self.source = Source::Staged(staging, Box::new(checkout));
         Ok(())
     }
 
@@ -860,7 +862,7 @@ impl<H: HashKind> Fresh<H> {
                     references,
                 )?
             }
-            Source::Staged(staging) => {
+            Source::Staged(staging, checkout) => {
                 if destination(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
                     != (self.dir.clone(), self.admin.clone())
                 {
@@ -872,13 +874,18 @@ impl<H: HashKind> Fresh<H> {
                 bootstrap::directory(self.admin.parent().ok_or_else(|| Error::invalid("missing modules directory"))?)?;
                 claim::move_new_at(staging.directory_handle()?, Path::new("admin"), rustix::fs::CWD, &self.admin)
                     .map_err(|e| Error::io("publish staged repository", &self.admin, e.into()))?;
-                let repo = Repository::discover_absorbed(&self.admin, &ctx.overrides)?;
-                let cwd = gitlink::reconnect(ctx, &self.path, &repo)?;
+                checkout.check_admin(&self.admin)?;
+                let previous = Repository::discover_absorbed(&self.admin, &ctx.overrides)?;
+                let cwd = gitlink::reconnect(ctx, &self.path, &previous)?;
                 let repo = Repository::discover_child(&cwd, &ctx.overrides)?;
+                let checkout = checkout.linked(&previous, &repo)?;
+                checkout.check(&repo)?;
                 let mut child = super::children::context(repo, cwd, &ctx.overrides, ctx.out);
-                let args =
-                    ["-q".into(), "--detach".into(), "--no-recurse-submodules".into(), self.target.to_string().into()];
-                if switch::checkout(&mut child, &args)? != ExitStatus::Success {
+                let hex = self.target.hex();
+                let target = switch::Reconnected::Staged(hex.as_bytes());
+                if switch::checkout_reconnected(&mut child, target, &|repo| checkout.check(repo))?
+                    != ExitStatus::Success
+                {
                     return Err(Error::invalid("staged submodule checkout failed"));
                 }
                 child

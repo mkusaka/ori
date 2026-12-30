@@ -7,6 +7,7 @@ pub(crate) mod deinit;
 mod edit;
 mod foreach;
 mod fresh;
+pub(crate) use fresh::Checkout as InitialCheckout;
 mod mapping;
 mod options;
 pub(crate) use mapping::contents as manifest_contents;

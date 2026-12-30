@@ -28,10 +28,13 @@ fn identity(admin: &Path) -> Result<(u64, u64)> {
 // The two directories may move from private staging to their public names.
 // Compare the original files at the new location, never adopt a public baseline.
 #[derive(PartialEq)]
-pub(super) struct Checkout<H: HashKind> {
+pub(crate) struct Checkout<H: HashKind> {
     root: (u64, u64),
     admin: (u64, u64),
-    files: [Option<Stamp>; 4],
+    gitfile: Option<Stamp>,
+    config: Option<Stamp>,
+    private_config: Option<Stamp>,
+    head_file: Option<Stamp>,
     index: Option<Stamp>,
     head: fori_refs::Resolved<H>,
 }
@@ -47,18 +50,16 @@ impl<H: HashKind> Checkout<H> {
         Ok(Self {
             root: identity(root)?,
             admin: identity(admin)?,
-            files: [
-                Stamp::get(&root.join(".git"))?,
-                Stamp::get(&admin.join("config"))?,
-                Stamp::get(&admin.join("config.worktree"))?,
-                Stamp::get(&admin.join("HEAD"))?,
-            ],
+            gitfile: Stamp::get(&root.join(".git"))?,
+            config: Stamp::get(&admin.join("config"))?,
+            private_config: Stamp::get(&admin.join("config.worktree"))?,
+            head_file: Stamp::get(&admin.join("HEAD"))?,
             index: Stamp::get(&layout.index_file)?,
             head: revision::head::<H>(layout)?,
         })
     }
 
-    pub(super) fn cloned(repo: &Repository) -> Result<Self> {
+    pub(crate) fn cloned(repo: &Repository) -> Result<Self> {
         let checkout = Self::capture(repo)?;
         if checkout.index.is_some() {
             return Err(Error::invalid("unexpected index in new submodule"));
@@ -66,7 +67,40 @@ impl<H: HashKind> Checkout<H> {
         Ok(checkout)
     }
 
-    pub(super) fn check(&self, repo: &Repository) -> Result<()> {
+    pub(super) fn check_admin(&self, admin: &Path) -> Result<()> {
+        if self.admin != identity(admin)?
+            || self.config != Stamp::get(&admin.join("config"))?
+            || self.private_config != Stamp::get(&admin.join("config.worktree"))?
+            || self.head_file != Stamp::get(&admin.join("HEAD"))?
+            || self.index != Stamp::get(&admin.join("index"))?
+        {
+            return Err(Error::invalid("staged submodule changed during publication"));
+        }
+        Ok(())
+    }
+
+    // Reconnecting a staged admin creates a new worktree. Relativizing an
+    // in-place clone changes only the pointer and its reciprocal setting.
+    pub(crate) fn linked(mut self, previous: &Repository, repo: &Repository) -> Result<Self> {
+        let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
+        if repo.config.get("core.worktree") != Some(&crate::rev_parse::relative(&repo.layout.git_dir, root))
+            || !settings(&previous.config).eq(settings(&repo.config))
+        {
+            return Err(Error::invalid("submodule configuration changed during clone"));
+        }
+        let current = Self::cloned(repo)?;
+        if previous.layout.worktree.is_none() {
+            self.root = current.root;
+        }
+        self.gitfile = current.gitfile;
+        self.config = current.config;
+        if self != current {
+            return Err(Error::invalid("submodule changed during clone"));
+        }
+        Ok(current)
+    }
+
+    pub(crate) fn check(&self, repo: &Repository) -> Result<()> {
         if *self != Self::capture(repo)? {
             return Err(Error::invalid("submodule changed before checkout"));
         }

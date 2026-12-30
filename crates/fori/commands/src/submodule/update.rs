@@ -118,11 +118,11 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
             }
             b"--recursive" => opts.recursive = true,
             b"--single-branch" | b"--no-single-branch" => opts.single = Some(arg == "--single-branch"),
-            b"--init" | b"-i" => opts.init = true,
+            b"--init" | b"-i" | b"--require-init" => opts.init = true,
             b"--recommend-shallow" | b"--no-recommend-shallow" => opts.ignore_shallow = arg == "--no-recommend-shallow",
             b"--dissociate" => opts.references.dissociate = true,
             [b'-', b'j', n @ ..] if !n.is_empty() => jobs = Some(("switch `j'", n)),
-            b"--progress" | b"--require-init" => return Err(Error::unsupported("submodule update option")),
+            b"--progress" => return Err(Error::unsupported("submodule update option")),
             b"--remote" => opts.remote = true,
             b"--no-fetch" | b"-N" => opts.no_fetch = true,
             a => {
@@ -370,7 +370,10 @@ pub(super) fn direct(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     if !opts.super_prefix.is_empty() && !ctx.repo.layout.prefix.is_empty() {
         return Err(Error::unsupported("submodule with both prefix and super-prefix"));
     }
-    if progress || require_init {
+    // All fresh and retained clones already require an empty destination.
+    // Apply the implication after parsing, independently of --no-init.
+    opts.init |= require_init;
+    if progress {
         return Err(Error::unsupported("submodule update option"));
     }
     if let Some(n) = jobs {
