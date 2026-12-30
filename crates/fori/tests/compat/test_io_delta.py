@@ -9,7 +9,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from io_delta import changes, load, main, read_log
+from io_delta import changes, load, main, read_log, writer_plan
+from mixed_jobs import KINDS, SYSTEMS
+from writers import IO_WRITERS
 import io_errors
 
 
@@ -26,6 +28,232 @@ def archive(root, lines, platform='ubuntu-24.04-arm', shard=0):
     root.mkdir(exist_ok=True)
     with ZipFile(root / f'writer-errors-{platform}-{shard}.zip', 'w') as z:
         z.writestr(KIND + '.log', '\n'.join(lines))
+
+
+ARM = 'ubuntu-24.04-arm'
+
+
+def receipts(writer='add', path='.git/index.lock'):
+    lines = [BASE, 'site targets add [["write",1,".git/index.lock"]]', 'site trials add 3',
+             PASS.replace('ENOSPC', 'full disk'), PASS, PASS.replace('ENOSPC', 'EIO').replace('28)', '5)'),
+             'I/O writers 1 planned 3 passed 3 failures 0']
+    return [line.replace('add', writer).replace('.git/index.lock', path) for line in lines]
+
+
+class Inventory(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.old, self.new = Path(tmp.name)/'old', Path(tmp.name)/'new'
+        archive(self.old, receipts())
+        archive(self.new, receipts())
+
+    def run_delta(self, *flags):
+        output = StringIO()
+        with redirect_stdout(output), patch('sys.argv', ['io_delta', str(self.old), str(self.new), *flags]):
+            code = main()
+        return code, output.getvalue()
+
+    def test_real_assignments(self):
+        for platform in SYSTEMS:
+            plan = writer_plan(platform)
+            self.assertEqual(len({name for name, _ in plan}), 24 if platform == 'macos-26' else 6)
+            self.assertCountEqual([(kind, writer) for (_, kind), writers in plan.items() for writer in writers],
+                                  [(kind, writer) for kind in KINDS for writer in IO_WRITERS])
+
+    def test_matching_partial_runs_do_not_prove_coverage(self):
+        self.assertEqual(self.run_delta('--require-targets')[0], 0)
+        code, output = self.run_delta('--require-plan', ARM)
+        self.assertEqual(code, 1)
+        self.assertIn('no valid log', output)
+        self.assertIn('missing baselines', output)
+
+    @patch('io_delta.io_jobs', return_value=[dict(os=ARM, shard=0, writers='sha1-files add')])
+    def test_plan_requires_targets_but_does_not_freeze_before_sharding(self, jobs):
+        next(self.old.glob('*.zip')).rename(self.old/f'writer-errors-{ARM}-9.zip')
+        self.assertEqual(self.run_delta('--require-plan', ARM)[0], 0)
+        lines = receipts()
+        del lines[1]
+        archive(self.new, lines)
+        code, output = self.run_delta('--require-plan', ARM)
+        self.assertEqual(code, 1)
+        self.assertIn('incomplete writer target inventory', output)
+
+    @patch('io_delta.io_jobs', return_value=[dict(os=ARM, shard=1, writers='sha1-files add')])
+    def test_displaced_writer_cannot_repair_failure(self, jobs):
+        archive(self.old, [BASE, FAIL, RED])
+        code, output = self.run_delta('--require-plan', ARM, '--details')
+        self.assertEqual(code, 1)
+        self.assertIn("unassigned baselines: ['add']", output)
+        self.assertIn('no later baseline', output)
+        self.assertNotIn('now passed', output)
+
+    @patch('io_delta.io_jobs', return_value=[dict(os=ARM, shard=0, writers='sha1-files add reset')])
+    def test_missing_writer_keeps_valid_sibling_sites(self, jobs):
+        archive(self.old, [BASE, FAIL, RED])
+        code, output = self.run_delta('--require-plan', ARM)
+        self.assertEqual(code, 1)
+        self.assertIn("missing baselines: ['reset']", output)
+        self.assertIn('now passed', output)
+
+    @patch('io_delta.io_jobs', return_value=[dict(os=ARM, shard=0, writers='sha1-files add\nsha256-files add')])
+    def test_missing_format_and_truncated_format_do_not_hide_sibling(self, jobs):
+        for damage in ('missing', 'truncated', 'complete'):
+            archive(self.new, receipts())
+            if damage != 'missing':
+                lines = receipts() if damage == 'complete' else receipts()[:-1]
+                with ZipFile(next(self.new.glob('*.zip')), 'a') as z:
+                    z.writestr('sha256-files.log', '\n'.join(lines).replace('sha1-files', 'sha256-files'))
+            code, output = self.run_delta('--require-plan', ARM, '--details')
+            self.assertEqual(code, int(damage != 'complete'))
+            self.assertEqual('no valid log' in output, damage != 'complete')
+            rows = [json.loads(line) for line in output.splitlines() if line.startswith('{')]
+            self.assertEqual(sum(row['key'][1] == KIND for row in rows), 3)
+            self.assertEqual(sum(row['key'][1] == 'sha256-files' for row in rows),
+                             3 if damage == 'complete' else 0)
+
+    @patch('io_delta.io_jobs', return_value=[dict(os=ARM, shard=0, writers='sha1-files add')])
+    def test_plan_does_not_hide_another_platform_failure(self, jobs):
+        archive(self.new, [BASE, FAIL, RED], platform='macos-26')
+        code, output = self.run_delta('--require-plan', ARM, '--details')
+        self.assertEqual(code, 1)
+        self.assertIn('no earlier baseline', output)
+        self.assertIn('macos-26', output)
+        self.assertNotIn('no valid log', output)
+
+    def test_details_distinguish_new_sites_from_exact_recovery(self):
+        archive(self.old, [BASE, FAIL, RED])
+        code, output = self.run_delta('--details')
+        self.assertEqual(code, 0)
+        rows = [json.loads(line) for line in output.splitlines() if line.startswith('{')]
+        self.assertCountEqual([row['label'] for row in rows], ['new receipt', 'new receipt', 'now passed'])
+        for row in rows:
+            self.assertEqual(row['after'], 'passed')
+            if row['label'] == 'now passed':
+                self.assertEqual(row['before'], 'failure: Git retry succeeded')
+                self.assertEqual(row['key'], [ARM, KIND, 'add', 'ENOSPC', "('write', 1, '.git/index.lock', 28)"])
+            else:
+                self.assertIsNone(row['before'])
+
+    def test_shifted_positive_does_not_cancel_lost_site(self):
+        archive(self.new, receipts(path='../copy/.git/config.lock'))
+        code, output = self.run_delta('--details')
+        self.assertEqual(code, 1)
+        rows = [json.loads(line) for line in output.splitlines() if line.startswith('{')]
+        self.assertCountEqual([row['label'] for row in rows], ['lost receipt'] * 3 + ['new receipt'] * 3)
+        self.assertNotIn('now passed', output)
+        self.assertEqual(self.run_delta()[0], code)
+
+    def test_details_keep_unchanged_sites_and_failure_status(self):
+        for lines, label, status in [(receipts(), 'still passed', 0), ([BASE, FAIL, RED], 'repeated', 1)]:
+            archive(self.old, lines)
+            archive(self.new, lines)
+            code, output = self.run_delta('--details')
+            self.assertEqual(code, status)
+            self.assertEqual(code, self.run_delta()[0])
+            self.assertIn(label, output)
+
+
+class PublishedRetries(unittest.TestCase):
+    kind = 'sha1-reftable'
+    site = "('write', 1, '.git/reftable/tmp', 28)"
+    maintenance = 'verified Git and native maintenance only commit-amend [(1, 5)]'
+    published = 'verified exact published transaction and pending compaction commit-amend ' + site
+
+    def trial(self, writer, markers):
+        baseline = f"{writer} {self.kind} baseline {{'write': 1}}"
+        failure = f"FAIL {writer} ENOSPC {self.site} RuntimeError(('retry differs from uninterrupted run', []))"
+        return [baseline, *markers, failure, RED]
+
+    def paired_lines(self):
+        peer = "('write', 7, '.git/reftable/draft.temp', 28)"
+        match = f'commit-amend {self.site} Git {peer} full True'
+        lines = [line.replace(KIND, self.kind) for line in receipts('commit-amend', '.git/reftable/tmp')]
+        lines[3:3] = ['late counterpart ' + match, 'verified late Git retry ' + match]
+        lines.insert(-1, "commit-amend late retry counts {'verified': 1}")
+        return lines, peer
+
+    def test_paired_git_requires_a_success_at_the_identical_native_fault(self):
+        lines, peer = self.paired_lines()
+        pairs = {}
+        _, sites, _ = read_log(lines, self.kind, require_targets=True, pairs=pairs)
+        self.assertEqual(len(sites), 3)
+        self.assertEqual(pairs, {('commit-amend', 'full disk', self.site): peer})
+        for i in (3, 4, 5, 8):
+            with self.subTest(missing=lines[i]), self.assertRaises(ValueError):
+                read_log(lines[:i] + lines[i+1:], self.kind)
+        for old, new in [('full True', 'full False'), (', 1,', ', 2,'), ('commit-amend', 'pull'),
+                         (peer, peer.replace('28)', '5)')), ('verified\': 1', 'verified\': 2')]:
+            changed = [line.replace(old, new) if i in (3, 4, 8) else line for i, line in enumerate(lines)]
+            with self.subTest(change=new), self.assertRaises(ValueError):
+                read_log(changed, self.kind)
+        for damaged in (lines[3:5] + lines[:3] + lines[5:], lines[:2] + lines[3:5] + lines[2:3] + lines[5:],
+                        lines[:3] + lines[3:5][::-1] + lines[5:], lines[:4] + lines[3:],
+                        lines[:4] + [lines[4].replace('7,', '8,')] + lines[5:]):
+            with self.assertRaises(ValueError):
+                read_log(damaged, self.kind)
+
+    def test_verified_counterpart_alone_does_not_pass_the_ordinary_trial(self):
+        lines, _ = self.paired_lines()
+        lines[5] = lines[5].replace('verified site ', 'FAIL ') + ' RuntimeError()'
+        lines[-1] = 'I/O writers 1 planned 3 passed 2 failures 1'
+        with self.assertRaisesRegex(ValueError, 'inconsistent late retry counts'):
+            read_log(lines, self.kind)
+        lines[8] = "commit-amend late retry counts {'failed': 1}"
+        pairs = {}
+        _, sites, _ = read_log(lines, self.kind, pairs=pairs)
+        self.assertFalse(pairs)
+        self.assertNotEqual(sites['commit-amend', 'full disk', self.site], 'passed')
+        lines[8] = lines[8].replace('1', '2')
+        with self.assertRaisesRegex(ValueError, 'exceed ordinary'):
+            read_log(lines, self.kind)
+
+    def test_late_subset_never_removes_failure(self):
+        for writer, markers in [
+                ('commit-amend', [self.maintenance, self.published]),
+                ('pull', [self.maintenance.replace('commit-amend', 'pull'),
+                          'verified committed HEAD and maintenance-only recovery pull old new']),
+                ('merge-driver', [self.maintenance.replace('commit-amend', 'merge-driver'),
+                                  f'verified pending merge reference only {self.site} tree original index']),
+                ('filter-branch', [f'verified filter pair before retry compact {self.site} new old'])]:
+            late = set()
+            lines = self.trial(writer, markers)
+            _, sites, _ = read_log(lines, self.kind, late=late)
+            self.assertEqual(late, {(writer, 'ENOSPC', self.site)})
+            self.assertEqual(sites, read_log(lines, self.kind)[1])
+            self.assertEqual(sites[late.pop()], 'failure: retry differs from uninterrupted run')
+
+    def test_do_not_infer_publication_from_a_retry_failure(self):
+        for markers in ([], [self.maintenance], [self.published, self.maintenance],
+                        [self.maintenance, self.published.replace('1,', '2,')],
+                        [self.maintenance.replace('commit-amend', 'push'), self.published],
+                        [self.maintenance, self.published, self.published]):
+            late = set()
+            read_log(self.trial('commit-amend', markers), self.kind, late=late)
+            self.assertFalse(late)
+        guard = f'verified filter pair before retry guard {self.site} new old'
+        read_log(self.trial('filter-branch', [guard]), self.kind, late=late)
+        self.assertFalse(late)
+
+    def test_full_disk_evidence_does_not_leak_into_one_shot_fault(self):
+        lines = self.trial('commit-amend', [self.maintenance, self.published])
+        lines.insert(1, 'site trials commit-amend 2')
+        lines.insert(-2, 'verified site commit-amend full disk ' + self.site)
+        lines[-1] = 'I/O writers 1 planned 2 passed 1 failures 1'
+        late = set()
+        read_log(lines, self.kind, late=late)
+        self.assertFalse(late)
+
+    def test_invalid_summary_discards_late_evidence(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lines = self.trial('commit-amend', [self.maintenance, self.published])
+            with ZipFile(root/f'writer-errors-{ARM}-0.zip', 'w') as z:
+                z.writestr(self.kind+'.log', '\n'.join(lines[:-1]))
+            late = set()
+            _, sites, issues = load(root, late=late)
+            self.assertFalse(sites or late)
+            self.assertIn('missing I/O summary', issues[0][-1])
 
 
 class Delta(unittest.TestCase):

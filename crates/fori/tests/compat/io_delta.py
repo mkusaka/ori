@@ -7,6 +7,8 @@ import re
 from zipfile import BadZipFile, ZipFile
 import zlib
 
+from mixed_jobs import SYSTEMS, io_jobs
+
 
 ARCHIVE = re.compile(r'writer-errors-(.+)-[0-9]+\.zip')
 LOG = re.compile(r'(sha1|sha256)-(files|reftable)\.log')
@@ -54,7 +56,40 @@ def planned_sites(writer, events, baseline):
     return writes + ordinary
 
 
-def read_log(lines, kind, *, require_targets=False):
+MAINTENANCE = 'verified Git and native maintenance only '
+PUBLISHED = 'verified exact published transaction and pending compaction '
+MERGE = 'verified pending merge reference only '
+HEAD = 'verified committed HEAD and maintenance-only recovery '
+FILTER = 'verified filter pair before retry '
+
+
+def pending_compaction(markers, writer, site):
+    """Only attribute a late retry to the first image observed in this trial."""
+    if writer == 'filter-branch':
+        return len(markers) == 1 and markers[0].startswith(f'{FILTER}compact {site} ')
+    if len(markers) != 2 or not markers[0].startswith(f'{MAINTENANCE}{writer} '):
+        return False
+    if writer in ('merge-pending', 'merge-driver'):
+        return markers[1].startswith(f'{MERGE}{site} ')
+    if writer == 'pull':
+        return markers[1].startswith(f'{HEAD}pull ')
+    return markers[1] == f'{PUBLISHED}{writer} {site}'
+
+
+def paired_retry(receipts, writer, mode, site, error):
+    prefix = f'{writer} {site} Git '
+    suffix = f" full {mode == 'full disk'}"
+    if len(receipts) == 2:
+        first, verified = receipts
+        if first == verified and first.startswith(prefix) and first.endswith(suffix):
+            peer = first[len(prefix):-len(suffix)]
+            match = SITE.fullmatch(f'{writer} {mode} {peer}')
+            if match and match[4] == error and (mode != 'full disk' or peer.startswith("('write', ")):
+                return peer
+    raise ValueError(f'unmatched late Git retry: {writer} {mode} {site}')
+
+
+def read_log(lines, kind, *, require_targets=False, late=None, pairs=None):
     baselines = {}
     targets = {}
     refused = set()
@@ -62,12 +97,39 @@ def read_log(lines, kind, *, require_targets=False):
     sites = {}
     extra = []
     summary = None
+    markers = []
+    receipts = []
+    paired = Counter()
+    reported = {}
     failures = special_passes = linked_failures = supplemental_failures = 0
     for line in lines:
         if summary is not None:
             raise ValueError('data after I/O summary')
         summary = SUMMARY.fullmatch(line)
         if summary:
+            continue
+        if line.startswith(('late counterpart ', 'verified late Git retry ')):
+            prefix = 'late counterpart ' if not receipts else 'verified late Git retry '
+            if (len(receipts) == 2 or not line.startswith(prefix) or not kind.endswith('-reftable')
+                    or line[len(prefix):].partition(' ')[0] not in expected):
+                raise ValueError('unexpected late retry receipt')
+            receipts.append(line[len(prefix):])
+            continue
+        totals = re.fullmatch(r'(\S+) late retry counts (.*)', line)
+        if totals:
+            writer, text = totals.groups()
+            if (writer not in baselines or writer in reported or receipts
+                    or not re.fullmatch(r"\{'(?:verified|failed)': [1-9]\d*(?:, '(?:verified|failed)': [1-9]\d*)?\}", text)):
+                raise ValueError(f'invalid late retry counts: {line}')
+            counts = json.loads(text.replace("'", '"'))
+            if len(counts) != text.count(':') or counts.get('verified', 0) != paired[writer]:
+                raise ValueError(f'inconsistent late retry counts: {line}')
+            reported[writer] = counts.get('failed', 0)
+            continue
+        if late is not None and line.startswith((MAINTENANCE, PUBLISHED, MERGE, HEAD, FILTER)):
+            # More than two receipts are ambiguous. Never carry them to the next fault.
+            if len(markers) < 3:
+                markers.append(line)
             continue
         if line.startswith(('verified MIDX ', 'verified migration peer ', 'verified retirement ',
                             'verified merge cleanup without replay ',
@@ -93,6 +155,7 @@ def read_log(lines, kind, *, require_targets=False):
             continue
         baseline = re.match(r'^(\S+) (sha\S+) baseline ', line)
         if baseline:
+            markers.clear()
             if baseline[2] != kind or baseline[1] in baselines:
                 raise ValueError(f'wrong or duplicate baseline: {line}')
             baselines[baseline[1]] = line[baseline.end():]
@@ -115,6 +178,9 @@ def read_log(lines, kind, *, require_targets=False):
                 if (body.startswith(('retirement ', 'MIDX ', 'migration peer ', 'merge-driver retirement '))
                         and not body.startswith(('retirement baseline ', 'MIDX setup ', 'merge-driver retirement baseline '))):
                     supplemental_failures += 1
+                if receipts:
+                    raise ValueError('late retry without an ordinary fault')
+                markers.clear()
                 extra.append(body)
                 continue
             message = body[match.end():].strip()
@@ -133,9 +199,26 @@ def read_log(lines, kind, *, require_targets=False):
         if (writer not in baselines or key in sites or (mode == 'EIO') != (error == '5')
                 or (writer in targets or require_targets) and writer not in expected):
             raise ValueError(f'unexpected or duplicate site: {key}')
+        if writer in reported:
+            raise ValueError(f'ordinary site after late retry counts: {writer}')
+        if receipts and outcome == 'passed':
+            peer = paired_retry(receipts, writer, mode, site, error)
+            paired[writer] += 1
+            if pairs is not None:
+                pairs[key] = peer
+        receipts.clear()
         sites[key] = outcome
+        if (late is not None and kind.endswith('-reftable') and outcome == 'failure: retry differs from uninterrupted run'
+                and pending_compaction(markers, writer, site)):
+            late.add(key)
+        markers.clear()
     if not summary:
         raise ValueError('missing I/O summary')
+    if receipts or paired.keys() - reported.keys():
+        raise ValueError('incomplete late retry evidence')
+    failed_sites = Counter(key[0] for key, result in sites.items() if result != 'passed')
+    if any(n > failed_sites[writer] for writer, n in reported.items()):
+        raise ValueError('late failures exceed ordinary failures')
     count, planned, passed, failed = map(int, summary.groups())
     successes = sum(value == 'passed' for value in sites.values())
     if targets or (require_targets and baselines):
@@ -196,36 +279,71 @@ def logs(directory):
                 yield path.name, archive[1], kind, member(z, name)
 
 
-def load(directory, *, require_targets=False):
+def writer_plan(platform):
+    """Map each numbered archive and format to its assigned ordinary writers."""
+    linux = 'ubuntu-24.04-arm' if platform == 'macos-26' else platform
+    plan = {}
+    for row in io_jobs(linux):
+        if row['os'] != platform or row['shard'] == 'volume':
+            continue
+        name = f"writer-errors-{platform}-{row['shard']}.zip"
+        for line in row['writers'].splitlines():
+            kind, *writers = line.split()
+            plan[name, kind] = set(writers)
+    return plan
+
+
+def load(directory, *, require_targets=False, require_plan=None, late=None, pairs=None):
     selected = set()
     outcomes = {}
     other = []
+    remaining = writer_plan(require_plan) if require_plan else {}
     for name, system, kind, lines in logs(directory):
+        assigned = system == require_plan
+        local = set() if late is not None else None
+        peers = {}
         try:
-            writers, sites, extra = read_log(lines, kind, require_targets=require_targets)
+            writers, sites, extra = read_log(lines, kind, require_targets=require_targets or assigned,
+                                            late=local, pairs=peers)
         except ValueError as exc:
             # A failed control can truncate just one format. Keep its sibling's
             # receipts, but never use any evidence from the incomplete log.
             other.append((name, kind, f'invalid log: {exc}'))
             continue
+        if assigned:
+            planned = remaining.pop((name, kind), set())
+            if writers != planned:
+                other.append((name, kind, f'missing baselines: {sorted(planned - writers)}; '
+                              f'unassigned baselines: {sorted(writers - planned)}'))
+                # A displaced shard must not turn an earlier failure into a pass.
+                writers &= planned
+                sites = {key: result for key, result in sites.items() if key[0] in writers}
         for writer in writers:
             key = (system, kind, writer)
             if key in selected:
                 raise ValueError(f'duplicate selection {key}')
             selected.add(key)
+        if pairs is not None:
+            pairs.update({(system, kind, *key): peer for key, peer in peers.items() if key in sites})
+        if local:
+            late.update((system, kind, *key) for key in local if key in sites)
         outcomes.update({(system, kind, *key): result for key, result in sites.items()})
         other.extend((name, kind, line) for line in extra)
+    for (name, kind), writers in remaining.items():
+        other.append((name, kind, f'no valid log for {len(writers)} assigned writers'))
     if not selected and not other:
         raise ValueError(f'{directory}: no writer evidence')
     return selected, outcomes, other
 
 
-def changes(before, after):
+def changes(before, after, *, details=False):
     previous, old, _ = before
     current, new, _ = after
     for key in sorted(old.keys() | new.keys()):
         left, right = old.get(key), new.get(key)
         if right == 'passed' and left in (None, 'passed'):
+            if details:
+                yield 'still passed' if left else 'new receipt', key, left, right
             continue
         if not left:
             label = 'newly reported' if key[:3] in previous else 'no earlier baseline'
@@ -250,18 +368,35 @@ def main():
     parser.add_argument('before', type=Path)
     parser.add_argument('after', type=Path)
     parser.add_argument('--require-targets', action='store_true', help='require baseline target lists in AFTER')
+    parser.add_argument('--require-plan', choices=SYSTEMS,
+                        help='require all assigned AFTER logs, baselines and targets for this platform')
+    parser.add_argument('--details', action='store_true', help='print every site as JSON, including new positives')
     args = parser.parse_args()
-    before, after = load(args.before), load(args.after, require_targets=args.require_targets)
+    before = load(args.before)
+    late = set()
+    pairs = {}
+    after = load(args.after, require_targets=args.require_targets, require_plan=args.require_plan, late=late, pairs=pairs)
     for label, (writers, sites, other) in [('before', before), ('after', after)]:
         print(label, len(writers), 'successful baselines;', dict(Counter(sites.values())))
         for path, kind, failure in other:
             print(label, 'separate failure', path, kind, failure)
     counts = Counter()
-    for label, key, left, right in changes(before, after):
+    for label, key, left, right in changes(before, after, details=args.details):
         counts[label] += 1
-        print(label, *key, left or '?', '->', right or '?')
-    print('Reported differences only; verify archive coverage separately.', dict(counts))
-    return int(bool(before[2] or after[2]) or any(label != 'now passed' for label in counts))
+        if args.details:
+            print(json.dumps(dict(label=label, key=key, before=left, after=right,
+                                  pending_retry=key in late, verified_git_retry=pairs.get(key))))
+        else:
+            print(label, *key, left or '?', '->', right or '?')
+    for platform in sorted({key[0] for key in after[0]}):
+        matched = Counter(key[2] for key in pairs if key[0] == platform)
+        print('after', platform, 'verified late Git retries', sum(matched.values()), dict(sorted(matched.items())))
+        writers = Counter(key[2] for key in late if key[0] == platform)
+        print('after', platform, 'retry differences with pending compaction evidence', sum(writers.values()),
+              dict(sorted(writers.items())))
+    print('Reported sites only; verify run identity and digests separately.', dict(counts))
+    unresolved = counts.keys() - {'now passed', 'still passed', 'new receipt'}
+    return int(bool(before[2] or after[2] or unresolved))
 
 
 if __name__ == '__main__':

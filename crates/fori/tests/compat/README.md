@@ -39,7 +39,21 @@ For runs that emit `site targets`, use `python3 -B io_delta.py BEFORE AFTER --re
 
 Each target list records the uninterrupted operation, ordinal and destination before replay. Expect a persistent full disk at each write, then one ENOSPC and one EIO per target in trace order. The reader checks leaf-specific ordinals, operation counts, fault receipts and totals. A missing or shifted positive site from BEFORE is a `lost receipt` if the writer still has a baseline, otherwise a `lost baseline`. Both require review. A new plan may legitimately move a site; do not infer damage or repair from the count alone.
 
-Save each `fori-ci/mixed-io-*` run's `writer-errors-*.zip` artifacts in a separate directory. Verify the revision, digests and expected archive inventory first. From this directory run `python3 -B io_delta.py BEFORE AFTER`. A nonzero exit reports later failures, unresolved earlier failures or malformed evidence. A zero exit covers only the supplied writer logs. The tool does not verify the volume trials, durability matrix, workflow status or missing shards.
+Save each `fori-ci/mixed-io-*` run's `writer-errors-*.zip` artifacts in a separate directory. Verify the revision, digests and expected archive inventory first. From this directory run `python3 -B io_delta.py BEFORE AFTER`. A nonzero exit reports later failures, unresolved earlier failures or malformed evidence. By default, a zero exit covers only the supplied writer logs. Two runs missing the same shard can agree. The tool does not verify the volume trials, durability matrix or workflow status.
+
+For a complete platform at the AFTER revision, run:
+
+```sh
+python3 -B io_delta.py BEFORE AFTER --require-plan ubuntu-24.04-arm --details
+```
+
+`--require-plan` checks the numbered shards, formats, successful writer baselines and target lists against `mixed_jobs.io_jobs` for that platform in AFTER. A writer in the wrong shard cannot prove a repair. Other platforms present in the directories are still compared. Check BEFORE separately at its own revision: assignments and writer lists can change. Use `macos-26` for the numbered Mac archives, not the paired job numbers.
+
+`--details` prints one JSON object per site alongside the summaries. The `key` contains the platform, format, writer, fault mode and printed site tuple. `before` and `after` are null when the corresponding receipt is absent. A `new receipt` is a positive result without an earlier observation at that key, not a repair. A `still passed` site matched both times. For example, when several config updates become one, review the new lock writes, closes and renames alongside every missing old site. The additional rows do not change the exit status.
+
+The per-platform pending-compaction count is a subset of AFTER's ordinary retry differences, not a deduction from the failures. `pending_retry: true` requires the published-image and maintenance receipts for the same trial, or an explicit pending filter pair. A completed-list guard failure is separate. False can also mean the producer did not report the first image. Even if maintenance on a copy restores the expected stack, compare the actual command retries from equivalent interrupted images.
+
+For newer logs, `verified_git_retry` gives the Git fault tuple only when `late counterpart` and `verified late Git retry` agree and the matching ordinary site passed. The reader checks the writer, native site, errno, persistence and verified count. A later failure of the ordinary trial still counts as a failure. Neither a missing marker set in an older log nor a zero matched count proves that every expected fault was compared. Verify coverage against the tested producer's selection.
 
 A baseline describes one writer in one format. A site also identifies the platform, fault mode, operation, ordinal, exact path and errno. Full-disk writes stay separate from one-shot ENOSPC. A changed ordinal or path may describe the same purpose, but is not evidence that the old trial passed. `now passed` requires a positive receipt after the live trial and its recovery checks. It means the trial met its policy, not necessarily that the interrupted command or retry returned zero.
 
