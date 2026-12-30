@@ -1229,9 +1229,6 @@ impl LogDiff {
     fn minimum(&self, inherited: usize) -> usize {
         if self.opts.abbrev.is_some() { self.opts.width() } else { inherited }
     }
-    pub(crate) fn find_object<H: HashKind>(&mut self, id: Id<H>) {
-        self.opts.find_objects.insert(id.as_bytes().to_vec());
-    }
 
     pub(crate) fn has_stats(&self) -> bool {
         self.opts.stat || self.opts.numstat || self.opts.shortstat || self.opts.dirstat.is_some()
@@ -1300,6 +1297,12 @@ impl LogDiff {
     pub(crate) fn non_dense(mut self, enabled: bool) -> Self {
         self.opts.non_dense = enabled;
         self
+    }
+
+    pub(crate) fn record_prefix(&mut self, prefix: &[u8]) {
+        self.opts.record_prefix = !prefix.is_empty();
+        self.opts.line_prefix.clear();
+        self.opts.line_prefix.extend_from_slice(prefix);
     }
 
     pub(crate) fn stat_indent(&mut self, width: usize) {

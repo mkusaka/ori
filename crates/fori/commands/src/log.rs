@@ -61,11 +61,19 @@ pub(crate) fn rename_option<'a>(arg: &[u8], next: impl FnOnce() -> Option<&'a [u
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    if args
-        .iter()
-        .take_while(|arg| arg.as_bytes() != b"--")
-        .any(|arg| matches!(arg.as_bytes(), b"-g" | b"--walk-reflogs"))
-    {
+    // A detached operand can itself be spelled -g or --walk-reflogs.
+    let mut operand = false;
+    if args.iter().take_while(|arg| *arg != "--").any(|arg| {
+        if operand {
+            operand = false;
+            return false;
+        }
+        operand = matches!(
+            arg.as_bytes(),
+            b"-S" | b"-G" | b"--find-object" | b"--line-prefix" | b"--grep" | b"--author" | b"--committer"
+        );
+        matches!(arg.as_bytes(), b"-g" | b"--walk-reflogs")
+    }) {
         let mut options = args.to_vec();
         if options
             .iter()
@@ -311,7 +319,8 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     let mut status_filter = false;
     let mut source_header = false;
     let mut all = false;
-    let mut object = None;
+    let mut object_search = false;
+    let mut show_trees = false;
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
         let arg = a.as_bytes();
@@ -371,9 +380,13 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             _ if arg.starts_with(b"--show-linear-break=") => {
                 graph.linear = arg.strip_prefix(b"--show-linear-break=").map(<[u8]>::to_vec)
             }
-            _ if arg.starts_with(b"--line-prefix=") => {
-                graph.prefix = arg.strip_prefix(b"--line-prefix=").unwrap_or_default().to_vec()
+            b"--line-prefix" => {
+                let Some(prefix) = iter.next().filter(|s| *s != "--") else {
+                    return crate::diff_tree::option_error(Error::invalid("option `line-prefix' requires a value"));
+                };
+                graph.prefix = prefix.as_bytes().to_vec();
             }
+            _ if let Some(prefix) = arg.strip_prefix(b"--line-prefix=") => graph.prefix = prefix.to_vec(),
             _ if arg.starts_with(b"--graph-lane-limit=") => {
                 graph.limit = revision::number(arg.strip_prefix(b"--graph-lane-limit=").unwrap_or_default())?
             }
@@ -398,19 +411,14 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 let Some(needle) = iter.next() else { return Ok(ExitStatus::Usage) };
                 grep.terms.push((field, needle.as_bytes()));
             }
-            [b'-', flag @ (b'S' | b'G'), rest @ ..] => {
+            _ if matches!(arg, [b'-', b'S' | b'G', ..] | b"--find-object") || arg.starts_with(b"--find-object=") => {
                 pickaxe = true;
+                object_search |= arg.starts_with(b"--find-object");
                 diff.push(a.clone());
-                if rest.is_empty() {
-                    let Some(pattern) = iter.next() else {
-                        eprintln!("error: switch `{}' requires a value", char::from(*flag));
-                        return Ok(ExitStatus::Usage);
-                    };
-                    if pattern.is_empty() {
-                        eprintln!("error: -{} requires a non-empty argument", char::from(*flag));
-                        return Ok(ExitStatus::Usage);
-                    }
-                    diff.push(pattern.clone());
+                // Leave binding, missing values and conflicts to the shared diff parser.
+                if matches!(arg, b"-S" | b"-G" | b"--find-object") {
+                    let Some(value) = iter.next().filter(|value| *value != "--") else { break };
+                    diff.push(value.clone());
                 }
             }
             _ if arg == b"--diff-filter" || arg.starts_with(b"--diff-filter=") => {
@@ -424,10 +432,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 }
             }
             b"--pickaxe-regex" => diff.push(a.clone()),
-            b"-t" if args.iter().take_while(|a| *a != "--").any(|a| a.as_bytes().starts_with(b"--find-object=")) => (),
+            b"-t" => show_trees = true,
             b"--no-pickaxe-regex" => return Err(Error::invalid("unrecognized argument: --no-pickaxe-regex")),
             b"--pickaxe-all" => all = true,
-            _ if let Some(value) = arg.strip_prefix(b"--find-object=") => object = Some(value.to_vec()),
             b"--default" => {
                 fallback = Some(iter.next().ok_or_else(|| Error::invalid("missing default revision"))?.as_bytes());
             }
@@ -755,8 +762,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     if fmt.style == b"raw" && !explicit_abbrev {
         fmt.abbrev = false;
     }
-    if object.is_some() && (pickaxe || all) {
-        return Err(Error::invalid("options cannot be used together"));
+    // Object searches already include matching tree entries (Git diff_opt_find_object).
+    if show_trees && !object_search {
+        return Err(Error::unsupported("tree entries without object search"));
     }
     if all && pickaxe {
         diff.insert(0, "--pickaxe-all".into());
@@ -898,9 +906,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     if !remerge && status_filter && (merge_diff.is_some_and(|mode| mode != MergeDiff::Off) || list.walk.first_parent) {
         return Err(Error::unsupported("log diff-filter with merge comparisons"));
     }
-    let pickaxe = pickaxe || status_filter || object.is_some();
-    if pickaxe && show && !remerge || follow && (filter.is_some() || pickaxe && follow_merges) {
-        return Err(Error::unsupported("log search with show or follow"));
+    let pickaxe = pickaxe || status_filter;
+    if follow && (filter.is_some() || pickaxe && follow_merges) {
+        return Err(Error::unsupported("log search with follow"));
     }
     // `show` defaults to no walk, but an explicit count or a range
     // asks for ordinary history traversal with show's patch defaults.
@@ -938,11 +946,12 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     }
     let require_change =
         objects_only && list.has_paths() || matches!(mode, Mode::WhatChanged) && !follow && line_specs.is_empty();
+    let quiet_search = (!output && !show || no_patch) && line_specs.is_empty();
     if pickaxe || require_change && no_patch {
         if fold && pickaxe {
             diff.insert(0, "-i".into());
         }
-        if (!output || no_patch) && line_specs.is_empty() {
+        if quiet_search {
             diff.insert(0, "--quiet".into());
             if !output {
                 diff.insert(0, "--name-only".into());
@@ -973,7 +982,14 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     }
     let diff = if !line_specs.is_empty() || pickaxe || require_change || merge_only || !no_patch && (output || show) {
         diff.splice(..0, renames);
-        let parsed = LogDiff::parse(ctx, &diff)?.non_dense(non_dense).collect_rename_limit();
+        let bound = match crate::diff_tree::options::arguments(&diff, false) {
+            Ok(args) => args,
+            Err(err) => return crate::diff_tree::option_error(err),
+        };
+        let parsed = match LogDiff::parse(ctx, &bound) {
+            Ok(diff) => diff.non_dense(non_dense).collect_rename_limit(),
+            Err(err) => return crate::diff_tree::option_error(err),
+        };
         if !line_specs.is_empty() && (full_diff || parsed.has_stats()) {
             return Err(Error::invalid("-L does not yet support the requested diff format"));
         }
@@ -997,9 +1013,8 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         .get_or_insert_with(|| fmt.style.is_empty() || fmt.custom().is_some_and(|p| p.windows(2).any(|s| s == b"%N")));
     let opts = Options {
         destination,
-        object,
         line_specs,
-        no_patch,
+        no_patch: no_patch || pickaxe && quiet_search,
         graph,
         merge_only,
         blob_textconv,
@@ -1049,7 +1064,6 @@ enum MergeDiff {
 
 struct Options {
     destination: Option<crate::diff_tree::Destination>,
-    object: Option<Vec<u8>>,
     line_specs: Vec<Vec<u8>>,
     no_patch: bool,
     graph: graph::Settings,
@@ -1306,15 +1320,6 @@ fn parents<'a, H: HashKind>(commit: &Commit<'a, H>, graft: Option<&'a [Id<H>]>) 
 
 fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Options) -> Result<ExitStatus> {
     let mut store = ctx.display_objects::<H>()?;
-    if let Some(name) = &opts.object
-        && let Some(diff) = &mut opts.diff
-    {
-        let id = match Id::<H>::from_hex(name) {
-            Some(id) => id,
-            None => revision::resolve_in(ctx, name, &store)?.id,
-        };
-        diff.find_object(id);
-    }
     // show has already read the named object to distinguish tags, blobs,
     // trees and commits. A plain single-object request needs no revision
     // queue, parent prefetch or commit-graph.
@@ -1733,12 +1738,6 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 .or_else(|| replacements.as_ref()?.parents(id))
                 .map(<[_]>::to_vec);
             let graft = graft.as_deref();
-            if let Some(diff) = &mut opts.diff
-                && (graph.is_some() || !opts.graph.prefix.is_empty())
-            {
-                let indent = graph.as_ref().map_or(0, |g| g.indent(id, parents(&original, graft).count()));
-                diff.stat_indent(indent.saturating_add(opts.graph.prefix.len()));
-            }
             if let Some(g) = &graph
                 && opts.fmt.custom().is_some()
             {
@@ -1768,6 +1767,17 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             let mut bases = parents(&commit, graft);
             let parent = bases.next();
             let merge = bases.next().is_some();
+            let combined = merge && opts.merge_diff == MergeDiff::Combined;
+            let prefix = if graph.is_none() && lines.is_none() { opts.graph.prefix.as_slice() } else { &[] };
+            if let Some(diff) = &mut opts.diff {
+                if let Some(g) = &graph {
+                    diff.stat_indent(
+                        g.indent(id, parents(&commit, graft).count()).saturating_add(opts.graph.prefix.len()),
+                    );
+                } else if !prefix.is_empty() {
+                    diff.record_prefix(prefix);
+                }
+            }
             if opts.only_left.is_some_and(|side| side != left.contains(&id)) {
                 continue;
             }
@@ -1807,12 +1817,33 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 }
             }
             let preselect = opts.pickaxe && follow.is_none() || opts.require_change && !merge;
+            let mut first_match = None;
             if preselect && let Some(diff) = &opts.diff {
                 patch.clear();
-                let matched = if merge && opts.merge_diff != MergeDiff::First {
-                    opts.merge_diff == MergeDiff::Remerge && diff.remerge(ctx, &store, minimum, &commit, &mut patch)?
-                } else {
+                let matched = if !merge || opts.merge_diff == MergeDiff::First {
                     diff.render_follow(Some(ctx), &trees, minimum, (parent, commit.tree), &mut patch, None)?
+                } else if opts.merge_diff == MergeDiff::Separate {
+                    // Select before applying skip/count, then reuse this parent's comparison below.
+                    for (i, from) in parents(&commit, graft).enumerate() {
+                        patch.clear();
+                        if diff.render_follow(
+                            Some(ctx),
+                            &trees,
+                            minimum,
+                            (Some(from), commit.tree),
+                            &mut patch,
+                            None,
+                        )? {
+                            first_match = Some(i);
+                            break;
+                        }
+                    }
+                    first_match.is_some()
+                } else if combined {
+                    // Git combine-diff.c shows the heading before intersecting the parent queues.
+                    true
+                } else {
+                    opts.merge_diff == MergeDiff::Remerge && diff.remerge(ctx, &store, minimum, &commit, &mut patch)?
                 };
                 if !matched {
                     continue;
@@ -1928,7 +1959,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 {
                     g.separator();
                 } else {
-                    if opts.fmt.multiline() {
+                    if opts.fmt.multiline() && opts.term == b'\n' {
                         out.extend_from_slice(&opts.graph.prefix);
                     }
                     out.push(opts.term);
@@ -2014,6 +2045,17 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             if heading && let Some(g) = &mut graph {
                 g.end_header(out.len().saturating_sub(start));
             }
+            // Even an empty pretty format emits its own prefix before the diff records.
+            if !prefix.is_empty() {
+                decorated.clear();
+                if start == out.len() {
+                    decorated.extend_from_slice(prefix);
+                } else {
+                    crate::diff_tree::options::write_prefixed(&mut decorated, &out[start..], prefix)?;
+                }
+                out.truncate(start);
+                out.extend_from_slice(&decorated);
+            }
             if lines.is_some() {
                 if !opts.no_patch && !patch.is_empty() {
                     if heading && opts.fmt.style != b"oneline" {
@@ -2027,11 +2069,20 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             {
                 let title = out.split_off(start);
                 let mut any = false;
-                for from in parents(&entry.commit, graft) {
-                    patch.clear();
-                    diff.render_follow(Some(ctx), &trees, minimum, (Some(from), entry.commit.tree), &mut patch, None)?;
-                    if patch.is_empty() {
-                        continue;
+                for (i, from) in parents(&entry.commit, graft).enumerate().skip(first_match.unwrap_or(0)) {
+                    if first_match != Some(i) {
+                        patch.clear();
+                        let matched = diff.render_follow(
+                            Some(ctx),
+                            &trees,
+                            minimum,
+                            (Some(from), entry.commit.tree),
+                            &mut patch,
+                            None,
+                        )?;
+                        if !matched || patch.is_empty() && !preselect {
+                            continue;
+                        }
                     }
                     if any && (opts.fmt.multiline() || opts.fmt.separator) {
                         out.push(opts.term);
@@ -2069,7 +2120,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                         g.end_header(out.len().saturating_sub(start));
                     }
                     any = true;
-                    if heading && opts.fmt.style != b"oneline" {
+                    if heading && (!patch.is_empty() || preselect && !opts.no_patch) && opts.fmt.style != b"oneline" {
+                        out.extend_from_slice(prefix);
                         out.extend_from_slice(if diff.stat_patch() { b"---\n" } else { b"\n" });
                     }
                     out.extend_from_slice(&patch);
@@ -2082,8 +2134,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 && (parent.is_some() || opts.root)
                 && (!merge || opts.merge_diff != MergeDiff::Off)
             {
-                let combined = merge && opts.merge_diff == MergeDiff::Combined;
-                let mut changed = false;
+                // A selected comparison can have an empty body, for example under --summary.
+                let mut changed = preselect && !opts.no_patch;
                 if combined {
                     patch.clear();
                     diff.merge(&store, minimum, &entry.commit, &mut patch)?;
@@ -2096,16 +2148,21 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                         diff.render_follow(Some(ctx), &trees, minimum, (parent, entry.commit.tree), &mut patch, None)?;
                 }
                 // A content-only change still opens a diff section under --summary.
-                if changed || !patch.is_empty() || combined {
-                    if heading && !combined && opts.fmt.style != b"oneline" && diff.stat_patch() {
-                        out.extend_from_slice(b"---\n");
-                    } else if heading && (opts.fmt.style != b"oneline" || combined) {
-                        out.push(b'\n');
+                if changed || !patch.is_empty() || combined && !opts.no_patch {
+                    if heading && (opts.fmt.style != b"oneline" || combined) {
+                        out.extend_from_slice(prefix);
+                        if combined {
+                            out.push(opts.term);
+                        } else if diff.stat_patch() {
+                            out.extend_from_slice(b"---\n");
+                        } else {
+                            out.push(b'\n');
+                        }
                     }
                     out.extend_from_slice(&patch);
                 }
             }
-            if graph.is_some() || !opts.graph.prefix.is_empty() {
+            if graph.is_some() || lines.is_some() && !opts.graph.prefix.is_empty() {
                 decorated.clear();
                 let body = out.get(start..).unwrap_or_default();
                 if let Some(g) = &mut graph {
@@ -2187,7 +2244,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         out.clear();
         for (i, row) in selected.into_iter().rev().enumerate() {
             if i != 0 && (opts.fmt.multiline() || opts.fmt.separator) {
-                out.extend_from_slice(&opts.graph.prefix);
+                if opts.fmt.multiline() && opts.term == b'\n' {
+                    out.extend_from_slice(&opts.graph.prefix);
+                }
                 out.push(opts.term);
             }
             out.extend_from_slice(&row);

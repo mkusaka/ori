@@ -80,10 +80,12 @@
 -B[<n>[/<m>]] --break-rewrites[=<n>[/<m>]]|split rewrites
 --submodule[=<format>] --ignore-submodules|control nested diffs
 --diff-filter=<letters>|select change types
--S<string> -G<regex> --find-object=<id>|search for changed occurrences
+-S<string> -G<regex>|search for changed occurrences
+--find-object=<id>|match any of the specified objects in a change
+-t|include tree entries with --find-object
 --pickaxe-all --pickaxe-regex|configure change searches
 -O<file> --rotate-to=<path> --skip-to=<path>|control path order
--R -t -z|reverse diffs, show trees or use NUL records
+-R -z|reverse diffs or use NUL records
 --exclude-promisor-objects|omit promised objects
 -q --quiet --no-quiet|control implicit diff output
 --output=<file>|redirect output

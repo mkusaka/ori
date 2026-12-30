@@ -1099,6 +1099,102 @@ def bisect_mailmap(r):
     yield step('bisect', 'run', 'sh', '-c', 'test ! -f marker')
 
 
+def object_history(r):
+    seed(r)
+    r.write('dir/file', b'earlier\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'directory')
+    r.write('a', b'later\n')
+    r.setup('commit', '-qam', 'replacement')
+
+
+def object_union(r):
+    object_history(r)
+    a, b = '--find-object=HEAD:a', '--find-object=HEAD:dir/file'
+    for args in [(a, b), (b, a, b), (a, b, '--reverse'), (a, b, '--skip=1', '-1'), (a, b, '--', 'a')]:
+        yield step('log', '--format=%s', '--name-status', *args)
+    yield step('log', '-p', b, a)
+
+
+def object_heading(r):
+    object_history(r)
+    for args in [('--summary',), ('--dirstat',), ('--no-patch',), ()]:
+        yield step('log', '-1', '--format=%s', '--find-object=HEAD:a', *args)
+    yield step('show', '--format=%s', '--summary', '-Slater')
+    yield step('log', '--format=%s', '--summary', '--line-prefix=X', '-Slater')
+
+
+def object_operands(r):
+    object_history(r)
+    yield step('log', '--format=%s', '--find-object', 'HEAD:a', '--find-object', 'HEAD:dir/file')
+    yield step('log', '--name-only', '-t', '--find-object', 'HEAD:dir', '--find-object=HEAD:a')
+    yield step('log', '--format=%s', '-S', '-g')
+    yield step('log', '--format=%s', '-G', '--walk-reflogs')
+    yield step('log', '--format=%s', '--', '--find-object=missing')
+
+
+def object_errors(r):
+    seed(r)
+    for args in [('--find-object=missing', '--find-object=HEAD:a'), ('--find-object', 'missing'),
+                 ('--find-object',), ('--find-object=',), ('--find-object', '-g'),
+                 ('--pickaxe-all', '--find-object=HEAD:a'), ('--find-object=HEAD:a', '-Gfirst'),
+                 ('-Sfirst', '--find-object', 'HEAD:a')]:
+        yield step('log', *args)
+
+
+def object_show(r):
+    object_history(r)
+    for args in [('--find-object=HEAD:dir/file',), ('--find-object', 'HEAD:a'), ('-Slater',), ('-Gabsent',),
+                 ('--name-only', '-G', 'later'), ('-s', '-Sabsent'), ('--diff-filter=A',)]:
+        yield step('show', '--format=%s', *args)
+
+
+def prefix_history(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.write('left', b'left\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'left')
+    r.setup('switch', '-q', 'side')
+    r.write('right', b'right\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'right')
+    r.setup('switch', '-q', 'main')
+    r.setup('merge', '--no-commit', 'side')
+    r.write('both', b'both\n')
+    r.write('line\nbreak', b'newline\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'merge')
+
+
+def object_merges(r):
+    prefix_history(r)
+    for flags in [('--cc',), ('--first-parent',), ('-m',), ('-m', '-s')]:
+        yield step('show', *flags, '--find-object=HEAD:left', '--find-object', 'HEAD:right')
+    yield step('show', '--cc', '--find-object=HEAD:both')
+    yield step('log', '-m', '--format=%s', '--find-object=HEAD:both', '-1')
+    yield step('log', '-m', '--name-only', '--format=%s', '-Sboth')
+
+
+def prefix_combined(r):
+    prefix_history(r)
+    for flags in [(), ('--stat',), ('--name-only',), ('--name-status', '-z'), ('--numstat', '-z')]:
+        yield step('show', '--format=', '--cc', '--line-prefix=X', *flags)
+    yield step('log', '-1', '--cc', '--format=%s', '--line-prefix=X', '--numstat', '-z')
+
+
+def prefix_records(r):
+    prefix_history(r)
+    for flag in ['--numstat', '--raw', '--name-only', '--name-status']:
+        yield step('show', '--first-parent', '--line-prefix', 'row: ', '--format=', flag, '-z')
+        yield step('log', '--first-parent', '--line-prefix=X', '--format=%s', '-2', flag, '-z')
+    yield step('log', '-2', '--first-parent', '--line-prefix=X', '--numstat', '-z')
+    yield step('log', '-1', '--format=%s', '--line-prefix', '-g')
+    yield step('show', '--line-prefix')
+    yield step('show', '-s', '--format=', '--line-prefix=X')
+    yield step('show', '--line-prefix=X', '--format=', 'HEAD^')
+
+
 def decoration_history(r):
     seed(r)
     for i in range(3):
@@ -2495,6 +2591,14 @@ cases = {
     'revision.bitmap-layers': bitmap_layers,
     'revision.layered-frontier': layered_frontier,
     'revision.kept': kept,
+    'revision.object-union': object_union,
+    'revision.object-heading': object_heading,
+    'revision.object-operands': object_operands,
+    'revision.object-errors': object_errors,
+    'revision.object-show': object_show,
+    'revision.object-merges': object_merges,
+    'revision.prefix-combined': prefix_combined,
+    'revision.prefix-records': prefix_records,
     'revision.decoration-covers': decoration_covers,
     'revision.decoration-tags': lambda r: decoration_tags(r, False),
     'revision.decoration-packed': lambda r: decoration_tags(r, True),
