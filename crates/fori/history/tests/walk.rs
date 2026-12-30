@@ -688,6 +688,72 @@ fn first_page() -> Test {
 }
 
 #[test]
+fn paint_crosses_dense_and_sparse_marks_without_changing_bases_or_counts() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::init::<H>()?;
+        let mut input = String::new();
+        // Two independent roots, criss-cross merges, then unequal arms. A root
+        // appears newer than both merges when generations are unavailable.
+        for i in 1..=51 {
+            let time = if i == 1 { 90 } else { i };
+            writeln!(
+                input,
+                "commit refs/heads/b{i}\nmark :{i}\ncommitter A <a@b> {} +0000\ndata 1\nx",
+                1700000000 + time
+            )?;
+            match i {
+                1 | 2 => (),
+                3 => writeln!(input, "from :1\nmerge :2")?,
+                4 => writeln!(input, "from :2\nmerge :1")?,
+                5 => writeln!(input, "from :3")?,
+                31 => writeln!(input, "from :4")?,
+                _ => writeln!(input, "from :{}", i - 1)?,
+            }
+            input.push('\n');
+        }
+        repo.git(&["fast-import", "--quiet"], &input)?;
+        let ids = repo.list::<H>(&["rev-parse", "b30", "b51", "b1", "b2", "b3", "b4"])?;
+        let &[left, right, a, b, c, d] = ids.as_slice() else { return Err("missing tips".into()) };
+        let expected = repo.list::<H>(&["merge-base", "--all", "b30", "b51"])?;
+        assert_eq!(expected, [a, b]);
+        let counts = repo.git(&["rev-list", "--left-right", "--count", "b30...b51"], "")?;
+        assert_eq!(counts.trim(), "27\t22");
+        let store = repo.store::<H>()?;
+        repo.git(&["commit-graph", "write", "--reachable"], "")?;
+        for indexed in [false, true] {
+            for sparse in [false, true] {
+                let graph = indexed.then(|| Graph::open(&repo.0.join(".git/objects"))).flatten();
+                assert_eq!(graph.is_some(), indexed);
+                let mut history = History::with_graph(&store, Overrides::default(), graph);
+                if sparse {
+                    for id in [left, a, d] {
+                        history.position(id)?;
+                    }
+                    for i in 0..80u8 {
+                        history.position(Id::from_bytes(&vec![i; H::LEN]).ok_or("invalid id")?)?;
+                    }
+                    for id in [right, b, c] {
+                        history.position(id)?;
+                    }
+                }
+                let forward = history.ahead_behind(left, right)?;
+                assert_eq!((forward.ahead, forward.behind), (27, 22));
+                let before = history.object_reads();
+                let reverse = history.ahead_behind(right, left)?;
+                assert_eq!((reverse.ahead, reverse.behind), (22, 27));
+                assert_eq!(history.merge_bases(left, &[right, right])?, expected);
+                assert_eq!(history.merge_base(right, left)?, Some(a));
+                assert_eq!(history.merge_bases(left, &[right, c])?, [c]);
+                assert_eq!(history.object_reads(), before);
+            }
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn stale_paint_retracts_a_newer_dated_ancestor() -> Test {
     let repo = Repo::init::<Sha1>()?;
     let mut input = String::new();

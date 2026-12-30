@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod continuation;
+#[cfg(test)]
+mod slots;
 use super::Region;
 use fori_core::{HashKind, Id};
 use std::io::{self, BufRead, Read};
@@ -18,7 +20,7 @@ pub(super) struct Window<H: HashKind> {
 }
 #[derive(Default)]
 pub(super) struct Scratch<H: HashKind> {
-    pub(super) windows: Vec<Window<H>>,
+    pub(super) windows: Windows<H>,
     pub(super) state: Option<Inflate>,
     pub(super) tree_work: Option<Box<super::TreeWork>>,
     pub(super) loose_path: std::path::PathBuf,
@@ -30,11 +32,39 @@ pub(super) struct Scratch<H: HashKind> {
 }
 const PAGE: usize = 4096;
 
-pub(super) fn slot<H: HashKind>(windows: &mut Vec<Window<H>>, slot: usize) -> fori_core::Result<&mut Window<H>> {
-    if windows.len() <= slot {
-        windows.resize_with(slot + 1, Default::default);
+pub(super) const PINNED: usize = 64;
+
+// A late catalog hit shouldn't allocate a Window for each earlier miss.
+// The final slot is shared by unpinned packs, as before.
+pub(super) struct Windows<H: HashKind> {
+    positions: [u8; PINNED + 1],
+    active: Vec<Window<H>>,
+}
+
+impl<H: HashKind> Default for Windows<H> {
+    fn default() -> Self {
+        Self { positions: [u8::MAX; PINNED + 1], active: Vec::new() }
     }
-    windows.get_mut(slot).ok_or_else(super::invalid)
+}
+
+impl<H: HashKind> Windows<H> {
+    pub(super) fn slot(&mut self, slot: usize) -> fori_core::Result<&mut Window<H>> {
+        let position = self.positions.get_mut(slot).ok_or_else(super::invalid)?;
+        if *position == u8::MAX {
+            const { assert!(PINNED < u8::MAX as usize) };
+            if self.active.is_empty() || self.active.len() == PINNED {
+                self.active.reserve_exact(1);
+            }
+            *position = self.active.len() as u8;
+            self.active.push(Window::default());
+        }
+        self.active.get_mut(*position as usize).ok_or_else(super::invalid)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.active.len()
+    }
 }
 
 // Join only contiguous reads: the requested first page and one or both

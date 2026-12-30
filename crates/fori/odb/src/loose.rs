@@ -46,6 +46,20 @@ impl<R: Read> Read for Input<'_, R> {
     }
 }
 
+// zlib-rs needs 260 output bytes to enter its fast loop.
+const BODY_SPARE: usize = 260;
+
+// Keep the old decode limit even when the first commit only needs 1 KiB.
+pub(super) fn body_capacity(size: u64) -> usize {
+    if size <= (1024 - BODY_SPARE) as u64 {
+        1024
+    } else if size <= 32 << 20 {
+        (size as usize).max(4096).next_power_of_two()
+    } else {
+        128 << 10
+    }
+}
+
 pub(super) struct Decoder<R> {
     input: R,
     z: Inflate,
@@ -67,9 +81,8 @@ impl<R: BufRead> Decoder<R> {
         if size > buf.len() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        // zlib-rs needs 260 output bytes to enter its fast loop. Bound
-        // speculative output for a stream longer than its declared size.
-        let limit = size.saturating_add(260).min(buf.len());
+        // Bound speculative output for a stream longer than its declared size.
+        let limit = size.saturating_add(BODY_SPARE).min(buf.len());
         let mut written = 0;
         while !self.finished {
             let mut extra = [0];
@@ -315,22 +328,44 @@ fn reused_input_discards_read_ahead_after_partial_and_failed_loose_reads() -> Re
 }
 
 #[test]
+fn short_body_storage_preserves_decode_limits_and_streaming_cutoff() {
+    for size in 0usize..=4096 {
+        let cap = body_capacity(size as u64);
+        assert_eq!(cap, if size <= 764 { 1024 } else { 4096 });
+        assert_eq!((size + BODY_SPARE).min(cap), (size + 260).min(4096));
+    }
+    for power in 12..=25 {
+        let bytes = 1u64 << power;
+        assert_eq!(body_capacity(bytes - 1), bytes as usize);
+        assert_eq!(body_capacity(bytes), bytes as usize);
+        if power < 25 {
+            assert_eq!(body_capacity(bytes + 1), bytes as usize * 2);
+        }
+    }
+    for size in [(32 << 20) + 1, u32::MAX as u64, u64::MAX] {
+        assert_eq!(body_capacity(size), 128 << 10);
+    }
+}
+
+#[test]
 fn buffered_pack_bodies_stop_at_stream_end() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut state = Inflate::new(true, 15);
     let mut buf = vec![0; 4096];
-    for size in [0, 1, 31, 259, 260, 261, 1023, 4095, 4096] {
+    for size in [0, 1, 31, 259, 260, 261, 763, 764, 765, 1023, 4095, 4096] {
         let data: Vec<_> = (0..size).map(|i| (i % 71) as u8).collect();
         let mut pack = compressed(&data)?;
         let next = pack.len();
         pack.extend(compressed(b"another object")?);
-        for chunk in [1, 7, pack.len()] {
-            let mut input = BufReader::with_capacity(chunk, pack.as_slice());
-            let mut decoder = Decoder::reuse(&mut input, state);
-            assert_eq!(decoder.body(&mut buf, size)?, data);
-            state = decoder.state();
-            let mut remaining = Vec::new();
-            input.read_to_end(&mut remaining)?;
-            assert_eq!(remaining, &pack[next..]);
+        for capacity in [4096, body_capacity(size as u64)] {
+            for chunk in [1, 7, pack.len()] {
+                let mut input = BufReader::with_capacity(chunk, pack.as_slice());
+                let mut decoder = Decoder::reuse(&mut input, state);
+                assert_eq!(decoder.body(&mut buf[..capacity], size)?, data);
+                state = decoder.state();
+                let mut remaining = Vec::new();
+                input.read_to_end(&mut remaining)?;
+                assert_eq!(remaining, &pack[next..]);
+            }
         }
         let mut damaged = pack[..next].to_vec();
         damaged[next - 1] ^= 1;

@@ -134,7 +134,8 @@ fn verified_split_tree_keeps_its_header_without_a_full_scan() -> Test {
             assert_eq!(bytes, tree);
             let pack = index.opened.get().ok_or("missing pinned pack")?;
             let region = Region { file: &pack.file, pos: 12, end: pack.end };
-            let window = reader.scratch.windows.first_mut().ok_or("missing window")?;
+            assert_eq!(reader.scratch.windows.len(), 1);
+            let window = reader.scratch.windows.slot(0)?;
             spans.push(window.cursor(index.checksum(), region).current_span().len());
             assert_eq!(reader.read(&id, &mut bytes)?, ObjectKind::Tree);
             assert_eq!(bytes, tree);
@@ -181,6 +182,7 @@ fn verified_body_reuses_one_lookup_without_reordering_packs() -> Test {
         let mut bytes = Vec::new();
         assert_eq!(reader.stored_header(id)?.0, ObjectKind::Tree);
         assert_eq!(reader.last, Some(1));
+        let retained = reader.scratch.windows.len();
         let (a, b) = counts();
         assert_eq!(reader.read(id, &mut bytes)?, ObjectKind::Tree);
         assert_eq!(&bytes, expected);
@@ -188,12 +190,16 @@ fn verified_body_reuses_one_lookup_without_reordering_packs() -> Test {
         // successful lookup is redundant, not the earlier miss.
         assert_eq!(counts(), (a + 1, b));
         assert_eq!(reader.reused_lookups(), 1);
+        let output = reader.scratch.output.len();
+        eprintln!("{} second pack only: {retained} window(s), {output} output bytes", H::FORMAT.name());
+        assert_eq!((retained, output), (1, 1024));
         reader.read(id, &mut bytes)?;
         assert_eq!(counts(), (a + 2, b + 1));
 
         reader.stored_header(id)?;
         reader.read(&trees[1].0, &mut bytes)?;
         assert_eq!(bytes, trees[1].1);
+        assert_eq!(reader.scratch.windows.len(), 2);
         assert!(reader.next_body.is_none());
         reader.stored_header(blob)?;
         assert!(reader.next_body.is_none());
@@ -223,6 +229,51 @@ fn verified_body_reuses_one_lookup_without_reordering_packs() -> Test {
         assert_eq!((work.count, work.compressed), (2, compressed * 2));
         reader.report_tree_work();
         assert!(reader.scratch.tree_work.is_none());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
+fn short_packed_history_grows_scratch_only_for_the_large_body() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+        let root = guard.path().with_extension("objects");
+        fs::create_dir(&root)?;
+        let store = ObjectStore::<H>::open(&root, &Default::default())?;
+        let mut pack = store.open_pack(&Default::default(), 1024)?;
+        let tree = pack.append(ObjectKind::Tree, b"")?;
+        let mut commits = Vec::new();
+        for i in 0..129 {
+            let mut text = format!("tree {tree}\n");
+            if let Some((parent, _)) = commits.last() {
+                text.push_str(&format!("parent {parent}\n"));
+            }
+            let who = "A <a@b> 1700000000 +0000";
+            text.push_str(&format!("author {who}\ncommitter {who}\n\n{i}\n"));
+            commits.push((pack.append(ObjectKind::Commit, text.as_bytes())?, text));
+        }
+        let large = pack.append(ObjectKind::Blob, &[42; 765])?;
+        pack.finish(&Default::default())?;
+        let mut reader = store.reader();
+        let mut body = Vec::new();
+        for (id, text) in commits.iter().rev() {
+            assert_eq!(reader.read(id, &mut body)?, ObjectKind::Commit);
+            assert_eq!(body, text.as_bytes());
+            assert_eq!(reader.scratch.output.len(), 1024);
+        }
+        assert_eq!(reader.scratch.windows.len(), 1);
+        assert_eq!(reader.read(&large, &mut body)?, ObjectKind::Blob);
+        assert_eq!(body, [42; 765]);
+        assert_eq!(reader.scratch.output.len(), 4096);
+        let allocation = reader.scratch.output.as_ptr();
+        for (id, text) in &commits {
+            assert_eq!(reader.read(id, &mut body)?, ObjectKind::Commit);
+            assert_eq!(body, text.as_bytes());
+            assert_eq!(reader.scratch.output.as_ptr(), allocation);
+        }
         fs::remove_dir_all(root)?;
         Ok(())
     }

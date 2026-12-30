@@ -23,7 +23,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
-use window::Scratch;
+use window::{PINNED, Scratch};
 
 // Detailed ranges are for a separate diagnostic fetch, never the phase timings.
 fn trace_ranges() -> bool {
@@ -856,7 +856,6 @@ impl<H: HashKind> Reader<'_, H> {
             if excluded == Some(idx.path.as_path()) {
                 continue;
             }
-            const PINNED: usize = 64;
             // Check residency before lookup: an offset read from disk during
             // concurrent promotion need not come from the resident image.
             let remember = !VERIFY
@@ -895,11 +894,8 @@ impl<H: HashKind> Reader<'_, H> {
                     }
                     Err(e) => return Err(Error::io("open", &idx.path, e)),
                 };
-                let first = if self.pin && i < PINNED {
-                    Some((offset, window::slot(&mut self.scratch.windows, slot)?))
-                } else {
-                    None
-                };
+                let first =
+                    if self.pin && i < PINNED { Some((offset, self.scratch.windows.slot(slot)?)) } else { None };
                 let (end, stamp) = match pack_end(&file, idx, first) {
                     Ok(info) => info,
                     Err(err) => {
@@ -988,7 +984,7 @@ impl<H: HashKind> ObjectStore<H> {
         prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<()>,
         scratch: &mut Scratch<H>,
     ) -> Result<(ObjectKind, u64)> {
-        let window = window::slot(&mut scratch.windows, slot)?;
+        let window = scratch.windows.slot(slot)?;
         window.bind(&opened.stamp);
         let file = &opened.file;
         let end = opened.end;
@@ -1073,8 +1069,7 @@ impl<H: HashKind> ObjectStore<H> {
                         };
                         let buf = &mut scratch.output;
                         // Bound both allocation and growth even for a forged pack header.
-                        let capacity =
-                            if size <= 32 << 20 { (size as usize).max(4096).next_power_of_two() } else { 128 << 10 };
+                        let capacity = super::loose::body_capacity(size);
                         if buf.len() < capacity {
                             buf.resize(capacity, 0);
                         }
