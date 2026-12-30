@@ -15,6 +15,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut flags = Vec::new();
     let mut paths = false;
     let mut fmt = pretty::Format::default();
+    let mut encoding = None;
     let mut notes = crate::log::notes::Selection::default();
     let select = |fmt: &mut pretty::Format, value: &[u8]| {
         fmt.select(&ctx.repo.config, value).map_err(|e| match e.reason() {
@@ -27,12 +28,47 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut quick = false;
     let mut all_paths = false;
     let explicit = args.iter().any(|arg| arg == "--");
-    for arg in args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         if paths {
             flags.push(arg.clone());
             continue;
         }
         match arg.as_bytes() {
+            b"--parents" => fmt.show_parents = true,
+            b"--expand-tabs" => fmt.tabs = Some(8),
+            b"--no-expand-tabs" => fmt.tabs = Some(0),
+            arg if let Some(value) = arg.strip_prefix(b"--expand-tabs=") => {
+                let width = std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .filter(|&n| n >= 0)
+                    .ok_or_else(|| {
+                        Error::invalid(format!("'{}': not a non-negative integer", String::from_utf8_lossy(value)))
+                    })?;
+                if width > 16_384 {
+                    return Err(Error::invalid("tab width too large"));
+                }
+                fmt.tabs = Some(width as usize);
+            }
+            b"--relative-date" => fmt.date = b"relative".to_vec(),
+            arg if arg == b"--date"
+                || arg == b"--encoding"
+                || arg.starts_with(b"--date=")
+                || arg.starts_with(b"--encoding=") =>
+            {
+                let mut split = arg.splitn(2, |&b| b == b'=');
+                let key = split.next().unwrap_or_default();
+                let value = split.next().or_else(|| args.next().map(|s| s.as_bytes())).ok_or_else(|| {
+                    Error::invalid(format!("Option '{}' requires a value", String::from_utf8_lossy(key)))
+                })?;
+                if key == b"--date" {
+                    date_mode(value)?;
+                    fmt.date = value.to_vec();
+                } else {
+                    encoding = Some(Encoding::parse(value)?);
+                }
+            }
             b"--pretty" => select(&mut fmt, b"medium")?,
             b"--oneline" => {
                 select(&mut fmt, b"oneline")?;
@@ -116,28 +152,54 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }) {
             notes.enabled.get_or_insert(true);
         }
-        if fmt.decorations()
-            || matches!(fmt.style.as_slice(), b"email" | b"mboxrd")
-            || fmt.custom().is_some_and(|s| s.windows(9).any(|w| w == b"(describe"))
-        {
-            return Err(Error::unsupported("diff-tree stream decorations, describe or mail"));
+        if fmt.decorations() || matches!(fmt.style.as_slice(), b"email" | b"mboxrd") {
+            return Err(Error::unsupported("diff-tree stream decorations or mail"));
         }
         if fmt.mapped_identities() {
             fmt.map.load(ctx)?;
         }
     }
-    match ctx.repo.layout.format {
-        Format::Sha1 => render::<Sha1>(ctx, &flags, always, fmt, notes, quick, all_paths),
-        Format::Sha256 => render::<Sha256>(ctx, &flags, always, fmt, notes, quick, all_paths),
+    if fmt.style.is_empty() {
+        encoding = None;
+    } else if encoding.is_none() {
+        encoding = Some(Encoding::configured(&ctx.repo.config)?);
     }
+    let display = Display { fmt, notes, encoding };
+    match ctx.repo.layout.format {
+        Format::Sha1 => render::<Sha1>(ctx, &flags, always, display, quick, all_paths),
+        Format::Sha256 => render::<Sha256>(ctx, &flags, always, display, quick, all_paths),
+    }
+}
+
+fn date_mode(value: &[u8]) -> Result<()> {
+    if value.starts_with(b"auto:")
+        || value.starts_with(b"format:")
+        || value.starts_with(b"format-local:")
+        || value == b"local"
+    {
+        return Ok(());
+    }
+    match value.strip_suffix(b"-local").unwrap_or(value) {
+        b"default" | b"relative" | b"raw" | b"unix" | b"human" | b"short" | b"rfc" | b"rfc2822" | b"iso"
+        | b"iso8601" | b"iso-strict" | b"iso8601-strict" => Ok(()),
+        _ if value.starts_with(b"format") => {
+            Err(Error::invalid(format!("date format missing colon separator: {}", String::from_utf8_lossy(value))))
+        }
+        _ => Err(Error::invalid(format!("unknown date format {}", String::from_utf8_lossy(value)))),
+    }
+}
+
+struct Display {
+    fmt: pretty::Format,
+    notes: crate::log::notes::Selection,
+    encoding: Option<Encoding>,
 }
 
 fn render<H: HashKind>(
     ctx: &mut Context<'_>,
     args: &[OsString],
     always: bool,
-    mut fmt: pretty::Format,
-    notes: crate::log::notes::Selection,
+    Display { mut fmt, notes, encoding }: Display,
     quick: bool,
     all_paths: bool,
 ) -> Result<ExitStatus> {
@@ -173,6 +235,11 @@ fn render<H: HashKind>(
         None
     };
     let mut sources = notes.resolve(ctx, &store)?;
+    let mut description = if let Some(pattern) = fmt.custom() {
+        crate::describe::Description::prepare(ctx, &store, pattern)?
+    } else {
+        None
+    };
     let mut output = diff.output(&store, opts.width(), ctx.out);
     output.links = Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Tree));
     let mut compare = |output: &mut Output<'_, H>, before, after| -> Result<()> {
@@ -197,7 +264,7 @@ fn render<H: HashKind>(
     let mut parent_data = Vec::new();
     let mut combined = Vec::new();
     let mut converted = Vec::new();
-    let encoding = (!fmt.style.is_empty()).then(|| Encoding::configured(&ctx.repo.config)).transpose()?;
+    let mut utf8 = Vec::new();
     let mut note = Vec::new();
     let mut note_buf = Vec::new();
     let minimum = if opts.full_raw {
@@ -268,6 +335,9 @@ fn render<H: HashKind>(
                 let supplied = graft(&mut grafts, id, rest)?;
                 let marked = excluded.contains(&id);
                 let entry = if let Some(encoding) = &encoding {
+                    if let Some(description) = &mut description {
+                        description.render(&store, id, fmt.description.get_or_insert_with(Vec::new))?;
+                    }
                     fmt.mark = marked.then_some(b'^');
                     note.clear();
                     for source in &mut sources {
@@ -275,6 +345,15 @@ fn render<H: HashKind>(
                     }
                     let source = commit.encoding();
                     let data = encoding.convert(source, &raw, &mut converted)?;
+                    // Git's reference style is itself a template, including UTF-8 fallback.
+                    let data = if source.is_some()
+                        && (fmt.custom().is_some() || fmt.style == b"reference")
+                        && std::ptr::eq(raw.as_slice(), data)
+                    {
+                        Encoding::parse(b"UTF-8")?.convert(source, &raw, &mut utf8)?
+                    } else {
+                        data
+                    };
                     Some(pretty::Entry {
                         id,
                         commit: Commit::parse(data)?,
@@ -289,23 +368,34 @@ fn render<H: HashKind>(
                 } else {
                     None
                 };
+                let parents = || {
+                    let actual = supplied.is_none().then(|| commit.parents());
+                    actual.into_iter().flatten().chain(supplied.unwrap_or_default().iter().copied())
+                };
                 let header = |parent| {
                     if let Some(entry) = &entry {
                         heading(&fmt, entry, parent, supplied, opts.term())
-                    } else if fmt.abbrev {
+                    } else if fmt.abbrev || fmt.show_parents {
                         let mut bytes = Vec::new();
                         if marked {
                             bytes.extend_from_slice(b"^ ");
                         }
-                        bytes.extend_from_slice(revision::abbreviated(&store, id, &id.hex(), minimum)?);
+                        let list = fmt.show_parents.then(parents).into_iter().flatten();
+                        for (index, oid) in std::iter::once(id).chain(list).enumerate() {
+                            if index != 0 {
+                                bytes.push(b' ');
+                            }
+                            let hex = oid.hex();
+                            bytes.extend_from_slice(if fmt.abbrev {
+                                revision::abbreviated(&store, oid, &hex, minimum)?
+                            } else {
+                                hex.as_bytes()
+                            });
+                        }
                         Ok(Header::Pretty { bytes, separator: false, gap: false, term: Some(opts.term()) })
                     } else {
                         Ok(Header::Id(id, marked))
                     }
-                };
-                let parents = || {
-                    let actual = supplied.is_none().then(|| commit.parents());
-                    actual.into_iter().flatten().chain(supplied.unwrap_or_default().iter().copied())
                 };
                 let mut list = parents().peekable();
                 let first = list.next();
@@ -410,7 +500,9 @@ fn heading<H: HashKind>(
             memchr::memchr(b'\n', &bytes)
         } else {
             let start = if fmt.mark.is_some() { 2 } else { 0 };
-            bytes.get(start..).and_then(|s| memchr::memchr(b' ', s)).map(|n| n + start)
+            let count =
+                if fmt.show_parents { supplied.map_or_else(|| entry.commit.parents().count(), <[_]>::len) } else { 0 };
+            bytes.get(start..).and_then(|s| memchr::memchr_iter(b' ', s).nth(count)).map(|n| n + start)
         }
         .ok_or_else(|| Error::invalid("missing commit heading"))?;
         bytes.splice(offset..offset, [b" (from ".as_slice(), from, b")"].concat());

@@ -4098,6 +4098,77 @@ def stream_parent_replacements(r):
     yield step('diff-tree', '--stdin', '-c', '--name-status', data=requests(merge, left))
 
 
+def stream_parent_ids(r):
+    merge, left, right = width_merge(r)
+    base = r.setup('rev-parse', 'HEAD~2').strip().decode()
+    data = requests(base, left, merge, right, merge + ' ' + right, merge)
+    for flags in ((), ('--abbrev=5',), ('--abbrev', '--abbrev-commit'), ('--abbrev=6', '--abbrev-commit', '-z')):
+        for mode in ('-m', '-c', '--cc'):
+            yield step('diff-tree', '--stdin', '--root', '--parents', '--name-status', mode, *flags, data=data)
+
+
+def stream_parent_labels(r):
+    merge, left, right = width_merge(r)
+    data = requests(left, merge, left + ' ' + merge + ' ' + right, left, right)
+    for fmt in ('oneline', 'medium', 'raw', '%m%h %p %s'):
+        for flags in (('-m', '--stat'), ('--cc', '--raw'), ('-m', '--abbrev-commit', '--abbrev=6', '-s')):
+            yield step('diff-tree', '--stdin', 'HEAD^..HEAD', '--parents', '--format=' + fmt, '--line-prefix=|',
+                       *flags, data=data)
+
+
+def stream_describe(r):
+    merge, left, right = width_merge(r)
+    r.setup('tag', '-a', 'v1', '-m', 'release', left)
+    r.setup('tag', 'tip', merge)
+    data = requests(left, 'literal', merge, right, merge + ' ' + right, merge)
+    for fmt in ('%(describe)', '%h %(describe:tags)', '%s%+(describe:match=v*)', '%(describe:exclude=v*)',
+                '%(describe:abbrev=5) %s', '%(describe:abbrev=0)', '%(describe) %(describe)', '%%(describe)'):
+        yield step('diff-tree', '--stdin', '--format=' + fmt, '-m', '-s', data=data)
+        yield step('diff-tree', '--stdin', '--format=' + fmt, '-c', '--name-only', '-z', data=data)
+
+
+def stream_dates(r):
+    merge, left, right = width_merge(r)
+    data = requests(left, merge, right)
+    for mode in ('short', 'raw', 'unix', 'iso', 'iso8601-strict', 'rfc2822', 'format:%Y.%m.%d', 'auto:short'):
+        yield step('diff-tree', '--stdin', '-m', '-s', '--pretty=fuller', '--date=' + mode, data=data)
+        yield step('diff-tree', '--stdin', '--date', mode, '--format=%ad%n%cd', '--name-only', data=data)
+    yield step('diff-tree', '--stdin', '--date=short', '--date=unix', '--format=reference', '-s', data=data)
+
+
+def stream_tabs(r):
+    _, left, right = width_merge(r)
+    header = r.setup('cat-file', 'commit', left).split(b'\n\n', 1)[0]
+    raw = header + b'\n\nsubject\tline\n\nx\ttext\tend\n'
+    oid = r.setup('hash-object', '-t', 'commit', '-w', '--stdin', data=raw).strip().decode()
+    for flags in (('--expand-tabs',), ('--expand-tabs=2',), ('--expand-tabs=+4',), ('--no-expand-tabs',),
+                  ('--expand-tabs=4', '--expand-tabs=0')):
+        for fmt in ('medium', 'raw', '%B'):
+            yield step('diff-tree', '--stdin', '--format=' + fmt, '-s', *flags, data=requests(oid, right, oid))
+
+
+def stream_output_encoding(r):
+    _, left, right = width_merge(r)
+    header = r.setup('cat-file', 'commit', left).split(b'\n\n', 1)[0]
+    raw = header + b'\nencoding ISO-8859-1\n\ncaf\xe9\n\nbody\n'
+    oid = r.setup('hash-object', '-t', 'commit', '-w', '--stdin', data=raw).strip().decode()
+    for encoding in ('none', 'UTF-8', 'ISO-8859-1', 'unsupported'):
+        for fmt in ('raw', 'medium', 'reference', '%e %s%n%B'):
+            yield step('diff-tree', '--stdin', '--encoding=' + encoding, '--format=' + fmt, '-s',
+                       data=requests(oid, right, oid))
+        yield step('diff-tree', '--stdin', '--encoding=UTF-8', '--encoding', encoding, '--format=%s',
+                   '--stat', data=requests(oid, left))
+
+
+def stream_display_errors(r):
+    merge, left, _ = width_merge(r)
+    data = requests('literal', left, merge)
+    for flags in (('--date=bad',), ('--date=',), ('--date=format',), ('--date', 'bad', '--date=short'),
+                  ('--expand-tabs=x',), ('--expand-tabs=-1',), ('--expand-tabs=2147483648',), ('--expand-tabs=',),
+                  ('--date',), ('--encoding',), ('--date', '--stat')):
+        yield step('diff-tree', '--stdin', '--format=%s', *flags, data=data)
+
+
 def stream_pretty_styles(r):
     merge, left, right = width_merge(r)
     data = requests(left, 'literal', merge, right)
@@ -6141,6 +6212,13 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.stream-merge-empty-side': stream_merge_empty_side,
          'patches.stream-octopus': stream_octopus,
          'patches.stream-parent-replacements': stream_parent_replacements,
+         'patches.stream-parent-ids': stream_parent_ids,
+         'patches.stream-parent-labels': stream_parent_labels,
+         'patches.stream-describe': stream_describe,
+         'patches.stream-dates': stream_dates,
+         'patches.stream-tabs': stream_tabs,
+         'patches.stream-output-encoding': stream_output_encoding,
+         'patches.stream-display-errors': stream_display_errors,
          'patches.stream-pretty-styles': stream_pretty_styles,
          'patches.stream-pretty-separators': stream_pretty_separators,
          'patches.stream-pretty-widths': stream_pretty_widths,
