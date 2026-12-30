@@ -8,6 +8,7 @@ use zlib_rs::Inflate;
 #[derive(Default)]
 pub(super) struct Window<H: HashKind> {
     pack: Option<Id<H>>,
+    stamp: Option<crate::index::PackStamp>,
     start: u64,
     bytes: Vec<u8>,
     previous: Option<(u64, Vec<u8>)>,
@@ -24,6 +25,14 @@ pub(super) struct Scratch<H: HashKind> {
     pub(super) seen: super::offsets::Offsets,
 }
 impl<H: HashKind> Window<H> {
+    // A new descriptor can have the same trailer but different contents.
+    pub(super) fn bind(&mut self, stamp: &crate::index::PackStamp) {
+        if self.stamp.as_ref() != Some(stamp) {
+            self.stamp = Some(stamp.clone());
+            self.pack = None;
+        }
+    }
+
     pub(super) fn cursor<'a>(&'a mut self, pack: Id<H>, region: Region<'a>) -> Cursor<'a, H> {
         if self.pack != Some(pack) {
             self.pack = Some(pack);
@@ -38,7 +47,7 @@ pub(super) struct Cursor<'a, H: HashKind> {
     pub(super) region: Region<'a>,
 }
 impl<H: HashKind> Cursor<'_, H> {
-    // A diagnostic must not fill the window or swap its two spans.
+    // Limit hits to this cursor's region without changing either span.
     pub(super) fn current_span(&self) -> &[u8] {
         let pos = self.region.pos;
         let skip = pos.wrapping_sub(self.window.start);
@@ -57,17 +66,17 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         if pos >= self.region.end {
             return Ok(&[]);
         }
-        let skip = pos.wrapping_sub(w.start);
-        if skip < w.bytes.len() as u64 {
-            return Ok(&w.bytes[skip as usize..]);
+        if pos.wrapping_sub(w.start) < w.bytes.len() as u64 {
+            return Ok(self.current_span());
         }
         if let Some((start, bytes)) = &mut w.previous
             && pos.wrapping_sub(*start) < bytes.len() as u64
         {
             std::mem::swap(bytes, &mut w.bytes);
             std::mem::swap(start, &mut w.start);
-            return Ok(&w.bytes[(pos - w.start) as usize..]);
+            return Ok(self.current_span());
         }
+        let w = &mut self.window;
         // Consecutive reads are a scan or a large object. A jump is often
         // a tree followed by its parent just before it in the same page.
         const PAGE: usize = 4096;
@@ -182,6 +191,7 @@ fn measuring_the_current_span_never_loads_or_switches_windows() -> io::Result<()
     let file = std::fs::File::open(std::env::current_exe()?)?;
     let mut window = Window::<Sha1> {
         pack: Some(Id::null()),
+        stamp: None,
         start: 100,
         bytes: vec![1, 2, 3, 4],
         previous: Some((104, vec![5, 6])),
@@ -195,6 +205,30 @@ fn measuring_the_current_span_never_loads_or_switches_windows() -> io::Result<()
     let mut cursor = window.cursor(Id::null(), Region { file: &file, pos: 104, end: 106 });
     assert_eq!(cursor.fill_buf()?, &[5, 6]);
     assert_eq!(cursor.current_span(), &[5, 6]);
+    Ok(())
+}
+
+#[test]
+fn cached_hits_respect_a_shorter_region_without_trimming_the_next_cursor() -> io::Result<()> {
+    use fori_core::Sha256;
+    use std::os::unix::fs::FileExt;
+
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let mut window = Window::<Sha256>::default();
+    let pack = Id::null();
+    for pos in [12, 4200, 300_000] {
+        window.cursor(pack, Region { file: &file, pos, end: 600_000 }).fill_buf()?;
+    }
+    for pos in [300_000, 4300, 300_000] {
+        let mut cursor = window.cursor(pack, Region { file: &file, pos, end: pos + 1 });
+        let mut expected = [0; 2];
+        file.read_exact_at(&mut expected, pos)?;
+        assert_eq!(cursor.fill_buf()?, &expected[..1]);
+        cursor.consume(1);
+        assert!(cursor.fill_buf()?.is_empty());
+        let mut cursor = window.cursor(pack, Region { file: &file, pos, end: pos + 2 });
+        assert_eq!(cursor.fill_buf()?, expected);
+    }
     Ok(())
 }
 

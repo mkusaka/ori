@@ -16,7 +16,7 @@ impl<H: HashKind> ObjectStore<H> {
     // pinned file, and only where a v2 CRC covers this exact range.
     pub(super) fn reuse(&self, id: &Id<H>) -> Result<Option<Reuse<H>>> {
         for idx in self.indexes(false)?.iter() {
-            let Some((file, end)) = idx.opened.get() else { continue };
+            let Some(crate::index::OpenedPack { file, end, .. }) = idx.opened.get() else { continue };
             let Some(pos) = idx.find(id)? else { continue };
             let order = idx.reverse()?;
             let at = order.binary_search_by_key(&pos, |row| row.0).map_err(|_| invalid())?;

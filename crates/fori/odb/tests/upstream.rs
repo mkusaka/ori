@@ -430,6 +430,76 @@ fn payload(source: &Repo, width: usize, bytes: &[u8]) -> Result<Vec<u8>, Box<dyn
 }
 
 #[test]
+fn reopened_pack_does_not_inherit_bytes_from_the_same_trailer() -> Test {
+    fn check<H: HashKind>() -> Test {
+        use fori_core::{FileDigest, hash_object};
+        let source = Repo::new::<H>("reopen-source")?;
+        let repo = Repo::new::<H>("reopen")?;
+        let base = hash_object::<H>(ObjectKind::Blob, b"a")?;
+        let tip = hash_object::<H>(ObjectKind::Blob, b"ab")?;
+        let mut pack = b"PACK\0\0\0\x02\0\0\0\x02\x31".to_vec();
+        pack.extend(payload(&source, H::LEN, b"a")?);
+        let base_end = pack.len();
+        pack.extend([0x66, u8::try_from(base_end - 12)?]);
+        pack.extend(payload(&source, H::LEN, &[1, 2, 0x90, 1, 1, b'b'])?);
+        let mut hash = H::File::default();
+        hash.update(&pack);
+        let checksum = hash.finish();
+        pack.extend_from_slice(checksum.as_bytes());
+        repo.git(&["index-pack", "--strict", "--stdin"], &pack);
+        let path = repo.objects().join(format!("pack/pack-{checksum}.pack"));
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let mut pinned = store.reader();
+        let mut out = Vec::new();
+        assert_eq!(pinned.read(&tip, &mut out)?, ObjectKind::Blob);
+        assert_eq!(out, b"ab");
+        assert_eq!(store.read(&base, &mut out)?, ObjectKind::Blob);
+        assert_eq!(out, b"a");
+
+        // Keep the index, pack length and trailer. Only the base stream in
+        // the new file is invalid. The old descriptor is still readable.
+        let mut broken = pack.clone();
+        broken[13] = 0;
+        let replace = |bytes: &[u8]| -> Test {
+            let next = repo.0.join("next.pack");
+            fs::write(&next, bytes)?;
+            fs::rename(next, &path)?;
+            Ok(())
+        };
+        replace(&broken)?;
+        assert_eq!(pinned.read(&base, &mut out)?, ObjectKind::Blob);
+        assert_eq!(out, b"a");
+        let refused = |result: fori_core::Result<ObjectKind>, bytes: &[u8]| {
+            let err = result.expect_err("accepted a damaged replacement");
+            assert!(matches!(err.reason(), fori_core::Reason::Corrupt(_)), "{err}");
+            assert!(bytes.is_empty());
+        };
+        refused(store.read(&base, &mut out), &out);
+        refused(store.read(&tip, &mut out), &out);
+        // A missing name causes the pinned reader to replace its catalog.
+        assert!(pinned.header(&Id::null()).is_err());
+        refused(pinned.read(&tip, &mut out), &out);
+        let fresh = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        refused(fresh.read(&base, &mut out), &out);
+        refused(fresh.read(&tip, &mut out), &out);
+
+        // A decodable but incorrect base can enter the delta cache before
+        // the final ID check fails. It must not poison a repaired pack.
+        let wrong = payload(&source, H::LEN, b"x")?;
+        broken[13..base_end].copy_from_slice(&wrong);
+        replace(&broken)?;
+        refused(store.read(&tip, &mut out), &out);
+        replace(&pack)?;
+        assert_eq!(store.read(&tip, &mut out)?, ObjectKind::Blob);
+        assert_eq!(out, b"ab");
+        repo.git(&["fsck", "--strict", "--no-dangling"], &[]);
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn boundary_delta_prefix_can_extend_past_read_ahead() -> Test {
     fn check<H: HashKind>(forward: bool) -> Test {
         use fori_core::{FileDigest, hash_object};

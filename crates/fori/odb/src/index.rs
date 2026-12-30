@@ -12,7 +12,7 @@ pub struct Index<H: HashKind> {
     pub(super) path: PathBuf,
     pub(super) freshened: AtomicBool,
     pub(super) checksum: Id<H>,
-    pub(super) opened: OnceLock<(std::fs::File, u64)>,
+    pub(super) opened: OnceLock<OpenedPack>,
     pub(super) verified: OnceLock<(PackStamp, Vec<u64>)>,
     pub(super) repack: OnceLock<RepackSource>,
     pub(super) repack_complete: OnceLock<()>,
@@ -34,8 +34,14 @@ pub(super) struct RepackSource {
     pub max_depth: u8,
     pub deltas: usize,
 }
-/// Identity of the pack whose contents were checked against this index.
-#[derive(PartialEq, Eq)]
+pub(super) struct OpenedPack {
+    pub file: std::fs::File,
+    pub end: u64,
+    pub stamp: PackStamp,
+}
+
+/// Identity of one observed pack image, not proof of its contents.
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct PackStamp {
     device: u64,
     inode: u64,

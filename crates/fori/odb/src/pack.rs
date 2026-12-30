@@ -7,7 +7,11 @@ mod headers;
 mod offsets;
 mod ordered;
 mod window;
-use super::{ObjectStore, delta, index::Index, loose::Decoder};
+use super::{
+    ObjectStore, delta,
+    index::{Index, OpenedPack, PackStamp},
+    loose::Decoder,
+};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use headers::Header;
 use std::collections::{HashMap, VecDeque};
@@ -167,6 +171,7 @@ fn expand(input: impl BufRead, size: u64, state: &mut Option<zlib_rs::Inflate>, 
 
 struct Base<H: HashKind> {
     pack: Id<H>,
+    stamp: PackStamp,
     offset: u64,
     kind: ObjectKind,
     data: Arc<Vec<u8>>,
@@ -181,7 +186,16 @@ impl<H: HashKind> Cache<H> {
     fn insert(&mut self, base: Base<H>, limit: usize) {
         let cost = base.data.capacity().saturating_add(size_of::<Base<H>>());
         let key = (base.pack, base.offset);
-        if cost > limit || self.entries.contains_key(&key) {
+        if cost > limit {
+            return;
+        }
+        if let Some(old) = self.entries.get_mut(&key) {
+            // Replace in place so the FIFO still has exactly one record per key.
+            let remaining = self.bytes - old.data.capacity() - size_of::<Base<H>>();
+            if old.stamp != base.stamp && remaining <= limit - cost {
+                self.bytes = remaining + cost;
+                *old = base;
+            }
             return;
         }
         while self.bytes > limit - cost {
@@ -199,12 +213,41 @@ mod tests {
     use super::*;
     use fori_core::Sha1;
     #[test]
-    fn packed_base_cache_evicts_by_capacity_not_length() {
+    fn replacing_a_packed_base_keeps_one_fifo_slot_and_charges_its_capacity() -> io::Result<()> {
+        let file = PackStamp::from(fs::metadata(std::env::current_exe()?)?);
+        let other = PackStamp::from(fs::metadata(std::env::temp_dir())?);
+        let mut cache = Cache::<Sha1>::default();
+        let limit = size_of::<Base<Sha1>>() * 2 + 300;
+        let base = |offset, stamp, capacity| Base {
+            pack: Id::null(),
+            stamp,
+            offset,
+            kind: ObjectKind::Blob,
+            data: Arc::new(Vec::with_capacity(capacity)),
+        };
+        cache.insert(base(12, file.clone(), 100), limit);
+        cache.insert(base(30, file.clone(), 100), limit);
+        for (stamp, size, charged) in [(other.clone(), 200, 300), (file.clone(), 201, 300), (file.clone(), 50, 150)] {
+            cache.insert(base(12, stamp, size), limit);
+            assert_eq!(cache.queue.len(), 2);
+            assert_eq!(cache.entries.len(), 2);
+            assert_eq!(cache.bytes, 2 * size_of::<Base<Sha1>>() + charged);
+        }
+        cache.insert(base(60, other, 200), limit);
+        assert_eq!(cache.bytes, limit);
+        assert!(!cache.entries.contains_key(&(Id::null(), 12)));
+        assert_eq!(cache.queue.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_base_cache_evicts_by_capacity_not_length() -> io::Result<()> {
+        let stamp = PackStamp::from(fs::metadata(std::env::current_exe()?)?);
         let mut cache = Cache::<Sha1>::default();
         let limit = 1024;
         for offset in 12..44 {
             let data = Arc::new(Vec::with_capacity(400));
-            cache.insert(Base { pack: Id::null(), offset, kind: ObjectKind::Blob, data }, limit);
+            cache.insert(Base { pack: Id::null(), stamp: stamp.clone(), offset, kind: ObjectKind::Blob, data }, limit);
             let retained: usize =
                 cache.entries.values().map(|base| base.data.capacity() + size_of::<Base<Sha1>>()).sum();
             assert_eq!(retained, cache.bytes);
@@ -213,10 +256,11 @@ mod tests {
         assert!(!cache.entries.contains_key(&(Id::null(), 12)));
         assert!(cache.entries.contains_key(&(Id::null(), 43)));
         cache.insert(
-            Base { pack: Id::null(), offset: 44, kind: ObjectKind::Blob, data: Arc::new(vec![1; limit + 1]) },
+            Base { pack: Id::null(), stamp, offset: 44, kind: ObjectKind::Blob, data: Arc::new(vec![1; limit + 1]) },
             limit,
         );
         assert!(!cache.entries.contains_key(&(Id::null(), 44)));
+        Ok(())
     }
 }
 
@@ -338,8 +382,7 @@ impl<H: HashKind> ObjectStore<H> {
             }
             let Some(first_offset) = index.find(first)? else { continue };
             let file = File::open(&index.path).map_err(|e| Error::io("open pack", &index.path, e))?;
-            let stamp = super::index::PackStamp::from(file.metadata().map_err(|_| invalid())?);
-            let end = pack_end(&file, index)?;
+            let (end, stamp) = pack_end(&file, index)?;
             let mut offsets = Vec::with_capacity(ids.len());
             offsets.push(first_offset);
             let Some((rows, hits)) = index.boundary_offsets(rest, &mut offsets)? else { return Ok(None) };
@@ -586,8 +629,9 @@ fn delta_size(input: impl BufRead, size: u64, state: &mut Option<zlib_rs::Inflat
     Ok(delta::sizes(&mut &prefix[..n])?.1)
 }
 
-fn pack_end<H: HashKind>(file: &File, index: &Index<H>) -> Result<u64> {
-    let len = file.metadata().map_err(|e| Error::io("stat", &index.path, e))?.len();
+fn pack_end<H: HashKind>(file: &File, index: &Index<H>) -> Result<(u64, PackStamp)> {
+    let metadata = file.metadata().map_err(|e| Error::io("stat", &index.path, e))?;
+    let len = metadata.len();
     let end = len.checked_sub(H::LEN as u64).filter(|&n| n >= 12).ok_or_else(invalid)?;
     let mut header = [0; 12];
     file.read_exact_at(&mut header, 0).map_err(|_| invalid())?;
@@ -603,7 +647,7 @@ fn pack_end<H: HashKind>(file: &File, index: &Index<H>) -> Result<u64> {
     if trailer.as_ref() != index.checksum.as_bytes() {
         return Err(invalid());
     }
-    Ok(end)
+    Ok((end, metadata.into()))
 }
 
 impl<H: HashKind> Reader<'_, H> {
@@ -733,8 +777,8 @@ impl<H: HashKind> Reader<'_, H> {
                     }
                     Err(e) => return Err(Error::io("open", &idx.path, e)),
                 };
-                let end = match pack_end(&file, idx) {
-                    Ok(end) => end,
+                let (end, stamp) = match pack_end(&file, idx) {
+                    Ok(info) => info,
                     Err(err) => {
                         if let Some(report) = self.store.packs.report
                             && let fori_core::Reason::Corrupt(reason) = err.reason()
@@ -746,10 +790,11 @@ impl<H: HashKind> Reader<'_, H> {
                         return Err(err);
                     }
                 };
+                let pack = OpenedPack { file, end, stamp };
                 if (self.pin || !VERIFY) && i < PINNED {
-                    idx.opened.get_or_init(|| (file, end))
+                    idx.opened.get_or_init(|| pack)
                 } else {
-                    local = (file, end);
+                    local = pack;
                     &local
                 }
             };
@@ -813,7 +858,7 @@ impl<H: HashKind> ObjectStore<H> {
 
     fn resolve<const VERIFY: bool, const RECOVER: bool, W: Write>(
         &self,
-        (idx, opened, slot): (&Index<H>, &(File, u64), usize),
+        (idx, opened, slot): (&Index<H>, &OpenedPack, usize),
         (mut pos, id): (u64, &Id<H>),
         mut headers: Option<&mut headers::Headers>,
         output: Option<&mut W>,
@@ -824,8 +869,9 @@ impl<H: HashKind> ObjectStore<H> {
             scratch.windows.resize_with(slot + 1, Default::default);
         }
         let window = scratch.windows.get_mut(slot).ok_or_else(invalid)?;
-        let file = &opened.0;
-        let end = opened.1;
+        window.bind(&opened.stamp);
+        let file = &opened.file;
+        let end = opened.end;
         let mut target = None;
         let seen = &mut scratch.seen;
         let stack = &mut scratch.chain;
@@ -865,6 +911,7 @@ impl<H: HashKind> ObjectStore<H> {
             if !RECOVER
                 && (!stack.is_empty() || !VERIFY && output.is_some() && !scratch.delta.is_empty())
                 && let Some(base) = self.packs.cache.lock().map_err(|_| invalid())?.entries.get(&(idx.checksum, pos))
+                && base.stamp == opened.stamp
             {
                 break (base.kind, base.data.clone());
             }
@@ -1012,7 +1059,7 @@ impl<H: HashKind> ObjectStore<H> {
             )?;
             delta::apply(&data, &scratch.delta, &mut scratch.result)?;
             if !RECOVER {
-                let base = Base { pack: idx.checksum, offset: pos, kind, data };
+                let base = Base { pack: idx.checksum, stamp: opened.stamp.clone(), offset: pos, kind, data };
                 self.packs
                     .cache
                     .lock()
