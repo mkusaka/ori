@@ -184,6 +184,15 @@ fn disputed_close_preserves_the_name_and_writer_contents() -> Test {
     assert!(!target.exists());
     assert!(Lock::take(&target, FileMode::Private).is_err());
 
+    let mut late = Lock::take(&dir.join("late"), FileMode::Private)?;
+    late.protect_empty()?;
+    late.write_all(b"draft")?;
+    let checked = late.file().metadata()?;
+    let path = late.path().to_owned();
+    fs::write(&path, b"peer bytes")?;
+    assert!(late.close_sealed_if(|meta| meta.len() == checked.len()).is_err());
+    assert_eq!(fs::read(path)?, b"peer bytes");
+
     let mut shared = Lock::take(&dir.join("shared"), FileMode::Private)?;
     shared.write_all(b"written")?;
     fs::hard_link(shared.path(), dir.join("alias"))?;

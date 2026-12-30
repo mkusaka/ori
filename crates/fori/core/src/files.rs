@@ -690,19 +690,29 @@ impl Lock {
     /// Protect a completed draft across a hook, including cleanup on early return.
     /// Take the generation from the writer, never from a possibly replaced pathname.
     pub fn close_sealed(self) -> Result<(ClosedLock, fs::Metadata)> {
-        self.seal_and_close(false)
+        self.seal_and_close(false, |_| true)
     }
 
     /// An empty reservation must not adopt another writer's edits as its own draft.
     pub fn close_empty_sealed(self) -> Result<(ClosedLock, fs::Metadata)> {
-        self.seal_and_close(true)
+        self.seal_and_close(true, |_| true)
     }
 
-    fn seal_and_close(self, empty: bool) -> Result<(ClosedLock, fs::Metadata)> {
+    /// Reject a changed writer generation before drop or signal cleanup can adopt it.
+    /// The predicate runs under the cleanup mutex and must not block or take locks.
+    pub fn close_sealed_if(self, accept: impl FnOnce(&fs::Metadata) -> bool) -> Result<(ClosedLock, fs::Metadata)> {
+        self.seal_and_close(false, accept)
+    }
+
+    fn seal_and_close(
+        self,
+        empty: bool,
+        accept: impl FnOnce(&fs::Metadata) -> bool,
+    ) -> Result<(ClosedLock, fs::Metadata)> {
         let stamp = {
             let mut files = live();
             let stamp = self.file().metadata().map_err(|e| Error::io("inspect lock", self.path(), e))?;
-            if stamp.nlink() != 1 || (empty && stamp.len() != 0) {
+            if stamp.nlink() != 1 || (empty && stamp.len() != 0) || !accept(&stamp) {
                 // Disarm signal and drop cleanup before even a failing close can release the writer.
                 files.remove(&self.temp.guard.1);
                 drop(files);

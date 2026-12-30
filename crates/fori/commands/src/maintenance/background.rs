@@ -4,9 +4,10 @@ use crate::{Context, ExitStatus, prune_packed::Stamp};
 use fori_core::{Error, FileMode, Lock, Result};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
@@ -171,26 +172,75 @@ pub(crate) fn spawn(ctx: &Context<'_>, command: &str, args: &[OsString]) -> Resu
 
 pub(crate) struct Diagnostic {
     lock: Lock,
-    empty: Stamp,
+    writer: UnixStream,
+    reader: std::thread::JoinHandle<io::Result<Vec<u8>>>,
+}
+
+const MAX_WARNINGS: u64 = 1024 * 1024;
+
+fn capture(mut input: UnixStream) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut input).take(MAX_WARNINGS + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_WARNINGS {
+        // Keep draining so a verbose worker can finish, but never publish a truncated log.
+        io::copy(&mut input, &mut io::sink())?;
+        return Err(io::Error::other("GC warnings exceed 1 MiB"));
+    }
+    Ok(bytes)
 }
 
 impl Diagnostic {
-    fn check(&self) -> Result<u64> {
-        let path = self.lock.path();
-        let inspect = |e| Error::io("inspect GC diagnostic", path, e);
-        // fd 2 and the lock share a file offset. A peer's writes do not advance it.
-        let mut file = self.lock.file();
-        let written = file.stream_position().map_err(inspect)?;
-        let meta = file.metadata().map_err(inspect)?;
-        let current = Stamp::from_metadata(&meta);
-        if meta.nlink() != 1
-            || current.len != written
-            || (written == 0 && current != self.empty)
-            || !current.matches(path)
-        {
+    fn start(lock: Lock) -> Result<Self> {
+        // Signal cleanup can itself report warnings. Never point stderr at a peer-editable name.
+        let start = || -> io::Result<_> {
+            let (writer, input) = UnixStream::pair()?;
+            let reader = std::thread::Builder::new().spawn(move || capture(input))?;
+            rustix::stdio::dup2_stderr(&writer)?;
+            Ok((writer, reader))
+        };
+        match start() {
+            Ok((writer, reader)) => Ok(Self { lock, writer, reader }),
+            Err(e) => {
+                let err = Error::io("capture GC warnings", lock.path(), e);
+                lock.close()?;
+                Err(err)
+            }
+        }
+    }
+
+    fn seal(self, result: Result<ExitStatus>) -> Result<(ExitStatus, fori_core::ClosedLock, std::fs::Metadata)> {
+        let Self { mut lock, writer, reader } = self;
+        let warnings = || -> io::Result<_> {
+            rustix::stdio::dup2_stderr(io::stdout())?;
+            // A descendant may still hold a duplicate of fd 2. Do not wait for its exit.
+            writer.shutdown(Shutdown::Write)?;
+            reader.join().map_err(|_| io::Error::other("GC diagnostic reader failed"))?
+        };
+        let mut expected = match warnings() {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let err = Error::io("read GC warnings", lock.path(), e);
+                lock.close()?;
+                return Err(err);
+            }
+        };
+        if let Err(err) = lock.protect_empty() {
+            lock.close()?;
+            return Err(err);
+        }
+        let written = lock.write_all(&expected).and_then(|()| {
+            if let Err(err) = &result {
+                writeln!(expected, "fatal: {err}")?;
+                writeln!(lock, "fatal: {err}")?;
+            }
+            Ok(())
+        });
+        let (lock, meta) = crate::gc::seal_draft(lock, &expected)?;
+        written.map_err(|e| Error::io("write GC diagnostic", lock.path(), e))?;
+        if meta.len() != expected.len() as u64 {
             return Err(Error::invalid("gc.log draft changed during collection"));
         }
-        Ok(written)
+        Ok((result.unwrap_or(ExitStatus::Failure), lock, meta))
     }
 }
 
@@ -201,31 +251,22 @@ pub(crate) fn release(log: Option<(&Path, Option<Stamp>, &crate::gc::Guard)>) ->
     let null = File::options().write(true).open("/dev/null").map_err(|e| Error::io("open", "/dev/null", e))?;
     let lock = if let Some((path, previous, pid)) = log {
         let lock = Lock::take(path, FileMode::Normal)?;
-        let ready = Stamp::get(path).and_then(|current| {
-            if current != previous {
+        let ready = lock.protect_empty().and_then(|()| {
+            if Stamp::get(path)? != previous {
                 return Err(Error::invalid("gc.log changed before detach"));
             }
             pid.check()?;
-            let meta = lock.file().metadata().map_err(|e| Error::io("inspect GC diagnostic", lock.path(), e))?;
-            let empty = Stamp::from_metadata(&meta);
-            if meta.nlink() != 1 || empty.len != 0 || !empty.matches(lock.path()) {
-                return Err(Error::invalid("gc.log draft changed before detach"));
-            }
-            Ok(empty)
+            lock.protect_empty()
         });
-        let empty = match ready {
-            Ok(empty) => empty,
-            Err(err) => {
-                lock.close_empty_sealed()?;
-                return Err(err);
-            }
-        };
-        Some(Diagnostic { lock, empty })
+        if let Err(err) = ready {
+            lock.close()?;
+            return Err(err);
+        }
+        Some(Diagnostic::start(lock)?)
     } else {
+        rustix::stdio::dup2_stderr(&null).map_err(|e| Error::io("redirect", "stderr", e.into()))?;
         None
     };
-    rustix::stdio::dup2_stderr(lock.as_ref().map_or(&null, |log| log.lock.file()))
-        .map_err(|e| Error::io("redirect", "stderr", e.into()))?;
     let mut stdout = io::stdout().lock();
     stdout.write_all(&[1]).and_then(|()| stdout.flush()).map_err(|e| Error::io("signal", "maintenance", e))?;
     rustix::stdio::dup2_stdout(&null).map_err(|e| Error::io("redirect", "stdout", e.into()))?;
@@ -240,27 +281,8 @@ pub(crate) fn finish(
     check_owner: impl FnOnce() -> Result<()>,
 ) -> Result<ExitStatus> {
     let (status, log) = if let Some(log) = log {
-        let mut checked = log.check();
-        let status = match result {
-            Err(err) if checked.is_ok() => {
-                // The same full disk can also reject the diagnostic. Never publish a partial line.
-                let written = writeln!(io::stderr().lock(), "fatal: {err}");
-                checked = log.check();
-                written.map(|()| ExitStatus::Failure).map_err(|e| Error::io("write GC diagnostic", log.lock.path(), e))
-            }
-            status => status,
-        };
-        // stdout is already /dev/null. Do not append cleanup errors to a disputed draft via fd 2.
-        rustix::stdio::dup2_stderr(io::stdout()).map_err(|e| Error::io("redirect", "stderr", e.into()))?;
-        let closed = match checked {
-            Ok(0) => log.lock.close_empty_sealed()?,
-            Ok(_) => log.lock.close_sealed()?,
-            Err(err) => {
-                log.lock.close_disputed()?;
-                return Err(err);
-            }
-        };
-        (status?, Some(closed))
+        let (status, lock, meta) = log.seal(result)?;
+        (status, Some((lock, meta)))
     } else {
         (result?, None)
     };
@@ -286,4 +308,32 @@ pub(crate) fn finish(
         _ => {}
     }
     Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warnings_drain_overflow_and_finish_with_an_inherited_writer() -> io::Result<()> {
+        let timeout = std::time::Duration::from_secs(5);
+        for size in [MAX_WARNINGS, MAX_WARNINGS + 1, MAX_WARNINGS * 2] {
+            let (mut writer, input) = UnixStream::pair()?;
+            let inherited = writer.try_clone()?;
+            writer.set_write_timeout(Some(timeout))?;
+            input.set_read_timeout(Some(timeout))?;
+            let reader = std::thread::spawn(move || capture(input));
+            let bytes = vec![b'!'; size as usize];
+            writer.write_all(&bytes)?;
+            writer.shutdown(Shutdown::Write)?;
+            let result = reader.join().unwrap();
+            if size == MAX_WARNINGS {
+                assert_eq!(result?, bytes);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
+            }
+            drop(inherited);
+        }
+        Ok(())
+    }
 }

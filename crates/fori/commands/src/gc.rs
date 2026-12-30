@@ -834,6 +834,35 @@ fn active(path: &Path, host: &[u8]) -> Result<Option<Error>> {
     ))))
 }
 
+// A failed write owns at most the prefix advanced by the writer's descriptor.
+fn check_draft(lock: &Lock, expected: &[u8]) -> Result<Stamp> {
+    let inspect = |e| Error::io("inspect GC draft", lock.path(), e);
+    let changed = || Error::invalid(format!("GC draft changed: '{}'", lock.path().display()));
+    let mut file = lock.file();
+    let meta = file.metadata().map_err(inspect)?;
+    let stamp = Stamp::from_metadata(&meta);
+    let written = file.stream_position().map_err(inspect)?;
+    if meta.nlink() != 1 || stamp.len != written || written > expected.len() as u64 {
+        return Err(changed());
+    }
+    let mut actual = vec![0; written as usize];
+    file.read_exact_at(&mut actual, 0).map_err(inspect)?;
+    if actual != expected[..actual.len()] || !stamp.matches(lock.path()) {
+        return Err(changed());
+    }
+    Ok(stamp)
+}
+
+pub(crate) fn seal_draft(lock: Lock, expected: &[u8]) -> Result<(fori_core::ClosedLock, std::fs::Metadata)> {
+    match check_draft(&lock, expected) {
+        Ok(stamp) => lock.close_sealed_if(|meta| Stamp::from_metadata(meta) == stamp),
+        Err(err) => {
+            lock.close_disputed()?;
+            Err(err)
+        }
+    }
+}
+
 enum Collector {
     Owned(Guard),
     Busy(Error),
@@ -847,23 +876,6 @@ impl Guard {
     pub(crate) fn check(&self) -> Result<()> {
         if !self.stamp.matches(&self.path) {
             return Err(Error::invalid("gc.pid changed during collection"));
-        }
-        Ok(())
-    }
-
-    fn check_draft(lock: &Lock, expected: &[u8]) -> Result<()> {
-        let inspect = |e| Error::io("inspect PID draft", lock.path(), e);
-        let mut file = lock.file();
-        let meta = file.metadata().map_err(inspect)?;
-        let stamp = Stamp::from_metadata(&meta);
-        let written = file.stream_position().map_err(inspect)?;
-        if meta.nlink() != 1 || stamp.len != written || written > expected.len() as u64 {
-            return Err(Error::invalid("gc.pid draft changed"));
-        }
-        let mut actual = vec![0; written as usize];
-        file.read_exact_at(&mut actual, 0).map_err(inspect)?;
-        if actual != expected[..actual.len()] || !stamp.matches(lock.path()) {
-            return Err(Error::invalid("gc.pid draft changed"));
         }
         Ok(())
     }
@@ -895,11 +907,7 @@ impl Guard {
             .and_then(|()| lock.write_all(host))
             .map_err(|e| Error::io("write gc.pid", path, e));
         // On a write error only the prefix actually written is ours to retire.
-        if let Err(err) = Self::check_draft(&lock, &expected) {
-            lock.close_disputed()?;
-            return Err(err);
-        }
-        let (lock, meta) = lock.close_sealed()?;
+        let (lock, meta) = seal_draft(lock, &expected)?;
         result?;
         if previous.is_some() {
             if Stamp::get(path)? != previous {
