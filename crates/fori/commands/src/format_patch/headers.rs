@@ -74,78 +74,69 @@ fn threaded_replies_keep_ancestry() -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
 pub(super) enum Sender {
-    #[default]
     Author,
     Committer,
     Explicit(Vec<u8>),
 }
 
 impl Sender {
-    pub(super) fn configured(value: Option<&[u8]>) -> Result<Self> {
+    pub(super) fn configured(value: Option<&[u8]>) -> Self {
         match fori_repo::config_boolean(value) {
-            Ok(true) => Ok(Self::Committer),
-            Ok(false) => Ok(Self::Author),
-            Err(_) => Self::explicit(value.unwrap_or_default()),
+            Ok(true) => Self::Committer,
+            Ok(false) => Self::Author,
+            Err(_) => Self::Explicit(value.unwrap_or_default().to_vec()),
         }
     }
 
-    pub(super) fn explicit(value: &[u8]) -> Result<Self> {
-        let person = super::Person::parse(value, b"");
-        if person.name.is_empty()
-            || person.email.is_empty()
-            || !value.ends_with(b">")
-            || value.contains(&b'\n')
-            || value.contains(&b'\r')
-        {
-            return Err(Error::invalid("invalid From identity"));
-        }
-        if !person.email.is_ascii()
-            || person.email.contains(&b'<')
-            || value.iter().filter(|&&c| c == b'>').count() != 1
-            || value.contains(&0)
-        {
-            return Err(Error::unsupported("complex From identity"));
-        }
-        Ok(Self::Explicit(value.to_vec()))
-    }
-
-    pub(super) fn resolve(&self, ctx: &super::Context<'_>) -> Result<Option<Vec<u8>>> {
+    // Only the last --from or format.from survives option parsing.
+    pub(super) fn resolve(self, ctx: &super::Context<'_>) -> Result<Option<Vec<u8>>> {
         match self {
             Self::Author => Ok(None),
-            Self::Explicit(value) => Ok(Some(value.clone())),
-            Self::Committer => {
-                let ident = ctx.repo.config.committer()?;
-                let person = super::Person::parse(&ident, b"");
-                Ok(Some([person.name, b" <", person.email, b">"].concat()))
+            Self::Explicit(value) => {
+                if value.iter().any(|c| c.is_ascii_control() && *c != b'\t') {
+                    return Err(Error::invalid("invalid From identity"));
+                }
+                let mut delimiters = value.iter().copied().filter(|c| matches!(c, b'<' | b'>'));
+                if delimiters.next() != Some(b'<') || delimiters.next() != Some(b'>') {
+                    return Err(Error::invalid(format!("invalid ident line: {}", String::from_utf8_lossy(&value))));
+                }
+                if delimiters.next().is_some() || !super::Person::parse(&value, b"").email.is_ascii() {
+                    return Err(Error::unsupported("complex From identity"));
+                }
+                Ok(Some(value))
             }
+            Self::Committer => ctx.repo.config.committer_without_date().map(Some),
         }
     }
 }
 
-/// Do this after constructing the shortlog, which groups by original author.
-pub(super) fn sender(header: &mut Vec<u8>, from: &[u8], encode: bool, charset: &[u8]) -> Result<()> {
-    let marker = b"\nFrom: ";
-    let start = header
-        .windows(marker.len())
-        .position(|s| s == marker)
-        .map(|i| i + marker.len())
-        .ok_or_else(|| Error::invalid("missing From header"))?;
-    let original = header
-        .get(start..)
-        .and_then(|tail| tail.split(|&b| b == b'\n').next())
-        .ok_or_else(|| Error::invalid("missing From identity"))?;
-    let end = start + original.len();
-    let tail = header.split_off(end);
-    header.truncate(start);
-    let person = super::Person::parse(from, b"");
+pub(super) fn sender(header: &mut Vec<u8>, person: &super::Person<'_>, encode: bool, charset: &[u8]) -> Result<()> {
     super::text::field(header, person.name, true, encode, charset)?;
     header.extend_from_slice(b" <");
     header.extend_from_slice(person.email);
     header.push(b'>');
-    header.extend_from_slice(&tail);
     Ok(())
+}
+
+// A cover uses the optional timestamp in the sender ident, never the patch author's date.
+pub(super) fn cover_date(raw: &[u8], header: &mut Vec<u8>) -> Result<()> {
+    let digits = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
+    let (seconds, tail) = raw.split_at(digits(raw));
+    let [sign @ (b'+' | b'-'), rest @ ..] = tail.trim_ascii_start() else {
+        return super::date_value(b"0 +0000", b"rfc", header);
+    };
+    let zone = &rest[..digits(rest)];
+    if seconds.is_empty() || zone.is_empty() {
+        return super::date_value(b"0 +0000", b"rfc", header);
+    }
+    let offset = crate::revision::number(zone)?;
+    if offset > 9999 {
+        return Err(Error::unsupported("oversized patch sender timezone"));
+    }
+    let sign = if *sign == b'-' && offset != 0 { '-' } else { '+' };
+    let date = [seconds, format!(" {sign}{offset:04}").as_bytes()].concat();
+    super::date_value(&date, b"rfc", header)
 }
 
 #[derive(Default)]

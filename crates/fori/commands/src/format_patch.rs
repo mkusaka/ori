@@ -188,7 +188,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         ],
         revs: Vec::new(),
     };
-    opts.comparison.configure(ctx, &mut opts.headers)?;
+    let mut sender = opts.comparison.configure(ctx, &mut opts.headers)?;
     let configured_cover = opts.comparison.cover.take();
     let configured_list = opts.comparison.list.take();
     let prefix_mode = match ctx.repo.config.boolean("format.noprefix", false) {
@@ -368,11 +368,9 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                 b"--rfc" => rfc = b"RFC",
                 b"--no-rfc" => rfc = b"",
                 v if let Some(value) = v.strip_prefix(b"--rfc=") => rfc = value,
-                b"--from" => opts.comparison.sender = headers::Sender::Committer,
-                b"--no-from" => opts.comparison.sender = headers::Sender::Author,
-                v if let Some(from) = v.strip_prefix(b"--from=") => {
-                    opts.comparison.sender = headers::Sender::explicit(from)?
-                }
+                b"--from" => sender = headers::Sender::Committer,
+                b"--no-from" => sender = headers::Sender::Author,
+                v if let Some(from) = v.strip_prefix(b"--from=") => sender = headers::Sender::Explicit(from.to_vec()),
                 b"--force-in-body-from" | b"--no-force-in-body-from" => {
                     opts.comparison.force_from = arg == "--force-in-body-from"
                 }
@@ -625,6 +623,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             v => opts.revs.push(v),
         }
     }
+    opts.comparison.sender = sender.resolve(ctx)?;
     opts.filter = search::compile(ctx, &search)?;
     let notes = &mut opts.comparison.notes;
     if notes_by_default && notes.enabled.is_none() {
@@ -890,8 +889,8 @@ fn series<H: HashKind>(
     let mut scratch = Vec::new();
     // No numbered file can be published until the entire series is supported.
     let mut budget = crate::bounded::Budget::new(SERIES_BYTES);
-    let from = opts.comparison.sender.resolve(ctx)?;
-    if strict && from.as_ref().is_some_and(|sender| !sender.is_ascii()) {
+    let from = opts.comparison.sender.as_deref().map(|raw| Person::parse(raw, b""));
+    if strict && from.as_ref().is_some_and(|sender| !sender.name.is_ascii() || !sender.email.is_ascii()) {
         return Err(Error::unsupported("non-ASCII patch sender with legacy output"));
     }
     let mut series = Vec::new();
@@ -902,7 +901,7 @@ fn series<H: HashKind>(
     let mut base = None;
     let mut parents = Vec::new();
     let signoff = if opts.signoff {
-        let actor = ctx.repo.config.committer()?;
+        let actor = ctx.repo.config.committer_without_date()?;
         let person = Person::parse(&actor, b"");
         if recode && (!person.name.is_ascii() || !person.email.is_ascii()) {
             return Err(Error::unsupported(if latin1 {
@@ -999,11 +998,13 @@ fn series<H: HashKind>(
             // The shortlog and in-body From need the unencoded identity.
             let start = header.len();
             text::field(&mut header, person.name, false, false, charset)?;
-            let author = start..header.len();
+            let name_end = header.len();
             header.extend_from_slice(b" <");
             header.extend_from_slice(person.email);
             header.push(b'>');
             let identity = start..header.len();
+            // After building the shortlog, replace the whole identity or encode just the name.
+            let author = start..if from.is_some() { identity.end } else { name_end };
             header.extend_from_slice(b"\nDate: ");
             date_value(person.date, b"rfc", &mut header)?;
             let msg = text::skip_blank(commit.message());
@@ -1013,7 +1014,9 @@ fn series<H: HashKind>(
                 return Err(Error::unsupported("control in mail subject"));
             }
             let original = &header[identity];
-            let in_body = from.as_deref().is_some_and(|sender| opts.comparison.force_from || sender != original);
+            let in_body = from.as_ref().is_some_and(|sender| {
+                opts.comparison.force_from || sender.name != person.name || sender.email != person.email
+            });
             let eight_bit = !msg.is_ascii()
                 || in_body && !person.name.is_ascii()
                 || signoff.as_ref().is_some_and(|(_, high)| *high);
@@ -1191,7 +1194,7 @@ fn series<H: HashKind>(
     let suffix = if threading == headers::Thread::Off {
         None
     } else {
-        let actor = ctx.repo.config.committer()?;
+        let actor = ctx.repo.config.committer_without_date()?;
         let email = headers::reply_id(Person::parse(&actor, b"").email)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1200,14 +1203,16 @@ fn series<H: HashKind>(
         Some([format!(".{now}.git.").as_bytes(), email].concat())
     };
     for (index, (header, title, content)) in series.iter_mut().enumerate().rev() {
-        if let Some(from) = &from {
-            let label = if cover && index == count { b"UTF-8" } else { charset };
-            headers::sender(header, from, opts.encode, label)?;
-        } else if let Some(letter) = message_info.get(index) {
+        if let Some(letter) = message_info.get(index) {
             let span = &letter.author;
             let tail = header.split_off(span.end);
-            let name = header.split_off(span.start);
-            text::field(header, &name, true, opts.encode, charset)?;
+            if let Some(from) = &from {
+                header.truncate(span.start);
+                headers::sender(header, from, opts.encode, charset)?;
+            } else {
+                let name = header.split_off(span.start);
+                text::field(header, &name, true, opts.encode, charset)?;
+            }
             header.extend_from_slice(&tail);
         }
         if suffix.is_some() || !refs.is_empty() {

@@ -1,5 +1,5 @@
 //! Resolve range-diff and cover commentary before opening any output file.
-use super::{Context, Error, HashKind, LogDiff, Mail, Person, Result, date_value, output_error, revision};
+use super::{Context, Error, HashKind, LogDiff, Mail, Person, Result, headers::Sender, output_error, revision};
 use crate::log::notes::Selection;
 use fori_core::Id;
 use std::{collections::BTreeMap, io::Write};
@@ -18,14 +18,15 @@ pub(super) struct Comparison<'a> {
     pub thread: super::headers::Thread,
     pub reply: Option<&'a [u8]>,
     pub list: Option<Vec<u8>>,
-    pub sender: super::headers::Sender,
+    pub sender: Option<Vec<u8>>,
     pub force_from: bool,
     pub version: Option<&'a [u8]>,
     pub notes: Selection,
     pub range_notes: Option<Selection>,
 }
 impl<'a> Comparison<'a> {
-    pub(super) fn configure(&mut self, ctx: &Context<'_>, headers: &mut super::headers::Headers) -> Result<()> {
+    pub(super) fn configure(&mut self, ctx: &Context<'_>, headers: &mut super::headers::Headers) -> Result<Sender> {
+        let mut sender = Sender::Author;
         for (_, key, value) in ctx.repo.config.entries() {
             match key {
                 b"format.subjectprefix"
@@ -37,7 +38,7 @@ impl<'a> Comparison<'a> {
                 | b"format.suffix"
                     if value.is_some() => {}
                 b"format.useautobase" | b"format.signoff" | b"format.encodeemailheaders" | b"format.noprefix" => (),
-                b"format.from" => self.sender = super::headers::Sender::configured(value)?,
+                b"format.from" => sender = Sender::configured(value),
                 b"format.forceinbodyfrom" => self.force_from = fori_repo::config_boolean(value)?,
                 b"format.headers" | b"format.to" | b"format.cc" => {
                     let option = match key {
@@ -79,7 +80,7 @@ impl<'a> Comparison<'a> {
                 _ => (),
             }
         }
-        Ok(())
+        Ok(sender)
     }
     pub(super) fn option(&mut self, arg: &'a [u8]) -> Result<bool> {
         match arg {
@@ -240,19 +241,16 @@ pub(super) fn prepare<H: HashKind>(
         header.extend_from_slice(tip.hex().as_bytes());
     }
     header.extend_from_slice(b" Mon Sep 17 00:00:00 2001\nFrom: ");
-    let actor = ctx.repo.config.committer()?;
-    let person = Person::parse(&actor, b"");
-    if matches!(spec.sender, super::headers::Sender::Author) {
-        super::text::field(&mut header, person.name, true, opts.encode, b"UTF-8")?;
+    let actor;
+    let person = if let Some(sender) = &spec.sender {
+        Person::parse(sender, b"")
     } else {
-        header.extend_from_slice(person.name);
-    }
-    header.extend_from_slice(b" <");
-    header.extend_from_slice(person.email);
-    header.extend_from_slice(b">\nDate: ");
-    // An overridden cover sender supplies an identity without a timestamp.
-    let date = if matches!(spec.sender, super::headers::Sender::Author) { person.date } else { b"0 +0000" };
-    date_value(date, b"rfc", &mut header)?;
+        actor = ctx.repo.config.committer()?;
+        Person::parse(&actor, b"")
+    };
+    super::headers::sender(&mut header, &person, opts.encode, b"UTF-8")?;
+    header.extend_from_slice(b"\nDate: ");
+    super::headers::cover_date(person.date, &mut header)?;
     let (cover_title, mut content) = super::cover::text::<H>(ctx, opts)?;
     if let Some(format) = spec.list.as_deref().filter(|v| *v != b"shortlog") {
         let format = match format {

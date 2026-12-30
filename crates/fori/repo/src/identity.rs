@@ -25,6 +25,7 @@ fn account_name(user: &User) -> Vec<u8> {
 #[derive(Clone, Copy, PartialEq)]
 enum Purpose {
     Object,
+    WithoutDate,
     Listing,
     Reflog,
 }
@@ -36,7 +37,7 @@ fn canonical_name(host: &str) -> Option<String> {
 }
 
 fn identity_hint(author: bool, purpose: Purpose) {
-    if purpose == Purpose::Object {
+    if matches!(purpose, Purpose::Object | Purpose::WithoutDate) {
         let who = if author { "Author" } else { "Committer" };
         eprintln!(
             "{who} identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n  \
@@ -112,6 +113,10 @@ impl Config {
     pub fn committer(&self) -> Result<Vec<u8>> {
         self.ident(false, Purpose::Object)
     }
+    /// Resolve a committer for mail headers or signoffs, not for writing objects.
+    pub fn committer_without_date(&self) -> Result<Vec<u8>> {
+        self.ident(false, Purpose::WithoutDate)
+    }
     /// `var -l` probes identities without diagnosing unavailable values.
     pub fn listed_ident(&self, author: bool) -> Result<Vec<u8>> {
         self.ident(author, Purpose::Listing)
@@ -131,7 +136,6 @@ impl Config {
         let n = env::var_os(format!("GIT_{role}_NAME"));
         let e = env::var_os(format!("GIT_{role}_EMAIL"));
         let fallback = env::var_os("EMAIL");
-        let d = env::var_os(format!("GIT_{role}_DATE"));
         let name = n
             .as_deref()
             .map(OsStrExt::as_bytes)
@@ -194,7 +198,12 @@ impl Config {
         }
         out.extend_from_slice(b" <");
         append(&mut out, email);
-        out.extend_from_slice(b"> ");
+        out.push(b'>');
+        if purpose == Purpose::WithoutDate {
+            return Ok(out);
+        }
+        out.push(b' ');
+        let d = env::var_os(format!("GIT_{role}_DATE"));
         let text = d.as_deref().unwrap_or_default().to_str().ok_or_else(|| Error::invalid("invalid identity date"))?;
         out.extend_from_slice(date::parse(text)?.as_bytes());
         Ok(out)

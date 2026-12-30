@@ -659,6 +659,25 @@ def combined_outputs(repo, client):
         assert repo.state(raw=True) == before
 
 
+def sender_identity(repo, client):
+    from scenarios.patches import output_series
+    output_series(repo)
+    repo.env['GIT_COMMITTER_DATE'] = 'bad'
+    before = repo.state(raw=True)
+    args = ['format-patch', '--stdout', '--from', '--cover-letter', '--thread', '-1']
+    code, out, err = repo.call(client, args)
+    ids = [line for line in out.splitlines() if line.startswith(b'Message-ID: ')]
+    assert code == 0 and not err and len(ids) == 2 and all(line.endswith(b'.git.test@example.org>') for line in ids)
+    for args in (['commit', '--allow-empty', '-qm', 'invalid'], ['format-patch', '--stdout', '--cover-letter', '-1']):
+        code, out, err = repo.call(client, args)
+        assert code == 128 and not out and b'invalid identity date' in err, (args, code, out, err)
+        assert repo.state(raw=True) == before
+    del repo.env['GIT_COMMITTER_EMAIL']
+    code, out, err = repo.call(client, ['-c', 'user.useConfigOnly=true', 'format-patch', '--stdout', '--from', '-1'])
+    assert code == 128 and not out and b'auto-detection is disabled' in err, (code, out, err)
+    assert repo.state(raw=True) == before
+
+
 def patch_outputs(repo, client):
     for i in range(3):
         repo.write('p', f'{i}\n'.encode())
@@ -746,6 +765,16 @@ def patch_outputs(repo, client):
         code, out, err = repo.call(client, ['format-patch', '--cover-letter', '--output=saved-series', '-2', option])
         assert code == 128 and not out and error in err, (option, code, err)
         assert repo.state(raw=True) == before, option
+    # A bad final sender must not publish an earlier patch or replace an existing stream.
+    for sender, reason in (('bad', b'invalid ident line: bad'), ('Name <a>\rCc: other', b'invalid From identity'),
+                           ('Name <a>\nBcc: other', b'invalid From identity'), ('Name <a> <b>', b'complex From identity'),
+                           ('Name <a> 123 +10000', b'oversized patch sender timezone')):
+        for dest in (['--output=saved-series'], ['-o', 'unsent-sender']):
+            before = repo.state(raw=True)
+            args = ['format-patch', '--cover-letter', '-2', '--from=Test <test@example.org>', '--from=' + sender, *dest]
+            code, out, err = repo.call(client, args)
+            assert code == 128 and not out and reason in err, (args, code, out, err)
+            assert repo.state(raw=True) == before, args
     for args in (('-G[',), ('-S[', '--pickaxe-regex'), ('-Gnew', '-Sold'), ('--find-object=HEAD', '--pickaxe-all')):
         before = repo.state(raw=True)
         code, out, err = repo.call(client, ['format-patch', '--output=saved-series', '--cover-letter', '-2', *args])
@@ -1324,6 +1353,7 @@ if __name__ == '__main__':
         split_journal(Repo(Path(directory) / 'split-journal', args.upstream, 'sha256-reftable'), client)
         external_child(Repo(Path(directory) / 'external-child', args.upstream, 'sha1-files'), client)
         output_guard(Repo(Path(directory) / 'output', args.upstream, 'sha1-files'), client)
+        sender_identity(Repo(Path(directory) / 'sender', args.upstream, 'sha1-files'), client)
         patch_outputs(Repo(Path(directory) / 'format', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
         trailer_batch(Repo(Path(directory) / 'batch', args.upstream, 'sha256-reftable'), client)

@@ -2212,6 +2212,70 @@ def mail_sender_phrases(r):
     yield step('format-patch', '--stdout', '--no-encode-email-headers', '--from=Ré <other@example.org>', '-2')
 
 
+def mail_sender_errors(r):
+    output_series(r)
+    for sender in ('Other', 'Other <unfinished', 'missing marker>', ''):
+        yield step('format-patch', '--stdout', '--from=' + sender, '-1')
+        yield step('format-patch', '--stdout', '--from=' + sender, '--inline=part', '--cover-letter', '-2')
+    yield step('-c', 'format.from=bad', 'format-patch', '--stdout', '-1')
+    yield step('format-patch', '--stdout', '--from', '--from=bad', '-1')
+
+
+def mail_sender_overrides(r):
+    output_series(r)
+    r.env['GIT_COMMITTER_NAME'] = 'Current'
+    for final in ('--from', '--no-from', '--from=Last <last@example.org>'):
+        yield step('format-patch', '--stdout', '--from=bad', final, '--cover-letter', '-2')
+        yield step('-c', 'format.from=bad', 'format-patch', '--stdout', final, '-2')
+    for final in ('true', 'false', 'Last <last@example.org>'):
+        yield step('-c', 'format.from=bad', '-c', 'format.from=' + final, 'format-patch', '--stdout', '-2')
+
+
+def mail_sender_identity(r):
+    output_series(r)
+    for sender in ('Test<test@example.org>', 'Test   <test@example.org>', 'Test\t<test@example.org>',
+                   'Test <test@example.org>  ', 'Test <test@example.org> 1234567890 -0730',
+                   'Test <TEST@example.org>', '  Test <test@example.org>'):
+        yield step('format-patch', '--stdout', '--from=' + sender, '-1')
+        yield step('format-patch', '--stdout', '--inline=part', '--force-in-body-from', '--from=' + sender, '-1')
+
+
+def mail_sender_dates(r):
+    output_series(r)
+    for suffix in (' 1234567890 +0530', '  1234567890   +0530', ' 1234567890\t-0430', ' 1234567890 -0000',
+                   ' 1234567890 +0', ' 1234567890', ' (role)', ' 1234567890 +0200 (role)'):
+        sender = 'Other <other@example.org>' + suffix
+        yield step('format-patch', '--stdout', '--cover-letter', '--from=' + sender, '-2')
+        yield step('-c', 'format.from=' + sender, 'format-patch', '--stdout', '--cover-letter', '--reverse', '-2')
+
+
+def mail_sender_fields(r):
+    output_series(r)
+    for sender in ('<other@example.org>', 'Other <>', '<>', 'Writer, Test <other@example.org> 1234567890 +0100'):
+        yield step('format-patch', '--stdout', '--cover-letter', '--from=' + sender, '-2')
+        yield step('format-patch', '--stdout', '--attach=part', '--from=' + sender, '--no-stat', '-2')
+
+
+def mail_sender_no_date(r):
+    output_series(r)
+    r.env['GIT_COMMITTER_DATE'] = 'bad'
+    r.env['GIT_COMMITTER_NAME'] = 'Current'
+    for flags in ((), ('-s',), ('--inline=part',), ('--force-in-body-from',)):
+        yield step('format-patch', '--stdout', '--cover-letter', '--from', '-2', *flags)
+        yield step('-c', 'format.from=true', 'format-patch', '--stdout', '--cover-letter', '-1', *flags)
+    yield step('format-patch', '--stdout', '-s', '-1')
+
+
+def mail_sender_files(r):
+    output_series(r)
+    # An explicit sender supplies the cover identity, not the current committer.
+    r.env['GIT_COMMITTER_DATE'] = 'bad'
+    for i, sender in enumerate(('Other <other@example.org>', 'Test<test@example.org>',
+                                'Writer, Test <other@example.org> 1234567890 -0730')):
+        yield step('format-patch', '--from=' + sender, '--cover-letter', '-2', '--output=series')
+        yield step('format-patch', '--from=' + sender, '--cover-letter', '-2', '-o', f'series-{i}')
+
+
 def mail_cover_list_reset(r):
     output_series(r)
     yield step('format-patch', '--stdout', '--commit-list-format', 'modern', '--no-commit-list-format', '-2')
@@ -5427,6 +5491,13 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-cover-transfer': mail_cover_transfer,
          'patches.mail-cover-sender': mail_cover_sender,
          'patches.mail-sender-phrases': mail_sender_phrases,
+         'patches.mail-sender-errors': mail_sender_errors,
+         'patches.mail-sender-overrides': mail_sender_overrides,
+         'patches.mail-sender-identity': mail_sender_identity,
+         'patches.mail-sender-dates': mail_sender_dates,
+         'patches.mail-sender-fields': mail_sender_fields,
+         'patches.mail-sender-files': mail_sender_files,
+         'patches.mail-sender-no-date': mail_sender_no_date,
          'patches.mail-output-options': mail_output_options,
          'patches.mail-output-binding': mail_output_binding,
          'patches.mail-required-values': mail_required_values,
