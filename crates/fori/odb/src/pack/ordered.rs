@@ -87,6 +87,24 @@ impl BufRead for Scan<'_> {
     }
 }
 
+const NEAR: usize = 8;
+
+// OFS always points backwards. Pack writers often put a delta immediately
+// after its base, or after a few siblings sharing that base.
+pub(super) fn prior_row(prior: &[u64], base: u64) -> Option<usize> {
+    let (&last, rest) = prior.split_last()?;
+    if base >= last {
+        return (base == last).then_some(rest.len());
+    }
+    let split = prior.len().saturating_sub(NEAR);
+    let (older, near) = rest.split_at(split);
+    if split != 0 && base < near[0] {
+        older.binary_search(&base).ok()
+    } else {
+        near.binary_search(&base).ok().map(|i| i + split)
+    }
+}
+
 // Only the separate range probe records where first-time parses came from.
 #[derive(Default)]
 pub(super) struct Sources {
@@ -97,9 +115,22 @@ pub(super) struct Sources {
     ofs: usize,
     refs: usize,
     prefixes: usize,
+    adjacent: usize,
+    near: usize,
+    far: usize,
+    missing: usize,
 }
 
 impl Sources {
+    pub(super) fn prior(&mut self, row: usize, base: Option<usize>) {
+        match base.map(|i| row - i) {
+            Some(1) => self.adjacent += 1,
+            Some(2..=NEAR) => self.near += 1,
+            Some(_) => self.far += 1,
+            None => self.missing += 1,
+        }
+    }
+
     pub(super) fn base(&mut self, pos: u64, start: u64, next: u64, consumed: u64) {
         self.bases += 1;
         if next > pos {
@@ -132,6 +163,10 @@ impl Sources {
             ("scan_ofs", self.ofs),
             ("scan_ref", self.refs),
             ("scan_prefixes", self.prefixes),
+            ("scan_ofs_adjacent", self.adjacent),
+            ("scan_ofs_near", self.near),
+            ("scan_ofs_far", self.far),
+            ("scan_ofs_missing", self.missing),
         ] {
             fori_core::trace::number("odb", key, n);
         }
@@ -142,6 +177,19 @@ impl Sources {
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn prior_rows_match_full_search_for_every_backward_offset() {
+        let offsets: Vec<u64> = (0..130).map(|i| 12 + i * 7 + i % 5).collect();
+        for (row, &pos) in offsets.iter().enumerate() {
+            for base in 12..pos {
+                assert_eq!(prior_row(&offsets[..row], base), offsets.binary_search(&base).ok());
+            }
+        }
+        let high = [12, u64::MAX - 3, u64::MAX - 1];
+        assert_eq!(prior_row(&high, u64::MAX - 3), Some(1));
+        assert_eq!(prior_row(&high, u64::MAX - 2), None);
+    }
 
     #[test]
     fn sparse_clusters_stop_after_the_last_header() -> io::Result<()> {

@@ -149,7 +149,8 @@ def check_walk(work, visits, blob_edges=()):
 
 
 def check_sources(s, row, base_calls):
-    if (not isinstance(s, dict) or set(s) != set(bench.SCAN_FIELDS)
+    fields = set(bench.SCAN_FIELDS)
+    if (not isinstance(s, dict) or set(s) not in (fields, fields.union(bench.OFS_FIELDS))
             or any(type(n) is not int or n < 0 for n in s.values())
             or len(row.get('boundary_headers', [])) != 1 or len(row.get('boundary_blob_edges', [])) != 1):
         raise ValueError('incomplete boundary scan sources')
@@ -164,6 +165,16 @@ def check_sources(s, row, base_calls):
             or not 0 <= deltas - s['prefixes'] <= extra or s['prefixes'] > targets
             or borrowed + s['split'] > bases or bool(base_calls) != (borrowed < bases)):
         raise ValueError('inconsistent boundary scan sources')
+    if 'ofs_adjacent' in s:
+        adjacent, near, far, missing = (s[k] for k in bench.OFS_FIELDS)
+        hits = adjacent + near + far
+        requested = hits + missing
+        # Each requested OFS consumes one prefix. Incidental bases may
+        # have many incoming links, but each needs at least one non-hit.
+        if (requested > s['ofs'] or not 0 <= s['prefixes'] - requested <= s['ref']
+                or hits > targets - 1 or near + far > max(0, targets - 2) or far > max(0, targets - 9)
+                or missing and not extra or hits + extra > deltas):
+            raise ValueError('inconsistent requested OFS distances')
 
 
 def pack_overlap(events, probe):
@@ -428,6 +439,8 @@ def profile(args, root):
                     row['pack_overlap'] = pack_overlap(ranges, detail)
                     if 'sources' not in row['pack_overlap']:
                         raise ValueError('missing boundary scan counters')
+                    if 'ofs_adjacent' not in row['pack_overlap']['sources']:
+                        raise ValueError('missing requested OFS distances')
                     print(label, 'walk work', row['walk_work'])
                     print(label, 'pack coverage', row['pack_overlap'])
             if client == bench.A:

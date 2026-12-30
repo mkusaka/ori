@@ -434,7 +434,8 @@ def transfer(root):
                                                 row.get('boundary_blob_edges', []))
                 overlaps.add(('pack_overlap' in row, 'walk_work' in row, 'sources' in row.get('pack_overlap', {}),
                               'tree_count' in row.get('walk_work', {}), 'walk_seed_trees' in row.get('walk_work', {}),
-                              'walk_repeats' in row.get('pack_overlap', {}), 'tree_split_count' in row.get('walk_work', {})))
+                              'walk_repeats' in row.get('pack_overlap', {}), 'tree_split_count' in row.get('walk_work', {}),
+                              'ofs_adjacent' in row.get('pack_overlap', {}).get('sources', {})))
             elif 'pack_overlap' in row or 'walk_work' in row:
                 raise ValueError('unexpected pack overlap probe')
             if row['op'].startswith('fetch-'):
@@ -536,6 +537,9 @@ def overlap_report(row):
         window = s['bases'] - s['backward'] - s['forward'] - s['split']
         result += (f"; targets {s['targets']}, OFS/REF/prefixes {s['ofs']}/{s['ref']}/{s['prefixes']}, "
                    f"base parses backward/forward/split/window {s['backward']}/{s['forward']}/{s['split']}/{window}")
+        if 'ofs_adjacent' in s:
+            distances = '/'.join(str(s[k]) for k in bench.OFS_FIELDS)
+            result += f'; requested OFS rows 1/2–8/9+/unrequested {distances}'
     return result
 
 

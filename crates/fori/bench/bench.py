@@ -436,6 +436,7 @@ STREAM_METRICS = ('count', 'bytes', 'compressed', 'decode_ns')
 STREAM_FIELDS = tuple(f'tree_{kind}_{metric}' for kind in STREAM_TYPES for metric in STREAM_METRICS)
 WORK_FIELDS = (*WALK_FIELDS, *TREE_FIELDS, *WITNESS_FIELDS, *STREAM_FIELDS)
 SCAN_FIELDS = ('targets', 'bases', 'backward', 'forward', 'split', 'ofs', 'ref', 'prefixes')
+OFS_FIELDS = ('ofs_adjacent', 'ofs_near', 'ofs_far', 'ofs_missing')
 
 
 def fetch_visits(events, boundary=None, ranges=None):
@@ -477,7 +478,7 @@ def fetch_visits(events, boundary=None, ranges=None):
                 and event.get('thread') == 'main' and active == 'boundary_parse' and event.get('key', '').startswith('scan_')):
             key = event['key'][5:]
             sources = boundary.setdefault('scan_sources', {})
-            if key not in SCAN_FIELDS or key in sources or not str(event['value']).isdecimal():
+            if key not in (*SCAN_FIELDS, *OFS_FIELDS) or key in sources or not str(event['value']).isdecimal():
                 raise ValueError('invalid boundary scan counter')
             sources[key] = int(event['value'])
         if (ranges is not None and boundary is not None and event['event'] == 'data' and category == 'odb'

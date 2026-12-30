@@ -405,6 +405,23 @@ New `pack_overlap.sources` counters describe successful first-time parses
 in the boundary scan, not visits to already marked offsets. `targets` counts
 distinct requested offsets; `ofs` and `ref` include incidental delta bases,
 while `prefixes` counts only requested deltas whose size prefix was checked.
+For each requested OFS delta the range probe also records where its base
+falls in the sorted, deduplicated list of requested pack offsets:
+
+- `ofs_adjacent`: the immediately preceding row.
+- `ofs_near`: two through eight rows earlier.
+- `ofs_far`: nine or more rows earlier.
+- `ofs_missing`: the base is outside the requested set. This is not a
+  missing object: its kind still has to be resolved. Several deltas may
+  share that base.
+
+Distances are relative to the delta itself, including a later requested
+entry reached early through a forward REF. These counts include links to
+already checked bases, not just new parses. Their sum excludes incidental
+OFS deltas and all REF deltas. Compare the distribution with `boundary_parse`
+on matched CPUs; a distant base can require more comparisons than a full
+binary search. Older profiles omit all four counts, not four zeroes.
+
 `bases` counts headers first parsed while following a chain, including later
 targets reached early. The report partitions these parses:
 

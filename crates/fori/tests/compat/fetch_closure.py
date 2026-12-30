@@ -256,38 +256,77 @@ def packed_boundary(root, cli):
             assert len(events) == len(expected) and actual == expected, (sibling, actual)
             print('shared', sibling.decode(), actual)
 
+    def traced(case, tree, count, payload):
+        old_root, old, tip = advance(tree)
+        data = b'PACK\0\0\0\x02' + (count + 3).to_bytes(4, 'big') + payload + pack(old, old_root, tree)[12:-width]
+        client = root / case
+        git(root, 'init', '-q', '-b', 'unborn', client)
+        git(client, 'index-pack', '--strict', '--stdin', data=data + hashlib.new(algo, data).digest())
+        git(client, 'update-ref', 'refs/remotes/prior/main', old)
+        trace = root / (case + '.trace')
+        subprocess.run([cli, 'fetch', '--no-tags', '--upload-pack=git -c uploadpack.packObjectsHook=./send upload-pack',
+                        '../damaged', 'main:' + dest], cwd=client, check=True, capture_output=True,
+                       env=dict(os.environ, GIT_TRACE2_EVENT=str(trace), FORI_TRACE_PACK_RANGES='1'))
+        assert git(client, 'rev-parse', dest).strip() == tip
+        git(client, 'fsck', '--strict', '--no-dangling')
+        if os.path.samefile(cli, reference):
+            return None, None
+        events = [e for e in map(json.loads, trace.read_bytes().splitlines()) if '/' not in e['sid']]
+        scans = [e for e in events if e.get('key', '').startswith('scan_')]
+        counters = {e['key']: int(e['value']) for e in scans}
+        assert len(counters) == len(scans)
+        return events, counters
+
     # A requested whole blob starts the scan. Two unrequested bases lie
     # between it and their respective OFS and REF targets, all in one read.
     left, right = obj('blob', b'left'), obj('blob', b'right')
     first, second = obj('blob', b'first'), obj('blob', b'second')
     sub = obj('tree', entry(b'100644', b'a', leaf) + entry(b'100644', b'b', first) + entry(b'100644', b'c', second))
-    old_root, old, tip = advance(sub)
-    anchor = pack(leaf)
-    data = anchor[:8] + (8).to_bytes(4, 'big') + anchor[12:-width]
+    data = pack(leaf)[12:-width]
     base = pack(left)[12:-width]
     data += base + bytes([0x68, len(base)]) + zlib.compress(b'\x04\x05\x05first')
     data += pack(right)[12:-width] + b'\x79' + bytes.fromhex(right.decode()) + zlib.compress(b'\x05\x06\x06second')
-    data += pack(old, old_root, sub)[12:-width]
-    client = root / 'backward'
-    git(root, 'init', '-q', '-b', 'unborn', client)
-    git(client, 'index-pack', '--strict', '--stdin', data=data + hashlib.new(algo, data).digest())
-    git(client, 'update-ref', 'refs/remotes/prior/main', old)
-    trace = root / 'backward.trace'
-    subprocess.run([cli, 'fetch', '--no-tags', '--upload-pack=git -c uploadpack.packObjectsHook=./send upload-pack',
-                    '../damaged', 'main:' + dest], cwd=client, check=True, capture_output=True,
-                   env=dict(os.environ, GIT_TRACE2_EVENT=str(trace), FORI_TRACE_PACK_RANGES='1'))
-    assert git(client, 'rev-parse', dest).strip() == tip
-    git(client, 'fsck', '--strict', '--no-dangling')
-    if not os.path.samefile(cli, reference):
-        events = [e for e in map(json.loads, trace.read_bytes().splitlines()) if '/' not in e['sid']]
-        counters = {e['key']: int(e['value']) for e in events if e.get('key', '').startswith('scan_')}
+    events, counters = traced('backward', sub, 5, data)
+    if counters is not None:
         assert counters == dict(scan_targets=3, scan_bases=2, scan_backward=2, scan_forward=0, scan_split=0,
-                                scan_ofs=1, scan_ref=1, scan_prefixes=2), counters
+                                scan_ofs=1, scan_ref=1, scan_prefixes=2, scan_ofs_adjacent=0,
+                                scan_ofs_near=0, scan_ofs_far=0, scan_ofs_missing=1), counters
         begin = next(i for i, e in enumerate(events) if e.get('key') == 'boundary_pack')
         end = next(i for i, e in enumerate(events) if e.get('key') == 'scan_targets')
         reads = [e['key'] for e in events[begin:end] if e.get('key') in ('pack_window', 'pack_ordered')]
         assert reads == ['pack_ordered'], reads
         print('backward OFS and REF: one ordered read, no base reads')
+
+    # Physical rows 1, 8 and 9 depend on row 0. Row 10 reaches 12
+    # through a forward REF; its OFS base at 11 is after the scan origin.
+    letters = [bytes([c]) for c in range(ord('a'), ord('n'))]
+    ids = [obj('blob', letter) for letter in letters]
+    payload = bytearray()
+    for i, letter in enumerate(letters):
+        delta = zlib.compress(b'\x01\x01\x01' + letter)
+        if i in (1, 8, 9, 12):
+            distance = len(payload) - base_start
+            assert 0 < distance < 128
+            payload.extend(bytes([0x64, distance]) + delta)
+        elif i == 10:
+            payload.extend(b'\x74' + bytes.fromhex(ids[12].decode()) + delta)
+        else:
+            if i in (0, 11):
+                base_start = len(payload)
+            payload.extend(b'\x31' + zlib.compress(letter))
+
+    # Both 12 and 11 are parsed on the forward chain even when either is
+    # incidental. Only requested deltas need a size prefix and row distance.
+    for case, omit, distances in [('dense', (), (2, 1, 1, 0)), ('gaps', (0, 11), (0, 0, 0, 4)),
+                                  ('incidental', (12,), (1, 1, 1, 0))]:
+        tree = obj('tree', b''.join(entry(b'100644', name, ids[i]) for i, name in enumerate(letters) if i not in omit))
+        _, counters = traced(case, tree, len(ids), payload)
+        if counters is not None:
+            assert counters['scan_targets'] == len(ids) - len(omit)
+            assert counters['scan_bases'] == 2 + (0 in omit) and counters['scan_forward'] == 2, counters
+            assert (counters['scan_ofs'], counters['scan_ref'], counters['scan_prefixes']) == (4, 1, 1 + sum(distances))
+            assert tuple(counters['scan_ofs_' + k] for k in ('adjacent', 'near', 'far', 'missing')) == distances, counters
+            print(case, 'requested OFS rows 1/2-8/9+/unrequested', distances)
 
 
 if __name__ == '__main__':

@@ -477,11 +477,20 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
                 hour_compare.load(None, 'transfer')
             other['walk_work'] = sample['walk_work']
+            legacy = dict.fromkeys(bench.SCAN_FIELDS, 0)
+            legacy['targets'] = 1
+            other['pack_overlap']['sources'] = legacy
+            hour_compare.load(None, 'transfer')
+            sample['pack_overlap'] = dict(other['pack_overlap'], sources=dict(legacy, **dict.fromkeys(bench.OFS_FIELDS, 0)))
+            with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
+                hour_compare.load(None, 'transfer')
+            other['pack_overlap'] = sample['pack_overlap']
             _, measured = hour_compare.load(None, 'transfer')
             for counts_only in (False, True):
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     hour_compare.compare_transfer(old, measured, counts_only=counts_only)
                 self.assertIn('verified trees/B 1/29', out.getvalue())
+                self.assertIn('requested OFS rows 1/2–8/9+/unrequested 0/0/0/0', out.getvalue())
                 self.assertIn('buffered tree compressed B 25', out.getvalue())
                 self.assertIn('fixed 1/29/25', out.getvalue())
                 self.assertEqual('fixed 1/29/25/6011' in out.getvalue(), not counts_only)
@@ -1276,7 +1285,8 @@ class Measurement(unittest.TestCase):
         root = dict(sid='root', thread='main')
         parse = dict(root, event='region_enter', category='fetch', label='boundary_parse')
         data = dict(root, event='data', category='odb')
-        counters = dict(targets=6, bases=4, backward=1, forward=1, split=1, ofs=3, ref=2, prefixes=4)
+        counters = dict(targets=6, bases=4, backward=1, forward=1, split=1, ofs=3, ref=2, prefixes=4,
+                        ofs_adjacent=1, ofs_near=1, ofs_far=0, ofs_missing=1)
         records = [dict(data, key='scan_' + k, value=str(v)) for k, v in counters.items()]
         events = [dict(root, event='cmd_name', name='fetch'), *records, parse,
                   dict(records[0], thread='worker'), dict(records[1], sid='root/server'), *records,
@@ -1291,6 +1301,12 @@ class Measurement(unittest.TestCase):
         result = tp.pack_overlap(ranges, probe)
         row = dict(probe, pack_overlap=result)
         self.assertIn('base parses backward/forward/split/window 1/1/1/1', hc.overlap_report(row))
+        self.assertIn('requested OFS rows 1/2–8/9+/unrequested 1/1/0/1', hc.overlap_report(row))
+        for k in bench.OFS_FIELDS:
+            partial = counters.copy()
+            del partial[k]
+            with self.assertRaises(ValueError):
+                tp.check_sources(partial, probe, 1)
         for key, value in [('targets', 8), ('targets', 4), ('bases', 6), ('ofs', 0), ('ref', 6),
                            ('split', 3), ('prefixes', 1), ('prefixes', 6), ('backward', True), ('forward', -1)]:
             with self.assertRaises(ValueError, msg=key):
@@ -1305,6 +1321,30 @@ class Measurement(unittest.TestCase):
         tp.check_sources(complete, probe, 0)
         with self.assertRaises(ValueError):
             tp.check_sources(complete, probe, 1)
+
+    def test_requested_ofs_distances(self):
+        import transfer_profile as tp
+
+        row = dict(boundary_headers=[13], boundary_blob_edges=[13])
+        dense = dict(targets=13, bases=2, forward=2, backward=0, split=0, ofs=4, ref=1, prefixes=5,
+                     ofs_adjacent=2, ofs_near=1, ofs_far=1, ofs_missing=0)
+        tp.check_sources(dense, row, 0)
+        # Multiple requested deltas may share a base outside the requested set.
+        gaps = dict(dense, targets=11, bases=3, ofs_adjacent=0, ofs_near=0, ofs_far=0, ofs_missing=4)
+        tp.check_sources(gaps, row, 1)
+        tp.check_sources(dict(dense, targets=12, prefixes=4, ofs_adjacent=1), row, 0)
+        for changes in (dict(ofs_adjacent=True), dict(ofs_near=-1), dict(ofs_far=2), dict(ofs_far=0),
+                        dict(ofs_near=0, ofs_missing=1), dict(ofs=3, ref=2)):
+            with self.assertRaises(ValueError):
+                tp.check_sources(dict(dense, **changes), row, 0)
+        # A nine-row jump needs at least ten distinct requested positions.
+        for n in (9, 10):
+            small = dict(row, boundary_headers=[n])
+            if n == 9:
+                with self.assertRaisesRegex(ValueError, 'OFS distances'):
+                    tp.check_sources(dict(dense, targets=n), small, 0)
+            else:
+                tp.check_sources(dict(dense, targets=n), small, 0)
 
     def test_pack_overlap_matches_byte_sets(self):
         import collections

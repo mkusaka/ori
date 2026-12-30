@@ -535,7 +535,19 @@ fn blob_headers<H: HashKind>(
             let base = match entry {
                 Entry::Whole(ObjectKind::Blob) => break,
                 Entry::Whole(_) => return Ok(None),
-                Entry::Ofs(base) => base,
+                Entry::Ofs(base) => {
+                    // A forward REF may have taken us past the starting row.
+                    // Restrict the search only with this entry's own position.
+                    if let Some(i) = target {
+                        target = ordered::prior_row(&offsets[..i], base);
+                        if trace {
+                            sources.prior(i, target);
+                        }
+                        pos = base;
+                        continue;
+                    }
+                    base
+                }
                 Entry::Ref(id) => index.find(&id)?.ok_or_else(invalid)?,
             };
             pos = base;
