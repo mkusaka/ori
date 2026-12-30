@@ -486,7 +486,7 @@ def trace_failed_removal(opts, writer, env):
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
                  full=False, diagnostics=None, volume=None, baseline=None, am_phase=None, compacting=False,
                  filter_phase=None, staged_mail=False, reset_phase=None, expiry=None, clone_tracking=None, push_phase=None,
-                 late=None, counterpart=False, gc_pack=None, staged_close=None, volume_refusals=None):
+                 late=None, counterpart=False, gc_pack=None, staged_close=None, volume_refusals=None, git_pack=None):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -592,6 +592,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             # Keep the receiver's unrelated background collector out of the sender trace.
             r.git('-C ../source config receive.autoGC false')
         env = r.env.copy()
+        git_drafts = None
         if writer == 'backfill':
             # Only the writer may fetch. Recovery must not heal missing objects.
             env.pop('GIT_NO_LAZY_FETCH')
@@ -691,11 +692,15 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     if not oracle and (p.returncode != 128 or volume_files != volume_input):
                         raise RuntimeError(('unexpected candidate volume interruption', writer, p.returncode, first_volume))
             else:
-                if gc_pack is not None:
+                if gc_pack is not None or (git_writer and git_pack is not None):
                     env = dict(env, OV_IO_GC_DRAFTS='1')
                 p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
                 if gc_pack is not None and io_site:
                     gc_faults.check_drafts(r, events, gc_pack, io_site)
+                if git_writer and git_pack is not None and (io_site or not p.returncode):
+                    if not io_site:
+                        git_pack.update(gc_faults.pack_image(r))
+                    git_drafts = gc_faults.git_drafts(r, opts.kind.split('-')[0], events, git_pack, io_site)
                 if writer == 'push' and (io_site or not p.returncode):
                     io_errors.push_closes(opts.push_closes, r.exe, events, io_site)
                     if io_site and io_site[::2] == ('close', push_faults.LOCK):
@@ -780,7 +785,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if (not any(path == '../marks.lock' for _, _, path in events)
                         or (r.base/'marks').exists() or b'unable to write file' not in p.stderr):
                     raise RuntimeError(('missed buffered marks failure', events, p.stderr[:200]))
-            return late_retry.counterpart(r, algorithm, p, args, data, env, writer)
+            outcome = late_retry.counterpart(r, algorithm, p, args, data, env, writer)
+            if git_drafts is not None:
+                gc_faults.check_git_retry(r, git_pack, git_drafts)
+            return outcome
         if loose_filter:
             if io_site:
                 loose_filter.failed(p, io_site, events)
@@ -1031,6 +1039,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                                   last_volume, 'names target', b'three' in retry.stderr, flush=True)
                     if gc_inputs and not retry.returncode:
                         gc_faults.check_retried(r, expiry[0], gc_pack)
+                    if git_drafts is not None and not retry.returncode:
+                        gc_faults.check_git_retry(r, git_pack, git_drafts)
                     if push_phase:
                         if retry.returncode:
                             raise RuntimeError(('failed push tracking retry', retry.returncode, retry.stderr[:240]))
@@ -1125,7 +1135,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                                 raise RuntimeError(('no equivalent Git fault', writer, io_site))
                             git_site = (*peer, io_site[3])
                             git = effect_trial(opts, writer, io_site=git_site, full=full, oracle=True, counterpart=True,
-                                               staged_close=(peer_prefix, None) if staged_close else None)
+                                               staged_close=(peer_prefix, None) if staged_close else None, git_pack=git_pack)
                             images = (first_image, image) if cleanup or writer == 'pull' else None
                             if merge_pair:
                                 images = late_retry.merge_images(writer, initial_stack, merge_before, image, full)

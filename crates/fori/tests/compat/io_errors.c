@@ -130,7 +130,7 @@ static int descriptor_size(const char *op, int fd, off_t bytes) {
 #endif
     /* One record per call, including the attempted length on a failed write.
      * Never copy the caller's buffer into the trace. */
-    if (getenv("OV_IO_GC_DRAFTS") && strstr(path,"/.git/objects/pack/tmp_fori_")) {
+    if (getenv("OV_IO_GC_DRAFTS") && strstr(path,"/.git/objects/pack/tmp_")) {
         if (!strcmp(op,"close") || !strcmp(op,"fsync")) bytes = st.st_size;
         errno = saved;
         return event_size(op,path,bytes);

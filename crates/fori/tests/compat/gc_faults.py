@@ -1,7 +1,9 @@
 """Bind each GC fault to the last successful expiry manifest replacement."""
+import hashlib
 import os
 import re
 import stat
+from pathlib import Path
 from types import SimpleNamespace
 
 import mixed_packs
@@ -215,6 +217,65 @@ def check_drafts(repo, events, pack, site):
             break
     if seen != len(expected) or (site and (not seen or expected[-1][:2] != site[:2])):
         raise RuntimeError(('incomplete GC draft trace', site, seen))
+
+
+def git_drafts(repo, algorithm, events, pack, site):
+    # Each Git component has two writes to the same path. The checksum is
+    # a separate cut, not another chance to inject the first body write.
+    from io_errors import records
+    directory = '.git/objects/pack/'
+    if site and not site[2].startswith(directory+'tmp_'):
+        return None
+    width = hashlib.new(algorithm).digest_size
+    stem = next((name[:-5] for name in pack if name.endswith('.pack')), '')
+    if not stem or set(pack) != {stem+ext for ext in ('.pack', '.idx', '.rev')}:
+        raise RuntimeError('incomplete Git GC pack baseline')
+    expected = []
+    for i, role in enumerate(('pack', 'idx', 'rev')):
+        mode, data = pack[stem+'.'+role]
+        body = data[:-width]
+        if not body or hashlib.new(algorithm, body).digest() != data[-width:]:
+            raise RuntimeError(('wrong Git GC checksum', role))
+        target = directory+'tmp_'+role+'_#'
+        for op, nth, length, before in [('write', 17+2*i, len(body), b''), ('write', 18+2*i, width, body),
+                                        ('fsync', 1+i, len(data), data), ('close', 19+i, len(data), data)]:
+            if not site or op == site[0]:
+                expected.append(((op, nth, target), f'{op}:{length}', mode, before, data))
+    paths = {}
+    prefix = {}
+    raw = records(repo.base/'io.log', repo.root)
+    seen = 0
+    for event, (tag, path) in zip(events, raw, strict=True):
+        if not event[2].startswith(directory+'tmp_'):
+            continue
+        if seen >= len(expected) or (event, tag) != expected[seen][:2]:
+            raise RuntimeError(('shifted Git GC draft', event, tag))
+        _, _, mode, before, data = expected[seen]
+        seen += 1
+        if paths.setdefault(event[2], path) != path or path[:-6]+'#' != event[2]:
+            raise RuntimeError(('changed Git GC draft name', event, path))
+        leaf = Path(path).relative_to(directory)
+        if site and event == site[:3]:
+            if event[0] != 'write':
+                return None
+            prefix[leaf] = mode, 1, before
+            actual = physical(repo.packs)
+            if {k: v[2:] for k, v in actual.items()} != prefix:
+                raise RuntimeError(('wrong interrupted Git GC drafts', site, sorted(actual)))
+            return actual
+        prefix[leaf] = mode, 1, data
+    if site or seen != len(expected):
+        raise RuntimeError(('incomplete Git GC draft trace', site, seen))
+
+
+def check_git_retry(repo, pack, drafts):
+    actual = physical(repo.packs)
+    for name, (mode, data) in pack.items():
+        current = actual.pop(Path(name), None)
+        if not current or current[2:] != (mode, 1, data):
+            raise RuntimeError(('wrong Git GC retry component', name))
+    if actual != drafts:
+        raise RuntimeError('changed Git GC draft across retry')
 
 
 def storage_plan(events, clean, pack):

@@ -146,7 +146,8 @@ def sites(log, root, writer=None):
             continue
         if writer == 'gc-full':
             if ':' in op:
-                if not (path.startswith('.git/objects/pack/tmp_fori_') and re.fullmatch(r'(write|fsync|close):[0-9]+', op)):
+                if not (re.fullmatch(r'\.git/objects/pack/tmp_(?:fori_\d+_\d+|(?:pack|idx|rev)_\w{6})', path)
+                        and re.fullmatch(r'(write|fsync|close):[0-9]+', op)):
                     raise RuntimeError(('invalid GC draft record', op, path))
                 op = op.partition(':')[0]
             path = re.sub(r'^(\.git/(?:objects/pack/tmp_(?:pack|idx|rev)|info/refs|objects/info/packs)_)\w{6}$',
@@ -1859,7 +1860,8 @@ def effects(opts, trial):
                     mail_faults.controls(opts, base/writer, writer)
                 baseline = {}
                 gc_pack = {} if writer == 'gc-full' and refs == 'reftable' and opts.fori != opts.upstream else None
-                candidate = trial(opts, writer, baseline=baseline, gc_pack=gc_pack)
+                git_pack = {} if writer == 'gc-full' and refs == 'reftable' else None
+                candidate = trial(opts, writer, baseline=baseline, gc_pack=gc_pack, git_pack=git_pack)
                 if not candidate:
                     raise RuntimeError('no interposed I/O sites')
                 if writer in module_retirement.WRITERS and opts.fori != opts.upstream:
@@ -1894,7 +1896,7 @@ def effects(opts, trial):
                     staged = {idle: (native[idle], None), cleanup: (native[cleanup], git[peer])}
                     late = {cleanup: peer}
                 elif final or expiry:
-                    git_events, reference = trial(opts, writer, oracle=True, counterpart=True)
+                    git_events, reference = trial(opts, writer, oracle=True, counterpart=True, git_pack=git_pack)
                     late = late_retry.plan(writer, candidate, git_events, final)
                 push = {}
                 if writer == 'push':
@@ -2018,7 +2020,7 @@ def effects(opts, trial):
                                                   am_phase=purpose if am_index else None, compacting=compacting,
                                                   filter_phase=filter_phase, staged_mail=staged_mail,
                                                   reset_phase=resets.get((op, nth, path)),
-                                                  gc_pack=gc_pack,
+                                                  gc_pack=gc_pack, git_pack=git_pack,
                                                   expiry=(baseline, expiry[site[:3]], storage[site[:3]]) if expiry else None,
                                                   clone_tracking=clone_tracking, push_phase=push_phase,
                                                   staged_close=staged.get(site[:3]), late=paired)
