@@ -119,8 +119,13 @@ def patch_filters(base, trace):
         r.git('fsck --strict')
 
 
-def retirement_editor(r, cmd, edit, link):
+def retirement_editor(r, cmd, edit, link, directory=None):
     # Exclusive descriptor-relative retirement reports a move boundary, not unlink.
+    if directory is None:
+        first, second, slot = r.root/'one', r.root/'two', '0'
+    else:
+        first, second, slot = directory/'first', directory/'second', '2'
+    original = first.lstat()
     gates = r.base/'moves'
     gates.mkdir()
     env = dict(r.env, **r.trace, OV_MOVE_DIR=str(gates))
@@ -134,14 +139,15 @@ def retirement_editor(r, cmd, edit, link):
             while proc.poll() is None:
                 check(time.monotonic() < deadline, 'checkout retirement timeout')
                 for marker in gates.iterdir():
-                    if marker.name.startswith('rename-after-') and Path(os.readlink(marker)).name == '0':
-                        check(not stopped and not os.path.lexists(r.root/'one'), 'missed first retirement')
-                        saved, = r.dot.glob('.fori-stage-*/0')
+                    if marker.name.startswith('rename-after-') and Path(os.readlink(marker)).name == slot:
+                        check(not stopped and not os.path.lexists(first), 'missed first retirement')
+                        saved, = r.dot.glob(f'.fori-stage-*/{slot}')
+                        check(os.path.samestat(original, saved.lstat()), cmd)
                         if link:
                             check(os.readlink(saved) == 'two', cmd)
                         else:
                             check(saved.read_bytes() == b'first edit\n', cmd)
-                        check((r.root/'two').read_bytes() == b'second edit\n', cmd)
+                        check(second.read_bytes() == b'second edit\n', cmd)
                         lock = r.dot/'index.lock'
                         held = lock.stat()
                         check(r.git('rev-parse HEAD').decode() == r.b and os.path.samestat(held, lock.stat()), cmd)
@@ -154,6 +160,7 @@ def retirement_editor(r, cmd, edit, link):
                 proc.kill()
             proc.wait(timeout=TIMEOUT)
     check(stopped and proc.returncode == 128 and not list(r.dot.glob('.fori-stage-*')), cmd)
+    check(os.path.samestat(original, first.lstat()), (cmd, 'lost original inode'))
 
 
 def path_editor(base, trace):
@@ -298,10 +305,19 @@ def directory_editor(base, trace):
         for name in ('first', 'second'):
             (directory/name).write_bytes(b'original\n')
         before = (r.dot/'index').read_bytes()
-        r.overlap(cmd, 'after-unlink first', 'rev-parse HEAD', pause_candidate=True,
-                  held=['index.lock'], receipt=lambda: (directory/'second').write_bytes(b'peer'),
-                  success=(False, True))
-        check((directory/'second').read_bytes() == b'peer' and not (directory/'first').exists(), cmd)
+        def edit():
+            (directory/'second').write_bytes(b'peer')
+
+        if cmd.startswith('checkout-index'):
+            (directory/'first').write_bytes(b'first edit\n')
+            (directory/'second').write_bytes(b'second edit\n')
+            retirement_editor(r, cmd, edit, False, directory)
+            check((directory/'first').read_bytes() == b'first edit\n', cmd)
+        else:
+            r.overlap(cmd, 'after-unlink first', 'rev-parse HEAD', pause_candidate=True,
+                      held=['index.lock'], receipt=edit, success=(False, True))
+            check(not (directory/'first').exists(), cmd)
+        check((directory/'second').read_bytes() == b'peer', cmd)
         check((r.dot/'index').read_bytes() == before, cmd)
         r.verify()
         check(not r.errors, r.errors)

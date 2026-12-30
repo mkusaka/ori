@@ -502,15 +502,24 @@ impl Worktree {
     }
 
     fn rmdir(&self, dir: BorrowedFd<'_>, leaf: &[u8]) -> rustix::io::Result<()> {
-        self.prune(dir, leaf, None)
+        self.prune(dir, leaf, None, None)
     }
 
-    fn prune(&self, dir: BorrowedFd<'_>, leaf: &[u8], name: Option<&[u8]>) -> rustix::io::Result<()> {
+    fn prune(
+        &self,
+        dir: BorrowedFd<'_>,
+        leaf: &[u8],
+        name: Option<&[u8]>,
+        expected: Option<(u64, u64)>,
+    ) -> rustix::io::Result<()> {
         let record = match (&self.preimages, name) {
             (Some(saved), Some(name)) => Some((saved, name, super::preimages::identity(&fs::fstat(dir)?))),
             _ => None,
         };
         let candidate = fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+        if expected.is_some_and(|id| id != super::preimages::identity(&candidate)) {
+            return Err(Errno::AGAIN);
+        }
         if (candidate.st_dev, candidate.st_ino) == (self.cwd.st_dev, self.cwd.st_ino) {
             return Err(Errno::BUSY);
         }
@@ -557,12 +566,57 @@ impl Worktree {
     /// opened. Never recreate a previously installed file a peer has removed.
     pub fn restore_unopened(&self) {
         if let Some(saved) = &self.preimages {
+            let created = std::mem::take(&mut *saved.created.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            // Children sort after their parent. Never recursively clear a peer obstruction.
+            for (name, (parent, child)) in created.into_iter().rev() {
+                let result = self.at(&name, |dir, leaf| {
+                    if super::preimages::identity(&fs::fstat(dir)?) != parent {
+                        return Err(Errno::AGAIN);
+                    }
+                    self.prune(dir, leaf, None, Some(child))
+                });
+                if let Err(error) = result {
+                    eprintln!("error: cannot remove checkout directory '{}': {error}", String::from_utf8_lossy(&name));
+                }
+            }
             for name in saved.unopened() {
                 if let Err(e) = saved.restore_missing(self.root.as_fd(), name) {
                     eprintln!("error: cannot restore '{}': {e}", String::from_utf8_lossy(name));
                 }
             }
         }
+    }
+
+    // The index lock cannot prevent an editor moving an entire output directory.
+    fn verify_replacements<H: HashKind>(&self, plan: &Plan<'_, H>, stats: &[StatData]) -> Result<()> {
+        let Some(saved) = self.preimages.as_ref().filter(|s| s.local) else { return Ok(()) };
+        let created = saved.created.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if created.is_empty() && !saved.has_pruned() {
+            return Ok(());
+        }
+        let changed =
+            |name: &[u8]| Error::invalid(format!("path '{}' changed during checkout", String::from_utf8_lossy(name)));
+        for (name, &(parent, child)) in created.iter() {
+            let current = self.at(name, |dir, leaf| {
+                Ok((
+                    super::preimages::identity(&fs::fstat(dir)?),
+                    super::preimages::identity(&fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?),
+                ))
+            });
+            if current != Ok((parent, child)) {
+                return Err(changed(name));
+            }
+        }
+        for ((path, _), &stat) in plan.files.iter().zip(stats) {
+            let name = path.as_bytes();
+            if stat != StatData::default()
+                && (created.contains_key(directory(name)) || saved.removed_directory(name))
+                && self.stat(*path)?.is_none_or(|f| f.stat != stat)
+            {
+                return Err(changed(name));
+            }
+        }
+        Ok(())
     }
 
     pub fn release_inputs(&mut self, published: bool) -> Result<()> {
@@ -643,7 +697,7 @@ impl Worktree {
                     {
                         return Ok(false);
                     }
-                    return self.rmdir(dir, leaf).map(|()| true);
+                    return self.prune(dir, leaf, Some(name), Some(input.identity)).map(|()| true);
                 } else {
                     if removed_links != 0 {
                         if let Some(saved) = &self.preimages
@@ -689,7 +743,7 @@ impl Worktree {
         let mut parent = name;
         while let Some(i) = parent.iter().rposition(|&b| b == b'/') {
             let Some(prefix) = parent.get(..i) else { break };
-            if planned(prefix) || self.at(prefix, |dir, leaf| self.prune(dir, leaf, Some(prefix))).is_err() {
+            if planned(prefix) || self.at(prefix, |dir, leaf| self.prune(dir, leaf, Some(prefix), None)).is_err() {
                 break;
             }
             parent = prefix;
@@ -699,8 +753,29 @@ impl Worktree {
     fn mkdir<'a>(&self, name: &'a [u8], parent: &mut Option<(&'a [u8], OwnedFd)>) -> Result<()> {
         let failed = |e: Errno| Error::io("create directory", path(name), e.into());
         let (dir, leaf) = self.sibling(name, parent).map_err(failed)?;
+        let mut created = None;
+        if let Some(saved) = self.preimages.as_ref().filter(|s| s.local) {
+            let dirs = saved.created.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(&(_, expected)) = dirs.get(directory(name)) {
+                if super::preimages::identity(&fs::fstat(dir).map_err(failed)?) != expected {
+                    return Err(failed(Errno::AGAIN));
+                }
+                created = Some(dirs);
+            } else if saved.saved(name) {
+                created = Some(dirs);
+            }
+        }
         match fs::mkdirat(dir, leaf, Mode::from_raw_mode(0o777)) {
-            Err(Errno::EXIST) => fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()).map(drop),
+            Ok(()) if let Some(created) = &mut created => {
+                let child = fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()).map_err(failed)?;
+                let parent = super::preimages::identity(&fs::fstat(dir).map_err(failed)?);
+                let id = super::preimages::identity(&fs::fstat(&child).map_err(failed)?);
+                created.insert(name.to_vec(), (parent, id));
+                Ok(())
+            }
+            Err(Errno::EXIST) if created.is_none() => {
+                fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()).map(drop)
+            }
             result => result,
         }
         .map_err(failed)
@@ -1240,6 +1315,11 @@ impl Worktree {
                 let _ = stderr.write_all(name.as_bytes());
                 let _ = stderr.write_all(b"'\n");
             }
+        }
+        if failures.is_empty()
+            && let Err(error) = self.verify_replacements(plan, &stats)
+        {
+            failures.push(error);
         }
         // A peer can fill a retired path before exclusive create. Recover
         // the other proven outputs even when no write or close was attempted there.

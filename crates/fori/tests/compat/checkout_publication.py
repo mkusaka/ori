@@ -222,6 +222,110 @@ def index_inputs(base, trace, kind):
     r.git('fsck --strict')
 
 
+def displaced_inputs(base, trace, update):
+    seed = Repo(base/'seed', FORI, trace, update, algorithm='sha256' if update else 'sha1')
+    directory = seed.root/'nested'
+    (directory/'deep').mkdir(parents=True)
+    (directory/'deep/file').write_bytes(b'child\n')
+    seed.git('add nested')
+    (directory/'deep/file').unlink()
+    (directory/'deep').rmdir()
+    directory.rmdir()
+    cmd = 'checkout-index -fau' if update else 'checkout-index -fa'
+    args = argv(FORI, cmd)
+
+    def prepare(key):
+        r = Repo(base/key, FORI, trace, update, seed=seed)
+        one, two, blocker = (r.root/n for n in ('one', 'two', 'nested'))
+        one.unlink()
+        (one/'sub').mkdir(parents=True)
+        (one/'empty').mkdir()
+        local = one/'sub/local'
+        local.write_bytes(b'untracked\n')
+        os.link(local, blocker)
+        (one/'link').symlink_to('../outside')
+        (r.root/'outside').write_bytes(b'untouched\n')
+        two.write_bytes(b'unsaved\n')
+        return r, (local, one/'link', blocker, two)
+
+    control, _ = prepare('control')
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'checkout-index')
+    check(not p.returncode and not list(control.dot.glob('.fori-stage-*')), (cmd, p.stderr))
+    outputs = ('nested/deep/file', 'one', 'two')
+    expected = [b'child\n', b'one\n', b'two\n']
+    check([(control.root/n).read_bytes() for n in outputs] == expected, cmd)
+    moves = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
+    check(len(moves) == 4, sites)
+    targets = [moves[-1], next(s for s in sites if s[0] == 'write' and s[2].endswith('file')),
+               next(s for s in sites if s[0] == 'close' and s[2] == 'two')]
+    if update:
+        targets.append(next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'))
+    for i, site in enumerate(targets):
+        r, paths = prepare(str(i))
+        old = [path.lstat() for path in paths]
+        index = (r.dot/'index').read_bytes()
+        full = site[0] == 'write'
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'', (*site, errno.ENOSPC if full else errno.EIO),
+                             'checkout-index', full=full)
+        check(p.returncode == (128 if site[2] == '.git/index' else 1), (site, p.stderr))
+        check((r.dot/'index').read_bytes() == index and not (r.dot/'index.lock').exists(), site)
+        for path, stat in zip(paths, old):
+            check(os.path.samestat(path.lstat(), stat) and path.lstat().st_nlink == stat.st_nlink, (site, path))
+        local, link, blocker, two = paths
+        check(local.read_bytes() == blocker.read_bytes() == b'untracked\n' and two.read_bytes() == b'unsaved\n', site)
+        check(os.readlink(link) == '../outside' and (r.root/'outside').read_bytes() == b'untouched\n', site)
+        check((r.root/'one/empty').is_dir() and not list(r.dot.glob('.fori-stage-*')), site)
+        r.run(cmd, exe=FORI).check_returncode()
+        check([(r.root/n).read_bytes() for n in outputs] == expected, (site, 'retry'))
+        check(r.git('ls-files -s') == control.git('ls-files -s'), site)
+        r.git('fsck --strict')
+
+    if not update:
+        return
+    for action in ('replace', 'delete', 'move', 'insert'):
+        r, (local, link, blocker, two) = prepare(action)
+        one = r.root/'one'
+        old = local.lstat()
+        before = (r.dot/'index').read_bytes()
+        if action == 'insert':
+            log, hit = r.base/'events', r.base/'injected'
+            log.touch()
+            r.trace = dict(trace, OV_IO_LOG=str(log), OV_IO_HIT=str(hit), OV_IO_OP='rename',
+                           OV_IO_NTH='1', OV_IO_LEAF=str(r.dot/'index'), OV_IO_ERR=str(errno.EIO))
+
+        def change():
+            check(one.read_bytes() == b'one\n' and (blocker/'deep/file').read_bytes() == b'child\n', action)
+            if action == 'insert':
+                (blocker/'peer').write_bytes(b'keep\n')
+            elif action == 'move':
+                blocker.rename(r.root/'moved')
+                blocker.mkdir()
+            else:
+                one.unlink()
+                if action == 'replace':
+                    one.mkdir()
+
+        status = r.overlap(cmd, 'create two', 'rev-parse HEAD', pause_candidate=True,
+                           held=['index.lock'], receipt=change, success=(False, True))
+        check(status == (128, 0) and not r.errors, (action, status, r.errors))
+        saved = list(r.dot.glob('.fori-stage-*/*'))
+        if action in ('move', 'insert'):
+            if action == 'move':
+                check(not list(blocker.iterdir()) and (r.root/'moved/deep/file').read_bytes() == b'child\n', action)
+            else:
+                check(hit.is_dir() and (blocker/'peer').read_bytes() == b'keep\n', action)
+            check(os.path.samestat(old, local.lstat()) and os.readlink(link) == '../outside', action)
+            check(len(saved) == 1 and os.path.samestat(old, saved[0].lstat()), action)
+        else:
+            check(not list(one.iterdir()) if action == 'replace' else not one.exists(), action)
+            check(os.path.samestat(old, blocker.lstat()) and len(saved) == 2, action)
+            check(sum(os.path.samestat(old, f.lstat()) for f in saved) == 1, action)
+            check([os.readlink(f) for f in saved if f.is_symlink()] == ['../outside'], action)
+        check(two.read_bytes() == b'unsaved\n' and (r.dot/'index').read_bytes() == before, action)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+
 def conflict_inputs(base, trace, kind):
     table = kind in ('undo', 'driver', 'symlink')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
@@ -1300,6 +1404,9 @@ if __name__ == '__main__':
         for kind in ('aliases', 'plain', 'stage', 'partial', 'restore'):
             index_inputs(root/f'index-{kind}', trace, kind)
         print('Forced checkout-index preserved local files and symlink aliases through write and publication failures')
+        for update in (False, True):
+            displaced_inputs(root/f'displaced-{update}', trace, update)
+        print('Forced checkout-index recovered displaced trees and left peer directories untouched')
         for kind in ('undo', 'driver', 'smudge', 'link-input', 'symlink'):
             conflict_inputs(root/f'conflict-{kind}', trace, kind)
         print('Conflict checkout protected resolutions, links and driver output through index publication')

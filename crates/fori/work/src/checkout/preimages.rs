@@ -26,7 +26,7 @@ pub(super) fn identity(stat: &fs::Stat) -> Identity {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Input {
     pub(super) metadata: FileStat,
-    identity: Identity,
+    pub(super) identity: Identity,
     size: u64,
 }
 
@@ -59,6 +59,8 @@ pub(super) struct Preimages {
     location: PathBuf,
     slots: BTreeMap<Vec<u8>, Slot>,
     pruned: Mutex<BTreeMap<Vec<u8>, Pruned>>,
+    // Only directories created in place of a retired blocker, never pre-existing parents.
+    pub(super) created: Mutex<BTreeMap<Vec<u8>, (Identity, Identity)>>,
     // A rename or unlink changes the stat of every other name for the same input.
     links: Mutex<BTreeMap<Identity, Input>>,
 }
@@ -91,11 +93,40 @@ impl Preimages {
                 slots.insert(path.as_bytes().to_vec(), Slot { leaf: i.to_string(), deletion, ..Slot::default() });
             }
         }
-        Self { local, directory, location, slots, pruned: Mutex::default(), links: Mutex::default() }
+        if local && slots.len() != plan.removals.len() {
+            // Files below a displaced directory and blockers above outputs are not index edits.
+            let mut next = plan.files.len() + plan.edits.len();
+            for path in &plan.removals {
+                if !slots.contains_key(path.as_bytes()) {
+                    slots.insert(
+                        path.as_bytes().to_vec(),
+                        Slot { leaf: next.to_string(), deletion: true, ..Slot::default() },
+                    );
+                    next += 1;
+                }
+            }
+        }
+        Self {
+            local,
+            directory,
+            location,
+            slots,
+            pruned: Mutex::default(),
+            created: Mutex::default(),
+            links: Mutex::default(),
+        }
     }
 
     fn stat(&self, slot: &Slot) -> rustix::io::Result<Input> {
         fs::statat(&self.directory, slot.leaf.as_str(), AtFlags::SYMLINK_NOFOLLOW).map(Input::from)
+    }
+
+    pub(super) fn has_pruned(&self) -> bool {
+        !self.pruned.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
+    }
+
+    pub(super) fn removed_directory(&self, name: &[u8]) -> bool {
+        self.slots.get(name).is_some_and(|s| s.parent.get().is_some() && s.moved.get().is_none())
     }
 
     pub(super) fn saved(&self, name: &[u8]) -> bool {
@@ -152,12 +183,21 @@ impl Preimages {
     pub(super) fn unopened(&self) -> impl Iterator<Item = &[u8]> {
         self.slots
             .iter()
-            .filter(|(_, s)| s.moved.get().is_some() && s.opened.get().is_none())
+            .filter(|(_, s)| {
+                s.parent.get().is_some()
+                    && (s.opened.get().is_none() || s.moved.get().is_none() && s.restored.get().is_some())
+            })
             .map(|(name, _)| name.as_slice())
     }
 
     pub(super) fn pruned(&self, name: &[u8], parent: Identity, stat: &fs::Stat) {
         let mut dirs = self.pruned.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.local
+            && let Some(slot) = self.slots.get(name)
+        {
+            // An explicit directory may have no children to trigger its reconstruction.
+            slot.parent.get_or_init(|| parent);
+        }
         dirs.insert(
             name.to_vec(),
             Pruned {
@@ -177,11 +217,17 @@ impl Preimages {
         let mut dirs = self.pruned.lock().map_err(|_| Errno::AGAIN)?;
         // Verify the original parent chain before creating even its first component.
         let mut chain = Vec::new();
+        let directory = slot.moved.get().is_none();
+        if directory {
+            chain.push(name);
+        }
         let mut prefix = name;
         while let Some(i) = prefix.iter().rposition(|&c| c == b'/') {
             prefix = prefix.get(..i).ok_or(Errno::INVAL)?;
             let Some(dir) = dirs.get(prefix) else { break };
-            if dir.original != expected {
+            if self.slots.get(prefix).is_some_and(|s| s.opened.get().is_some() && s.restored.get().is_none())
+                || dir.original != expected
+            {
                 return Err(Errno::AGAIN);
             }
             expected = dir.parent;
@@ -189,7 +235,7 @@ impl Preimages {
         }
         let mut parent: Option<OwnedFd> = None;
         let mut parts = name.split(|&c| c == b'/');
-        let leaf = parts.next_back().ok_or(Errno::INVAL)?;
+        let leaf = if directory { None } else { parts.next_back() };
         let mut length = 0;
         for part in parts {
             let fd = parent.as_ref().map_or(root, AsFd::as_fd);
@@ -222,7 +268,9 @@ impl Preimages {
         if identity(&fs::fstat(fd)?) != expected {
             return Err(Errno::AGAIN);
         }
-        self.restore(name, fd, leaf);
+        if let Some(leaf) = leaf {
+            self.restore(name, fd, leaf);
+        }
         Ok(())
     }
 
@@ -300,7 +348,12 @@ impl Preimages {
     // output was discarded. Never tell the user an unlinked file is still there.
     pub(super) fn restore(&self, name: &[u8], dir: BorrowedFd<'_>, leaf: &[u8]) {
         let Some(slot) = self.slots.get(name) else { return };
-        let Some(&held) = slot.moved.get() else { return };
+        let Some(&held) = slot.moved.get() else {
+            // The replacement of a removed directory was verifiably discarded.
+            // Only now may restore_missing rebuild it and its descendants.
+            slot.restored.get_or_init(|| Ok(()));
+            return;
+        };
         slot.restored.get_or_init(|| {
             self.change_link(slot, held, false, |current| {
                 match fs::renameat_with(&self.directory, slot.leaf.as_str(), dir, leaf, RenameFlags::NOREPLACE) {
