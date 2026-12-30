@@ -520,12 +520,14 @@ fn split_writer_consumes_both_sides_across_gaps_and_empty_tails() -> Result<()> 
         keys.iter().enumerate().filter_map(|(i, &key)| (mask & (1 << i) != 0).then_some(key)).collect::<Vec<_>>()
     };
     for original in 0..16 {
-        let mut bytes = encoded(4, &rows(original))?;
+        let base_rows = rows(original);
+        let mut bytes = encoded(4, &base_rows)?;
         bytes.truncate(bytes.len() - Sha1::LEN);
         encode::finish::<Sha1>(&mut bytes, 0, false)?;
         let base = Index::<Sha1>::parse(bytes)?;
         for logical in 0..16 {
-            let mut bytes = encoded(4, &rows(logical))?;
+            let current_rows = rows(logical);
+            let mut bytes = encoded(4, &current_rows)?;
             if logical != 0 {
                 bytes[12 + 39] = 9; // Change the first logical row, whether matched or added.
             }
@@ -535,6 +537,24 @@ fn split_writer_consumes_both_sides_across_gaps_and_empty_tails() -> Result<()> 
             let delta = Index::<Sha1>::parse(write.delta)?;
             let replaced = logical != 0 && original & (1 << logical.trailing_zeros()) != 0;
             assert_eq!(delta.len(), (logical & !original).count_ones() as usize + usize::from(replaced));
+            // Expansion alone cannot distinguish a replacement from deletion plus re-addition.
+            let mut maps = &delta.extension(b"link").ok_or_else(bad)?[Sha1::LEN..];
+            let deletions = bitmap::bitmap(&mut maps, base.len())?;
+            let replacements = bitmap::bitmap(&mut maps, base.len())?;
+            assert!(maps.is_empty());
+            for (pos, key) in base_rows.iter().enumerate() {
+                assert_eq!(bitmap::set(&deletions, pos), !current_rows.contains(key));
+                assert_eq!(bitmap::set(&replacements, pos), current_rows.first() == Some(key));
+            }
+            if replaced {
+                let update = delta.row(0)?;
+                assert!(update.path.is_empty());
+                assert_eq!(update.stat.size, 9);
+            }
+            for (i, key) in rows(logical & !original).iter().enumerate() {
+                let addition = delta.row(i + usize::from(replaced))?;
+                assert_eq!((addition.path, addition.stage), *key);
+            }
             assert_eq!(delta.expand_split(&base)?.as_bytes(), current.as_bytes(), "{original:b} -> {logical:b}");
         }
     }
@@ -726,6 +746,42 @@ fn split_replacement_count_separates_dense_updates_from_additions() -> Result<()
         assert_eq!(cursor.advance()?.ok_or_else(bad)?.path, path);
     }
     assert!(cursor.advance()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn split_writer_keeps_a_full_word_and_a_sparse_tail_in_separate_maps() -> Result<()> {
+    let base = two_word_image()?.split_write(None, 100)?.base.ok_or_else(bad)?;
+    for delete_first in [true, false] {
+        let mut bytes = b"DIRC\0\0\0\x04".to_vec();
+        bytes.extend_from_slice(&if delete_first { 2u32 } else { 65u32 }.to_be_bytes());
+        let mut previous: &[u8] = b"";
+        for i in 0..base.len() {
+            if (delete_first && i < 64) || (!delete_first && i == 65) {
+                continue;
+            }
+            let mut row = base.row(i)?;
+            if i != 64 {
+                row.stat.size = i as u32 + 1;
+            }
+            encode::entry(&mut bytes, row, true, previous)?;
+            previous = row.path;
+        }
+        encode::finish::<Sha1>(&mut bytes, 0, true)?;
+        let current = Index::<Sha1>::parse(bytes)?;
+        let write = current.split_write(Some(&base), 100)?;
+        assert!(write.base.is_none());
+        let split = Index::<Sha1>::parse(write.delta)?;
+        let (id, mut maps) = split.extension(b"link").ok_or_else(bad)?.split_at(Sha1::LEN);
+        assert_eq!(id, base.checksum().as_bytes());
+        let deleted = bitmap::bitmap(&mut maps, base.len())?;
+        let replaced = bitmap::bitmap(&mut maps, base.len())?;
+        assert!(maps.is_empty());
+        let (full, sparse) = if delete_first { (deleted, replaced) } else { (replaced, deleted) };
+        assert_eq!(full, [u64::MAX]);
+        assert_eq!(sparse, [0, 2]);
+        assert_eq!(split.expand_split(&base)?.as_bytes(), current.as_bytes());
+    }
     Ok(())
 }
 

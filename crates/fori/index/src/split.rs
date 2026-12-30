@@ -7,6 +7,7 @@ mod link;
 mod merge;
 mod policy;
 mod rank;
+mod record;
 mod tally;
 mod walk;
 mod write;

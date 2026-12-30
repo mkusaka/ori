@@ -1,5 +1,5 @@
-use super::{delta, delta::Changes, policy, tally, walk, walk::Edit};
-use crate::{Entry, Index, bitmap, bitmap::mark, decode::bad, encode};
+use super::{delta, delta::Changes, policy, record, record::Row, tally, walk};
+use crate::{Entry, Index, bitmap, decode::bad, encode};
 use fori_core::{Error, HashKind, Result};
 
 /// A new base must be installed under its checksum before publishing the delta.
@@ -32,17 +32,18 @@ impl Changes {
             |i, before, entry| {
                 tally::step(bitmap::set(removed, i), || entry.path.cmp(before.path), entry.stage, before.stage)
             },
-            |(), edit| match edit {
-                Edit::Add(entry) => changes.add(entry, compressed),
-                Edit::Delete(pos) => mark(&mut changes.deleted, pos),
-                Edit::Match(pos, before, entry) => {
-                    if entry != before {
-                        mark(&mut changes.replaced, pos)?;
+            |(), edit| {
+                let row =
+                    record::route(&mut changes.deleted, &mut changes.replaced, edit, |a, b| a != b).ok_or_else(bad)?;
+                match row {
+                    Row::Skip => Ok(()),
+                    Row::Add(entry) => changes.add(entry, compressed),
+                    Row::Replace(entry) => {
                         encode::entry(&mut changes.replacements, Entry { path: b"", ..entry }, compressed, b"")?;
                         (changes.count, changes.added) =
                             tally::increment(changes.count, changes.added, false).ok_or_else(bad)?;
+                        Ok(())
                     }
-                    Ok(())
                 }
             },
         )?;

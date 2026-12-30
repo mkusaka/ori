@@ -119,6 +119,7 @@ INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
 INDEX_FLAGS = "crates/fori/index/src/flags.rs"
 INDEX_TALLY = "crates/fori/index/src/split/tally.rs"
+SPLIT_RECORD = "crates/fori/index/src/split/record.rs"
 SPLIT_WALK = "crates/fori/index/src/split/walk.rs"
 SPLIT_DELTA = "crates/fori/index/src/split/delta.rs"
 INDEX_POLICY = "crates/fori/index/src/split/policy.rs"
@@ -623,6 +624,19 @@ PROOFS = [
          "postcondition not satisfied"),
         ("inherited", BITMAP_SLOT, "update.is_empty()", "base.is_empty()", "postcondition not satisfied"),
         ("inherited", BITMAP_SLOT, "then_some(base)", "then_some(&[])", "postcondition not satisfied"),
+        # F68: original-slot effects and the selected output row.
+        ("route", SPLIT_RECORD, "Some(Row::Add(entry))", "Some(Row::Replace(entry))", "postcondition not satisfied"),
+        ("route", SPLIT_RECORD, "Some(Row::Add(entry))", "Some(Row::Skip)", "postcondition not satisfied"),
+        ("route", SPLIT_RECORD, "slot::mark(deleted, pos)?;", "", "postcondition not satisfied"),
+        ("route", SPLIT_RECORD, "slot::mark(replaced, pos)?;", "", "postcondition not satisfied"),
+        ("route", SPLIT_RECORD, "slot::mark(deleted, pos)?;", "slot::mark(replaced, pos)?;", "precondition not satisfied"),
+        ("route", SPLIT_RECORD, "slot::mark(replaced, pos)?;", "slot::mark(deleted, pos)?;", "precondition not satisfied"),
+        ("route", SPLIT_RECORD, "slot::mark(deleted, pos)?;", "slot::mark(deleted, pos / 64)?;", "precondition not satisfied"),
+        ("route", SPLIT_RECORD, "if changed(before, entry)", "if !changed(before, entry)", "postcondition not satisfied"),
+        ("route", SPLIT_RECORD, "if changed(before, entry)", "if changed(entry, before)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("route", SPLIT_RECORD, "Some(Row::Replace(entry))", "Some(Row::Replace(before))", "postcondition not satisfied"),
+        ("route", SPLIT_RECORD, "Some(Row::Replace(entry))", "Some(Row::Add(entry))", "postcondition not satisfied"),
+        ("route", SPLIT_RECORD, "Some(Row::Replace(entry))", "None", "postcondition not satisfied"),
     ]),
     ("F21", "verus", "compat/verify/fori_dirty.rs", set(), [
         ("chunk", BITMAP_DIRTY, "len.min(64 - src % 64)", "len.min(63 - src % 64)", "postcondition not satisfied"),
@@ -1351,6 +1365,17 @@ PROOFS = [
         ("write", INDEX_FSMN_WRITE, "let start = out.len();", "let start = base;", "assertion failed"),
         ("write", INDEX_FSMN_WRITE, "out.truncate(base);", "out.truncate(0);", "postcondition not satisfied"),
         ("write", INDEX_FSMN_WRITE, "out.truncate(base);", "out.truncate(start);", "postcondition not satisfied"),
+        # F67: shared identifier, two consecutive frames and original slot actions.
+        ("payload", SPLIT_DELTA, "out.extend_from_slice(id);", "out.extend_from_slice(id); out.push(0);", "postcondition not satisfied"),
+        ("payload", SPLIT_DELTA, "write(out, &changes.deleted)?", "write(Vec::new(), &changes.deleted)?", "postcondition not satisfied"),
+        ("payload", SPLIT_DELTA, "write(first, &changes.replaced)", "write(Vec::new(), &changes.replaced)", "postcondition not satisfied"),
+        ("payload", SPLIT_DELTA, "write(first, &changes.replaced)", "write(first, &Vec::new())", "postcondition not satisfied"),
+        ("parts", INDEX_LINK, "data.split_at_checked(width)", "data.split_at_checked(width.saturating_add(1))", "postcondition not satisfied"),
+        ("maps", INDEX_LINK, "if input.is_empty()", "if input.len() <= 40", "postcondition not satisfied"),
+        ("maps", INDEX_LINK, "let (replaced, tail) = read(rest)?;", "let (replaced, tail) = read(rest)?; if replaced.is_empty() { return Ok(None); }", "postcondition not satisfied"),
+        ("maps", INDEX_LINK, "if !tail.is_empty()", "if tail.len() > 1", "postcondition not satisfied"),
+        ("maps", INDEX_LINK, "let (deleted, rest) = read(input)?;", "let (deleted, rest) = read(input)?; if rest.is_empty() { return Ok(Some((deleted, Vec::new()))); }", "postcondition not satisfied"),
+        ("action", BITMAP_SLOT, "(set(deleted, pos), set(replaced, pos))", "(set(deleted, pos), set(replaced, 0))", "postcondition not satisfied"),
     ]),
     ("F62", "verus", "compat/verify/fori_fsmn.rs", set(), [
         ("header", INDEX_FSMN, "match version {", "match version & 3 {", "postcondition not satisfied"),

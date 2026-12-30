@@ -685,8 +685,9 @@ Controls change word and bit indexing, growth and write semantics, individual
 decisions and path inheritance.
 
 The caller supplies the original position, decoded bitmaps and the next update.
-Cursor advancement, population counts, path ordering, addition merging and
-monotone writer traversal are not proved. A v4 expansion test exercises deletion
+F20 alone does not cover cursor advancement, population counts, path ordering,
+addition merging or monotone writer traversal. F68 connects the writer walk
+to these slot decisions. A v4 expansion test exercises deletion
 and re-addition immediately before replacements at slots 63 and 64.
 
 ### F21 — moving filesystem-monitor dirty bits
@@ -1690,11 +1691,54 @@ total count, replacement bytes, addition bytes and the length-prefixed
 `link` extension. The harness reads all three numeric fields with F32's
 `field`. After rollover the link starts at byte 12 and both maps are empty.
 
-This assumes successful allocation and native big-endian conversion. It
-does not establish that the supplied row bytes agree with their count,
-that the bitmap callback meets its append contract, or that the builder
-returns the right checksum. Further extensions, the trailer and publication
-are outside this proof.
+This assumes successful allocation and native big-endian conversion. F67
+instantiates the bitmap callback with the production codec. Neither proof
+establishes that the supplied row bytes agree with their count or that the
+builder returns the right checksum. Further extensions, the trailer and
+publication are outside these proofs.
+
+### F67 — split link bitmap pair round trip (F60 runner)
+
+`compat/verify/fori_ewah.rs` calls F66's `delta::payload` with F60's
+`encode::write` on the deletion and replacement vectors. It then calls
+F30's `link::parts` and `link::maps` with F61's `decode::bitmap`, using the
+same identifier width and one shared entry limit. This is the two-frame
+form, not the identifier-only form also accepted by the reader.
+
+The writer succeeds exactly when both independently trimmed bit lengths
+fit `u32`. The identifier survives unchanged. The first frame leaves the
+entire second frame and any extra bytes unread. Either length exceeding the
+entry limit yields a read error. Otherwise the pair is accepted exactly
+when there are no extra bytes, and each result equals its input without
+trailing zero words. For every original slot, F20's `action` agrees before
+and after encoding, including refusal when both maps mark that slot.
+
+The proof assumes successful allocation and F60–61's native conversion
+contracts. It does not prove identifier authenticity, that the caller passed
+the correct base length, or the assignment of edits to the input vectors.
+
+### F68 — split writer edit routing (F20 runner)
+
+`Changes::compare` passes F65's edits to `index/src/split/record.rs`.
+`route` sends additions to the named stream without touching either map.
+A deletion marks only its original slot and emits no row. A match runs the
+supplied change test: unchanged rows leave both maps intact, while changed
+rows mark only the replacement map and select the logical row, not the old
+one, for anonymous encoding.
+
+`compat/verify/fori_slot.rs` calls `walk::compare` with arbitrary comparison
+decisions, infallible readers of `u32` values and an emitter that calls
+`route` with inequality. The harness independently records the expected
+action for each original slot. Induction over the walk proves that each
+mark meets F20's vector length bound. Both maps agree with the action
+history after every successful prefix and have no bits beyond that prefix.
+The walk cannot fail under these assumptions. At every base position,
+`slot::action` returns the recorded keep, deletion or replacement decision,
+never a conflict.
+
+The history and reachability checks exist only in the harness. The proof
+does not establish the semantics of `Entry` equality, comparison order,
+encoding of selected rows or the resulting counters and checksum.
 
 ## Properties
 

@@ -1,4 +1,4 @@
-//! F60–61 and F63: exact recovery of split and monitor bitmaps and FSMN extensions.
+//! F60–61, F63 and F67: bitmap, FSMN and paired split-link round trips.
 #![feature(proc_macro_hygiene)]
 #[path = "../../crates/fori/index/src/bitmap/marker.rs"]
 mod marker;
@@ -16,6 +16,12 @@ mod decode;
 mod fsmn;
 #[path = "../../crates/fori/index/src/bitmap/extension.rs"]
 mod extension;
+#[path = "../../crates/fori/index/src/split/delta.rs"]
+mod delta;
+#[path = "../../crates/fori/index/src/split/link.rs"]
+mod link;
+#[path = "../../crates/fori/index/src/bitmap/slot.rs"]
+mod slot;
 use vstd::prelude::*;
 verus! {
 // Walk the writer's groups in the same direction as the independent reader.
@@ -171,6 +177,219 @@ fn round_trip(input: &[u64], suffix: &[u8], limit: usize,
     assert(result is Some <==> bits <= limit);
     assert(result is Some ==> (result->Some_0)@ == words@);
     result
+}
+
+// F67: two consecutive, independently trimmed frames after a shared ID.
+spec fn appended(prefix: Seq<u8>, input: Seq<u64>, r: Result<Vec<u8>, ()>) -> bool {
+    forall|w: Seq<u64>| #[trigger] stream::trimmed(input, w) ==> {
+        &&& (r is Ok <==> stream::bits(w) <= u32::MAX)
+        &&& r is Ok ==> ({
+            let out = r->Ok_0@;
+            &&& out.len() >= prefix.len()
+            &&& out.take(prefix.len() as int) == prefix
+            &&& encode::frame(out.skip(prefix.len() as int), w)
+        })
+    }
+}
+
+spec fn paired(s: Seq<u8>, a: Seq<u64>, b: Seq<u64>) -> bool {
+    exists|i: int| 0 < i < s.len() && #[trigger] encode::frame(s.take(i), a) && encode::frame(s.skip(i), b)
+}
+
+fn write_pair(id: &[u8], c: &delta::Changes, field: impl Fn(u32) -> [u8; 4] + Copy,
+    bytes: impl Fn(u64) -> [u8; 8] + Copy) -> (r: Result<Vec<u8>, ()>)
+    requires forall|w: u64| #[trigger] bytes.requires((w,)),
+        forall|w: u64, b: [u8; 8]| #[trigger] bytes.ensures((w,), b) ==> expand::value(b@) == w,
+        forall|n: u32| #[trigger] field.requires((n,)),
+        forall|n: u32, b: [u8; 4]| #[trigger] field.ensures((n,), b) ==> frame::be(b@, 0) == n,
+    ensures forall|a: Seq<u64>, b: Seq<u64>| #[trigger] stream::trimmed(c.deleted@, a) &&
+        #[trigger] stream::trimmed(c.replaced@, b) ==> {
+            &&& (r is Ok <==> stream::bits(a) <= u32::MAX && stream::bits(b) <= u32::MAX)
+            &&& r is Ok ==> r->Ok_0@.len() >= id@.len() && r->Ok_0@.take(id@.len() as int) == id@ &&
+                paired(r->Ok_0@.skip(id@.len() as int), a, b)
+        },
+{
+    let writer = |v: Vec<u8>, words: &Vec<u64>| -> (res: Result<Vec<u8>, ()>)
+        ensures appended(v@, words@, res),
+    {
+        let mut out = v;
+        let ok = encode::write(&mut out, words, field, bytes);
+        proof {
+            let w = choose|w: Seq<u64>| #[trigger] stream::trimmed(words@, w) &&
+                (ok is Some <==> stream::bits(w) <= u32::MAX) &&
+                (ok is Some ==> encode::frame(out@.skip(v@.len() as int), w));
+            assert forall|u: Seq<u64>| #[trigger] stream::trimmed(words@, u) implies u == w by {
+                unique(words@, w, u);
+            }
+        }
+        match ok { Some(()) => Ok(out), None => Err(()) }
+    };
+    let a = stream::trim(&c.deleted);
+    let b = stream::trim(&c.replaced);
+    let result = delta::payload(id, c, writer);
+    proof {
+        if !(result is Err && exists|v: Vec<u8>| v@ == id@ &&
+            #[trigger] writer.ensures((v, &c.deleted), Err(()))) {
+            let (v, first) = choose|v: Vec<u8>, first: Vec<u8>| v@ == id@ &&
+                #[trigger] writer.ensures((v, &c.deleted), Ok(first)) &&
+                writer.ensures((first, &c.replaced), result);
+            if result is Ok {
+                let out = result->Ok_0@;
+                let start = id@.len() as int;
+                let end = first@.len() as int;
+                let s = out.skip(start);
+                assert(first@.take(start) == id@);
+                assert(out.take(end) == first@);
+                assert(out.take(start) =~= id@);
+                assert(s.take(end-start) =~= first@.skip(start));
+                assert(s.skip(end-start) =~= out.skip(end));
+                assert(encode::frame(s.take(end-start), a@));
+                assert(encode::frame(s.skip(end-start), b@));
+                assert(paired(s, a@, b@));
+                assert forall|u: Seq<u64>| #[trigger] stream::trimmed(c.deleted@, u) implies u == a@ by {
+                    unique(c.deleted@, u, a@);
+                }
+                assert forall|u: Seq<u64>| #[trigger] stream::trimmed(c.replaced@, u) implies u == b@ by {
+                    unique(c.replaced@, u, b@);
+                }
+            }
+        }
+    }
+    result
+}
+
+spec fn geometry(w: Seq<u64>) -> bool {
+    &&& w.len() == (stream::bits(w) + 63) / 64
+    &&& stream::bits(w) % 64 == 0 || w.last() >> (stream::bits(w) % 64) == 0
+}
+
+fn checked_length(w: &[u64]) -> (r: Option<u32>)
+    requires w.len() == 0 || w@.last() != 0,
+    ensures r is Some <==> stream::bits(w@) <= u32::MAX,
+        r is Some ==> geometry(w@),
+{
+    let bits = stream::length(w)?;
+    if bits % 64 != 0 {
+        assert(bits % 64 == bits - (w.len() - 1) * 64);
+    }
+    Some(bits)
+}
+
+spec fn decoded(s: Seq<u8>, limit: usize, result: Result<(Vec<u64>, &[u8]), ()>) -> bool {
+    &&& result is Ok <==> decode::accepted(s, limit)
+    &&& result is Ok ==> result->Ok_0.0@ == decode::unpack(s.subrange(8, decode::end(s))) &&
+        result->Ok_0.1@ == s.skip(decode::end(s) + 4)
+}
+
+proof fn one(s: Seq<u8>, tail: Seq<u8>, words: Seq<u64>, limit: usize)
+    requires encode::frame(s, words), geometry(words),
+    ensures decode::accepted(s + tail, limit) <==> stream::bits(words) <= limit,
+        stream::bits(words) <= limit ==> (s + tail).skip(decode::end(s + tail) + 4) == tail &&
+            decode::unpack((s + tail).subrange(8, decode::end(s + tail))) == words,
+{
+    if stream::bits(words) <= limit {
+        followed_by(s, tail, words, limit);
+    } else {
+        assert(frame::be(s + tail, 0) == frame::be(s, 0));
+    }
+}
+
+fn read_pair<'a>(input: &'a [u8], limit: usize, trailer: impl Fn([u8; 4]) -> u32 + Copy,
+    read: impl Fn(&[u8]) -> Option<u64> + Copy,
+    Ghost(a): Ghost<Seq<u64>>, Ghost(b): Ghost<Seq<u64>>, Ghost(extra): Ghost<Seq<u8>>)
+    -> (r: Result<Option<(Vec<u64>, Vec<u64>)>, ()>)
+    requires geometry(a), geometry(b),
+        exists|s: Seq<u8>| #[trigger] paired(s, a, b) && input@ == s + extra,
+        forall|v: [u8; 4]| #[trigger] trailer.requires((v,)),
+        forall|v: [u8; 4], n: u32| #[trigger] trailer.ensures((v,), n) ==> frame::be(v@, 0) == n,
+        forall|s: &[u8]| s@.len() == 8 ==> #[trigger] read.requires((s,)), expand::exact(read),
+    ensures r is Ok <==> stream::bits(a) <= limit && stream::bits(b) <= limit,
+        r is Ok ==> (r->Ok_0 is Some <==> extra.len() == 0),
+        r matches Ok(Some((x, y))) ==> x@ == a && y@ == b,
+{
+    let reader = |data: &'a [u8]| -> (res: Result<(Vec<u64>, &'a [u8]), ()>)
+        ensures decoded(data@, limit, res),
+    {
+        let _ = data.len();
+        let mut rest = data;
+        match decode::bitmap(&mut rest, limit, trailer, read) {
+            Some(words) => Ok((words, rest)),
+            None => Err(()),
+        }
+    };
+    let result = link::maps(input, reader);
+    proof {
+        let s = choose|s: Seq<u8>| #[trigger] paired(s, a, b) && input@ == s + extra;
+        let i = choose|i: int| 0 < i < s.len() && #[trigger] encode::frame(s.take(i), a) && encode::frame(s.skip(i), b);
+        let tail = s.skip(i) + extra;
+        one(s.take(i), tail, a, limit);
+        one(s.skip(i), extra, b, limit);
+        assert(input@ =~= s.take(i) + tail);
+        if stream::bits(a) <= limit {
+            assert(!reader.ensures((input,), Err(())));
+            let (deleted, rest) = choose|d: Vec<u64>, t: &[u8]| #[trigger] reader.ensures((input,), Ok((d, t))) && (
+                (result is Err && reader.ensures((t,), Err(()))) ||
+                exists|replaced: Vec<u64>, end: &[u8]| #[trigger] reader.ensures((t,), Ok((replaced, end))) &&
+                    result == Ok(if end@.len() == 0 { Some((d, replaced)) } else { None }));
+            assert(deleted@ == a && rest@ == tail);
+            if stream::bits(b) <= limit {
+                assert(!reader.ensures((rest,), Err(())));
+            }
+        }
+    }
+    result
+}
+
+proof fn membership(words: Seq<u64>, trimmed: Seq<u64>, pos: usize)
+    requires stream::trimmed(words, trimmed),
+    ensures slot::present(words, pos) == slot::present(trimmed, pos),
+{
+    let i = pos as int / 64;
+    if i < trimmed.len() {
+        assert(words[i] == trimmed[i]);
+    } else if i < words.len() {
+        assert(words[i] == 0);
+        assert(0u64 & (1u64 << (pos % 64)) == 0) by (bit_vector);
+    }
+}
+
+fn split_round_trip(id: &[u8], c: &delta::Changes, limit: usize, pos: usize, extra: &[u8],
+    field: impl Fn(u32) -> [u8; 4] + Copy, bytes: impl Fn(u64) -> [u8; 8] + Copy,
+    trailer: impl Fn([u8; 4]) -> u32 + Copy, read: impl Fn(&[u8]) -> Option<u64> + Copy)
+    requires forall|w: u64| #[trigger] bytes.requires((w,)),
+        forall|w: u64, b: [u8; 8]| #[trigger] bytes.ensures((w,), b) ==> expand::value(b@) == w,
+        forall|n: u32| #[trigger] field.requires((n,)),
+        forall|n: u32, b: [u8; 4]| #[trigger] field.ensures((n,), b) ==> frame::be(b@, 0) == n,
+        forall|v: [u8; 4]| #[trigger] trailer.requires((v,)),
+        forall|v: [u8; 4], n: u32| #[trigger] trailer.ensures((v,), n) ==> frame::be(v@, 0) == n,
+        forall|s: &[u8]| s@.len() == 8 ==> #[trigger] read.requires((s,)), expand::exact(read),
+{
+    let a = stream::trim(&c.deleted);
+    let b = stream::trim(&c.replaced);
+    let na = checked_length(a);
+    let nb = checked_length(b);
+    let written = write_pair(id, c, field, bytes);
+    assert(written is Ok <==> na is Some && nb is Some);
+    let Ok(mut payload) = written else { return };
+    let ghost maps = payload@.skip(id@.len() as int);
+    assert(paired(maps, a@, b@));
+    payload.extend_from_slice(extra);
+    let (stored, input) = link::parts(&payload, id.len()).unwrap();
+    assert(stored@ =~= id@);
+    assert(input@ =~= maps + extra@);
+    let result = read_pair(input, limit, trailer, read, Ghost(a@), Ghost(b@), Ghost(extra@));
+    assert(result is Ok <==> stream::bits(a@) <= limit && stream::bits(b@) <= limit);
+    assert(result matches Ok(Some(_)) <==> stream::bits(a@) <= limit && stream::bits(b@) <= limit && extra@.len() == 0);
+    if let Ok(Some((deleted, replaced))) = result {
+        assert(deleted@ == a@ && replaced@ == b@);
+        proof {
+            membership(c.deleted@, a@, pos);
+            membership(c.replaced@, b@, pos);
+        }
+        let before = slot::action(&c.deleted, &c.replaced, pos);
+        let after = slot::action(&deleted, &replaced, pos);
+        assert(before == after);
+    }
 }
 
 proof fn payload(s: Seq<u8>, token: Seq<u8>, words: Seq<u64>, count: usize)
