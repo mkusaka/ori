@@ -1188,6 +1188,27 @@ This is conditional on the supplied boundary flags. It does not check old
 IEOT parsing, the caller's search for old boundaries, noncanonical input
 prefixes, table byte offsets, or the complete splice loop.
 
+### F44 — existing index entry offset tables
+
+`Index::blocks` passes a present IEOT payload to `read` in
+`crates/fori/index/src/offsets/table.rs`. `compat/verify/fori_table.rs`
+imports that production parser. Its contract specifies both acceptance and
+rejection by a recursive interpretation of the big-endian bytes. Version 1
+must be followed by one or more complete eight-byte records. Each count is
+positive and fits the remaining rows; each offset must match the first row
+of its block. The counts must cover the entire index.
+
+The loop terminates and returns exactly one strictly increasing start per
+record, beginning at zero. For an arbitrary accepted record the harness
+connects its wire offset to the row at that start and its count to the next
+start or the final entry count. The parser only asks about in-range rows.
+It requires a deterministic offset predicate; the harness instantiates it
+with a slice lookup. Production compares the supplied offset with a layout
+span. The proof does not establish that layout's offsets, extension selection,
+absence handling, allocation, or independent decodability of the paths at
+these boundaries. In particular, it does not verify the splice loop's
+search for the next old boundary.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

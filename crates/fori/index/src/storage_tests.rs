@@ -748,6 +748,43 @@ fn untracked_all_invalidates_only_the_containing_directory() -> Result<()> {
 }
 
 #[test]
+fn offset_table_requires_exact_row_starts_and_complete_coverage() -> Result<()> {
+    let mut bytes = encoded(4, &[(b"aa", 0), (b"ab", 0), (b"ac", 0)])?;
+    let original = Index::<Sha1>::parse(bytes.clone())?;
+    assert!(original.blocks()?.is_empty());
+    let third = original.offset(2)? as u32;
+    bytes.truncate(bytes.len() - Sha1::LEN);
+    let with_table = |words: &[u32], tail: &[u8]| -> Result<Index<Sha1>> {
+        let mut index = bytes.clone();
+        index.extend_from_slice(b"IEOT");
+        index.extend_from_slice(&((4 * words.len() + tail.len()) as u32).to_be_bytes());
+        for word in words {
+            index.extend_from_slice(&word.to_be_bytes());
+        }
+        index.extend_from_slice(tail);
+        encode::finish::<Sha1>(&mut index, 0, true)?;
+        Index::parse(index)
+    };
+    let valid = [1, 12, 2, third, 1];
+    assert_eq!(with_table(&valid, &[])?.blocks()?, [0, 2]);
+    assert!(with_table(&valid, &[0])?.blocks().is_err());
+    for words in [
+        &[1][..],
+        &[2, 12, 3],
+        &[1, 12, 0, 12, 3],
+        &[1, 12, 2, third + 1, 1],
+        &[1, 12, 1, third, 2],
+        &[1, 12, 2],
+        &[1, 12, 2, third, u32::MAX],
+    ] {
+        let bad = with_table(words, &[])?;
+        assert!(bad.blocks().is_err());
+        assert!(bad.splice(&[], &WriteOptions { allow_null: true, ..Default::default() }).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn shifted_v4_blocks_rewrite_old_and_new_boundaries() -> Result<()> {
     let rows: &[(&[u8], u8)] = &[
         (b"dir/a", 0),
