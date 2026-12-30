@@ -9,7 +9,7 @@ import unittest
 import warnings
 from zipfile import ZipFile
 
-from arm_handoffs import check, plan
+from arm_handoffs import UPKEEP_PAIRS, check, plan
 from test_log_spans import HEAD, job, log
 
 
@@ -98,6 +98,68 @@ class Handoffs(unittest.TestCase):
         path = self.root / '1.log'
         path.write_text(path.read_text().replace('upkeep-release-ARM64', 'other'))
         self.assertEqual(self.run_check()[0], 1)
+
+    def paired(self):
+        self.build('upkeep')
+        by_name = {j['name']: j for j in self.jobs}
+        for name, (storage, random) in UPKEEP_PAIRS.items():
+            owner = by_name[storage]
+            peer = by_name[random]
+            self.jobs.remove(peer)
+            first = self.root / f"{owner['id']}.log"
+            second = self.root / f"{peer['id']}.log"
+            left = first.read_text().replace(storage, name).splitlines(keepends=True)
+            right = second.read_text().splitlines(keepends=True)
+            # One download, then both publications before cleanup.
+            first.write_text(''.join(left[:-1] + right[-5:-1] + left[-1:]))
+            owner['name'] = name
+            for line in first.read_text().splitlines():
+                if 'Uploading artifact: ' in line:
+                    target = line.split('Uploading artifact: ')[1].removesuffix('.zip')
+                    owner['steps'].extend(dict(name=f'{phase} {target}', conclusion='success')
+                                          for phase in ('Trial', 'Publish'))
+        return owner, first, peer
+
+    def test_one_restore_can_account_for_two_distinct_upkeep_archives(self):
+        owner, _, _ = self.paired()
+        self.assertEqual(len(self.jobs), 16)  # producer, ten timing, four paired, one Mac
+        status, text = self.run_check()
+        self.assertEqual(status, 0)
+        self.assertIn('logged=19/19 archives=19/19 handoffs=19/19', text)
+        self.assertEqual(text.count(f"job={owner['id']} "), 2)
+        self.bundle()
+        for path in self.root.glob('*.log'):
+            path.unlink()
+        self.assertEqual(self.run_check()[0], 0)
+
+    def test_paired_handoffs_require_both_named_phases_and_job_success(self):
+        owner, _, _ = self.paired()
+        for step in owner['steps']:
+            step['conclusion'] = 'skipped'
+            status, text = self.run_check()
+            self.assertEqual(status, 1)
+            self.assertIn('logged=19/19 archives=19/19 handoffs=17/19', text)
+            step['conclusion'] = 'success'
+        owner['conclusion'] = 'failure'
+        self.assertIn('handoffs=17/19', self.run_check()[1])
+
+    def test_missing_peer_zip_is_not_replaced_by_the_storage_zip(self):
+        self.paired()
+        (self.root / 'random-ubuntu-24.04-arm-50.zip').unlink()
+        self.assertIn('archives=18/19 handoffs=18/19', self.run_check()[1])
+
+    def test_paired_publication_order_and_job_owner_are_not_interchangeable(self):
+        owner, path, peer = self.paired()
+        lines = path.read_text().splitlines(keepends=True)
+        path.write_text(''.join(lines[:-9] + lines[-5:-1] + lines[-9:-5] + lines[-1:]))
+        self.assertIn('logged=17/19 archives=19/19 handoffs=17/19', self.run_check()[1])
+        self.jobs.append(peer)
+        with self.assertRaisesRegex(ValueError, 'mixed paired'):
+            self.run_check()
+        self.jobs.remove(peer)
+        owner['name'] = owner['name'].replace(', 50)', ', 0)')
+        with self.assertRaisesRegex(ValueError, 'unexpected functional job'):
+            self.run_check()
 
     def test_zip_integrity_is_not_producer_or_trial_proof(self):
         (self.root / '1.log').unlink()

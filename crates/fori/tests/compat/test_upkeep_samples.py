@@ -257,24 +257,78 @@ if any(Path(path).parent.name == os.getenv('FAIL') for path in sys.argv[1:]):
         self.assertIn('run: &pack-release bash "$SUITE/upkeep_install.sh" --pack-release', workflow)
         self.assertIn('with: &release-artifact\n          name: upkeep-release-${{ runner.arch }}', workflow)
 
-    def test_hosted_consumers_keep_the_same_matrices_and_step_lists(self):
+    def test_hosted_consumers_keep_the_same_matrix_and_step_list(self):
         workflow = (FORI.parents[1] / '.github/workflows/fori-upkeep.yml').read_text()
-        for name, minutes in [('random', 45), ('storage', 25)]:
-            with self.subTest(name=name):
-                jobs = workflow.split(f'\n  {name}:\n', 1)[1]
-                native, hosted = jobs.split(f'\n  {name}-hosted:\n', 1)
-                hosted = re.split(r'\n  \S', hosted, maxsplit=1)[0]
-                self.assertIn('needs: release', native)
-                self.assertIn(f'strategy: &{name}-matrix', native)
-                self.assertIn(f'steps: &{name}-steps', native)
-                self.assertIn('fail-fast: false', native)
-                self.assertIn('needs: bench-tools', hosted)
-                self.assertIn('runs-on: ubuntu-24.04-arm', hosted)
-                self.assertIn(f'timeout-minutes: {minutes}', hosted)
-                self.assertIn(f'strategy: *{name}-matrix', hosted)
-                self.assertIn(f'steps: *{name}-steps', hosted)
-                gate = '&shared-release' if name == 'random' else '*shared-release'
-                self.assertIn('if: ' + gate, hosted)
+        native, rest = workflow.split('\n  storage:\n')[1].split('\n  storage-hosted:\n')
+        hosted = rest.split('\n  random-macos:\n')[0]
+        self.assertIn('needs: release', native)
+        self.assertIn('runs-on: *linux', native)
+        self.assertIn('strategy: &storage-matrix', native)
+        self.assertIn('steps: &storage-steps', native)
+        self.assertIn('max-parallel: 4', native)
+        self.assertIn('fail-fast: false', native)
+        self.assertIn('needs: bench-tools', hosted)
+        self.assertIn("!cancelled() && needs.bench-tools.outputs.functional == 'success'", hosted)
+        self.assertIn('runs-on: ubuntu-24.04-arm', hosted)
+        self.assertIn('strategy: *storage-matrix', hosted)
+        self.assertIn('steps: *storage-steps', hosted)
+        self.assertIn('name: *storage-name', hosted)
+        for job in (native, hosted):
+            self.assertIn('timeout-minutes: 95', job)
+        pairs = re.findall(r'- \{kind: ([\w-]+), start: (\d+)\}', native)
+        self.assertEqual(pairs, [('sha1-files', '150'), ('sha256-files', '0'),
+                                 ('sha1-reftable', '100'), ('sha256-reftable', '50')])
+        self.assertEqual(sorted(i for _, s in pairs for i in range(int(s), int(s)+50)), list(range(200)))
+        self.assertIn('start: [0]', rest.split('\n  linked:')[0])
+        self.assertEqual(workflow.count('upkeep_random.py'), 1)
+        self.assertIn("--start '${{ matrix.start }}' --count 50", native)
+        self.assertNotIn('continue-on-error', native)
+        order = ['id: tools', '&verify-release', 'id: oracle', 'test_upkeep_*.py', 'id: storage',
+                 'timeout-minutes: 25', 'upkeep_storage.py', 'run.py', 'assert rows and not refused',
+                 'upkeep_schedule.py', 'upkeep_graph_gc.py', 'Publish storage-',
+                 "!cancelled() && steps.storage.outputs.dir != ''", 'id: random',
+                 "!cancelled() && steps.oracle.outcome == 'success'", 'timeout-minutes: 45',
+                 'upkeep_random.py', 'Publish random-', "!cancelled() && steps.random.outputs.dir != ''"]
+        positions = [native.index(marker) for marker in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(native.count('if-no-files-found: error'), 2)
+
+    def test_shared_machine_keeps_partial_storage_and_random_logs_separate(self):
+        workflow = (FORI.parents[1] / '.github/workflows/fori-upkeep.yml').read_text()
+        with TemporaryDirectory(prefix='paired outputs ') as tmp:
+            base = Path(tmp)
+            for name in ('upkeep_storage', 'upkeep_schedule', 'upkeep_graph_gc', 'upkeep_random'):
+                (base / (name + '.py')).write_text(f'import os\nprint("{name}")\n'
+                                                   f'if os.environ["FAIL"] == "{name}": raise SystemExit(7)\n')
+            (base / 'run.py').write_text('import sys, json, os\n'
+                                         'json.dump([dict(scenario="case", result=os.environ["RESULT"])], '
+                                         'open(sys.argv[-1], "w"))\n')
+            (base / 'run.log').write_text('stale')
+            (base / 'run.json').write_text('stale')
+            outputs = set()
+            for trial, failure, result in [('storage', 'upkeep_storage', 'equal'), ('random', '', 'equal'),
+                                            ('storage', '', 'different'), ('random', 'upkeep_random', 'equal'),
+                                            ('storage', '', 'equal')]:
+                block = workflow.split('      - id: ' + trial + '\n')[1].split('\n      - ')[0]
+                script = dedent(block.split('|\n', 1)[1]).replace('${{ matrix.kind }}', 'sha1-files')
+                script = script.replace('${{ matrix.start }}', '150')
+                env = dict(os.environ, SUITE=tmp, RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(base / 'output'),
+                           FAIL=failure, RESULT=result, FORI='candidate', FORI_GIT='oracle')
+                proc = subprocess.run(['bash', '-eo', 'pipefail', '-c', script], cwd=tmp, env=env,
+                                      capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 7 if failure else int(result != 'equal'), proc.stderr)
+                path = Path((base / 'output').read_text().splitlines()[-1].split('=', 1)[1])
+                self.assertNotIn(path, outputs)
+                outputs.add(path)
+                lines = (path / 'run.log').read_text().splitlines()
+                self.assertEqual(lines[0], 'upkeep_' + trial)
+                if trial == 'storage' and not failure and result == 'equal':
+                    self.assertEqual(lines[1:], ['upkeep_schedule', 'upkeep_graph_gc'])
+                else:
+                    self.assertEqual(len(lines), 1)
+                self.assertEqual((path / 'run.json').exists(), trial == 'storage' and not failure)
+            for filename in ('run.log', 'run.json'):
+                self.assertEqual((base / filename).read_text(), 'stale')
 
     def test_hosted_build_is_shared_but_sample_machines_are_not(self):
         workflow = (FORI.parents[1] / '.github/workflows/fori-upkeep.yml').read_text()

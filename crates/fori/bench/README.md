@@ -499,6 +499,14 @@ random and storage trials. Those trials keep the Git prefix check and
 never share a measurement machine. Configured functional pools still build
 separately. The x64 stress and interposable recovery clients are distinct.
 
+Each Linux storage job also runs 50 random seeds on that verified release.
+The random range starts at 150 for SHA-1 files, 0 for SHA-256 files, 100 for
+SHA-1 reftable and 50 for SHA-256 reftable. The storage format only determines
+placement; random trials still select their own formats. After successful
+setup, a storage failure or failed upload does not skip random trials. Inspect
+`storage-<kind>` and `random-<os>-<start>` separately, including partial logs
+on red jobs. The Mac random sample still starts at 0 on its own machine.
+
 On `fori-ci/upkeep-mac-*`, `scale` also restores that hosted release on a
 separate Mac. With `FORI_MACOS` unset, `retention-hosted` does the same.
 With it set, `retention` builds locally on the configured runner instead,
