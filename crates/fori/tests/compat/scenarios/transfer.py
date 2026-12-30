@@ -6529,6 +6529,53 @@ def lease_peer(r, destination='refs/heads/topic'):
     return r.setup('rev-parse', 'published')
 
 
+def push_lease_hook(r, mode):
+    old = lease_peer(r)
+    new = r.setup('rev-parse', 'main')
+    base = r.setup('rev-parse', 'base')
+    target = 'refs/remotes/origin/topic'
+    move = 'git update-ref '+target+' base'
+    options, specs, action = {
+        'unrelated': ([], ['main:topic'], 'git update-ref refs/remotes/origin/other base'),
+        'restored': ([], ['main:topic'], move+' && git update-ref '+target+' published'),
+        'packed': ([], ['main:topic'], 'git pack-refs --all'),
+        'rejected': (['--force-if-includes'], ['base:topic', 'main:other'], move),
+        'atomic': (['--force-if-includes', '--atomic'], ['base:topic', 'main:other'], move),
+        'veto': ([], ['main:topic'], move+' && exit 4'),
+        'dry': (['--dry-run'], ['main:topic'], move),
+        'excluded': ([], ['main:topic', 'main:other', '^refs/heads/topic'], move),
+    }[mode]
+    r.write('.git/hooks/pre-push', ('#!/bin/sh\ncat >seen\n'+action+'\n').encode()).chmod(0o755)
+    yield step('push', '--porcelain', '--force-with-lease', *options, 'origin', *specs)
+    peer = lambda ref: r.setup('-C', '../peer', 'for-each-ref', '--format=%(objectname)', 'refs/heads/'+ref)
+    updated = mode in ('unrelated', 'restored', 'packed')
+    assert peer('topic') == (new if updated else old)
+    assert r.setup('rev-parse', target) == (new if updated else base)
+    assert peer('other') == (new if mode in ('rejected', 'excluded') else b'')
+    if mode == 'unrelated':
+        assert r.setup('rev-parse', 'refs/remotes/origin/other') == base
+    seen = (r.root/'seen').read_bytes().splitlines()
+    assert len(seen) == 1
+    assert seen[0].split()[2] == (b'refs/heads/other' if len(specs) > 1 else b'refs/heads/topic')
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
+def push_lease_batch(r, plumbing):
+    old = lease_peer(r)
+    r.setup('push', '-q', 'origin', 'published:two')
+    r.setup('update-ref', 'refs/remotes/origin/two', 'base')
+    r.setup('pack-refs', '--all')
+    cmd = (['send-pack', '--remote=origin', '--force-with-lease', '../peer'] if plumbing else
+           ['push', '--porcelain', '--force-with-lease', 'origin'])
+    names = ['a', 'topic', 'twin', 'two', 'z']
+    yield step(*cmd, *['main:refs/heads/'+name for name in names])
+    for name in names:
+        actual = r.setup('-C', '../peer', 'rev-parse', 'refs/heads/'+name)
+        assert actual == (old if name == 'two' else r.setup('rev-parse', 'main'))
+        assert r.setup('rev-parse', 'origin/'+name) == (r.setup('rev-parse', 'base') if name == 'two' else actual)
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
 def push_includes_missing(r):
     old = lease_peer(r)
     for source in ('base', 'main', ''):
@@ -9277,6 +9324,16 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.lease-alias': lambda r: push_lease_alias(r, False),
          'push.lease-send-alias': lambda r: push_lease_alias(r, True),
          'push.lease-precedence': push_lease_precedence,
+         'push.lease-hook-unrelated': lambda r: push_lease_hook(r, 'unrelated'),
+         'push.lease-hook-restored': lambda r: push_lease_hook(r, 'restored'),
+         'push.lease-hook-packed': lambda r: push_lease_hook(r, 'packed'),
+         'push.lease-hook-rejected': lambda r: push_lease_hook(r, 'rejected'),
+         'push.lease-hook-atomic': lambda r: push_lease_hook(r, 'atomic'),
+         'push.lease-hook-veto': lambda r: push_lease_hook(r, 'veto'),
+         'push.lease-hook-dry': lambda r: push_lease_hook(r, 'dry'),
+         'push.lease-hook-excluded': lambda r: push_lease_hook(r, 'excluded'),
+         'push.lease-batch': lambda r: push_lease_batch(r, False),
+         'push.lease-batch-send': lambda r: push_lease_batch(r, True),
          'push.includes-missing': push_includes_missing,
          'push.includes-delete': push_includes_delete,
          'push.includes-policy': push_includes_policy,
