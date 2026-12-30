@@ -24,11 +24,13 @@ struct Options {
     archive: Option<PathBuf>,
     detach: Option<bool>,
     expiry: u64,
+    expire_logs: bool,
 }
 
 // GC reads these defaults before command-line overrides or maintenance task selection.
 // Only the literal "now" opts into an immediate cutoff in configuration.
-pub(super) fn check_expiries(ctx: &Context<'_>) -> Result<()> {
+pub(super) fn check_expiries(ctx: &Context<'_>) -> Result<bool> {
+    let expire_logs = crate::reflog::expire::gc_enabled(ctx)?;
     for key in ["gc.pruneexpire", "gc.worktreepruneexpire", "gc.logexpiry"] {
         let Some(value) = ctx.repo.config.raw(key) else { continue };
         let invalid = || Error::invalid(format!("invalid {key}"));
@@ -42,11 +44,10 @@ pub(super) fn check_expiries(ctx: &Context<'_>) -> Result<()> {
             return Err(invalid());
         }
     }
-    Ok(())
+    Ok(expire_logs)
 }
 
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    check_expiries(ctx)?;
     start(ctx, args, None)
 }
 
@@ -63,6 +64,7 @@ fn start(
     let cfg = &ctx.repo.config;
     let mut date = cfg.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago");
     let mut opts = Options {
+        expire_logs: check_expiries(ctx)?,
         auto: false,
         keep_largest: None,
         quiet: false,
@@ -503,10 +505,7 @@ fn finish_collection<H: HashKind>(
     {
         return Err(Error::unsupported("gc archive layout"));
     }
-    let expire_logs = !retain
-        && !["gc.reflogexpire", "gc.reflogexpireunreachable"]
-            .iter()
-            .all(|key| matches!(cfg.get(key), Some(b"never" | b"false" | b"0")));
+    let expire_logs = !retain && opts.expire_logs;
     let graph = cfg.boolean("gc.writecommitgraph", true)? && !incomplete && !external;
     let companion = invocation.and_then(|run| run.companion);
     let graph_task = matches!(companion, Some(GcTask::Graph { .. }));
@@ -539,7 +538,10 @@ fn finish_collection<H: HashKind>(
     } else {
         let horizon = prune::Horizon::<H>::capture(ctx, opts.expiry, opts.archive)?;
         let limit = opts.cruft.then_some(opts.cruft_limit);
-        let prepared = repack::gc::<H>(ctx, full, limit, opts.aggressive, opts.expiry, expire_logs, bases)?;
+        // A manual companion must finish before collection in either order.
+        // Automatic companions can still be skipped on a later eligibility check.
+        let plan_expiry = expire_logs || invocation.is_some_and(|task| !task.auto && task.expires_with_gc());
+        let prepared = repack::gc::<H>(ctx, full, limit, opts.aggressive, opts.expiry, plan_expiry, bases)?;
         let temporary = stale_temporaries(&ctx.repo.layout.objects_dir, opts.expiry)?;
         Some((prepared, horizon, temporary))
     };
