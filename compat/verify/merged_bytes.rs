@@ -1,6 +1,6 @@
 //! F108: serialize the sources at F107's cuts with the production writer.
 use super::{Flags, StatData, dispatch::Extension, expanded_envelope, expand, forward, origins, range, row,
-    sections, slot, stat_words, streaming, survivors};
+    envelope, reparsed, sections, slot, stat_words, streaming, survivors};
 use origins::{Entry, Origin, Original, Source, bounded, position, projected, selected};
 use survivors::{Survivor, layout, monotone};
 use vstd::prelude::*;
@@ -279,7 +279,8 @@ fn finish(x: &Inputs, slots: &[Origin], cuts: &[usize], v: u32, out: &mut expand
     stop
 }
 
-fn check<'a>(d: &[u64], w: &[u64], x: Inputs<'a>, v: u32, source: &[u8], start: usize, end: usize, trailer: &[u8])
+fn check<'a>(d: &[u64], w: &[u64], x: Inputs<'a>, v: u32, source: &[u8], start: usize, end: usize,
+    trailer: &[u8], tag: &[u8; 4])
     requires start <= end <= source.len(), valid(x), 2 <= v <= 4, origins::clean(d@, w@, x.original.len()),
         x.start == super::base::rank(w@, x.original.len()),
         monotone(projected(x.original@, x.delta@, selected(d@, w@, x.original.len())), x.start, x.delta.len()),
@@ -304,11 +305,11 @@ fn check<'a>(d: &[u64], w: &[u64], x: Inputs<'a>, v: u32, source: &[u8], start: 
     let out = write(&x, &keys, &slots, &cuts, &added, v);
     assert(out.count == selected(d@, w@, n).len() + x.delta.len() - x.start);
     assert(history(x, selected(d@, w@, n), cuts@, v, total as int, out.bytes@, out.previous));
-    seal(x, &slots, &cuts, v, out, count, total, source, start, end, trailer);
+    seal(x, &slots, &cuts, v, out, count, total, source, start, end, trailer, tag);
 }
 
 fn seal(x: Inputs, slots: &[Origin], cuts: &[usize], v: u32, mut out: expand::Plain,
-    count: usize, total: usize, source: &[u8], start: usize, end: usize, trailer: &[u8])
+    count: usize, total: usize, source: &[u8], start: usize, end: usize, trailer: &[u8], tag: &[u8; 4])
     requires start <= end <= source.len(), count == x.start,
         total == out.count == slots.len() + x.delta.len() - x.start,
         2 <= out.version <= 4, out.version == 4 <==> v == 4,
@@ -327,5 +328,33 @@ fn seal(x: Inputs, slots: &[Origin], cuts: &[usize], v: u32, mut out: expand::Pl
         decoded.body@.take(stop as int), out.previous));
     assert(decoded.rows@.skip(stop - 12) =~= decoded.body@.skip(stop as int));
     assert(decoded.rows@.skip(stop - 12) == forward::kept(ext@, source@, ext@.len() as int, true));
+    extensions(source, start, end, &ext, decoded.body, decoded.rows, stop, tag);
+}
+
+// F110: use the recovered row region, not a fresh copy of the extensions.
+fn extensions(source: &[u8], start: usize, end: usize, ext: &[Extension],
+    body: &[u8], rows: &[u8], stop: usize, tag: &[u8; 4])
+    requires start <= end <= source.len(), 12 <= stop <= body.len(),
+        sections::parse(source@.subrange(start as int, end as int), end, Seq::empty()) == Ok(ext@),
+        sections::bounded(ext@, start as int, end as int),
+        rows@ == body@.skip(12),
+        rows@.skip(stop - 12) == forward::kept(ext@, source@, ext@.len() as int, true),
+{
+    let rest = &rows[stop - 12..];
+    let result = envelope::finish(body.len(), rest);
+    proof {
+        assert(rest@ =~= body@.skip(stop as int));
+        let expected = reparsed::destination(source@, start, end, ext@, body@, stop, body.len(), true);
+        assert(result is Ok);
+        assert(result->Ok_0.1@ == expected);
+    }
+    let (cut, decoded) = result.ok().unwrap();
+    assert(cut == stop);
+    assert(reparsed::packed(decoded@, stop as int, body.len() as int));
+    assert(reparsed::retained(source@, ext@, body@, decoded@, true));
+    proof {
+        reparsed::preserved(source@, start, end, ext@, body@, cut, decoded@, true, *tag);
+    }
+    reparsed::compare::<true>(source, ext, body, &decoded, tag);
 }
 }

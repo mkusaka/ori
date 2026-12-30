@@ -12,6 +12,11 @@ mod origins;
 mod streaming;
 mod merged_bytes;
 mod expanded_envelope;
+mod reparsed;
+#[path = "../../crates/fori/index/src/metadata.rs"]
+mod metadata;
+use dispatch::Extension;
+use forward::{copy, kept, stale};
 #[path = "../../crates/fori/index/src/stat.rs"]
 mod stat;
 #[path = "../../crates/fori/index/src/stat_words.rs"]

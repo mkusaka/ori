@@ -2788,9 +2788,43 @@ patched history after accounting for the twelve-byte header, followed
 by that suffix and no trailer bytes.
 
 F108's input and replay assumptions still apply. The extension interval
-is supplied, not derived from the source row decoder. This composition
-does not verify the checksum, reparse the destination extension payloads
-or prove the capturing expansion closure.
+is supplied, not derived from the source row decoder. F110 checks the
+destination extension table. Neither proof verifies the checksum or the
+capturing expansion closure.
+
+### F110 — reparse the expansion at the recovered cut (F64 and F38 roots)
+
+`compat/verify/merged_bytes.rs::extensions` takes F109's decoded body,
+row region and pre-finish length. The row region starts twelve bytes into
+the body. Subtracting twelve from the cut selects the unread extension
+suffix there, but production `envelope::finish` needs the **whole body
+length** to reconstruct absolute payload offsets. The result must be a
+success with the same cut, even when no merged rows or no extensions
+survive. Neither the checksum trailer nor the source's offsets contribute
+to the new coordinates.
+
+F38 and F64 share `compat/verify/reparsed.rs::destination`. It derives
+header validity from the accepted source parse and replays the retained
+records in order. In addition to F95's tag and payload equality, `packed`
+proves that the first header starts at the cut, each following header
+starts exactly at the preceding payload end and the final payload ends
+at the body boundary. An empty table means the cut equals the body length.
+The source table need not be contiguous: production `dispatch::record`
+skips unknown optional tags, and expansion also removes `link`, `IEOT`
+and `EOIE`. A header-shaped byte sequence inside a payload is not a record.
+
+`preserved` connects those records to the first matching value. For an
+arbitrary tag, production `metadata::get` on the destination body returns
+the same first payload as on the source or no value for a removed tag.
+An empty first payload still wins over later nonempty occurrences. The
+regression checks the public lookup on checksummed images with and without
+a surviving extended row, duplicate tags and gaps in the source table.
+
+The cut here comes from the writer, not a scan of the recovered history.
+F96 checks row cursor advancement separately for supplied logical rows.
+This proof does not validate the contents of the payloads, establish
+monitor freshness or prove that the complete `Layout::read` accepts the
+merged rows.
 
 ## Properties
 

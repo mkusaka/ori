@@ -1103,7 +1103,8 @@ fn split_header_and_extension_cut_follow_only_surviving_extended_rows() -> Resul
     encode::entry(&mut wire, entry, false, b"")?;
     encode::finish::<Sha1>(&mut wire, 0, false)?;
     let base = Index::<Sha1>::parse(wire)?;
-    let kept = b"REUC\0\0\0\x04linkTREE\0\0\0\0";
+    let first = b"REUC\0\0\0\x04linkTREE\0\0\0\0";
+    let last = b"TREE\0\0\0\x04IEOTREUC\0\0\0\x04EOIE";
     for deleted in [false, true] {
         let mut link = base.checksum().as_bytes().to_vec();
         bitmap::write(&mut link, &[u64::from(deleted)])?;
@@ -1111,22 +1112,39 @@ fn split_header_and_extension_cut_follow_only_surviving_extended_rows() -> Resul
         let mut delta = b"DIRC\0\0\0\x02\0\0\0\0IEOT\0\0\0\0link".to_vec();
         delta.extend_from_slice(&(link.len() as u32).to_be_bytes());
         delta.extend_from_slice(&link);
-        delta.extend_from_slice(kept);
-        delta.extend_from_slice(b"EOIE\0\0\0\0");
+        delta.extend_from_slice(first);
+        // Leave a gap in the source table. The skipped tag even contains a
+        // complete, plausible extension which must not become a record.
+        delta.extend_from_slice(b"TEST\0\0\0\x08TREE\0\0\0\0EOIE\0\0\0\0");
+        delta.extend_from_slice(last);
         encode::finish::<Sha1>(&mut delta, 0, false)?;
-        let expanded = Index::<Sha1>::parse(delta)?.expand_split(&base)?;
+        let delta = Index::<Sha1>::parse(delta)?;
+        assert_eq!(delta.extension(b"TREE"), Some(b"".as_slice()));
+        assert_eq!(delta.extension(b"REUC"), Some(b"link".as_slice()));
+        let expanded = delta.expand_split(&base)?;
         let mut expected = if deleted {
             b"DIRC\0\0\0\x02\0\0\0\0".to_vec()
         } else {
             base.as_bytes()[..base.as_bytes().len() - Sha1::LEN].to_vec()
         };
         let cut = expected.len();
-        expected.extend_from_slice(kept);
+        expected.extend_from_slice(first);
+        expected.extend_from_slice(last);
         encode::finish::<Sha1>(&mut expected, 0, false)?;
         assert_eq!(expanded.as_bytes(), expected);
         assert_eq!(expanded.offset(expanded.len())?, cut);
+        assert_eq!(expanded.extensions.len(), 4);
         assert_eq!(expanded.extensions[0].payload, cut + 8..cut + 12);
         assert_eq!(expanded.extensions[1].payload, cut + 20..cut + 20);
+        assert_eq!(expanded.extensions[2].payload, cut + 28..cut + 32);
+        assert_eq!(expanded.extensions[3].payload, cut + 40..cut + 44);
+        assert_eq!(cut + 44, expanded.as_bytes().len() - Sha1::LEN);
+        for tag in [b"TREE", b"REUC"] {
+            assert_eq!(expanded.extension(tag), delta.extension(tag));
+        }
+        for tag in [b"link", b"TEST", b"IEOT", b"EOIE"] {
+            assert_eq!(expanded.extension(tag), None);
+        }
         expanded.verify_checksum()?;
     }
     Ok(())
