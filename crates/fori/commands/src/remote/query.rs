@@ -246,8 +246,10 @@ fn pushes<H: HashKind>(
         let force = raw.starts_with(b"+");
         let spec = raw.strip_prefix(b"+").or_else(|| raw.strip_prefix(b"^")).unwrap_or(raw);
         if list.is_some() {
-            if !patterns.parse::<H>(raw)? {
-                plan.expand(ctx, &*store, &advertised, raw)?;
+            if !patterns.parse::<H>(raw)?
+                && let Some(source) = plan.source(ctx, &*store, raw)?
+            {
+                plan.expand(ctx, &*store, &advertised, source, None)?;
             }
         } else if spec == b":" {
             rows.push((b"(matching)".as_slice(), b"(matching)".as_slice(), force, None));
@@ -257,6 +259,7 @@ fn pushes<H: HashKind>(
             rows.push((if src.is_empty() { b"(delete)" } else { src }, parts.next().unwrap_or(src), force, None));
         }
     }
+    plan.select(&*store, &patterns, false)?;
     plan.patterns(&*store, &advertised, &patterns, false)?;
     plan.exclude(&patterns);
     for row in &plan.rows {

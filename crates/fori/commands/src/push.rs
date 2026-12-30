@@ -737,24 +737,6 @@ fn push_url<H: HashKind>(
     if opts.prune {
         patterns.check_prune()?;
     }
-    // A custom receiver may have effects even before it advertises refs.
-    if receive.is_some() && !opts.plumbing {
-        let mut plan = Plan::default();
-        for &(spec, _) in &singles {
-            let raw = spec.strip_prefix(b"+").unwrap_or(spec);
-            let src = raw.iter().rposition(|&b| b == b':').map_or(raw, |at| &raw[..at]);
-            if !src.is_empty() && !src.contains(&b'*') {
-                plan.source(ctx, &*refs, src)?;
-            }
-        }
-        if !plan.errors.is_empty() {
-            for message in &plan.errors {
-                eprintln!("error: {message}");
-            }
-            failed_push(&opts, &transfer::anonymize(url));
-            return Ok(ExitStatus::Failure);
-        }
-    }
     let mut plan = Plan::default();
     let upstream;
     let default_spec = if !opts.mirror && specs.is_empty() && !opts.tags {
@@ -831,6 +813,32 @@ fn push_url<H: HashKind>(
     } else {
         None
     };
+    if let Some(spec) = default_spec
+        && !patterns.parse::<H>(spec)?
+    {
+        singles.push((spec, false));
+    }
+    // Porcelain selects local sources before discovery. A receiver must not
+    // replace a selected tip while advertising the destination refs.
+    let mut sources = Vec::with_capacity(singles.len());
+    let mut select = |plan: &mut Plan<H>| {
+        for &(spec, remap) in &singles {
+            if let Some(source) = plan.source(ctx, &*refs, spec)? {
+                sources.push((source, remap));
+            }
+        }
+        plan.select(&*refs, &patterns, opts.mirror)
+    };
+    if !opts.plumbing {
+        select(&mut plan)?;
+        if !plan.errors.is_empty() {
+            for message in &plan.errors {
+                eprintln!("error: {message}");
+            }
+            failed_push(&opts, &transfer::anonymize(url));
+            return Ok(ExitStatus::Failure);
+        }
+    }
     let setup = opts.set_upstream || auto_setup;
     if setup {
         upstream::check_destination(config, remote.name)?;
@@ -884,20 +892,16 @@ fn push_url<H: HashKind>(
         return Err(Error::invalid(message));
     }
     let advertised: HashMap<_, _> = listing.advertised().collect();
+    if opts.plumbing {
+        // send-pack reads local refs only after receiving the advertisement.
+        select(&mut plan)?;
+    }
     if opts.mirror {
         plan.mirror(&*refs, &advertised)?;
-    } else if let Some(spec) = default_spec
-        && !patterns.parse::<H>(spec)?
-    {
-        plan.expand(ctx, &*refs, &advertised, spec)?;
     }
     let child_specs = (opts.recursion != Recursion::No).then_some(specs);
-    for (spec, remap) in singles {
-        let index = plan.rows.len();
-        plan.expand(ctx, &*refs, &advertised, spec)?;
-        if remap {
-            plan.remap(index, &configured, ctx)?;
-        }
+    for (source, remap) in sources {
+        plan.expand(ctx, &*refs, &advertised, source, remap.then_some(&configured))?;
     }
     if !opts.mirror {
         plan.patterns(&*refs, &advertised, &patterns, opts.prune)?;
