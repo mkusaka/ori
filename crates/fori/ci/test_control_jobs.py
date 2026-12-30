@@ -296,6 +296,24 @@ class RestoredChecks(unittest.TestCase):
                 self.assertEqual(self.shell(fail + script, RUNNER_OS='Linux', FAIL=client).returncode, 128)
                 self.assertEqual(log.read_text().splitlines(), ['oracle'] if client == 'oracle' else ['oracle', 'candidate'])
 
+    def test_helper_selection_failure_does_not_hide_later_clients_or_suites(self):
+        script = self.command(self.overlap, 'Check helper options, reference bytes and branch selection')
+        stub = 'python3() { echo "$1 $2 <$3>" >&2; [[ $2:$3 != "$FAIL" ]]; }\n'
+        suites = ('helper_options', 'helper_ref_bytes', 'export_branches', 'import_selected',
+                  'import_default', 'import_branches', 'import_duplex')
+        for client in ('oracle', 'candidate', None):
+            with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                prefix = 'cd "$WORK"\n' + stub
+                self.assertEqual(self.shell(prefix + script, WORK=tmp, RUNNER_OS='macOS').returncode, 0)
+                self.assertFalse(list(Path(tmp).iterdir()))
+                failure = f'crates/fori/net/tls/helper_options.py:{client}'
+                result = self.shell(prefix + script, WORK=tmp, RUNNER_OS='Linux', FAIL=failure)
+                self.assertEqual(result.returncode, int(client is not None), result.stderr)
+                for suite in suites:
+                    log = Path(tmp) / (suite.replace('_', '-') + '.txt')
+                    self.assertEqual(log.read_text().splitlines(),
+                                     [f'-Bu crates/fori/net/tls/{suite}.py <{name}>' for name in ('oracle', 'candidate')])
+
     def test_overlap_rejects_existing_files_and_dangling_links_before_trials(self):
         script = self.command(self.overlap, 'Check release clients')
         files = textwrap.dedent(self.overlap.split('FILES: &overlap-files |\n')[1].split('        run:')[0])

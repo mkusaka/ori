@@ -361,6 +361,76 @@ def helper_exports(lines):
     return f'{pairs} Git and {pairs + 2} native pairs, 10 failed exports without replay'
 
 
+def helper_options(lines):
+    pairs = ['direct [] paired', "fallback ['--no-thin'] paired", "fallback ['--no-thin', '--thin'] paired",
+             "unsupported ['-4'] paired", 'optionless [] paired', "wire ['-6', '--no-thin'] paired",
+             "wire ['--no-thin', '--thin', '-4'] paired"]
+    expected = [*pairs, 'late batch push output and exit failed without replay', *pairs,
+                'invalid thin replies and trailing dry-run data refused',
+                'late list and fetch refused before object publication; clean retry passed']
+    check(lines == expected, 'missing, reordered or unexpected helper option evidence')
+    return '7 Git and 7 native pairs, push and fetch refusal controls'
+
+
+def helper_pairs(lines, pairs, guards, retry):
+    expected = []
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            expected.extend(f'{fmt} {row} paired' for row in pairs)
+            if native:
+                expected.extend(f'{fmt} {row}' for row in guards)
+                if retry is not None:
+                    expected.append(f'{fmt} {pairs[retry]} paired')
+    check(lines == expected, 'missing, reordered or unexpected helper pairs or controls')
+    count = len(pairs) * 2
+    native_count = count if retry is None else count + 2
+    return f'{count} Git and {native_count} native pairs, control groups per hash: {len(guards)}'
+
+
+def helper_ref_bytes(lines):
+    quoted, utf8, opaque = b'refs/heads/a"b', b'refs/heads/caf\xc3\xa9', b'refs/heads/topic/\xff'
+    pairs = [f'create {quoted} None lease', f'create {utf8} True lease', f'create {utf8} False lease',
+             f'create {opaque} None lease', f'create {opaque} False lease', f'advance {opaque} None lease',
+             f'advance {quoted} False lease', f'export {opaque}', f'export {quoted}', f'export {utf8}',
+             f'export-reject {opaque}']
+    guards = ['status boundary passed; oversized names refused before dispatch',
+              'lease refusals and mismatched status without replay passed']
+    return helper_pairs(lines, pairs, guards, retry=7)
+
+
+def export_branches(lines):
+    pairs = ["plain ['main', 'base', 'side']", "reverse ['base', 'middle', 'main']",
+             "partial ['main', 'base', 'side']", "fallback ['side', 'main', 'middle']"]
+    guards = ['six failed reports without tracking or replay', 'six denied batches and preview sent no export']
+    return helper_pairs(lines, pairs, guards, retry=0)
+
+
+def import_selected(lines):
+    pairs = ["plain b'topic/base' ()", "reverse b'main' ()", "plain b'also' ()",
+             "fallback b'topic/base' ('--no-tags',)", "wide b'topic/base' ('--no-checkout',)",
+             "unknown b'topic/base' ()", "unknown b'main' ()", r"opaque b'topic/\xff' ('--ref-format=reftable',)"]
+    return helper_pairs(lines, pairs, ['eleven failed selections without publication or replay'], retry=0)
+
+
+def import_default(lines):
+    pairs = ['plain ()', "last ('--ref-format=reftable',)", 'unknown ()', "wide ('--no-checkout',)",
+             'optional ()', "fallback ('--no-tags',)", "tags ('--no-tags',)", "tags ('--no-tags', '-b', 'main')"]
+    return helper_pairs(lines, pairs, ['ten rejected snapshots without publication or replay'], retry=0)
+
+
+def import_branches(lines):
+    pairs = ['full ()', 'reverse ()', "fallback ('--no-tags',)", "full ('-b', 'feature/one')",
+             "early ('--no-tags',)", "full ('--ref-format=reftable',)", 'ordinary bundle']
+    return helper_pairs(lines, pairs, ['invalid, incomplete and selective snapshots refused'], retry=0)
+
+
+def import_duplex(lines):
+    pairs = ['plain 4096', 'fallback 4097', 'early 65536']
+    guards = ['five refused batches without publication or replay', '4096 native input EOF and retry passed',
+              '65536 native input EOF and retry passed']
+    return helper_pairs(lines, pairs, guards, retry=None)
+
+
 def audit(path, runner_os='Linux'):
     reviews = {'overlap.txt': pairs, 'interrupt.txt': interruptions, 'path-overlap.txt': paths,
                'names-stopped.txt': stopped_branches, 'names-pairs.txt': reference_pairs,
@@ -370,7 +440,11 @@ def audit(path, runner_os='Linux'):
                'checkout-publication.txt': lambda lines: folded(lines, stopped=False)}
     check(runner_os in ('Linux', 'macOS'), 'unknown runner OS')
     if runner_os == 'Linux':
-        reviews.update({'import-format.txt': helper_imports, 'helper-export.txt': helper_exports})
+        reviews.update({'import-format.txt': helper_imports, 'helper-export.txt': helper_exports,
+                        'helper-options.txt': helper_options, 'helper-ref-bytes.txt': helper_ref_bytes,
+                        'export-branches.txt': export_branches, 'import-selected.txt': import_selected,
+                        'import-default.txt': import_default, 'import-branches.txt': import_branches,
+                        'import-duplex.txt': import_duplex})
     failures = []
     with (nullcontext(None) if path.is_dir() else zipfile.ZipFile(path)) as archive:
         for name, review in reviews.items():
@@ -393,6 +467,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('path', type=Path, help='overlap artifact directory or ZIP')
     parser.add_argument('--runner-os', choices=('Linux', 'macOS'), default='Linux',
-                        help='tested runner OS; the helper import and export steps run only on Linux')
+                        help='tested runner OS; the helper transfer checks run only on Linux')
     args = parser.parse_args()
     audit(args.path, args.runner_os)

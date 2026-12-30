@@ -42,6 +42,9 @@ class InterruptLog(unittest.TestCase):
             self.assertIn(f'tee {name}.txt', before)
             self.assertEqual(inventory.count(f'{name}.txt'), 1)
         self.assertIn('if: *checkpoints', before.rsplit('- name:', 1)[1])
+        for name in ('helper-options', 'helper-ref-bytes', 'export-branches', 'import-selected',
+                     'import-default', 'import-branches', 'import-duplex'):
+            self.assertEqual(inventory.count(f'{name}.txt'), 1)
         self.assertTrue(after.startswith(' --runner-os "$RUNNER_OS"'))
         self.assertIn('path: *overlap-files', after)
 

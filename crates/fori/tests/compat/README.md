@@ -259,7 +259,7 @@ A linked table draft requires separate pre-retry rollback evidence for ENOSPC, E
 
 ## Deterministic overlaps
 
-Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 12 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the ten shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
+Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision, runner OS and archive digest separately. The reviewer checks 19 Linux logs independently, each at most 8 MiB. Pass `--runner-os macOS` only for macOS jobs, which produce the ten shared logs. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
 
 The CI reviewer requires `path-overlap.txt` even when the reader runs outside a full checkout. Each of the 16 schedules announces its baseline stop count before replay. Require exactly that many contiguous checkpoints starting at one, a pass for the schedule and a final cleanup verdict. Checkpoint lines are printed before the attempted stop for diagnosis; a line without the corresponding verdict does not prove the stop succeeded. The replay must hit the same phase and, for renames, the same destination leaf. Temporary names used during cleanup can change between runs.
 
@@ -351,7 +351,21 @@ The reference-pair step writes `names-pairs.txt`, including standard error. Requ
 
 `switch-stopped.txt` records both directions of the case-folded directory/file change under SIGKILL and a competing destination during directory-to-file checkout. `checkout-publication.txt` records recovery and retry in both directions. Require the completion lines as well as the individual markers. `SKIP distinct names` reports a filesystem where the spellings are distinct, not a successful folding test. Do not infer folding from the runner OS.
 
-On Linux, `import-format.txt` must contain 14 Git and 16 native pairs in order. Check both opaque branch names, the empty-stream and mismatched-destination controls, and four SHA-1 and eight SHA-256 refusals. `helper-export.txt` must contain 10 Git and 12 native pairs, or 12 and 14 when the tested producer includes plain `--no-thin`. Check guarded fallback, dry run, push precedence and five export failures without replay per hash. Use the checkout that produced the archive: missing rows must not select a smaller schedule.
+### Check helper transfers
+
+Check the Linux client runs in order: Git against itself, then Git against the candidate. A paired rejection is not a successful transfer. The following counts include the final successful retries. A missing or repeated guard invalidates its log even if all the paired lines are present.
+
+| Log | Git pairs | Native pairs | Additional evidence |
+| --- | ---: | ---: | --- |
+| `helper-options.txt` | 7 | 7 | Late push output and exit, malformed thin replies, trailing preview data, rejected late list and fetch, then clean retry |
+| `helper-ref-bytes.txt` | 22 | 24 | Both hash formats, quoted and opaque leases, status length boundary, oversized names, rejected leases and mismatched status without replay |
+| `export-branches.txt` | 8 | 10 | Per hash, six failed reports without tracking or replay and six denied batches plus preview without export |
+| `import-selected.txt` | 16 | 18 | Per hash, eleven failed selections without publication or replay |
+| `import-default.txt` | 16 | 18 | Per hash, ten rejected snapshots without publication or replay |
+| `import-branches.txt` | 14 | 16 | Ordinary bundle, refusal of invalid, incomplete and selective snapshots, then a clean full retry |
+| `import-duplex.txt` | 6 | 6 | Per hash, five refused batches and separate native input EOF and retry checks at 4,096 and 65,536 bytes |
+
+`import-format.txt` must contain 14 Git and 16 native pairs in order. Check both opaque branch names, the empty-stream and mismatched-destination controls, and four SHA-1 and eight SHA-256 refusals. `helper-export.txt` must contain 10 Git and 12 native pairs, or 12 and 14 when the tested producer includes plain `--no-thin`. Check guarded fallback, dry run, push precedence and five export failures without replay per hash. Use the checkout that produced the archive: missing rows must not select a smaller schedule.
 
 `clone-recursive.txt` must contain the clean and failing-hook pairs followed by 11 checked native retries per reference backend. These include a competing public destination, a swapped private checkout and a sibling created by a hook. The paired Git controls do not test native preservation of those edits. Check the workflow exit separately from the archived output.
 

@@ -397,6 +397,13 @@ jobs:
             checkout-publication.txt
             import-format.txt
             helper-export.txt
+            helper-options.txt
+            helper-ref-bytes.txt
+            export-branches.txt
+            import-selected.txt
+            import-default.txt
+            import-branches.txt
+            import-duplex.txt
             damaged.txt
             damaged.jsonl
         run: |
@@ -511,6 +518,21 @@ jobs:
           if [[ $RUNNER_OS == Linux ]]; then
             python3 -Bu crates/fori/net/tls/helper_export.py "$FORI_GIT" 2>&1 | tee helper-export.txt
             python3 -Bu crates/fori/net/tls/helper_export.py "$FORI" 2>&1 | tee -a helper-export.txt
+          fi
+      - name: Check helper options, reference bytes and branch selection
+        if: *checkpoints
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            result=0
+            for suite in helper_options helper_ref_bytes export_branches import_selected import_default import_branches import_duplex; do
+              log=${suite//_/-}.txt
+              for client in "$FORI_GIT" "$FORI"; do
+                python3 -Bu "crates/fori/net/tls/$suite.py" "$client" 2>&1 | tee -a "$log" || result=1
+              done
+            done
+            exit "$result"
           fi
       - name: Check recursive clone destinations and hook recovery
         if: *checkpoints

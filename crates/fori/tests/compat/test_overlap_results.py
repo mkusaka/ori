@@ -8,7 +8,9 @@ import zipfile
 
 from overlap import Repo, compare
 from names_pairs import PAIRS
-from overlap_results import (CASES, audit, folded, helper_exports, helper_imports, interruptions, pairs, paths,
+from overlap_results import (CASES, audit, export_branches, folded, helper_exports, helper_imports, helper_options,
+                             helper_ref_bytes, import_branches, import_default, import_duplex, import_selected,
+                             interruptions, pairs, paths,
                              recursive_clone, reference_pairs, stopped_branches,
                              storage_controls, storage_schedule, trace_controls)
 from path_overlap import replay_stops
@@ -45,6 +47,95 @@ def export_rows(new):
     native = paired + ['guarded fallback, dry run and push precedence passed',
                        'five failed exports without replay', paired[0]]
     return [fmt + ' ' + row for group in (paired, native) for fmt in ('sha1', 'sha256') for row in group]
+
+
+def option_rows():
+    modes = [('direct', []), ('fallback', ['--no-thin']), ('fallback', ['--no-thin', '--thin']),
+             ('unsupported', ['-4']), ('optionless', []), ('wire', ['-6', '--no-thin']),
+             ('wire', ['--no-thin', '--thin', '-4'])]
+    paired = [f'{mode} {args} paired' for mode, args in modes]
+    return [*paired, 'late batch push output and exit failed without replay', *paired,
+            'invalid thin replies and trailing dry-run data refused',
+            'late list and fetch refused before object publication; clean retry passed']
+
+
+def byte_rows():
+    a, b, c = (b'refs/heads/' + name for name in (b'a"b', 'café'.encode(), b'topic/\xff'))
+    rows = []
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            for mode, cases in [('create', [(a, None), (b, True), (b, False), (c, None), (c, False)]),
+                                ('advance', [(c, None), (a, False)])]:
+                rows.extend(f'{fmt} {mode} {name} {quote} lease paired' for name, quote in cases)
+            rows.extend(f'{fmt} export {name} paired' for name in (c, a, b))
+            rows.append(f'{fmt} export-reject {c} paired')
+            if native:
+                rows.extend([f'{fmt} status boundary passed; oversized names refused before dispatch',
+                             f'{fmt} lease refusals and mismatched status without replay passed',
+                             f'{fmt} export {c} paired'])
+    return rows
+
+
+def branch_rows():
+    rows = []
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            names = ['main', 'base', 'side']
+            for mode, order in [('plain', names), ('reverse', ['base', 'middle', 'main']), ('partial', names),
+                                ('fallback', ['side', 'main', 'middle'])]:
+                rows.append(f'{fmt} {mode} {order} paired')
+            if native:
+                rows.extend([f'{fmt} six failed reports without tracking or replay',
+                             f'{fmt} six denied batches and preview sent no export', f'{fmt} plain {names} paired'])
+    return rows
+
+
+def selection_rows():
+    rows = []
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            for mode, name, *args in [('plain', b'topic/base'), ('reverse', b'main'), ('plain', b'also'),
+                                      ('fallback', b'topic/base', '--no-tags'), ('wide', b'topic/base', '--no-checkout'),
+                                      ('unknown', b'topic/base'), ('unknown', b'main'),
+                                      ('opaque', b'topic/\xff', '--ref-format=reftable')]:
+                rows.append(f'{fmt} {mode} {name} {tuple(args)} paired')
+            if native:
+                rows.extend([f'{fmt} eleven failed selections without publication or replay',
+                             f"{fmt} plain b'topic/base' () paired"])
+    return rows
+
+
+def snapshot_rows(default):
+    if default:
+        cases = [('plain',), ('last', '--ref-format=reftable'), ('unknown',), ('wide', '--no-checkout'),
+                 ('optional',), ('fallback', '--no-tags'), ('tags', '--no-tags'), ('tags', '--no-tags', '-b', 'main')]
+        guard = 'ten rejected snapshots without publication or replay'
+    else:
+        cases = [('full',), ('reverse',), ('fallback', '--no-tags'), ('full', '-b', 'feature/one'),
+                 ('early', '--no-tags'), ('full', '--ref-format=reftable')]
+        guard = 'invalid, incomplete and selective snapshots refused'
+    rows = []
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            rows.extend(f'{fmt} {case[0]} {case[1:]} paired' for case in cases)
+            if not default:
+                rows.append(f'{fmt} ordinary bundle paired')
+            if native:
+                rows.extend([f'{fmt} {guard}', f'{fmt} {cases[0][0]} () paired'])
+    return rows
+
+
+def duplex_rows():
+    rows = []
+    for native in (False, True):
+        for fmt in ('sha1', 'sha256'):
+            for mode, size in [('plain', 4096), ('fallback', 4097), ('early', 65536)]:
+                rows.append(f'{fmt} {mode} {size} paired')
+            if native:
+                rows.append(f'{fmt} five refused batches without publication or replay')
+                for size in (4096, 65536):
+                    rows.append(f'{fmt} {size} native input EOF and retry passed')
+    return rows
 
 
 def clone_rows():
@@ -237,6 +328,20 @@ class Evidence(unittest.TestCase):
                         for replacement in ([], [rows[i], rows[i]], ['paired']):
                             with self.assertRaises(AssertionError):
                                 review(rows[:i] + replacement + rows[i+1:])
+
+    def test_linux_helper_controls_are_required_in_order_for_each_client(self):
+        for review, rows, counts in ((helper_options, option_rows(), (7, 7)),
+                                     (helper_ref_bytes, byte_rows(), (22, 24)),
+                                     (export_branches, branch_rows(), (8, 10)),
+                                     (import_selected, selection_rows(), (16, 18)),
+                                     (import_default, snapshot_rows(True), (16, 18)),
+                                     (import_branches, snapshot_rows(False), (14, 16)),
+                                     (import_duplex, duplex_rows(), (6, 6))):
+            self.assertIn(f'{counts[0]} Git and {counts[1]} native pairs', review(rows))
+            for i in range(len(rows)):
+                for replacement in ([], [rows[i], rows[i]], [rows[(i+1) % len(rows)]]):
+                    with self.assertRaises(AssertionError):
+                        review(rows[:i] + replacement + rows[i+1:])
 
     def test_recursive_clone_requires_every_retry_in_each_backend(self):
         rows = clone_rows()
@@ -505,7 +610,11 @@ class Evidence(unittest.TestCase):
                     'names-pairs.txt': references(), 'names-stopped.txt': stopped(), 'trace-gates.txt': gates(),
                     'storage-closes.txt': list(storage_schedule()), 'clone-recursive.txt': clone_rows(),
                     'switch-stopped.txt': folded_rows(True), 'checkout-publication.txt': folded_rows(False),
-                    'import-format.txt': import_rows(), 'helper-export.txt': export_rows(False)}
+                    'import-format.txt': import_rows(), 'helper-export.txt': export_rows(False),
+                    'helper-options.txt': option_rows(), 'helper-ref-bytes.txt': byte_rows(),
+                    'export-branches.txt': branch_rows(), 'import-selected.txt': selection_rows(),
+                    'import-default.txt': snapshot_rows(True), 'import-branches.txt': snapshot_rows(False),
+                    'import-duplex.txt': duplex_rows()}
             with zipfile.ZipFile(root/'results.zip', 'w') as archive:
                 for name, rows in data.items():
                     (root/name).write_text('\n'.join(rows))
@@ -513,8 +622,12 @@ class Evidence(unittest.TestCase):
             with patch.object(Path, 'read_text', return_value=''):
                 audit(root)
                 audit(root/'results.zip')
-            for name in ('import-format.txt', 'helper-export.txt'):
+            for name in ('import-format.txt', 'helper-export.txt', 'helper-options.txt', 'helper-ref-bytes.txt',
+                         'export-branches.txt', 'import-selected.txt', 'import-default.txt', 'import-branches.txt',
+                         'import-duplex.txt'):
                 (root/name).unlink()
+                with self.assertRaisesRegex(AssertionError, name + ':'):
+                    audit(root)
             audit(root, 'macOS')
             with self.assertRaisesRegex(AssertionError, 'import-format.txt: .*helper-export.txt:'):
                 audit(root)
