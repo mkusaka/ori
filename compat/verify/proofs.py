@@ -109,6 +109,7 @@ MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
 INDEX_EXPAND = "crates/fori/index/src/bitmap/expand.rs"
+INDEX_EWAH = "crates/fori/index/src/bitmap/encode.rs"
 INDEX_STREAM = "crates/fori/index/src/bitmap/stream.rs"
 INDEX_FRAME = "crates/fori/index/src/bitmap/frame.rs"
 INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
@@ -1294,6 +1295,28 @@ PROOFS = [
         ("next", INDEX_STREAM, "marker::pack(run, n, fill == u64::MAX)", "marker::pack(n, run, fill == u64::MAX)", "postcondition not satisfied"),
         ("next", INDEX_STREAM, "marker::pack(run, n, fill == u64::MAX)", "marker::pack(run, n, false)", "postcondition not satisfied"),
         ("next", INDEX_STREAM, "Some((control, literals, tail))", "Some((control, tail, literals))", "postcondition not satisfied"),
+    ]),
+    ("F60", "verus", "compat/verify/fori_ewah.rs", set(), [
+        ("literals", INDEX_EWAH, "let mut i = 0;", "let mut i = 1;", "invariant not satisfied before loop"),
+        ("literals", INDEX_EWAH, "while i < words.len()", "while i < words.len() && words.len() - i > 1", "postcondition not satisfied"),
+        ("literals", INDEX_EWAH, "bytes(words[i])", "bytes(words[0])", "invariant not satisfied at end of loop body"),
+        ("literals", INDEX_EWAH, "i += 1;", "i += 0;", "decreases not satisfied at end of loop"),
+        ("append", INDEX_EWAH, "let b = bytes(control);", "let b = bytes(0);", "postcondition not satisfied"),
+        ("append", INDEX_EWAH, "literals(out, words, bytes);", "literals(out, &[], bytes);", "postcondition not satisfied"),
+        ("body", INDEX_EWAH, "let marker = (out.len() - start) / 8;", "let marker = 0usize;", "precondition not satisfied"),
+        ("body", INDEX_EWAH, "append(out, control, literal, &bytes)", "append(out, control, tail, &bytes)", "precondition not satisfied"),
+        ("body", INDEX_EWAH, "if tail.is_empty()", "if tail.is_empty() || literal.is_empty()", "precondition not satisfied"),
+        ("body", INDEX_EWAH, "u32::try_from((out.len() - start) / 8)", "u32::try_from((out.len() - start) / 16)", "postcondition not satisfied"),
+        ("body", INDEX_EWAH, "u32::try_from(marker).ok()?", "count", "postcondition not satisfied"),
+        ("body", INDEX_EWAH, "words = tail;", "words = input;", "invariant not satisfied at end of loop body"),
+        ("finish", INDEX_EWAH, "out.get_mut(size..start)?", "out.get_mut(0..4)?", "assertion failed"),
+        ("finish", INDEX_EWAH, "copy_from_slice(&length)", "copy_from_slice(&trailer)", "assertion failed"),
+        ("finish", INDEX_EWAH, "out.extend_from_slice(&trailer);", "out.extend_from_slice(&length);", "assertion failed"),
+        ("write", INDEX_EWAH, "let words = stream::trim(input);", "let words = input;", "precondition not satisfied"),
+        ("write", INDEX_EWAH, "let header = field(bits);", "let header = field(0);", "assertion failed"),
+        ("write", INDEX_EWAH, "&[a, b, c, d, 0, 0, 0, 0]", "&[d, c, b, a, 0, 0, 0, 0]", "assertion failed"),
+        ("write", INDEX_EWAH, "let length = field(count);", "let length = field(last);", "assertion failed"),
+        ("write", INDEX_EWAH, "let trailer = field(last);", "let trailer = field(count);", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

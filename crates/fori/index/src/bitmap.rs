@@ -3,6 +3,7 @@ use super::decode::{bad, take, word};
 use fori_core::{Error, Result};
 
 mod dirty;
+mod encode;
 pub(super) mod evidence;
 mod expand;
 mod frame;
@@ -30,27 +31,7 @@ pub(super) fn mark(words: &mut Vec<u64>, pos: usize) -> Result<()> {
 // Match Git's ewah_set stream: runs of zero or full words followed by
 // literal words. The last field points to the final run marker.
 pub(super) fn write(out: &mut Vec<u8>, words: &[u64]) -> Result<()> {
-    let mut words = stream::trim(words);
-    let bits = stream::length(words).ok_or_else(bad)?;
-    out.extend_from_slice(&bits.to_be_bytes());
-    let size = out.len();
-    out.extend_from_slice(&[0; 4]);
-    let start = out.len();
-    loop {
-        let marker = (out.len() - start) / 8;
-        let (control, literal, tail) = stream::next(words).ok_or_else(bad)?;
-        out.extend_from_slice(&control.to_be_bytes());
-        for w in literal {
-            out.extend_from_slice(&w.to_be_bytes());
-        }
-        if tail.is_empty() {
-            let len = u32::try_from((out.len() - start) / 8).map_err(|_| bad())?;
-            out.get_mut(size..start).ok_or_else(bad)?.copy_from_slice(&len.to_be_bytes());
-            out.extend_from_slice(&u32::try_from(marker).map_err(|_| bad())?.to_be_bytes());
-            return Ok(());
-        }
-        words = tail;
-    }
+    encode::write(out, words, u32::to_be_bytes, u64::to_be_bytes).ok_or_else(bad)
 }
 
 pub(super) struct Monitor {
@@ -236,6 +217,31 @@ mod tests {
             assert_eq!(bitmap(&mut data, bits as usize)?, words[..kept]);
             assert_eq!(data, b"next");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bitmap_counts_and_last_marker_are_relative_to_each_appended_frame() -> Result<()> {
+        let a = 0x0123_4567_89ab_cdef;
+        let b = 0xfedc_ba98_7654_3210;
+        let words = [a, b, 0, u64::MAX, 0, 0, a, b, u64::MAX];
+        let mut bytes = b"odd".to_vec();
+        write(&mut bytes, &[])?;
+        let prefix = bytes.clone();
+        write(&mut bytes, &words)?;
+        assert_eq!(&bytes[..prefix.len()], prefix);
+        let mut expected = 576u32.to_be_bytes().to_vec();
+        expected.extend_from_slice(&9u32.to_be_bytes());
+        // The last group is a pure fill after two literals, not the last literal.
+        for word in [2u64 << 33, a, b, 2, 3, (2 << 33) | 4, a, b, 3] {
+            expected.extend_from_slice(&word.to_be_bytes());
+        }
+        expected.extend_from_slice(&8u32.to_be_bytes());
+        assert_eq!(&bytes[prefix.len()..], expected);
+        let mut input = &bytes[3..];
+        assert!(bitmap(&mut input, 0)?.is_empty());
+        assert_eq!(bitmap(&mut input, 576)?, words);
+        assert!(input.is_empty());
         Ok(())
     }
 
