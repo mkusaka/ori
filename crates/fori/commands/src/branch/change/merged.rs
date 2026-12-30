@@ -1,11 +1,10 @@
 //! Choose deletions from a single pre-deletion view. Protect bases of
 //! surviving branches only after all candidates are known.
 use super::{
-    Context, Error, ExitStatus, Follow, HashKind, Options, RefName, RefStore, Result, Target, config, in_use, ranges,
-    refs, revision,
+    Context, Error, ExitStatus, HashKind, Options, RefName, RefStore, Result, Target, config, protected::Protected,
+    ranges, refs, revision,
 };
 use crate::{branch::List, for_each_ref, transfer::refspec::Spec};
-use fori_refs::{Change, Edit, Expected};
 use fori_repo::{Config, Pattern};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,15 +54,14 @@ pub(super) fn run<H: HashKind>(
         return Ok(ExitStatus::Usage);
     }
     let mut filter = List::default();
-    for spec in &opts.merged {
-        filter.fork(ctx, spec)?;
-    }
+    let config = &ctx.repo.config;
+    let tracking = for_each_ref::tracking::read_with(config, store)?;
+    filter.fork(config, store, &opts.merged, &tracking)?;
     filter.patterns = opts.names.iter().map(|n| Pattern::new(n, false, false)).collect();
     let objects = ctx.objects::<H>()?;
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
     let mut history = ranges::history(ctx, &objects)?;
-    let config = &ctx.repo.config;
-    let tracking = for_each_ref::tracking::read_with(config, store)?;
+    let occupied = Protected::read(ctx, store, None)?;
     let mut selected = BTreeMap::new();
     let mut bases = BTreeMap::new();
     for row in &tracking {
@@ -73,10 +71,10 @@ pub(super) fn run<H: HashKind>(
             bases.insert(row.branch, base);
         }
         let Target::Direct(tip, _) = target else { continue };
-        if !filter.accepts(&full) || row.target.is_empty() || in_use(ctx, store, &full)?.is_some() {
+        if !filter.accepts(&full) || row.target.is_empty() || occupied.get(&full)?.is_some() {
             continue;
         }
-        let Some(upstream) = store.resolve(RefName::new(&row.target)?)?.id else { continue };
+        let Some(upstream) = for_each_ref::tracking::target_id(store, &row.target)? else { continue };
         if published(config, row.branch, &full, &row.target)? || !history.is_ancestor(tip, upstream)? {
             continue;
         }
@@ -89,7 +87,7 @@ pub(super) fn run<H: HashKind>(
             }
             continue;
         }
-        selected.insert(row.branch, (full, tip));
+        selected.insert(row.branch, (full, tip, row.target.as_slice(), upstream));
     }
     let protected: BTreeSet<_> = bases
         .iter()
@@ -97,17 +95,37 @@ pub(super) fn run<H: HashKind>(
         .collect();
     selected.retain(|name, _| !protected.contains(name));
     if !opts.dry && !selected.is_empty() {
-        let mut edits = Vec::new();
-        for (name, id) in selected.values() {
-            edits.push(Edit {
-                name: RefName::new(name)?,
-                change: Change::Delete,
-                expected: Expected::Id(*id),
-                follow: Follow::NoDeref,
-                message: b"",
-            });
+        let names: Vec<_> = selected.values().map(|(name, ..)| refs::UnconditionalDelete(name.clone())).collect();
+        if !refs::delete_names(ctx, store, &names, || {
+            let current = for_each_ref::tracking::read_with(config, store)?;
+            let mut check = List::default();
+            check.fork(config, store, &opts.merged, &current)?;
+            let occupied = Protected::read(ctx, store, None)?;
+            for row in &current {
+                if let Some((name, tip, target, upstream)) = selected.get(row.branch) {
+                    if !check.accepts(name)
+                        || occupied.get(name)?.is_some()
+                        || !matches!(store.read(RefName::new(name)?)?, Some(Target::Direct(id, _)) if id == *tip)
+                        || row.target != *target
+                        || for_each_ref::tracking::target_id(store, &row.target)? != Some(*upstream)
+                    {
+                        return Err(Error::invalid("branch or upstream changed during merged branch deletion"));
+                    }
+                } else if protected.contains(row.branch) {
+                    if row.target.strip_prefix(b"refs/heads/") != bases.get(row.branch).copied() {
+                        return Err(Error::invalid("protected branch changed upstream during deletion"));
+                    }
+                } else if let Some(base) = row.target.strip_prefix(b"refs/heads/")
+                    && selected.contains_key(base)
+                    && store.read(RefName::new(&[b"refs/heads/".as_slice(), row.branch].concat())?)?.is_some()
+                {
+                    return Err(Error::invalid("branch acquired a dependent during merged branch deletion"));
+                }
+            }
+            Ok(())
+        })? {
+            return Ok(ExitStatus::Failure);
         }
-        refs::publish(ctx, store, &edits, false)?;
         for name in selected.keys() {
             config::remove_local(ctx, &[b"branch.".as_slice(), name].concat())?;
         }
@@ -123,7 +141,7 @@ pub(super) fn run<H: HashKind>(
     if !opts.quiet {
         let verb = if opts.dry { b"Would delete branch ".as_slice() } else { b"Deleted branch " };
         let mut messages = Vec::new();
-        for (name, (_, id)) in selected {
+        for (name, (_, id, ..)) in selected {
             let hex = id.hex();
             let old = revision::abbreviated(&objects, id, &hex, minimum)?;
             messages.push([verb, name, b" (was ", old, b")."].concat());

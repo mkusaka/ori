@@ -486,7 +486,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
         let keys: Vec<_> = names.iter().map(|n| n.0.as_slice()).collect();
         let occupied = in_use_batch(ctx, store, &keys)?;
         for (&merge, expected) in &local {
-            if upstream::local_target(store, merge)? != *expected {
+            if upstream::local_target(&ctx.repo.config, store, merge)? != *expected {
                 return Err(Error::invalid("local upstream changed during branch deletion"));
             }
         }

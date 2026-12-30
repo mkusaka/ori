@@ -23,7 +23,7 @@ pub(crate) struct List {
     verbose: u8,
     custom: bool,
     abbrev: Option<usize>,
-    forked: Option<Vec<Vec<u8>>>,
+    forked: Option<std::collections::BTreeSet<Vec<u8>>>,
     pub(crate) columns: Option<crate::column::Mode>,
 }
 
@@ -55,7 +55,7 @@ impl List {
             return false;
         };
         if let Some(allowed) = &self.forked
-            && (!name.starts_with(b"refs/heads/") || !allowed.iter().any(|s| s == short))
+            && (!name.starts_with(b"refs/heads/") || !allowed.contains(short))
         {
             return false;
         }
@@ -70,42 +70,38 @@ impl List {
         if self.custom { None } else { self.abbrev }
     }
 
-    fn fork(&mut self, ctx: &Context<'_>, spec: &[u8]) -> Result<()> {
-        let pattern = Pattern::new(spec, false, false);
-        let literal = if spec.iter().any(|b| b"*?[\\".contains(b)) {
-            None
-        } else {
-            fn target<H: HashKind>(ctx: &Context<'_>, spec: &[u8]) -> Result<Vec<u8>> {
-                let refs = revision::refs::<H>(&ctx.repo.layout)?;
-                for (prefix, suffix) in [
-                    (b"refs/heads/".as_slice(), b"".as_slice()),
-                    (b"refs/remotes/", b""),
-                    (b"refs/remotes/", b"/HEAD"),
-                    (b"", b""),
-                ] {
-                    let name = [prefix, spec, suffix].concat();
-                    if let Ok(reference) = RefName::new(&name) {
-                        let resolved = refs.resolve(reference)?;
-                        if resolved.id.is_some()
-                            && (resolved.name.starts_with(b"refs/heads/")
-                                || resolved.name.starts_with(b"refs/remotes/"))
-                        {
-                            return Ok(resolved.name);
-                        }
-                    }
-                }
-                Err(Error::invalid(format!("'{}' is not a valid branch or pattern", String::from_utf8_lossy(spec))))
+    fn fork<H: HashKind>(
+        &mut self,
+        config: &fori_repo::Config,
+        store: &dyn RefStore<H>,
+        specs: &[&[u8]],
+        tracking: &[for_each_ref::tracking::Tracking<'_>],
+    ) -> Result<()> {
+        let mut exact = std::collections::BTreeSet::new();
+        let mut patterns = Vec::new();
+        for &spec in specs {
+            if spec.iter().any(|b| b"*?[\\".contains(b)) {
+                patterns.push(Pattern::new(spec, true, false));
+            } else if let Some(name) = for_each_ref::tracking::dwim_target(config, store, spec)?
+                && (name.starts_with(b"refs/heads/") || name.starts_with(b"refs/remotes/"))
+            {
+                exact.insert(name);
+            } else {
+                return Err(Error::invalid(format!(
+                    "'{}' is not a valid branch or pattern",
+                    String::from_utf8_lossy(spec)
+                )));
             }
-            Some(match ctx.repo.layout.format {
-                Format::Sha1 => target::<Sha1>(ctx, spec)?,
-                Format::Sha256 => target::<Sha256>(ctx, spec)?,
-            })
-        };
-        let allowed = self.forked.get_or_insert_with(Vec::new);
-        for t in for_each_ref::tracking::read(&ctx.repo.config)? {
-            let short = t.target.strip_prefix(b"refs/remotes/").or_else(|| t.target.strip_prefix(b"refs/heads/"));
-            if short.is_some_and(|name| literal.as_ref().map_or_else(|| pattern.matches(name), |s| s == &t.target)) {
-                allowed.push(t.branch.to_vec());
+        }
+        let allowed = self.forked.get_or_insert_default();
+        for t in tracking {
+            let short = t
+                .target
+                .strip_prefix(b"refs/remotes/")
+                .or_else(|| t.target.strip_prefix(b"refs/heads/"))
+                .unwrap_or(&t.target);
+            if exact.contains(&t.target) || (!short.is_empty() && patterns.iter().any(|p| p.matches(short))) {
+                allowed.insert(t.branch.to_vec());
             }
         }
         Ok(())
@@ -188,6 +184,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut columns = None;
     let mut list = false;
     let mut current = false;
+    let mut forks = Vec::new();
     let mut forwarded = Vec::new();
     let mut patterns = Vec::new();
     let mut ignore_case = false;
@@ -233,7 +230,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     eprintln!("error: option `forked' requires a value");
                     return Ok(ExitStatus::Usage);
                 };
-                opts.fork(ctx, value)?;
+                forks.push(value);
                 list = true;
             }
             b"--all" => opts.scope = Scope::Both,
@@ -275,6 +272,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
             }
             _ => return Err(Error::unsupported("branch operation")),
+        }
+    }
+    if !forks.is_empty() {
+        fn select<H: HashKind>(ctx: &Context<'_>, opts: &mut List, forks: &[&[u8]]) -> Result<()> {
+            let refs = revision::refs::<H>(&ctx.repo.layout)?;
+            let tracking = for_each_ref::tracking::read_with(&ctx.repo.config, &*refs)?;
+            opts.fork(&ctx.repo.config, &*refs, forks, &tracking)
+        }
+        match ctx.repo.layout.format {
+            Format::Sha1 => select::<Sha1>(ctx, &mut opts, &forks)?,
+            Format::Sha256 => select::<Sha256>(ctx, &mut opts, &forks)?,
         }
     }
     if ignore_case {
