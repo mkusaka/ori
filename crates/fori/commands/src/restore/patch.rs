@@ -11,9 +11,8 @@ use crate::{
     add::patch::{Edit, labels, pieces::Pieces},
     output_error, working,
 };
-use fori_core::{FileDigest, Id};
+use fori_core::Id;
 use fori_diff::text::{Unified, Workspace, is_binary};
-use fori_index::StatData;
 use fori_odb::ObjectStore;
 use fori_work::FileStat;
 use std::io::{self, Write};
@@ -172,7 +171,8 @@ fn install<H: HashKind>(
         }
     }
     let publish = !updates.is_empty();
-    let original = (publish && work.is_some()).then(|| index_identity(&snapshot));
+    let original =
+        (destination != Destination::Stash && work.is_some()).then(|| checkout_index::index_identity(&snapshot));
     let mut written = None;
     let apply = || {
         if publish && !stat_only {
@@ -189,14 +189,10 @@ fn install<H: HashKind>(
             work.verify_absent(&missing)?;
         }
         if destination != Destination::Stash && !plan.removals.is_empty() {
-            let keep = choices.iter().map(|c| c.before.is_some()).collect::<Vec<_>>();
             if !plan.edits.iter().map(|(name, _)| name.as_bytes()).eq(choices.iter().map(|c| c.name.as_slice())) {
                 return Err(Error::invalid("patch removal order changed"));
             }
-            let dir = crate::effects::claim::Claimed::create(&ctx.repo.layout.git_dir)?;
-            let pin = dir.directory_handle()?.try_clone().map_err(|e| Error::io("pin patch inputs", dir.path(), e))?;
-            work.save_patch_inputs(pin, dir.path(), &plan, &keep);
-            dir.retain();
+            super::save_inputs(ctx, work, &plan)?;
         }
         let stats = checkout_index::write_bodies(work, &plan, &bodies).inspect_err(|_| work.restore_unopened())?;
         let stats = written.insert(stats);
@@ -213,8 +209,10 @@ fn install<H: HashKind>(
     let result = if publish {
         let checked = lock.bind(snapshot)?.check(ctx, updates)?;
         if stat_only { checked.publish_sparse(ctx, None, apply) } else { checked.publish_paths(ctx, apply) }
-    } else {
+    } else if destination == Destination::Stash {
         apply().map(drop)
+    } else {
+        apply().and_then(|_| lock.release_submodule())
     };
     let Some(mut work) = work else { return result };
     if result.is_err()
@@ -223,7 +221,7 @@ fn install<H: HashKind>(
         // A hook may have failed after installing the index. Reacquire the
         // reservation and prove the original image before undoing any path.
         if let Ok(current) = LockedIndex::<H>::take(ctx)
-            && Some(index_identity(current.base())) == original
+            && Some(checkout_index::index_identity(current.base())) == original
         {
             for (((path, _), stat), data) in plan.files.iter().zip(stats).zip(&bodies) {
                 checkout_index::discard_filtered(&work, path.as_bytes(), stat, data);
@@ -243,14 +241,6 @@ fn install<H: HashKind>(
         eprintln!("error: {error}");
     }
     result
-}
-
-fn index_identity<H: HashKind>(snapshot: &Snapshot<H>) -> (Option<(u64, u64, StatData)>, Id<H>) {
-    use std::os::unix::fs::MetadataExt;
-    let file = snapshot.metadata.as_ref().map(|m| (m.dev(), m.ino(), StatData::from(m)));
-    let mut digest = H::File::default();
-    digest.update(snapshot.index.original_bytes());
-    (file, digest.finish())
 }
 
 #[derive(Clone, Copy, PartialEq)]

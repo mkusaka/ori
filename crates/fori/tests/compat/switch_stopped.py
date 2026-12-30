@@ -119,7 +119,7 @@ def patch_filters(base, trace):
         r.git('fsck --strict')
 
 
-def patch_editor(r, cmd, edit):
+def retirement_editor(r, cmd, edit):
     # Exclusive descriptor-relative retirement reports a move boundary, not unlink.
     gates = r.base/'moves'
     gates.mkdir()
@@ -132,7 +132,7 @@ def patch_editor(r, cmd, edit):
             proc.stdin.close()
             deadline = time.monotonic() + TIMEOUT
             while proc.poll() is None:
-                check(time.monotonic() < deadline, 'patch retirement timeout')
+                check(time.monotonic() < deadline, 'checkout retirement timeout')
                 for marker in gates.iterdir():
                     if marker.name.startswith('rename-after-') and Path(os.readlink(marker)).name == '0':
                         check(not stopped and not (r.root/'one').exists(), 'missed first retirement')
@@ -159,8 +159,10 @@ def path_editor(base, trace):
         ('checkout-index -fu one two', 'link'),
         ('restore -m -- one two', 'conflict'),
         ('reset --hard HEAD', 'create'),
-        ('restore -- one two', 'later'),
+        ('restore -- one two', 'retired'),
         ('restore -p -- one two', 'retired'),
+        ('checkout -- one two', 'retired'),
+        ('restore .', 'retired'),
     )):
         r = Repo(base/str(i), FORI, trace, False)
         one, two = r.root/'one', r.root/'two'
@@ -182,14 +184,12 @@ def path_editor(base, trace):
                 two.write_bytes(b'editor after planning\n')
 
         if change == 'retired':
-            patch_editor(r, cmd, edit)
+            retirement_editor(r, cmd, edit)
         else:
-            point = 'after-unlink one' if change == 'later' else 'after-create index.lock'
-            r.overlap(cmd, point, 'rev-parse HEAD', stdin=b'y\ny\n', pause_candidate=True,
+            r.overlap(cmd, 'after-create index.lock', 'rev-parse HEAD', stdin=b'y\ny\n', pause_candidate=True,
                       held=['index.lock'], receipt=edit, success=(False, True))
         check(two.is_symlink() if change == 'link' else two.read_bytes() == b'editor after planning\n', cmd)
-        if change != 'later':
-            check(one.read_bytes() == b'first edit\n', (cmd, 'partial removal'))
+        check(one.read_bytes() == b'first edit\n', (cmd, 'partial removal'))
         check((r.dot/'index').read_bytes() == before and r.oid() == r.b, cmd)
         r.verify()
         check(not r.errors, r.errors)
