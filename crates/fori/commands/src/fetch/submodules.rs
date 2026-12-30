@@ -93,11 +93,11 @@ fn changes<H: HashKind>(
         store.read(&id, &mut buf)?;
         let commit = fori_history::Commit::<H>::parse(&buf)?;
         let tree = commit.tree;
-        let parents = if shallow.is_some_and(|b| b.current().contains(&id)) {
-            Vec::new()
-        } else {
-            commit.parents().collect::<Vec<_>>()
-        };
+        // Git's combined diff has no changed paths at a shallow root.
+        if shallow.is_some_and(|b| b.current().contains(&id)) {
+            continue;
+        }
+        let parents = commit.parents().collect::<Vec<_>>();
         tips.extend_from_slice(&parents);
         let before = parents.first().map(|p| revision::tree(store, *p, &mut buf)).transpose()?;
         let mut cfg = None;

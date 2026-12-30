@@ -1576,6 +1576,59 @@ def legacy_depth(r):
     yield from depth(r)
 
 
+def staged_depth(r, flag, count, initial=0, *, tags=False, atomic=False):
+    clone_source(r)
+    for i in range(1, 5):
+        r.env['GIT_COMMITTER_DATE'] = f'{1700000000+i} +0000'
+        r.write('a', str(i).encode())
+        r.setup('commit', '-qam', str(i))
+    r.setup('branch', 'old', 'HEAD~2')
+    r.setup('tag', '-am', 'recent', 'recent', 'HEAD^')
+    c = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    r.setup(*c, 'remote', 'add', 'origin', '../repo')
+    dot = r.base/'client/.git'
+    (dot/'modules').mkdir()
+    if initial:
+        r.setup(*c, 'fetch', '-q', '--no-tags', f'--depth={initial}', 'origin', 'main')
+    args = ['--atomic'] if atomic else []
+    if tags:
+        r.write('../client/upload', b'#!/bin/sh\necho called >>calls\nexec git upload-pack "$@"\n').chmod(0o755)
+        args.append('--upload-pack=./upload')
+    spec = '+main:refs/remotes/origin/main' if tags else 'main'
+    packets = yield from fetch_packets(r, *c, 'fetch', '--recurse-submodules=on-demand', flag, *args, 'origin', spec)
+    assert r.setup(*c, 'rev-list', '--count', 'origin/main').strip() == str(count).encode()
+    assert r.setup(*c, 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+    shallow = dot/'shallow'
+    if count < 5:
+        assert shallow.read_bytes() == r.setup('rev-parse', f'HEAD~{count-1}')
+    else:
+        assert not shallow.exists()
+    if tags:
+        assert packets.count(b'fetch> include-tag') == 1
+        assert packets.count(b'fetch> deepen ') == 1
+        assert (dot.parent/'calls').read_bytes() == b'called\ncalled\n'
+        assert r.setup(*c, 'rev-parse', 'recent') == r.setup('rev-parse', 'recent')
+    assert not list(dot.rglob('*.keep')) and not list(dot.rglob('*.lock'))
+    r.setup(*c, 'fsck', '--full', '--strict')
+
+
+def staged_depth_child(r, depth=1, mode='on-demand'):
+    parent, child = recursive_options_repo(r)
+    before = r.setup(*child, 'rev-parse', 'origin/main')
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'child update')
+    r.setup('commit', '-qam', 'parent update')
+    yield step(*parent, 'fetch', '--recurse-submodules='+mode, f'--depth={depth}', 'origin')
+    fetched = mode == 'yes' or depth > 1
+    expected = r.setup('-C', 'sub', 'rev-parse', 'HEAD') if fetched else before
+    assert r.setup(*child, 'rev-parse', 'origin/main') == expected
+    assert r.setup(*parent, 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+    assert r.setup(*parent, 'rev-list', '--count', 'origin/main').strip() == str(depth).encode()
+    assert r.setup(*child, 'rev-list', '--count', 'origin/main').strip() == (b'2' if fetched else b'1')
+    for where in (parent, child):
+        r.setup(*where, 'fsck', '--full', '--strict')
+
+
 def staged_branch(r):
     seed(r)
     (r.root/'.git/modules').mkdir()
@@ -10686,6 +10739,16 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.default-errors': push_default_errors,
          'push.fetch-first': push_fetch_first,
          'fetch.staged-branch': staged_branch,
+         'fetch.staged-depth': lambda r: staged_depth(r, '--depth=1', 1),
+         'fetch.staged-depth-child': staged_depth_child,
+         'fetch.staged-depth-changed': lambda r: staged_depth_child(r, depth=2),
+         'fetch.staged-depth-always': lambda r: staged_depth_child(r, mode='yes'),
+         'fetch.staged-depth-relative': lambda r: staged_depth(r, '--deepen=2', 3, 1, atomic=True),
+         'fetch.staged-depth-remove': lambda r: staged_depth(r, '--unshallow', 5, 2),
+         'fetch.staged-depth-since': lambda r: staged_depth(r, '--shallow-since=1700000003', 2),
+         'fetch.staged-depth-exclude': lambda r: staged_depth(r, '--shallow-exclude=old', 2, 1),
+         'fetch.staged-depth-tags': lambda r: staged_depth(r, '--depth=2', 2, tags=True),
+         'fetch.staged-depth-tag-remove': lambda r: staged_depth(r, '--unshallow', 5, 1, tags=True),
          'fetch.legacy-depth': legacy_depth,
          'fetch.unadvertised': unadvertised,
          'fetch.detached-upstream': fetch_detached,

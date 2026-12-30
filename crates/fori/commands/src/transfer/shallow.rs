@@ -106,11 +106,23 @@ impl<H: HashKind> Boundary<H> {
         let current = original.iter().copied().collect();
         Ok(Self { path, original, current })
     }
-    // Recursive fetch starts from a complete repository. Keep that original
-    // snapshot for the lock-time comparison, even after staging several packs.
-    pub(crate) fn staged(path: PathBuf, scratch: &Path) -> Result<Self> {
-        let current = read(&scratch.join("shallow"))?.into_iter().collect();
-        Ok(Self { path, original: Vec::new(), current })
+    // Run all staged exchanges against a private copy. Keep the original order
+    // from the live file for the lock-time comparison, even after unshallowing.
+    pub(crate) fn seed_stage(&self, scratch: &Path, store: &ObjectStore<H>) -> Result<()> {
+        if !self.current.is_empty() {
+            let seed = Self { path: scratch.join("shallow"), original: Vec::new(), current: self.current.clone() };
+            prepare(&seed)?.commit(store)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn finish_stage(&mut self, scratch: &Path) -> Result<()> {
+        self.current = read(&scratch.join("shallow"))?.into_iter().collect();
+        Ok(())
+    }
+    pub(crate) fn verify_staged_depth(&self, store: &ObjectStore<H>, mut tips: Vec<Id<H>>) -> Result<()> {
+        // Child preflight may have taken place since the private connectivity walk.
+        tips.extend(self.original.iter().copied().filter(|id| !self.current.contains(id)));
+        self.verify_objects(store, &tips, &[], |_, _| Ok(false))
     }
     pub(super) fn change(&mut self, id: Id<H>, add: bool) -> io::Result<()> {
         if add {

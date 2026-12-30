@@ -123,19 +123,23 @@ pub(super) fn prepare<H: HashKind>(
 ) -> Result<Option<Pending<H>>> {
     let Request { action, opts, remote, specs, configured, observed, mut follow } = request;
     let layout = &ctx.repo.layout;
-    if opts.depth.is_some()
+    let deepen = opts.depth.is_some();
+    let stage_boundary = deepen || opts.update_shallow;
+    if deepen && (opts.filter.is_some() || opts.existing_promises)
         || opts.integrate != crate::fetch::Integration::None
             && (opts.filter.is_some() || opts.existing_promises || opts.prune == Some(true))
         || opts.auto_filter && opts.filter.is_none()
-        || opts.update_shallow && (opts.integrate != crate::fetch::Integration::None || opts.dry_run)
+        || stage_boundary && (opts.integrate != crate::fetch::Integration::None || opts.dry_run)
         || opts.register
     {
         return Err(Error::unsupported("recursive fetch policy"));
     }
-    let shallow = layout.common_dir.join("shallow");
-    if shallow.try_exists().map_err(|e| Error::io("inspect", &shallow, e))? {
+    let path = layout.common_dir.join("shallow");
+    if !deepen && path.try_exists().map_err(|e| Error::io("inspect", &path, e))? {
         return Err(Error::unsupported("recursive fetch in shallow repository"));
     }
+    let mut shallow =
+        stage_boundary.then(|| transfer::shallow::Boundary::<H>::from_file(path, opts.depth.clone())).transpose()?;
     let refs = effects::refs::store::<H>(ctx)?;
     let scratch = Claimed::scratch(ctx.repo.layout.worktree.as_deref())?;
     scratch.packs()?;
@@ -152,11 +156,18 @@ pub(super) fn prepare<H: HashKind>(
         )
         .map_err(transfer::transport_error)?;
     }
-    let (list, session) = Listing::<H>::read(peer)?;
+    let (list, mut session) = Listing::<H>::read(peer)?;
+    if let Some(request) = &opts.depth
+        && (!matches!(&session, transfer::source::Download::Wire(_))
+            || !session.supports_depth_request(request)
+            || session.shallow())
+    {
+        return Err(Error::unsupported("recursive fetch depth for this source"));
+    }
     if session.shallow() && !opts.update_shallow {
         return Err(Error::unsupported("shallow source"));
     }
-    let plan = opts.plan(&list, remote, &specs, &configured, &store)?;
+    let plan = opts.plan(&list, remote, &specs, &configured, &store, &mut session)?;
     let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, opts.force, opts.update_head)?;
     let stale = super::super::stale_refs(ctx, &*refs, &list, &opts, &specs, &configured)?;
     if let Some(policy) = &mut follow {
@@ -176,7 +187,8 @@ pub(super) fn prepare<H: HashKind>(
         }
         options.promisor(Vec::new());
     }
-    if opts.update_shallow {
+    if let Some(boundary) = &shallow {
+        boundary.seed_stage(scratch.path(), &store)?;
         options.stage_shallow(scratch.path());
     }
     let mut packs = Vec::new();
@@ -184,13 +196,14 @@ pub(super) fn prepare<H: HashKind>(
     if matches!(&session, transfer::source::Download::Wire(s) if !s.allows_unadvertised()) {
         let raw =
             rows.iter().filter(|r| Id::<H>::from_hex(r.source) == Some(r.new) && !r.virtual_tree(empty)).map(|r| r.new);
-        if crate::fetch::refused_ids(&list, &store, raw, false)? {
+        if crate::fetch::refused_ids(&list, &store, raw, deepen)? {
             session.finish().map_err(transfer::transport_error)?;
             return Ok(None);
         }
     }
-    let received = receive::try_fetch(&options, session, None, &*refs, &store, (&mut rows, empty), &haves)
-        .and_then(receive::Receipt::into_pack);
+    let received =
+        receive::try_fetch(&options, session, opts.depth.clone(), &*refs, &store, (&mut rows, empty), &haves)
+            .and_then(receive::Receipt::into_pack);
     if depth == 0 && received.as_ref().is_err_and(super::super::wire_failure) {
         invalidate_head::<H>(ctx, &opts)?;
     }
@@ -202,19 +215,21 @@ pub(super) fn prepare<H: HashKind>(
         backfill = plan.backfill(&list, if specs.is_empty() { &configured } else { &specs }, &store)?;
         let extra = updates::prepare(ctx, &*refs, &backfill, &observed, false, opts.update_head)?;
         if !extra.is_empty() {
-            let peer = super::open_fetch(ctx, remote, &opts.server)?;
-            let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
-            haves.backfill(&store, &rows, empty)?;
-            packs.extend(receive::fetch_with_haves(
-                &options,
-                session,
-                None,
-                &*refs,
-                &store,
-                extra.iter().map(|r| r.new),
-                &haves,
-            )?);
-            tips.extend(extra.iter().map(|r| r.new));
+            let ids: Vec<_> = extra.iter().map(|r| r.new).collect();
+            if let Some(session) = opts.tag_session(ctx, remote, &store, &ids)? {
+                options.deepen_backfill = deepen;
+                haves.backfill(&store, &rows, empty)?;
+                packs.extend(receive::fetch_with_haves(
+                    &options,
+                    session,
+                    None,
+                    &*refs,
+                    &store,
+                    ids.iter().copied(),
+                    &haves,
+                )?);
+            }
+            tips.extend(ids);
             rows.extend(extra);
         }
     }
@@ -272,15 +287,16 @@ pub(super) fn prepare<H: HashKind>(
         retry = Some(Retry { url: remote.url, rows: by_id, widths });
         tips.extend(required);
     }
-    let rows = updates::decide(ctx, &store, rows, empty, opts.skip_forced_check)?;
+    if let Some(boundary) = &mut shallow {
+        boundary.finish_stage(scratch.path())?;
+    }
+    let rows = updates::decide(ctx, &store, rows, empty, opts.skip_forced_check, shallow.as_ref())?;
     if rows.iter().any(|r| r.action == Action::Reject) {
         return Err(Error::invalid("recursive fetch update rejected"));
     }
     check_writes(ctx, &opts, &rows)?;
     let widths = super::super::display_widths(ctx, &store, &opts, &rows)?;
     let head = follow.and_then(|policy| Some((policy, list.unique_head()?.to_vec())));
-    let shallow =
-        opts.update_shallow.then(|| transfer::shallow::Boundary::staged(shallow, scratch.path())).transpose()?;
     let mut children = children(ctx, &store, tips, shallow.as_ref(), &opts, depth)?;
     // Pull exports its reflog action to fetch and every recursively fetched
     // descendant. A standalone fetch instead uses each child's own argv.
@@ -507,7 +523,7 @@ impl<H: HashKind> Pending<H> {
         }
         let prepared = if let Some(boundary) = &self.shallow {
             options.stage_shallow(self.scratch.path());
-            Some(effects::shallow::prepare(boundary)?)
+            Some((boundary, effects::shallow::prepare(boundary)?))
         } else {
             None
         };
@@ -522,7 +538,12 @@ impl<H: HashKind> Pending<H> {
                 result => installed.extend(result?),
             }
         }
-        if let Some(prepared) = prepared {
+        if let Some((boundary, prepared)) = prepared {
+            if self.opts.depth.is_some() {
+                let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
+                let tips = rows.iter().filter(|r| !r.virtual_tree(empty)).map(|r| r.new).collect();
+                boundary.verify_staged_depth(&store, tips)?;
+            }
             prepared.commit(&store)?;
         }
         let mode = if self.opts.dry_run { Publication::DryRun } else { Publication::Atomic };

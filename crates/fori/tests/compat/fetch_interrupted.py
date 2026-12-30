@@ -616,7 +616,7 @@ def pack_receipts(base, cli, trace, table):
     print('reftable' if table else 'files', 'fetch-pack lock and adopted keep receipts PASS', flush=True)
 
 
-def competing_pack_depth(base, cli, trace, table):
+def competing_pack_depth(base, cli, trace, table, staged=False):
     r = overlap.Repo(base, cli, trace, table)
     r.git('clone -q . ../source')
     r.git('-C ../source branch old')
@@ -632,19 +632,38 @@ cp .git/shallow ../accepted
 exec git upload-pack --stateless-rpc "$@"
 ''')
     gate.chmod(0o755)
-    result = r.run('fetch-pack --upload-pack=../gate --shallow-exclude=old ../source HEAD', exe=cli)
+    if staged:
+        (r.dot/'modules').mkdir()
+        (r.dot/'FETCH_HEAD').write_bytes(b'previous\n')
+        r.git('remote add origin ../source')
+        command = 'fetch --recurse-submodules=on-demand --atomic'
+        args = '--shallow-exclude=old origin main'
+    else:
+        command, args = 'fetch-pack', '--shallow-exclude=old ../source HEAD'
+    result = r.run(f'{command} --upload-pack=../gate {args}', exe=cli)
     assert result.returncode == 128 and b'shallow file changed' in result.stderr, result
     shallow = r.dot/'shallow'
     assert shallow.read_bytes() == (base/'accepted').read_bytes() == r.b.encode()+b'\n'
-    assert not (r.dot/'FETCH_HEAD').exists() and not (r.dot/'shallow.lock').exists()
-    assert not list(r.packs.glob('*.keep'))
+    if staged:
+        assert (r.dot/'FETCH_HEAD').read_bytes() == b'previous\n'
+        assert not r.git('for-each-ref refs/remotes/origin')
+        assert r.run('cat-file -e '+next_tip.decode()).returncode != 0
+    else:
+        assert not (r.dot/'FETCH_HEAD').exists()
+    assert not (r.dot/'shallow.lock').exists() and not list(r.packs.glob('*.keep'))
     r.git('fsck --full --strict')
-    retry = r.run('fetch-pack --shallow-exclude=old ../source HEAD', exe=cli)
-    assert retry.returncode == 0 and retry.stdout == next_tip+b' HEAD\n', retry
+    retry = r.run(f'{command} {args}', exe=cli)
+    assert retry.returncode == 0, retry
+    if staged:
+        assert r.git('rev-parse origin/main') == next_tip
+        assert (r.dot/'FETCH_HEAD').read_bytes().startswith(next_tip+b'\t\t')
+        assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
+    else:
+        assert retry.stdout == next_tip+b' HEAD\n', retry
     assert next_tip in shallow.read_bytes().splitlines()
     assert r.git('rev-list --count '+next_tip.decode()) == b'1'
     r.git('fsck --full --strict')
-    print('reftable' if table else 'files', 'fetch-pack retained peer boundary; clean retry PASS', flush=True)
+    print('reftable' if table else 'files', command, 'retained peer boundary; clean retry PASS', flush=True)
 
 
 def shallow_retry(base, cli):
@@ -725,6 +744,7 @@ def check(base, cli):
         promisor_receipts(base/('promisor-receipts'+str(table)), cli, trace, table)
         filtered_pack_retry(base/('filter-retry'+str(table)), cli, trace, table)
         competing_pack_depth(base/('pack-depth'+str(table)), cli, trace, table)
+        competing_pack_depth(base/('stage-depth'+str(table)), cli, trace, table, staged=True)
         competing_wanted_ref(base/('wanted'+str(table)), cli, trace, table)
         competing_wanted_ref(base/('wanted-head'+str(table)), cli, trace, table, head=True)
         competing_upstream(base/('upstream'+str(table)), cli, trace, table)

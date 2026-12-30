@@ -252,8 +252,19 @@ pub(crate) fn decide<'a, H: HashKind>(
     rows: Vec<Mapped<'a, H>>,
     empty_tree: Id<H>,
     skip_forced_check: bool,
+    staged: Option<&super::shallow::Boundary<H>>,
 ) -> Result<Vec<Decided<'a, H>>> {
-    let mut history = ranges::history(ctx, store)?;
+    let mut history = if let Some(boundary) = staged {
+        // Classify the update against the proposed cut, not the still-live shallow file.
+        let mut overrides = ranges::replacements(ctx)?;
+        ranges::read_grafts(ctx, &mut overrides)?;
+        for &id in boundary.current() {
+            overrides.shallow(id);
+        }
+        History::new(store, overrides)
+    } else {
+        ranges::history(ctx, store)?
+    };
     let mut scratch = Vec::new();
     rows.into_iter()
         .map(|mut row| {

@@ -681,6 +681,7 @@ impl Options {
         specs: &[Spec<'a>],
         configured: &[Spec<'a>],
         store: &fori_odb::ObjectStore<H>,
+        session: &mut transfer::source::Download<H>,
     ) -> Result<Plan<'a, H>> {
         // Prefetch still contacts the peer and applies the tag policy, but
         // never falls back to an implicit HEAD after filtering the refspecs.
@@ -691,7 +692,38 @@ impl Options {
         } else {
             specs
         };
-        Plan::select(list, remote, specs, configured, self.tags, Some(store))
+        let plan = Plan::select(list, remote, specs, configured, self.tags, Some(store))?;
+        if plan.follow_tags
+            && let transfer::source::Download::Wire(wire) = session
+        {
+            wire.request_tags();
+        }
+        Ok(plan)
+    }
+
+    fn tag_session<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        remote: &Remote<'_>,
+        store: &fori_odb::ObjectStore<H>,
+        ids: &[Id<H>],
+    ) -> Result<Option<transfer::source::Download<H>>> {
+        // Deepening bypasses the quick local check, but the tag exchange has no depth.
+        if self.depth.is_none() {
+            let mut present = Vec::new();
+            store.probe(ids, &mut present)?;
+            if !present.contains(&false) {
+                return Ok(None);
+            }
+        }
+        let config = &ctx.repo.config;
+        let server = transfer::server::Options::select(config, remote.name, &self.server)?;
+        let cwd = transfer::setup_dir(&ctx.repo.layout, &ctx.cwd);
+        let peer = match self.upload.as_deref() {
+            Some(program) => transfer::open_upload(config, cwd, &remote.url, Some(program), None)?,
+            None => transfer::open_remote(config, cwd, remote)?,
+        };
+        server.apply(peer)?.list::<H>(|_| Ok(())).map(Some).map_err(transfer::transport_error)
     }
 
     fn follow_head<H: HashKind>(
@@ -1076,7 +1108,7 @@ fn fetch<H: HashKind>(
     let selection = if missing_sources {
         Err(Error::invalid("--refmap option is only meaningful with command-line refspec(s)"))
     } else {
-        opts.plan(&list, remote, &specs, &configured, &store)
+        opts.plan(&list, remote, &specs, &configured, &store, &mut session)
     };
     // Git opens FETCH_HEAD before constructing and checking the ref map.
     // Never truncate it for a preflight refusal of an unsupported operation.
@@ -1182,11 +1214,6 @@ fn fetch<H: HashKind>(
             return Ok(ExitStatus::Failure);
         }
     }
-    if plan.follow_tags
-        && let transfer::source::Download::Wire(wire) = &mut session
-    {
-        wire.request_tags();
-    }
     let bundle = matches!(session, transfer::source::Download::Bundle(_));
     let installed = match receive::try_fetch(
         &options,
@@ -1239,18 +1266,8 @@ fn fetch<H: HashKind>(
         let extra = updates::prepare(ctx, &*refs, &backfill, &observed, false, opts.update_head)?;
         if !extra.is_empty() {
             let ids: Vec<_> = extra.iter().map(|r| r.new).collect();
-            let mut present = Vec::new();
-            store.probe(&ids, &mut present)?;
-            // Git keeps the deepen quick-fetch bypass for the tag exchange, not its depth.
-            options.deepen_backfill = opts.depth.is_some();
-            if options.deepen_backfill || present.contains(&false) {
-                let cwd = transfer::setup_dir(&ctx.repo.layout, &ctx.cwd);
-                let peer = match opts.upload.as_deref() {
-                    Some(program) => transfer::open_upload(&ctx.repo.config, cwd, &remote.url, Some(program), None)?,
-                    None => transfer::open_remote(&ctx.repo.config, cwd, remote)?,
-                };
-                let server = transfer::server::Options::select(&ctx.repo.config, remote.name, &opts.server)?;
-                let session = server.apply(peer)?.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
+            if let Some(session) = opts.tag_session(ctx, remote, &store, &ids)? {
+                options.deepen_backfill = opts.depth.is_some();
                 // The first pack is verified, but its destination refs are not published yet.
                 haves.backfill(&store, &rows, empty_tree)?;
                 tag_pack = receive::fetch_with_haves(&options, session, None, &*refs, &store, ids.into_iter(), &haves)?;
@@ -1262,7 +1279,7 @@ fn fetch<H: HashKind>(
         let tips = rows.iter().filter(|row| !row.virtual_tree(empty_tree)).map(|row| row.new).collect();
         check.verify(ctx, &store, tips)?;
     }
-    let mut rows = updates::decide(ctx, &store, rows, empty_tree, opts.skip_forced_check)?;
+    let mut rows = updates::decide(ctx, &store, rows, empty_tree, opts.skip_forced_check, None)?;
     let mut rejected = rows.iter().any(|r| r.action == Action::Reject);
     let mut conflicts = std::collections::HashSet::new();
     let widths = display_widths(ctx, &store, &opts, &rows)?;
