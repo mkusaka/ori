@@ -85,6 +85,7 @@ def load(root, platform):
             raise ValueError('unexpected operation set')
         model(job.values())
         for name, row in job.items():
+            join.closure_visits(row)
             if (row['state'] != 'ok' or row['cold'] or row['reference'] != 'plain'
                     or (row['group'], row['starts']) != schedule[name] or len(row['pairs']) != 20):
                 raise ValueError(f'invalid row {name}')
@@ -138,6 +139,7 @@ def transfer(root):
     expected = {f'transfer-profile-{size}': size for size in ('small', 'go', 'go-200')}
     run, files = archives(root, 'transfer-profile-', expected)
     rows = {}
+    evidence = set()
     for path, size in zip(files, expected.values()):
         missing = {(op, side) for op in transfer_profile.operations(size) for side in ('git', 'fori')}
         job = json.loads(join.read_archive(path, f'transfer-{size}.json'))
@@ -153,35 +155,76 @@ def transfer(root):
         if missing:
             raise ValueError(f'missing transfer rows for {size}: {sorted(missing)}')
         model(job)
+        for row in job:
+            receiver(row)  # Check both clients, even for unmatched CPU models.
+            if row['op'].startswith('fetch-'):
+                reads = row.get('receiver_pread', {})
+                parts = [reads[k] for k in ('.pack', '.idx') if k in reads]
+                evidence.add(tuple(frozenset(part) for part in parts))
+                preads = row['calls'].get('pread64', 0)
+                if type(preads) is not int or preads < sum(p['calls'] for p in parts):
+                    raise ValueError('receiver calls exceed process preads or invalid count')
+    if len(evidence) > 1:
+        raise ValueError('inconsistent receiver evidence across fetch rows')
     print(f'Run {run[0]} candidate SHA-256:', candidate(row for arms in rows.values() for _, row in arms.values()))
     return run, rows
 
 
-def large_reads(part, field, minimum, label):
+def possible(calls, size, repeated):
+    # Each call covers any one byte at most once. A successful EOF read can return zero.
+    return (all(type(n) is int and n >= 0 for n in (calls, size, repeated))
+            and repeated <= size and size <= calls * (size - repeated))
+
+
+def read_parts(part, field, minimum, label):
+    calls, size = part.get('calls'), part.get('bytes')
+    if not possible(calls, size, part.get('repeated_bytes', 0)):
+        raise ValueError(f'invalid {label} totals or repeated bytes')
+    other = 'other_repeated_bytes' in part
     if field not in part:
-        return '—'
+        if other:
+            raise ValueError(f'missing large {label} reads')
+        return '—', '—'
     scans = part[field]
     keys = ('calls', 'bytes', 'repeated_bytes')
-    if (any(type(scans[k]) is not int or not 0 <= scans[k] <= part[k] for k in keys)
-            or scans['bytes'] < minimum * scans['calls'] or scans['repeated_bytes'] > scans['bytes']
-            or bool(scans['calls']) != bool(scans['bytes'])):
-        raise ValueError(f'invalid large {label} reads')
-    return '/'.join(str(scans[k]) for k in keys)
+    error = f'invalid large {label} reads'
+    if not isinstance(scans, dict) or 'repeated_bytes' not in part:
+        raise ValueError(error)
+    n, copied, repeats = (scans.get(k) for k in keys)
+    if (not possible(n, copied, repeats) or n > calls or copied > size
+            or copied < minimum * n or (n and copied - repeats < minimum)):
+        raise ValueError(error)
+    rest = size - copied
+    residual = part['repeated_bytes'] - repeats
+    if (not 0 <= residual <= rest or (n == calls and rest)
+            or (field == 'over_4k' and rest > (calls - n) * 4096)):
+        raise ValueError(error)
+    summary = f'{n}/{copied}/{repeats}'
+    if not other:
+        return summary, '—'
+    within = part['other_repeated_bytes']
+    if not possible(calls - n, rest, within) or not 0 <= residual - within <= copied - repeats:
+        raise ValueError(f'invalid {label} overlap split')
+    return summary, f'{within}/{residual - within}'
 
 
 def receiver(row):
     visits = join.closure_visits(row)
     if 'receiver_pread' not in row:
-        return visits, '—', '—', '—', '—', '—'
-    pack, index = (row['receiver_pread'][k] for k in ('.pack', '.idx'))
-    for part in (pack, index):
-        repeated = part.get('repeated_bytes', 0)
-        if type(repeated) is not int or not 0 <= repeated <= part['bytes']:
-            raise ValueError('invalid repeated bytes')
+        return (visits,) + ('—',) * 8
+    parts = row['receiver_pread']
+    if not isinstance(parts, dict) or any(not isinstance(parts.get(k), dict) for k in ('.pack', '.idx')):
+        raise ValueError('incomplete receiver reads')
+    pack, index = parts['.pack'], parts['.idx']
+    if any((k in pack) != (k in index) for k in ('repeated_bytes', 'other_repeated_bytes')):
+        raise ValueError('incomplete receiver overlap split')
+    large, pages = read_parts(pack, 'over_4k', 4097, 'pack')
+    prefixes, probes = read_parts(index, 'prefix_over_64k', 65537, 'index')
     overlap = '/'.join(str(part.get('repeated_bytes', '—')) for part in (pack, index))
-    large = large_reads(pack, 'over_4k', 4097, 'pack')
-    prefixes = large_reads(index, 'prefix_over_64k', 65537, 'index')
-    return visits, f"{pack['calls']}/{pack['bytes']}", f"{index['calls']}/{index['bytes']}", overlap, large, prefixes
+    union = '/'.join(str(p['bytes'] - p['repeated_bytes']) if 'repeated_bytes' in p else '—'
+                     for p in (pack, index))
+    return (visits, f"{pack['calls']}/{pack['bytes']}", f"{index['calls']}/{index['bytes']}",
+            overlap, union, pages, probes, large, prefixes)
 
 
 def compare_transfer(before, after, *, counts_only=False):
@@ -192,8 +235,10 @@ def compare_transfer(before, after, *, counts_only=False):
     timing = '' if counts_only else 'Old ×|New ×|Git ms old → new|fori ms old → new|'
     print(f'|Operation|{timing}pread64 old → new|Visits old → new|'
           'Receiver pack calls/B old → new|Index calls/B old → new|Repeated B (pack/index) old → new|'
-          'Pack >4 KiB calls/B/repeated B old → new|Index prefix >64 KiB calls/B/repeated B old → new|')
-    print('|---|' + ('---:|' * (0 if counts_only else 4)) + '---:|---|---:|---:|---:|---:|---:|')
+          'Distinct B (pack/index) old → new|Pack other/cross repeats B old → new|'
+          'Index other/cross repeats B old → new|Pack >4 KiB calls/B/repeated B old → new|'
+          'Index prefix >64 KiB calls/B/repeated B old → new|')
+    print('|---|' + ('---:|' * (0 if counts_only else 4)) + '---:|---|' + '---:|' * 8)
     for name in sorted(before):
         a, b = before[name], after[name]
         old, new = a['fori'][1], b['fori'][1]

@@ -83,7 +83,8 @@ def repeated_bytes(ranges):
 def fetch_reads(lines, receiver):
     # A server pack can have the same basename. Count only the receiver's descriptors.
     reads = (line.lstrip() for line in lines if ' pread64(' in line or '<... pread64 resumed>' in line)
-    totals = {ext: dict(calls=0, bytes=0, repeated_bytes=0) for ext in ('.pack', '.idx')}
+    totals = {ext: dict(calls=0, bytes=0, repeated_bytes=0, other_repeated_bytes=0)
+              for ext in ('.pack', '.idx')}
     spans = collections.defaultdict(list)
     for path, name, args, ret in file_trace.accesses(reads, receiver):
         file = Path(path)
@@ -103,12 +104,15 @@ def fetch_reads(lines, receiver):
     for file, ranges in spans.items():
         part = totals[file.suffix]
         part['repeated_bytes'] += repeated_bytes(ranges)
-        if file.suffix == '.pack':
-            large = part['over_4k']
-            scans = [(a, b) for a, b in ranges if b - a > 4096]
-        else:
-            large = part['prefix_over_64k']
-            scans = [(a, b) for a, b in ranges if a == 0 and b > 65536]
+        pack = file.suffix == '.pack'
+        large = part['over_4k' if pack else 'prefix_over_64k']
+        scans, other = [], []
+        for a, b in ranges:
+            qualifies = b - a > 4096 if pack else a == 0 and b > 65536
+            (scans if qualifies else other).append((a, b))
+        # Total repeats minus the two within-class counts is the intersection
+        # of the two unions, even when the same byte is read many times.
+        part['other_repeated_bytes'] += repeated_bytes(other)
         large['calls'] += len(scans)
         large['bytes'] += sum(b - a for a, b in scans)
         large['repeated_bytes'] += repeated_bytes(scans)
