@@ -233,6 +233,25 @@ fn check_metadata<H: HashKind>(
     Ok(())
 }
 
+// Only guard names reset is about to replace. A hook may legitimately add
+// unrelated private refs or stage changes in the new worktree.
+fn check_cleanup<H: HashKind>(dir: &Path, store: &dyn RefStore<H>, before_orig: bool) -> Result<()> {
+    for name in ["SQUASH_MSG", "MERGE_HEAD", "MERGE_LABELS", "MERGE_RR", "MERGE_MSG", "MERGE_MODE"] {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(Error::io("inspect new worktree merge state", &path, e)),
+            Ok(_) => return Err(Error::invalid(format!("new worktree has {name}"))),
+        }
+    }
+    if store.read(RefName::new(b"AUTO_MERGE")?)?.is_some()
+        || before_orig && store.read(RefName::new(b"ORIG_HEAD")?)?.is_some()
+    {
+        return Err(Error::invalid("new worktree has pending reset references"));
+    }
+    Ok(())
+}
+
 // A failed reset may leave only private metadata as evidence of another writer.
 fn check_failed_checkout<H: HashKind>(
     store: &dyn RefStore<H>,
@@ -885,6 +904,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             author_env: None,
             paging: false,
         };
+        let before_cleanup = |pending: &mut Pending, before_orig| {
+            pending.check_checkout(false, || {
+                check_head()?;
+                check_cleanup(&dir, &*child_store, before_orig)
+            })
+        };
         let check_after = |pending: &mut Pending, child: &Context<'_>, failed: bool| {
             pending.check_checkout(false, || {
                 check_head()?;
@@ -910,7 +935,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             );
             check_after(&mut pending, &child, transition.is_err())?;
             transition?;
-            let cleared = crate::switch::clear_state(&child, &*child_store, &committer);
+            let cleared = crate::switch::clear_after_switch(&child, &*child_store, &committer, false, || {
+                before_cleanup(&mut pending, false)
+            });
             check_after(&mut pending, &child, cleared.is_err())?;
             cleared?;
         } else {
@@ -922,15 +949,21 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             let status: Result<_> = (|| {
                 let staged = private.checkout()?;
                 child.repo.layout.worktree = Some(staged.path().to_owned());
-                let status = reset::run(&mut child, &options);
+                let status = reset::worktree::<H>(&mut child, &options, &mut |before_orig| {
+                    before_cleanup(&mut pending, before_orig)
+                });
                 child.repo.layout.worktree = Some(child.cwd.clone());
                 // Even a failed reset may have published its index and run post-index-change.
                 check_after(&mut pending, &child, !matches!(status, Ok(ExitStatus::Success)))?;
                 let status = status?;
                 if status == ExitStatus::Success {
                     // Moving individual entries into an existing directory changes their ctimes.
-                    let index =
-                        reuse_root.then(|| crate::effects::index::LockedIndex::<H>::take(&child)).transpose()?;
+                    let index = reuse_root.then(|| crate::effects::index::LockedIndex::<H>::take(&child)).transpose();
+                    if index.is_err() {
+                        // A hook may have replaced the index after reset wrote it.
+                        check_after(&mut pending, &child, true)?;
+                    }
+                    let index = index?;
                     pending.publish_checkout(staged)?;
                     if let Some(index) = index {
                         let base = index.base();

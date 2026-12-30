@@ -203,14 +203,22 @@ pub(super) fn operands<'a, H: HashKind>(
 }
 
 fn apply<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    checked::<H>(ctx, args, None, None, switch::Operation::HardReset)
+    checked::<H>(ctx, args, None, None, switch::Operation::HardReset, None)
+}
+
+pub(super) fn worktree<H: HashKind>(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    check: &mut dyn FnMut(bool) -> Result<()>,
+) -> Result<ExitStatus> {
+    checked::<H>(ctx, args, None, None, switch::Operation::HardReset, Some(check))
 }
 
 pub(super) fn after_stash<H: HashKind>(
     ctx: &mut Context<'_>,
     scanned: Option<switch::Scanned<H>>,
 ) -> Result<ExitStatus> {
-    checked(ctx, &["--hard".into(), "-q".into()], None, scanned, switch::Operation::StashReset)
+    checked(ctx, &["--hard".into(), "-q".into()], None, scanned, switch::Operation::StashReset, None)
 }
 
 pub(crate) fn replay<H: HashKind>(
@@ -223,7 +231,7 @@ pub(crate) fn replay<H: HashKind>(
     if !target.is_null() {
         args.push(target.to_string().into());
     }
-    checked(ctx, &args, Some((expected, operation)), None, switch::Operation::Discard)
+    checked(ctx, &args, Some((expected, operation)), None, switch::Operation::Discard, None)
 }
 
 fn checked<H: HashKind>(
@@ -232,6 +240,7 @@ fn checked<H: HashKind>(
     replay: Option<(Id<H>, Option<&[u8]>)>,
     scanned: Option<switch::Scanned<H>>,
     hard_reset: switch::Operation,
+    mut worktree: Option<&mut dyn FnMut(bool) -> Result<()>>,
 ) -> Result<ExitStatus> {
     // Consume detached filenames before reordering, even if they look like flags.
     let mut file = crate::add::PathFile::default();
@@ -416,17 +425,17 @@ fn checked<H: HashKind>(
             action.as_ref().map_or_else(|| fallback.to_vec(), |s| [s.as_bytes(), b": ", label].concat())
         };
         if let Some(before) = old {
-            let prior = store.resolve(orig)?.id;
-            let msg = reason(b"updating ORIG_HEAD", b"reset: updating ORIG_HEAD");
-            let edit = Edit {
-                name: orig,
-                change: Change::Set(before),
-                expected: prior.map_or(Expected::Missing, Expected::Id),
-                follow: Follow::Dereference,
-                message: &msg,
+            let (expected, follow) = if let Some(check) = &mut worktree {
+                // The index hook can install a symbolic ORIG_HEAD pointing at another branch.
+                check(true)?;
+                (Expected::Missing, Follow::NoDeref)
+            } else {
+                (store.resolve(orig)?.id.map_or(Expected::Missing, Expected::Id), Follow::Dereference)
             };
+            let msg = reason(b"updating ORIG_HEAD", b"reset: updating ORIG_HEAD");
+            let edit = Edit { name: orig, change: Change::Set(before), expected, follow, message: &msg };
             if let Err(error) = refs::try_publish_as(ctx, &*store, &[edit], &committer)? {
-                if matches!(error.reason(), fori_core::Reason::Io { .. }) {
+                if worktree.is_some() || matches!(error.reason(), fori_core::Reason::Io { .. }) {
                     return Err(error);
                 }
                 report_ref("ORIG_HEAD", &error);
@@ -478,7 +487,12 @@ fn checked<H: HashKind>(
         if let Some(saved) = autostash {
             saved.save(ctx)?;
         }
-        switch::clear_state(ctx, &*store, &committer)?;
+        if let Some(check) = worktree {
+            check(false)?;
+            switch::clear_after_switch(ctx, &*store, &committer, false, || check(false))?;
+        } else {
+            switch::clear_state(ctx, &*store, &committer)?;
+        }
         Ok(status)
     })()
     .inspect_err(|_| {

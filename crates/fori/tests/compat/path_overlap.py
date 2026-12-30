@@ -1501,6 +1501,112 @@ test "$PHASE" != prepared
         r.git('fsck --full --strict')
 
 
+def pending_cleanup_peer(base, trace, table, phase, change, mode):
+    r = Repo(base, FORI, trace, table)
+    root, admin = base/'linked', r.dot/'worktrees/linked'
+    receipt, post, calls = base/'receipt', base/'post', base/'calls'
+    r.git('branch topic')
+    r.git('branch side HEAD^')
+    if mode == 'orphan':
+        empty = r.git('mktree')
+    if mode == 'reuse':
+        root.mkdir()
+    r.env.update(DEST=str(root), ADMIN=str(admin), PEER_GIT=str(GIT), OLD=r.a, TIP=r.b,
+                 PHASE=phase, CHANGE=change, RECEIPT=str(receipt), CALLS=str(calls), POST=str(post))
+    hooks = r.dot/'hooks'
+    hooks.mkdir(exist_ok=True)
+    peer = '''test ! -f "$RECEIPT" || exit 0
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
+cd "$DEST"
+peer () { "$PEER_GIT" -c core.hooksPath=/dev/null "$@"; }
+case "$CHANGE" in
+redirect) peer symbolic-ref ORIG_HEAD refs/heads/side ;;
+original) peer update-ref ORIG_HEAD "$OLD" ;;
+same) peer update-ref ORIG_HEAD "$TIP" ;;
+auto) peer update-ref AUTO_MERGE "$OLD^{tree}" ;;
+private) peer update-ref refs/worktree/side "$OLD" ;;
+index) cp "$ADMIN/index" "$RECEIPT.index"; echo draft >"$ADMIN/index" ;;
+MERGE_HEAD) echo "$OLD" >"$ADMIN/$CHANGE" ;;
+*) echo saved >"$ADMIN/$CHANGE" ;;
+esac
+echo done >"$RECEIPT"
+'''
+    (hooks/'post-index-change').write_text('''#!/bin/sh
+set -e
+test "$PHASE" = index || exit 0
+''' + peer)
+    (hooks/'reference-transaction').write_text('''#!/bin/sh
+set -e
+input=$(cat)
+test "$1" = committed || exit 0
+case "$input" in
+*' AUTO_MERGE') echo cleanup >>"$CALLS"; test "$PHASE" = cleanup || exit 0 ;;
+*' ORIG_HEAD') echo orig >>"$CALLS"; test "$PHASE" = orig || exit 0 ;;
+*' refs/heads/topic') echo reset >>"$CALLS"; test "$PHASE" = reset || exit 0 ;;
+*) exit 0 ;;
+esac
+''' + peer)
+    (hooks/'post-checkout').write_text('#!/bin/sh\necho "$2" >"$POST"\n')
+    for hook in ('reference-transaction', 'post-index-change', 'post-checkout'):
+        (hooks/hook).chmod(0o755)
+    args = {'attached': '../linked topic', 'detached': '--detach ../linked HEAD',
+            'reuse': '../linked topic', 'orphan': '--orphan -b blank ../linked'}[mode]
+    result = r.run('worktree add -q ' + args, exe=FORI)
+    check(receipt.read_bytes() == b'done\n', ('missed cleanup peer', phase, change, mode))
+    observed = calls.read_bytes().splitlines() if calls.exists() else []
+    check(r.oid('side') == r.a and r.oid('topic') == r.b, 'updated a peer branch through ORIG_HEAD')
+    if change == 'private':
+        check(not result.returncode and not (admin/'locked').exists(), ('ordinary add blocked', result.stderr))
+        check(post.read_bytes().strip().decode() == r.b and observed.count(b'cleanup') == 2, 'incomplete add')
+        check(r.git('rev-parse refs/worktree/side', cwd=root).decode() == r.a, 'lost unrelated private ref')
+        check(r.git('status --porcelain', cwd=root) == b'', 'unexpected checkout changes')
+    else:
+        check(result.returncode == 128 and b'retained' in result.stderr and os.fsencode(admin) in result.stderr,
+              ('lost cleanup peer', phase, change, mode, result.returncode, result.stderr))
+        check((admin/'locked').read_bytes() == b'initializing\n' and not post.exists(), 'announced checkout')
+        check(list(root.iterdir()) == [root/'.git'] and not list(base.glob('.fori-stage-*')), 'published files')
+        if change == 'index':
+            check((admin/'index').read_bytes() == b'draft\n', 'removed disputed index')
+            # Restore the deliberately interrupted file only after checking the surviving bytes.
+            (base/'receipt.index').replace(admin/'index')
+        else:
+            check(observed.count(b'cleanup') == int(phase == 'cleanup'), ('continued cleanup', observed))
+            if phase == 'index':
+                check(not observed, ('published refs after index conflict', observed))
+            if change == 'redirect':
+                check(r.git('symbolic-ref ORIG_HEAD', cwd=root) == b'refs/heads/side', 'lost symbolic original')
+            elif change in ('original', 'same'):
+                expected = r.a if change == 'original' else r.b
+                check(r.git('rev-parse ORIG_HEAD', cwd=root).decode() == expected, 'lost original')
+            elif change == 'auto':
+                check(r.git('rev-parse AUTO_MERGE', cwd=root) == r.git('rev-parse HEAD^^{tree}'), 'lost auto merge')
+            else:
+                expected = r.a.encode() if change == 'MERGE_HEAD' else b'saved'
+                check((admin/change).read_bytes() == expected + b'\n', ('lost merge data', change))
+        if mode != 'orphan':
+            check(r.git('show :two', cwd=root) == b'two', 'lost checkout index')
+        else:
+            check(r.git('symbolic-ref HEAD', cwd=root) == b'refs/heads/blank', 'lost orphan binding')
+            r.git('diff-index --cached --quiet ' + empty.decode(), cwd=root)
+    r.git('fsck --full --strict', cwd=root)
+    r.git('fsck --full --strict')
+
+
+def cleanup_peers(base, trace, table):
+    for phase, mode in [('index', 'attached'), ('index', 'detached'), ('orig', 'attached'),
+                        ('reset', 'attached'), ('cleanup', 'attached'), ('cleanup', 'orphan')]:
+        changes = ['MERGE_MSG', 'auto']
+        if phase == 'index':
+            changes += ['original', 'same', 'redirect']
+        if phase == 'cleanup':
+            changes += ['MERGE_HEAD', 'MERGE_RR', 'MERGE_MODE', 'MERGE_LABELS', 'SQUASH_MSG']
+        if mode != 'orphan':
+            changes.append('private')
+        for change in changes:
+            pending_cleanup_peer(base/phase/mode/change, trace, table, phase, change, mode)
+    pending_cleanup_peer(base/'reuse', trace, table, 'index', 'index', 'reuse')
+
+
 def pending_log_peer(base, trace, table, branch, change, late):
     r = Repo(base, FORI, trace, table)
     root, admin = base/'linked', r.dot/'worktrees/linked'
@@ -2233,6 +2339,7 @@ def retire_refs(base, trace, table):
         pending_metadata(base/'table-draft', trace, table, 'reftable/peer.ref', 'prepared')
     for change in ('config.worktree.lock', 'sequencer/todo'):
         pending_metadata(base/'veto'/change, trace, table, change, 'prepared')
+    cleanup_peers(base/'cleanup', trace, table)
     if not table:
         pending_metadata(base/'log-veto', trace, table, 'logs/HEAD', 'prepared')
         pending_log_peer(base/'log-fragment', trace, table, False, 'partial', False)

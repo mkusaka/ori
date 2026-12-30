@@ -803,7 +803,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             }
             eprintln!("error: {error}");
         }
-        clear_after_switch(ctx, &*store, &committer, conflict)?;
+        clear_after_switch(ctx, &*store, &committer, conflict, || Ok(()))?;
         if let Some(saved) = saved {
             saved.save(ctx)?;
         }
@@ -944,18 +944,20 @@ pub(super) enum Operation {
 }
 
 pub(super) fn clear_state<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, committer: &[u8]) -> Result<()> {
-    clear_after_switch(ctx, store, committer, false)
+    clear_after_switch(ctx, store, committer, false, || Ok(()))
 }
 
-fn clear_after_switch<H: HashKind>(
+pub(super) fn clear_after_switch<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
     committer: &[u8],
     conflict: bool,
+    check: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     // sequencer_post_commit_cleanup and remove_merge_branch_state each
     // issue a deletion, even when AUTO_MERGE is missing.
     refs::cleanup_auto_merge(ctx, store, committer)?;
+    check()?;
     crate::effects::sequence::after_switch(ctx, conflict);
     refs::cleanup_auto_merge(ctx, store, committer)
 }

@@ -4446,6 +4446,29 @@ def worktree_add_invalid_names(r):
     yield step('worktree', 'list', '--porcelain')
 
 
+def worktree_add_private_peer(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    tip = r.setup('rev-parse', 'topic')
+    r.env.update(PEER_GIT=r.git, DEST=str(r.base / 'linked'), RECEIPT=str(r.root / 'receipt'))
+    r.write('.git/hooks/post-index-change', b'''#!/bin/sh
+set -e
+test ! -e "$RECEIPT" || exit 0
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+cd "$DEST"
+"$PEER_GIT" -c core.hooksPath=/dev/null update-ref refs/worktree/side HEAD
+echo done >"$RECEIPT"
+''').chmod(0o755)
+    r.write('.git/hooks/post-checkout', b'#!/bin/sh\necho "$2" >seen\n').chmod(0o755)
+    yield step('worktree', 'add', '-q', '../linked', 'topic')
+    assert (r.root / 'receipt').read_bytes() == b'done\n'
+    assert r.setup('-C', '../linked', 'rev-parse', 'refs/worktree/side') == tip
+    assert r.setup('-C', '../linked', 'rev-parse', 'ORIG_HEAD') == tip
+    assert (r.base / 'linked/seen').read_bytes() == tip
+    assert not (r.root / '.git/worktrees/linked/locked').exists()
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
 def worktree_add_unrelated_peer(r):
     seed(r)
     r.setup('branch', 'side')
@@ -6531,6 +6554,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.add-post-checkout': worktree_add_post_checkout,
          'worktree.add-inherit': worktree_add_inherit,
          'worktree.add-unrelated-peer': worktree_add_unrelated_peer,
+         'worktree.add-private-peer': worktree_add_private_peer,
          **{'worktree.add-peer-' + action: (lambda r, a=action: worktree_add_branch_peer(r, a))
             for action in ('take', 'current', 'delete', 'move', 'reset', 'force')},
          'worktree.add-destination-errors': worktree_add_destination_errors,
