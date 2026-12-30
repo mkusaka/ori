@@ -386,7 +386,7 @@ pub(super) fn duplicates_with<H: HashKind>(
             && pack.verified_unchanged()
             && let Err(err) = touched.unlink(&path)
         {
-            eprintln!("warning: cannot remove {}: {err}", path.display());
+            crate::maintenance::report(format_args!("warning: cannot remove {}: {err}", path.display()))?;
         }
     }
     touched.finish();

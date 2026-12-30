@@ -753,7 +753,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-expire" => opts.expiry = 0,
             b"--expire" => {
                 let Some(value) = args.next() else {
-                    eprintln!("error: option `expire' requires a value");
+                    let _ = crate::maintenance::report(format_args!("error: option `expire' requires a value"));
                     return Ok(ExitStatus::Usage);
                 };
                 opts.expiry = collection_cutoff(value.as_bytes())?;
@@ -925,6 +925,53 @@ fn available(path: &Path) -> bool {
         && Stamp::get(&path.with_extension("keep")).is_ok_and(|stamp| stamp.is_none())
 }
 
+// A pack is not retired by prune, so a loose dependency must survive too.
+// Return false if an unindexed pack prevents a complete inventory.
+fn storage_roots<H: HashKind>(
+    store: &ObjectStore<H>,
+    possible: &HashMap<Id<H>, Stamp>,
+    partial: bool,
+    boundaries: &mut Boundaries<H>,
+    pending: &mut Vec<Id<H>>,
+) -> Result<bool> {
+    let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
+    for dir in store.dirs() {
+        let pack_dir = dir.join("pack");
+        let packs = prune_packed::catalogs::<H>(&pack_dir)?;
+        if pack_dir.try_exists().map_err(|e| Error::io("stat", &pack_dir, e))? {
+            let known: HashSet<_> = packs.iter().map(|p| &p.path).collect();
+            for entry in fs::read_dir(&pack_dir).map_err(|e| Error::io("list packs", &pack_dir, e))? {
+                let file = entry.map_err(|e| Error::io("read pack directory", &pack_dir, e))?.path();
+                if file.extension().is_some_and(|e| e == "pack") && !known.contains(&file) {
+                    return Ok(false);
+                }
+            }
+        }
+        for mut pack in packs {
+            let promised = partial && Stamp::get(&pack.path.with_extension("promisor"))?.is_some();
+            if promised {
+                pack.verify()?;
+            }
+            for row in 0..pack.catalog.count() {
+                let id = pack.catalog.id(row)?;
+                if promised {
+                    boundaries.promisor.insert(id);
+                }
+                pending.push(id);
+            }
+        }
+        count_objects::loose_files::<H>(dir, |path, id| {
+            if let Some(id) = id
+                && (dir != root || !possible.get(&id).is_some_and(|stamp| stamp.matches(path)))
+            {
+                pending.push(id);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(true)
+}
+
 fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Option<Horizon<H>>) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
@@ -961,8 +1008,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
             && available(path)
             && path.file_name().is_some_and(|n| !n.as_bytes().iter().any(u8::is_ascii_uppercase))
         {
-            possible.insert(id, stamp);
-            ordered.push(id);
+            if possible.insert(id, stamp).is_none() {
+                ordered.push(id);
+            }
         } else {
             pending.push(id);
         }
@@ -971,47 +1019,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     if possible.is_empty() {
         return prune_packed::duplicates::<H>(ctx, opts.dry);
     }
-    // Include dependencies of borrowed and packed objects. A pack is not
-    // retired by prune, so a loose object it depends on must survive too.
-    for dir in store.dirs() {
-        let pack_dir = dir.join("pack");
-        let packs = prune_packed::catalogs::<H>(&pack_dir)?;
-        if pack_dir.try_exists().map_err(|e| Error::io("stat", &pack_dir, e))? {
-            let known: HashSet<_> = packs.iter().map(|p| &p.path).collect();
-            for entry in fs::read_dir(&pack_dir).map_err(|e| Error::io("list packs", &pack_dir, e))? {
-                let file = entry.map_err(|e| Error::io("read pack directory", &pack_dir, e))?.path();
-                if file.extension().is_some_and(|e| e == "pack") && !known.contains(&file) {
-                    // Repack already published its replacements and pruned
-                    // verified duplicates. Keep every loose copy if an
-                    // unindexed pack could still depend on one of them.
-                    if horizon.is_some() {
-                        return Ok(ExitStatus::Success);
-                    }
-                    return Err(Error::invalid("unindexed pack during prune"));
-                }
-            }
+    if !storage_roots(&store, &possible, partial, &mut boundaries, &mut pending)? {
+        // Repack already published replacements and pruned verified duplicates.
+        // Keep every loose copy if an unindexed pack could depend on it.
+        if horizon.is_some() {
+            return Ok(ExitStatus::Success);
         }
-        for mut pack in packs {
-            let promised = partial && Stamp::get(&pack.path.with_extension("promisor"))?.is_some();
-            if promised {
-                pack.verify()?;
-            }
-            for row in 0..pack.catalog.count() {
-                let id = pack.catalog.id(row)?;
-                if promised {
-                    boundaries.promisor.insert(id);
-                }
-                pending.push(id);
-            }
-        }
-        count_objects::loose_files::<H>(dir, |path, id| {
-            if let Some(id) = id
-                && (dir != root || !possible.get(&id).is_some_and(|stamp| stamp.matches(path)))
-            {
-                pending.push(id);
-            }
-            Ok(())
-        })?;
+        return Err(Error::invalid("unindexed pack during prune"));
     }
     let mut live = HashSet::new();
     let walk = |pending, seen: &mut HashSet<_>| expand(&store, pending, seen, None, None, Some(&boundaries));
@@ -1022,7 +1036,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         if live.contains(&id) {
             continue;
         }
-        let Some(stamp) = possible.remove(&id) else { continue };
+        let Some(&stamp) = possible.get(&id) else { continue };
         loose_path(root, id, &mut path)?;
         if !stamp.matches(&path) || !available(&path) {
             walk(vec![id], &mut live)?;
@@ -1053,6 +1067,30 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         }
         if opts.verbose || opts.dry {
             ctx.line(format!("{id} {}", kind.name()).as_bytes())?;
+        }
+    }
+    if opts.verbose && !order.is_empty() {
+        // The output sink can block indefinitely. Recheck the entire reported
+        // plan before unlinking anything, without replaying recent-object hooks.
+        ctx.out.flush().map_err(crate::output_error)?;
+        let changed = || Error::invalid("reachability changed during verbose prune");
+        standalone_layout(ctx).map_err(|_| changed())?;
+        let fresh = ctx.objects::<H>()?;
+        let mut pending = Vec::new();
+        if !fresh.dirs().eq(store.dirs()) || !storage_roots(&fresh, &possible, partial, &mut boundaries, &mut pending)?
+        {
+            return Err(changed());
+        }
+        pending.extend(roots(ctx, &fresh)?);
+        expand(&fresh, pending, &mut live, None, None, Some(&boundaries))?;
+        if Stamp::get(&shallow)? != prior {
+            return Err(Error::invalid("shallow boundary changed"));
+        }
+        for &(id, stamp, _) in &victims {
+            loose_path(root, id, &mut path)?;
+            if live.contains(&id) || !available(&path) || !stamp.matches(&path) {
+                return Err(changed());
+            }
         }
     }
     // Repack materializes expired packed objects as loose copies. Archive

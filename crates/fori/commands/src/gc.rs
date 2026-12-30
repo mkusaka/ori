@@ -543,6 +543,12 @@ impl Temporary {
             let name = path.strip_prefix(base).unwrap_or(&path);
             let kind = if directory { b"directory ".as_slice() } else { b"file " };
             ctx.line(&[b"Removing stale temporary ", kind, name.as_os_str().as_bytes()].concat())?;
+            if !dry {
+                ctx.out.flush().map_err(crate::output_error)?;
+                if !path.symlink_metadata().is_ok_and(|m| Stamp::from_metadata(&m) == stamp) {
+                    return Ok(());
+                }
+            }
         }
         if dry {
             return Ok(());

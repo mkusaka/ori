@@ -245,6 +245,9 @@ jobs:
           fi
       - if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_roots.py" --kind '${{ matrix.kind }}'
+      - name: Recheck verbose prune plans after blocked output and failed diagnostics
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_prune_report.py" --kind '${{ matrix.kind }}' --native
       - name: Verify GC graphs and recovery during stopped rebases
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_operation_graph.py" --kind '${{ matrix.kind }}'
