@@ -13,7 +13,6 @@ commands/src/credential/cache.rs DirBuilder::new
 commands/src/credential/cache/daemon.rs .write fs::remove_file
 commands/src/credential/store.rs Lock::take_index lock.commit
 commands/src/diagnose.rs OFlags::CREATE OFlags::TRUNC OFlags::WRONLY file.write_all fs::create_dir_all
-commands/src/diff_tree.rs .set_len OFlags::CREATE OFlags::WRONLY
 commands/src/diff_tree/batch/tests.rs fs::create_dir fs::remove_dir_all
 commands/src/diff_tree/destination.rs .persist .persist_new .set_permissions OFlags::RDWR TempFile::new file.write_all fs::mkdirat
 commands/src/diff_tree/drivers.rs TempFile::create tmp.write_all*4
@@ -59,7 +58,6 @@ commands/src/format_patch.rs TempFile::new file.write_all
 commands/src/fsck.rs .persist TempFile::new fs::create_dir writeln!
 commands/src/gc.rs .write Lock::take fs::remove_dir fs::remove_dir_all fs::remove_file*2 lock.commit lock.write_all write!
 commands/src/index_pack.rs .persist
-commands/src/log.rs file.write_all
 commands/src/log/tests.rs fs::create_dir fs::remove_dir_all
 commands/src/mail/split.rs .persist_new TempFile::new file.write
 commands/src/maintenance.rs Lock::take

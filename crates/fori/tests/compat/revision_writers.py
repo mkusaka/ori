@@ -119,6 +119,70 @@ def promisor_preflight(git, fori, kind):
         print(kind, 'incompatible promisor modes refused before stdin; repository unchanged')
 
 
+def output_peers(git, fori, kind):
+    from run import Repo
+    from scenarios import seed
+    from scenarios._patch_am import consumed
+
+    with tempfile.TemporaryDirectory() as directory:
+        r = Repo(Path(directory), git, kind)
+        seed(r)
+        output = '--output=out/dest'
+        folder = r.root / 'out'
+        folder.mkdir()
+        dest = folder / 'dest'
+        cases = [(['log', output, '-L1,1:a', '--stdin'], b'HEAD\n'),
+                 (['log', '--stdin', '-L1,1:a', output], b'HEAD\n'),
+                 (['shortlog', output], b'Author: Test <a@example.org>\n\n    body\n\n')]
+        for args, data in cases:
+            for change in ('edit', 'replace', 'create', 'parent'):
+                dest.unlink(missing_ok=True)
+                if change not in ('create', 'parent'):
+                    dest.write_bytes(b'original\n')
+                before = snapshot(folder)
+                read, write = os.pipe()
+                with os.fdopen(read, 'rb') as reader, os.fdopen(write, 'wb') as writer:
+                    # Preload the pipe: zero pending bytes then proves a read, not a slow start.
+                    writer.write(data)
+                    writer.flush()
+                    with subprocess.Popen([fori, *args], cwd=r.root, env=r.env, stdin=reader,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                        try:
+                            consumed(reader, child)
+                            assert child.poll() is None and snapshot(folder) == before, (args, change)
+                            if change == 'replace':
+                                r.write('replacement', b'original\n')
+                                (r.root / 'replacement').replace(dest)
+                            elif change == 'parent':
+                                moved = r.root / 'moved'
+                                folder.rename(moved)
+                                folder.mkdir()
+                                (folder / 'peer').write_bytes(b'peer\n')
+                            else:
+                                dest.write_bytes(b'peer edit\n')
+                            peer = snapshot(folder)
+                            writer.close()
+                            out, err = child.communicate(timeout=10)
+                            assert child.returncode == 128 and not out and b'output' in err, (args, change, err)
+                            assert snapshot(folder) == peer, (args, change)
+                            if change == 'parent':
+                                assert snapshot(moved) == before
+                                moved.rmdir()
+                                (folder / 'peer').unlink()
+                        finally:
+                            if child.poll() is None:
+                                child.kill()
+            dest.symlink_to('../a')
+            with tempfile.TemporaryFile() as stream:
+                stream.write(data)
+                stream.seek(0)
+                p = subprocess.run([fori, *args], cwd=r.root, env=r.env, stdin=stream,
+                                   capture_output=True, timeout=10)
+                assert p.returncode == 128 and not p.stdout and stream.tell() == 0, p
+                assert dest.is_symlink() and dest.read_bytes() == b'first\n'
+            print(kind, args, 'preserved edit, replacement, creation and parent; refused symlink before stdin')
+
+
 def filter_peers(git, fori, kind):
     from run import Repo
     from scenarios import seed
@@ -233,6 +297,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     selected = [args.kind] if args.kind else kinds
     for kind in selected:
+        output_peers(args.upstream.resolve(), args.fori.resolve(), kind)
         promisor_preflight(args.upstream.resolve(), args.fori.resolve(), kind)
         filter_peers(args.upstream.resolve(), args.fori.resolve(), kind)
         backup_race(args.upstream.resolve(), args.fori.resolve(), kind)

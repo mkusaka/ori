@@ -458,23 +458,6 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     Ok(status)
 }
 
-// Streaming destination for log and shortlog. Diff uses a preflighted Destination.
-pub(crate) fn output_file(path: &std::path::Path) -> Result<std::fs::File> {
-    use rustix::fs::{Mode, OFlags};
-    let fd = rustix::fs::open(
-        path,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-        Mode::from_raw_mode(0o666),
-    )
-    .map_err(|e| Error::io("open diff output", path, e.into()))?;
-    let file = std::fs::File::from(fd);
-    if !file.metadata().map_err(output_error)?.is_file() {
-        return Err(Error::invalid("expected regular diff output file"));
-    }
-    file.set_len(0).map_err(output_error)?;
-    Ok(file)
-}
-
 struct Output<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
     opts: &'a Options,

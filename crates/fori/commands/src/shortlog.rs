@@ -320,6 +320,11 @@ pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> 
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let (mut report, revs) = parse(args)?;
+    let destination = report
+        .output
+        .take()
+        .map(|path| crate::diff_tree::Destination::prepare(Some(ctx), &ctx.cwd, path.as_bytes()))
+        .transpose()?;
     report.fmt.map.load(ctx)?;
     let mut list = Listing::parse(ctx, &revs)?;
     // Listing consumes walk options and leaves ref selectors for Range.
@@ -356,10 +361,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Format::Sha256 => report.collect::<Sha256>(ctx, list)?,
         }
     }
-    if let Some(path) = report.output.take() {
-        let mut file = crate::diff_tree::output_file(&ctx.cwd.join(path))?;
-        report.print(&mut file).map_err(output_error)?;
-        fori_core::close(file).map_err(output_error)?;
+    if let Some(destination) = destination {
+        let mut out = Vec::new();
+        report.print(&mut out).map_err(output_error)?;
+        destination.publish(&out)?;
     } else {
         report.print(ctx.out).map_err(output_error)?;
     }

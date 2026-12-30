@@ -566,6 +566,19 @@ def history_selection(r):
     yield step('-c', 'core.commitGraph=false', 'ls-tree', 'HEAD')
 
 
+def history_output(r):
+    seed(r)
+    r.write('a', b'changed\n')
+    r.setup('commit', '-qam', 'second')
+    yield step('log', '--output=history', '-L1,1:a', '--stdin', data=b'HEAD\n')
+    yield step('log', '--stdin', '-L1,1:a', '--output=history', data=b'HEAD^\n')
+    yield step('shortlog', '--output=summary', data=b'Author: Test <a@example.org>\n\n    body\n\n')
+    yield step('shortlog', '-ns', '--output=summary', 'HEAD')
+    yield step('log', '--format=%s', '--not', 'HEAD^', '--stdin', '--not', 'HEAD', data=b'HEAD\n')
+    yield step('log', '--format=%s', '--stdin', '--', 'a', data=b'HEAD\n--\na\n')
+    yield step('log', '--stdin', '--', '--output=history', data=b'HEAD\n')
+
+
 def quiet_output(r):
     seed(r)
     r.write('a', b'changed\n')
@@ -1655,6 +1668,7 @@ cases = {
     'revision.batch-filters': batch_filters,
     'revision.graph-tips': graph_tips,
     'revision.explicit-child': explicit_child,
+    'revision.history-output': history_output,
     'revision.quiet-output': quiet_output,
     'revision.shared-graph': shared_graph,
     'revision.current-graph': current_graph,
