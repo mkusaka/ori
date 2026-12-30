@@ -204,7 +204,7 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
     }
     if plumbing {
         for spec in &specs {
-            validate(spec)?;
+            validate::<H>(spec)?;
         }
     }
     if opts.stateless {
@@ -220,7 +220,7 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
         }
         for line in lines.split_inclusive(|&b| b == b'\n') {
             let spec = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
-            validate(spec)?;
+            validate::<H>(spec)?;
             specs.push(spec);
         }
     }
@@ -282,9 +282,8 @@ fn selections<'a>(specs: &[&'a [u8]], delete: bool) -> Result<Vec<Cow<'a, [u8]>>
     Ok(result)
 }
 
-fn validate(spec: &[u8]) -> Result<()> {
-    transfer::refspec::check_push(spec)
-        .map_err(|_| Error::invalid(format!("invalid refspec '{}'", String::from_utf8_lossy(spec))))
+fn validate<H: HashKind>(spec: &[u8]) -> Result<()> {
+    transfer::refspec::check_push_in(spec, Some(H::FORMAT)).map_err(|_| transfer::refspec::invalid(spec))
 }
 
 fn signing(value: Option<&[u8]>) -> Result<Signing> {
@@ -684,13 +683,14 @@ fn push_url<H: HashKind>(
     let specs = if specs.is_empty() && !opts.tags && !opts.mirror { configured.clone() } else { specs };
     let mut auto_setup = false;
     let track = !opts.plumbing || opts.tracking_remote.is_some();
+    let mapping = |raw| Spec::fetch_in(raw, Some(H::FORMAT));
     let fetch = if track {
-        remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?
+        remote.field(config, b".fetch")?.into_iter().map(mapping).collect::<Result<Vec<_>>>()?
     } else {
         Vec::new()
     };
     let alias_specs = if fetch.is_empty() && !opts.dry && !opts.plumbing {
-        remote.alias_fetch(config)?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?
+        remote.alias_fetch(config)?.into_iter().map(mapping).collect::<Result<Vec<_>>>()?
     } else {
         Vec::new()
     };
@@ -721,7 +721,7 @@ fn push_url<H: HashKind>(
     if explicit {
         for spec in &expanded {
             if !patterns.parse::<H>(spec)? {
-                validate(spec)?;
+                validate::<H>(spec)?;
                 // Only ordinary source operands participate in configured remapping.
                 let remap = matches!(spec, Cow::Borrowed(_)) && !spec.contains(&b':') && !spec.starts_with(b"+");
                 singles.push((spec.as_ref(), remap));
@@ -808,7 +808,7 @@ fn push_url<H: HashKind>(
             }
             _ => return Err(Error::unsupported("push default or missing upstream")),
         };
-        validate(spec)?;
+        validate::<H>(spec)?;
         Some(spec)
     } else {
         None
