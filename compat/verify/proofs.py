@@ -1844,6 +1844,9 @@ PROOFS = [
         ("fields", INDEX_STORAGE, "fixed::split(data, width)", "fixed::split(data, 20)", "postcondition not satisfied"),
         ("image", ARENA_ROUNDTRIP, "storage::budget(size)", "storage::budget(bytes.len())", "assertion failed"),
         ("image", ARENA_ROUNDTRIP, "start += rows[j].path.len();", "start += rows[i].path.len();", "invariant not satisfied at end of loop body"),
+        ("write", INDEX_COMPRESS, "common(previous, path, restart)", "common(previous, path, false)", "postcondition not satisfied"),
+        ("decode", INDEX_VARINT, "*data = rest;", "*data = &[];", "postcondition not satisfied"),
+        ("block", "compat/verify/restart_names.rs", "first(&wire, available, find)", "first(&wire, limit, find)", "assertion failed"),
     ]),
     ("F76", "verus", "compat/verify/fori_scan.rs", set(), [
         ("admit", LAYOUT_SCAN, "42 + width;", "41 + width;", "postcondition not satisfied"),

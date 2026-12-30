@@ -3248,6 +3248,33 @@ accepted table. It checks the field-level scan adapters, not the enclosing
 v4 block, checksum validity or equality with a particular writer's offsets.
 The observation vector is proof-only.
 
+### F126 — recover v4 names from a full-strip restart (F75 root)
+
+A correct byte offset alone does not make a block independently readable.
+At a restart, `compress::write` stores the length of the previous path as
+a biased varint and writes the **whole** new path, even if the two names
+are equal. The sequential reader removes that many bytes. An isolated
+reader must consume the varint but must not subtract it from zero.
+
+`compat/verify/restart_names.rs` checks a nonempty sequence of F97 fields
+whose first row requests a restart. `arena_roundtrip::serialize` produces
+one wire field per step for both readers. The sequential side calls
+`arena::expand` with the real preceding arena. The isolated first step
+uses production `varint::decode`, `name::expanded` and `name::path` with
+no preceding name or length. It recovers the full literal, consumes the
+terminator and leaves exactly the supplied following bytes. Subsequent
+fields use `arena::expand` on both arenas.
+
+The isolated arena receives only the unused part of the image budget.
+Both readers stop at the same first excessive row or accept the entire
+block. Their accepted names agree byte for byte, and local offsets differ
+from sequential offsets by the initial arena size. The proof assumes
+NUL-free paths, matching length flags, the F97 search and copy contracts
+and successful allocation. It checks name fields, not a parallel reader,
+the choice of restart ordinals, or a contiguous block of fixed headers.
+The regression reopens a generated second block after replacing only its
+two-byte initial strip with zero for a standalone index.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

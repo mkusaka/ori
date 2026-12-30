@@ -12,6 +12,7 @@ mod varint;
 mod compress;
 mod varint_inverse;
 mod arena_roundtrip;
+mod restart_names;
 #[path = "../../crates/fori/index/src/flags.rs"]
 mod flags;
 #[path = "../../crates/fori/index/src/fixed.rs"]

@@ -4,23 +4,23 @@ use vstd::prelude::*;
 
 verus! {
 
-struct Field<'a> {
-    path: &'a [u8],
-    restart: bool,
-    following: &'a [u8],
+pub(super) struct Field<'a> {
+    pub path: &'a [u8],
+    pub restart: bool,
+    pub following: &'a [u8],
 }
 
-spec fn clean(path: Seq<u8>) -> bool {
+pub(super) open spec fn clean(path: Seq<u8>) -> bool {
     forall|i: int| 0 <= i < path.len() ==> path[i] != 0
 }
 
-spec fn names(rows: Seq<Field>, n: int) -> Seq<u8>
+pub(super) open spec fn names(rows: Seq<Field>, n: int) -> Seq<u8>
     decreases n,
 {
     if n <= 0 { Seq::empty() } else { names(rows, n-1) + rows[n-1].path@ }
 }
 
-proof fn increasing(rows: Seq<Field>, a: int, b: int)
+pub(super) proof fn increasing(rows: Seq<Field>, a: int, b: int)
     requires 0 <= a <= b <= rows.len(),
     ensures names(rows, a).len() <= names(rows, b).len(),
         names(rows, b).take(names(rows, a).len() as int) == names(rows, a),
@@ -31,7 +31,7 @@ proof fn increasing(rows: Seq<Field>, a: int, b: int)
 }
 
 // The following bytes may contain another fixed header or arbitrary extensions.
-proof fn decode(input: Seq<u8>, previous: Seq<u8>, path: Seq<u8>, restart: bool, following: Seq<u8>, n: int)
+pub(super) proof fn decode(input: Seq<u8>, previous: Seq<u8>, path: Seq<u8>, restart: bool, following: Seq<u8>, n: int)
     requires clean(path), previous.len() <= usize::MAX, path.len() <= usize::MAX,
         compress::shared(previous, path, restart, n),
         input == (varint::encoded(previous.len()-n, 0) + path.skip(n)).push(0) + following,
@@ -58,7 +58,7 @@ proof fn decode(input: Seq<u8>, previous: Seq<u8>, path: Seq<u8>, restart: bool,
     assert(previous.take(n) + suffix =~= path);
 }
 
-proof fn restore(input: Seq<u8>, remaining: Seq<u8>, before: Seq<u8>, after: Seq<u8>,
+pub(super) proof fn restore(input: Seq<u8>, remaining: Seq<u8>, before: Seq<u8>, after: Seq<u8>,
     prior: Seq<u8>, row: Field, n: int, limit: usize, expected: usize, result: Result<(usize, usize), name::Failure>)
     requires clean(row.path@), prior.len() <= before.len() <= limit, row.path@.len() <= usize::MAX,
         before.skip(before.len() - prior.len()) == prior,
@@ -81,17 +81,13 @@ proof fn restore(input: Seq<u8>, remaining: Seq<u8>, before: Seq<u8>, after: Seq
     }
 }
 
-fn one(out: &mut Vec<u8>, prior: &[u8], row: &Field, limit: usize,
-    find: impl Fn(&[u8]) -> Option<usize>) -> (result: Result<(usize, usize), name::Failure>)
-    requires clean(row.path@), prior.len() <= old(out)@.len() <= limit,
-        old(out)@.skip(old(out)@.len() - prior.len()) == prior@,
-        forall|s: &[u8]| #[trigger] find.requires((s,)),
-        forall|s: &[u8], n: Option<usize>| #[trigger] find.ensures((s,), n) ==> compressed::first(s@, n),
-    ensures if old(out)@.len() + row.path.len() <= limit {
-        result == Ok((old(out)@.len() as usize, row.path.len())) && final(out)@ == old(out)@ + row.path@
-    } else {
-        result == Err(name::Failure::Limit) && final(out)@ == old(out)@
-    },
+pub(super) open spec fn encoded(input: Seq<u8>, prior: Seq<u8>, row: Field, n: int) -> bool {
+    &&& compress::shared(prior, row.path@, row.restart, n)
+    &&& input == (varint::encoded(prior.len()-n, 0) + row.path@.skip(n)).push(0) + row.following@
+}
+
+pub(super) fn serialize(prior: &[u8], row: &Field) -> (ret: (Vec<u8>, Ghost<int>))
+    ensures encoded(ret.0@, prior@, *row, ret.1@),
 {
     let mut wire = Vec::<u8>::new();
     let ghost empty = wire@;
@@ -103,7 +99,23 @@ fn one(out: &mut Vec<u8>, prior: &[u8], row: &Field, limit: usize,
     let ghost field = wire@;
     wire.extend_from_slice(row.following);
     assert(wire@ =~= field + row.following@);
-    let mut data = wire.as_slice();
+    (wire, Ghost(n))
+}
+
+pub(super) fn one(out: &mut Vec<u8>, prior: &[u8], row: &Field, limit: usize,
+    wire: &[u8], Ghost(n): Ghost<int>, find: impl Fn(&[u8]) -> Option<usize>)
+    -> (result: Result<(usize, usize), name::Failure>)
+    requires encoded(wire@, prior@, *row, n), clean(row.path@), prior.len() <= old(out)@.len() <= limit,
+        old(out)@.skip(old(out)@.len() - prior.len()) == prior@,
+        forall|s: &[u8]| #[trigger] find.requires((s,)),
+        forall|s: &[u8], n: Option<usize>| #[trigger] find.ensures((s,), n) ==> compressed::first(s@, n),
+    ensures if old(out)@.len() + row.path.len() <= limit {
+        result == Ok((old(out)@.len() as usize, row.path.len())) && final(out)@ == old(out)@ + row.path@
+    } else {
+        result == Err(name::Failure::Limit) && final(out)@ == old(out)@
+    },
+{
+    let mut data = wire;
     let expected = row.path.len().min(4095);
     let result = arena::expand(&mut data, out, prior.len(), limit, expected, find, copy);
     proof {
@@ -138,7 +150,8 @@ fn check(rows: &[Field], limit: usize, find: impl Fn(&[u8]) -> Option<usize> + C
         assert(prior@ =~= out@.skip(out@.len()-previous));
         assert(prior.len() == previous);
         let ghost before = out@;
-        let result = one(&mut out, prior, row, limit, find);
+        let (wire, n) = serialize(prior, row);
+        let result = one(&mut out, prior, row, limit, &wire, n, find);
         let Ok((start, len)) = result else {
             assert(result == Err(name::Failure::Limit));
             proof { increasing(rows@, i+1, rows.len() as int); }

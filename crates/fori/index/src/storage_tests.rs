@@ -574,6 +574,46 @@ fn two_word_image() -> Result<Image<Sha1>> {
 }
 
 #[test]
+fn compressed_restart_recovers_the_block_without_the_preceding_stage() -> Result<()> {
+    let path = [b'b'; 128];
+    let mut later = path.to_vec();
+    later.push(b'x');
+    let rows: &[(&[u8], u8)] = &[(b"a", 0), (&path, 1), (&path, 2), (&path, 3), (&later, 0), (b"c", 0)];
+    let image = entries(4, rows)?;
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let mut bytes = Vec::new();
+    image.splice(&[], &options)?.with_acceleration(true, 2).write(None, &mut bytes)?;
+    let full = Index::<Sha1>::parse(bytes)?;
+    full.verify_checksum()?;
+    assert_eq!(full.blocks()?, [0, 3]);
+    let start = full.offset(3)?;
+    let field = start + 40 + Sha1::LEN + 2;
+    let mut tail = &full.as_bytes()[field..full.end];
+    assert_eq!(varint::decode(&mut tail), Some(128));
+    assert_eq!(&tail[..128], &path);
+    assert_eq!(tail[128], 0);
+
+    // A standalone index starts with no predecessor. Replace just the
+    // restart strip, leaving every suffix and subsequent field untouched.
+    let mut block = b"DIRC\0\0\0\x04\0\0\0\x03".to_vec();
+    block.extend_from_slice(&full.as_bytes()[start..field]);
+    block.push(0);
+    block.extend_from_slice(tail);
+    encode::finish::<Sha1>(&mut block, 0, false)?;
+    let isolated = Index::<Sha1>::parse(block)?;
+    isolated.verify_checksum()?;
+    for i in 0..3 {
+        let entry = isolated.row(i)?;
+        let expected = full.row(3 + i)?;
+        assert_eq!((entry.path, entry.stage), (expected.path, expected.stage));
+        let saved = usize::from(i != 0);
+        assert_eq!(isolated.offset(i)? - 12 + saved, full.offset(3 + i)? - start);
+    }
+    assert_eq!(isolated.end - 12 + 1, full.end - start);
+    Ok(())
+}
+
+#[test]
 fn compressed_restart_strips_the_full_previous_name_even_for_equal_paths() -> Result<()> {
     let image = entries(4, &[(b"file", 0)])?;
     let mut row = image.cursor().advance()?.ok_or_else(bad)?;
