@@ -1,5 +1,8 @@
 //! Read ahead to known header positions, rather than guessing the stream
 //! direction from the last two misses. Random delta bases use their own window.
+mod slot;
+use slot::Slot;
+
 use super::{Region, boundary_entry, invalid};
 use fori_core::{Error, HashKind, Id, ObjectKind};
 use std::cell::Cell;
@@ -141,12 +144,12 @@ impl<'a> Scan<'a> {
         offsets: &[u64],
         workers: usize,
         lookup: impl Fn(&Id<H>) -> fori_core::Result<u64> + Sync,
-    ) -> fori_core::Result<Vec<Link>> {
+    ) -> fori_core::Result<Vec<Slot>> {
         let file = self.region.file;
         let end = self.region.end;
         let origin = self.work.map(|_| Instant::now());
         let mut intervals = Vec::new();
-        let run = |(positions, entries): (&[u64], &mut [Link])| {
+        let run = |(positions, entries): (&[u64], &mut [Slot])| {
             let timing = origin.map(|clock| (clock, clock.elapsed(), Work::default()));
             let mut scan = Scan::buffered(file, end);
             scan.work = timing.as_ref().map(|(_, _, work)| work);
@@ -158,7 +161,7 @@ impl<'a> Scan<'a> {
                 }
                 scan.position(pos, &positions[row + 1..]);
                 let work = scan.work;
-                *entry = boundary_entry(&mut scan, pos, true, &mut state, work, &lookup)?;
+                *entry = boundary_entry(&mut scan, pos, true, &mut state, work, &lookup)?.into();
             }
             let Scan { calls, bytes, deferred, .. } = scan;
             let interval = timing.map(|(clock, start, work)| {
@@ -172,7 +175,7 @@ impl<'a> Scan<'a> {
             return Err(invalid());
         }
         let ends = range_ends(offsets, workers);
-        let mut entries = vec![Link::Whole(ObjectKind::Tree); offsets.len()];
+        let mut entries = vec![Slot::Whole(ObjectKind::Tree); offsets.len()];
         std::thread::scope(|scope| -> fori_core::Result<()> {
             let (local, mut remaining) = entries.split_at_mut(ends[0]);
             let first = (&offsets[..ends[0]], local);
@@ -430,7 +433,11 @@ mod tests {
         let mut scan = Scan::buffered(&reader, end);
         scan.work = Some(&parallel);
         let entries = scan.parallel::<Sha1>(&[12, 13, 24], 2, |_| Err(invalid()))?;
-        assert_eq!(entries, [Link::Whole(ObjectKind::Blob), Link::Whole(ObjectKind::Blob), Link::Ofs(12)]);
+        let stride = std::mem::size_of_val(entries.as_slice()) / entries.len();
+        eprintln!("parallel slot {stride} bytes, 13437 rows: {} bytes", stride * 13437);
+        assert!(stride <= 9);
+        let links: Vec<_> = entries.into_iter().map(Slot::unvisited).collect();
+        assert_eq!(links, [Link::Whole(ObjectKind::Blob), Link::Whole(ObjectKind::Blob), Link::Ofs(12)]);
         assert_eq!(scan.buffer.capacity(), 0);
         assert_eq!(scan.calls, 4);
         assert_eq!(scan.bytes, 129 + end - 24);

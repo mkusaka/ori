@@ -583,9 +583,9 @@ fn blob_headers<H: HashKind>(
     // Parse each requested prefix once. Resolve all chains together, even
     // when a forward REF crosses a range and returns to an earlier row.
     let lookup = |id: &Id<H>| index.find(id)?.ok_or_else(invalid);
-    let entries = if workers > 1 { Some(scan.parallel(offsets, workers, lookup)?) } else { None };
+    let mut entries = if workers > 1 { Some(scan.parallel(offsets, workers, lookup)?) } else { None };
     let resolution = (entries.is_some() && work.is_some()).then(Instant::now);
-    let mut marks: Option<Vec<u64>> = None;
+    let mut serial_marks: Option<Vec<u64>> = None;
     let mut extra = HashMap::new();
     let mut state = None;
     for (row, &start) in offsets.iter().enumerate() {
@@ -599,7 +599,7 @@ fn blob_headers<H: HashKind>(
             // can take a chain back to this row or ahead of the frontier.
             let mark = match target {
                 Some(i) if i < row => break,
-                Some(i) => marks.as_mut().map(|rows| &mut rows[i]),
+                Some(i) => serial_marks.as_mut().map(|rows| &mut rows[i]),
                 None => Some(extra.entry(pos).or_default()),
             };
             if let Some(mark) = mark {
@@ -615,8 +615,13 @@ fn blob_headers<H: HashKind>(
                 }
             }
             // Keep the ordered scan resident during out-of-order base reads.
-            let entry = if let (Some(entries), Some(i)) = (&entries, target) {
-                entries[i]
+            let entry = if let (Some(entries), Some(i)) = (&mut entries, target) {
+                use std::ops::ControlFlow::{Break, Continue};
+                match entries[i].visit(start, i == row) {
+                    Continue(link) => link,
+                    Break(owner) if owner == start => return Ok(None),
+                    Break(_) => break,
+                }
             } else if pos == start {
                 scan.position(pos, &offsets[row + 1..]);
                 boundary_entry(&mut scan, pos, true, &mut state, work.as_ref(), lookup)?
@@ -652,10 +657,15 @@ fn blob_headers<H: HashKind>(
                     base
                 }
                 Link::Ref(base) => {
-                    if base >= start && marks.is_none() {
-                        // Before the first such jump, the only requested row
-                        // on this chain is its root. Mark it before following.
-                        marks.insert(vec![0; offsets.len()])[row] = start;
+                    if base >= start {
+                        // Even an incidental REF can jump back to the root.
+                        // Before the first jump it is the only requested row
+                        // on this chain. Mark it before following the link.
+                        if let Some(entries) = &mut entries {
+                            entries[row].mark(start);
+                        } else if serial_marks.is_none() {
+                            serial_marks.insert(vec![0; offsets.len()])[row] = start;
+                        }
                     }
                     base
                 }

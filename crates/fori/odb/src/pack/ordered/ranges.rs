@@ -132,7 +132,7 @@ fn variable_ranges_preserve_row_order_and_reject_errors_on_both_sides() -> Resul
             Ok(offsets[cut + 1])
         })?;
         assert_eq!(work.prefixes.get(), 2);
-        Ok::<_, Error>(rows)
+        Ok::<_, Error>(rows.into_iter().map(Slot::unvisited).collect::<Vec<_>>())
     };
     assert_eq!(parse()?, expected);
     for (i, skip) in [(0, 0), (cut - 1, 21), (cut, 21), (offsets.len() - 1, 0)] {

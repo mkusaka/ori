@@ -309,6 +309,63 @@ fn ordered_boundaries_match_independent_chain_walks() -> Test {
 }
 
 #[test]
+fn parallel_marks_follow_incidental_refs_back_to_their_requested_root() -> Test {
+    fn check<H: HashKind>() -> Test {
+        // A is a whole blob, B a REF, C an OFS to B. D and E share a
+        // forward REF to F, which also reaches B. Exercise the same B
+        // offset both in a worker slot and as an incidental base.
+        let [a, b, c, d, e, f] = [12u64, 76, 140, 204, 268, 332];
+        let mut names = vec![0; 6 * H::LEN];
+        for (i, name) in names.chunks_exact_mut(H::LEN).enumerate() {
+            name[1] = i as u8 + 1;
+        }
+        let mut pack = vec![0; 396];
+        pack[a as usize] = 0x31;
+        for (offset, target) in [(b, 0), (d, 5), (e, 5), (f, 1)] {
+            let pos = offset as usize;
+            pack[pos] = 0x72;
+            let start = target * H::LEN;
+            pack[pos + 1..][..H::LEN].copy_from_slice(&names[start..][..H::LEN]);
+        }
+        pack[c as usize..][..2].copy_from_slice(&[0x62, 64]);
+        for (offset, header) in [(b, 1 + H::LEN), (c, 2), (d, 1 + H::LEN), (e, 1 + H::LEN), (f, 1 + H::LEN)] {
+            pack[offset as usize + header..][..10].copy_from_slice(b"\x78\x9c\x63\x64\x04\0\0\x05\0\x03");
+        }
+        let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+        file.file().write_all_at(&pack, 0)?;
+        let end = pack.len() as u64;
+        for base in [a, b, c, d, e, f, 0, 11, end, (1 << 32) + a, (1 << 63) + a, u64::MAX] {
+            // A wide v2 slot controls the target of B. A high or reserved
+            // offset must never alias A, a different kind or a completed row.
+            let mut raw = b"\xfftOc\0\0\0\x02".to_vec();
+            raw.extend_from_slice(&6u32.to_be_bytes().repeat(256));
+            raw.extend_from_slice(&names);
+            raw.extend_from_slice(&[0; 24]);
+            raw.extend_from_slice(&0x8000_0000u32.to_be_bytes());
+            for pos in [b, c, d, e, f] {
+                raw.extend_from_slice(&u32::try_from(pos)?.to_be_bytes());
+            }
+            raw.extend_from_slice(&base.to_be_bytes());
+            raw.extend_from_slice(Id::<H>::null().as_bytes());
+            let mut hash = H::File::default();
+            hash.update(&raw);
+            raw.extend_from_slice(hash.finish().as_bytes());
+            let index = Index::<H>::parse("test.pack".into(), raw)?;
+            for (rows, visited) in [(&[b, c, d, e, f][..], 6), (&[c, d, e, f][..], 6), (&[d, e, f][..], 5)] {
+                for workers in [1, 2] {
+                    let result = blob_headers(&index, file.file(), end, rows, workers)?;
+                    let expected = (base == a).then_some(visited);
+                    assert_eq!(result.map(|r| r.0), expected, "{rows:?} base={base} workers={workers}");
+                }
+            }
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn parallel_headers_validate_cross_range_links_and_all_requested_prefixes() -> Test {
     fn compress(pack: &mut Vec<u8>, body: &[u8]) -> Result<()> {
         let mut state = zlib_rs::Deflate::new(1, true, 15);

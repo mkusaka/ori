@@ -564,6 +564,17 @@ path it cannot borrow a worker's discarded buffer for incidental bases.
 Compare base reads and total scan bytes as well as wall time. Range probes
 report ordered reads by chunk, not in physical completion order.
 
+The parallel table stores a kind or a full-width base offset at each
+requested row. After all workers join, the resolver reuses the slot for
+the offset of the chain that visited it. Revisiting the same chain is a
+cycle; an earlier chain already ended in a blob. A root needs a mark only
+when a REF can take the chain back to it or ahead of it, so a walk with
+only backward OFS links does not rewrite any slots. The serial path has
+no such table and still allocates requested-row marks only on a forward
+or self REF. Incidental bases are tracked separately in both paths.
+Compare `range_scope_ns` and `range_resolve_ns`: a smaller table can
+still cost more to update.
+
 Range boundaries need not divide the rows equally. Each header gets a
 fixed weight equivalent to 2 KiB of reading, plus the gap from its previous
 neighbor. Gaps over 16 KiB start a fresh probe and count only 128 bytes;
