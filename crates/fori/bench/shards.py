@@ -238,4 +238,9 @@ if __name__ == "__main__":
             parser.error("APFS check requires operations with a Linux kernel fixture")
     print("shards=" + json.dumps(rows, separators=(",", ":")))
     if args.runners:
-        print("runners=" + json.dumps(runners(ref), separators=(",", ":")))
+        replicas = runners(ref)
+        print("runners=" + json.dumps(replicas, separators=(",", ":")))
+        for key, system in [('linux', 'ubuntu-24.04-arm'), ('macos', 'macos-26')]:
+            selected = [replica for replica in replicas if replica['os'] == system]
+            if selected:
+                print(key + '=' + json.dumps(selected, separators=(',', ':')))

@@ -53,8 +53,9 @@ Dispatch `fori-bench.yml` with `operations: hour`, or use a branch such as
   cover the worktree, recording, sibling writes, loose receive and a full checkout.
 
 Two shards × five replicas × two systems = 20 sample jobs, 20 pairs per row.
-Allow two 20-minute waves at ten concurrent slots, five minutes to plan and
-15 to join, excluding queue delays. Check both per-system summaries for ten
+Allow five minutes to plan, up to 45 for the two parallel hosted builds,
+two 20-minute waves at five slots per system and 15 minutes to join,
+excluding queue delays. Check both per-system summaries for ten
 valid rows. The plain-only selection is not a complete DESIGN verdict.
 
 Compare two completed runs offline from `bench/`:
@@ -92,8 +93,17 @@ For all seven groups and the shortfalls from run 52509511730, use
 It keeps the ten warm rows, adds the short kernel tools and `log-20`, Go
 `head`, `staged`, `status-untracked`, `add-all`, `stash` and `worktree-list`, a larger SSH fetch
 and small upkeep. Include the Git-primed cache controls and Linux cold rows.
-The four shards use two jobs per OS, 20 pairs each: 16 samples plus plan
-and join, with the same two-wave budget. This is diagnostic, not five hosts.
+The four shards use two jobs per OS, 20 pairs each: 16 samples plus plan,
+two builds and join, with the same two-wave budget. This is diagnostic, not
+five hosts.
+
+Each system builds its own native release once. A queued or failed build
+on one system does not block samples on the other. Check that the SHA-256
+printed by each restore matches that system's producer. Each sample still
+installs its own Git and runs on a separate hosted machine. Compact runs
+use three Linux and two Mac slots. The APFS-only plan omits Linux entirely.
+The join publishes available summaries before checking the planned artifact
+names and platform verdicts. A partial summary is not an acceptance result.
 
 ### Complete revision
 

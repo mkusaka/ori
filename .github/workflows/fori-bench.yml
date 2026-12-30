@@ -59,30 +59,63 @@ jobs:
     outputs:
       shards: ${{ steps.select.outputs.shards }}
       runners: ${{ steps.select.outputs.runners }}
+      linux: ${{ steps.select.outputs.linux }}
+      macos: ${{ steps.select.outputs.macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - run: python3 -B -m unittest discover -s crates/fori/bench -p test_check_samples.py
       - id: select
         env:
           OPS: ${{ inputs.operations }}
         run: python3 crates/fori/bench/shards.py bench --runners >> "$GITHUB_OUTPUT"
-  sample:
+  # A queued Mac build must not hold up Linux measurements, or vice versa.
+  linux-tools:
     needs: plan
-    timeout-minutes: ${{ matrix.shard.hour && 20 || startsWith(github.ref_name, 'fori-ci/bench-design-') && 90 || 25 }}
-    strategy:
-      # Runners are few and shared with other runs.
-      max-parallel: ${{ (startsWith(github.ref_name, 'fori-ci/bench-compact-') || startsWith(github.ref_name, 'fori-ci/ops-compact-')) && 5 || 10 }}
-      fail-fast: false
-      matrix:
-        replica: ${{ fromJSON(needs.plan.outputs.runners) }}
-        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
-    runs-on: ${{ matrix.replica.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    if: needs.plan.outputs.linux != ''
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps: &build
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: ./crates/fori/ci
+      - run: bash crates/fori/ci/compat_clients.sh pack-bench
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: &client bench-client-${{ runner.os }}-${{ runner.arch }}
+          path: bench-client.tar
+          retention-days: 3
+          if-no-files-found: error
+  macos-tools:
+    needs: plan
+    if: needs.plan.outputs.macos != ''
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps: *build
+  sample:
+    needs: [plan, linux-tools]
+    if: needs.plan.outputs.linux != ''
+    timeout-minutes: &timeout ${{ matrix.shard.hour && 20 || startsWith(github.ref_name, 'fori-ci/bench-design-') && 90 || 25 }}
+    strategy:
+      # Split the existing ten slots equally, or three plus two for compact runs.
+      max-parallel: ${{ (startsWith(github.ref_name, 'fori-ci/bench-compact-') || startsWith(github.ref_name, 'fori-ci/ops-compact-')) && 3 || 5 }}
+      fail-fast: false
+      matrix:
+        replica: ${{ fromJSON(needs.plan.outputs.linux) }}
+        shard: &shards ${{ fromJSON(needs.plan.outputs.shards) }}
+    runs-on: ${{ matrix.replica.os }}
+    steps: &measure
+      - *checkout
+      - uses: ./crates/fori/ci
+        with:
+          mode: controls
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: *client
+      - run: bash crates/fori/ci/compat_clients.sh restore-bench
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/fori-packs
@@ -135,9 +168,21 @@ jobs:
             samples.json
             summary.md
           if-no-files-found: error
+  sample-macos:
+    needs: [plan, macos-tools]
+    if: needs.plan.outputs.macos != ''
+    timeout-minutes: *timeout
+    strategy:
+      max-parallel: ${{ (startsWith(github.ref_name, 'fori-ci/bench-compact-') || startsWith(github.ref_name, 'fori-ci/ops-compact-')) && 2 || 5 }}
+      fail-fast: false
+      matrix:
+        replica: ${{ fromJSON(needs.plan.outputs.macos) }}
+        shard: *shards
+    runs-on: ${{ matrix.replica.os }}
+    steps: *measure
   join:
     timeout-minutes: 15
-    needs: sample
+    needs: [plan, sample, sample-macos]
     if: ${{ !cancelled() && !startsWith(github.ref_name, 'fori-ci/bench-storage-') }}
     runs-on: ubuntu-24.04
     steps:
@@ -170,3 +215,11 @@ jobs:
         with:
           name: summary
           path: summary.md
+      - name: Require every planned sample even when one platform failed
+        if: ${{ !cancelled() && needs.plan.result == 'success' }}
+        env:
+          REPLICAS: ${{ needs.plan.outputs.runners }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
+          LINUX: ${{ needs.sample.result }}
+          MACOS: ${{ needs.sample-macos.result }}
+        run: python3 crates/fori/bench/check_samples.py
