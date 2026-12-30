@@ -319,6 +319,23 @@ For matched jobs `hour_compare.py` ranks the three walk counters and the
 unattributed remainder of that same clocked walk. The remainder is clipped
 at zero for microsecond rounding. A large remainder is not body time.
 
+Within the same clocked walk, new profiles split `walk_body_ns` for verified
+whole packed trees that fit the decoder buffer. `tree_decode_ns` measures
+inflation including input refills, `tree_hash_ns` covers the canonical Git
+object header and body check, and `tree_output_ns` covers inflater handoff
+and output into the walk buffer. The rest of body time includes lookup,
+pack headers, decoder setup, other kinds, deltas, loose reads and clock
+overhead. These are nested intervals, not extra time to add to the walk.
+The extra clock reads can change the outer diagnostic; compare native pairs
+for speed. Neither the range probe nor native trials enable these clocks.
+
+`tree_count` and `tree_bytes` must match the buffered counts from the
+separately restored range probe. `tree_compressed` counts consumed zlib
+bytes, not encoded pack headers, readahead or physical reads. No buffered
+trees gives explicit zeroes. Profiles predating this split omit all six
+fields; partial splits are rejected. Across different CPU models only the
+work counts are compared.
+
 New `pack_overlap.sources` counters describe successful first-time parses
 in the boundary scan, not visits to already marked offsets. `targets` counts
 distinct requested offsets; `ofs` and `ref` include incidental delta bases,

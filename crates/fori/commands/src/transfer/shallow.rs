@@ -174,6 +174,9 @@ impl<H: HashKind> Boundary<H> {
         // Only the dedicated work probe pays for per-object clocks. Keep
         // range tracing and the normal walk phase measurement separate.
         let detail = std::env::var_os("FORI_TRACE_FETCH_WORK").is_some();
+        if detail {
+            reader.measure_tree_work();
+        }
         let mut headers = Duration::ZERO;
         let mut bodies = Duration::ZERO;
         let mut links = Duration::ZERO;
@@ -252,6 +255,7 @@ impl<H: HashKind> Boundary<H> {
             }
         }
         if detail {
+            reader.report_tree_work();
             fori_core::trace::number("fetch", "walk_header_ns", headers.as_nanos());
             fori_core::trace::number("fetch", "walk_body_ns", bodies.as_nanos());
             fori_core::trace::number("fetch", "walk_links_ns", links.as_nanos());
