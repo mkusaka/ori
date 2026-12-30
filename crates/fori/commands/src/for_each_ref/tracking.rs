@@ -1,8 +1,15 @@
 use super::Reader;
-use crate::output_error;
+use crate::{
+    output_error,
+    transfer::refspec::{Mode, Spec},
+};
 use fori_core::{Error, HashKind, Id, Result};
+use fori_refs::{RefName, RefStore};
 use fori_repo::Config;
-use std::io::Write;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+};
 
 pub(crate) struct Tracking<'a> {
     pub branch: &'a [u8],
@@ -11,48 +18,163 @@ pub(crate) struct Tracking<'a> {
     pub(crate) target: Vec<u8>,
 }
 
-pub(crate) fn read(config: &Config) -> Result<Vec<Tracking<'_>>> {
-    let mut records = Vec::new();
-    for (_, key, merge) in config.entries() {
-        let Some(branch) = key.strip_prefix(b"branch.").and_then(|b| b.strip_suffix(b".merge")) else { continue };
-        let Some(merge) = merge else { continue };
-        if records.iter().any(|t: &Tracking<'_>| t.branch == branch) {
-            continue;
+// Unlike a fetch, tracking lookup preserves shorthand destinations verbatim.
+fn expand(spec: Spec<'_>, name: &[u8]) -> Option<Vec<u8>> {
+    let dst = spec.destination?;
+    if !spec.wildcard() {
+        return (spec.source == name).then(|| dst.to_vec());
+    }
+    let mut source = spec.source.split(|&b| b == b'*');
+    let middle = name.strip_prefix(source.next()?)?.strip_suffix(source.next()?)?;
+    let mut parts = dst.split(|&b| b == b'*');
+    Some([parts.next()?, middle, parts.next()?].concat())
+}
+
+#[derive(Default)]
+pub(crate) struct FetchMap<'a> {
+    reverse: bool,
+    exact: BTreeMap<&'a [u8], (usize, &'a [u8])>,
+    sources: BTreeSet<&'a [u8]>,
+    patterns: Vec<Spec<'a>>,
+    excluded: BTreeSet<&'a [u8]>,
+    negatives: Vec<Spec<'a>>,
+}
+
+impl<'a> FetchMap<'a> {
+    pub(crate) fn new(reverse: bool) -> Self {
+        Self { reverse, ..Self::default() }
+    }
+
+    pub(crate) fn add(&mut self, raw: Option<&'a [u8]>) -> Result<()> {
+        let spec = Spec::fetch(raw.ok_or_else(|| Error::invalid("empty remote fetch refspec"))?)?;
+        match (spec.mode, spec.wildcard()) {
+            (Mode::Exclude, true) => self.negatives.push(spec),
+            (Mode::Exclude, false) => {
+                self.excluded.insert(spec.source);
+            }
+            (_, true) => self.patterns.push(spec),
+            (_, false) => {
+                self.sources.insert(spec.source);
+                if let Some(dst) = spec.destination {
+                    let (from, to) = if self.reverse { (dst, spec.source) } else { (spec.source, dst) };
+                    // Only patterns preceding this first exact mapping can outrank it.
+                    self.exact.entry(from).or_insert((self.patterns.len(), to));
+                }
+            }
         }
-        let remote = config.branch_values(branch, b".remote").flatten().next_back().unwrap_or(b"origin");
+        Ok(())
+    }
+
+    pub(crate) fn lookup(&self, name: &[u8]) -> Option<Vec<u8>> {
+        let reversed = |spec: Spec<'a>| Spec {
+            source: spec.destination.unwrap_or(spec.source),
+            destination: Some(spec.source),
+            mode: spec.mode,
+        };
+        // refspec_find_negative_match checks exact sources and reverses wildcard
+        // destinations before testing exclusions, regardless of config order.
+        if !self.excluded.is_empty() || !self.negatives.is_empty() {
+            let excluded = |src: &[u8]| self.excluded.contains(src) || self.negatives.iter().any(|s| s.matches(src));
+            if self.sources.contains(name) && excluded(name)
+                || self.patterns.iter().any(|&s| expand(reversed(s), name).is_some_and(|src| excluded(&src)))
+            {
+                return None;
+            }
+        }
+        let exact = self.exact.get(name);
+        let limit = exact.map_or(self.patterns.len(), |&(n, _)| n);
+        self.patterns
+            .iter()
+            .take(limit)
+            .find_map(|&s| expand(if self.reverse { reversed(s) } else { s }, name))
+            .or_else(|| exact.map(|&(_, dst)| dst.to_vec()))
+    }
+}
+
+pub(crate) fn find<'a>(records: &'a [Tracking<'_>], branch: &[u8]) -> Option<&'a Tracking<'a>> {
+    records.binary_search_by(|record| record.branch.cmp(branch)).ok().and_then(|i| records.get(i))
+}
+
+pub(crate) fn read(config: &Config) -> Result<Vec<Tracking<'_>>> {
+    let mut branches = BTreeMap::new();
+    for (source, full, value) in config.entries() {
+        let Some(key) = full.strip_prefix(b"branch.") else { continue };
+        let required = || {
+            value.ok_or_else(|| {
+                let key = String::from_utf8_lossy(full);
+                if source.scope == fori_repo::Scope::Command {
+                    eprintln!("error: missing value for '{key}'");
+                    return Error::invalid(format!("unable to parse '{key}' from command-line config"));
+                }
+                Error::invalid(format!("missing value for '{key}'"))
+            })
+        };
+        if let Some(branch) = key.strip_suffix(b".remote") {
+            branches.entry(branch).or_insert((None, None)).0 = Some(required()?);
+        } else if let Some(branch) = key.strip_suffix(b".merge") {
+            branches.entry(branch).or_insert((None, None)).1.get_or_insert(required()?);
+        }
+    }
+    let mut fetch = BTreeMap::new();
+    for &(remote, merge) in branches.values() {
+        if let (Some(remote), Some(_)) = (remote, merge)
+            && remote != b"."
+        {
+            fetch.entry(remote).or_insert_with(FetchMap::default);
+        }
+    }
+    for (remote, value) in config.remote_fields(b".fetch") {
+        if let Some(specs) = fetch.get_mut(remote) {
+            specs.add(value)?;
+        }
+    }
+    let mut records = Vec::new();
+    for (branch, pair) in branches {
+        let (Some(remote), Some(merge)) = pair else { continue };
         let mut target = Vec::new();
         if remote == b"." {
             if !merge.starts_with(b"refs/") && merge != b"HEAD" && !merge.is_empty() {
                 target.extend_from_slice(b"refs/heads/");
             }
             target.extend_from_slice(merge);
-        } else {
-            for (name, spec) in config.remote_fields(b".fetch") {
-                if name != remote {
-                    continue;
-                }
-                let Some(spec) = spec else { continue };
-                let mut sides = spec.strip_prefix(b"+").unwrap_or(spec).splitn(2, |&b| b == b':');
-                let Some(src) = sides.next() else { continue };
-                if src.starts_with(b"^") {
-                    return Err(Error::unsupported("negative remote fetch mapping"));
-                }
-                let Some(dst) = sides.next() else { continue };
-                if src == merge {
-                    target.extend_from_slice(dst);
-                    break;
-                }
-                if let Some(prefix) = src.strip_suffix(b"*")
-                    && let Some(rest) = merge.strip_prefix(prefix)
-                    && let Some(to) = dst.strip_suffix(b"*")
-                {
-                    target.extend_from_slice(to);
-                    target.extend_from_slice(rest);
-                    break;
-                }
-            }
+        } else if let Some(specs) = fetch.get(remote) {
+            target = specs.lookup(merge).unwrap_or_default();
         }
         records.push(Tracking { branch, remote, merge, target });
+    }
+    Ok(records)
+}
+
+// Git's set_merge disambiguates a local shorthand against all ref namespaces.
+// Missing and ambiguous names retain the original spelling, not an assumed head.
+pub(crate) fn local_target<H: HashKind>(store: &dyn RefStore<H>, merge: &[u8]) -> Result<Vec<u8>> {
+    let mut found = None;
+    for &(prefix, suffix) in crate::revision::REF_RULES {
+        let candidate = [prefix, merge, suffix].concat();
+        let Ok(name) = RefName::new(&candidate) else { continue };
+        if prefix.is_empty() && !name.is_root() {
+            continue;
+        }
+        let resolved = store.resolve(name)?;
+        if resolved.id.is_some() && found.replace(resolved.name).is_some() {
+            return Ok(merge.to_vec());
+        }
+    }
+    Ok(found.unwrap_or_else(|| merge.to_vec()))
+}
+
+impl Tracking<'_> {
+    pub(crate) fn shorthand(&self) -> bool {
+        self.remote == b"." && !self.merge.starts_with(b"refs/") && !self.merge.is_empty()
+    }
+}
+
+pub(crate) fn read_with<'a, H: HashKind>(config: &'a Config, store: &dyn RefStore<H>) -> Result<Vec<Tracking<'a>>> {
+    let mut records = read(config)?;
+    for record in &mut records {
+        if record.shorthand() {
+            record.target = local_target(store, record.merge)?;
+        }
     }
     Ok(records)
 }
@@ -95,25 +217,10 @@ impl<H: HashKind> Reader<'_, H> {
                         return Err(Error::unsupported("negative push mapping"));
                     }
                     let spec = crate::transfer::refspec::Spec::fetch(spec)?;
-                    let Some(dst) = spec.destination else { continue };
-                    if !spec.matches(name) {
-                        continue;
+                    if let Some(mapped) = expand(spec, name) {
+                        out.extend_from_slice(&mapped);
+                        break;
                     }
-                    // Unlike fetch, this atom preserves a shorthand destination verbatim.
-                    if spec.wildcard() {
-                        let mut source = spec.source.split(|&b| b == b'*');
-                        let capture = name
-                            .strip_prefix(source.next().unwrap_or_default())
-                            .and_then(|rest| rest.strip_suffix(source.next().unwrap_or_default()))
-                            .ok_or_else(|| Error::invalid("invalid push mapping"))?;
-                        let mut parts = dst.split(|&b| b == b'*');
-                        out.extend_from_slice(parts.next().unwrap_or_default());
-                        out.extend_from_slice(capture);
-                        out.extend_from_slice(parts.next().unwrap_or_default());
-                    } else {
-                        out.extend_from_slice(dst);
-                    }
-                    break;
                 }
                 return Ok(());
             }
@@ -126,7 +233,7 @@ impl<H: HashKind> Reader<'_, H> {
             };
             &pushed
         } else {
-            let Some(t) = self.tracking.iter().find(|t| t.branch == branch) else { return Ok(()) };
+            let Some(t) = find(self.tracking, branch).filter(|t| !t.target.is_empty()) else { return Ok(()) };
             match arg {
                 b"remotename" => return self.name(t.remote, b"", out),
                 b"remoteref" => return self.name(t.merge, b"", out),

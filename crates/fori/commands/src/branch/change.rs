@@ -4,7 +4,7 @@ pub(crate) use protected::in_use_batch;
 mod recursive;
 mod relocate;
 pub(crate) mod tracking;
-use crate::{Context, ExitStatus, config, effects::refs, ranges, revision};
+use crate::{Context, ExitStatus, config, effects::refs, for_each_ref::tracking as upstream, ranges, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_refs::{Follow, RefName, RefStore, Target};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt, path::PathBuf};
@@ -341,6 +341,11 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let mut messages = Vec::new();
     let mut sections = Vec::new();
     let protected = protected::Protected::read(ctx, store, None)?;
+    let upstreams =
+        if !opts.force && !opts.remote { upstream::read_with(&ctx.repo.config, store)? } else { Vec::new() };
+    let mut bases = std::collections::BTreeMap::new();
+    let mut local = std::collections::BTreeMap::new();
+    let mut history = None;
     let prefix = if opts.remote { b"refs/remotes/".as_slice() } else { b"refs/heads/" };
     let kind = if opts.remote { "remote-tracking branch" } else { "branch" };
     for &short in &opts.names {
@@ -406,24 +411,56 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             && !broken
             && !opts.force
             && !opts.remote
-            && !tracking::upstream(&ctx.repo.config, store, short)?
-                .or(head.id)
-                .map(|tip| ranges::history(ctx, &objects)?.is_ancestor(id, tip))
-                .transpose()?
-                .unwrap_or(false)
         {
+            let tracked = upstream::find(&upstreams, short).filter(|r| !r.target.is_empty());
+            let upstream = tracked.map(|r| store.resolve(RefName::new(&r.target)?)).transpose()?;
+            let tip = upstream.as_ref().and_then(|r| r.id);
+            let walk = match &mut history {
+                Some(walk) => walk,
+                None => history.insert(ranges::history(ctx, &objects)?),
+            };
+            let merged = tip.or(head.id).map(|base| walk.is_ancestor(id, base)).transpose()?.unwrap_or(false);
             let label = String::from_utf8_lossy(short);
-            eprintln!("error: the branch '{label}' is not fully merged");
-            if ctx.repo.config.boolean("advice.forcedeletebranch", true)? {
-                eprintln!("hint: If you are sure you want to delete it, run 'git branch -D {label}'");
-                if ctx.repo.config.raw("advice.forcedeletebranch").is_none() {
+            if let (Some(base), Some(current), Some(reference)) = (tip, head.id, &upstream)
+                && base != current
+                && walk.is_ancestor(id, current)? != merged
+            {
+                let name = String::from_utf8_lossy(&reference.name);
+                if merged {
                     eprintln!(
-                        "hint: Disable this message with \"git config set --global advice.forceDeleteBranch false\""
+                        "warning: deleting branch '{label}' that has been merged to\n         '{name}', but not yet merged to HEAD"
+                    );
+                } else {
+                    eprintln!(
+                        "warning: not deleting branch '{label}' that is not yet merged to\n         '{name}', even though it is merged to HEAD"
                     );
                 }
             }
-            result = ExitStatus::Failure;
-            continue;
+            if merged {
+                if let Some(record) = tracked {
+                    if record.shorthand() {
+                        local.insert(record.merge, record.target.as_slice());
+                    }
+                    if bases.insert(record.target.as_slice(), tip).is_some_and(|prior| prior != tip) {
+                        return Err(Error::invalid("merge target changed during branch deletion"));
+                    }
+                }
+                if tip.is_none() {
+                    bases.insert(b"HEAD".as_slice(), head.id);
+                }
+            } else {
+                eprintln!("error: the branch '{label}' is not fully merged");
+                if ctx.repo.config.boolean("advice.forcedeletebranch", true)? {
+                    eprintln!("hint: If you are sure you want to delete it, run 'git branch -D {label}'");
+                    if ctx.repo.config.raw("advice.forcedeletebranch").is_none() {
+                        eprintln!(
+                            "hint: Disable this message with \"git config set --global advice.forceDeleteBranch false\""
+                        );
+                    }
+                }
+                result = ExitStatus::Failure;
+                continue;
+            }
         }
         if !opts.quiet {
             let hex;
@@ -444,10 +481,20 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
         names.push(refs::UnconditionalDelete(full));
         observed.push(target);
     }
-    // Keep the hook's null old ID, but recheck the tips and checkouts under the branch locks.
+    // Keep the hook's null old ID, but recheck tips, checkouts and merge evidence under the branch locks.
     if !refs::delete_names(ctx, store, &names, || {
         let keys: Vec<_> = names.iter().map(|n| n.0.as_slice()).collect();
         let occupied = in_use_batch(ctx, store, &keys)?;
+        for (&merge, expected) in &local {
+            if upstream::local_target(store, merge)? != *expected {
+                return Err(Error::invalid("local upstream changed during branch deletion"));
+            }
+        }
+        for (&base, &expected) in &bases {
+            if store.resolve(RefName::new(base)?)?.id != expected {
+                return Err(Error::invalid("merge target changed during branch deletion"));
+            }
+        }
         for ((refs::UnconditionalDelete(name), target), owner) in names.iter().zip(&observed).zip(occupied) {
             if store.read(RefName::for_deletion(name)?)?.as_ref() != Some(target) || owner.is_some() {
                 return Err(Error::invalid("branch changed or checked out during deletion"));
