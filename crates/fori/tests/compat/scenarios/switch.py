@@ -4401,6 +4401,114 @@ def force_obstructions(r):
     yield step('switch', '-f', 'main')
 
 
+def discard_untracked(r, case, preserve):
+    patch_seed(r)
+    r.write('old', b'tracked\n')
+    r.setup('add', 'old')
+    r.setup('commit', '-qm', 'old')
+    r.setup('switch', '-qc', 'target')
+    r.setup('rm', 'old')
+    os.utime(r.write('a', b'incoming\n'), (1577880010,) * 2)
+    if case in ('incoming', 'parent', 'directory-blocker'):
+        r.write('old/child' if case == 'parent' else 'old', b'new target\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'target')
+    r.setup('switch', '-q', 'main')
+    r.setup('rm', 'old')
+    edit = r.write('a', b'unsaved\n')
+    if case == 'ignored':
+        r.write('.git/info/exclude', b'old\n')
+    if case == 'link':
+        local = r.root/'old'
+        local.symlink_to('absent')
+    else:
+        local = r.write('old/private' if case in ('directory', 'directory-blocker') else 'old', b'private\n')
+        os.link(local, r.root/'alias')
+    original = local.lstat()
+    before = branch_state(r)
+    flags = ['--no-overwrite-ignore'] if preserve else ['-f', '--no-force']
+    yield step('switch', '--discard-changes', *flags, 'target')
+    assert os.path.samestat(original, local.lstat())
+    if case == 'link':
+        assert os.readlink(local) == 'absent'
+    else:
+        assert local.read_bytes() == b'private\n' and local.samefile(r.root/'alias')
+    if case in ('incoming', 'parent', 'directory-blocker'):
+        assert before == branch_state(r) and edit.read_bytes() == b'unsaved\n'
+    else:
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/target\n'
+        assert edit.read_bytes() == r.setup('show', ':a') == b'incoming\n'
+        assert not r.setup('ls-files', '--', 'old')
+
+
+def deleted_directory(r, command, case):
+    patch_seed(r)
+    r.write('old', b'tracked\n')
+    r.setup('add', 'old')
+    r.setup('commit', '-qm', 'old')
+    r.setup('switch', '-qc', 'target')
+    r.setup('rm', 'old')
+    r.write('a', b'incoming\n')
+    if case in ('sibling', 'collision', 'parent'):
+        r.write('old/child', b'incoming child\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'target')
+    r.setup('switch', '-q', 'main')
+    r.setup('rm', 'old')
+    if case in ('ignored', 'protected'):
+        r.write('.git/info/exclude', b'old/local\n')
+    name = {'parent': 'old', 'collision': 'old/child'}.get(case, 'old/local')
+    local = r.write(name, b'untracked\n')
+    identity = local.stat()
+    before = branch_state(r)
+    flags = ['--no-overwrite-ignore'] if case == 'protected' else []
+    yield step(command, *flags, 'target')
+    assert os.path.samestat(identity, local.stat()) and local.read_bytes() == b'untracked\n'
+    if case == 'ignored':
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/target\n'
+        assert (r.root/'a').read_bytes() == b'incoming\n'
+    else:
+        assert before == branch_state(r) and (r.root/'a').read_bytes() == b'first\n'
+        if case == 'sibling':
+            assert not (r.root/'old/child').exists()
+
+
+def blocked_groups(r, command, case, advice):
+    patch_seed(r)
+    r.write('z', b'tracked\n')
+    r.setup('add', 'z')
+    r.setup('commit', '-qm', 'tracked')
+    r.setup('switch', '-qc', 'target')
+    r.setup('rm', 'z')
+    for name in ('a', 'new', 'parent/first', 'parent/second'):
+        r.write(name, b'incoming\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'target')
+    r.setup('switch', '-q', 'main')
+    if advice == 'config':
+        r.setup('config', 'advice.commitBeforeMerge', 'false')
+    elif advice == 'env':
+        r.env['GIT_ADVICE'] = '0'
+    files = []
+    if case in ('both', 'mixed'):
+        files.append(r.write('a', b'local edit\n'))
+    if case == 'both':
+        files.append(r.write('z', b'staged\n'))
+        r.setup('add', 'z')
+    if case in ('removed', 'mixed'):
+        r.setup('rm', '--cached', 'z')
+        files.append(r.write('z', b'not tracked\n'))
+    if case in ('repeated', 'mixed'):
+        files.append(r.write('parent', b'blocking two paths\n'))
+        files.append(r.write('new/file' if case == 'mixed' else 'new', b'untracked\n'))
+    saved = [(f, f.stat(), f.read_bytes()) for f in files]
+    before = branch_state(r)
+    yield step(command, '-q', 'target')
+    assert before == branch_state(r)
+    for path, identity, data in saved:
+        assert os.path.samestat(identity, path.stat()) and path.read_bytes() == data
+
+
 def forced_aliases(r, command):
     seed(r)
     r.setup('switch', '-qc', 'target')
@@ -8495,6 +8603,17 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.push': stash_push, 'stash.create': stash_create, 'stash.autostash': stash_autostash,
          'switch.removed-child': switch_removed_child,
          'switch.ignored-aliases': lambda r: forced_aliases(r, ('switch',)),
+         **{f'switch.discard-old-{case}-{int(preserve)}': pin_replaced(
+             lambda r, case=case, preserve=preserve: discard_untracked(r, case, preserve))
+            for case in ('file', 'ignored', 'link', 'directory', 'incoming', 'parent', 'directory-blocker')
+            for preserve in (False, True)},
+         **{f'{cmd}.deleted-dir-{case}': pin_replaced(
+             lambda r, cmd=cmd, case=case: deleted_directory(r, cmd, case))
+            for cmd in ('switch', 'checkout') for case in ('local', 'ignored', 'protected', 'sibling', 'collision', 'parent')},
+         **{f'{cmd}.blocked-groups-{case}-{advice}':
+             lambda r, cmd=cmd, case=case, advice=advice: blocked_groups(r, cmd, case, advice)
+            for cmd in ('switch', 'checkout') for case in ('both', 'removed', 'repeated', 'mixed')
+            for advice in ('default', 'config', 'env')},
          'switch.discard-aliases': lambda r: forced_aliases(r, ('switch', '--discard-changes')),
          'checkout.force-aliases': lambda r: forced_aliases(r, ('checkout', '-f')),
          'read-tree.reset-aliases': lambda r: forced_aliases(r, ('read-tree', '--reset', '-u')),

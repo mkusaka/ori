@@ -2720,6 +2720,36 @@ def ambiguous_start(base, trace, table):
     r.git('fsck --strict')
 
 
+def discard_deleted(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    seed.git('switch -qc target')
+    seed.git('rm two')
+    (seed.root/'one').write_bytes(b'incoming\n')
+    seed.git('commit -qam target')
+    seed.git('switch -q main')
+    seed.git('rm two')
+
+    def prepare(key):
+        r = Repo(base/key, FORI, trace, table, seed=seed)
+        one, two = r.root/'one', r.root/'two'
+        one.write_bytes(b'unsaved\n')
+        two.write_bytes(b'untracked\n')
+        os.link(two, r.root/'alias')
+        return r, [one]
+
+    def verify(r):
+        check(r.oid() == seed.oid('target') and r.git('symbolic-ref HEAD') == b'refs/heads/target', 'wrong target')
+        check((r.root/'one').read_bytes() == b'incoming\n' and r.git('show :one') == b'incoming', 'tracked edit')
+        two = r.root/'two'
+        check(two.samefile(r.root/'alias') and two.read_bytes() == b'untracked\n', 'lost untracked file')
+        check(not r.git('ls-files -- two alias'), 'untracked file staged')
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+    transition_faults(trace, 'switch --discard-changes --no-overwrite-ignore target', 'discard-deleted', prepare, verify)
+    print('discard staged deletion', table, 'PASS recovery and retry')
+
+
 def forced_transition(base, trace, cmd, kind):
     table = kind in ('tree', 'ignored', 'delete', 'replace', 'remote-explicit', 'detach-switch', 'prior-switch')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
@@ -2967,6 +2997,7 @@ if __name__ == '__main__':
         path_list_preflight(root/'path-list-preflight', trace)
         for table in (False, True):
             source_list_preflight(root/f'source-list-{table}', trace, table)
+            discard_deleted(root/f'discard-deleted-{table}', trace, table)
         for table in (False, True):
             restore_selection_preflight(root/f'restore-selection-{table}', trace, table)
             patch_list_preflight(root/f'patch-list-{table}', trace, table)

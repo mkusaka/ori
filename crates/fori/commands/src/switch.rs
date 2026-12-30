@@ -2053,6 +2053,11 @@ fn install_checked<H: HashKind>(
         if next.is_some_and(|item| item.mode == 0o120000) {
             state.path.check_symlink(hfs, ntfs)?;
         }
+        // A staged deletion absent from the destination has nothing to reset.
+        // An incoming child still checks its own parent obstruction below.
+        if operation == Operation::DiscardTracked && index.is_none() && next.is_none() {
+            continue;
+        }
         if force && sparse_rules.is_none() && index == next && entry.is_some_and(|e| e.flags.skip_worktree) {
             continue;
         }
@@ -2254,10 +2259,31 @@ fn install_checked<H: HashKind>(
                 && index.is_none()
                 && next.is_none()
                 && work.blocker(state.path)?.is_none()
-                && work.stat(state.path)?.is_some_and(|file| file.mode & 0o170000 != 0o040000)
-                && (preserve_ignored || !is_ignored(state.path, false)?)
+                && let Some(file) = work.stat(state.path)?
             {
-                untracked_removals.push(path);
+                if file.mode & 0o170000 == 0o040000 {
+                    let mut cursor = base.index.cursor();
+                    let mut failure = None;
+                    let vacant = work.vacant_after(state.path, |leaf| {
+                        let mut allowed = || -> Result<bool> {
+                            Ok(cursor.get(leaf, 0)?.is_some()
+                                || !preserve_ignored && is_ignored(RepoPath::checked(leaf, hfs, ntfs)?, false)?)
+                        };
+                        allowed().unwrap_or_else(|err| {
+                            failure = Some(err);
+                            false
+                        })
+                    })?;
+                    if let Some(err) = failure {
+                        return Err(err);
+                    }
+                    if !vacant {
+                        directories.insert(path);
+                        untracked_removals.push(path);
+                    }
+                } else if preserve_ignored || !is_ignored(state.path, false)? {
+                    untracked_removals.push(path);
+                }
             }
             // A staged addition survives a two-tree checkout. If an incoming
             // file would replace its parent, the directory cannot be vacated.
@@ -2279,11 +2305,13 @@ fn install_checked<H: HashKind>(
                     *retry = true;
                 } else {
                     report(
+                        ctx,
                         &[(state.path, Refusal::Modified)],
                         operation == Operation::Integrate,
                         &directories,
                         &parents,
-                    );
+                        &[],
+                    )?;
                 }
                 return Ok(false);
             }
@@ -2399,11 +2427,13 @@ fn install_checked<H: HashKind>(
                         && (preserve_ignored || !work.ignored(&fori_repo::Ignore::open(&ctx.repo)?, child, false)?)
                     {
                         report(
+                            ctx,
                             &[(child, Refusal::Untracked)],
                             operation == Operation::Integrate,
                             &directories,
                             &parents,
-                        );
+                            &[],
+                        )?;
                         return Ok(false);
                     }
                     return Err(Error::unsupported("checkout into populated submodule"));
@@ -2606,18 +2636,16 @@ fn install_checked<H: HashKind>(
     }
     if !untracked_removals.is_empty() {
         // A staged deletion also needs the -m recovery ref before the protected reset.
-        if !preserve_ignored && let Some(retry) = retry {
+        if !preserve_ignored
+            && !untracked_removals.iter().any(|path| directories.contains(path))
+            && let Some(retry) = retry
+        {
             *retry = true;
             return Ok(false);
         }
-        eprintln!("error: The following untracked working tree files would be removed by checkout:");
-        for path in untracked_removals {
-            eprintln!("\t{}", String::from_utf8_lossy(path));
-        }
-        if ctx.repo.config.boolean("advice.commitbeforemerge", true)? {
-            eprintln!("Please move or remove them before you switch branches.");
-        }
-        eprintln!("Aborting");
+        let reasons: Vec<_> =
+            paths.into_iter().filter_map(|state| state.decide(mode).err().map(|reason| (state.path, reason))).collect();
+        report(ctx, &reasons, false, &directories, &parents, &untracked_removals)?;
         return Ok(false);
     }
     let mut plan = match plan(paths, mode)? {
@@ -2650,7 +2678,7 @@ fn install_checked<H: HashKind>(
             {
                 *retry = true;
             } else {
-                report(&reasons, operation == Operation::Integrate, &directories, &parents);
+                report(ctx, &reasons, operation == Operation::Integrate, &directories, &parents, &[])?;
             }
             return Ok(false);
         }
@@ -3079,47 +3107,88 @@ pub(super) fn report_untracked(name: &[u8], directory: bool) {
 }
 
 fn report(
+    ctx: &Context<'_>,
     reasons: &[(RepoPath<'_>, Refusal)],
     merge: bool,
     directories: &std::collections::BTreeSet<&[u8]>,
     parents: &std::collections::BTreeMap<&[u8], &[u8]>,
-) {
+    removed: &[&[u8]],
+) -> Result<()> {
+    use std::io::Write;
     let (action, verb) = if merge { ("merge", "merge") } else { ("checkout", "switch branches") };
-    for untracked in [false, true] {
-        if untracked && !directories.is_empty() {
-            eprintln!("error: Updating the following directories would lose untracked files in them:");
-            for path in directories {
-                eprintln!("\t{}", String::from_utf8_lossy(path));
-            }
-            eprintln!();
-        }
-        let mut items = reasons
-            .iter()
-            .filter(|(path, reason)| {
-                (*reason == Refusal::Untracked) == untracked && (!untracked || !directories.contains(path.as_bytes()))
-            })
-            .peekable();
-        if items.peek().is_none() {
-            continue;
-        }
+    let advice = crate::advice(&ctx.repo.config, "advice.commitbeforemerge")?;
+    let mut err = std::io::stderr().lock();
+    let write = |e| Error::io("write", "stderr", e);
+    // Git keeps staged and unstaged refusals separate even though their titles match.
+    for group in [Refusal::Staged, Refusal::Modified, Refusal::Untracked] {
+        let untracked = group == Refusal::Untracked;
         if untracked {
-            eprintln!("error: The following untracked working tree files would be overwritten by {action}:");
-        } else {
-            eprintln!("error: Your local changes to the following files would be overwritten by {action}:");
+            rejected_paths(
+                &mut err,
+                "Updating the following directories would lose untracked files in them",
+                directories.iter().copied().filter(|name| {
+                    !reasons
+                        .binary_search_by_key(name, |(p, _)| p.as_bytes())
+                        .ok()
+                        .and_then(|i| reasons.get(i))
+                        .is_some_and(|(_, reason)| *reason == Refusal::Staged)
+                }),
+                "",
+            )
+            .map_err(write)?;
         }
-        let mut last = None;
-        for (path, _) in items {
-            let path = parents.get(path.as_bytes()).copied().unwrap_or(path.as_bytes());
-            if last != Some(path) {
-                eprintln!("\t{}", String::from_utf8_lossy(path));
-                last = Some(path);
+        let paths = reasons.iter().filter_map(|(path, reason)| {
+            let name = path.as_bytes();
+            if *reason != group || untracked && directories.contains(name) {
+                return None;
             }
-        }
-        if untracked {
-            eprintln!("Please move or remove them before you {verb}.");
+            // A rejected removal already accounts for its obstructed children.
+            if untracked
+                && !removed.is_empty()
+                && name
+                    .iter()
+                    .enumerate()
+                    .any(|(i, b)| *b == b'/' && name.get(..i).is_some_and(|p| removed.binary_search(&p).is_ok()))
+            {
+                return None;
+            }
+            Some(parents.get(name).copied().unwrap_or(name))
+        });
+        let (title, hint) = if untracked {
+            ("The following untracked working tree files", "Please move or remove them")
         } else {
-            eprintln!("Please commit your changes or stash them before you {verb}.");
+            ("Your local changes to the following files", "Please commit your changes or stash them")
+        };
+        let hint = if advice { format!("{hint} before you {verb}.") } else { String::new() };
+        rejected_paths(&mut err, &format!("{title} would be overwritten by {action}"), paths, &hint).map_err(write)?;
+        if untracked {
+            rejected_paths(
+                &mut err,
+                &format!("{title} would be removed by {action}"),
+                removed.iter().copied().filter(|name| !directories.contains(name)),
+                &hint,
+            )
+            .map_err(write)?;
         }
     }
-    eprintln!("Aborting");
+    writeln!(err, "Aborting").map_err(write)
+}
+
+fn rejected_paths<'a>(
+    out: &mut impl std::io::Write,
+    title: &str,
+    paths: impl Iterator<Item = &'a [u8]>,
+    hint: &str,
+) -> std::io::Result<()> {
+    let mut paths = paths.peekable();
+    if paths.peek().is_some() {
+        writeln!(out, "error: {title}:")?;
+        for path in paths {
+            out.write_all(b"\t")?;
+            out.write_all(path)?;
+            out.write_all(b"\n")?;
+        }
+        writeln!(out, "{hint}")?;
+    }
+    Ok(())
 }
