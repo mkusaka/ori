@@ -98,20 +98,9 @@ fn template<H: HashKind>(
     tip: Id<H>,
     branch: &[u8],
     cleanup: commit::Cleanup,
+    prefix: &[u8],
     text: &mut Vec<u8>,
 ) -> Result<()> {
-    let prefix = editor::comment(ctx)?;
-    // Git checks the original MERGE_MSG for a cut before normalizing the editor input.
-    let add_cut = cleanup == commit::Cleanup::Scissors && commit::cut_at(text, prefix) == text.len();
-    if cleanup != commit::Cleanup::Verbatim {
-        *text = message::draft(text);
-    }
-    if !ctx.repo.config.boolean("commit.status", true)? {
-        return Ok(());
-    }
-    if add_cut {
-        commit::append_cut(text, prefix);
-    }
     let start = text.len();
     text.extend_from_slice(b"#\n# It looks like you may be committing a merge.\n# If this is not correct, please run\n#\tgit update-ref -d MERGE_HEAD\n# and try again.\n\n");
     message::instructions(text, cleanup);
@@ -286,7 +275,7 @@ pub(super) fn finish<H: HashKind>(
 ) -> Result<Option<Id<H>>> {
     let Ready { tip, tree } = ready;
     let config = &ctx.repo.config;
-    editor::comment(ctx)?;
+    let initial = editor::comment(ctx)?;
     // Noninteractive cherry-pick and revert continuations force --cleanup=strip.
     let editing = matches!(kind, Kind::Merge(..));
     let cleanup = if editing { super::edited_cleanup(ctx)? } else { commit::Cleanup::Strip };
@@ -310,13 +299,26 @@ pub(super) fn finish<H: HashKind>(
         Kind::Merge(..) => (Source::Merge, crate::effects::message::Message::merge_text(ctx)?),
         Kind::Replay(action, _) => replay_draft(ctx, action)?,
     };
+    // The old cut belongs to MERGE_MSG. Choose the editor prefix only after normalization.
+    let add_cut = cleanup == commit::Cleanup::Scissors && commit::cut_at(&text, initial) == text.len();
+    if editing && cleanup != commit::Cleanup::Verbatim {
+        text = message::draft(&text);
+    }
+    let selected = commit::draft_prefix(ctx, &text);
     let mut parents = std::slice::from_ref(&tip);
     let mut author = config.author()?;
     let committer = config.committer()?;
     let action = match kind {
         Kind::Merge(ref next, _) => {
             parents = next;
-            template(ctx, objects, tip, &branch.name, cleanup, &mut text)?;
+            if let Ok(prefix) = &selected
+                && config.boolean("commit.status", true)?
+            {
+                if add_cut {
+                    commit::append_cut(&mut text, prefix);
+                }
+                template(ctx, objects, tip, &branch.name, cleanup, prefix, &mut text)?;
+            }
             b"commit (merge)".as_slice()
         }
         Kind::Replay(Action::Pick, source) => {
@@ -352,6 +354,8 @@ pub(super) fn finish<H: HashKind>(
         return Err(Error::invalid("checkout or message changed during replay"));
     }
     let draft = crate::effects::message::Message::replay(ctx, &text)?;
+    // On exhaustion Git leaves the draft but never invokes the editor or message hooks.
+    let prefix = selected?;
     if let Kind::Replay(operation, id) = kind
         && tree == old
     {
@@ -379,13 +383,12 @@ pub(super) fn finish<H: HashKind>(
     let template = matches!(source, Source::Template).then(|| std::mem::take(&mut text));
     text =
         if editing { draft.read()? } else { crate::effects::message::Message::budget().regular_file(draft.path())?.0 };
-    let prefix = editor::comment(ctx)?;
-    message::clean(&mut text, cleanup, prefix, editing);
+    message::clean(&mut text, cleanup, &prefix, editing);
     if message::empty(&text, cleanup) {
         eprintln!("Aborting commit due to empty commit message.");
         return Ok(None);
     }
-    if template.is_some_and(|initial| commit::untouched(&text, &initial, Some(prefix))) {
+    if template.is_some_and(|initial| commit::untouched(&text, &initial, Some(&prefix))) {
         eprintln!("Aborting commit; you did not edit the message.");
         return Ok(None);
     }

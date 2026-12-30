@@ -153,6 +153,7 @@ pub(crate) fn revert(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     dispatch(ctx, args, Action::Revert)
 }
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString], action: Action) -> Result<ExitStatus> {
+    crate::commit::warn_auto(ctx);
     match ctx.repo.layout.format {
         Format::Sha1 => run::<Sha1>(ctx, args, action),
         Format::Sha256 => run::<Sha256>(ctx, args, action),

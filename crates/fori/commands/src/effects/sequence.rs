@@ -167,6 +167,21 @@ fn draft(dir: &std::path::Path, name: &str, data: &[u8]) -> Result<fori_core::Cl
     file.close()
 }
 
+pub(crate) fn save_failed_message(
+    ctx: &Context<'_>,
+    data: &[u8],
+    prior: Option<crate::prune_packed::Stamp>,
+) -> Result<()> {
+    super::message::Message::budget().charge(data.len())?;
+    let dir = &ctx.repo.layout.git_dir;
+    let lock = draft(dir, "COMMIT_EDITMSG", data)?;
+    let Some(stamp) = prior else { return lock.commit_new() };
+    if !stamp.matches(&dir.join("COMMIT_EDITMSG")) {
+        return Err(Error::invalid("commit message changed before saving draft"));
+    }
+    lock.commit()
+}
+
 pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {
     if name == "BISECT_START" {
         return fresh_bisect(ctx, &[(name, data)], || Ok(()));

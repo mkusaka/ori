@@ -592,7 +592,7 @@ fn author_date(value: &str) -> Result<String> {
 
 // Git commit.c:ignored_log_message_bytes excludes trailing comments and
 // the uncommented conflict list written by older versions.
-fn message_end(message: &[u8], comment: &[u8]) -> usize {
+pub(super) fn message_end(message: &[u8], comment: &[u8]) -> usize {
     let (mut end, mut offset, mut conflicts) = (0, 0, false);
     for line in message.split_inclusive(|&c| c == b'\n') {
         offset += line.len();

@@ -260,6 +260,8 @@ def check_retry(base, trace, kind):
         check_replay_marker(base/'pick-marker'/event, kind, event)
     for command in ('cherry-pick', 'revert'):
         check_resolution_draft(base/'resolution'/command, kind, command)
+    if TOOLS[0] != TOOLS[1]:
+        check_exhausted_draft(base/'exhausted', kind)
     check_replay_input(base/'replay-input', kind)
     for target in ('HEAD', 'topic'):
         check_local_upstream(base/('upstream-'+target), kind, target)
@@ -768,6 +770,22 @@ git rev-parse HEAD >redirected
     if event == 'cleanup':
         assert (r.root/'one').exists() == (not pick) and (r.root/'three').exists() == (not pick)
     r.setup('fsck', '--strict')
+
+
+def check_exhausted_draft(base, kind):
+    from scenarios.sequence import AUTO_FULL
+    r = Repo(base, TOOLS[0], kind)
+    divergence(r, False)
+    r.setup('config', 'core.commentChar', 'auto')
+    tip = r.setup('rev-parse', 'HEAD')
+    draft = r.root/'.git/COMMIT_EDITMSG'
+    r.write('.git/hooks/pre-commit', b'#!/bin/sh\necho peer >.git/COMMIT_EDITMSG\n').chmod(0o755)
+    for existing in (True, False):
+        if not existing:
+            draft.unlink()
+        code, out, _ = r.call(TOOLS[1], ['commit', '--allow-empty', '-e', '-m', AUTO_FULL.decode()])
+        assert code == 128 and not out and draft.read_bytes() == b'peer\n'
+        assert r.setup('rev-parse', 'HEAD') == tip and not draft.with_name('COMMIT_EDITMSG.lock').exists()
 
 
 def check_resolution_draft(base, kind, command):

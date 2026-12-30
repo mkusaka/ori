@@ -2,7 +2,7 @@
 //! refreshed index first. With -a, hooks may replace the held candidate. After HEAD
 //! moves we must not roll it back, even if final index publication fails.
 mod editor;
-pub(crate) use editor::{append_cut, cut_at, message_is_empty, read_template, untouched};
+pub(crate) use editor::{append_cut, cut_at, draft_prefix, message_is_empty, read_template, untouched, warn_auto};
 mod maintenance;
 pub(crate) use maintenance::Auto;
 mod message;
@@ -375,7 +375,8 @@ fn record<H: HashKind>(
     }
     let encoding = encoding.map(<[u8]>::to_vec);
     let mut editor = editor::Editor::prepare(ctx, opts)?;
-    let strip_prefix = if !opts.edit && opts.cleanup == message::Cleanup::Strip {
+    let automatic = editor::automatic(ctx);
+    let mut strip_prefix = if !opts.edit && opts.cleanup == message::Cleanup::Strip {
         Some(crate::config::editor::comment(ctx)?.to_vec())
     } else {
         None
@@ -575,12 +576,12 @@ fn record<H: HashKind>(
         current.as_ref().map(|c| c.tree)
     };
     let author_env = author_environment(&author)?;
-    if let Some(editor) = &mut editor {
-        editor.choose_prefix(ctx, opts, &mut reused, &prefix)?;
+    if automatic && reused.is_none() && editor.as_ref().is_some_and(|e| e.template.is_none()) {
+        reused = Some(opts.read(ctx)?);
     }
     // Prepare optional status text before reserving either index: unsupported
     // display modes must not be discovered after a hook or object write.
-    let mut draft = if let Some(editor) = &editor
+    let (mut draft, mut comments) = if let Some(editor) = &editor
         && opts.paths.is_empty()
         && !opts.interactive
         && !opts.patch
@@ -588,7 +589,7 @@ fn record<H: HashKind>(
     {
         editor.status(ctx, opts, old_tree, &author, &committer)?
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     let mut blobs = summary::Blobs::default();
     let (mut candidate, temporary) = if opts.patch || opts.interactive {
@@ -623,7 +624,7 @@ fn record<H: HashKind>(
         let original = std::mem::replace(&mut ctx.repo.layout.index_file, lock.path().to_owned());
         let staged = editor.status(ctx, opts, old_tree, &author, &committer);
         ctx.repo.layout.index_file = original;
-        draft = staged?;
+        (draft, comments) = staged?;
     }
     ctx.author_env = Some(author_env);
     let layout = &ctx.repo.layout;
@@ -632,6 +633,8 @@ fn record<H: HashKind>(
         .map(Private::editable_path)
         .or_else(|| candidate.lock.as_ref().map(Held::path))
         .unwrap_or(&layout.index_file);
+    let prior_draft =
+        if automatic { crate::prune_packed::Stamp::get(&layout.git_dir.join("COMMIT_EDITMSG"))? } else { None };
     let pre = if opts.verify { ctx.commit_hook(Hook::PreCommit(index), opts.edit)? } else { Outcome::Absent };
     if pre == Outcome::Veto {
         return Ok(ExitStatus::Failure);
@@ -651,6 +654,20 @@ fn record<H: HashKind>(
         message = prefix;
     }
     opts.finish(&mut message, &committer, ctx)?;
+    if automatic {
+        let ch = match editor::choose_comment(&message) {
+            Ok(ch) => ch,
+            Err(error) => {
+                crate::effects::sequence::save_failed_message(ctx, &message, prior_draft)?;
+                return Err(error);
+            }
+        };
+        if let Some(editor) = &mut editor {
+            editor.set_prefix(ch, &mut draft[..comments]);
+        } else if strip_prefix.is_some() {
+            strip_prefix = Some(vec![ch]);
+        }
+    }
     if let Some(editor) = &editor
         && opts.include_status
     {
@@ -811,14 +828,10 @@ fn record<H: HashKind>(
     if !opts.quiet {
         let hex = id.hex();
         let short = revision::abbreviated(&objects, id, &hex, minimum)?;
-        let title = title.trim_ascii_end();
-        let full;
-        let title = if identity.is_empty() {
-            title
-        } else {
-            full = [title, identity.as_slice()].concat();
-            &full
-        };
+        let mut subject = Vec::new();
+        crate::pretty::commit_subject(&message, &mut subject);
+        subject.extend_from_slice(&identity);
+        let title = subject.as_slice();
         if parents.len() > 1 {
             let name = head.name.strip_prefix(b"refs/heads/").unwrap_or(b"detached HEAD");
             return ctx

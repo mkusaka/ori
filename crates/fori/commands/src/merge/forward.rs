@@ -13,6 +13,7 @@ use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    crate::commit::warn_auto(ctx);
     match ctx.repo.layout.format {
         Format::Sha1 => standalone::<Sha1>(ctx, args),
         Format::Sha256 => standalone::<Sha256>(ctx, args),

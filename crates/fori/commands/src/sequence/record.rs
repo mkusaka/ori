@@ -193,13 +193,26 @@ pub(super) fn commit<H: HashKind>(
     };
     let mut text =
         if edited && cleanup != Cleanup::Verbatim { message::draft(&pending.text) } else { pending.text.clone() };
-    if edited {
+    let selected;
+    let prefix = if edited {
+        selected = match crate::commit::draft_prefix(ctx, &text) {
+            Ok(prefix) => prefix,
+            Err(error) => {
+                pending.check(ctx, machine, ready.tip, true)?;
+                crate::effects::message::Message::replay(ctx, &text)?;
+                eprintln!("fatal: {error}");
+                return Ok(Progress::Stopped);
+            }
+        };
         let start = text.len();
         template(ctx, machine, ready.tip, pending.source, &author, &mut text)?;
-        message::comment_instructions(&mut text, start, editor::comment(ctx)?);
-    }
+        message::comment_instructions(&mut text, start, &selected);
+        selected.as_slice()
+    } else {
+        editor::comment(ctx)?
+    };
     let Some(mut text) = prepare(ctx, text, edited)? else { return Ok(Progress::Stopped) };
-    message::clean(&mut text, cleanup, editor::comment(ctx)?, edited);
+    message::clean(&mut text, cleanup, prefix, edited);
     if edited && message::empty(&text, cleanup) {
         eprintln!("Aborting commit due to empty commit message.");
         return Ok(Progress::Stopped);

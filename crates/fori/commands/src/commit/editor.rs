@@ -12,7 +12,7 @@ use std::{
 };
 
 // Only the last setting selects auto, but clearing it can expose earlier values.
-pub(super) fn warn_auto(ctx: &Context<'_>) {
+pub(crate) fn warn_auto(ctx: &Context<'_>) {
     use std::env;
     let settings = || {
         ctx.repo.config.entries().filter_map(|(source, key, value)| {
@@ -111,6 +111,41 @@ pub(crate) fn cut_at(text: &[u8], prefix: &[u8]) -> usize {
         .sum()
 }
 
+pub(super) fn automatic(ctx: &Context<'_>) -> bool {
+    ctx.repo
+        .config
+        .entries()
+        .rev()
+        .find_map(|(_, key, value)| {
+            matches!(key, b"core.commentchar" | b"core.commentstring").then_some(value).flatten()
+        })
+        .is_some_and(|v| v.eq_ignore_ascii_case(b"auto"))
+}
+
+// Git builtin/commit.c:adjust_comment_line_char. The first byte always counts,
+// but trailing hints and everything below the original cut do not reserve a character.
+pub(super) fn choose_comment(text: &[u8]) -> Result<u8> {
+    if !text.contains(&b'#') {
+        return Ok(b'#');
+    }
+    let mut choices = *b"#;@!$%^&|:";
+    let end = super::message::message_end(&text[..cut_at(text, b"#")], b"#");
+    for line in text[..end.max(1).min(text.len())].split(|&b| matches!(b, b'\r' | b'\n')) {
+        if let Some(ch) = line.first()
+            && let Some(slot) = choices.iter_mut().find(|s| **s == *ch)
+        {
+            *slot = 0;
+        }
+    }
+    choices.into_iter().find(|&ch| ch != 0).ok_or_else(|| {
+        Error::invalid("unable to select a comment character that is not used\nin the current commit message")
+    })
+}
+
+pub(crate) fn draft_prefix(ctx: &Context<'_>, text: &[u8]) -> Result<Vec<u8>> {
+    if automatic(ctx) { Ok(vec![choose_comment(text)?]) } else { Ok(comment(ctx)?.to_vec()) }
+}
+
 // Git sequencer.c:rest_is_empty ignores blank lines and sign-off trailers.
 pub(crate) fn message_is_empty(message: &[u8]) -> bool {
     message.split(|&b| b == b'\n').all(|line| line.trim_ascii().is_empty() || line.starts_with(b"Signed-off-by: "))
@@ -144,39 +179,17 @@ impl Editor {
         }
         Ok(Some(Self { program: OsStr::from_bytes(&program).to_owned(), prefix: comment(ctx)?.to_vec(), template }))
     }
-    pub(super) fn choose_prefix(
-        &mut self,
-        ctx: &Context<'_>,
-        opts: &Options,
-        reused: &mut Option<Vec<u8>>,
-        prefix: &[u8],
-    ) -> Result<()> {
-        let configured = ctx.repo.config.entries().rev().find_map(|(_, key, value)| {
-            matches!(key, b"core.commentchar" | b"core.commentstring").then_some(value).flatten()
-        });
-        if !configured.is_some_and(|v| v.eq_ignore_ascii_case(b"auto")) {
-            return Ok(());
+    pub(super) fn set_prefix(&mut self, ch: u8, status: &mut [u8]) {
+        if self.prefix == [ch] {
+            return;
         }
-        if reused.is_none() && self.template.is_none() {
-            *reused = Some(opts.read(ctx)?);
-        }
-        let text = reused.as_deref().or(self.template.as_deref()).unwrap_or_default();
-        let mut choices = *b"#;@!$%^&|:";
-        for data in [prefix, text] {
-            for line in data.split(|&b| matches!(b, b'\r' | b'\n')) {
-                if let Some(ch) = line.first()
-                    && let Some(slot) = choices.iter_mut().find(|s| **s == *ch)
-                {
-                    *slot = 0;
-                }
+        for line in status.split_inclusive_mut(|&b| b == b'\n') {
+            if line.starts_with(b"#") {
+                line[0] = ch;
             }
         }
-        let ch = choices.into_iter().find(|&ch| ch != 0).ok_or_else(|| {
-            Error::invalid("unable to select a comment character that is not used\nin the current commit message")
-        })?;
         self.prefix.clear();
         self.prefix.push(ch);
-        Ok(())
     }
     pub(super) fn status<H: fori_core::HashKind>(
         &self,
@@ -185,9 +198,9 @@ impl Editor {
         old_tree: Option<fori_core::Id<H>>,
         author: &[u8],
         committer: &[u8],
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, usize)> {
         if !opts.include_status {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let mut out = Vec::new();
         out.extend_from_slice(&self.prefix);
@@ -228,12 +241,12 @@ impl Editor {
             out.push(b'\n');
         }
         out.extend_from_slice(&crate::status::draft(ctx, &opts.status, opts.all, opts.amend, &self.prefix)?);
+        if opts.verbose > 0 && opts.cleanup != Cleanup::Scissors {
+            append_cut(&mut out, &self.prefix);
+        }
+        // Automatic prefix selection must never rewrite the verbose patch.
+        let comments = out.len();
         if opts.verbose > 0 {
-            // A verbose patch is deliberately not commented. The cut line
-            // separates it from the message, including a user-written diff.
-            if opts.cleanup != Cleanup::Scissors {
-                append_cut(&mut out, &self.prefix);
-            }
             let twice = opts.verbose > 1;
             let baseline = match old_tree {
                 Some(id) => id,
@@ -254,7 +267,7 @@ impl Editor {
                 }
             }
         }
-        Ok(out)
+        Ok((out, comments))
     }
     pub(super) fn instructions(&self, text: &mut Vec<u8>, opts: &Options) {
         if !text.is_empty() && !text.ends_with(b"\n") {

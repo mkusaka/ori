@@ -1089,6 +1089,194 @@ def comment_cut(command):
     return run
 
 
+AUTO_BODY = b'# heading\n; next\nbody\n'
+AUTO_FULL = b''.join(bytes([ch])+b' used\n' for ch in b'#;@!$%^&|:')
+
+
+def auto_pick_source(r, body, conflict=False):
+    divergence(r, conflict)
+    r.setup('switch', '-q', 'topic')
+    r.setup('commit', '--amend', '--cleanup=verbatim', '-qm', body.decode())
+    r.setup('switch', '-q', 'main')
+    r.setup('config', 'core.commentChar', 'auto')
+    r.env['GIT_EDITOR'] = ':'
+
+
+def auto_pick(mode):
+    def run(r):
+        body = AUTO_BODY
+        expected = body
+        prefix = b'@'
+        if mode == 'trailing':
+            body = b'title\n\n# trailing\n'
+            expected, prefix = b'title\n', b'#'
+        elif mode == 'first':
+            body = expected = b'# title\n'
+            prefix = b';'
+        elif mode == 'cut':
+            body = b'title\n# note\n#'+CUT_LINE+b'body\n'
+            expected, prefix = b'title\nbody\n', b'#'
+        elif mode == 'last':
+            body = expected = AUTO_FULL[:-len(b': used\n')]
+            prefix = b':'
+        auto_pick_source(r, body)
+        if mode == 'scissors':
+            r.setup('config', 'commit.cleanup', 'scissors')
+        if mode == 'nostatus':
+            r.setup('config', 'commit.status', 'false')
+        if mode == 'editor':
+            r.env['GIT_EDITOR'] = "printf '# original\\n@ remove\\n; keep\\n' >"
+            expected = b'# original\n; keep\n'
+        if mode == 'direct':
+            yield step('cherry-pick', '--cleanup=strip', 'topic')
+            expected = b'; next\nbody\n'
+        else:
+            yield step('cherry-pick', '--edit', 'topic')
+            draft = (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+            if mode == 'nostatus':
+                assert draft == body
+            elif mode == 'scissors':
+                assert draft.startswith(body+prefix+CUT_LINE)
+            elif mode != 'editor':
+                assert draft.startswith(body+prefix+b'\n'+prefix+b' It looks like')
+        assert r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1] == expected
+    return run
+
+
+def auto_commit(mode):
+    def run(r):
+        divergence(r, False)
+        r.setup('config', 'core.commentString', 'auto')
+        r.env['GIT_EDITOR'] = ':'
+        raw, expected = {
+            'old': (b'title\n\n# trailing\nConflicts:\n\tfile\n', b'title\n\nConflicts:\n\tfile\n'),
+            'tail': (b'title\n\n# tail\n', b'title\n'),
+            'body': (AUTO_BODY, AUTO_BODY),
+            'cut': (b'title\n# note\n#'+CUT_LINE+b'body\n', b'title\nbody\n'),
+        }[mode]
+        yield step('commit', '--allow-empty', '-e', '-m', raw.decode())
+        assert r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1] == expected
+    return run
+
+
+def auto_commit_draft(mode):
+    def run(r):
+        divergence(r, False)
+        r.setup('config', 'core.commentChar', 'auto')
+        r.env['GIT_EDITOR'] = ':'
+        raw = AUTO_BODY
+        args = ['commit', '--allow-empty']
+        if mode == 'verbose':
+            r.write('file', b'# literal patch line\n')
+            r.setup('add', 'file')
+            args += ['-e', '-v']
+        elif mode == 'trailer':
+            raw = b'heading\n\n# now internal\n'
+            args += ['-e', '--trailer', 'Key: test']
+        else:
+            args.append('--cleanup=strip')
+        yield step(*args, '-m', raw.decode())
+        body = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+        draft = (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+        if mode == 'trailer':
+            assert b'Key: test' in body
+        else:
+            assert body == raw
+        if mode == 'verbose':
+            assert b'@'+CUT_LINE in draft and b'+# literal patch line\n' in draft
+    return run
+
+
+def comment_aliases(auto, conflict):
+    def run(r):
+        divergence(r, conflict)
+        r.setup('config', 'core.commentString', '//' if auto else 'auto')
+        r.setup('config', 'core.commentChar', 'auto' if auto else '%')
+        r.env['GIT_EDITOR'] = ':'
+        if conflict:
+            yield step('cherry-pick', 'topic')
+            prefix = b'#' if auto else b'%'
+            assert (r.root/'.git/MERGE_MSG').read_bytes() == b'topic\n\n'+prefix+b' Conflicts:\n'+prefix+b'\tfile\n'
+            yield step('cherry-pick', '--abort')
+        else:
+            yield step('commit', '--allow-empty', '-e', '-m', AUTO_BODY.decode())
+            prefix = b'@' if auto else b'%'
+            assert prefix+b' On branch main\n' in (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+            assert r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1] == AUTO_BODY
+    return run
+
+
+def auto_commit_exhausted(edit):
+    def run(r):
+        divergence(r, False)
+        r.setup('config', 'core.commentChar', 'auto')
+        tip = r.setup('rev-parse', 'HEAD')
+        r.env['GIT_EDITOR'] = 'touch editor-ran; :'
+        r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\ntouch hook-ran\n').chmod(0o755)
+        yield step('commit', '--allow-empty', '-e' if edit else '--no-edit', '-m', AUTO_FULL.decode())
+        assert r.setup('rev-parse', 'HEAD') == tip
+        assert (r.root/'.git/COMMIT_EDITMSG').read_bytes() == AUTO_FULL
+        assert not (r.root/'editor-ran').exists() and not (r.root/'hook-ran').exists()
+    return run
+
+
+def auto_continue(command, mode):
+    def run(r):
+        auto_pick_source(r, AUTO_BODY, True)
+        interrupted(r, command, 'topic')
+        r.write('file', b'resolved\n')
+        r.setup('add', 'file')
+        raw = AUTO_BODY if mode != 'tail' else b'title\n'
+        r.write('.git/MERGE_MSG', raw+b'\n# Conflicts:\n#\tfile\n')
+        if mode == 'edit':
+            r.env['GIT_EDITOR'] = "printf '# subject\\n@ remove\\n' >"
+        yield step(command, '--continue')
+        body = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+        if mode == 'edit':
+            assert body == b'# subject\n'
+        elif mode == 'tail':
+            assert body == b'title\n'
+        else:
+            assert body == raw+b'\n# Conflicts:\n#\tfile\n'
+        assert not (r.root/'.git/MERGE_MSG').exists()
+    return run
+
+
+def auto_exhausted(mode):
+    def run(r):
+        auto_pick_source(r, AUTO_FULL, mode != 'pick')
+        if mode != 'pick':
+            interrupted(r, mode, 'topic')
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+            r.write('.git/MERGE_MSG', AUTO_FULL)
+        tip = r.setup('rev-parse', 'HEAD')
+        r.env['GIT_EDITOR'] = 'touch editor-ran; :'
+        r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\ntouch hook-ran\n').chmod(0o755)
+        if mode == 'pick':
+            yield step('cherry-pick', '-e', 'topic')
+        else:
+            yield step(mode, '--continue')
+        assert r.setup('rev-parse', 'HEAD') == tip
+        assert (r.root/'.git/COMMIT_EDITMSG').read_bytes() == AUTO_FULL
+        assert not (r.root/'editor-ran').exists() and not (r.root/'hook-ran').exists()
+        assert r.setup('diff', '--cached', '--name-only') == (b'topic\n' if mode == 'pick' else b'file\n')
+        r.setup('config', 'core.commentChar', '?')
+        r.write('.git/MERGE_MSG', b'repaired\n')
+        yield step('cherry-pick' if mode == 'pick' else mode, '--continue')
+        assert r.setup('rev-parse', 'HEAD^1') == tip and (r.root/'hook-ran').exists()
+    return run
+
+
+def auto_reference(r):
+    divergence(r, False)
+    r.setup('config', 'core.commentString', 'auto')
+    r.env['GIT_EDITOR'] = ':'
+    yield step('revert', '--edit', '--reference', 'HEAD')
+    assert r.setup('log', '-1', '--format=%s').startswith(b'# *** SAY WHY')
+    assert b"; with ';' will be ignored" in (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+
+
 def merge_cleanup(mode, status):
     def run(r):
         divergence(r, False)
@@ -5461,6 +5649,20 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          **{'merge.cleanup-hook-'+k: merge_cleanup_hook(k) for k in ('strip', 'whitespace', 'verbatim', 'scissors')},
          **{'merge.cleanup-retry-'+k: merge_cleanup_retry(k) for k in ('strip', 'invalid', 'verbatim')},
          'merge.cleanup-cut': merge_cleanup_cut,
+         **{'sequence.auto-pick-'+k: auto_pick(k) for k in ('trailing', 'first', 'cut', 'last', 'scissors', 'nostatus', 'editor', 'direct')},
+         **{'sequence.auto-commit-'+k: auto_commit(k) for k in ('old', 'tail', 'body', 'cut')},
+         **{'sequence.auto-continue-'+k: auto_continue(k, 'body') for k in ('merge', 'cherry-pick', 'revert')},
+         **{'sequence.auto-tail-'+k: auto_continue(k, 'tail') for k in ('merge', 'cherry-pick', 'revert')},
+         **{'sequence.auto-exhausted-'+k: auto_exhausted(k) for k in ('pick', 'merge', 'cherry-pick', 'revert')},
+         'sequence.auto-merge-edit': auto_continue('merge', 'edit'),
+         'sequence.auto-reference': auto_reference,
+         **{'sequence.auto-draft-'+k: auto_commit_draft(k) for k in ('verbose', 'trailer', 'strip')},
+         'sequence.auto-full-edit': auto_commit_exhausted(True),
+         'sequence.auto-full-noedit': auto_commit_exhausted(False),
+         'sequence.auto-alias-edit': comment_aliases(True, False),
+         'sequence.auto-alias-conflict': comment_aliases(True, True),
+         'sequence.auto-fixed-edit': comment_aliases(False, False),
+         'sequence.auto-fixed-conflict': comment_aliases(False, True),
          'sequence.cleanup-log-pick': edited_verbatim_log('cherry-pick'),
          'sequence.cleanup-log-revert': edited_verbatim_log('revert'),
          **{'sequence.comment-pick-'+k: comment_resolution('cherry-pick', k) for k in ('plain', 'scissors', 'git')},
