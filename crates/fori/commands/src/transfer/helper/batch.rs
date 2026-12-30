@@ -282,8 +282,7 @@ impl Batch {
             request.extend_from_slice(b"import ");
             request.extend_from_slice(&branch.name);
             request.push(b'\n');
-            // A non-bidi helper may start streaming after the first command. Bound the write before reading.
-            if multiple && request.len() + 2 > 4096 {
+            if request.len() + 2 > 64 * 1024 {
                 return Err(Error::unsupported("large remote import batch"));
             }
         }

@@ -321,12 +321,36 @@ impl Helper {
         ]
         .map(OsStr::from_bytes);
         native(&scratch, &args, Stdio::null(), |_| Ok(())).map_err(transport_error)?;
-        self.upload.input.write_all(request).map_err(transport_error)?;
-        native(&scratch, &["fast-import", "--quiet", "--done"], Stdio::null(), |pipe| {
-            io::copy(&mut self.upload.output, pipe).map(|_| ())
+        let mut input = std::mem::replace(&mut self.upload.input, Box::new(io::sink()));
+        std::thread::scope(|scope| -> io::Result<()> {
+            // A helper may start streaming after the first command, before reading the rest.
+            let writer = if request.len() > 4096 {
+                Some(std::thread::Builder::new().spawn_scoped(scope, move || input.write_all(request))?)
+            } else {
+                input.write_all(request)?;
+                drop(input);
+                None
+            };
+            let imported = native(&scratch, &["fast-import", "--quiet", "--done"], Stdio::null(), |pipe| {
+                io::copy(&mut self.upload.output, pipe).map(|_| ())
+            });
+            // Retire a failed helper before joining a writer blocked on its input.
+            let finished = imported.and_then(move |()| self.upload.finish());
+            if let Some(writer) = writer {
+                let sent = writer.join().map_err(|_| io::Error::other("import request writer panicked"))?;
+                finished?;
+                return sent;
+            }
+            finished
         })
-        .map_err(transport_error)?;
-        self.upload.finish().map_err(transport_error)?;
+        .map_err(|error| {
+            // Only a broken stdout should make the CLI raise SIGPIPE, not a rejected import.
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                Error::invalid("helper snapshot import pipe closed")
+            } else {
+                transport_error(error)
+            }
+        })?;
         native(&scratch, &["bundle", "create", "snapshot.bundle", "--all"], Stdio::null(), |_| Ok(()))
             .map_err(transport_error)?;
         bundle::Source::open(&scratch.path().join("snapshot.bundle"))
@@ -339,6 +363,8 @@ fn native(
     output: Stdio,
     send: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
+    // A private child may reject its input before the last write. Suppress SIGPIPE on this channel.
+    let (stdin, mut input) = fori_core::child::socket_input()?;
     let mut child = Command::new(std::env::current_exe()?)
         .args(args)
         .current_dir(dir.path())
@@ -346,15 +372,12 @@ fn native(
         .env("HOME", dir.path())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
+        .stdin(stdin)
         .stdout(output)
         .stderr(Stdio::null())
         .spawn()?;
-    let sent = child
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::other("missing snapshot input"))
-        .and_then(|mut pipe| send(&mut pipe));
+    let sent = send(&mut input);
+    drop(input);
     let status = fori_core::child::wait(&mut child)?;
     sent?;
     if !status.success() {

@@ -45,8 +45,10 @@ def serve(mode):
                     rows.append(rows[0])
                 if mode == 'tag':
                     rows.append(rows[0].split(b' ')[0]+b' refs/tags/v1')
-                if mode == 'large':
+                if mode in ('large', 'wide-missing'):
                     rows.extend(rows[0].split(b' ')[0]+b' refs/heads/'+bytes([n])*1100 for n in range(65, 69))
+                if mode == 'large':
+                    rows.extend(rows[0].split(b' ')[0]+b' refs/heads/'+str(n).encode()+b'x'*1100 for n in range(56))
                 if mode == 'reverse':
                     rows.reverse()
                 if mode != 'nohead':
@@ -165,6 +167,10 @@ def check(root, client, fmt):
     # A selective request must not accept this helper's unconditional full stream.
     result, imports = invoke(client, 'full', ['--single-branch'])
     assert imports == [b'refs/heads/main'] and b'imported refs do not match' in result.stderr, imports
+    assert result.returncode == 128 and not (root/'copy').exists()
+    # The former 4 KiB refusal fixture is now in range, but the stream lacks the four extra refs.
+    result, imports = invoke(client, 'wide-missing')
+    assert len(imports) == len(tips)+4 and b'imported refs do not match' in result.stderr, imports
     assert result.returncode == 128 and not (root/'copy').exists()
     for flags in (['--revision=main'], ['--bare']):
         result, imports = invoke(client, 'full', flags)
