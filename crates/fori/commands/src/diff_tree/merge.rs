@@ -11,7 +11,7 @@ pub(super) fn show<H: HashKind>(
     paths: Pathspec,
     name: &[u8],
     capture: Option<&mut Vec<u8>>,
-) -> Result<ExitStatus> {
+) -> Result<(ExitStatus, bool)> {
     let store = ctx.objects::<H>()?;
     let rev = revision::resolve::<H>(ctx, name)?;
     let id = peel(&store, rev.id, Peel::To(ObjectKind::Commit), &mut Vec::new())?.0;
@@ -19,13 +19,16 @@ pub(super) fn show<H: HashKind>(
     store.read(&id, &mut raw)?;
     let commit = Commit::<H>::parse(&raw)?;
     if commit.parents().count() < 2 {
-        return compare::<H>(ctx, Command::Tree, &opts, &[name], &paths, capture);
+        return compare::<H>(ctx, Command::Tree, &opts, &[name], &paths, capture).map(|status| (status, false));
+    }
+    if opts.combined_tree && opts.quiet && capture.is_some() && opts.pickaxe.is_none() {
+        return Ok((ExitStatus::Success, true));
     }
     if opts.check
         || opts.pickaxe.is_some()
         || opts.words.is_some()
         || opts.reverse
-        || opts.colour.enabled()
+        || opts.remerge && (opts.colour.enabled() || !opts.line_prefix.is_empty())
         || opts.quiet
         || opts.exit
     {
@@ -35,11 +38,13 @@ pub(super) fn show<H: HashKind>(
     let (header, term) = (!opts.no_id, opts.term());
     // Combined output retains the merge heading even when no path survives.
     let combined = opts.combined_tree;
+    let prefix = opts.line_prefix.clone();
     let mut append = |body: &[u8]| {
         if body.is_empty() && !combined {
             return;
         }
         if header {
+            result.extend_from_slice(&prefix);
             result.extend_from_slice(id.hex().as_bytes());
             result.push(term);
         }
@@ -74,5 +79,5 @@ pub(super) fn show<H: HashKind>(
     } else {
         ctx.out.write_all(&result).map_err(output_error)?;
     }
-    Ok(ExitStatus::Success)
+    Ok((ExitStatus::Success, combined))
 }

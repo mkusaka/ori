@@ -1582,6 +1582,105 @@ def width_merge(r):
     return merge, left, right
 
 
+def painted_merge(r):
+    def record(text, *parents):
+        r.setup('read-tree', '--empty')
+        for path, data in (('a space\ttab', b'heading\n' + b'context\n' * 4 + text + b' \r\nlast\r\n'),
+                           ('binary', text + b'\0file'), ('incomplete', text),
+                           ('added' if parents else 'gone', b'line\n')):
+            r.write(path, data)
+            r.setup('add', path)
+        tree = r.setup('write-tree').strip().decode()
+        args = [arg for parent in parents for arg in ('-p', parent)]
+        return r.setup('commit-tree', tree, *args, data=text + b'\n').strip().decode()
+
+    parents = [record(text) for text in (b'left', b'right', b'other')]
+    merge = record(b'merge', *parents)
+    r.setup('reset', '--hard', merge)
+    return merge, *parents
+
+
+def combined_colour(r):
+    ids = painted_merge(r)
+    for flags in ((), ('--line-prefix=>>',), ('--no-prefix',), ('-U1',), ('--stat', '-p'), ('--raw', '-z', '-p')):
+        yield step('diff', '--cc', '--color=always', *flags, *ids)
+        yield step('diff-tree', '-c', '-p', '--color=always', *flags, ids[0])
+
+
+def combined_palette(r):
+    ids = painted_merge(r)
+    for slot, value in (('meta', 'blue'), ('old', 'yellow'), ('new', 'magenta'),
+                        ('context', 'cyan'), ('frag', 'red'), ('func', 'green')):
+        r.setup('config', 'color.diff.' + slot, value)
+    for colour in ('--color=always', '--no-color'):
+        yield step('diff', '-c', colour, '--line-prefix=|', *ids)
+        yield step('diff-tree', '--cc', colour, '--stat', '-p', ids[0])
+        yield step('show', '--format=', '--cc', colour, ids[0])
+
+
+def combined_renamed(r):
+    ids = painted_merge(r)
+    # An exact rename has a raw record, but no combined text hunk or mode change.
+    for flags in (('-p',), ('--raw', '-p'), ('--name-status', '-z'), ('--stat', '-p')):
+        yield step('diff-tree', '--cc', '-M', '--combined-all-paths', '--color=always', *flags, ids[0])
+        yield step('diff', '--cc', '-M', '--line-prefix=|', *flags, *ids)
+
+
+def conflict_colour(r):
+    _, left, right, _ = painted_merge(r)
+    r.setup('read-tree', '--empty')
+    r.setup('update-index', '-z', '--index-info', data=b''.join(
+        b'100644 ' + r.setup('rev-parse', rev + ':' + path).strip() + b' ' + stage + b'\t' + path.encode() + b'\0'
+        for path in ('a space\ttab', 'binary', 'incomplete') for rev, stage in ((left, b'2'), (right, b'3'))))
+    for mode in ('--cc', '-c'):
+        yield step('diff', mode, '--color=always', '--line-prefix=|')
+        yield step('diff', mode, '--color=always', '--raw', '-z', '--line-prefix=|')
+        yield step('diff-files', mode, '-p', '--color=always')
+
+
+def tree_prefix(r):
+    merge, left, _, _ = painted_merge(r)
+    for flags in (('-p',), ('--stat', '-p'), ('--name-only', '-z'), ('--numstat', '-z', '-p'), ('--raw', '-p', '-z')):
+        yield step('diff-tree', '--line-prefix', 'row: ', *flags, left, merge)
+        yield step('diff-tree', '--line-prefix=|', '--root', *flags, left)
+    yield step('diff-tree', '--line-prefix', '--output=label', '--root', '-p', left)
+
+
+def tree_parent_prefix(r):
+    merge, *_ = painted_merge(r)
+    for mode in ('--cc', '-c', '-m'):
+        for flags in (('-p',), ('--stat', '-p'), ('--raw', '-p', '-z'), ('--name-status', '-z')):
+            yield step('diff-tree', mode, '--color=always', '--line-prefix=|', *flags, merge)
+        yield step('diff-tree', mode, '--line-prefix=|', '-p', '--no-commit-id', merge)
+
+
+def tree_pretty_prefix(r):
+    merge, left, _ = width_merge(r)
+    for fmt in ('--format=%s', '--format=', '--pretty=oneline', '--pretty=medium'):
+        for flags in (('-p',), ('--stat', '-p'), ('--raw',), ('-s',)):
+            yield step('diff-tree', '--line-prefix=|', fmt, *flags, left)
+            yield step('diff-tree', '--line-prefix=|', fmt, '--cc', *flags, merge)
+
+
+def tree_pretty_status(r):
+    merge, left, _ = width_merge(r)
+    for rev in (merge, left):
+        for flags in (('--quiet',), ('--exit-code',), ('-z',), ('--no-commit-id',)):
+            yield step('diff-tree', '--cc', '--format=%s', '-s', '--line-prefix=|', *flags, rev)
+        yield step('diff-tree', '--cc', '--pretty=medium', '--abbrev=5', '-s', rev)
+        yield step('diff-tree', '--cc', '--format=%s', '-s', '--exit-code', rev, '--', 'absent')
+
+
+def tree_pretty_selection(r):
+    merge, left, _ = width_merge(r)
+    for rev in (merge, left):
+        for flags in (('--format=%s', '-s'), ('--format=%s', '--stat', '-p'), ('--pretty=oneline', '-p')):
+            yield step('diff-tree', '--cc', *flags, rev)
+            yield step('diff-tree', '--cc', '--line-prefix=|', *flags, rev, '--', 'absent')
+    yield step('diff-tree', '-s', '--format=%s', '--line-prefix=|', left + '^')
+    yield step('diff-tree', '-s', '--format=%s', '--line-prefix=|', '--root', left + '^')
+
+
 def combined_widths(r):
     ids = width_merge(r)
     for flag in ('--abbrev=5', '--no-abbrev', '--full-index'):
@@ -5150,6 +5249,15 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.apply-sparse-sibling': apply_sparse_sibling,
          'patches.diff-sparse-present': diff_sparse_present,
          'patches.combined-paths': combined_paths,
+         'patches.combined-colour': combined_colour,
+         'patches.combined-palette': combined_palette,
+         'patches.combined-renamed': combined_renamed,
+         'patches.conflict-colour': conflict_colour,
+         'patches.tree-prefix': tree_prefix,
+         'patches.tree-parent-prefix': tree_parent_prefix,
+         'patches.tree-pretty-prefix': tree_pretty_prefix,
+         'patches.tree-pretty-selection': tree_pretty_selection,
+         'patches.tree-pretty-status': tree_pretty_status,
          'patches.combined-widths': combined_widths,
          'patches.combined-sections': combined_sections,
          'patches.conflict-widths': conflict_widths,

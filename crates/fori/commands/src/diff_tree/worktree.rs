@@ -240,11 +240,7 @@ pub(super) fn compare<H: HashKind>(
                             output.opts.names,
                             &mut output.render.patch,
                         )?;
-                        if output.opts.record_prefix && output.opts.names == super::Names::None {
-                            output.opts.write_output(output.out, &output.render.patch)?;
-                        } else {
-                            output.out.write_all(&output.render.patch).map_err(crate::output_error)?;
-                        }
+                        output.out.write_all(&output.render.patch).map_err(crate::output_error)?;
                         output.render.patch.clear();
                         output.changed = true;
                     }

@@ -650,7 +650,7 @@ impl Options {
                     options.destination = None;
                 }
                 _ if let Some(value) = arg.strip_prefix(b"--line-prefix=")
-                    && command == Command::Diff =>
+                    && matches!(command, Command::Diff | Command::Tree) =>
                 {
                     options.line_prefix = value.to_vec()
                 }

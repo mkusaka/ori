@@ -69,37 +69,11 @@ fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if flags.clone().any(|s| s == "--stdin") {
         return stream::run(ctx, args);
     }
-    if flags.clone().any(|s| matches!(s.as_bytes(), b"-s" | b"--no-patch"))
-        && let Some(format) =
-            flags.clone().find(|s| s.as_bytes().starts_with(b"--format=") || s.as_bytes().starts_with(b"--pretty="))
-    {
-        // Unlike show, diff-tree suppresses even a formatted heading if
-        // the selected paths have no changes (including an implicit root).
-        let mut probe = vec![OsString::from("--quiet"), OsString::from("--no-commit-id")];
-        let mut show = vec![OsString::from("-s"), format.clone()];
-        let mut paths = false;
-        for arg in args {
-            let bytes = arg.as_bytes();
-            paths |= bytes == b"--";
-            if !paths && (arg == format || matches!(bytes, b"-s" | b"--no-patch")) {
-                continue;
-            }
-            if !paths && !bytes.starts_with(b"-") {
-                show.push(arg.clone());
-            }
-            probe.push(arg.clone());
-        }
-        if show.len() != 3 {
-            return Err(Error::unsupported("formatted diff-tree requires one commit"));
-        }
-        return match dispatch(ctx, &probe, Command::Tree)? {
-            ExitStatus::Failure => crate::log::show(ctx, &show),
-            status => Ok(status),
-        };
-    }
+    let suppress = flags.clone().any(|s| matches!(s.as_bytes(), b"-s" | b"--no-patch"));
     if let Some(pos) = flags.clone().position(|arg| {
         matches!(arg.as_bytes(), b"--pretty" | b"--pretty=medium" | b"--pretty=oneline")
             || arg.as_bytes().starts_with(b"--format=")
+            || suppress && arg.as_bytes().starts_with(b"--pretty=")
     }) {
         let mut plain = args.to_vec();
         let format = plain.remove(pos);
@@ -120,15 +94,23 @@ fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
         let [name] = revs.as_slice() else {
             return Err(Error::unsupported("pretty diff-tree requires a single commit"));
         };
-        if name.windows(2).any(|s| s == b"..") || options.z {
+        let probe = options.quiet;
+        let exit = options.exit;
+        let nul = options.z;
+        if name.windows(2).any(|s| s == b"..") || nul && !probe {
             return Err(Error::unsupported("pretty diff-tree range or NUL separator"));
         }
-        let header = !options.no_id && !options.quiet;
+        let prefix = options.line_prefix.clone();
+        options.record_prefix = !prefix.is_empty();
+        let header = !options.no_id;
         options.no_id = true;
+        // A suppressed patch still needs the comparison to select its heading.
+        options.exit |= probe;
+        let full = options.full_raw;
+        let abbrev = options.abbrev;
         let mut changes = Vec::new();
-        let combined = options.combined_tree || options.remerge;
         let separator = options.patch && options.stat;
-        let status = if combined {
+        let (status, combined) = if options.combined_tree || options.remerge {
             match ctx.repo.layout.format {
                 Format::Sha1 => merge::show::<Sha1>(ctx, options, paths, name, Some(&mut changes)),
                 Format::Sha256 => merge::show::<Sha256>(ctx, options, paths, name, Some(&mut changes)),
@@ -138,27 +120,47 @@ fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
                 Format::Sha1 => compare::<Sha1>(ctx, Command::Tree, &options, &revs, &paths, Some(&mut changes)),
                 Format::Sha256 => compare::<Sha256>(ctx, Command::Tree, &options, &revs, &paths, Some(&mut changes)),
             }
+            .map(|status| (status, false))
         }?;
         // Combined output retains the merge heading even when no path survives.
-        if header && (combined || !changes.is_empty()) {
+        if header && (combined || !changes.is_empty() || probe && status == ExitStatus::Failure) {
             let oneline = format == "--pretty=oneline";
+            let empty = format == "--format=";
             let mut show = vec![OsString::from("-s"), OsString::from("--no-abbrev-commit")];
             if notes.is_empty() && !format.as_bytes().starts_with(b"--format=") {
                 show.push("--no-notes".into());
             }
             show.extend(notes);
+            if format == "--pretty=medium" || format == "--pretty" {
+                if full {
+                    show.push("--no-abbrev".into());
+                } else if let Some(width) = abbrev.filter(|n| *n != 0) {
+                    show.push(format!("--abbrev={width}").into());
+                }
+            }
+            if nul && format.as_bytes().starts_with(b"--format=") {
+                show.push("-z".into());
+            }
+            if !prefix.is_empty() {
+                let mut arg = OsString::from("--line-prefix=");
+                arg.push(std::ffi::OsStr::from_bytes(&prefix));
+                show.push(arg);
+            }
             show.push(format);
             show.push(std::ffi::OsStr::from_bytes(name).to_owned());
             let result = crate::log::show(ctx, &show)?;
             if !matches!(result, ExitStatus::Success) {
                 return Ok(result);
             }
-            if !oneline {
-                ctx.line(if separator { b"---" } else { b"" })?;
+            if empty || !probe && (!oneline || combined) {
+                ctx.out.write_all(&prefix).map_err(output_error)?;
+                if !empty {
+                    ctx.line(if separator && !combined { b"---" } else { b"" })?;
+                }
             }
         }
         ctx.out.write_all(&changes).map_err(output_error)?;
-        return Ok(status);
+        return Ok(if probe && !exit && status == ExitStatus::Failure { ExitStatus::Success } else { status });
     }
     dispatch(ctx, args, Command::Tree)
 }
@@ -415,6 +417,8 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
             }
         }
     }
+    opts.record_prefix = !opts.line_prefix.is_empty()
+        && (command == Command::Tree || opts.z || opts.check || opts.combined_tree || revs.len() >= 3);
     if command == Command::Tree
         && (opts.combined_tree || opts.separate || opts.remerge)
         && let [name] = revs.as_slice()
@@ -423,10 +427,9 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         return match ctx.repo.layout.format {
             Format::Sha1 => merge::show::<Sha1>(ctx, opts, paths, name, None),
             Format::Sha256 => merge::show::<Sha256>(ctx, opts, paths, name, None),
-        };
+        }
+        .map(|(status, _)| status);
     }
-    opts.record_prefix =
-        !opts.line_prefix.is_empty() && (opts.z || opts.check || opts.combined_tree || revs.len() >= 3);
     if command == Command::Diff && revs.len() >= 3 {
         if paths.needs_attributes()
             || dest.is_some()
@@ -435,7 +438,6 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
             || opts.exit
             || opts.pickaxe.is_some()
             || opts.words.is_some()
-            || opts.colour.enabled()
         {
             return Err(Error::unsupported("combined diff options"));
         }
@@ -713,7 +715,8 @@ impl<H: HashKind> Output<'_, H> {
             && let Some(id) = self.header.take()
         {
             self.out
-                .write_all(id.hex().as_bytes())
+                .write_all(&opts.line_prefix)
+                .and_then(|()| self.out.write_all(id.hex().as_bytes()))
                 .and_then(|()| self.out.write_all(&[opts.term()]))
                 .map_err(output_error)?;
         }
@@ -1430,10 +1433,8 @@ impl LogDiff {
         let parents = rest.iter().map(|name| resolve(name)).collect::<Result<Vec<_>>>()?;
         let tree = revision::tree(&store, result, &mut Vec::new())?;
         let mut patch = Vec::new();
-        let start = self.combined(&store, self.opts.width(), tree, || parents.iter().copied(), &mut patch)?;
-        let (records, text) = patch.split_at(start);
-        ctx.out.write_all(records).map_err(output_error)?;
-        self.opts.write_output(ctx.out, text)?;
+        self.combined(&store, self.opts.width(), tree, || parents.iter().copied(), &mut patch)?;
+        ctx.out.write_all(&patch).map_err(output_error)?;
         Ok(ExitStatus::Success)
     }
     /// A combined diff includes only paths changed against every parent.
@@ -1445,9 +1446,8 @@ impl LogDiff {
         commit: &Commit<'_, H>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        self.combined(store, minimum, commit.tree, || commit.parents(), out).map(|_| ())
+        self.combined(store, minimum, commit.tree, || commit.parents(), out)
     }
-    // Return the start of the patch. Everything before it is already framed.
     fn combined<H: HashKind, I: Iterator<Item = Id<H>>>(
         &self,
         store: &ObjectStore<H>,
@@ -1455,7 +1455,7 @@ impl LogDiff {
         tree: Id<H>,
         parents: impl Fn() -> I,
         out: &mut Vec<u8>,
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let mut candidates = Queue::default();
         let mut others = Vec::new();
         let mut data = Vec::new();
@@ -1521,7 +1521,7 @@ impl LogDiff {
             output.flush()?;
         }
         if candidates.pairs.is_empty() || self.opts.quiet {
-            return Ok(out.len());
+            return Ok(());
         }
         if self.opts.order.is_some() {
             candidates
@@ -1530,8 +1530,7 @@ impl LogDiff {
         }
         let mut items = Vec::new();
         let mut sources = Vec::new();
-        let mut render = |names, width, out: &mut Vec<u8>| -> Result<usize> {
-            let mut start = out.len();
+        let mut render = |names, width, out: &mut Vec<u8>| -> Result<()> {
             let mut separate = names == Names::None && (self.opts.names != Names::None || self.opts.summary());
             for pair in &candidates.pairs {
                 let path = queue::name(&candidates.paths, pair.path.clone())?;
@@ -1569,13 +1568,12 @@ impl LogDiff {
                 if separate {
                     out.extend_from_slice(&self.opts.line_prefix);
                     out.push(self.opts.term());
-                    start = out.len();
                     separate = false;
                 }
                 combined::Combined { path, parents: &items, sources: &sources, result: pair.new, work: None }
                     .render(store, &self.opts, self.high, width, names, out)?;
             }
-            Ok(start)
+            Ok(())
         };
         // Emit all records before any patch, without buffering a second copy of the patches.
         let width = |n| if n == 0 { revision::auto_minimum(store) } else { Ok(n) };
@@ -1585,7 +1583,7 @@ impl LogDiff {
         if self.opts.patch {
             return render(Names::None, width(self.opts.default_abbrev)?, out);
         }
-        Ok(out.len())
+        Ok(())
     }
     pub(crate) fn render_follow<H: HashKind>(
         &self,

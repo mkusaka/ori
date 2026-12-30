@@ -91,9 +91,25 @@ impl<H: HashKind> Combined<'_, H> {
         if self.parents.len() >= u64::BITS as usize {
             return Err(Error::unsupported("too many combined patch parents"));
         }
+        let start = out.len();
+        let meta = opts.colour.slot("meta", b"\x1b[1m");
+        let reset = opts.colour.reset();
+        let begin = |out: &mut Vec<u8>| {
+            if opts.record_prefix {
+                out.extend_from_slice(&opts.line_prefix);
+            }
+            out.extend_from_slice(meta);
+        };
+        let end = |out: &mut Vec<u8>| {
+            out.extend_from_slice(reset);
+            out.push(b'\n');
+        };
+        begin(out);
         out.extend_from_slice(if opts.non_dense { b"diff --combined " } else { b"diff --cc " });
         quote_path(out, self.path, high);
-        out.extend_from_slice(b"\nindex ");
+        end(out);
+        begin(out);
+        out.extend_from_slice(b"index ");
         for (i, parent) in self.parents.iter().enumerate() {
             if i != 0 {
                 out.push(b',');
@@ -102,11 +118,15 @@ impl<H: HashKind> Combined<'_, H> {
         }
         out.extend_from_slice(b"..");
         oid(c.id, out)?;
-        out.push(b'\n');
+        end(out);
         let created = self.parents.iter().all(|p| p.mode == 0);
+        let mode_differs = self.parents.iter().any(|p| p.mode != c.mode);
         if created {
-            writeln!(out, "new file mode {:06o}", c.mode).map_err(output_error)?;
-        } else if self.parents.iter().any(|p| p.mode != c.mode) {
+            begin(out);
+            write!(out, "new file mode {:06o}", c.mode).map_err(output_error)?;
+            end(out);
+        } else if mode_differs {
+            begin(out);
             if c.mode == 0 {
                 out.extend_from_slice(b"deleted file ");
             }
@@ -120,7 +140,7 @@ impl<H: HashKind> Combined<'_, H> {
             if c.mode != 0 {
                 write!(out, "..{:06o}", c.mode).map_err(output_error)?;
             }
-            out.push(b'\n');
+            end(out);
         }
         let ids: Vec<_> = items
             .clone()
@@ -178,13 +198,14 @@ impl<H: HashKind> Combined<'_, H> {
             return Ok(());
         }
         let mut header = |mark: &[u8], prefix: &[u8], path: &[u8], absent: bool| {
+            begin(out);
             out.extend_from_slice(mark);
             if absent {
                 out.extend_from_slice(b"/dev/null");
             } else {
                 quote_path(out, &[prefix, path].concat(), high);
             }
-            out.push(b'\n');
+            end(out);
         };
         let (a, b) = opts.patch_prefixes();
         if !opts.combined_paths {
@@ -198,7 +219,12 @@ impl<H: HashKind> Combined<'_, H> {
         if (c.mode != 0 || self.work.is_none())
             && let Some((result, parents)) = contents.split_last()
         {
+            let body = out.len();
             hunks(parents, result, opts, out)?;
+            // Dense selection or an exact rename can leave no patch after the raw record.
+            if body == out.len() && !mode_differs && self.work.is_none() {
+                out.truncate(start);
+            }
         }
         Ok(())
     }
@@ -218,6 +244,11 @@ fn lines(data: &[u8]) -> Vec<&[u8]> {
 }
 
 fn hunks(old: &[std::borrow::Cow<'_, [u8]>], result: &[u8], opts: &Options, out: &mut Vec<u8>) -> Result<()> {
+    let prefix = if opts.record_prefix { opts.line_prefix.as_slice() } else { &[] };
+    let old_colour = opts.colour.slot("old", b"\x1b[31m");
+    let new_colour = opts.colour.slot("new", b"\x1b[32m");
+    let context = opts.colour.slot("context", b"");
+    let reset = opts.colour.reset();
     let mut workspace = Workspace::default();
     let new = lines(result);
     let mut added = vec![0u64; new.len()];
@@ -296,6 +327,14 @@ fn hunks(old: &[std::borrow::Cow<'_, [u8]>], result: &[u8], opts: &Options, out:
             }
             if at >= start {
                 from.get_or_insert_with(|| coords.clone());
+                body.extend_from_slice(prefix);
+                body.extend_from_slice(if row.removed {
+                    old_colour
+                } else if row.mask != 0 {
+                    new_colour
+                } else {
+                    context
+                });
             } else if !row.removed
                 && row.text.first().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
             {
@@ -322,14 +361,20 @@ fn hunks(old: &[std::borrow::Cow<'_, [u8]>], result: &[u8], opts: &Options, out:
                 *n = n.saturating_add(1);
             }
             if at >= start {
-                body.extend_from_slice(row.text);
-                if !row.text.ends_with(b"\n") {
-                    body.push(b'\n');
+                let line = row.text.strip_suffix(b"\n").unwrap_or(row.text);
+                let text = line.strip_suffix(b"\r").unwrap_or(line);
+                body.extend_from_slice(text);
+                body.extend_from_slice(reset);
+                if text.len() != line.len() {
+                    body.push(b'\r');
                 }
+                body.push(b'\n');
             }
             rows.next();
         }
         if let Some(from) = from {
+            out.extend_from_slice(prefix);
+            out.extend_from_slice(opts.colour.slot("frag", b"\x1b[36m"));
             out.extend(std::iter::repeat_n(b'@', coords.len()));
             for (i, (a, b)) in from.into_iter().zip(&coords).enumerate() {
                 let sign = if i == old.len() { '+' } else { '-' };
@@ -342,9 +387,14 @@ fn hunks(old: &[std::borrow::Cow<'_, [u8]>], result: &[u8], opts: &Options, out:
                 && let Some(end) = line[..line.len().min(40)].iter().rposition(|b| !b.is_ascii_whitespace())
                 && end != 0
             {
+                out.extend_from_slice(reset);
+                out.extend_from_slice(context);
                 out.push(b' ');
+                out.extend_from_slice(reset);
+                out.extend_from_slice(opts.colour.slot("func", b""));
                 out.extend_from_slice(&line[..end]);
             }
+            out.extend_from_slice(reset);
             out.push(b'\n');
             out.extend_from_slice(&body);
         }
