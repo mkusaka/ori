@@ -96,6 +96,7 @@ INDEX_EXPAND = "crates/fori/index/src/bitmap/expand.rs"
 INDEX_FRAME = "crates/fori/index/src/bitmap/frame.rs"
 INDEX_MERGE = "crates/fori/index/src/split/merge.rs"
 INDEX_LINK = "crates/fori/index/src/split/link.rs"
+INDEX_POLICY = "crates/fori/index/src/split/policy.rs"
 INDEX_FORWARD = "crates/fori/index/src/split/forward.rs"
 INDEX_RANK = "crates/fori/index/src/split/rank.rs"
 INDEX_SECTIONS = "crates/fori/index/src/sections.rs"
@@ -883,6 +884,22 @@ PROOFS = [
         ("copy", INDEX_FORWARD, "out.extend_from_slice", "out.clear(); out.extend_from_slice", "invariant not satisfied at end of loop body"),
         ("copy", INDEX_FORWARD, "i += 1;", "return Some(());", "postcondition not satisfied"),
         ("copy", INDEX_FORWARD, "    Some(())\n}", "    None\n}", "postcondition not satisfied"),
+    ]),
+    ("F39", "verus", "compat/verify/fori_policy.rs", set(), [
+        ("plain", INDEX_POLICY, "!linked && !sparse()", "!sparse() && !linked", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("plain", INDEX_POLICY, "!sparse() && !null()", "!null() && !sparse()", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("plain", INDEX_POLICY, " && !null()", "", "postcondition not satisfied"),
+        ("plain", INDEX_POLICY, "&& !null()", "&& null()", "postcondition not satisfied"),
+        ("plain", INDEX_POLICY, "!linked && !sparse() && !null()", "!linked && !sparse() && !null() && false", "postcondition not satisfied"),
+        ("select", INDEX_POLICY, "if percent == 0", "if percent == 1", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("select", INDEX_POLICY, "if percent == 0", "if percent <= 1", "postcondition not satisfied"),
+        ("select", INDEX_POLICY, "let (id, added) = compare(base)?;", "let Ok((id, added)) = compare(base) else { return Ok(None) };", "postcondition not satisfied"),
+        ("select", INDEX_POLICY, "added as u64 * 100", "added as u64 * 99", "postcondition not satisfied"),
+        ("select", INDEX_POLICY, "100 <= rows as u64", "100 < rows as u64", "postcondition not satisfied"),
+        ("select", INDEX_POLICY, "rows as u64 * percent as u64", "rows as u64 * 100", "postcondition not satisfied"),
+        ("select", INDEX_POLICY, "added as u64 * 100", "(added * 100) as u64", "possible arithmetic underflow/overflow"),
+        ("select", INDEX_POLICY, "rows as u64 * percent as u64", "(rows as u32 * percent as u32) as u64", "possible arithmetic underflow/overflow"),
+        ("select", INDEX_POLICY, "Ok((added as u64 * 100 <= rows as u64 * percent as u64).then_some(id))", "Ok(Some(id))", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

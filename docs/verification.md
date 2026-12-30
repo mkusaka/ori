@@ -1081,6 +1081,27 @@ The proof assumes the supplied ranges refer to the same immutable image. It
 does not cover allocation failure, payload semantics, construction of the new
 link or checksum, or the surrounding merge and publication steps.
 
+### F39 — split index writer admission and base rollover
+
+`compat/verify/fori_policy.rs` imports `crates/fori/index/src/split/policy.rs`.
+`Index::encode_split` uses `plain` to reject a split or sparse input. Only a
+candidate shared base must also have a non-null stored checksum. The sparse
+probe is conditional on no link and the checksum probe on neither marker.
+
+`select` bypasses comparison when there is no candidate or the threshold is
+zero. Otherwise the callback must validate and compare the supplied base.
+Its errors propagate rather than authorizing a new base. On success the
+returned identifier is reused exactly when `100 * added <= rows * percent`.
+The products fit in 64 bits for a 32-bit index row count and an admitted
+percentage (0–100). The harness checks both endpoints, equality and one more
+addition, monotonicity, admission on empty indexes and the default 20% rule.
+
+The caller checks the percentage and supplies the decoded flags, current row
+count and comparison result. The endpoint at 100% assumes additions do not
+exceed current rows. This proof does not establish how `Changes::compare`
+counts additions, checksum integrity, reset of discarded changes, installation
+of a fresh base, or retirement of an old one.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

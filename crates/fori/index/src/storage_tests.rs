@@ -298,6 +298,38 @@ fn split_additions_interleave_conflict_stages_without_replacing_a_base_key() -> 
 }
 
 #[test]
+fn split_rollover_counts_only_added_names_and_keeps_exact_ties() -> Result<()> {
+    use fori_core::Reason;
+
+    let mut bytes = encoded(4, &[(b"a", 0), (b"b", 0), (b"c", 0), (b"d", 0), (b"old", 0)])?;
+    let unhashed = Index::<Sha1>::parse(bytes.clone())?;
+    bytes.truncate(bytes.len() - Sha1::LEN);
+    encode::finish::<Sha1>(&mut bytes, 0, false)?;
+    let base = Index::<Sha1>::parse(bytes)?;
+    // One deletion, one addition and one replacement among five current rows.
+    let mut bytes = encoded(4, &[(b"a", 0), (b"b", 0), (b"c", 0), (b"d", 0), (b"new", 0)])?;
+    bytes[12 + 39] = 7; // First entry's stat size, not its key.
+    let current = Index::<Sha1>::parse(bytes)?;
+    for (percent, fresh) in [(0, true), (19, true), (20, false), (100, false)] {
+        let write = current.split_write(Some(&base), percent)?;
+        assert_eq!(write.base.is_some(), fresh);
+        let selected = write.base.as_ref().unwrap_or(&base);
+        let delta = Index::<Sha1>::parse(write.delta)?;
+        assert_eq!(delta.shared_id()?, Some(selected.checksum()));
+        assert_eq!(delta.len(), if fresh { 0 } else { 2 });
+        assert_eq!(delta.expand_split(selected)?.as_bytes(), current.as_bytes());
+    }
+    assert!(current.split_write(None, 100)?.base.is_some());
+    assert!(current.split_write(Some(&unhashed), 0)?.base.is_some());
+    assert!(matches!(current.split_write(Some(&unhashed), 20), Err(e) if matches!(e.reason(), Reason::Corrupt(_))));
+    assert!(matches!(current.split_write(None, 101), Err(e) if matches!(e.reason(), Reason::Invalid(_))));
+    let sparse = parse::<Sha1>(b"sdir\0\0\0\0")?;
+    assert!(current.split_write(Some(&sparse), 20).is_err());
+    assert!(sparse.split_write(None, 0).is_err());
+    Ok(())
+}
+
+#[test]
 fn split_round_trip_preserves_extension_bytes_but_not_old_offsets() -> Result<()> {
     fn check<H: HashKind>() -> Result<()> {
         let first = b"TREE\0\0\0\x04link";
