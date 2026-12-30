@@ -2,38 +2,49 @@
 pub(super) const GUIDES: &str = "core-tutorial credentials cvs-migration datamodel diffcore everyday faq glossary mergeconflicts namespaces remote-helpers securityboundary submodules tutorial workflows";
 pub(super) const INTERFACES: &str = "attributes cli hooks ignore mailmap modules repository-layout revisions";
 pub(super) const DEVELOPER: &str = "format-bundle format-chunk format-commit-graph format-index format-pack format-signature protocol-capabilities protocol-common protocol-http protocol-pack protocol-v2";
-pub(super) const SECTIONS: &[(&str, &str)] = &[
+pub(super) const SECTIONS: &[(&str, &str, &str)] = &[
     (
+        "mainporcelain",
         "Main Porcelain Commands",
         "add am archive backfill bisect branch bundle checkout cherry-pick citool clean clone commit describe diff fetch format-patch gc gitk grep gui history init log maintenance merge mv notes pull push range-diff rebase reset restore revert rm scalar shortlog show sparse-checkout stash status submodule switch tag worktree",
     ),
     (
+        "ancillarymanipulators",
         "Ancillary Commands / Manipulators",
         "config fast-export fast-import filter-branch mergetool pack-refs prune reflog refs remote repack replace",
     ),
     (
+        "ancillaryinterrogators",
         "Ancillary Commands / Interrogators",
         "annotate blame bugreport count-objects diagnose difftool fsck gitweb help instaweb merge-tree rerere show-branch verify-commit verify-tag version whatchanged",
     ),
     (
+        "foreignscminterface",
         "Interacting with Others",
         "archimport cvsexportcommit cvsimport cvsserver imap-send p4 quiltimport request-pull send-email svn",
     ),
     (
+        "plumbingmanipulators",
         "Low-level Commands / Manipulators",
         "apply checkout-index commit-graph commit-tree hash-object index-pack merge-file merge-index mktag mktree multi-pack-index pack-objects prune-packed read-tree replay symbolic-ref unpack-objects update-index update-ref write-tree",
     ),
     (
+        "plumbinginterrogators",
         "Low-level Commands / Interrogators",
         "cat-file cherry diff-files diff-index diff-pairs diff-tree for-each-ref for-each-repo format-rev get-tar-commit-id last-modified ls-files ls-remote ls-tree merge-base name-rev pack-redundant repo rev-list rev-parse show-index show-ref unpack-file var verify-pack",
     ),
-    ("Low-level Commands / Syncing Repositories", "daemon fetch-pack http-backend send-pack update-server-info"),
     (
+        "synchingrepositories",
+        "Low-level Commands / Syncing Repositories",
+        "daemon fetch-pack http-backend send-pack update-server-info",
+    ),
+    (
+        "purehelpers",
         "Low-level Commands / Internal Helpers",
         "check-attr check-ignore check-mailmap check-ref-format column credential credential-cache credential-store fmt-merge-msg hook interpret-trailers mailinfo mailsplit merge-one-file patch-id sh-i18n sh-setup stripspace url-parse",
     ),
-    ("User-facing repository, command and file interfaces", INTERFACES),
-    ("Developer-facing file formats, protocols and other interfaces", DEVELOPER),
+    ("userinterfaces", "User-facing repository, command and file interfaces", INTERFACES),
+    ("developerinterfaces", "Developer-facing file formats, protocols and other interfaces", DEVELOPER),
 ];
 
 // Git git.c commands[]: do not count external scripts integrated into fori as Git builtins.

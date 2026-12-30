@@ -6,7 +6,7 @@ use fori_repo::Config;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal;
-use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 // Git help.c: prefix preference applies only to the common command groups.
@@ -52,17 +52,10 @@ fn candidates(config: &Config, cwd: &Path, exec: Option<&OsStr>) -> BTreeSet<OsS
     let default_exec = std::env::var_os("GIT_EXEC_PATH");
     let dirs = exec.or(default_exec.as_deref()).map(std::path::PathBuf::from);
     for dir in dirs.into_iter().chain(std::env::split_paths(&path)) {
-        let Ok(entries) = cwd.join(dir).read_dir() else { continue };
-        for entry in entries.flatten() {
-            let file = entry.file_name();
-            if let Some(name) = file.as_bytes().strip_prefix(b"git-")
-                && !name.is_empty()
-                && !name.starts_with(b"-")
-                && entry.path().metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            {
-                names.insert(OsStr::from_bytes(name).to_owned());
-            }
-        }
+        names.extend(
+            super::dashed_commands(&cwd.join(dir), 0o111)
+                .filter(|name| !name.is_empty() && !name.as_bytes().starts_with(b"-")),
+        );
     }
     names
 }

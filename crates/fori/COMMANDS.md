@@ -170,6 +170,11 @@ refusals, not instructions to invoke another Git client.
   date formats, pretty aliases, placeholders or revision flags are supported.
   Bloom statistics count the actual filters probed or computed by fori.
   The number of probes and recomputations can differ from Git.
+- `--list-cmds` combines command categories, installed and PATH helpers,
+  aliases, `nohelpers` and `completion.commands` in selector order. Listing
+  a command does not run it or grant permission to dispatch it. The installed
+  set depends on the executable directory. Combined listings have a 64 MiB
+  work budget; `parseopt` is a standalone, space-separated query.
 - The standalone CLI accepts global `--no-advice` and `--no-lazy-fetch`.
   When necessary it restarts itself before dispatch so native commands and
   their children see `GIT_ADVICE=0` or `GIT_NO_LAZY_FETCH=1`. A preceding

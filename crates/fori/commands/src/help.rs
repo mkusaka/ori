@@ -1,5 +1,6 @@
 //! Command discovery and short usage never require a repository.
 mod catalog;
+pub(super) mod listing;
 mod options;
 mod synopsis;
 use crate::{COMMANDS, Context, ExitStatus, Standalone, output_error};
@@ -14,27 +15,24 @@ use std::{
 };
 
 // Headings and group order from Git help.c and command-list.txt.
-const GROUPS: &[(&str, &str)] = &[
-    ("start a working area (see also: git help tutorial)", "clone init"),
-    ("work on the current change (see also: git help everyday)", "add mv restore rm"),
-    ("examine the history and state (see also: git help revisions)", "bisect diff grep log show status"),
-    ("grow, mark and tweak your common history", "backfill branch commit history merge rebase reset switch tag"),
-    ("collaborate (see also: git help workflows)", "fetch pull push"),
+const GROUPS: &[(&str, &str, &str)] = &[
+    ("init", "start a working area (see also: git help tutorial)", "clone init"),
+    ("worktree", "work on the current change (see also: git help everyday)", "add mv restore rm"),
+    ("info", "examine the history and state (see also: git help revisions)", "bisect diff grep log show status"),
+    (
+        "history",
+        "grow, mark and tweak your common history",
+        "backfill branch commit history merge rebase reset switch tag",
+    ),
+    ("remote", "collaborate (see also: git help workflows)", "fetch pull push"),
 ];
 const TRAILER: &str = "'git help -a' and 'git help -g' list available subcommands and some\nconcept guides. See 'git help <command>' or 'git help <concept>'\nto read about a specific subcommand or concept.\nSee 'git help git' for an overview of the system.\n";
 // Builtins which do not use parse-options, from Git git.c commands[].
 const NO_PARSE: &str = "check-ref-format credential diff diff-files diff-index diff-tree fetch-pack get-tar-commit-id index-pack mailsplit merge-index merge-ours merge-recursive merge-recursive-ours merge-recursive-theirs merge-subtree pack-redundant remote-ext remote-fd rev-list rev-parse unpack-file unpack-objects upload-archive upload-archive--writer";
 
-pub(super) fn list(out: &mut dyn Write, kind: &[u8]) -> Result<ExitStatus> {
-    if kind == b"deprecated" {
-        out.write_all(b"pack-redundant\nwhatchanged\n").map_err(output_error)?;
-        return Ok(ExitStatus::Success);
-    }
-    if !matches!(kind, b"builtins" | b"parseopt") {
-        return Err(Error::refused("--list-cmds category"));
-    }
+fn builtins(out: &mut dyn Write, parseopt: bool) -> Result<ExitStatus> {
     for name in BUILTINS.split_ascii_whitespace() {
-        if kind == b"parseopt" {
+        if parseopt {
             if !NO_PARSE.split_ascii_whitespace().any(|k| k == name) {
                 write!(out, "{name} ").map_err(output_error)?;
             }
@@ -177,7 +175,7 @@ pub(super) fn global_error(reason: &str) -> Result<ExitStatus> {
 pub(super) fn overview(out: &mut dyn Write) -> Result<ExitStatus> {
     writeln!(out, "{GLOBAL_USAGE}\n\nThese are common Git commands used in various situations:\n")
         .map_err(output_error)?;
-    for &(title, names) in GROUPS {
+    for &(_, title, names) in GROUPS {
         writeln!(out, "{title}").map_err(output_error)?;
         entries(out, names, 10)?;
         writeln!(out).map_err(output_error)?;
@@ -248,21 +246,17 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 if verbose {
                     writeln!(out, "See 'git help <command>' to read about a specific subcommand")
                         .map_err(output_error)?;
-                    for &(heading, topics) in SECTIONS {
+                    for &(_, heading, topics) in SECTIONS {
                         writeln!(out, "\n{heading}").map_err(output_error)?;
                         entries(out, topics, 20)?;
                     }
                 } else {
-                    list(out, b"builtins")?;
+                    builtins(out, false)?;
                 }
                 if aliases && verbose {
                     let mut names = std::collections::BTreeMap::new();
                     for (_, key, value) in config.entries() {
-                        let Some(raw) = key.strip_prefix(b"alias.") else { continue };
-                        let name = raw
-                            .strip_suffix(b".command")
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| raw.strip_prefix(b".").unwrap_or(raw));
+                        let Some(name) = listing::alias_name(key) else { continue };
                         names.insert(name, value.unwrap_or_default());
                     }
                     if !names.is_empty() {

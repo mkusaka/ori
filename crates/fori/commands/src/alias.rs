@@ -129,6 +129,16 @@ fn run(cmd: &mut Command, class: &str) -> Result<Option<Resolution>> {
     }
 }
 
+pub(super) fn dashed_commands(dir: &Path, mode: u32) -> impl Iterator<Item = OsString> + use<> {
+    use std::os::unix::fs::PermissionsExt;
+    dir.read_dir().into_iter().flatten().flatten().filter_map(move |entry| {
+        let file = entry.file_name();
+        let name = file.as_bytes().strip_prefix(b"git-")?;
+        let metadata = entry.path().metadata().ok()?;
+        (metadata.is_file() && metadata.permissions().mode() & mode != 0).then(|| OsStr::from_bytes(name).to_owned())
+    })
+}
+
 fn has_helper(cmd: &Command) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let path = cmd.get_envs().find_map(|(k, v)| (k == "PATH").then_some(v).flatten());

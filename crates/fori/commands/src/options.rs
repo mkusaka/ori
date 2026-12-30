@@ -124,6 +124,20 @@ pub(super) fn long_option(arg: &[u8], names: &[&'static [u8]]) -> Result<Option<
     Ok(Some((found, !negative)))
 }
 
+pub(super) fn executable_dir(override_path: Option<OsString>) -> Result<OsString> {
+    if let Some(path) = override_path.or_else(|| env::var_os("GIT_EXEC_PATH")).filter(|p| !p.is_empty()) {
+        return Ok(path);
+    }
+    let exe = env::current_exe().map_err(|e| Error::io("locate executable", "fori", e))?;
+    let dir = exe.parent().ok_or_else(|| Error::invalid("missing executable directory"))?;
+    // Installed binaries use <prefix>/bin; unpacked builds keep helpers alongside fori.
+    Ok(if dir.ends_with("bin") {
+        dir.parent().unwrap_or(dir).join("libexec/git-core").into_os_string()
+    } else {
+        dir.as_os_str().to_owned()
+    })
+}
+
 pub(super) fn directory_error(path: &OsStr, error: &std::io::Error) -> Result<ExitStatus> {
     let reason = error.to_string();
     let reason = reason.split(" (os error ").next().unwrap_or(&reason);
@@ -283,7 +297,8 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
         }
         match name {
             value if value.starts_with(b"--list-cmds=") => {
-                return crate::help::list(out, value.strip_prefix(b"--list-cmds=").unwrap_or_default());
+                let spec = value.strip_prefix(b"--list-cmds=").unwrap_or_default();
+                return crate::help::listing::run(out, spec, &cwd, &options, exec_path);
             }
             value if value.starts_with(b"--exec-path=") => {
                 exec_path = value.strip_prefix(b"--exec-path=").map(|v| OsStr::from_bytes(v).to_owned());
@@ -310,20 +325,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             }
             b"--exec-path" => {
                 crate::trace::early(&cwd, options, "_query_")?;
-                let path = match exec_path.or_else(|| env::var_os("GIT_EXEC_PATH")).filter(|p| !p.is_empty()) {
-                    Some(path) => path,
-                    None => {
-                        let exe = env::current_exe().map_err(|e| Error::io("locate executable", "fori", e))?;
-                        let dir = exe.parent().ok_or_else(|| Error::invalid("missing executable directory"))?;
-                        // Installed binaries use <prefix>/bin; an unpacked
-                        // distribution keeps its dashed helpers alongside fori.
-                        if dir.ends_with("bin") {
-                            dir.parent().unwrap_or(dir).join("libexec/git-core").into_os_string()
-                        } else {
-                            dir.as_os_str().to_owned()
-                        }
-                    }
-                };
+                let path = executable_dir(exec_path)?;
                 out.write_all(path.as_bytes()).and_then(|_| out.write_all(b"\n")).map_err(crate::output_error)?;
                 return Ok(ExitStatus::Success);
             }
