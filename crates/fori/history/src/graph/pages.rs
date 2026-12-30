@@ -2,7 +2,7 @@
 //! Overlap page ends so even a crossing SHA-256 CDAT row can be borrowed.
 use std::{fs::File, ops::Range, os::unix::fs::FileExt, path::Path, sync::OnceLock};
 
-const PAGE: usize = 4096;
+pub(super) const PAGE: usize = 4096;
 const OVERLAP: usize = 64;
 const GROUP: usize = 512;
 type Page = OnceLock<Option<Box<[u8]>>>;

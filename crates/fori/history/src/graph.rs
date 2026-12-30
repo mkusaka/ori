@@ -7,6 +7,8 @@ use fori_core::{Format, HashKind, Id};
 
 mod bloom;
 mod pages;
+#[cfg(test)]
+mod search_tests;
 mod write;
 
 // The chain names a file, not just a checksum. Case can distinguish two layers.
@@ -127,11 +129,27 @@ impl Image {
         }
     }
     fn get(&self, range: Range<usize>) -> Option<&[u8]> {
+        #[cfg(test)]
+        search_tests::GETS.set(search_tests::GETS.get() + 1);
         match self {
             Self::Full(bytes) => bytes.get(range),
             Self::Paged(pages) => pages.get(range),
         }
     }
+    // Only combine rows whose starts use the same page. Overlap bytes
+    // belong to a crossing record, not to a new row on the next page.
+    fn rows(&self, chunk: &Range<usize>, rows: Range<usize>, width: usize) -> Option<&[u8]> {
+        let start = chunk.start.checked_add(rows.start.checked_mul(width)?)?;
+        let end = chunk.start.checked_add(rows.end.checked_mul(width)?)?;
+        if start >= end || end > chunk.end {
+            return None;
+        }
+        if matches!(self, Self::Paged(_)) && start / pages::PAGE != (end - width) / pages::PAGE {
+            return None;
+        }
+        self.get(start..end)
+    }
+
     fn row(&self, chunk: &Range<usize>, index: usize, width: usize) -> Option<&[u8]> {
         let start = chunk.start.checked_add(index.checked_mul(width)?)?;
         let end = start.checked_add(width)?;
@@ -356,9 +374,19 @@ impl<H: HashKind> Layer<H> {
         let fanout = self.chunk(&self.chunks.fanout)?;
         let mut low = if bucket == 0 { 0 } else { word(fanout, bucket - 1)? as usize };
         let mut high = word(fanout, bucket)? as usize;
+        let mut window = None;
         while low < high {
             let mid = low.checked_add((high - low) / 2)?;
-            match self.id(mid)?.cmp(id.as_bytes()) {
+            if window.is_none() && high - low > 1 {
+                window = self.bytes.rows(&self.chunks.ids, low..high, H::LEN).map(|rows| (low, rows));
+            }
+            let candidate = if let Some((base, rows)) = window {
+                let offset = mid.checked_sub(base)?.checked_mul(H::LEN)?;
+                rows.get(offset..)?.get(..H::LEN)?
+            } else {
+                self.id(mid)?
+            };
+            match candidate.cmp(id.as_bytes()) {
                 std::cmp::Ordering::Equal => return Some(mid),
                 std::cmp::Ordering::Less => low = mid.checked_add(1)?,
                 std::cmp::Ordering::Greater => high = mid,
@@ -625,8 +653,12 @@ impl<H: HashKind> Graph<H> {
         let (layer, local) = self.layers.iter().rev().find_map(|l| Some((l, l.locate(id)?)))?;
         let c = &layer.chunks;
         let payload = c.filters.len().checked_sub(12)?;
+        let pair = local.checked_sub(1).and_then(|prev| layer.bytes.rows(&c.index, prev..local + 1, 4));
         let offset = |i| {
-            let value = word(layer.bytes.row(&c.index, i, 4)?, 0)? as usize;
+            let value = match pair {
+                Some(bytes) => word(bytes, usize::from(i == local))?,
+                None => word(layer.bytes.row(&c.index, i, 4)?, 0)?,
+            } as usize;
             if value > payload {
                 (layer.warn)(&format!(
                     "warning: ignoring out-of-range offset ({value}) for changed-path filter at pos {i} of {} (chunk size: {})",

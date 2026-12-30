@@ -1,0 +1,169 @@
+use super::{Chunks, Graph, HashKind, Id, Image, Layer, pages::Pages};
+use fori_core::{FileMode, Sha1, Sha256, TempFile};
+use std::os::unix::fs::FileExt;
+
+type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+thread_local! {
+    pub(super) static GETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn name<H: HashKind>(suffix: u32) -> Id<H> {
+    let mut bytes = H::Bytes::default();
+    bytes.as_mut().last_chunk_mut::<4>().expect("object name").copy_from_slice(&suffix.to_be_bytes());
+    Id::from_bytes(bytes.as_ref()).expect("object name")
+}
+
+fn layer<H: HashKind>(offset: usize, names: &[u32], paged: bool) -> Test<Layer<H>> {
+    let count = names.len();
+    let mut data = (count as u32).to_be_bytes().repeat(256);
+    data.resize(offset, 0);
+    for &suffix in names {
+        data.extend_from_slice(name::<H>(suffix).as_bytes());
+    }
+    let ids = offset..data.len();
+    let start = data.len();
+    for i in 1..=count {
+        data.extend_from_slice(&(i as u32).to_be_bytes());
+    }
+    let index = start..data.len();
+    let start = data.len();
+    data.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0, 10]);
+    data.extend((0..count).map(|i| i as u8));
+    let filters = start..data.len();
+    let bytes = if paged {
+        let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+        file.file().write_all_at(&data, 0)?;
+        Image::Paged(Pages::open(file.path()).ok_or("open pages")?)
+    } else {
+        Image::Full(data)
+    };
+    Ok(Layer {
+        bytes,
+        chunks: Chunks { fanout: 0..1024, ids, index, filters, ..Default::default() },
+        checksum: Id::null(),
+        start: 0,
+        end: count,
+        warn: |_| {},
+        bad_edges: std::sync::Once::new(),
+        path: Default::default(),
+        incompatible_bloom: false,
+    })
+}
+
+// Keep the scalar search's exact midpoint decisions even on malformed
+// paged layers, which do not get eager full-image ordering checks.
+fn scalar(names: &[u32], wanted: u32) -> Option<usize> {
+    let (mut low, mut high) = (0, names.len());
+    while low < high {
+        let mid = low + (high - low) / 2;
+        match names.get(mid)?.cmp(&wanted) {
+            std::cmp::Ordering::Equal => return Some(mid),
+            std::cmp::Ordering::Less => low = mid + 1,
+            std::cmp::Ordering::Greater => high = mid,
+        }
+    }
+    None
+}
+
+#[test]
+fn clipped_buckets_preserve_midpoints_for_hits_misses_and_duplicate_rows() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let mut names: Vec<_> = (0..259).map(|i| i * 2).collect();
+        for damaged in [false, true] {
+            if damaged {
+                names.swap(2, 250);
+                names.get_mut(115..143).ok_or("duplicate interval")?.fill(254);
+            }
+            for (offset, paged) in [(1036, false), (1036, true), (16380, true), (16384, true)] {
+                let graph = Graph { layers: vec![layer::<H>(offset, &names, paged)?], corrected: false };
+                let layer = graph.layers.first().ok_or("no layer")?;
+                for wanted in 0..=519 {
+                    let expected = scalar(&names, wanted);
+                    assert_eq!(layer.locate(name(wanted)), expected);
+                    let actual = graph.filter(name(wanted)).and_then(|f| f.bytes().first().copied());
+                    assert_eq!(actual, expected.map(|i| i as u8));
+                }
+            }
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
+fn overlap_is_only_used_for_rows_starting_in_the_borrowed_page() -> Test {
+    let crossing = layer::<Sha256>(16380, &[0, 1, 2, 3], true)?;
+    let image = &crossing.bytes;
+    let ids = &crossing.chunks.ids;
+    assert!(image.rows(ids, 0..2, 32).is_none());
+    assert!(image.rows(ids, 0..1, 32).is_some());
+    assert!(image.rows(ids, 1..4, 32).is_some());
+    assert!(image.rows(ids, 3..5, 32).is_none());
+    assert!(image.rows(ids, 1..usize::MAX, 32).is_none());
+    assert!(image.rows(ids, 0..0, 32).is_none());
+    let layer = layer::<Sha1>(16384 - 4 - 64 * Sha1::LEN, &(0..64).collect::<Vec<_>>(), true)?;
+    let graph = Graph { layers: vec![layer], corrected: false };
+    GETS.set(0);
+    assert_eq!(graph.filter(name(1)).ok_or("cross-page filter")?.bytes(), &[1]);
+    assert_eq!(GETS.get(), 6, "distinct offset pages still use two views");
+    Ok(())
+}
+
+#[test]
+fn midpoint_hit_does_not_load_the_rest_of_a_wide_bucket() -> Test {
+    let layer = layer::<Sha256>(16384, &(0..513).collect::<Vec<_>>(), true)?;
+    let Image::Paged(pages) = &layer.bytes else { unreachable!() };
+    assert_eq!(pages.bytes_read(), 0);
+    assert_eq!(layer.locate(name(256)), Some(256));
+    assert_eq!(pages.bytes_read(), 2 * 4160, "only fanout and midpoint pages");
+    Ok(())
+}
+
+#[test]
+fn adjacent_filter_offsets_still_diagnose_the_end_before_the_start() -> Test {
+    thread_local! {
+        static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    for (start, end, expected) in [
+        (5u32, 6u32, "offset (6) for changed-path filter at pos 1"),
+        (5, 2, "offset (5) for changed-path filter at pos 0"),
+        (2, 1, "decreasing changed-path index offsets (2 > 1)"),
+    ] {
+        let mut layer = layer::<Sha1>(1024, &[0, 1], false)?;
+        layer.warn = |s| WARNINGS.with_borrow_mut(|warnings| warnings.push(s.to_owned()));
+        let Image::Full(data) = &mut layer.bytes else { unreachable!() };
+        data.get_mut(layer.chunks.index.clone())
+            .ok_or("offsets")?
+            .copy_from_slice([start, end].map(u32::to_be_bytes).as_flattened());
+        let graph = Graph { layers: vec![layer], corrected: false };
+        assert!(graph.filter(name(1)).is_none());
+        let warnings = WARNINGS.take();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings.first().is_some_and(|w| w.contains(expected)), "{warnings:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn bucket_and_filter_each_borrow_adjacent_rows_once() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let names: Vec<_> = (0..64).map(|i| 2 * i).collect();
+        for offset in [1024, 16384] {
+            let layer = layer::<H>(offset, &names, true)?;
+            GETS.set(0);
+            assert_eq!(layer.locate(name(2)), Some(1));
+            let lookup = GETS.get();
+            let graph = Graph { layers: vec![layer], corrected: false };
+            GETS.set(0);
+            assert_eq!(graph.filter(name(2)).ok_or("filter")?.bytes(), &[1]);
+            let filter = GETS.get();
+            eprintln!("{} offset {offset}: {lookup} lookup views, {filter} filter views", H::FORMAT.name());
+            assert_eq!((lookup, filter), (2, 5));
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
