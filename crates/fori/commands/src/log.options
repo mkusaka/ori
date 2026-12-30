@@ -71,9 +71,12 @@
 --default-prefix --no-prefix|reset or remove prefixes
 --output-indicator-new=<c> --output-indicator-old=<c>|choose added and deleted line markers
 --output-indicator-context=<c>|choose the context marker
--M --find-renames -C --find-copies --no-renames|control rename and copy detection
+-M[<n>] --find-renames[=<n>] -C[<n>] --find-copies[=<n>] --no-renames|control rename and copy detection
+-l<n>|limit exhaustive rename and copy detection
+--rename-empty --no-rename-empty|allow or exclude empty rename sources
+-D --irreversible-delete|omit deleted file contents from patches
 --find-copies-harder --no-find-copies-harder|consider unchanged copy sources
--B --break-rewrites|split rewrites
+-B[<n>[/<m>]] --break-rewrites[=<n>[/<m>]]|split rewrites
 --submodule[=<format>] --ignore-submodules|control nested diffs
 --diff-filter=<letters>|select change types
 -S<string> -G<regex> --find-object=<id>|search for changed occurrences

@@ -232,6 +232,7 @@ pub(super) struct Options {
     pub threshold: u16,
     pub limit: usize,
     pub quiet_rename_limit: bool,
+    pub walk_limit: Option<std::rc::Rc<std::cell::Cell<super::queue::Limit>>>,
     pub unified: Unified<'static>,
     pub explicit_algorithm: bool,
     pub order: Option<std::sync::Arc<[fori_repo::Pattern]>>,
@@ -356,7 +357,7 @@ fn score(bytes: &[u8], error: &'static str) -> Result<u16> {
     Ok((numerator.min(scale) * u64::from(MAX_SCORE) / scale) as u16)
 }
 
-fn rename_limit(value: &[u8], default: usize) -> Result<usize> {
+pub(crate) fn rename_limit(value: &[u8], default: usize) -> Result<usize> {
     if value.is_empty() {
         return Err(Error::invalid("switch `l' expects a numerical value"));
     }
@@ -365,6 +366,42 @@ fn rename_limit(value: &[u8], default: usize) -> Result<usize> {
     let limit = i32::try_from(n)
         .map_err(|_| Error::invalid(format!("value {n} for switch `l' not in range [{},{}]", i32::MIN, i32::MAX)))?;
     Ok(usize::try_from(limit).unwrap_or(default))
+}
+
+// History must validate these even when the walk won't render a diff.
+pub(crate) enum Similarity {
+    Rename(u16),
+    Copy(u16),
+    Break(u16, u16),
+}
+
+pub(crate) fn similarity(arg: &[u8], rewrites: bool) -> Option<Result<Similarity>> {
+    let (name, value) = match arg {
+        [b'-', key @ (b'M' | b'C' | b'B'), value @ ..] => (*key, value),
+        _ => {
+            let mut parts = arg.splitn(2, |&b| b == b'=');
+            let key = match parts.next()? {
+                b"--find-renames" => b'M',
+                b"--find-copies" => b'C',
+                b"--break-rewrites" if rewrites => b'B',
+                _ => return None,
+            };
+            (key, parts.next().unwrap_or_default())
+        }
+    };
+    match name {
+        b'M' => Some(score(value, "invalid argument to find-renames").map(Similarity::Rename)),
+        b'C' => Some(score(value, "invalid argument to find-copies").map(Similarity::Copy)),
+        _ if rewrites => {
+            let mut fields = value.splitn(2, |&b| b == b'/');
+            let mut threshold = |default| {
+                score(fields.next().unwrap_or_default(), "break-rewrites expects <n>/<m> form")
+                    .map(|n| if n == 0 { default } else { n })
+            };
+            Some(threshold(MAX_SCORE / 2).and_then(|n| threshold(MAX_SCORE / 5 * 3).map(|m| Similarity::Break(n, m))))
+        }
+        _ => None,
+    }
 }
 
 #[test]
@@ -784,45 +821,26 @@ impl Options {
                 }
                 b"--no-textconv" => textconv = false,
                 b"--textconv" => textconv = true,
-                _ if ctx.is_some()
-                    && let Some(value) = arg
-                        .strip_prefix(b"-B")
-                        .or_else(|| arg.strip_prefix(b"--break-rewrites="))
-                        .or_else(|| (arg == b"--break-rewrites").then_some(b"".as_slice())) =>
-                {
-                    let mut fields = value.splitn(2, |&b| b == b'/');
-                    let threshold = |field: &[u8], default| -> Result<u16> {
-                        let value = score(field, "break-rewrites expects <n>/<m> form")?;
-                        Ok(if value == 0 { default } else { value })
-                    };
-                    options.break_scores = (
-                        threshold(fields.next().unwrap_or_default(), MAX_SCORE / 2)?,
-                        threshold(fields.next().unwrap_or_default(), MAX_SCORE / 5 * 3)?,
-                    );
-                    options.break_rewrites = true;
-                }
+                _ if let Some(similarity) = similarity(arg, ctx.is_some()) => match similarity? {
+                    Similarity::Rename(score) => {
+                        options.detection = Detection::Renames;
+                        options.threshold = score;
+                    }
+                    Similarity::Copy(score) => {
+                        options.harder |= options.detection == Detection::Copies;
+                        options.detection = Detection::Copies;
+                        options.threshold = score;
+                    }
+                    Similarity::Break(n, m) => {
+                        options.break_scores = (n, m);
+                        options.break_rewrites = true;
+                    }
+                },
                 b"--no-renames" => options.detection = Detection::Off,
                 b"--no-rename-empty" => options.no_rename_empty = true,
                 b"--rename-empty" => options.no_rename_empty = false,
                 b"--find-copies-harder" => options.harder = true,
                 b"--no-find-copies-harder" => options.harder = false,
-                _ if let Some(value) = arg
-                    .strip_prefix(b"-M")
-                    .or_else(|| arg.strip_prefix(b"--find-renames="))
-                    .or_else(|| (arg == b"--find-renames").then_some(b"")) =>
-                {
-                    options.detection = Detection::Renames;
-                    options.threshold = score(value, "invalid argument to find-renames")?;
-                }
-                _ if let Some(value) = arg
-                    .strip_prefix(b"-C")
-                    .or_else(|| arg.strip_prefix(b"--find-copies="))
-                    .or_else(|| (arg == b"--find-copies").then_some(b"")) =>
-                {
-                    options.harder |= options.detection == Detection::Copies;
-                    options.detection = Detection::Copies;
-                    options.threshold = score(value, "invalid argument to find-copies")?;
-                }
                 b"--abbrev" | b"--no-abbrev" => {
                     options.full_raw = arg == b"--no-abbrev";
                     options.abbrev = Some(0);

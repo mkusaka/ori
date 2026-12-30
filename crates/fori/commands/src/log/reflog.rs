@@ -123,6 +123,7 @@ fn display<H: HashKind>(
     let mut shown = 0;
     let mut style = pretty::Format::default();
     let mut diff_args = Vec::new();
+    let mut renames = Vec::new();
     let mut merge_diff = None;
     let mut implicit_patch = false;
     let mut first_parent = stash_list;
@@ -140,7 +141,7 @@ fn display<H: HashKind>(
             b"-z" if !rev_list => end = b"\0",
             b"--no-color" | b"--color=never" => colour = Some(false),
             b"--color" | b"--color=always" if rev_list => colour = Some(true),
-            b"-g" | b"--walk-reflogs" if rev_list => (),
+            b"-g" | b"--walk-reflogs" if rev_list || walk == Walk::Log => (),
             b"--parents" => parents = true,
             b"--count" if rev_list => count = true,
             _ if crate::rev_list::walk_limit(&mut limits, value, &mut args)? => (),
@@ -240,6 +241,10 @@ fn display<H: HashKind>(
                 style.select(&ctx.repo.config, spec)?;
             }
             _ if value.starts_with(b"--date=") => date = value.strip_prefix(b"--date=").unwrap_or_default(),
+            _ if let Some(option) = super::rename_option(value, || args.next()) => match option {
+                Ok(flag) => renames.push(flag),
+                Err(err) => return crate::diff_tree::option_error(err),
+            },
             _ if value.starts_with(b"-") => return Err(Error::unsupported("reflog show option")),
             _ => targets.push(value),
         }
@@ -279,9 +284,11 @@ fn display<H: HashKind>(
         if full_index {
             diff_args.push("--full-index".into());
         }
+        // Tuning rename detection alone does not request a diff or undo -s.
+        diff_args.extend(renames);
         diff_args.extend(diff_abbrev);
         diff_args.extend_from_slice(path_args);
-        let diff = super::LogDiff::parse(ctx, &diff_args)?.non_dense(non_dense);
+        let diff = super::LogDiff::parse(ctx, &diff_args)?.non_dense(non_dense).collect_rename_limit();
         (!suppressed).then_some(diff)
     } else {
         None
@@ -688,6 +695,9 @@ fn display<H: HashKind>(
     }
     if count {
         writeln!(ctx.out, "{shown}").map_err(crate::output_error)?;
+    }
+    if let Some(diff) = diff {
+        diff.report_rename_limit();
     }
     Ok(ExitStatus::Success)
 }

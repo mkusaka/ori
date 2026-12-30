@@ -508,6 +508,7 @@ pub(crate) fn filter_paths<'s, H: HashKind>(
 fn bind_options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<std::borrow::Cow<'a, [OsString]>> {
     if !args.iter().take_while(|a| *a != "--").any(|a| {
         matches!(a.as_bytes(), b"--glob" | b"--grep" | b"--author" | b"--committer" | b"--filter" | b"--end-of-options")
+            || crate::log::rename_option(a.as_bytes(), || None).is_some()
     }) {
         return Ok(std::borrow::Cow::Borrowed(args));
     }
@@ -527,6 +528,12 @@ fn bind_options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<std::borr
             option.push("=");
             option.push(value);
             bound.push(option);
+        } else if arg == "--default" {
+            bound.push(arg.clone());
+            bound.extend(words.next().cloned());
+        } else if let Some(option) = crate::log::rename_option(arg.as_bytes(), || words.next().map(|s| s.as_bytes())) {
+            // rev-list validates diff tuning options but never renders the patch.
+            option?;
         } else {
             bound.push(arg.clone());
             if arg == "--" {
@@ -592,7 +599,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         [arg] => Some(arg.as_bytes()),
         _ => None,
     };
-    let bound = bind_options(ctx, args)?;
+    let bound = match bind_options(ctx, args) {
+        Ok(args) => args,
+        Err(err) => return crate::diff_tree::option_error(err),
+    };
     let args = bound.as_ref();
     let flags = args.iter().take_while(|a| a.as_bytes() != b"--");
     if flags.clone().any(|a| matches!(a.as_bytes(), b"-g" | b"--walk-reflogs")) {

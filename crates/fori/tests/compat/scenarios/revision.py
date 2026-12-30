@@ -1111,6 +1111,99 @@ def reflog_patches(r):
     yield step('reset', 'HEAD^{tree}', '--', 'a')
 
 
+def renamed_history(r):
+    seed(r)
+    for n, count in enumerate((3, 3, 2)):
+        for i in range(count):
+            if n:
+                r.setup('rm', '-q', f'd{n - 1}/{i}')
+            r.write(f'd{n}/{i}', f'line {i}\ncommon\nshared\nchange {n}\n'.encode())
+        r.setup('add', '.')
+        r.setup('commit', '-qm', f'step{n}')
+    r.setup('commit', '--allow-empty', '-qm', 'last')
+
+
+def rename_limits(r):
+    renamed_history(r)
+    for args in (('-l1',), ('-l', '1'), ('-l0',), ('-l-1',), ('-l1k',),
+                 ('-l1', '-l0'), ('-l0', '-l1'), ('-l1', '--no-renames')):
+        yield step('log', '-1', '-p', 'HEAD^', *args)
+    yield step('show', '--name-status', '-l', '1', 'HEAD^')
+    yield step('-c', 'diff.renameLimit=1', 'log', '-p', '-l', '-1', 'HEAD^')
+    yield step('log', '--format=%s', '-l', '1', 'HEAD')
+    yield step('log', '--format=%s', 'HEAD', '--', '-l1')
+
+
+def rename_advice(r):
+    renamed_history(r)
+    for mode in ('--stat', '--name-status', '--raw', '-p'):
+        yield step('log', mode, '-l1', 'HEAD')
+    yield step('-c', 'diff.renameLimit=1', 'log', '--name-status', 'HEAD')
+    yield step('log', '-p', '-l1', '--find-copies-harder', 'HEAD')
+    yield step('log', '-p', '-l1', '-C', '-C', 'HEAD')
+    yield step('log', '-p', '-l1', '--find-renames=100%', 'HEAD')
+    yield step('log', '-1', '-p', '-l1', 'HEAD')
+    yield step('log', '-s', '-l1', 'HEAD')
+    yield step('diff', '--name-status', '-l1', 'HEAD~2', 'HEAD^')
+    yield step('format-patch', '--stdout', '-l1', '-2', 'HEAD^')
+
+
+def rename_scores(r):
+    renamed_history(r)
+    for opt in ('--find-renames=90%', '--find-renames=.3', '--find-copies=30%',
+                '--break-rewrites=20/60', '-B20/60', '-C.3', '-M90%'):
+        yield step('log', '--name-status', opt, 'HEAD')
+        yield step('show', opt, 'HEAD^')
+    yield step('log', '-p', '-D', '--no-renames', 'HEAD^')
+    yield step('log', '-p', '--irreversible-delete', '--no-renames', 'HEAD^')
+    yield step('log', '--name-status', '--find-renames=90%', '--find-copies=.3', 'HEAD')
+
+
+def rename_follow(r):
+    renamed_history(r)
+    for args in (('--find-renames=90%',), ('-M90%',), ('-l1',), ('-l', '1', '--find-renames=.3')):
+        yield step('log', '--follow', *args, '--', 'd2/0')
+        yield step('log', '--follow', '-p', *args, '--', 'd2/0')
+
+
+def rename_empty(r):
+    seed(r)
+    r.write('old', b'')
+    r.setup('add', 'old')
+    r.setup('commit', '-qm', 'old')
+    r.setup('rm', '-q', 'old')
+    r.write('new', b'')
+    r.setup('add', 'new')
+    r.setup('commit', '-qm', 'new')
+    for flags in (('--no-rename-empty',), ('--rename-empty',), ('--no-rename-empty', '--rename-empty')):
+        yield step('log', '-1', '--name-status', '-M', *flags)
+        yield step('show', '--raw', '-M', *flags)
+
+
+def rename_reflog(r):
+    renamed_history(r)
+    for cmd in (('log', '-g'), ('reflog', 'show')):
+        yield step(*cmd, '--name-status', 'HEAD', '-l1')
+        yield step(*cmd, '-p', '-l', '2', 'HEAD')
+        yield step(*cmd, '--stat', '--find-renames=90%', 'HEAD')
+        yield step(*cmd, '--format=%gs', '-l1', 'HEAD')
+        yield step(*cmd, '-s', '-l1', 'HEAD')
+
+
+def rename_validation(r):
+    seed(r)
+    for cmd in (('log',), ('show',), ('rev-list', '--count'), ('log', '-g')):
+        for args in (('-l',), ('-l', ''), ('-lbogus',), ('-l2147483648',), ('-Mbad',),
+                     ('--find-copies=bad',), ('-Bbad',)):
+            yield step(*cmd, 'HEAD', *args)
+    yield step('log', 'HEAD', '-l', '-g')
+    yield step('log', 'HEAD', '-l', '--quiet')
+    yield step('log', '-p', 'HEAD', '-l', '-q', '1')
+    yield step('rev-list', '--count', '-l', '1', '--find-renames=.5', 'HEAD')
+    yield step('rev-list', '--grep', '-l1', '--count', 'HEAD')
+    yield step('rev-list', '--count', 'HEAD', '--', '-lbad')
+
+
 def pretty_wrap_spacing(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'edit  9')
@@ -2267,6 +2360,13 @@ cases = {
     'revision.bisect-mailmap': bisect_mailmap,
     'revision.pretty-headers': pretty_headers,
     'revision.pretty-rows': pretty_rows,
+    'revision.rename-limits': rename_limits,
+    'revision.rename-advice': rename_advice,
+    'revision.rename-scores': rename_scores,
+    'revision.rename-empty': rename_empty,
+    'revision.rename-follow': rename_follow,
+    'revision.rename-reflog': rename_reflog,
+    'revision.rename-validation': rename_validation,
     'revision.pretty-wrap-spacing': pretty_wrap_spacing,
     'revision.pretty-wrap-lines': pretty_wrap_lines,
     'revision.pretty-wrap-series': pretty_wrap_series,

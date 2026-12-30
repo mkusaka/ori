@@ -638,7 +638,15 @@ impl<H: HashKind> Output<'_, H> {
             self.queue.detect_configured(self.store, opts.detection, opts)?
         };
         if !opts.quiet_rename_limit {
-            warn_limit("diff.renameLimit", needed);
+            if let Some(limit) = &opts.walk_limit {
+                // Git builtin/log.c:cmd_log_walk retains the maximum over all comparisons.
+                let mut total = limit.take();
+                total.needed = total.needed.max(needed.needed);
+                total.degraded |= needed.degraded;
+                limit.set(total);
+            } else {
+                warn_limit("diff.renameLimit", needed);
+            }
         }
         if !opts.find_objects.is_empty() {
             self.queue.pairs.retain(|p| {
@@ -1277,6 +1285,17 @@ impl LogDiff {
         self.opts.patch && self.opts.submodule != options::Submodule::Short
     }
 
+    pub(crate) fn collect_rename_limit(mut self) -> Self {
+        self.opts.walk_limit = Some(Default::default());
+        self
+    }
+
+    pub(crate) fn report_rename_limit(&self) {
+        if let Some(limit) = &self.opts.walk_limit {
+            warn_limit("diff.renameLimit", limit.take());
+        }
+    }
+
     pub(crate) fn non_dense(mut self, enabled: bool) -> Self {
         self.opts.non_dense = enabled;
         self
@@ -1484,6 +1503,7 @@ impl LogDiff {
                 destination: None,
                 colour: self.opts.colour.clone(),
                 submodule_prefix: self.opts.submodule_prefix.clone(),
+                walk_limit: self.opts.walk_limit.clone(),
                 ..self.opts
             };
             let base = parents().next().map(|id| revision::tree(store, id, &mut data)).transpose()?;

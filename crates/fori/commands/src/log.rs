@@ -23,14 +23,46 @@ use fori_odb::ObjectStore;
 pub(crate) use reflog::{show as show_reflog, show_stash};
 use std::{collections::HashMap, ffi::OsString, os::unix::ffi::OsStrExt};
 
+// Rename modifiers are validated even without patch output. Bind -l before its
+// operand can be mistaken for a revision, path or another option.
+pub(crate) fn rename_option<'a>(arg: &[u8], next: impl FnOnce() -> Option<&'a [u8]>) -> Option<Result<OsString>> {
+    use crate::diff_tree::options;
+    use std::ffi::OsStr;
+    let flag = || OsStr::from_bytes(arg).to_owned();
+    match arg {
+        [b'-', b'l', limit @ ..] => {
+            let value = if limit.is_empty() {
+                let Some(value) = next().filter(|s| *s != b"--") else {
+                    return Some(Err(Error::invalid("switch `l' requires a value")));
+                };
+                value
+            } else {
+                limit
+            };
+            Some(options::rename_limit(value, 0).map(|_| {
+                let mut bound = OsString::from("-l");
+                bound.push(OsStr::from_bytes(value));
+                bound
+            }))
+        }
+        b"--no-renames"
+        | b"--find-copies-harder"
+        | b"--no-find-copies-harder"
+        | b"--rename-empty"
+        | b"--no-rename-empty"
+        | b"-D"
+        | b"--irreversible-delete" => Some(Ok(flag())),
+        _ => options::similarity(arg, true).map(|result| result.map(|_| flag())),
+    }
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    if let Some(i) = args
+    if args
         .iter()
         .take_while(|arg| arg.as_bytes() != b"--")
-        .position(|arg| matches!(arg.as_bytes(), b"-g" | b"--walk-reflogs"))
+        .any(|arg| matches!(arg.as_bytes(), b"-g" | b"--walk-reflogs"))
     {
         let mut options = args.to_vec();
-        options.remove(i);
         if options
             .iter()
             .take_while(|a| *a != "--")
@@ -188,6 +220,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     let mut ignore_missing = false;
     let mut merge_selection_requested = false;
     let mut diff = Vec::new();
+    let mut renames = Vec::new();
     let colour = ctx.colour("diff")?;
     let auto = colour.interactive();
     let mut fmt =
@@ -595,6 +628,22 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 blob_textconv = arg == b"--textconv";
                 diff.push(a.clone());
             }
+            _ if let Some(option) = rename_option(arg, || {
+                // The log-level quiet switches are consumed before diff parsing.
+                iter.by_ref().map(|a| a.as_bytes()).find(|&s| match s {
+                    b"-q" | b"--quiet" | b"--no-quiet" => {
+                        quiet = s != b"--no-quiet";
+                        false
+                    }
+                    _ => true,
+                })
+            }) =>
+            {
+                match option {
+                    Ok(flag) => renames.push(flag),
+                    Err(err) => return crate::diff_tree::option_error(err),
+                }
+            }
             b"-w"
             | b"-R"
             | b"-a"
@@ -604,19 +653,11 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             | b"--ignore-space-at-eol"
             | b"--ignore-cr-at-eol"
             | b"--ignore-all-space"
-            | b"--no-renames"
-            | b"--find-copies-harder"
-            | b"--no-find-copies-harder"
-            | b"--find-copies"
-            | b"--find-renames"
             | b"--no-prefix"
             | b"--default-prefix"
             | b"--binary"
             | b"--no-binary"
-            | b"-B"
-            | b"--break-rewrites"
-            | b"--full-index"
-            | [b'-', b'M' | b'C', ..] => diff.push(a.clone()),
+            | b"--full-index" => diff.push(a.clone()),
             _ if arg.starts_with(b"--src-prefix=") || arg.starts_with(b"--dst-prefix=") => diff.push(a.clone()),
             _ if arg.starts_with(b"--inter-hunk-context=")
                 || arg.starts_with(b"--stat=")
@@ -902,14 +943,20 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             return Err(Error::unsupported("line history with modified traversal"));
         }
     }
+    if follow {
+        // Git tree-diff.c:try_to_follow_renames copies scores but starts with a fresh limit.
+        renames.retain(|flag| !flag.as_bytes().starts_with(b"-l"));
+    }
     let diff = if !line_specs.is_empty() || pickaxe || require_change || merge_only || !no_patch && (output || show) {
-        let parsed = LogDiff::parse(ctx, &diff)?.non_dense(non_dense);
+        diff.splice(..0, renames);
+        let parsed = LogDiff::parse(ctx, &diff)?.non_dense(non_dense).collect_rename_limit();
         if !line_specs.is_empty() && (full_diff || parsed.has_stats()) {
             return Err(Error::invalid("-L does not yet support the requested diff format"));
         }
         Some(parsed)
     } else if follow {
-        Some(LogDiff::parse(ctx, &["--name-only".into(), "--quiet".into()])?)
+        renames.extend([OsString::from("--name-only"), "--quiet".into()]);
+        Some(LogDiff::parse(ctx, &renames)?)
     } else {
         None
     };
@@ -2084,6 +2131,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         destination.publish(&out)?;
     } else if defer {
         ctx.out.write_all(&out).map_err(output_error)?;
+    }
+    if let Some(diff) = &opts.diff {
+        diff.report_rename_limit();
     }
     // A remerge must not leave even optional notes or textconv cache objects behind.
     if opts.merge_diff != MergeDiff::Remerge {
