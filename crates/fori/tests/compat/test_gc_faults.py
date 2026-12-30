@@ -70,6 +70,21 @@ class Expiry(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'unexpected output'):
             validate(self.once | {'objects': {}})
 
+    def test_buffered_server_trace_requires_both_rows_of_each_output_before_graph(self):
+        import gc_recovery as recovery
+        refs, packs, graph = '.git/info/refs_#', '.git/objects/info/packs_#', '.git/objects/info/commit-graph.lock'
+        expected = [refs, refs, packs, packs, graph, graph]
+
+        def validate(paths):
+            recovery.check_server_trace([('write', i, path) for i, path in enumerate(paths, 23)])
+
+        validate(expected)
+        for changed in (expected[4:], expected[:3]+expected[4:], expected[:1]+expected[2:],
+                        [refs, packs, refs, packs, graph, graph], [refs]+expected,
+                        [refs, refs, packs, packs, refs, graph], [refs, refs, packs, packs+'_', graph, graph]):
+            with self.subTest(changed=changed), self.assertRaisesRegex(AssertionError, 'server and graph writes'):
+                validate(changed)
+
     def test_server_info_requires_the_exact_output_prefix(self):
         import gc_recovery as recovery
         phase = 'objects', gc.BASE + ((5, 7),)

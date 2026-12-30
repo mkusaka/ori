@@ -109,11 +109,34 @@ static int descriptor(const char *op, int fd) {
     return event(op,output && !strcmp(output,path) ? "driver-output" : path);
 }
 
-/* Git server-info.c uses buffered output; libc's flush bypasses write interposition. */
+/* Git's uic_printf compares existing output with fwrite and formats stale
+ * output directly. The eventual libc flush bypasses write interposition. */
+static int server_write(FILE *stream) {
+    return getenv("OV_IO_SERVER_INFO") && descriptor("server-info",fileno(stream));
+}
+
 WRAP(vfprintf)(FILE *stream, const char *format, va_list args) {
-    if (getenv("OV_IO_SERVER_INFO") && descriptor("server-info",fileno(stream))) return -1;
+    if (server_write(stream)) return -1;
     return REAL(vfprintf)(stream,format,args);
 } RECORD(vfprintf)
+
+#ifdef __GLIBC__
+/* Fortified callers bypass vfprintf. Preserve libc's format checks. */
+WRAP(__vfprintf_chk)(FILE *stream, int flag, const char *format, va_list args) {
+    if (server_write(stream)) return -1;
+    return REAL(__vfprintf_chk)(stream,flag,format,args);
+} RECORD(__vfprintf_chk)
+#endif
+
+#ifdef __APPLE__
+static size_t watch_fwrite
+#else
+size_t fwrite
+#endif
+(const void *data, size_t size, size_t count, FILE *stream) {
+    if (size && count && server_write(stream)) return 0;
+    return REAL(fwrite)(data,size,count,stream);
+} RECORD(fwrite)
 
 /* Persistent ENOSPC also reaches fast-import's buffered marks flush. */
 WRAP(fclose)(FILE *stream) {

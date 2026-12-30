@@ -1,6 +1,7 @@
 """Supplemental GC recovery evidence. Never substitutes for an ordinary site result."""
 import argparse
 import errno
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -19,7 +20,45 @@ WRITER = expiry.WRITER
 SERVER = {29: 'info/refs', 30: 'objects/info/packs'}
 
 
+def check_server_trace(git):
+    # Two advertised refs and one pack plus its terminating blank line. A
+    # missing second call can otherwise leave both first-call matches intact.
+    tail = [event for event in git if event[0] == 'write' and event[1] >= 23]
+    expected = [('write', n, '.git/'+late_retry.GC_OUTPUTS[output])
+                for n, output in enumerate((29, 29, 30, 30, 31, 31), 23)]
+    check(tail == expected, ('unexpected Git server and graph writes', tail))
+
+
+def server_controls(trace, repo):
+    # Reuse only the finished Git baseline, never an interrupted retry input.
+    files = [repo.dot/name for name in SERVER.values()]
+    before = [path.read_bytes() for path in files]
+    for force in (False, True):
+        command = argv(GIT, 'update-server-info' + (' -f' if force else ''))
+        env = dict(repo.env, OV_IO_SERVER_INFO='1')
+        with TemporaryDirectory(dir=repo.base) as td:
+            result, events = io_errors.run(trace, Path(td), repo.root, command, env, b'', None, WRITER)
+        expected = [('write', n, '.git/'+late_retry.GC_OUTPUTS[output])
+                    for n, output in enumerate((29, 29, 30, 30), 1)]
+        check(result.returncode == 0 and [e for e in events if e[0] == 'write'] == expected,
+              ('missing or duplicated server writes', force, events))
+        check([path.read_bytes() for path in files] == before, 'changed clean server output')
+        for event in expected:
+            target = event[2].removesuffix('_#').encode()
+            path = repo.root/os.fsdecode(target)
+            with TemporaryDirectory(dir=repo.base) as td, path.open('rb') as held:
+                site = (*event, errno.EIO if event[1] % 2 else errno.ENOSPC)
+                result, _ = io_errors.run(trace, Path(td), repo.root, command, env, b'', site, WRITER)
+                check(os.path.samestat(os.fstat(held.fileno()), path.lstat()), ('replaced failed output', force, site))
+            check(result.returncode == 1 and target in result.stderr and os.strerror(site[3]).encode() in result.stderr,
+                  ('wrong server fault', force, site, result.returncode, result.stderr[:160]))
+            check([path.read_bytes() for path in files] == before, ('changed advertisements', force, site))
+            check(not any(tmp for p in files for tmp in p.parent.glob(p.name+'_*')), ('leaked server draft', force, site))
+    print('PASS Git server writes existing 4 forced 4', flush=True)
+
+
 def schedule(native, git, pins):
+    check_server_trace(git)
     phases = gc_faults.phases(native)
     peers = late_retry.plan(WRITER, native, git, ())
     selected = [e for e in native if e[0] == 'write' and (8 <= e[1] <= 23 or e[1] in SERVER)]
@@ -101,6 +140,7 @@ def run(base, algo):
     outputs = completed(clean, baseline)
     check(completed(control, reference) == outputs and expiry.stack(control) == expiry.stack(clean),
           'different clean GC results')
+    server_controls(trace, control)
 
     def recover(directory, repo, expired, visible):
         first = writers.retry_state(repo, algo)
