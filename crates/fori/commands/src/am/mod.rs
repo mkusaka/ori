@@ -351,6 +351,14 @@ fn config(ctx: &Context<'_>) -> Result<()> {
     ctx.repo.config.committer()?;
     Ok(())
 }
+// Unlike standalone apply, am reads a full index once for the series.
+fn sparse_advice<H: HashKind>(ctx: &Context<'_>, base: &Snapshot<H>) -> Result<()> {
+    if base.index.extension(b"sdir").is_some() && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+        crate::sparse_checkout::expansion_advice(ctx);
+    }
+    Ok(())
+}
+
 fn execute<'a, H: HashKind>(
     ctx: &mut Context<'_>,
     opts: Options<'a>,
@@ -392,6 +400,13 @@ fn execute<'a, H: HashKind>(
                 }
             }
         }
+        // Read-only display and journal retirement do not otherwise open the index.
+        if matches!(opts.action, Action::Abort | Action::Quit | Action::Show(_))
+            && ctx.repo.config.boolean("index.sparse", false)?
+            && let Ok(base) = Snapshot::<H>::read_for_lookup(&ctx.repo.layout.index_file)
+        {
+            sparse_advice(ctx, &base)?;
+        }
         match opts.action {
             Action::Start => return Err(Error::invalid("previous am session still in progress")),
             Action::Show(diff) => {
@@ -417,7 +432,7 @@ fn execute<'a, H: HashKind>(
                     }
                     let committer = ctx.repo.config.committer()?;
                     refs::log_policy(ctx)?;
-                    restore(ctx, &objects, &*refs, head, original)?;
+                    restore(ctx, &objects, &*refs, head, &resolved.name, original)?;
                     if let Some(before) = head {
                         let edit = Edit {
                             name: RefName::new(b"HEAD")?,
@@ -524,7 +539,11 @@ fn execute<'a, H: HashKind>(
         letters.push(letter);
     }
     let mut steps = Vec::new();
-    let mut attributes = std::collections::HashSet::new();
+    let mut preflight = crate::apply::MailSeries {
+        after_skip: opts.action == Action::Skip,
+        dirty: !dirty.is_empty(),
+        ..Default::default()
+    };
     for (n, letter) in letters.iter().enumerate() {
         let retry = n == 0 && opts.action == Action::Retry;
         let patch = if n == 0 && matches!(opts.action, Action::Continue | Action::AllowEmpty) {
@@ -546,9 +565,8 @@ fn execute<'a, H: HashKind>(
                 &letter.info.patch,
                 options.three.unwrap_or(three),
                 &options.apply,
-                opts.action == Action::Skip,
                 n == 0 && opts.action != Action::Skip,
-                &mut attributes,
+                &mut preflight,
             )?))
         };
         steps.push((letter, patch));
@@ -566,7 +584,23 @@ fn execute<'a, H: HashKind>(
         return Err(Error::invalid("index changed while preparing am"));
     }
     let collapsed = initial_index.index.has_sparse_directories();
-    drop(initial_index);
+    sparse_advice(ctx, &initial_index)?;
+    let refreshed = if current.is_none() && dirty.is_empty() {
+        crate::apply::refresh_sparse_mail(ctx, initial_index, &objects)?
+    } else {
+        drop(initial_index);
+        false
+    };
+    if refreshed {
+        // Publication may have run a post-index-change hook.
+        dirty = staged(&Snapshot::<H>::read(&ctx.repo.layout.index_file)?)?;
+    }
+    if current.is_none() && ctx.repo.config.boolean("core.sparsecheckout", false)? {
+        let tip = refs.resolve(RefName::new(b"HEAD")?)?;
+        if tip.id != head || tip.name != resolved.name {
+            return Err(Error::invalid("HEAD changed while refreshing am"));
+        }
+    }
     if let Some(state) = current.as_ref().filter(|state| state.interrupted())
         && (!state.safe(head)? || !staged(&Snapshot::<H>::read(&ctx.repo.layout.index_file)?)?.is_empty())
     {
@@ -628,6 +662,7 @@ fn restore<H: HashKind>(
     objects: &ObjectStore<H>,
     refs: &dyn RefStore<H>,
     head: Option<Id<H>>,
+    branch: &[u8],
     target: Option<Id<H>>,
 ) -> Result<()> {
     let tree = match target {
@@ -635,6 +670,62 @@ fn restore<H: HashKind>(
         None => fori_core::hash_object(ObjectKind::Tree, b"")?,
     };
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let verify_head = || {
+        let current = refs.resolve(RefName::new(b"HEAD")?)?;
+        if current.id != head
+            || current.name != branch
+            || head != target && refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id != target
+        {
+            return Err(Error::invalid("HEAD changed while restoring am"));
+        }
+        Ok(())
+    };
+    let clean_sparse = if let Some(id) = head
+        && snapshot.index.extension(b"sdir").is_some()
+        && snapshot.index.extension(b"REUC").is_none()
+        && snapshot.index.conflicts().next().is_none()
+    {
+        let current = if head == target { tree } else { revision::tree(objects, id, &mut Vec::new())? };
+        fori_diff::merge::staged_paths(&Store(objects), current, &snapshot.index)?.is_empty()
+    } else {
+        false
+    };
+    if head != target && snapshot.index.extension(b"sdir").is_some() && !clean_sparse {
+        return Err(Error::unsupported("sparse am rewind with staged or unresolved paths"));
+    }
+    // A failed direct letter may have revealed dirty files without staging anything.
+    // No tree transition is needed; never discard those edits to restore sparsity.
+    if clean_sparse
+        && head == target
+        && let Some(rules) = snapshot.sparse_rules(ctx, true)?
+    {
+        let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
+        let policy = crate::working::policy(ctx)?;
+        let mut dirty = Vec::new();
+        for slot in snapshot.index.slots() {
+            let entry = snapshot.index.entry(slot)?;
+            if !entry.flags.skip_worktree
+                && !rules.includes(entry.path)
+                && let Some(file) = work.stat(fori_core::RepoPath::new(entry.path)?)?
+                && (!entry.stat.matches(&file.stat, policy)
+                    || crate::working::mode(&file, Some(entry.mode), policy)? != entry.mode)
+            {
+                dirty.push(slot);
+            }
+        }
+        // Git clean_index checks the same paths on both two-tree passes.
+        for _ in 0..2 {
+            for &slot in &dirty {
+                eprintln!(
+                    "error: Path '{}' not uptodate; will not remove from working tree.",
+                    String::from_utf8_lossy(snapshot.index.path(slot)?)
+                );
+            }
+        }
+        drop(LockedIndex::after_preflight(ctx, snapshot)?);
+        verify_head()?;
+        return sequence::finish_merge(ctx, refs);
+    }
     // Git clean_index writes an intermediate tree: conflicts reset to HEAD,
     // clean paths still staged. Do not publish an intermediate index.
     let mut pending = None;
@@ -671,12 +762,20 @@ fn restore<H: HashKind>(
         }
     }
     // A staged resolution may still match the worktree after its stat data expired.
-    if let Some(path) = sequence::refresh_snapshot(ctx, objects, snapshot)?.blocked {
+    // A full scan rejects populated collapsed rows. With no staged resolution,
+    // let the checked sparse transition inspect the paths it needs instead.
+    if clean_sparse {
+        if !snapshot.unchanged(&ctx.repo.layout.index_file) {
+            return Err(Error::invalid("index changed while restoring am"));
+        }
+        drop(snapshot);
+    } else if let Some(path) = sequence::refresh_snapshot(ctx, objects, snapshot)?.blocked {
         return Err(Reason::Locked(path).into());
     }
     if let Some(tree) = pending {
         tree.objects.commit()?;
     }
+    verify_head()?;
     if !crate::switch::restore_saved(ctx, objects, tree, crate::switch::Operation::Merge)? {
         return Err(Error::invalid("failed to clean index"));
     }
@@ -858,7 +957,7 @@ impl<H: HashKind> Session<'_, H> {
         invalid: Option<Error>,
     ) -> Result<ExitStatus> {
         if opts.action == Action::Skip {
-            restore(ctx, self.objects, self.refs, self.head, self.head)?;
+            restore(ctx, self.objects, self.refs, self.head, self.branch, self.head)?;
             if self.state.last != 0 {
                 self.state.advance(ctx, self.head)?;
             }

@@ -121,6 +121,66 @@ def interactive(repo, client, action):
         assert not journal.exists()
 
 
+def sparse_staged_abort(repo, client):
+    for name in ('in/a', 'in/b', 'out/file'):
+        repo.write(name, b'base\n')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'base')
+    for name in ('in/a', 'in/b'):
+        repo.write(name, b'next\n')
+        repo.setup('commit', '-qam', name)
+    mail = repo.setup('format-patch', '--stdout', '-2')
+    repo.setup('reset', '--hard', 'HEAD~2')
+    repo.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    repo.write('in/b', b'local\n')
+    assert repo.call(repo.git, ['am'], mail)[0] == 128
+    head = repo.setup('rev-parse', 'HEAD')
+    assert head != repo.setup('rev-parse', 'ORIG_HEAD')
+    repo.write('in/peer', b'unrelated\n')
+    repo.setup('add', 'in/peer')
+    assert b'S out/\n' in repo.setup('ls-files', '--sparse', '-t')
+    repo.write('out/file', b'unsaved\n')
+    index = (repo.root / '.git/index').read_bytes()
+    code, _, err = repo.call(client, ['am', '--abort'])
+    assert code == 128 and b'sparse am rewind with staged' in err, err
+    assert (repo.root / '.git/index').read_bytes() == index
+    assert (repo.root / '.git/rebase-apply/next').read_bytes() == b'2\n'
+    assert repo.setup('rev-parse', 'HEAD') == head
+    assert (repo.root / 'out/file').read_bytes() == b'unsaved\n'
+    assert (repo.root / 'in/a').read_bytes() == b'next\n'
+    assert (repo.root / 'in/b').read_bytes() == b'local\n'
+
+
+def sparse_peer(repo, client):
+    repo.write('in/a', b'base\n')
+    repo.write('out/b', b'outside\n')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'base')
+    repo.write('out/b', b'next\n')
+    repo.setup('commit', '-qam', 'incoming')
+    mail = repo.setup('format-patch', '--stdout', '-1')
+    repo.setup('reset', '--hard', 'HEAD^')
+    head = repo.setup('rev-parse', 'HEAD')
+    repo.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    # Install a peer's already prepared index at the refresh notification.
+    index = repo.root / '.git/index'
+    before = index.read_bytes()
+    repo.write('in/peer', b'unrelated\n')
+    repo.setup('add', 'in/peer')
+    peer = index.read_bytes()
+    index.rename(repo.root / '.git/prepared')
+    index.write_bytes(before)
+    repo.write('out/b', b'outside\n')
+    repo.write('.git/hooks/post-index-change', b'#!/bin/sh\nmv .git/prepared .git/index\n').chmod(0o755)
+    code, _, err = repo.call(client, ['am'], mail)
+    assert code == 128 and b'Dirty index' in err, err
+    assert repo.setup('rev-parse', 'HEAD') == head and index.read_bytes() == peer
+    assert (repo.root / 'out/b').read_bytes() == b'outside\n'
+    assert (repo.root / '.git/rebase-apply/dirtyindex').read_bytes() == b't\n'
+    assert repo.call(client, ['am', '--abort'])[0] == 0
+    assert repo.setup('show', ':in/peer') == b'unrelated\n'
+
+
 def retarget(repo, client):
     mail, head = series(repo)
     # Detach at the old tip after the proposal but before the ref locks.
@@ -167,6 +227,8 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
         client = Path(args.fori).resolve()
         check(Repo(Path(directory) / 'repo', args.upstream, 'sha1-files'), client)
+        sparse_peer(Repo(Path(directory) / 'sparse', args.upstream, 'sha1-files'), client)
+        sparse_staged_abort(Repo(Path(directory) / 'staged', args.upstream, 'sha256-reftable'), client)
         retarget(Repo(Path(directory) / 'late', args.upstream, 'sha1-files'), client)
         for action in ('stage', 'stage-native', 'stage-patch', 'stage-patch-native', 'refresh', 'detach',
                        'replace', 'quit', 'next', 'patch', 'patch.lock'):
