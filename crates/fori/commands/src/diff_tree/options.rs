@@ -241,6 +241,15 @@ pub(crate) fn score(bytes: &[u8]) -> Result<u16> {
 }
 
 #[test]
+fn object_mode_is_a_requirement_not_a_filename() -> Result<()> {
+    let mode = |arg: &str| fori_repo::Pathspec::parse(b"", &[arg.into()]).map(|p| p.has_object_mode());
+    assert!(mode(r":(exclude,attr:tag=a\,b builtin_objectmode=100644)dir")?);
+    assert!(mode(":(attr:!builtin_objectmode)")?);
+    assert!(!mode(":(attr:tag=builtin_objectmode)builtin_objectmode")?);
+    Ok(())
+}
+
+#[test]
 fn plumbing_indent_override() -> Result<()> {
     let mut config = fori_repo::Config::default();
     config
@@ -914,15 +923,21 @@ impl Options {
                 return Err(Error::refused("--max-depth requires a tree comparison with raw or name output"));
             }
         }
+        if paths.has_object_mode() {
+            return Err(Error::unsupported("diff builtin_objectmode pathspec"));
+        }
         if paths.needs_attributes()
-            && (command != Command::Diff
-                || options.harder
-                || options.cached
-                || !matches!(revs.len(), 0 | 2)
+            && (command == Command::Log
+                || !options.recursive
+                || options.show_trees
+                || options.separate
+                || options.remerge
                 || options.combined_tree
                 || ctx.is_none_or(|ctx| ctx.repo.layout.worktree.is_none()))
         {
-            return Err(Error::unsupported("diff attribute pathspec outside worktree or two-tree comparison"));
+            return Err(Error::unsupported(
+                "diff attribute pathspec requires a recursive, non-combined comparison with a worktree",
+            ));
         }
         if options.patch
             && let Some(value) = std::env::var_os("GIT_DIFF_OPTS")

@@ -132,7 +132,8 @@ pub(super) fn compare<H: HashKind>(
                     break;
                 }
                 // A staged delta without a physical slot can also be a skipped leaf.
-                output.push(Change { before: old, after, path: key, unmerged: false })?;
+                let attrs = output.paths.needs_attributes().then(|| cleaner.checkout_attributes(key)).transpose()?;
+                output.push_with_attrs(Change { before: old, after, path: key, unmerged: false }, attrs.as_ref())?;
             }
             let matched = if output.paths.needs_attributes() {
                 output.paths.matches(path, Some(&cleaner.checkout_attributes(path)?))?
@@ -258,7 +259,7 @@ pub(super) fn compare<H: HashKind>(
                                 change.before = Some(*item);
                             }
                         }
-                        output.push(change)?;
+                        output.push_matched(change, after.is_some_and(|item| item.mode == 0o160000))?;
                     }
                     if e.stage != output.opts.worktree_stage.unwrap_or(2) {
                         continue;
@@ -365,13 +366,23 @@ pub(super) fn compare<H: HashKind>(
         Ok(())
     })?;
     for p in changes {
-        output.push(Change {
-            path: name(&delta.paths, p.path.clone())?,
-            before: (p.old.mode != 0).then_some(p.old),
-            after: (p.new.mode != 0).then_some(p.new),
-            unmerged: false,
-        })?;
+        let path = name(&delta.paths, p.path.clone())?;
+        let attrs = output.paths.needs_attributes().then(|| cleaner.checkout_attributes(path)).transpose()?;
+        output.push_with_attrs(
+            Change {
+                path,
+                before: (p.old.mode != 0).then_some(p.old),
+                after: (p.new.mode != 0).then_some(p.new),
+                unmerged: false,
+            },
+            attrs.as_ref(),
+        )?;
     }
+    let mut includes = |path: &[u8]| {
+        let attrs = output.paths.needs_attributes().then(|| cleaner.checkout_attributes(path)).transpose()?;
+        output.paths.matches(path, attrs.as_ref())
+    };
+    output.queue.unchanged(output.store, tree, &mut includes, output.opts)?;
     // In a files-to-index comparison the unchanged tracked side is the
     // index minus the changed paths, including when deletions reverse to adds.
     if tree.is_none()
@@ -385,10 +396,7 @@ pub(super) fn compare<H: HashKind>(
         }
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
-            if entry.stage == 0
-                && !entry.flags.intent_to_add
-                && !changed.contains(entry.path)
-                && output.paths.matches(entry.path, None)?
+            if entry.stage == 0 && !entry.flags.intent_to_add && !changed.contains(entry.path) && includes(entry.path)?
             {
                 output.queue.copy_source(entry.path, Item { mode: entry.mode, id: entry.id });
             }

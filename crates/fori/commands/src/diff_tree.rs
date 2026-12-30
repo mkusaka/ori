@@ -388,7 +388,8 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         };
     }
     if command == Command::Diff && revs.len() >= 3 {
-        if dest.is_some()
+        if paths.needs_attributes()
+            || dest.is_some()
             || opts.cached
             || opts.reverse
             || opts.exit
@@ -502,6 +503,9 @@ impl<H: HashKind> Output<'_, H> {
         if !matched {
             return Ok(());
         }
+        self.push_matched(c, gitlink)
+    }
+    fn push_matched(&mut self, c: Change<'_, H>, gitlink: bool) -> Result<()> {
         if gitlink
             && let Some(links) = &mut self.links
             && links.policy(c.path, self.opts)? == crate::status::submodules::Ignore::All
@@ -867,7 +871,7 @@ fn compare<H: HashKind>(
                 if opts.reverse {
                     return Err(Error::unsupported("reverse blob-worktree comparison"));
                 }
-                if files.next().is_some() || paths.only_negative() || opts.harder {
+                if files.next().is_some() || paths.only_negative() || paths.needs_attributes() || opts.harder {
                     return Err(Error::unsupported("blob comparison needs one worktree file"));
                 }
                 let (new, bytes) = worktree::blob(ctx, &store, path)?;
@@ -898,6 +902,9 @@ fn compare<H: HashKind>(
         (Command::Files | Command::Diff, [], false) => (None, None),
         _ => return Ok(ExitStatus::Usage),
     };
+    if blobs.is_some() && paths.needs_attributes() {
+        return Err(Error::unsupported("attribute pathspec for a blob comparison"));
+    }
     let full_raw = command != Command::Diff && opts.abbrev.is_none();
     let minimum = match opts.abbrev {
         Some(n) if n != 0 => n,
@@ -981,48 +988,68 @@ fn compare<H: HashKind>(
                 pair.unknown = true;
             }
         }
-    } else if let Some((index, expanded)) = index {
-        if let Some(policy) = policy {
-            pending = worktree::compare(
-                &mut output,
-                &ctx.repo,
-                &ctx.overrides,
-                policy,
-                (command, refresh && !expanded),
-                before,
-                index,
-            )?;
-        } else {
-            if let Some(links) = &mut output.links {
-                links.check_index(&index.index)?;
-            }
-            let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
-            staged(&stage::Store(&store), before, &index.index, intent, |c| output.push(c))?;
-        }
-    } else if paths.needs_attributes() {
-        let index = crate::ls_files::snapshot::<H>(&ctx.repo)?;
-        let mut source =
-            fori_work::Cleaner::with_blobs(&ctx.repo, &index.index, |id, buf| store.read(id, buf).map(drop))?;
-        opts.walk(&DisplayTrees(&store), before, after, |c| {
-            output.push_with_attrs(c, Some(&source.checkout_attributes(c.path)?))
-        })?;
-    } else if let Some(levels) = opts.tree_levels {
-        fori_diff::tree_to_tree_bounded(
-            &DisplayTrees(&store),
+    } else if let Some(policy) = policy {
+        let (index, expanded) = index.ok_or_else(|| Error::corrupt("missing worktree index"))?;
+        pending = worktree::compare(
+            &mut output,
+            &ctx.repo,
+            &ctx.overrides,
+            policy,
+            (command, refresh && !expanded),
             before,
-            after,
-            opts.max_depth,
-            |dir| descend(paths, dir, levels),
-            |change| output.push(change),
+            index,
         )?;
-    } else if opts.recursive {
-        opts.walk(&DisplayTrees(&store), before, after, |c| output.push(c))?;
     } else {
-        top_level(&store, before, after, |c| output.push(c))?;
+        // Even historical comparisons use checkout attributes with an index fallback.
+        let snapshot;
+        let mut source = if paths.needs_attributes() {
+            let base = if let Some((base, _)) = &index {
+                base
+            } else {
+                snapshot = crate::ls_files::snapshot::<H>(&ctx.repo)?;
+                &snapshot
+            };
+            Some(fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(drop))?)
+        } else {
+            None
+        };
+        if let Some((base, _)) = &index
+            && let Some(links) = &mut output.links
+        {
+            links.check_index(&base.index)?;
+        }
+        let emit = |c: Change<'_, H>| {
+            let attrs = source.as_mut().map(|s| s.checkout_attributes(c.path)).transpose()?;
+            output.push_with_attrs(c, attrs.as_ref())
+        };
+        if let Some((base, _)) = &index {
+            let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
+            staged(&stage::Store(&store), before, &base.index, intent, emit)?;
+        } else if let Some(levels) = opts.tree_levels {
+            fori_diff::tree_to_tree_bounded(
+                &DisplayTrees(&store),
+                before,
+                after,
+                opts.max_depth,
+                |dir| descend(paths, dir, levels),
+                emit,
+            )?;
+        } else if opts.recursive {
+            opts.walk(&DisplayTrees(&store), before, after, emit)?;
+        } else {
+            top_level(&store, before, after, emit)?;
+        }
+        let tree = if opts.reverse { after.or(before) } else { before };
+        output.queue.unchanged(
+            &store,
+            tree,
+            |path| {
+                let attrs = source.as_mut().map(|s| s.checkout_attributes(path)).transpose()?;
+                paths.matches(path, attrs.as_ref())
+            },
+            opts,
+        )?;
     }
-    // Unchanged paths have the same image on both sides. A reversed index
-    // or worktree comparison has only the original tree to walk.
-    output.queue.unchanged(&store, if opts.reverse { after.or(before) } else { before }, paths, opts)?;
     let (changed, checked) = output.finish(promisor)?;
     if partial {
         ctx.out.write_all(&buffered).map_err(output_error)?;
@@ -1408,7 +1435,7 @@ impl LogDiff {
         output.queue.unchanged(
             output.store,
             if self.opts.reverse { Some(tree) } else { before },
-            &self.paths,
+            |path| self.paths.matches(path, None),
             &self.opts,
         )?;
         Ok(output.finish(promisor)?.0)
