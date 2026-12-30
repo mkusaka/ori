@@ -271,6 +271,13 @@ impl<H: HashKind> ObjectStore<H> {
     pub fn index_file(&self, options: &ReceiveOptions) -> Result<ReceivedPack<H>> {
         self.receive_file(options)?.verify(&mut &*self)?.install()
     }
+    /// Check the producer's close and retire its private input before publishing the received copy.
+    pub fn receive_spooled_pack(&self, mut spool: TempFile, options: &ReceiveOptions) -> Result<ReceivedPack<H>> {
+        publish::close_writer(&mut spool)?;
+        let received = self.receive(spool.file(), options)?;
+        spool.release_private()?;
+        received.verify(&mut &*self)?.install()
+    }
     pub fn receive_pack(&self, input: impl Read, options: &ReceiveOptions) -> Result<ReceivedPack<H>> {
         self.receive(input, options)?.verify(&mut &*self)?.install()
     }

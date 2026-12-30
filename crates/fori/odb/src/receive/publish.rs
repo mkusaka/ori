@@ -80,10 +80,24 @@ fn indexes<H: HashKind>(mut rows: Vec<Row<H>>, v1: bool, limit: u64) -> Result<(
     Ok((index, reverse))
 }
 
-fn close_writer(file: &mut TempFile) -> Result<()> {
-    let reader = fs::File::open(file.path()).map_err(io_error)?;
+pub(super) fn close_writer(file: &mut TempFile) -> Result<PackStamp> {
+    let (reader, opened) = fori_core::open_regular(file.path()).map_err(io_error)?;
+    let stamp = PackStamp::from(opened);
+    if stamp != PackStamp::from(file.file().metadata().map_err(io_error)?) {
+        return Err(Error::invalid("pack draft changed before close"));
+    }
     let writer = std::mem::replace(file.file_mut(), reader);
-    fori_core::close(writer).map_err(|e| Error::io("close", file.path(), e))
+    fori_core::close(writer).map_err(|e| Error::io("close", file.path(), e))?;
+    Ok(stamp)
+}
+
+// An earlier link or lock wait can leave a later draft exposed to replacement.
+fn checked_draft(file: TempFile, stamp: PackStamp) -> Result<TempFile> {
+    if !fs::symlink_metadata(file.path()).is_ok_and(|meta| PackStamp::from(meta) == stamp) {
+        file.into_closed_path()?;
+        return Err(Error::invalid("pack draft changed before publication"));
+    }
+    Ok(file)
 }
 fn compare(file: &fs::File, path: &Path) -> Result<PackStamp> {
     let other = fs::File::open(path).map_err(io_error)?;
@@ -185,7 +199,9 @@ fn try_link(temp: &TempFile, path: &Path) -> Result<bool> {
 
 // Only an existing file needs a generation check after waiting for its publisher.
 fn link(temp: TempFile, path: &Path) -> Result<Option<PackStamp>> {
-    if try_link(&temp, path)? { Ok(None) } else { compare(temp.file(), path).map(Some) }
+    let adopted = if try_link(&temp, path)? { None } else { Some(compare(temp.file(), path)?) };
+    temp.release_private()?;
+    Ok(adopted)
 }
 
 fn check_adopted(path: &Path, stamp: &PackStamp) -> Result<()> {
@@ -288,12 +304,13 @@ pub(crate) fn install_index_files<H: HashKind>(
         order::sidecars(&mut files, mtimes, || pack.with_extension("mtimes"), reverse, rev, index, || idx.clone());
     // Separate private index construction from the sync and publication boundary.
     let _publication = fori_core::trace::region("fori-odb", "index-publish");
+    let mut stamps = Vec::with_capacity(files.len());
     for (i, (file, _)) in files.iter_mut().enumerate() {
         shared(file.path(), mode)?;
         if if installing && i == 0 { opts.fsync_pack } else { opts.fsync_index } {
             fori_core::fsync_with(file.file(), opts.fsync_method).map_err(|e| Error::io("sync", file.path(), e))?;
         }
-        close_writer(file)?;
+        stamps.push(close_writer(file)?);
     }
     for (file, path) in &files {
         if let Ok(meta) = fs::symlink_metadata(path)
@@ -317,8 +334,8 @@ pub(crate) fn install_index_files<H: HashKind>(
                 if opts.fsync_index {
                     fori_core::fsync_with(file.file(), opts.fsync_method).map_err(io_error)?;
                 }
-                close_writer(&mut file)?;
-                Some((file, path))
+                let stamp = close_writer(&mut file)?;
+                Some((file, path, stamp))
             }
             Err(e) => return Err(Error::io("stat", &path, e)),
         }
@@ -334,14 +351,14 @@ pub(crate) fn install_index_files<H: HashKind>(
             keep.write_all(b"\n").map_err(io_error)?;
         }
         shared(keep.path(), mode)?;
-        close_writer(&mut keep)?;
+        let stamp = close_writer(&mut keep)?;
         let path = pack.with_extension("keep");
         if let Ok(meta) = fs::symlink_metadata(&path)
             && !meta.is_file()
         {
             return Err(Error::invalid("invalid keep marker"));
         }
-        Some((keep, path, message))
+        Some((keep, path, message, stamp))
     } else {
         None
     };
@@ -349,13 +366,13 @@ pub(crate) fn install_index_files<H: HashKind>(
     // repack: the parent may already have scheduled it for deletion while
     // its pack-objects child would skip a newly kept pack. Only the first
     // publisher may install a keep, before the index makes the pack visible.
-    let mut files = files.into_iter();
+    let mut files = files.into_iter().zip(stamps);
     let mut guard = None;
     let mut publishing = None;
     let mut published = false;
     let mut adopted = None;
     if installing {
-        let (file, path) = files.next().ok_or_else(invalid)?;
+        let ((file, path), stamp) = files.next().ok_or_else(invalid)?;
         // Synchronize the gap between the pack link and its marker links
         // with another receiver of the same pack. Lock the private inode
         // before anyone can open it by its final name.
@@ -364,7 +381,7 @@ pub(crate) fn install_index_files<H: HashKind>(
             coordinate(fd.lock())?;
             publishing = Some(fd);
         }
-        adopted = link(file, &path)?;
+        adopted = link(checked_draft(file, stamp)?, &path)?;
         published = adopted.is_none();
         if !published && exclusive {
             return Err(Error::invalid("pack already exists"));
@@ -381,41 +398,45 @@ pub(crate) fn install_index_files<H: HashKind>(
     }
     // A user's explicit index-pack --keep is a persistent request, not
     // a temporary guard for a transport or maintenance operation.
-    if let Some((keep, path, message)) = pending_keep
-        && order::keep(
+    if let Some((keep, path, message, stamp)) = pending_keep {
+        let publish = order::keep(
             opts.explicit_keep,
             published,
             || idx.try_exists().map_err(io_error),
             || pack.with_extension("idx").try_exists().map_err(io_error),
-        )?
-    {
-        let file = keep.file().try_clone().map_err(io_error)?;
-        if try_link(&keep, &path)? {
-            let mut expected = message.clone();
-            if !expected.is_empty() {
-                expected.push(b'\n');
+        )?;
+        let keep = checked_draft(keep, stamp)?;
+        if publish {
+            let file = keep.file().try_clone().map_err(io_error)?;
+            if try_link(&keep, &path)? {
+                let mut expected = message.clone();
+                if !expected.is_empty() {
+                    expected.push(b'\n');
+                }
+                guard = Some(KeepGuard { path: Some(path), file, expected });
             }
-            guard = Some(KeepGuard { path: Some(path), file, expected });
         }
+        keep.release_private()?;
     }
     // A concurrent receiver waiting on the pack must not expose its index
     // before the cruft ages have been linked.
     if cruft {
-        let (file, path) = files.next().ok_or_else(invalid)?;
-        link(file, &path)?;
+        let ((file, path), stamp) = files.next().ok_or_else(invalid)?;
+        link(checked_draft(file, stamp)?, &path)?;
     }
     let mut promisor = None;
-    if let Some((file, path)) = marker {
+    if let Some((file, path, stamp)) = marker {
+        let file = checked_draft(file, stamp)?;
         // Another fetch can adopt this promise as soon as the link is visible.
         // Preserve an existing marker even when the requested tips differ.
         let created = try_link(&file, &path)?;
         if marked_repack && (!created || !guard.as_ref().is_some_and(KeepGuard::current)) {
             return Err(Error::invalid("promisor protection changed during publication"));
         }
-        if created {
-            // Removing the private link changes ctime. Stamp the pinned inode afterwards.
-            let pinned = file.file().try_clone().map_err(io_error)?;
-            file.discard()?;
+        // Removing the private link changes ctime. Stamp the pinned inode afterwards.
+        let pinned = created.then(|| file.file().try_clone()).transpose().map_err(io_error)?;
+        file.release_private()?;
+        if let Some(pinned) = pinned {
             let stamp = PackStamp::from(pinned.metadata().map_err(io_error)?);
             check_adopted(&path, &stamp)?;
             promisor = Some(stamp);
@@ -430,7 +451,7 @@ pub(crate) fn install_index_files<H: HashKind>(
     }
     // An adopting receiver must not expose the index before the promise.
     drop(publishing);
-    for (file, path) in files {
+    for ((file, path), stamp) in files {
         if let Some(stamp) = &promisor {
             check_adopted(&pack.with_extension("promisor"), stamp)?;
             if marked_repack && !guard.as_ref().is_some_and(KeepGuard::current) {
@@ -442,6 +463,7 @@ pub(crate) fn install_index_files<H: HashKind>(
         {
             check_adopted(&pack, stamp)?;
         }
+        let file = checked_draft(file, stamp)?;
         if !installing && path.try_exists().map_err(io_error)? {
             file.persist(&path)?;
         } else {
