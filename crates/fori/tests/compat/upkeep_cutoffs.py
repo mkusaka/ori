@@ -247,6 +247,7 @@ def zoned(base, seed, kind, table, names, initial):
     for case, cmd in {
         'prune-z': ['prune', '--expire=2025-06-15T15:06:40Z'],
         'prune-east': ['prune', '--expire', '2025-06-15 20:51:40 +0545'],
+        'prune-last-offset': ['prune', '--expire=2025-06-16T15:05:40+23:59'],
         'gc-west': ['gc', '--quiet', '--no-detach', '--prune=2025-06-15T11:36:40-03:30'],
         'gc-east': ['-c', 'gc.pruneExpire=2025-06-16T00:06:40+0900', 'gc', '--quiet', '--no-detach'],
         'task-z': ['-c', 'gc.pruneExpire=2025-06-15T15:06:40Z', 'maintenance', 'run', '--no-detach', '--task=gc'],
@@ -261,6 +262,7 @@ def zoned(base, seed, kind, table, names, initial):
     for case, (cmd, expected) in {
         'log-epoch': (expire + ['--expire=1970-01-01T00:00:00Z'], 3),
         'log-equal': (expire + ['--expire=2025-06-15T11:36:40-03:30'], 3),
+        'log-last-offset': (expire + ['--expire=2025-06-16T15:05:40+2359'], 3),
         'log-next': (expire + ['--expire', '2025-06-15 20:51:41 +0545'], 1),
         'log-future': (expire + ['--expire=2099-12-03T16:53:20Z'], 1),
         'log-all': (expire + ['--expire=2099-12-03T16:53:21Z'], 0),

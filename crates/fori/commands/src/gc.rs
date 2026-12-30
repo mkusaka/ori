@@ -816,12 +816,15 @@ impl Guard {
         write!(lock, "{} ", std::process::id())
             .and_then(|()| lock.write_all(host))
             .map_err(|e| Error::io("write gc.pid", path, e))?;
-        let meta = lock.file().metadata().map_err(|e| Error::io("stat gc.pid", path, e))?;
-        let lock = lock.close()?;
-        if Stamp::get(path)? != previous {
-            return Err(Error::invalid("gc.pid changed"));
+        let (lock, meta) = lock.close_sealed()?;
+        if previous.is_some() {
+            if Stamp::get(path)? != previous {
+                return Err(Error::invalid("gc.pid changed"));
+            }
+            lock.commit()?;
+        } else {
+            lock.commit_new()?;
         }
-        lock.commit()?;
         let stamp =
             Stamp::get(path)?.filter(|s| s.published_from(&meta)).ok_or_else(|| Error::invalid("gc.pid changed"))?;
         Ok(Collector::Owned(Self { path: path.to_owned(), stamp }))

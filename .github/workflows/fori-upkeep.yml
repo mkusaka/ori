@@ -243,6 +243,9 @@ jobs:
       - name: Check GC worker PID and log ownership
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_state.py" --kind '${{ matrix.kind }}' --worker
+      - name: Protect GC state at draft close and exclusive publication
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_gc_publication.py" --kind '${{ matrix.kind }}'
       - name: Check detached GC recovery when the diagnostic also runs out of space
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_disk.py" --kind '${{ matrix.kind }}'

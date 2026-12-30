@@ -206,14 +206,26 @@ pub(crate) fn finish(
             ExitStatus::Failure
         }
     };
-    // Never retire the old log before a replacement has closed successfully.
+    let log = if let Some(lock) = log {
+        // stdout is already /dev/null. Do not append cleanup errors to a disputed draft via fd 2.
+        rustix::stdio::dup2_stderr(io::stdout()).map_err(|e| Error::io("redirect", "stderr", e.into()))?;
+        Some(lock.close_sealed()?)
+    } else {
+        None
+    };
     match log {
-        Some(lock) if lock.file().metadata().map_err(|e| Error::io("stat", lock.path(), e))?.len() != 0 => {
-            let lock = lock.close()?;
-            if Stamp::get(path)? != previous {
-                return Err(Error::invalid("gc.log changed during collection"));
+        Some((lock, meta)) if meta.len() != 0 => {
+            if let Some(old) = previous {
+                if Stamp::get(path)? != Some(old) {
+                    return Err(Error::invalid("gc.log changed during collection"));
+                }
+                lock.commit()?;
+            } else {
+                lock.commit_new()?;
             }
-            lock.commit()?;
+        }
+        Some((lock, meta)) if !Stamp::from_metadata(&meta).matches(lock.path()) => {
+            return Err(Error::invalid("gc.log lock changed during collection"));
         }
         _ if status == ExitStatus::Success && previous.is_some_and(|stamp| stamp.matches(path)) => {
             std::fs::remove_file(path).map_err(|e| Error::io("remove old gc.log", path, e))?;

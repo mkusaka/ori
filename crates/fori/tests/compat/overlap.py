@@ -201,7 +201,10 @@ RECORD(renameat)
     if (event("rename",b)) return -1; \
     boundary("rename","rename-before",b); gate("before-exclusive",b); int r = REAL(f)(x,a,y,b,flags); \
     if (!r) { if (!strncmp(b,".migrated-",10)) gate("after-legacy",a); \
-        gate("after-exclusive",b); boundary("rename","rename-after",b); } return r; } RECORD(f)
+        gate("after-exclusive",b); \
+        const char *slash = strrchr(b,'/'); \
+        if (!strcmp(slash ? slash+1 : b,"gc.pid")) gate("after-rename",b); \
+        boundary("rename","rename-after",b); } return r; } RECORD(f)
 MOVE(EXCLUSIVE)
 #define FOPEN(f) STREAM(f)(const char *p, const char *mode) { \
     FILE *file = REAL(f)(p,mode); if (file && *mode == 'a') gate("append",p); return file; } RECORD(f)
