@@ -2490,6 +2490,45 @@ def update_checkpoints(mode):
     return run
 
 
+def update_editor(mode):
+    def run(r):
+        divergence(r, False)
+        r.setup('branch', 'mid')
+        r.setup('branch', 'tail')
+        old = r.setup('rev-parse', 'mid').strip()
+        r.env['TEST_GIT'] = str(r.git)
+        if mode == 'pre':
+            r.write('.git/hooks/pre-rebase', b'#!/bin/sh\n"$TEST_GIT" update-ref refs/heads/mid topic\n').chmod(0o755)
+            yield step('rebase', '--update-refs', 'topic')
+            assert r.setup('rev-parse', 'mid') == r.setup('rev-parse', 'topic')
+            assert r.setup('rev-parse', 'tail') == r.setup('rev-parse', 'HEAD')
+            assert not (r.root/'.git/rebase-merge').exists()
+            return
+        action = {
+            'move': '"$TEST_GIT" update-ref refs/heads/mid topic',
+            'delete': '"$TEST_GIT" update-ref -d refs/heads/mid',
+            'drop': 'grep -v refs/heads/mid "$1" >tmp && mv tmp "$1"',
+            'break': 'printf "break\\n" >tmp && cat "$1" >>tmp && mv tmp "$1"',
+        }[mode]
+        r.env['GIT_SEQUENCE_EDITOR'] = 'cp .git/rebase-merge/update-refs .git/seen && ' + action + '; :'
+        yield step('rebase', '-i', '--update-refs', 'topic')
+        assert (r.root/'.git/seen').read_bytes().splitlines() == [
+            item for key in (b'mid', b'tail') for item in (b'refs/heads/'+key, old, b'0'*len(old))]
+        if mode == 'break':
+            yield step('rebase', '--continue')
+        head = r.setup('rev-parse', 'HEAD').strip()
+        assert head != old and r.setup('rev-parse', 'tail').strip() == head
+        if mode == 'delete':
+            assert r.call(r.git, ['show-ref', '--verify', '--quiet', 'refs/heads/mid'])[0] == 1
+        else:
+            expected = {'move': r.setup('rev-parse', 'topic').strip(), 'drop': old, 'break': head}
+            assert r.setup('rev-parse', 'mid').strip() == expected[mode]
+        if mode in ('move', 'delete'):
+            assert (r.root/'.git/rebase-merge/update-refs').is_file()
+            yield step('rebase', '--quit')
+    return run
+
+
 def rebase_updates(conflict):
     def run(r):
         divergence(r, conflict)
@@ -4195,6 +4234,11 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-rr-abort': rebase_rerere_lock('abort'),
          'sequence.rebase-rr-skip': rebase_rerere_lock('skip'),
          'sequence.rebase-resolve-undo': rebase_resolve_undo,
+         'sequence.update-editor-pre': update_editor('pre'),
+         'sequence.update-editor-move': update_editor('move'),
+         'sequence.update-editor-delete': update_editor('delete'),
+         'sequence.update-editor-drop': update_editor('drop'),
+         'sequence.update-editor-break': update_editor('break'),
          'sequence.rebase-updates': rebase_updates(False), 'sequence.rebase-updates-stop': rebase_updates(True),
          'sequence.rebase-autostash': rebase_autostash(False),
          'sequence.rebase-return-merge': rebase_return_observer(False),
