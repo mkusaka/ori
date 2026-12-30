@@ -9,6 +9,7 @@ mod compressed;
 mod header;
 mod name;
 mod prefix;
+mod scan;
 mod stack;
 mod uncompressed;
 mod validate;
@@ -154,17 +155,13 @@ impl Layout {
         if size > u32::MAX as usize {
             return Err(Error::unsupported("index exceeds 4 GiB"));
         }
-        let minimum = 42 + H::LEN;
-        if count > data.len() / minimum {
-            return Err(bad());
-        }
+        let total = scan::admit(data.len(), H::LEN, count).ok_or_else(bad)?;
         let mut layout = Self { owner: super::image::identity()?, rows: Vec::with_capacity(count), ..Self::default() };
         let mut active = Vec::new();
         let limit = size.saturating_mul(8).min(u32::MAX as usize);
-        let mut previous: Option<Span> = None;
         let mut prefix = 0;
         let mut depth = 0;
-        for i in 0..count as u32 {
+        scan::collect(total, &mut layout.rows, data, |i, previous, data| {
             let offset = size - data.len();
             let header::Header { stat, mode, id, bits, extra } = header::read(data, H::LEN, u32::from_be_bytes)
                 .map_err(|e| match e {
@@ -207,7 +204,7 @@ impl Layout {
                 return Err(Error::corrupt("unordered index entries"));
             }
             if RANGES {
-                directories(&mut layout.directories, &mut active, prev, path, i, count as u32)?;
+                directories(&mut layout.directories, &mut active, prev, path, i, total)?;
             } else {
                 let base = prefix;
                 for n in memchr::memchr2_iter(0, b'/', tail) {
@@ -226,11 +223,84 @@ impl Layout {
             if RACY && stat.is_racy(mode, time, nanos) {
                 layout.racy.push(Slot(layout.owner, i));
             }
-            layout.rows.push(row);
-            previous = Some(row);
-        }
+            Ok(row)
+        })?;
         Ok(layout)
     }
+}
+
+#[test]
+fn plain_scan_tracks_relative_padding_across_mixed_headers() -> Result<()> {
+    use fori_core::Sha256;
+
+    let long = [b'c'; 4096];
+    let paths = [b"aaaaaa".as_slice(), b"bbbb", &long];
+    let mut bytes = b"DIRC\0\0\0\x03\0\0\0\x03".to_vec();
+    for (i, path) in paths.iter().enumerate() {
+        bytes.extend_from_slice(&[0; 40]);
+        bytes.extend_from_slice(&[i as u8 + 1; Sha256::LEN]);
+        match i {
+            0 => bytes.extend_from_slice(&[0, 6]),
+            1 => bytes.extend_from_slice(&[0x40, 4, 0x40, 0]),
+            _ => bytes.extend_from_slice(&[0x0f, 0xff]),
+        }
+        bytes.extend_from_slice(path);
+        bytes.extend_from_slice(if i == 2 { &[0; 6] } else { &[0; 8] });
+    }
+    let extension = b"REUC\0\0\0\x01x";
+    bytes.extend_from_slice(extension);
+    let mut data = &bytes[12..];
+    let layout = Layout::read::<Sha256, false, false>(&mut data, &bytes, 3, 3, Timestamp::default(), false)?;
+    assert_eq!(data, extension);
+    assert_eq!(layout.extended, [1]);
+    for (i, path) in paths.into_iter().enumerate() {
+        let row = layout.rows[i];
+        assert_eq!(row.offset as usize, 12 + i * 88);
+        let entry = row.entry::<Sha256>(&bytes, row.path(&bytes)?, false)?;
+        assert_eq!(entry.path, path);
+        assert_eq!(entry.id.as_bytes(), &[i as u8 + 1; Sha256::LEN]);
+        assert_eq!(entry.flags.skip_worktree, i == 1);
+    }
+    bytes[12 + 2 * 88 - 1] = 1;
+    let mut data = &bytes[12..];
+    assert!(Layout::read::<Sha256, false, false>(&mut data, &bytes, 3, 3, Timestamp::default(), false).is_err());
+    assert_eq!(data, &bytes[12 + 88 + 76..]);
+    Ok(())
+}
+
+#[test]
+fn scan_stops_at_the_extension_or_the_first_invalid_strip() -> Result<()> {
+    use fori_core::Sha1;
+
+    let mut bytes = Vec::new();
+    let mut starts = Vec::new();
+    for (field, len) in [(b"\0dir/a\0".as_slice(), 5), (b"\x01bb\0", 6), (b"\x02c\0", 5)] {
+        starts.push(bytes.len());
+        bytes.extend_from_slice(&[0; 40 + Sha1::LEN]);
+        bytes.extend_from_slice(&[0, len]);
+        bytes.extend_from_slice(field);
+    }
+    let extension = b"REUC\0\0\0\x01x";
+    bytes.extend_from_slice(extension);
+    let read = |data: &mut &[u8], count| {
+        Layout::read::<Sha1, true, false>(data, &bytes, count, 4, Timestamp::default(), false)
+    };
+    let mut data = bytes.as_slice();
+    assert!(read(&mut data, 4).is_err());
+    assert_eq!(data, bytes);
+    let layout = read(&mut data, 3)?;
+    assert_eq!(data, extension);
+    assert_eq!(layout.rows.len(), 3);
+    for (i, path) in [b"dir/a".as_slice(), b"dir/bb", b"dir/c"].into_iter().enumerate() {
+        assert_eq!(layout.rows[i].offset as usize, starts[i]);
+        assert_eq!(layout.rows[i].path(&layout.names)?, path);
+    }
+    let strip = starts[1] + 42 + Sha1::LEN;
+    bytes[strip] = 6;
+    let mut data = bytes.as_slice();
+    assert!(Layout::read::<Sha1, true, false>(&mut data, &bytes, 3, 4, Timestamp::default(), false).is_err());
+    assert_eq!(data, &bytes[strip + 1..]);
+    Ok(())
 }
 
 #[test]

@@ -92,6 +92,8 @@ INDEX_UNCOMPRESSED = "crates/fori/index/src/layout/uncompressed.rs"
 INDEX_ROW = "crates/fori/index/src/row.rs"
 INDEX_HEADER = "crates/fori/index/src/layout/header.rs"
 INDEX_ARENA = "crates/fori/index/src/layout/arena.rs"
+LAYOUT_SCAN = "crates/fori/index/src/layout/scan.rs"
+PLAIN_FIELDS = "compat/verify/fori_fields.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
 INDEX_VISIT = "crates/fori/index/src/splice/visit.rs"
 INDEX_CUTS = "crates/fori/index/src/splice/cuts.rs"
@@ -1560,6 +1562,37 @@ PROOFS = [
         ("expand", INDEX_ARENA, "Ok((start, parts.len))", "Ok((names.len(), parts.len))", "postcondition not satisfied"),
         ("expand", INDEX_ARENA, "Ok((start, parts.len))", "Ok((start, parts.suffix.len()))", "postcondition not satisfied"),
         ("expand", INDEX_ARENA, "Ok((start, parts.len))", "*data = b\"\"; Ok((start, parts.len))", "postcondition not satisfied"),
+    ]),
+    ("F76", "verus", "compat/verify/fori_scan.rs", set(), [
+        ("admit", LAYOUT_SCAN, "42 + width;", "41 + width;", "postcondition not satisfied"),
+        ("admit", LAYOUT_SCAN, "42 + width;", "42usize;", "postcondition not satisfied"),
+        ("admit", LAYOUT_SCAN, "(count <= available / minimum).then_some", "(count < available / minimum).then_some", "postcondition not satisfied"),
+        ("admit", LAYOUT_SCAN, "then_some(count as u32)", "then_some(available as u32)", "postcondition not satisfied"),
+        ("collect", LAYOUT_SCAN, "let mut i = 0u32;", "let mut i = 1u32;", "invariant not satisfied before loop"),
+        ("collect", LAYOUT_SCAN, "while i < count {", "while i <= count {", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("collect", LAYOUT_SCAN, "next(i, previous, cursor)", "next(0, previous, cursor)", "assertion failed"),
+        ("collect", LAYOUT_SCAN, "next(i, previous, cursor)", "next(i, None, cursor)", "assertion failed"),
+        ("collect", LAYOUT_SCAN, "let row = result?;", "let Ok(row) = result else { return Ok(()) };", "postcondition not satisfied"),
+        ("collect", LAYOUT_SCAN, "rows.push(row);", "rows.push(row); rows.push(row);", "invariant not satisfied at end of loop body"),
+        ("collect", LAYOUT_SCAN, "rows.push(row);", "rows.clear(); rows.push(row);", "invariant not satisfied at end of loop body"),
+        ("collect", LAYOUT_SCAN, "previous = Some(row);", "previous = None;", "invariant not satisfied at end of loop body"),
+        ("collect", LAYOUT_SCAN, "i += 1;", "i += 0;", "decreases not satisfied at end of loop"),
+        ("collect", LAYOUT_SCAN, "let result = next(i, previous, cursor);", "let mut stale = *cursor; let result = next(i, previous, &mut stale);", "assertion failed"),
+    ]),
+    ("F77", "verus", PLAIN_FIELDS, set(), [
+        ("collect", LAYOUT_SCAN, "let row = result?;", "let row = result?; if i > 0 { return Ok(()); }", "postcondition not satisfied"),
+        ("collect", LAYOUT_SCAN, "rows.push(row);", "rows.push(previous.unwrap_or(row));", "invariant not satisfied at end of loop body"),
+        ("collect", LAYOUT_SCAN, "let result = next(i, previous, cursor);", "let saved = *cursor; let result = next(i, previous, cursor); if result.is_err() { *cursor = saved; }", "assertion failed"),
+        ("read", INDEX_HEADER, "let (bits, extra) = flags?;", "let (bits, extra) = flags?; if extra != 0 { *data = fields.tail; }", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "id: fields.id, bits, extra", "id: fields.tail, bits, extra", "postcondition not satisfied"),
+        ("expected", INDEX_FLAGS, "    (bits & 4095) as usize", "    (bits & 2047) as usize", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "name::next(input, header, len)?", "name::next(input, header % 4, len)?", "postcondition not satisfied"),
+        ("next", INDEX_NAME, "    Some(next)", "    Some(padding)", "postcondition not satisfied"),
+        ("read", PLAIN_FIELDS, "let header = size - tail.len();", "let header = 0usize;", "postcondition not satisfied"),
+        ("read", PLAIN_FIELDS, "Ok((i, size, h.id, h.bits, path))", "Ok((i, tail.len(), h.id, h.bits, path))", "postcondition not satisfied"),
+        ("read", PLAIN_FIELDS, "Ok((i, size, h.id, h.bits, path))", "Ok((i, size, path, h.bits, h.id))", "postcondition not satisfied"),
+        ("lookup", PLAIN_FIELDS, "let offset = (at + header) as u32;", "let offset = header as u32;", "assertion failed"),
+        ("lookup", PLAIN_FIELDS, "let length = row.4.len() as u32;", "let length = flags::expected(row.3) as u32;", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

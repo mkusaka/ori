@@ -1902,7 +1902,61 @@ it must append exactly that range. The harness verifies a bytewise instance,
 not the standard library implementation. The suffix append is checked directly.
 The first-zero search and successful allocation are assumed. The harness
 supplies the field boundaries and threads the previous length; this does not
-verify the surrounding `Layout::read` loop or its ordering checks.
+verify the surrounding `Layout::read` loop or its ordering checks. F76
+checks the loop separately.
+
+### F76 — sequential index row collection
+
+`Layout::read` calls `index/src/layout/scan.rs::admit` before allocating
+row storage. For a remaining slice of at most `u32::MAX` bytes and a hash
+width that fits with the 42 fixed bytes, admission is equivalent to room
+for the declared count times that minimum. The returned `u32` count is
+exact. This bound alone does not guarantee enough space for the names.
+
+`scan::collect` drives the production scan. Starting with empty rows,
+each successful transition appends one row at the next ordinal, with no
+predecessor at zero and the last appended row thereafter. The mutable
+cursor passes from one transition to the next. Success requires exactly
+the admitted count, even for an empty index. On error the returned error
+and final cursor belong to the next read after the retained successful
+prefix; no failing row is appended. The loop terminates assuming the
+reader returns and allocation succeeds.
+
+`compat/verify/fori_scan.rs` instantiates the driver with a reader that
+checks the previous ordinal and consumes one token per row. It proves
+exact values and untouched suffix on success, and distinguishes exhaustion
+from a consumed invalid token at the first failure. Tokens are not a wire
+format. The generic proof uses the reader's result and cursor contract,
+not a trace of arbitrary side effects. It does not establish the real
+closure's field boundaries, validation or auxiliary tables, or compose
+F73–F75 across a complete index image. F77 composes the plain field
+readers with this driver independently of the validation closure.
+
+### F77 — plain index row boundaries and object association
+
+`compat/verify/fori_fields.rs` calls `scan::admit` and `scan::collect`
+with a reader that runs `header::read`, `flags::expected`,
+`uncompressed::read` and `name::path` on the same cursor. It verifies
+big-endian conversion and first-NUL search witnesses for the native
+callbacks. Inputs are arbitrary post-header slices of at most `u32::MAX`
+bytes, a byte-sized object ID width and a declared row count.
+
+On success the rows partition a prefix of the input in ordinal order.
+Each interval starts at the preceding end, has positive length divisible
+by eight and contains the recorded object ID at byte 40. The primary
+flags determine whether the name starts after two or four flag bytes.
+The full name length, sentinel rule and zero padding determine the next
+boundary. The exact suffix is left unread. Looking up any recorded name
+by its input-relative `u32` offset and length recovers those same bytes.
+On a field error the completed rows partition the prefix preceding the
+failing ordinal. Its cursor is the header reader's rejection position or
+the start of a name field with no acceptable length and padding.
+
+This is a composition of production functions, not verification of the
+`Layout::read` closure itself. It does not check the initial image offset,
+ordering, path validity, sparse flags, extension contents or v4. In
+particular, short names are framed by length, not validated for internal
+NULs here. Allocation is assumed to succeed.
 
 ## Properties
 
