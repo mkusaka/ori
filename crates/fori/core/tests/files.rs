@@ -195,6 +195,44 @@ fn disputed_close_preserves_the_name_and_writer_contents() -> Test {
 }
 
 #[test]
+fn protected_reservations_keep_the_first_generation_until_resealed() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-protected-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    for case in ["early", "late", "retime", "link", "clean", "publish"] {
+        let target = dir.join(case);
+        let mut lock = Lock::take(&target, FileMode::Private)?;
+        let path = lock.path().to_owned();
+        if case != "early" {
+            lock.protect_empty()?;
+        }
+        match case {
+            "early" | "late" => fs::write(&path, b"peer")?,
+            "retime" => lock.file().set_modified(std::time::UNIX_EPOCH)?,
+            "link" => fs::hard_link(&path, dir.join("alias"))?,
+            "clean" => {
+                drop(lock.close()?);
+                assert!(!path.exists());
+                continue;
+            }
+            _ => {
+                lock.protect_empty()?;
+                lock.write_all(b"owner")?;
+                lock.close_sealed()?.0.commit_new()?;
+                assert_eq!(fs::read(target)?, b"owner");
+                continue;
+            }
+        }
+        let before = fs::read(&path)?;
+        assert!(lock.protect_empty().is_err());
+        drop(lock.close()?);
+        assert_eq!(fs::read(path)?, before);
+        assert!(!target.exists());
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn empty_reservations_preserve_edits_before_and_after_seal() -> Test {
     let dir = std::env::temp_dir().join(format!("fori-empty-lock-{}", std::process::id()));
     fs::create_dir(&dir)?;

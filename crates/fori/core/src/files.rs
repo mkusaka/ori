@@ -663,6 +663,24 @@ impl Lock {
         Ok(ClosedLock { target: self.target, guard: self.temp.close()? })
     }
 
+    /// Protect an empty reservation during a blocking read. Repeated checks must
+    /// match the first generation. After writing, verify the bytes and close_sealed.
+    pub fn protect_empty(&self) -> Result<()> {
+        let mut files = live();
+        let id = self.temp.guard.1;
+        // Leave disputed names disarmed on every error, before releasing LIVE.
+        let mut owner = files.remove(&id).ok_or_else(|| Error::invalid("unregistered lock"))?;
+        let inspect = |e| Error::io("check empty reservation", self.path(), e);
+        let stamp = self.file().metadata().map_err(inspect)?;
+        if !OwnedFile::fresh(&stamp) {
+            return Err(Error::invalid(format!("expected an empty private lock at '{}'", self.path().display())));
+        }
+        owner.sealed.get_or_insert_with(|| Box::new(stamp));
+        owner.check_identity().map_err(inspect)?;
+        files.insert(id, owner);
+        Ok(())
+    }
+
     /// Close a disputed draft without publishing it or removing it on error or signal.
     pub fn close_disputed(self) -> Result<()> {
         live().remove(&self.temp.guard.1);

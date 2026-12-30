@@ -8,9 +8,9 @@ use fori_core::{Error, FileMode, Format, HashKind, Lock, Result, Sha1, Sha256};
 use rustix::process::{Pid, test_kill_process};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -804,24 +804,33 @@ fn active(path: &Path, host: &[u8]) -> Result<Option<Error>> {
     if !stamp.matches(path) {
         return Err(Error::invalid("gc.pid changed"));
     }
-    let mut fields = bytes.split(u8::is_ascii_whitespace).filter(|s| !s.is_empty());
-    let Some(pid) = fields
-        .next()
-        .and_then(|v| std::str::from_utf8(v).ok())
-        .and_then(|s| s.parse::<i32>().ok())
-        .filter(|n| *n > 0)
-        .and_then(Pid::from_raw)
-    else {
+    // Git scans an unsigned number, then a host. The intervening whitespace is optional.
+    // scanf also treats vertical tab as whitespace.
+    let space = |c: &u8| c.is_ascii_whitespace() || *c == 0x0b;
+    let record = &bytes[bytes.iter().take_while(|c| space(c)).count()..];
+    let digits = record.strip_prefix(b"+").or_else(|| record.strip_prefix(b"-")).unwrap_or(record);
+    let count = digits.iter().take_while(|c| c.is_ascii_digit()).count();
+    let tail = &digits[count..];
+    let name = tail.split(space).find(|s| !s.is_empty()).unwrap_or_default();
+    if count == 0 || name.is_empty() {
         return Ok(None);
-    };
-    let Some(name) = fields.next() else { return Ok(None) };
-    if name == host && test_kill_process(pid) == Err(rustix::io::Errno::SRCH) {
+    }
+    let number = &record[..record.len() - tail.len()];
+    // An unrepresentable or nonpositive PID is not evidence that the owner exited.
+    if name == host
+        && let Some(pid) = std::str::from_utf8(number)
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|n| *n > 0)
+            .and_then(Pid::from_raw)
+        && test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+    {
         return Ok(None);
     }
     Ok(Some(Error::invalid(format!(
         "gc is already running on machine '{}' pid {} (use --force if not)",
         String::from_utf8_lossy(name),
-        pid.as_raw_pid()
+        String::from_utf8_lossy(number)
     ))))
 }
 
@@ -842,16 +851,56 @@ impl Guard {
         Ok(())
     }
 
+    fn check_draft(lock: &Lock, expected: &[u8]) -> Result<()> {
+        let inspect = |e| Error::io("inspect PID draft", lock.path(), e);
+        let mut file = lock.file();
+        let meta = file.metadata().map_err(inspect)?;
+        let stamp = Stamp::from_metadata(&meta);
+        let written = file.stream_position().map_err(inspect)?;
+        if meta.nlink() != 1 || stamp.len != written || written > expected.len() as u64 {
+            return Err(Error::invalid("gc.pid draft changed"));
+        }
+        let mut actual = vec![0; written as usize];
+        file.read_exact_at(&mut actual, 0).map_err(inspect)?;
+        if actual != expected[..actual.len()] || !stamp.matches(lock.path()) {
+            return Err(Error::invalid("gc.pid draft changed"));
+        }
+        Ok(())
+    }
+
     fn take(path: &Path, host: &[u8]) -> Result<Collector> {
         let mut lock = Lock::take(path, FileMode::Normal)?;
-        let previous = Stamp::get(path)?;
-        if let Some(err) = active(path, host)? {
-            return Ok(Collector::Busy(err));
-        }
-        write!(lock, "{} ", std::process::id())
+        // Reading the previous PID can block. Never adopt an edit made during that read,
+        // including when the read itself fails or the other collector is still running.
+        let owner = lock.protect_empty().and_then(|()| {
+            let previous = Stamp::get(path)?;
+            let busy = active(path, host);
+            lock.protect_empty()?;
+            Ok((previous, busy?))
+        });
+        let previous = match owner {
+            Ok((old, None)) => old,
+            Ok((_, Some(err))) => {
+                lock.close()?;
+                return Ok(Collector::Busy(err));
+            }
+            Err(err) => {
+                lock.close()?;
+                return Err(err);
+            }
+        };
+        let mut expected = format!("{} ", std::process::id()).into_bytes();
+        expected.extend_from_slice(host);
+        let result = write!(lock, "{} ", std::process::id())
             .and_then(|()| lock.write_all(host))
-            .map_err(|e| Error::io("write gc.pid", path, e))?;
+            .map_err(|e| Error::io("write gc.pid", path, e));
+        // On a write error only the prefix actually written is ours to retire.
+        if let Err(err) = Self::check_draft(&lock, &expected) {
+            lock.close_disputed()?;
+            return Err(err);
+        }
         let (lock, meta) = lock.close_sealed()?;
+        result?;
         if previous.is_some() {
             if Stamp::get(path)? != previous {
                 return Err(Error::invalid("gc.pid changed"));
@@ -866,8 +915,6 @@ impl Guard {
             return Err(Error::invalid("gc.pid changed"));
         }
         // Rename can change ctime. A peer may have restored mtime after rewriting the PID.
-        let mut expected = format!("{} ", std::process::id()).into_bytes();
-        expected.extend_from_slice(host);
         fori_core::verify_file(path, &meta, &expected)?;
         Ok(Collector::Owned(Self { path: path.to_owned(), stamp }))
     }
