@@ -3,6 +3,8 @@ use crate::midx::MultiIndex;
 use fori_core::{Sha1, Sha256};
 use std::fs;
 
+mod inline;
+
 type Test = std::result::Result<(), Box<dyn std::error::Error>>;
 const COUNT: u32 = 32768;
 fn id<H: HashKind>(row: u32) -> Result<Id<H>> {
@@ -85,12 +87,13 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
     }
     assert_eq!(index.bytes.bytes_read(), first);
     assert_eq!(index.find(&key)?, Some(pos));
-    assert_eq!(index.bytes.bytes_read(), first + 4);
+    let repeated = if v2 { 4 } else { 0 };
+    assert_eq!(index.bytes.bytes_read(), first + repeated);
     // A neighbor in the next bucket still needs exactly one scalar read.
     let bucket = COUNT / 256;
     let outside = (row / bucket + 1) * bucket;
     assert_eq!(index.id(outside as usize)?, id::<H>(outside)?);
-    assert_eq!(index.bytes.bytes_read(), first + 4 + H::LEN);
+    assert_eq!(index.bytes.bytes_read(), first + repeated + H::LEN);
     assert_eq!(index.crc(row as usize)?, v2.then_some(row));
     assert_eq!(index.physical(pos)?, (row as usize, Some(pos + 32)));
     let rev_bytes = index.rev.get().and_then(Option::as_ref).ok_or("missing rev")?.bytes_read();
@@ -132,7 +135,7 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
     assert!(slots[0].loaded().is_none());
     assert!(multi.bytes_read() < 8192);
     eprintln!(
-        "{} v{}: single .idx {first}/{}, .rev {rev_bytes}/{}, MIDX {}/{}, repeated .idx +4",
+        "{} v{}: single .idx {first}/{}, .rev {rev_bytes}/{}, MIDX {}/{}, repeated .idx +{repeated}",
         H::FORMAT.name(),
         if v2 { 2 } else { 1 },
         raw.len(),

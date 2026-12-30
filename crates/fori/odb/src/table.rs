@@ -246,35 +246,59 @@ impl Fanout {
         Ok(None)
     }
     pub(super) fn search(&self, data: &Table, key: &[u8], first: usize, stride: usize) -> Result<(usize, bool)> {
+        let (row, hit, _) = self.probe(data, key, first, stride)?;
+        Ok((row, hit))
+    }
+
+    // V1 interleaves a four-byte offset before each name. Read whole rows
+    // for both lookup and abbreviation so they share the same cached page.
+    pub(super) fn probe(
+        &self,
+        data: &Table,
+        key: &[u8],
+        first: usize,
+        stride: usize,
+    ) -> Result<(usize, bool, Option<u32>)> {
         let bucket = usize::from(*key.first().ok_or_else(bad)?);
         let &[lo, hi] = self.0.get(bucket..).and_then(|tail| tail.first_chunk::<2>()).ok_or_else(bad)?;
         let (lo, hi) = (lo as usize, hi as usize);
         if lo == hi {
-            return Ok((lo, false));
+            return Ok((lo, false, None));
         }
         let start = lo.checked_mul(stride).and_then(|n| first.checked_add(n)).ok_or_else(bad)?;
         let len = (hi - lo - 1).checked_mul(stride).and_then(|n| n.checked_add(key.len())).ok_or_else(bad)?;
         let end = start.checked_add(len).filter(|&n| n <= data.len()).ok_or_else(bad)?;
         // Large or skewed buckets can be bigger than the entire cache.
         // Use scalar probes rather than reading the whole index for one ID.
-        if key.len() < 8 || (len > MAX_BUCKET && data.full.get().is_none()) {
+        let inline = stride.checked_sub(key.len()) == Some(4) && first >= 4;
+        let page = if inline { start - 4 } else { start };
+        if key.len() < 8 || (end - page > MAX_BUCKET && !data.resident()) {
             let mut buf = [0u8; 32];
             let item = buf.get_mut(..key.len()).ok_or_else(bad)?;
-            return lower_bound(lo, hi, |row| {
+            let (row, hit) = lower_bound(lo, hi, |row| {
                 data.copy(start + (row - lo) * stride, item)?;
-                Ok((&*item).cmp(key))
-            });
+                Ok::<_, Error>((&*item).cmp(key))
+            })?;
+            return Ok((row, hit, None));
         }
         // Most probes differ in the first word. Keep the fanout byte in
         // the comparison too: an unchecked bucket can contain other names.
         let (word, suffix) = key.split_first_chunk::<8>().ok_or_else(bad)?;
         let prefix = u64::from_be_bytes(*word);
-        data.with(start..end, |names| {
-            lower_bound(lo, hi, |row| {
+        data.with(page..end, |bytes| {
+            let names = &bytes[start - page..];
+            let (row, hit) = lower_bound(lo, hi, |row| {
                 let item = names.get((row - lo) * stride..).and_then(|tail| tail.get(..key.len())).ok_or_else(bad)?;
                 let (word, rest) = item.split_first_chunk::<8>().ok_or_else(bad)?;
-                Ok(u64::from_be_bytes(*word).cmp(&prefix).then_with(|| rest.cmp(suffix)))
-            })
+                Ok::<_, Error>(u64::from_be_bytes(*word).cmp(&prefix).then_with(|| rest.cmp(suffix)))
+            })?;
+            let offset = if inline && hit {
+                let word = bytes.get((row - lo) * stride..).and_then(|s| s.first_chunk()).ok_or_else(bad)?;
+                Some(u32::from_be_bytes(*word))
+            } else {
+                None
+            };
+            Ok((row, hit, offset))
         })
     }
 }

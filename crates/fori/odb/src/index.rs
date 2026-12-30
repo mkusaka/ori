@@ -277,8 +277,12 @@ impl<H: HashKind> Index<H> {
     pub fn find(&self, id: &Id<H>) -> Result<Option<u64>> {
         #[cfg(test)]
         self.searches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (i, found) = self.lower_bound(id)?;
-        if found { self.offset(i).map(Some) } else { Ok(None) }
+        let (row, found, inline) = self.fan.probe(&self.bytes, id.as_bytes(), self.first, self.stride)?;
+        match (found, inline) {
+            (false, _) => Ok(None),
+            (true, Some(offset)) => Ok(Some(u64::from(offset))),
+            (true, None) => self.offset(row).map(Some),
+        }
     }
     pub fn crc(&self, row: usize) -> Result<Option<u32>> {
         if row >= self.count {
