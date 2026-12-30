@@ -1,6 +1,7 @@
 """Compare complete warm hour or transfer runs from local artifact directories."""
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -98,8 +99,48 @@ def load(root, platform):
                         raise ValueError(f'invalid duration for {name}')
                     if row['group'] == 'Network' and not join.service_observed(name, side, arm):
                         raise ValueError(f'invalid service observation for {name}')
+    check_status_age(jobs)
     print(f'Run {run[0]} candidate SHA-256:', candidate(row for job in jobs for row in job.values()))
     return run, jobs
+
+
+def check_status_age(jobs):
+    # Validate the whole panel before splitting by CPU. Older runs omitted
+    # either the entire observation or both file-set digests.
+    versions = set()
+    counts = {}
+    sizes = {}
+    empty = hashlib.sha256(b'').hexdigest()
+    for job in jobs:
+        for name, row in job.items():
+            if not name.endswith('/status-clean/plain'):
+                if 'index_age' in row:
+                    raise ValueError('unexpected index age')
+                continue
+            if 'index_age' not in row:
+                versions.add('absent')
+                continue
+            age = row['index_age']
+            if not isinstance(age, dict):
+                raise ValueError('invalid index age')
+            files, racy, size = (age.get(k) for k in ('files', 'racy', 'racy_bytes'))
+            if (any(type(n) is not int for n in (files, racy, size)) or not 0 < files < 2**32
+                    or not 0 <= racy <= files or not 0 <= size <= racy * (2**32 - 1)):
+                raise ValueError('invalid index age counts')
+            if 'tracked_sha256' not in age and 'eligible_sha256' not in age:
+                versions.add('counts')
+                continue
+            versions.add('sets')
+            tracked, eligible = age.get('tracked_sha256'), age.get('eligible_sha256')
+            if (not all(isinstance(d, str) and re.fullmatch('[0-9a-f]{64}', d) for d in (tracked, eligible))
+                    or tracked == empty or (eligible == empty) != (racy == 0)
+                    or (tracked == eligible) != (files == racy)):
+                raise ValueError('invalid index age digests')
+            if (counts.setdefault(tracked, files) != files or counts.setdefault(eligible, racy) != racy
+                    or sizes.setdefault(eligible, size) != size):
+                raise ValueError('inconsistent index age counts')
+    if len(versions) > 1:
+        raise ValueError('inconsistent index age evidence')
 
 
 def boundary_searches(row):
@@ -197,6 +238,42 @@ def fetch_tail(name, jobs):
     return len(pairs), gaps, excess, statistics.median(tails), max(tails)
 
 
+def status_report(before, after, *, counts_only=False):
+    rows = [(side, i, name, row) for side, jobs in [('old', before), ('new', after)]
+            for i, job in enumerate(jobs, 1) for name, row in job.items() if name.endswith('/status-clean/plain')]
+    if not rows:
+        return
+    print('\nClean status: eligibility for content checks, not actual reads.')
+    print('Set labels require identical CPU, workload, regular entries and eligible entries. '
+          'Legacy counts alone cannot establish a match.')
+    print('|Run|Job|Operation|CPU|Eligible/regular|Eligible B|Set|' + ('' if counts_only else 'Git ms|fori ms|'))
+    print('|---|---:|---|---|---:|---:|---|' + ('' if counts_only else '---:|---:|'))
+    labels = {}
+    groups = {'old': Counter(), 'new': Counter()}
+    for side, i, name, row in rows:
+        cpu = model([row])
+        age = row.get('index_age', {})
+        label = counts = size = '—'
+        if age:
+            counts = f"{age['racy']}/{age['files']}"
+            size = age['racy_bytes']
+            if cpu and 'tracked_sha256' in age:
+                key = (cpu, name, counts, size, age['tracked_sha256'], age['eligible_sha256'])
+                label = labels.setdefault(key, len(labels) + 1)
+                groups[side][label] += 1
+        line = f'|{side}|{i}|{join.cell(name)}|{join.cell(cpu or "unknown")}|{counts}|{size}|{label}|'
+        if not counts_only:
+            git, fori, *_ = join.metrics([row])
+            line += f'{git:.3f}|{fori:.3f}|'
+        print(line)
+    common = set(groups['old']) & set(groups['new'])
+    if not common:
+        print('No confirmed common eligibility set. Do not attribute the status delta to the client alone.')
+    else:
+        print('Common sets (old/new jobs, not paired hosts): ' + ', '.join(
+            f"{label} ({groups['old'][label]}/{groups['new'][label]})" for label in sorted(common)))
+
+
 def compare(before, after):
     # Replica numbers do not identify the same host across runs. Draw independently.
     rng = random.Random(42)
@@ -219,6 +296,7 @@ def compare(before, after):
     for name in ordered:
         fields = '|'.join(f'{x:.3f} → {y:.3f}' for x, y in zip(old[name][2][2:], current[name][2][2:]))
         print(f'|{name}|{fields}|')
+    status_report(before, after)
     for name in ordered:
         if '/fetch-' not in name:
             continue
@@ -470,6 +548,7 @@ def by_cpu(before, after, transfer):
             print(f'\n### {size} jobs: {len(old)} → {len(new)}')
             if not cpu or not old or not new:
                 print('No CPU match')
+                status_report(old, new, counts_only=True)
                 continue
             compare(old, new)
             for label, jobs in [('Before', old), ('After', new)]:

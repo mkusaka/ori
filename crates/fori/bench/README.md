@@ -435,6 +435,23 @@ is given an artificially aged index in this row. The summary shows each
 job separately: even on the same CPU two checkouts can fall on opposite
 sides of a timestamp boundary. Older archives lack these counts.
 
+Equal counts and bytes can hide different files. `tracked_sha256` covers
+all regular entries in index order and `eligible_sha256` the subset that
+meets the timestamp test. Each record is the ASCII mode, object ID and
+stored decimal size separated by spaces, a tab, the raw path and a NUL.
+Absolute times are deliberately excluded: only eligibility matters here.
+The empty subset hashes zero bytes. These are postflight observations,
+not receipts for the executable or measurements of work performed.
+
+`hour_compare.py` shows the raw counts and wall medians by job. Within
+each table the same set number means the CPU model, operation and both
+fingerprints match. A dash means insufficient evidence, including older
+counts-only samples. The reader rejects partial evidence within a run.
+Jobs need not share a host, and the same eligible entries do not imply the
+same cache state or actual opens. With `--by-cpu`, unmatched CPU groups
+show counts without times. Matching sets are diagnostic only and do not
+filter or reweight the original estimates.
+
 `fori-ci/bench-age-*` isolates this effect on small and Go. It rotates
 three warm clean-status controls across five jobs per OS (20 pairs each).
 `original` uses the checkout index unchanged. `settled` sets the disposable
