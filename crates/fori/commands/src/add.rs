@@ -462,14 +462,20 @@ fn has_markers(data: &[u8], attrs: &fori_repo::Resolved<'_>) -> bool {
     false
 }
 
+fn disable_hint(ctx: &Context<'_>, key: &str) {
+    if ctx.repo.config.raw(key).is_none() {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "hint: Disable this message with \"git config set --global {key} false\"");
+    }
+}
+
 fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     if !opts.update && !opts.all && opts.paths.is_empty() {
-        if ctx.repo.config.boolean("advice.addemptypathspec", true)? {
-            use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr(),
-                "Nothing specified, nothing added.\nhint: Maybe you wanted to say 'git add .'?\nhint: Disable this message with \"git config set --global advice.addEmptyPathspec false\""
-            );
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "Nothing specified, nothing added.");
+        if crate::advice(&ctx.repo.config, "advice.addemptypathspec")? {
+            let _ = writeln!(std::io::stderr(), "hint: Maybe you wanted to say 'git add .'?");
+            disable_hint(ctx, "advice.addEmptyPathspec");
         }
         return Ok(ExitStatus::Success);
     }
@@ -832,12 +838,13 @@ fn skip_link(
     } else if force {
         crate::trace::legacy(format_args!("Add submodule due to --force: {path}"));
         return Ok(false);
-    } else if ctx.repo.config.boolean("advice.addignoredfile", true)? {
+    } else if crate::advice(&ctx.repo.config, "advice.addignoredfile")? {
         use std::io::Write;
         let _ = writeln!(
             std::io::stderr(),
-            "hint: Skipping submodule due to ignore=all: {path}\nhint: Use --force if you really want to add the submodule.\nhint: Disable this message with \"git config set --global advice.addIgnoredFile false\""
+            "hint: Skipping submodule due to ignore=all: {path}\nhint: Use --force if you really want to add the submodule."
         );
+        disable_hint(ctx, "advice.addIgnoredFile");
     }
     Ok(true)
 }
@@ -1019,12 +1026,10 @@ fn plan<H: HashKind>(
             report_ignored(&mut status, name)?;
         }
     }
-    if status == ExitStatus::Failure && ctx.repo.config.boolean("advice.addignoredfile", true)? {
+    if status == ExitStatus::Failure && crate::advice(&ctx.repo.config, "advice.addignoredfile")? {
         use std::io::Write;
-        let _ = writeln!(
-            std::io::stderr(),
-            "hint: Use -f if you really want to add them.\nhint: Disable this message with \"git config set --global advice.addIgnoredFile false\""
-        );
+        let _ = writeln!(std::io::stderr(), "hint: Use -f if you really want to add them.");
+        disable_hint(ctx, "advice.addIgnoredFile");
     }
     if !sparse.is_empty() {
         use std::io::Write;
@@ -1037,11 +1042,12 @@ fn plan<H: HashKind>(
             let _ = err.write_all(if path.is_empty() { b"." } else { path });
             let _ = err.write_all(b"\n");
         }
-        if ctx.repo.config.boolean("advice.updatesparsepath", true)? {
+        if crate::advice(&ctx.repo.config, "advice.updatesparsepath")? {
             let _ = writeln!(
                 err,
-                "hint: If you intend to update such entries, try one of the following:\nhint: * Use the --sparse option.\nhint: * Disable or modify the sparsity rules.\nhint: Disable this message with \"git config set --global advice.updateSparsePath false\""
+                "hint: If you intend to update such entries, try one of the following:\nhint: * Use the --sparse option.\nhint: * Disable or modify the sparsity rules."
             );
+            disable_hint(ctx, "advice.updateSparsePath");
         }
         status = ExitStatus::Failure;
     }
@@ -1220,7 +1226,7 @@ fn plan<H: HashKind>(
         }
     }
     let mut advice =
-        !opts.no_warn_embedded && !links.is_empty() && ctx.repo.config.boolean("advice.addembeddedrepo", true)?;
+        !opts.no_warn_embedded && !links.is_empty() && crate::advice(&ctx.repo.config, "advice.addembeddedrepo")?;
     // Unsupported conversions must not even change the directory timestamp.
     // Reserve only after every selected path passes, before the first clean filter.
     let reservation = working::LockedIndex::reserve(ctx, base)?;
@@ -1243,7 +1249,8 @@ fn plan<H: HashKind>(
         if advice {
             advice = false;
             // Git builtin/add.c: check_embedded_repo, advice.c: advise_if_enabled.
-            let _ = err.write_all(&[b"hint: You've added another git repository inside your current repository.\nhint: Clones of the outer repository will not contain the contents of\nhint: the embedded repository and will not know how to obtain it.\nhint: If you meant to add a submodule, use:\nhint:\nhint: \tgit submodule add <url> ".as_slice(),path,b"\nhint:\nhint: If you added this path by mistake, you can remove it from the\nhint: index with:\nhint:\nhint: \tgit rm --cached ",path,b"\nhint:\nhint: See \"git help submodule\" for more information.\nhint: Disable this message with \"git config set --global advice.addEmbeddedRepo false\"\n"].concat());
+            let _ = err.write_all(&[b"hint: You've added another git repository inside your current repository.\nhint: Clones of the outer repository will not contain the contents of\nhint: the embedded repository and will not know how to obtain it.\nhint: If you meant to add a submodule, use:\nhint:\nhint: \tgit submodule add <url> ".as_slice(),path,b"\nhint:\nhint: If you added this path by mistake, you can remove it from the\nhint: index with:\nhint:\nhint: \tgit rm --cached ",path,b"\nhint:\nhint: See \"git help submodule\" for more information.\n"].concat());
+            disable_hint(ctx, "advice.addEmbeddedRepo");
         }
     }
     let mut cursor = base.index.cursor();

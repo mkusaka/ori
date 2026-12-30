@@ -146,8 +146,12 @@ fn has_helper(cmd: &Command) -> bool {
 pub(super) struct Helpers<'a> {
     pub exec: Option<&'a OsStr>,
     pub no_replace_objects: bool,
+    pub no_optional_locks: bool,
 }
 fn helper_path(cmd: &mut Command, env: Helpers<'_>) {
+    if env.no_optional_locks {
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    }
     if env.no_replace_objects {
         cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
     }

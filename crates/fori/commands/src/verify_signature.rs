@@ -16,26 +16,12 @@ pub(crate) fn tag(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     run(ctx, args, ObjectKind::Tag)
 }
 
-fn usage(out: &mut dyn Write, kind: ObjectKind) -> Result<ExitStatus> {
-    let command = if kind == ObjectKind::Tag { b"verify-tag".as_slice() } else { b"verify-commit" };
-    let synopsis = crate::help::reserved_usage(command).expect("verification synopsis");
-    writeln!(out, "{synopsis}\n\n    -v, --[no-]verbose    print {} contents\n    --[no-]raw            print raw gpg status output", kind.name()).map_err(output_error)?;
-    if kind == ObjectKind::Tag {
-        writeln!(out, "    --[no-]format <format>\n                          format to use for the output")
-            .map_err(output_error)?;
-    }
-    writeln!(out).map_err(output_error)?;
-    Ok(ExitStatus::Success)
-}
-
 fn run(ctx: &mut Context<'_>, args: &[OsString], kind: ObjectKind) -> Result<ExitStatus> {
     use crate::options::{self, Argument, Flags};
     let options: &[&[u8]] = &[b"verbose", b"raw", b"format"];
     let options = if kind == ObjectKind::Tag { options } else { &options[..2] };
-    let usage_error = || {
-        usage(&mut io::stderr().lock(), kind)?;
-        Ok(ExitStatus::Usage)
-    };
+    let command = if kind == ObjectKind::Tag { b"verify-tag".as_slice() } else { b"verify-commit" };
+    let usage_error = || crate::help::usage_error(command);
     let mut verbose = false;
     let mut raw_status = false;
     let mut names = Vec::new();
@@ -49,7 +35,7 @@ fn run(ctx: &mut Context<'_>, args: &[OsString], kind: ObjectKind) -> Result<Exi
             None => break,
             Some(Argument::Operand(name)) => names.push(name.as_bytes()),
             Some(Argument::Flag(b"v")) => verbose = true,
-            Some(Argument::Flag(b"h" | b"--help-all")) => return usage(ctx.out, kind),
+            Some(Argument::Flag(b"h" | b"--help-all")) => return crate::help::usage(ctx.out, command),
             Some(Argument::Flag([b'-', b'-', arg @ ..])) => {
                 let Some((key, enabled)) = options::long_option(arg, options)? else { return usage_error() };
                 let value = arg.splitn(2, |&b| b == b'=').nth(1);

@@ -243,13 +243,26 @@ impl Context<'_> {
     }
 }
 
-fn advice(config: &fori_repo::Config, key: &str) -> Result<bool> {
-    if let Some(value) = std::env::var_os("GIT_ADVICE")
-        && !fori_repo::config_boolean(Some(value.as_encoded_bytes()))?
-    {
-        return Ok(false);
+fn validate_advice(config: &fori_repo::Config) -> Result<()> {
+    // Git validates every recognized setting before the global switch suppresses hints.
+    for (_, key, value) in config.entries() {
+        if key.starts_with(b"advice.")
+            && let Some(raw) = value
+            && fori_repo::config_boolean(value).is_err()
+            && help::CONFIG_KEYS.lines().any(|name| name.as_bytes().eq_ignore_ascii_case(key))
+        {
+            return Err(Error::invalid(format!(
+                "bad boolean config value '{}' for '{}'",
+                String::from_utf8_lossy(raw),
+                String::from_utf8_lossy(key)
+            )));
+        }
     }
-    config.boolean(key, true)
+    Ok(())
+}
+
+fn advice(config: &fori_repo::Config, key: &str) -> Result<bool> {
+    Ok(fori_repo::env_bool("GIT_ADVICE", true)? && config.boolean(key, true)?)
 }
 
 fn output_error(e: io::Error) -> Error {

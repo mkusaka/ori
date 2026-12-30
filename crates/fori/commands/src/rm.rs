@@ -215,7 +215,7 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
     let rebuild = recollapse.is_some() && base.index.cache_tree()?.is_none_or(|tree| tree.valid.is_none());
     if recollapse.is_some() {
         base = crate::sparse_checkout::expand_snapshot(ctx, base)?.0;
-        if ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+        if crate::advice(&ctx.repo.config, "advice.sparseindexexpanded")? {
             crate::sparse_checkout::expansion_advice(ctx);
         }
     }
@@ -371,7 +371,6 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
         None
     };
     working::preflight_racy(&base, &mut cleaner)?;
-    let hints = ctx.repo.config.boolean("advice.rmhints", true)?;
     let mut cached = Vec::new();
     let gitfile = root.join(".git");
     let linked = opts.cached
@@ -413,6 +412,7 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]], s
     }
     drop(cleaner);
     if !both.is_empty() || !cached.is_empty() || !local.is_empty() {
+        let hints = crate::advice(&ctx.repo.config, "advice.rmhints")?;
         // Git builtin/rm.c:check_local_mod groups errors by how data would be lost.
         use std::io::Write;
         let mut err = std::io::stderr().lock();

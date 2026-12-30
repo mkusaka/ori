@@ -78,6 +78,16 @@ pub(super) fn usage_error(name: &[u8]) -> Result<ExitStatus> {
     Ok(ExitStatus::Usage)
 }
 
+pub(super) fn write_verify_options(out: &mut dyn Write, tag: bool) -> std::io::Result<()> {
+    let object = if tag { "tag" } else { "commit" };
+    writeln!(out, "\n    -v, --[no-]verbose    print {object} contents")?;
+    writeln!(out, "    --[no-]raw            print raw gpg status output")?;
+    if tag {
+        writeln!(out, "    --[no-]format <format>\n                          format to use for the output")?;
+    }
+    writeln!(out)
+}
+
 pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
     if name == b"for-each-ref" {
         return crate::for_each_ref::usage(out, "for-each-ref");
@@ -86,6 +96,7 @@ pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
         writeln!(out, "{text}").map_err(output_error)?;
         match name {
             b"push" | b"send-pack" => crate::push::write_options(out, name == b"send-pack"),
+            b"verify-tag" | b"verify-commit" => write_verify_options(out, name == b"verify-tag"),
             _ => options::write(out, name),
         }
         .map_err(output_error)?;
@@ -103,7 +114,7 @@ pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
 }
 // Git 2.98 config-list.h vocabulary, with advice, color and fsck names
 // expanded as in builtin/help.c. These are documented keys, not defaults.
-const CONFIG_KEYS: &str = include_str!("help/config-keys.txt");
+pub(super) const CONFIG_KEYS: &str = include_str!("help/config-keys.txt");
 
 fn completions(out: &mut dyn Write, sections: bool) -> Result<()> {
     let mut names = std::collections::BTreeSet::new();

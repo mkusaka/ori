@@ -140,6 +140,12 @@ refusals, not instructions to invoke another Git client.
   date formats, pretty aliases, placeholders or revision flags are supported.
   Bloom statistics count the actual filters probed or computed by fori.
   The number of probes and recomputations can differ from Git.
+- The standalone CLI accepts global `--no-advice` and `--no-lazy-fetch`.
+  When necessary it restarts itself before dispatch so native commands and
+  their children see `GIT_ADVICE=0` or `GIT_NO_LAZY_FETCH=1`. It refuses
+  an earlier `--config-env` reading the variable that would change. Embedded
+  callers must supply the environment themselves. Not every command honors
+  the advice setting yet. Disabling hints does not suppress warnings or errors.
 - Tracing (partial): `GIT_TRACE`, `GIT_TRACE_SETUP`, `GIT_TRACE_PERFORMANCE`,
   `GIT_TRACE_PACKET` (transport and filter packets), `GIT_TRACE_REFS` (store creation,
   individual reads and transaction outcomes), `GIT_TRACE_CURL` (HTTP worker),

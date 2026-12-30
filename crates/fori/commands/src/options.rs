@@ -215,7 +215,11 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
     }
     let mut expanded;
     let mut seen = Vec::new();
+    let original = args;
     let mut args = args.iter();
+    let mut read_advice = false;
+    let mut read_lazy = false;
+    let mut no_optional_locks = false;
     let mut overrides = Vec::new();
     let mut git_dir = env::var_os("GIT_DIR");
     let mut worktree = None;
@@ -253,7 +257,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 &cwd,
                 &options,
                 &mut seen,
-                crate::alias::Helpers { exec: exec_path.as_deref(), no_replace_objects },
+                crate::alias::Helpers { exec: exec_path.as_deref(), no_replace_objects, no_optional_locks },
             )? {
                 Some(crate::alias::Resolution::Done(status)) => return Ok(status),
                 Some(crate::alias::Resolution::Expand(words)) => {
@@ -316,15 +320,15 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 out.write_all(path.as_bytes()).and_then(|_| out.write_all(b"\n")).map_err(crate::output_error)?;
                 return Ok(ExitStatus::Success);
             }
-            b"--config-env" => {
-                let Some(pair) = args.next() else {
+            value if value == b"--config-env" || value.starts_with(b"--config-env=") => {
+                let Some(pair) = value.strip_prefix(b"--config-env=").or_else(|| args.next().map(|a| a.as_bytes()))
+                else {
                     eprintln!("no config key given for --config-env");
                     return Ok(ExitStatus::Usage);
                 };
-                overrides.push(config_env(pair.as_bytes())?);
-            }
-            value if value.starts_with(b"--config-env=") => {
-                overrides.push(config_env(value.strip_prefix(b"--config-env=").unwrap_or_default())?);
+                read_advice |= pair.ends_with(b"=GIT_ADVICE");
+                read_lazy |= pair.ends_with(b"=GIT_NO_LAZY_FETCH");
+                overrides.push(config_env(pair)?);
             }
             b"-C" => {
                 let Some(dir) = args.next() else { return Ok(ExitStatus::Usage) };
@@ -375,7 +379,25 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 pathspec.literal = Some(name == b"--literal-pathspecs")
             }
             b"--bare" => bare = true,
-            b"--no-optional-locks" => optional_locks = Ok(false),
+            b"--no-advice" | b"--no-lazy-fetch" if cli && seen.is_empty() => {
+                use std::os::unix::process::CommandExt;
+                let (key, value) =
+                    if name == b"--no-advice" { ("GIT_ADVICE", "0") } else { ("GIT_NO_LAZY_FETCH", "1") };
+                // Re-enter only the CLI so all native readers and children inherit the override
+                // without changing the environment of a multithreaded process.
+                if env::var_os(key).as_deref() != Some(OsStr::new(value)) {
+                    if (name == b"--no-advice" && read_advice) || (name == b"--no-lazy-fetch" && read_lazy) {
+                        return Err(Error::unsupported("earlier config-env reads an overridden variable"));
+                    }
+                    let exe = env::current_exe().map_err(|e| Error::io("locate executable", "fori", e))?;
+                    let error = std::process::Command::new(&exe).args(original).env(key, value).exec();
+                    return Err(Error::io("restart", exe, error));
+                }
+            }
+            b"--no-optional-locks" => {
+                no_optional_locks = true;
+                optional_locks = Ok(false);
+            }
             b"--no-replace-objects" => no_replace_objects = true,
             b"--no-pager" | b"-P" => pagination = Some(false),
             b"--paginate" | b"-p" => pagination = Some(true),
@@ -431,7 +453,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                         &cwd,
                         &options,
                         &mut seen,
-                        crate::alias::Helpers { exec: exec_path.as_deref(), no_replace_objects },
+                        crate::alias::Helpers { exec: exec_path.as_deref(), no_replace_objects, no_optional_locks },
                     )? {
                         crate::alias::Resolution::Done(status) => return Ok(status),
                         crate::alias::Resolution::Expand(words) => {
@@ -689,6 +711,9 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
     let args = command_args(name, &repo.config, words)?;
     // Git consults use_optional_locks() for status, not for unrelated commands.
     let optional_locks = if name == b"status" { optional_locks? } else { optional_locks.unwrap_or(true) };
+    if matches!(name, b"add" | b"stage" | b"rm" | b"mv" | b"status") {
+        crate::validate_advice(&repo.config)?;
+    }
     repo.optional_locks = optional_locks;
     repo.no_replace_objects = no_replace_objects;
     repo.config.pathspec_defaults = pathspec;

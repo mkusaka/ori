@@ -36,7 +36,7 @@ pub(super) fn select<H: HashKind>(ctx: &Context<'_>, opts: &mut Options<'_>) -> 
                 }
             } else {
                 advise = !ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?
-                    && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
+                    && crate::advice(&ctx.repo.config, "advice.sparseindexexpanded")?;
             }
         }
     }

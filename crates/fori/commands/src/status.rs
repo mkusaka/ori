@@ -311,8 +311,8 @@ fn report(
     }
     opts.branch = branch.unwrap_or(!porcelain && !opts.nul && configured_branch);
     opts.ahead_behind = ahead_behind.unwrap_or(porcelain || opts.nul || configured_ahead);
+    opts.hints = hints && advice(&ctx.repo.config, "advice.statushints")?;
     if opts.long {
-        opts.hints = hints && advice(&ctx.repo.config, "advice.statushints")?;
         opts.progress = progress::Progress::detect(ctx)?;
     }
     if draft.is_none() && !porcelain {
