@@ -318,6 +318,29 @@ def workloads(repo, root, selected):
             yield group, label, count, data, command, save
 
 
+def arm_control(host, exe):
+    source = os.getenv('FORI_ARM_SAMPLE')
+    if source is None:
+        return
+    import hashlib
+    import platform
+    if (source not in ('hosted', 'pool') or not LINUX or platform.machine() != 'aarch64'
+            or not host['cpu'].strip() or host['cpu'] in ('unknown', 'aarch64')):
+        raise ValueError('expected a known Linux ARM sample source and CPU')
+    with A.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    # Exercise the same launcher and Git binary, outside all scored pairs.
+    def start():
+        return measure(exe, [A, '--version'], Path(os.devnull), 1, False)['wall_ns']
+    start()
+    pairs = []
+    for i in range(20):
+        pair = [start(), start()]
+        pairs.append(pair[::-1] if i % 2 else pair)
+    host['arm_sample'] = dict(source=source, cores=len(os.sched_getaffinity(0)), git_sha256=digest,
+                              version_ns=pairs)
+
+
 def launcher(root):
     exe = root / "run"
     sp.run(["cc", "-O2", HERE / "run.c", "-o", exe], check=True)
@@ -733,6 +756,7 @@ def main():
         args.exe = launcher(root)
         os.environ.pop('GIT_OPTIONAL_LOCKS', None)
         environment(root)
+        arm_control(host, args.exe)
         if args.design:
             os.environ.update(FORI_LAUNCHER=str(args.exe), FORI_SERVER_LOG=str(root / 'server'))
             if args.paced:

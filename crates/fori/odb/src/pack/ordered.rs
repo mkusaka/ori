@@ -1,11 +1,21 @@
 //! Read ahead to known header positions, rather than guessing the stream
 //! direction from the last two misses. Random delta bases use their own window.
-use super::{Entry, Region, boundary_entry, invalid};
-use fori_core::{Error, HashKind, ObjectKind};
+use super::{Region, boundary_entry, invalid};
+use fori_core::{Error, HashKind, Id, ObjectKind};
 use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufRead, Read};
 use std::time::{Duration, Instant};
+
+// Resolve REF names against the same pinned index before storing them.
+// Keep the distinction: only OFS guarantees a physically earlier base.
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(super) enum Link {
+    Whole(ObjectKind),
+    Ofs(u64),
+    Ref(u64),
+}
 
 const SPAN: usize = 65536;
 const PREFIX: usize = 128;
@@ -81,29 +91,20 @@ pub(super) struct Scan<'a> {
 impl<'a> Scan<'a> {
     pub(super) fn buffered(file: &'a File, end: u64) -> Self {
         let region = Region { file, pos: 0, end };
-        Self {
-            work: None,
-            region,
-            buffer: vec![0; SPAN],
-            filled: 0,
-            used: 0,
-            last: 0,
-            calls: 0,
-            bytes: 0,
-            deferred: None,
-        }
+        Self { work: None, region, buffer: Vec::new(), filled: 0, used: 0, last: 0, calls: 0, bytes: 0, deferred: None }
     }
 
     pub(super) fn parallel<H: HashKind>(
         &mut self,
         offsets: &[u64],
         workers: usize,
-    ) -> fori_core::Result<Vec<Entry<H>>> {
+        lookup: impl Fn(&Id<H>) -> fori_core::Result<u64> + Sync,
+    ) -> fori_core::Result<Vec<Link>> {
         let file = self.region.file;
         let end = self.region.end;
         let origin = self.work.map(|_| Instant::now());
         let mut intervals = Vec::new();
-        let run = |(positions, entries): (&[u64], &mut [Entry<H>])| {
+        let run = |(positions, entries): (&[u64], &mut [Link])| {
             let timing = origin.map(|clock| (clock, clock.elapsed(), Work::default()));
             let mut scan = Scan::buffered(file, end);
             scan.work = timing.as_ref().map(|(_, _, work)| work);
@@ -115,7 +116,7 @@ impl<'a> Scan<'a> {
                 }
                 scan.position(pos, &positions[row + 1..]);
                 let work = scan.work;
-                *entry = boundary_entry(&mut scan, pos, true, &mut state, work)?;
+                *entry = boundary_entry(&mut scan, pos, true, &mut state, work, &lookup)?;
             }
             let Scan { calls, bytes, deferred, .. } = scan;
             let interval = timing.map(|(clock, start, work)| {
@@ -126,7 +127,7 @@ impl<'a> Scan<'a> {
             Ok((calls, bytes, deferred, interval))
         };
         let size = offsets.len().div_ceil(workers);
-        let mut entries = vec![Entry::Whole(ObjectKind::Tree); offsets.len()];
+        let mut entries = vec![Link::Whole(ObjectKind::Tree); offsets.len()];
         std::thread::scope(|scope| -> fori_core::Result<()> {
             let mut chunks = offsets.chunks(size).zip(entries.chunks_mut(size));
             let first = chunks.next().ok_or_else(invalid)?;
@@ -214,6 +215,10 @@ impl BufRead for Scan<'_> {
             // PREFIX is a read-ahead allowance, not a limit on compressed input.
             let start = self.region.pos;
             let limit = if start <= self.last { (self.last - start) as usize + PREFIX } else { 4096 };
+            // The coordinator only accounts for worker reads; it never fills.
+            if self.buffer.is_empty() {
+                self.buffer.resize(SPAN, 0);
+            }
             let clock = self.work.map(|_| Instant::now());
             let n = self.region.read(&mut self.buffer[..limit.min(SPAN)])?;
             if let (Some(work), Some(clock)) = (self.work, clock) {
@@ -294,11 +299,11 @@ impl Sources {
         }
     }
 
-    pub(super) fn record<H: fori_core::HashKind>(&mut self, entry: &super::Entry<H>, requested: bool) {
+    pub(super) fn record(&mut self, entry: &Link, requested: bool) {
         match entry {
-            super::Entry::Ofs(_) => self.ofs += 1,
-            super::Entry::Ref(_) => self.refs += 1,
-            super::Entry::Whole(_) => return,
+            Link::Ofs(_) => self.ofs += 1,
+            Link::Ref(_) => self.refs += 1,
+            Link::Whole(_) => return,
         }
         self.prefixes += usize::from(requested);
     }
@@ -356,7 +361,7 @@ mod tests {
             let initial = work.reads.get() - before;
             let nested = work.nested.get();
             let compressed = work.compressed.get();
-            super::super::boundary_entry::<Sha1>(&mut scan, 24, requested, &mut state, Some(&work))?;
+            boundary_entry::<Sha1>(&mut scan, 24, requested, &mut state, Some(&work), |_| Err(invalid()))?;
             assert_eq!(scan.calls, if requested { 3 } else { 1 });
             assert_eq!(work.nested.get() - nested, work.reads.get() - before - initial);
             let consumed = scan.region.pos - (scan.filled - scan.used) as u64;
@@ -369,8 +374,9 @@ mod tests {
         let parallel = Work::default();
         let mut scan = Scan::buffered(&reader, end);
         scan.work = Some(&parallel);
-        let entries = scan.parallel::<Sha1>(&[12, 13, 24], 2)?;
-        assert_eq!(entries, [Entry::Whole(ObjectKind::Blob), Entry::Whole(ObjectKind::Blob), Entry::Ofs(12)]);
+        let entries = scan.parallel::<Sha1>(&[12, 13, 24], 2, |_| Err(invalid()))?;
+        assert_eq!(entries, [Link::Whole(ObjectKind::Blob), Link::Whole(ObjectKind::Blob), Link::Ofs(12)]);
+        assert_eq!(scan.buffer.capacity(), 0);
         assert_eq!(scan.calls, 4);
         assert_eq!(scan.bytes, 129 + end - 24);
         assert_eq!(parallel.prefixes.get(), 1);
@@ -380,6 +386,46 @@ mod tests {
         assert!(parallel.total.get() <= parallel.longest.get() * 2);
         assert!(parallel.longest.get() <= parallel.scope.get());
         Ok(())
+    }
+
+    #[test]
+    fn compact_links_resolve_only_validated_ref_prefixes() -> Result<(), Box<dyn std::error::Error>> {
+        use fori_core::{Sha1, Sha256};
+        use std::mem::size_of;
+        fn check<H: HashKind>() -> Result<(), Box<dyn std::error::Error>> {
+            let old = size_of::<super::super::Entry<H>>();
+            let new = size_of::<Link>();
+            eprintln!("{} requested link: {old} -> {new} bytes", H::FORMAT.name());
+            assert!(new < old);
+            let name = vec![0x81; H::LEN];
+            let mut data = vec![0x72];
+            data.extend_from_slice(&name);
+            let mut state = None;
+            let decode = |state: &mut _, bytes: &[u8], requested, base: Option<u64>| {
+                boundary_entry::<H>(bytes, 28, requested, state, None, |id| {
+                    assert_eq!(id.as_bytes(), name);
+                    base.ok_or_else(invalid)
+                })
+            };
+            let mut called = false;
+            assert!(
+                boundary_entry::<H>(data.as_slice(), 28, true, &mut state, None, |_| {
+                    called = true;
+                    Ok(12)
+                })
+                .is_err()
+            );
+            assert!(!called);
+            assert_eq!(decode(&mut state, &data, false, Some(12))?, Link::Ref(12));
+            data.extend_from_slice(b"\x78\x9c\x63\x64\x04\0\0\x05\0\x03");
+            for base in [0, 12, 28, 29, u64::MAX] {
+                assert_eq!(decode(&mut state, &data, true, Some(base))?, Link::Ref(base));
+            }
+            assert!(decode(&mut state, &data, true, None).is_err());
+            Ok(())
+        }
+        check::<Sha1>()?;
+        check::<Sha256>()
     }
 
     #[test]

@@ -56,8 +56,8 @@ On standard `fori-ci/bench-hour-*` pushes, the `hour-linux` job publishes
 `hour-linux.md` as soon as the Linux matrix succeeds, without waiting for
 Mac runners. It checks the ten Linux receipts, operation and pair counts,
 then uses the same sorted inputs and `join.py` as the final summary. It
-lists the CPU model per replica and keeps every model in the calculations.
-This is a diagnostic subset, not a CPU-controlled comparison. The final
+lists the CPU model per replica and reports different machines separately.
+This is a diagnostic subset, not a complete speed verdict. The final
 `join` still reads both platforms' raw artifacts and does not depend on the
 preview. Manual runs and the wider `bench-hour-perf13-*` panel skip it.
 
@@ -67,7 +67,32 @@ two 20-minute waves at five slots per system and 15 minutes to join,
 excluding queue delays. Check both per-system summaries for ten
 valid rows. The plain-only selection is not a complete DESIGN verdict.
 
-Compare two completed runs offline from `bench/`:
+### Linux ARM placement pilot
+
+Keep ordinary sampling on hosted ARM until the configured pool passes a
+matched pilot. On Linux sampling steps only, set `FORI_ARM_SAMPLE=hosted`
+or `pool` to match the actual runner source. Hour samples, transfer profiles
+and depth replicas support this control. The hour preview requires the
+matching control on `fori-ci/bench-hour-pilot-{hosted,pool}-*` runs.
+The scored candidate and its receipt are still fori. In a separate warm-up
+and 20 unscored pairs the same launcher runs the reference `git --version`
+on **both** sides, reversing order every pair. `host.arm_sample` retains
+both wall times in ns, the reference SHA-256, source and logical CPU count
+available to this process (affinity); `host.cpu` records the model.
+
+Run `python3 hour_compare.py --arm-pilot ubuntu-24.04-arm HOSTED POOL`
+from `bench/` with two complete hour caches at the same revision. Verify
+actual runner placement and client handoffs separately. The control needs
+one Git binary digest throughout. Compare corresponding artifact slots,
+not pooled machines: print each median ratio and the median and nearest-rank
+p95 of `max(a/b, b/a) - 1`. Keep hosted if either deviation widens in any
+slot, controls are missing, or placement cannot be verified. This conservative
+screen can reject equally noisy runners by chance; a short process probes
+launch noise, not sustained I/O or network contention. It never changes a
+score, filters a pair or moves jobs automatically. Profiles without this
+control must stay on hosted. Do not use pilot subsets as DESIGN evidence.
+
+### Compare two completed runs offline from `bench/`
 `python3 hour_compare.py ubuntu-24.04-arm BEFORE AFTER` (or `macos-26`).
 Each directory needs the run's artifact list (`artifacts.json`, with an
 `artifacts` array) and the named `raw-*.zip` files for the selected system.
@@ -166,8 +191,10 @@ inside the process-tree count, and the range unions must fit the number of
 calls and bytes. These checks can reject inconsistent summaries; they cannot
 recover missing events from a trace.
 
-Add `--by-cpu` to either comparison to split verified panels by recorded
-processor model. Check runner labels and hosting class in job metadata
+Mixed panels and transfer comparisons split automatically; use `--by-cpu`
+to also show subsets for a homogeneous panel. Controlled samples must match
+on model, logical CPU count and source. Legacy rows with only the model
+stay separate from controlled samples. Check runner labels and hosting class in job metadata
 separately. Unmatched and unknown models, including older transfer archives
 without `host.cpu`, get no model-specific estimate. Subsets with fewer than
 five independent jobs cannot establish a speed verdict. A job must report one

@@ -431,6 +431,8 @@ def profile(args, root):
     host = bench.machine(args.b)
     repo = bench.fixture(args.size, root, args.cache)
     exe = None if args.smoke else bench.launcher(root)
+    if not args.smoke:
+        bench.arm_control(host, exe)
     for _, label, _, data, command, save in bench.workloads(repo, root, operations(args.size)):
         restore = save("base")
         push = label.startswith("push-")

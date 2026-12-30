@@ -50,13 +50,7 @@ def archives(root, prefix, expected):
 
 
 def model(rows):
-    models = {row.get('host', {}).get('cpu') for row in rows}
-    if len(models) != 1:
-        raise ValueError('inconsistent CPU within a job')
-    cpu = models.pop()
-    if cpu is not None and (not isinstance(cpu, str) or not cpu.strip()):
-        raise ValueError('invalid CPU model')
-    return cpu
+    return join.machine_name(join.machine(rows))
 
 
 def candidate(rows):
@@ -941,8 +935,31 @@ def schedule(root, panel, run):
           f'CI action median {statistics.median(setup):g}s, first job creation to last upload {elapsed:g}s')
 
 
+def pilot(before, after):
+    # load() supplies the same ten artifact slots in plan order on both sides.
+    git = set()
+    noisier = False
+    for i, jobs in enumerate(zip(before, after, strict=True), 1):
+        deviations = []
+        for job, source in zip(jobs, ('hosted', 'pool'), strict=True):
+            key = join.machine(job.values())
+            if key[2] != source:
+                raise ValueError('need hosted then pool controls on every replica')
+            sample = next(iter(job.values()))['host']['arm_sample']
+            git.add(sample['git_sha256'])
+            ratio, mid, tail = join.spread(sample)
+            print(f'{i}: {join.cell(join.machine_name(key))} Git/Git {ratio:.4f}, '
+                  f'median/p95 deviation {mid:.3%}/{tail:.3%}')
+            deviations.append((mid, tail))
+        noisier |= any(pool > hosted for hosted, pool in zip(*deviations))
+    if len(git) != 1:
+        raise ValueError('need identical Git binaries')
+    print('Keep hosted: wider control spread.' if noisier else 'Pool controls no noisier in this pilot.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--arm-pilot', action='store_true', help='compare hosted then pool Git/Git controls only')
     parser.add_argument('--jobs', action='store_true', help='also check completed hosted jobs.json snapshots')
     parser.add_argument('--by-cpu', action='store_true', help='compare only matching recorded processor models')
     parser.add_argument('panel', choices=['ubuntu-24.04-arm', 'macos-26', 'transfer'])
@@ -957,10 +974,12 @@ def main():
     if args.jobs:
         schedule(args.before, args.panel, old)
         schedule(args.after, args.panel, new)
-    if args.by_cpu:
+    if args.arm_pilot:
+        if args.panel != 'ubuntu-24.04-arm' or args.by_cpu or args.jobs or old[1] != new[1]:
+            parser.error('pilot needs two Linux hour runs at one revision, without hosted scheduling checks')
+        return pilot(before, after)
+    if args.by_cpu or args.panel == 'transfer' or len({model(j.values()) for j in before + after}) > 1:
         return by_cpu(before, after, args.panel == 'transfer')
-    if args.panel == 'transfer':
-        return compare_transfer(before, after)
     compare(before, after)
     for run, jobs in [(old, before), (new, after)]:
         print(f'\n## Run {run[0]}')

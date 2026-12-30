@@ -595,6 +595,59 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'missing transfer rows'):
                 hour_compare.load(None, 'transfer')
 
+    def test_arm_control(self):
+        import join
+        import platform
+        with tempfile.TemporaryDirectory() as tmp:
+            git = Path(tmp) / 'git'
+            git.write_bytes(b'reference')
+            host = dict(cpu='model')
+            with patch.dict(os.environ, FORI_ARM_SAMPLE='pool'), patch.object(bench, 'LINUX', True), \
+                    patch.object(bench, 'A', git, create=True), patch.object(platform, 'machine', return_value='aarch64'), \
+                    patch.object(os, 'sched_getaffinity', return_value={0, 1}, create=True), \
+                    patch.object(bench, 'measure', side_effect=[dict(wall_ns=t) for t in range(100, 141)]) as measure:
+                bench.arm_control(host, 'run')
+                self.assertEqual(measure.call_count, 41)
+                for call in measure.call_args_list:
+                    self.assertEqual(call.args, ('run', [git, '--version'], Path(os.devnull), 1, False))
+            sample = host['arm_sample']
+            self.assertEqual(sample['version_ns'][:2], [[101, 102], [104, 103]])
+            row = dict(host=host)
+            self.assertEqual(join.machine([row, copy.deepcopy(row)]), ('model', 2, 'pool'))
+            for key, value in [('cores', True), ('cores', 0), ('source', 'other'), ('git_sha256', 'a'),
+                               ('version_ns', [[1, 1]] * 19), ('version_ns', [[1, False]] * 20),
+                               ('version_ns', [[1, 0]] * 20), ('version_ns', [[float('nan'), 1]] * 20)]:
+                with self.assertRaises(ValueError):
+                    join.machine([dict(host=dict(host, arm_sample={**sample, key: value}))])
+            for other in [dict(cpu='model'), dict(host, arm_sample=dict(sample, cores=2.0)),
+                          dict(host, arm_sample=dict(sample, cores=3)),
+                          dict(host, arm_sample=dict(sample, version_ns=[[1, 1]] * 20))]:
+                with self.assertRaises(ValueError):
+                    join.machine([row, dict(host=other)])
+
+    def test_arm_pilot(self):
+        import hour_compare as hc
+        import join
+        def job(source, cores, high):
+            sample = dict(source=source, cores=cores, git_sha256='a' * 64,
+                          version_ns=[[100, 100]] * 18 + [[100, high], [high, 100]])
+            return {'op': dict(host=dict(cpu='ARM', arm_sample=sample))}
+        hosted, pool = job('hosted', 4, 110), job('pool', 4, 110)
+        bigger = job('pool', 8, 111)
+        self.assertEqual(len({hc.model(j.values()) for j in (hosted, pool, bigger)}), 3)
+        with self.assertRaises(ValueError):
+            join.gate(['op'], [pool, bigger])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hc.pilot([hosted], [pool])
+            self.assertIn('no noisier', out.getvalue())
+            hc.pilot([hosted], [bigger])
+            self.assertIn('Keep hosted', out.getvalue())
+            with self.assertRaises(ValueError):
+                hc.pilot([pool], [hosted])
+            bigger['op']['host']['arm_sample']['git_sha256'] = 'b' * 64
+            with self.assertRaises(ValueError):
+                hc.pilot([hosted], [bigger])
+
     def test_comparison_by_cpu(self):
         import hour_compare as hc
 

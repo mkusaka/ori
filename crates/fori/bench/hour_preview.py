@@ -7,6 +7,7 @@ import sys
 from tempfile import TemporaryFile
 
 import bench
+import join
 from check_samples import inventory, join_panels
 from client_receipt import verify
 import shards
@@ -47,7 +48,12 @@ def model(path, expected, candidate):
         cpus.add(cpu)
     if len(cpus) != 1:
         raise ValueError('inconsistent CPU model within one job')
-    return cpus.pop()
+    key = join.machine(rows)
+    ref = os.getenv('GITHUB_REF_NAME', '')
+    for source in ('hosted', 'pool'):
+        if ref.startswith(f'fori-ci/bench-hour-pilot-{source}-') and key[2] != source:
+            raise ValueError('missing or mismatched ARM pilot control')
+    return join.machine_name(key)
 
 
 def preview(root, replicas, selections, run, commit, producer):
@@ -82,7 +88,7 @@ def preview(root, replicas, selections, run, commit, producer):
         for name, cpu in machines.items():
             print(f'- `{name}`: `{cpu}`')
         if len(set(machines.values())) > 1:
-            print('\nMixed CPU models. All replicas retained; comparisons are not CPU-controlled.')
+            print('\nMixed CPU models. All replicas retained in separate machine tables.')
         tables.seek(0)
         shutil.copyfileobj(tables, sys.stdout)
 

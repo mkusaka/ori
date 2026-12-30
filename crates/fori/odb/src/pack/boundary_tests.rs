@@ -151,6 +151,84 @@ fn verified_body_reuses_one_lookup_without_reordering_packs() -> Test {
 }
 
 #[test]
+fn ordered_boundaries_match_independent_chain_walks() -> Test {
+    // Each slot is a whole blob, a wrong kind, or a delta to any of the
+    // three slots. The walk oracle shares neither marks nor lookup order.
+    fn expected(edges: &[usize; 3], mask: usize) -> Option<usize> {
+        let mut union = [false; 3];
+        for root in 0..3 {
+            if mask & (1 << root) == 0 {
+                continue;
+            }
+            let mut path = [false; 3];
+            let mut row = root;
+            loop {
+                if std::mem::replace(&mut path[row], true) {
+                    return None;
+                }
+                union[row] = true;
+                match edges[row] {
+                    3 => break,
+                    4 => return None,
+                    next => row = next,
+                }
+            }
+        }
+        Some(union.into_iter().filter(|&b| b).count())
+    }
+    fn check<H: HashKind>() -> Test {
+        // A v1 index with three distinct, sorted names in bucket zero.
+        let offsets = [12u64, 60, 108];
+        let name = |n: usize| {
+            let mut bytes = vec![0; H::LEN];
+            bytes[1] = n as u8 + 1;
+            bytes
+        };
+        let mut raw = 3u32.to_be_bytes().repeat(256);
+        for (n, &offset) in offsets.iter().enumerate() {
+            raw.extend_from_slice(&u32::try_from(offset)?.to_be_bytes());
+            raw.extend_from_slice(&name(n));
+        }
+        raw.extend_from_slice(Id::<H>::null().as_bytes());
+        let mut hash = H::File::default();
+        hash.update(&raw);
+        raw.extend_from_slice(hash.finish().as_bytes());
+        let index = Index::<H>::parse("test.pack".into(), raw)?;
+        let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+        for code in 0..125 {
+            let edges = [code % 5, code / 5 % 5, code / 25];
+            let mut data = Vec::new();
+            for (row, &edge) in edges.iter().enumerate() {
+                data.resize(offsets[row] as usize, 0);
+                match edge {
+                    3 => data.push(0x31),
+                    4 => data.push(0x21),
+                    base if base < row && code % 2 == 0 => {
+                        data.extend([0x62, u8::try_from(offsets[row] - offsets[base])?]);
+                    }
+                    base => {
+                        data.push(0x72);
+                        data.extend(name(base));
+                    }
+                }
+                // Two compressed size bytes. No body is authorized by this probe.
+                data.extend_from_slice(b"\x78\x9c\x63\x64\x04\0\0\x05\0\x03");
+            }
+            file.file().write_all_at(&data, 0)?;
+            for mask in 1..8 {
+                let requested: Vec<_> = (0..3).filter(|i| mask & (1 << i) != 0).map(|i| offsets[i]).collect();
+                let workers = if mask == 7 { 2 } else { 1 };
+                let result = blob_headers(&index, file.file(), data.len() as u64, &requested, workers)?;
+                assert_eq!(result.map(|r| r.0), expected(&edges, mask), "edges={edges:?}, mask={mask}");
+            }
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn parallel_headers_validate_cross_range_links_and_all_requested_prefixes() -> Test {
     fn compress(pack: &mut Vec<u8>, body: &[u8]) -> Result<()> {
         let mut state = zlib_rs::Deflate::new(1, true, 15);

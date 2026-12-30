@@ -79,6 +79,7 @@ def collect(root, cache, candidate, replica):
         print('Git and native version, HEAD, counts and exact histories equal:', depths)
         return
     launcher = bench.launcher(root)
+    bench.arm_control(host, launcher)
     blocks = []
     for order, first in schedule(replica):
         pairs = {}

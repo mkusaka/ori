@@ -6,6 +6,53 @@ from html import escape
 from pathlib import Path
 
 
+def machine(rows):
+    """Check one replica, including copies of its unscored Git/Git control."""
+    hosts = [r.get('host', {}) for r in rows]
+    if not hosts:
+        raise ValueError('empty replica')
+    host = hosts[0]
+    cpu = host.get('cpu')
+    if any(h.get('cpu') != cpu or h.get('arm_sample') != host.get('arm_sample')
+           or ('arm_sample' in h) != ('arm_sample' in host) for h in hosts):
+        raise ValueError('inconsistent CPU or control within replica')
+    if cpu is not None and (not isinstance(cpu, str) or not cpu.strip() or not cpu.isprintable()):
+        raise ValueError('invalid CPU model')
+    if 'arm_sample' not in host:
+        return cpu, None, None
+    if not cpu or cpu in ('unknown', 'aarch64'):
+        raise ValueError('invalid ARM sample')
+    # Equal copies can still have invalid types: True compares equal to 1.
+    for h in hosts:
+        check_arm_sample(h['arm_sample'])
+    sample = host['arm_sample']
+    return cpu, sample['cores'], sample['source']
+
+
+def check_arm_sample(sample):
+    if not isinstance(sample, dict):
+        raise ValueError('invalid ARM sample')
+    cores, source, pairs = sample.get('cores'), sample.get('source'), sample.get('version_ns')
+    if (type(cores) is not int or cores <= 0 or source not in ('hosted', 'pool')
+            or not isinstance(sample.get('git_sha256'), str) or not re.fullmatch('[0-9a-f]{64}', sample['git_sha256'])
+            or not isinstance(pairs, list) or len(pairs) != 20
+            or any(not isinstance(p, list) or len(p) != 2 or any(
+                type(t) not in (float, int) or not 0 < t < 2**63 or t != int(t) for t in p) for p in pairs)):
+        raise ValueError('invalid ARM Git/Git control')
+
+
+def machine_name(key):
+    cpu, cores, source = key
+    return f'{cpu} / {cores} logical cores / {source}' if source else cpu
+
+
+def spread(sample):
+    # Symmetric distance from parity: exchanging Git arms cannot hide noise.
+    ratios = [a / b for a, b in sample['version_ns']]
+    errors = sorted(max(r, 1 / r) - 1 for r in ratios)
+    return stats.median(ratios), stats.median(errors), errors[18]
+
+
 def ratio(row, metric="wall_ns"):
     return [p["a"][metric] / p["b"][metric] for p in row["pairs"] if p["b"][metric]]
 
@@ -146,6 +193,8 @@ def service_observed(name, side, arm):
 
 
 def gate(names, jobs, upkeep=False):
+    if len({machine(job.values()) for job in jobs if job.keys() & names}) > 1:
+        raise ValueError('cannot certify a group across different machines')
     panels, rng = {}, random.Random(42)
     points, boots, missing, slow = [], [], [], []
     measured = set()
@@ -520,6 +569,24 @@ def main():
     if not args.files:
         parser.error("supply sample files or --design COMMIT")
     jobs = load_jobs(args.files)
+    groups = defaultdict(list)
+    for path, job in zip(args.files, jobs, strict=True):
+        key = machine(job.values())
+        groups[key].append(job)
+        if key[2]:
+            sample = next(iter(job.values()))['host']['arm_sample']
+            ratio, mid, tail = spread(sample)
+            print(f'{cell(path.parent.name)}: {cell(machine_name(key))}, Git/Git median {ratio:.4f}, '
+                  f'median/p95 deviation {mid:.2%}/{tail:.2%}\n')
+    if len(groups) > 1:
+        print(f'{len(jobs)} job(s) split by machine; no combined estimate.\n')
+    for key, subset in groups.items():
+        if len(groups) > 1 or key[2]:
+            print(f'## {cell(machine_name(key) or "unknown machine")}\n')
+        report(subset)
+
+
+def report(jobs):
     n = len(jobs)
     rng = random.Random(42)
     # Separate shards can finish independently. Reuse a draw only for rows

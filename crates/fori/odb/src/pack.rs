@@ -14,6 +14,7 @@ use super::{
 };
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use headers::Header;
+use ordered::Link;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -541,9 +542,10 @@ fn blob_headers<H: HashKind>(
     let Some(limit) = index.count.checked_sub(offsets.len()) else { return Ok(None) };
     // Parse each requested prefix once. Resolve all chains together, even
     // when a forward REF crosses a range and returns to an earlier row.
-    let entries = if workers > 1 { Some(scan.parallel::<H>(offsets, workers)?) } else { None };
+    let lookup = |id: &Id<H>| index.find(id)?.ok_or_else(invalid);
+    let entries = if workers > 1 { Some(scan.parallel(offsets, workers, lookup)?) } else { None };
     let resolution = (entries.is_some() && work.is_some()).then(Instant::now);
-    let mut marks = vec![0; offsets.len()];
+    let mut marks: Option<Vec<u64>> = None;
     let mut extra = HashMap::new();
     let mut state = None;
     for (row, &start) in offsets.iter().enumerate() {
@@ -553,35 +555,38 @@ fn blob_headers<H: HashKind>(
             if !(12..end).contains(&pos) {
                 return Ok(None);
             }
-            // Starts are unique and nonzero. Equal means a cycle; any other
-            // nonzero mark belongs to an earlier chain that ended in a blob.
+            // Earlier requested rows already terminated in blobs. Only a REF
+            // can take a chain back to this row or ahead of the frontier.
             let mark = match target {
-                Some(i) => marks.get_mut(i).ok_or_else(invalid)?,
-                None => extra.entry(pos).or_default(),
+                Some(i) if i < row => break,
+                Some(i) => marks.as_mut().map(|rows| &mut rows[i]),
+                None => Some(extra.entry(pos).or_default()),
             };
-            if *mark == start {
-                return Ok(None);
-            }
-            if *mark != 0 {
-                break;
-            }
-            *mark = start;
-            if extra.len() > limit {
-                return Ok(None);
+            if let Some(mark) = mark {
+                if *mark == start {
+                    return Ok(None);
+                }
+                if *mark != 0 {
+                    break;
+                }
+                *mark = start;
+                if extra.len() > limit {
+                    return Ok(None);
+                }
             }
             // Keep the ordered scan resident during out-of-order base reads.
             let entry = if let (Some(entries), Some(i)) = (&entries, target) {
                 entries[i]
             } else if pos == start {
                 scan.position(pos, &offsets[row + 1..]);
-                boundary_entry::<H>(&mut scan, pos, true, &mut state, work.as_ref())?
+                boundary_entry(&mut scan, pos, true, &mut state, work.as_ref(), lookup)?
             } else {
                 // Borrow either side of the ordered cursor without moving it.
                 let prefix = scan.buffered_at(pos);
                 let next = pos + prefix.len() as u64;
                 let mut tail = bases.cursor(index.checksum, Region { file, pos: next, end });
                 let entry =
-                    boundary_entry::<H>(prefix.chain(&mut tail), pos, target.is_some(), &mut state, work.as_ref())?;
+                    boundary_entry(prefix.chain(&mut tail), pos, target.is_some(), &mut state, work.as_ref(), lookup)?;
                 if trace {
                     sources.base(pos, start, next, tail.region.pos);
                 }
@@ -591,9 +596,9 @@ fn blob_headers<H: HashKind>(
                 sources.record(&entry, target.is_some());
             }
             let base = match entry {
-                Entry::Whole(ObjectKind::Blob) => break,
-                Entry::Whole(_) => return Ok(None),
-                Entry::Ofs(base) => {
+                Link::Whole(ObjectKind::Blob) => break,
+                Link::Whole(_) => return Ok(None),
+                Link::Ofs(base) => {
                     // A forward REF may have taken us past the starting row.
                     // Restrict the search only with this entry's own position.
                     if let Some(i) = target {
@@ -606,7 +611,14 @@ fn blob_headers<H: HashKind>(
                     }
                     base
                 }
-                Entry::Ref(id) => index.find(&id)?.ok_or_else(invalid)?,
+                Link::Ref(base) => {
+                    if base >= start && marks.is_none() {
+                        // Before the first such jump, the only requested row
+                        // on this chain is its root. Mark it before following.
+                        marks.insert(vec![0; offsets.len()])[row] = start;
+                    }
+                    base
+                }
             };
             pos = base;
             target = offsets.binary_search(&base).ok();
@@ -629,7 +641,8 @@ fn boundary_entry<H: HashKind>(
     requested: bool,
     state: &mut Option<zlib_rs::Inflate>,
     work: Option<&ordered::Work>,
-) -> Result<Entry<H>> {
+    lookup: impl FnOnce(&Id<H>) -> Result<u64>,
+) -> Result<Link> {
     let (entry, size) = buffered_header::<H>(&mut input, pos)?;
     // A forward REF can reach a later target before its ordered turn.
     if requested && !matches!(entry, Entry::Whole(_)) {
@@ -639,7 +652,11 @@ fn boundary_entry<H: HashKind>(
             work.record(start, z.total_in());
         }
     }
-    Ok(entry)
+    Ok(match entry {
+        Entry::Whole(kind) => Link::Whole(kind),
+        Entry::Ofs(base) => Link::Ofs(base),
+        Entry::Ref(id) => Link::Ref(lookup(&id)?),
+    })
 }
 
 fn delta_size(input: impl BufRead, size: u64, state: &mut Option<zlib_rs::Inflate>) -> Result<u64> {

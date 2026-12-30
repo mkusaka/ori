@@ -83,6 +83,26 @@ class HourPreview(unittest.TestCase):
         self.assertNotEqual(subprocess.run(command, cwd=self.root, env=env).returncode, 0)
         self.assertEqual(output.read_text(), text)
 
+    def test_pilot_requires_real_controls_and_separates_machines(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, GITHUB_REF_NAME='fori-ci/bench-hour-pilot-pool-1'):
+            self.reject('pilot control')
+            for path in self.root.glob('raw-*/samples.json'):
+                rows = json.loads(path.read_bytes())
+                for row in rows:
+                    row['host']['arm_sample'] = dict(cores=4, source='pool', git_sha256='a' * 64,
+                                                     version_ns=[[100, 100]] * 20)
+                self.save(path.parent, rows)
+            with redirect_stdout(StringIO()) as report:
+                preview(self.root, self.replicas, self.shards, '12', 'a' * 40, self.producer)
+            text = report.getvalue()
+            self.assertEqual(text.count('Git/Git median 1.0000'), 10)
+            self.assertIn('8 job(s). Git / fori', text)
+            self.assertIn('2 job(s). Git / fori', text)
+            self.assertNotIn('10 job(s). Git / fori', text)
+        with patch.dict(os.environ, GITHUB_REF_NAME='fori-ci/bench-hour-pilot-hosted-1'):
+            self.reject('pilot control')
+
     def test_reject_short_or_wrong_panel(self):
         self.replicas.pop()
         self.reject('standard warm')
