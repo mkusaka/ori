@@ -2255,6 +2255,91 @@ def duplicate_tree(repo, *, local_blob=False):
     return plain, marked, tree, blob
 
 
+def check_promisor_mru(repo, tool, case):
+    git = repo.setup
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    git('config', 'remote.origin.promisor', 'true')
+    blob, tree, base, tip = mixed_chain(repo, 2)
+    left, right, other = [git('hash-object', '-w', '--stdin', data=bytes([i])).strip() for i in range(3)]
+    git('tag', '-a', 'test', '-m', 'test', tree.decode())
+    tag = git('rev-parse', 'test').strip()
+    outer = git('mktree', data=b'040000 tree ' + tree + b'\td\n').strip()
+    directory = repo.root / '.git/objects/pack'
+    mode = case.removeprefix('pack-mru-')
+    # Only the older pack has the promoting object. Both have the same
+    # subtree and base commit, whose effective owner controls traversal.
+    packs = []
+    older = [tree, left, base, tip, tag, outer]
+    if mode.startswith('lookup'):
+        # More than sixteen members for a single request exercises direct
+        # index lookup instead of scanning the root candidates by row.
+        older.extend(git('hash-object', '-w', '--stdin', data=bytes([i])).strip() for i in range(3, 15))
+    for i, group in enumerate((older, [tree, right, base], [other])):
+        name = git('pack-objects', '.git/objects/pack/pack', '--window=0', data=b'\n'.join(group) + b'\n')
+        path = directory / f'pack-{name.strip().decode()}.pack'
+        os.utime(path, (1500000000 + i,) * 2)
+        packs.append(path)
+    git('prune-packed')
+    newer = mode.endswith('-plain') or mode == 'plain'
+    packs[int(newer)].with_suffix('.promisor').write_bytes(b'peer\n')
+    if mode in ('flat', 'chain', 'disabled', 'partial', 'covered'):
+        if mode in ('partial', 'covered'):
+            # An unrelated MIDX does not suppress promotions. An indexed
+            # tree stays fixed even when an unindexed root promotes its copy.
+            owner = packs[2 if mode == 'partial' else 1]
+            git('multi-pack-index', 'write', '--stdin-packs', data=owner.with_suffix('.idx').name.encode() + b'\n')
+        else:
+            flags = ['--incremental'] if mode == 'chain' else []
+            git('multi-pack-index', 'write', '--preferred-pack=' + packs[1].name, *flags)
+        if mode == 'disabled':
+            git('config', 'core.multiPackIndex', 'false')
+    before = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.rglob('*') if p.is_file()}
+    flag = '--exclude-promisor-objects-best-effort'
+
+    def check(roots, expected):
+        data = b'\n'.join(roots) + b'\n'
+        got = pack_members(repo, tool, flag, data=data)
+        assert got == sorted(expected), (mode, roots, got, expected)
+
+    # No state may leak between invocations; the duplicate alone still
+    # uses the newer pack even after a previous command promoted the older.
+    check([tree], [] if newer else [tree, blob])
+    if mode.startswith(('commit', 'lookup')):
+        check([tip], [tip, base, tree, blob] if newer else [tip])
+    elif mode.startswith('named'):
+        code, out, err = repo.call(tool, ['pack-objects', flag, 'out'], tip + b'\n')
+        assert code == 0, (code, out, err)
+        idx = repo.root / ('out-' + out.strip().decode() + '.idx')
+        git('verify-pack', str(idx))
+        rows = git('show-index', data=idx.read_bytes()).splitlines()
+        assert [row.split()[1] for row in rows] == (sorted([tip, base, tree, blob]) if newer else [tip])
+    elif mode.startswith('tag'):
+        check([tag], [tag, tree, blob] if newer else [tag])
+    elif mode.startswith('subtree'):
+        check([outer], [outer, tree, blob] if newer else [])
+    elif mode == 'last':
+        check([left, right, tree], [left, right, tree, blob])
+        check([right, left, tree], [left, right])
+    elif mode == 'repeat':
+        check([left, right, left, tree], [left, right, tree, blob])
+        check([left, tree, right, tree], [left, right, tree, blob])
+        check([right, tree, left, tree], [left, right, tree, blob])
+        check([right, left, right, tree], [left, right])
+    elif mode == 'pending':
+        check([left, tree, right], [left, right])
+        check([right, tree, left], [left, right, tree, blob])
+    elif mode == 'unrelated':
+        check([other, left, tree], [other, left])
+        check([left, tree, other], [other, left])
+    else:
+        expected = [left, tree, blob] if newer or mode in ('flat', 'chain', 'covered') else [left]
+        check([left, tree], expected)
+        check([tree, left], expected)
+    check([tree], [] if newer else [tree, blob])
+    assert before == {p: (p.stat().st_ino, p.read_bytes()) for p in directory.rglob('*') if p.is_file()}
+    git('fsck', '--strict', '--full')
+
+
 def check_pack_promisor_order(repo, tool):
     plain, marked, tree, blob = duplicate_tree(repo)
     flag = '--exclude-promisor-objects-best-effort'
@@ -6966,6 +7051,27 @@ def main():
                   'index-promisor-boundary',
                   'pack-best-effort',
                   'index-promisor-owner',
+                  'pack-mru-marked',
+                  'pack-mru-plain',
+                  'pack-mru-commit',
+                  'pack-mru-commit-plain',
+                  'pack-mru-tag',
+                  'pack-mru-tag-plain',
+                  'pack-mru-subtree',
+                  'pack-mru-subtree-plain',
+                  'pack-mru-last',
+                  'pack-mru-repeat',
+                  'pack-mru-pending',
+                  'pack-mru-unrelated',
+                  'pack-mru-flat',
+                  'pack-mru-chain',
+                  'pack-mru-disabled',
+                  'pack-mru-partial',
+                  'pack-mru-covered',
+                  'pack-mru-lookup',
+                  'pack-mru-lookup-plain',
+                  'pack-mru-named',
+                  'pack-mru-named-plain',
                   'pack-promisor-order',
                   'pack-promisor-midx',
                   'pack-promisor-chain',
@@ -7343,6 +7449,8 @@ def main():
                 check_pack_best_effort(repo, args.fori.resolve())
             elif case == 'index-promisor-owner':
                 check_index_promisor_owner(repo, args.fori.resolve())
+            elif case.startswith('pack-mru-'):
+                check_promisor_mru(repo, args.fori.resolve(), case)
             elif case == 'pack-promisor-order':
                 check_pack_promisor_order(repo, args.fori.resolve())
             elif case == 'pack-promisor-midx':

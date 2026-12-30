@@ -777,6 +777,7 @@ fn select<H: HashKind>(
                     store,
                     ctx.repo.config.boolean("core.multipackindex", true)?,
                     &mut Protection::default(),
+                    &selection.ids,
                 )?;
                 Walk::BestEffort { marked: &marked, endpoints: None }
             }
@@ -1023,12 +1024,98 @@ fn already_protected<H: HashKind>(
     Ok(false)
 }
 
+// Git parses revision arguments before testing tree and commit boundaries.
+// A lookup outside the MIDX promotes its owner ahead of newer packs.
+fn promote_roots<H: HashKind>(
+    store: &ObjectStore<H>,
+    packs: &[crate::prune_packed::Pack<H>],
+    markers: &[Option<crate::prune_packed::Stamp>],
+    roots: &[Id<H>],
+    movable: &HashSet<Id<H>>,
+    marked: &mut HashSet<Id<H>>,
+) -> Result<()> {
+    let mut hits: HashMap<_, Vec<usize>> =
+        roots.iter().filter(|id| movable.contains(id)).map(|id| (*id, Vec::new())).collect();
+    if hits.is_empty() {
+        return Ok(());
+    }
+    // Look up small requests directly; switch to a linear scan when the
+    // root list would cost more probes than the index has rows.
+    let mut unique = HashSet::new();
+    let queries: Vec<_> = roots.iter().filter(|id| hits.contains_key(id) && unique.insert(*id)).collect();
+    for (slot, pack) in packs.iter().enumerate() {
+        let index = &pack.catalog;
+        if queries.len() <= index.count() / 16 {
+            for &root in &queries {
+                if index.find(root)?.is_some() {
+                    hits.entry(*root).or_default().push(slot);
+                }
+            }
+        } else {
+            for row in 0..index.count() {
+                if let Some(slots) = hits.get_mut(&index.id(row)?) {
+                    slots.push(slot);
+                }
+            }
+        }
+    }
+    let mut rank = vec![0; packs.len()];
+    for (position, root) in queries.into_iter().enumerate() {
+        if let Some(slots) = hits.get(root)
+            && let Some(&slot) = slots.iter().max_by_key(|&&slot| rank[slot])
+        {
+            rank[slot] = position + 1;
+        }
+    }
+    let mut order: Vec<_> = (0..packs.len()).filter(|&slot| rank[slot] != 0).collect();
+    order.sort_unstable_by_key(|&slot| rank[slot]);
+    for slot in order {
+        let index = &packs[slot].catalog;
+        for row in 0..index.count() {
+            let id = index.id(row)?;
+            if movable.contains(&id) {
+                if markers[slot].is_some() {
+                    marked.insert(id);
+                } else {
+                    marked.remove(&id);
+                }
+            }
+        }
+    }
+    // Pending objects are emitted in argument order. A skipped tree is not
+    // marked seen: a later occurrence can follow a different promotion.
+    let mut reader = store.reader();
+    let mut repeat_budget = roots.len().saturating_mul(64);
+    for (position, root) in roots.iter().enumerate() {
+        let Some(slots) = hits.get(root) else { continue };
+        let first = unique.remove(root);
+        if !first {
+            // Bound repeated probes over heavily duplicated packs. Keep the
+            // previous decision if replay would require a quadratic scan.
+            let Some(left) = repeat_budget.checked_sub(slots.len()) else { continue };
+            repeat_budget = left;
+        }
+        let Some(&slot) = slots.iter().max_by_key(|&&slot| rank[slot]) else { continue };
+        rank[slot] = roots.len() + position + 1;
+        if slots.len() > 1 && (!first || reader.header(root)?.0 == ObjectKind::Tree) {
+            if markers[slot].is_some() {
+                marked.insert(*root);
+                continue;
+            }
+            marked.remove(root);
+        }
+        hits.remove(root);
+    }
+    Ok(())
+}
+
 // Best-effort exclusion uses physical membership, not the missing edges
 // promised by a pack. A marker is meaningful even without remote config.
 fn marked_members<H: HashKind>(
     store: &ObjectStore<H>,
     midx: bool,
     protection: &mut Protection<H>,
+    roots: &[Id<H>],
 ) -> Result<(HashSet<Id<H>>, bool)> {
     use crate::prune_packed::{Stamp, midx_catalogs};
     let Protection { incoming, pending, candidates } = protection;
@@ -1087,16 +1174,33 @@ fn marked_members<H: HashKind>(
         // which is not indexed by it yet. Alternate indexes do not.
         let expand = !incoming.is_empty() && Some(dir) == store.dirs().next();
         let mut indexed = false;
-        if midx && (expand || markers.iter().any(Option::is_some)) && markers.iter().any(Option::is_none) {
+        let ordinary = markers.iter().any(Option::is_none);
+        let mixed = ordinary && markers.iter().any(Option::is_some);
+        let promote = mixed && !roots.is_empty() && Some(dir) == store.dirs().next();
+        // Only roots and possible marked rows need tracking. A large ordinary
+        // MIDX must not require another in-memory copy of all its names.
+        let mut movable = HashSet::new();
+        if promote {
+            movable.extend(roots.iter().copied());
+            for (pack, marker) in packs.iter().zip(&markers) {
+                if marker.is_some() {
+                    pack.mark(&mut movable)?;
+                }
+            }
+            movable.remove(&empty_tree);
+        }
+        if midx && (expand || mixed) && ordinary {
             let owners: HashMap<_, _> =
                 packs.iter().zip(&markers).map(|(pack, marker)| (pack.path.as_path(), marker.is_some())).collect();
             let mut unknown = false;
             let members = store.visit_multi_pack_paths(dir, |id, path| match owners.get(path) {
                 Some(true) => {
                     marked.insert(id);
+                    movable.remove(&id);
                 }
                 Some(false) => {
                     marked.remove(&id);
+                    movable.remove(&id);
                     if expand {
                         incoming.remove(&id);
                         pending.remove(&id);
@@ -1108,6 +1212,9 @@ fn marked_members<H: HashKind>(
             if unknown {
                 return Err(Error::invalid("unknown promisor pack in multi-pack-index"));
             }
+        }
+        if promote {
+            promote_roots(store, &packs, &markers, roots, &movable, &mut marked)?;
         }
         for (pack, marker) in packs.into_iter().zip(markers) {
             let unchanged = if marker.is_some() { pack.source_unchanged() } else { pack.unchanged() };
@@ -1140,7 +1247,7 @@ pub(super) fn local_dependencies<H: HashKind>(
     let incoming: HashSet<_> = incoming.collect();
     let pending = roots.iter().copied().filter(|id| incoming.contains(id)).collect();
     let mut protection = Protection { incoming, pending, candidates: Vec::new() };
-    let (marked, skip_empty) = marked_members(store, midx, &mut protection)?;
+    let (marked, skip_empty) = marked_members(store, midx, &mut protection, &[])?;
     let Protection { incoming: mut seen, mut pending, candidates } = protection;
     // A local lookup can start Git's child even if every root is an
     // incoming tree. The virtual empty tree is handled by the walk.
