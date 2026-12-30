@@ -978,8 +978,15 @@ fn push_url<H: HashKind>(
         depth: None,
     };
     let alias = (!opts.plumbing).then_some(remote.name);
-    let peer =
-        transfer::open_push(config, push_dir(ctx), (alias, url), receive, opts.family, controls, &layout.objects_dir)?;
+    let peer = transfer::open_push(
+        config,
+        push_dir(ctx),
+        (alias, url),
+        receive,
+        (opts.family, opts.thin),
+        controls,
+        &layout.objects_dir,
+    )?;
     let mut bases = Vec::new();
     use transfer::source::Download;
     let (listing, session) = Listing::<H>::read_with_haves(peer, Some(&mut bases))?;

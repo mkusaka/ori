@@ -30,7 +30,7 @@ pub(crate) enum Operation {
     List,
     Clone { all_branches: bool },
     Fetch { follow_tags: bool },
-    Push,
+    Push { thin: bool, quote_high: bool },
 }
 
 struct Listed {
@@ -50,10 +50,15 @@ pub(crate) struct Batch {
 
 impl Helper {
     // Wire mode handles progress and verbosity itself; batch mode needs explicit settings honored.
-    pub(super) fn standard_options(&mut self, controls: &Controls<'_>, family: Option<Family>) -> Result<bool> {
-        let progress = self.option(&format!("progress {}", controls.show_progress()), false)?;
+    pub(super) fn standard_options(
+        &mut self,
+        controls: &Controls<'_>,
+        family: Option<Family>,
+        thin: Option<bool>,
+    ) -> Result<bool> {
+        let progress = self.option(format!("progress {}", controls.show_progress()), false)?;
         let verbosity = if controls.quiet { 0 } else { u16::from(controls.verbose) + 1 };
-        let verbose = self.option(&format!("verbosity {verbosity}"), false)?;
+        let verbose = self.option(format!("verbosity {verbosity}"), false)?;
         // A wire takeover cannot enforce the family after the helper has connected.
         if let Some(family) = family {
             let option = match family {
@@ -62,13 +67,16 @@ impl Helper {
             };
             self.option(option, true)?;
         }
+        if let Some(thin) = thin {
+            self.option(if thin { "thin true" } else { "thin false" }, false)?;
+        }
         Ok((progress || controls.progress.is_none()) && (verbose || verbosity == 1))
     }
-    fn option(&mut self, value: &str, required: bool) -> Result<bool> {
+    fn option(&mut self, value: impl AsRef<[u8]>, required: bool) -> Result<bool> {
         if !self.option {
             return if required { Err(Error::unsupported("remote helper options")) } else { Ok(false) };
         }
-        writeln!(self.upload.input, "option {value}").map_err(transport_error)?;
+        self.upload.input.write_all(&[b"option ", value.as_ref(), b"\n"].concat()).map_err(transport_error)?;
         let mut input = BufReader::new(&mut self.upload.output);
         let reply = line(&mut input)?;
         if !input.buffer().is_empty() || reply != b"ok" && (required || reply != b"unsupported") {
@@ -99,14 +107,14 @@ impl Helper {
 
     pub(super) fn list(mut self, operation: Operation, controls: Controls<'_>) -> Result<Box<Batch>> {
         let inspect = operation == Operation::List;
-        let push = operation == Operation::Push;
+        let push = matches!(operation, Operation::Push { .. });
         let allow_unknown = inspect || (!push && !self.fetch && self.import);
         if controls.atomic {
             self.option("atomic true", true)?;
         }
         if let Some(depth) = controls.depth {
             let Depth::Absolute(n) = depth else { return Err(Error::unsupported("relative helper depth")) };
-            self.option(&format!("depth {n}"), true)?;
+            self.option(format!("depth {n}"), true)?;
         }
         let negotiated = self.object_format && self.option("object-format true", false)?;
         // Git requests list for-push only for the push capability. Keep the original
@@ -316,7 +324,7 @@ impl Batch {
         Ok(())
     }
     pub(crate) fn finish(mut self) -> io::Result<()> {
-        self.helper.upload.input.write_all(b"\n")?;
+        self.helper.upload.end_helper()?;
         self.helper.upload.finish()
     }
     pub(crate) fn fetch<H: HashKind>(mut self, wants: &[Id<H>]) -> Result<(std::fs::File, Vec<Id<H>>)> {
@@ -350,7 +358,7 @@ impl Batch {
         if !response.is_empty() || !input.buffer().is_empty() {
             return Err(Error::invalid("unexpected helper fetch response"));
         }
-        upload.input.write_all(b"\n").map_err(transport_error)?;
+        upload.end_helper().map_err(transport_error)?;
         self.helper.upload.finish().map_err(transport_error)?;
         let dir = self.helper.dir;
         let roots = super::super::shallow::read(&dir.path().join("shallow"))?;
@@ -373,13 +381,16 @@ impl Batch {
         force: bool,
         lease: Option<Id<H>>,
     ) -> Result<()> {
-        if self.operation != Operation::Push {
+        let Operation::Push { quote_high, .. } = self.operation else {
             return Err(Error::invalid("helper not opened for push"));
-        }
-        fori_refs::RefName::qualified(change.name)?;
+        };
+        super::push_name(change.name)?;
         if let Some(expected) = lease {
-            let name = std::str::from_utf8(change.name).map_err(|_| Error::unsupported("non-UTF8 helper lease"))?;
-            self.helper.option(&format!("cas {name}:{}", expected.hex().as_str()), true)?;
+            // transport-helper.c quotes the entire option value, not the push command's ref name.
+            let value = [change.name, b":", expected.hex().as_str().as_bytes()].concat();
+            let mut option = b"cas ".to_vec();
+            fori_diff::quote_path(&mut option, &value, quote_high);
+            self.helper.option(option, true)?;
         }
         if force || lease.is_some() {
             self.force.insert(change.name.to_vec());
@@ -391,7 +402,7 @@ impl Batch {
         changes: &[Update<'_, H>],
         atomic: bool,
     ) -> Result<(Reports<H>, io::Result<()>)> {
-        if self.operation != Operation::Push {
+        if !matches!(self.operation, Operation::Push { .. }) {
             return Err(Error::invalid("helper not opened for push"));
         }
         let mut commands = Vec::new();

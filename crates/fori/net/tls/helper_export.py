@@ -144,7 +144,9 @@ def check(root, client, fmt):
             connect = [] if mode == 'plain' else [b'connect git-receive-pack']
             assert phases == [b'capabilities', *connect, b'list', *connect, b'export'], phases
             assert calls.index(b'option object-format true') < calls.index(b'list'), calls
-            assert b'option progress false' in calls and b'option verbosity 1' in calls, calls
+            thin = b'option thin false' if '--no-thin' in flags else b'option thin true'
+            assert calls[1:4] == [b'option progress false', b'option verbosity 1', thin], calls
+            assert sum(c.startswith(b'option thin ') for c in calls) == 1, calls
             counter += 1
             repo = 'receiver'+str(counter)
             run('init', '--bare', '-q', '--object-format='+fmt, repo)
@@ -160,6 +162,7 @@ def check(root, client, fmt):
     pair('eof')
     pair('reject')
     pair('fallback', '--porcelain')
+    pair('plain', '--no-thin')
     if client == git:
         return
     for mode in ('private', 'unmapped', 'marks', 'occupied', 'duplicate', 'dirty', 'switch'):

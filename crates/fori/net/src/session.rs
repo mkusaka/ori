@@ -584,7 +584,7 @@ impl<H: HashKind> Session<H> {
             && let Channel::Stream(child) = &mut self.upload
         {
             if self.caps.export.is_some() {
-                child.input.write_all(b"\n")?;
+                child.end_helper()?;
                 return self.upload.finish();
             }
             child.input.write_all(b"0000")?;

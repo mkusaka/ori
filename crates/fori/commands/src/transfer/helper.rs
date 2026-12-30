@@ -65,9 +65,20 @@ impl Read for ScopedOutput {
     }
 }
 
+const LINE_LIMIT: usize = 8192;
+
+fn push_name(name: &[u8]) -> Result<()> {
+    fori_refs::RefName::qualified(name)?;
+    // Never dispatch an update whose shortest successful status cannot fit in the reader.
+    if name.len() > LINE_LIMIT - b"ok \n".len() {
+        return Err(Error::unsupported("remote helper push name too long"));
+    }
+    Ok(())
+}
+
 fn line(input: &mut impl BufRead) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    input.take(8192).read_until(b'\n', &mut bytes).map_err(transport_error)?;
+    input.take(LINE_LIMIT as u64).read_until(b'\n', &mut bytes).map_err(transport_error)?;
     if bytes.pop() != Some(b'\n') || bytes.iter().any(u8::is_ascii_control) {
         return Err(Error::invalid("invalid remote helper response"));
     }
@@ -184,7 +195,7 @@ pub(crate) fn archive(
     version: Version,
 ) -> Result<(Upload, bool)> {
     let mut helper = start(cwd, name, address, alias, None, version)?;
-    helper.standard_options(&Controls::default(), None)?;
+    helper.standard_options(&Controls::default(), None, None)?;
     let unavailable = || Error::invalid("can't connect to subservice git-upload-archive");
     let request: &[u8] = match helper.connect {
         Some(Connect::Duplex) => b"connect git-upload-archive\n",
@@ -210,17 +221,20 @@ impl Helper {
         controls: Controls<'_>,
         family: Option<fori_net::process::Family>,
     ) -> Result<Peer> {
-        let push = operation == Operation::Push;
+        let thin = match operation {
+            Operation::Push { thin, .. } => Some(thin),
+            _ => None,
+        };
         let batch = match operation {
             Operation::List => self.fetch || self.import,
             Operation::Clone { .. } | Operation::Fetch { .. } => self.fetch,
-            Operation::Push => self.push,
+            Operation::Push { .. } => self.push,
         };
         let snapshot =
             matches!(operation, Operation::Clone { .. } | Operation::Fetch { .. }) && self.import && !self.mapped;
-        let export = push && self.export;
+        let export = thin.is_some() && self.export;
         if self.connect.is_some() || batch || family.is_some() {
-            let accepted = self.standard_options(&controls, family)?;
+            let accepted = self.standard_options(&controls, family, thin)?;
             if self.try_connect(operation)? {
                 let peer = match self.connect {
                     Some(Connect::Stateless) => Negotiated::stateless(self.into_upload()),
@@ -239,7 +253,8 @@ impl Helper {
             }
         } else if snapshot || export && self.option {
             // Keep legacy optionless exports and quiet imports working.
-            if !self.standard_options(&controls, None)? && (controls.progress.is_some() || controls.verbose != 0) {
+            if !self.standard_options(&controls, None, thin)? && (controls.progress.is_some() || controls.verbose != 0)
+            {
                 return Err(Error::unsupported("helper snapshot progress or verbosity"));
             }
         }
@@ -259,7 +274,7 @@ impl Helper {
     fn try_connect(&mut self, operation: Operation) -> Result<bool> {
         let request: &[u8] = match (self.connect, operation) {
             (None, _) => return Ok(false),
-            (Some(Connect::Duplex), Operation::Push) => b"connect git-receive-pack\n",
+            (Some(Connect::Duplex), Operation::Push { .. }) => b"connect git-receive-pack\n",
             (Some(Connect::Duplex), _) => b"connect git-upload-pack\n",
             (Some(Connect::Stateless), _) => b"stateless-connect git-upload-pack\n",
         };
@@ -353,16 +368,17 @@ fn export_branch(
 ) -> io::Result<fori_net::session::push::Status> {
     use fori_net::session::push::Status;
     use std::io::Seek;
-    let branch = std::str::from_utf8(name).map_err(io::Error::other)?;
-    fori_refs::RefName::qualified(name).map_err(io::Error::other)?;
+    push_name(name).map_err(io::Error::other)?;
+    let branch = OsStr::from_bytes(name);
     let dir = Claimed::scratch(None).map_err(io::Error::other)?;
-    native(&dir, &["init", "--bare", "-q", "--object-format", format.name(), "."], Stdio::null(), |_| Ok(()))?;
+    let init = ["init", "--bare", "-q", "--ref-format=reftable", "--object-format", format.name(), "."];
+    native(&dir, &init, Stdio::null(), |_| Ok(()))?;
     native(&dir, &["index-pack", "--stdin"], Stdio::null(), pack)?;
-    native(&dir, &["update-ref", branch, tip], Stdio::null(), |_| Ok(()))?;
+    native(&dir, &[OsStr::new("update-ref"), branch, OsStr::new(tip)], Stdio::null(), |_| Ok(()))?;
     let mut data = fori_core::TempFile::new(dir.path(), fori_core::FileMode::Private).map_err(io::Error::other)?;
     native(
         &dir,
-        &["fast-export", "--use-done-feature", "--signed-commits=abort", branch],
+        &[OsStr::new("fast-export"), OsStr::new("--use-done-feature"), OsStr::new("--signed-commits=abort"), branch],
         data.file().try_clone()?.into(),
         |_| Ok(()),
     )?;
@@ -371,20 +387,13 @@ fn export_branch(
     io::copy(data.file_mut(), &mut helper.input)?;
     let mut input = BufReader::new(&mut helper.output);
     let status = line(&mut input).map_err(io::Error::other)?;
-    if !line(&mut input).map_err(io::Error::other)?.is_empty() {
+    if !line(&mut input).map_err(io::Error::other)?.is_empty() || !input.buffer().is_empty() {
         return Err(io::Error::other("extra helper export status"));
     }
-    helper.input.write_all(b"\n")?;
-    // Close the command pipe before checking EOF: some helpers wait for it before exiting.
-    helper.input = Box::new(io::sink());
-    if !input.fill_buf()?.is_empty() {
-        return Err(io::Error::other("trailing helper export response"));
-    }
-    if status == format!("ok {branch}").as_bytes() {
+    helper.end_helper()?;
+    if status.strip_prefix(b"ok ") == Some(name) {
         Ok(Status::Accepted)
-    } else if status == format!("error {branch}").as_bytes()
-        || status.starts_with(format!("error {branch} ").as_bytes())
-    {
+    } else if status.strip_prefix(b"error ").and_then(|row| row.split(|&b| b == b' ').next()) == Some(name) {
         Ok(Status::Rejected(b"remote helper rejected update".to_vec()))
     } else {
         Err(io::Error::other("invalid helper export status"))

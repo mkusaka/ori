@@ -177,7 +177,7 @@ pub(crate) fn open_push(
     cwd: &Path,
     (alias, url): (Option<&[u8]>, &[u8]),
     receive: Option<&OsStr>,
-    family: Option<Family>,
+    (family, thin): (Option<Family>, bool),
     controls: Controls<'_>,
     objects: &Path,
 ) -> Result<Peer> {
@@ -204,8 +204,9 @@ pub(crate) fn open_push(
             return Err(Error::unsupported("custom service with remote helper"));
         }
         let alias = alias.ok_or_else(|| Error::unsupported("send-pack via helper"))?;
+        let quote_high = config.boolean("core.quotepath", true)?;
         let helper = helper::start(cwd, &name, &address, alias, Some(objects), version)?;
-        return helper.open(helper::Operation::Push, controls, family);
+        return helper.open(helper::Operation::Push { thin, quote_high }, controls, family);
     }
     endpoint.open_push_version(cwd, &ssh, version, receive).map(Peer::Wire).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {

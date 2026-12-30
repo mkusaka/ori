@@ -11409,8 +11409,7 @@ done
         calls = trace.read().splitlines()
     options = ['capabilities', 'option progress false', 'option verbosity 1', f'option family ipv{family}']
     connect = ['connect git-receive-pack']
-    # Git additionally offers thin packs before handing over the wire.
-    assert calls in (options + connect, options + ['option thin true'] + connect), calls
+    assert calls == options + ['option thin true'] + connect, calls
     assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
     r.setup('-C', '../peer', 'fsck', '--strict')
 

@@ -113,6 +113,16 @@ impl Upload {
         }
         Ok(())
     }
+    /// End helper command mode after checking the response reader for buffered data.
+    pub fn end_helper(&mut self) -> io::Result<()> {
+        self.input.write_all(b"\n")?;
+        // Some helpers wait for stdin EOF before closing their output.
+        self.input = Box::new(io::sink());
+        if io::copy(&mut io::Read::take(&mut self.output, 1), &mut io::sink())? != 0 {
+            return Err(io::Error::other("trailing remote helper response"));
+        }
+        Ok(())
+    }
     pub fn finish(mut self) -> io::Result<()> {
         drop(self.input);
         drop(self.output);
