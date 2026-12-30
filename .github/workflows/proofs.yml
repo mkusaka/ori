@@ -45,6 +45,7 @@ on:
       - 'crates/fori/index/src/layout/stack.rs'
       - 'crates/fori/index/src/layout/prefix.rs'
       - 'crates/fori/index/src/extension.rs'
+      - 'crates/fori/index/src/split/link.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'
