@@ -78,9 +78,10 @@ impl Settings {
         (!errors.is_empty()).then(|| errors.join(", "))
     }
 
-    fn damage(self, stat: Stat, old: &[u8], new: &[u8]) -> usize {
+    fn damage(self, stat: Stat, old: &[u8], new: &[u8], filesystem: bool) -> usize {
+        // Filesystem pairs have no validated object IDs, even after rename scoring.
         if old == new {
-            return 0;
+            return usize::from(filesystem && !matches!(self.measure, Measure::Lines));
         }
         match self.measure {
             Measure::Files => 1,
@@ -114,10 +115,18 @@ struct Directory<'a> {
 }
 
 impl Directories {
-    pub(super) fn record(&mut self, settings: Settings, path: &[u8], stat: Stat, old: &[u8], new: &[u8]) {
+    pub(super) fn record(
+        &mut self,
+        settings: Settings,
+        path: &[u8],
+        stat: Stat,
+        old: &[u8],
+        new: &[u8],
+        filesystem: bool,
+    ) {
         let start = self.paths.len();
         self.paths.extend_from_slice(path);
-        let weight = settings.damage(stat, old, new);
+        let weight = settings.damage(stat, old, new, filesystem);
         self.total = self.total.saturating_add(weight);
         self.rows.push((start..self.paths.len(), weight));
     }

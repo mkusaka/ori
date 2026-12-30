@@ -21,60 +21,85 @@ use std::{
     path::{Path, PathBuf},
 };
 
-struct Arguments<'a> {
-    flags: Vec<OsString>,
-    paths: &'a [OsString],
-    explicit: bool,
-}
-fn split(args: &[OsString]) -> Arguments<'_> {
+// Unlike revision parsing, parse-options accepts flags between and after paths.
+fn parse(
+    ctx: Option<&Context<'_>>,
+    config: &Config,
+    cwd: &Path,
+    args: &[OsString],
+) -> Result<(Options, Vec<OsString>)> {
     let mut flags = Vec::new();
-    let mut explicit = false;
-    let mut paths = args;
-    while let Some((arg, rest)) = paths.split_first() {
+    let mut paths = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         match arg.as_bytes() {
             b"--" => {
-                paths = rest;
+                paths.extend_from_slice(iter.as_slice());
                 break;
             }
-            b"--no-index" => explicit = true,
-            // Filesystem comparisons always report differences via the exit status.
-            b"--no-exit-code" => (),
-            b"-I"
-            | b"-S"
-            | b"-G"
-            | b"--ignore-matching-lines"
-            | b"--output-indicator-new"
-            | b"--output-indicator-old"
-            | b"--output-indicator-context"
-                if !rest.is_empty() =>
-            {
+            b"--no-index" | b"--no-exit-code" => (),
+            b"--cached" | b"--staged" | b"--root" | b"--merge-base" => {
+                return Err(Error::invalid(format!("invalid option: {}", arg.to_string_lossy())));
+            }
+            b"-I" | b"-S" | b"-G" | b"-O" | b"-l" => {
+                // Only empty short values remain separate after argument binding.
                 flags.push(arg.clone());
-                if let Some((value, tail)) = rest.split_first() {
-                    flags.push(value.clone());
-                    paths = tail;
-                    continue;
+                flags.extend(iter.next().cloned());
+            }
+            s if let Some(value) = s.strip_prefix(b"--max-depth=") => {
+                // Validate the option, but filesystem recursion has no tree depth limit.
+                if fori_repo::config_integer(value).ok().and_then(|n| i32::try_from(n).ok()).is_none() {
+                    return Err(Error::invalid(format!("invalid value for '--max-depth': '{}'", value.escape_ascii())));
                 }
             }
-            b"-" => break,
-            s if s.starts_with(b"-") => flags.push(arg.clone()),
-            _ => break,
+            s if let Some(value) = s.strip_prefix(b"--abbrev=") => {
+                let n = std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|v| v.trim_ascii_start().parse::<i32>().ok())
+                    .ok_or_else(|| Error::invalid("option `abbrev' expects a numerical value"))?;
+                flags.push(if n == 0 { "--no-abbrev".into() } else { format!("--abbrev={}", n.max(4)).into() });
+            }
+            s if ctx.is_none() && s.starts_with(b"--find-object=") => {
+                return Err(Error::invalid("--find-object requires a git repository"));
+            }
+            s if s.starts_with(b"-") && s != b"-" => flags.push(arg.clone()),
+            _ => paths.push(arg.clone()),
         }
-        paths = rest;
     }
-    Arguments { flags, paths, explicit }
+    flags.push("--".into());
+    let (mut opts, _, _) = Options::configured(ctx, config, cwd, &flags, Command::Diff)?;
+    if opts.prefixes == Some((b"i/", b"w/")) {
+        opts.prefixes = Some((b"1/", b"2/"));
+    }
+    Ok((opts, paths))
 }
 
-pub(super) fn usage() -> ExitStatus {
-    eprintln!("usage: git diff --no-index [<options>] <path> <path> [<pathspec>...]");
+fn diagnostic(error: Error) -> Result<ExitStatus> {
+    let fori_core::Reason::Invalid(message) = error.reason() else { return Err(error) };
+    let Some(arg) = message.strip_prefix("invalid option: ") else { return super::option_error(error) };
+    if arg == "--no-rename" {
+        eprintln!("error: ambiguous option: no-rename (could be --no-renames or --no-rename-empty)");
+    } else if let Some(name) = arg.strip_prefix("--") {
+        eprintln!("error: unknown option `{name}'");
+    } else if let Some(ch) = arg.chars().nth(1) {
+        eprintln!("error: unknown switch `{ch}'");
+    }
+    Ok(usage())
+}
+
+fn usage() -> ExitStatus {
+    eprintln!("{}", include_str!("no-index-usage.txt"));
     ExitStatus::Usage
 }
 
 pub(super) fn repository(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Option<ExitStatus>> {
-    let mut input = split(args);
-    if !input.explicit {
+    let leading = args.iter().take_while(|a| *a != "--" && *a != "-" && a.as_bytes().starts_with(b"-"));
+    if !leading.clone().any(|a| a == "--no-index") {
         let Some(root) = ctx.repo.layout.worktree.as_deref() else { return Ok(None) };
-        if input.paths.len() != 2
-            || !input.paths.iter().any(|name| {
+        let paths = &args[leading.count()..];
+        let paths = if paths.first().is_some_and(|a| a == "--") { &paths[1..] } else { paths };
+        if paths.len() != 2
+            || !paths.iter().any(|name| {
                 let path = Path::new(name);
                 (path.is_absolute() || path.components().any(|c| c == std::path::Component::ParentDir))
                     && ctx.cwd.join(path).canonicalize().is_ok_and(|p| !p.starts_with(root))
@@ -83,53 +108,28 @@ pub(super) fn repository(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Opt
             return Ok(None);
         }
     }
-    if input.paths.len() < 2 {
-        return Ok(Some(usage()));
-    }
-    if input.flags.iter().any(|arg| matches!(arg.as_bytes(), b"--cached" | b"--staged" | b"--root")) {
-        return Err(Error::unsupported("no-index comparison option"));
-    }
-    input.flags.push("--".into());
-    let (mut opts, _, _) = Options::parse(ctx, &input.flags, Command::Diff)?;
-    if opts.prefixes == Some((b"i/", b"w/")) {
-        opts.prefixes = Some((b"1/", b"2/"));
-    }
     let config = &ctx.repo.config;
+    let (opts, paths) = match parse(Some(ctx), config, &ctx.cwd, args) {
+        Ok(parsed) => parsed,
+        Err(error) => return diagnostic(error).map(Some),
+    };
     let result = match ctx.repo.layout.format {
-        Format::Sha1 => run::<Sha1>(&ctx.cwd, config, ctx.out, opts, input.paths),
-        Format::Sha256 => run::<Sha256>(&ctx.cwd, config, ctx.out, opts, input.paths),
+        Format::Sha1 => run::<Sha1>(&ctx.cwd, config, ctx.out, opts, &paths),
+        Format::Sha256 => run::<Sha256>(&ctx.cwd, config, ctx.out, opts, &paths),
     }?;
     Ok(Some(result))
 }
 
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    match super::options::arguments(args, true).and_then(|args| standalone_inner(ctx, &args)) {
-        Err(error) if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.starts_with("invalid option: ")) =>
-        {
-            eprintln!("error: {error}");
-            Ok(usage())
-        }
-        result => result.or_else(super::option_error),
+    let parsed = super::options::arguments(args, true).and_then(|args| parse(None, &ctx.config, &ctx.cwd, &args));
+    let (opts, paths) = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => return diagnostic(error),
+    };
+    if paths.len() < 2 && !args.iter().any(|a| a == "--no-index") {
+        eprintln!("warning: Not a git repository. Use --no-index to compare two paths outside a working tree");
     }
-}
-
-fn standalone_inner(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let mut input = split(args);
-    if input.flags.iter().any(|a| a.as_bytes().starts_with(b"--find-object=")) {
-        return Err(Error::invalid("--find-object requires a git repository"));
-    }
-    if input.flags.iter().any(|a| matches!(a.as_bytes(), b"--cached" | b"--staged" | b"--root")) {
-        return Err(Error::unsupported("no-index comparison option"));
-    }
-    if input.paths.len() < 2 {
-        return Ok(usage());
-    }
-    input.flags.push("--".into());
-    let (mut opts, _, _) = Options::configured(None, &ctx.config, &ctx.cwd, &input.flags, Command::Diff)?;
-    if opts.prefixes == Some((b"i/", b"w/")) {
-        opts.prefixes = Some((b"1/", b"2/"));
-    }
-    run::<Sha1>(&ctx.cwd, &ctx.config, ctx.out, opts, input.paths)
+    run::<Sha1>(&ctx.cwd, &ctx.config, ctx.out, opts, &paths)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -318,9 +318,14 @@ impl<H: HashKind> Comparison<H> {
         };
         self.opts.filesystem_renames = needed.is_some();
         super::warn_limit("diff.renameLimit", needed.unwrap_or_default());
+        let destination = |p: &Pair<H>| {
+            if p.new.mode == 0 { b"/dev/null".as_slice() } else { q.paths.get(p.path.clone()).unwrap_or_default() }
+        };
+        if self.opts.order.is_some() {
+            q.pairs.sort_by_cached_key(|p| self.opts.rank(destination(p)));
+        }
         if let Some((path, skip, _)) = &self.opts.rotate
-            && let Some(pos) =
-                q.pairs.iter().position(|p| q.paths.get(p.path.clone()).is_some_and(|name| name >= path.as_slice()))
+            && let Some(pos) = q.pairs.iter().position(|p| destination(p) >= path.as_slice())
         {
             if *skip {
                 q.pairs.drain(..pos);
@@ -349,6 +354,69 @@ impl<H: HashKind> Comparison<H> {
     }
 }
 
+fn pathspec(config: &Config, paths: &[OsString]) -> Result<Pathspec> {
+    let literal = config.pathspec_defaults.resolved()?.literal == Some(true);
+    for path in paths {
+        let raw = path.as_bytes();
+        let mut pattern = raw;
+        // Filesystem comparisons have neither a repository root nor attributes.
+        if !literal && let Some(magic) = raw.strip_prefix(b":") {
+            let (top, attr) = if let Some(long) = magic.strip_prefix(b"(") {
+                let (mut top, mut attr) = (false, false);
+                let mut start = 0;
+                let mut bytes = long.iter().enumerate();
+                while let Some((i, &byte)) = bytes.next() {
+                    match byte {
+                        b'\\' => {
+                            bytes.next();
+                        }
+                        b',' | b')' => {
+                            let word = &long[start..i];
+                            top |= word == b"top";
+                            attr |= word.starts_with(b"attr:");
+                            start = i + 1;
+                            if byte == b')' {
+                                pattern = &long[start..];
+                                break;
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                (top, attr)
+            } else {
+                let n = magic.iter().take_while(|b| matches!(b, b'/' | b'!' | b'^')).count();
+                let (short, rest) = magic.split_at(n);
+                pattern = rest.strip_prefix(b":").unwrap_or(rest);
+                (short.contains(&b'/'), false)
+            };
+            let unsupported = match (top, attr) {
+                (true, true) => "'top' (mnemonic: '/'), 'attr'",
+                (true, false) => "'top' (mnemonic: '/')",
+                (false, true) => "'attr'",
+                _ => "",
+            };
+            if !unsupported.is_empty() {
+                return Err(Error::invalid(format!(
+                    "{}: pathspec magic not supported by this command: {unsupported}",
+                    path.to_string_lossy()
+                )));
+            }
+        }
+        let pattern = Path::new(OsStr::from_bytes(pattern));
+        let mut depth = 0usize;
+        for part in pattern.components() {
+            match part {
+                std::path::Component::CurDir => (),
+                std::path::Component::Normal(_) => depth += 1,
+                std::path::Component::ParentDir if depth > 0 => depth -= 1,
+                _ => return Err(Error::invalid(format!("'{}' is outside the directory tree", pattern.display()))),
+            }
+        }
+    }
+    config.pathspec(b"", paths)
+}
+
 fn run<H: HashKind>(
     cwd: &Path,
     config: &Config,
@@ -356,10 +424,6 @@ fn run<H: HashKind>(
     mut opts: Options,
     paths: &[OsString],
 ) -> Result<ExitStatus> {
-    if opts.merge_base {
-        eprintln!("error: unknown option `merge-base'");
-        return Ok(usage());
-    }
     opts.filesystem = true;
     let [a, b, rest @ ..] = paths else { return Ok(usage()) };
     let inaccessible = |label: &OsStr| {
@@ -377,10 +441,7 @@ fn run<H: HashKind>(
         eprintln!("warning: Limiting comparison with pathspecs is only supported if both paths are directories.");
         return Ok(usage());
     }
-    if let Some(path) = rest.iter().find(|p| Path::new(p).is_absolute()) {
-        return Err(Error::invalid(format!("'{}' is outside the directory tree", path.to_string_lossy())));
-    }
-    let spec = config.pathspec(b"", rest)?;
+    let spec = pathspec(config, rest)?;
     if left.kind == Kind::Stdin && right.kind == Kind::Stdin {
         return Ok(ExitStatus::Success);
     }

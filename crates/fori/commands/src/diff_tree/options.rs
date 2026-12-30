@@ -12,7 +12,7 @@ pub(super) fn arguments(args: &[OsString], mut no_index: bool) -> Result<Cow<'_,
     let mut iter = args.iter().enumerate();
     while let Some((i, arg)) = iter.next() {
         let key = arg.as_bytes();
-        if key == b"--" || no_index && (!key.starts_with(b"-") || key == b"-") {
+        if key == b"--" {
             if let Some(mut out) = joined {
                 out.extend_from_slice(&args[i..]);
                 return Ok(Cow::Owned(out));
@@ -515,6 +515,8 @@ impl Options {
         let mut relative = if porcelain && config.boolean("diff.relative", false)? { cwd_prefix } else { &[] };
         let mut order_file = None;
         let mut implicit = None;
+        let mut name_only = false;
+        let mut name_status = false;
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             let arg = arg.as_bytes();
@@ -642,6 +644,8 @@ impl Options {
                     // Git replaces the whole output mask here. Subsequent
                     // formats can re-enable output without enabling --exit-code.
                     suppressed = true;
+                    name_only = false;
+                    name_status = false;
                     options.names = Names::None;
                     options.patch = false;
                     options.check = false;
@@ -653,8 +657,8 @@ impl Options {
                     options.binary_level = None;
                 }
                 b"--raw" => options.names = Names::Raw,
-                b"--name-only" => options.names = Names::Only,
-                b"--name-status" => options.names = Names::Status,
+                b"--name-only" => name_only = true,
+                b"--name-status" => name_status = true,
                 b"--stat" => options.stat = true,
                 b"--compact-summary" => {
                     options.stat = true;
@@ -944,10 +948,15 @@ impl Options {
             && !options.summary()
             && options.binary_level.is_none()
             && options.names != Names::Raw;
-        if no_output && (options.check || options.names != Names::None) {
+        if [name_only, name_status, options.check, no_output].into_iter().filter(|&flag| flag).count() > 1 {
             return Err(Error::invalid(
                 "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",
             ));
+        }
+        if name_only {
+            options.names = Names::Only;
+        } else if name_status {
+            options.names = Names::Status;
         }
         if no_output {
             options.quiet = true;
