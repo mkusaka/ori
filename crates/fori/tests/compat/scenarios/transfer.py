@@ -5403,6 +5403,143 @@ def push_lease_order(r):
     assert r.setup('rev-parse', 'origin/next') == r.setup('rev-parse', 'HEAD')
 
 
+def lease_peer(r, destination='refs/heads/topic'):
+    upstream_peer(r)
+    r.setup('branch', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'remote')
+    r.setup('branch', 'published')
+    r.setup('push', '-q', 'origin', 'published:'+destination)
+    r.setup('commit', '--allow-empty', '-qm', 'local')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\n').chmod(0o755)
+    return r.setup('rev-parse', 'published')
+
+
+def push_includes_missing(r):
+    old = lease_peer(r)
+    for source in ('base', 'main', ''):
+        yield step('push', '--porcelain', '--force-with-lease', '--force-if-includes',
+                   'origin', source+':topic')
+        assert r.setup('-C', '../peer', 'rev-parse', 'topic') == old
+        assert r.setup('rev-parse', 'origin/topic') == old
+        assert (r.root / 'seen').read_bytes() == b''
+    yield step('push', '--porcelain', '--force-with-lease=topic:published',
+               '--force-if-includes', 'origin', 'base:topic')
+    assert r.setup('rev-parse', 'origin/topic') == r.setup('rev-parse', 'base')
+
+
+def push_includes_delete(r):
+    old = lease_peer(r)
+    r.setup('branch', 'topic', 'base')
+    args = ('push', '--porcelain', '--force-with-lease=topic', '--force-if-includes', 'origin', ':topic')
+    yield step(*args)
+    assert r.setup('-C', '../peer', 'rev-parse', 'topic') == old
+    assert (r.root / 'seen').read_bytes() == b''
+    # The local destination's previous tip integrated the remote through ancestry.
+    r.setup('branch', '-f', 'topic', 'main')
+    r.setup('branch', '-f', 'topic', 'base')
+    yield step(*args)
+    assert not r.setup('-C', '../peer', 'for-each-ref', 'refs/heads/topic')
+    assert not r.setup('for-each-ref', 'refs/remotes/origin/topic')
+    assert (r.root / 'seen').read_bytes().startswith(b'(delete) ')
+
+
+def push_includes_policy(r):
+    old = lease_peer(r)
+    r.setup('config', 'push.useForceIfIncludes', 'true')
+    r.setup('branch', 'topic', 'published')
+    r.setup('branch', '-D', 'topic')
+    yield step('push', '--porcelain', '--force-with-lease=topic', 'origin', 'base:topic')
+    assert r.setup('-C', '../peer', 'rev-parse', 'topic') == old
+    yield step('push', '--porcelain', '--force-with-lease=topic', '--no-force-if-includes',
+               'origin', 'base:topic')
+    assert r.setup('rev-parse', 'origin/topic') == r.setup('rev-parse', 'base')
+
+
+def push_includes_window(r):
+    old = lease_peer(r)
+    r.env['GIT_COMMITTER_DATE'] = '1700000000 +0000'
+    r.setup('branch', 'topic', 'published')
+    r.setup('branch', '-f', 'topic', 'base')
+    r.env['GIT_COMMITTER_DATE'] = '1800000000 +0000'
+    r.setup('update-ref', 'refs/remotes/origin/topic', 'base')
+    r.setup('update-ref', 'refs/remotes/origin/topic', 'published')
+    args = ('push', '--porcelain', '--force-with-lease', '--force-if-includes', 'origin', 'base:topic')
+    yield step(*args)
+    assert r.setup('-C', '../peer', 'rev-parse', 'topic') == old
+    # Include the first older entry, but no earlier history.
+    r.env['GIT_COMMITTER_DATE'] = '1700000001 +0000'
+    r.setup('branch', '-f', 'topic', 'main')
+    yield step(*args)
+    assert r.setup('rev-parse', 'origin/topic') == r.setup('rev-parse', 'base')
+
+
+def push_includes_partial(r, atomic):
+    old = lease_peer(r)
+    args = ['push', '--porcelain', '--force-with-lease', '--force-if-includes']
+    if atomic:
+        args.append('--atomic')
+    yield step(*args, 'origin', 'base:topic', 'main:good')
+    assert r.setup('-C', '../peer', 'rev-parse', 'topic') == old
+    seen = (r.root / 'seen').read_bytes().splitlines()
+    assert len(seen) == 1 and seen[0].split()[2] == b'refs/heads/good'
+    actual = r.setup('-C', '../peer', 'for-each-ref', '--format=%(objectname)', 'refs/heads/good')
+    assert actual == (b'' if atomic else r.setup('rev-parse', 'main'))
+
+
+def push_includes_object(r, tag):
+    upstream_peer(r)
+    r.setup('config', 'remote.origin.fetch', '+refs/mail/*:refs/remotes/origin/*')
+    r.setup('config', 'core.logAllRefUpdates', 'always')
+    r.setup('tag', '-am', 'marked', 'marked')
+    source = 'marked' if tag else 'HEAD:a'
+    r.setup('push', '-q', 'origin', source+':refs/mail/topic')
+    r.setup('update-ref', 'refs/mail/topic', 'HEAD' if tag else source)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    yield step('push', '--porcelain', '--force-with-lease', '--force-if-includes',
+               'origin', 'main:refs/mail/topic')
+    expected = r.setup('rev-parse', 'main' if tag else source)
+    assert r.setup('-C', '../peer', 'rev-parse', 'refs/mail/topic') == expected
+    assert r.setup('rev-parse', 'origin/topic') == expected
+
+
+def push_tag_advance(r):
+    upstream_peer(r)
+    dest = 'refs/mail/topic'
+    r.setup('tag', '-am', 'first', 'first')
+    r.setup('push', '-q', 'origin', 'first:'+dest, 'first:refs/tags/stable')
+    r.setup('commit', '--allow-empty', '-qm', 'advance')
+    r.setup('tag', '-am', 'second', 'second')
+    yield step('push', '--porcelain', 'origin', 'second:'+dest, 'second:refs/tags/stable')
+    assert r.setup('-C', '../peer', 'rev-parse', dest) == r.setup('rev-parse', 'second')
+    assert r.setup('-C', '../peer', 'rev-parse', 'stable') == r.setup('rev-parse', 'first')
+    yield step('push', '--porcelain', 'origin', 'first:'+dest)
+    assert r.setup('-C', '../peer', 'rev-parse', dest) == r.setup('rev-parse', 'second')
+    r.setup('-C', '../peer', 'fsck', '--strict')
+
+
+def push_lease_alias(r, plumbing):
+    dest = 'refs/remotes/nested/pub/HEAD'
+    old = lease_peer(r, dest)
+    command = ('send-pack', '--helper-status') if plumbing else ('push', '--porcelain')
+    target = '../peer' if plumbing else 'origin'
+    for source in ('main', ''):
+        yield step(*command, '--force-with-lease=nested/pub:base', target, source+':'+dest)
+        assert r.setup('-C', '../peer', 'rev-parse', dest) == old
+    yield step(*command, '--force-with-lease=nested/pub:published', target, 'base:'+dest)
+    assert r.setup('-C', '../peer', 'rev-parse', dest) == r.setup('rev-parse', 'base')
+
+
+def push_lease_precedence(r):
+    dest = 'refs/remotes/pub/HEAD'
+    old = lease_peer(r, dest)
+    short, full = '--force-with-lease=pub:', '--force-with-lease='+dest+':published'
+    yield step('push', '--porcelain', short, full, 'origin', 'main:'+dest)
+    assert r.setup('-C', '../peer', 'rev-parse', dest) == old
+    assert (r.root / 'seen').read_bytes() == b''
+    yield step('push', '--porcelain', full, short, 'origin', 'main:'+dest)
+    assert r.setup('-C', '../peer', 'rev-parse', dest) == r.setup('rev-parse', 'main')
+
+
 def push_long_values(r):
     upstream_peer(r)
     r.setup('-C', '../peer', 'config', 'receive.advertisePushOptions', 'true')
@@ -7640,6 +7777,18 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.lease-reset-send': lambda r: push_lease_reset_invalid(r, True),
          'push.lease-urls': push_lease_urls,
          'push.lease-order': push_lease_order,
+         'push.lease-alias': lambda r: push_lease_alias(r, False),
+         'push.lease-send-alias': lambda r: push_lease_alias(r, True),
+         'push.lease-precedence': push_lease_precedence,
+         'push.includes-missing': push_includes_missing,
+         'push.includes-delete': push_includes_delete,
+         'push.includes-policy': push_includes_policy,
+         'push.includes-window': push_includes_window,
+         'push.includes-partial': lambda r: push_includes_partial(r, False),
+         'push.includes-atomic': lambda r: push_includes_partial(r, True),
+         'push.includes-tag': lambda r: push_includes_object(r, True),
+         'push.tag-advance': push_tag_advance,
+         'push.includes-blob': lambda r: push_includes_object(r, False),
          'push.long-values': push_long_values,
          'push.long-verify': push_long_verify,
          'push.long-ambiguous': lambda r: push_long_ambiguous(r, False),

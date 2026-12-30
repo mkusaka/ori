@@ -484,7 +484,7 @@ enum Lease<H: HashKind> {
 #[derive(Clone, Default)]
 pub(crate) struct Leases<'a, H: HashKind> {
     all: bool,
-    named: Vec<(&'a [u8], Lease<H>)>,
+    named: HashMap<&'a [u8], (usize, Lease<H>)>,
 }
 
 impl<'a, H: HashKind> Leases<'a, H> {
@@ -515,12 +515,13 @@ impl<'a, H: HashKind> Leases<'a, H> {
                 },
             }),
         };
-        self.named.push((name, expected));
+        let order = self.named.len();
+        self.named.entry(name).or_insert((order, expected));
         Ok(true)
     }
 
     pub(crate) fn uses_tracking(&self) -> bool {
-        self.all || self.named.iter().any(|(_, lease)| matches!(lease, Lease::Tracking))
+        self.all || self.named.values().any(|(_, lease)| matches!(lease, Lease::Tracking))
     }
 
     pub(crate) fn expected<'r>(
@@ -529,12 +530,11 @@ impl<'a, H: HashKind> Leases<'a, H> {
         name: &[u8],
         tracking: Option<RefName<'r>>,
     ) -> (Option<Id<H>>, Option<RefName<'r>>) {
-        let selected = self.named.iter().find(|(key, _)| {
-            *key == name
-                || [b"refs/".as_slice(), b"refs/heads/", b"refs/tags/", b"refs/remotes/"]
-                    .iter()
-                    .any(|prefix| name.strip_prefix(*prefix) == Some(*key))
-        });
+        // Invert the ref expansion rules: the first CLI match wins, not the most specific.
+        let selected = revision::REF_RULES
+            .iter()
+            .filter_map(|&(prefix, suffix)| self.named.get(name.strip_prefix(prefix)?.strip_suffix(suffix)?))
+            .min_by_key(|(order, _)| *order);
         match selected {
             Some((_, Lease::Exact(id))) => (Some(*id), None),
             None if !self.all => (None, None),
@@ -553,13 +553,15 @@ fn tracking_lease_pins_tip_or_absence_but_not_explicit_expectations() -> Result<
     let local = RefName::qualified(b"refs/remotes/origin/main")?;
     let name = b"refs/heads/main";
     let snapshot = HashMap::from([(local.as_bytes().to_vec(), tip)]);
-    for leases in [Leases { all: true, named: vec![] }, Leases { all: false, named: vec![(b"main", Lease::Tracking)] }]
-    {
+    for leases in [
+        Leases { all: true, ..Default::default() },
+        Leases { all: false, named: HashMap::from([(b"main".as_slice(), (0, Lease::Tracking))]) },
+    ] {
         assert!(leases.uses_tracking());
         assert_eq!(leases.expected(&snapshot, name, Some(local)), (Some(tip), Some(local)));
         assert_eq!(leases.expected(&HashMap::new(), name, Some(local)), (Some(Id::null()), Some(local)));
     }
-    let exact = Leases { all: false, named: vec![(b"main".as_slice(), Lease::Exact(Id::null()))] };
+    let exact = Leases { all: false, named: HashMap::from([(b"main".as_slice(), (0, Lease::Exact(Id::null())))]) };
     assert!(!exact.uses_tracking());
     assert_eq!(exact.expected(&snapshot, name, Some(local)), (Some(Id::null()), None));
     Ok(())
@@ -576,30 +578,37 @@ pub(crate) fn includes<H: HashKind>(
     old: Id<H>,
 ) -> Result<bool> {
     let local = RefName::qualified(name)?;
-    if refs.resolve(local)?.id.is_none() {
-        return Ok(true);
-    }
     if !refs.reflog_exists(local)? {
         return Ok(false);
     }
+    let mut scratch = Vec::new();
+    let mut commit = |id| match crate::ranges::peel(store, id, &mut scratch) {
+        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => Ok(None),
+        result => result,
+    };
+    let Some(remote) = commit(old)? else { return Ok(false) };
     let since = if refs.reflog_exists(tracking)? {
         refs.reflog(tracking)?.entries().next_back().map_or(0, |e| e.timestamp)
     } else {
         0
     };
+    let mut tips = Vec::new();
     for entry in refs.reflog(local)?.entries().rev() {
-        if entry.new == old
-            || (!entry.new.is_null()
-                && matches!(store.header(&entry.new), Ok((ObjectKind::Commit, _)))
-                && history.is_ancestor(old, entry.new)?)
+        if !entry.new.is_null()
+            && let Some(tip) = commit(entry.new)?
         {
-            return Ok(true);
+            if tip == remote {
+                return Ok(true);
+            }
+            tips.push(tip);
         }
         if entry.timestamp < since {
             break;
         }
     }
-    Ok(false)
+    // Walk shared history once rather than revisiting it for every reflog entry.
+    let target = history.position(remote)?;
+    Ok(history.ancestors(&tips, Some(target))?.contains(&target))
 }
 
 pub(crate) fn decide<H: HashKind>(
@@ -635,12 +644,18 @@ pub(crate) fn decide<H: HashKind>(
         b"already exists"
     } else if !old_present {
         b"fetch first"
-    } else if store.header(&old)?.0 != ObjectKind::Commit || store.header(&new)?.0 != ObjectKind::Commit {
-        b"needs force"
-    } else if history.is_ancestor(old, new)? {
-        return Ok(Decision::Advance);
     } else {
-        b"non-fast-forward"
+        let mut scratch = Vec::new();
+        if let Some(base) = crate::ranges::peel(store, old, &mut scratch)?
+            && let Some(tip) = crate::ranges::peel(store, new, &mut scratch)?
+        {
+            if history.is_ancestor(base, tip)? {
+                return Ok(Decision::Advance);
+            }
+            b"non-fast-forward"
+        } else {
+            b"needs force"
+        }
     };
     Ok(if force || expected.is_some() { Decision::Force } else { Decision::Reject(reason) })
 }
