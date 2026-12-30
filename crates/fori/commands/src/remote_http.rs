@@ -3,7 +3,7 @@
 use crate::{Context, ExitStatus, Standalone, output_error, transfer};
 use fori_core::{Error, Result};
 use fori_net::http_settings::IpFamily;
-use fori_repo::Config;
+use fori_repo::{Config, Layout};
 use std::{
     ffi::{OsStr, OsString},
     io::{self, BufRead, Read, Write},
@@ -12,11 +12,11 @@ use std::{
 };
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&ctx.repo.config, &ctx.cwd, ctx.out, args)
+    execute(&ctx.repo.config, Some(&ctx.repo.layout), &ctx.cwd, ctx.out, args)
 }
 
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&ctx.config, &ctx.cwd, ctx.out, args)
+    execute(&ctx.config, None, &ctx.cwd, ctx.out, args)
 }
 
 // Git connect.c:check_ref with REF_NORMAL checks the suffix, not the full name.
@@ -24,29 +24,48 @@ fn normal_ref(name: &[u8]) -> bool {
     name.strip_prefix(b"refs/").is_some_and(|suffix| fori_refs::RefName::new(suffix).is_ok())
 }
 
-fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
-    let (url, remote) = match args {
-        [url] => (url, None),
-        [name, url] => (url, Some(name.as_bytes())),
+fn http_url(url: &[u8]) -> bool {
+    url.starts_with(b"http://") || url.starts_with(b"https://")
+}
+
+fn execute(
+    config: &Config,
+    layout: Option<&Layout>,
+    cwd: &Path,
+    out: &mut dyn Write,
+    args: &[OsString],
+) -> Result<ExitStatus> {
+    // remote-curl uses the first fetch URL only when no explicit URL was supplied.
+    let resolved;
+    let (remote, url) = match args {
+        [name] => {
+            let name = name.as_bytes();
+            resolved = transfer::config::fetch_url(config, layout, Some(name))?;
+            (name, resolved.as_slice())
+        }
+        [name, url] => (name.as_bytes(), url.as_bytes()),
         [] => {
             eprintln!("error: remote-curl: usage: git remote-curl <remote> [<url>]");
             return Ok(ExitStatus::Failure);
         }
         _ => return Err(Error::unsupported("remote-http transport commands")),
     };
-    let url = url.as_bytes();
-    if !(url.starts_with(b"http://") || url.starts_with(b"https://")) || url.iter().any(u8::is_ascii_whitespace) {
+    // A literal resource URL remains bound to the caller even when insteadOf redirects discovery.
+    let resource = if args.len() == 1 && http_url(remote) { remote } else { url };
+    if !http_url(url) || url.iter().any(u8::is_ascii_whitespace) || resource.iter().any(u8::is_ascii_whitespace) {
         return Err(Error::unsupported("remote-http URL"));
     }
-    transfer::authorized_endpoint(config, url)?;
-    let named = remote.is_some();
-    // Validate only the effective route at startup; do not prompt until an operation needs it.
-    let settings = || transfer::http::settings(config, url, remote);
-    let mut initial = Some(settings()?);
-    let mut authenticated = |family| {
-        let mut options = initial.take().map_or_else(settings, Ok)?;
+    // Bind policy and credentials to the actual target, never to another URL's settings.
+    let settings = |target: &[u8]| {
+        transfer::authorized_endpoint(config, target)?;
+        transfer::http::settings(config, target, Some(remote))
+    };
+    let mut initial = Some(settings(url)?);
+    let mut authenticated = |target: &[u8], family| {
+        let mut options =
+            if target == url { initial.take().map_or_else(|| settings(url), Ok)? } else { settings(target)? };
         options.family = family;
-        transfer::http::with_credentials(config, cwd, url, options)
+        transfer::http::with_credentials(config, cwd, target, options)
     };
     let mut input = io::stdin().lock();
     let mut line = Vec::new();
@@ -67,10 +86,8 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             return Err(Error::invalid("invalid remote-http request"));
         }
         if line == b"capabilities" {
-            let capabilities: &[u8] =
-                if named { b"stateless-connect\nget\noption\nobject-format\n\n" } else { b"get\n\n" };
-            out.write_all(capabilities).map_err(output_error)?;
-        } else if named && let Some(option) = line.strip_prefix(b"option ") {
+            out.write_all(b"stateless-connect\nget\noption\nobject-format\n\n").map_err(output_error)?;
+        } else if let Some(option) = line.strip_prefix(b"option ") {
             let mut fields = option.splitn(2, |&b| b == b' ');
             let name = fields.next().unwrap_or_default();
             let value = fields.next().unwrap_or(b"true");
@@ -109,15 +126,10 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 _ => b"unsupported\n",
             };
             out.write_all(answer).map_err(output_error)?;
-        } else if named
-            && matches!(
-                line.as_slice(),
-                b"list"
-                    | b"list for-push"
-                    | b"stateless-connect git-upload-archive"
-                    | b"stateless-connect git-upload-pack"
-            )
-        {
+        } else if matches!(
+            line.as_slice(),
+            b"list" | b"list for-push" | b"stateless-connect git-upload-archive" | b"stateless-connect git-upload-pack"
+        ) {
             let version = transfer::version(config)?;
             let push = line == b"list for-push";
             let list = push || line == b"list";
@@ -128,7 +140,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             let listing = if let Some((_, listing)) = refs.take() {
                 listing
             } else {
-                let settings = authenticated(family)?;
+                let settings = authenticated(url, family)?;
                 let target = transfer::anonymize(url);
                 if push {
                     settings.list_for_push(cwd, &target, version, normal_ref)
@@ -149,11 +161,10 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             }
             refs = Some((push, listing));
         } else {
-            // Bind each operation to the explicit command-line URL. A line
-            // read from stdin cannot select another host or replace a file.
+            // A line read from stdin cannot select another host or replace a file.
             let name = line
                 .strip_prefix(b"get ")
-                .and_then(|s| s.strip_prefix(url))
+                .and_then(|s| s.strip_prefix(resource))
                 .and_then(|s| s.strip_prefix(b" "))
                 .ok_or_else(|| Error::invalid("expected get <same-url> <filename>"))?;
             if name.is_empty() || name.contains(&b'/') || matches!(name, b"." | b"..") {
@@ -163,8 +174,8 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 listing.finish().map_err(transfer::transport_error)?;
             }
             let file = cwd.join(OsStr::from_bytes(name));
-            let options = authenticated(family)?;
-            crate::effects::download::Download::get(options, cwd, url, &file)?;
+            let options = authenticated(resource, family)?;
+            crate::effects::download::Download::get(options, cwd, resource, &file)?;
             out.write_all(b"\n").map_err(output_error)?;
         }
         out.flush().map_err(output_error)?;

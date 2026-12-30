@@ -480,6 +480,9 @@ pub(crate) fn remote_for_head<'a>(
         return Ok(Some(Remote { name: remote, url, merge, has_merge, legacy: Some(legacy) }));
     }
     let vcs = vcs_url(config, remote, remote)?.is_some();
-    let url = urls(config, remote, false, name.is_some() || vcs)?.into_iter().next();
+    // Validate all declarations and resets, but expand only the selected fetch URL.
+    let first = values(config, remote, b".url")?.into_iter().next();
+    let raw = first.or_else(|| (name.is_some() || vcs).then_some(remote));
+    let url = raw.map(|url| ordinary_url(config, url)).transpose()?;
     Ok(url.map(|url| Remote { name: remote, url, merge, has_merge, legacy: None }))
 }
