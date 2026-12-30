@@ -498,7 +498,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         return Err(Error::invalid("invalid path ''"));
     }
     let trees = super::registrations(ctx)?;
-    let candidate = super::manage::Candidate::check(ctx, &trees, &path, force, "add", Path::new(input))?;
+    let mut candidate = super::manage::Candidate::check(ctx, &trees, &path, force, "add", Path::new(input))?;
     let parent = path.parent().ok_or_else(|| Error::invalid("invalid worktree parent"))?;
     let leaf = path.file_name().ok_or_else(|| Error::invalid("invalid worktree name"))?;
     let registration = registration_name(basename);
@@ -529,11 +529,15 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         }
     }
     let common = &ctx.repo.layout.common_dir;
-    let existing = candidate.clear()?;
-    let reuse_root = existing.is_some();
+    if let Some(stale) = candidate.reserve()? {
+        stale.erase_if(|| candidate.verify().map(drop))?;
+    }
     let reason = if locked { reason.unwrap_or(b"added with --lock") } else { b"initializing" };
     let mut pending = Pending::begin(common, OsStr::from_bytes(&registration), reason)?;
+    let existing = candidate.verify()?;
+    let reuse_root = existing.is_some();
     let root = pending.prepare(parent, &path, existing)?;
+    drop(candidate);
     let link = root.join(".git");
     let (backlink, target) = links(ctx, relative, &root, pending.dir())?;
     pending.connect(link, &backlink, &target)?;

@@ -877,6 +877,85 @@ def fetched_sibling(base, trace):
     print('PASS fetched sibling rechecked before publication')
 
 
+def destination_peer(base, trace, table, command, change):
+    r = Repo(base, FORI, trace, table)
+    parent = base/'parent'
+    target = parent/'linked'
+    offline = base/'offline'
+    source = base/'from/linked'
+    admin = r.dot/'worktrees/linked'
+    stale = change != 'last-rename'
+    if stale:
+        r.git('worktree add -q --detach ../parent/linked HEAD')
+        (target/'pending').write_bytes(b'private staging\n')
+        r.git('-C ../parent/linked add pending')
+        target.rename(offline)
+        index = admin/'index'
+        original = index.stat().st_ino, index.read_bytes()
+    else:
+        parent.mkdir()
+    existing = change in ('replace', 'populate')
+    if existing:
+        target.mkdir()
+    if command == 'move':
+        r.git('worktree add -q --detach ../from/linked HEAD')
+        (source/'one').write_bytes(b'local edit\n')
+        argv = 'worktree move -f ../from/linked ../parent'
+    else:
+        argv = 'worktree add -f --detach ../parent/linked HEAD'
+    saved = []
+
+    def peer():
+        if change == 'parent':
+            parent.rename(base/'old-parent')
+            parent.mkdir()
+            path = parent
+        elif change == 'lock':
+            path = r.dot/'worktrees/linked1/locked'
+        elif change == 'source-lock':
+            path = source/'.git.lock'
+            path.write_bytes(b'peer lock\n')
+        else:
+            if change == 'replace':
+                target.rename(base/'original')
+            if change != 'populate':
+                target.mkdir()
+            if change in ('populate', 'create-file'):
+                (target/'keep').write_bytes(b'peer\n')
+            path = target
+        saved.append((path, path.stat().st_ino))
+
+    held = ['worktrees/linked/gitdir.lock']
+    if stale:
+        held.append('worktrees/linked/index.lock')
+        if command == 'move':
+            held.append('worktrees/linked1/gitdir.lock')
+    gate = 'after-create worktrees/linked/index.lock' if stale else 'before-exclusive parent/linked'
+    other = 'worktree lock --reason peer ../from/linked' if change == 'lock' else 'rev-parse HEAD'
+    result = r.overlap(argv, gate, other, pause_candidate=True, held=held,
+                       receipt=peer, success=(False, True))
+    check(result == (128, 0) and not r.errors, (command, change, result, r.errors))
+    (path, inode), = saved
+    check(path.stat().st_ino == inode, (change, 'replaced peer path'))
+    if change == 'lock':
+        check(path.read_bytes() == b'peer\n', 'lost worktree lock')
+    elif change == 'source-lock':
+        check(path.read_bytes() == b'peer lock\n', 'changed peer lock')
+    elif change in ('populate', 'create-file'):
+        check((target/'keep').read_bytes() == b'peer\n', 'lost peer file')
+    else:
+        check(not list(path.iterdir()), (change, 'wrote into peer directory'))
+    if command == 'move':
+        check((source/'one').read_bytes() == b'local edit\n', 'moved source')
+        check(r.git('-C ../from/linked rev-parse HEAD').decode() == r.b, 'source link changed')
+    if stale:
+        check(index.is_file() and (index.stat().st_ino, index.read_bytes()) == original, 'retired staged index')
+        check(r.git('-C ../offline show :pending') == b'private staging', 'lost private staging')
+    check(not list(r.dot.rglob('*.lock')), 'leaked registration lock')
+    r.git('fsck --full --strict')
+    print('Verified destination peer', 'reftable' if table else 'files', command, change, flush=True)
+
+
 def retire_refs(base, trace, table):
     prune = 'worktree prune --expire 2.days.ago'
     private = 'update-ref refs/worktree/peer HEAD^'
@@ -961,6 +1040,11 @@ def retire_refs(base, trace, table):
     check((root/'two').read_bytes() == b'two\n', 'removed refreshed worktree')
     check(not list((r.dot/'worktrees/linked').rglob('*.lock')), 'leaked refresh lock')
     r.git('fsck --full --strict')
+    for command in ('add', 'move'):
+        for change in ('create', 'create-file', 'replace', 'populate', 'parent'):
+            destination_peer(base/command/change, trace, table, command, change)
+    for change in ('lock', 'source-lock', 'last-rename'):
+        destination_peer(base/'move'/change, trace, table, 'move', change)
     print('PASS worktree retirement preserved private refs and logs', backend, flush=True)
 
 

@@ -2527,7 +2527,8 @@ def worktree(r):
         else:
             (root / 'one').write_text('changed')
             oid = r.git('hash-object one', cwd=root)
-            r.overlap('worktree move ../linked ../moved', 'rename moved', '-C ../linked add one', pause_candidate=True)
+            gate = 'rename moved' if r.exe == GIT else 'before-exclusive moved'
+            r.overlap('worktree move ../linked ../moved', gate, '-C ../linked add one', pause_candidate=True)
             root = r.base / 'moved'
             r.expect(r.git('rev-parse :one', cwd=root) == oid, 'LOST linked index')
     r.extra['linked'] = r.snapshot(root)

@@ -30,6 +30,7 @@ fn main() -> Test {
         Fixture::new(hash)?.worktree_cutoff_range()?;
         Fixture::new(hash)?.worktree_add_preflight()?;
         Fixture::new(hash)?.worktree_move_preflight()?;
+        Fixture::new(hash)?.worktree_search_parent()?;
         Fixture::new(hash)?.repair_conflicts()?;
         Fixture::new(hash)?.absorb_nested(hash)?;
         Fixture::new(hash)?.add_shallow()?;
@@ -746,6 +747,24 @@ echo post >>.git/seen"#,
         }
         self.driver(&["worktree", "repair", "moved", "./moved"])?;
         assert_ne!(fs::read(pointer)?, original);
+        Ok(())
+    }
+
+    fn worktree_search_parent(&self) -> Test {
+        use std::os::unix::fs::PermissionsExt;
+        self.setup(&["worktree", "add", "-q", "--detach", "source"])?;
+        let parent = self.dir.join("parent");
+        fs::create_dir(&parent)?;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o333))?;
+        let moved = self.command(true)?.args(["worktree", "move", "source", "parent/moved"]).output();
+        let added = self.command(true)?.args(["worktree", "add", "--detach", "parent/added"]).output();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755))?;
+        for out in [moved?, added?] {
+            assert!(out.status.success(), "{out:?}");
+        }
+        for path in ["parent/moved", "parent/added"] {
+            assert_eq!(self.setup(&["-C", path, "show", ":a"])?.stdout, b"one\n");
+        }
         Ok(())
     }
 

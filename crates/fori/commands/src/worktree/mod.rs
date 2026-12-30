@@ -48,11 +48,16 @@ pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
 // A registration outlives a missing worktree. Resolve the existing
 // prefix, including any .. components in a relative backlink.
 pub(crate) fn resolve_root(path: &Path) -> Result<PathBuf> {
+    let (base, tail) = resolve_prefix(path)?;
+    Ok(if tail.as_os_str().is_empty() { base } else { base.join(tail) })
+}
+
+fn resolve_prefix(path: &Path) -> Result<(PathBuf, &Path)> {
     for ancestor in path.ancestors() {
         match ancestor.canonicalize() {
             Ok(base) => {
                 let tail = path.strip_prefix(ancestor).map_err(|_| Error::invalid("invalid worktree path"))?;
-                return Ok(if tail.as_os_str().is_empty() { base } else { base.join(tail) });
+                return Ok((base, tail));
             }
             Err(e) if e.kind() == ErrorKind::NotFound && ancestor.file_name().is_some() => (),
             Err(e) => return Err(Error::io("resolve worktree path", ancestor, e)),
