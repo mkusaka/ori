@@ -390,6 +390,9 @@ impl<H: HashKind> RefStore<H> for Files<H> {
     fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
         self.reflog(name)
     }
+    fn present(&self, names: &[RefName<'_>]) -> Result<Vec<bool>> {
+        self.presence(names, || self.packed())
+    }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
         self.read_with(name, || {
             Ok(PackedRefs::lookup(&self.packed()?, &self.common, name)?.map(|r| Target::Direct(r.id, r.peel)))
@@ -403,6 +406,14 @@ impl<H: HashKind> Files<H> {
         name: RefName<'_>,
         packed_lookup: impl FnOnce() -> Result<Option<Target<H>>>,
     ) -> Result<Option<Target<H>>> {
+        if let Some(value) = self.read_loose(name)? {
+            return Ok(crate::store::observed(name, Some(value), false));
+        }
+        let packed = if name.split_scope().0 == Scope::Shared { packed_lookup()? } else { None };
+        Ok(crate::store::observed(name, packed, true))
+    }
+
+    fn read_loose(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
         let path = self.path(name, false)?;
         let (_, bare) = name.split_scope();
         if !bare.as_bytes().starts_with(b"refs/") && bare.as_bytes().contains(&b'/') {
@@ -413,11 +424,7 @@ impl<H: HashKind> Files<H> {
                 _ => (),
             }
         }
-        if let Some(value) = loose(&path)? {
-            return Ok(crate::store::observed(name, Some(value), false));
-        }
-        let packed = if name.split_scope().0 == Scope::Shared { packed_lookup()? } else { None };
-        Ok(crate::store::observed(name, packed, true))
+        loose(&path)
     }
 }
 

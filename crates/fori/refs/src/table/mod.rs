@@ -313,6 +313,23 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
     fn resolve_for_display(&self, name: RefName<'_>) -> Result<crate::Resolved<H>> {
         self.display(name)
     }
+    fn present(&self, names: &[RefName<'_>]) -> Result<Vec<bool>> {
+        let mut shared = None;
+        let mut result = Vec::with_capacity(names.len());
+        for &name in names {
+            if name.is_pseudo() || name.split_scope().0 != Scope::Shared {
+                result.push(self.read(name)?.is_some());
+                continue;
+            }
+            let snapshot = match &shared {
+                Some(snapshot) => snapshot,
+                None => shared.insert(self.scoped(Scope::Shared)?),
+            };
+            let value = snapshot.refs.get(name.as_bytes()).map(|(_, value)| value.clone());
+            result.push(crate::store::observed(name, value, false).is_some());
+        }
+        Ok(result)
+    }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
         if name.is_pseudo() {
             let root = self.dir.parent().ok_or_else(|| Error::invalid("missing git directory"))?;

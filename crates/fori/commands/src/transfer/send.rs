@@ -145,10 +145,21 @@ pub(crate) struct Plan<H: HashKind> {
     claimed: HashSet<Vec<u8>>,
     pending: Vec<(Candidate<H>, bool)>,
     tags: Vec<Candidate<H>>,
+    // Only inferred deletions depend on continued absence of a local name.
+    absent: HashMap<Vec<u8>, Vec<u8>>,
     // Hooks and status show the submitted name. Branch setup follows its target.
     pub symbolic: HashMap<Vec<u8>, Vec<u8>>,
     pub rows: Vec<Candidate<H>>,
     pub errors: Vec<String>,
+}
+
+fn presence<'a, H: HashKind>(refs: &dyn RefStore<H>, sources: impl Iterator<Item = &'a [u8]>) -> Result<Vec<bool>> {
+    let names = sources.map(RefName::qualified).collect::<Result<Vec<_>>>()?;
+    let present = refs.present(&names)?;
+    if present.len() != names.len() {
+        return Err(Error::invalid("incomplete local ref presence check"));
+    }
+    Ok(present)
 }
 
 impl<H: HashKind> Plan<H> {
@@ -228,13 +239,38 @@ impl<H: HashKind> Plan<H> {
         for row in &self.rows {
             stale.remove(self.name(&row.dest)?);
         }
-        // Resolved enumeration can omit broken symbolic refs. Their absence
-        // from the page is not permission to delete the remote counterpart.
-        for name in stale {
-            if refs.read(RefName::qualified(name)?)?.is_some() {
-                return Err(Error::invalid("local ref changed during mirror push"));
+        self.deletions(refs, stale.into_iter().map(|name| (name, name.to_vec())).collect(), true)
+    }
+
+    fn deletions(&mut self, refs: &dyn RefStore<H>, pairs: Vec<(&[u8], Vec<u8>)>, mirror: bool) -> Result<()> {
+        let present = presence(refs, pairs.iter().map(|(_, src)| src.as_slice()))?;
+        for ((dest, source), exists) in pairs.into_iter().zip(present) {
+            // A dangling symbolic ref can be absent from resolved enumeration.
+            if exists {
+                if mirror {
+                    return Err(Error::invalid("local ref changed during mirror push"));
+                }
+                continue;
             }
-            self.add(b"", name, Id::null(), true)?;
+            self.add(b"", dest, Id::null(), mirror)?;
+            self.absent.insert(dest.to_vec(), source);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_deletions(
+        &self,
+        refs: &dyn RefStore<H>,
+        changes: &[fori_net::session::push::Update<'_, H>],
+    ) -> Result<()> {
+        if self.absent.is_empty() {
+            return Ok(());
+        }
+        // Exclusions and local rejections must not veto unrelated updates.
+        let sources =
+            changes.iter().filter(|c| c.new.is_null()).filter_map(|c| self.absent.get(c.name).map(Vec::as_slice));
+        if presence(refs, sources)?.contains(&true) {
+            return Err(Error::invalid("local ref appeared before implicit push deletion"));
         }
         Ok(())
     }
@@ -414,17 +450,17 @@ impl<H: HashKind> Plan<H> {
             }
         }
         if prune && (!patterns.maps.is_empty() || patterns.matching.is_some()) {
-            let mut mapped = Vec::new();
+            let mut pairs = Vec::new();
             let mut remaining: Vec<_> =
                 remote.keys().copied().filter(|&name| name.starts_with(b"refs/") && !claimed.contains(name)).collect();
             remaining.sort_unstable();
             for name in remaining {
-                if patterns.mapping(name, true, &mut mapped)?.is_some()
-                    && refs.read(RefName::qualified(&mapped)?)?.is_none()
-                {
-                    self.add(b"", name, Id::null(), false)?;
+                let mut mapped = Vec::new();
+                if patterns.mapping(name, true, &mut mapped)?.is_some() {
+                    pairs.push((name, mapped));
                 }
             }
+            self.deletions(refs, pairs, false)?;
         }
         Ok(())
     }
@@ -640,6 +676,10 @@ impl<'a, H: HashKind> Leases<'a, H> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/transfer/deletions.rs"]
+mod deletions;
 
 #[test]
 fn tracking_lease_pins_tip_or_absence_but_not_explicit_expectations() -> Result<()> {
