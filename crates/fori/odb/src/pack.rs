@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod boundary_tests;
+#[cfg(test)]
+mod catalog_tests;
 mod decode_work;
 #[cfg(test)]
 mod header_tests;
@@ -266,6 +268,23 @@ mod tests {
     }
 }
 
+// Most directory entries are sidecars. Only an index needs a full path,
+// with room for both the separator and the longer pack extension.
+fn indexed_pack(dir: &std::path::Path, name: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    if std::path::Path::new(name).extension()? != "idx" {
+        return None;
+    }
+    // with_extension and set_extension can differ for dot-only stems.
+    if name.as_encoded_bytes().starts_with(b".") {
+        return Some(dir.join(name).with_extension("pack"));
+    }
+    let mut pack = std::path::PathBuf::with_capacity(dir.as_os_str().len() + name.len() + 2);
+    pack.push(dir);
+    pack.push(name);
+    pack.set_extension("pack");
+    Some(pack)
+}
+
 // MIDX slots refer to names, not the order in which indexes are opened.
 pub(super) struct Slot<H: HashKind> {
     pub(super) path: std::path::PathBuf,
@@ -438,21 +457,19 @@ impl<H: HashKind> ObjectStore<H> {
         let mut indexes = Vec::new();
         let mut multi = Vec::new();
         let mut directories = Vec::new();
+        let mut local = Vec::new();
         for dir in self.dirs() {
             let path = dir.join("pack");
-            directories.push((path.clone(), fs::metadata(&path).and_then(|m| m.modified()).ok()));
-            let entries = match fs::read_dir(&path) {
+            let stamp = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let path = directories.push_mut((path, stamp)).0.as_path();
+            let entries = match fs::read_dir(path) {
                 Ok(e) => e,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(Error::io("list", path, e)),
             };
-            let mut local = Vec::new();
             for entry in entries {
-                let idx = entry.map_err(|e| Error::io("list", &path, e))?.path();
-                if idx.extension().is_none_or(|ext| ext != "idx") {
-                    continue;
-                }
-                let pack = idx.with_extension("pack");
+                let entry = entry.map_err(|e| Error::io("list", path, e))?;
+                let Some(pack) = indexed_pack(path, &entry.file_name()) else { continue };
                 if let Ok(meta) = pack.metadata()
                     && meta.is_file()
                 {
@@ -461,8 +478,8 @@ impl<H: HashKind> ObjectStore<H> {
             }
             // Prefer fresh packs within each directory, never ahead of a local store.
             local.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
-            indexes.extend(local.into_iter().map(|(_, path)| Slot::new(path)));
-            if let Some(m) = self.packs.midx.load(&path, &indexes)? {
+            indexes.extend(local.drain(..).map(|(_, path)| Slot::new(path)));
+            if let Some(m) = self.packs.midx.load(path, &indexes)? {
                 multi.push(m);
             }
         }

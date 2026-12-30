@@ -149,15 +149,23 @@ impl MultiIndex {
         report: Option<fn(&str)>,
         verify: bool,
     ) -> Result<Option<Self>> {
-        let path = dir.join("multi-pack-index");
+        // Both probes usually miss. Keep the same path buffer through a
+        // chain retry, but always reopen the file to observe a new layer set.
+        const INDEX: &str = "multi-pack-index";
+        const CHAIN: &str = "multi-pack-index-chain";
+        let mut path = std::path::PathBuf::with_capacity(dir.as_os_str().len() + INDEX.len() + CHAIN.len() + 4);
+        path.push(dir);
+        path.push(INDEX);
         if let Some(data) = Table::open(&path)? {
             return Ok(Layer::read::<H>(dir, &path, data, &pack_slots(indexes), report)?
                 .map(|layer| Self { layers: vec![layer], incremental: false }));
         }
         // A writer can retire a layer between reading the chain and opening it.
         // Only an explicit verification needs the index itself to be usable.
-        match Self::chain(dir, indexes, report) {
-            Err(_) if !verify => Self::chain(dir, indexes, report).or_else(|err| {
+        path.set_extension("d");
+        path.push(CHAIN);
+        match Self::chain(dir, &path, indexes, report) {
+            Err(_) if !verify => Self::chain(dir, &path, indexes, report).or_else(|err| {
                 eprintln!("warning: ignoring multi-pack-index chain: {err}");
                 Ok(None)
             }),
@@ -165,10 +173,14 @@ impl MultiIndex {
         }
     }
 
-    fn chain<H: HashKind>(dir: &Path, indexes: &[Slot<H>], report: Option<fn(&str)>) -> Result<Option<Self>> {
-        let directory = dir.join("multi-pack-index.d");
-        let chain = directory.join("multi-pack-index-chain");
-        let Some(table) = Table::open(&chain)? else { return Ok(None) };
+    fn chain<H: HashKind>(
+        dir: &Path,
+        chain: &Path,
+        indexes: &[Slot<H>],
+        report: Option<fn(&str)>,
+    ) -> Result<Option<Self>> {
+        let Some(table) = Table::open(chain)? else { return Ok(None) };
+        let directory = chain.parent().ok_or_else(invalid)?;
         let raw = table.all()?.strip_suffix(b"\n").ok_or_else(invalid)?;
         let mut seen = std::collections::HashSet::new();
         let mut layers = Vec::new();
