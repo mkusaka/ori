@@ -89,6 +89,8 @@ INDEX_WORDS = "crates/fori/index/src/stat_words.rs"
 INDEX_FIXED = "crates/fori/index/src/fixed.rs"
 INDEX_PLAIN = "crates/fori/index/src/plain.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
+INDEX_VISIT = "crates/fori/index/src/splice/visit.rs"
+INDEX_CUTS = "crates/fori/index/src/splice/cuts.rs"
 INDEX_PLAN = "crates/fori/index/src/splice/plan.rs"
 INDEX_CONVERT = "crates/fori/index/src/emit/convert.rs"
 INDEX_OUTPUT = "crates/fori/index/src/emit/output.rs"
@@ -1218,6 +1220,40 @@ PROOFS = [
         ("entry", INDEX_PLAN, "row(range.start + (n - piece.first))", "row(n)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
         ("entry", INDEX_PLAN, "row(range.start + (n - piece.first))", "row(range.start)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
         ("entry", INDEX_PLAN, "Source::Changed(e) => Ok(*e)", "Source::Changed(_) => row(n)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+    ]),
+    ("F56", "verus", "compat/verify/fori_cuts.rs", set(), [
+        ("append", INDEX_CUTS, "let promoted = flag || extended(&source)", "let promoted = extended(&source)", "precondition not satisfied"),
+        ("append", INDEX_CUTS, "let promoted = flag || extended(&source)", "let promoted = flag", "precondition not satisfied"),
+        ("append", INDEX_CUTS, "plan::push(pieces, count, source)?;", "", "postcondition not satisfied"),
+        ("append", INDEX_CUTS, "Some(promoted)", "Some(!promoted)", "postcondition not satisfied"),
+        ("build", INDEX_CUTS, "let mut next = 0;", "let mut next = len;", "invariant not satisfied before loop"),
+        ("build", INDEX_CUTS, "let mut flag = false;", "let mut flag = true;", "invariant not satisfied before loop"),
+        ("build", INDEX_CUTS, "while i < cuts.len()", "while i < cuts.len() && cuts.len() - i > 1", "postcondition not satisfied"),
+        ("build", INDEX_CUTS, "let cut = &cuts[i];", "let cut = &cuts[0];", "invariant not satisfied at end of loop body"),
+        ("build", INDEX_CUTS, "i += 1;", "i += 0;", "decreases not satisfied at continue"),
+        ("build", INDEX_CUTS, "cut.range.end, cut.smudge)", "cut.range.end, false)", "invariant not satisfied at end of loop body"),
+        ("build", INDEX_CUTS, "cut.range.end, cut.smudge)", "cut.range.end, true)", "loop invariant not satisfied"),
+        ("build", INDEX_CUTS, "if next < cut.range.start", "if next <= cut.range.start", "precondition not satisfied"),
+        ("build", INDEX_CUTS, "Source::Raw(next..cut.range.start)", "Source::Raw(next..cut.range.end)", "invariant not satisfied at end of loop body"),
+        ("build", INDEX_CUTS, "next = after;", "next = cut.range.end;", "invariant not satisfied at end of loop body"),
+        ("build", INDEX_CUTS, "flag = append(&mut pieces, &mut count, flag, changed, &extended)?;", "", "invariant not satisfied at end of loop body"),
+        ("build", INDEX_CUTS, "if next < len {", "if next < len && next != 0 {", "postcondition not satisfied"),
+        ("build", INDEX_CUTS, "Some((pieces, count, flag))", "Some((pieces, len, flag))", "postcondition not satisfied"),
+        ("build", INDEX_CUTS, "Some((pieces, count, flag))", "Some((pieces, count, false))", "postcondition not satisfied"),
+    ]),
+    ("F57", "verus", "compat/verify/fori_visit.rs", set(), [
+        ("visit", INDEX_VISIT, "let mut i = 0;", "let mut i = pieces.len();", "invariant not satisfied before loop"),
+        ("visit", INDEX_VISIT, "while i < pieces.len()", "while i <= pieces.len()", "precondition not met: index in bounds for this access"),
+        ("visit", INDEX_VISIT, "while i < pieces.len()", "while i < pieces.len() && pieces.len() - i > 1", "postcondition not satisfied"),
+        ("visit", INDEX_VISIT, "let p = &pieces[i];", "let p = &pieces[0];", "assertion failed"),
+        ("visit", INDEX_VISIT, "let p = &pieces[i];", "let p = &pieces[pieces.len() - 1 - i];", "invariant not satisfied at end of loop body"),
+        ("visit", INDEX_VISIT, "step(state, p.first, &p.source)", "step(state, i, &p.source)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("visit", INDEX_VISIT, "step(state, p.first, &p.source)", "step(state, p.first, &pieces[0].source)", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("visit", INDEX_VISIT, "Ok(next) => next,", "Ok(next) => return Ok(next),", "postcondition not satisfied"),
+        ("visit", INDEX_VISIT, "Ok(next) => next,", "Ok(next) => step(next, p.first, &p.source)?,", "invariant not satisfied at end of loop body"),
+        ("visit", INDEX_VISIT, "i += 1;", "i = pieces.len();", "invariant not satisfied at end of loop body"),
+        ("visit", INDEX_VISIT, "i += 1;", "i += 0;", "decreases not satisfied at end of loop"),
+        ("visit", INDEX_VISIT, "i += 1;", "i += 2;", "possible arithmetic underflow/overflow"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

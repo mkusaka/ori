@@ -1,6 +1,10 @@
 //! Compile sorted edits to cuts in the original ordinal space. The only
 //! entries a cut inspects are its boundaries and displaced conflict stages.
-use super::{Entry, Index, StatData, Timestamp, decode::bad, splice::Splice};
+use super::{
+    Entry, Index, StatData, Timestamp,
+    decode::bad,
+    splice::{Cut, Splice},
+};
 use fori_core::{Error, HashKind, RepoPath, Result};
 use std::ops::Range;
 
@@ -71,16 +75,11 @@ fn validate<H: HashKind>(edits: &[Edit<'_, H>], sparse: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) struct Cut<'a, H: HashKind> {
-    pub range: Range<usize>,
-    pub entry: Option<Entry<'a, H>>,
-    pub smudge: bool,
-}
-impl<'a, H: HashKind> Cut<'a, H> {
+impl<T> Cut<T> {
     fn delete(range: Range<usize>) -> Self {
         Self { range, entry: None, smudge: false }
     }
-    fn put(range: Range<usize>, entry: Entry<'a, H>) -> Self {
+    fn put(range: Range<usize>, entry: T) -> Self {
         Self { range, entry: Some(entry), smudge: false }
     }
 }
@@ -122,7 +121,7 @@ impl<H: HashKind> Index<H> {
         let start = self.layout.conflicts.partition_point(|&n| (n as usize) < range.start);
         self.layout.conflicts.iter().skip(start).map(|&n| n as usize).take_while(move |&n| n < range.end)
     }
-    fn displace(&self, e: Entry<'_, H>, cuts: &mut Vec<Cut<'_, H>>, undo: &mut Vec<usize>) -> Result<()> {
+    fn displace(&self, e: Entry<'_, H>, cuts: &mut Vec<Cut<Entry<'_, H>>>, undo: &mut Vec<usize>) -> Result<()> {
         // Only the matching stage is displaced by a file/directory change.
         // Ordinals of unmerged entries were collected during validation.
         let range = self.layout.directory(self.names(), e.path);
@@ -147,7 +146,7 @@ impl<H: HashKind> Index<H> {
         &self,
         edit: Edit<'_, H>,
         edits: &[Edit<'_, H>],
-        cuts: &mut Vec<Cut<'_, H>>,
+        cuts: &mut Vec<Cut<Entry<'_, H>>>,
         undo: &mut Vec<usize>,
     ) -> Result<()> {
         let Some(stage) = edit.stage() else { return Ok(()) };
