@@ -23,7 +23,8 @@ def certificates(root):
         subprocess.run(['openssl', *args], cwd=root, check=True, capture_output=True)
 
     openssl('req', '-new', '-x509', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=Test CA',
-            '-addext', 'basicConstraints=critical,CA:TRUE', '-keyout', 'ca.key', '-out', 'ca.pem')
+            '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'subjectKeyIdentifier=hash',
+            '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-keyout', 'ca.key', '-out', 'ca.pem')
     (root / 'db').touch()
     (root / 'serial').write_text('01\n')
     (root / 'ca.conf').write_text('''[ca]
@@ -40,9 +41,11 @@ policy = names
 [names]
 commonName = supplied
 [server]
+authorityKeyIdentifier = keyid:always
 subjectAltName = IP:127.0.0.1,DNS:localhost
 extendedKeyUsage = serverAuth
 [client]
+authorityKeyIdentifier = keyid:always
 extendedKeyUsage = clientAuth
 ''')
     for name in ('valid', 'expired', 'client'):
@@ -51,6 +54,8 @@ extendedKeyUsage = clientAuth
         dates = ['-startdate', '200101000000Z', '-enddate', '200102000000Z'] if name == 'expired' else []
         openssl('ca', '-batch', '-notext', '-config', 'ca.conf', '-in', 'request', '-out', name+'.pem',
                 '-extensions', 'client' if name == 'client' else 'server', *dates)
+    for name, purpose in [('valid', 'sslserver'), ('client', 'sslclient')]:
+        openssl('verify', '-x509_strict', '-CAfile', 'ca.pem', '-purpose', purpose, name+'.pem')
     (root / 'roots').mkdir()
     (root / 'roots/ca.pem').write_bytes((root / 'ca.pem').read_bytes())
 

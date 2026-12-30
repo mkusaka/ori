@@ -52,7 +52,7 @@ export FORI_BINARY="$PWD/target/$host/debug/fori"
 "$FORI_BINARY" version
 ```
 
-Set `FORI_GIT` to the absolute path of the [pinned Git executable](../../compat/upstream/BASE) (Git 2.98.0). For a source build see [dependencies](ci/upstream.sh) and the [build script](../../compat/upstream/build.sh). Keep the same shell.
+Set `FORI_GIT` to the absolute path of the [pinned Git executable](../../compat/upstream/BASE) (Git 2.98.0). For a source build see [dependencies](ci/upstream.sh) and the [build script](../../compat/upstream/build.sh). On macOS run `bash compat/upstream/build.sh --fori` from the repository root in a separate `ORI_WORK` directory. Without `--fori`, the build targets the system Shift-JIS mapping used by gitcore. Keep the same shell.
 
 ```bash
 "$FORI_GIT" version

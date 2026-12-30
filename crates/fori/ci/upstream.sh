@@ -54,7 +54,7 @@ fi
 if [[ ! -x $FORI_GIT ]]; then
   git clone --quiet --no-progress --depth=1 --branch "$tag" https://github.com/git/git "$ORI_GIT_SRC"
   # build.sh verifies the commit and sets -O2 and USE_LIBPCRE2.
-  bash compat/upstream/build.sh
+  bash compat/upstream/build.sh --fori
   make -C "$ORI_WORK/upstream" -j2 install
 fi
 verify

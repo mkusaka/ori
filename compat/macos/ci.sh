@@ -39,7 +39,7 @@ command=$1 what=${2:-}
 case $command in
 packages)
 	# Those that are there keep their version.
-	for package in gettext libiconv pcre2 openssl@3 pkgconf; do
+	for package in gettext pcre2 openssl@3 pkgconf; do
 		brew list --versions "$package" || brew install -q "$package"
 	done
 	;;
@@ -55,6 +55,7 @@ environment)
 	else
 		tar -xzf "$what/upstream.tar.gz" -C "$work"
 	fi
+	python3 -B compat/upstream/mac_iconv.py "$work/upstream/git" --system
 	"$work/upstream/git" version --build-options
 	;;
 crates)
@@ -85,7 +86,7 @@ full)
 		sysctl hw.model hw.ncpu hw.memsize machdep.cpu.brand_string
 		csrutil status || :
 		python3 --version
-		brew list --versions gettext libiconv pcre2 openssl@3
+		brew list --versions gettext pcre2 openssl@3
 		shasum -a 256 "$up/git" "$ori/bin/git"
 		date -u '+%FT%TZ start'
 	} >"$out/machine.txt" 2>&1

@@ -151,6 +151,40 @@ sys.exit(1 if mode == 'bad-exit' else 0)
         self.assertNotIn('-L$iconv/lib', build)
         self.assertIn('python3 -B "$here/mac_iconv.py" "$dst/git"', build)
 
+    def test_only_fori_selects_gnu_iconv_on_macos(self):
+        self.assertIn('bash compat/upstream/build.sh --fori', (ROOT / 'crates/fori/ci/upstream.sh').read_text())
+        mac = (ROOT / 'compat/macos/ci.sh').read_text()
+        self.assertIn('sh compat/upstream/build.sh\n', mac)
+        self.assertIn('mac_iconv.py "$work/upstream/git" --system', mac)
+        # Exercise both generated makefiles without building or installing Git.
+        script = '''
+. compat/upstream/BASE
+mkdir -p "$ORI_WORK/upstream"
+touch "$ORI_WORK/upstream/.exported-$commit"
+git() { echo "$commit"; }
+uname() { echo Darwin; }
+brew() { echo "$ORI_WORK/$2"; }
+cp() { :; }
+make() { :; }
+python3() { echo "$*"; }
+. "$0"
+'''
+        with TemporaryDirectory() as tmp:
+            upstream = Path(tmp) / 'upstream'
+            upstream.mkdir()
+            git = upstream / 'git'
+            git.write_text('#!/bin/sh\nexit 0\n')
+            git.chmod(0o755)
+            for args in (['--fori'], []):
+                output = subprocess.check_output(['bash', '-c', script, 'compat/upstream/build.sh', *args],
+                                                 env=dict(os.environ, ORI_WORK=tmp), cwd=ROOT, text=True)
+                config = (upstream / 'config.mak').read_text()
+                for token in ('HAS_GOOD_LIBICONV', 'libiconv/include', 'libiconv.a'):
+                    self.assertEqual(token in config, bool(args), config)
+                probe = [line for line in output.splitlines() if 'mac_iconv.py' in line]
+                self.assertEqual(len(probe), 1)
+                self.assertEqual(probe[0].endswith(' --system'), not args)
+
     def test_macos_producer_checks_the_oracle_and_every_archived_binary(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
