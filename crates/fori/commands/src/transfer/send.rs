@@ -160,9 +160,10 @@ impl<H: HashKind> Plan<H> {
         if destination.is_empty()
             && matches!(ctx.repo.config.get("push.default"), Some(b"upstream" | b"tracking"))
             && let Some(branch) = name.strip_prefix(b"refs/heads/")
+            // Git remote.c:set_merge discards merge entries without a remote.
+            && ctx.repo.config.branch_values(branch, b".remote").next().is_some()
         {
-            let key = [b"branch.", branch, b".merge"].concat();
-            let mut targets = ctx.repo.config.entries().filter_map(|(_, k, v)| (k == key).then_some(v).flatten());
+            let mut targets = ctx.repo.config.branch_values(branch, b".merge").flatten();
             if let Some(target) = targets.next()
                 && targets.next().is_none()
             {

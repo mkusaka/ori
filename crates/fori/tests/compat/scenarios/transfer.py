@@ -4807,6 +4807,117 @@ def push_upstream(r):
     assert r.setup('config', 'branch.main.merge') == b'refs/heads/other\n'
 
 
+def push_setup_without_target(r):
+    upstream_peer(r)
+    r.setup('config', 'remote.origin.receivepack', 'touch contacted; git-receive-pack')
+    for mode in ('simple', 'upstream', 'tracking'):
+        yield step('-c', 'push.default='+mode, 'push', '--porcelain', '-u', 'origin')
+        assert not (r.root / 'contacted').exists()
+        assert not r.setup('-C', '../peer', 'for-each-ref')
+        assert b'branch.main.' not in r.setup('config', '--local', '--list')
+    yield step('-c', 'push.autoSetupRemote=true', 'push', '--porcelain', '-u', 'origin')
+    assert (r.root / 'contacted').exists()
+    assert r.setup('rev-parse', '@{u}') == r.setup('rev-parse', 'main')
+
+
+def push_auto_policy(r):
+    upstream_peer(r)
+    yield step('-c', 'push.autoSetupRemote=true', '-c', 'push.autoSetupRemote=false',
+               'push', '--porcelain', 'origin')
+    assert r.setup('config', 'branch.main.merge') == b'refs/heads/main\n'
+    assert r.setup('rev-parse', '@{u}') == r.setup('rev-parse', 'HEAD')
+
+
+def send_pack_push_policy(r):
+    upstream_peer(r)
+    yield step('-c', 'push.autoSetupRemote=invalid', '-c', 'push.followTags=invalid',
+               '-c', 'push.useForceIfIncludes=invalid', 'send-pack', '../peer', 'main')
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    assert b'branch.main.' not in r.setup('config', '--local', '--list')
+
+
+def push_setup_current(r):
+    upstream_peer(r)
+    yield step('-c', 'push.default=current', 'push', '--porcelain', '-u')
+    assert r.setup('config', 'branch.main.remote') == b'origin\n'
+    assert r.setup('config', 'branch.main.merge') == b'refs/heads/main\n'
+
+
+def push_simple_fallback(r):
+    upstream_peer(r)
+    r.setup('remote', 'rename', 'origin', 'one')
+    yield step('push', '--porcelain', 'one')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../second')
+    r.setup('remote', 'add', 'two', '../second')
+    yield step('-c', 'push.default=upstream', 'push', '--porcelain', 'one')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    yield step('push', '--porcelain', 'one')
+    assert r.setup('rev-parse', 'one/main') == r.setup('rev-parse', 'HEAD')
+    assert not r.setup('-C', '../second', 'for-each-ref')
+    assert b'branch.main.' not in r.setup('config', '--local', '--list')
+
+
+def push_orphan_merge(r):
+    upstream_peer(r)
+    r.setup('branch', 'topic')
+    r.setup('config', 'push.default', 'upstream')
+    r.setup('config', 'branch.topic.merge', 'refs/heads/other')
+    yield step('push', '--porcelain', 'origin', 'topic')
+    assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(refname)') == b'refs/heads/topic\n'
+    r.setup('config', 'branch.topic.remote', 'origin')
+    yield step('push', '--porcelain', 'origin', 'topic')
+    assert r.setup('rev-parse', 'origin/other') == r.setup('rev-parse', 'topic')
+
+
+def push_local_setup(r):
+    upstream_peer(r)
+    yield step('push', '--porcelain', '-u', '--dry-run', '../peer', 'HEAD:other')
+    assert b'branch.main.' not in r.setup('config', '--local', '--list')
+    yield step('push', '--porcelain', '-u', '../peer', 'HEAD:other')
+    assert r.setup('config', 'branch.main.remote') == b'../peer\n'
+    assert r.setup('config', 'branch.main.merge') == b'refs/heads/other\n'
+    assert r.setup('rev-parse', 'origin/other') == r.setup('rev-parse', 'HEAD')
+    yield step('-c', 'push.default=upstream', 'push', '--porcelain')
+    yield step('push', '--porcelain', '-u', '../peer', ':other')
+    assert r.setup('config', 'branch.main.merge') == b'refs/heads/other\n'
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+
+
+def push_local_alias_setup(r):
+    upstream_peer(r)
+    r.setup('config', 'url.../peer.insteadOf', 'shortcut')
+    r.setup('config', 'branch.autoSetupRebase', 'remote')
+    yield step('-c', 'push.autoSetupRemote=true', 'push', '--porcelain', 'shortcut')
+    assert r.setup('config', 'branch.main.remote') == b'shortcut\n'
+    assert r.setup('config', 'branch.main.rebase') == b'true\n'
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+
+
+def push_local_setup_partial(r):
+    upstream_peer(r)
+    r.setup('branch', 'reject')
+    r.setup('tag', 'label')
+    r.write('../peer/hooks/update', b'#!/bin/sh\ntest "$1" != refs/heads/reject\n').chmod(0o755)
+    yield step('push', '--porcelain', '-u', '../peer', 'main', 'reject', 'label')
+    assert r.setup('config', 'branch.main.remote') == b'../peer\n'
+    config = r.setup('config', '--local', '--list')
+    assert b'branch.reject.' not in config and b'branch.label.' not in config
+    assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(refname)') == b'refs/heads/main\nrefs/tags/label\n'
+
+
+def push_invalid_defaults(r):
+    upstream_peer(r)
+    r.setup('config', 'remote.origin.receivepack', 'touch contacted; git-receive-pack')
+    for key, valid in [('push.default', 'current'), ('push.autoSetupRemote', 'true'),
+                       ('push.followTags', 'false'), ('push.useForceIfIncludes', 'false'),
+                       ('branch.autoSetupMerge', 'simple')]:
+        yield step('-c', key+'=invalid', '-c', key+'='+valid, 'push', '--porcelain', 'origin', 'main')
+        assert not (r.root / 'contacted').exists()
+    yield step('-c', 'push.default', 'send-pack', '../peer', 'main')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+
+
 def auto_upstream(r):
     seed(r)
     r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
@@ -5287,6 +5398,16 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'bundle.inspect': bundle_inspect,
          'bundle.tree-import': bundle_tree_import,
          'push.auto-upstream': auto_upstream,
+         'push.setup-without-target': push_setup_without_target,
+         'push.setup-current': push_setup_current,
+         'push.auto-policy': push_auto_policy,
+         'push.send-push-policy': send_pack_push_policy,
+         'push.simple-fallback': push_simple_fallback,
+         'push.orphan-merge': push_orphan_merge,
+         'push.local-setup': push_local_setup,
+         'push.local-alias-setup': push_local_alias_setup,
+         'push.local-setup-partial': push_local_setup_partial,
+         'push.invalid-defaults': push_invalid_defaults,
          'push.upstream': push_upstream,
          'push.upstream-receipts': push_upstream_receipts,
          'push.quiet-receipts': push_quiet_receipts,
