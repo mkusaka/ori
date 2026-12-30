@@ -71,6 +71,26 @@ fn last_armor_line_in_message_bytes() {
 }
 
 #[test]
+fn folded_armor_must_start_at_the_first_byte() {
+    assert!(crate::check_armor(b"-----BEGIN PGP SIGNATURE-----\nbody").is_ok());
+    assert!(crate::check_armor(b"-----BEGIN SIGNED MESSAGE-----").is_ok());
+    assert!(crate::check_armor(b"-----BEGIN SSH SIGNATURE-----").is_ok());
+    assert!(crate::check_armor(b"\n-----BEGIN PGP MESSAGE-----").is_err());
+    assert!(crate::check_armor(b"unknown\n-----BEGIN SSH SIGNATURE-----").is_err());
+}
+
+#[test]
+fn signer_is_the_first_physical_identity_before_the_message() {
+    assert!(crate::has_signer(b"tree t\ncommitter A <a>\n\nmessage"));
+    assert!(crate::has_signer(b"object o\ntagger T <t>\n"));
+    assert!(!crate::has_signer(b"object o\ncommitter A <a>\n\ntagger T <t>"));
+    assert!(!crate::has_signer(b"tree t\ncommitter bad\ncommitter A <a>"));
+    assert!(!crate::has_signer(b"tree t\ncommitter bad\n <a>"));
+    assert!(!crate::has_signer(b"tree t\ncommitter >wrong<\n"));
+    assert!(!crate::has_signer(b"tree t\0\ncommitter A <a>"));
+}
+
+#[test]
 fn signed_tag() -> Result<(), Box<dyn std::error::Error>> {
     let raw = format!(
         "object {}\ntype commit\ntag v1\ntagger T <t> 123 +0000\n\nmsg\n-----BEGIN SSH SIGNATURE-----\ndata\n",

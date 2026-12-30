@@ -256,6 +256,29 @@ impl<'a, H: HashKind> Tag<'a, H> {
     }
 }
 
+pub fn check_armor(armor: &[u8]) -> Result<()> {
+    // Detached tag signatures can start late in a message, but folded commit
+    // signatures must identify the provider on their first line.
+    let first = armor.split(|&b| b == b'\n').next().unwrap_or_default();
+    if detached_signature(first).is_none() {
+        return Err(Error::invalid("bad/incompatible signature"));
+    }
+    Ok(())
+}
+
+pub fn has_signer(payload: &[u8]) -> bool {
+    let key = if payload.starts_with(b"object ") { b"tagger ".as_slice() } else { b"committer " };
+    // Git's find_commit_header uses the first physical line, not a folded
+    // header or the message. split_ident_line accepts a missing date.
+    let headers = payload.split(|&b| b == 0).next().unwrap_or_default();
+    headers
+        .split(|&b| b == b'\n')
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| line.strip_prefix(key))
+        .and_then(|ident| ident.splitn(2, |&b| b == b'<').nth(1))
+        .is_some_and(|email| email.contains(&b'>'))
+}
+
 /// The last line-start armor marker through the end of an arbitrary message.
 pub fn detached_signature(raw: &[u8]) -> Option<Range<usize>> {
     // Armor prefixes from Git gpg-interface.c.

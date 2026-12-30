@@ -237,7 +237,7 @@ fn ssh_sign(ctx: &Context<'_>, payload: &[u8], key: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Trust {
+pub(crate) enum Trust {
     Undefined,
     Never,
     Marginal,
@@ -246,7 +246,7 @@ enum Trust {
 }
 
 impl Trust {
-    fn parse(value: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(value: &[u8]) -> Option<Self> {
         [Self::Undefined, Self::Never, Self::Marginal, Self::Fully, Self::Ultimate]
             .into_iter()
             .zip([b"undefined".as_slice(), b"never", b"marginal", b"fully", b"ultimate"])

@@ -3,6 +3,26 @@ use crate::{Context, signature, verify_signature};
 use fori_core::{Error, HashKind, Result};
 use fori_history::Commit;
 
+// One record can be rendered in several pieces separated by reflog fields.
+pub(crate) struct Fields<'a, 'ctx> {
+    ctx: &'a Context<'ctx>,
+    raw: &'a [u8],
+    details: Option<Details>,
+}
+
+impl<'a, 'ctx> Fields<'a, 'ctx> {
+    pub(crate) fn new(ctx: &'a Context<'ctx>, raw: &'a [u8]) -> Self {
+        Self { ctx, raw, details: None }
+    }
+
+    pub(crate) fn get<H: HashKind>(&mut self) -> Result<&Details> {
+        Ok(match &mut self.details {
+            Some(details) => details,
+            slot => slot.insert(Details::read::<H>(self.ctx, self.raw, true)?),
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Details {
     result: Option<u8>,
@@ -37,6 +57,7 @@ impl Details {
         let mut parts = status.splitn(3, |&b| b == b' ');
         let code = parts.next()?;
         if let Some(level) = code.strip_prefix(b"TRUST_") {
+            signature::Trust::parse(level)?;
             self.trust = level.to_ascii_lowercase();
             return Some(());
         }
@@ -90,28 +111,34 @@ impl Details {
     pub(crate) fn read<H: HashKind>(ctx: &Context<'_>, raw: &[u8], message: bool) -> Result<Self> {
         let commit = Commit::<H>::parse(raw)?;
         let mut details = Self::default();
+        if !commit.signatures().any(|(format, _)| format == H::FORMAT) {
+            return Ok(details);
+        }
         let mut payload = Vec::new();
         let mut armor = Vec::new();
         verify_signature::split_commit(&commit, raw, &mut payload, &mut armor)?;
-        if armor.is_empty() {
+        if armor.is_empty() || !super::ready(ctx, &payload, &armor)? {
             return Ok(details);
         }
         let mut status = Vec::new();
         let mut diagnostic = Vec::new();
-        if message {
-            signature::verify_details(ctx, &payload, &armor, commit.time, &mut status, &mut diagnostic)?;
+        let result = if message {
+            signature::verify_details(ctx, &payload, &armor, commit.time, &mut status, &mut diagnostic)
         } else {
-            signature::verify_status(ctx, &payload, &armor, commit.time, true, &mut status)?;
+            signature::verify_status(ctx, &payload, &armor, commit.time, true, &mut status).map(|_| ())
+        };
+        if let Err(error) = result {
+            super::unavailable(error)?;
+            return Ok(details);
         }
         if armor.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
             details.message = status;
             details.ssh();
         } else {
             if status.split(|&b| b == b'\n').try_for_each(|line| details.status(line)).is_none() {
-                details = Self { trust: details.trust, ..Self::default() };
+                details = Self { result: Some(b'E'), trust: details.trust, ..Self::default() };
             }
-            details.result.get_or_insert(b'E');
-            if details.result == Some(b'G') && matches!(details.trust.as_slice(), b"undefined" | b"never") {
+            if details.result == Some(b'G') && matches!(details.trust.as_slice(), b"" | b"undefined" | b"never") {
                 details.result = Some(b'U');
             }
             details.message = diagnostic;

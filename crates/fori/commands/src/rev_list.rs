@@ -749,6 +749,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         matches!(
             arg.as_bytes(),
             b"--default"
+                | b"--show-signature"
+                | b"--no-show-signature"
                 | b"--commit-header"
                 | b"--no-commit-header"
                 | b"-z"
@@ -842,6 +844,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
                 b"--header" | b"--parents" | b"--timestamp" | b"--children" | b"--filter-provided-objects" => (),
                 b"--use-bitmap-index" | b"--test-bitmap" | b"--disk-usage" | b"--disk-usage=human" => (),
+                // rev-list verifies explicit pretty atoms only, not log's signature report.
+                b"--show-signature" | b"--no-show-signature" => (),
                 b"--no-commit-header" => modes.no_commit_header = true,
                 b"--commit-header" => modes.no_commit_header = false,
                 b"--color" | b"--color=always" => colour = Some(true),
@@ -1619,6 +1623,7 @@ fn show<H: HashKind>(
             if let Some(codec) = &list.header {
                 let fmt = list.pretty.as_ref().unwrap_or(&plain);
                 let encoding = commit.encoding();
+                let mut fields = crate::log::signatures::Fields::new(ctx, raw);
                 let raw = codec.convert(encoding, raw, &mut converted)?;
                 let entry = crate::pretty::Entry {
                     id: *id,
@@ -1638,7 +1643,13 @@ fn show<H: HashKind>(
                 if list.children && rewrite {
                     walk.rewritten_parents(*id, &mut rewritten)?;
                 }
-                entry.render_with_parents(fmt, &mut formatted, rewrite.then_some(rewritten.as_slice()))?;
+                if let Err(error) =
+                    entry.render_fields(fmt, &mut formatted, rewrite.then_some(rewritten.as_slice()), Some(&mut fields))
+                {
+                    // Git emits the commit prefix before verifying the pretty fields.
+                    ctx.out.write_all(&bytes).map_err(output_error)?;
+                    return Err(error);
+                }
                 if oneline || !formatted.is_empty() {
                     bytes.extend_from_slice(&formatted);
                     bytes.push(if list.pretty.is_some() { b'\n' } else { 0 });

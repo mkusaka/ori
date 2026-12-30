@@ -20,7 +20,6 @@ pub(crate) struct Format {
     pub(crate) mail_charset: Option<Vec<u8>>,
     pub(crate) raw_mail_headers: bool,
     pub(crate) notes_disabled: bool,
-    pub(crate) signature: Option<crate::log::signatures::Details>,
     pub(crate) tabs: Option<usize>,
     pub(crate) date: Vec<u8>,
     pub(crate) abbrev: bool,
@@ -313,6 +312,16 @@ impl<H: HashKind> Entry<'_, H> {
         out: &mut Vec<u8>,
         rewritten: Option<&[Id<H>]>,
     ) -> Result<()> {
+        self.render_fields(fmt, out, rewritten, None)
+    }
+
+    pub(crate) fn render_fields(
+        &self,
+        fmt: &Format,
+        out: &mut Vec<u8>,
+        rewritten: Option<&[Id<H>]>,
+        mut signatures: Option<&mut crate::log::signatures::Fields<'_, '_>>,
+    ) -> Result<()> {
         let parents = || {
             rewritten.into_iter().flatten().copied().chain(self.commit.parents().take(if rewritten.is_some() {
                 0
@@ -460,24 +469,20 @@ impl<H: HashKind> Entry<'_, H> {
                             out.extend_from_slice(b"%C");
                         }
                     }
-                    b'G' if !matches!(tail.first(), Some(b'?' | b'T' | b'G' | b'S' | b'K' | b'F' | b'P')) => {
-                        out.extend_from_slice(b"%G")
-                    }
-                    b'G' if let Some(info) = &fmt.signature => {
-                        let (&code, next) =
-                            tail.split_first().ok_or_else(|| Error::invalid("signature placeholder"))?;
-                        pattern = next;
-                        info.field(code, out)?;
-                    }
-                    b'G' if self.commit.signatures().next().is_none() => {
-                        let (&code, next) =
-                            tail.split_first().ok_or_else(|| Error::invalid("signature placeholder"))?;
-                        pattern = next;
-                        match code {
-                            b'?' => out.push(b'N'),
-                            b'T' => out.extend_from_slice(b"undefined"),
-                            b'G' | b'S' | b'K' | b'F' | b'P' => {}
-                            _ => return Err(Error::unsupported("signature placeholder")),
+                    b'G' => {
+                        // Git pretty.c checks once at the first unescaped %G, even for an unknown suffix.
+                        let info = signatures.as_deref_mut().map(|fields| fields.get::<H>()).transpose()?;
+                        if let [code @ (b'?' | b'T' | b'G' | b'S' | b'K' | b'F' | b'P'), next @ ..] = tail {
+                            pattern = next;
+                            if let Some(info) = info {
+                                info.field(*code, out)?;
+                            } else if self.commit.signatures().next().is_none() {
+                                crate::log::signatures::Details::default().field(*code, out)?;
+                            } else {
+                                return Err(Error::unsupported("pretty placeholder"));
+                            }
+                        } else {
+                            out.extend_from_slice(b"%G");
                         }
                     }
                     b'd' => self.decorate(auto.then_some(&fmt.colour), out),
@@ -497,7 +502,6 @@ impl<H: HashKind> Entry<'_, H> {
                         );
                         pattern = next;
                     }
-                    b'G' => return Err(Error::unsupported("pretty placeholder")),
                     _ => out.extend_from_slice(&[b'%', c]),
                 }
                 if let Some((pad, colour_start)) = padding.take() {

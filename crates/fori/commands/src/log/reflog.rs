@@ -38,6 +38,11 @@ fn compile(mut input: &[u8], date: &[u8]) -> Result<Vec<Field>> {
                 style.extend_from_slice(&[b'%', *key]);
                 input = rest;
             }
+            [b'G', rest @ ..] | [b'+' | b'-' | b' ', b'G', rest @ ..] => {
+                style.push(b'%');
+                style.extend_from_slice(&input[..input.len() - rest.len()]);
+                input = rest;
+            }
             [who @ (b'a' | b'c'), key @ (b'n' | b'e' | b't' | b'i' | b'I' | b's' | b'd' | b'r'), rest @ ..] => {
                 style.extend_from_slice(&[b'%', *who, *key]);
                 input = rest;
@@ -120,8 +125,10 @@ fn display<H: HashKind>(
     let mut limits = fori_history::Options::default();
     let mut parents = false;
     let mut count = false;
+    let mut quiet = false;
     let mut shown = 0;
     let mut style = pretty::Format::default();
+    let mut verify = !rev_list && ctx.repo.config.boolean("log.showsignature", false)?;
     let mut diff_args = Vec::new();
     let mut renames = Vec::new();
     let mut merge_diff = None;
@@ -143,7 +150,10 @@ fn display<H: HashKind>(
             b"--color" | b"--color=always" if rev_list => colour = Some(true),
             b"-g" | b"--walk-reflogs" if rev_list || walk == Walk::Log => (),
             b"--parents" => parents = true,
+            b"--show-signature" | b"--no-show-signature" => verify = !rev_list && value == b"--show-signature",
             b"--count" if rev_list => count = true,
+            b"--quiet" | b"--no-quiet" => quiet = rev_list && value == b"--quiet",
+            b"-q" if !rev_list => (),
             _ if crate::rev_list::walk_limit(&mut limits, value, &mut args)? => (),
             b"--commit-header" | b"--no-commit-header" if rev_list => header = value == b"--commit-header",
             b"--oneline" if rev_list => {
@@ -261,6 +271,9 @@ fn display<H: HashKind>(
         _ => (None, Some(style.custom().ok_or_else(|| Error::unsupported("reflog display format"))?)),
     };
     let oneline = template.is_none();
+    if verify {
+        crate::signature::check_verification(ctx)?;
+    }
     let template = template.unwrap_or(b" %gD: %gs");
     if !date.is_empty() {
         date_value(b"1700000000 +0000", date, &mut Vec::new())?;
@@ -596,7 +609,7 @@ fn display<H: HashKind>(
             continue;
         }
         shown += 1;
-        if count {
+        if count || quiet {
             continue;
         }
         line.clear();
@@ -637,18 +650,22 @@ fn display<H: HashKind>(
             refs: b"",
             notes: b"",
         };
+        let mut signatures = super::signatures::Fields::new(ctx, &raw);
         if rev_list {
             // rev-list uses the normal commit formatter, without log's %g fields.
-            entry.render(&standard, &mut line)?;
+            entry.render_fields(&standard, &mut line, None, Some(&mut signatures))?;
             if !line.is_empty() {
                 ctx.line(&line)?;
             }
             continue;
         }
+        if verify && !oneline && multiline.is_none() {
+            super::signatures::show(ctx, &standard.colour, id, &raw, &mut line)?;
+        }
         let who = pretty::Person::parse(record.committer, b"");
         for field in &fields {
             match field {
-                Field::Commit(fmt) => entry.render(fmt, &mut line)?,
+                Field::Commit(fmt) => entry.render_fields(fmt, &mut line, None, Some(&mut signatures))?,
                 Field::Log(b's') => line.extend_from_slice(record.message),
                 Field::Log(b'n') => line.extend_from_slice(who.name),
                 Field::Log(b'e') => line.extend_from_slice(who.email),
@@ -678,6 +695,9 @@ fn display<H: HashKind>(
             }
         }
         if multiline.is_some() {
+            if verify {
+                super::signatures::show(ctx, &standard.colour, id, &raw, &mut line)?;
+            }
             body.clear();
             entry.render(&standard, &mut body)?;
         }
@@ -737,7 +757,8 @@ fn display<H: HashKind>(
         }
     }
     if count {
-        writeln!(ctx.out, "{shown}").map_err(crate::output_error)?;
+        // Quiet rev-list skips the counting callback, not the traversal limit.
+        writeln!(ctx.out, "{}", if quiet { 0 } else { shown }).map_err(crate::output_error)?;
     }
     if let Some(diff) = diff {
         diff.report_rename_limit();

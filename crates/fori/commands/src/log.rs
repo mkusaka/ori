@@ -1999,11 +1999,10 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             } else {
                 None
             };
-            if let Some(pattern) = opts.fmt.custom()
-                && pattern.windows(3).any(|p| matches!(p, [b'%', b'G', b'?' | b'T' | b'G' | b'S' | b'K' | b'F' | b'P']))
-            {
-                opts.fmt.signature =
-                    Some(signatures::Details::read::<H>(ctx, signed_bytes, pattern.windows(3).any(|p| p == b"%GG"))?);
+            let mut report = Vec::new();
+            // An explicit report precedes any separate verification requested by %G fields.
+            if opts.verify && opts.fmt.custom().is_some() {
+                signatures::show(ctx, &opts.fmt.colour, id, signed_bytes, &mut report)?;
             }
             let start = out.len();
             note.clear();
@@ -2038,7 +2037,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                         filter.highlight(&highlighted, &mut out)?;
                     }
                 } else {
-                    entry.render_with_parents(&opts.fmt, &mut out, display_parents)?;
+                    let mut fields = signatures::Fields::new(ctx, signed_bytes);
+                    entry.render_fields(&opts.fmt, &mut out, display_parents, Some(&mut fields))?;
                 }
                 // Both styles return before the normal notes trailer.
                 if matches!(opts.fmt.style.as_slice(), b"raw" | b"oneline") {
@@ -2049,17 +2049,23 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 }
             }
             if opts.verify {
-                let mut report = Vec::new();
-                signatures::show(ctx, &opts.fmt.colour, id, signed_bytes, &mut report)?;
+                let title = out.get(start..).unwrap_or_default();
+                let offset = if opts.fmt.custom().is_some() {
+                    0
+                } else if opts.fmt.style == b"oneline" {
+                    title.iter().position(|&c| c == b' ').map_or(0, |p| p + 1)
+                } else {
+                    title.iter().position(|&c| c == b'\n').map_or(0, |p| p + 1)
+                };
+                if opts.fmt.custom().is_none()
+                    && let Err(error) = signatures::show(ctx, &opts.fmt.colour, id, signed_bytes, &mut report)
+                {
+                    if !defer {
+                        ctx.out.write_all(&out[..start + offset]).map_err(output_error)?;
+                    }
+                    return Err(error);
+                }
                 if !report.is_empty() {
-                    let title = out.get(start..).unwrap_or_default();
-                    let offset = if opts.fmt.custom().is_some() {
-                        0
-                    } else if opts.fmt.style == b"oneline" {
-                        title.iter().position(|&c| c == b' ').map_or(0, |p| p + 1)
-                    } else {
-                        title.iter().position(|&c| c == b'\n').map_or(0, |p| p + 1)
-                    };
                     out.splice(start + offset..start + offset, report);
                 }
             }

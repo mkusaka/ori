@@ -1208,7 +1208,7 @@ def reflog_tag_order(r):
         yield step('log', '-g', '--format=%gD:%s', *flags, '--all')
 
 
-def signature_capture(r, armor):
+def signed_fixture(r, armor=b'PGP SIGNATURE'):
     seed(r)
     raw = r.setup('cat-file', 'commit', 'HEAD')
     key = b'gpgsig-sha256' if r.algo == 'sha256' else b'gpgsig'
@@ -1225,6 +1225,11 @@ echo '[GNUPG:] TRUST_FULLY'
 echo diagnostic >&2
 ''').chmod(0o755)
     r.setup('config', 'gpg.program' if armor == b'PGP SIGNATURE' else 'gpg.x509.program', './verify')
+    return signed
+
+
+def signature_capture(r, armor):
+    signed = signed_fixture(r, armor)
     fmt = '--format=%G? %GT %GK %GS %GF %GP%n%GG%GG'
     for cmd in (('log', '-1'), ('show', '-s')):
         yield step(*cmd, fmt, signed)
@@ -1241,6 +1246,163 @@ def signature_pgp_capture(r):
 
 def signature_x509_capture(r):
     yield from signature_capture(r, b'SIGNED MESSAGE')
+
+
+def signature_escape(r):
+    signed = signed_fixture(r)
+    r.write('calls', b'')
+    for fmt in ('%%G?', '%%GG %%GS', '%x25G?', '%%%G?', '%%%%GK', '%G?%%GG'):
+        yield step('log', '-1', '--format=' + fmt, signed)
+        yield step('hash-object', 'calls')
+    yield step('show', '-s', '--format=%%GG', signed)
+    yield step('hash-object', 'calls')
+
+
+def signature_modifiers(r):
+    signed = signed_fixture(r)
+    for fmt in ('%+G?', '% GG', '%-GT', '%+GS % GF % GK % GP', '%<(12)%+GS'):
+        yield step('show', '-s', '--format=' + fmt, signed)
+        yield step('hash-object', 'calls')
+
+
+def signature_revisions(r):
+    signed = signed_fixture(r)
+    r.write('calls', b'')
+    for flags in (('--show-signature',), ('--show-signature', '--format=%s'), ('--format=%GG%GG',),
+                  ('--format=%G? %GT %GK %GS %GF %GP',), ('--no-show-signature', '--format=%+G?'),
+                  ('--no-commit-header', '--format=%GG'), ('--format=%G?', '--grep=absent')):
+        yield step('rev-list', '-1', *flags, signed)
+        yield step('hash-object', 'calls')
+
+
+def signature_reflogs(r):
+    signed = signed_fixture(r)
+    r.setup('update-ref', '-m', 'signed', 'refs/heads/main', signed)
+    r.write('calls', b'')
+    for cmd in (('log', '-g'), ('reflog', 'show'), ('rev-list', '--walk-reflogs')):
+        for fmt in ('%%G?%gd%%GG', '%G?%gD%GG%GS', '%+G?%gD%-GT % GG %GK', '%GG%gs%GG'):
+            yield step(*cmd, '-1', '--format=' + fmt, 'HEAD')
+            yield step('hash-object', 'calls')
+
+
+def signature_quiet(r):
+    signed = signed_fixture(r)
+    r.setup('update-ref', '-m', 'signed', 'refs/heads/main', signed)
+    r.write('calls', b'')
+    for cmd in (('rev-list', '--walk-reflogs'), ('log', '-g'), ('reflog', 'show')):
+        for flags in (('--quiet',), ('--quiet', '--no-quiet')):
+            yield step(*cmd, '-1', *flags, '--format=%G?', 'HEAD')
+            yield step('hash-object', 'calls')
+    yield step('rev-list', '--walk-reflogs', '--quiet', '--count', 'HEAD')
+    yield step('log', '-g', '-1', '-q', '--format=%GG', 'HEAD')
+
+
+def signature_reports(r):
+    signed = signed_fixture(r)
+    r.setup('update-ref', '-m', 'signed', 'refs/heads/main', signed)
+    r.write('calls', b'')
+    for cmd in (('log', '-g'), ('reflog', 'show'), ('rev-list', '--walk-reflogs')):
+        for fmt in ('--oneline', '--pretty=short', '--format=%s'):
+            yield step(*cmd, '-1', '--show-signature', fmt, 'HEAD')
+            yield step('hash-object', 'calls')
+    yield step('-c', 'log.showSignature=true', 'log', '-g', '-1', '--format=%s', 'HEAD')
+    yield step('-c', 'log.showSignature=true', 'log', '-g', '-1', '--no-show-signature', '--format=%s', 'HEAD')
+    yield step('hash-object', 'calls')
+
+
+def signature_report_order(r):
+    signed = signed_fixture(r)
+    r.setup('update-ref', '-m', 'signed', 'refs/heads/main', signed)
+    r.write('verify', b'''#!/bin/sh
+cat >/dev/null
+echo check >>calls
+wc -l <calls >&2
+''').chmod(0o755)
+    for cmd in (('log',), ('show', '-s'), ('log', '-g'), ('reflog', 'show')):
+        yield step(*cmd, '-1', '--show-signature', '--format=%GG:%GG', 'HEAD')
+        yield step('hash-object', 'calls')
+
+
+def signature_unavailable(r):
+    signed = signed_fixture(r)
+    for program in ('false', 'true', 'absent-verifier', './missing'):
+        yield step('-c', 'gpg.program=' + program, 'log', '-1', '--show-signature', '--format=%s', signed)
+        yield step('-c', 'gpg.program=' + program, 'show', '-s', '--format=%G? %GT %GG', signed)
+
+
+def signature_grades(r):
+    signed = signed_fixture(r)
+    r.setup('update-ref', '-m', 'signed', 'refs/heads/main', signed)
+    for trust in ('', 'NEVER', 'UNDEFINED', 'MARGINAL', 'FULLY', 'ULTIMATE', 'UNKNOWN'):
+        script = b'''#!/bin/sh
+cat >/dev/null
+echo '[GNUPG:] GOODSIG ABC Signer'
+echo '[GNUPG:] VALIDSIG ABC 2023-11-14 1700000000 0 4 0 1 10 00 DEF'
+echo diagnostic >&2
+'''
+        if trust:
+            script += f"echo '[GNUPG:] TRUST_{trust} 0 pgp'\n".encode()
+        r.write('verify', script).chmod(0o755)
+        yield step('log', '-1', '--format=%G? %GT %GS %GK %GF %GP %GG')
+        yield step('refs', 'list', '--format=%(signature:grade) %(signature:trustlevel) %(signature:signer)',
+                   'refs/heads/main')
+
+
+def signature_listing(r):
+    signed = signed_fixture(r)
+    r.setup('update-ref', 'refs/heads/main', signed)
+    r.write('calls', b'')
+    r.write('silent', b'''#!/bin/sh
+cat >/dev/null
+echo check >>calls
+echo diagnostic >&2
+exit 1
+''').chmod(0o755)
+    for program in ('./silent', 'absent-verifier', './missing'):
+        for fmt in ('%(signature:grade)|%(signature:trustlevel)', '%(signature:grade)|%(signature)|%(signature:key)'):
+            yield step('-c', 'gpg.program=' + program, 'refs', 'list', '--format=' + fmt, 'refs/heads/main')
+            yield step('hash-object', 'calls')
+
+
+def signature_ssh_config(r):
+    signed = signed_fixture(r, b'SSH SIGNATURE')
+    r.setup('config', 'gpg.ssh.program', './verify')
+    r.write('calls', b'')
+    yield step('log', '-1', '--show-signature', '--format=%s', signed)
+    yield step('show', '-s', '--format=%G? %GT %GG', signed)
+    r.setup('update-ref', 'refs/heads/main', signed)
+    yield step('refs', 'list', '--format=%(signature:grade)|%(signature)', 'refs/heads/main')
+    yield step('hash-object', 'calls')
+
+
+def signature_invalid(r, armor):
+    signed = signed_fixture(r)
+    raw = r.setup('cat-file', 'commit', signed)
+    identity = next(line for line in raw.splitlines() if line.startswith(b'committer '))
+    r.write('calls', b'')
+    if armor:
+        variants = (raw.replace(b'PGP SIGNATURE', b'UNKNOWN'),
+                    raw.replace(b'-----BEGIN PGP SIGNATURE-----', b'bad\n -----BEGIN PGP SIGNATURE-----'))
+    else:
+        variants = (raw.replace(identity, b'committer invalid'), raw.replace(identity + b'\n', b''),
+                    raw.replace(identity, b'committer Test <test@example.org>'))
+    for data in variants:
+        oid = r.setup('hash-object', '--literally', '-w', '-t', 'commit', '--stdin', data=data).strip().decode()
+        try:
+            yield step('log', '-1', '--format=%G? %GT %GG', oid)
+            yield step('show', '-s', '--show-signature', '--format=%s', oid)
+            yield step('rev-list', '-1', '--format=%G?', oid)
+            yield step('hash-object', 'calls')
+        finally:
+            (r.root / '.git/objects' / oid[:2] / oid[2:]).unlink()
+
+
+def signature_bad_armor(r):
+    yield from signature_invalid(r, True)
+
+
+def signature_identity(r):
+    yield from signature_invalid(r, False)
 
 
 def reflog_formats(r):
@@ -3455,6 +3617,19 @@ cases = {
     'revision.reflog-tag-missing': reflog_tag_missing,
     'revision.signature-pgp-capture': signature_pgp_capture,
     'revision.signature-x509-capture': signature_x509_capture,
+    'revision.signature-escape': signature_escape,
+    'revision.signature-modifiers': signature_modifiers,
+    'revision.signature-revisions': signature_revisions,
+    'revision.signature-reflogs': signature_reflogs,
+    'revision.signature-reports': signature_reports,
+    'revision.signature-quiet': signature_quiet,
+    'revision.signature-report-order': signature_report_order,
+    'revision.signature-unavailable': signature_unavailable,
+    'revision.signature-ssh-config': signature_ssh_config,
+    'revision.signature-grades': signature_grades,
+    'revision.signature-listing': signature_listing,
+    'revision.signature-bad-armor': signature_bad_armor,
+    'revision.signature-identity': signature_identity,
     'revision.reflog-formats': reflog_formats,
     'revision.history-options': history_options,
     'revision.bisect-mailmap': bisect_mailmap,

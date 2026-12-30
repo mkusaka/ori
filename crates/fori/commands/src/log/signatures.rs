@@ -5,7 +5,38 @@ use fori_history::{Commit, Tag};
 use std::io::Write;
 
 mod details;
-pub(crate) use details::Details;
+pub(crate) use details::{Details, Fields};
+
+fn ready(ctx: &Context<'_>, payload: &[u8], armor: &[u8]) -> Result<bool> {
+    signature::check_verification(ctx)?;
+    fori_history::check_armor(armor)?;
+    if !fori_history::has_signer(payload) {
+        return Ok(false);
+    }
+    if armor.starts_with(b"-----BEGIN SSH SIGNATURE-----")
+        && ctx.repo.config.get("gpg.ssh.allowedsignersfile").is_none()
+    {
+        eprintln!("error: gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+// A verifier that could not start has no display status. Never mask other I/O failures.
+fn unavailable(error: fori_core::Error) -> Result<()> {
+    let fori_core::Reason::Io { action: "start", path, source } = error.reason() else { return Err(error) };
+    if !matches!(source.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) {
+        return Err(error);
+    }
+    let message = source.to_string();
+    let reason = message.split_once(" (os error ").map_or(message.as_str(), |(text, _)| text);
+    if path.components().count() > 1 {
+        eprintln!("fatal: cannot exec '{}': {reason}", path.display());
+    } else {
+        eprintln!("error: cannot run {}: {reason}", path.display());
+    }
+    Ok(())
+}
 
 fn report(
     ctx: &Context<'_>,
@@ -15,12 +46,21 @@ fn report(
     time: u64,
     mut message: Vec<u8>,
     out: &mut Vec<u8>,
-) {
-    let before = message.len();
-    let good = !armor.is_empty() && signature::verify_to(ctx, payload, armor, time, &mut message).unwrap_or(false);
-    if !good && message.len() == before {
+) -> Result<()> {
+    let good = if armor.is_empty() {
+        false
+    } else if !ready(ctx, payload, armor)? {
         message.extend_from_slice(b"No signature\n");
-    }
+        false
+    } else {
+        match signature::verify_to(ctx, payload, armor, time, &mut message) {
+            Ok(good) => good,
+            Err(error) => {
+                unavailable(error)?;
+                false
+            }
+        }
+    };
     let code = if good { color.slot("frag", b"\x1b[36m") } else { color.slot("whitespace", b"\x1b[41m") };
     for line in message.split_inclusive(|&b| b == b'\n') {
         out.extend_from_slice(code);
@@ -30,6 +70,7 @@ fn report(
             out.push(b'\n');
         }
     }
+    Ok(())
 }
 
 pub(super) fn show<H: HashKind>(
@@ -45,7 +86,7 @@ pub(super) fn show<H: HashKind>(
         let mut armor = Vec::new();
         verify_signature::split_commit(&commit, raw, &mut payload, &mut armor)?;
         if !armor.is_empty() {
-            report(ctx, color, &payload, &armor, commit.time, Vec::new(), out);
+            report(ctx, color, &payload, &armor, commit.time, Vec::new(), out)?;
         }
     }
     for header in commit.headers().filter(|h| h.bytes.starts_with(b"mergetag ")) {
@@ -79,7 +120,7 @@ pub(super) fn show<H: HashKind>(
         }
         let mut unsigned = Vec::new();
         let (payload, armor) = verify_signature::split_tag(&tag, &content, &mut unsigned)?;
-        report(ctx, color, payload, armor, tag.time, message, out);
+        report(ctx, color, payload, armor, tag.time, message, out)?;
     }
     Ok(())
 }
