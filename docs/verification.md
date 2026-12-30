@@ -1986,6 +1986,29 @@ actual append under its prefix-copy contract. This does not verify the
 offset, path validation, stage ordering or extension contents. Allocation
 is assumed to succeed.
 
+### F79 — index header, checksum boundary and extension offsets
+
+`Index::decode` uses `index/src/envelope.rs::read` to split the stored
+checksum from the body before inspecting `DIRC`. The production reader
+checks the signature, accepts versions 2 through 4 and reads the exact
+big-endian entry count. A bad signature or incomplete version is invalid.
+A complete unsupported version takes precedence over a truncated count.
+Success leaves exactly the bytes from offset 12 up to the trailer for the
+row and extension readers. This checks the stored trailer's position and
+length, not its digest.
+
+`compat/verify/fori_envelope.rs` passes the remaining size and count to
+F76's `scan::admit` for bodies fitting `u32` and widths that fit with the
+42 fixed bytes. For any consumed prefix of that post-header slice, the
+first extension offset equals 12 plus the prefix length. The harness runs
+F36's `sections::read` on the remaining suffix. Induction over its parse
+shows that every retained range has its own matching tag and big-endian
+length in the original image, including after skipped optional records.
+F35's `dispatch::first` selects a matching payload after the rows and
+before the trailer. Allocation is assumed to succeed. This does not prove
+that the actual row scan picks a particular boundary, check payload
+semantics or verify the enclosing `Index::decode` error mapping.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

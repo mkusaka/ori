@@ -11,6 +11,7 @@ mod decode;
 mod dispatch;
 mod emit;
 mod encode;
+mod envelope;
 mod extension;
 mod fixed;
 mod flags;
@@ -39,7 +40,7 @@ pub use undo::ResolveUndo;
 mod untracked;
 mod untracked_builder;
 mod varint;
-use decode::{bad, take, word};
+use decode::bad;
 use dispatch::Extension;
 pub use flags::Flags;
 use fori_core::{Error, FileDigest, HashKind, Id, Result};
@@ -98,18 +99,13 @@ impl<H: HashKind> Index<H> {
         Self::decode::<true, true>(bytes, time, nanos)
     }
     fn decode<const RANGES: bool, const RACY: bool>(bytes: Vec<u8>, time: Timestamp, nanos: bool) -> Result<Self> {
-        let (body, trailer) =
-            bytes.split_at_checked(bytes.len().checked_sub(H::LEN).ok_or_else(bad)?).ok_or_else(bad)?;
+        let envelope::Envelope { body, trailer, rows, version, count } =
+            envelope::read(&bytes, H::LEN).map_err(|e| match e {
+                envelope::Failure::Invalid => bad(),
+                envelope::Failure::Version => Error::unsupported("index version"),
+            })?;
         let checksum = Id::<H>::from_bytes(trailer).ok_or_else(bad)?;
-        let mut data = body;
-        if take(&mut data, 4)? != b"DIRC" {
-            return Err(bad());
-        }
-        let version = word(&mut data)?;
-        if !(2..=4).contains(&version) {
-            return Err(Error::unsupported("index version"));
-        }
-        let count = word(&mut data)? as usize;
+        let mut data = rows;
         let layout = layout::Layout::read::<H, RANGES, RACY>(&mut data, body, count, version, time, nanos)?;
         let end = body.len() - data.len();
         let extensions = sections::read(data, body.len()).map_err(|failure| match failure {

@@ -68,6 +68,43 @@ fn split_links_require_a_matching_plain_base_and_complete_bitmap_pair() -> Resul
 }
 
 #[test]
+fn index_header_never_borrows_count_or_version_bytes_from_the_trailer() -> Result<()> {
+    use fori_core::{Reason, Sha256};
+
+    fn check<H: HashKind>() -> Result<()> {
+        let mut header = *b"DIRC\0\0\0\x02\0\0\0\0";
+        for version in [1, 2, 3, 4, 5, 0x0100_0002] {
+            header[4..8].copy_from_slice(&u32::to_be_bytes(version));
+            for cut in 0..=12 {
+                let mut bytes = header[..cut].to_vec();
+                bytes.resize(cut + H::LEN, 0);
+                let result = Index::<H>::parse(bytes);
+                if cut >= 8 && !(2..=4).contains(&version) {
+                    assert!(matches!(result, Err(e) if matches!(e.reason(), Reason::Unsupported(_))));
+                } else if cut < 12 {
+                    assert!(matches!(result, Err(e) if matches!(e.reason(), Reason::Corrupt(_))));
+                } else {
+                    let index = result?;
+                    assert_eq!(index.version(), version);
+                    assert_eq!(index.end, 12);
+                    assert!(index.is_empty());
+                }
+            }
+        }
+        let mut bytes = b"DIRC\0\0\0\x04\0\0\0\0TEST\0\0\0\x01xREUC\0\0\0\x02yz".to_vec();
+        let trailer = vec![0xa5; H::LEN];
+        bytes.extend_from_slice(&trailer);
+        let index = Index::<H>::parse(bytes)?;
+        assert_eq!(index.end, 12);
+        assert_eq!(index.extension(b"REUC"), Some(b"yz".as_slice()));
+        assert_eq!(index.checksum().as_bytes(), trailer);
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn extension_scan_never_reads_a_header_from_the_trailer() -> Result<()> {
     use fori_core::{Reason, Sha256};
 

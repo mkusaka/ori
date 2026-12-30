@@ -137,6 +137,7 @@ INDEX_ADDITIONS = "crates/fori/index/src/split/additions.rs"
 INDEX_BASE = "crates/fori/index/src/split/base.rs"
 INDEX_RANK = "crates/fori/index/src/split/rank.rs"
 INDEX_SECTIONS = "crates/fori/index/src/sections.rs"
+INDEX_ENVELOPE = "crates/fori/index/src/envelope.rs"
 INDEX_DISPATCH = "crates/fori/index/src/dispatch.rs"
 INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
 INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
@@ -1604,6 +1605,24 @@ PROOFS = [
         ("read", V4_FIELDS, "let expected = flags::expected(h.bits);", "let expected = flags::expected(h.extra);", "postcondition not satisfied"),
         ("read", V4_FIELDS, "bits: h.bits, field, start, len: parts.len", "bits: h.bits, field: c.data, start, len: parts.len", "postcondition not satisfied"),
         ("read", V4_FIELDS, "bits: h.bits, field, start, len: parts.len", "bits: h.bits, field, start: c.used, len: parts.len", "postcondition not satisfied"),
+    ]),
+    ("F79", "verus", "compat/verify/fori_envelope.rs", set(), [
+        ("word", INDEX_ENVELOPE, "(s[at] as u32) * 0x1000000", "(s[at] as u32) * 0x10000", "postcondition not satisfied"),
+        ("word", INDEX_ENVELOPE, "s[at + 3] as u32", "s[at + 2] as u32", "postcondition not satisfied"),
+        ("read", INDEX_ENVELOPE, "bytes.len().checked_sub(width)", "bytes.len().checked_sub(20)", "postcondition not satisfied"),
+        ("read", INDEX_ENVELOPE, "bytes.split_at_checked(end)", "bytes.split_at_checked(bytes.len())", "postcondition not satisfied"),
+        ("read", INDEX_ENVELOPE, "end < 8 || word", "end < 12 || word", "postcondition not satisfied"),
+        ("read", INDEX_ENVELOPE, "word(body, 0) != 0x4449_5243", "word(body, 0) == 0x4449_5243", "postcondition not satisfied"),
+        ("read", INDEX_ENVELOPE, "let version = word(body, 4);", "let version = word(body, 0);", "postcondition not satisfied"),
+        ("read", INDEX_ENVELOPE, "(2..=4).contains", "(1..=4).contains", "postcondition not satisfied"),
+        ("read", INDEX_ENVELOPE, "(2..=4).contains", "(2..=3).contains", "postcondition not satisfied"),
+        ("read", INDEX_ENVELOPE, "return Err(Failure::Version);", "return Err(Failure::Invalid);", "postcondition not satisfied"),
+        ("read", INDEX_ENVELOPE, "body.split_at_checked(12)", "body.split_at_checked(13)", "assertion failed"),
+        ("read", INDEX_ENVELOPE, "word(body, 8) as usize", "word(body, 4) as usize", "postcondition not satisfied"),
+        ("read", INDEX_ENVELOPE, "Ok(Envelope { body, trailer, rows, version, count })", "Ok(Envelope { body: bytes, trailer, rows, version, count })", "postcondition not satisfied"),
+        ("read", INDEX_ENVELOPE, "Ok(Envelope { body, trailer, rows, version, count })", "Ok(Envelope { body, trailer: rows, rows, version, count })", "postcondition not satisfied"),
+        ("read", INDEX_ENVELOPE, "Ok(Envelope { body, trailer, rows, version, count })", "Ok(Envelope { body, trailer, rows: body, version, count })", "postcondition not satisfied"),
+        ("read", INDEX_SECTIONS, "extension::payload(&mut rest, body, len as usize)", "extension::payload(&mut rest, input.len(), len as usize)", "invariant not satisfied at end of loop body"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
