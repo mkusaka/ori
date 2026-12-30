@@ -1,5 +1,5 @@
 //! Explicit third-party helpers. Keep the control reader attached when switching to pack bytes.
-use super::transport_error;
+use super::{source::Peer, transport_error};
 use crate::{bundle, effects::claim::Claimed};
 mod batch;
 pub(crate) use batch::{Batch, Controls, Operation};
@@ -151,37 +151,73 @@ pub(super) fn start(cwd: &Path, name: &str, address: &OsStr, alias: &[u8], objec
 }
 
 impl Helper {
-    pub(super) fn import_only(&self) -> bool {
-        !self.connect && self.import && !self.mapped
-    }
-
-    pub(super) fn connect(mut self, push: bool) -> Result<Negotiated> {
-        self.upload.output = Box::new(ScopedOutput { output: self.upload.output, _dir: self.dir });
-        if push && !self.connect && self.export {
+    pub(super) fn open(mut self, operation: Operation, controls: Controls<'_>) -> Result<Peer> {
+        let push = operation == Operation::Push;
+        let batch = match operation {
+            Operation::List => self.fetch || self.import,
+            Operation::Fetch => self.fetch,
+            Operation::Push => self.push,
+        };
+        if self.connect || batch {
+            let accepted = self.standard_options(&controls)?;
+            if self.try_connect(operation)? {
+                self.upload.output = Box::new(ScopedOutput { output: self.upload.output, _dir: self.dir });
+                return Negotiated::start(self.upload).map(Peer::Wire).map_err(transport_error);
+            }
+            if !accepted {
+                return Err(Error::unsupported("remote helper declined requested option"));
+            }
+            if batch {
+                return self.list(operation, controls).map(Peer::Helper);
+            }
+            return Err(Error::unsupported("remote helper declined connect"));
+        }
+        if !push && (controls.progress.is_some() || controls.verbose != 0) {
+            return Err(Error::unsupported("helper progress or verbosity without fetch capability"));
+        }
+        if operation == Operation::Fetch && self.import && !self.mapped {
+            return self.import().map(Peer::Bundle);
+        }
+        if push && self.export {
+            self.upload.output = Box::new(ScopedOutput { output: self.upload.output, _dir: self.dir });
             self.upload.input.write_all(b"list for-push\n").map_err(transport_error)?;
             let mut input = BufReader::new(self.upload.output);
             if !line(&mut input)?.is_empty() {
                 return Err(Error::unsupported("helper export requires an empty destination"));
             }
             self.upload.output = Box::new(input);
-            return Ok(Negotiated::empty_export(self.upload, export_branch));
+            return Ok(Peer::Wire(Negotiated::empty_export(self.upload, export_branch)));
         }
+        Err(Error::unsupported("remote helper without connect"))
+    }
+
+    // transport-helper.c:run_connect. A blank line can share a read with the wire greeting.
+    fn try_connect(&mut self, operation: Operation) -> Result<bool> {
         if !self.connect {
-            return Err(Error::unsupported("remote helper without connect"));
+            return Ok(false);
         }
-        let request: &[u8] = if push { b"connect git-receive-pack\n" } else { b"connect git-upload-pack\n" };
+        let request: &[u8] = match operation {
+            Operation::Push => b"connect git-receive-pack\n",
+            _ => b"connect git-upload-pack\n",
+        };
         self.upload.input.write_all(request).map_err(transport_error)?;
-        let mut input = BufReader::new(self.upload.output);
-        if !line(&mut input)?.is_empty() {
-            return Err(Error::unsupported("remote helper declined connect"));
+        let mut input = BufReader::new(std::mem::replace(&mut self.upload.output, Box::new(io::empty())));
+        match line(&mut input)?.as_slice() {
+            b"" => {
+                self.upload.output = Box::new(input);
+                Ok(true)
+            }
+            b"fallback" if input.buffer().is_empty() => {
+                self.upload.output = input.into_inner();
+                Ok(false)
+            }
+            _ => Err(Error::invalid("unexpected helper connect response")),
         }
-        self.upload.output = Box::new(input);
-        Negotiated::start(self.upload).map_err(transport_error)
     }
 
     // A marks-free full snapshot goes through the native importer in a private bare repo.
     // Never let stream commands name the caller's refs or choose marks paths.
-    pub(super) fn import(mut self) -> Result<bundle::Source> {
+    fn import(mut self) -> Result<bundle::Source> {
         self.upload.input.write_all(b"list\n").map_err(transport_error)?;
         let mut input = BufReader::new(self.upload.output);
         let mut branch = None;

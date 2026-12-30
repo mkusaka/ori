@@ -47,13 +47,12 @@ pub(crate) struct Batch {
 }
 
 impl Helper {
-    pub(crate) fn batch(&self, operation: Operation) -> bool {
-        !self.connect
-            && match operation {
-                Operation::List => self.fetch || self.import,
-                Operation::Fetch => self.fetch,
-                Operation::Push => self.push,
-            }
+    // Wire mode handles progress and verbosity itself; batch mode needs explicit settings honored.
+    pub(super) fn standard_options(&mut self, controls: &Controls<'_>) -> Result<bool> {
+        let progress = self.option(&format!("progress {}", controls.show_progress()), false)?;
+        let verbosity = if controls.quiet { 0 } else { u16::from(controls.verbose) + 1 };
+        let verbose = self.option(&format!("verbosity {verbosity}"), false)?;
+        Ok((progress || controls.progress.is_none()) && (verbose || verbosity == 1))
     }
     fn option(&mut self, value: &str, required: bool) -> Result<bool> {
         if !self.option {
@@ -88,14 +87,9 @@ impl Helper {
         Ok(())
     }
 
-    pub(crate) fn list(mut self, operation: Operation, controls: Controls<'_>) -> Result<Box<Batch>> {
+    pub(super) fn list(mut self, operation: Operation, controls: Controls<'_>) -> Result<Box<Batch>> {
         let inspect = operation == Operation::List;
         let push = operation == Operation::Push;
-        // transport-helper.c: standard_options sends the transport verbosity plus one.
-        let progress = controls.show_progress();
-        self.option(&format!("progress {progress}"), controls.progress.is_some())?;
-        let verbosity = if controls.quiet { 0 } else { u16::from(controls.verbose) + 1 };
-        self.option(&format!("verbosity {verbosity}"), verbosity != 1)?;
         if controls.atomic {
             self.option("atomic true", true)?;
         }
@@ -212,6 +206,14 @@ impl Helper {
 }
 
 impl Batch {
+    // Git probes again before transfer. Never apply a batch plan to a different wire advertisement.
+    fn confirm_batch(&mut self) -> Result<()> {
+        if self.helper.try_connect(self.operation)? {
+            return Err(Error::unsupported("remote helper changed mode after listing"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn emit<H: HashKind>(&self, mut emit: impl FnMut(Reference<'_, H>) -> io::Result<()>) -> io::Result<()> {
         for Listed { name, hex, symref, peeled } in &self.refs {
             let symref = symref.as_deref();
@@ -248,6 +250,7 @@ impl Batch {
             return Err(Error::unsupported("unadvertised helper fetch"));
         }
         commands.push(b'\n');
+        self.confirm_batch()?;
         let upload = &mut self.helper.upload;
         upload.input.write_all(&commands).map_err(transport_error)?;
         let mut input = BufReader::new(&mut upload.output);
@@ -319,6 +322,7 @@ impl Batch {
             commands.push(b'\n');
         }
         commands.push(b'\n');
+        self.confirm_batch()?;
         self.helper.upload.input.write_all(&commands).map_err(transport_error)?;
         let mut input = BufReader::new(&mut self.helper.upload.output);
         let mut statuses: Vec<_> = changes.iter().map(|_| Status::Missing).collect();
