@@ -2580,6 +2580,29 @@ wiring in `Layout::read`. This composition starts after field decoding and
 excludes failures in reading later fields, allocation, full directory-table
 construction and extension admission.
 
+### F103 — interleaved plain field and compact validation errors (F82 root)
+
+`compat/verify/plain_validation.rs` starts at the first v2 or v3 row with
+a supplied count and byte-sized object ID width. Production `scan::admit`
+rejects an impossible minimum size without advancing the cursor. Otherwise
+the harness calls `header::read`, `flags::expected`, `uncompressed::read`
+and `name::path` before applying F102's `step` to the decoded path, mode
+and both flag words. It uses verified big-endian and first-NUL witnesses.
+
+A sequence of proof-only states records the unread bytes, predecessor and
+sparse flag. Each transition consumes one complete field, including its
+row-relative padding, and accepts that row under the full-path policy.
+Success accounts for exactly the declared count. On failure, the reported
+ordinal counts only accepted rows. A header failure leaves F73's partial
+cursor, a name failure leaves the first name byte unread, and a validation
+failure consumes the entire offending row but nothing from its successor.
+A later field error cannot override an earlier policy failure.
+
+The input is at most `u32::MAX` bytes and the initial predecessor is empty.
+This checks the composition of production helpers, not `Layout::read`'s
+closure or the `scan::collect` driver here. It excludes the envelope,
+allocation, v4 expansion, full directory ranges and extension admission.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

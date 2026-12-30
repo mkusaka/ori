@@ -297,6 +297,40 @@ fn storage_budget_and_span_preserve_the_last_32_bit_coordinate() {
 }
 
 #[test]
+fn plain_compact_scan_rejects_fields_before_order_and_order_before_the_next_header() {
+    use fori_core::{Reason, Sha1};
+
+    // Row one is "b". Row two has extended flags, a reversed name and bad
+    // padding. Row three has unsupported flags even after row two is repaired.
+    let mut bytes = [0u8; 64 + 72 + 64];
+    bytes[61..63].copy_from_slice(b"\x01b");
+    let second = 64;
+    let third = second + 72;
+    bytes[second + 60..second + 65].copy_from_slice(b"\x40\x01\0\x01a");
+    bytes[third - 1] = 1;
+    bytes[third + 60..].copy_from_slice(b"\x40\0\0\x01");
+    let check = |bytes: &[u8], at: usize, unsupported: bool, message: &str| {
+        let mut data = bytes;
+        let Err(error) = Layout::read::<Sha1, false, false>(&mut data, bytes, 3, 3, Timestamp::default(), false) else {
+            panic!("accepted invalid rows")
+        };
+        match error.reason() {
+            Reason::Unsupported(s) if unsupported => assert_eq!(s, message),
+            Reason::Corrupt(s) if !unsupported => assert_eq!(s, message),
+            _ => panic!("unexpected validation error: {error}"),
+        }
+        assert_eq!(data, &bytes[at..]);
+    };
+    check(&bytes, second + 64, true, "index entry flags");
+    bytes[second + 63] = 0;
+    check(&bytes, second + 64, false, "malformed index");
+    bytes[third - 1] = 0;
+    check(&bytes, third, false, "unordered index entries");
+    bytes[second + 64] = b'c';
+    check(&bytes, bytes.len(), true, "index entry flags");
+}
+
+#[test]
 fn plain_scan_tracks_relative_padding_across_mixed_headers() -> Result<()> {
     use fori_core::Sha256;
 

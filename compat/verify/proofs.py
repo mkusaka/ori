@@ -156,6 +156,7 @@ INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
 INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
 INDEX_COMPONENTS = "crates/fori/index/src/layout/components.rs"
 ROW_VALIDATION = "compat/verify/row_validation.rs"
+PLAIN_VALIDATION = "compat/verify/plain_validation.rs"
 INDEX_RANGES = "crates/fori/index/src/layout/ranges.rs"
 ANCESTORS = "compat/verify/ancestors.rs"
 DIRECTORY_KEYS = "compat/verify/directory_keys.rs"
@@ -1855,6 +1856,20 @@ PROOFS = [
         ("step", ROW_VALIDATION, "return Err(Error::Overlap)", "return Err(Error::Sparse)", "postcondition not satisfied"),
         ("step", ROW_VALIDATION, "sparse || tree))", "tree))", "postcondition not satisfied"),
         ("scan", ROW_VALIDATION, "return Err((i, e))", "return Err((0, e))", "postcondition not satisfied"),
+        ("admit", LAYOUT_SCAN, "(count <= available / minimum).then_some", "(count < available / minimum).then_some", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "return Err(Failure::Truncated);", "return Err(Failure::Unsupported);", "postcondition not satisfied"),
+        ("read", INDEX_HEADER, "let (bits, extra) = flags?;", "let (bits, extra) = flags.ok().ok_or(Failure::Truncated)?;", "postcondition not satisfied"),
+        ("expected", INDEX_FLAGS, "    (bits & 4095) as usize", "    (bits & 2047) as usize", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "let len = resolved?;", "let len = expected;", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "name::next(input, header, len)?", "name::next(input, 0, len)?", "postcondition not satisfied"),
+        ("read", INDEX_UNCOMPRESSED, "*data = name::next", "let _ = name::next", "postcondition not satisfied"),
+        ("path", INDEX_NAME, "    Some(name)", "    Some(tail)", "postcondition not satisfied"),
+        ("read", PLAIN_VALIDATION, "return Err(Stop::Header(e))", "return Err(Stop::Name)", "postcondition not satisfied"),
+        ("read", PLAIN_VALIDATION, "let header = size - tail.len();", "let header = 0usize;", "assertion failed"),
+        ("read", PLAIN_VALIDATION, "extra: h.extra, mode: h.mode", "extra: 0, mode: h.mode", "assertion failed"),
+        ("read", PLAIN_VALIDATION, "Err(e) => Err(Stop::Policy(e))", "Err(e) => Err(Stop::Name)", "postcondition not satisfied"),
+        ("check", PLAIN_VALIDATION, "return Some(Err((i, cause)))", "return Some(Err((0, cause)))", "postcondition not satisfied"),
+        ("check", PLAIN_VALIDATION, "level = depth;", "level = 0;", "invariant not satisfied at end of loop body"),
     ]),
     ("F83", "verus", "compat/verify/fori_ranges.rs", set(), [
         ("scan", INDEX_RANGES, "let mut component = start;", "let mut component = 0usize;", "invariant not satisfied before loop"),

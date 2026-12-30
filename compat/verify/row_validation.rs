@@ -6,14 +6,14 @@ use vstd::prelude::*;
 verus! {
 
 #[derive(Clone, Copy)]
-struct Row<'a> {
-    path: &'a [u8],
-    bits: u16,
-    extra: u16,
-    mode: u32,
+pub(super) struct Row<'a> {
+    pub(super) path: &'a [u8],
+    pub(super) bits: u16,
+    pub(super) extra: u16,
+    pub(super) mode: u32,
 }
 
-enum Error { Unnamed, Order, Component, Depth, Overlap, Sparse }
+pub(super) enum Error { Unnamed, Order, Component, Depth, Overlap, Sparse }
 
 spec fn common(a: Seq<u8>, b: Seq<u8>, n: int) -> bool {
     0 <= n <= a.len() && n <= b.len() && a.take(n) == b.take(n)
@@ -69,7 +69,7 @@ fn compare(a: &[u8], b: &[u8], saved: usize) -> (r: (Ordering, bool, bool))
 
 spec fn slash(s: Seq<u8>) -> bool { s.len() > 0 && s.last() == 47 }
 
-spec fn failure(prev: Row, row: Row, sparse: bool) -> Option<Error> {
+pub(super) closed spec fn failure(prev: Row, row: Row, sparse: bool) -> Option<Error> {
     let a = prev.path@;
     let b = row.path@;
     let old_stage = (prev.bits >> 12) & 3;
@@ -84,7 +84,7 @@ spec fn failure(prev: Row, row: Row, sparse: bool) -> Option<Error> {
     } else if slash(b) { Some(Error::Sparse) } else { None }
 }
 
-fn step(prev: Row, row: Row, saved: usize, level: usize, sparse: bool)
+pub(super) fn step(prev: Row, row: Row, saved: usize, level: usize, sparse: bool)
     -> (ret: Result<(usize, usize, bool), Error>)
     requires walk(prev.path@, 0, 0, 0) == Ok((saved, level)),
     ensures match ret {

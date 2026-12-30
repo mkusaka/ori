@@ -7,6 +7,30 @@ mod prefix;
 #[path = "../../crates/fori/index/src/layout/validate.rs"]
 mod validate;
 mod row_validation;
+#[path = "../../crates/fori/index/src/stat.rs"]
+mod stat;
+#[path = "../../crates/fori/index/src/stat_words.rs"]
+mod stat_words;
+#[path = "../../crates/fori/index/src/flags.rs"]
+mod flags;
+#[path = "../../crates/fori/index/src/fixed.rs"]
+mod fixed;
+#[path = "../../crates/fori/index/src/varint.rs"]
+mod varint;
+#[path = "../../crates/fori/index/src/plain.rs"]
+mod plain;
+#[path = "../../crates/fori/index/src/layout/header.rs"]
+mod header;
+#[path = "../../crates/fori/index/src/layout/name.rs"]
+mod name;
+#[path = "../../crates/fori/index/src/layout/compressed.rs"]
+mod compressed;
+#[path = "../../crates/fori/index/src/layout/uncompressed.rs"]
+mod uncompressed;
+#[path = "../../crates/fori/index/src/layout/scan.rs"]
+mod scan;
+mod plain_validation;
+use stat::StatData;
 use components::walk;
 use vstd::prelude::*;
 verus! {
