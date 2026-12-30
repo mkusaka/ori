@@ -81,6 +81,7 @@ def path_controls(events):
     passed('archive list retained existing output and symbolic link')
     passed('nonregular ignore and attribute sources stopped before clean or add')
     passed('post-save cleanup failure named the saved stash and retained the peer lock')
+    passed('stash publication retained peer slots and hook observations')
     for case in ('dirty', 'clean', 'scoped', 'missing', 'recreated', 'blocker', 'staged', 'staged-delete',
                  'extra', 'index', 'same-index', 'head', 'outside'):
         passed('stash cleanup peer ' + case)

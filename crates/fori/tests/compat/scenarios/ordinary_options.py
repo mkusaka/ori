@@ -2096,6 +2096,76 @@ def stash_list_names(r):
     yield step('stash', 'list', '--format=%gd', '-p')
 
 
+def stash_store_ids(r):
+    seed(r)
+    r.write('a', b'one\n')
+    first = r.setup('stash', 'create', 'first').strip().decode()
+    r.write('a', b'two\n')
+    second = r.setup('stash', 'create', 'second').strip().decode()
+    return first, second
+
+
+def stash_store_options(r):
+    first, second = stash_store_ids(r)
+    yield step('stash', 'store', '-q', first)
+    yield step('stash', 'store', second, '--message=after', '--quiet')
+    yield step('stash', 'store', '-qqmcluster', first)
+    yield step('stash', 'store', '-mold', second, '--message', 'last')
+    yield step('stash', 'store', '-qm', 'before', '--no-message', first)
+    yield step('stash', 'store', '--message=', '--', second)
+    yield step('stash', 'store', '-m', '--', first)
+    yield step('stash', 'store', '--quiet', '--no-quiet', '-m=attached', second)
+    yield step('stash', 'list', '--format=%gd %H %gs')
+    yield step('status', '--porcelain=v2')
+
+
+def stash_store_errors(r):
+    first, second = stash_store_ids(r)
+    r.setup('stash', 'store', '-m', 'original', first)
+    for args in ((), ('-q',), ('--quiet', '--no-quiet'), ('bad-ref',), ('-q', 'bad-ref'),
+                 ('-q', '--no-quiet', 'bad-ref'), ('--bad', second), ('-qz', second),
+                 ('-zq', second), ('--mes=text', second), ('--', second, '-q'), (first, second),
+                 ('-qm',), ('--message',), ('--no-message=value', second), ('--quiet=x', second),
+                 ('HEAD',), ('-q', 'HEAD'), ('HEAD:a',), ('HEAD^{tree}',)):
+        yield step('stash', 'store', *args)
+    yield step('stash', 'list', '--format=%gd %H %gs')
+
+
+def stash_clear_options(r):
+    first, second = stash_store_ids(r)
+    r.setup('stash', 'store', first)
+    for args in (('unexpected',), ('--', 'unexpected'), ('-q',), ('--quiet',), ('-',), ('-qq',)):
+        yield step('stash', 'clear', *args)
+    yield step('stash', 'list', '--format=%gd %H %gs')
+    yield step('stash', 'clear', '--')
+    yield step('stash', 'list')
+    yield step('stash', 'store', '--', second)
+    yield step('stash', 'clear', '--end-of-options')
+    yield step('stash', 'clear')
+    yield step('status', '--porcelain=v2')
+
+
+def stash_store_help(r):
+    seed(r)
+    for verb in ('store', 'clear'):
+        yield step('-C', '.', 'stash', verb, '-h')
+        yield step('stash', verb, '--help')
+        yield step('stash', verb, '--help-all')
+    yield step('stash', 'store', '-qh')
+    yield step('stash', 'clear', '-hq')
+
+
+def stash_store_hooks(r):
+    first, second = stash_store_ids(r)
+    r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho "$1" >&2\ncat >&2\n')
+    (r.root/'.git/hooks/reference-transaction').chmod(0o755)
+    yield step('stash', 'store', first)
+    yield step('stash', 'store', '-qmsecond', second)
+    yield step('stash', 'store', '--message=again', first)
+    yield step('stash', 'list', '--format=%H %gs')
+    yield step('stash', 'clear')
+
+
 def stash_show_changes(r):
     seed(r)
     r.write('a', b'changed \n')
@@ -2715,6 +2785,11 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.stash-option-values': stash_option_values,
          'ordinary.stash-patch-options': stash_patch_options,
          'ordinary.stash-cleanup-order': stash_cleanup_order,
+         'ordinary.stash-store-options': stash_store_options,
+         'ordinary.stash-store-errors': stash_store_errors,
+         'ordinary.stash-clear-options': stash_clear_options,
+         'ordinary.stash-store-help': stash_store_help,
+         'ordinary.stash-store-hooks': stash_store_hooks,
          'ordinary.stash-show-status': stash_show_status,
          'ordinary.stash-show-untracked-status': stash_show_untracked_status,
          'ordinary.stash-show-empty': stash_show_empty,

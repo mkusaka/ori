@@ -455,6 +455,69 @@ fi
     print('PASS post-save cleanup failure named the saved stash and retained the peer lock', flush=True)
 
 
+def stash_slot_peers(base):
+    for table in (False, True):
+        for case in ('store', 'clear', 'push', 'missing', 'changed', 'committed', 'interactive'):
+            r = Repo(base/str(table)/case, FORI, {}, table)
+            (r.root/'two').write_text('original\n')
+            r.git('stash push -qm original')
+            old = r.oid('refs/stash')
+            r.git('branch peer ' + old)
+            (r.root/'two').write_text('pending\n')
+            new = r.git('stash create pending').decode()
+            cmd = 'stash store ' + new
+            if case == 'store':
+                for suffix in ('^1', '^2'):
+                    parent = r.oid(new + suffix)
+                    obj = r.dot/'objects'/parent[:2]/parent[2:]
+                    aside = r.base/'saved-parent'
+                    obj.rename(aside)
+                    try:
+                        result = r.run(cmd, exe=FORI)
+                        check(result.returncode == 128 and parent.encode() in result.stderr, (suffix, result.stderr))
+                    finally:
+                        aside.rename(obj)
+                    check(r.oid('refs/stash') == old, (suffix, 'stored incomplete stash'))
+            phase = 'preparing'
+            action = 'symbolic-ref refs/stash refs/heads/peer'
+            if case == 'clear':
+                cmd = 'stash clear'
+            if case == 'missing':
+                r.git('stash clear')
+            if case == 'changed':
+                action = 'update-ref refs/stash HEAD'
+            if case in ('push', 'committed'):
+                cmd = 'stash push -q'
+            if case == 'interactive':
+                cmd = 'stash push -p'
+            if case in ('committed', 'interactive'):
+                phase = 'committed'
+                action = 'update-ref refs/heads/peer refs/stash && git -c core.hooksPath=/dev/null ' + action
+            hook = r.dot/'hooks/reference-transaction'
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text(f'''#!/bin/sh
+if test "$1" = {phase} && grep ' refs/stash$' >.git/observed; then
+    git -c core.hooksPath=/dev/null {action} && echo yes >.git/swapped || exit 1
+fi
+''')
+            hook.chmod(0o755)
+            result = r.run(cmd, b'y\n' if case == 'interactive' else b'', exe=FORI)
+            check(result.returncode == 128 and (r.dot/'swapped').read_bytes() == b'yes\n', (case, result.stderr))
+            observed = (r.dot/'observed').read_text().split()
+            check(observed[0] == (old if case == 'clear' else '0' * len(old)), (case, observed))
+            check((r.root/'two').read_text() == 'pending\n', (case, 'cleaned peer worktree'))
+            if case == 'changed':
+                check(r.oid('refs/stash') == r.oid(), case)
+            else:
+                check(r.git('symbolic-ref refs/stash') == b'refs/heads/peer', case)
+            if phase == 'committed':
+                check(r.git('show refs/stash:two') == b'pending' and b'git stash apply' in result.stderr, case)
+            else:
+                check(r.oid('refs/heads/peer') == old, (case, 'changed peer target'))
+            r.git('fsck --strict')
+    print('PASS stash publication retained peer slots and hook observations', flush=True)
+
+
 def stash_cleanup_peers(base):
     # Run the peer after refs/stash is committed, not during the initial scan.
     # The saved worktree and index parents cannot contain these later edits.
@@ -1129,6 +1192,7 @@ def main():
             archive_list_peer(base/'archive-list', trace)
             special_rule_sources(base/'rule-sources')
             saved_stash_cleanup(base/'stash-cleanup')
+            stash_slot_peers(base/'stash-slots')
             stash_cleanup_peers(base/'stash-peers')
             stash_reservation_closes(base/'stash-closes')
             replaced_hunk(base/'hunk')

@@ -8,7 +8,7 @@ use super::{
 const ROOT: &[u8] = b"git stash <git@stash> 1000684800 +0000";
 const PREFIX: &[u8] = b"git stash: ";
 
-fn read<'a, H: HashKind>(store: &ObjectStore<H>, id: Id<H>, buf: &'a mut Vec<u8>) -> Result<Commit<'a, H>> {
+pub(super) fn read<'a, H: HashKind>(store: &ObjectStore<H>, id: Id<H>, buf: &'a mut Vec<u8>) -> Result<Commit<'a, H>> {
     if store.read(&id, buf)? != ObjectKind::Commit {
         return Err(Error::invalid("expected stash commit"));
     }

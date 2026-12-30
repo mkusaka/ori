@@ -36,6 +36,8 @@ pub enum Expected<'a, H: HashKind> {
     Id(Id<H>),
     /// Require the locked slot itself to be direct, not a symref to the same ID.
     Direct(Id<H>),
+    /// Like Direct, but an internal observation, not a caller-supplied old ID for hooks.
+    ObservedDirect(Id<H>),
     Symbolic(RefName<'a>),
 }
 
@@ -45,7 +47,9 @@ impl<H: HashKind> Expected<'_, H> {
             Self::Any => true,
             Self::Missing => raw.is_none(),
             Self::Id(id) => resolved == Some(id),
-            Self::Direct(id) => matches!(raw, Some(crate::Target::Direct(actual, _)) if *actual == id),
+            Self::Direct(id) | Self::ObservedDirect(id) => {
+                matches!(raw, Some(crate::Target::Direct(actual, _)) if *actual == id)
+            }
             Self::Symbolic(dest) => matches!(raw, Some(crate::Target::Symbolic(s)) if s == dest.as_bytes()),
         }
     }
@@ -173,7 +177,9 @@ impl<'a, H: HashKind> Transaction<'a, H> {
         }
         let mut seen = BTreeSet::new();
         for edit in self.edits {
-            if matches!(edit.expected, Expected::Direct(_)) && edit.follow != Follow::NoDeref {
+            if matches!(edit.expected, Expected::Direct(_) | Expected::ObservedDirect(_))
+                && edit.follow != Follow::NoDeref
+            {
                 return Err(Error::invalid("a direct reference check requires no dereference"));
             }
             if edit.change != Change::Delete {
@@ -266,16 +272,18 @@ pub(crate) fn locked_mismatch<H: HashKind>(
                 "dangling symref already exists".to_owned()
             }
             (Expected::Missing, _) => "reference already exists".to_owned(),
-            (Expected::Direct(_), _) if matches!(raw, Some(crate::Target::Symbolic(_))) => {
+            (Expected::Direct(_) | Expected::ObservedDirect(_), _)
+                if matches!(raw, Some(crate::Target::Symbolic(_))) =>
+            {
                 "expected a direct reference but found a symbolic reference".to_owned()
             }
-            (Expected::Id(want) | Expected::Direct(want), Some(actual)) => {
+            (Expected::Id(want) | Expected::Direct(want) | Expected::ObservedDirect(want), Some(actual)) => {
                 format!("is at {} but expected {}", actual.hex().as_str(), want.hex().as_str())
             }
             (Expected::Id(want), None) if raw.is_some() => {
                 format!("reference is missing but expected {}", want.hex().as_str())
             }
-            (Expected::Id(_) | Expected::Direct(_), None) => {
+            (Expected::Id(_) | Expected::Direct(_) | Expected::ObservedDirect(_), None) => {
                 format!("unable to resolve reference '{}'", String::from_utf8_lossy(name))
             }
             _ => "reference has unexpected old value".to_owned(),
@@ -320,7 +328,7 @@ pub fn hook_line<H: HashKind>(out: &mut Vec<u8>, edit: &Edit<'_, H>, name: &[u8]
             out.extend_from_slice(b"ref:");
             out.extend_from_slice(target.as_bytes());
         }
-        _ => out.extend_from_slice(zero.as_bytes()),
+        Expected::Any | Expected::Missing | Expected::ObservedDirect(_) => out.extend_from_slice(zero.as_bytes()),
     }
     out.push(b' ');
     match edit.change {

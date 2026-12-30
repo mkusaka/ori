@@ -25,6 +25,7 @@ pub(crate) fn autostash_conflict() {
 mod exchange;
 mod show;
 mod staged;
+mod store;
 mod untracked;
 
 // Keep the original error, but also identify the saved commit on every early exit.
@@ -204,36 +205,8 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             }
             return crate::log::show_stash(ctx, &*store, &options);
         }
-        b"clear" if args.is_empty() => {
-            if let Some(id) = store.resolve(name)?.id {
-                clear(ctx, &*store, id)?;
-            }
-        }
-        b"store" => {
-            let (id, msg) = match args {
-                [id] => (id, b"Created via \"git stash store\".".as_slice()),
-                [flag, id]
-                    if let Some(msg) = flag
-                        .as_bytes()
-                        .strip_prefix(b"--message=")
-                        .or_else(|| flag.as_bytes().strip_prefix(b"-m").filter(|s| !s.is_empty())) =>
-                {
-                    (id, msg)
-                }
-                [flag, msg, id] if flag == "-m" || flag == "--message" => (id, msg.as_bytes()),
-                [flag, msg, quiet, id] | [quiet, flag, msg, id]
-                    if (flag == "-m" || flag == "--message") && (quiet == "-q" || quiet == "--quiet") =>
-                {
-                    (id, msg.as_bytes())
-                }
-                _ => return Err(Error::unsupported("stash store arguments")),
-            };
-            let id = revision::resolve::<H>(ctx, id.as_bytes())?.id;
-            let mut buf = Vec::new();
-            let objects = ctx.objects::<H>()?;
-            validate(&objects, id, &mut buf)?;
-            save(ctx, &*store, id, msg)?;
-        }
+        b"clear" => return store::clear(ctx, &*store, args),
+        b"store" => return store::run(ctx, &*store, args),
         b"show" => return show::run(ctx, &*store, args),
         b"" | b"save" | b"create" | b"push" => return create_with(ctx, &*store, op, args, None),
         _ => return Err(unexpected(op)),
@@ -293,25 +266,8 @@ fn validate<'a, H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, buf: &'a mut V
     }
     Ok(commit)
 }
-fn clear<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, id: Id<H>) -> Result<()> {
-    let edit = fori_refs::Edit {
-        name: RefName::new(STASH)?,
-        change: Change::Delete,
-        expected: Expected::Id(id),
-        follow: Follow::Dereference,
-        message: b"",
-    };
-    refs::publish(ctx, store, &[edit], false)
-}
 pub(crate) fn save<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, id: Id<H>, message: &[u8]) -> Result<()> {
-    let edit = fori_refs::Edit {
-        name: RefName::new(STASH)?,
-        change: Change::Set(id),
-        expected: Expected::Any,
-        follow: Follow::Dereference,
-        message,
-    };
-    refs::publish(ctx, store, &[edit], true).inspect_err(|_| Recovery::published(store, edit.name, id, "stash@{0}"))
+    store::publish(ctx, store, store::tip(store)?, id, message)
 }
 fn commit<H: HashKind>(
     objects: &ObjectStore<H>,
@@ -564,6 +520,8 @@ fn create_inner<H: HashKind>(
     {
         return Err(Error::unsupported("sparse or recursive stash"));
     }
+    // Capture the slot before filters or interactive selection can change it.
+    let previous = if push { store::tip(store)? } else { None };
     let reuse_scan = push
         && !sparse
         && !keep
@@ -619,6 +577,14 @@ fn create_inner<H: HashKind>(
         let rules = crate::sparse_checkout::Rules::open(ctx)?.ok_or_else(|| Error::invalid("missing sparse rules"))?;
         crate::merge::preflight::sparse_paths(index, &rules, &mut fori_work::Cleaner::new(&ctx.repo, index)?)?;
     }
+    // A committed hook can redirect the slot to a branch with the same ID.
+    let verify_saved = |ctx: &Context<'_>, stash| {
+        let live = revision::refs::<H>(&ctx.repo.layout)?;
+        if live.resolve(RefName::new(b"HEAD")?)? != head || store::tip(&*live)? != Some(stash) {
+            return Err(Error::invalid("reference changed after saving stash"));
+        }
+        Ok(())
+    };
     let save_index = |tree| commit(&objects, tree, &[id], &ident, &[b"index on ".as_slice(), &label, b"\n"].concat());
     if patch {
         let mut unified = crate::add::patch::configured(ctx)?;
@@ -639,8 +605,9 @@ fn create_inner<H: HashKind>(
                 let saved = save_index(index_tree)?;
                 let Some(work_tree) = work_tree else { return Ok(None) };
                 let stash = commit(&objects, work_tree, &[id, saved], &ident, &summary)?;
-                save(ctx, store, stash, &summary)?;
+                store::publish(ctx, store, previous, stash, &summary)?;
                 *recovery = Some(Recovery::new("stash@{0}", stash));
+                verify_saved(ctx, stash)?;
                 ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())?;
                 Ok(unstage.then(|| {
                     let mut args = vec!["-q".into(), "--refresh".into(), "--".into()];
@@ -1058,17 +1025,14 @@ fn create_inner<H: HashKind>(
         return Err(Error::invalid("index changed while stashing"));
     }
     let index = &snapshot.index;
-    save(ctx, store, stash, &summary)?;
+    store::publish(ctx, store, previous, stash, &summary)?;
     *recovery = Some(Recovery::new("stash@{0}", stash));
     if !quiet {
         ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())?;
     }
     // The reference transaction can run user code. A fresh reset or checkout
     // would otherwise adopt edits made after the saved trees were built.
-    let live = revision::refs::<H>(&ctx.repo.layout)?;
-    if live.resolve(RefName::new(b"HEAD")?)? != head || live.resolve(RefName::new(STASH)?)?.id != Some(stash) {
-        return Err(Error::invalid("reference changed after saving stash"));
-    }
+    verify_saved(ctx, stash)?;
     if !snapshot.unchanged(&ctx.repo.layout.index_file) {
         return Err(Error::invalid("index changed after saving stash"));
     }

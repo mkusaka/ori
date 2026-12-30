@@ -40,6 +40,7 @@ PASS sparse refresh preserved the peer index
 PASS archive list retained existing output and symbolic link
 PASS nonregular ignore and attribute sources stopped before clean or add
 PASS post-save cleanup failure named the saved stash and retained the peer lock
+PASS stash publication retained peer slots and hook observations
 PASS stash cleanup peer dirty
 PASS stash cleanup peer clean
 PASS stash cleanup peer scoped
@@ -300,6 +301,13 @@ class Evidence(unittest.TestCase):
         for replacement in (pair[1:], [rows[i]] + pair, pair[::-1]):
             with self.assertRaises(AssertionError):
                 paths(rows[:i] + replacement + rows[i+2:])
+
+    def test_stash_slot_receipt(self):
+        rows = schedules()
+        i = rows.index('PASS stash publication retained peer slots and hook observations')
+        for replacement in ([], [rows[i]] * 2, [rows[i - 1]]):
+            with self.assertRaises(AssertionError):
+                paths(rows[:i] + replacement + rows[i + 1:])
 
     def test_stash_reservations(self):
         rows = schedules()

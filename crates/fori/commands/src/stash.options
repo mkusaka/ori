@@ -1,4 +1,5 @@
 -m --message <text> --no-message|set or clear the stash message
+--help --help-all|show store or clear subcommand usage
 -k --keep-index --no-keep-index|preserve staged changes in the worktree
 -S --staged --no-staged|control whether to save only staged changes
 -p --patch --no-patch|control hunk selection when saving or patch output when listing or showing changes
