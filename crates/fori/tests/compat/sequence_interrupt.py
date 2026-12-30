@@ -202,6 +202,7 @@ def check_retry(base, trace, kind):
         check_saved_hook(base/event, kind, 'rebase', event)
     check_apply_receipts(base/'apply', kind)
     check_apply_publication(base/'published', trace, kind)
+    check_branch_publication(base/'branch-published', trace, kind)
     check_late_apply_head(base/'late-apply', kind)
     check_replay_messages(base/'messages', kind)
     check_late_message_lock(base/'late-message', kind)
@@ -989,6 +990,78 @@ def check_checkout_hook(base, kind):
     assert not (r.root/'one').exists() and not r.setup('status', '--porcelain')
     assert (r.root/'.git/rebase-merge').is_dir()
     r.setup('fsck', '--strict')
+
+
+def check_branch_publication(base, trace, kind):
+    r = Repo(base/'seed', TOOLS[0], kind)
+    args, data = series(r, 'rebase')
+    original = r.setup('rev-parse', 'topic').strip()
+    assert r.call(TOOLS[1], args, data)[0] == 1
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    args = ['rebase', '--continue']
+    clean, _, events = run(base/'clean', trace, r, TOOLS[1], args, b'')
+    # Interrupt the final HEAD transaction, after the branch reflog landed.
+    path = '.git/logs/HEAD' if kind.endswith('-files') else '.git/reftable/tmp'
+    n = next(n for n, p in reversed(events) if p == path)
+    root, code, _ = run(base/'cut', trace, r, TOOLS[1], args, b'', (n, path, 'error'))
+    assert code == 128, (events, code)
+
+    def git(repo, *args):
+        return subprocess.run([r.git, *args], cwd=repo, env=r.env, capture_output=True, check=True).stdout.strip()
+
+    tip = git(clean, 'rev-parse', 'topic')
+    assert tip != original and git(root, 'rev-parse', 'topic', 'HEAD') == tip + b'\n' + tip
+    assert git(root, 'rev-parse', '--abbrev-ref', 'HEAD') == b'HEAD'
+    assert git(root, 'rev-parse', 'AUTO_MERGE') == git(root, 'rev-parse', 'HEAD^{tree}')
+    for i, tool in enumerate(TOOLS):
+        dest = base/str(i)
+        code, state, err = recover(dest, root, r, 'rebase', 'abort', tool)
+        assert not code, err
+        repo = dest/'repo'
+        assert git(repo, 'symbolic-ref', 'HEAD') == b'refs/heads/topic'
+        assert git(repo, 'rev-parse', 'topic', 'topic@{1}') == original + b'\n' + tip
+        assert not (repo/'.git/rebase-merge').exists() and not git(repo, 'status', '--porcelain')
+        git(repo, 'fsck', '--strict')
+        if not i:
+            expected = state
+        else:
+            assert not difference(expected, state), difference(expected, state)
+
+    def refused(action='abort'):
+        before = snapshot(r.git, base/'cut', r.env, r.algo, raw=True)
+        p = subprocess.run([TOOLS[1], 'rebase', '--'+action], cwd=root, env=r.env, capture_output=True, timeout=15)
+        assert p.returncode in (1, 128), p
+        assert snapshot(r.git, base/'cut', r.env, r.algo, raw=True) == before
+
+    refused('continue')
+    refused('skip')
+    journal = root/'.git/rebase-merge'
+    for name, edit in [('end', b'4\n'), ('msgnum', b'2\n'), ('git-rebase-todo', b'break\n'),
+                       ('rewritten-list', b''), ('done', b''), ('git-rebase-todo.backup', b'')]:
+        path = journal/name
+        prior = path.read_bytes()
+        assert prior != edit
+        path.write_bytes(edit)
+        refused()
+        path.write_bytes(prior)
+    for path in [journal/'draft', root/'.git/index.lock', root/'.git/hooks/reference-transaction']:
+        path.write_bytes(b'#!/bin/sh\nexit 0\n')
+        path.chmod(0o755)
+        refused()
+        path.unlink()
+    (root/'file').write_bytes(b'private edit\n')
+    refused()
+    git(root, 'add', 'file')
+    refused()
+    git(root, 'restore', '--staged', '--worktree', 'file')
+    git(root, 'update-ref', 'AUTO_MERGE', 'HEAD~1^{tree}')
+    refused()
+    git(root, 'update-ref', 'AUTO_MERGE', 'HEAD^{tree}')
+    # Even the same final ID is not a publication receipt after a peer round trip.
+    git(root, 'update-ref', 'refs/heads/topic', 'main')
+    git(root, 'update-ref', 'refs/heads/topic', 'HEAD')
+    refused()
 
 
 def check_apply_publication(base, trace, kind):
