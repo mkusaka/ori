@@ -19,6 +19,8 @@ pub(super) struct Render {
     pub check_failed: bool,
     pub(super) selecting: bool,
     pub(super) preselected: bool,
+    pub(super) stream_input: bool,
+    pub(super) order_consumed: bool,
     picked: bool,
     pub(super) suppressed: bool,
     pub(super) selected: bool,

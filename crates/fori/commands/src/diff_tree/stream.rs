@@ -119,7 +119,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--always" => always = true,
             b"--combined-all-paths" => all_paths = true,
             b"-m" | b"-c" | b"--cc" => flags.push(arg.clone()),
-            [b'-', b'S' | b'G' | b'l' | b'M' | b'C' | b'B' | b'I' | b'U', ..] => flags.push(arg.clone()),
+            [b'-', b'S' | b'G' | b'l' | b'M' | b'C' | b'B' | b'I' | b'U' | b'O', ..] => flags.push(arg.clone()),
             value => {
                 // arguments() already joined detached values. Leave validation to
                 // Options, but admit only modes supported by the stream walker.
@@ -188,6 +188,10 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     | b"--pickaxe-all"
                     | b"--pickaxe-regex"
                     | b"--diff-filter"
+                    | b"--rotate-to"
+                    | b"--skip-to"
+                    | b"--relative"
+                    | b"--no-relative"
                     | b"--find-object" => (),
                     _ => return Err(Error::unsupported("diff-tree --stdin option")),
                 }
@@ -268,6 +272,9 @@ fn render<H: HashKind>(
     let (mut opts, revs, paths) = Options::parse(ctx, args, Command::Tree)?;
     if all_paths && !opts.combined_tree {
         return Err(Error::invalid("--combined-all-paths makes no sense without -c or --cc"));
+    }
+    if opts.order.is_some() && opts.combined_tree && !revs.is_empty() {
+        return Err(Error::unsupported("ordered combined stream with initial revisions"));
     }
     if opts.reverse && opts.combined_tree {
         return Err(Error::unsupported("reverse combined diff-tree stream"));
@@ -368,6 +375,10 @@ fn render<H: HashKind>(
     let mut raw = Vec::new();
     loop {
         let positional = initial_commit.take();
+        // Only the command-line comparison requires an exact rotation target.
+        output.render.stream_input = positional.is_none();
+        // A positional diff releases its order file before the reusable input loop.
+        output.render.order_consumed = positional.is_none() && !pending.is_empty();
         let (id, rest) = if let Some(id) = positional {
             (id, &[][..])
         } else {

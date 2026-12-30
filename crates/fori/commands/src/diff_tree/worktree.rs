@@ -53,6 +53,8 @@ pub(super) fn compare<H: HashKind>(
     tree: Option<Id<H>>,
     base: stage::Snapshot<H>,
 ) -> Result<Plans<H>> {
+    let plumbing_selection = matches!(command, Command::Files | Command::Index)
+        && (output.opts.rotate.is_some() || !output.opts.find_objects.is_empty());
     let mut plans = Plans { parent: None, children: Vec::new() };
     if let Some(links) = &mut output.links {
         links.check_index(&base.index)?;
@@ -162,6 +164,9 @@ pub(super) fn compare<H: HashKind>(
                 continue;
             }
             if e.stage != 0 {
+                if plumbing_selection {
+                    return Err(Error::unsupported("worktree selection with unmerged stages"));
+                }
                 let first = conflict != path;
                 if first {
                     conflict.clear();
@@ -326,7 +331,29 @@ pub(super) fn compare<H: HashKind>(
                     }
                 } else {
                     let mode = working::mode(&f, Some(e.mode), policy)?;
-                    let raw_id = output.opts.content_exit && output.opts.names == super::Names::Raw;
+                    let opts = output.opts;
+                    let raw_id = opts.content_exit && opts.names == super::Names::Raw;
+                    let detection = opts.detection != super::Detection::Off || opts.break_rewrites;
+                    // A stat-dirty file has no worktree ID at pickaxe time. Reject a
+                    // miss before cleaning it, unless detection may supply an ID.
+                    if plumbing_selection
+                        && cmp != Comparison::Clean
+                        && !detection
+                        && !opts.find_objects.is_empty()
+                        && !opts.find_objects.contains(Id::<H>::null().as_bytes())
+                        && !before.is_some_and(|old| opts.find_objects.contains(old.id.as_bytes()))
+                    {
+                        continue;
+                    }
+                    if plumbing_selection
+                        && (detection || opts.bodies() || raw_id || cmp == Comparison::Clean)
+                        && matches!(
+                            source.cleaner.attributes(path, false)?.get(b"filter"),
+                            fori_repo::Attribute::Value(_)
+                        )
+                    {
+                        return Err(Error::unsupported("clean filter before worktree selection"));
+                    }
                     if !output.opts.bodies()
                         && !raw_id
                         && ((!auto && e.stage != 0)
@@ -364,8 +391,8 @@ pub(super) fn compare<H: HashKind>(
                             updates.push(path, working::Action::Refresh(read.stat.stat));
                         }
                     }
-                    unknown = (id != e.id || mode != e.mode || e.flags.intent_to_add)
-                        && (command != Command::Diff || !e.flags.intent_to_add);
+                    unknown =
+                        id != e.id || mode != e.mode || e.flags.intent_to_add || !auto && cmp != Comparison::Clean;
                     if before != Some(Item { mode, id })
                         && (output.opts.bodies() || output.opts.detection != super::Detection::Off)
                     {
@@ -422,10 +449,18 @@ pub(super) fn compare<H: HashKind>(
             }
         }
     }
-    if !candidates.is_empty()
+    if output.opts.detection != super::Detection::Off
         && output.queue.pairs.iter().any(|p| p.status == b'A')
         && output.queue.pairs.iter().any(|p| p.rename_source(output.opts.detection))
     {
+        // Detection hashes candidates even when the patch reader already has their bytes.
+        for pair in &mut output.queue.pairs {
+            let candidate =
+                if output.opts.reverse { pair.rename_source(output.opts.detection) } else { pair.status == b'A' };
+            if candidate {
+                pair.unknown = false;
+            }
+        }
         for (i, slot, file) in candidates {
             bytes.clear();
             let read = source.cleaner.read(base.index.path(slot)?, &file, &mut bytes)?;
@@ -437,7 +472,6 @@ pub(super) fn compare<H: HashKind>(
             } else {
                 pair.new.id = id;
             }
-            pair.unknown = false;
             if pair.old == pair.new {
                 pair.status = b'=';
             } else {

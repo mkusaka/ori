@@ -108,7 +108,11 @@ impl<H: HashKind> Queue<H> {
     pub(super) fn filter_objects(&mut self, opts: &super::Options) {
         if !opts.find_objects.is_empty() {
             self.pairs.retain(|p| {
-                [p.old, p.new].iter().any(|item| item.mode != 0 && opts.find_objects.contains(item.id.as_bytes()))
+                // Pickaxe sees the worktree side before patch generation computes its ID.
+                [(p.old, opts.reverse), (p.new, !opts.reverse)].into_iter().any(|(item, work)| {
+                    let id = if work && p.unknown { Id::null() } else { item.id };
+                    item.mode != 0 && opts.find_objects.contains(id.as_bytes())
+                })
             });
         }
     }

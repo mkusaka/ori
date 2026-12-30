@@ -874,18 +874,26 @@ impl<H: HashKind> Output<'_, H> {
 
     fn arrange(&mut self) -> Result<()> {
         let opts = self.opts;
-        if opts.order.is_some() {
+        if opts.order.is_some() && !self.render.order_consumed {
             let paths = &self.queue.paths;
             self.queue.pairs.sort_by_cached_key(|p| opts.rank(paths.get(p.path.clone()).unwrap_or_default()));
         }
-        if let Some((path, skip, strict)) = &opts.rotate {
+        if let Some((path, skip, strict)) = &opts.rotate
+            && !self.queue.pairs.is_empty()
+        {
+            let strict = *strict && !self.render.stream_input;
             let pos = self.queue.pairs.iter().position(|p| {
                 let name = self.queue.paths.get(p.path.clone()).unwrap_or_default();
                 name == path || !strict && name > path.as_slice()
             });
             let pos = match pos {
                 Some(pos) => pos,
-                None if *strict => return Err(Error::invalid("no such path in the diff")),
+                None if strict => {
+                    return Err(Error::invalid(format!(
+                        "No such path '{}' in the diff",
+                        String::from_utf8_lossy(path)
+                    )));
+                }
                 // A non-strict target beyond the last path leaves even --skip-to unchanged.
                 None => 0,
             };

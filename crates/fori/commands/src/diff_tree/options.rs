@@ -676,9 +676,7 @@ impl Options {
                     options.show_trees = true;
                     options.recursive = true;
                 }
-                _ if matches!(command, Command::Tree | Command::Pairs | Command::Diff | Command::Log)
-                    && let Some(value) = arg.strip_prefix(b"--find-object=") =>
-                {
+                _ if let Some(value) = arg.strip_prefix(b"--find-object=") => {
                     let ctx = ctx.ok_or_else(|| Error::unsupported("object search without repository"))?;
                     options.recursive = true;
                     let id =
@@ -818,11 +816,10 @@ impl Options {
                     options.explicit_algorithm = true;
                     options.unified.diff.minimal = false;
                 }
-                _ if matches!(command, Command::Diff | Command::Log | Command::Pairs)
-                    && (arg.starts_with(b"--rotate-to=") || arg.starts_with(b"--skip-to=")) =>
-                {
+                _ if arg.starts_with(b"--rotate-to=") || arg.starts_with(b"--skip-to=") => {
                     let path = arg.splitn(2, |&b| b == b'=').nth(1).unwrap_or_default();
-                    options.rotate = Some((path.to_vec(), arg.starts_with(b"--skip-to="), command == Command::Diff));
+                    let strict = !matches!(command, Command::Log | Command::Pairs);
+                    options.rotate = Some((path.to_vec(), arg.starts_with(b"--skip-to="), strict));
                 }
                 b"--root" if command != Command::Pairs => options.root = true,
                 b"--no-commit-id" if command != Command::Pairs => options.no_id = true,
@@ -1089,7 +1086,10 @@ impl Options {
                 options.names = Names::Raw;
             }
         }
-        if command == Command::Diff && options.rotate.is_some() && revs.len() >= 3 {
+        if options.rotate.is_some()
+            && (command == Command::Diff && revs.len() >= 3
+                || command == Command::Tree && (options.combined_tree || options.remerge))
+        {
             return Err(Error::unsupported("rotation with combined output"));
         }
         if !options.anchors.is_empty() && (options.combined_tree || revs.len() >= 3 || options.check) {

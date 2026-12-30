@@ -657,6 +657,32 @@ def pair_inputs(repo, client):
     assert not (repo.root / 'created').exists() and not (repo.root / 'started').exists()
 
 
+def plumbing_filters(repo, client):
+    from scenarios.patches import detection_commit
+    base = detection_commit(repo, {'a': b'old\n', 'b': b'longer\n'})
+    repo.setup('reset', '--hard', base)
+    repo.write('a', b'longer\n')
+    repo.write('.gitattributes', b'a filter=probe\n')
+    repo.setup('config', 'filter.probe.clean', 'echo cleaned >&2; cat')
+    before = repo.state(raw=True)
+    for command, revs in (('diff-files', []), ('diff-index', ['HEAD'])):
+        for flags in (['--find-object=HEAD:b'], ['--find-object=HEAD:b', '-w'], ['--find-object=HEAD:b', '-R']):
+            args = [command, '-p', *flags, *revs]
+            for tool in (repo.git, client):
+                assert repo.call(tool, args) == (0, b'', b'')
+                assert repo.state(raw=True) == before
+        for flags in (['--rotate-to=b'], ['--skip-to=b'], ['-M', '--find-object=HEAD:b'], ['--find-object=HEAD:a']):
+            code, out, err = repo.call(client, [command, '-p', *flags, *revs])
+            assert code == 128 and not out and b'clean filter before worktree selection' in err
+            assert b'cleaned' not in err and repo.state(raw=True) == before
+        # A stat-only hit needs no conversion. Prove the driver is active with a content search.
+        for tool in (repo.git, client):
+            assert repo.call(tool, [command, '--name-only', '--find-object=HEAD:a', *revs]) == (0, b'a\n', b'')
+            assert repo.state(raw=True) == before
+            assert repo.call(tool, [command, '--name-only', '-Glonger', *revs]) == (0, b'a\n', b'cleaned\n')
+            assert repo.state(raw=True) == before
+
+
 def stream_literals(repo, client):
     from scenarios.patches import detection_commit, requests, stream_edits
     base, _, _, _, _, _ = stream_edits(repo)
@@ -1404,6 +1430,7 @@ if __name__ == '__main__':
         sender_identity(Repo(Path(directory) / 'sender', args.upstream, 'sha1-files'), client)
         patch_outputs(Repo(Path(directory) / 'format', args.upstream, 'sha256-reftable'), client)
         pair_inputs(Repo(Path(directory) / 'pairs', args.upstream, 'sha1-files'), client)
+        plumbing_filters(Repo(Path(directory) / 'selection', args.upstream, 'sha256-reftable'), client)
         stream_literals(Repo(Path(directory) / 'literals', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
         trailer_batch(Repo(Path(directory) / 'batch', args.upstream, 'sha256-reftable'), client)

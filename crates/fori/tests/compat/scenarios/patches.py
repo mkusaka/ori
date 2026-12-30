@@ -4695,6 +4695,136 @@ def plumbing_revisions(r):
         yield step('diff-files', *args)
 
 
+def plumbing_edits(r):
+    files = {name: (name + ' initial\n').encode() for name in ('a', 'b', 'd/c', 'd/e', 'z')}
+    base = detection_commit(r, files)
+    r.setup('reset', '--hard', base)
+    r.write('a', b'staged\n')
+    r.write('b', b'new\n')
+    r.write('d/f', b'other\n')
+    r.setup('add', '.')
+    r.setup('rm', '-q', 'z')
+    # These new contents coincide with other blobs, not with their own index slots.
+    r.write('a', b'other\n')
+    r.write('d/c', b'staged\n')
+    (r.root / 'd/e').unlink()
+    r.write('order', b'd\nb\n')
+
+
+def plumbing_objects(r):
+    plumbing_edits(r)
+    for cmd in (('diff-files',), ('diff-index', 'HEAD'), ('diff-index', '--cached', 'HEAD')):
+        for obj in ('HEAD:a', ':a', ':d/f', 'HEAD:d/e', ':b', 'HEAD:z'):
+            yield step(cmd[0], '--find-object', obj, '--exit-code', '--name-status', *cmd[1:])
+
+
+def worktree_object_ids(r):
+    plumbing_edits(r)
+    for cmd in (('diff',), ('diff', 'HEAD'), ('diff-files',), ('diff-index', 'HEAD')):
+        for flags in (('--find-object=:d/f', '-p'), ('--find-object=:a', '--raw', '-w'),
+                      ('--find-object=:a', '--find-object=HEAD:a', '--numstat'),
+                      ('--find-object=:d/f', '-R', '--raw', '-z')):
+            yield step(cmd[0], *flags, *cmd[1:])
+
+
+def stale_object_ids(r):
+    plumbing_edits(r)
+    os.utime(r.root / 'b', (1700000000,) * 2)
+    null = '0' * len(r.setup('rev-parse', 'HEAD').strip())
+    for obj in (':b', 'HEAD:b', null):
+        for flags in (('-p',), ('--numstat',), ('--raw', '-w'), ('-R', '--name-only')):
+            yield step('diff-index', '--find-object=' + obj, *flags, 'HEAD', '--', 'b')
+
+
+def intent_object_ids(r):
+    base = detection_commit(r, {'a': b'A\n', 'b': b'B\n'})
+    r.setup('reset', '--hard', base)
+    r.write('new', b'B\n')
+    r.setup('add', '-N', 'new')
+    for cmd in (('diff',), ('diff-files',), ('diff-index', 'HEAD')):
+        for flags in (('--raw',), ('-M', '--raw', '-R'), ('--find-object=HEAD:b', '-p'),
+                      ('--find-object=' + '0' * len(base), '--name-status'), ('-C', '-C', '--raw')):
+            yield step(cmd[0], *flags, *cmd[1:])
+
+
+def detected_object_ids(r):
+    base = detection_commit(r, {'a': b'A\n', 'b': b'B\n'})
+    r.setup('reset', '--hard', base)
+    r.write('new', b'B\n')
+    r.setup('add', '-N', 'new')
+    (r.root / 'b').unlink()
+    for cmd in (('diff',), ('diff-files',), ('diff-index', 'HEAD')):
+        for flags in (('-M', '--raw'), ('-M', '-R', '-p'), ('--no-renames', '--raw'), ('-C', '--name-status')):
+            yield step(cmd[0], '--find-object=HEAD:b', *flags, *cmd[1:])
+
+
+def plumbing_object_errors(r):
+    plumbing_edits(r)
+    for cmd in (('diff-files',), ('diff-index', 'HEAD'), ('diff-index', '--cached', 'HEAD')):
+        for flags in (('--find-object=missing',), ('--find-object', 'HEAD:a', '-Sx'),
+                      ('--find-object=HEAD:a', '--pickaxe-all'), ('--find-object=HEAD:a', '-Gnew')):
+            yield step(cmd[0], *flags, *cmd[1:])
+
+
+def plumbing_rotation(r):
+    plumbing_edits(r)
+    for cmd in (('diff-files',), ('diff-index', 'HEAD'), ('diff-index', '--cached', 'HEAD')):
+        for flags in (('--rotate-to=a',), ('--skip-to', 'd/c'), ('-Oorder', '--rotate-to=d/c'),
+                      ('--skip-to=d/e', '--relative=d'), ('--rotate-to=absent',), ('--skip-to=zz',)):
+            yield step(cmd[0], '--name-status', '-z', '--exit-code', *flags, *cmd[1:])
+
+
+def rotation_selection(r):
+    plumbing_edits(r)
+    for cmd in (('diff', 'HEAD'), ('diff-files',), ('diff-index', 'HEAD')):
+        for flags in (('--skip-to=b', '--diff-filter=D'), ('--rotate-to=b', '-Gabsent'),
+                      ('--rotate-to=d/c', '-Gother'), ('--skip-to=a', '--find-object=HEAD:z'),
+                      ('--skip-to=missing', '--find-object=HEAD')):
+            yield step(cmd[0], '-p', *flags, *cmd[1:])
+
+
+def ordered_history(r):
+    a = detection_commit(r, {'a': b'A\n', 'b': b'B\n', 'd/f': b'F\n'})
+    b = detection_commit(r, {'a': b'new\n', 'b': b'B\n', 'd/f': b'v\n', 'z': b'Z\n'}, a)
+    c = detection_commit(r, {'a': b'new\n', 'b': b'r\n', 'd/f': b'F\n'}, b)
+    r.setup('reset', '--hard', c)
+    r.write('order', b'z\nd\n')
+    trees = r.setup('rev-parse', 'HEAD~2^{tree}', 'HEAD^{tree}').decode().splitlines()
+    return requests('literal', b, c, ' '.join(trees), b)
+
+
+def tree_rotation(r):
+    ordered_history(r)
+    for revs in (('HEAD~',), ('HEAD~2', 'HEAD~')):
+        for flags in (('--rotate-to', 'd/f'), ('--skip-to=d/f',), ('--rotate-to=b',),
+                      ('--skip-to=a', '--diff-filter=A'), ('--skip-to=absent', '-Gmissing')):
+            yield step('diff-tree', '-r', '--name-only', *flags, *revs)
+
+
+def stream_rotation(r):
+    data = ordered_history(r)
+    for revs in ((), ('HEAD~',), ('HEAD~2', 'HEAD~')):
+        for flags in (('--rotate-to=b',), ('--skip-to=c',), ('--skip-to=zz',), ('--rotate-to=d/f',),
+                      ('--skip-to=d/f', '--diff-filter=A')):
+            yield step('diff-tree', '-r', '--stdin', '--name-status', '-z', '--exit-code', *flags, *revs, data=data)
+
+
+def stream_order_file(r):
+    data = ordered_history(r)
+    for revs in ((), ('HEAD~',), ('HEAD~2', 'HEAD~'), ('HEAD~2', 'HEAD~2')):
+        for flags in (('-Oorder', '--raw'), ('-O', 'order', '--rotate-to=d/f', '--format=%s', '--name-only'),
+                      ('-Oorder', '--skip-to=d/f', '--stat', '-p')):
+            yield step('diff-tree', '-r', '--stdin', *flags, *revs, data=data)
+
+
+def stream_relative_paths(r):
+    data = ordered_history(r)
+    for flags in (('--relative=d',), ('--relative=d/', '--rotate-to=d/f'), ('--relative=d', '--no-relative'),
+                  ('--relative=missing',), ('--relative=d', '--skip-to=f')):
+        for mode in ('--name-status', '-p'):
+            yield step('diff-tree', '-r', '--stdin', mode, '--line-prefix=|', *flags, data=data)
+
+
 def filtered_raw_ids(r):
     width_merge(r)
     r.write('a', b'edit\n')
@@ -6663,6 +6793,18 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.pair-arguments': pair_arguments,
          'patches.plumbing-usage': plumbing_usage,
          'patches.plumbing-revisions': plumbing_revisions,
+         'patches.plumbing-objects': plumbing_objects,
+         'patches.worktree-object-ids': worktree_object_ids,
+         'patches.stale-object-ids': stale_object_ids,
+         'patches.intent-object-ids': intent_object_ids,
+         'patches.detected-object-ids': detected_object_ids,
+         'patches.plumbing-object-errors': plumbing_object_errors,
+         'patches.plumbing-rotation': plumbing_rotation,
+         'patches.rotation-selection': rotation_selection,
+         'patches.tree-rotation': tree_rotation,
+         'patches.stream-rotation': stream_rotation,
+         'patches.stream-order-file': stream_order_file,
+         'patches.stream-relative-paths': stream_relative_paths,
          'patches.filtered-raw-ids': filtered_raw_ids,
          'patches.preview-prefixes': preview_prefixes,
          'patches.diff-stream-widths': diff_stream_widths,
