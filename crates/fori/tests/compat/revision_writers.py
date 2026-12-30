@@ -329,6 +329,116 @@ def filter_peers(git, fori, kind):
         print(kind, 'filter preserved peer branch, backup, state and both tag destinations')
 
 
+def filter_layout(git, fori, kind):
+    from run import Repo
+    from scenarios import seed
+
+    if not kind.endswith('-reftable'):
+        return
+
+    def stack(r):
+        directory = r.root / '.git/reftable'
+        names = (directory / 'tables.list').read_text().splitlines()
+        assert sorted(p.name for p in directory.iterdir()) == sorted([*names, 'tables.list'])
+        return [(name.rsplit('-', 1)[0], (directory / name).read_bytes()) for name in names]
+
+    for target, policy, compact in (('main', 'true', '1'), ('topic', 'always', '0'), ('gone', 'false', '1')):
+        images = []
+        for client in (git, fori):
+            with tempfile.TemporaryDirectory() as directory:
+                r = Repo(Path(directory), git, kind)
+                seed(r)
+                r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+                r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = compact
+                r.setup('config', 'core.logAllRefUpdates', policy)
+                if target == 'gone':
+                    tree = r.setup('mktree', data=b'').strip().decode()
+                    old = r.setup('commit-tree', tree, '-m', 'empty root').strip().decode()
+                else:
+                    old = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'empty').strip().decode()
+                ref = 'refs/heads/' + target
+                r.setup('update-ref', ref, old)
+                if client == git:
+                    # Keep the two sequential Git update indices and exact table bytes.
+                    if target == 'gone':
+                        r.setup('update-ref', '--no-deref', '-m', 'filter-branch: delete', '-d', ref, old)
+                    else:
+                        r.setup('update-ref', '--no-deref', '-m', 'filter-branch: rewrite', ref, old + '^', old)
+                    r.setup('update-ref', '--no-deref', '-m', 'filter-branch: backup', 'refs/original/' + ref, old)
+                else:
+                    code, _, err = r.call(client, ['filter-branch', '--prune-empty', '--', target])
+                    assert code == 0, err
+                images.append(stack(r))
+                r.setup('fsck', '--strict')
+        assert images[0] == images[1], (target, policy, compact)
+    print(kind, 'filter rewrite, HEAD logs and deletion match sequential Git table bytes')
+
+
+def filter_tables(git, fori, kind):
+    from run import Repo
+    from scenarios import seed
+
+    if not kind.endswith('-reftable'):
+        return
+    branch = 'refs/heads/topic'
+    backup = 'refs/original/' + branch
+    cmd = ['filter-branch', '--prune-empty', '--', 'topic']
+    with tempfile.TemporaryDirectory() as directory:
+        r = Repo(Path(directory), git, kind)
+        seed(r)
+        r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+        old = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'empty').strip()
+        r.setup('branch', 'topic', old.decode())
+        admin = r.root / '.git'
+        tables = admin / 'reftable'
+        # The exact backup name is absent. Its parent or child can still block
+        # publication, so checking only that name before moving topic is unsafe.
+        for peer in (backup + '/peer', 'refs/original/refs/heads'):
+            script = (f'if test "$GIT_COMMIT" = {old.decode()}; then '
+                      f'"$FORI" update-ref {peer} HEAD && '
+                      'cp -R "$GIT_DIR/reftable" "$HOME/before" || exit 1; fi; cat')
+            code, _, err = r.call(fori, [cmd[0], '--msg-filter', script, *cmd[1:]])
+            assert code == 128 and peer.encode() in err, (peer, code, err)
+            assert r.setup('rev-parse', branch).strip() == old, err
+            assert r.setup('rev-parse', peer) == r.setup('rev-parse', 'HEAD')
+            before = r.base / 'before'
+            assert {p.name: p.read_bytes() for p in tables.iterdir()} == {
+                p.name: p.read_bytes() for p in before.iterdir()}
+            assert not list(admin.glob('.fori-stage-*'))
+            for path in before.iterdir():
+                path.unlink()
+            before.rmdir()
+            r.setup('update-ref', '-d', peer)
+
+        # The old tip is also a proposed value. Losing its object in the filter
+        # must fail before a rewrite, not just when creating the backup.
+        obj = admin / 'objects' / old[:2].decode() / old[2:].decode()
+        saved = r.base / 'saved'
+        r.env['OLD_OBJECT'] = str(obj)
+        script = (f'if test "$GIT_COMMIT" = {old.decode()}; then '
+                  'mv "$OLD_OBJECT" "$HOME/saved" || exit 1; fi; cat')
+        before = snapshot(tables)
+        code, _, err = r.call(fori, [cmd[0], '--msg-filter', script, *cmd[1:]])
+        assert code == 128 and saved.is_file(), (code, err)
+        saved.rename(obj)
+        assert snapshot(tables) == before, err
+        assert r.setup('rev-parse', branch).strip() == old
+        assert not r.setup('for-each-ref', backup)
+        # A configured transaction hook also needs two visible transactions.
+        hook = r.write('observe', b'#!/bin/sh\nwhile read old new ref; do echo "$1 $ref" >>"$HOME/events"; done\n')
+        hook.chmod(0o755)
+        code, _, err = r.call(fori, ['-c', 'hook.observe.event=reference-transaction',
+                                     '-c', 'hook.observe.command=./observe', *cmd])
+        events = (r.base / 'events').read_text().splitlines()
+        assert [line for line in events if line.startswith('committed ')] == [
+            'committed ' + branch, 'committed ' + backup], events
+        assert events.index('committed ' + branch) < events.index('prepared ' + backup)
+        assert code == 0 and r.setup('rev-parse', backup).strip() == old, err
+        assert r.setup('rev-parse', branch) == r.setup('rev-parse', 'HEAD')
+        r.setup('fsck', '--strict')
+        print(kind, 'backup conflicts and missing original preserved the stack; configured hook order passed')
+
+
 def backup_race(git, fori, kind):
     from run import Repo
     from scenarios import seed
@@ -390,6 +500,8 @@ if __name__ == '__main__':
         output_peers(args.upstream.resolve(), args.fori.resolve(), kind)
         promisor_preflight(args.upstream.resolve(), args.fori.resolve(), kind)
         filter_peers(args.upstream.resolve(), args.fori.resolve(), kind)
+        filter_layout(args.upstream.resolve(), args.fori.resolve(), kind)
+        filter_tables(args.upstream.resolve(), args.fori.resolve(), kind)
         backup_race(args.upstream.resolve(), args.fori.resolve(), kind)
     results = [check(args.upstream.resolve(), args.fori.resolve(), *kind.split('-'), bare)
                for kind in selected for bare in (False, True)]

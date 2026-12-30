@@ -1,5 +1,6 @@
 """Revision expressions and history reads compared with upstream."""
 from . import seed, step
+from .ordinary_options import elapsed_time
 
 
 def parse_prefix(r):
@@ -637,6 +638,35 @@ def graph_layer_spelling(r):
         lower_path.rename(upper_path)
     yield step('commit-graph', 'verify', '--shallow')
     yield step('rev-list', '--parents', 'HEAD')
+
+
+def filter_backups(r):
+    seed(r)
+    r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = '0'
+    r.setup('config', 'core.logAllRefUpdates', 'always')
+    empty = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'empty').strip().decode()
+    r.setup('branch', 'topic', empty)
+    yield step('filter-branch', '--prune-empty', '--', 'topic')
+    yield step('rev-parse', 'topic', 'refs/original/refs/heads/topic')
+    yield step('reflog', 'show', '--all', '--format=%gD:%H:%gs')
+    # A normal retry must not take ownership of an existing backup.
+    yield step('filter-branch', '--prune-empty', '--', 'topic')
+
+
+def filter_delete(r):
+    seed(r)
+    r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+    r.setup('config', 'core.logAllRefUpdates', 'false')
+    tree = r.setup('mktree', data=b'').strip().decode()
+    empty = r.setup('commit-tree', tree, '-m', 'empty root').strip().decode()
+    r.setup('branch', 'topic', empty)
+    yield step('filter-branch', '--prune-empty', '--', 'topic')
+    yield step('for-each-ref', '--format=%(refname) %(objectname)')
+    yield step('reflog', 'list')
+
+
+filter_backups.observe = filter_delete.observe = elapsed_time
 
 
 def bisect_stale(r):
@@ -1698,6 +1728,8 @@ cases = {
     'revision.shared-graph': shared_graph,
     'revision.current-graph': current_graph,
     'revision.graph-layer-spelling': graph_layer_spelling,
+    'revision.filter-backups': filter_backups,
+    'revision.filter-delete': filter_delete,
     'revision.bisect-stale': bisect_stale,
     'revision.bisect-stale-paths': bisect_stale_paths,
     'revision.bisect-paths': bisect_paths,

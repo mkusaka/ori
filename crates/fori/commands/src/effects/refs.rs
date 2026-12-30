@@ -598,6 +598,29 @@ pub(crate) fn try_publish_observed<H: HashKind>(
     try_publish_checked(ctx, refs, &[edit], committer, check)
 }
 
+pub(crate) fn rewrite_with_backup<H: HashKind>(
+    ctx: &Context<'_>,
+    branch: Edit<'_, H>,
+    backup: Edit<'_, H>,
+    committer: &[u8],
+) -> Result<()> {
+    let layout = &ctx.repo.layout;
+    let (dir, common) = layout.ref_dirs();
+    if layout.ref_storage != fori_repo::RefStorage::Reftable || dir != common {
+        return Err(Error::invalid("branch rewrite requires a single reftable stack"));
+    }
+    let edits = [branch, backup];
+    let logs = log_policy(ctx)?;
+    let proposal = Move::checked(ctx, &edits, committer, logs)?;
+    // The backup stores the original branch tip, even when the rewrite deletes the branch.
+    proposal.hook.check_target(1, branch.name.as_bytes())?;
+    let hooks = fori_repo::Hooks::new(&ctx.repo)?;
+    if hooks.find("reference-transaction").is_some() || hooks.configured("reference-transaction")?.next().is_some() {
+        return Err(Error::invalid("reference transaction hook appeared during branch rewrite"));
+    }
+    tables(ctx)?.rewrite_with_backup(branch, backup, committer, logs)
+}
+
 pub(crate) fn publish_as<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,

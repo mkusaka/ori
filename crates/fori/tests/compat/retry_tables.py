@@ -1,8 +1,5 @@
 """Physical retry expectations for interrupted reftable writers."""
-import os
-import re
 import shutil
-import stat
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -264,31 +261,27 @@ def check_publication(r, writer, initial, clean, algorithm, result, site, events
 
 
 def filter_phases(events):
-    # The backup is a separate transaction. A later backup can itself compact a failed rewrite.
+    # The first list publishes both generations. Only the rewrite is compacted.
     root = '.git/reftable/'
-    moves = [i for i, (op, _, path) in enumerate(events) if (op, path) == ('rename', root+'tables.list')]
-    if len(moves) != 3:
-        raise RuntimeError(('missing filter publication', moves))
-    phases = {}
-    start = 0
-    for end, phase, (low, high) in zip(moves, ('rewrite', 'compact', 'backup'), ((6, 6), (1, 6), (7, 7)), strict=True):
-        batch = events[start:end+1]
-        links = [p for op, _, p in batch if op == 'link' and p.startswith(root)]
-        if (links != [f'{root}0x{low:012x}-0x{high:012x}-#.ref']
-                or not any(op == 'write' and p == root+'tmp' for op, _, p in batch)):
-            raise RuntimeError(('wrong filter draft', phase, batch))
-        for event in batch:
-            if event[2].startswith((root, '.git/.fori-stage-#/')):
-                phases[event] = phase
-        start = end + 1
-    tail = [e for e in events[start:] if e[2].startswith(root)]
-    if len(tail) != 1 or tail[0][::2] != ('close', root+'tables.list.lock'):
-        raise RuntimeError(('wrong final filter guard', tail))
-    phases[tail[0]] = 'guard'
-    return phases
+    manifest = root+'tables.list'
+    lock = manifest+'.lock'
+    tmp = root+'tmp'
+    def table(low, high):
+        return f'{root}0x{low:012x}-0x{high:012x}-#.ref'
+    pair = ([('write', tmp)]*2 + [('write', lock)]*5 + [('close', lock), ('close', tmp),
+            ('link', table(6, 6)), ('close', tmp), ('link', table(7, 7)), ('rename', manifest)])
+    compact = ([('close', table(a, b)+'.lock') for a, b in ((6, 6), (5, 5), (1, 4))]
+               + [('close', lock), ('write', tmp)] + [('write', lock)]*4
+               + [('close', lock), ('close', tmp), ('link', table(1, 6)), ('rename', manifest)])
+    if ([e[::2] for e in events] != pair + compact + [('close', lock)]
+            or len(set(events)) != len(events)
+            or [n for op, n, _ in events if op == 'write'] != list(range(1, 13))):
+        raise RuntimeError(('wrong paired filter publication', events))
+    phases = ['rewrite']*len(pair) + ['compact']*len(compact) + ['guard']
+    return dict(zip(events, phases, strict=True))
 
 
-def check_filter(r, initial, clean, algorithm, result, site, phase, full, events):
+def check_filter(r, initial, clean, algorithm, result, site, phase, events):
     writers.check_listed_tables(r)
     before = writers.retry_state(r, algorithm)
     topic = b'refs/heads/topic'
@@ -298,12 +291,14 @@ def check_filter(r, initial, clean, algorithm, result, site, phase, full, events
     if (old == new or backup in initial['references'] or result.returncode != 128
             or b'fatal: ' not in result.stderr):
         raise RuntimeError(('unexpected filter failure', site, result.returncode, result.stderr[:200]))
+    if site[0] == 'write' and len(events) != site[1]:
+        raise RuntimeError(('unexpected write after failed filter operation', site, events))
     if phase == 'rewrite':
         if before != initial:
             raise RuntimeError('failed filter preparation changed the original image')
-        return
-    if phase in ('compact', 'guard'):
-        compaction_diagnostic(result, 'filter-branch', site)
+        print('verified filter unchanged before retry', site, flush=True)
+        return before
+    compaction_diagnostic(result, 'filter-branch', site)
     base, keep = parts(initial)
     merged, saved = parts(clean)
     rewrite = ('log', topic, 6)
@@ -317,38 +312,27 @@ def check_filter(r, initial, clean, algorithm, result, site, phase, full, events
     header = {k: base[k] for k in ('version', 'width')}
     if saved != header | {'range': (7, 7), ('ref', backup): (0, 1, (old.decode(),))}:
         raise RuntimeError('wrong filter backup generation')
-    if not full:
-        # The one-shot failure must not mask a missing backup, extra update or abandoned recovery file.
-        if before != clean:
-            raise RuntimeError(('incomplete filter backup after transient error', phase, site))
-        print('verified filter backup before retry', phase, site, old.decode(), flush=True)
-        return
-
-    # Persistent ENOSPC also stops the create-only backup attempt. Preserve the original, not its parent.
-    if events[site[1]:] != [('write', site[1]+1, '.git/reftable/tmp')]:
-        raise RuntimeError(('missing failed filter backup attempt', site, events))
-    stage, = r.dot.glob('.fori-stage-*')
-    path = stage/'filter-branch-original'
-    directory = stage.lstat()
-    if (not re.fullmatch(r'\.fori-stage-\d+-\d+', stage.name) or directory.st_mode != (stat.S_IFDIR | 0o700)
-            or directory.st_uid != os.geteuid()):
-        raise RuntimeError(('unverified filter staging directory', site))
-    file = path.lstat()
-    notice = b'Original ' + topic + b': ' + old + b' (saved in ' + os.fsencode(path) + b')'
-    if (not stat.S_ISREG(file.st_mode) or file.st_nlink != 1 or file.st_uid != os.geteuid()
-            or result.stderr.splitlines().count(notice) != 1
-            or b'Could not recover backup:' not in result.stderr):
-        raise RuntimeError(('unverified filter recovery location', site))
-    original = members(initial)
-    expected = {k: v for k, v in initial.items() if k not in original}
-    expected['references'] = refs
-    expected[str(stage.relative_to(r.base))] = directory.st_mode
-    expected[str(path.relative_to(r.base))] = file.st_mode, old + b' ' + topic + b'\n'
     split = header | {'range': (6, 6), ('ref', topic): (0, 1, (new.decode(),)), rewrite: log}
-    stack = [base, keep, split] if phase == 'compact' else [merged]
-    if before != expected | assemble(initial, stack):
-        raise RuntimeError(('wrong filter recovery image', phase, site))
-    print('verified filter original before retry', phase, site, old.decode(), flush=True)
+    original = members(clean)
+    expected = {k: v for k, v in clean.items() if k not in original}
+    stack = [base, keep, split, saved] if phase == 'compact' else [merged, saved]
+    if before != expected | assemble(clean, stack):
+        raise RuntimeError(('wrong paired filter image', phase, site))
+    print('verified filter pair before retry', phase, site, new.decode(), old.decode(), flush=True)
+    return before
+
+
+def check_filter_refusal(r, before, clean, algorithm, retry):
+    # A backup refusal is not a successful retry, even if Git also refuses.
+    writers.check_listed_tables(r)
+    after = writers.retry_state(r, algorithm)
+    if before != after:
+        raise RuntimeError('refused filter retry changed the interrupted image')
+    if (retry.returncode != 1 or b'A previous backup already exists in refs/original/' not in retry.stderr
+            or b'refs/original/refs/heads/topic' not in after['references']):
+        raise RuntimeError(('unexpected filter refusal', retry.returncode, retry.stderr[:200]))
+    changed = sorted(k for k in clean.keys() | after.keys() if clean.get(k) != after.get(k))
+    return ('filter refusal', retry.returncode, changed)
 
 
 def final_compaction(writer, events):
