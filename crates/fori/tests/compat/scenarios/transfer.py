@@ -5371,6 +5371,81 @@ def merge_hook_action(r):
     assert (r.root/'observed').read_bytes() == b'merge topic:0\n'
 
 
+def hook_registration(r, changes, expected, other):
+    for name in 'abcd':
+        r.setup('config', f'hook.{name}.command', f'echo {name} >>order')
+        for event in ('pre-push', 'post-checkout'):
+            r.setup('config', '--add', f'hook.{name}.event', event)
+    options = []
+    for name in changes:
+        event = 'pre-push' if name.islower() else ''
+        options.extend(['-c', f'hook.{name.lower()}.event={event}'])
+    for event, names in [('pre-push', expected), ('post-checkout', other)]:
+        yield step(*options, 'hook', 'list', '-z', '--show-scope', event)
+        yield step(*options, 'hook', 'run', event)
+        path = r.root/'order'
+        assert path.read_text().splitlines() == list(names)
+        path.unlink()
+
+
+def hook_name_overlap(r, mode):
+    event = 'quality'
+    r.setup('config', 'hook.normal.event', event)
+    r.setup('config', 'hook.normal.command', 'echo normal >>order')
+    r.setup('config', 'hook.quality.enabled', 'false')
+    if mode in ('same', 'other', 'reset'):
+        r.setup('config', 'hook.quality.event', event if mode == 'same' else 'post-checkout')
+    if mode in ('same', 'other', 'command'):
+        r.setup('config', 'hook.quality.command', 'echo disabled >>order')
+    if mode == 'reset':
+        r.setup('config', '--add', 'hook.quality.event', '')
+    if mode == 'parallel':
+        r.setup('config', 'hook.quality.parallel', 'true')
+    r.write('.git/hooks/quality', b'#!/bin/sh\necho file >>order\n').chmod(0o755)
+    yield step('hook', 'list', '--allow-unknown-hook-name', '--show-scope', event)
+    yield step('hook', 'run', '--allow-unknown-hook-name', event)
+    if mode == 'reset':
+        assert not (r.root/'order').exists()
+    else:
+        assert (r.root/'order').read_bytes() == b'normal\nfile\n'
+    if mode == 'other':
+        yield step('hook', 'list', 'post-checkout')
+        yield step('hook', 'run', 'post-checkout')
+        assert (r.root/'order').read_bytes() == b'normal\nfile\n'
+
+
+def hook_custom_component(r, event):
+    r.setup('config', 'core.hooksPath', 'custom')
+    r.setup('config', 'hook.lint.command', 'echo configured >>order')
+    r.setup('config', 'hook.lint.event', event)
+    r.write('custom/'+event, b'#!/bin/sh\necho file >>order\n').chmod(0o755)
+    yield step('hook', 'run', event)
+    assert not (r.root/'order').exists()
+    yield step('hook', 'list', '--allow-unknown-hook-name', '--show-scope', '-z', event)
+    yield step('hook', 'run', '--allow-unknown-hook-name', event)
+    assert (r.root/'order').read_bytes() == b'configured\nfile\n'
+    yield step('-c', f'hook.{event}.enabled=false', 'hook', 'list', '--allow-unknown-hook-name', event)
+    yield step('-c', f'hook.{event}.enabled=false', 'hook', 'run', '--allow-unknown-hook-name', event)
+    assert (r.root/'order').read_bytes() == b'configured\nfile\n'
+
+
+def hook_push_order(r, veto):
+    upstream_peer(r)
+    for name in 'abcd':
+        code = 3 if veto and name == 'b' else 0
+        script = f'#!/bin/sh\ncat >input-{name}\necho {name} "$@" >>order\nexit {code}\n'
+        r.write('run-'+name, script.encode()).chmod(0o755)
+        pre_push_command(r, name, './run-'+name, parallel=False)
+    yield step('-c', 'hook.a.event=pre-push', 'push', '--porcelain', 'origin', 'main')
+    assert (r.root/'order').read_text().splitlines() == [f'{name} origin ../peer' for name in 'dbca']
+    tip = r.setup('rev-parse', 'main').strip()
+    for name in 'abcd':
+        assert (r.root/('input-'+name)).read_bytes() == (
+            b'refs/heads/main '+tip+b' refs/heads/main '+b'0'*len(tip)+b'\n')
+    peer = r.setup('-C', '../peer', 'for-each-ref', '--format=%(objectname)')
+    assert peer == (b'' if veto else tip+b'\n')
+
+
 def hook_parallel(r):
     # The first command cannot finish until the third replaces the second.
     r.write('gate', b'''#!/bin/sh
@@ -8848,6 +8923,21 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.snapshot': push_snapshot,
          'merge.hook-action': merge_hook_action,
          'transfer.ignored-hook': ignored_hook,
+         'hook.registration-first': lambda r: hook_registration(r, 'a', 'dbca', 'abcd'),
+         'hook.registration-middle': lambda r: hook_registration(r, 'b', 'adcb', 'abcd'),
+         'hook.registration-reset': lambda r: hook_registration(r, 'A', 'dbc', 'dbc'),
+         'hook.registration-multi': lambda r: hook_registration(r, 'aB', 'dac', 'adc'),
+         'hook.registration-restore': lambda r: hook_registration(r, 'ABba', 'dcba', 'dc'),
+         'hook.registration-repeat': lambda r: hook_registration(r, 'babaca', 'bdca', 'abcd'),
+         'hook.overlap-same': lambda r: hook_name_overlap(r, 'same'),
+         'hook.overlap-other': lambda r: hook_name_overlap(r, 'other'),
+         'hook.overlap-command': lambda r: hook_name_overlap(r, 'command'),
+         'hook.overlap-reset': lambda r: hook_name_overlap(r, 'reset'),
+         'hook.overlap-parallel': lambda r: hook_name_overlap(r, 'parallel'),
+         'hook.custom-dot': lambda r: hook_custom_component(r, 'lint.check'),
+         'hook.custom-underscore': lambda r: hook_custom_component(r, 'lint_check'),
+         'hook.push-order': lambda r: hook_push_order(r, False),
+         'hook.push-order-veto': lambda r: hook_push_order(r, True),
          'hook.parallel': hook_parallel,
          'hook.config-jobs': hook_config_jobs,
          'hook.job-options': hook_job_options,
