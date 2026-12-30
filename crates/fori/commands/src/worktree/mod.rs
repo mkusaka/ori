@@ -12,6 +12,7 @@ use std::{
 };
 
 mod add;
+mod expiry;
 mod manage;
 
 pub(crate) struct Registration {
@@ -175,8 +176,9 @@ fn enumerate(ctx: &Context<'_>, prune: Option<bool>) -> Result<Vec<Registration>
         let head = [b"worktrees/".as_slice(), item.file_name().as_bytes(), b"/HEAD"].concat();
         out.push(Registration { dir, root, head, main: false, bare: false });
     }
-    if let Some(others) = out.get_mut(1..) {
-        others.sort_unstable_by(|a, b| a.root.as_os_str().cmp(b.root.as_os_str()));
+    // List sorts by checkout path; prune reports missing registrations in directory order.
+    if !pruning {
+        out[1..].sort_unstable_by(|a, b| a.root.as_os_str().cmp(b.root.as_os_str()));
     }
     Ok(out)
 }
@@ -219,39 +221,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Format::Sha1 => add::run::<Sha1>(ctx, args),
             Format::Sha256 => add::run::<Sha256>(ctx, args),
         },
-        cmd @ (b"prune" | b"remove" | b"move" | b"repair") => match ctx.repo.layout.format {
+        cmd @ (b"remove" | b"move" | b"repair") => match ctx.repo.layout.format {
             Format::Sha1 => manage::run::<Sha1>(ctx, cmd, args),
             Format::Sha256 => manage::run::<Sha256>(ctx, cmd, args),
         },
-        b"list" => {
-            let mut porcelain = false;
-            let mut zero = false;
-            let mut verbose = false;
-            for arg in args {
-                match arg.as_bytes() {
-                    b"--porcelain" => porcelain = true,
-                    b"-z" => zero = true,
-                    b"--verbose" | b"-v" => verbose = true,
-                    _ => return Err(Error::unsupported("worktree list option")),
-                }
-            }
-            if !porcelain && zero {
-                return Err(Error::invalid("the option '-z' requires '--porcelain'"));
-            }
-            if porcelain && verbose {
-                return Err(Error::invalid("options '--verbose' and '--porcelain' cannot be used together"));
-            }
-            if !porcelain {
-                return match ctx.repo.layout.format {
-                    Format::Sha1 => display::<Sha1>(ctx, verbose),
-                    Format::Sha256 => display::<Sha256>(ctx, verbose),
-                };
-            }
-            match ctx.repo.layout.format {
-                Format::Sha1 => list::<Sha1>(ctx, zero),
-                Format::Sha256 => list::<Sha256>(ctx, zero),
-            }
-        }
+        b"list" | b"prune" => expiry::run(ctx, args, cmd == "prune"),
         b"lock" | b"unlock" => lock(ctx, args, cmd == "lock"),
         b"--force" | b"-f" => Ok(ExitStatus::Usage),
         _ => Err(Error::unsupported("worktree subcommand")),
@@ -275,7 +249,7 @@ fn listed_head<H: HashKind>(store: &dyn RefStore<H>, name: &[u8]) -> Result<(Id<
     }
 }
 
-fn display<H: HashKind>(ctx: &mut Context<'_>, verbose: bool) -> Result<ExitStatus> {
+fn display<H: HashKind>(ctx: &mut Context<'_>, verbose: bool, cutoff: u64) -> Result<ExitStatus> {
     let store = crate::revision::display_refs::<H>(&ctx.repo.layout)?;
     let objects = ctx.display_objects::<H>()?;
     let min = crate::revision::minimum(&ctx.repo.config, &objects)?;
@@ -314,7 +288,7 @@ fn display<H: HashKind>(ctx: &mut Context<'_>, verbose: bool) -> Result<ExitStat
                 } else {
                     label.extend_from_slice(b" locked");
                 }
-            } else if !wt.root.join(".git").try_exists().map_err(|e| Error::io("inspect worktree", &wt.root, e))? {
+            } else if wt.expired(cutoff)?.is_some() {
                 label.extend_from_slice(if verbose {
                     b"\n\tprunable: gitdir file points to non-existent location"
                 } else {
@@ -337,7 +311,7 @@ fn display<H: HashKind>(ctx: &mut Context<'_>, verbose: bool) -> Result<ExitStat
     Ok(ExitStatus::Success)
 }
 
-fn list<H: HashKind>(ctx: &mut Context<'_>, zero: bool) -> Result<ExitStatus> {
+fn list<H: HashKind>(ctx: &mut Context<'_>, zero: bool, cutoff: u64) -> Result<ExitStatus> {
     let store = crate::revision::display_refs::<H>(&ctx.repo.layout)?;
     let mut out = Vec::new();
     let end = if zero { 0 } else { b'\n' };
@@ -379,7 +353,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, zero: bool) -> Result<ExitStatus> {
                     }
                 }
                 out.push(end);
-            } else if !wt.root.join(".git").try_exists().map_err(|e| Error::io("inspect worktree", &wt.root, e))? {
+            } else if wt.expired(cutoff)?.is_some() {
                 out.extend_from_slice(b"prunable gitdir file points to non-existent location");
                 out.push(end);
             }

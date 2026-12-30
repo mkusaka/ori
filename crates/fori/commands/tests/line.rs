@@ -26,6 +26,7 @@ fn main() -> Test {
         Fixture::new(hash)?.amend_notes()?;
         Fixture::new(hash)?.linked_paths(hash)?;
         Fixture::new(hash)?.remove_after_refresh()?;
+        Fixture::new(hash)?.worktree_expiry()?;
         Fixture::new(hash)?.absorb_nested(hash)?;
         Fixture::new(hash)?.add_shallow()?;
         Fixture::new(hash)?.recursive_depth(hash)?;
@@ -720,6 +721,31 @@ echo post >>.git/seen"#,
         assert_eq!(self.setup(&["log", "-1", "--format=%an", "refs/notes/commits"])?.stdout, b"Other\n");
         self.driver(&["commit", "--amend", "--no-post-rewrite", "-m", "third"])?;
         assert!(!self.command(false)?.args(["notes", "show"]).output()?.status.success());
+        Ok(())
+    }
+
+    fn worktree_expiry(&self) -> Test {
+        use std::time::{Duration, SystemTime};
+        for (name, seconds) in [("west", 1_700_000_001), ("east", 1_700_000_000), ("north", 1_699_999_999)] {
+            self.setup(&["worktree", "add", "-q", "--detach", name])?;
+            fs::rename(self.dir.join(name), self.dir.join(format!("missing-{name}")))?;
+            let index = self.dir.join(".git/worktrees").join(name).join("index");
+            fs::File::open(index)?.set_modified(SystemTime::UNIX_EPOCH + Duration::new(seconds, 500_000_000))?;
+        }
+        // Compare in the same directory: two fixtures need not have the same readdir order.
+        for cutoff in ["@1700000000", "now", "never"] {
+            let dry = ["worktree", "prune", "-nv", "--expire", cutoff];
+            let expected = self.setup(&dry)?;
+            let actual = self.driver(&dry)?;
+            assert_eq!(actual.stderr, expected.stderr);
+            assert_eq!(actual.stdout, expected.stdout);
+            self.compare(&["worktree", "list", "--porcelain", "-z", "--expire", cutoff])?;
+        }
+        let report = self.driver(&["worktree", "prune", "-n", "--expire=@1700000000"])?;
+        let report = String::from_utf8(report.stderr)?;
+        assert!(report.contains("worktrees/east:") && report.contains("worktrees/north:"));
+        assert!(!report.contains("worktrees/west:"));
+        assert_eq!(fs::read_dir(self.dir.join(".git/worktrees"))?.count(), 3);
         Ok(())
     }
 
