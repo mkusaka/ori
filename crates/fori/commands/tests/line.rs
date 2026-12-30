@@ -28,6 +28,7 @@ fn main() -> Test {
         Fixture::new(hash)?.remove_after_refresh()?;
         Fixture::new(hash)?.worktree_expiry()?;
         Fixture::new(hash)?.worktree_cutoff_range()?;
+        Fixture::new(hash)?.worktree_add_preflight()?;
         Fixture::new(hash)?.repair_conflicts()?;
         Fixture::new(hash)?.absorb_nested(hash)?;
         Fixture::new(hash)?.add_shallow()?;
@@ -744,6 +745,29 @@ echo post >>.git/seen"#,
         }
         self.driver(&["worktree", "repair", "moved", "./moved"])?;
         assert_ne!(fs::read(pointer)?, original);
+        Ok(())
+    }
+
+    fn worktree_add_preflight(&self) -> Test {
+        use std::os::unix::fs::symlink;
+        self.setup(&["branch", "saved"])?;
+        self.setup(&["commit", "--allow-empty", "-qm", "second"])?;
+        let tip = self.setup(&["rev-parse", "saved"])?.stdout;
+        for name in ["saved", ".hidden"] {
+            let out = self.command(true)?.args(["worktree", "add", "--orphan", "-b", name, "trial"]).output()?;
+            assert_eq!(out.status.code(), Some(128), "{name}: {out:?}");
+            assert!(!self.dir.join("trial").exists());
+            assert!(!self.dir.join(".git/worktrees").exists());
+        }
+        fs::create_dir(self.dir.join("outside"))?;
+        symlink("outside", self.dir.join("alias"))?;
+        for path in ["", "alias", "alias/", "alias/.", "alias/./.", ".git/."] {
+            let out = self.command(true)?.args(["worktree", "add", "-B", "saved", path]).output()?;
+            assert_eq!(out.status.code(), Some(128), "{path}: {out:?}");
+            assert_eq!(self.setup(&["rev-parse", "saved"])?.stdout, tip);
+            assert!(fs::read_dir(self.dir.join("outside"))?.next().is_none());
+            assert!(!self.dir.join(".git/worktrees").exists());
+        }
         Ok(())
     }
 

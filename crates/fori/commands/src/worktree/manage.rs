@@ -114,6 +114,7 @@ impl<'a> Candidate<'a> {
         path: &Path,
         force: u8,
         command: &str,
+        display: &Path,
     ) -> Result<Self> {
         let existing = match path.symlink_metadata() {
             Ok(meta)
@@ -122,7 +123,7 @@ impl<'a> Candidate<'a> {
             {
                 Some(meta)
             }
-            Ok(_) => return Err(Error::invalid(format!("'{}' already exists", path.display()))),
+            Ok(_) => return Err(Error::invalid(format!("'{}' already exists", display.display()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(Error::io("inspect worktree", path, e)),
         };
@@ -453,7 +454,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, cmd: &[u8], args: &[OsStri
             ctx,
             relative.unwrap_or(ctx.repo.config.boolean("worktree.userelativepaths", false)?),
         )?;
-        let candidate = Candidate::check(ctx, &trees, &target, force, "move")?;
+        let candidate = Candidate::check(ctx, &trees, &target, force, "move", &target)?;
         let target = super::resolve_root(&target)?;
         let source = OwnedRegistration::take(wt, registration, force)?;
         pins.check(wt)?;

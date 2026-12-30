@@ -112,6 +112,26 @@ fn orphan_hint(ctx: &Context<'_>, branch: Option<&OsStr>, path: &std::path::Path
     Ok(())
 }
 
+// Validate the literal branch before either branch creation or forced retirement.
+fn new_branch<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, name: &OsStr, replace: bool) -> Result<Vec<u8>> {
+    let full = [b"refs/heads/".as_slice(), name.as_bytes()].concat();
+    if name == "HEAD" || name.as_bytes().starts_with(b"-") || RefName::new(&full).is_err() {
+        let mut message = format!("'{}' is not a valid branch name", name.to_string_lossy());
+        if crate::advice(&ctx.repo.config, "advice.refsyntax")? {
+            message.push_str("\nhint: See 'git help check-ref-format'");
+            if ctx.repo.config.raw("advice.refsyntax").is_none() {
+                message
+                    .push_str("\nhint: Disable this message with \"git config set --global advice.refSyntax false\"");
+            }
+        }
+        return Err(Error::invalid(message));
+    }
+    if !replace && store.read(RefName::new(&full)?)?.is_some() {
+        return Err(Error::invalid(format!("a branch named '{}' already exists", name.to_string_lossy())));
+    }
+    Ok(full)
+}
+
 // Only the registration ID is sanitized, never the checkout path or branch.
 fn registration_name(basename: &OsStr) -> Vec<u8> {
     let mut name = Vec::new();
@@ -289,22 +309,18 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     if reason.is_some() && !locked {
         return Err(Error::invalid("the option '--reason' requires '--lock'"));
     }
-    let [path, rest @ ..] = operands.as_slice() else { return usage() };
+    let [input, rest @ ..] = operands.as_slice() else { return usage() };
     if rest.len() > 1 {
         return usage();
     }
-    if path.is_empty() {
-        return Err(Error::invalid("invalid worktree name"));
-    }
     let mut rev = rest.first().map(|arg| arg.as_os_str());
-    let path = ctx.cwd.join(path);
-    let basename = path.file_name().ok_or_else(|| Error::invalid("invalid worktree name"))?;
-    let registration = registration_name(basename);
-    if basename.as_bytes().eq_ignore_ascii_case(b".git")
-        || basename.as_bytes().iter().any(u8::is_ascii_control)
-        || registration.is_empty()
-    {
-        return Err(Error::unsupported("unsafe worktree name"));
+    // Path::file_name skips a final dot, but Git uses it as the proposed branch.
+    let basename =
+        OsStr::from_bytes(input.as_bytes().rsplit(|&b| b == b'/').find(|s| !s.is_empty()).unwrap_or_default());
+    let mut path = ctx.cwd.join(input);
+    // A trailing slash or /. must not make symlink_metadata follow the last symlink.
+    if let Some(leaf) = path.file_name() {
+        path = path.with_file_name(leaf);
     }
     let relative = link_format(ctx, relative)?;
     let inherited = inherited_config(ctx)?;
@@ -328,9 +344,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     if ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"].iter().any(|k| std::env::var_os(k).is_some()) {
         return Err(Error::unsupported("worktree environment overrides"));
     }
-    let parent = path.parent().ok_or_else(|| Error::invalid("invalid worktree parent"))?;
-    let trees = super::registrations(ctx)?;
-    let candidate = super::manage::Candidate::check(ctx, &trees, &path, force, "add")?;
     let store = refs::store::<H>(ctx)?;
     let previous;
     if rev == Some(OsStr::new("-")) {
@@ -347,14 +360,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         if let Ok(name) = RefName::new(&full)
             && store.resolve(name)?.id.is_some()
         {
-            if force == 0
-                && let Err(e) = super::check_branch(ctx, &*store, &full, true)
-            {
-                if !quiet && matches!(e.reason(), fori_core::Reason::Invalid(_)) {
-                    eprintln!("Preparing worktree (checking out '{}')", short.to_string_lossy());
-                }
-                return Err(e);
-            }
             start = short;
             branch_name = Some(full);
         } else if (rev.is_some() || guess)
@@ -366,9 +371,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         } else if rev.is_none() {
             create = Some(basename);
         }
-    }
-    if track.is_some() && create.is_none() {
-        return Err(Error::invalid("--[no-]track can only be used if a new branch is created"));
     }
     if !orphan && start == "HEAD" && store.resolve(RefName::new(b"HEAD")?)?.id.is_none() {
         let local = has_refs(&*store, b"refs/heads/")?;
@@ -419,13 +421,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     }
     let objects = ctx.objects::<H>()?;
     let id = if orphan {
-        let label = create.take().unwrap_or(basename);
-        let full = [b"refs/heads/".as_slice(), label.as_bytes()].concat();
-        if label == "HEAD" || label.as_bytes().starts_with(b"-") || store.resolve(RefName::new(&full)?)?.id.is_some() {
-            return Err(Error::invalid("invalid or existing orphan branch"));
-        }
+        create.get_or_insert(basename);
         crate::effects::index::check_write_config(ctx)?;
-        branch_name = Some(full);
         fori_core::Id::null()
     } else {
         let id = revision::resolve::<H>(ctx, start.as_bytes())
@@ -459,24 +456,61 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         };
         if let Some(name) = create {
             let full = [b"refs/heads/".as_slice(), name.as_bytes()].concat();
-            if replace && let Some(old) = store.resolve(RefName::new(&full)?)?.id {
+            if replace
+                && let Ok(reference) = RefName::new(&full)
+                && let Some(old) = store.resolve(reference)?.id
+            {
                 eprintln!("Preparing worktree (resetting branch '{}'; was at {})", name.to_string_lossy(), short(old)?);
             } else {
                 eprintln!("Preparing worktree (new branch '{}')", name.to_string_lossy());
             }
         } else if let Some(name) = branch_name.as_deref().and_then(|s| s.strip_prefix(b"refs/heads/")) {
-            let action = if orphan { "new branch" } else { "checking out" };
-            eprintln!("Preparing worktree ({action} '{}')", String::from_utf8_lossy(name));
+            eprintln!("Preparing worktree (checking out '{}')", String::from_utf8_lossy(name));
         } else {
             eprintln!("Preparing worktree (detached HEAD {})", short(id)?);
         }
     }
-    if let Some(name) = create {
-        if name.as_bytes().starts_with(b"-") || start.as_bytes().starts_with(b"-") {
+    if track.is_some() && create.is_none() {
+        return Err(Error::invalid("--[no-]track can only be used if a new branch is created"));
+    }
+    if force == 0
+        && let Some(full) = &branch_name
+    {
+        super::check_branch(ctx, &*store, full, true)?;
+    }
+    if let Some(name) = create
+        && !orphan
+    {
+        if start.as_bytes().starts_with(b"-") {
             return Err(Error::invalid("invalid worktree branch argument"));
         }
-        let full = [b"refs/heads/".as_slice(), name.as_bytes()].concat();
-        RefName::new(&full)?;
+        match new_branch(ctx, &*store, name, replace) {
+            Ok(full) => branch_name = Some(full),
+            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
+                // Git reports a failed branch subcommand as -1.
+                eprintln!("fatal: {e}");
+                return Ok(ExitStatus::Code(255));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if input.is_empty() {
+        return Err(Error::invalid("invalid path ''"));
+    }
+    let trees = super::registrations(ctx)?;
+    let candidate = super::manage::Candidate::check(ctx, &trees, &path, force, "add", Path::new(input))?;
+    let parent = path.parent().ok_or_else(|| Error::invalid("invalid worktree parent"))?;
+    let leaf = path.file_name().ok_or_else(|| Error::invalid("invalid worktree name"))?;
+    let registration = registration_name(basename);
+    if leaf.as_bytes().eq_ignore_ascii_case(b".git")
+        || leaf.as_bytes().iter().any(u8::is_ascii_control)
+        || registration.is_empty()
+    {
+        return Err(Error::unsupported("unsafe worktree name"));
+    }
+    if orphan {
+        branch_name = Some(new_branch(ctx, &*store, create.unwrap_or(basename), false)?);
+    } else if let Some(name) = create {
         let mut branch_args = Vec::new();
         if let Some(option) = track {
             branch_args.push(option);
@@ -493,7 +527,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         if status != ExitStatus::Success {
             return Ok(status);
         }
-        branch_name = Some(full);
     }
     let common = &ctx.repo.layout.common_dir;
     let existing = candidate.clear()?;

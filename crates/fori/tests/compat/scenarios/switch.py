@@ -2946,6 +2946,77 @@ def worktree_orphan(r):
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_add_literal_dot(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    r.write('../linked/pending', b'staged\n')
+    r.setup('-C', '../linked', 'add', 'pending')
+    (r.base / 'linked').rename(r.base / 'moved')
+    index = r.root / '.git/worktrees/linked/index'
+    original = index.stat().st_ino, index.read_bytes()
+    for name in ('../linked/.', '../linked/.///', '../linked/./.'):
+        yield step('worktree', 'add', '-f', name)
+        assert not (r.base / 'linked').exists()
+        assert original == (index.stat().st_ino, index.read_bytes())
+        assert not r.setup('for-each-ref', 'refs/heads/linked')
+    yield step('worktree', 'repair', '../moved')
+    assert r.setup('-C', '../moved', 'show', ':pending') == b'staged\n'
+
+
+def worktree_add_literal_registration(r):
+    seed(r)
+    yield step('worktree', 'add', '--detach', '../first/.')
+    yield step('worktree', 'add', '-b', 'second', '../other/./.')
+    yield step('worktree', 'add', '../third///')
+    for name, registration in (('first', '-'), ('other', '-1'), ('third', 'third')):
+        admin = r.root / '.git/worktrees' / registration
+        assert (r.base / name / '.git').read_text().strip() == 'gitdir: ' + str(admin)
+        assert (admin / 'HEAD').is_file()
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_add_invalid_names(r):
+    seed(r)
+    for name in ('bad name', 'topic.lock', 'a..b', '.hidden', 'HEAD', 'bad:ref', 'ending.', 'x@{y'):
+        yield step('worktree', 'add', '../' + name)
+        assert not (r.base / name).exists()
+    for name in ('.', '..', '../missing/..', ''):
+        yield step('worktree', 'add', name)
+    assert not (r.base / 'missing').exists()
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_add_branch_errors(r):
+    seed(r)
+    r.setup('branch', 'taken')
+    r.setup('worktree', 'add', '-q', '--detach', '../kept')
+    index = r.root / '.git/worktrees/kept/index'
+    original = index.stat().st_ino, index.read_bytes()
+    for flags in (('-b', 'taken'), ('--orphan', '-b', 'taken'), ('-b', ''), ('-B', 'bad name'),
+                  ('-qbHEAD',), ('--orphan', '-b', '.hidden')):
+        yield step('worktree', 'add', *flags, '../trial')
+        assert (index.stat().st_ino, index.read_bytes()) == original
+        assert not (r.base / 'trial').exists()
+    for value in ('true', 'false'):
+        yield step('-c', 'advice.refSyntax=' + value, 'worktree', 'add', '-q', '../bad name')
+    assert not (r.base / 'trial').exists()
+    yield step('for-each-ref', '--format=%(refname)', 'refs/heads')
+
+
+def worktree_add_destination_errors(r):
+    seed(r)
+    r.setup('branch', 'other')
+    r.write('taken/file', b'keep\n')
+    for name in ('taken', './taken', 'taken/', 'taken/.', '.', '..', ''):
+        yield step('worktree', 'add', '--detach', name)
+    for args in (('', 'other'), ('', 'invalid-revision'), ('--orphan', ''), ('-qd', ''),
+                 ('--no-track', '../trial', 'HEAD'), ('--track', '../trial', 'other')):
+        yield step('worktree', 'add', *args)
+    assert (r.root / 'taken/file').read_bytes() == b'keep\n'
+    assert not (r.base / 'trial').exists()
+    yield step('worktree', 'list', '--porcelain')
+
+
 def worktree_add_tracking(r):
     seed(r)
     r.setup('remote', 'add', 'origin', 'nowhere')
@@ -4734,6 +4805,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.expiry-rejections': worktree_expiry_rejections,
          'worktree.expiry-flags': worktree_expiry_flags,
          'worktree.expiry-options': worktree_expiry_options,
+         'worktree.add-literal-dot': worktree_add_literal_dot,
+         'worktree.add-literal-registration': worktree_add_literal_registration,
+         'worktree.add-invalid-names': worktree_add_invalid_names,
+         'worktree.add-branch-errors': worktree_add_branch_errors,
+         'worktree.add-destination-errors': worktree_add_destination_errors,
          'worktree.add-tracking': worktree_add_tracking, 'worktree.add-clusters': worktree_add_clusters,
          'worktree.add-force-reset': worktree_add_force_reset, 'worktree.add-usage': worktree_add_usage,
          'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn, 'worktree.bare-config': worktree_bare_config,
