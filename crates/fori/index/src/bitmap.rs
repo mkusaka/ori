@@ -1,6 +1,8 @@
-//! Bounded EWAH decoding for index bitmaps. Never allocate from a run length.
+//! Bound EWAH runs and literals by the declared bitmap size before expanding them.
 use super::decode::{bad, take, word};
 use fori_core::{Error, Result};
+
+mod marker;
 
 fn long(data: &mut &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(take(data, 8)?.try_into().map_err(|_| bad())?))
@@ -14,26 +16,20 @@ pub(super) fn bitmap(data: &mut &[u8], limit: usize) -> Result<Vec<u64>> {
     }
     let mut encoded = take(data, words.checked_mul(8).ok_or_else(bad)?)?;
     let last = word(data)? as usize;
+    let capacity = marker::capacity(bits);
     let mut result = Vec::new();
-    let mut marker = 0;
+    let mut position = 0;
     while !encoded.is_empty() {
-        marker = words - encoded.len() / 8;
+        position = words - encoded.len() / 8;
         let control = long(&mut encoded)?;
-        let run = ((control >> 1) & 0xffff_ffff) as usize;
-        let literals = (control >> 33) as usize;
-        let end = result.len().checked_add(run).ok_or_else(bad)?;
-        if end.checked_add(literals).ok_or_else(bad)? > bits.div_ceil(64) {
-            return Err(bad());
+        let (end, fill, literals, next) = marker::decode(control, result.len(), capacity, encoded).ok_or_else(bad)?;
+        result.resize(end, fill);
+        for &word in literals.as_chunks::<8>().0 {
+            result.push(u64::from_be_bytes(word));
         }
-        result.resize(end, if control & 1 == 0 { 0 } else { u64::MAX });
-        for _ in 0..literals {
-            result.push(long(&mut encoded)?);
-        }
+        encoded = next;
     }
-    if marker != last
-        || result.len() != bits.div_ceil(64)
-        || (!bits.is_multiple_of(64) && result.last().is_some_and(|w| w >> (bits % 64) != 0))
-    {
+    if !marker::complete(position, last, &result, bits) {
         return Err(bad());
     }
     Ok(result)
@@ -61,7 +57,7 @@ pub(super) fn write(out: &mut Vec<u8>, mut words: &[u64]) -> Result<()> {
         let run = if fill == 0 || fill == u64::MAX { words.iter().take_while(|&&w| w == fill).count() } else { 0 };
         words = words.get(run..).ok_or_else(bad)?;
         let n = words.iter().take_while(|&&w| w != 0 && w != u64::MAX).count();
-        let control = (n as u64) << 33 | (run as u64) << 1 | u64::from(fill == u64::MAX);
+        let control = marker::pack(run, n, fill == u64::MAX);
         out.extend_from_slice(&control.to_be_bytes());
         let (literal, tail) = words.split_at_checked(n).ok_or_else(bad)?;
         for w in literal {
@@ -176,6 +172,47 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_marker_needs_room_for_both_run_and_literals_before_expansion() {
+        let control = marker::pack(2, 1, true);
+        let input = [0; 9];
+        assert!(marker::decode(control, 1, 4, &input[..7]).is_none());
+        assert!(marker::decode(control, 1, 3, &input).is_none());
+        assert!(marker::decode(control, usize::MAX - 2, usize::MAX, &input).is_none());
+        assert_eq!(marker::decode(control, 1, 4, &input), Some((3, u64::MAX, &input[..8], &input[8..])));
+    }
+
+    #[test]
+    fn mixed_runs_end_at_the_declared_bit_and_leave_the_next_bitmap() -> Result<()> {
+        let words = [u64::MAX, u64::MAX, 5, 0, 1];
+        let mut data = Vec::new();
+        write(&mut data, &words)?;
+        let mut expected = 257u32.to_be_bytes().to_vec();
+        expected.extend_from_slice(&4u32.to_be_bytes());
+        // Two one words, a literal, one zero word, a final one-bit literal.
+        for word in [(1u64 << 33) | 5, 5, (1 << 33) | 2, 1] {
+            expected.extend_from_slice(&word.to_be_bytes());
+        }
+        expected.extend_from_slice(&2u32.to_be_bytes());
+        assert_eq!(data, expected);
+        write(&mut data, &[])?;
+        let mut input = data.as_slice();
+        assert_eq!(bitmap(&mut input, 257)?, words);
+        assert!(bitmap(&mut input, 0)?.is_empty());
+        assert!(input.is_empty());
+        assert!(bitmap(&mut data.as_slice(), 256).is_err());
+        // Point to the first marker, set an unused high bit or exceed the word budget.
+        for (at, byte) in [(43, 0), (39, 3), (27, 4)] {
+            let mut damaged = data.clone();
+            damaged[at] = byte;
+            assert!(bitmap(&mut damaged.as_slice(), 257).is_err());
+        }
+        // A literal cannot borrow bytes from the marker pointer or following bitmap.
+        data[7] = 3;
+        assert!(bitmap(&mut data.as_slice(), 257).is_err());
+        Ok(())
+    }
 
     #[test]
     fn shift_dirty_words_across_run_edges() -> Result<()> {
