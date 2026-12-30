@@ -1,5 +1,6 @@
 --remote=<name> --no-remote|check the destination against a remote and update its tracking refs
 --stdin --no-stdin|read additional refspecs one per line
+--no-stateless-rpc|use the normal connection instead of stateless RPC
 --helper-status --no-helper-status|report per-ref results on standard output
 --all --no-all|send all local branches
 --mirror --no-mirror|mirror all refs, including deletions
