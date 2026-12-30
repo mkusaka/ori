@@ -294,6 +294,10 @@ impl Pack {
 
 pub(crate) fn previous<H: HashKind>(ctx: &Context<'_>, count: usize) -> Result<Option<Vec<u8>>> {
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
+    previous_in(&*refs, count)
+}
+
+pub(super) fn previous_in<H: HashKind>(refs: &dyn fori_refs::RefStore<H>, count: usize) -> Result<Option<Vec<u8>>> {
     let log = refs.reflog(RefName::new(b"HEAD")?)?;
     let mut moves = log.entries().rev().filter_map(|entry| {
         let tail = entry.message.strip_prefix(b"checkout: moving from ")?;

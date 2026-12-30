@@ -2078,6 +2078,62 @@ def first_local_upstream(r):
     yield step('show-ref', '--verify', 'refs/heads/main')
 
 
+def fork_shorthand(r):
+    seed(r)
+    r.setup('branch', '@')
+    r.setup('branch', '--track', 'literal', 'refs/heads/@')
+    r.setup('branch', '--track', 'current', 'main')
+    r.setup('checkout', '-qb', 'other')
+    r.setup('branch', '--track', 'previous', 'other')
+    r.setup('checkout', '-q', 'main')
+    for spec in ('@', 'HEAD', 'refs/heads/@', '@{-1}', '@{-2}', 'previous@{u}', 'current@{upstream}'):
+        yield step('branch', '--forked', spec)
+        yield step('branch', '--dry-run', '--delete-merged', spec)
+    yield step('branch', '--forked=@', '--forked=@{-1}', '--format=%(refname) %(upstream)')
+    yield step('branch', '--delete-merged=@')
+    yield step('show-ref', '--verify', 'refs/heads/literal')
+    yield step('branch', '--delete-merged=@{-1}')
+    yield step('branch', '--delete-merged=refs/heads/@')
+    yield step('config', '--get-regexp', '^branch\\.')
+
+
+def fork_validation(r):
+    seed(r)
+    r.setup('branch', '--track', 'topic', 'main')
+    for args in (('--forked=missing', '--bad'), ('--forked=missing', '--points-at=no'),
+                 ('--forked=missing', '--color=bad'), ('--forked=main', '--forked=bad', '-tinvalid'),
+                 ('--points-at=no', '--forked=missing'), ('--delete-merged=missing', '--bad'),
+                 ('--forked=missing', '-D', 'topic'), ('--forked=@{-99}', '--bad')):
+        yield step('branch', *args)
+    for spec in ('@{u}', 'unknown@{upstream}', 'main@{u}', '@{-99}'):
+        yield step('branch', '--forked', spec)
+        yield step('branch', '--delete-merged', spec)
+    yield step('show-ref', '--verify', 'refs/heads/topic')
+    r.setup('checkout', '-q', '--detach')
+    yield step('branch', '--forked=@')
+    yield step('branch', '--delete-merged=@')
+    yield step('branch', '--forked=@{u}')
+
+
+def branch_writer_scope(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('update-ref', 'refs/remotes/side', 'HEAD')
+    yield step('branch', '-r', '-c', 'side', 'copy')
+    yield step('branch', '--no-track', '--create-reflog', '-m', 'copy', 'moved')
+    yield step('branch', '-rf', '-u', 'main', 'side')
+    yield step('branch', '-r', '--unset-upstream', 'side')
+    yield step('branch', '-t', '-u', 'main', 'side')
+    yield step('branch', '-r', '-m', 'side', 'topic')
+    yield step('branch', '-t', '-c', 'moved', 'copy')
+    yield step('branch', '-a', '--format=%(refname) %(upstream)')
+    yield step('branch', '-r', '--dry-run', '--delete-merged=main')
+    yield step('branch', '-ft', '--create-reflog', '--delete-merged=main')
+    yield step('show-ref', '--verify', 'refs/remotes/side')
+    yield step('branch', '-rd', 'side')
+    yield step('config', '--get-regexp', '^branch\\.')
+
+
 def fork_patterns(r):
     seed(r)
     r.setup('branch', 'dev/base')
@@ -3072,6 +3128,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.reset-hooks': reset_hooks,
          'names.short-metadata': short_metadata,
          'names.reset-alias': reset_alias,
+         'names.fork-shorthand': fork_shorthand,
+         'names.fork-validation': fork_validation,
+         'names.branch-writer-scope': branch_writer_scope,
          'names.fork-patterns': fork_patterns,
          'names.fork-literal': fork_literal,
          'names.merged-stack': merged_stack,

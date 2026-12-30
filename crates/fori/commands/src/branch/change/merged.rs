@@ -4,7 +4,11 @@ use super::{
     Context, Error, ExitStatus, HashKind, Options, RefName, RefStore, Result, Target, config, protected::Protected,
     ranges, refs, revision,
 };
-use crate::{branch::List, for_each_ref, transfer::refspec::Spec};
+use crate::{
+    branch::{Forks, List},
+    for_each_ref,
+    transfer::refspec::Spec,
+};
 use fori_repo::{Config, Pattern};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,13 +45,18 @@ pub(super) fn run<H: HashKind>(
     store: &dyn RefStore<H>,
     opts: &Options<'_>,
 ) -> Result<ExitStatus> {
-    if opts.force || opts.track != super::Mode::Auto || opts.log {
-        return Ok(ExitStatus::Usage);
-    }
-    let mut filter = List::default();
     let config = &ctx.repo.config;
+    let resolve = |tracking: &[for_each_ref::tracking::Tracking<'_>]| -> Result<List> {
+        let mut forks = Forks::default();
+        for spec in &opts.merged {
+            forks.add(config, store, tracking, spec)?;
+        }
+        let mut filter = List::default();
+        filter.fork(&forks, tracking);
+        Ok(filter)
+    };
     let tracking = for_each_ref::tracking::branches(config, store)?;
-    filter.fork(config, store, &opts.merged, &tracking)?;
+    let mut filter = resolve(&tracking)?;
     filter.patterns = opts.names.iter().map(|n| Pattern::new(n, false, false)).collect();
     let objects = ctx.objects::<H>()?;
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
@@ -106,8 +115,7 @@ pub(super) fn run<H: HashKind>(
             {
                 return Err(Error::invalid("checkout changed during merged branch deletion"));
             }
-            let mut check = List::default();
-            check.fork(config, store, &opts.merged, &current)?;
+            let check = resolve(&current)?;
             let occupied = Protected::read(ctx, store, None)?;
             for row in &current {
                 if let Some((name, tip, target, upstream)) = selected.get(row.branch) {

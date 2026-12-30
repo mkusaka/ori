@@ -2674,6 +2674,7 @@ def branch_races(base, trace, table, algorithm):
         ('symbolic', 'symbolic-ref refs/heads/topic refs/heads/main'),
         ('changed', 'update-ref -m peer refs/heads/topic HEAD~'),
         ('ambiguous', 'tag base'),
+        ('retarget', 'symbolic-ref HEAD refs/heads/main'),
         ('dependent', 'update-ref refs/heads/late HEAD'),
     ):
         r = Repo(base / ('merged-' + name), FORI, trace, table, algorithm=algorithm)
@@ -2686,7 +2687,11 @@ def branch_races(base, trace, table, algorithm):
         log = 'reflog show --format=%H:%gs refs/heads/'
         before = r.git(log + 'twin')
         saved = []
-        r.overlap('branch --delete-merged base', gate, peer, pause_candidate=True, success=(False, True),
+        command = 'branch --delete-merged base'
+        if name == 'retarget':
+            r.git('checkout -q base')
+            command = 'branch -r --delete-merged @'
+        r.overlap(command, gate, peer, pause_candidate=True, success=(False, True),
                   receipt=lambda: saved.append(r.git(log + 'topic')))
         check(not r.errors, (name, r.errors))
         check(r.oid() == r.oid('twin') == r.b and saved == [r.git(log + 'topic')], name)
@@ -2700,6 +2705,8 @@ def branch_races(base, trace, table, algorithm):
             check(r.oid('base') == r.a, name)
         elif name == 'ambiguous':
             check(r.oid('refs/tags/base') == r.b, name)
+        elif name == 'retarget':
+            check(r.git('symbolic-ref HEAD') == b'refs/heads/main', name)
         elif name == 'dependent':
             check(r.oid('late') == r.b, name)
         r.git('fsck --full --strict')

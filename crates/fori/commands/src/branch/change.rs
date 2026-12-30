@@ -78,9 +78,39 @@ impl Options<'_> {
     }
 }
 
-fn upstream_mark(input: &[u8]) -> Option<&[u8]> {
+pub(super) fn upstream_mark(input: &[u8]) -> Option<&[u8]> {
     let (branch, selector) = input.split_at(input.iter().rposition(|&b| b == b'@')?);
     (selector.eq_ignore_ascii_case(b"@{u}") || selector.eq_ignore_ascii_case(b"@{upstream}")).then_some(branch)
+}
+
+pub(super) fn upstream_target<'a, H: HashKind>(
+    records: &'a [upstream::Tracking<'_>],
+    store: &dyn RefStore<H>,
+    branch: &[u8],
+) -> Result<&'a [u8]> {
+    let head;
+    let short = if matches!(branch, b"" | b"HEAD") {
+        head = store.resolve(RefName::new(b"HEAD")?)?;
+        head.name.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("HEAD does not point to a branch"))?
+    } else {
+        branch
+    };
+    let Some(record) = upstream::find(records, short) else {
+        let full = [b"refs/heads/".as_slice(), short].concat();
+        let name = String::from_utf8_lossy(short);
+        if upstream::target_id(store, &full)?.is_none() {
+            return Err(Error::invalid(format!("no such branch: '{name}'")));
+        }
+        return Err(Error::invalid(format!("no upstream configured for branch '{name}'")));
+    };
+    let target = record.target.as_slice();
+    if target.is_empty() {
+        return Err(Error::invalid(format!(
+            "upstream branch '{}' not stored as a remote-tracking branch",
+            String::from_utf8_lossy(record.merge)
+        )));
+    }
+    Ok(target)
 }
 
 fn selected_name<H: HashKind>(
@@ -89,23 +119,7 @@ fn selected_name<H: HashKind>(
     branch: &[u8],
     prefix: &[u8],
 ) -> Result<Option<Vec<u8>>> {
-    let head;
-    let short = if matches!(branch, b"" | b"HEAD") {
-        head = store.resolve(RefName::new(b"HEAD")?)?;
-        head.name.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("HEAD does not point to a branch"))?
-    } else {
-        branch
-    };
-    let record = upstream::find(records, short).ok_or_else(|| {
-        Error::invalid(format!("no upstream configured for branch '{}'", String::from_utf8_lossy(short)))
-    })?;
-    let target = record.target.as_slice();
-    if target.is_empty() {
-        return Err(Error::invalid(format!(
-            "upstream branch '{}' not stored as a remote-tracking branch",
-            String::from_utf8_lossy(record.merge)
-        )));
-    }
+    let target = upstream_target(records, store, branch)?;
     if !target.starts_with(prefix) {
         return Ok(None);
     }
@@ -130,9 +144,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
     if !opts.dry {
         ctx.repo.layout.check_ref_writer()?;
     }
-    if opts.remote && !opts.delete {
-        return Ok(ExitStatus::Usage);
-    }
     if opts.names.is_empty() && (opts.rename || opts.copy || opts.delete) {
         return Err(Error::invalid("branch name required"));
     }
@@ -147,9 +158,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Res
             } else {
                 "too many arguments for a rename operation"
             }));
-        }
-        if opts.track != Mode::Auto || opts.log {
-            return Ok(ExitStatus::Usage);
         }
         return relocate::run(ctx, &*store, opts);
     }

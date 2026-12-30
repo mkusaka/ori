@@ -72,29 +72,7 @@ impl List {
         if self.custom { None } else { self.abbrev }
     }
 
-    fn fork<H: HashKind>(
-        &mut self,
-        config: &fori_repo::Config,
-        store: &dyn RefStore<H>,
-        specs: &[&[u8]],
-        tracking: &[for_each_ref::tracking::Tracking<'_>],
-    ) -> Result<()> {
-        let mut exact = std::collections::BTreeSet::new();
-        let mut patterns = Vec::new();
-        for &spec in specs {
-            if spec.iter().any(|b| b"*?[\\".contains(b)) {
-                patterns.push(Pattern::new(spec, true, false));
-            } else if let Some(name) = for_each_ref::tracking::dwim_target(config, store, spec)?
-                && (name.starts_with(b"refs/heads/") || name.starts_with(b"refs/remotes/"))
-            {
-                exact.insert(name);
-            } else {
-                return Err(Error::invalid(format!(
-                    "'{}' is not a valid branch or pattern",
-                    String::from_utf8_lossy(spec)
-                )));
-            }
-        }
+    fn fork(&mut self, forks: &Forks, tracking: &[for_each_ref::tracking::Tracking<'_>]) {
         let allowed = self.forked.get_or_insert_default();
         for t in tracking {
             let short = t
@@ -102,11 +80,11 @@ impl List {
                 .strip_prefix(b"refs/remotes/")
                 .or_else(|| t.target.strip_prefix(b"refs/heads/"))
                 .unwrap_or(&t.target);
-            if exact.contains(&t.target) || (!short.is_empty() && patterns.iter().any(|p| p.matches(short))) {
+            if forks.exact.contains(&t.target) || (!short.is_empty() && forks.patterns.iter().any(|p| p.matches(short)))
+            {
                 allowed.insert(t.branch.to_vec());
             }
         }
-        Ok(())
     }
 
     pub(crate) fn template(&self) -> Option<&'static [u8]> {
@@ -227,6 +205,52 @@ Specific git-branch actions:
     Ok(ExitStatus::Success)
 }
 
+#[derive(Default)]
+struct Forks {
+    exact: std::collections::BTreeSet<Vec<u8>>,
+    patterns: Vec<Pattern>,
+}
+
+impl Forks {
+    fn add<H: HashKind>(
+        &mut self,
+        config: &fori_repo::Config,
+        store: &dyn RefStore<H>,
+        tracking: &[for_each_ref::tracking::Tracking<'_>],
+        spec: &[u8],
+    ) -> Result<()> {
+        if spec.iter().any(|b| b"*?[\\".contains(b)) {
+            self.patterns.push(Pattern::new(spec, true, false));
+            return Ok(());
+        }
+        let invalid =
+            || Error::invalid(format!("'{}' is not a valid branch or pattern", String::from_utf8_lossy(spec)));
+        // Substitute branch shorthand before DWIM: a literal refs/heads/@ is not HEAD.
+        let upstream = change::upstream_mark(spec);
+        let branch = upstream.unwrap_or(spec);
+        let previous;
+        let name = if branch == b"@" {
+            b"HEAD".as_slice()
+        } else if let Some(n) = branch.strip_prefix(b"@{-").and_then(|s| s.strip_suffix(b"}")) {
+            let count = revision::number(n).ok().and_then(|n| n.checked_sub(1)).ok_or_else(invalid)?;
+            previous = crate::refs::previous_in(store, count)?.ok_or_else(invalid)?;
+            &previous
+        } else {
+            branch
+        };
+        let name = if upstream.is_some() {
+            for_each_ref::tracking::short_name(store, change::upstream_target(tracking, store, name)?)?
+        } else {
+            name
+        };
+        let full = for_each_ref::tracking::dwim_target(config, store, name)?
+            .filter(|name| name.starts_with(b"refs/heads/") || name.starts_with(b"refs/remotes/"))
+            .ok_or_else(invalid)?;
+        self.exact.insert(full);
+        Ok(())
+    }
+}
+
 fn usage_error() -> Result<ExitStatus> {
     usage(&mut std::io::stderr().lock())?;
     Ok(ExitStatus::Usage)
@@ -333,7 +357,8 @@ fn parse<H: HashKind>(
     let mut opts = List { colour: ctx.colour("branch")?, ..Default::default() };
     let mut write = change::Options::default();
     let mut filters = for_each_ref::RefFilters::<H>::default();
-    let mut forks = Vec::new();
+    let mut forks = Forks::default();
+    let mut fork_refs = None;
     let mut ignore_case = false;
     let mut legacy = false;
     // Uppercase action bits survive both --no-force and the lowercase action reset.
@@ -473,7 +498,16 @@ fn parse<H: HashKind>(
                 };
                 opts.abbrev = width.minimum();
             }
-            b"forked" => forks.push(word),
+            b"forked" => {
+                if fork_refs.is_none() {
+                    let refs = revision::refs::<H>(&ctx.repo.layout)?;
+                    let tracking = for_each_ref::tracking::branches(&ctx.repo.config, &*refs)?;
+                    fork_refs = Some((refs, tracking));
+                }
+                if let Some((refs, tracking)) = &fork_refs {
+                    forks.add(&ctx.repo.config, &**refs, tracking, word)?;
+                }
+            }
             b"all" => opts.scope = Scope::Both,
             b"remotes" => opts.scope = Scope::Remote,
             b"verbose" => opts.verbose = if enabled { opts.verbose.saturating_add(1) } else { 0 },
@@ -512,17 +546,15 @@ fn parse<H: HashKind>(
             }
         }
     }
-    if !forks.is_empty() {
-        let refs = revision::refs::<H>(&ctx.repo.layout)?;
-        let tracking = for_each_ref::tracking::branches(&ctx.repo.config, &*refs)?;
-        opts.fork(&ctx.repo.config, &*refs, &forks, &tracking)?;
+    if let Some((_, tracking)) = fork_refs {
+        opts.fork(&forks, &tracking);
     }
     write.delete |= delete;
     write.rename |= rename;
     write.copy |= copy;
     write.force |= delete || rename || copy;
     let actions = write.actions();
-    let listing = opts.list || !forks.is_empty() || filters.list_option().is_some();
+    let listing = opts.list || opts.forked.is_some() || filters.list_option().is_some();
     if actions + usize::from(listing) + usize::from(opts.current) > 1 {
         return usage_error();
     }
@@ -555,7 +587,8 @@ fn parse<H: HashKind>(
         ));
     }
     if create || actions != 0 {
-        write.remote = opts.scope == Scope::Remote;
+        // Only ordinary deletion takes its namespace from the listing scope.
+        write.remote = write.delete && opts.scope == Scope::Remote;
         return change::run::<H>(ctx, &write);
     }
     if opts.current {
