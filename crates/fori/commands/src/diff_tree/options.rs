@@ -1083,8 +1083,7 @@ impl Options {
             }
         }
         if options.rotate.is_some()
-            && (command == Command::Diff && revs.len() >= 3
-                || command == Command::Tree && (options.combined_tree || options.remerge))
+            && (command == Command::Diff && revs.len() >= 3 || command == Command::Tree && options.remerge)
         {
             return Err(Error::unsupported("rotation with combined output"));
         }

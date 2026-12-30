@@ -120,10 +120,12 @@ fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
         let abbrev = options.abbrev;
         let mut changes = Vec::new();
         let separator = options.patch && options.stat;
+        let mut late_error = None;
         let (status, combined) = if options.combined_tree || options.remerge {
+            let capture = Some((&mut changes, &mut late_error));
             match ctx.repo.layout.format {
-                Format::Sha1 => merge::show::<Sha1>(ctx, options, paths, name, Some(&mut changes)),
-                Format::Sha256 => merge::show::<Sha256>(ctx, options, paths, name, Some(&mut changes)),
+                Format::Sha1 => merge::show::<Sha1>(ctx, options, paths, name, capture),
+                Format::Sha256 => merge::show::<Sha256>(ctx, options, paths, name, capture),
             }
         } else {
             match ctx.repo.layout.format {
@@ -169,6 +171,9 @@ fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
             }
         }
         ctx.out.write_all(&changes).map_err(output_error)?;
+        if let Some(error) = late_error {
+            return Err(error);
+        }
         return Ok(if probe && !exit && status == ExitStatus::Failure { ExitStatus::Success } else { status });
     }
     dispatch(ctx, args, Command::Tree)
@@ -834,7 +839,7 @@ impl<H: HashKind> Output<'_, H> {
                 || opts.rotate.is_some()
                 || opts.detection == Detection::Copies && (opts.pickaxe.is_some() || !opts.find_objects.is_empty()));
         if self.render.preselected {
-            self.select_ordered()?;
+            self.queue.select_ordered(opts, &mut self.batches, self.render.request, false)?;
         } else {
             self.queue.filter_objects(opts);
         }
@@ -860,14 +865,36 @@ impl<H: HashKind> Output<'_, H> {
         self.render.clear_patch();
         Ok(())
     }
+}
 
-    fn select_ordered(&mut self) -> Result<()> {
-        let opts = self.opts;
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Request {
+    #[default]
+    Direct,
+    AutoRefresh,
+    Input,
+    InputAfterInitial,
+}
+
+impl Request {
+    fn strict_rotation(self, opts: &Options) -> bool {
+        matches!(self, Self::Direct | Self::AutoRefresh) && matches!(opts.rotate, Some((_, _, true)))
+    }
+}
+
+impl<H: HashKind> Queue<H> {
+    fn select_ordered(
+        &mut self,
+        opts: &Options,
+        batches: &mut Batches<'_, H>,
+        request: Request,
+        parent: bool,
+    ) -> Result<()> {
         // A deleted source becomes a rename only on its last use. Skipped destinations
         // still count towards the original total, but do not consume a use.
         let mut uses = std::collections::HashMap::new();
         if opts.detection == Detection::Copies {
-            for p in &self.queue.pairs {
+            for p in &self.pairs {
                 if let Some(from) = &p.from {
                     let (count, deleted) = uses.entry(from.start).or_insert((0usize, false));
                     *count += 1;
@@ -875,13 +902,17 @@ impl<H: HashKind> Output<'_, H> {
                 }
             }
         }
-        self.queue.filter_objects(opts);
+        self.filter_objects(opts);
         if opts.pickaxe.is_some() {
-            self.batches.select(&mut self.queue, opts)?;
+            batches.select(self, opts)?;
         }
-        self.arrange()?;
+        // Combined walks defer the order file until after parent-local diffcore.
+        if !parent {
+            self.order(opts, request);
+        }
+        self.rotate(opts, request)?;
         if !uses.is_empty() {
-            for p in &mut self.queue.pairs {
+            for p in &mut self.pairs {
                 if let Some(from) = &p.from
                     && let Some((count, true)) = uses.get_mut(&from.start)
                 {
@@ -893,18 +924,19 @@ impl<H: HashKind> Output<'_, H> {
         Ok(())
     }
 
-    fn arrange(&mut self) -> Result<()> {
-        let opts = self.opts;
-        if opts.order.is_some() && !self.render.order_consumed {
-            let paths = &self.queue.paths;
-            self.queue.pairs.sort_by_cached_key(|p| opts.rank(paths.get(p.path.clone()).unwrap_or_default()));
+    fn order(&mut self, opts: &Options, request: Request) {
+        if opts.order.is_some() && request != Request::InputAfterInitial {
+            self.pairs.sort_by_cached_key(|p| opts.rank(self.paths.get(p.path.clone()).unwrap_or_default()));
         }
-        if let Some((path, skip, strict)) = &opts.rotate
-            && !self.queue.pairs.is_empty()
+    }
+
+    fn rotate(&mut self, opts: &Options, request: Request) -> Result<()> {
+        if let Some((path, skip, _)) = &opts.rotate
+            && !self.pairs.is_empty()
         {
-            let strict = *strict && !self.render.stream_input;
-            let pos = self.queue.pairs.iter().position(|p| {
-                let name = self.queue.paths.get(p.path.clone()).unwrap_or_default();
+            let strict = request.strict_rotation(opts);
+            let pos = self.pairs.iter().position(|p| {
+                let name = self.paths.get(p.path.clone()).unwrap_or_default();
                 name == path || !strict && name > path.as_slice()
             });
             let pos = match pos {
@@ -919,20 +951,23 @@ impl<H: HashKind> Output<'_, H> {
                 None => 0,
             };
             if *skip {
-                self.queue.pairs.drain(..pos);
+                self.pairs.drain(..pos);
             } else {
-                self.queue.pairs.rotate_left(pos);
+                self.pairs.rotate_left(pos);
             }
         }
         Ok(())
     }
+}
 
+impl<H: HashKind> Output<'_, H> {
     // Render an already selected queue. Combined stats still need these pairs
     // afterwards for the intersection with the remaining parents.
     fn emit(&mut self) -> Result<()> {
         let opts = self.opts;
         if !self.render.preselected {
-            self.arrange()?;
+            self.queue.order(opts, self.render.request);
+            self.queue.rotate(opts, self.render.request)?;
         }
         if let Some(drivers) = &opts.drivers {
             drivers.total.set(self.queue.pairs.len());
@@ -1685,8 +1720,12 @@ impl LogDiff {
         let parents = rest.iter().map(|name| resolve(name)).collect::<Result<Vec<_>>>()?;
         let tree = revision::tree(&store, result, &mut Vec::new())?;
         let mut patch = Vec::new();
-        let auto_refresh = ctx.repo.config.boolean("diff.autorefreshindex", true)?;
-        self.combined(&store, self.opts.width(), tree, || parents.iter().copied(), auto_refresh, &mut patch)?;
+        let request = if ctx.repo.config.boolean("diff.autorefreshindex", true)? {
+            Request::AutoRefresh
+        } else {
+            Request::Direct
+        };
+        self.combined(&store, self.opts.width(), tree, || parents.iter().copied(), request, &mut patch)?;
         ctx.out.write_all(&patch).map_err(output_error)?;
         Ok(ExitStatus::Success)
     }
@@ -1699,7 +1738,7 @@ impl LogDiff {
         commit: &Commit<'_, H>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        self.combined(store, minimum, commit.tree, || commit.parents(), false, out)
+        self.combined(store, minimum, commit.tree, || commit.parents(), Request::Direct, out)
     }
     fn combined_stats(&self) -> Options {
         Options {
@@ -1710,7 +1749,7 @@ impl LogDiff {
             find_objects: self.opts.find_objects.clone(),
             ignored: self.opts.ignored.clone(),
             order: self.opts.order.clone(),
-            rotate: self.opts.rotate.clone(),
+            rotate: None,
             anchors: self.opts.anchors.clone(),
             relative: self.opts.relative.clone(),
             line_prefix: self.opts.line_prefix.clone(),
@@ -1731,7 +1770,7 @@ impl LogDiff {
         minimum: usize,
         tree: Id<H>,
         parents: impl Fn() -> I,
-        auto_refresh: bool,
+        request: Request,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         let mut candidates = Queue::default();
@@ -1740,21 +1779,28 @@ impl LogDiff {
         let paths = self.opts.patch || self.opts.names != Names::None;
         // Generic combined walks run diffcore on each parent. Only the fast
         // multi-tree walk can select a path by an object on any one side.
-        let search = self.opts.pickaxe.is_some();
-        let per_parent = auto_refresh
-            || search
+        let per_parent = request == Request::AutoRefresh
+            || self.opts.pickaxe.is_some()
             || self.opts.detection != Detection::Off
             || self.opts.statuses.active()
             || self.opts.break_rewrites;
         // Generic walks flush first-parent statistics from the processed queue.
         // Its rename limit belongs to the private comparison, not the outer walk.
         let parent_stats = self.opts.summary() && per_parent;
-        if paths || parent_stats {
-            let mut batches = search.then(|| Batches::new(store, minimum, self.high));
+        let check_all = per_parent && request.strict_rotation(&self.opts);
+        if paths || parent_stats || check_all {
+            let select = self.opts.pickaxe.is_some()
+                || per_parent && self.opts.rotate.is_some()
+                || self.opts.detection == Detection::Copies && !self.opts.find_objects.is_empty();
+            let mut batches = select.then(|| Batches::new(store, minimum, self.high));
             let includes = |path: &[u8]| -> Result<bool> {
                 Ok(path.starts_with(&self.opts.relative) && self.paths.matches(path, None)?)
             };
             for (ordinal, parent) in parents().enumerate() {
+                let done = ordinal != 0 && (!paths || candidates.pairs.is_empty());
+                if done && !check_all {
+                    break;
+                }
                 let base = revision::tree(store, parent, &mut data)?;
                 let mut side = Queue::default();
                 self.opts.walk(&stage::Store(store), Some(base), Some(tree), |c| {
@@ -1769,26 +1815,30 @@ impl LogDiff {
                 // Each parent has its own copy sources, even for the same result path.
                 side.unchanged(store, Some(base), includes, &self.opts)?;
                 side.detect_changes(store, &self.opts)?;
-                if per_parent {
-                    side.filter_objects(&self.opts);
-                }
                 if let Some(batches) = &mut batches {
-                    batches.select(&mut side, &self.opts)?;
+                    side.select_ordered(&self.opts, batches, request, true)?;
+                } else if per_parent {
+                    side.filter_objects(&self.opts);
                 }
                 side.filter_status(&self.opts);
                 if parent_stats && ordinal == 0 {
                     let opts = self.combined_stats();
                     let mut output = Output { opts: &opts, queue: side, ..self.output(store, minimum, out) };
+                    output.render.request = request;
                     output.emit()?;
                     side = output.queue;
-                    if !paths {
-                        return Ok(());
-                    }
                 }
-                side.pairs.sort_unstable_by(|a, b| side.paths.get(a.path.clone()).cmp(&side.paths.get(b.path.clone())));
+                // Strict targets still need validation after the intersection is empty,
+                // but no more parent queues need to be sorted or retained.
+                if !paths || done {
+                    continue;
+                }
+                // The first parent fixes output order. Only later sides need a lookup index.
                 if ordinal == 0 {
                     candidates = side;
                 } else {
+                    side.pairs
+                        .sort_unstable_by(|a, b| side.paths.get(a.path.clone()).cmp(&side.paths.get(b.path.clone())));
                     candidates.pairs.retain(|p| {
                         side.pairs
                             .binary_search_by(|q| {
@@ -1798,25 +1848,33 @@ impl LogDiff {
                     });
                     others.push(side);
                 }
-                if candidates.pairs.is_empty() {
-                    break;
-                }
             }
         }
         if !parent_stats && self.opts.summary() {
             let opts = self.combined_stats();
             let base = parents().next().map(|id| revision::tree(store, id, &mut data)).transpose()?;
             let mut output = Output { opts: &opts, ..self.output(store, minimum, out) };
-            tree_to_tree_with_limit(&stage::Store(store), base, Some(tree), self.opts.max_depth, |c| output.push(c))?;
-            output.flush()?;
+            output.render.request = request;
+            tree_to_tree_with_limit(&stage::Store(store), base, Some(tree), self.opts.max_depth, |c| {
+                if c.path.starts_with(&opts.relative) {
+                    output.push(c)?;
+                }
+                Ok(())
+            })?;
+            // The fast walk runs ordinary diffcore only for the stat, then reapplies
+            // the order file for display. Its combined paths do not rotate.
+            output.queue.filter_objects(&opts);
+            if self.opts.rotate.is_some() {
+                output.queue.order(&opts, request);
+                output.queue.rotate(&self.opts, request)?;
+            }
+            output.emit()?;
         }
         if candidates.pairs.is_empty() || self.opts.quiet {
             return Ok(());
         }
-        if self.opts.order.is_some() {
-            candidates
-                .pairs
-                .sort_by_cached_key(|pair| self.opts.rank(candidates.paths.get(pair.path.clone()).unwrap_or_default()));
+        if !parent_stats {
+            candidates.order(&self.opts, request);
         }
         let mut items = Vec::new();
         let mut sources = Vec::new();

@@ -5,12 +5,26 @@ use fori_core::{Error, HashKind, ObjectKind, Result};
 use fori_history::{Commit, Peel, peel};
 use fori_repo::Pathspec;
 
+// A strict rotation miss follows the heading and any first-parent stat.
+pub(super) fn defer_rotation(result: Result<()>) -> Result<Option<Error>> {
+    match result {
+        Ok(()) => Ok(None),
+        Err(error)
+            if matches!(error.reason(), fori_core::Reason::Invalid(message)
+            if message.starts_with("No such path '") && message.ends_with("' in the diff")) =>
+        {
+            Ok(Some(error))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn show<H: HashKind>(
     ctx: &mut Context<'_>,
     mut opts: Options,
     paths: Pathspec,
     name: &[u8],
-    capture: Option<&mut Vec<u8>>,
+    capture: Option<(&mut Vec<u8>, &mut Option<Error>)>,
 ) -> Result<(ExitStatus, bool)> {
     let store = ctx.objects::<H>()?;
     let rev = revision::resolve::<H>(ctx, name)?;
@@ -19,7 +33,8 @@ pub(super) fn show<H: HashKind>(
     store.read(&id, &mut raw)?;
     let commit = Commit::<H>::parse(&raw)?;
     if commit.parents().count() < 2 {
-        return compare::<H>(ctx, Command::Tree, &opts, &[name], &paths, capture).map(|status| (status, false));
+        return compare::<H>(ctx, Command::Tree, &opts, &[name], &paths, capture.map(|(bytes, _)| bytes))
+            .map(|status| (status, false));
     }
     if opts.combined_tree && opts.quiet && capture.is_some() {
         return Ok((ExitStatus::Success, true));
@@ -34,6 +49,7 @@ pub(super) fn show<H: HashKind>(
         return Err(Error::unsupported("diff-tree merge output options"));
     }
     let mut result = Vec::new();
+    let mut late_error = None;
     let (header, term) = (!opts.no_id, opts.term());
     // Combined output retains the merge heading even when no path survives.
     let combined = opts.combined_tree;
@@ -71,14 +87,18 @@ pub(super) fn show<H: HashKind>(
         if diff.opts.remerge {
             diff.remerge(ctx, &store, minimum, &commit, &mut body)?;
         } else {
-            diff.merge(&store, minimum, &commit, &mut body)?;
+            late_error = defer_rotation(diff.merge(&store, minimum, &commit, &mut body))?;
         }
         append(&body);
     }
-    if let Some(dest) = capture {
+    if let Some((dest, error)) = capture {
         *dest = result;
+        *error = late_error;
     } else {
         ctx.out.write_all(&result).map_err(output_error)?;
+        if let Some(error) = late_error {
+            return Err(error);
+        }
     }
     Ok((ExitStatus::Success, combined))
 }

@@ -1617,6 +1617,124 @@ def searched_merge(r):
     return merge, left, right
 
 
+def ordered_merge(r):
+    merge, left, _ = searched_merge(r)
+    r.write('order', b'z\nc\n')
+    return requests(merge, left, merge)
+
+
+def combined_fast_rotation(r):
+    ordered_merge(r)
+    for mode in ('-c', '--cc'):
+        for flag in ('--rotate-to=c', '--skip-to=c', '--rotate-to=absent'):
+            yield step('diff-tree', mode, flag, '--name-status', 'HEAD')
+            yield step('diff-tree', mode, flag, '--raw', '-z', '-Oorder', 'HEAD')
+            yield step('diff-tree', mode, flag, '--find-object=HEAD:c', '-p', 'HEAD')
+
+
+def combined_fast_stats(r):
+    ordered_merge(r)
+    for flag in ('--rotate-to=c', '--rotate-to=added', '--skip-to=c', '--skip-to=z'):
+        for flags in (('--stat',), ('--numstat', '-p'), ('-Oorder', '--stat'), ('-Oorder', '--numstat', '-p')):
+            yield step('diff-tree', '--cc', flag, *flags, 'HEAD')
+
+
+def combined_parent_rotation(r):
+    ordered_merge(r)
+    for mode in ('-c', '--cc'):
+        for flag in ('--rotate-to=c', '--skip-to=c', '--rotate-to=added', '--skip-to=z'):
+            yield step('diff-tree', mode, '-M', flag, '--name-status', 'HEAD')
+            yield step('diff-tree', mode, '-M', flag, '--numstat', '-p', 'HEAD')
+
+
+def combined_parent_order(r):
+    ordered_merge(r)
+    for flag in ('--rotate-to=c', '--rotate-to=added', '--skip-to=c', '--skip-to=z'):
+        for flags in (('--stat',), ('--raw', '-z'), ('--numstat', '-p'), ('--name-only', '--no-commit-id')):
+            yield step('diff-tree', '--cc', '-Oorder', '-M', flag, *flags, 'HEAD')
+
+
+def combined_rotation_filter(r):
+    ordered_merge(r)
+    for flags in (('--diff-filter=M',), ('--diff-filter=D', '-M'), ('-Gnew',), ('-Gabsent',)):
+        for flag in ('--rotate-to=added', '--skip-to=c', '--rotate-to=z'):
+            yield step('diff-tree', '--cc', *flags, flag, '--name-status', 'HEAD')
+            yield step('diff-tree', '--cc', *flags, flag, '--numstat', '-p', 'HEAD')
+
+
+def combined_rotation_errors(r):
+    ordered_merge(r)
+    for heading in ((), ('--format=%s',), ('--format=%s', '--line-prefix=|'), ('--pretty=oneline',),
+                    ('--no-commit-id',)):
+        for flags in (('-M', '--raw', '-z'), ('--stat', '-p'), ('-M', '--name-status')):
+            if '-z' in flags and heading and heading[0] != '--no-commit-id':
+                continue
+            yield step('diff-tree', '--cc', '--rotate-to=missing', *heading, *flags, 'HEAD')
+
+
+def combined_late_miss(r):
+    left = detection_commit(r, dict(a=b'one\n', b=b'b\n', c=b'c\n', z=b'z\n'))
+    right = detection_commit(r, dict(a=b'one\n', b=b'new\n', c=b'other\n', z=b'two\n'))
+    merge = detection_commit(r, dict(a=b'final\n', b=b'new\n', c=b'c\n', z=b'last\n'), left, right)
+    r.setup('reset', '--hard', merge)
+    for target in ('b', 'c', 'z'):
+        for flags in (('--name-status',), ('--stat',), ('--numstat', '-p')):
+            yield step('diff-tree', '--cc', '-M', '--rotate-to=' + target, *flags, 'HEAD')
+            yield step('diff-tree', '-c', '-M', '--skip-to=' + target, '--format=%s', *flags, 'HEAD')
+    yield step('diff-tree', '--cc', '--stdin', '-M', '--rotate-to=b', '--stat', 'HEAD', data=requests(merge))
+
+
+def combined_empty_rotation(r):
+    left, middle, right = [detection_commit(r, {name: name.encode() + b'\n'}) for name in 'abc']
+    merge = detection_commit(r, {'a': b'a\n'}, left, middle, right)
+    r.setup('reset', '--hard', merge)
+    # The first comparison is empty. The second changes b, the third does not.
+    for target in ('a', 'b', 'c', 'd'):
+        for flags in (('--stat',), ('--name-only',), ('--numstat', '-p'), ('--raw',),
+                      ('--summary',), ('--stat', '--format=%s')):
+            yield step('diff-tree', '--cc', '-M', '--rotate-to=' + target, *flags, 'HEAD')
+
+
+def combined_rotation_copies(r):
+    copied_merge(r, mixed=True)
+    r.write('order', b'to\nmore\n')
+    for flags in (('--rotate-to=to',), ('--skip-to=to',), ('--rotate-to=more',), ('-Oorder', '--rotate-to=to')):
+        for status in ('R', 'C', 'RC'):
+            yield step('diff-tree', '--cc', '-C', '--diff-filter=' + status, *flags, '--name-status', 'HEAD')
+        yield step('diff-tree', '-c', '-C', *flags, '--combined-all-paths', '--raw', 'HEAD')
+
+
+def combined_rotation_search(r):
+    copied_merge(r, mixed=True)
+    for search in ('-Gsix', '-Ssix', '--find-object=HEAD:more'):
+        for flag in ('--rotate-to=to', '--skip-to=more', '--rotate-to=more'):
+            yield step('diff-tree', '--cc', '-C', search, flag, '--name-status', 'HEAD')
+            yield step('diff-tree', '--cc', '-C', search, flag, '--numstat', '-p', 'HEAD')
+
+
+def stream_combined_order(r):
+    data = ordered_merge(r)
+    for revs in ((), ('HEAD',), ('HEAD^1', 'HEAD'), ('HEAD^1',)):
+        for flags in (('--name-status',), ('-M', '--raw', '-z'), ('-M', '--stat'), ('--numstat', '-p')):
+            yield step('diff-tree', '--cc', '--stdin', '-Oorder', *flags, *revs, data=data)
+
+
+def stream_combined_rotation(r):
+    data = ordered_merge(r)
+    for flag in ('--rotate-to=c', '--skip-to=d', '--rotate-to=zz', '--skip-to=zz'):
+        for flags in (('--name-status',), ('-M', '--raw', '-z'), ('-M', '--numstat', '-p'),
+                      ('--diff-filter=M', '--format=%s', '--name-only')):
+            yield step('diff-tree', '--cc', '--stdin', flag, *flags, data=data)
+
+
+def stream_combined_initial(r):
+    data = ordered_merge(r)
+    for revs in (('HEAD',), ('HEAD^1', 'HEAD'), ('HEAD^1',)):
+        for flags in (('-M', '-Oorder', '--skip-to=c'), ('-M', '--rotate-to=zz'), ('--skip-to=c',)):
+            yield step('diff-tree', '--cc', '--stdin', '--name-status', *flags, *revs, data=data)
+            yield step('diff-tree', '--cc', '--stdin', '--stat', *flags, *revs, data=data)
+
+
 def combined_pickaxe(r):
     ids = searched_merge(r)
     # b and c match on different sides. Only a matches both parents.
@@ -6819,6 +6937,19 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.apply-sparse-sibling': apply_sparse_sibling,
          'patches.diff-sparse-present': diff_sparse_present,
          'patches.combined-paths': combined_paths,
+         'patches.combined-fast-rotation': combined_fast_rotation,
+         'patches.combined-fast-stats': combined_fast_stats,
+         'patches.combined-parent-rotation': combined_parent_rotation,
+         'patches.combined-parent-order': combined_parent_order,
+         'patches.combined-rotation-filter': combined_rotation_filter,
+         'patches.combined-rotation-errors': combined_rotation_errors,
+         'patches.combined-late-miss': combined_late_miss,
+         'patches.combined-empty-rotation': combined_empty_rotation,
+         'patches.combined-rotation-copies': combined_rotation_copies,
+         'patches.combined-rotation-search': combined_rotation_search,
+         'patches.stream-combined-order': stream_combined_order,
+         'patches.stream-combined-rotation': stream_combined_rotation,
+         'patches.stream-combined-initial': stream_combined_initial,
          'patches.combined-pickaxe': combined_pickaxe,
          'patches.combined-search-stats': combined_search_stats,
          'patches.combined-search-all': combined_search_all,

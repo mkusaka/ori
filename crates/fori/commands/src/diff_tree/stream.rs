@@ -273,9 +273,6 @@ fn render<H: HashKind>(
     if all_paths && !opts.combined_tree {
         return Err(Error::invalid("--combined-all-paths makes no sense without -c or --cc"));
     }
-    if opts.order.is_some() && opts.combined_tree && !revs.is_empty() {
-        return Err(Error::unsupported("ordered combined stream with initial revisions"));
-    }
     if opts.reverse && opts.combined_tree {
         return Err(Error::unsupported("reverse combined diff-tree stream"));
     }
@@ -376,9 +373,14 @@ fn render<H: HashKind>(
     loop {
         let positional = initial_commit.take();
         // Only the command-line comparison requires an exact rotation target.
-        output.render.stream_input = positional.is_none();
-        // A positional diff releases its order file before the reusable input loop.
-        output.render.order_consumed = positional.is_none() && !pending.is_empty();
+        output.render.request = if positional.is_some() {
+            super::Request::Direct
+        } else if pending.is_empty() {
+            super::Request::Input
+        } else {
+            // A positional diff releases its order file before the reusable input loop.
+            super::Request::InputAfterInitial
+        };
         let (id, rest) = if let Some(id) = positional {
             (id, &[][..])
         } else {
@@ -484,8 +486,16 @@ fn render<H: HashKind>(
                         ));
                     }
                     combined.clear();
+                    let mut late_error = None;
                     if !opts.quiet && !opts.check {
-                        diff.combined(&store, opts.width(), commit.tree, parents, false, &mut combined)?;
+                        late_error = super::merge::defer_rotation(diff.combined(
+                            &store,
+                            opts.width(),
+                            commit.tree,
+                            parents,
+                            output.render.request,
+                            &mut combined,
+                        ))?;
                     }
                     // Combined headings precede even an empty path intersection.
                     if !opts.no_id {
@@ -501,6 +511,9 @@ fn render<H: HashKind>(
                         shown = true;
                     }
                     output.out.write_all(&combined).map_err(output_error)?;
+                    if let Some(error) = late_error {
+                        return Err(error);
+                    }
                 } else if (!merge || opts.separate) && (first.is_some() || opts.root) {
                     // A root has one comparison against an empty tree.
                     for parent in std::iter::once(first).chain(list.map(Some)) {
