@@ -1124,6 +1124,110 @@ def check_outside_errors(repo, tool, case):
     check_duplicate_receipts(repo, tool, case, data, entries, incoming, set(entries[2:-1]))
 
 
+def check_crossing_parent_type(repo, tool):
+    git = repo.setup
+    directory = repo.root / '.git/objects'
+    blob = git('hash-object', '-w', '--stdin', data=b'obj').strip()
+    tree = git('mktree', data=b'100644 blob ' + blob + b'\tf\n').strip()
+    who = b'Test <test@example.org> 1700000000 +0000\n'
+    # Only the external commit is malformed. Even if the blob was already
+    # selected via its tree it must not satisfy a parent edge.
+    body = (b'tree ' + tree + b'\nparent ' + blob + b'\nauthor ' + who + b'committer ' + who + b'\nbad\n')
+    parent = git('hash-object', '--literally', '-w', '-t', 'commit', '--stdin', data=body).strip()
+    tip = git('commit-tree', tree.decode(), '-p', parent.decode(), '-m', 'tip').strip()
+    data = git('pack-objects', '--stdout', '--window=0', data=tip + b'\n' + blob + b'\n')
+    digest = data[-hashlib.new(repo.algo).digest_size:].hex()
+    donors = [directory / oid[:2].decode() / oid[2:].decode() for oid in (parent, tree, blob)]
+    saved = {p: (p.stat().st_ino, p.read_bytes()) for p in donors}
+    code, out, err = repo.call(tool, ['index-pack', '--stdin', '--promisor=original'], data)
+    assert code == 128, (code, out, err)
+    assert all((p.stat().st_ino, p.read_bytes()) == image for p, image in saved.items())
+    packs = directory / 'pack'
+    if tool == repo.git:
+        # Git runs its dependency traversal after announcing the primary.
+        assert out == b'pack\t' + digest.encode() + b'\n'
+        assert (packs / f'pack-{digest}.pack').read_bytes() == data
+        assert (packs / f'pack-{digest}.promisor').read_bytes() == b'original\n'
+        assert list(packs.glob('*.idx')) == [packs / f'pack-{digest}.idx']
+    else:
+        assert not out and not list(packs.iterdir()), (out, err)
+
+
+def check_index_crossing(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects'
+    entries = mixed_chain(repo, 4)
+    # Blob, tree, then four commits from oldest to newest. An omitted
+    # intermediate commit is traversed locally; its incoming parent is
+    # included even when the receiver did not request that parent directly.
+    omitted, missing, expected = {
+        'index-crossing-older': ([3], [1], [2, 3, 4]),
+        'index-crossing-newer': ([4], [1], [2, 3, 4]),
+        'index-crossing-stop': ([4], [2], [3, 4]),
+        'index-crossing-packed': ([4], [1], [2, 3, 4]),
+        'index-crossing-marked': ([4], [1], [2, 3, 4]),
+        'index-crossing-split': ([2, 4], [1], [2, 3, 4]),
+        'index-crossing-tree': ([1], [4], [0, 1, 2]),
+        'index-crossing-roots': ([1, 2], [4], [0, 1, 2]),
+        'index-crossing-combined': ([1, 3], [], [0, 1, 2, 3, 4]),
+        'index-crossing-deep': ([1, 3, 4], [], [0, 1, 2, 3, 4]),
+    }[case]
+    incoming = [oid for i, oid in enumerate(entries) if i not in omitted]
+    data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(reversed(incoming)) + b'\n')
+    if case in ('index-crossing-packed', 'index-crossing-marked'):
+        git('pack-objects', str(directory / 'pack/pack'), data=entries[3] + b'\n')
+        donor, = (directory / 'pack').glob('*.pack')
+        os.utime(donor, (1500000000, 1500000000))
+        if case.endswith('-marked'):
+            donor.with_suffix('.promisor').write_bytes(b'peer\n')
+        git('prune-packed')
+    for i in missing:
+        name = entries[i].decode()
+        (directory / name[:2] / name[2:]).unlink()
+    assert objects(repo) == set(entries) - {entries[i] for i in missing}
+    check_duplicate_receipts(repo, tool, case, data, entries, incoming, {entries[i] for i in expected})
+
+
+def check_crossing_blob(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    blob = git('hash-object', '-w', '--stdin', data=b'obj').strip()
+    tree = git('mktree', data=b'100644 blob ' + blob + b'\tf\n').strip()
+    entries = [blob, tree]
+    incoming = [blob]
+    protected = {blob, tree}
+    if case in ('index-crossing-blob-packed', 'index-crossing-blob-marked', 'index-crossing-blob-tag'):
+        git('pack-objects', str(directory / 'pack'), data=blob + b'\n')
+        donor, = directory.glob('*.pack')
+        os.utime(donor, (1500000000, 1500000000))
+        if not case.endswith('-packed'):
+            donor.with_suffix('.promisor').write_bytes(b'peer\n')
+        git('prune-packed')
+    if case == 'index-crossing-blob-tag':
+        git('tag', '-a', 'inner', '-m', 'inner', blob.decode())
+        git('tag', '-a', 'outer', '-m', 'outer', 'inner')
+        inner = git('rev-parse', 'inner').strip()
+        tip = git('rev-parse', 'outer').strip()
+        entries.append(inner)
+        protected = {blob, inner}
+    else:
+        if case.endswith(('-nested', '-shared', '-boundary')):
+            body = b'040000 tree ' + tree + b'\ta\n'
+            if case.endswith('-shared'):
+                body += b'100644 blob ' + blob + b'\tb\n040000 tree ' + tree + b'\tc\n'
+            if case.endswith('-boundary'):
+                incoming.append(tree)
+                protected.clear()
+            tree = git('mktree', data=body).strip()
+            entries.append(tree)
+            protected.add(tree)
+        tip = git('commit-tree', tree.decode(), '-m', 'tip').strip()
+    entries.append(tip)
+    incoming.append(tip)
+    data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(reversed(incoming)) + b'\n')
+    check_duplicate_receipts(repo, tool, case, data, entries, incoming, protected)
+
+
 def check_index_outside(repo, tool, case):
     git = repo.setup
     repo.env['GIT_NO_LAZY_FETCH'] = '1'
@@ -6224,6 +6328,24 @@ def main():
                   'index-tag-return-tree-type',
                   'index-tag-return-conflict',
                   'index-tag-return-selected',
+                  'index-crossing-parent-type',
+                  'index-crossing-older',
+                  'index-crossing-newer',
+                  'index-crossing-stop',
+                  'index-crossing-packed',
+                  'index-crossing-marked',
+                  'index-crossing-split',
+                  'index-crossing-tree',
+                  'index-crossing-roots',
+                  'index-crossing-combined',
+                  'index-crossing-deep',
+                  'index-crossing-blob-flat',
+                  'index-crossing-blob-packed',
+                  'index-crossing-blob-marked',
+                  'index-crossing-blob-tag',
+                  'index-crossing-blob-nested',
+                  'index-crossing-blob-shared',
+                  'index-crossing-blob-boundary',
                   'index-outside-strict',
                   'index-outside-type',
                   'index-outside-unreadable',
@@ -6391,6 +6513,12 @@ def main():
                 check_auto_temp(repo, args.fori.resolve())
             elif case == 'index-promisor':
                 check_index_promisor(repo, args.fori.resolve())
+            elif case == 'index-crossing-parent-type':
+                check_crossing_parent_type(repo, args.fori.resolve())
+            elif case.startswith('index-crossing-blob-'):
+                check_crossing_blob(repo, args.fori.resolve(), case)
+            elif case.startswith('index-crossing-'):
+                check_index_crossing(repo, args.fori.resolve(), case)
             elif case in ('index-outside-strict', 'index-outside-type', 'index-outside-unreadable'):
                 check_outside_errors(repo, args.fori.resolve(), case)
             elif case.startswith('index-outside-'):

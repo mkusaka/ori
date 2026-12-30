@@ -775,7 +775,7 @@ fn select<H: HashKind>(
             None if plan.best_effort => {
                 marked =
                     marked_members(store, ctx.repo.config.boolean("core.multipackindex", true)?, &mut HashSet::new())?;
-                Walk::BestEffort { marked: &marked, tagged: None }
+                Walk::BestEffort { marked: &marked, endpoints: None }
             }
             Some(filter) => Walk::Filtered(filter),
             None if plan.unpacked => Walk::Unpacked,
@@ -1070,17 +1070,17 @@ pub(super) fn local_dependencies<H: HashKind>(
         !seen.contains(id) && !marked.contains(id)
     });
     let mut history = History::new(store, Default::default());
-    let mut tagged = BTreeMap::new();
-    let mode = Walk::BestEffort { marked: &marked, tagged: Some(&mut tagged) };
+    let mut endpoints = BTreeMap::new();
+    let mode = Walk::BestEffort { marked: &marked, endpoints: Some(&mut endpoints) };
     copies.extend(walk(store, &mut history, &roots, &mut seen, None, |_| Ok(true), mode)?);
-    if !tagged.is_empty() {
+    if !endpoints.is_empty() {
         // A seen target was either in the incoming pack or already selected
         // by another root. Never emit the latter twice.
         for id in &copies {
-            tagged.remove(id);
+            endpoints.remove(id);
         }
         let empty_tree = fori_core::hash_object(ObjectKind::Tree, b"")?;
-        for (id, kind) in tagged {
+        for (id, kind) in endpoints {
             if kind.is_some_and(|kind| kind != ObjectKind::Tree || id == empty_tree) {
                 copies.push(id);
             }
@@ -1091,7 +1091,7 @@ pub(super) fn local_dependencies<H: HashKind>(
 
 enum Walk<'a, H: HashKind> {
     Required,
-    BestEffort { marked: &'a HashSet<Id<H>>, tagged: Option<&'a mut BTreeMap<Id<H>, Option<ObjectKind>>> },
+    BestEffort { marked: &'a HashSet<Id<H>>, endpoints: Option<&'a mut BTreeMap<Id<H>, Option<ObjectKind>>> },
     Filtered(&'a Filters),
     Unpacked,
     Sparse,
@@ -1101,6 +1101,29 @@ enum Walk<'a, H: HashKind> {
     Boundary,
 }
 impl<H: HashKind> Walk<'_, H> {
+    // A local dependency can lead back to an incoming object. Git emits the
+    // parent itself (not its parents) and direct blobs of traversed trees.
+    // Only copy verified local endpoints; never expand the unpublished pack.
+    fn endpoint(&mut self, reader: &mut fori_odb::Reader<'_, H>, id: Id<H>, expected: ObjectKind) -> Result<()> {
+        use std::collections::btree_map::Entry;
+        // Existing markers exclude roots, not endpoints of an unmarked root.
+        let Self::BestEffort { endpoints: Some(endpoints), .. } = self else {
+            return Ok(());
+        };
+        let actual = match endpoints.entry(id) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(match reader.stored_header(&id) {
+                Ok((kind, _)) => Some(kind),
+                Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => None,
+                Err(e) => return Err(e),
+            }),
+        };
+        if actual.is_some_and(|kind| kind != expected) {
+            return Err(Error::corrupt("object link type mismatch"));
+        }
+        Ok(())
+    }
+
     // A peer's negative tip need not have a complete local closure. Do
     // not nominate an absent ancestor as a thin base, or suppress errors
     // if the same object is required by a positive traversal.
@@ -1201,25 +1224,8 @@ fn walk<H: HashKind>(
                     reader.read(&id, &mut bytes)?;
                     let tag = Tag::<H>::parse(&bytes)?;
                     id = tag.target;
-                    // A local tag may point back into the incoming pack. Git
-                    // peels through that edge but stops at a newly marked tree.
-                    if let Walk::BestEffort { marked, tagged: Some(tagged) } = &mut mode
-                        && seen.contains(&id)
-                        && !marked.contains(&id)
-                    {
-                        use std::collections::btree_map::Entry;
-                        let actual = match tagged.entry(id) {
-                            Entry::Occupied(entry) => *entry.get(),
-                            Entry::Vacant(entry) => *entry.insert(match reader.stored_header(&id) {
-                                Ok((kind, _)) => Some(kind),
-                                // New targets are unreadable until the incoming index is published.
-                                Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => None,
-                                Err(e) => return Err(e),
-                            }),
-                        };
-                        if actual.is_some_and(|kind| kind != tag.kind) {
-                            return Err(Error::corrupt("object link type mismatch"));
-                        }
+                    if seen.contains(&id) {
+                        mode.endpoint(&mut reader, id, tag.kind)?;
                     }
                 }
             }
@@ -1230,6 +1236,7 @@ fn walk<H: HashKind>(
     while let Some(pos) = commits.pop() {
         let id = history.id(pos)?;
         if !seen.insert(id) {
+            mode.endpoint(&mut reader, id, ObjectKind::Commit)?;
             continue;
         }
         let commit = match history.get(pos) {
@@ -1349,7 +1356,8 @@ fn walk<H: HashKind>(
                 _ if omit_children => {
                     seen.insert(item.id);
                 }
-                _ if !seen.contains(&item.id) && include(&item.id)? => {
+                _ if seen.contains(&item.id) => mode.endpoint(&mut reader, item.id, ObjectKind::Blob)?,
+                _ if include(&item.id)? => {
                     if let Some(f) = filter {
                         if !f.accepts(ObjectKind::Blob, 0) || !f.matches(&path) {
                             continue;

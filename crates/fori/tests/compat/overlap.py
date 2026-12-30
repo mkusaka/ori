@@ -2021,6 +2021,8 @@ def filter_peer(r):
         check(original.exists() and (dest / 'peer').exists(), 'retired after loss of external index')
 
 
+@case('index-crossing-before')
+@case('index-crossing-after')
 @case('index-outside-before')
 @case('index-outside-after')
 @case('index-mixed-before')
@@ -2030,7 +2032,7 @@ def filter_peer(r):
 def index_duplicate(r):
     # The native protection index must become visible before the incoming
     # one, while its own pin is live.
-    if r.name.startswith(('index-mixed-', 'index-outside-')):
+    if r.name.startswith(('index-mixed-', 'index-outside-', 'index-crossing-')):
         # Match the fixed object IDs in index-mixed-tree without changing
         # the dates or identity used by either concurrent writer.
         blob = r.git('hash-object -w --stdin', b'obj')
@@ -2044,10 +2046,15 @@ def index_duplicate(r):
             commits.append(r.git('hash-object -t commit -w --stdin', body))
         # An unsent root needs protection independently of the internal
         # parent found before the missing tree refreshes the pack list.
-        sent = commits[1:] if r.name.startswith('index-outside-') else commits
+        if r.name.startswith('index-crossing-'):
+            # The unsent third commit leads back to the second incoming one.
+            sent = [commits[0], commits[1], commits[3]]
+            protected = set(commits[:3])
+        else:
+            sent = commits[1:] if r.name.startswith('index-outside-') else commits
+            protected = {commits[0], commits[2]}
         data = r.run('pack-objects --stdout --window=0', b'\n'.join([*reversed(sent), tree, blob]) + b'\n')
         (r.dot / 'objects' / tree[:2].decode() / tree[2:].decode()).unlink()
-        protected = {commits[0], commits[2]}
     else:
         data = r.run('pack-objects --stdout --revs', b'HEAD\n')
         protected = {r.a.encode()}
@@ -2092,7 +2099,7 @@ def index_duplicate(r):
     check(len(rows) == len(protected) and {row.split()[1] for row in rows} == protected,
           'wrong protected parents')
     check(extra.with_suffix('.promisor').read_bytes() == b'', 'wrong protected marker')
-    if r.name.startswith('index-outside-'):
+    if r.name.startswith(('index-outside-', 'index-crossing-')):
         primary_rows = r.git('show-index', primary.read_bytes()).splitlines()
         check({row.split()[1] for row in primary_rows} == {*sent, tree, blob}, 'unsent parent in incoming pack')
 
