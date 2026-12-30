@@ -46,7 +46,7 @@ struct Options {
 }
 enum Destination<H: HashKind> {
     Local(Id<H>),
-    Fetch(UpdateTarget<H>),
+    Fetch(UpdateTarget<H>, Box<batch::Checkout>),
 }
 struct Move<H: HashKind, T = Destination<H>> {
     repo: Repository,
@@ -280,9 +280,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 continue;
             }
             batch::Prepared::Local(id) => id,
-            batch::Prepared::Fetch(pending) => {
+            batch::Prepared::Fetch(pending, checkout) => {
                 let id = pending.target();
+                checkout.check(&child, head)?;
                 pending.publish(&mut child)?;
+                // Publishing remote refs can overlap a local commit, switch or add.
+                checkout.check(&child, head)?;
                 if !plan.opts.force && head == Some(id) {
                     continue;
                 }
@@ -611,7 +614,8 @@ impl<H: HashKind> Plan<H> {
             {
                 return Err(Error::invalid("unexpected submodule repository"));
             }
-            let head = revision::head::<H>(&repo.layout)?.id;
+            let resolved = revision::head::<H>(&repo.layout)?;
+            let head = resolved.id;
             // An up-to-date child needs no strategy invocation. A fetch can
             // change the target, so reject unsupported transitions before it.
             if !matches!(strategy, Strategy::Checkout)
@@ -643,7 +647,8 @@ impl<H: HashKind> Plan<H> {
                         return Err(Error::unsupported("multiple or recursive submodule transitions"));
                     }
                     let request = UpdateTarget::Remote { remote: remote.to_vec(), branch: branch.to_vec() };
-                    self.schedule(Move { repo, dir, head, target: Destination::Fetch(request), display })?;
+                    let target = Destination::Fetch(request, batch::Checkout::capture(&repo, resolved.name)?);
+                    self.schedule(Move { repo, dir, head, target, display })?;
                     continue;
                 }
                 let full = [b"refs/remotes/".as_slice(), remote, b"/", branch].concat();
@@ -676,7 +681,10 @@ impl<H: HashKind> Plan<H> {
                         if self.opts.no_fetch || self.strategy.is_some() {
                             return Err(Error::unsupported("submodule update requires fetch"));
                         }
-                        Destination::Fetch(UpdateTarget::Pinned(target))
+                        Destination::Fetch(
+                            UpdateTarget::Pinned(target),
+                            batch::Checkout::capture(&child.repo, resolved.name)?,
+                        )
                     }
                     Err(e) => return Err(e),
                 };
