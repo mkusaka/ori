@@ -33,6 +33,16 @@ Scenarios are paired generators. Each `scenarios/*.py` module whose name does no
 
 `together.py` checks both alternating schedules against upstream, then concurrent disjoint adds against a serial replay of successes. It also pauses status in a clean filter, stages `b` with upstream and verifies the refresh does not lose the concurrent add. Raise `--writers` and `--steps` in CI. `faults.py` uses timed process-group kills on macOS and Linux. Linux also needs `strace` with syscall injection and permission to trace children. It injects at traced mutation syscall entry for the main writer, not its descendants. Use `--command commit` or `--command index-pack` for commit or pack recovery. Stale locks in the disposable fixture are reported and removed before upstream recovery. Both scripts take `--kind` for one repository kind.
 
+## Compare writer I/O failures
+
+Save each `fori-ci/mixed-io-*` run's `writer-errors-*.zip` artifacts in a separate directory. Verify the revision, digests and expected archive inventory first. From this directory run `python3 -B io_delta.py BEFORE AFTER`. A nonzero exit reports later failures, unresolved earlier failures or malformed evidence. A zero exit covers only the supplied writer logs. The tool does not verify the volume trials, durability matrix, workflow status or missing shards.
+
+A baseline describes one writer in one format. A site also identifies the platform, fault mode, operation, ordinal, exact path and errno. Full-disk writes stay separate from one-shot ENOSPC. A changed ordinal or path may describe the same purpose, but is not evidence that the old trial passed. `now passed` requires a positive receipt after the live trial and its recovery checks. It means the trial met its policy, not necessarily that the interrupted command or retry returned zero.
+
+Earlier logs recorded failures without individual passes. `not reported` means the later baseline ran but the old failure disappeared without a matching positive receipt. `newly reported` does not prove the earlier trial passed. Missing baselines, failed setup and dedicated multi-fault probes need separate review. The comparison retains those failures without assigning them to an ordinary single-fault site. A truncated log is reported as invalid and contributes no sites, even if its sibling format completed.
+
+For a run with a private volume, use `python3 -B volume_results.py writer-errors-ubuntu-24.04-volume.zip` from a checkout with the tested `writers.py` and `full_volume.py`. Require a successful retry for each kernel trial, and exactly one ordered set of blob interruptions for add, commit and stash. Worker counts determine the link offsets. A writer can refuse while the collector succeeds. Check the four workflow steps separately: a ZIP cannot prove the final unmount succeeded.
+
 ## Deterministic overlaps
 
 Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision and archive digest separately. The reviewer expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
