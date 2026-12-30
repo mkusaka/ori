@@ -369,7 +369,7 @@ fn push_targets<'a, H: HashKind>(
         )));
     }
     if targets.len() <= 1 {
-        return push::<H>(ctx, opts, targets.first().copied().or(requested), specs, out, &[], checks);
+        return push::<H>(ctx, opts, targets.first().copied().or(requested), specs, out, None, checks);
     }
     if opts.atomic {
         return Err(Error::invalid("--atomic can only be used when pushing to one remote"));
@@ -629,7 +629,7 @@ fn push<'a, H: HashKind>(
     requested: Option<&'a [u8]>,
     specs: Vec<&'a [u8]>,
     out: &mut Receipts,
-    required: &[Id<H>],
+    mut child: Option<&mut children::Preview<H>>,
     checks: &mut Vec<Check>,
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
@@ -641,7 +641,7 @@ fn push<'a, H: HashKind>(
     if opts.plumbing {
         let dest = requested.ok_or_else(|| Error::invalid("missing destination"))?;
         let remote = plumbing::destination(config, layout, dest, opts.tracking_remote)?;
-        return push_url(ctx, opts, (&remote, dest), &head, specs, out, required);
+        return push_url(ctx, opts, (&remote, dest), &head, specs, out, child);
     }
     // Git reads every branch's remote settings, not just the selected source.
     for (_, key, value) in config.entries() {
@@ -670,14 +670,14 @@ fn push<'a, H: HashKind>(
     if let [url] = urls.as_slice()
         && !opts.multiple
     {
-        return push_url(ctx, opts, (&remote, url), &head, specs, out, required);
+        return push_url(ctx, opts, (&remote, url), &head, specs, out, child);
     }
     if urls.is_empty() {
         return Err(Error::invalid("no push URL"));
     }
     // Keep the named remote's refspecs and tracking rules for every URL.
     push_many(opts, urls.iter().map(Vec::as_slice), out, checks, false, |url, opts, out, _| {
-        push_url(ctx, opts, (&remote, url), &head, specs.clone(), out, required)
+        push_url(ctx, opts, (&remote, url), &head, specs.clone(), out, child.as_deref_mut())
     })
 }
 
@@ -688,7 +688,7 @@ fn push_url<H: HashKind>(
     selected: &fori_refs::Resolved<H>,
     mut specs: Vec<&[u8]>,
     receipts: &mut Receipts,
-    required: &[Id<H>],
+    child: Option<&mut children::Preview<H>>,
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
@@ -1028,7 +1028,7 @@ fn push_url<H: HashKind>(
     }
     // An unchanged tip needs neither pack bases nor an ancestry walk. Still
     // run lease resolution, child checks, pre-push and tracking updates.
-    let unchanged = required.is_empty()
+    let unchanged = child.is_none()
         && matches!(plan.rows.as_slice(), [row] if !row.id.is_null()
             && advertised.get(plan.name(&row.dest)?) == Some(&row.id));
     if !unchanged {
@@ -1116,8 +1116,8 @@ fn push_url<H: HashKind>(
         wire.check_push(opts.atomic, rows.iter().any(|r| r.decision.send() && r.change.new.is_null()))
             .map_err(transfer::transport_error)?;
     }
-    if !required.is_empty() {
-        children::verify(ctx, required, &rows, &bases)?;
+    if let Some(child) = child {
+        session = checked(session, child.verify(ctx, &rows, &bases, &advertised, opts.preview))?;
     }
     let check_partial = partial && opts.preview;
     if check_partial || (child_specs.is_some() && (opts.preview || opts.dry || opts.recursion == Recursion::Only)) {
@@ -1292,12 +1292,8 @@ fn push_url<H: HashKind>(
         session = before_send(session)?;
         session = checked(session, plan.publish(ctx, opts.dry))?;
         if opts.recursion == Recursion::Only {
-            // Keep real rejections, never report or track unsent parent updates.
-            rows.retain(|row| matches!(row.decision, Decision::Reject(_)));
-            if rows.is_empty() {
-                session.finish().map_err(transfer::transport_error)?;
-                return Ok(ExitStatus::Success);
-            }
+            // Keep real rejections and up-to-date rows for the normal porcelain trailer.
+            rows.retain(|row| !row.decision.send());
         }
     }
     let reports;
@@ -1391,7 +1387,7 @@ fn push_url<H: HashKind>(
     if let Some(branches) = branches {
         upstream::install(ctx, &opts, remote.name, &branches, auto_setup, receipts)?;
     }
-    if !opts.dry && track {
+    if !opts.dry && track && opts.recursion != Recursion::Only {
         // --atomic applies to receive-pack. Each local tracking update has
         // its own reference transaction, including hook and reflog effects.
         for row in &rows {

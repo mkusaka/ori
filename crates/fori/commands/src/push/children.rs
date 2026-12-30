@@ -7,7 +7,7 @@ use super::{
 use crate::submodule::children::{Check, Child, WorktreeNames, check_refresh};
 use fori_core::ObjectKind;
 use fori_repo::Repository;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 #[cfg(test)]
 #[path = "../../tests/transfer/children.rs"]
@@ -137,30 +137,79 @@ fn tracked<H: HashKind>(child: &Context<'_>, required: &[Id<H>]) -> Result<bool>
     covered(child, required, &tips)
 }
 
-pub(super) fn verify<H: HashKind>(
-    ctx: &Context<'_>,
-    required: &[Id<H>],
-    rows: &[Row<'_, H>],
-    bases: &[Id<H>],
-) -> Result<()> {
-    let mut tips = bases.to_vec();
-    for row in rows {
-        if matches!(row.decision, Decision::Reject(_)) {
-            return Err(Error::invalid("submodule push rejected"));
+struct Command<H: HashKind> {
+    source: Vec<u8>,
+    old: Id<H>,
+    new: Id<H>,
+}
+
+#[derive(Default)]
+pub(super) struct Preview<H: HashKind> {
+    required: Vec<Id<H>>,
+    // Different URLs of one remote need not advertise the same destinations.
+    selections: VecDeque<HashMap<Vec<u8>, Command<H>>>,
+}
+
+impl<H: HashKind> Preview<H> {
+    fn selection(&mut self, rows: &[Row<'_, H>], advertised: &HashMap<&[u8], Id<H>>, preview: bool) -> Result<()> {
+        if preview {
+            self.selections.push_back(
+                rows.iter()
+                    .map(|row| {
+                        let command = Command { source: row.source.to_vec(), old: row.change.old, new: row.change.new };
+                        (row.change.name.to_vec(), command)
+                    })
+                    .collect(),
+            );
+            return Ok(());
         }
-        tips.push(row.change.new);
+        let changed = || Error::invalid("submodule push selection changed after preflight");
+        let mut expected = self.selections.pop_front().ok_or_else(changed)?;
+        for row in rows {
+            let cmd = expected.remove(row.change.name).ok_or_else(changed)?;
+            if cmd.source != row.source
+                || cmd.new != row.change.new
+                || (cmd.old != row.change.old && row.change.old != cmd.new)
+            {
+                return Err(changed());
+            }
+        }
+        // An earlier URL may have delivered a followed tag, removing it from selection.
+        if expected.iter().any(|(name, cmd)| advertised.get(name.as_slice()) != Some(&cmd.new)) {
+            return Err(changed());
+        }
+        Ok(())
     }
-    if !covered(ctx, required, &tips)? {
-        return Err(Error::invalid("push would leave submodule commits unpublished"));
+
+    pub(super) fn verify(
+        &mut self,
+        ctx: &Context<'_>,
+        rows: &[Row<'_, H>],
+        bases: &[Id<H>],
+        advertised: &HashMap<&[u8], Id<H>>,
+        preview: bool,
+    ) -> Result<()> {
+        self.selection(rows, advertised, preview)?;
+        let mut tips = bases.to_vec();
+        for row in rows {
+            if matches!(row.decision, Decision::Reject(_)) {
+                return Err(Error::invalid("submodule push rejected"));
+            }
+            tips.push(row.change.new);
+        }
+        if !covered(ctx, &self.required, &tips)? {
+            return Err(Error::invalid("push would leave submodule commits unpublished"));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 struct Task<H: HashKind> {
     path: Vec<u8>,
     repo: Repository,
     head: Option<fori_refs::Resolved<H>>,
-    required: Vec<Id<H>>,
+    preview: Preview<H>,
+    urls: Vec<super::Check>,
 }
 
 impl<H: HashKind> Task<H> {
@@ -183,7 +232,7 @@ impl<H: HashKind> Task<H> {
         let child = self.reopen(parent)?;
         let cwd = child.repo.layout.worktree.clone().ok_or_else(|| Error::invalid("no submodule worktree"))?;
         let mut sink = std::io::sink();
-        if !tracked(&child.context(cwd, &mut sink), &self.required)? {
+        if !tracked(&child.context(cwd, &mut sink), &self.preview.required)? {
             return Err(Error::invalid(format!(
                 "The following submodule paths contain changes that can not be found on any remote:\n  {}",
                 String::from_utf8_lossy(&self.path)
@@ -210,6 +259,10 @@ impl<H: HashKind> Task<H> {
 pub(super) struct Plan<'a, H: HashKind> {
     tasks: Vec<Task<H>>,
     checks: Vec<Task<H>>,
+    request: Request<'a>,
+}
+
+struct Request<'a> {
     name: Option<&'a [u8]>,
     specs: Vec<&'a [u8]>,
     options: Vec<&'a [u8]>,
@@ -256,8 +309,9 @@ impl<'a, H: HashKind> Plan<'a, H> {
             if required.is_empty() {
                 continue;
             }
-            if opts.recursion == Recursion::Check || tracked(&child, &required)? {
-                checks.push(Task { path, repo: child.repo, head: None, required });
+            let preview = Preview { required, ..Preview::default() };
+            if opts.recursion == Recursion::Check || tracked(&child, &preview.required)? {
+                checks.push(Task { path, repo: child.repo, head: None, preview, urls: Vec::new() });
                 continue;
             }
             if name.is_some_and(|name| !names.contains(name)) {
@@ -274,22 +328,25 @@ impl<'a, H: HashKind> Plan<'a, H> {
                     return Err(Error::invalid("submodule has a different checked out branch"));
                 }
             }
-            tasks.push(Task { path, repo: child.repo, head: Some(head), required });
+            tasks.push(Task { path, repo: child.repo, head: Some(head), preview, urls: Vec::new() });
         }
         modules.finish()?;
-        let plan = Self { tasks, checks, name, specs, options: options.to_vec(), depth: opts.depth + 1 };
-        for task in &plan.tasks {
-            plan.run(ctx, task, true, true)?;
+        let mut plan =
+            Self { tasks, checks, request: Request { name, specs, options: options.to_vec(), depth: opts.depth + 1 } };
+        for task in &mut plan.tasks {
+            plan.request.run(ctx, task, true, true)?;
         }
         Ok(plan)
     }
+}
 
-    fn run(&self, parent: &Context<'_>, task: &Task<H>, dry: bool, preview: bool) -> Result<()> {
+impl Request<'_> {
+    fn run<H: HashKind>(&self, parent: &Context<'_>, task: &mut Task<H>, dry: bool, preview: bool) -> Result<()> {
         let cwd = task.repo.layout.worktree.clone().ok_or_else(|| Error::invalid("no submodule worktree"))?;
         let mut sink = std::io::sink();
         let child = task.open(parent)?.context(cwd, &mut sink);
         if !preview {
-            if tracked(&child, &task.required)? {
+            if tracked(&child, &task.preview.required)? {
                 return Ok(());
             }
             eprintln!("Pushing submodule '{}'", String::from_utf8_lossy(&task.path));
@@ -297,6 +354,8 @@ impl<'a, H: HashKind> Plan<'a, H> {
         let mut opts = super::upstream::defaults::<H>(&child.repo.config, false)?;
         opts.dry = dry;
         opts.preview = preview;
+        // Even a single URL must consume the original preflight, not start another.
+        opts.multiple = true;
         opts.recursion = opts.recursion.for_child(!preview);
         opts.depth = self.depth;
         if !self.options.is_empty() {
@@ -308,16 +367,18 @@ impl<'a, H: HashKind> Plan<'a, H> {
             self.name,
             self.specs.clone(),
             &mut super::Receipts::default(),
-            &task.required,
-            &mut Vec::new(),
+            Some(&mut task.preview),
+            &mut task.urls,
         )? != ExitStatus::Success
         {
             return Err(Error::invalid(format!("failed to push submodule '{}'", String::from_utf8_lossy(&task.path))));
         }
         Ok(())
     }
+}
 
-    pub(super) fn publish(self, ctx: &Context<'_>, dry: bool) -> Result<()> {
+impl<H: HashKind> Plan<'_, H> {
+    pub(super) fn publish(mut self, ctx: &Context<'_>, dry: bool) -> Result<()> {
         // Git checks tracking history after pre-push, even for --dry-run --check.
         for task in &self.checks {
             task.check(ctx)?;
@@ -326,8 +387,8 @@ impl<'a, H: HashKind> Plan<'a, H> {
         for task in self.tasks.iter().skip(1) {
             task.open(ctx)?;
         }
-        for task in &self.tasks {
-            self.run(ctx, task, dry, false)?;
+        for task in &mut self.tasks {
+            self.request.run(ctx, task, dry, false)?;
         }
         // A sibling hook can invalidate earlier evidence. An accepted child
         // update also need not have a matching local tracking refspec.

@@ -7984,6 +7984,67 @@ def push_child_mixed(r, mode, flag=None):
     assert r.setup('-C', '../child.git', 'rev-parse', 'main') == r.setup('-C', 'sub', 'rev-parse', child)
 
 
+def push_child_only_current(r, dry=False):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    r.setup('push', '-q', 'origin', 'main')
+    r.setup('update-ref', 'refs/remotes/origin/main', 'main^')
+    r.write('../parent.git/hooks/pre-receive', b'#!/bin/sh\ncat >sent\n').chmod(0o755)
+    flags = ['--dry-run'] if dry else []
+    yield step('push', '--porcelain', *flags, '--recurse-submodules=only', 'origin', 'main')
+    assert not (r.root / '../parent.git/sent').exists()
+    assert r.setup('-C', '../parent.git', 'rev-parse', 'main') == r.setup('rev-parse', 'main')
+    assert r.setup('rev-parse', 'origin/main') == r.setup('rev-parse', 'main^')
+    tip = r.setup('-C', 'sub', 'rev-parse', 'main^' if dry else 'main')
+    assert r.setup('-C', '../child.git', 'rev-parse', 'main') == tip
+    assert r.setup('-C', 'sub', 'rev-parse', 'origin/main') == tip
+
+
+def push_child_source(r, case):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    for path in ('.', 'sub'):
+        r.setup('-C', path, 'branch', 'topic')
+    specs = ['topic:main']
+    action = 'git -C sub branch unrelated main^'
+    if case == 'packed':
+        r.setup('-C', 'sub', 'pack-refs', '--all')
+    elif case == 'restore':
+        action = 'git -C sub branch -f topic main^ && git -C sub branch -f topic main'
+    elif case == 'wildcard':
+        specs = ['refs/heads/*:refs/heads/*', '^refs/heads/unrelated']
+    elif case in ('tag', 'duplicate'):
+        r.setup('-C', 'sub', 'tag', '-am', 'release', 'release')
+        r.setup('-C', 'sub', 'config', 'push.followTags', 'true')
+        if case == 'duplicate':
+            for _ in range(2):
+                r.setup('-C', 'sub', 'config', '--add', 'remote.origin.pushurl', '../../child.git')
+    elif case == 'multi':
+        r.setup('init', '--bare', '-q', '-b', 'main', '../second.git')
+        for url in ('../../child.git', '../../second.git'):
+            r.setup('-C', 'sub', 'config', '--add', 'remote.origin.pushurl', url)
+    r.write('.git/hooks/pre-push', ('#!/bin/sh\ncat >seen\n'+action+'\n').encode()).chmod(0o755)
+    r.write('sub/.git/hooks/pre-push', b'#!/bin/sh\ncat >>seen\necho ran >>runs\n').chmod(0o755)
+    flags = ['--dry-run'] if case == 'dry' else []
+    mode = 'only' if case == 'only' else 'on-demand'
+    yield step('push', '--porcelain', *flags, '--recurse-submodules='+mode, 'origin', *specs)
+    assert (r.root / 'seen').read_bytes()
+    assert (r.root / 'sub/runs').read_bytes() == b'ran\n' * (2 if case in ('multi', 'duplicate') else 1)
+    child = r.setup('-C', 'sub', 'rev-parse', 'main').strip()
+    assert [b'refs/heads/topic', child, b'refs/heads/topic' if case == 'wildcard' else b'refs/heads/main'] in [
+        line.split()[:3] for line in (r.root / 'sub/seen').read_bytes().splitlines()]
+    for path, peer, sent in [('.', '../parent.git', case not in ('dry', 'only')),
+                             ('sub', '../child.git', case != 'dry')]:
+        tip = r.setup('-C', path, 'rev-parse', 'main' if sent else 'main^')
+        assert r.setup('-C', peer, 'rev-parse', 'main') == tip
+        assert r.setup('-C', path, 'rev-parse', 'origin/main') == tip
+        assert not r.setup('-C', peer, 'for-each-ref', 'refs/heads/unrelated')
+    if case == 'multi':
+        assert r.setup('-C', '../second.git', 'rev-parse', 'main').strip() == child
+    if case in ('tag', 'duplicate'):
+        assert r.setup('-C', '../child.git', 'rev-parse', 'release^{}').strip() == child
+
+
 def push_child_mode(r, mode):
     from .nested import recursive_push
     next(recursive_push(r))
@@ -10449,6 +10510,16 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.child-track-unmapped': lambda r: push_child_tracking(r, 'unmapped'),
          'push.child-track-only-unmapped': lambda r: push_child_tracking(r, 'only-unmapped'),
          'push.child-track-dry-unmapped': lambda r: push_child_tracking(r, 'dry-unmapped'),
+         'push.child-only-current': push_child_only_current,
+         'push.child-only-current-dry': lambda r: push_child_only_current(r, True),
+         'push.child-source-packed': lambda r: push_child_source(r, 'packed'),
+         'push.child-source-restore': lambda r: push_child_source(r, 'restore'),
+         'push.child-source-wildcard': lambda r: push_child_source(r, 'wildcard'),
+         'push.child-source-tag': lambda r: push_child_source(r, 'tag'),
+         'push.child-source-multi': lambda r: push_child_source(r, 'multi'),
+         'push.child-source-duplicate': lambda r: push_child_source(r, 'duplicate'),
+         'push.child-source-only': lambda r: push_child_source(r, 'only'),
+         'push.child-source-dry': lambda r: push_child_source(r, 'dry'),
          'push.child-mixed': lambda r: push_child_mixed(r, 'on-demand'),
          'push.child-mixed-atomic': lambda r: push_child_mixed(r, 'on-demand', '--atomic'),
          'push.child-mixed-dry': lambda r: push_child_mixed(r, 'on-demand', '--dry-run'),
