@@ -97,11 +97,11 @@ fn compact<H: HashKind>(dir: &Path, geometric: bool, settings: Settings) -> Resu
 
 /// Replay the first geometric decision of a two-table publication. A concurrent
 /// compaction may already have consumed the boundary; never guess by position.
-pub(super) fn before_deletion<H: HashKind>(dir: &Path, settings: Settings, deletion: &str) -> Result<()> {
+pub(super) fn before_second<H: HashKind>(dir: &Path, settings: Settings, boundary: &str) -> Result<()> {
     if !settings.auto_compact {
         return Ok(());
     }
-    automatic(dir, compact_prefix::<H>(dir, true, settings, Some(deletion), true))
+    automatic(dir, compact_prefix::<H>(dir, true, settings, Some(boundary), true))
 }
 
 fn compact_prefix<H: HashKind>(

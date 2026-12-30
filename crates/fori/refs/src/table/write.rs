@@ -64,9 +64,26 @@ impl Publication {
         self.prepare(list, original, edit, settings)?.commit(original)
     }
 
+    // Keep both update indices visible together, but compact as if the first
+    // addition had been committed before the second was appended.
+    fn publish_two<H: HashKind>(
+        self,
+        dir: &Path,
+        list: Lock,
+        original: &[u8],
+        second: Publication,
+        settings: Settings,
+    ) -> Result<()> {
+        adjust(second.table.file(), second.table.path(), settings.shared)?;
+        let boundary = second.name.clone();
+        self.publish(list, original, ListEdit::Append(Some(second)), settings)?;
+        super::compact::before_second::<H>(dir, settings, &boundary)?;
+        super::compact::auto::<H>(dir, settings)
+    }
+
     fn prepare(self, mut list: Lock, original: &[u8], edit: ListEdit<'_>, settings: Settings) -> Result<Installed> {
-        let (prefix, suffix, deletion, validate) = match edit {
-            ListEdit::Append(delete) => (original, &[][..], delete, None),
+        let (prefix, suffix, second, validate) = match edit {
+            ListEdit::Append(second) => (original, &[][..], second, None),
             ListEdit::Compact { prefix, suffix, check_inputs } => (prefix, suffix, None, Some(check_inputs)),
         };
         let sync = settings.sync;
@@ -75,7 +92,7 @@ impl Publication {
         list.write_all(prefix)
             .and_then(|()| writeln!(list, "{}", self.name))
             .map_err(|e| Error::io("write tables.list", list.path(), e))?;
-        for name in deletion.iter().map(|d| d.name.as_str()).chain(suffix.iter().copied()) {
+        for name in second.iter().map(|d| d.name.as_str()).chain(suffix.iter().copied()) {
             writeln!(list, "{name}").map_err(|e| Error::io("write tables.list", list.path(), e))?;
         }
         if let Some(method) = sync {
@@ -86,7 +103,7 @@ impl Publication {
         let lock_path = list.path().to_owned();
         let mut installed = Installed { list: Some(list.close()?), lock_path, owner, tables: Vec::new() };
         check_draft(&installed.lock_path, &installed.owner)?;
-        for draft in std::iter::once(self).chain(deletion) {
+        for draft in std::iter::once(self).chain(second) {
             draft.install(&mut installed.tables)?;
         }
         if let Some(check_inputs) = validate {
@@ -467,6 +484,54 @@ impl<H: HashKind> View<'_, H> {
 }
 
 impl<H: HashKind> Reftable<H> {
+    /// Publish an unhooked branch rewrite and its create-only backup on one stack.
+    /// The caller must validate commit objects and rule out transaction hooks.
+    pub fn rewrite_with_backup(
+        &self,
+        rewrite: crate::Edit<'_, H>,
+        backup: crate::Edit<'_, H>,
+        committer: &[u8],
+        logs: crate::LogPolicy,
+    ) -> Result<()> {
+        let branch = rewrite.name.as_bytes();
+        let Expected::Direct(old) = rewrite.expected else {
+            return Err(Error::invalid("branch rewrite requires a direct old value"));
+        };
+        if self.common.is_some()
+            || !branch.starts_with(b"refs/heads/")
+            || backup.name.as_bytes().strip_prefix(b"refs/original/") != Some(branch)
+            || rewrite.follow != Follow::NoDeref
+            || !matches!(rewrite.change, Change::Delete | Change::Set(_))
+            || rewrite.change == Change::Set(old)
+            || backup.follow != Follow::NoDeref
+            || backup.expected != Expected::Missing
+            || backup.change != Change::Set(old)
+        {
+            return Err(Error::unsupported("invalid same-stack branch rewrite and backup"));
+        }
+        let mut first = Transaction { edits: &[rewrite], committer, logs, hook: None };
+        let mut second = Transaction { edits: &[backup], committer, logs, hook: None };
+        first.validate_table()?;
+        second.validate_table()?;
+        let list = self.settings.timeout.take(&self.dir.join("tables.list"))?;
+        let snapshot = self.snapshot()?;
+        let view = View { current: &snapshot, shared: &snapshot };
+        let overflow = || Error::corrupt("reftable index overflow");
+        let next = snapshot.max.checked_add(1).ok_or_else(overflow)?;
+        let last = next.checked_add(1).ok_or_else(overflow)?;
+        // The namespaces are disjoint and both slots must be direct or absent.
+        // Plan both against the locked image before writing either draft.
+        let (change, _) = view.plan(&mut first, next, self.settings, None, None)?;
+        let (save, _) = view.plan(&mut second, last, self.settings, None, None)?;
+        let draft = |delta: Delta<H>, index| {
+            let data = delta.encode(index, index, self.settings)?;
+            stage(&self.dir, index, index, &data, self.settings.sync)
+        };
+        let rewrite = draft(change, next)?;
+        let backup = draft(save, last)?;
+        rewrite.publish_two::<H>(&self.dir, list, &snapshot.list, backup, self.settings)
+    }
+
     pub(super) fn cut_log(
         &self,
         name: crate::RefName<'_>,
@@ -542,21 +607,15 @@ impl<H: HashKind> Reftable<H> {
         let data = delta.encode(next, next, self.settings)?;
         let publication = stage(&backend.dir, next, next, &data, self.settings.sync)?;
         if cleanup {
-            // Preserve Git's separate expiry and deletion tables for geometric
-            // compaction, but make both visible in one tables.list rename.
             let last = next.checked_add(1).ok_or_else(|| Error::corrupt("reftable index overflow"))?;
             let mut removal = Delta::<H>::default();
             removal.refs.insert(name.to_vec(), (last, None));
             removal.logs.insert((name.to_vec(), Reverse(next)), None);
             let data = removal.encode(last, last, self.settings)?;
             let delete = stage(&backend.dir, last, last, &data, self.settings.sync)?;
-            adjust(delete.table.file(), delete.table.path(), self.settings.shared)?;
-            let deletion = delete.name.clone();
-            publication.publish(list, &snapshot.list, ListEdit::Append(Some(delete)), self.settings)?;
-            super::compact::before_deletion::<H>(&backend.dir, self.settings, &deletion)?;
-        } else {
-            publication.publish(list, &snapshot.list, ListEdit::Append(None), self.settings)?;
+            return publication.publish_two::<H>(&backend.dir, list, &snapshot.list, delete, self.settings);
         }
+        publication.publish(list, &snapshot.list, ListEdit::Append(None), self.settings)?;
         super::compact::auto::<H>(&backend.dir, self.settings)
     }
 
