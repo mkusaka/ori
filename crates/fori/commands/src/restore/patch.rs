@@ -281,7 +281,7 @@ pub(crate) fn requested(target: Target, args: &[OsString]) -> Option<usize> {
             {
                 words.next();
             }
-            b"--conflict" if target != Target::Reset => {
+            flag if target != Target::Reset && super::conflict::takes_style(flag) => {
                 words.next();
             }
             b"--unified" | b"--inter-hunk-context" => {
@@ -351,10 +351,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString], end:
             }
             flag if target == Target::Reset && crate::reset::patch_option(flag)? => (),
             b"q" | b"--quiet" | b"--no-quiet" if target == Target::Checkout => (),
-            flag if target != Target::Reset
-                && let Some(valid) = selection.conflicts.parse(flag, target == Target::Checkout, || flags.value()) =>
-            {
-                if !valid {
+            flag if target != Target::Reset && selection.conflicts.simple(flag, target == Target::Checkout) => (),
+            flag if target != Target::Reset && super::conflict::path_option(flag) => {
+                use super::conflict::Command;
+                let command = if target == Target::Checkout { Command::Checkout } else { Command::Restore };
+                if !selection.conflicts.long(flag, command, || flags.value())? {
                     return Ok(ExitStatus::Usage);
                 }
             }
@@ -469,6 +470,9 @@ fn parse<'a, H: HashKind>(
         }
     }
     input.check_patch(ctx, paths, target == Target::Reset)?;
+    if selection.conflicts.ignore_skip && ctx.repo.config.boolean("core.sparsecheckout", false)? {
+        return Err(Error::unsupported("interactive sparse checkout ignoring skip bits"));
+    }
     if selection.conflicts.detach
         && let Some(path) = paths.first()
     {

@@ -2793,6 +2793,14 @@ def restore_smudge(r):
 
 
 PATCH_CONFLICT = {
+    'abbr-side': ('--ou --th -p', True),
+    'abbr-style': ('--co diff3 --no-mer -p', True),
+    'abbr-clear': ('--c=merge --no-con -p', True),
+    'abbr-resume': ('--con=merge --no-m --me -p', False),
+    'abbr-patch-value': ('--co -p --no-m -p', False),
+    'abbr-dash-value': ('-p --co -- -2', False),
+    'abbr-skip': ('--ignore-s -p', True),
+    'abbr-merge': ('--m -p', False),
     'ours': ('-2p', True),
     'theirs': ('-p3', True),
     'quiet': ('-q2p', True),
@@ -2825,6 +2833,7 @@ PATCH_CONFLICT_EXTRA = {
         'clear-source': ('--theirs --source=HEAD --no-source -p', True),
         'ignore': ('-p --ignore-unmerged -m', False),
         'cancel-ignore': ('--ignore-unmerged --no-ignore-unmerged -p', True),
+        'abbr-ignore': ('--ignore-u --no-ignore-un -p', True),
     },
     'checkout': {
         'quiet-first': ('-qp', True),
@@ -3048,6 +3057,26 @@ def branch_toggle(r, cmd, case):
 def conflict_options(r, cmd, case):
     conflict(r)
     args, expected = {
+        'abbr-side': (['--th', '--ou'], 'ours'),
+        'abbr-theirs': (['--our', '--the'], 'theirs'),
+        'abbr-merge': (['--m'], 'merge'),
+        'abbr-style': (['--c=diff3'], 'diff3'),
+        'abbr-resume': (['--co', 'diff3', '--no-m', '--me'], 'diff3'),
+        'abbr-cancel': (['--con=diff3', '--no-mer'], 'reject'),
+        'abbr-clear': (['--conf', 'diff3', '-m', '--no-co'], 'merge'),
+        'abbr-incompatible': (['--ou', '--m'], 'reject'),
+        'abbr-style-side': (['--co', 'diff3', '--no-m', '--th'], 'theirs'),
+        'abbr-patch-value': (['--con', '-p'], 'reject'),
+        'abbr-dash-value': (['--co', '--'], 'reject'),
+        'abbr-invalid': (['--co=bad'], 'reject'),
+        'abbr-empty': (['--co='], 'reject'),
+        'abbr-extra': (['--m=bad'], 'reject'),
+        'abbr-neg-value': (['--no-c=x'], 'reject'),
+        'abbr-side-value': (['--the=bad'], 'reject'),
+        'abbr-ignore-side': (['--ignore-u', '--our'], 'ours'),
+        'abbr-cancel-ignore': (['--ignore-un', '--no-ignore-u'], 'reject'),
+        'abbr-t': (['--t'], 'theirs'),
+        'abbr-late': (['a', '--co', 'diff3', '--no-me', '--th'], 'theirs'),
         'last': (['--theirs', '--ours'], 'ours'),
         'repeat': (['--ours', '--ours'], 'ours'),
         'cluster': (['-23'], 'theirs'),
@@ -3081,7 +3110,8 @@ def conflict_options(r, cmd, case):
     stages = r.setup('ls-files', '-u')
     head = r.setup('reflog', '--format=%H', 'HEAD')
     with a.open('rb'):
-        yield step(cmd, *args, *([] if case == 'implicit' else ['--']), 'a')
+        suffix = [] if case == 'abbr-late' else ['a'] if case == 'implicit' else ['--', 'a']
+        yield step(cmd, *args, *suffix)
         assert r.setup('reflog', '--format=%H', 'HEAD') == head
         assert r.setup('ls-files', '-u') == stages and not (r.root/'.git/index.lock').exists()
         if expected == 'reject':
@@ -3103,6 +3133,10 @@ def branch_merge_options(r, cmd, case):
     a = r.write('a', b'unsaved changes\n')
     original = a.stat()
     flags = {
+        'abbr-resume': ['--co=diff3', '--no-mer', '--m'],
+        'abbr-override': ['--no-m', '--con', 'diff3'],
+        'abbr-cancel': ['--conf=diff3', '--no-m'],
+        'abbr-clear': ['--co', 'diff3', '--me', '--no-co'],
         'resume': ['--conflict=diff3', '--no-merge', '-m'],
         'override': ['--no-merge', '--conflict=diff3'],
         'cancel': ['--conflict=diff3', '--no-merge'],
@@ -3110,14 +3144,14 @@ def branch_merge_options(r, cmd, case):
     }[case]
     with a.open('rb'):
         yield step(cmd, *flags, 'other')
-        if case == 'cancel':
+        if case in ('cancel', 'abbr-cancel'):
             assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
             assert os.path.samestat(original, a.stat()) and a.read_bytes() == b'unsaved changes\n'
             assert not r.setup('ls-files', '-u')
         else:
             assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/other\n'
             assert r.setup('ls-files', '-u') and b'<<<<<<<' in a.read_bytes()
-            assert (b'||||||| main' in a.read_bytes()) == (case != 'clear')
+            assert (b'||||||| main' in a.read_bytes()) == (case not in ('clear', 'abbr-clear'))
     yield step('stash', 'list')
 
 
@@ -8401,11 +8435,16 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{cmd}.conflict-options-{case}': lambda r, cmd=cmd, case=case: conflict_options(r, cmd, case)
             for cmd in ('restore', 'checkout')
             for case in ('last', 'repeat', 'cluster', 'reverse', 'quiet', 'implicit', 'merge', 'resume', 'detached',
-                         'override', 'cancel', 'cancel-style', 'explicit', 'side', 'incompatible', 'style-side') +
-                        (('ignore-side', 'ignore-quiet', 'cancel-ignore', 'work', 'work-merge', 'staged',
+                         'override', 'cancel', 'cancel-style', 'explicit', 'side', 'incompatible', 'style-side',
+                         'abbr-side', 'abbr-theirs', 'abbr-merge', 'abbr-style', 'abbr-resume', 'abbr-cancel',
+                         'abbr-clear', 'abbr-incompatible', 'abbr-style-side', 'abbr-patch-value', 'abbr-dash-value',
+                         'abbr-invalid', 'abbr-empty', 'abbr-extra', 'abbr-neg-value', 'abbr-side-value', 'abbr-late') +
+                        (('abbr-ignore-side', 'abbr-cancel-ignore', 'abbr-t',
+                          'ignore-side', 'ignore-quiet', 'cancel-ignore', 'work', 'work-merge', 'staged',
                           'staged-merge', 'tree', 'tree-merge') if cmd == 'restore' else ())},
          **{f'{cmd}.merge-options-{case}': lambda r, cmd=cmd, case=case: branch_merge_options(r, cmd, case)
-            for cmd in ('checkout', 'switch') for case in ('resume', 'override', 'cancel', 'clear')},
+            for cmd in ('checkout', 'switch') for case in ('resume', 'override', 'cancel', 'clear',
+                                                           'abbr-resume', 'abbr-override', 'abbr-cancel', 'abbr-clear')},
          'restore.resolution-links': restore_resolution_links,
          'checkout.resolution-driver': checkout_resolution_driver,
          'restore.mixed-links': restore_mixed_links,

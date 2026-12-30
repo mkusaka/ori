@@ -27,6 +27,16 @@ The command can still exit successfully. Check `diff --cached` before committing
 - Index writes can retain valid cache-tree entries that Git invalidates.
   The cached tree must still describe the same staged entries.
 
+### Conflict option abbreviations
+
+`checkout`, `restore` and `switch` accept unambiguous `--merge` and
+`--conflict` prefixes and their negations. For example, `--co diff3` works
+on all three, but `--c` also matches `--create` on `switch`. In path and
+patch mode, `--ou` and `--th` select `--ours` and `--theirs`; `--t` is
+ambiguous on `checkout` because of `--track`. Use `--ignore-u` for
+`--ignore-unmerged` on `restore`. Interactive sparse checkout still refuses
+`--ignore-skip-worktree-bits`.
+
 ### Optional path lists
 
 In `add`, `stage`, `rm` and `stash push`, a missing `--pathspec-from-file=:(optional)list`

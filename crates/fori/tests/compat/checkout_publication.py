@@ -1527,13 +1527,44 @@ def sparse_inputs(base, trace, kind):
         check(r.git('ls-files -t') == control.git('ls-files -t'), site)
 
 
+def conflict_prefix_guards(base, trace, table):
+    r = Repo(base, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    r.git('branch topic HEAD~')
+    path = r.root/'one'
+    path.write_bytes(b'unsaved changes\n')
+    original = path.stat()
+
+    def state():
+        return ((r.dot/'index').read_bytes(), r.git('symbolic-ref HEAD'), r.git('show-ref'),
+                r.git('reflog --format=%H HEAD'))
+
+    before = state()
+    commands = ['switch -f --c=diff3 topic', 'switch -f --no-c topic']
+    for cmd, flags in [('checkout', ('--t', '--o', '--ig', '--ignore-u', '--no-th')),
+                       ('restore', ('--o', '--ig', '--no-ou'))]:
+        for flag in flags:
+            commands.extend([f'{cmd} {flag} -- one', f'{cmd} -p {flag} -- one'])
+    for cmd in commands:
+        p = r.run(cmd, b'y\n', exe=FORI)
+        check(p.returncode == 129 and not p.stdout and p.stderr, (cmd, p))
+        check(state() == before and os.path.samestat(original, path.stat()), cmd)
+        check(path.read_bytes() == b'unsaved changes\n' and not list(r.dot.glob('.fori-stage-*')), cmd)
+        writers.check_locks(r)
+    r.git('fsck --strict')
+    print('conflict prefix guards', table, len(commands), 'PASS')
+
+
 def conflict_inputs(base, trace, kind):
-    undo = kind in ('undo', 'undo-style')
+    undo = kind in ('undo', 'undo-style', 'abbr-style')
     table = undo or kind in ('driver', 'symlink')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     cmd = 'checkout -m -- one two' if table else 'restore --conflict=diff3 -- one two'
     if kind == 'undo-style':
         cmd = 'restore --conflict=diff3 --no-merge -qWm -- one two'
+    elif kind == 'abbr-style':
+        cmd = 'restore --co diff3 --no-m -qW --me -- one two'
+    elif kind == 'abbr-side':
+        cmd = 'checkout one --ou --th two'
     elif kind == 'side':
         cmd = 'checkout -q23 -- one two'
     if kind == 'symlink':
@@ -1581,11 +1612,11 @@ def conflict_inputs(base, trace, kind):
         check(expected == ['tracked-target', b'two\n'], expected)
     elif kind == 'driver':
         check(expected == [b'custom\n', b'two\n'], expected)
-    elif kind == 'side':
+    elif kind in ('side', 'abbr-side'):
         check(expected == [b'two\n', b'two\n'] and control.git('ls-files -u') == seed.git('ls-files -u'), expected)
     else:
         check(b'<<<<<<<' in expected[0] and expected[1].lower() == b'two\n', expected)
-        if kind == 'undo-style':
+        if kind in ('undo-style', 'abbr-style'):
             check(b'||||||| base' in expected[0] and control.git('ls-files -u'), expected)
     for i, (op, target) in enumerate((('rename', '1'), ('write', 'two'), ('close', 'two'), ('rename', '.git/index'))):
         site = next(s for s in sites if s[0] == op and s[2] == target)
@@ -3066,7 +3097,9 @@ if __name__ == '__main__':
         print('Sparse publication preserved hook edits after index installation')
         sparse_move(root/'sparse-move', trace)
         print('Sparse moves protected incoming destinations and preserved peer changes')
-        for kind in ('undo', 'driver', 'smudge', 'link-input', 'symlink', 'undo-style', 'side'):
+        for table in (False, True):
+            conflict_prefix_guards(root/f'conflict-prefix-{table}', trace, table)
+        for kind in ('undo', 'driver', 'smudge', 'link-input', 'symlink', 'undo-style', 'side', 'abbr-style', 'abbr-side'):
             conflict_inputs(root/f'conflict-{kind}', trace, kind)
         print('Conflict checkout protected resolutions, links and driver output through index publication')
         for filtered in (False, True):

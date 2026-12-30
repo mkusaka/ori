@@ -8,7 +8,7 @@ use crate::{
         index::{Action, LockedIndex, Updates},
         refs,
     },
-    restore::Leaves,
+    restore::{Leaves, conflict},
     revision,
     stage::Store,
 };
@@ -130,7 +130,17 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         return crate::restore::checkout_selected(ctx, args, &[], true);
     }
     crate::add::patch::check_standalone(args)?;
-    if let Some(pos) = args.iter().position(|arg| arg == "--") {
+    let mut words = args.iter().enumerate();
+    let separator = loop {
+        let Some((i, arg)) = words.next() else { break None };
+        if arg == "--" {
+            break Some(i);
+        }
+        if conflict::takes_style(arg.as_bytes()) {
+            words.next();
+        }
+    };
+    if let Some(pos) = separator {
         let (before, rest) = args.split_at(pos);
         if before.len() > 1 && before.iter().all(|arg| !arg.as_bytes().starts_with(b"-")) {
             return Err(Error::invalid(format!("only one reference expected, {} given.", before.len())));
@@ -140,8 +150,7 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         {
             return crate::restore::checkout_paths(ctx, before, paths);
         }
-    }
-    if !args.iter().any(|arg| arg == "--") {
+    } else {
         let mut ordered = Vec::new();
         let Some((args, n)) = path_arguments(args, &mut ordered) else { return parse(ctx, args, true) };
         let (before, paths) = args.split_at(n);
@@ -173,13 +182,8 @@ fn path_arguments<'a>(args: &'a [OsString], ordered: &'a mut Vec<OsString>) -> O
             b"--quiet"
             | b"--no-quiet"
             | b"--no-progress"
-            | b"--ours"
-            | b"--theirs"
             | b"--recurse-submodules"
             | b"--no-recurse-submodules"
-            | b"--merge"
-            | b"--no-merge"
-            | b"--no-conflict"
             | b"--force"
             | b"--no-force"
             | b"--detach"
@@ -187,10 +191,10 @@ fn path_arguments<'a>(args: &'a [OsString], ordered: &'a mut Vec<OsString>) -> O
             flag if occupancy_option(flag).is_some() => (),
             [b'-', flags @ ..] if !flags.is_empty() && flags.iter().all(|c| b"qm23fd".contains(c)) => (),
             flag if guess_option(flag).is_some() || crate::restore::overlay_option(flag).is_some() => (),
-            flag if flag == b"--conflict" || flag.starts_with(b"--conflict=") => (),
+            flag if conflict::path_option(flag) => (),
             _ => return None,
         }
-        let end = if raw == b"--conflict" { words.next()?.0 + 1 } else { i + 1 };
+        let end = if conflict::takes_style(raw) { words.next()?.0 + 1 } else { i + 1 };
         if i != count {
             if ordered.is_empty() {
                 ordered.extend_from_slice(&args[..count]);
@@ -311,7 +315,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     // implicit-HEAD shortcut; even an extra -q makes checkout write.
     let plain_create = !checkout || matches!(args, [flag, _] if flag == "-b");
     let mut opts = Options { checkout, plain_create, ..Options::default() };
-    let mut merge = None;
+    let mut conflicts = conflict::Choice::default();
     let mut recurse = ctx.repo.config.boolean("submodule.recurse", false)?;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -343,17 +347,12 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
                 };
                 opts.create_branch(name, flag == b"--force-create", flag == b"--orphan")?;
             }
-            b"--no-merge" => merge = Some(false),
-            b"--no-conflict" => opts.style = None,
-            value if value == b"--conflict" || value.starts_with(b"--conflict=") => {
-                let Some(style) =
-                    crate::restore::conflict::option(value, || args.next().map(|a| a.as_bytes()), &mut merge)
-                else {
+            flag if conflict::merge_option(flag) => {
+                let command = if checkout { conflict::Command::Checkout } else { conflict::Command::Switch };
+                if !conflicts.long(flag, command, || args.next().map(|a| a.as_bytes()))? {
                     return Ok(ExitStatus::Usage);
-                };
-                opts.style = Some(style);
+                }
             }
-            b"--merge" => merge = Some(true),
             b"--discard-changes" if !checkout => opts.discard = true,
             b"--no-discard-changes" if !checkout => opts.discard = false,
             b"--no-overwrite-ignore" => opts.preserve_ignored = true,
@@ -370,7 +369,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
                     match flag {
                         b"q" => opts.quiet = true,
                         flag if checkout_option(flag, &mut opts.force, &mut opts.detach) => (),
-                        b"m" => merge = Some(true),
+                        b"m" => conflicts.merge = Some(true),
                         b"l" if checkout => opts.create_log = true,
                         b"t" => {
                             let Some(mode) = change::short_track(flags.value().unwrap_or_default()) else {
@@ -412,7 +411,8 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
         return Err(Error::unsupported("checkout reflog without branch creation"));
     }
     opts.discard |= opts.force;
-    opts.merge = merge.unwrap_or(opts.style.is_some());
+    opts.merge = conflicts.merging();
+    opts.style = conflicts.style;
     if opts.merge && opts.discard {
         return Err(Error::invalid(if opts.force {
             "'-f' cannot be used with '-m'"

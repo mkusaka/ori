@@ -5,43 +5,122 @@ use fori_diff::text::merge::{Merger, Settings, Style};
 use fori_odb::ObjectStore;
 use fori_repo::Attribute;
 
+pub(crate) enum Command {
+    Restore,
+    Checkout,
+    Switch,
+}
+
+const CONFLICT: &[u8] = b"conflict";
+const MERGE: &[u8] = b"merge";
+const OURS: &[u8] = b"ours";
+const THEIRS: &[u8] = b"theirs";
+const IGNORE: &[u8] = b"ignore-unmerged";
+const SKIP: &[u8] = b"ignore-skip-worktree-bits";
+
+pub(crate) fn takes_style(flag: &[u8]) -> bool {
+    flag.strip_prefix(b"--").is_some_and(|s| !s.is_empty() && CONFLICT.starts_with(s))
+}
+
+fn prefix(flag: &[u8]) -> Option<&[u8]> {
+    let name = flag.strip_prefix(b"--")?.split(|&b| b == b'=').next()?;
+    let name = name.strip_prefix(b"no-").unwrap_or(name);
+    (!name.is_empty()).then_some(name)
+}
+
+pub(crate) fn merge_option(flag: &[u8]) -> bool {
+    prefix(flag).is_some_and(|name| CONFLICT.starts_with(name) || MERGE.starts_with(name))
+}
+
+pub(crate) fn path_option(flag: &[u8]) -> bool {
+    prefix(flag).is_some_and(|name| [MERGE, CONFLICT, OURS, THEIRS, IGNORE, SKIP].iter().any(|n| n.starts_with(name)))
+}
+
 #[derive(Default)]
-pub(super) struct Choice {
+pub(crate) struct Choice {
     pub stage: u8,
     pub ignore: bool,
+    pub ignore_skip: bool,
     pub force: bool,
     pub detach: bool,
     pub style: Option<Style>,
-    merge: Option<bool>,
+    pub(crate) merge: Option<bool>,
 }
 
 impl Choice {
-    pub(super) fn merging(&self) -> bool {
+    pub(crate) fn merging(&self) -> bool {
         self.merge.unwrap_or(self.style.is_some())
     }
 
-    pub(super) fn parse<'a>(
-        &mut self,
-        flag: &'a [u8],
-        checkout: bool,
-        next: impl FnOnce() -> Option<&'a [u8]>,
-    ) -> Option<bool> {
+    pub(super) fn simple(&mut self, flag: &[u8], checkout: bool) -> bool {
         match flag {
             flag if checkout && crate::switch::checkout_option(flag, &mut self.force, &mut self.detach) => (),
-            b"2" | b"--ours" => self.stage = 2,
-            b"3" | b"--theirs" => self.stage = 3,
-            b"m" | b"--merge" => self.merge = Some(true),
-            b"--no-merge" => self.merge = Some(false),
-            b"--ignore-unmerged" if !checkout => self.ignore = true,
-            b"--no-ignore-unmerged" if !checkout => self.ignore = false,
-            b"--no-conflict" => self.style = None,
-            value if value == b"--conflict" || value.starts_with(b"--conflict=") => {
-                self.style = option(value, next, &mut self.merge);
-                return Some(self.style.is_some());
-            }
-            _ => return None,
+            b"2" => self.stage = 2,
+            b"3" => self.stage = 3,
+            b"m" => self.merge = Some(true),
+            _ => return false,
         }
-        Some(true)
+        true
+    }
+
+    pub(crate) fn long<'a>(
+        &mut self,
+        flag: &'a [u8],
+        command: Command,
+        next: impl FnOnce() -> Option<&'a [u8]>,
+    ) -> Result<bool> {
+        let raw = flag.strip_prefix(b"--").ok_or_else(|| Error::invalid("expected long option"))?;
+        // Count competing options in Git's table order even when handled elsewhere.
+        let names: &[&[u8]] = match command {
+            Command::Switch => &[b"create", MERGE, CONFLICT],
+            Command::Checkout => &[
+                MERGE,
+                CONFLICT,
+                b"overwrite-ignore",
+                OURS,
+                b"track",
+                THEIRS,
+                b"ignore-other-worktrees",
+                b"inter-hunk-context",
+                SKIP,
+            ],
+            Command::Restore => &[MERGE, CONFLICT, b"overlay", OURS, THEIRS, IGNORE, b"inter-hunk-context", SKIP],
+        };
+        let Some((name, enabled)) = crate::options::long_option(raw, names)? else { return Ok(false) };
+        let value = raw.splitn(2, |&b| b == b'=').nth(1);
+        if name == CONFLICT && enabled {
+            let Some(value) = value.or_else(next) else {
+                eprintln!("error: option `conflict' requires a value");
+                return Ok(false);
+            };
+            if let Some(style) = style(value) {
+                self.style = Some(style);
+                if self.merge == Some(false) {
+                    self.merge = None;
+                }
+                return Ok(true);
+            }
+            eprintln!("error: unknown conflict style '{}'", String::from_utf8_lossy(value));
+            return Ok(false);
+        }
+        if !enabled && matches!(name, OURS | THEIRS) {
+            eprintln!("error: unknown option `{}'", String::from_utf8_lossy(raw));
+            return Ok(false);
+        }
+        if value.is_some() {
+            crate::options::no_value(name, enabled)?;
+            return Ok(false);
+        }
+        match name {
+            MERGE => self.merge = Some(enabled),
+            CONFLICT => self.style = None,
+            OURS => self.stage = 2,
+            THEIRS => self.stage = 3,
+            IGNORE => self.ignore = enabled,
+            SKIP => self.ignore_skip = enabled,
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     pub(super) fn check(&self, staged: bool, source: bool, patch: bool) -> Result<()> {
@@ -86,22 +165,6 @@ impl Choice {
         }
         Ok(())
     }
-}
-
-pub(crate) fn option<'a>(
-    value: &'a [u8],
-    next: impl FnOnce() -> Option<&'a [u8]>,
-    merge: &mut Option<bool>,
-) -> Option<Style> {
-    let value = value.strip_prefix(b"--conflict=").or_else(next)?;
-    let parsed = style(value);
-    if parsed.is_none() {
-        eprintln!("error: unknown conflict style '{}'", String::from_utf8_lossy(value));
-    } else if *merge == Some(false) {
-        // A new style overrides --no-merge, but --no-conflict can still cancel the implied merge.
-        *merge = None;
-    }
-    parsed
 }
 
 fn style(value: &[u8]) -> Option<Style> {

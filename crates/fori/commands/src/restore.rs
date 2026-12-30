@@ -253,7 +253,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
                 let mut flags = Flags::new(std::slice::from_ref(arg));
                 while let Some(Argument::Flag(flag)) = flags.next() {
                     match flag {
-                        flag if selection.conflicts.parse(flag, checkout, || None).is_some() => (),
+                        flag if selection.conflicts.simple(flag, checkout) => (),
                         b"q" if checkout => (opts.quiet, opts.count) = (true, false),
                         _ if !checkout => {
                             let next = || flags.value().or_else(|| args.next().map(|a| a.as_bytes()));
@@ -274,11 +274,9 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
                 }
             }
             flag if let Some(overlay) = overlay_option(flag) => opts.overlay = overlay,
-            flag if flag.starts_with(b"--")
-                && let Some(valid) =
-                    selection.conflicts.parse(flag, checkout, || args.next().map(|a| a.as_bytes())) =>
-            {
-                if !valid {
+            flag if conflict::path_option(flag) => {
+                let command = if checkout { conflict::Command::Checkout } else { conflict::Command::Restore };
+                if !selection.conflicts.long(flag, command, || args.next().map(|a| a.as_bytes()))? {
                     return Ok(ExitStatus::Usage);
                 }
             }
@@ -286,7 +284,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
             b"--no-quiet" if checkout => (opts.quiet, opts.count) = (false, count),
             flag if checkout && crate::switch::guess_option(flag).is_some() => (),
             flag if checkout && crate::switch::occupancy_option(flag).is_some() => (),
-            b"--ignore-skip-worktree-bits" => opts.ignore_skip = true,
+            flag if checkout && flag.starts_with(b"--") && selection.conflicts.simple(flag, checkout) => (),
             b"--no-progress" if checkout => (),
             b"--no-recurse-submodules" => opts.recurse = false,
             b"--recurse-submodules" => opts.recurse = true,
@@ -315,6 +313,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
     opts.stage = choice.stage;
     opts.style = choice.style;
     opts.ignore_unmerged = choice.ignore || choice.force;
+    opts.ignore_skip = choice.ignore_skip;
     if opts.ignore_skip && (opts.staged || opts.merge || opts.stage != 0 || opts.recurse) {
         return Err(Error::unsupported("ignore skip bits with staged, conflicted or recursive checkout"));
     }
