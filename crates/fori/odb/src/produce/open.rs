@@ -86,7 +86,7 @@ impl<H: HashKind> ObjectStore<H> {
         // leave a race for another process to retain a readable descriptor.
         let probe = self.pack_temp()?;
         let permissions = probe.file().metadata().map_err(failure)?.permissions();
-        probe.discard()?;
+        crate::discard_pack_draft(probe)?;
         let temp = TempFile::new(&self.root.join("pack"), FileMode::Private)?;
         let sink = Sink { file: BufWriter::with_capacity(65536, temp), crc: Default::default() };
         let mut out = Output::start(sink, 0, options.version_three)?;
@@ -253,7 +253,7 @@ impl<H: HashKind> OpenPack<'_, H> {
             let mut spool = TempFile::new(&self.store.root.join("pack"), FileMode::Private)?;
             let n = io::copy(&mut input, &mut spool).map_err(failure)?;
             let id = self.ingest(kind, Some(n), Region { file: spool.file(), pos: 0, end: n })?;
-            spool.discard()?;
+            crate::discard_pack_draft(spool)?;
             return Ok(id);
         };
         if size > self.threshold {
@@ -380,7 +380,8 @@ impl<H: HashKind> OpenPack<'_, H> {
             return Err(invalid());
         }
         if self.is_empty() {
-            return self.out.sink.file.into_parts().0.discard().map(|()| None);
+            crate::discard_pack_draft(self.out.sink.file.into_parts().0)?;
+            return Ok(None);
         }
         self.out.sink.flush().map_err(failure)?;
         let file = self.out.sink.file.get_ref().file();
@@ -413,7 +414,7 @@ impl<H: HashKind> OpenPack<'_, H> {
             staged += 1;
             Ok(())
         })?;
-        self.out.sink.file.into_inner().map_err(|e| failure(e.into_error()))?.discard()?;
+        crate::discard_pack_draft(self.out.sink.file.into_inner().map_err(|e| failure(e.into_error()))?)?;
         loose.commit()?;
         Ok(None)
     }

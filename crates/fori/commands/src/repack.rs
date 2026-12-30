@@ -1390,6 +1390,7 @@ fn install_loose_batch<H: HashKind>(
         && ids.len() > 1
         && file.file_mut().stream_position().map_err(|e| Error::io("measure pack", &dir, e))? > limit
     {
+        fori_odb::discard_pack_draft(file)?;
         return Ok(None);
     }
     options.pack_path = Some(match archive {

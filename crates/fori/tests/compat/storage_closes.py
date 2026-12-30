@@ -38,19 +38,37 @@ def prepare(r, mode):
     return BATCH + 'unpack-objects', pack.stdout
 
 
-def trial(base, trace, seed, tool, mode, site=None):
+def check_release_error(r, result, site):
+    check(result.returncode == 128 and not result.stdout, (site, result))
+    check(f'os error {site[-1]}'.encode() in result.stderr, ('lost release error', site, result))
+    if site[0] == 'unlink':
+        records = list(io_errors.records(r.base / 'io.log', r.root))
+        failed = records[site[1] - 1]
+        check(failed[0] == 'unlink' and Path(failed[1]).name.startswith('tmp_fori_'), failed)
+        check(records[site[1]] == failed and records.count(failed) == 2, records)
+
+
+def trial(base, trace, seed, tool, mode, site=None, published=None):
     r = Repo(base, tool, trace, False, seed)
     cmd, data = prepare(r, mode)
     before = inventory(r)
-    result, events = io_errors.run(trace, r.base, r.root, argv(tool, cmd), r.env, data, site, 'storage')
+    env = dict(r.env, OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
+    result, events = io_errors.run(trace, r.base, r.root, argv(tool, cmd), env, data, site, 'storage')
     if site:
-        check(result.returncode == 128, (site, result.returncode, result.stderr))
-        check(inventory(r) == before, ('published before close', site))
-        check(not r.git('for-each-ref refs/heads/imported'), ('advanced ref', site))
+        check_release_error(r, result, site)
+        if published is None:
+            check(inventory(r) == before, ('published before close', site))
+            check(not r.git('for-each-ref refs/heads/imported'), ('advanced ref', site))
+        else:
+            check(inventory(r) == before | published, ('lost checkpoint objects', site))
+            receipt = r.git('rev-parse refs/heads/imported')
+            check(receipt in published and r.git('cat-file blob imported:file') == b'example', site)
         check(not list((r.dot / 'objects').glob('tmp*')), ('left staging directory', site))
         check(not list(r.packs.glob('tmp*')), ('left spool', site))
         r.git('fsck --strict --full')
         result = r.run(cmd, data, tool)
+        if published is not None:
+            check(r.git('rev-parse refs/heads/imported') == receipt, ('changed checkpoint', site))
     result.check_returncode()
     added = inventory(r) - before
     check(len(added) == (3 if mode == 'import' else 2), ('unexpected objects', added))
@@ -253,6 +271,115 @@ def check_spool(root, trace, seed, mode):
             print('PASS', mode, *target, errno.errorcode[error], '128, no publication, retry 0')
 
 
+def split_trial(base, trace, seed, tool, mode, site=None):
+    r = Repo(base, tool, trace, False, seed)
+    r.git('repack -adn')
+    # Tiny loose encodings fit the initial estimate. Stored deflate blocks
+    # plus the pack header and trailer must exceed the minimum split limit.
+    blobs = {r.git('hash-object -w --stdin', bytes([n]) * (1 << 19)) for n in (65, 66)}
+    output = r.packs
+    data = b''
+    if mode == 'split-named':
+        cmd = 'pack-objects --window=0 --compression=0 --max-pack-size=1m .git/objects/pack/part'
+        data = b'\n'.join(sorted(blobs)) + b'\n'
+    else:
+        cmd = '-c pack.compression=0 repack --window=0 -dn '
+        if mode == 'split-cruft':
+            cmd += '--cruft --max-cruft-size=1m'
+        else:
+            for n, oid in enumerate(sorted(blobs)):
+                r.git(f'update-index --add --cacheinfo 100644,{oid.decode()},blob-{n}')
+            r.git('commit -qm filtered')
+            r.git('read-tree --empty')
+            r.git('repack -adn')
+            output = r.dot / 'other/pack'
+            output.mkdir(parents=True)
+            cmd += '-aF --filter=blob:limit=5k --filter-to=.git/other/pack/pack --max-pack-size=1m'
+    before = inventory(r)
+    head = r.oid()
+    donor = {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.iterdir()}
+    env = dict(r.env, OV_IO_CREATE='1', OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
+    result, events = io_errors.run(trace, r.base, r.root, argv(tool, cmd), env, data, site, 'storage')
+    if site:
+        check_release_error(r, result, site)
+        check(not list((r.dot / 'objects').rglob('tmp*')), ('left split input', site))
+        check(not list(r.packs.glob('*.keep')), ('left split pin', site))
+        check(not list(output.glob('*.mtimes')), ('published split cruft', site))
+        check(set(output.iterdir()) == (set(donor) if output == r.packs else set()), ('split output', site))
+        for path, stamp in donor.items():
+            check((path.stat().st_ino, path.read_bytes()) == stamp, ('retired donor', site, path))
+        check(r.oid() == head and inventory(r) == before, ('lost input', mode, site))
+        r.git('fsck --strict --full')
+        result = r.run(cmd, data, tool)
+    result.check_returncode()
+    indexes = sorted(p for p in output.glob('*.idx') if p not in donor)
+    check(len(indexes) == 2, (mode, indexes))
+    if mode == 'split-named':
+        check(sorted(result.stdout.decode().splitlines()) == [p.stem.removeprefix('part-') for p in indexes], result)
+    else:
+        check(not result.stdout, result)
+    seen = []
+    for idx in indexes:
+        r.git(['verify-pack', idx])
+        check(idx.with_suffix('.pack').stat().st_size <= 1 << 20, idx)
+        check(idx.with_suffix('.mtimes').exists() == (mode == 'split-cruft'), idx)
+        rows = r.git('show-index', idx.read_bytes()).splitlines()
+        check(len(rows) == 1, rows)
+        seen.append(rows[0].split()[1])
+    check(sorted(seen) == sorted(blobs), (seen, blobs))
+    if output != r.packs:
+        r.env = dict(r.env, GIT_ALTERNATE_OBJECT_DIRECTORIES=str(output.parent))
+    check(r.oid() == head and inventory(r) == before, ('wrong final inventory', mode))
+    r.git('fsck --strict --full')
+    return events
+
+
+def check_split(root, trace, seed, mode):
+    split_trial(root / (mode + '-git'), trace, seed, GIT, mode)
+    print('PASS', mode, 'Git split output')
+    if FORI == GIT:
+        return
+    base = root / mode
+    events = split_trial(base, trace, seed, FORI, mode)
+    records = list(io_errors.records(base / 'io.log', base / 'repo'))
+    # Only the discarded attempt is created, closed and removed in isolation.
+    # The following draft is a fresh producer, not the first draft's receiver.
+    edges = [i for i, (op, _) in enumerate(records) if op in ('create', 'link', 'close', 'unlink')]
+    matches = []
+    for a, b, c in zip(edges, edges[1:], edges[2:]):
+        op, name = records[a]
+        if op == 'create' and records[b] == ('close', name) and records[c] == ('unlink', name):
+            matches.append((b, c))
+    check(len(matches) == 1, (mode, matches, records))
+    close, unlink = matches[0]
+    path = '.git/objects/tmp' if mode == 'split-named' else '.git/objects/pack/tmp'
+    check(events[close][2] == events[unlink][2] == path, (mode, events))
+    for target in (events[close], events[unlink]):
+        for error in (errno.EIO, errno.ENOSPC):
+            directory = root / f'{mode}-{target[0]}-{error}'
+            split_trial(directory, trace, seed, FORI, mode, (*target, error))
+            print('PASS', mode, *target, errno.errorcode[error], '128, donor intact, retry split')
+
+
+def check_input_release(root, trace, seed, mode, expected, events):
+    first_link = next(i for i, e in enumerate(events) if e[0] == 'link')
+    targets = [(i, e) for i, e in enumerate(events) if e[0] == 'unlink' and e[2] == '.git/objects/pack/tmp']
+    # The final empty import pack is discarded only after the checkpoint ref is visible.
+    check([i > first_link for i, _ in targets] == ([False] * 4 + [True] if mode == 'import' else [False]), events)
+    if mode == 'import':
+        late_close, = [(i, e) for i, e in enumerate(events) if i > first_link and e[0] == 'close'
+                       and e[2] == '.git/objects/pack/tmp']
+        targets.append(late_close)
+    for i, target in targets:
+        late = i > first_link
+        for error in (errno.ENOSPC, errno.EIO, errno.EACCES):
+            directory = root / f'{mode}-{target[0]}-{target[1]}-{error}'
+            actual, _ = trial(directory, trace, seed, FORI, mode, (*target, error), expected if late else None)
+            check(actual == expected, ('retry mismatch', target))
+            state = 'checkpoint intact' if late else 'no publication'
+            print('PASS', mode, *target, errno.errorcode[error], '128,', state, 'retry matches Git')
+
+
 def closes(events, mode):
     # Select by purpose, not a hard-coded ordinal. The empty pack opened
     # for the next checkpoint closes after ref publication and is not input.
@@ -276,6 +403,8 @@ if __name__ == '__main__':
             check_pack(root, trace, seed, mode)
         for mode in ('named', 'loose'):
             check_spool(root, trace, seed, mode)
+        for mode in ('split-named', 'split-cruft', 'split-filter'):
+            check_split(root, trace, seed, mode)
         for mode in ('single', 'loosen'):
             check_retirement(root, trace, seed, mode)
         for mode in ('unpack', 'import'):
@@ -285,6 +414,7 @@ if __name__ == '__main__':
             print('PASS', mode, 'Git object set', len(expected))
             if FORI == GIT:
                 continue
+            check_input_release(root, trace, seed, mode, expected, events)
             for target in closes(events, mode):
                 for error in (errno.EIO, errno.ENOSPC):
                     directory = root / f'{mode}-{target[1]}-{error}'

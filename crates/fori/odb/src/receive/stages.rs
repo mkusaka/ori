@@ -167,7 +167,7 @@ impl<H: HashKind> Verified<'_, H> {
             }
         }
         if let Source::Incoming(temp) = source {
-            temp.discard()?;
+            publish::discard_pack_draft(temp)?;
             // Removal changes the pack directory. Start the post-install walk
             // on its new snapshot instead of promoting the old index twice.
             store.forget_catalog()?;
