@@ -144,6 +144,18 @@ pub(crate) fn plan<H: HashKind>(
     plan_with_draft(ctx, base, specs, mode, &mut None)
 }
 
+pub(super) fn pathspec(ctx: &Context<'_>, args: &[std::ffi::OsString]) -> Result<fori_repo::Pathspec> {
+    let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, args)?;
+    if spec.needs_attributes()
+        && (ctx.repo.config.boolean("core.sparsecheckout", false)?
+            || std::env::var_os("GIT_ATTR_SOURCE").is_some()
+            || ctx.repo.config.raw("attr.tree").is_some())
+    {
+        return Err(Error::unsupported("attribute patch pathspec with sparse or alternate rules"));
+    }
+    Ok(spec)
+}
+
 fn plan_with_draft<H: HashKind>(
     ctx: &mut Context<'_>,
     base: Snapshot<H>,
@@ -172,15 +184,7 @@ fn plan_with_draft<H: HashKind>(
     let patterns = if matches!(mode, Mode::Configured(_) | Mode::Edit) && !specs.is_empty() {
         use std::os::unix::ffi::OsStrExt;
         let args: Vec<_> = specs.iter().map(|s| std::ffi::OsStr::from_bytes(s).to_owned()).collect();
-        let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &args)?;
-        if spec.needs_attributes()
-            && (ctx.repo.config.boolean("core.sparsecheckout", false)?
-                || std::env::var_os("GIT_ATTR_SOURCE").is_some()
-                || ctx.repo.config.raw("attr.tree").is_some())
-        {
-            return Err(Error::unsupported("attribute patch pathspec with sparse or alternate rules"));
-        }
-        Some(spec)
+        Some(pathspec(ctx, &args)?)
     } else {
         None
     };
@@ -199,11 +203,7 @@ fn plan_with_draft<H: HashKind>(
             || e.flags.assume_valid
             || e.flags.skip_worktree
             || match &patterns {
-                Some(p) => {
-                    let rules =
-                        p.needs_attributes().then(|| attrs.resolve_entry(p, e.path, e.mode == 0o160000)).transpose()?;
-                    !p.matches(e.path, rules.as_ref())?
-                }
+                Some(p) => !attrs.matches(p, e.path, e.mode == 0o160000)?,
                 None if matches!(mode, Mode::Picked(_)) => {
                     specs.binary_search_by(|p| p.as_slice().cmp(e.path)).is_err()
                 }

@@ -17,6 +17,7 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq)]
 enum Choice {
+    Status,
     Update,
     Revert,
     Add,
@@ -46,7 +47,7 @@ impl<H: HashKind> Row<H> {
         match action {
             Choice::Revert | Choice::Diff => self.staged.is_some(),
             Choice::Update | Choice::Patch => self.work.is_some(),
-            Choice::Add => false,
+            Choice::Status | Choice::Add => false,
         }
     }
 }
@@ -72,7 +73,7 @@ fn prompt(out: &mut dyn Write, message: &[u8]) -> Result<Vec<u8>> {
 }
 const COMMANDS: [&str; 8] = ["status", "update", "revert", "add untracked", "patch", "diff", "quit", "help"];
 
-fn commands(out: &mut dyn Write, palette: &crate::colour::Palette) -> Result<Vec<u8>> {
+fn commands(out: &mut dyn Write, palette: &crate::colour::Palette) -> Result<Option<Choice>> {
     let header = palette.slot("header", b"\x1b[1m");
     let key = palette.slot("prompt", b"\x1b[1;34m");
     let reset = palette.reset();
@@ -89,14 +90,57 @@ fn commands(out: &mut dyn Write, palette: &crate::colour::Palette) -> Result<Vec
     for part in [key, b"What now", reset, b"> "] {
         menu.extend_from_slice(part);
     }
-    let answer = prompt(out, &menu)?;
-    let key = answer.trim_ascii();
-    if !key.is_empty()
-        && let Some(i) = COMMANDS.iter().position(|cmd| cmd.as_bytes().starts_with(key))
-    {
-        return Ok(i.saturating_add(1).to_string().into_bytes());
+    loop {
+        let answer = prompt(out, &menu)?;
+        let key = answer.trim_ascii();
+        if key.is_empty() && !answer.is_empty() {
+            continue;
+        }
+        let command = match key {
+            [n @ b'1'..=b'8'] => Some(usize::from(n - b'1')),
+            b"" => Some(6),
+            _ => COMMANDS.iter().position(|cmd| cmd.as_bytes().starts_with(key)),
+        };
+        match command {
+            Some(0) => return Ok(Some(Choice::Status)),
+            Some(1) => return Ok(Some(Choice::Update)),
+            Some(2) => return Ok(Some(Choice::Revert)),
+            Some(3) => return Ok(Some(Choice::Add)),
+            Some(4) => return Ok(Some(Choice::Patch)),
+            Some(5) => return Ok(Some(Choice::Diff)),
+            Some(6) => {
+                if answer.is_empty() {
+                    writeln!(out).map_err(output_error)?;
+                }
+                writeln!(out, "Bye.").map_err(output_error)?;
+                return Ok(None);
+            }
+            Some(7) => {
+                for line in [
+                    "status        - show paths with changes",
+                    "update        - add working tree state to the staged set of changes",
+                    "revert        - revert staged set of changes back to the HEAD version",
+                    "patch         - pick hunks and update selectively",
+                    "diff          - view diff between HEAD and index",
+                    "add untracked - add contents of untracked files to the staged set of changes",
+                ] {
+                    for part in [palette.slot("help", b"\x1b[1;31m"), line.as_bytes(), palette.reset(), b"\n"] {
+                        out.write_all(part).map_err(output_error)?;
+                    }
+                }
+            }
+            _ if key == b"?" => {
+                out.write_all(b"Prompt help:\n1          - select a numbered item\nfoo        - select item based on unique prefix\n           - (empty) select nothing\n").map_err(output_error)?;
+            }
+            _ => {
+                let token = key.split(u8::is_ascii_whitespace).next().unwrap_or_default();
+                let mut err = io::stderr().lock();
+                for part in [palette.slot("error", b"\x1b[1;31m"), b"Huh (", token, b")?", palette.reset(), b"\n"] {
+                    err.write_all(part).map_err(output_error)?;
+                }
+            }
+        }
     }
-    Ok(answer)
 }
 
 fn number(raw: &[u8]) -> Option<usize> {
@@ -170,6 +214,7 @@ fn pick<'a, H: HashKind>(
                 Choice::Add => b"Add untracked>> ",
                 Choice::Patch => b"Patch update>> ",
                 Choice::Diff => b"Review diff>> ",
+                Choice::Status => return Err(Error::invalid("status has no file prompt")),
             },
         )?;
         if answer.is_empty() {
@@ -241,53 +286,40 @@ pub(super) fn run<H: HashKind>(
     loop {
         let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let resumed = answer.is_some();
-        let Some(selection) = round(ctx, base, args, Some(settings), answer).map_err(|err| {
+        if let Some(selection) = round(ctx, base, args, Some(settings), answer).map_err(|err| {
             if resumed && matches!(err.reason(), fori_core::Reason::Unsupported(_)) {
                 Error::invalid(format!("interactive session already started: {err}"))
             } else {
                 err
             }
-        })?
-        else {
-            break;
-        };
-        if let Some(checked) = selection.checked {
-            checked.publish(ctx)?;
-        }
-        for path in selection.untracked {
-            for part in [b"note: ".as_slice(), &path, b" is untracked now.\n"] {
-                ctx.out.write_all(part).map_err(output_error)?;
+        })? {
+            if let Some(checked) = selection.checked {
+                checked.publish(ctx)?;
+            }
+            for path in selection.untracked {
+                for part in [b"note: ".as_slice(), &path, b" is untracked now.\n"] {
+                    ctx.out.write_all(part).map_err(output_error)?;
+                }
+            }
+            let count = selection.count;
+            let verb = match selection.action {
+                Choice::Update => "updated",
+                Choice::Add => "added",
+                Choice::Revert => "reverted",
+                _ => "",
+            };
+            if !verb.is_empty() {
+                writeln!(ctx.out, "{verb} {count} path{}\n", if count == 1 { "" } else { "s" })
+                    .map_err(output_error)?;
             }
         }
-        let count = selection.count;
-        let verb = match selection.action {
-            Choice::Update => "updated",
-            Choice::Add => "added",
-            Choice::Revert => "reverted",
-            _ => "",
-        };
-        if !verb.is_empty() {
-            writeln!(ctx.out, "{verb} {count} path{}\n", if count == 1 { "" } else { "s" }).map_err(output_error)?;
-        }
         let palette = ctx.colour("interactive")?;
-        let next = commands(ctx.out, &palette)?;
-        if quit(ctx.out, &next)? {
+        answer = commands(ctx.out, &palette)?;
+        if answer.is_none() {
             break;
         }
-        answer = Some(next);
     }
     Ok(crate::ExitStatus::Success)
-}
-
-fn quit(out: &mut dyn Write, answer: &[u8]) -> Result<bool> {
-    if answer.is_empty() {
-        writeln!(out).map_err(output_error)?;
-    }
-    if answer.is_empty() || answer.trim_ascii() == b"7" {
-        writeln!(out, "Bye.").map_err(output_error)?;
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 pub(crate) fn plan<H: HashKind>(
@@ -304,105 +336,116 @@ fn round<H: HashKind>(
     base: Snapshot<H>,
     args: &[OsString],
     standalone: Option<Settings>,
-    mut first: Option<Vec<u8>>,
+    mut first: Option<Choice>,
 ) -> Result<Option<Selection<H>>> {
     if base.index.extension(b"sdir").is_some() || base.index.conflicts().next().is_some() {
         return Err(Error::unsupported("interactive conflicted or sparse index"));
     }
     crate::effects::index::check_write_config(ctx)?;
-    let specs = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, args)?;
-    if specs.needs_attributes() {
-        return Err(Error::unsupported("interactive attribute pathspec"));
+    let specs = super::patch::pathspec(ctx, args)?;
+    if standalone.is_none() && specs.needs_attributes() {
+        return Err(Error::unsupported("commit interactive attribute pathspec"));
     }
+    let tracked = first != Some(Choice::Add);
+    let listing = if standalone.is_none() || !tracked { Untracked::All } else { Untracked::No };
     let store = ctx.objects::<H>()?;
     let head = revision::head::<H>(&ctx.repo.layout)?;
-    let scan = fori_work::scan(&ctx.repo, &base.index, Untracked::All)?;
+    let scan = fori_work::scan(&ctx.repo, &base.index, listing)?;
+    let mut attrs = crate::check_attr::PathAttributes::new(&ctx.repo, &ctx.overrides, &base.index, |id, buf| {
+        store.read(id, buf).map(|_| ())
+    })?;
     let mut rows = BTreeMap::<Vec<u8>, Row<H>>::new();
     let mut workspace = Workspace::default();
     let (mut old, mut new) = (Vec::new(), Vec::new());
-    stage::changes(&store, head.id, &base.index, false, |change| {
-        if !specs.matches(change.path, None)? {
-            return Ok(());
-        }
-        old.clear();
-        new.clear();
-        if let Some(item) = change.before {
-            if item.mode == 0o160000 {
-                writeln!(old, "Subproject commit {}", item.id).map_err(output_error)?;
-            } else {
-                store.read(&item.id, &mut old)?;
+    if tracked {
+        stage::changes(&store, head.id, &base.index, false, |change| {
+            let gitlink = change.after.or(change.before).is_some_and(|item| item.mode == 0o160000);
+            if !attrs.matches(&specs, change.path, gitlink)? {
+                return Ok(());
             }
-        }
-        if let Some(item) = change.after {
-            if item.mode == 0o160000 {
-                writeln!(new, "Subproject commit {}", item.id).map_err(output_error)?;
-            } else {
-                store.read(&item.id, &mut new)?;
+            old.clear();
+            new.clear();
+            if let Some(item) = change.before {
+                if item.mode == 0o160000 {
+                    writeln!(old, "Subproject commit {}", item.id).map_err(output_error)?;
+                } else {
+                    store.read(&item.id, &mut old)?;
+                }
             }
-        }
-        rows.insert(
-            change.path.to_vec(),
-            Row { head: change.before, staged: Some(delta(&mut workspace, &old, &new)), ..Row::empty() },
-        );
-        Ok(())
-    })?;
-    let policy = working::policy(ctx)?;
-    let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?;
-    let mut candidates = Vec::new();
-    for (slot, actual) in base.index.slots().zip(&scan.tracked) {
-        let e = base.index.entry(slot)?;
-        if e.flags.skip_worktree || e.flags.assume_valid || !specs.matches(e.path, None)? {
-            continue;
-        }
-        if e.mode == 0o160000 && actual.is_none_or(|f| f.mode & 0o170000 == 0o040000) {
-            // The menu compares child HEADs, not dirt in the child worktree.
-            let delta = if actual.is_none() {
-                Some("+0/-1")
-            } else if super::gitlink::<H>(ctx, e.path)?.is_some_and(|tip| tip != e.id) {
-                Some("+1/-1")
-            } else {
-                None
-            };
-            if let Some(delta) = delta {
-                rows.entry(e.path.to_vec()).or_insert_with(Row::empty).work = Some(delta.to_owned());
+            if let Some(item) = change.after {
+                if item.mode == 0o160000 {
+                    writeln!(new, "Subproject commit {}", item.id).map_err(output_error)?;
+                } else {
+                    store.read(&item.id, &mut new)?;
+                }
             }
-            continue;
-        }
-        if e.mode == 0o160000 || actual.is_some_and(|f| !matches!(f.mode & 0o170000, 0o100000 | 0o120000)) {
-            return Err(Error::unsupported("interactive special path"));
-        }
-        if let Some(file) = actual {
-            if !e.flags.intent_to_add
-                && e.stat.compare(e.mode, &file.stat, file.mode, policy, false, false) == fori_index::Comparison::Clean
-                && !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds)
-            {
+            rows.insert(
+                change.path.to_vec(),
+                Row { head: change.before, staged: Some(delta(&mut workspace, &old, &new)), ..Row::empty() },
+            );
+            Ok(())
+        })?;
+        let policy = working::policy(ctx)?;
+        let mut candidates = Vec::new();
+        for (slot, actual) in base.index.slots().zip(&scan.tracked) {
+            let e = base.index.entry(slot)?;
+            if e.flags.skip_worktree || e.flags.assume_valid || !attrs.matches(&specs, e.path, e.mode == 0o160000)? {
                 continue;
             }
-            cleaner.preflight(e.path)?;
+            if e.mode == 0o160000 && actual.is_none_or(|f| f.mode & 0o170000 == 0o040000) {
+                // The menu compares child HEADs, not dirt in the child worktree.
+                let delta = if actual.is_none() {
+                    Some("+0/-1")
+                } else if super::gitlink::<H>(ctx, e.path)?.is_some_and(|tip| tip != e.id) {
+                    Some("+1/-1")
+                } else {
+                    None
+                };
+                if let Some(delta) = delta {
+                    rows.entry(e.path.to_vec()).or_insert_with(Row::empty).work = Some(delta.to_owned());
+                }
+                continue;
+            }
+            if e.mode == 0o160000 || actual.is_some_and(|f| !matches!(f.mode & 0o170000, 0o100000 | 0o120000)) {
+                return Err(Error::unsupported("interactive special path"));
+            }
+            if let Some(file) = actual {
+                if !e.flags.intent_to_add
+                    && e.stat.compare(e.mode, &file.stat, file.mode, policy, false, false)
+                        == fori_index::Comparison::Clean
+                    && !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds)
+                {
+                    continue;
+                }
+                attrs.cleaner.preflight(e.path)?;
+            }
+            candidates.push((e, actual));
         }
-        candidates.push((e, actual));
+        for (e, actual) in candidates {
+            old.clear();
+            new.clear();
+            if !e.flags.intent_to_add {
+                store.read(&e.id, &mut old)?;
+            }
+            if let Some(file) = actual {
+                let read = attrs.cleaner.read(e.path, file, &mut new)?;
+                if !e.flags.intent_to_add && old == new && working::mode(&read.stat, Some(e.mode), policy)? == e.mode {
+                    continue;
+                }
+            }
+            rows.entry(e.path.to_vec()).or_insert_with(Row::empty).work = Some(delta(&mut workspace, &old, &new));
+        }
     }
     let mut untracked = Vec::new();
     for path in scan.untracked.iter() {
-        if !path.ends_with(b"/") && specs.matches(path, None)? {
+        if !path.ends_with(b"/")
+            && (!specs.needs_attributes() || attrs.reachable(&specs, path)?)
+            && attrs.matches(&specs, path, false)?
+        {
             untracked.push(path);
         }
     }
-    for (e, actual) in candidates {
-        old.clear();
-        new.clear();
-        if !e.flags.intent_to_add {
-            store.read(&e.id, &mut old)?;
-        }
-        if let Some(file) = actual {
-            let read = cleaner.read(e.path, file, &mut new)?;
-            if !e.flags.intent_to_add && old == new && working::mode(&read.stat, Some(e.mode), policy)? == e.mode {
-                continue;
-            }
-        }
-        rows.entry(e.path.to_vec()).or_insert_with(Row::empty).work = Some(delta(&mut workspace, &old, &new));
-    }
-    drop(cleaner);
+    drop(attrs);
     let palette = ctx.colour("interactive")?;
     let mut show = first.is_none();
     let (action, count) = loop {
@@ -418,52 +461,19 @@ fn round<H: HashKind>(
             ctx.out.write_all(b"\n").map_err(output_error)?;
             show = false;
         }
-        let answer = match first.take() {
-            Some(answer) => answer,
-            None => commands(ctx.out, &palette)?,
+        let action = match first.take() {
+            Some(action) => action,
+            // Standalone actions must collect fresh paths after the next command prompt.
+            None if standalone.is_some() => return Ok(None),
+            None => match commands(ctx.out, &palette)? {
+                Some(action) => action,
+                None => break (Choice::Update, 0),
+            },
         };
-        if quit(ctx.out, &answer)? {
-            break (Choice::Update, 0);
+        if action == Choice::Status {
+            show = true;
+            continue;
         }
-        let action = match answer.trim_ascii() {
-            b"" => continue,
-            b"?" => {
-                ctx.out.write_all(b"Prompt help:\n1          - select a numbered item\nfoo        - select item based on unique prefix\n           - (empty) select nothing\n").map_err(output_error)?;
-                continue;
-            }
-            b"1" => {
-                show = true;
-                continue;
-            }
-            b"2" => Choice::Update,
-            b"3" => Choice::Revert,
-            b"4" => Choice::Add,
-            b"5" => Choice::Patch,
-            b"6" => Choice::Diff,
-            b"8" => {
-                for line in [
-                    "status        - show paths with changes",
-                    "update        - add working tree state to the staged set of changes",
-                    "revert        - revert staged set of changes back to the HEAD version",
-                    "patch         - pick hunks and update selectively",
-                    "diff          - view diff between HEAD and index",
-                    "add untracked - add contents of untracked files to the staged set of changes",
-                ] {
-                    for part in [palette.slot("help", b"\x1b[1;31m"), line.as_bytes(), palette.reset(), b"\n"] {
-                        ctx.out.write_all(part).map_err(output_error)?;
-                    }
-                }
-                continue;
-            }
-            unknown => {
-                let token = unknown.split(u8::is_ascii_whitespace).next().unwrap_or_default();
-                let mut err = io::stderr().lock();
-                for part in [palette.slot("error", b"\x1b[1;31m"), b"Huh (", token, b")?", palette.reset(), b"\n"] {
-                    err.write_all(part).map_err(output_error)?;
-                }
-                continue;
-            }
-        };
         let mut choices = if action == Choice::Add {
             untracked.clone()
         } else {

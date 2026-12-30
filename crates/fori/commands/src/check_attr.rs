@@ -130,6 +130,11 @@ impl<'a, H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> P
         work_mode(&mut self.cleaner, self.repo, self.overrides, name, indexed)
     }
 
+    pub(super) fn matches(&mut self, spec: &fori_repo::Pathspec, path: &[u8], gitlink: bool) -> Result<bool> {
+        let rules = spec.needs_attributes().then(|| self.resolve_entry(spec, path, gitlink)).transpose()?;
+        spec.matches(path, rules.as_ref())
+    }
+
     pub(super) fn resolve(&mut self, spec: &fori_repo::Pathspec, path: &[u8]) -> Result<fori_repo::Resolved<'_>> {
         self.resolve_entry(spec, path, false)
     }

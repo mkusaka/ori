@@ -1019,7 +1019,77 @@ esac
         r.git('fsck --strict')
 
 
+def menu_refresh(base):
+    import select
+
+    def wait(proc, prompt):
+        text = b''
+        while not text.endswith(prompt):
+            check(select.select([proc.stdout], [], [], TIMEOUT)[0], ('missing menu prompt', prompt, text))
+            block = os.read(proc.stdout.fileno(), 4096)
+            check(block, ('menu exited early', prompt, text))
+            text += block
+        return text
+
+    def run(case, exe):
+        r = Repo(base/case/exe.name, exe, {}, False)
+        index = r.dot/'index'
+        lock = r.dot/'index.lock'
+        (r.root/'one').write_bytes(b'changed\n')
+        args = ['add', '-i']
+        rules = r.root/'.gitattributes'
+        if case in ('attr', 'lock', 'writer'):
+            rules.write_bytes(b'one pick\n')
+            args.append(':(attr:pick)')
+        with subprocess.Popen([exe, *args], cwd=r.root, env=r.env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                out = wait(proc, b'What now> ')
+                check(not lock.exists(), case)
+                (r.root/'two').write_bytes(b'second\n')
+                answer = b'u\n*\n'
+                if case == 'status':
+                    answer = b's\n'
+                elif case == 'add':
+                    (r.root/'fresh').write_bytes(b'fresh\n')
+                    answer = b'a\n*\n'
+                elif case == 'revert':
+                    r.git('add two')
+                    answer = b'r\n*\n'
+                elif case == 'attr':
+                    rules.write_bytes(b'two pick\n')
+                elif case in ('writer', 'lock'):
+                    proc.stdin.write(b'u\n')
+                    proc.stdin.flush()
+                    out += wait(proc, b'Update>> ')
+                    check(not lock.exists(), case)
+                    if case == 'writer':
+                        r.git('add two')
+                    else:
+                        lock.write_bytes(b'peer')
+                    answer = b'*\n'
+                before = index.read_bytes()
+                tail, err = proc.communicate(answer + b'q\n', timeout=TIMEOUT)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        if case in ('writer', 'lock'):
+            check(proc.returncode == 128 and index.read_bytes() == before and b'updated' not in tail, (case, err))
+        else:
+            check(proc.returncode == 0 and not err, (case, err))
+        check(lock.read_bytes() == b'peer' if case == 'lock' else not lock.exists(), case)
+        check((r.root/'one').read_bytes() == b'changed\n' and (r.root/'two').read_bytes() == b'second\n', case)
+        r.git('fsck --strict')
+        return out + tail, r.git('ls-files -s')
+
+    for case in ('update', 'status', 'revert', 'add', 'attr'):
+        check(run(case, GIT) == run(case, FORI), ('stale menu selection', case))
+    for case in ('writer', 'lock'):
+        run(case, FORI)
+
+
 def replaced_hunk(base):
+    menu_refresh(base/'menu')
     edit_path_selection(base/'selection')
     edited_file_peers(base/'standalone')
     edited_file_peers(base/'batch', batch=True)
