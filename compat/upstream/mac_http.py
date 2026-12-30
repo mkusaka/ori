@@ -1,6 +1,7 @@
 """Check the actual Git HTTP helper's locale fallback before using it as an oracle."""
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from socketserver import TCPServer
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -23,9 +24,10 @@ class Advertisement(BaseHTTPRequestHandler):
 
 def verify(helper):
     helper = helper.absolute()  # Preserve the helper name when installed as a symlink.
-    with TemporaryDirectory() as tmp, HTTPServer(('127.0.0.1', 0), Advertisement) as server:
+    # HTTPServer reverse-resolves even numeric loopback addresses before the helper starts.
+    with TemporaryDirectory() as tmp, TCPServer(('127.0.0.1', 0), Advertisement) as server:
         server.requests = []
-        url = f'http://127.0.0.1:{server.server_port}/repo'
+        url = f'http://127.0.0.1:{server.server_address[1]}/repo'
         thread = Thread(target=server.serve_forever, args=(0.05,))
         thread.start()
         try:

@@ -15,7 +15,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 
-from scenarios.smart_http import Handler, RESOURCE, ThreadingHTTPServer
+from scenarios.smart_http import Handler, LoopbackServer, RESOURCE
 
 
 def certificates(root):
@@ -110,7 +110,7 @@ class Local(Handler):
                     (peer if src is self.connection else self.connection).sendall(data)
 
 
-class Listener(ThreadingHTTPServer):
+class Listener(LoopbackServer):
     attempts = 0
 
     def get_request(self):

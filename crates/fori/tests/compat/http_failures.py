@@ -1,7 +1,7 @@
 """Offline smart HTTP failure contracts. Replay only a disposable loopback fixture."""
 import argparse
 import gzip
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 import shutil
 import subprocess
@@ -12,6 +12,7 @@ import zlib
 
 from run import Repo
 from scenarios import seed
+from scenarios.smart_http import LoopbackServer
 
 
 def wire(body, media, extra=b'', delta=0):
@@ -194,7 +195,7 @@ if __name__ == '__main__':
     parser.add_argument('--kind', default='sha1-files')
     parser.add_argument('--every-byte', action='store_true')
     options = parser.parse_args()
-    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Peer) as server:
+    with tempfile.TemporaryDirectory() as tmp, LoopbackServer(('127.0.0.1', 0), Peer) as server:
         repo = Repo(Path(tmp), options.upstream.resolve(), options.kind)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:

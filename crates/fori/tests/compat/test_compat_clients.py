@@ -8,9 +8,26 @@ import subprocess
 from textwrap import dedent
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / 'ci/compat_clients.sh'
+
+
+class LoopbackBind(unittest.TestCase):
+    def test_http_listeners_bind_without_reverse_dns(self):
+        import http_failures
+        import https
+        from scenarios import smart_http
+
+        with patch('socket.gethostbyaddr', side_effect=AssertionError('reverse lookup')):
+            for server, handler in [(smart_http.LoopbackServer, smart_http.Handler),
+                                    (https.Listener, https.Local), (http_failures.LoopbackServer, http_failures.Peer)]:
+                with self.subTest(handler=handler), server(('127.0.0.1', 0), handler) as listener:
+                    self.assertEqual(listener.server_name, '127.0.0.1')
+                    self.assertGreater(listener.server_port, 0)
+                    self.assertEqual(listener.server_port, listener.socket.getsockname()[1])
+                    self.assertTrue(listener.daemon_threads)
 
 
 class RunnerTransfer(unittest.TestCase):

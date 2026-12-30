@@ -99,6 +99,12 @@ python3() { echo "python3 $*"; if [[ $2 == "$FAIL" ]]; then return 42; fi; }
     def test_http_oracle_requires_one_exact_header_and_no_replay(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
+            # Fail immediately if the probe tries reverse DNS before starting the helper.
+            (root / 'sitecustomize.py').write_text('''import socket
+def refused(address):
+    raise AssertionError('unexpected reverse lookup: ' + address)
+socket.gethostbyaddr = refused
+''')
             helper = root / 'git-remote-http'
             helper.symlink_to('client')
             client = root / 'client'
@@ -129,7 +135,7 @@ sys.exit(1 if mode == 'bad-exit' else 0)
                 client.chmod(0o755)
                 result = subprocess.run([sys.executable, '-B', ROOT / 'compat/upstream/mac_http.py', helper],
                                         capture_output=True, timeout=15, text=True,
-                                        env=dict(os.environ, GIT_CONFIG_GLOBAL='forbidden'))
+                                        env=dict(os.environ, PYTHONPATH=str(root), GIT_CONFIG_GLOBAL='forbidden'))
                 with self.subTest(mode=mode):
                     self.assertEqual(result.returncode == 0, mode == 'ok', result.stderr)
                     self.assertEqual('override verified' in result.stdout, mode == 'ok')

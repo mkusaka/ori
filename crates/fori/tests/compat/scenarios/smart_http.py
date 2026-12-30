@@ -2,12 +2,20 @@
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 import subprocess
 import tempfile
 import threading
 from urllib.parse import urlsplit
 
 from . import seed, step
+
+
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # Keep HTTP's address fields without waiting for reverse DNS on the test runner.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -140,7 +148,7 @@ _local = threading.local()
 def backend(r):
     server = getattr(_local, 'server', None)
     if server is None:
-        server = _local.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        server = _local.server = LoopbackServer(('127.0.0.1', 0), Handler)
         server.roots = {}
         threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
     server.roots[str(r.base)] = r
