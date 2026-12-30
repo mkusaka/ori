@@ -23,6 +23,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => return Ok(ExitStatus::Usage),
         }
     }
+    crate::gc::check_settings(ctx)?;
     if ctx.repo.layout.precious_objects && !dry {
         return Err(Error::unsupported("pruning precious objects"));
     }

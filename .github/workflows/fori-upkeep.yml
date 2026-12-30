@@ -317,6 +317,9 @@ jobs:
       - name: Validate GC defaults before maintenance and destructive overrides
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_config.py" --kind '${{ matrix.kind }}'
+      - name: Check repository settings before object and reflog removal
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_repo_settings.py" --kind '${{ matrix.kind }}' --native
       - name: Check GC configuration, offline worktrees and detached diagnostic ages
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_clock.py" --kind '${{ matrix.kind }}'

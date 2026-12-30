@@ -689,6 +689,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             value => opts.tips.push(value),
         }
     }
+    crate::gc::check_settings(ctx)?;
     standalone_layout(ctx)?;
     let (dry, report) = (opts.dry, opts.dry || opts.verbose);
     // Without an age cutoff a temporary file could still be in use.

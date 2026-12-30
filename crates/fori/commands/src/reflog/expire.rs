@@ -142,6 +142,13 @@ impl<'a, H: HashKind> Policy<'a, H> {
         Ok(false)
     }
 
+    pub(super) fn needs_settings(&self, name: RefName<'_>) -> bool {
+        // Git looks up a non-HEAD tip before comparing the limits, even
+        // when every row expires. HEAD only walks for reachability.
+        let [total, unreachable] = self.limits(name);
+        unreachable > 0 && (name.as_bytes() != b"HEAD" || unreachable > total)
+    }
+
     pub(crate) fn cut_with_history<'p>(
         &'p self,
         ctx: &Context<'_>,

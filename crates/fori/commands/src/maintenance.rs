@@ -590,12 +590,12 @@ pub(super) fn protected_logs(ctx: &Context<'_>) -> Result<bool> {
     Ok(crate::prune::incomplete_history(ctx)? || crate::prune::sequencing(ctx)?)
 }
 
-fn check_expiry(ctx: &mut Context<'_>, run: Invocation) -> Result<ExitStatus> {
+fn check_expiry<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation) -> Result<ExitStatus> {
     if run.companion.is_some() && protected_logs(ctx)? {
         return Err(Error::unsupported("reflog expiry with incomplete gc roots"));
     }
     ctx.repo.layout.check_ref_writer()?;
-    reflog::run(ctx, &["expire".into(), "--all".into(), "--dry-run".into()])
+    reflog::check_expiry::<H>(ctx)
 }
 
 pub(super) fn expire_logs(ctx: &mut Context<'_>) -> Result<ExitStatus> {
@@ -630,7 +630,7 @@ pub(super) fn group<H: fori_core::HashKind>(
     let worktrees = if tasks.contains(&Task::Worktrees) { gc::worktrees(ctx, run.auto)? } else { None };
     let expire = tasks.contains(&Task::Expire) && (!run.auto || expire_due::<H>(ctx)?);
     if expire {
-        let status = check_expiry(ctx, run)?;
+        let status = check_expiry::<H>(ctx, run)?;
         if status != ExitStatus::Success {
             return Ok(status);
         }
@@ -945,9 +945,9 @@ impl Invocation {
     }
 
     // Validate companion writers before foreground GC publishes refs or logs.
-    pub(super) fn check_companion(self, ctx: &mut Context<'_>) -> Result<ExitStatus> {
+    pub(super) fn check_companion<H: fori_core::HashKind>(self, ctx: &mut Context<'_>) -> Result<ExitStatus> {
         if self.expires_with_gc() {
-            return check_expiry(ctx, self);
+            return check_expiry::<H>(ctx, self);
         }
         let Some(GcTask::Graph { threshold, .. }) = self.companion else { return Ok(ExitStatus::Success) };
         let check = Self { phase: Phase::Check, child: false, ..self };

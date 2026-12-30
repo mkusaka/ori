@@ -208,6 +208,7 @@ pub(crate) fn absolute_date(date: &[u8]) -> Result<u64> {
 #[derive(Clone, Copy, PartialEq)]
 enum Prune {
     Expire,
+    CheckExpiry,
     Delete,
     Drop,
 }
@@ -326,6 +327,11 @@ impl<H: HashKind> Deleted<H> {
     }
 }
 
+pub(super) fn check_expiry<H: HashKind>(ctx: &mut Context<'_>) -> Result<ExitStatus> {
+    let refs = refs::store::<H>(ctx)?;
+    prune(ctx, &*refs, &["--all".into(), "--dry-run".into()], Prune::CheckExpiry)
+}
+
 fn prune<H: HashKind>(
     ctx: &mut Context<'_>,
     refs: &dyn RefStore<H>,
@@ -390,7 +396,8 @@ fn prune<H: HashKind>(
         eprintln!("usage: references specified along with --all");
         return Ok(ExitStatus::Usage);
     }
-    let policy = (mode == Prune::Expire).then(|| expire::Policy::new(ctx, [expiry, unreachable])).transpose()?;
+    let policy = (!delete && !drop_log).then(|| expire::Policy::new(ctx, [expiry, unreachable])).transpose()?;
+    let mut settings_checked = false;
     let mut history = None;
     let mut stores = Vec::new();
     let mut work = Vec::new();
@@ -419,7 +426,19 @@ fn prune<H: HashKind>(
                     }
                 }
                 let cut = match &policy {
-                    Some(policy) => policy.cut_with_history(ctx, &**store, key, &mut history)?,
+                    Some(policy) => {
+                        if !settings_checked && policy.needs_settings(key) {
+                            if let Err(err) = crate::gc::check_settings(ctx) {
+                                if mode != Prune::CheckExpiry {
+                                    return Err(err);
+                                }
+                                eprintln!("error: task 'reflog-expire' failed: {err}");
+                                return Ok(ExitStatus::Failure);
+                            }
+                            settings_checked = true;
+                        }
+                        policy.cut_with_history(ctx, &**store, key, &mut history)?
+                    }
                     None => fori_refs::LogCut::Drop,
                 };
                 work.push((&**store, name, Plan::Ready(cut), None));
@@ -466,6 +485,10 @@ fn prune<H: HashKind>(
             status = ExitStatus::Negative;
             continue;
         };
+        if !settings_checked {
+            crate::gc::check_settings(ctx)?;
+            settings_checked = true;
+        }
         let key = RefName::new(&full)?;
         if delete {
             last_delete.insert(full.clone(), work.len());
@@ -490,6 +513,9 @@ fn prune<H: HashKind>(
     }
     drop(history);
     drop(policy);
+    if stale_fix && !settings_checked {
+        crate::gc::check_settings(ctx)?;
+    }
     let mut stale = stale_fix.then(|| stale::Check::new(ctx, refs)).transpose()?;
     if stale_fix && verbose {
         ctx.line(b"Marking reachable objects...")?;

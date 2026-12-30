@@ -41,6 +41,43 @@ fn size(ctx: &Context<'_>, key: &str) -> Result<u64> {
     }
 }
 
+// Git prepares these repository settings on object access. Our fast paths can
+// retire objects or log entries without opening the corresponding reader.
+pub(super) fn check_settings(ctx: &Context<'_>) -> Result<()> {
+    let cfg = &ctx.repo.config;
+    for key in [
+        "feature.manyfiles",
+        "feature.experimental",
+        "core.commitgraph",
+        "commitgraph.readchangedpaths",
+        "gc.writecommitgraph",
+        "fetch.writecommitgraph",
+        "pack.usesparse",
+        "pack.usepathwalk",
+        "core.multipackindex",
+        "index.sparse",
+        "index.skiphash",
+        "pack.readreverseindex",
+        "pack.usebitmapboundarytraversal",
+        "core.usereplacerefs",
+    ] {
+        cfg.boolean(key, false)?;
+    }
+    for key in
+        ["commitgraph.generationversion", "commitgraph.changedpathsversion", "index.version", "core.maxtreedepth"]
+    {
+        number(ctx, key, 0)?;
+    }
+    if cfg.raw("core.untrackedcache") == Some(None) {
+        return Err(Error::invalid("missing value for core.untrackedcache"));
+    }
+    crate::transfer::negotiate::Algorithm::parse(ctx)?;
+    for key in ["core.deltabasecachelimit", "core.packedgitwindowsize", "core.packedgitlimit"] {
+        size(ctx, key)?;
+    }
+    Ok(())
+}
+
 // Git reads these defaults even for unrelated maintenance tasks and before GC overrides.
 pub(super) fn defaults(ctx: &Context<'_>) -> Result<Options> {
     let cfg = &ctx.repo.config;
@@ -187,6 +224,9 @@ pub(super) fn automatic<H: HashKind>(ctx: &Context<'_>) -> Result<Option<bool>> 
     if threshold == 0 {
         return Ok(None);
     }
+    if limit > 0 {
+        check_settings(ctx)?;
+    }
     let loose = too_many_loose::<H>(root, threshold);
     let dir = root.join("pack");
     if !loose {
@@ -272,6 +312,13 @@ fn collect<H: HashKind>(
     } else {
         true
     };
+    if let Err(err) = check_settings(ctx) {
+        if invocation.is_none() {
+            return Err(err);
+        }
+        eprintln!("error: task 'gc' failed: {err}");
+        return Ok(ExitStatus::Failure);
+    }
     let common = &ctx.repo.layout.common_dir;
     repack::warn_pins(&ctx.repo.layout.objects_dir);
     let path = common.join("gc.pid");
@@ -587,7 +634,7 @@ fn finish_collection<H: HashKind>(
         Some((prepared, horizon, temporary))
     };
     let permit = if let Some(task) = invocation {
-        let status = task.check_companion(ctx)?;
+        let status = task.check_companion::<H>(ctx)?;
         if status != ExitStatus::Success {
             return Ok(status);
         }
