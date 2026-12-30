@@ -4,6 +4,7 @@ mod link;
 mod merge;
 mod policy;
 mod rank;
+mod tally;
 mod write;
 pub use write::SplitWrite;
 

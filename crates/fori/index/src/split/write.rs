@@ -1,4 +1,4 @@
-use super::policy;
+use super::{policy, tally, tally::Step};
 use crate::{Entry, Index, bitmap, bitmap::mark, decode::bad, encode};
 use fori_core::{Error, HashKind, Result};
 
@@ -26,8 +26,7 @@ impl Changes {
             self.previous.clear();
             self.previous.extend_from_slice(entry.path);
         }
-        self.added = self.added.checked_add(1).ok_or_else(bad)?;
-        self.count = self.count.checked_add(1).ok_or_else(bad)?;
+        (self.count, self.added) = tally::increment(self.count, self.added, true).ok_or_else(bad)?;
         Ok(())
     }
 
@@ -38,27 +37,27 @@ impl Changes {
         let mut next = new.advance()?;
         for pos in 0..base.len() {
             let before = old.advance()?.ok_or_else(bad)?;
-            // Recreating a deleted path gives it a new entry, not a
-            // replacement of the old base slot with the same name.
-            if bitmap::set(removed, pos) {
-                mark(&mut changes.deleted, pos)?;
-                continue;
-            }
-            let key = (before.path, before.stage);
-            while let Some(entry) = next
-                && (entry.path, entry.stage) < key
-            {
-                changes.add(entry, current.version == 4)?;
-                next = new.advance()?;
-            }
-            let Some(entry) = next.filter(|e| (e.path, e.stage) == key) else {
+            let removed = bitmap::set(removed, pos);
+            let matched = loop {
+                let Some(entry) = next else { break None };
+                match tally::step(removed, || entry.path.cmp(before.path), entry.stage, before.stage) {
+                    Step::Add => {
+                        changes.add(entry, current.version == 4)?;
+                        next = new.advance()?;
+                    }
+                    Step::Delete => break None,
+                    Step::Match => break Some(entry),
+                }
+            };
+            let Some(entry) = matched else {
                 mark(&mut changes.deleted, pos)?;
                 continue;
             };
             if entry != before {
                 mark(&mut changes.replaced, pos)?;
                 encode::entry(&mut changes.replacements, Entry { path: b"", ..entry }, current.version == 4, b"")?;
-                changes.count = changes.count.checked_add(1).ok_or_else(bad)?;
+                (changes.count, changes.added) =
+                    tally::increment(changes.count, changes.added, false).ok_or_else(bad)?;
             }
             next = new.advance()?;
         }
