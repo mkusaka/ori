@@ -3,7 +3,7 @@
 use super::{Context, Error, HashKind, Id, Path, Repository, Result, revision, switch};
 use crate::{
     effects::{claim::Claimed, gitlink},
-    fetch::submodules::{PreparedUpdate, UpdateTarget, prepare_update},
+    fetch::submodules::{PreparedUpdate, PublishedTarget, UpdateTarget, prepare_update},
     submodule::children,
 };
 use std::{ffi::OsString, io};
@@ -147,8 +147,10 @@ impl<H: HashKind> Retained<H> {
     pub(super) fn connect<'a>(self, ctx: &'a mut Context<'_>, path: &[u8], admin: &Path) -> Result<Context<'a>> {
         let (repo, cwd) = self.open(ctx, path, admin)?;
         let mut child = children::context(repo, cwd, &ctx.overrides, ctx.out);
-        if let Some(fetch) = self.fetch {
-            fetch.publish(&mut child)?;
+        if let Some(fetch) = self.fetch
+            && let PublishedTarget::Mismatch(_) = fetch.publish(&mut child)?
+        {
+            return Err(Error::invalid("retained submodule fetch did not publish the prepared checkout"));
         }
         Ok(child)
     }

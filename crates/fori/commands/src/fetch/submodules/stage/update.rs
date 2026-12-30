@@ -11,6 +11,13 @@ pub(crate) enum UpdateTarget<H: HashKind> {
     Pinned(Id<H>),
 }
 
+/// A mismatched tip was not preflighted and cannot be checked out.
+#[must_use]
+pub(crate) enum PublishedTarget<H: HashKind> {
+    Prepared,
+    Mismatch(Option<Id<H>>),
+}
+
 pub(crate) struct PreparedUpdate<H: HashKind> {
     pending: Pending<H>,
     admin: PathBuf,
@@ -25,23 +32,27 @@ impl<H: HashKind> PreparedUpdate<H> {
     pub(crate) fn objects(&self) -> &Path {
         self.pending.scratch.path()
     }
-    pub(crate) fn publish(self, child: &mut Context<'_>) -> Result<()> {
+    pub(crate) fn publish(self, child: &mut Context<'_>) -> Result<PublishedTarget<H>> {
         if child.repo.layout.git_dir != self.admin
             || child.repo.layout.alternates.iter().any(|dir| dir == self.objects())
         {
             return Err(Error::invalid("submodule fetch destination changed or still uses staged alternates"));
         }
         let mut out = Vec::new();
-        self.pending.publish(child, &mut out)?;
+        let status = self.pending.publish(child, &mut out)?;
         child.out.write_all(&out).map_err(crate::output_error)?;
+        if status != crate::ExitStatus::Success {
+            return Err(Error::invalid("submodule fetch failed"));
+        }
         // Updating the tracking symref is best effort for fetch, but a
         // checkout must never use a predicted update that did not happen.
-        if let Some(name) = self.remote_head
-            && effects::refs::store::<H>(child)?.resolve(RefName::qualified(&name)?)?.id != Some(self.target)
-        {
-            return Err(Error::invalid("submodule remote HEAD did not resolve to the prepared checkout"));
+        if let Some(name) = self.remote_head {
+            let actual = effects::refs::store::<H>(child)?.resolve(RefName::qualified(&name)?)?.id;
+            if actual != Some(self.target) {
+                return Ok(PublishedTarget::Mismatch(actual));
+            }
         }
-        Ok(())
+        Ok(PublishedTarget::Prepared)
     }
 }
 
