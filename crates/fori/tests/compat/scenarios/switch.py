@@ -2570,6 +2570,78 @@ def worktree_list_expiry(r):
     assert len(list((r.root / '.git/worktrees').iterdir())) == 4
 
 
+def expiry_link(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    r.write('../linked/pending', b'pending')
+    r.setup('-C', '../linked', 'add', 'pending')
+    (r.base / 'linked').rename(r.base / 'moved')
+    index = r.root / '.git/worktrees/linked/index'
+    stamp = 1700000000 * 10**9 + 500000000
+    os.utime(index, ns=(stamp, stamp))
+    return index
+
+
+def worktree_expiry_headers(r):
+    index = expiry_link(r)
+    for cutoff in ('@0 +0000', '@99999999 +0100', '@1699999999 -1100', '1700000000 +1200',
+                   '0001700000000', '@4102444800 -1130', '@18446744073709551614 +0000'):
+        yield step('worktree', 'list', '--porcelain', '-z', '--expire', cutoff)
+        yield step('worktree', 'prune', '-nv', '--expire=' + cutoff)
+    yield step('worktree', 'prune', '--expire=@1699999999 -1100')
+    assert index.is_file()
+    yield step('worktree', 'prune', '-v', '--expire', '@1700000000 +1200')
+    assert not index.parent.exists()
+
+
+def worktree_expiry_epoch(r):
+    index = expiry_link(r)
+    # A short epoch is unambiguous only in the object-header form.
+    os.utime(index, (99999999, 99999999))
+    yield step('worktree', 'prune', '--expire=@99999998 +0000')
+    assert index.is_file()
+    yield step('worktree', 'list', '--porcelain', '--expire=@99999999 -0130')
+    yield step('worktree', 'prune', '-v', '--expire=@99999999 -0130')
+    assert not index.parent.exists()
+
+
+def worktree_expiry_zones(r):
+    index = expiry_link(r)
+    for cutoff in ('2023-11-15T00:13:19+0200', '2023-11-14 17:13:20 -0500',
+                   '2023-11-15 00:13:19 +02:00', '2023-11-14T22:13:20.125Z'):
+        yield step('worktree', 'list', '--porcelain', '--expire=' + cutoff)
+        yield step('worktree', 'prune', '-nv', '--expire', cutoff)
+    yield step('worktree', 'prune', '--expire=2023-11-14 17:13:19 -0500')
+    assert index.is_file()
+    yield step('worktree', 'prune', '--expire=2023-11-15T00:13:20+0200')
+    assert not index.parent.exists()
+
+
+def worktree_expiry_rejections(r):
+    index = expiry_link(r)
+    original = (index.stat().st_ino, index.read_bytes())
+    for args in [('--expire=4102444800', '--expire=all'), ('--expire=now', '--expire=@4102444800'),
+                 ('--expire', '4102444800 +0000'), ('--expire=9999999999',),
+                 ('--expire=@18446744073709551615 +0000',), ('--expire=18446744073709551616',),
+                 ('--expire', '-'), ('--expire', '--verbose')]:
+        yield step('worktree', 'list', '--porcelain', *args)
+        yield step('worktree', 'prune', *args)
+        assert (index.stat().st_ino, index.read_bytes()) == original
+    yield step('worktree', 'repair', '../moved')
+    assert r.setup('-C', '../moved', 'show', ':pending') == b'pending'
+
+
+def worktree_expiry_flags(r):
+    index = expiry_link(r)
+    for action in ('list', 'prune'):
+        for flag in ('--help', '--n', '--no-', '--no-e=yes', '--v=1', '--no-v=yes'):
+            yield step('worktree', action, flag)
+        yield step('worktree', action, '--expire=never', '--end-of-options')
+        yield step('worktree', action, '--end-of-options', '--expire=now')
+        yield step('worktree', action, '--expire=never', '-')
+        assert index.is_file()
+
+
 def worktree_prune_boundary(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '--detach', '../linked')
@@ -4656,6 +4728,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.prune-locked': worktree_prune_locked, 'checkout.symlink-submodule': checkout_symlink_submodule,
          'worktree.list-expiry': worktree_list_expiry,
          'worktree.prune-boundary': worktree_prune_boundary,
+         'worktree.expiry-headers': worktree_expiry_headers,
+         'worktree.expiry-zones': worktree_expiry_zones,
+         'worktree.expiry-epoch': worktree_expiry_epoch,
+         'worktree.expiry-rejections': worktree_expiry_rejections,
+         'worktree.expiry-flags': worktree_expiry_flags,
          'worktree.expiry-options': worktree_expiry_options,
          'worktree.add-tracking': worktree_add_tracking, 'worktree.add-clusters': worktree_add_clusters,
          'worktree.add-force-reset': worktree_add_force_reset, 'worktree.add-usage': worktree_add_usage,

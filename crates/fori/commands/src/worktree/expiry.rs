@@ -49,20 +49,34 @@ impl Registration {
 }
 
 fn cutoff_date(date: &[u8]) -> Result<u64> {
-    // Short numbers can be calendar components in Git's approximate dates.
-    if matches!(date.len(), 9 | 10) && date.iter().all(u8::is_ascii_digit) {
-        return crate::reflog::absolute_date(date);
+    let malformed = || Error::invalid(format!("malformed expiration date '{}'", String::from_utf8_lossy(date)));
+    if date.is_empty() || date == b"-" || date.starts_with(b"--") {
+        return Err(malformed());
     }
-    if date.get(10) == Some(&b'T') && matches!(&date[11..], [.., b'Z'] | [.., b'+' | b'-', _, _, b':', _, _]) {
-        let invalid = || Error::invalid("invalid expiry date");
-        let text = std::str::from_utf8(date).map_err(|_| invalid())?;
-        let stamp = text.parse::<jiff::Timestamp>().map_err(|_| invalid())?;
-        return u64::try_from(stamp.as_second()).map_err(|_| invalid());
+    if date.get(4) == Some(&b'-') && matches!(date.get(10), Some(b'T' | b' ')) {
+        // Git can fall back to an approximate date outside its calendar range.
+        // Never use a wider ISO parser's answer alone to authorize removal.
+        let unsupported = || Error::unsupported("worktree expiry date");
+        let text = std::str::from_utf8(date).map_err(|_| unsupported())?;
+        let normalized;
+        let iso = match text.rsplit_once(' ') {
+            Some((clock, offset)) if clock.len() > 10 && offset.starts_with(['+', '-']) => {
+                normalized = format!("{clock}{offset}");
+                normalized.as_str()
+            }
+            _ => text,
+        };
+        let stamp = iso.parse::<jiff::Timestamp>().map_err(|_| unsupported())?;
+        let seconds = crate::reflog::absolute_date(date).map_err(|_| unsupported())?;
+        if u64::try_from(stamp.as_second()) != Ok(seconds) {
+            return Err(unsupported());
+        }
+        return Ok(seconds);
     }
-    if date.is_empty() || date.starts_with(b"--") {
-        return Err(Error::invalid(format!("malformed expiration date '{}'", String::from_utf8_lossy(date))));
-    }
-    crate::prune::expiry(date)
+    crate::prune::cutoff(date).map_err(|err| match err.reason() {
+        fori_core::Reason::Invalid(_) => malformed(),
+        _ => err,
+    })
 }
 
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], prune: bool) -> Result<ExitStatus> {
@@ -71,20 +85,16 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], prune: bool) -> Resu
         eprint!("{help}");
         Ok(ExitStatus::Usage)
     };
-    // Flags treats a lone dash as an empty cluster, not a prune operand.
-    if args.iter().any(|a| a == "-") {
-        return usage();
-    }
-    let mut flags = Flags::new(args);
+    let mut flags = Flags::with_dash_operand(args);
     let (mut dry, mut verbose, mut porcelain, mut zero) = (false, false, false, false);
     let mut cutoff = u64::MAX;
-    while let Some(arg) = flags.next() {
+    while let Some(arg) = flags.next_with_end_of_options() {
         let Argument::Flag(flag) = arg else { return usage() };
         match flag {
             b"v" => verbose = true,
             b"n" if prune => dry = true,
             b"z" if !prune => zero = true,
-            b"h" | b"--help-all" => {
+            b"h" | b"--help" | b"--help-all" => {
                 ctx.out.write_all(help.as_bytes()).map_err(output_error)?;
                 return Ok(ExitStatus::Success);
             }
@@ -96,6 +106,14 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], prune: bool) -> Resu
                 let mut parts = long.splitn(2, |&c| c == b'=');
                 let name = parts.next().unwrap_or_default();
                 let value = parts.next();
+                if matches!(name, b"n" | b"no" | b"no-") {
+                    let other = if name == b"no-" { "expire" } else { "verbose" };
+                    eprintln!(
+                        "error: ambiguous option: {} (could be --no-{other} or --no-expire)",
+                        String::from_utf8_lossy(name)
+                    );
+                    return usage();
+                }
                 let positive = !name.starts_with(b"no-");
                 let key = name.strip_prefix(b"no-").unwrap_or(name);
                 let matches = |option: &[u8]| !key.is_empty() && option.starts_with(key);
@@ -107,20 +125,25 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], prune: bool) -> Resu
                     cutoff = cutoff_date(date)?;
                     continue;
                 }
-                if matches(b"verbose") {
+                let option = if matches(b"verbose") {
                     verbose = positive;
+                    "verbose"
                 } else if matches(b"expire") {
                     cutoff = 0;
+                    "expire"
                 } else if !prune && matches(b"porcelain") {
                     porcelain = positive;
+                    "porcelain"
                 } else if prune && matches(b"dry-run") {
                     dry = positive;
+                    "dry-run"
                 } else {
                     eprintln!("error: unknown option `{}'", String::from_utf8_lossy(long));
                     return usage();
-                }
+                };
                 if value.is_some() {
-                    eprintln!("error: option `{}' takes no value", String::from_utf8_lossy(name));
+                    let no = if positive { "" } else { "no-" };
+                    eprintln!("error: option `{no}{option}' takes no value");
                     return Ok(ExitStatus::Usage);
                 }
             }

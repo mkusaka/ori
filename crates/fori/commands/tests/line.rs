@@ -27,6 +27,7 @@ fn main() -> Test {
         Fixture::new(hash)?.linked_paths(hash)?;
         Fixture::new(hash)?.remove_after_refresh()?;
         Fixture::new(hash)?.worktree_expiry()?;
+        Fixture::new(hash)?.worktree_cutoff_range()?;
         Fixture::new(hash)?.repair_conflicts()?;
         Fixture::new(hash)?.absorb_nested(hash)?;
         Fixture::new(hash)?.add_shallow()?;
@@ -746,6 +747,36 @@ echo post >>.git/seen"#,
         Ok(())
     }
 
+    fn worktree_cutoff_range(&self) -> Test {
+        use std::time::{Duration, SystemTime};
+        self.setup(&["worktree", "add", "-q", "--detach", "linked"])?;
+        self.write("linked/pending", b"staged\n")?;
+        self.setup(&["-C", "linked", "add", "pending"])?;
+        fs::rename(self.dir.join("linked"), self.dir.join("moved"))?;
+        let admin = self.dir.join(".git/worktrees/linked");
+        let index = admin.join("index");
+        fs::File::open(&index)?.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000))?;
+        let original = fs::read(&index)?;
+        for date in [
+            "2100-01-01T00:00:00Z",
+            "2100-01-01T00:00:00+01:00",
+            "2099-12-31T23:59:59-01:00",
+            "9999-12-31T23:59:59Z",
+            "1969-12-31T23:59:59-02:00",
+        ] {
+            for action in ["list", "prune"] {
+                let out = self.command(true)?.args(["worktree", action, "--expire", date, "--expire=all"]).output()?;
+                assert_eq!(out.status.code(), Some(128), "{action} {date}: {out:?}");
+                assert!(out.stdout.is_empty());
+                assert_eq!(fs::read(&index)?, original);
+                assert!(admin.join("HEAD").is_file());
+            }
+        }
+        self.driver(&["worktree", "repair", "moved"])?;
+        assert_eq!(self.setup(&["-C", "moved", "show", ":pending"])?.stdout, b"staged\n");
+        Ok(())
+    }
+
     fn worktree_expiry(&self) -> Test {
         use std::time::{Duration, SystemTime};
         for (name, seconds) in [("west", 1_700_000_001), ("east", 1_700_000_000), ("north", 1_699_999_999)] {
@@ -755,7 +786,16 @@ echo post >>.git/seen"#,
             fs::File::open(index)?.set_modified(SystemTime::UNIX_EPOCH + Duration::new(seconds, 500_000_000))?;
         }
         // Compare in the same directory: two fixtures need not have the same readdir order.
-        for cutoff in ["@1700000000", "now", "never"] {
+        for cutoff in [
+            "@1700000000",
+            "@1700000000 -0900",
+            "1700000000 +1100",
+            "2023-11-14 17:13:20 -0500",
+            "2023-11-15T00:13:20+0200",
+            "2023-11-14T22:13:20.999Z",
+            "now",
+            "never",
+        ] {
             let dry = ["worktree", "prune", "-nv", "--expire", cutoff];
             let expected = self.setup(&dry)?;
             let actual = self.driver(&dry)?;
