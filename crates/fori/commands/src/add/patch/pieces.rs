@@ -307,6 +307,23 @@ impl Pieces {
         Ok(selected)
     }
     fn edited(&mut self, old: &[u8], draft: &[u8], path: Option<&[u8]>) -> Result<bool> {
+        self.edited_with(
+            draft,
+            |text, draft| super::edit_hunk(old, text, draft, path),
+            |pieces| {
+                Ok(pieces
+                    .assemble()
+                    .and_then(|patch| crate::apply::selected(old, &patch, false, true))
+                    .is_ok_and(|image| image.is_some()))
+            },
+        )
+    }
+    pub(crate) fn edited_with(
+        &mut self,
+        draft: &[u8],
+        prepare: impl FnOnce(&mut Vec<u8>, &[u8]) -> Result<bool>,
+        check: impl FnOnce(&Self) -> Result<bool>,
+    ) -> Result<bool> {
         let mut text = Vec::new();
         let restored;
         let draft = if !draft.starts_with(b"@@ ") && matches!(draft.first(), Some(b' ' | b'-' | b'+')) {
@@ -323,18 +340,15 @@ impl Pieces {
         } else {
             draft
         };
-        if !super::edit_hunk(old, &mut text, draft, path)? {
+        if !prepare(&mut text, draft)? {
             return Ok(false);
         }
         edit::recount(&mut text)?;
         let piece = self.hunks.get_mut(self.current).ok_or_else(invalid)?;
         let saved = std::mem::replace(&mut piece.text, text);
         let answer = piece.answer.replace(true);
-        if self
-            .assemble()
-            .and_then(|patch| crate::apply::selected(old, &patch, false, true))
-            .is_ok_and(|image| image.is_some())
-        {
+        let accepted = check(self);
+        if matches!(accepted, Ok(true)) {
             let piece = self.hunks.get_mut(self.current).ok_or_else(invalid)?;
             piece.display = self.paint.edited(&piece.text);
             self.advance(false);
@@ -343,7 +357,7 @@ impl Pieces {
         let piece = self.hunks.get_mut(self.current).ok_or_else(invalid)?;
         piece.text = saved;
         piece.answer = answer;
-        Ok(false)
+        accepted
     }
     fn advance(&mut self, back: bool) {
         let next = self.current.saturating_add(1);

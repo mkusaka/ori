@@ -26,7 +26,7 @@ struct Replacement<H: HashKind> {
     data: Vec<u8>,
     saved: Option<Vec<u8>>,
     work_only: bool,
-    corrected: bool,
+    allow_same: bool,
     index_data: Option<Vec<u8>>,
 }
 
@@ -79,7 +79,7 @@ fn install<H: HashKind>(
                 };
                 let entry = cursor.get(path.as_bytes(), 0)?;
                 let same = entry.filter(|e| e.id == id && e.mode == item.mode && !e.flags.intent_to_add);
-                if same.is_some() && work.is_none() && choice.corrected {
+                if same.is_some() && work.is_none() && choice.allow_same {
                     continue;
                 }
                 stat_only &= same.is_some();
@@ -140,10 +140,10 @@ fn install<H: HashKind>(
                 missing.push(path);
             }
             let index = choice.before.map(|v| v.1);
-            // A whitespace-only fix can reproduce the preimage. Still replace the observed file.
+            // An edit or whitespace fix can reproduce the preimage. Still replace the observed file.
             let disk = match index {
                 Some(_) if target != index => Disk::Clean,
-                Some(_) if choice.corrected => Disk::Modified,
+                Some(_) if choice.allow_same => Disk::Modified,
                 None if target.is_some() => Disk::Missing,
                 _ => return Err(Error::invalid("empty patch selection")),
             };
@@ -1076,6 +1076,89 @@ pub(crate) fn index_failure(path: &[u8], position: Option<usize>) -> Result<()> 
         .map_err(output_error)
 }
 
+pub(crate) struct CheckoutEdit<'a> {
+    path: &'a [u8],
+    image: &'a [u8],
+    header: &'a [u8],
+    forward: bool,
+    removal: bool,
+    rules: Rules,
+    all: bool,
+}
+
+impl<H: HashKind> File<H> {
+    fn edit<'a>(
+        &'a self,
+        destination: Destination,
+        header: &'a [u8],
+        whitespace: Whitespace,
+        all: bool,
+    ) -> Edit<'a, H> {
+        if destination == Destination::Stash {
+            return Edit::Restore(&self.before);
+        }
+        let forward = destination.forward();
+        Edit::Checkout(CheckoutEdit {
+            path: &self.name,
+            image: if forward { &self.before } else { &self.after },
+            header,
+            forward,
+            removal: if forward { self.new.is_none() } else { self.old.is_none() },
+            rules: Rules { whitespace, style: self.whitespace.unwrap_or_default(), ..Rules::default() },
+            all,
+        })
+    }
+}
+
+impl CheckoutEdit<'_> {
+    pub(crate) fn edited(&self, pieces: &mut Pieces, draft: &[u8]) -> Result<bool> {
+        let accepted = pieces.edited_with(
+            draft,
+            |text, draft| {
+                if !crate::add::patch::prepare_hunk(text, draft)
+                    || !text.split(|&b| b == b'\n').any(|line| matches!(line.first(), Some(b'+' | b'-')))
+                {
+                    return Err(Error::invalid("invalid edited hunk"));
+                }
+                Ok(true)
+            },
+            |pieces| self.check(pieces),
+        );
+        match accepted {
+            Ok(true) => return Ok(true),
+            Ok(false) => (),
+            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
+                let line = self.header.iter().filter(|&&b| b == b'\n').count() + 2;
+                eprintln!("error: corrupt patch at <stdin>:{line}");
+            }
+            Err(e) => return Err(e),
+        }
+        eprintln!("error: 'git apply --cached' failed");
+        Ok(false)
+    }
+
+    fn check(&self, pieces: &Pieces) -> Result<bool> {
+        // Check the assembled choices against the same pinned side and coordinates as publication.
+        let hunks = if self.forward { pieces.assemble()? } else { pieces.assemble_reverse()? };
+        let (data, blank) =
+            match crate::apply::selected_with_rules(self.image, &hunks, !self.forward, true, &self.rules)? {
+                Ok(result) => result,
+                Err(position) => {
+                    index_failure(self.path, Some(position))?;
+                    return Ok(false);
+                }
+            };
+        if self.removal && !data.is_empty() {
+            index_failure(self.path, None)?;
+            return Ok(false);
+        }
+        let errors = WhitespaceErrors::collect(&self.rules, self.header, &hunks, self.forward, blank, self.all)?;
+        let policy = self.rules.whitespace;
+        errors.report(if policy == Whitespace::Fix { Whitespace::Warn } else { policy })?;
+        Ok(policy != Whitespace::Error || errors.count == 0)
+    }
+}
+
 fn interact<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &ObjectStore<H>,
@@ -1097,6 +1180,7 @@ fn interact<H: HashKind>(
     let explicit = option.is_some();
     let all = option == Some(b"error-all");
     let both = matches!(destination, Destination::Both | Destination::ApplyBoth);
+    let check_policy = if explicit { whitespace } else { Whitespace::Ignore };
     let mut prepare = |ctx: &Context<'_>, file: &File<H>, paint: &mut Paint| -> Result<_> {
         paint.set_style(file.whitespace.unwrap_or_default());
         let mut patch = Vec::new();
@@ -1188,7 +1272,8 @@ fn interact<H: HashKind>(
                 .and_then(Option::as_mut)
                 .ok_or_else(|| Error::invalid("missing patch selection"))?;
             ctx.out.write_all(header).map_err(output_error)?;
-            let Some(next) = pieces.visit(ctx, &mut input, Edit::<H>::Restore(&file.before), pos, files.len())? else {
+            let source = file.edit(destination, header, check_policy, all);
+            let Some(next) = pieces.visit(ctx, &mut input, source, pos, files.len())? else {
                 break;
             };
             pos = next;
@@ -1205,7 +1290,7 @@ fn interact<H: HashKind>(
             false
         } else {
             ctx.out.write_all(&header).map_err(output_error)?;
-            pieces.interact(&ctx.repo, ctx.out, &mut input, Edit::<H>::Restore(&file.before))?
+            pieces.interact(&ctx.repo, ctx.out, &mut input, file.edit(destination, &header, check_policy, all))?
         };
         // Stash builds a forward patch for the saved tree, then reverses
         // that same patch. Checkout and reset select in reverse directly.
@@ -1303,6 +1388,11 @@ fn interact<H: HashKind>(
                 errors.report(whitespace)?;
             }
             let before = file.stat.zip(if forward { file.old } else { file.new });
+            let allow_same = whitespace == Whitespace::Fix && errors.count != 0
+                || destination != Destination::Stash
+                    && !hunks.is_empty()
+                    && file.recipe == (None, None)
+                    && data == *image;
             choices.push(Replacement {
                 name: file.name,
                 before,
@@ -1311,7 +1401,7 @@ fn interact<H: HashKind>(
                 data,
                 saved,
                 work_only,
-                corrected: whitespace == Whitespace::Fix && errors.count != 0,
+                allow_same,
                 index_data,
             });
         }

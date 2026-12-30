@@ -349,6 +349,72 @@ def empty_patch_inputs(base, trace, intent=None):
         restored(r)
 
 
+def patch_editor_inputs(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    index = seed.dot/'index'
+    peer = index.read_bytes()
+    for name in ('one', 'two'):
+        (seed.root/name).write_bytes(b'local edits\n')
+    seed.git('add one two')
+    before = index.read_bytes()
+    cmd = 'checkout -p HEAD -- one two'
+    answers = b'y\ne\ny\n'
+    script = b'''set -e
+if test -f .git/calls; then
+    grep -q 'local edits' "$1"
+    sed 's/two/edited/' "$1" >.git/out
+    %s
+else
+    sed 's/local edits/wrong preimage/' "$1" >.git/out
+fi
+echo edit >>.git/calls
+cat .git/out >"$1"
+'''
+
+    def prepare(label, action=b':'):
+        r = Repo(base/label, FORI, trace, table, seed=seed)
+        r.env['GIT_EDITOR'] = 'sh .git/editor'
+        (r.dot/'editor').write_bytes(script % action)
+        (r.dot/'peer').write_bytes(peer)
+        return r
+
+    def unchanged(r, files, dispute):
+        check((r.dot/'calls').read_bytes() == b'edit\nedit\n', dispute)
+        check((r.dot/'index').read_bytes() == (peer if dispute == 'index' else before), dispute)
+        check(r.oid() == seed.oid(), dispute)
+        for path, stat in files:
+            check(os.path.samestat(path.stat(), stat), dispute)
+            check(path.read_bytes() == (b'peer' if dispute == path.name else b'local edits\n'), dispute)
+        check(not list(r.dot.glob('.fori-stage-*')), dispute)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+    for case, action in [('index', b'mv .git/peer .git/index'), ('one', b'printf peer >one'),
+                         ('two', b'printf peer >two')]:
+        r = prepare(case, action)
+        files = [(r.root/n, (r.root/n).stat()) for n in ('one', 'two')]
+        p = r.run(cmd, answers, exe=FORI)
+        check(p.returncode == 128 and p.stdout.count(b'Edit again') == 1, (case, p))
+        unchanged(r, files, case)
+
+    args = argv(FORI, cmd)
+    r = prepare('control')
+    p, sites = io_errors.run(trace, r.base, r.root, args, r.env, answers, None, 'restore')
+    check(not p.returncode and p.stdout.count(b'Edit again') == 1, p)
+    check((r.dot/'calls').read_bytes() == b'edit\nedit\n', p)
+    for name, data in (('one', b'one'), ('two', b'edited')):
+        check(r.git('show :' + name) == data and (r.root/name).read_bytes() == data + b'\n', p)
+    writers.check_locks(r)
+    for op, leaf in [('rename', '1'), ('write', 'two'), ('rename', '.git/index')]:
+        site = next(s for s in sites if s[0] == op and s[2] == leaf)
+        r = prepare('failure-' + leaf.replace('/', '-'))
+        files = [(r.root/n, (r.root/n).stat()) for n in ('one', 'two')]
+        error = errno.ENOSPC if op == 'write' else errno.EIO
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), 'restore', full=op == 'write')
+        check(p.returncode == 128 and p.stdout.count(b'Edit again') == 1, (site, p))
+        unchanged(r, files, site)
+
+
 def patch_policy_inputs(base, trace, table):
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     (seed.root/'one').write_bytes(b'original \n')
@@ -2654,6 +2720,7 @@ if __name__ == '__main__':
         empty_patch_inputs(root/'empty-patch', trace)
         print('Mixed empty patch changes recovered across worktree and index failures')
         for table in (False, True):
+            patch_editor_inputs(root/f'patch-editor-{table}', trace, table)
             patch_policy_inputs(root/f'patch-policy-{table}', trace, table)
         patch_display_inputs(root/'patch-display', trace)
         patch_name_preflight(root/'patch-names-preflight', trace)

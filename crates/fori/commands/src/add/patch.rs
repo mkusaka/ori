@@ -466,6 +466,7 @@ impl Stage<'_> {
 pub(crate) enum Edit<'a, H: HashKind> {
     Stage(&'a [u8], Stage<'a>),
     Restore(&'a [u8]),
+    Checkout(crate::restore::patch::CheckoutEdit<'a>),
     Manual(&'a fori_odb::ObjectStore<H>, Option<fori_core::Id<H>>, &'a mut Vec<u8>, Stage<'a>),
 }
 
@@ -493,9 +494,7 @@ pub(crate) fn patch_labels(header: &mut Vec<u8>, from: Option<&[u8]>, to: Option
     }
 }
 
-// Validate an edit against the selected prefix, never against a new index
-// read. An invalid edit must not discard earlier choices or reach publication.
-fn edit_hunk(old: &[u8], chosen: &mut Vec<u8>, draft: &[u8], path: Option<&[u8]>) -> Result<bool> {
+pub(crate) fn prepare_hunk(chosen: &mut Vec<u8>, draft: &[u8]) -> bool {
     let start = chosen.len();
     // Like git apply, stop the body at trailing non-diff text. Do not
     // silently drop changes following an invalid line inside a hunk.
@@ -512,7 +511,14 @@ fn edit_hunk(old: &[u8], chosen: &mut Vec<u8>, draft: &[u8], path: Option<&[u8]>
             trailing = true;
         }
     }
-    if !malformed && draft.starts_with(b"@@ ") && chosen.len() > start {
+    !malformed && draft.starts_with(b"@@ ") && chosen.len() > start
+}
+
+// Validate an edit against the selected prefix, never against a new index
+// read. An invalid edit must not discard earlier choices or reach publication.
+fn edit_hunk(old: &[u8], chosen: &mut Vec<u8>, draft: &[u8], path: Option<&[u8]>) -> Result<bool> {
+    let start = chosen.len();
+    if prepare_hunk(chosen, draft) {
         match crate::apply::selected_with_position(old, chosen, false, true) {
             Ok(Ok(_)) => return Ok(true),
             Ok(Err(line)) => {

@@ -23,15 +23,16 @@ impl Pieces {
                 Step::Quit => return Ok(true),
                 Step::Edit => (),
             }
-            let (old, stage): (&[u8], _) = match &mut source {
-                Edit::Stage(data, stage) => (data, Some(*stage)),
-                Edit::Restore(data) => (data, None),
+            let (old, stage, checkout): (&[u8], _, _) = match &mut source {
+                Edit::Checkout(check) => (&[], None, Some(check)),
+                Edit::Stage(data, stage) => (data, Some(*stage), None),
+                Edit::Restore(data) => (data, None, None),
                 Edit::Manual(store, id, data, stage) => {
                     data.clear();
                     if let Some(id) = id {
                         store.read(id, data)?;
                     }
-                    (data, Some(*stage))
+                    (data, Some(*stage), None)
                 }
             };
             let prefix = editor::comment_prefix(&repo.config)?;
@@ -40,16 +41,22 @@ impl Pieces {
             loop {
                 let mut draft = editor::edit_in(repo, "addp-hunk-edit.diff", &template)?;
                 remove_comments(&mut draft, prefix);
-                if draft.is_empty() || self.edited(old, &draft, stage.map(|s| s.path))? {
-                    if !draft.is_empty()
-                        && let Some(stage) = stage
+                if draft.is_empty() {
+                    break;
+                }
+                let accepted = match &checkout {
+                    Some(check) => check.edited(self, &draft)?,
+                    None => self.edited(old, &draft, stage.map(|s| s.path))?,
+                };
+                if accepted {
+                    if let Some(stage) = stage
                         && repo.config.get("apply.whitespace").is_some()
                     {
                         stage.whitespace(&repo.config, &self.assemble()?, true)?;
                     }
                     break;
                 }
-                if stage.is_none() {
+                if stage.is_none() && checkout.is_none() {
                     eprintln!("error: patch does not apply");
                     break;
                 }

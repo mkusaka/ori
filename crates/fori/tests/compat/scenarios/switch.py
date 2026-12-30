@@ -278,16 +278,92 @@ def painted_patch(command, case):
     return scenario
 
 
+PATCH_DESTINATIONS = {
+    'work': ('checkout', '-p'), 'restore': ('restore', '-p'),
+    'reset': ('reset', '-p'), 'staged': ('restore', '-Sp'),
+    'both': ('checkout', '-p', 'HEAD'), 'combined': ('restore', '-SWp'),
+    'source': ('restore', '-p', '--source=HEAD^'), 'index': ('reset', '-p', 'HEAD^'),
+    'tree': ('checkout', '-p', 'HEAD^'),
+}
+
+
+def patch_editor(destination, case):
+    @pin_replaced
+    def scenario(r):
+        args = PATCH_DESTINATIONS[destination]
+        work = destination not in ('reset', 'staged', 'index')
+        staged = destination not in ('work', 'restore', 'source')
+        prefix = b''
+        if case in ('second', 'rollback'):
+            prefix = b'first\n' + b'context\n' * 20
+        original, local = prefix + b'base\n', prefix.replace(b'first', b'modified') + b'local edits\n'
+        a = r.write('a', original)
+        os.utime(a, (1577880000,) * 2)
+        r.setup('add', 'a')
+        r.setup('commit', '-qm', 'original')
+        r.setup('commit', '--allow-empty', '-qm', 'next')
+        os.utime(r.write('a', local), (1577880010,) * 2)
+        if staged:
+            r.setup('add', 'a')
+        edit = 's/base/edited/'
+        answers = b'e\n'
+        if case in ('second', 'rollback'):
+            answers = b'y\ne\n'
+        if case in ('invalid', 'rollback', 'retry'):
+            edit = 's/local edits/wrong preimage/'
+            answers += b'y\n' if case == 'retry' else b'n\nn\n'
+        if case == 'body':
+            edit = '/^@@/d;s/base/edited/'
+        if case == 'same':
+            edit = 's/base/local edits/'
+        if case == 'tail':
+            edit = 's/base/edited/; $a\\\n# note\n'
+        if case == 'empty':
+            edit = 'd'
+            answers += b'n\n'
+        if case == 'manual':
+            args += ('--no-auto-advance',)
+            answers += b'q\n'
+        if case in ('fix', 'error', 'warn'):
+            args = ('-c', 'apply.whitespace=' + case, *args)
+            edit = 's/base/edited /'
+            if case == 'error':
+                answers += b'n\nn\n'
+        # A retry must start with the original hunk, never the rejected edit or colored display.
+        r.write('editor', b'''set -e
+if test -f visited; then
+    grep -q 'local edits' "$1"
+    sed 's/base/edited/' "$1" >out
+else
+    sed '%s' "$1" >out
+fi
+echo call >>visited
+cat out >"$1"
+rm out
+''' % edit.encode())
+        r.env['GIT_EDITOR'] = 'sh editor'
+        before = a.stat()
+        index = (r.root/'.git/index').read_bytes()
+        yield step(*args, '--', 'a', data=answers)
+        assert (r.root/'visited').read_bytes() == b'call\n' * (2 if case == 'retry' else 1)
+        if case in ('invalid', 'empty', 'error'):
+            assert os.path.samestat(before, a.stat()) and a.read_bytes() == local
+            assert (r.root/'.git/index').read_bytes() == index
+        else:
+            result = prefix + {'rollback': b'local edits\n', 'same': b'local edits\n',
+                               'warn': b'edited \n'}.get(case, b'edited\n')
+            if case == 'same':
+                assert os.path.samestat(before, a.stat()) == (not work)
+            assert a.read_bytes() == (result if work else local)
+            assert r.setup('show', ':a') == (result if staged else original)
+        assert not (r.root/'.git/index.lock').exists()
+    return scenario
+
+
 def patch_policy(destination, case):
     @pin_replaced
     def scenario(r):
-        args = {
-            'work': ('checkout', '-p'), 'restore': ('restore', '-p'),
-            'reset': ('reset', '-p'), 'staged': ('restore', '-Sp'),
-            'both': ('checkout', '-p', 'HEAD'), 'combined': ('restore', '-SWp'),
-            'source': ('restore', '-p', '--source=HEAD^'), 'index': ('reset', '-p', 'HEAD^'),
-            'tree': ('checkout', '-p', 'HEAD^'),
-        }[destination]
+        args = PATCH_DESTINATIONS[destination]
         work = destination not in ('reset', 'staged', 'index')
         staged = destination not in ('work', 'restore', 'source')
         policy = {'same': 'fix', 'crlf': 'fix', 'crlf-error': 'error', 'many': 'error-all', 'limited': 'error', 'blank': 'fix', 'blank-error': 'error',
@@ -6573,8 +6649,14 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
                          'overlay', 'bad-option', 'negative')},
          'checkout.patch-options-multiple': patch_options('checkout', 'multiple'),
          'checkout.patch-options-previous': patch_previous,
+         **{f'checkout.patch-editor-{dest}-{case}': patch_editor(dest, case)
+            for dest in PATCH_DESTINATIONS for case in ('valid', 'invalid', 'retry', 'empty', 'body', 'same')},
+         **{f'checkout.patch-editor-{dest}-{case}': patch_editor(dest, case)
+            for dest in ('restore', 'reset', 'both', 'tree') for case in ('second', 'rollback', 'fix', 'warn', 'error')},
+         **{f'checkout.patch-editor-{dest}-manual': patch_editor(dest, 'manual') for dest in ('work', 'reset', 'both')},
+         **{f'checkout.patch-editor-{dest}-tail': patch_editor(dest, 'tail') for dest in ('restore', 'reset', 'source')},
          **{f'checkout.patch-policy-{dest}-{case}': patch_policy(dest, case)
-            for dest in ('work', 'restore', 'reset', 'staged', 'both', 'combined', 'source', 'index', 'tree')
+            for dest in PATCH_DESTINATIONS
             for case in ('fix', 'error', 'many', 'mixed')},
          **{f'checkout.patch-policy-{dest}-{case}': patch_policy(dest, case)
             for dest in ('source', 'index', 'tree') for case in ('blank', 'blank-error')},
