@@ -1495,6 +1495,136 @@ def rm_recursive_match(r):
     yield step('ls-files', '-z')
 
 
+def add_patch_labels(r):
+    names = ('a space', 'b \nline', 'c\ttab', 'd"quote', 'e\\slash', 'f-é')
+    for name in names:
+        os.utime(r.write(name, b'base\n'), (1600000000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for name in names:
+        r.write(name, b'changed\n')
+    yield step('add', '-p', data=b'n\n' * len(names))
+    yield step('-c', 'core.quotePath=false', 'stage', '-p', data=b'y\n' * len(names))
+    for name in names:
+        assert r.setup('show', ':' + name) == b'changed\n'
+    yield step('diff', '--cached', '--name-only', '-z')
+
+
+def add_patch_null_labels(r):
+    old, new = 'gone \nline', 'new \tname'
+    os.utime(r.write(old, b'old\n'), (1600000000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    (r.root / old).unlink()
+    r.write(new, b'new\n')
+    r.setup('add', '-N', new)
+    yield step('add', '-p', data=b'y\ny\n')
+    assert r.setup('ls-files', '-z') == new.encode() + b'\0'
+    yield step('diff', '--cached', '--name-status', '-z')
+
+
+def menu_update(r):
+    stash_operands(r)
+    r.write('b', b'other edit\n')
+    yield step('add', '-i', data=b'up\n1\n\nst\nu\n*\ns\nqu\n')
+    assert r.setup('show', ':a') == b'worktree edit\n'
+    assert r.setup('show', ':b') == b'other edit\n'
+    yield step('ls-files', '--stage')
+
+
+def menu_revert(r):
+    stash_operands(r)
+    r.setup('add', 'a')
+    r.write('a', b'newer\n')
+    yield step('stage', '--interact', data=b'r\na\n\ns\nu\n*\nq\n')
+    assert r.setup('show', ':a') == b'newer\n'
+    yield step('diff', '--cached')
+
+
+def menu_add(r):
+    stash_operands(r)
+    for name in ('fresh', 'friend', 'other'):
+        r.write(name, name.encode() + b'\n')
+    yield step('add', '-i', data=b'a\n2-\n-3\n\ns\nr\n*\ns\na\n1-2\n\nq\n')
+    assert r.setup('ls-files', 'fresh', 'friend', 'other') == b'fresh\nfriend\n'
+    yield step('diff', '--cached', '--name-only')
+
+
+def menu_prefixes(r):
+    stash_operands(r)
+    for name in ('-dash', '1digit', 'alpha', 'alphabet', 'alps', 'else', 'elsewhere', 'new one'):
+        r.write(name, b'new\n')
+    yield step('add', '-i', data=b'a\nal\nalps,new\n-8\n1,2\n\nq\n')
+    assert r.setup('ls-files', '--', '-dash', '1digit', 'alps', 'new one') == b'-dash\n1digit\nalps\n'
+    yield step('diff', '--cached', '--name-only')
+
+
+def menu_patch_context(r):
+    before = manual_hunks(r)
+    yield step('add', '-iU1', '--no-auto-advance', data=b'p\n1\n\ny\nq\ns\nd\n1\nq\n')
+    assert r.setup('show', ':a') == before.replace(b'03', b'first')
+    yield step('diff', '--cached')
+    yield step('diff')
+
+
+def menu_patch_joined(r):
+    manual_hunks(r)
+    yield step('stage', '-i', '--unified=2', '--inter-hunk-context=16', data=b'p\n*\ny\nd\n*\nq\n')
+    assert r.setup('show', ':a') == (r.root / 'a').read_bytes()
+    yield step('ls-files', '-s')
+
+
+def menu_patch_revisit(r):
+    stash_operands(r)
+    r.write('b', b'other edit\n')
+    yield step('add', '-i', '--no-auto-advance', data=b'p\n*\ny\n>\ny\n<\nn\nq\ns\nq\n')
+    assert r.setup('show', ':a') == b'base\n'
+    assert r.setup('show', ':b') == b'other edit\n'
+    yield step('diff', '--cached', '--name-only')
+
+
+def menu_patch_then_update(r):
+    before = manual_hunks(r)
+    yield step('add', '-i', data=b'p\na\n\ny\nn\ns\nu\n*\ns\nq\n')
+    assert r.setup('show', ':a') == before.replace(b'03', b'first').replace(b'19', b'second')
+    yield step('diff', '--cached')
+
+
+def menu_help(r):
+    stash_operands(r)
+    yield step('add', '-i', data=b'?\n\nh\nu\n?\nwrong\n\np\n\nq\n')
+    assert not r.setup('diff', '--cached', '--name-only')
+
+
+def menu_empty(r):
+    stash_operands(r)
+    r.setup('restore', 'a')
+    yield step('add', '--interactive', data=b'a\nu\np\nr\nd\ns\nq\n')
+    r.write('a', b'\0binary')
+    yield step('add', '-i', data=b'p\nq\n')
+    assert not r.setup('diff', '--cached', '--name-only')
+
+
+def menu_eof(r):
+    stash_operands(r)
+    yield step('add', '-i', data=b'u\n1\n')
+    assert r.setup('show', ':a') == b'worktree edit\n'
+    yield step('add', '-i', data=b'r\n')
+    assert r.setup('show', ':a') == b'worktree edit\n'
+
+
+def menu_literal(r):
+    for name in ('dir/[ab]', 'dir/a', 'dir/b'):
+        os.utime(r.write(name, b'base\n'), (1600000000,) * 2)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for name in ('dir/[ab]', 'dir/a', 'dir/b'):
+        r.write(name, b'modified\n')
+    yield step('--literal-pathspecs', '-C', 'dir', 'add', '-iU1', '.', data=b'p\n1\n\ny\nq\n')
+    assert r.setup('diff', '--cached', '--name-only') == b'dir/[ab]\n'
+    yield step('diff', '--cached')
+
+
 def add_clusters(r):
     stash_operands(r)
     (r.root / 'b').unlink()
@@ -3815,6 +3945,20 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.rm-recursive-match': rm_recursive_match,
          'ordinary.rm-cwd-replacement': rm_cwd_replacement,
          'ordinary.rm-attribute-dirty': rm_attribute_dirty,
+         'ordinary.add-patch-labels': add_patch_labels,
+         'ordinary.add-patch-null-labels': add_patch_null_labels,
+         'ordinary.menu-update': menu_update,
+         'ordinary.menu-revert': menu_revert,
+         'ordinary.menu-add': menu_add,
+         'ordinary.menu-prefixes': menu_prefixes,
+         'ordinary.menu-patch-context': menu_patch_context,
+         'ordinary.menu-patch-joined': menu_patch_joined,
+         'ordinary.menu-patch-revisit': menu_patch_revisit,
+         'ordinary.menu-patch-then-update': menu_patch_then_update,
+         'ordinary.menu-help': menu_help,
+         'ordinary.menu-empty': menu_empty,
+         'ordinary.menu-eof': menu_eof,
+         'ordinary.menu-literal': menu_literal,
          'ordinary.add-clusters': add_clusters,
          'ordinary.add-long-prefixes': add_long_prefixes,
          'ordinary.add-negations': add_negations,

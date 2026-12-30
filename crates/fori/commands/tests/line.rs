@@ -289,6 +289,15 @@ impl Fixture {
         assert!(revert.status.success(), "{revert:?}");
         assert_eq!(self.setup(&["ls-files"])?.stdout, b"a\nd\n");
         self.compare(&["status", "--porcelain", "--", "[b-c]"])?;
+
+        // A later selection must not roll back the first action or take a peer lock.
+        self.write("a", b"first action\n")?;
+        self.install("post-index-change", "echo peer >.git/index.lock")?;
+        let stopped = choose(&["add", "-i"], b"u\n*\na\n*\nq\n")?;
+        assert_eq!(stopped.status.code(), Some(128), "{stopped:?}");
+        assert_eq!(fs::read(self.dir.join(".git/index.lock"))?, b"peer\n");
+        assert_eq!(self.setup(&["show", ":a"])?.stdout, b"first action\n");
+        assert_eq!(self.setup(&["ls-files"])?.stdout, b"a\nd\n");
         Ok(())
     }
 

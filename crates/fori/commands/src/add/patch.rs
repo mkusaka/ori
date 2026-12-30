@@ -14,7 +14,7 @@ use std::io::{self, BufRead, Write};
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
     Menu,
-    Patch,
+    Picked(Settings),
     Configured(Settings),
     Edit,
 }
@@ -131,11 +131,15 @@ pub(crate) fn plan<H: HashKind>(
     if base.index.extension(b"sdir").is_some() {
         return Err(Error::unsupported("patch on sparse index"));
     }
+    let high = ctx.repo.config.boolean("core.quotepath", true)?;
     let paint = paint::Paint::new(ctx)?;
     let mut unified = configured(ctx)?;
-    if let Mode::Configured(settings) = mode {
+    let manual = if let Mode::Configured(settings) | Mode::Picked(settings) = mode {
         settings.apply(&mut unified);
-    }
+        settings.manual
+    } else {
+        false
+    };
     // Menu selections are already literal repository-relative names. Only
     // compile user-supplied pathspecs; do not reinterpret a selected filename.
     let patterns = if matches!(mode, Mode::Configured(_)) && !specs.is_empty() {
@@ -163,6 +167,9 @@ pub(crate) fn plan<H: HashKind>(
             || e.flags.skip_worktree
             || match &patterns {
                 Some(p) => !p.matches(e.path, None)?,
+                None if matches!(mode, Mode::Picked(_)) => {
+                    specs.binary_search_by(|p| p.as_slice().cmp(e.path)).is_err()
+                }
                 None => !specs.is_empty() && !specs.iter().any(|p| super::matches(p, e.path)),
             }
         {
@@ -172,7 +179,7 @@ pub(crate) fn plan<H: HashKind>(
             if let Some(tip) = super::gitlink::<H>(ctx, e.path)?
                 && tip != e.id
             {
-                if mode == Mode::Edit || matches!(mode,Mode::Configured(s) if s.manual) {
+                if mode == Mode::Edit || manual {
                     return Err(Error::unsupported("manual gitlink patch"));
                 }
                 files.push((e, file, Some(tip)));
@@ -197,7 +204,6 @@ pub(crate) fn plan<H: HashKind>(
     let mut workspace = Workspace::default();
     let (mut old, mut new, mut patch) = (Vec::new(), Vec::new(), Vec::new());
     let mut selected = Vec::new();
-    let manual = matches!(mode, Mode::Configured(settings) if settings.manual);
     let mut pending = Vec::new();
     let mut retained = 0usize;
     let mut input = io::stdin().lock();
@@ -213,8 +219,13 @@ pub(crate) fn plan<H: HashKind>(
             // Only the child HEAD is stageable. Never invent a blob for the
             // synthetic 'Subproject commit' lines, or stage a dirty suffix.
             shown = true;
-            let path = String::from_utf8_lossy(e.path);
-            writeln!(ctx.out,"diff --git a/{path} b/{path}\nindex {:.7}..{:.7} 160000\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-Subproject commit {}\n+Subproject commit {tip}",e.id.hex().as_str(),tip.hex().as_str(),e.id).map_err(output_error)?;
+            let (mut header, a, b) = file_header(e.path, high);
+            writeln!(header, "index {:.7}..{:.7} 160000", e.id.hex().as_str(), tip.hex().as_str())
+                .map_err(output_error)?;
+            patch_labels(&mut header, Some(&a), Some(&b));
+            ctx.out.write_all(&header).map_err(output_error)?;
+            writeln!(ctx.out, "@@ -1 +1 @@\n-Subproject commit {}\n+Subproject commit {tip}", e.id)
+                .map_err(output_error)?;
             let decision = answer(ctx.out, &mut input, b"(1/1) Stage this hunk [y,n,q,a,d,?]? ")?;
             ctx.out.write_all(b"\n").map_err(output_error)?;
             if matches!(decision, b'y' | b'a') {
@@ -251,10 +262,7 @@ pub(crate) fn plan<H: HashKind>(
         let before = revision::abbreviated(&store, e.id, &old_hex, minimum)?;
         let after = revision::abbreviated(&store, id, &new_hex, minimum)?;
         workspace.unified(&old, &new, unified, &mut patch)?;
-        let mut header = Vec::new();
-        for part in [b"diff --git a/".as_slice(), e.path, b" b/", e.path, b"\n"] {
-            header.extend_from_slice(part);
-        }
+        let (mut header, a, b) = file_header(e.path, high);
         if file.is_none() {
             writeln!(header, "deleted file mode {:o}", e.mode).map_err(output_error)?;
         }
@@ -297,7 +305,7 @@ pub(crate) fn plan<H: HashKind>(
             }
             continue;
         }
-        labels(&mut header, e.path, (!e.flags.intent_to_add).then_some(b"a/"), file.map(|_| b"b/".as_slice()));
+        patch_labels(&mut header, (!e.flags.intent_to_add).then_some(&a), file.map(|_| b.as_slice()));
         shown = true;
         let mut chosen = Vec::new();
         let mut new_mode = e.mode;
@@ -463,14 +471,25 @@ impl Pieces {
     }
 }
 
-pub(crate) fn labels(header: &mut Vec<u8>, path: &[u8], from: Option<&[u8]>, to: Option<&[u8]>) {
-    for (marker, prefix) in [(b"--- ", from), (b"+++ ", to)] {
+fn file_header(path: &[u8], high: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let [a, b] = [b"a/", b"b/"].map(|prefix| patch_name(prefix, path, high));
+    ([b"diff --git ".as_slice(), &a, b" ", &b, b"\n"].concat(), a, b)
+}
+
+pub(crate) fn patch_name(prefix: &[u8], path: &[u8], high: bool) -> Vec<u8> {
+    let mut name = Vec::new();
+    fori_diff::quote_path(&mut name, &[prefix, path].concat(), high);
+    name
+}
+
+pub(crate) fn patch_labels(header: &mut Vec<u8>, from: Option<&[u8]>, to: Option<&[u8]>) {
+    for (marker, name) in [(b"--- ", from), (b"+++ ", to)] {
         header.extend_from_slice(marker);
-        if let Some(prefix) = prefix {
-            header.extend_from_slice(prefix);
-            header.extend_from_slice(path);
-        } else {
-            header.extend_from_slice(b"/dev/null");
+        let label = name.unwrap_or(b"/dev/null");
+        header.extend_from_slice(label);
+        // Even quoted names containing a space get a timestamp separator.
+        if label.contains(&b' ') {
+            header.push(b'\t');
         }
         header.push(b'\n');
     }

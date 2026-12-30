@@ -8,7 +8,7 @@ use crate::checkout_index::{self, Recipe};
 use crate::stage::Snapshot;
 use crate::{
     ExitStatus,
-    add::patch::{Edit, pieces::Pieces},
+    add::patch::{Edit, patch_labels, patch_name, pieces::Pieces},
     output_error, working,
 };
 use fori_core::Id;
@@ -900,25 +900,6 @@ fn collect<H: HashKind>(
         files.push(Some(File { name: name.to_vec(), old, new, stat, recipe, index, before, after }));
     }
     Ok((files, updates))
-}
-
-fn patch_name(prefix: &[u8], path: &[u8], high: bool) -> Vec<u8> {
-    let mut name = Vec::new();
-    fori_diff::quote_path(&mut name, &[prefix, path].concat(), high);
-    name
-}
-
-fn patch_labels(header: &mut Vec<u8>, from: Option<&[u8]>, to: Option<&[u8]>) {
-    for (marker, name) in [(b"--- ", from), (b"+++ ", to)] {
-        header.extend_from_slice(marker);
-        let label = name.unwrap_or(b"/dev/null");
-        header.extend_from_slice(label);
-        // Even quoted names containing a space get a timestamp separator.
-        if label.contains(&b' ') {
-            header.push(b'\t');
-        }
-        header.push(b'\n');
-    }
 }
 
 fn interact<H: HashKind>(

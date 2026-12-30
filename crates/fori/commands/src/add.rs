@@ -27,6 +27,7 @@ use std::{
 struct Options<'a> {
     update: bool,
     resolved: bool,
+    picked: bool,
     update_index: bool,
     sparse: bool,
     rules: Option<crate::sparse_checkout::Rules>,
@@ -226,8 +227,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     settings.context = usize::try_from(context).ok();
     settings.inter_hunk = usize::try_from(inter_hunk).ok();
-    let mode =
-        patch.then_some(patch::Mode::Patch).or(menu.then_some(patch::Mode::Menu)).or(edit.then_some(patch::Mode::Edit));
+    let mode = patch
+        .then_some(patch::Mode::Configured(settings))
+        .or(menu.then_some(patch::Mode::Menu))
+        .or(edit.then_some(patch::Mode::Edit));
     if (patch || menu) && opts.dry {
         return Err(Error::invalid("options '--dry-run' and '--interactive/--patch' cannot be used together"));
     }
@@ -297,7 +300,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::unsupported("interactive sparse staging"));
         }
         if opts.dry
-            || mode == patch::Mode::Menu && settings != patch::Settings::default()
             || opts.intent
             || opts.chmod.is_some()
             || opts.update
@@ -316,14 +318,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if mode == patch::Mode::Menu {
             let paths: Vec<_> = opts.paths.iter().map(|p| OsStr::from_bytes(p).to_owned()).collect();
             return match ctx.repo.layout.format {
-                Format::Sha1 => interactive::run::<Sha1>(ctx, &paths),
-                Format::Sha256 => interactive::run::<Sha256>(ctx, &paths),
+                Format::Sha1 => interactive::run::<Sha1>(ctx, &paths, settings),
+                Format::Sha256 => interactive::run::<Sha256>(ctx, &paths, settings),
             };
         }
-        let (specs, mode) = if mode == patch::Mode::Patch {
-            (opts.paths.iter().map(|path| path.to_vec()).collect::<Vec<_>>(), patch::Mode::Configured(settings))
+        let specs = if mode == patch::Mode::Edit {
+            opts.paths.iter().map(|path| normalize(&ctx.repo.layout.prefix, path)).collect::<Result<Vec<_>>>()?
         } else {
-            (opts.paths.iter().map(|path| normalize(&ctx.repo.layout.prefix, path)).collect::<Result<Vec<_>>>()?, mode)
+            opts.paths.iter().map(|path| path.to_vec()).collect()
         };
         return match ctx.repo.layout.format {
             Format::Sha1 => patch::select(ctx, Snapshot::<Sha1>::read(&ctx.repo.layout.index_file)?, &specs, mode),
@@ -865,6 +867,9 @@ fn plan<H: HashKind>(
         if !included(name) {
             return Ok(false);
         }
+        if opts.picked {
+            return Ok(specs.binary_search_by(|path| path.as_slice().cmp(name)).is_ok());
+        }
         if opts.update_index {
             // update-index takes literal entries. A directory can only be
             // the gitlink itself, never a request to add its contents.
@@ -922,8 +927,9 @@ fn plan<H: HashKind>(
     };
     let mut cursor = base.index.cursor();
     cursor.seek(start)?;
-    let mut seen = vec![(false, false); specs.len()];
-    if !specs.is_empty() {
+    // Menu paths came from this exact scan and are already sorted and matched.
+    let mut seen = vec![(false, false); if opts.picked { 0 } else { specs.len() }];
+    if !seen.is_empty() {
         for actual in &scan.tracked {
             let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
             let skip = entry.flags.skip_worktree && skipped(actual);
