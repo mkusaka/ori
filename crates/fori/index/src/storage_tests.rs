@@ -369,6 +369,69 @@ fn sparse_marker_is_required_even_after_the_last_tree_closes() -> Result<()> {
 }
 
 #[test]
+fn split_sparse_marker_precedes_the_first_deferred_monitor() -> Result<()> {
+    use fori_core::Reason;
+
+    let tree = Entry::<Sha1> {
+        path: b"a/",
+        stage: 0,
+        mode: 0o040000,
+        id: Id::null(),
+        flags: Flags { skip_worktree: true, ..Default::default() },
+        stat: StatData::default(),
+    };
+    let marker = b"sdir\0\0\0\0";
+    let mut bytes = b"DIRC\0\0\0\x04\0\0\0\x01".to_vec();
+    encode::entry(&mut bytes, tree, true, b"")?;
+    bytes.extend_from_slice(marker);
+    encode::finish::<Sha1>(&mut bytes, 0, false)?;
+    let base = Index::<Sha1>::parse(bytes)?;
+    let expand = |delete: bool, extensions: &[u8]| -> Result<Result<Index<Sha1>>> {
+        let mut link = base.checksum().as_bytes().to_vec();
+        bitmap::write(&mut link, &[u64::from(delete)])?;
+        bitmap::write(&mut link, &[])?;
+        let mut delta = encoded(4, &[(b"z", 0)])?;
+        delta.truncate(delta.len() - Sha1::LEN);
+        delta.extend_from_slice(b"link");
+        delta.extend_from_slice(&(link.len() as u32).to_be_bytes());
+        delta.extend_from_slice(&link);
+        delta.extend_from_slice(b"IEOT\0\0\0\0");
+        delta.extend_from_slice(extensions);
+        encode::finish::<Sha1>(&mut delta, 0, false)?;
+        let parsed = Index::<Sha1>::parse(delta)?;
+        assert!(parsed.monitor.is_none());
+        Ok(parsed.expand_split(&base))
+    };
+
+    // The base marker is not forwarded. Even an invalid monitor version
+    // must wait for the inherited tree's missing marker to be diagnosed.
+    let invalid = b"FSMN\0\0\0\x04\0\0\0\x03";
+    assert!(matches!(expand(false, invalid)?, Err(e) if matches!(e.reason(), Reason::Corrupt(_))));
+    assert!(matches!(expand(true, invalid)?, Err(e)
+        if matches!(e.reason(), Reason::Unsupported(s) if s == "fsmonitor version")));
+    let mut extensions = marker.to_vec();
+    extensions.extend_from_slice(b"sdir\0\0\0\x01!");
+    bitmap::Monitor::baseline(b"first", 2)?.write(&mut extensions, &[2])?;
+    extensions.extend_from_slice(invalid);
+    let merged = expand(false, &extensions)??;
+    assert!(merged.layout.sparse);
+    assert_eq!(merged.extension(b"sdir"), Some(b"".as_slice()));
+    assert_eq!(merged.extension(b"link"), None);
+    assert_eq!(merged.extension(b"IEOT"), None);
+    assert_eq!(merged.monitor.as_ref().ok_or_else(bad)?.token, b"first");
+    assert_eq!(merged.row(0)?.path, b"a/");
+    assert!(merged.row(0)?.flags.fsmonitor_valid);
+    assert_eq!(merged.row(1)?.path, b"z");
+    assert!(!merged.row(1)?.flags.fsmonitor_valid);
+    merged.verify_checksum()?;
+    let plain = expand(true, b"")??;
+    assert!(!plain.layout.sparse);
+    assert_eq!(plain.len(), 1);
+    assert_eq!(plain.row(0)?.path, b"z");
+    Ok(())
+}
+
+#[test]
 fn closing_nested_directories_keeps_only_shared_ancestors() -> Result<()> {
     let image = entries(
         4,

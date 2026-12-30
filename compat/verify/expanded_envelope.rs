@@ -6,7 +6,7 @@ pub(super) fn recover_body<'a>(buffer: &'a mut Vec<u8>, trailer: &[u8], v: u32, 
     requires old(buffer)@.len() >= 12, old(buffer)@.take(4) == seq![b'D', b'I', b'R', b'C'],
         2 <= v <= 4, stat_words::be(old(buffer)@, 4) == v, stat_words::be(old(buffer)@, 8) == count,
     ensures r.body@ == old(buffer)@, r.rows@ == old(buffer)@.skip(12), r.version == v, r.count == count,
-        r.trailer@ == trailer@,
+        r.trailer@ == trailer@, final(buffer)@ == r.body@ + trailer@,
 {
     let ghost original = buffer@;
     buffer.extend_from_slice(trailer);

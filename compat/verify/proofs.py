@@ -1645,6 +1645,9 @@ PROOFS = [
         ("ordered", INDEX_VALIDATE, "(stage(old) != 0) & ", "", "postcondition not satisfied"),
         ("decide", MERGED_BYTES, "Err(Stop::Policy(i, err)),", "Err(Stop::Limit(i)),", "postcondition not satisfied"),
         ("decide", MERGED_BYTES, "Err(Stop::Limit(rows.len()))", "Ok(seen)", "postcondition not satisfied"),
+        ("admit", INDEX_EXTENSION, "|| sparse && sdir.is_none()", "|| sparse && link.is_none()", "postcondition not satisfied"),
+        ("monitor", INDEX_METADATA, "Ok(get(bytes, rows, &[0x46, 0x53, 0x4d, 0x4e]))", "Ok(marker)", "postcondition not satisfied"),
+        ("admit", MERGED_BYTES, "metadata::monitor(image, table, false, sparse, width)", "metadata::monitor(image, table, false, false, width)", "postcondition not satisfied"),
     ]),
     ("F65", "verus", "compat/verify/fori_compare.rs", set(), [
         ("compare", SPLIT_WALK, "(0, 0);", "(1, 0);", "invariant not satisfied before loop"),

@@ -2963,6 +2963,36 @@ single-pass parser. It establishes precedence between compact row policy
 and name storage, not validation of the enclosing `Layout::read` closure,
 full directory ranges, extension admission or allocation failures.
 
+### F115 — admit the merged sparse marker before selecting the monitor (F64 root)
+
+A base may contribute a sparse directory without contributing its `sdir`
+extension. Conversely, deleting the last tree removes the need for that
+marker. The input delta can also carry a deferred `FSMN`: after expansion
+there is no `link` to justify deferring it again.
+
+`merged_bytes.rs::named` proves that every projected row has a nonempty
+path. A replacement takes its base name, and a direct addition is past
+the anonymous prefix. On successful F114 validation, `validate_prefix`
+returns the cumulative tree flag with a witness covering the entire
+merged count. Storage and policy failures do not enter metadata admission.
+The separate F110 extension framing check still runs independently.
+
+`expanded_envelope.rs::recover_body` exposes the final buffer as the
+recovered body followed by the supplied trailer. `trailer` proves that a
+first matching payload bounded by the body is unchanged on that larger
+slice. `admit` uses F110's actual destination table and calls production
+`metadata::monitor` on the full image. All `link` records are absent.
+The first `sdir` and `FSMN` payloads equal those in the delta. A missing
+required marker gives `Invalid`; a nonempty first marker gives
+`SparsePayload`. Otherwise the result is the first monitor payload or
+absence, never a deferral caused by the old link.
+
+The regression keeps or deletes an inherited tree, varies the marker,
+and checks duplicate markers and monitors, including a deferred invalid
+version. F114's input and callback assumptions still apply. The proof
+ends at payload selection, not monitor bitmap decoding, token freshness,
+checksum validation or the enclosing `Index::decode` closure.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

@@ -3,6 +3,7 @@ use super::{Flags, StatData, dispatch::Extension, expanded_envelope, expand, for
     envelope, merged_reader as reader, name, reparsed, sections, slot, stat_words, storage, streaming, survivors};
 use origins::{Entry, Origin, Original, Source, bounded, position, projected, selected};
 use super::row_validation::{self as policy, Row};
+use super::{extension::Failure, metadata};
 use survivors::{Survivor, layout, monotone};
 use vstd::prelude::*;
 verus! {
@@ -618,10 +619,37 @@ fn decide<'a>(rows: &[Row<'a>], first: Row<'a>, total: usize) -> (r: Result<bool
     }
 }
 
+// Anonymous updates borrow their base path. Only named delta entries can
+// appear directly in the merged table, even when every base row is deleted.
+proof fn named(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, i: int, row: Row)
+    requires valid(x), sourced(x, slots, cuts, i, row),
+    ensures row.path.len() > 0,
+{
+    let e = choose|e: Disk| from(x, slots, cuts, i, e) && #[trigger] represents(row, e);
+    let src = choose|s: Source| #[trigger] origins::at(slots, cuts, x.start, i as usize, s) &&
+        available(x, s) && matches(x, s, e);
+    match src {
+        Source::Base((j, _)) => { assert(x.original@[j as int].entry.path.len() > 0); },
+        Source::Addition(j) => { assert(x.delta@[j as int].path.len() > 0); },
+    }
+}
+
+spec fn admitted_rows(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, total: usize, sparse: bool,
+    rows: Seq<Row>, first: Row) -> bool {
+    &&& rows.len() == total && first.path.len() == 0
+    &&& clean_prefix(rows, first, total as int) && sparse == policy::trees(rows, total as int)
+    &&& forall|i: int| 0 <= i < total ==> sourced(x, slots, cuts, i, #[trigger] rows[i]) && rows[i].path.len() > 0
+}
+
+spec fn validated(x: Inputs, slots: Seq<Origin>, cuts: Seq<usize>, total: usize, sparse: bool) -> bool {
+    exists|rows: Seq<Row>, first: Row| #[trigger] admitted_rows(x, slots, cuts, total, sparse, rows, first)
+}
+
 fn validate_prefix(body: &[u8], names: &[u8], width: u8, spans: &[storage::Span], total: usize, limit: usize,
-    x: Ghost<Inputs>, slots: Ghost<Seq<Origin>>, cuts: Ghost<Seq<usize>>)
-    requires table(x@, slots@, cuts@, body@, names@, width, spans@), spans.len() <= total,
+    x: Ghost<Inputs>, slots: Ghost<Seq<Origin>>, cuts: Ghost<Seq<usize>>) -> (r: Option<bool>)
+    requires valid(x@), table(x@, slots@, cuts@, body@, names@, width, spans@), spans.len() <= total,
         spans.len() < total ==> refused(x@, slots@, cuts@, spans.len(), names@, limit),
+    ensures r is Some ==> validated(x@, slots@, cuts@, total, r->Some_0),
 {
     let rows = inspect(body, names, width, spans, false, x, slots, cuts);
     let first = Row { path: &[], bits: 0, extra: 0, mode: 0 };
@@ -630,14 +658,24 @@ fn validate_prefix(body: &[u8], names: &[u8], width: u8, spans: &[storage::Span]
             assert(i < total && clean_prefix(rows@, first, i as int));
             assert(sourced(x@, slots@, cuts@, i as int, rows@[i as int]));
             assert(policy::issue(rows@, first, i as int) == Some(err));
+            None
         },
         Err(Stop::Limit(i)) => {
             assert(i < total && refused(x@, slots@, cuts@, i, names@, limit));
             assert(clean_prefix(rows@, first, i as int));
+            None
         },
         Ok(seen) => {
             assert(rows.len() == total && clean_prefix(rows@, first, total as int));
             assert(seen == policy::trees(rows@, total as int));
+            proof {
+                assert forall|i: int| 0 <= i < total implies #[trigger] rows@[i].path.len() > 0 by {
+                    named(x@, slots@, cuts@, i, rows@[i]);
+                }
+                assert(admitted_rows(x@, slots@, cuts@, total, seen, rows@, first));
+                assert(validated(x@, slots@, cuts@, total, seen));
+            }
+            Some(seen)
         },
     }
 }
@@ -761,6 +799,7 @@ fn seal(x: Inputs, slots: &[Origin], cuts: &[usize], v: u32, mut out: expand::Pl
         decoded.body@.take(stop as int), out.previous));
     assert(decoded.rows@.skip(stop - 12) =~= decoded.body@.skip(stop as int));
     assert(decoded.rows@.skip(stop - 12) == forward::kept(ext@, source@, ext@.len() as int, true));
+    let mut sparse = None;
     let unread = if let Some(size) = width {
         let ghost bytes = decoded.body@.take(stop as int);
         let ghost following = decoded.body@.skip(stop as int);
@@ -787,24 +826,35 @@ fn seal(x: Inputs, slots: &[Origin], cuts: &[usize], v: u32, mut out: expand::Pl
                         assert(spans.len() == i);
                     },
                 }
-                validate_prefix(decoded.body, names.as_slice(), size, spans.as_slice(), total, limit,
+                sparse = validate_prefix(decoded.body, names.as_slice(), size, spans.as_slice(), total, limit,
                     Ghost(x), Ghost(slots@), Ghost(cuts@));
             } else { assert(decoded.body.len() > u32::MAX); }
         }
         Some(cursor)
     } else { None };
-    extensions(source, start, end, &ext, decoded.body, decoded.rows, stop, tag, unread);
+    let ghost body = decoded.body@;
+    let table = extensions(source, start, end, &ext, decoded.body, decoded.rows, stop, tag, unread);
+    if let Some(seen) = sparse {
+        assert(validated(x, slots@, cuts@, total, seen));
+        let image = out.bytes.as_slice();
+        assert(image@.take(body.len() as int) =~= body);
+        let selected = admit(image, &table, seen, width.unwrap() as usize,
+            Ghost(body), Ghost(source@), Ghost(ext@), Ghost(start), Ghost(end), Ghost(stop));
+        assert(selection(source@, ext@, seen, selected));
+    }
 }
 
 // F110: use the recovered row region, not a fresh copy of the extensions.
 fn extensions(source: &[u8], start: usize, end: usize, ext: &[Extension],
-    body: &[u8], rows: &[u8], stop: usize, tag: &[u8; 4], unread: Option<&[u8]>)
+    body: &[u8], rows: &[u8], stop: usize, tag: &[u8; 4], unread: Option<&[u8]>) -> (out: Vec<Extension>)
     requires unread is Some ==> unread->Some_0@ == body@.skip(stop as int),
         start <= end <= source.len(), 12 <= stop <= body.len(),
         sections::parse(source@.subrange(start as int, end as int), end, Seq::empty()) == Ok(ext@),
         sections::bounded(ext@, start as int, end as int),
         rows@ == body@.skip(12),
         rows@.skip(stop - 12) == forward::kept(ext@, source@, ext@.len() as int, true),
+    ensures sections::bounded(out@, stop as int, body.len() as int),
+        reparsed::retained(source@, ext@, body@, out@, true),
 {
     let rest = &rows[stop - 12..];
     assert(rest@ =~= body@.skip(stop as int));
@@ -824,5 +874,59 @@ fn extensions(source: &[u8], start: usize, end: usize, ext: &[Extension],
         reparsed::preserved(source@, start, end, ext@, body@, cut, decoded@, true, *tag);
     }
     reparsed::compare::<true>(source, ext, body, &decoded, tag);
+    decoded
+}
+
+// F115: the real metadata reader receives the whole image, not just the
+// body used to compute the offsets. An arbitrary trailer cannot change a hit.
+proof fn trailer(body: Seq<u8>, image: Seq<u8>, rows: Seq<Extension>, stop: usize, tag: [u8; 4])
+    requires body.len() <= image.len(), image.take(body.len() as int) == body,
+        sections::bounded(rows, stop as int, body.len() as int),
+    ensures metadata::payload(image, rows, tag) == metadata::payload(body, rows, tag),
+{
+    let i = choose|i: int| metadata::first(rows, tag, i);
+    if metadata::first(rows, tag, i) {
+        let range = rows[i].payload;
+        let a = range.start as int;
+        let b = range.end as int;
+        assert(0 <= a <= b <= body.len());
+        assert(image.subrange(a, b) =~= body.subrange(a, b));
+    }
+}
+
+spec fn selection(source: Seq<u8>, ext: Seq<Extension>, sparse: bool,
+    result: Result<Option<&[u8]>, Failure>) -> bool {
+    let marker = metadata::payload(source, ext, [b's', b'd', b'i', b'r']);
+    if sparse && marker is None { result == Err(Failure::Invalid) }
+    else if marker is Some && marker->Some_0.len() > 0 { result == Err(Failure::SparsePayload) }
+    else {
+        result is Ok && metadata::view(result->Ok_0) == metadata::payload(source, ext, [b'F', b'S', b'M', b'N'])
+    }
+}
+
+fn admit<'a>(image: &'a [u8], table: &[Extension], sparse: bool, width: usize,
+    body: Ghost<Seq<u8>>, source: Ghost<Seq<u8>>, ext: Ghost<Seq<Extension>>,
+    start: Ghost<usize>, end: Ghost<usize>, stop: Ghost<usize>) -> (r: Result<Option<&'a [u8]>, Failure>)
+    requires body@.len() <= image.len(), image@.take(body@.len() as int) == body@,
+        sections::bounded(ext@, start@ as int, end@ as int), end@ <= source@.len(),
+        sections::bounded(table@, stop@ as int, body@.len() as int),
+        reparsed::retained(source@, ext@, body@, table@, true),
+    ensures selection(source@, ext@, sparse, r),
+{
+    proof {
+        let link = [b'l', b'i', b'n', b'k'];
+        let marker = [b's', b'd', b'i', b'r'];
+        let monitor = [b'F', b'S', b'M', b'N'];
+        reparsed::preserved(source@, start@, end@, ext@, body@, stop@, table@, true, link);
+        reparsed::preserved(source@, start@, end@, ext@, body@, stop@, table@, true, marker);
+        reparsed::preserved(source@, start@, end@, ext@, body@, stop@, table@, true, monitor);
+        trailer(body@, image@, table@, stop@, link);
+        trailer(body@, image@, table@, stop@, marker);
+        trailer(body@, image@, table@, stop@, monitor);
+        assert(metadata::payload(image@, table@, link) is None);
+        assert(metadata::payload(image@, table@, marker) == metadata::payload(source@, ext@, marker));
+        assert(metadata::payload(image@, table@, monitor) == metadata::payload(source@, ext@, monitor));
+    }
+    metadata::monitor(image, table, false, sparse, width)
 }
 }
