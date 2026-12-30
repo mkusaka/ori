@@ -964,9 +964,28 @@ class MixedJobs(unittest.TestCase):
         costs = [sum(SEQUENCE_COST[p['kind']].get(p['case'], 75) for p in j['pairs']) for j in jobs]
         self.assertLessEqual(max(costs), min(costs) * 1.2)
 
+    def test_sequence_cpu_diagnostic_is_optional_and_excludes_other_host_details(self):
+        workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
+        restore = workflow.split('transfer.sh restore-sequence clients.tar\n', 1)[1].split('      - name:', 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / 'fori-work/fori'
+            cli.parent.mkdir()
+            cli.touch(mode=0o755)
+            for status, expected in [(0, 'example CPU'), (1, 'unknown')]:
+                env = dict(os.environ, HOME=tmp, GITHUB_ENV=str(Path(tmp) / 'env'))
+                stub = 'lscpu() { printf "Model name:  example CPU\\nOther: ignored\\n"; return %d; }\n' % status
+                result = subprocess.run(['bash', '-eo', 'pipefail', '-c', stub + restore],
+                                        env=env, capture_output=True, text=True, check=True)
+                self.assertEqual(result.stdout, f'Sequence CPU: {expected}\n')
+                self.assertIn(f'FORI={cli}\n', Path(env['GITHUB_ENV']).read_text())
+
     def test_sequence_failed_trial_retains_distinct_evidence(self):
         action = (Path(__file__).resolve().parents[2] / 'ci/sequence/action.yml').read_text()
-        script, upload = action.split('      run: |\n', 1)[1].split('    - if: always()', 1)
+        script, upload = action.split('      run: |\n', 1)[1].split(
+            "    - if: ${{ always() && steps.trial.outputs.dir != '' }}", 1)
+        for member in ('sequence.jsonl', 'sequence.stderr'):
+            self.assertIn('${{ steps.trial.outputs.dir }}/' + member, upload)
+        self.assertNotIn('runner.temp', upload)
         self.assertIn('name: sequence-${{ inputs.kind }}-${{ inputs.case }}-${{ inputs.producer }}', upload)
         self.assertIn('if-no-files-found: error', upload)
         with tempfile.TemporaryDirectory(prefix='sequence trials ') as tmp:
@@ -974,19 +993,48 @@ class MixedJobs(unittest.TestCase):
             (root / 'sequence_interrupt.py').write_text(
                 'import sys\nprint(" ".join(sys.argv[1:]))\n'
                 'if sys.argv[-1] == "GF":\n    print("trial failed", file=sys.stderr)\n    sys.exit(1)\n')
-            self.assertIn('/sequence.stderr', upload)
+            stale = root / 'sequence-sha1-files-detach-GF'
+            stale.mkdir()
+            (stale / 'sequence.jsonl').write_text('previous')
+            output = root / 'outputs'
+            logs = {}
             for producer, status in [('GF', 1), ('FG', 0)]:
+                output.write_text('')
                 env = dict(os.environ, KIND='sha1-files', CASE='detach', PRODUCER=producer,
-                           SUITE=tmp, RUNNER_TEMP=tmp)
+                           SUITE=tmp, RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(output))
                 trial = subprocess.run(['bash', '-eo', 'pipefail', '-c', script], env=env,
                                        capture_output=True, text=True)
                 self.assertEqual(trial.returncode, status)
                 self.assertEqual(trial.stderr, 'trial failed\n' if status else '')
-                diagnostic = root / f'sequence-sha1-files-detach-{producer}' / 'sequence.stderr'
-                self.assertEqual(diagnostic.read_text(), trial.stderr)
-            for producer in ('GF', 'FG'):
-                log = root / f'sequence-sha1-files-detach-{producer}' / 'sequence.jsonl'
+                directory = Path(output.read_text().removeprefix('dir=').strip())
+                self.assertEqual(directory.parent, root)
+                self.assertEqual((directory / 'sequence.stderr').read_text(), trial.stderr)
+                logs[producer] = directory / 'sequence.jsonl'
+            self.assertEqual((stale / 'sequence.jsonl').read_text(), 'previous')
+            for producer, log in logs.items():
                 self.assertEqual(log.read_text(), f'sha1-files --case detach --producer {producer}\n')
+
+    def test_empty_trace_or_failed_reservation_cannot_publish_success(self):
+        action = (Path(__file__).resolve().parents[2] / 'ci/sequence/action.yml').read_text()
+        script = action.split('      run: |\n', 1)[1].split('    - if:', 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / 'outputs'
+            suite = root / 'sequence_interrupt.py'
+            for parent, code, status in [(root / 'absent', 'pass', 1), (root, 'pass', 1),
+                                         (root, 'raise SystemExit(17)', 17)]:
+                output.write_text('')
+                suite.write_text(code)
+                env = dict(os.environ, KIND='sha1-files', CASE='detach', PRODUCER='GF',
+                           SUITE=tmp, RUNNER_TEMP=str(parent), GITHUB_OUTPUT=str(output))
+                trial = subprocess.run(['bash', '-eo', 'pipefail', '-c', script], env=env, capture_output=True)
+                if parent == root:
+                    self.assertEqual(trial.returncode, status)
+                    directory = Path(output.read_text().removeprefix('dir=').strip())
+                    self.assertEqual((directory / 'sequence.jsonl').read_bytes(), b'')
+                else:
+                    self.assertNotEqual(trial.returncode, 0)
+                    self.assertEqual(output.read_text(), '')
 
     def test_overlap_keeps_native_builds_independent_and_metrics_on_release(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()

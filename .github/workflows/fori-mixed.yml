@@ -325,6 +325,9 @@ jobs:
         run: |
           bash crates/fori/ci/transfer.sh restore-sequence clients.tar
           test -x "$HOME/fori-work/fori"
+          # One runner label can cover several CPU models. Keep this outside trial timings.
+          model=$(LC_ALL=C lscpu | awk '/^Model name:/ {sub(/^Model name:[[:space:]]*/, ""); print}') || model=''
+          echo "Sequence CPU: ${model:-unknown}"
           echo "FORI=$HOME/fori-work/fori" >> "$GITHUB_ENV"
           echo "FORI_GIT=$HOME/fori-work/upstream-install/bin/git" >> "$GITHUB_ENV"
       - name: ${{ matrix.pairs[0].kind }} ${{ matrix.pairs[0].case }} GF

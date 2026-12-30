@@ -119,6 +119,29 @@ The replay sums GF and FG step seconds, including each composite's trace publica
 
 The replay requires the original attempt, successful prerequisites, six assigned shards and all 48 named trial intervals. It returns 0 for successful jobs, 1 for a complete timing sample with failed trials, and 2 for invalid or incomplete input. It checks scheduling, not archive contents or recovery. Review traces and setup failures separately before refreshing weights; never treat missing trials as zero-cost.
 
+Before moving pairs based on a fast shard, also run:
+
+```sh
+python3 replay_sequence_jobs.py DIRECTORY FULL_HEAD_SHA --workload
+```
+
+This requires the matching `artifacts.json` and 48 original trace ZIPs.
+It runs the sequence reviewer below and rejects incomplete traces, mismatched
+verdicts and site exceptions before computing rates. Ordinary unclassified
+differences still return 1. `sites` counts injections across both directions,
+not individual recovery actions. `ms/site` includes setup inside each trial
+and its upload. The peer is the opposite hash with the same backend and case.
+`relative-ms/site` divides this pair's rate by its peer's. `site-key-delta`
+counts keys found on only one side (direction, phase, ordinal, target and
+fault). Even equal counts need not mean equal work. Use the two job IDs to
+compare `Sequence CPU:` in their client restore logs. An unknown model, or
+a missing line in an earlier run, is not evidence of identical hardware.
+These ratios neither measure product speed nor change placement automatically.
+
+Each trial reserves a fresh directory. Even a failed trial can publish from
+that directory, but a failed reservation has no upload path. A successful
+process with an empty trace fails the step. Empty stderr is normal.
+
 Each GF and FG trial has a separate ten-minute step, process, temporary repository and `sequence-<kind>-<case>-<producer>` artifact containing `sequence.jsonl` and, for new runs, `sequence.stderr`. If the first baseline is absent, inspect stderr for setup, guard or producer failures before attributing the result to recovery. A failed trial does not skip later steps, but a failed client verification stops the shard. Check all 48 trial steps and traces, not just the first failing step of each job. Manual kind selections may leave slots unused.
 
 For full runs use `python3 -B tests/compat/sequence_results.py RUN_ID --before OLD_RUN_ID` from `crates/fori`, with the two numeric directories containing `jobs.json`, `artifacts.json` and the original ZIPs. For older one-job-per-trial runs use `jobs.json` and timestamped `JOB_ID.log` files. Use the original attempt and complete job and artifact lists. The reviewer checks the run, revision, step verdicts and trace inventory. It expects both faults at every advertised write and all recovery actions in every phase. Missing or contradictory traces are excluded and fail the review. An exception is a failed site, not an action result. Unclassified actions fail the current run; a later classification is distinct from equality. A missing action on either side proves neither repair nor regression. The reader cannot repeat live checks of the repository or prove that a native-only preflight ran.

@@ -1,15 +1,19 @@
 """Offline controls for sequence step attribution and scheduling estimates."""
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
+import hashlib
 from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from mixed_jobs import KINDS, SEQUENCE_COST, sequence_jobs
 from replay_sequence_jobs import CASES, RESTORE, replay
+from sequence_results import TRIALS
+from test_sequence_results import rows
 
 
 HEAD = 'a' * 40
@@ -74,11 +78,78 @@ class SequenceJobs(unittest.TestCase):
                                   runner_id=10+i, status='completed', labels=['linux'], steps=steps,
                                   created_at=stamp(min(20, start))))
 
-    def run_snapshot(self):
+    def run_snapshot(self, *, workload=False):
         (self.root / 'jobs.json').write_text(json.dumps(dict(total_count=len(self.jobs), jobs=self.jobs[::-1])))
         with redirect_stdout(StringIO()) as output:
-            result = replay(self.root, HEAD)
+            result = replay(self.root, HEAD, with_workload=workload)
         return result, output.getvalue()
+
+    def archives(self, change=None):
+        items = []
+        for trial in TRIALS:
+            name = 'sequence-' + '-'.join(trial)
+            path = self.root / (name + '.zip')
+            data = rows(*trial[1:])
+            if change and trial == ('sha1-files', 'detach', 'GF'):
+                change(data)
+            with ZipFile(path, 'w') as archive:
+                archive.writestr('sequence.jsonl', '\n'.join(map(json.dumps, data)))
+                archive.writestr('sequence.stderr', '')
+            items.append(dict(id=len(items)+1, name=name, workflow_run=dict(id=42, head_sha=HEAD),
+                              digest='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()))
+        self.manifest(items)
+        return items
+
+    def manifest(self, items):
+        (self.root / 'artifacts.json').write_text(json.dumps(dict(total_count=len(items), artifacts=items[::-1])))
+
+    def test_workload_counts_injections_not_actions_and_uses_observed_owners(self):
+        def extra_write(data):
+            data[0]['writes'].append([2, 'extra'])
+            data.extend([dict(row, site=[2, 'extra', row['site'][-1]]) for row in data[1:]])
+        self.archives(extra_write)
+        status, text = self.run_snapshot(workload=True)
+        self.assertEqual(status, 0)
+        self.assertEqual(text.count('relative-ms/site='), 24)
+        self.assertIn('pair job=102 sha1-files detach seconds=2 sites=6 ms/site=333.3 '
+                      'peer-job=102 peer-sites=4 site-key-delta=2 relative-ms/site=0.667', text)
+        self.assertIn('pair job=105 sha256-reftable rebase seconds=2 sites=12', text)
+        self.assertNotIn('ms/site', self.run_snapshot()[1])
+
+    def test_equal_counts_do_not_hide_different_targets(self):
+        def moved(data):
+            data[0]['writes'][0][1] = 'different'
+            for row in data[1:]:
+                row['site'][1] = 'different'
+        self.archives(moved)
+        _, text = self.run_snapshot(workload=True)
+        self.assertIn('peer-sites=4 site-key-delta=4 relative-ms/site=1.000', text)
+
+    def test_incomplete_or_ambiguous_workload_is_not_a_cost(self):
+        items = self.archives()
+        for invalid in (items[:-1], [dict(items[0], digest='bad'), *items[1:]],
+                        [dict(items[0], id=2), *items[1:]]):
+            self.manifest(invalid)
+            with self.assertRaises(ValueError):
+                self.run_snapshot(workload=True)
+        self.archives(lambda data: data.pop())
+        with self.assertRaisesRegex(ValueError, '48 verified'):
+            self.run_snapshot(workload=True)
+
+    def test_ordinary_difference_remains_red_but_exception_blocks_rates(self):
+        self.jobs[2]['conclusion'] = 'failure'
+        trial = next(s for s in self.jobs[2]['steps'] if s['name'] == 'sha1-files detach GF')
+        trial['conclusion'] = 'failure'
+        self.archives(lambda data: data[1]['controls'].update(abort=[0, 1, 'delta', '', '']))
+        status, text = self.run_snapshot(workload=True)
+        self.assertEqual(status, 1)
+        self.assertIn('failed-steps=1/48', text)
+        self.assertIn('relative-ms/site=', text)
+        def exception(data):
+            data[1] = dict(case=data[1]['case'], site=data[1]['site'], error='trial interrupted')
+        self.archives(exception)
+        with self.assertRaisesRegex(ValueError, 'site exceptions'):
+            self.run_snapshot(workload=True)
 
     def test_order_independent_old_plan_and_wait_preserved(self):
         status, text = self.run_snapshot()
