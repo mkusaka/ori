@@ -56,8 +56,8 @@ impl<'a, H: HashKind> Search<'a, H> {
         })
     }
 
-    // Convert each note independently. A failed conversion keeps just that note's original bytes.
-    fn collect(&mut self, id: Id<H>, message: Option<&[u8]>) -> Result<()> {
+    // Keep original bytes for matching even when a note cannot be sent in the requested charset.
+    fn collect(&mut self, id: Id<H>, message: Option<&[u8]>, strict: bool) -> Result<()> {
         let mut budget = crate::bounded::Budget::new(super::SERIES_BYTES);
         self.message.clear();
         if let Some(body) = message {
@@ -73,9 +73,13 @@ impl<'a, H: HashKind> Search<'a, H> {
                 let heading =
                     if message.is_some() { 0 } else { note.windows(2).position(|w| w == b":\n").map_or(0, |i| i + 2) };
                 let text = &note[heading..];
-                if !text.is_ascii() && !std::ptr::eq(encoding.convert(None, text, &mut self.scratch)?, text) {
-                    self.message.truncate(start + heading);
-                    self.message.extend_from_slice(&self.scratch);
+                if !text.is_ascii() {
+                    if !std::ptr::eq(encoding.convert(None, text, &mut self.scratch)?, text) {
+                        self.message.truncate(start + heading);
+                        self.message.extend_from_slice(&self.scratch);
+                    } else if strict {
+                        return Err(Error::unsupported("unconvertible patch note"));
+                    }
                 }
             }
             budget.charge(self.message.len().saturating_sub(start))?;
@@ -83,11 +87,11 @@ impl<'a, H: HashKind> Search<'a, H> {
         Ok(())
     }
 
-    pub(super) fn display(&mut self, id: Id<H>) -> Result<&[u8]> {
+    pub(super) fn display(&mut self, id: Id<H>, strict: bool) -> Result<&[u8]> {
         if self.notes.is_empty() {
             return Ok(&[]);
         }
-        self.collect(id, None)?;
+        self.collect(id, None, strict)?;
         Ok(&self.message)
     }
 
@@ -96,7 +100,7 @@ impl<'a, H: HashKind> Search<'a, H> {
         let body = if self.notes.is_empty() {
             message
         } else {
-            self.collect(id, Some(message))?;
+            self.collect(id, Some(message), false)?;
             &self.message
         };
         filter.matches(raw, body, &self.plain, &mut self.scratch)

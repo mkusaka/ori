@@ -2543,6 +2543,92 @@ def note_series(r):
     r.setup('notes', '--ref=alt', 'add', '-m', 'mémo')
 
 
+def mail_ascii_output(r):
+    output_series(r)
+    for label in ('ASCII', 'us-ascii', 'Us-Ascii'):
+        yield step('format-patch', '--stdout', '--encoding=' + label, '-2', '--cover-letter', '-s')
+        yield step('format-patch', '--stdout', '--encoding', label, '-1', '--inline=part')
+    yield step('-c', 'i18n.logOutputEncoding=ASCII', 'format-patch', '-o', 'ascii', '-2')
+
+
+def mail_western_output(r):
+    output_series(r)
+    r.write('f', b'new\n')
+    r.setup('commit', '-qam', '“topic” — €\n\nRésumé', '--author=René <a@example.org>')
+    r.setup('notes', 'add', '-m', '€ detail')
+    for label in ('windows-1252', 'CP1252'):
+        for flags in ((), ('--notes', '-s'), ('--no-encode-email-headers', '--from'), ('--notes', '--no-stat')):
+            yield step('format-patch', '--stdout', '--encoding=' + label, '-2', *flags)
+    yield step('-c', 'i18n.logOutputEncoding=windows-1252', 'format-patch', '--notes', '-2', '-o', 'western')
+    yield step('format-patch', '--encoding=cp1252', '-2', '--numbered-files', '-o', 'numbers')
+
+
+def mail_central_output(r):
+    output_series(r)
+    r.write('f', b'new\n')
+    r.setup('commit', '-qam', 'Łódź topic\n\nŚroda', '--author=Łukasz <a@example.org>')
+    r.setup('notes', 'add', '-m', 'Łódź')
+    for label in ('ISO-8859-2', 'iso8859-2'):
+        for flags in (('--notes',), ('--from', '-s'), ('--grep=topic',), ('--notes', '--grep=Łódź', '-F')):
+            yield step('format-patch', '--stdout', '--encoding=' + label, '-2', *flags)
+    yield step('format-patch', '--encoding=ISO-8859-2', '--notes', '--output=series', '-2')
+
+
+def mail_encoded_source(r):
+    output_series(r)
+    head = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[0]
+    for label, title, other in (('KOI8-R', 'Тема', 'windows-1251'), ('windows-1251', 'Тема', 'KOI8-R'),
+                                ('windows-1252', '“€”—', 'CP1252'), ('ISO-8859-2', 'Łódź', 'iso8859-2')):
+        raw = head + b'\nencoding ' + label.encode() + b'\n\n' + (title * 18 + ' topic\n').encode(label)
+        oid = r.setup('hash-object', '-t', 'commit', '-w', '--stdin', data=raw).strip().decode()
+        r.setup('notes', 'add', '-m', title, oid)
+        for dest in (label, other, 'UTF-8'):
+            yield step('format-patch', '--stdout', '--encoding=' + dest, '--notes', '--grep=topic', '-1', oid)
+            yield step('format-patch', '--stdout', '--encoding=' + dest, '--attach=part', '-1', oid)
+
+
+def mail_encoding_selection(r):
+    output_series(r)
+    r.write('f', b'wide\n')
+    r.setup('commit', '-qam', 'change 雪', '--author=Wide <wide@example.org>')
+    for label in ('ASCII', 'ISO-8859-1', 'windows-1252'):
+        for flags in (('--grep=change 1',), ('--grep=雪', '--invert-grep'), ('--author=Test',),
+                      ('--grep=change', '--skip=1', '--reverse'), ('--grep=missing',)):
+            yield step('format-patch', '--stdout', '--root', '--encoding=' + label, *flags)
+    yield step('format-patch', '--encoding=ASCII', '--root', '--grep=change', '--skip=1', '-o', 'selected')
+
+
+def mail_encoding_oldest(r):
+    output_series(r)
+    r.setup('commit', '--allow-empty', '-qm', 'change 雪')
+    r.setup('notes', 'add', '-m', 'match')
+    r.setup('notes', 'add', '-m', 'match', 'HEAD^')
+    for label in ('US-ASCII', 'windows-1251', 'ISO-8859-2'):
+        for flags in (('--grep=change',), ('--notes', '--grep=match'), ('--author=Test', '--reverse')):
+            yield step('format-patch', '--stdout', '--always', '--encoding=' + label, '--root',
+                       '--max-count-oldest=1', *flags)
+
+
+def mail_encoding_parts(r):
+    output_series(r)
+    r.write('f', '雪\n'.encode())
+    r.setup('commit', '-qam', 'café')
+    for label in ('latin1', 'ISO_8859-1', 'CP1252'):
+        for flags in (('--inline=part',), ('--attach=part', '--no-stat'), ('--inline=part', '-s', '--from')):
+            yield step('format-patch', '--stdout', '--encoding=' + label, '-2', *flags)
+    yield step('format-patch', '--encoding=windows-1252', '--attach=part', '-2', '-o', 'parts')
+
+
+def mail_encoding_headers(r):
+    note_series(r)
+    for label in ('UTF-8', 'latin1', 'windows-1252'):
+        for flags in (('--to=one@example.org',), ('--cc=two@example.org', '--add-header=X: value'),
+                      ('--notes', '--no-stat', '--to=one@example.org', '--cc=two@example.org')):
+            yield step('format-patch', '--stdout', '--encoding=' + label, '-2', *flags)
+    yield step('format-patch', '--stdout', '--cover-letter', '--to=one@example.org', '-2')
+    yield step('format-patch', '--stdout', '--inline=part', '--to=one@example.org', '-2')
+
+
 def mail_note_encoding(r):
     note_series(r)
     for label in ('ISO-8859-1', 'iso8859-1', 'latin1', 'UTF-8'):
@@ -4805,6 +4891,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-search-operands': mail_search_operands,
          'patches.mail-search-notes': mail_search_notes,
          'patches.mail-note-sources': mail_note_sources,
+         'patches.mail-ascii-output': mail_ascii_output,
+         'patches.mail-western-output': mail_western_output,
+         'patches.mail-central-output': mail_central_output,
+         'patches.mail-encoded-source': mail_encoded_source,
+         'patches.mail-encoding-selection': mail_encoding_selection,
+         'patches.mail-encoding-oldest': mail_encoding_oldest,
+         'patches.mail-encoding-parts': mail_encoding_parts,
+         'patches.mail-encoding-headers': mail_encoding_headers,
          'patches.mail-note-encoding': mail_note_encoding,
          'patches.mail-note-filter': mail_note_filter,
          'patches.mail-note-fallback': mail_note_fallback,

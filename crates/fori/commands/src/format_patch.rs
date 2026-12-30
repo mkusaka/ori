@@ -704,15 +704,10 @@ fn patch_replacement_keeps_old_descriptor_intact() -> std::result::Result<(), Bo
 fn decoded<'a, H: HashKind>(
     raw: &'a [u8],
     encoding: &crate::log::Encoding,
-    charset: &[u8],
     converted: &'a mut Vec<u8>,
 ) -> Result<&'a [u8]> {
     let source = Commit::<H>::parse(raw)?.encoding();
-    let bytes = encoding.convert(source, raw, converted)?;
-    if std::ptr::eq(bytes, raw) && (!text::utf8(charset) || source.is_some_and(|s| !text::utf8(s))) {
-        return Err(Error::unsupported("unconvertible patch encoding"));
-    }
-    Ok(bytes)
+    encoding.convert(source, raw, converted)
 }
 
 const MAX_PATCHES: usize = 65_536;
@@ -724,7 +719,6 @@ fn oldest<H: HashKind>(
     count: usize,
     search: &mut search::Search<'_, H>,
     encoding: &crate::log::Encoding,
-    charset: &[u8],
 ) -> Result<Vec<fori_core::Id<H>>> {
     if count == 0 {
         return Ok(Vec::new());
@@ -745,7 +739,7 @@ fn oldest<H: HashKind>(
         let mut converted = Vec::new();
         while walk.read_page(Need::Bodies, 128, &mut page)? {
             for (id, raw) in page.bodies() {
-                let bytes = decoded::<H>(raw, encoding, charset, &mut converted)?;
+                let bytes = decoded::<H>(raw, encoding, &mut converted)?;
                 if search.matches(id, bytes, Commit::<H>::parse(bytes)?.message())? {
                     keep(id)?;
                 }
@@ -841,10 +835,12 @@ fn series<H: HashKind>(
         }
     }
     let charset = opts.encoding;
+    let recode = !text::utf8(charset);
     let latin1 = [b"iso8859-1".as_slice(), b"iso-8859-1", b"latin1"].iter().any(|s| charset.eq_ignore_ascii_case(s));
-    if !text::utf8(charset)
-        && (!latin1
-            || opts.multipart.is_some()
+    // Preserve existing Latin-1 fallback behavior; new encodings require representable generated text.
+    let strict = recode && !latin1;
+    if recode
+        && (strict && !text::single_byte(charset)
             || opts.comparison.list.as_deref().is_some_and(|list| list != b"shortlog")
             || opts.comparison.previous.is_some()
             || opts.comparison.interdiff.is_some())
@@ -852,7 +848,7 @@ fn series<H: HashKind>(
         return Err(Error::unsupported("patch output encoding"));
     }
     let encoding = crate::log::Encoding::parse(charset)?;
-    let mut search = search::Search::new(ctx, opts, &store, latin1.then_some(&encoding))?;
+    let mut search = search::Search::new(ctx, opts, &store, recode.then_some(&encoding))?;
     let mut converted = Vec::new();
     if opts.per_parent {
         walk_opts.parents.max = None;
@@ -862,7 +858,7 @@ fn series<H: HashKind>(
         walk.tips_only(!opts.unsorted)?;
     }
     if let Some(count) = tail_count {
-        let ids = oldest(walk, count, &mut search, &encoding, charset)?;
+        let ids = oldest(walk, count, &mut search, &encoding)?;
         search.filter = None;
         walk = history.tip_walk(&ids, Options::default(), false)?;
     }
@@ -871,6 +867,9 @@ fn series<H: HashKind>(
     // No numbered file can be published until the entire series is supported.
     let mut budget = crate::bounded::Budget::new(SERIES_BYTES);
     let from = opts.comparison.sender.resolve(ctx)?;
+    if strict && from.as_ref().is_some_and(|sender| !sender.is_ascii()) {
+        return Err(Error::unsupported("non-ASCII patch sender with legacy output"));
+    }
     let mut series = Vec::new();
     let mut message_info = Vec::new();
     let mut cover_eight_bit = false;
@@ -881,8 +880,12 @@ fn series<H: HashKind>(
     let signoff = if opts.signoff {
         let actor = ctx.repo.config.committer()?;
         let person = Person::parse(&actor, b"");
-        if latin1 && (!person.name.is_ascii() || !person.email.is_ascii()) {
-            return Err(Error::unsupported("non-ASCII patch signoff with Latin-1 output"));
+        if recode && (!person.name.is_ascii() || !person.email.is_ascii()) {
+            return Err(Error::unsupported(if latin1 {
+                "non-ASCII patch signoff with Latin-1 output"
+            } else {
+                "non-ASCII patch signoff with legacy output"
+            }));
         }
         let line = [b"Signed-off-by: ".as_slice(), person.name, b" <", person.email, b">\n"].concat();
         Some((crate::mail::Signoff::new(&ctx.repo.config, line)?, !actor.is_ascii()))
@@ -896,7 +899,7 @@ fn series<H: HashKind>(
                 break 'pages;
             }
             let original_commit = raw;
-            let raw = decoded::<H>(raw, &encoding, charset, &mut converted)?;
+            let raw = decoded::<H>(raw, &encoding, &mut converted)?;
             let commit = Commit::<H>::parse(raw)?;
             if !search.matches(id, raw, commit.message())? {
                 continue;
@@ -914,6 +917,10 @@ fn series<H: HashKind>(
                 && index.contains(&store, parent, commit.tree)?
             {
                 continue;
+            }
+            // Search uses Git's original-byte fallback. Only letters actually sent must be representable.
+            if std::ptr::eq(raw, original_commit) && (recode || commit.encoding().is_some_and(|s| !text::utf8(s))) {
+                return Err(Error::unsupported("unconvertible patch encoding"));
             }
             let mut patch = Vec::new();
             diff.render(&store, minimum, parent, commit.tree, &mut patch)?;
@@ -957,7 +964,7 @@ fn series<H: HashKind>(
             budget.charge(title.len())?;
             budget.charge(body.len())?;
             let mut content = Vec::new();
-            let notes = search.display(id)?;
+            let notes = search.display(id, strict)?;
             // Only the original body opens the text part; a generated signoff comes later.
             if opts.multipart.is_some()
                 && (in_body
@@ -1006,6 +1013,10 @@ fn series<H: HashKind>(
                         .map(|i| i + 1)
                         .ok_or_else(|| Error::unsupported("multipart patch without a file header"))?
                 };
+                // Multipart text declares UTF-8 regardless of the requested header encoding.
+                if recode && (!content.is_ascii() || !patch[..offset].is_ascii()) {
+                    return Err(Error::unsupported("non-ASCII multipart text with legacy output"));
+                }
                 splits.push(content.len().saturating_add(offset));
             }
             content.extend_from_slice(&patch);
@@ -1042,6 +1053,12 @@ fn series<H: HashKind>(
         splits.reverse();
     }
     let cover = comparison::prepare(ctx, opts, &mut series, &ids, parents, minimum, diff)?;
+    if strict
+        && cover
+        && series.last().is_some_and(|(head, title, body)| !head.is_ascii() || !title.is_ascii() || !body.is_ascii())
+    {
+        return Err(Error::unsupported("non-ASCII cover with legacy output"));
+    }
     if let Some(name) = opts.base
         && let Some((_, _, content)) = series.last_mut()
     {
@@ -1101,6 +1118,9 @@ fn series<H: HashKind>(
     } else {
         opts.signature
     };
+    if strict && !signature_bytes.is_ascii() && (opts.multipart.is_none() || cover) {
+        return Err(Error::unsupported("non-ASCII patch signature with legacy output"));
+    }
     budget.charge(signature_bytes.len().saturating_mul(count))?;
     // The cover and commentary can add bytes to an already complete series.
     let mut final_size = crate::bounded::Budget::new(SERIES_BYTES);
@@ -1211,13 +1231,13 @@ fn series<H: HashKind>(
         text::field(&mut header, &title, false, opts.encode, charset)?;
         header.push(b'\n');
         crate::pretty::mail::fold(&mut header, 0);
-        opts.headers.append(&mut header);
         let mime = opts.multipart.as_ref().filter(|_| !is_cover);
         if eight_bit && mime.is_none() {
             header.extend_from_slice(b"MIME-Version: 1.0\nContent-Type: text/plain; charset=");
             header.extend_from_slice(if is_cover && text::utf8(charset) { b"UTF-8" } else { charset });
             header.extend_from_slice(b"\nContent-Transfer-Encoding: 8bit\n");
         }
+        opts.headers.append(&mut header);
         if mime.is_none() {
             header.push(b'\n');
         }

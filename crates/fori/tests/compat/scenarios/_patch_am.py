@@ -696,6 +696,23 @@ def patch_outputs(repo, client):
         code, out, err = repo.call(client, ['format-patch', '--encoding=ISO-8859-1', '--always', '-2', tip, *args])
         assert code == 128 and not out and b'unconvertible patch encoding' in err, (args, code, err)
         assert repo.state(raw=True) == before, args
+    # Unsupported generated text or a selected fallback must fail before publishing any letter.
+    body = repo.setup('commit-tree', tree, '-p', 'HEAD', '-m', 'café\n\ncafé').strip().decode()
+    repo.setup('notes', 'add', '-m', '雪', tip)
+    for flags, reason in (
+            (['--encoding=ASCII', '--grep=雪', '-1', tip], b'unconvertible patch encoding'),
+            (['--encoding=windows-1252', '--grep=雪', '--max-count-oldest=1', tip], b'unconvertible patch encoding'),
+            (['--encoding=KOI8-R', '--notes', '-1', tip], b'unconvertible patch note'),
+            (['--encoding=CP1252', '--inline=part', '-1', body], b'non-ASCII multipart text'),
+            (['--encoding=windows-1252', '--cover-letter', '-1', body], b'non-ASCII cover'),
+            (['--encoding=ASCII', '--from=René <a@example.org>', '-1', tip], b'non-ASCII patch sender'),
+            (['--encoding=ASCII', '--signature=café', '-1', tip], b'non-ASCII patch signature'),
+            (['--encoding=ASCII;other', '-1', tip], b'patch output encoding')):
+        for destination in (['--output=saved-series'], ['-o', 'unsent-encoded']):
+            before = repo.state(raw=True)
+            code, out, err = repo.call(client, ['format-patch', '--always', *destination, *flags])
+            assert code == 128 and not out and reason in err, (flags, code, out, err)
+            assert repo.state(raw=True) == before, flags
     # Zero is a valid patch serial but cannot share a file with the cover.
     repo.write('numbered/0', b'keep cover')
     for args in (['--numbered-files', '-o', 'numbered'], ['--filename-max-length=10', '-o', 'new']):

@@ -37,6 +37,24 @@ pub(super) fn subject(mut raw: &[u8], keep: bool, limit: usize) -> Result<(Vec<u
     Ok((title, first, skip_blank(raw)))
 }
 
+// RFC 2047 folding treats non-UTF-8 text as individual bytes. Never emit an unchecked label.
+pub(super) fn single_byte(charset: &[u8]) -> bool {
+    [
+        b"ascii".as_slice(),
+        b"iso_8859-1",
+        b"us-ascii",
+        b"iso-8859-2",
+        b"iso8859-2",
+        b"windows-1252",
+        b"cp1252",
+        b"windows-1251",
+        b"cp1251",
+        b"koi8-r",
+    ]
+    .iter()
+    .any(|label| charset.eq_ignore_ascii_case(label))
+}
+
 pub(super) fn utf8(charset: &[u8]) -> bool {
     charset.eq_ignore_ascii_case(b"utf8") || charset.eq_ignore_ascii_case(b"utf-8")
 }
