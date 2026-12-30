@@ -13163,6 +13163,77 @@ def atomic_urls(r, position, case):
         r.setup('-C', target, 'fsck', '--strict')
 
 
+def atomic_last_url(r, case):
+    urls = ('first', 'publish', 'second') if case in ('three', 'three-veto') else ('first', 'second')
+    push_series(r, urls)
+    final = '../second'
+    r.setup('-C', final, 'config', 'receive.advertiseAtomic', 'false')
+    r.setup('branch', 'source')
+    if case in ('reject', 'mixed', 'reject-veto'):
+        r.setup('commit', '--allow-empty', '-qm', 'ahead')
+    if case in ('same', 'same-veto', 'reject', 'mixed', 'reject-veto', 'both-same'):
+        r.setup('send-pack', final, 'main')
+    if case in ('both-same', 'first-same'):
+        r.setup('send-pack', '../first', 'main')
+    before = r.setup('-C', final, 'for-each-ref')
+    r.write('../second/hooks/pre-receive', b'#!/bin/sh\ncat >input\nexit 1\n').chmod(0o755)
+    hook = b'#!/bin/sh\necho "$1 $2" >>seen\ncat >"$2/feed"\n'
+    if case == 'first-veto':
+        hook += b'test "$2" != ../first\n'
+    elif case.endswith('veto'):
+        hook += b'test "$2" != ../second\n'
+    r.write('.git/hooks/pre-push', hook).chmod(0o755)
+    flags = ['--atomic']
+    if case not in ('plain', 'plain-veto'):
+        flags.append('--porcelain')
+    if case in ('dry', 'dry-veto'):
+        flags.append('--dry-run')
+    if case in ('quiet', 'verbose', 'no-verify'):
+        flags.append('--'+case)
+    if case == 'upstream':
+        flags.append('--set-upstream')
+    if case == 'option':
+        r.setup('-C', '../first', 'config', 'receive.advertisePushOptions', 'true')
+        flags.extend(['-o', 'review'])
+    if case == 'lease':
+        flags.append('--force-with-lease=refs/heads/main:')
+    if case == 'reset':
+        flags.append('--no-atomic')
+        (r.root/final/'hooks/pre-receive').unlink()
+    specs = ['source:main']
+    if case == 'mixed':
+        specs.append('source:other')
+    yield step('push', *flags, 'pair', *specs)
+    if case == 'no-verify':
+        assert not (r.root/'seen').exists()
+    else:
+        assert (r.root/'seen').read_text().splitlines() == ['pair ../'+url for url in urls]
+        tip = r.setup('rev-parse', 'source').strip()
+        expected = []
+        if case not in ('same', 'same-veto', 'reject', 'reject-veto', 'both-same'):
+            dst = b'refs/heads/other' if case == 'mixed' else b'refs/heads/main'
+            expected = [b'refs/heads/source', tip, dst, b'0'*len(tip)]
+        assert (r.root/final/'feed').read_bytes().split() == expected
+    assert not (r.root/final/'input').exists()
+    if case == 'reset':
+        assert r.setup('-C', final, 'rev-parse', 'main') == r.setup('rev-parse', 'source')
+    else:
+        assert r.setup('-C', final, 'for-each-ref') == before
+    if case in ('dry', 'dry-veto', 'first-veto'):
+        assert not r.setup('-C', '../first', 'for-each-ref')
+        assert not r.setup('for-each-ref', 'refs/remotes/')
+    else:
+        tip = r.setup('rev-parse', 'source')
+        assert r.setup('rev-parse', 'pair/main') == tip
+        for url in urls[:-1]:
+            assert r.setup('-C', '../'+url, 'rev-parse', 'main') == tip
+    if case == 'upstream':
+        assert r.setup('config', 'branch.source.remote') == b'pair\n'
+        assert r.setup('config', 'branch.source.merge') == b'refs/heads/main\n'
+    for url in urls:
+        r.setup('-C', '../'+url, 'fsck', '--strict')
+
+
 def atomic_only(r, case):
     parent, child = '../parent.git', '../child.git'
     args = child_capability_setup(r, 'option', case)
@@ -14468,6 +14539,29 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.atomic-reject': lambda r: atomic_selection(r, 'push', 'reject'),
          'push.atomic-mixed': lambda r: atomic_selection(r, 'push', 'mixed'),
          'push.atomic-delete': lambda r: atomic_selection(r, 'push', 'delete'),
+         'push.atomic-last-new': lambda r: atomic_last_url(r, 'new'),
+         'push.atomic-last-veto': lambda r: atomic_last_url(r, 'veto'),
+         'push.atomic-last-first-veto': lambda r: atomic_last_url(r, 'first-veto'),
+         'push.atomic-last-same': lambda r: atomic_last_url(r, 'same'),
+         'push.atomic-last-same-veto': lambda r: atomic_last_url(r, 'same-veto'),
+         'push.atomic-last-first-same': lambda r: atomic_last_url(r, 'first-same'),
+         'push.atomic-last-both-same': lambda r: atomic_last_url(r, 'both-same'),
+         'push.atomic-last-reject': lambda r: atomic_last_url(r, 'reject'),
+         'push.atomic-last-reject-veto': lambda r: atomic_last_url(r, 'reject-veto'),
+         'push.atomic-last-mixed': lambda r: atomic_last_url(r, 'mixed'),
+         'push.atomic-last-plain': lambda r: atomic_last_url(r, 'plain'),
+         'push.atomic-last-plain-veto': lambda r: atomic_last_url(r, 'plain-veto'),
+         'push.atomic-last-dry': lambda r: atomic_last_url(r, 'dry'),
+         'push.atomic-last-dry-veto': lambda r: atomic_last_url(r, 'dry-veto'),
+         'push.atomic-last-quiet': lambda r: atomic_last_url(r, 'quiet'),
+         'push.atomic-last-verbose': lambda r: atomic_last_url(r, 'verbose'),
+         'push.atomic-last-no-verify': lambda r: atomic_last_url(r, 'no-verify'),
+         'push.atomic-last-three': lambda r: atomic_last_url(r, 'three'),
+         'push.atomic-last-three-veto': lambda r: atomic_last_url(r, 'three-veto'),
+         'push.atomic-last-upstream': lambda r: atomic_last_url(r, 'upstream'),
+         'push.atomic-last-option': lambda r: atomic_last_url(r, 'option'),
+         'push.atomic-last-lease': lambda r: atomic_last_url(r, 'lease'),
+         'push.atomic-last-reset': lambda r: atomic_last_url(r, 'reset'),
          'push.atomic-urls-first': lambda r: atomic_urls(r, 'first', 'same'),
          'push.atomic-urls-middle': lambda r: atomic_urls(r, 'second', 'same'),
          'push.atomic-urls-first-reject': lambda r: atomic_urls(r, 'first', 'reject'),

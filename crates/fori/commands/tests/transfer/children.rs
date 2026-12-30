@@ -57,7 +57,7 @@ fn recursive_urls_keep_separate_previews_across_failed_targets() -> Result<(), B
     let targets = [b"first".as_slice(), b"failed", b"last"];
     let id = Id::parse("ab".repeat(20).as_bytes())?;
     let result = push_many(opts, targets.into_iter(), &mut receipts, &mut checks, false, |url, opts, _, saved| {
-        let preview = saved.recursive.as_deref_mut().expect("recursive URL preview");
+        let preview = saved.url.as_deref_mut().expect("recursive URL preview");
         if url == b"failed" {
             assert!(opts.preview);
             return Ok(ExitStatus::Failure);
@@ -144,7 +144,7 @@ fn child_consumes_the_original_url_check_before_contact() -> Result<(), Box<dyn 
         urls: vec![super::super::Check {
             name: b"../original".to_vec(),
             status: Ok(super::ExitStatus::Success),
-            nested: super::super::Preflight { targets: Vec::new(), recursive: None },
+            nested: super::super::Preflight { targets: Vec::new(), url: None },
         }],
     };
     let request =

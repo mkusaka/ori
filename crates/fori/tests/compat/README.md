@@ -265,11 +265,13 @@ With `FORI_GIT` and `FORI` set, run `python3 -B filter_files_controls.py` here f
 
 Use `run.py --filter '^(push|send-pack)\.refused-'` with both Git and the candidate. The receiver records its input before running the normal protocol. Missing required capabilities must leave the input empty, not `0000`, even during a dry run or when a wrapper masks the receiver exit. A local hook veto still sends `0000`. A failed child closes the parent connection, while a parent veto skips the child. A fatal URL stops its remaining URLs, not independent members of a remote group.
 
-Use `--filter '^(push|send-pack)\.atomic-'` with `receive.advertiseAtomic=false` fixtures to distinguish empty selections from current or rejected refs. Check that an incapable URL stops later publications without undoing earlier receipts. In child-only mode, the parent must receive no commands and the child must receive the requested push option, not an atomic request inherited from the parent.
+Use `--filter '^(push|send-pack)\.atomic-'` with `receive.advertiseAtomic=false` fixtures to distinguish empty selections from current or rejected refs. Check that an incapable URL stops later publications without undoing earlier receipts. The `push.atomic-last-*` scenarios also check the last URL’s pre-push feed, veto and earlier tracking updates. In child-only mode, the parent must receive no commands and the child must receive the requested push option, not an atomic request inherited from the parent.
 
 In recursive failures, the child receiver’s EOF diagnostic can arrive before or after the parent reports the failed submodule. Inspect the two raw stderr files from `--keep` alongside the recorded input, hook feeds, exit status and tips.
 
 ## Check late receiver exits
+
+From `crates/fori`, run `python3 -B tests/compat/push_atomic.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `--kind sha256-reftable`. This candidate-only guard changes the final receiver’s capabilities during the first hook. A veto, concurrent deletion or already-delivered update must not revive the failed preview. A fresh invocation can use the new capability.
 
 From `crates/fori`, run `python3 -B tests/compat/push_exit.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `--kind sha256-reftable`. A wrapper exits 42 after a real receive-pack. Both clients must keep the accepted receipt and update tracking for a creation, advance, up-to-date branch or deletion. A separate candidate check changes the tracking ref before the wrapper exits. The local conflict must take precedence without losing the receipt, retrying the command or overwriting the competing edit.
 

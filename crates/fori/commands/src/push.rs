@@ -441,8 +441,8 @@ struct Check<H: HashKind> {
 
 struct Preflight<H: HashKind> {
     targets: Vec<Check<H>>,
-    // Keep each recursive URL's plan with its own result, even if a sibling fails.
-    recursive: Option<Box<children::Preview<H>>>,
+    // Keep each URL's selection and deferred refusal with its own result.
+    url: Option<Box<children::Preview<H>>>,
 }
 
 fn push_many<'a, 'b, H: HashKind>(
@@ -454,10 +454,13 @@ fn push_many<'a, 'b, H: HashKind>(
     mut send: impl FnMut(&'b [u8], Options<'a, H>, &mut Receipts, &mut Preflight<H>) -> Result<ExitStatus>,
 ) -> Result<ExitStatus> {
     if opts.preview || !opts.multiple {
-        for name in targets.clone() {
+        let mut remaining = targets.clone().peekable();
+        while let Some(name) = remaining.next() {
+            // A veto at the last URL cannot expose an unpreviewed successor.
+            let terminal = opts.atomic && !opts.no_verify && remaining.peek().is_none();
             let mut nested = Preflight {
                 targets: Vec::new(),
-                recursive: (!group && opts.depth == 0 && opts.recursion != Recursion::No).then(Box::default),
+                url: (!group && opts.depth == 0 && (opts.recursion != Recursion::No || terminal)).then(Box::default),
             };
             let status = send(name, Options { preview: true, multiple: true, ..opts.clone() }, out, &mut nested);
             if let Err(e) = &status
@@ -768,7 +771,7 @@ fn push<'a, H: HashKind>(
     }
     // Keep the named remote's refspecs and tracking rules for every URL.
     push_many(opts, urls.iter().map(Vec::as_slice), out, checks, false, |url, opts, out, nested| {
-        let preview = child.as_deref_mut().or(nested.recursive.as_deref_mut());
+        let preview = child.as_deref_mut().or(nested.url.as_deref_mut());
         push_url(ctx, opts, (&remote, url), &head, specs.clone(), out, preview)
     })
 }
@@ -1323,13 +1326,14 @@ fn push_url<H: HashKind>(
     // will be sent. An empty list and a child-only parent never reach that check.
     let empty = rows.is_empty() && destinations().next().is_none();
     let child_only = opts.recursion == Recursion::Only && matches!(&session, Download::Wire(_)) && direct()?;
+    let terminal = opts.depth == 0 && opts.recursion == Recursion::No && preview.is_some();
     let mut atomic_error = None;
     if let Download::Wire(wire) = &session {
         let atomic = opts.atomic && !child_only;
         let direct_atomic = atomic && !empty && direct()?;
         if direct_atomic || rows.iter().any(|r| r.decision.send()) {
             let deleting = rows.iter().any(|r| r.decision.send() && r.change.new.is_null());
-            if direct_atomic && !opts.preview {
+            if direct_atomic && (!opts.preview || terminal) {
                 // Only the atomic refusal can yield to a veto, never protocol or deletion checks.
                 wire.check_push(false, deleting).map_err(transfer::transport_error)?;
                 atomic_error = wire.check_push(true, false).err().map(transfer::transport_error);
@@ -1337,6 +1341,17 @@ fn push_url<H: HashKind>(
                 // A fatal preview truncates the URL list even for an up-to-date peer.
                 wire.check_push(atomic, deleting).map_err(transfer::transport_error)?;
             }
+        }
+    }
+    if terminal && let Some(saved) = preview.as_deref_mut() {
+        if opts.preview {
+            saved.atomic_error = atomic_error.take();
+        }
+        // Successful nonrecursive previews do not pin unrelated ref selections.
+        if saved.atomic_error.is_none() {
+            preview = None;
+        } else if !opts.preview {
+            atomic_error = saved.atomic_error.take();
         }
     }
     let required =
