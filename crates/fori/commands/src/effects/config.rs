@@ -219,20 +219,24 @@ pub(crate) fn apply(
 }
 
 fn resolve(path: &Path) -> Result<PathBuf> {
+    resolve_file(path, "config")
+}
+
+pub(super) fn resolve_file(path: &Path, kind: &str) -> Result<PathBuf> {
     let mut target = path.to_owned();
     for _ in 0..=5 {
         match target.symlink_metadata() {
             Ok(meta) if meta.is_symlink() => {
-                let link = fs::read_link(&target).map_err(|e| Error::io("resolve config", path, e))?;
+                let link = fs::read_link(&target).map_err(|e| Error::io("resolve symbolic link", &target, e))?;
                 target = target.with_file_name(link);
             }
             Ok(meta) if meta.is_file() => return Ok(target),
-            Ok(_) => return Err(Error::unsupported("non-regular config file")),
+            Ok(_) => return Err(Error::unsupported(format!("non-regular {kind} file"))),
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(target),
-            Err(e) => return Err(Error::io("inspect config", path, e)),
+            Err(e) => return Err(Error::io("inspect", &target, e)),
         }
     }
-    Err(Error::invalid("too many symbolic links in config path"))
+    Err(Error::invalid(format!("too many symbolic links in {kind} path")))
 }
 
 fn image(path: &Path, limit: Option<u64>) -> Result<(Vec<u8>, Option<fs::Metadata>)> {

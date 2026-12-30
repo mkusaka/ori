@@ -14,31 +14,32 @@ const MANIFEST: &[u8] = b".gitmodules";
 
 type Original = Option<(Vec<u8>, Permissions)>;
 
-pub(crate) struct Removal {
+pub(crate) struct Removal<H: HashKind> {
     name: Vec<u8>,
-    directory: Directory,
+    directory: Directory<H>,
     original: Original,
     replacement: Option<Vec<u8>>,
     remove_manifest: Option<FileStat>,
 }
 
 #[derive(Default)]
-struct Directory {
+struct Directory<H: HashKind> {
     stat: Option<FileStat>,
-    populated: Option<Populated>,
+    populated: Option<Populated<H>>,
 }
 
-struct Populated {
+struct Populated<H: HashKind> {
     fd: rustix::fd::OwnedFd,
     contents: Contents,
     absorb: Option<children::Absorb>,
     admin: std::path::PathBuf,
-    nested: Vec<(Vec<u8>, Populated)>,
+    nested: Vec<(Vec<u8>, Populated<H>)>,
+    clean: Option<(fori_index::Image<H>, Vec<u32>)>,
     guard: Option<Lock>,
     relocated_index: Option<Vec<u8>>,
 }
 
-impl Populated {
+impl<H: HashKind> Populated<H> {
     fn clear(self, dir: &std::path::Path) -> Result<()> {
         if let Some(plan) = self.absorb {
             plan.apply()?;
@@ -89,12 +90,91 @@ impl Populated {
         if FileStat::from(gitfile()?) != FileStat::from(pointer) {
             return Err(Error::invalid("gitfile changed during removal"));
         }
-        fs::unlinkat(&self.fd, ".git", AtFlags::empty()).map_err(|e| Error::io("remove gitfile", dir, e.into()))?;
+        if let Err(e) = fs::unlinkat(&self.fd, ".git", AtFlags::empty()) {
+            let error = Error::io("remove gitfile", dir, e.into());
+            if let Some((index, modes)) = self.clean {
+                let restore = || {
+                    if FileStat::from(gitfile()?) != FileStat::from(pointer)
+                        || fori_repo::Repository::resolve_child_git_dir(dir)?.as_ref() != Some(&self.admin)
+                    {
+                        return Err(Error::invalid("gitfile changed after failed removal"));
+                    }
+                    restore_clean(&self.fd, &self.admin, &index, &modes)
+                };
+                if let Err(failure) = restore() {
+                    eprintln!("warning: could not restore submodule worktree: {failure}");
+                }
+            }
+            return Err(error);
+        }
         if let Some(lock) = guard {
             super::submodule::unlock(lock)?;
         }
         Ok(())
     }
+}
+
+// Only unforced, raw-blob-verified paths qualify. Never overwrite a concurrent checkout.
+fn restore_clean<H: HashKind>(
+    root: &rustix::fd::OwnedFd,
+    admin: &std::path::Path,
+    index: &fori_index::Image<H>,
+    modes: &[u32],
+) -> Result<()> {
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+    let objects = ObjectStore::<H>::open(admin.join("objects"), &Default::default())?;
+    let mut created = std::collections::BTreeMap::new();
+    let mut data = Vec::new();
+    let mut collision = false;
+    let mut modes = modes.iter();
+    for slot in index.slots() {
+        let item = index.entry(slot)?;
+        if item.mode == 0o160000 {
+            continue;
+        }
+        let mode = *modes.next().ok_or_else(|| Error::invalid("missing submodule file mode"))?;
+        fori_core::RepoPath::new(item.path)?;
+        let name = Path::new(OsStr::from_bytes(item.path));
+        let io = |e: rustix::io::Errno| Error::io("restore", name, e.into());
+        let mut dir = rustix::io::dup(root).map_err(io)?;
+        let mut components = name.iter();
+        let leaf = components.next_back().ok_or_else(|| Error::invalid("empty submodule path"))?;
+        let mut prefix = std::path::PathBuf::new();
+        for part in components {
+            prefix.push(part);
+            if !created.contains_key(&prefix) {
+                fs::mkdirat(&dir, part, Mode::from_raw_mode(0o700)).map_err(io)?;
+            }
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+            dir = fs::openat(&dir, part, flags, Mode::empty()).map_err(io)?;
+            let st = fs::fstat(&dir).map_err(io)?;
+            let id = (st.st_dev, st.st_ino);
+            if *created.entry(prefix.clone()).or_insert(id) != id {
+                return Err(Error::invalid("submodule recovery directory changed"));
+            }
+        }
+        if objects.read(&item.id, &mut data)? != ObjectKind::Blob || hash_object(ObjectKind::Blob, &data)? != item.id {
+            return Err(Error::invalid("changed submodule recovery blob"));
+        }
+        let mut temp = fori_core::TempFile::new(admin, FileMode::Private)?;
+        temp.write_all(&data).map_err(|e| Error::io("restore", name, e))?;
+        temp.file().set_permissions(Permissions::from_mode(mode)).map_err(|e| Error::io("chmod", name, e))?;
+        let stamp =
+            crate::prune_packed::Stamp::from_metadata(&temp.file().metadata().map_err(|e| Error::io("stat", name, e))?);
+        let draft = temp.close()?;
+        if !stamp.matches(draft.path()) {
+            return Err(Error::invalid("submodule recovery draft changed"));
+        }
+        match super::claim::move_new_at(fs::CWD, draft.path(), &dir, Path::new(leaf)) {
+            Ok(()) => draft.keep(),
+            Err(rustix::io::Errno::EXIST) => collision = true,
+            Err(e) => return Err(io(e)),
+        }
+    }
+    if collision {
+        return Err(Error::invalid("submodule recovery kept concurrent files"));
+    }
+    Ok(())
 }
 
 fn directory<H: HashKind>(
@@ -104,7 +184,7 @@ fn directory<H: HashKind>(
     section: Option<&[u8]>,
     layout: &fori_repo::Layout,
     depth: usize,
-) -> Result<Option<Directory>> {
+) -> Result<Option<Directory<H>>> {
     if depth >= 32 {
         return Err(Error::unsupported("deep submodule removal"));
     }
@@ -202,6 +282,7 @@ fn directory<H: HashKind>(
         if contents.links().next().is_some() {
             return Err(Error::unsupported("rm hardlinked submodule files"));
         }
+        let mut modes = Vec::new();
         if !force {
             if crate::revision::head::<H>(&child.repo.layout)?.id != Some(entry.id) {
                 return Ok(None);
@@ -230,6 +311,7 @@ fn directory<H: HashKind>(
                 let Some(actual) = cleaner.read_raw_stat(item.path, &mut data)? else {
                     return Ok(None);
                 };
+                modes.push(actual.mode & 0o777);
                 if actual.mode & 0o170000 != 0o100000
                     || (actual.mode & 0o100 != 0) != (item.mode == 0o100755)
                     || hash_object::<H>(ObjectKind::Blob, &data)? != item.id
@@ -238,17 +320,18 @@ fn directory<H: HashKind>(
                 }
             }
         }
+        let clean = (!force && nested.is_empty()).then_some((image.index, modes));
         return Ok(Some(Directory {
             stat: Some(stat),
-            populated: Some(Populated { fd, contents, absorb, admin, nested, guard, relocated_index }),
+            populated: Some(Populated { fd, contents, absorb, admin, nested, guard, relocated_index, clean }),
         }));
     }
     Ok(Some(Directory { stat: Some(stat), populated: None }))
 }
 
-impl Removal {
+impl<H: HashKind> Removal<H> {
     /// None means local changes; let rm report these with its ordinary advice.
-    pub(crate) fn plan<H: HashKind>(
+    pub(crate) fn plan(
         ctx: &Context<'_>,
         base: &Snapshot<H>,
         target: fori_index::Entry<'_, H>,
@@ -295,12 +378,7 @@ impl Removal {
         Ok(directory.map(|directory| Self { name: name.to_vec(), directory, original, replacement, remove_manifest }))
     }
 
-    pub(crate) fn publish<H: HashKind>(
-        self,
-        ctx: &Context<'_>,
-        store: &ObjectStore<H>,
-        checked: CheckedIndex<H>,
-    ) -> Result<()> {
+    pub(crate) fn publish(self, ctx: &Context<'_>, store: &ObjectStore<H>, checked: CheckedIndex<H>) -> Result<()> {
         let root = ctx.root()?;
         let path = root.join(".gitmodules");
         checked.publish_paths(ctx, || {

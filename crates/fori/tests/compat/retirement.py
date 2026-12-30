@@ -124,6 +124,85 @@ def legacy_trials(opts, folder):
             yield site, partial(legacy, opts, folder, clean, site=site)
 
 
+def gitfile(opts, writer, site=None, peer=False):
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td).resolve()
+        r = overlap.Repo(base, opts.fori, opts.trace_env.copy(), False, seed=opts.io_seed)
+        cmd, data = writers.prepare(r, writer)
+        sub = r.root/'sub'
+        (sub/'nested').mkdir()
+        (sub/'nested/run').write_bytes(b'run\n')
+        (sub/'nested/run').chmod(0o755)
+        (sub/'nested/data').write_bytes(b'\0binary\n')
+        r.git('-C sub add nested')
+        r.git('-C sub commit -qm nested')
+        r.private_tip = r.git('-C sub rev-parse HEAD')
+        r.git('add sub')
+        r.git('commit -qm nested')
+        manifest = (r.root/'.gitmodules').read_bytes()
+        parent = (r.dot/'index').read_bytes()
+        child = r.git('-C sub ls-files -s -z')
+        files = ('one', 'two', 'nested/run', 'nested/data')
+        def contents():
+            return {p: ((sub/p).lstat().st_mode, (sub/p).read_bytes()) for p in files}
+        before = contents()
+        if peer:
+            log, hit = base/'io.log', base/'injected'
+            log.touch()
+            r.trace.update(OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1', OV_IO_LOG=str(log), OV_IO_HIT=str(hit),
+                           OV_IO_OP='unlink', OV_IO_NTH=str(site[1]), OV_IO_ERR=str(site[3]))
+            def edit():
+                path = sub/'one'
+                with path.open('xb') as stream:
+                    stream.write(b'peer edit\n')
+                before['one'] = path.lstat().st_mode, path.read_bytes()
+                r.peer = path.lstat()
+            status = r.overlap(cmd, 'failed-unlinkat git', 'rev-parse HEAD', pause_candidate=True,
+                               receipt=edit, success=(False, True), held=['index.lock', 'modules/sub/index.lock'])
+            if (status != (128, 0) or r.errors or not hit.is_dir() or list(io.sites(log, r.root))[site[1]-1] != site[:3]
+                    or b'kept concurrent files' not in r.gated_stderr):
+                raise RuntimeError(('failed gitfile peer schedule', status, r.errors, r.gated_stderr[:240]))
+        else:
+            result, events = io.run(opts.trace_env, base, r.root, overlap.argv(r.exe, cmd), r.env, data, site, writer)
+            if site is None:
+                if result.returncode:
+                    raise RuntimeError(('gitfile baseline failed', result.stderr[:180]))
+                writers.check_child(r)
+                writers.check_publication(r, writer)
+                return events
+            if result.returncode != 128 or b'remove gitfile' not in result.stderr or b'could not restore' in result.stderr:
+                raise RuntimeError(('wrong gitfile error', site, result.stderr[:240]))
+        if (contents() != before or not (sub/'.git').is_file() or r.git('-C sub rev-parse HEAD') != r.private_tip
+                or r.git('-C sub ls-files -s -z') != child or (r.dot/'index').read_bytes() != parent
+                or (r.root/'.gitmodules').read_bytes() != manifest):
+            raise RuntimeError('gitfile failure changed the worktree, index, manifest or child')
+        writers.check_locks(r)
+        writers.check_child(r)
+        r.git('fsck --full --strict')
+        retry = r.run(cmd, exe=r.exe)
+        if peer:
+            if retry.returncode != 1 or contents() != before or not os.path.samestat(r.peer, (sub/'one').lstat()):
+                raise RuntimeError('retry lost concurrent submodule edit')
+        else:
+            if retry.returncode:
+                raise RuntimeError(('restored submodule removal failed', retry.stderr[:180]))
+            writers.check_publication(r, writer)
+        writers.check_locks(r)
+        writers.check_child(r)
+        r.git('fsck --full --strict')
+
+
+def gitfile_trials(opts, writer):
+    if opts.fori == opts.upstream:
+        return
+    events = gitfile(opts, writer)
+    event, = [e for e in events if e[0] == 'unlink' and e[2] == 'sub/.git']
+    for error in io.ERRORS:
+        site = (*event, error)
+        yield site, partial(gitfile, opts, writer, site)
+        yield ('peer', site), partial(gitfile, opts, writer, site, True)
+
+
 def relink_trials(opts, delete_first):
     # Compare against successful compensation. Never replay over a missing or doubly linked input.
     algorithm, refs = opts.kind.split('-')

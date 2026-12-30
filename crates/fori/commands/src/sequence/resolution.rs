@@ -270,7 +270,7 @@ pub(super) fn finish<H: HashKind>(
         Kind::Replay(Action::Pick, source) => (None, Some(Replay::Pick(*source))),
         Kind::Replay(Action::Revert, source) => (None, Some(Replay::Revert(*source))),
     };
-    let state = CommitState::capture(ctx, store, merge, replay)?;
+    let state = CommitState::capture(ctx, store, &branch, merge, replay)?;
     let mut text = crate::effects::message::Message::merge_text(ctx)?;
     let mut parents = std::slice::from_ref(&tip);
     let mut author = config.author()?;

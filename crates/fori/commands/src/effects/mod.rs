@@ -13,6 +13,7 @@ pub(crate) mod gitlink;
 pub(crate) mod hooks;
 pub(crate) mod index;
 pub(crate) mod local;
+pub(crate) mod marks;
 pub(crate) mod merge_file;
 pub(crate) mod message;
 pub(crate) mod migration;

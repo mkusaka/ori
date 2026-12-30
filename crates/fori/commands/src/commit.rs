@@ -416,7 +416,7 @@ fn record<H: HashKind>(
     {
         return Err(Error::unsupported("partial or rewritten replay commit"));
     }
-    let commit_state = state::CommitState::capture(ctx, &*refs, merge, replay)?;
+    let commit_state = state::CommitState::capture(ctx, &*refs, &head, merge, replay)?;
     let objects = ctx.objects::<H>()?;
     let rewrite = if opts.amend && !opts.skip_rewrite_hook {
         Some(crate::notes::rewrite::Rewrite::prepare(ctx, &*refs, &objects, "notes.rewrite.amend")?)

@@ -1374,12 +1374,16 @@ def effects(opts, trial):
         # Reuse the overlap identity and dates: am must reconstruct the exact tip.
         algorithm, refs = opts.kind.split('-')
         opts.io_seed = overlap.Repo(base/'seed', opts.upstream, {}, refs == 'reftable', algorithm=algorithm)
+        import checkpoint_marks
         import commit_retirement
         import resolution_retirement
-        from retirement import LEGACY, legacy_trials, relink_trials
+        from retirement import LEGACY, gitfile_trials, legacy_trials, relink_trials
         for writer, cases, trials in (('commit-staged', commit_retirement.CASES, commit_retirement.trials),
+                                      ('import-checkpoint', ('marks',), checkpoint_marks.trials),
                                       ('merge-pending', ('bare', 'merge'), resolution_retirement.trials),
                                       ('cherry-pick', ('pick', 'revert', 'range'), resolution_retirement.trials),
+                                      ('module-rm-embedded', ('module-rm-embedded',), gitfile_trials),
+                                      ('module-rm-populated', ('module-rm-populated',), gitfile_trials),
                                       ('refs-migrate', LEGACY, legacy_trials),
                                       ('merge-driver', (True, False), relink_trials)):
             if writer not in opts.effects or (writer == 'merge-driver' and opts.fori == opts.upstream):
