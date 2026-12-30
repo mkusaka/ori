@@ -157,6 +157,7 @@ INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
 INDEX_COMPONENTS = "crates/fori/index/src/layout/components.rs"
 ROW_VALIDATION = "compat/verify/row_validation.rs"
 PLAIN_VALIDATION = "compat/verify/plain_validation.rs"
+V4_VALIDATION = "compat/verify/v4_validation.rs"
 INDEX_RANGES = "crates/fori/index/src/layout/ranges.rs"
 ANCESTORS = "compat/verify/ancestors.rs"
 DIRECTORY_KEYS = "compat/verify/directory_keys.rs"
@@ -1870,6 +1871,20 @@ PROOFS = [
         ("read", PLAIN_VALIDATION, "Err(e) => Err(Stop::Policy(e))", "Err(e) => Err(Stop::Name)", "postcondition not satisfied"),
         ("check", PLAIN_VALIDATION, "return Some(Err((i, cause)))", "return Some(Err((0, cause)))", "postcondition not satisfied"),
         ("check", PLAIN_VALIDATION, "level = depth;", "level = 0;", "invariant not satisfied at end of loop body"),
+        ("expand", INDEX_ARENA, "data, start, previous, limit, expected, find", "data, start, start, limit, expected, find", "postcondition not satisfied"),
+        ("expand", INDEX_ARENA, "let start = names.len();", "names.clear(); let start = names.len();", "postcondition not satisfied"),
+        ("expand", INDEX_ARENA, "copy(names, parts.prefix);", "copy(names, 0..0);", "assertion failed"),
+        ("expand", INDEX_ARENA, "names.extend_from_slice(parts.suffix);", "names.extend_from_slice(data);", "assertion failed"),
+        ("expand", INDEX_ARENA, "Ok((start, parts.len))", "Ok((start, parts.suffix.len()))", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "previous.checked_sub(strip)", "used.checked_sub(strip)", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "*data = rest;", "*data = suffix;", "postcondition not satisfied"),
+        ("read", INDEX_COMPRESSED, "keep, suffix.len(), limit)", "keep, suffix.len(), used)", "postcondition not satisfied"),
+        ("validate", V4_VALIDATION, "at - last.len, last.len", "0, last.len", "assertion failed"),
+        ("validate", V4_VALIDATION, "name::path(names, at, len)", "name::path(names, 0, len)", "assertion failed"),
+        ("validate", V4_VALIDATION, "path: prior, bits: last.bits", "path: prior, bits: h.bits", "postcondition not satisfied"),
+        ("validate", V4_VALIDATION, "bits: h.bits, mode: h.mode", "bits: h.bits, mode: 0", "postcondition not satisfied"),
+        ("read", V4_VALIDATION, "last.len, limit, expected, zero, copy", "0, limit, expected, zero, copy", "assertion failed"),
+        ("check", V4_VALIDATION, "return Some(Err((i, e)))", "return Some(Err((0, e)))", "postcondition not satisfied"),
     ]),
     ("F83", "verus", "compat/verify/fori_ranges.rs", set(), [
         ("scan", INDEX_RANGES, "let mut component = start;", "let mut component = 0usize;", "invariant not satisfied before loop"),

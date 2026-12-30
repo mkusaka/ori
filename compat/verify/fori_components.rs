@@ -30,6 +30,9 @@ mod uncompressed;
 #[path = "../../crates/fori/index/src/layout/scan.rs"]
 mod scan;
 mod plain_validation;
+#[path = "../../crates/fori/index/src/layout/arena.rs"]
+mod arena;
+mod v4_validation;
 use stat::StatData;
 use components::walk;
 use vstd::prelude::*;

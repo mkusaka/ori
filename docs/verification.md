@@ -2603,6 +2603,30 @@ This checks the composition of production helpers, not `Layout::read`'s
 closure or the `scan::collect` driver here. It excludes the envelope,
 allocation, v4 expansion, full directory ranges and extension admission.
 
+### F104 — interleaved v4 expansion and compact validation (F82 root)
+
+`compat/verify/v4_validation.rs` starts with an empty arena, an empty
+predecessor and a supplied expansion limit. After `scan::admit`, each
+iteration reads the production header and calls `arena::expand` with the
+last accepted length, not the arena length. After the append it borrows
+both paths again with `name::path`. F102's `step` checks the prior flags,
+new fields and reconstructed bytes before the next header can be read.
+
+The proof records the unread slice, arena contents and last accepted row's
+length, flags, directory boundary, depth and cumulative sparse state. Each
+successful transition preserves earlier names and adds exactly one accepted
+path. A refusal identifies the number of accepted rows and the first failed
+check. Header errors leave the arena unchanged. Name errors follow F75's
+cursor and budget rules without appending. A policy error leaves the cursor
+after the complete field and the rejected path in the transient arena, but
+that row is not an accepted predecessor. The enclosing reader discards the
+failed layout; this is not a claim of rollback.
+
+As in F103, the row region is at most `u32::MAX` bytes and the count and
+byte-sized ID width are supplied. This uses F75's prefix-copy contract and
+verified word and first-NUL witnesses. It does not verify allocation, the
+native copy, `Layout::read` callback wiring, full ranges or extensions.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
