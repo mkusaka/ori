@@ -6,13 +6,12 @@ use crate::{
     transfer::{self, config::optional_remote, transport_error},
 };
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
-use fori_repo::{Config, Layout, Pattern};
+use fori_repo::{Config, Pattern};
 use std::{
     ffi::{OsStr, OsString},
     io::{self, Write},
     ops::Range,
     os::unix::ffi::OsStrExt,
-    path::Path,
 };
 
 #[derive(Default)]
@@ -119,10 +118,8 @@ struct Row<H: HashKind> {
 fn list<H: HashKind>(
     peer: Peer,
     opts: &Options,
-    config: &Config,
-    layout: Option<&Layout>,
+    mut location: Location<'_, '_>,
     keys: Result<Vec<sort::Key>>,
-    out: &mut dyn Write,
 ) -> io::Result<bool> {
     let mut arena = Vec::new();
     let mut rows = Vec::new();
@@ -150,10 +147,15 @@ fn list<H: HashKind>(
     })?;
     session.finish()?;
     if opts.format {
-        writeln!(out, "object-format: {}", H::FORMAT.name())?;
+        writeln!(location.out(), "object-format: {}", H::FORMAT.name())?;
     }
     let mut keys = keys.map_err(io::Error::other)?;
-    sort::apply(config, layout, &mut keys, &mut rows, &arena).map_err(io::Error::other)?;
+    let (config, ctx) = match &location {
+        Location::Repository(ctx) => (&ctx.repo.config, Some(&**ctx)),
+        Location::Standalone(ctx) => (&ctx.config, None),
+    };
+    sort::apply(config, ctx, &mut keys, &mut rows, &arena).map_err(io::Error::other)?;
+    let out = location.out();
     for row in &rows {
         let name = &arena[row.name.clone()];
         if opts.symref
@@ -174,21 +176,35 @@ fn list<H: HashKind>(
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let layout = &ctx.repo.layout;
-    execute(&ctx.repo.config, Some(layout), transfer::setup_dir(layout, &ctx.cwd), ctx.out, args)
+    execute(Location::Repository(ctx), args)
 }
 
 pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&ctx.config, None, &ctx.cwd, ctx.out, args)
+    execute(Location::Standalone(ctx), args)
 }
 
-fn execute(
-    config: &Config,
-    layout: Option<&Layout>,
-    cwd: &Path,
-    out: &mut dyn Write,
-    args: &[OsString],
-) -> Result<ExitStatus> {
+enum Location<'a, 'b> {
+    Repository(&'a mut Context<'b>),
+    Standalone(&'a mut crate::Standalone<'b>),
+}
+
+impl Location<'_, '_> {
+    fn out(&mut self) -> &mut dyn Write {
+        match self {
+            Self::Repository(ctx) => ctx.out,
+            Self::Standalone(ctx) => ctx.out,
+        }
+    }
+}
+
+fn execute(mut location: Location<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
+    let (config, layout, cwd, out) = match &mut location {
+        Location::Repository(ctx) => {
+            let layout = &ctx.repo.layout;
+            (&ctx.repo.config, Some(layout), transfer::setup_dir(layout, &ctx.cwd), &mut *ctx.out)
+        }
+        Location::Standalone(ctx) => (&ctx.config, None, ctx.cwd.as_path(), &mut *ctx.out),
+    };
     let mut args = args.iter().map(|s| s.as_bytes()).peekable();
     let mut opts = Options::default();
     let mut sorts = Vec::new();
@@ -277,8 +293,8 @@ fn execute(
         let _ = writeln!(io::stderr().lock(), "From {}", String::from_utf8_lossy(&remote.url));
     }
     let found = match peer.format() {
-        Format::Sha1 => list::<Sha1>(peer, &opts, config, layout, keys, out),
-        Format::Sha256 => list::<Sha256>(peer, &opts, config, layout, keys, out),
+        Format::Sha1 => list::<Sha1>(peer, &opts, location, keys),
+        Format::Sha256 => list::<Sha256>(peer, &opts, location, keys),
     }
     .map_err(transport_error)?;
     Ok(if opts.exit_code && !found { ExitStatus::NoMatch } else { ExitStatus::Success })

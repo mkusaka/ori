@@ -1,12 +1,12 @@
 //! Sort advertised fields without reading object bodies. Resolve local display policy before comparing.
 use super::Row;
 use crate::revision;
-use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use fori_core::{Error, Format, HashKind, Id, Reason, Result, Sha1, Sha256};
 use fori_refs::{Next, Query, RefName, RefPage};
 use fori_repo::{Config, Layout};
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
 };
 
 #[derive(PartialEq)]
@@ -14,6 +14,10 @@ enum Field {
     Name,
     Symref,
     Object,
+    Kind,
+    Size,
+    Disk,
+    Base,
     Head,
     Empty,
 }
@@ -81,6 +85,21 @@ impl Key {
             b"refname" => Field::Name,
             b"symref" => Field::Symref,
             b"objectname" => Field::Object,
+            b"objecttype" | b"deltabase" if !arg.is_empty() => {
+                return Err(Error::invalid(format!("%({}) does not take arguments", String::from_utf8_lossy(atom))));
+            }
+            b"objecttype" => Field::Kind,
+            b"deltabase" => Field::Base,
+            b"objectsize" if arg.is_empty() => Field::Size,
+            b"objectsize" if arg == b"disk" => Field::Disk,
+            b"raw" if arg == b"size" => Field::Size,
+            b"objectsize" | b"raw" if !arg.is_empty() => {
+                return Err(Error::invalid(format!(
+                    "unrecognized %({}) argument: {}",
+                    String::from_utf8_lossy(atom),
+                    String::from_utf8_lossy(arg)
+                )));
+            }
             b"" if matches!(field, b"" | b"*") => {
                 return Err(Error::invalid(format!("malformed field name: {}", String::from_utf8_lossy(field))));
             }
@@ -97,6 +116,7 @@ impl Key {
         if field.starts_with(b"*") {
             return Err(Error::unsupported("ls-remote sort key"));
         }
+        let arg = if matches!(kind, Field::Size | Field::Disk) { &[][..] } else { arg };
         let short = if matches!(kind, Field::Empty) {
             None
         } else if arg == b"short" {
@@ -275,9 +295,62 @@ fn abbreviate<H: HashKind>(layout: &Layout, keys: &mut [Key], rows: &mut [Row<H>
     Ok(())
 }
 
+struct Metadata<H: HashKind> {
+    kind: &'static [u8],
+    size: u64,
+    disk: u64,
+    base: Id<H>,
+}
+
+// ref-filter populates all requested atoms on first comparison, even secondary keys.
+fn sort_objects<H: HashKind>(
+    ctx: &crate::Context<'_>,
+    keys: &[Key],
+    rows: &mut [Row<H>],
+    arena: &[u8],
+    mut compare: impl FnMut(&Row<H>, &Row<H>, &HashMap<Id<H>, Metadata<H>>) -> Ordering,
+) -> Result<()> {
+    let header = keys.iter().any(|k| matches!(k.field, Field::Kind | Field::Size));
+    let storage = keys.iter().any(|k| matches!(k.field, Field::Disk | Field::Base));
+    let local = if ctx.repo.layout.format == H::FORMAT {
+        Some((ctx.objects::<H>()?, crate::ranges::display_overrides::<H>(ctx)?))
+    } else {
+        None
+    };
+    let read = |row: &Row<H>| -> Result<Metadata<H>> {
+        let missing = || {
+            Error::invalid(format!(
+                "missing object {} for {}",
+                row.id,
+                String::from_utf8_lossy(&arena[row.name.clone()])
+            ))
+        };
+        let Some((store, replacements)) = &local else { return Err(missing()) };
+        let id = replacements.resolve(row.id)?;
+        let diagnose = |e: Error| if matches!(e.reason(), Reason::Missing(_)) { missing() } else { e };
+        let (kind, size) = if header {
+            let (kind, size) = store.header(&id).map_err(diagnose)?;
+            (kind.name().as_bytes(), size)
+        } else {
+            (&[][..], 0)
+        };
+        let (disk, base) = if storage { store.storage(&id).map_err(diagnose)? } else { (0, Id::null()) };
+        Ok(Metadata { kind, size, disk, base })
+    };
+    let mut cache = HashMap::new();
+    merge(rows, &mut Vec::with_capacity(rows.len() / 2), &mut |a, b| {
+        for row in [a, b] {
+            if let Entry::Vacant(entry) = cache.entry(row.id) {
+                entry.insert(read(row)?);
+            }
+        }
+        Ok(compare(a, b, &cache))
+    })
+}
+
 pub(super) fn apply<H: HashKind>(
     config: &Config,
-    layout: Option<&Layout>,
+    ctx: Option<&crate::Context<'_>>,
     keys: &mut [Key],
     rows: &mut [Row<H>],
     arena: &[u8],
@@ -286,7 +359,8 @@ pub(super) fn apply<H: HashKind>(
         return Ok(());
     }
     let mut local = Local::default();
-    if let Some(layout) = layout {
+    if let Some(ctx) = ctx {
+        let layout = &ctx.repo.layout;
         let short = |field: Field| keys.iter().any(|k| k.short.is_some() && k.field == field);
         if short(Field::Name) {
             for row in rows.iter() {
@@ -312,20 +386,10 @@ pub(super) fn apply<H: HashKind>(
         }
     }
     let mut suffixes = None;
-    let mut compare = |a: &Row<H>, b: &Row<H>| {
+    let mut compare = |a: &Row<H>, b: &Row<H>, cache: &HashMap<Id<H>, Metadata<H>>| {
         // ref-filter.c: the last key is primary. Reverse only that key, not ties.
         for key in keys.iter().rev() {
-            let order = if matches!(key.field, Field::Object) && key.short.is_none() && !key.version {
-                a.id.cmp(&b.id)
-            } else {
-                let ids;
-                let (left, right) = if matches!(key.field, Field::Object) {
-                    ids = (a.id.hex(), b.id.hex());
-                    let min = key.short.unwrap_or(H::LEN * 2);
-                    (&ids.0.as_bytes()[..min.max(a.width)], &ids.1.as_bytes()[..min.max(b.width)])
-                } else {
-                    (key.name(a, arena, &local), key.name(b, arena, &local))
-                };
+            let mut bytes = |left: &[u8], right: &[u8]| {
                 if key.version && left != right {
                     let suffixes = suffixes.get_or_insert_with(|| super::version_suffixes(config));
                     super::version_with_suffixes(left, right, suffixes)
@@ -333,37 +397,66 @@ pub(super) fn apply<H: HashKind>(
                     left.cmp(right)
                 }
             };
+            let order = match key.field {
+                Field::Kind => bytes(cache[&a.id].kind, cache[&b.id].kind),
+                Field::Size | Field::Disk => {
+                    let size = |m: &Metadata<H>| if key.field == Field::Disk { m.disk } else { m.size };
+                    let (x, y) = (size(&cache[&a.id]), size(&cache[&b.id]));
+                    if key.version { bytes(x.to_string().as_bytes(), y.to_string().as_bytes()) } else { x.cmp(&y) }
+                }
+                Field::Object | Field::Base => {
+                    let id = |r: &Row<H>| if key.field == Field::Base { cache[&r.id].base } else { r.id };
+                    let (x, y) = (id(a), id(b));
+                    if key.short.is_none() && !key.version {
+                        x.cmp(&y)
+                    } else {
+                        let min = key.short.unwrap_or(H::LEN * 2);
+                        bytes(&x.hex().as_bytes()[..min.max(a.width)], &y.hex().as_bytes()[..min.max(b.width)])
+                    }
+                }
+                _ => bytes(key.name(a, arena, &local), key.name(b, arena, &local)),
+            };
             if order != Ordering::Equal {
                 return if key.reverse { order.reverse() } else { order };
             }
         }
         arena[a.name.clone()].cmp(&arena[b.name.clone()])
     };
+    if let Some(ctx) = ctx
+        && keys.iter().any(|k| matches!(k.field, Field::Kind | Field::Size | Field::Disk | Field::Base))
+    {
+        return sort_objects(ctx, keys, rows, arena, compare);
+    }
+    let empty = HashMap::new();
     if keys.iter().any(|key| key.version)
         && (config.raw("versionsort.suffix").is_some() || config.raw("versionsort.prereleasesuffix").is_some())
     {
-        merge_versions(rows, &mut Vec::with_capacity(rows.len() / 2), &mut compare);
+        merge(rows, &mut Vec::with_capacity(rows.len() / 2), &mut |a, b| Ok(compare(a, b, &empty)))?;
     } else {
-        rows.sort_unstable_by(compare);
+        rows.sort_unstable_by(|a, b| compare(a, b, &empty));
     }
     Ok(())
 }
 
-// Suffix precedence depends on the first differing byte of each pair. Match
-// Git's compat/qsort_s.c comparison order with one reusable left-half buffer.
-fn merge_versions<T: Clone>(rows: &mut [T], left: &mut Vec<T>, compare: &mut impl FnMut(&T, &T) -> Ordering) {
+// Git's compat/qsort_s.c comparison order determines the first missing object
+// and can affect pair-dependent version suffix precedence.
+fn merge<T: Clone>(
+    rows: &mut [T],
+    left: &mut Vec<T>,
+    compare: &mut impl FnMut(&T, &T) -> Result<Ordering>,
+) -> Result<()> {
     let mid = rows.len() / 2;
     if mid == 0 {
-        return;
+        return Ok(());
     }
-    merge_versions(&mut rows[..mid], left, compare);
-    merge_versions(&mut rows[mid..], left, compare);
+    merge(&mut rows[..mid], left, compare)?;
+    merge(&mut rows[mid..], left, compare)?;
     left.clear();
     left.extend_from_slice(&rows[..mid]);
     let mut right = mid;
     let mut out = 0;
     for item in left.drain(..) {
-        while right < rows.len() && compare(&item, &rows[right]) == Ordering::Greater {
+        while right < rows.len() && compare(&item, &rows[right])? == Ordering::Greater {
             rows.swap(out, right);
             right += 1;
             out += 1;
@@ -371,4 +464,5 @@ fn merge_versions<T: Clone>(rows: &mut [T], left: &mut Vec<T>, compare: &mut imp
         rows[out] = item;
         out += 1;
     }
+    Ok(())
 }
