@@ -46,7 +46,7 @@ struct Options<'a> {
 
 enum Patterns {
     Paths(fori_repo::Pathspec),
-    Tracked(Vec<bool>),
+    Attributes { selected: Vec<bool>, ignored: Vec<Vec<u8>> },
 }
 
 impl Options<'_> {
@@ -385,17 +385,15 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
     for (path, original) in parsed.patterns().zip(&opts.paths) {
         guard_gitlinks(&base, path, Some(original))?;
     }
-    // Untracked directory traversal also depends on attributes. A flat
-    // list of matching leaves is only sufficient for tracked updates.
     let mut source = if parsed.needs_attributes() {
-        if !opts.update
+        if !opts.update && (opts.intent || opts.chmod.is_some())
             || opts.refresh
             || opts.renormalize
             || ctx.repo.config.boolean("core.sparsecheckout", false)?
             || std::env::var_os("GIT_ATTR_SOURCE").is_some()
             || ctx.repo.config.raw("attr.tree").is_some()
         {
-            return Err(Error::unsupported("attribute add pathspec outside ordinary --update"));
+            return Err(Error::unsupported("attribute pathspec outside ordinary add"));
         }
         let store = ctx.objects::<H>()?;
         Some(crate::check_attr::PathAttributes::new(&ctx.repo, &ctx.overrides, &base.index, move |id, buf| {
@@ -404,8 +402,9 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
     } else {
         None
     };
-    // Keep one decision per index slot so preflight and racy checks agree.
-    let mut selection = Vec::new();
+    // One decision per index slot followed by one per scanned name. Filters
+    // can rewrite .gitattributes between preflight and staging.
+    let mut selected = Vec::new();
     let listing = scan(&ctx.repo, &base.index, opts.listing())?;
     let mut found = parsed.exclusions();
     let mut skipped = vec![false; args.len()];
@@ -414,34 +413,84 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
         Ok::<_, Error>((entry.path, entry.flags.skip_worktree))
     });
     let others = listing.untracked.iter().map(|name| Ok((name, false)));
-    for candidate in tracked.chain(others) {
+    for (slot, candidate) in tracked.chain(others).enumerate() {
         if source.is_none() && found.iter().all(|hit| *hit) {
             break;
         }
         let (name, skip) = candidate?;
         let outside = skip || opts.rules.as_ref().is_some_and(|r| !r.includes(name));
         let attrs = if let Some(source) = &mut source {
-            let mode = source.mode(&parsed, name)?;
-            Some(source.cleaner.attributes(name, false)?.with_object_mode(mode))
+            if slot < base.index.len() {
+                let mode = source.mode(&parsed, name)?;
+                Some(source.cleaner.attributes(name, false)?.with_object_mode(mode))
+            } else {
+                if !source.reachable(&parsed, name)? {
+                    selected.push(false);
+                    continue;
+                }
+                Some(source.resolve(&parsed, name)?)
+            }
         } else {
             None
         };
         parsed.mark_matches(name, attrs.as_ref(), if outside { &mut skipped } else { &mut found })?;
         if attrs.is_some() {
-            selection.push(parsed.matches(name, attrs.as_ref())?);
+            selected.push(parsed.matches(name, attrs.as_ref())?);
         }
     }
-    drop(source);
-    for ((arg, found), skipped) in args.iter().zip(found).zip(skipped) {
-        if !found && skipped {
+    let mut unmatched = Vec::new();
+    for (i, ((arg, found), skipped)) in args.iter().zip(found).zip(skipped).enumerate() {
+        if found {
+            continue;
+        }
+        if skipped {
             return Err(Error::unsupported("sparse-only pattern selection"));
         }
-        if !found {
-            return Err(Error::invalid(format!("pathspec '{}' did not match any files", arg.to_string_lossy())));
+        if let Some(source) = &mut source
+            && let Some(path) = parsed.add_fallback(i)
+        {
+            let name = path.strip_suffix(b"/").unwrap_or(path);
+            let file = if name.is_empty() { None } else { source.cleaner.stat(name)? };
+            let directory = file.is_some_and(|f| f.mode & 0o170000 == 0o040000);
+            if name.is_empty() || directory || file.is_some() && !path.ends_with(b"/") {
+                if opts.update && !opts.ignore_errors {
+                    unmatched.push(arg);
+                }
+                continue;
+            }
         }
+        return Err(Error::invalid(format!("pathspec '{}' did not match any files", arg.to_string_lossy())));
     }
-    opts.patterns =
-        Some(if parsed.needs_attributes() { Patterns::Tracked(selection) } else { Patterns::Paths(parsed) });
+    if !unmatched.is_empty() {
+        for arg in unmatched {
+            crate::work_path::unmatched(arg)?;
+        }
+        return Ok(ExitStatus::Fatal);
+    }
+    opts.patterns = Some(if let Some(mut source) = source {
+        let mut ignored = Vec::new();
+        if !opts.update && !opts.force {
+            for prefix in parsed.fixed_prefixes() {
+                let name = prefix.strip_suffix(b"/").unwrap_or(prefix);
+                if RepoPath::new(name).is_err() || base.index.cursor().get(name, 0)?.is_some() {
+                    continue;
+                }
+                let directory = source.cleaner.stat(name)?.is_some_and(|f| f.mode & 0o170000 == 0o040000);
+                if let Some(excluded) = ignored_path(ctx, &base, name, directory)?
+                    && base.index.directory(excluded).is_empty()
+                    && source.reachable(&parsed, excluded)?
+                    && source.cleaner.stat(excluded)?.is_some()
+                {
+                    ignored.push(excluded.to_vec());
+                }
+            }
+            ignored.sort_unstable();
+            ignored.dedup();
+        }
+        Patterns::Attributes { selected, ignored }
+    } else {
+        Patterns::Paths(parsed)
+    });
     crate::effects::index::check_write_config(ctx)?;
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
@@ -549,20 +598,39 @@ pub(super) fn update_paths<H: HashKind>(
     Ok(status)
 }
 
-// --ignore-missing is used by submodule add to test an as-yet absent
-// checkout. Include ignore files in every existing parent of that name.
-fn ignored_missing<H: HashKind>(ctx: &Context<'_>, base: &Snapshot<H>, path: &[u8]) -> Result<bool> {
+fn report_ignored(status: &mut ExitStatus, name: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    if *status == ExitStatus::Success {
+        writeln!(err, "The following paths are ignored by one of your .gitignore files:").map_err(output_error)?;
+    }
+    err.write_all(name).and_then(|()| err.write_all(b"\n")).map_err(output_error)?;
+    *status = ExitStatus::Failure;
+    Ok(())
+}
+
+// Return the first ignored ancestor, not a file inside it. --ignore-missing
+// also uses this for an as-yet absent submodule checkout.
+fn ignored_path<'a, H: HashKind>(
+    ctx: &Context<'_>,
+    base: &Snapshot<H>,
+    path: &'a [u8],
+    directory: bool,
+) -> Result<Option<&'a [u8]>> {
     let mut rules = fori_repo::Ignore::open(&ctx.repo)?;
     let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
     let mut data = Vec::new();
     for n in std::iter::once(0).chain(path.iter().enumerate().filter_map(|(n, &b)| (b == b'/').then_some(n))) {
         let dir = path.get(..n).ok_or_else(|| Error::invalid("ignore parent"))?;
+        if !dir.is_empty() && rules.direct(dir, true).is_some_and(|m| m.ignored) {
+            return Ok(Some(dir));
+        }
         let file = if dir.is_empty() { b".gitignore".to_vec() } else { [dir, b"/.gitignore"].concat() };
         if cleaner.read_raw(&file, &mut data)? {
             rules.push(dir, OsStr::from_bytes(&file).into(), &data);
         }
     }
-    Ok(rules.check(path, false).is_some_and(|m| m.ignored))
+    Ok(rules.direct(path, directory).is_some_and(|m| m.ignored).then_some(path))
 }
 
 // read-cache.c: only the .gitmodules setting governs staging. A broad
@@ -628,7 +696,7 @@ fn plan<H: HashKind>(
     let skipped = |file: &Option<FileStat>| {
         !materialized || !file.is_some_and(|f| matches!(f.mode & 0o170000, 0o100000 | 0o120000))
     };
-    let selected = |name: &[u8], slot: Option<usize>| {
+    let selected = |name: &[u8], slot: usize| {
         if !included(name) {
             return Ok(false);
         }
@@ -640,8 +708,8 @@ fn plan<H: HashKind>(
         }
         match &opts.patterns {
             Some(Patterns::Paths(patterns)) => patterns.matches(name, None),
-            Some(Patterns::Tracked(hits)) => {
-                slot.and_then(|i| hits.get(i)).copied().ok_or_else(|| Error::corrupt("add selection"))
+            Some(Patterns::Attributes { selected, .. }) => {
+                selected.get(slot).copied().ok_or_else(|| Error::corrupt("add selection"))
             }
             None => Ok(specs.is_empty() || specs.iter().any(|s| matches(s, name))),
         }
@@ -751,29 +819,13 @@ fn plan<H: HashKind>(
                     continue;
                 }
                 if meta.is_dir() || meta.is_file() || meta.is_symlink() {
-                    use std::io::Write;
-                    if status == ExitStatus::Success {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "The following paths are ignored by one of your .gitignore files:"
-                        );
-                    }
-                    let _ = writeln!(std::io::stderr(), "{name}");
-                    status = ExitStatus::Failure;
+                    report_ignored(&mut status, spec)?;
                     continue;
                 }
             }
             if opts.ignore_missing {
-                if !opts.force && ignored_missing(ctx, base, spec)? {
-                    use std::io::Write;
-                    if status == ExitStatus::Success {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "The following paths are ignored by one of your .gitignore files:"
-                        );
-                    }
-                    let _ = writeln!(std::io::stderr(), "{name}");
-                    status = ExitStatus::Failure;
+                if !opts.force && ignored_path(ctx, base, spec, false)?.is_some() {
+                    report_ignored(&mut status, spec)?;
                 }
                 continue;
             }
@@ -785,6 +837,11 @@ fn plan<H: HashKind>(
             crate::work_path::unmatched(path)?;
         }
         return Ok((working::LockedIndex::reserve(ctx, base)?, Updates::for_image(base), ExitStatus::Fatal));
+    }
+    if let Some(Patterns::Attributes { ignored, .. }) = &opts.patterns {
+        for name in ignored {
+            report_ignored(&mut status, name)?;
+        }
     }
     if status == ExitStatus::Failure && ctx.repo.config.boolean("advice.addignoredfile", true)? {
         use std::io::Write;
@@ -833,7 +890,7 @@ fn plan<H: HashKind>(
     let mut pending = Vec::new();
     for (offset, file) in scan.tracked.iter().enumerate() {
         let entry = preflight.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
-        if !selected(entry.path, Some(start + offset))? || entry.flags.assume_valid {
+        if !selected(entry.path, start + offset)? || entry.flags.assume_valid {
             continue;
         }
         if entry.flags.skip_worktree && skipped(file) {
@@ -899,8 +956,8 @@ fn plan<H: HashKind>(
         }
         pending.push(offset);
     }
-    for path in untracked() {
-        if !selected(path, None)? {
+    for (offset, path) in untracked().enumerate() {
+        if !selected(path, base.index.len() + offset)? {
             continue;
         }
         if base.index.extension(b"sdir").is_some() {
@@ -946,7 +1003,7 @@ fn plan<H: HashKind>(
             && entry.mode & 0o170000 == 0o100000
             && !entry.flags.skip_worktree
             && !entry.flags.assume_valid
-            && (!selected(entry.path, Some(slot.index()))? || opts.intent)
+            && (!selected(entry.path, slot.index())? || opts.intent)
             && entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds)
             && let Err(error) = cleaner.preflight_input(entry.path)
             && cleaner.stat_cached(entry.path)?.is_some_and(|s| {
@@ -1139,8 +1196,8 @@ fn plan<H: HashKind>(
         updates.push(&path, Action::Stage(0, id, mode, stat, flags));
         Ok(())
     };
-    for path in untracked() {
-        if path.ends_with(b"/") || !selected(path, None)? {
+    for (offset, path) in untracked().enumerate() {
+        if path.ends_with(b"/") || !selected(path, base.index.len() + offset)? {
             continue;
         }
         let staged = match &mut directories {
