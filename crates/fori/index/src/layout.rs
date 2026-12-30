@@ -10,6 +10,7 @@ mod compressed;
 mod header;
 mod name;
 mod prefix;
+mod ranges;
 mod scan;
 mod stack;
 mod uncompressed;
@@ -99,15 +100,7 @@ fn directories(
 ) -> Result<()> {
     let start = stack::close(dirs, active, pos, |n| path.get(..n) == prev.get(..n)).ok_or_else(bad)?;
     let tail = path.get(start..).ok_or_else(bad)?;
-    // The common prefix has already been checked for embedded NULs.
-    let mut component = start;
-    for (i, &byte) in tail.iter().enumerate() {
-        if matches!(byte, 0 | b'/') {
-            component = validate::separator(component, start + i, byte, active.len()).map_err(component_error)?;
-            stack::open(dirs, active, pos, count, component as u32);
-        }
-    }
-    Ok(())
+    ranges::scan(dirs, active, tail, start, pos, count).map_err(component_error)
 }
 
 impl Layout {
@@ -224,6 +217,27 @@ impl Layout {
         })?;
         Ok(layout)
     }
+}
+
+#[test]
+fn new_ranges_use_absolute_lengths_after_a_partial_stack_close() -> Result<()> {
+    let mut dirs = Vec::new();
+    let mut active = Vec::new();
+    let mut prev: &[u8] = b"";
+    for (i, path) in [b"root/a/file".as_slice(), b"root/long/x/leaf", b"root/long/x/next", b"root/long/y/sub/f", b"z"]
+        .into_iter()
+        .enumerate()
+    {
+        directories(&mut dirs, &mut active, prev, path, i as u32, 5)?;
+        if i == 3 {
+            assert_eq!(active, [0, 2, 4, 5]);
+        }
+        prev = path;
+    }
+    assert!(active.is_empty());
+    let records: Vec<_> = dirs.iter().map(|d| (d.first, d.end, d.len)).collect();
+    assert_eq!(records, [(0, 4, 5), (0, 1, 7), (1, 4, 10), (1, 3, 12), (3, 4, 12), (3, 4, 16)]);
+    Ok(())
 }
 
 #[test]

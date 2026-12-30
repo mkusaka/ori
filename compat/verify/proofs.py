@@ -144,6 +144,7 @@ INDEX_DISPATCH = "crates/fori/index/src/dispatch.rs"
 INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
 INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
 INDEX_COMPONENTS = "crates/fori/index/src/layout/components.rs"
+INDEX_RANGES = "crates/fori/index/src/layout/ranges.rs"
 INDEX_STACK = "crates/fori/index/src/layout/stack.rs"
 INDEX_VALIDATE = "crates/fori/index/src/layout/validate.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
@@ -1671,6 +1672,24 @@ PROOFS = [
         ("find", "compat/verify/fori_components.rs", "s[i] == 0 || s[i] == 47", "s[i] == 47", "invariant not satisfied at end of loop body"),
         ("find", "compat/verify/fori_components.rs", "s[i] == 0 || s[i] == 47", "s[i] == 0", "invariant not satisfied at end of loop body"),
         ("check", "compat/verify/fori_components.rs", "components::scan(tail, start, depth, find)", "components::scan(tail, start, 0, find)", "assertion failed"),
+    ]),
+    ("F83", "verus", "compat/verify/fori_ranges.rs", set(), [
+        ("scan", INDEX_RANGES, "let mut component = start;", "let mut component = 0usize;", "invariant not satisfied before loop"),
+        ("scan", INDEX_RANGES, "while i < tail.len()", "while i <= tail.len()", "precondition not met: index in bounds for this access"),
+        ("scan", INDEX_RANGES, "matches!(byte, 0 | b'/')", "byte == b'/'", "invariant not satisfied at end of loop body"),
+        ("scan", INDEX_RANGES, "matches!(byte, 0 | b'/')", "byte == 0", "invariant not satisfied at end of loop body"),
+        ("scan", INDEX_RANGES, "validate::separator(component, start + i, byte, active.len())?", "validate::separator(start, start + i, byte, active.len())?", "invariant not satisfied at end of loop body"),
+        ("scan", INDEX_RANGES, "start + i, byte, active.len())?", "start + i, byte, dirs.len())?", "postcondition not satisfied"),
+        ("scan", INDEX_RANGES, "start + i, byte, active.len())?", "start + i, byte, active.len()).map_err(|_| Failure::Invalid)?", "postcondition not satisfied"),
+        ("scan", INDEX_RANGES, "stack::open(dirs, active, pos, count, component as u32);", "", "invariant not satisfied at end of loop body"),
+        ("scan", INDEX_RANGES, "pos, count, component as u32);", "count, count, component as u32);", "invariant not satisfied at end of loop body"),
+        ("scan", INDEX_RANGES, "pos, count, component as u32);", "pos, pos, component as u32);", "invariant not satisfied at end of loop body"),
+        ("scan", INDEX_RANGES, "pos, count, component as u32);", "pos, count, i as u32);", "invariant not satisfied at end of loop body"),
+        ("scan", INDEX_RANGES, "pos, count, component as u32);", "pos, count, (start + i) as u32);", "invariant not satisfied at end of loop body"),
+        ("scan", INDEX_RANGES, "i += 1;", "i = tail.len();", "invariant not satisfied at end of loop body"),
+        ("scan", INDEX_RANGES, "    Ok(())", "    Err(Failure::Depth)", "postcondition not satisfied"),
+        ("check", "compat/verify/fori_ranges.rs", "components::scan(tail, start, depth, find)", "components::scan(tail, start, 0, find)", "assertion failed"),
+        ("check", "compat/verify/fori_ranges.rs", "&mut active, tail, start, pos, count", "&mut active, tail, 0, pos, count", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

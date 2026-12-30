@@ -846,7 +846,8 @@ prefix decision, overwrite the wrong span, or discard all ancestors at once.
 
 The caller supplies sorted rows, correct positions, prefix comparisons and
 component lengths. This does not verify the enclosing scan, allocation, the
-compact reader or binary search over the completed directory table.
+compact reader or binary search over the completed directory table. F83
+checks the loop that opens new ranges after this close.
 
 ### F28 — compact prefix reuse and sparse directory overlap
 
@@ -2084,6 +2085,31 @@ The proof assumes correct native prefix equality and first-hit search
 verify the range-building loop, ordering, sparse flags or the entire row
 reader. Controls change the starting state, searched slice, hit handling,
 error class, progress, result and depth passed after reuse.
+
+### F83 — opening directory ranges and agreement with compact scans
+
+After F27 closes unshared directories, `layout::directories` passes the
+remaining path to `layout/ranges.rs::scan`. The production loop calls F26
+`validate::separator` and F27 `stack::open`. On success it preserves the
+existing directory table and active stack as prefixes. For every slash in
+the tail, in byte order, it appends one record and pushes that record's
+table index. Each record starts at the current row, has the total row count
+as its provisional end and stores the absolute prefix length through the
+slash, not the offset within the tail.
+
+`compat/verify/fori_ranges.rs` proves that the new lengths increase strictly,
+no slash is missed and the resulting stack still indexes the table. On the
+same tail, initial offset and depth, F82 `components::scan` and the range
+loop agree on success or the exact first error. On success the compact depth
+is the final stack size and the compact boundary is the last new directory
+length, or the initial offset if none opened.
+
+This assumes a valid retained stack of depth at most 128, a path length
+fitting `u32`, correct compact first-hit search and successful allocation.
+It does not establish that the two readers chose the same starting prefix.
+Failure can leave partial local records; the caller discards the failed
+layout. Global directory ordering, final range membership and binary search
+are separate obligations.
 
 ## Properties
 
