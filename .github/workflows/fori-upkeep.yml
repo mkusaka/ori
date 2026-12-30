@@ -213,6 +213,9 @@ jobs:
       - name: Verify GC graphs and recovery during stopped rebases
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_operation_graph.py" --kind '${{ matrix.kind }}'
+      - name: Check GC retention across hooks and concurrent rebases
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_late_roots.py" --kind '${{ matrix.kind }}' --native
       - name: Check GC worker PID and log ownership
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_state.py" --kind '${{ matrix.kind }}' --worker

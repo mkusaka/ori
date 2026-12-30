@@ -489,7 +489,7 @@ fn pack_refs_task(ctx: &mut Context<'_>, auto: bool) -> Result<ExitStatus> {
     }
 }
 
-fn protected_logs(ctx: &Context<'_>) -> Result<bool> {
+pub(super) fn protected_logs(ctx: &Context<'_>) -> Result<bool> {
     Ok(crate::prune::incomplete_history(ctx)? || crate::prune::sequencing(ctx)?)
 }
 

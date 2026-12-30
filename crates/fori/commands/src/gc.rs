@@ -526,8 +526,6 @@ fn finish_collection<H: HashKind>(
             return Ok(status);
         }
         let Some(lock) = task.acquire(ctx)? else { return Ok(ExitStatus::Success) };
-        // The scheduling hook may have started an operation before GC packs refs.
-        task.check_log_roots(ctx)?;
         Some(lock)
     } else {
         if opts.auto && ctx.hook(Hook::PreAutoGc)? == Outcome::Veto {
@@ -546,6 +544,18 @@ fn finish_collection<H: HashKind>(
     } else {
         None
     };
+    // A hook or another checkout can start a sequence after planning. A full
+    // collection cannot switch to additive retention with an already prepared pack.
+    let check_roots = |ctx: &Context<'_>| -> Result<()> {
+        if precious && let Some(task) = invocation {
+            return task.check_log_roots(ctx);
+        }
+        if !precious && !retain && maintenance::protected_logs(ctx)? {
+            return Err(Error::invalid("gc roots changed during collection"));
+        }
+        Ok(())
+    };
+    check_roots(ctx)?;
     if let Some((prepared, ..)) = &objects {
         prepared.check_sources()?;
     }
@@ -574,8 +584,8 @@ fn finish_collection<H: HashKind>(
         }
     }
     if expire_logs {
-        if let Some(task) = invocation {
-            task.check_log_roots(ctx)?;
+        if pack_refs || companion.is_some() {
+            check_roots(ctx)?;
         }
         let status = maintenance::expire_logs(ctx);
         if !matches!(status, Ok(ExitStatus::Success)) {
@@ -642,6 +652,7 @@ fn finish_collection<H: HashKind>(
     };
     let result = (|| {
         if let Some((prepared, mut horizon, temporary)) = objects {
+            check_roots(ctx)?;
             let status = prepared.run(ctx, Some(&mut horizon))?;
             if status != ExitStatus::Success {
                 return Ok(status);
@@ -655,6 +666,9 @@ fn finish_collection<H: HashKind>(
                     item.prune(ctx, false, false)?;
                 }
             }
+        }
+        if worktrees.is_some() || rerere {
+            check_roots(ctx)?;
         }
         if let Some(date) = worktrees {
             let status = prune_worktrees(ctx, date)?;
