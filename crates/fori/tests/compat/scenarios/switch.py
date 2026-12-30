@@ -391,6 +391,57 @@ def manual_source_help(r, command):
     assert (r.root / 'a').read_bytes() == r.setup('show', ':a') == b'next\n'
 
 
+def patch_intent(destination, case):
+    def scenario(r):
+        seed(r)
+        command, *options = {
+            'work': ('checkout', '-p'), 'restore': ('restore', '-p'),
+            'reset': ('reset', '-p'), 'staged': ('restore', '-Sp'),
+            'both': ('checkout', '-p', 'HEAD'), 'combined': ('restore', '-SWp'),
+        }[destination]
+        index_only = destination in ('reset', 'staged')
+        work_only = destination in ('work', 'restore')
+        data = b'local edits\n' if case == 'text' else b''
+        path = r.write('new', data)
+        if case == 'exec':
+            path.chmod(0o755)
+        r.setup('add', '-N', 'new')
+        prior = r.setup('ls-files', '--debug', 'new')
+        assert b'20004000' in prior
+        original = path.stat()
+        if case == 'missing':
+            path.unlink()
+        paths = ('new',)
+        answers = b'y\n'
+        if case in ('outside', 'mixed'):
+            os.utime(r.write('a', b'longer edit\n'), (1577880010,) * 2)
+            if not work_only:
+                r.setup('add', 'a')
+            paths = ('a',) if case == 'outside' else ('a', 'new')
+            answers = b'y\ny\n'
+        if case == 'decline':
+            answers = b'n\n'
+        if case == 'manual':
+            options.append('--no-auto-advance')
+            answers = b'y\nn\nq\ny\n'
+        yield step(command, *options, '--', *paths, data=answers)
+        selected = case not in ('outside', 'decline', 'manual')
+        if work_only or not selected or case == 'missing' and not index_only:
+            assert r.setup('ls-files', '--debug', 'new') == prior
+        else:
+            assert not r.setup('ls-files', 'new')
+        if case == 'missing':
+            assert path.read_bytes() == b'' if work_only else not path.exists()
+        elif not selected or index_only:
+            assert os.path.samestat(original, path.stat()) and path.read_bytes() == data
+        else:
+            assert not path.exists()
+        if case in ('outside', 'mixed'):
+            assert r.setup('show', ':a') == b'first\n'
+            assert (r.root / 'a').read_bytes() == (b'longer edit\n' if index_only else b'first\n')
+    return scenario
+
+
 def empty_change(command, case):
     def scenario(r):
         seed(r)
@@ -6190,6 +6241,13 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'reset.manual-hunks': pin_replaced(lambda r: manual_hunks(r, 'reset')),
          'checkout.manual-source-help': lambda r: manual_source_help(r, 'checkout'),
          'reset.manual-source-help': lambda r: manual_source_help(r, 'reset'),
+         **{f'checkout.patch-intent-{dest}-{case}': patch_intent(dest, case)
+            for dest in ('work', 'restore', 'reset', 'staged', 'both', 'combined')
+            for case in ('exec', 'decline', 'missing', 'outside', 'mixed')},
+         **{f'checkout.patch-intent-{dest}-text': patch_intent(dest, 'text')
+            for dest in ('work', 'restore', 'reset', 'staged')},
+         **{f'checkout.patch-intent-{dest}-manual': patch_intent(dest, 'manual')
+            for dest in ('work', 'reset', 'both')},
          **{f'{cmd}.patch-zero-{case}': empty_change(cmd, case)
             for cmd in ('checkout', 'restore', 'reset')
             for case in ('add', 'delete', 'exec', 'intent', 'keep', 'skip', 'quit', 'source-delete', 'source-add')},

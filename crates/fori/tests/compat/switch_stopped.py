@@ -460,6 +460,45 @@ def read_tree_publication(base, trace):
             r.git('fsck --strict')
 
 
+def intent_patch_peers(base, trace):
+    for cmd in ('checkout -p', 'restore -p', 'checkout -p HEAD', 'restore -SWp', 'reset -p', 'restore -Sp'):
+        staged = cmd in ('reset -p', 'restore -Sp')
+        for dispute in ('index', 'file'):
+            if staged and dispute == 'file':
+                continue
+            r = Repo(base/cmd/dispute, FORI, trace, staged, algorithm='sha256' if staged else 'sha1')
+            index = r.dot/'index'
+            clean = index.read_bytes()
+            path = r.root/'placeholder'
+            data = b'' if cmd in ('checkout -p HEAD', 'restore -SWp') else b'new content\n'
+            path.write_bytes(data)
+            r.git('add -N placeholder')
+            before = index.read_bytes()
+            stat = path.stat()
+            receipt = []
+
+            def replace():
+                check(index.read_bytes() == before and path.read_bytes() == data, cmd)
+                target = path if dispute == 'file' else index
+                peer = r.root/'peer'
+                peer.write_bytes(b'peer edits\n' if dispute == 'file' else clean)
+                peer.replace(target)
+                receipt.append((target, target.stat()))
+
+            r.overlap(cmd + ' -- placeholder', 'after-create index.lock', 'rev-parse HEAD', stdin=b'y\n',
+                      pause_candidate=True, held=['index.lock'], receipt=replace, success=(False, True),
+                      expected_status=128)
+            check(not r.errors and len(receipt) == 1, (cmd, dispute, r.errors))
+            target, replaced = receipt[0]
+            check(os.path.samestat(replaced, target.stat()), cmd)
+            if dispute == 'file':
+                check(index.read_bytes() == before and path.read_bytes() == b'peer edits\n', cmd)
+            else:
+                check(index.read_bytes() == clean and os.path.samestat(stat, path.stat()) and path.read_bytes() == data, cmd)
+            check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), cmd)
+            r.git('fsck --strict')
+
+
 def empty_patch_peers(base, trace):
     for command in ('checkout', 'restore', 'reset'):
         reset = command == 'reset'
@@ -1086,6 +1125,8 @@ def main():
         print('Checkout preserved ignored inputs when peers withdrew exclusion rules or edited files')
         directory_editor(root/'directories', trace)
         print('Forced replacements and sparse cleanup kept late directory edits')
+        intent_patch_peers(root/'intent-patch', trace)
+        print('Interactive intent-to-add selections preserved peer indexes and worktree edits')
         empty_patch_peers(root/'empty-patch', trace)
         print('Interactive empty additions and deletions preserved disputed paths and indexes')
         patch_name_peers(root/'patch-names', trace)

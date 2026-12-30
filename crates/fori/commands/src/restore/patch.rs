@@ -540,7 +540,7 @@ fn select<H: HashKind>(
             Ok(())
         })?;
     } else {
-        crate::merge::preflight::checked_index(ctx, &snapshot.index, false)?;
+        crate::merge::preflight::patch_index(ctx, &snapshot.index)?;
     }
     let snapshot = if expand { crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0 } else { snapshot };
     let (files, _) = collect(ctx, &objects, &snapshot, work.as_ref(), destination, spec, tree)?;
@@ -781,6 +781,10 @@ fn collect<H: HashKind>(
             continue;
         }
         let index = e.map(|v| Item { mode: v.mode, id: v.id });
+        let intent = e.is_some_and(|entry| entry.flags.intent_to_add);
+        if intent && old.is_some() {
+            return Err(Error::unsupported("interactive intent-to-add with a source entry"));
+        }
         if destination == Destination::Work && tree.is_none() {
             old = index;
         }
@@ -794,6 +798,14 @@ fn collect<H: HashKind>(
         {
             let path = RepoPath::new(name)?;
             stat = work.stat(path)?;
+            if intent && stat.is_some() {
+                // diff-files shows a present placeholder as an addition, but a
+                // missing one as a deletion of the indexed empty blob.
+                old = None;
+                if cleaner.would_convert(name)? {
+                    return Err(Error::unsupported("converted interactive intent-to-add"));
+                }
+            }
             if old == index
                 && let (Some(entry), Some(file)) = (e, stat)
                 && crate::add::patch::unchanged(entry, file, snapshot.timestamp(), policy)
@@ -849,6 +861,9 @@ fn collect<H: HashKind>(
         }
         if old == new {
             continue;
+        }
+        if intent && matches!(destination, Destination::Both | Destination::ApplyBoth) && new != index {
+            return Err(Error::unsupported("interactive intent-to-add with different worktree content"));
         }
         if skipped
             && let Some(work) = &work

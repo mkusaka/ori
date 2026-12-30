@@ -200,17 +200,69 @@ def check_index_stop(r, status, hit, peer_stat):
         check(os.path.samestat(peer_stat, (r.dot/'index').stat()), 'replaced peer index')
 
 
-def empty_patch_inputs(base, trace):
+def intent_patch_guards(base, trace):
+    for case in ('skip', 'assume', 'protect', 'sparse', 'recursive', 'converted', 'both', 'source', 'stash', 'tree',
+                 'symlink', 'replaced'):
+        r = Repo(base/case, FORI, trace, False)
+        name = 'two' if case == 'source' else 'new'
+        path = r.root/name
+        if case == 'source':
+            r.git('rm --cached two')
+        if case == 'symlink':
+            path.symlink_to('one')
+        else:
+            path.write_bytes(b'local content\n')
+        r.git(f'add -N {name}')
+        if case == 'replaced':
+            path.unlink()
+            path.symlink_to('one')
+        (r.root/'one').write_bytes(b'first edit\n')
+        if case == 'skip':
+            r.git('update-index --skip-worktree two')
+        if case == 'assume':
+            r.git('update-index --assume-unchanged two')
+        if case == 'converted':
+            (r.dot/'info/attributes').write_bytes(b'new text eol=crlf\n')
+        cmd = {'protect': '-c core.protectNTFS=false checkout -p',
+               'sparse': '-c core.sparseCheckout=true restore -p',
+               'recursive': '-c submodule.recurse=true restore -p',
+               'both': 'checkout -p HEAD', 'source': 'reset -p',
+               'stash': 'stash push -p', 'tree': 'read-tree --prefix=copy/ -u HEAD'}.get(case, 'checkout -p')
+        if case not in ('tree', 'stash'):
+            cmd += f' -- one {name}'
+        before = (r.dot/'index').read_bytes()
+        head = r.oid()
+        original = [(p, p.lstat(), p.read_bytes()) for p in (r.root/'one', path)]
+        p = r.run(cmd, b'y\ny\ny\n', exe=FORI)
+        check(p.returncode == 128 and not p.stdout and b'not supported' in p.stderr, (case, p))
+        check(r.oid() == head and (r.dot/'index').read_bytes() == before, case)
+        for file, stat, data in original:
+            check(os.path.samestat(file.lstat(), stat) and file.read_bytes() == data, case)
+        if case in ('symlink', 'replaced'):
+            check(os.readlink(path) == 'one', case)
+        check(not list(r.dot.glob('.fori-stage-*')) and not (r.root/'copy').exists(), case)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+
+def empty_patch_inputs(base, trace, intent=None):
     # Restore a deleted empty path, remove another and replace a regular file together.
     seed = Repo(base/'seed', FORI, trace, False)
     (seed.root/'absent').touch()
     seed.git('add absent')
     seed.git('commit -qm empty')
     (seed.root/'absent').unlink()
-    (seed.root/'extra').touch()
+    (seed.root/'extra').write_bytes(b'unsaved addition\n' if intent == 'work' else b'')
     (seed.root/'one').write_bytes(b'staged text\n')
-    seed.git('add -A')
-    cmd = 'checkout -p HEAD -- absent extra one'
+    if intent:
+        if intent == 'both':
+            seed.git('add -u')
+        seed.git('add -N extra')
+        prior = seed.git('ls-files --debug extra')
+        check(b'20004000' in prior, 'missing intent flag')
+    else:
+        seed.git('add -A')
+    cmd = 'restore -p -- absent extra one' if intent == 'work' else 'checkout -p HEAD -- absent extra one'
     args = argv(FORI, cmd)
     answers = b'y\ny\ny\n'
     reference = Repo(base/'reference', GIT, trace, False, seed=seed)
@@ -220,6 +272,8 @@ def empty_patch_inputs(base, trace):
     def restored(r):
         check((r.root/'absent').read_bytes() == b'' and not (r.root/'extra').exists(), cmd)
         check((r.root/'one').read_bytes() == b'one\n', cmd)
+        if intent == 'work':
+            check(r.git('ls-files --debug extra') == prior, cmd)
         check(r.git('ls-files -s -z') == reference.git('ls-files -s -z'), cmd)
         check(not list(r.dot.glob('.fori-stage-*')), cmd)
         writers.check_locks(r)
@@ -2407,6 +2461,10 @@ if __name__ == '__main__':
         for table in (False, True):
             reset_patch_inputs(root/f'reset-patch-{table}', trace, table)
             reset_patch_inputs(root/f'reset-manual-{table}', trace, table, manual=True)
+        intent_patch_guards(root/'intent-guards', trace)
+        for destination in ('work', 'both'):
+            empty_patch_inputs(root/f'intent-patch-{destination}', trace, intent=destination)
+        print('Interactive intent-to-add edits retained preflight guards and recovered mixed changes')
         empty_patch_inputs(root/'empty-patch', trace)
         print('Mixed empty patch changes recovered across worktree and index failures')
         patch_name_preflight(root/'patch-names-preflight', trace)

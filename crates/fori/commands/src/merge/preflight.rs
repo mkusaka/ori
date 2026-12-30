@@ -220,7 +220,21 @@ pub(crate) fn sparse_merge<H: HashKind>(ctx: &Context<'_>, image: &fori_index::I
     check(ctx, image, false, true)
 }
 
+pub(crate) fn patch_index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>) -> Result<()> {
+    validate(ctx, image, false, false, Some(fori_core::hash_object(ObjectKind::Blob, b"")?))
+}
+
 fn check<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>, pull: bool, sparse: bool) -> Result<()> {
+    validate(ctx, image, pull, sparse, None)
+}
+
+fn validate<H: HashKind>(
+    ctx: &Context<'_>,
+    image: &fori_index::Image<H>,
+    pull: bool,
+    sparse: bool,
+    intent_blob: Option<Id<H>>,
+) -> Result<()> {
     effects::index::check_write_config(ctx)?;
     let config = &ctx.repo.config;
     if !sparse && config.boolean("core.sparsecheckout", false)?
@@ -237,7 +251,11 @@ fn check<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>, pull: boo
     ctx.root()?;
     for slot in image.slots() {
         let entry = image.entry(slot)?;
-        if entry.flags.skip_worktree && !sparse || entry.flags.intent_to_add || entry.flags.assume_valid {
+        if entry.flags.skip_worktree && !sparse
+            || entry.flags.assume_valid
+            || entry.flags.intent_to_add
+                && (Some(entry.id) != intent_blob || entry.stage != 0 || !matches!(entry.mode, 0o100644 | 0o100755))
+        {
             return Err(Error::unsupported("checkout special index flags"));
         }
     }
