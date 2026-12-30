@@ -44,7 +44,7 @@ impl<H: HashKind> ObjectStore<H> {
             through,
             order,
             |id, index| visit(id, &index.path),
-            |_, _, _| {},
+            |_, _, _| Ok(()),
             |index| index.path.clone(),
         )
     }
@@ -54,9 +54,41 @@ impl<H: HashKind> ObjectStore<H> {
     pub fn multi_pack_layout(
         &self,
         object_dir: &Path,
-        layer_end: impl FnMut(Id<H>, usize, usize),
+        mut layer_end: impl FnMut(Id<H>, usize, usize),
     ) -> Result<Vec<std::path::PathBuf>> {
-        self.visit_layers(object_dir, None, None, |_, _| {}, layer_end, |index| index.path.clone())
+        self.visit_layers(
+            object_dir,
+            None,
+            None,
+            |_, _| {},
+            |sum, layer, _| {
+                layer_end(sum, layer.count, layer.packs.len());
+                Ok(())
+            },
+            |index| index.path.clone(),
+        )
+    }
+
+    /// As for multi_pack_layout, also resolve each absorbed layer's preferred
+    /// physical pack slot. The rewritten tip doesn't need reverse order.
+    pub fn multi_pack_rollup(
+        &self,
+        object_dir: &Path,
+        tip: Id<H>,
+        mut layer_end: impl FnMut(Id<H>, usize, usize, Option<usize>),
+    ) -> Result<Vec<std::path::PathBuf>> {
+        self.visit_layers(
+            object_dir,
+            None,
+            None,
+            |_, _| {},
+            |sum, layer, base| {
+                let preferred = if sum == tip { None } else { layer.preferred_slot(base)? };
+                layer_end(sum, layer.count, layer.packs.len(), preferred);
+                Ok(())
+            },
+            |index| index.path.clone(),
+        )
     }
 
     /// Verify a prefix and optionally recover its global pseudo-pack order.
@@ -73,7 +105,10 @@ impl<H: HashKind> ObjectStore<H> {
             through,
             order,
             |id, index| visit(id, index.checksum()),
-            |sum, rows, _| layer_end(sum, rows),
+            |sum, layer, _| {
+                layer_end(sum, layer.count);
+                Ok(())
+            },
             PackIndex::checksum,
         )
     }
@@ -84,7 +119,7 @@ impl<H: HashKind> ObjectStore<H> {
         through: Option<Id<H>>,
         mut order: Option<&mut Vec<Id<H>>>,
         mut visit: impl FnMut(Id<H>, &PackIndex<H>),
-        mut layer_end: impl FnMut(Id<H>, usize, usize),
+        mut layer_end: impl FnMut(Id<H>, &Layer, usize) -> Result<()>,
         member: impl Fn(&PackIndex<H>) -> T,
     ) -> Result<Vec<T>> {
         // Catalog paths are canonical even if the caller opened the repository
@@ -103,26 +138,25 @@ impl<H: HashKind> ObjectStore<H> {
         let midx = MultiIndex::load(&dir, indexes)?.ok_or_else(invalid)?;
         let dir = if midx.incremental { dir.join("multi-pack-index.d") } else { dir };
         let mut packs = Vec::new();
+        let mut prefix = 0usize;
         for layer in &midx.layers {
             packs.extend(Self::verify_layer(layer, indexes, &dir, &mut visit)?.into_iter().map(&member));
             let data = layer.data.all()?;
             if let Some(order) = order.as_deref_mut() {
-                let base = order.len();
-                let reverse = layer.chunk(b"RIDX", layer.count.checked_mul(4).ok_or_else(invalid)?)?;
                 let names = data.get(layer.names.clone()).ok_or_else(invalid)?;
-                let mut seen = vec![false; layer.count];
-                for row in reverse.as_chunks::<4>().0 {
-                    let local = (u32::from_be_bytes(*row) as usize).checked_sub(base).ok_or_else(invalid)?;
-                    if std::mem::replace(seen.get_mut(local).ok_or_else(invalid)?, true) {
-                        return Err(invalid());
-                    }
-                    let at = local * H::LEN;
-                    order.push(Id::from_bytes(names.get(at..at + H::LEN).ok_or_else(invalid)?).ok_or_else(invalid)?);
-                }
+                layer
+                    .visit_reverse(order.len(), |local| {
+                        let at = local * H::LEN;
+                        order
+                            .push(Id::from_bytes(names.get(at..at + H::LEN).ok_or_else(invalid)?).ok_or_else(invalid)?);
+                        Ok(())
+                    })?
+                    .ok_or_else(invalid)?;
             }
             let checksum = Id::from_bytes(data.get(data.len().saturating_sub(H::LEN)..).ok_or_else(invalid)?)
                 .ok_or_else(invalid)?;
-            layer_end(checksum, layer.count, layer.packs.len());
+            layer_end(checksum, layer, prefix)?;
+            prefix = prefix.checked_add(layer.count).ok_or_else(invalid)?;
             if through == Some(checksum) {
                 return Ok(packs);
             }
@@ -170,16 +204,8 @@ impl<H: HashKind> ObjectStore<H> {
         if midx.incremental {
             return Err(invalid());
         }
-        let reverse = layer.chunk(b"RIDX", layer.count.checked_mul(4).ok_or_else(invalid)?)?;
-        let mut seen = vec![false; layer.count];
-        for row in reverse.as_chunks::<4>().0 {
-            if std::mem::replace(seen.get_mut(u32::from_be_bytes(*row) as usize).ok_or_else(invalid)?, true) {
-                return Err(invalid());
-            }
-        }
+        let slot = layer.preferred_slot(0)?.ok_or_else(invalid)?;
         let data = layer.data.all()?;
-        let offsets = data.get(layer.offsets.clone()).ok_or_else(invalid)?;
-        let slot = word(offsets, word(reverse, 0)?.checked_mul(8).ok_or_else(invalid)?)?;
         let first = layer.packs.get(slot).copied().flatten().ok_or_else(invalid)?;
         let preferred = indexes.get(first).ok_or_else(invalid)?;
         Self::verify_layer(layer, indexes, dir, &mut |id, index| {
@@ -525,7 +551,33 @@ impl<H: HashKind> PackIndex<H> {
 }
 
 impl Layer {
+    fn visit_reverse(&self, base: usize, mut visit: impl FnMut(usize) -> Result<()>) -> Result<Option<usize>> {
+        let Some(reverse) = self.optional_chunk(b"RIDX", self.count.checked_mul(4).ok_or_else(invalid)?)? else {
+            return Ok(None);
+        };
+        // RIDX rows are global, but OOFF and pack slots are layer-local.
+        let mut seen = vec![false; self.count];
+        for row in reverse.as_chunks::<4>().0 {
+            let local = (u32::from_be_bytes(*row) as usize).checked_sub(base).ok_or_else(invalid)?;
+            if std::mem::replace(seen.get_mut(local).ok_or_else(invalid)?, true) {
+                return Err(invalid());
+            }
+            visit(local)?;
+        }
+        Ok(Some(word(reverse, 0)?.checked_sub(base).ok_or_else(invalid)?))
+    }
+
+    fn preferred_slot(&self, base: usize) -> Result<Option<usize>> {
+        let Some(first) = self.visit_reverse(base, |_| Ok(()))? else { return Ok(None) };
+        let offsets = self.data.all()?.get(self.offsets.clone()).ok_or_else(invalid)?;
+        Ok(Some(word(offsets, first.checked_mul(8).ok_or_else(invalid)?)?))
+    }
+
     fn chunk(&self, name: &[u8; 4], len: usize) -> Result<&[u8]> {
+        self.optional_chunk(name, len)?.ok_or_else(invalid)
+    }
+
+    fn optional_chunk(&self, name: &[u8; 4], len: usize) -> Result<Option<&[u8]>> {
         let mut fan = None;
         let data = self.data.all()?;
         let count = usize::from(*data.get(6).ok_or_else(invalid)?);
@@ -537,9 +589,9 @@ impl Layer {
                 if end.checked_sub(start) != Some(len) || fan.is_some() {
                     return Err(invalid());
                 }
-                fan = data.get(start..end);
+                fan = Some(data.get(start..end).ok_or_else(invalid)?);
             }
         }
-        fan.ok_or_else(invalid)
+        Ok(fan)
     }
 }

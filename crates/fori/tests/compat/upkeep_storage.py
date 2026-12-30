@@ -4556,6 +4556,96 @@ def check_append_bitmap(repo, tool):
         candidate(repo, tool, 'multi-pack-index', 'verify')
 
 
+def check_rollup_bases(repo, tool, mode):
+    git = repo.setup
+    shared = git('hash-object', '-w', '--stdin', data=b'shared base row').strip()
+    # Weight: 12 physical tip rows (10 unique) absorb 22 base rows.
+    # Boundary: only after adding the middle layer can the tip absorb 31.
+    extra = {'weight': 12, 'boundary': 21}.get(mode, 0)
+    directory = repo.root / '.git/objects/pack'
+    layers = directory / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    write = ['multi-pack-index', 'write', '--incremental']
+    if mode == 'v2':
+        git('config', 'midx.version', '2')
+    if mode == 'external':
+        repo.env['GIT_TEST_MIDX_WRITE_REV'] = '1'
+    def pack(i):
+        repo.write('row', str(i).encode())
+        git('add', 'row')
+        git('commit', '-qm', f'row {i}')
+        data = b'HEAD\n^HEAD^\n' if i else b'HEAD\n'
+        if i == 0:
+            for n in range(extra):
+                data += git('hash-object', '-w', '--stdin', data=f'extra {n}'.encode())
+        if i < 3:
+            data += shared + b'\n'
+        elif mode == 'weight':
+            data += git('hash-object', '-w', '--stdin', data=b'shared tip row')
+        name = git('pack-objects', '--revs', '.git/objects/pack/pack', data=data).strip().decode()
+        return directory / f'pack-{name}.idx'
+    bases = sorted(pack(i) for i in range(3))
+    preferred = bases[0 if mode == 'first' else -1]
+    for idx in bases:
+        age = 1400000000 if idx == preferred else 1500000000
+        os.utime(idx.with_suffix('.pack'), (age, age))
+    if mode == 'missing':
+        git(*write)
+    else:
+        git(*write, '--bitmap', '--preferred-pack=' + preferred.name)
+    if mode in ('deep', 'middle', 'deep-plain', 'boundary'):
+        bases.extend(pack(i) for i in range(3, 5))
+        git(*write, *([] if mode == 'middle' else ['--bitmap']))
+    repo.env.pop('GIT_TEST_MIDX_WRITE_REV', None)
+    tip = [pack(i) for i in range(len(bases), len(bases) + 3)]
+    git('prune-packed')
+    git(*write, *(['--bitmap'] if mode == 'tip' else []))
+    old = chain.read_text().splitlines()
+    assert len(old) == (3 if len(bases) == 5 else 2)
+    before = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.rglob('*') if p.is_file()}
+    expected = objects(repo)
+    bitmap = mode not in ('plain', 'deep-plain', 'missing')
+    args = ['-c', 'repack.midxNewLayerThreshold=3', 'repack', '-dn', '--geometric=2', '--write-midx=incremental']
+    if bitmap:
+        args.append('--write-bitmap-index')
+    code, out, err = repo.call(tool, args)
+    if mode in ('missing', 'middle'):
+        assert (code, out) == (255, b'') and b'preferred pack' in err, (mode, code, err)
+        assert all((p.stat().st_ino, p.read_bytes()) == row for p, row in before.items())
+        if tool != repo.git:
+            assert {p for p in directory.rglob('*') if p.is_file()} == before.keys()
+    else:
+        assert (code, out) == (0, b''), (mode, code, err)
+        current, = chain.read_text().splitlines()
+        assert current not in old
+        raw = (layers / f'multi-pack-index-{current}.midx').read_bytes()
+        indexes = set(directory.glob('*.idx'))
+        assert not indexes.intersection(tip) and len(indexes - set(bases)) == 1
+        assert int.from_bytes(raw[8:12], 'big') == len(indexes)
+        for idx in indexes:
+            git('verify-pack', str(idx))
+            assert raw.count(idx.name.encode() + b'\0') == 1
+        for p, row in before.items():
+            if p.with_suffix('.idx') in bases:
+                assert (p.stat().st_ino, p.read_bytes()) == row
+        def chunk(name):
+            at = next(i for i in range(12, 12 + raw[6]*12, 12) if raw[i:i+4] == name)
+            return int.from_bytes(raw[at+4:at+12], 'big')
+        def owner(row):
+            offset = chunk(b'OOFF') + 8 * row
+            slot = int.from_bytes(raw[offset:offset+4], 'big')
+            return raw[chunk(b'PNAM'):].split(b'\0')[slot]
+        assert owner(sorted(expected).index(shared)) == preferred.name.encode(), mode
+        if bitmap:
+            first = chunk(b'RIDX')
+            assert owner(int.from_bytes(raw[first:first+4], 'big')) == preferred.name.encode()
+            git('rev-list', '--test-bitmap', 'HEAD')
+    assert not list(directory.rglob('*.lock')) and not list(directory.glob('*.keep'))
+    git('multi-pack-index', 'verify')
+    assert objects(repo) == expected
+    git('fsck', '--strict', '--full')
+
+
 def check_rollup_reuse(repo, tool, bitmap):
     git = repo.setup
     directory = repo.root / '.git/objects/pack'
@@ -4611,6 +4701,12 @@ def check_rollup_reuse(repo, tool, bitmap):
 def check_rollup_limit(repo, tool, case):
     git = repo.setup
     mode = case.removeprefix('rollup-limit-')
+    if mode in ('base', 'base-bitmap'):
+        refs = git('rev-parse', '--show-ref-format').strip().decode()
+        variants = ('first', 'last', 'v2', 'tip', 'external', 'deep', 'boundary', 'weight') if mode == 'base-bitmap' else (
+            'plain', 'deep-plain', 'missing', 'middle')
+        for variant in variants:
+            check_rollup_bases(Repo(repo.base / variant, repo.git, f'{repo.algo}-{refs}'), tool, variant)
     bitmap = mode.endswith('-bitmap')
     mode = mode.removesuffix('-bitmap')
     directory = repo.root / '.git/objects/pack'

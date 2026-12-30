@@ -1361,21 +1361,35 @@ def tip_alias_peer(r):
 @case('tip-split-before')
 @case('tip-split-after')
 @case('tip-split-marker')
+@case('tip-bases-before')
+@case('tip-bases-after')
+@case('tip-bases-middle')
 def tip_split(r):
+    bases = []
+    if r.name.startswith('tip-bases-'):
+        for i in range(4):
+            r.commit(f'base{i}')
+            revs = b'HEAD\n^HEAD^\n' if i else b'HEAD\n'
+            name = r.git('pack-objects --revs .git/objects/pack/pack', revs).decode()
+            bases.append(r.packs / f'pack-{name}.idx')
+            if i % 2:
+                r.git(f'multi-pack-index write --incremental --bitmap --preferred-pack={bases[-1].name}')
     for i in range(3):
         (r.root / 'large').write_bytes(hashlib.shake_256(bytes([i])).digest(360000))
         r.git('add large')
         r.git(f'commit -qm large{i}')
-        r.git('pack-objects --revs .git/objects/pack/pack', b'HEAD\n' if not i else b'HEAD\n^HEAD^\n')
+        r.git('pack-objects --revs .git/objects/pack/pack', b'HEAD\n^HEAD^\n' if i or bases else b'HEAD\n')
     r.git('prune-packed')
     r.git('multi-pack-index write --incremental --bitmap')
     chain = r.packs / 'multi-pack-index.d/multi-pack-index-chain'
     prior = chain.read_bytes()
+    if bases:
+        check(len(prior.splitlines()) == 3, 'missing multi-pack base layers')
     sources = {p: (p.stat().st_ino, p.read_bytes()) for p in r.packs.glob('pack-*')}
     cmd = ('-c repack.midxNewLayerThreshold=2 repack -dn --geometric=2 --max-pack-size=1m '
            '--write-midx=incremental --write-bitmap-index')
     native = r.exe != GIT
-    before = native and r.name == 'tip-split-before'
+    before = native and r.name in ('tip-split-before', 'tip-bases-before')
     saved = []
 
     def peer():
@@ -1389,6 +1403,10 @@ def tip_split(r):
         if native:
             check(all(p.with_suffix('.keep').exists() for p in fresh), 'unprotected split output')
             path = fresh[-1]
+            if bases:
+                path = bases[1] if before else bases[2]
+                if r.name == 'tip-bases-middle':
+                    path = chain.with_name('multi-pack-index-' + prior.splitlines()[1].decode() + '.midx')
             if r.name == 'tip-split-marker':
                 path = path.with_suffix('.promisor')
                 path.write_bytes(b'peer\n')
@@ -1396,6 +1414,10 @@ def tip_split(r):
                 replacement = r.base / 'peer-index'
                 shutil.copyfile(path, replacement)
                 replacement.replace(path)
+            if path in bases:
+                ino, data = sources[path]
+                check(path.stat().st_ino != ino and path.read_bytes() == data, 'expected new base generation')
+                sources[path] = (path.stat().st_ino, data)
             saved.append((path, path.stat().st_ino, path.read_bytes()))
             r.refusal = r.snapshot()
 
@@ -1407,6 +1429,9 @@ def tip_split(r):
         check((path.stat().st_ino, path.read_bytes()) == (ino, data), 'lost peer replacement')
         check(all((p.stat().st_ino, p.read_bytes()) == old for p, old in sources.items()), 'lost donor')
         check((chain.read_bytes() == prior) == before, 'unexpected chain change')
+    if bases:
+        check(len(chain.read_bytes().splitlines()) == (3 if before else 1), 'wrong absorbed prefix')
+        check(all(p.read_bytes() == sources[p][1] for p in bases), 'changed base index')
     check(not list(r.packs.glob('*.keep')), 'leaked split pin')
     r.git('multi-pack-index verify')
     r.git('fsck --strict --full')

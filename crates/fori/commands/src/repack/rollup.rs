@@ -1,4 +1,4 @@
-//! Rebuild one tip, optionally absorbing a single-pack base into it.
+//! Rebuild one tip, absorbing complete older layers without repacking their members.
 use super::{
     Context, Error, FileMode, HashKind, HashSet, Id, ObjectStore, Old, Pack, Path, PathBuf, Result, Stamp, Write,
     bitmap, fs, plain, prune_packed,
@@ -7,12 +7,15 @@ use crate::effects::bitmap::Sidecar;
 use crate::multi_pack_index::pack_name;
 use fori_core::Lock;
 use fori_odb::PackIndex;
+use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
 pub(super) struct Tip<H: HashKind> {
     chain: PathBuf,
     prior: Stamp,
-    base: Option<(PathBuf, usize)>,
+    bases: HashSet<OsString>,
+    base_rows: Vec<usize>,
+    preferred: Option<OsString>,
     pub(super) missing_preference: bool,
     members: Vec<Pack<H>>,
     maps: Option<bitmap::Bitmaps>,
@@ -67,8 +70,8 @@ impl Published {
 }
 
 impl<H: HashKind> Tip<H> {
-    pub(super) fn base(&self) -> Option<&Path> {
-        self.base.as_ref().map(|b| b.0.as_path())
+    pub(super) fn bases(&self) -> &HashSet<OsString> {
+        &self.bases
     }
 
     pub(super) fn capture(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Self> {
@@ -91,43 +94,61 @@ impl<H: HashKind> Tip<H> {
         let bytes = fs::read(&chain).map_err(|e| Error::io("read", &chain, e))?;
         let mut proof = Published { stamp: prior, files: Vec::new(), obsolete: Vec::new() };
         let mut names = Vec::new();
-        let mut missing_preference = false;
+        let mut external = Vec::new();
         for line in bytes.split_inclusive(|&b| b == b'\n') {
             let sum = Id::<H>::parse(line.strip_suffix(b"\n").ok_or_else(changed)?)?;
             names.push(sum);
             let path = layers.join(format!("multi-pack-index-{sum}.midx"));
-            let stamp = proof.pin(path.clone())?.ok_or_else(changed)?;
+            proof.pin(path.clone())?.ok_or_else(changed)?;
             let bitmap = proof.pin(path.with_extension("bitmap"))?;
             let reverse = proof.pin(path.with_extension("rev"))?;
-            // Absorbing a base needs its preferred pack, even without output bitmaps.
-            if names.len() == 1 && bytes.len() > line.len() && reverse.is_none() {
-                missing_preference = !crate::multi_pack_index::layer_chunks(&path, stamp)?.contains(b"RIDX");
-            }
+            external.push(reverse.is_some());
             if bitmap.is_none() && reverse.is_none() {
                 proof.obsolete.push(path);
             }
         }
         let mut ends = Vec::new();
-        let indexed = store.multi_pack_layout(root, |sum, rows, packs| ends.push((sum, rows, packs)))?;
+        let tip = *names.last().ok_or_else(changed)?;
+        let indexed =
+            store.multi_pack_rollup(root, tip, |sum, rows, packs, slot| ends.push((sum, rows, packs, slot)))?;
         if !names.iter().copied().eq(ends.iter().map(|e| e.0)) {
             return Err(changed());
         }
-        let base = match ends.as_slice() {
-            [_] => None,
-            [(_, rows, 1), _] => {
-                let first = indexed.first().ok_or_else(changed)?;
-                Some((dir.join(pack_name(first)), *rows))
-            }
-            [_, _] => return Err(Error::unsupported("ambiguous MIDX base preference")),
-            _ => return Err(Error::unsupported("multi-base MIDX compaction")),
-        };
+        let (_, _, tip_packs, _) = ends.pop().ok_or_else(changed)?;
+        let mut bases = HashSet::new();
+        let mut base_rows = Vec::new();
+        let mut preferred = None;
+        let mut missing_preference = false;
+        let mut remaining = indexed.as_slice();
+        let mut external_only = false;
+        for ((_, rows, count, slot), reverse) in ends.into_iter().zip(external) {
+            let (layer, rest) = remaining.split_at_checked(count).ok_or_else(changed)?;
+            remaining = rest;
+            bases.extend(layer.iter().map(|p| pack_name(p).to_owned()));
+            base_rows.push(rows);
+            // Git absorbs newest to oldest; the oldest preference wins.
+            let slot = match slot {
+                Some(slot) => slot,
+                None if reverse && count == 1 => {
+                    external_only = true;
+                    0
+                }
+                None if reverse => return Err(Error::unsupported("external MIDX base preference")),
+                None => {
+                    missing_preference = true;
+                    continue;
+                }
+            };
+            let path = layer.get(slot).ok_or_else(changed)?;
+            preferred.get_or_insert_with(|| pack_name(path).to_owned());
+        }
         let members = prune_packed::midx_catalogs::<H>(&dir)?;
         // All paths are in one directory. A checksum may have several names,
         // but each physical name must occur exactly once across the chain.
         let unique = indexed.iter().map(|p| pack_name(p)).collect::<HashSet<_>>();
         if indexed.len() != members.len()
             || unique.len() != members.len()
-            || indexed.len() < threshold as usize + usize::from(base.is_some())
+            || tip_packs < threshold as usize
             || members.iter().any(|p| !unique.contains(pack_name(&p.path)) || fori_odb::temporary_pack(&p.path))
         {
             return Err(Error::unsupported("incomplete or below-threshold MIDX tip"));
@@ -135,23 +156,35 @@ impl<H: HashKind> Tip<H> {
         // Geometry only considers standard names. Do not authorize a new
         // alias layout if one copy would be invisible to the split.
         let mut sums = HashSet::new();
-        if members.iter().any(|p| !sums.insert(p.catalog.checksum()))
-            && members.iter().any(|p| {
-                p.path.file_stem().and_then(|s| prune_packed::standard_hash(s.as_bytes()))
-                    != Some(p.catalog.checksum().hex().as_str().as_bytes())
-            })
-        {
-            return Err(Error::unsupported("nonstandard MIDX rollup aliases"));
-        }
-        if let Some((path, _)) = &base {
-            let sum = members.iter().find(|p| &p.path == path).ok_or_else(changed)?.catalog.checksum();
-            if members.iter().any(|p| &p.path != path && p.catalog.checksum() == sum) {
-                // Require a usable preferred-pack order before accepting an aliased base.
-                let mut order = Vec::new();
-                store.visit_multi_pack_prefix_paths(root, names.first().copied(), Some(&mut order), |_, _| {})?;
+        if members.iter().any(|p| !sums.insert(p.catalog.checksum())) {
+            if bases.len() > 1
+                || members.iter().any(|p| {
+                    p.path.file_stem().and_then(|s| prune_packed::standard_hash(s.as_bytes()))
+                        != Some(p.catalog.checksum().hex().as_str().as_bytes())
+                })
+            {
+                return Err(Error::unsupported("nonstandard MIDX rollup aliases"));
+            }
+            // An aliased base requires a verified embedded permutation.
+            if (missing_preference || external_only)
+                && let Some(base) = members.iter().find(|p| bases.contains(pack_name(&p.path)))
+                && members.iter().any(|p| p.path != base.path && p.catalog.checksum() == base.catalog.checksum())
+            {
+                return Err(Error::unsupported("ambiguous MIDX base preference"));
             }
         }
-        Ok(Self { chain, prior, base, missing_preference, members, version: version as u8, maps: None, proof })
+        Ok(Self {
+            chain,
+            prior,
+            bases,
+            base_rows,
+            preferred,
+            missing_preference,
+            members,
+            version: version as u8,
+            maps: None,
+            proof,
+        })
     }
 
     pub(super) fn plan(
@@ -171,9 +204,14 @@ impl<H: HashKind> Tip<H> {
         if self.members.len() + old.len() != count {
             return Err(changed());
         }
-        let mut rows = ids.len();
+        // Git weighs the input packs, including copies shared across donors.
+        let mut rows = old.iter().try_fold(0usize, |n, p| n.checked_add(p.pack.catalog.count()).ok_or_else(changed))?;
+        if self.bases.len() == 1 {
+            // Preserve existing loose-heavy rollups until we can retain an unabsorbed prefix.
+            rows = rows.max(ids.len());
+        }
         for p in &mut self.members {
-            if self.base.as_ref().is_none_or(|(path, _)| *path != p.path) {
+            if !self.bases.contains(pack_name(&p.path)) {
                 rows = rows.checked_add(p.catalog.count()).ok_or_else(changed)?;
             }
             for ext in ["pack", "idx", "rev", "keep", "mtimes", "promisor", "bitmap"] {
@@ -182,8 +220,11 @@ impl<H: HashKind> Tip<H> {
             p.verify()?;
         }
         let factor = ctx.repo.config.integer("repack.midxsplitfactor", 2)? as usize;
-        if self.base.as_ref().is_some_and(|(_, n)| rows < n / factor) {
-            return Err(Error::unsupported("MIDX tip requires an unabsorbed base"));
+        for &n in self.base_rows.iter().rev() {
+            if rows < n / factor {
+                return Err(Error::unsupported("MIDX tip requires an unabsorbed base"));
+            }
+            rows = rows.checked_add(n).ok_or_else(changed)?;
         }
         if bitmap {
             let all = super::midx_members(&self.members, ids)?;
@@ -207,17 +248,19 @@ impl<H: HashKind> Tip<H> {
         }
         let root = &ctx.repo.layout.objects_dir;
         let flat = root.join("pack/multi-pack-index");
-        let preferred = self
-            .members
-            .iter()
-            .max_by_key(|p| (Some(p.path.as_path()) == self.base(), p.catalog.count()))
-            .unwrap_or(first);
+        let preferred = if let Some(base) = &self.preferred {
+            self.members.iter().find(|p| pack_name(&p.path) == base).ok_or_else(changed)?
+        } else {
+            self.members.iter().max_by_key(|p| p.catalog.count()).unwrap_or(first)
+        };
+        let name = preferred.path.file_stem().ok_or_else(changed)?.as_bytes();
         let indexes = self.members.iter().chain(packs).map(|p| &p.catalog);
         let (bytes, order) = if self.maps.is_some() {
-            let name = preferred.path.file_stem().ok_or_else(changed)?.as_bytes();
             PackIndex::encode_bitmapped_multi_pack_layer(indexes, self.version, name, &HashSet::new())?
         } else {
-            (PackIndex::encode_multi_pack_layer(indexes, self.version, None, |_| false)?, Vec::new())
+            // A preferred base also decides duplicate ownership without a bitmap.
+            let owner = self.preferred.as_ref().map(|_| name);
+            (PackIndex::encode_multi_pack_layer(indexes, self.version, owner, |_| false)?, Vec::new())
         };
         let sum = Id::<H>::from_bytes(&bytes[bytes.len() - H::LEN..]).ok_or_else(changed)?;
         let layer = self.chain.with_file_name(format!("multi-pack-index-{sum}.midx"));

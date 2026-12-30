@@ -911,14 +911,14 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             return Err(Error::unsupported("geometric repack with borrowed packs"));
         }
         let mut tip = opts.rollup.then(|| rollup::Tip::capture(ctx, store)).transpose()?;
-        let base = tip.as_ref().and_then(rollup::Tip::base);
+        let bases = tip.as_ref().map(rollup::Tip::bases);
         let exclude_cruft = opts.bitmap
             && opts.midx
             && !ctx.repo.config.boolean("repack.midxmustcontaincruft", true)?
             && Stamp::get(&dir.join("multi-pack-index"))?.is_none();
         let dirs = store.dirs().take(if opts.local { 1 } else { usize::MAX });
         let (mut ids, old, promisor) =
-            geometry::<H>(dirs, factor, opts, base, exclude_cruft, crate::fsck::has_promisor(ctx)?)?;
+            geometry::<H>(dirs, factor, opts, bases, exclude_cruft, crate::fsck::has_promisor(ctx)?)?;
         if let Some(tip) = &mut tip {
             tip.plan(ctx, store, &old, &ids, opts.bitmap)?;
         }
@@ -1232,7 +1232,7 @@ fn geometry<'a, H: HashKind>(
     mut dirs: impl Iterator<Item = &'a Path>,
     factor: usize,
     opts: &Options,
-    base: Option<&Path>,
+    bases: Option<&HashSet<OsString>>,
     exclude_cruft: bool,
     promises: bool,
 ) -> Result<Rollup<H>> {
@@ -1268,7 +1268,7 @@ fn geometry<'a, H: HashKind>(
             continue;
         }
         let marked = Stamp::get(&pack.path.with_extension("keep"))?.is_some();
-        if (!borrowed && base.map(pack_name) == Some(pack_name(&pack.path)))
+        if (!borrowed && bases.is_some_and(|names| names.contains(pack_name(&pack.path))))
             || kept.contains(&pack.path)
             || (marked && !opts.pack_kept)
             || Stamp::get(&pack.path.with_extension("bitmap"))?.is_some()
