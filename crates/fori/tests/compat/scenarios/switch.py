@@ -2280,6 +2280,94 @@ def filters(r):
         yield step('checkout-index', '-au')
 
 
+def worktree_move_empty(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../source')
+    r.setup('worktree', 'add', '-q', '--detach', 'source')
+    r.write('source/pending', b'staged\n')
+    r.setup('-C', 'source', 'add', 'pending')
+    (r.root / 'source').rename(r.base / 'offline')
+    index = r.root / '.git/worktrees/source1/index'
+    original = index.stat().st_ino, index.read_bytes()
+    for force in ((), ('-f',), ('-ff',)):
+        yield step('worktree', 'move', *force, '../source', '')
+        assert original == (index.stat().st_ino, index.read_bytes())
+        assert not (r.root / 'source').exists()
+        assert (r.base / 'source/.git').is_file()
+    yield step('worktree', 'repair', '../offline')
+    assert r.setup('-C', '../offline', 'show', ':pending') == b'staged\n'
+
+
+def worktree_move_invalid(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../source')
+    r.write('file', b'keep\n')
+    r.write('occupied/source/kept', b'keep\n')
+    config = r.root / '.git/config'
+    admin = r.root / '.git/worktrees/source'
+    paths = [config, admin / 'gitdir', admin / 'index', r.base / 'source/.git']
+    before = [(p.stat().st_ino, p.read_bytes()) for p in paths]
+    for name in ('../missing/leaf', '../missing/.', '../missing/..', '../source', '../source/child',
+                 'file', 'file/child', 'occupied', './occupied/'):
+        yield step('worktree', 'move', '--relative-paths', 'source', name)
+        assert [(p.stat().st_ino, p.read_bytes()) for p in paths] == before
+        assert not (r.base / 'missing').exists()
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_move_prefix(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../source')
+    r.write('sub/occupied/source/file', b'keep\n')
+    for name in ('occupied', './occupied/', 'missing/.', '../missing/leaf'):
+        yield step('-C', 'sub', 'worktree', 'move', 'source', name)
+        assert (r.base / 'source/.git').is_file()
+    yield step('-C', 'sub', 'worktree', 'move', 'source', '')
+    assert (r.root / 'sub/source/.git').is_file()
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_selection_end(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../-f')
+    yield step('worktree', 'lock', '--reason', '--end-of-options', '--end-of-options', '-f')
+    assert (r.root / '.git/worktrees/-f/locked').read_bytes() == b'--end-of-options\n'
+    yield step('worktree', 'unlock', '--end-of-options', '-f')
+    yield step('worktree', 'move', '--end-of-options', '-f', '-moved')
+    assert (r.root / '-moved/.git').is_file()
+    yield step('worktree', 'repair', '--end-of-options', '-moved')
+    yield step('worktree', 'remove', '--end-of-options', '-moved')
+    assert not (r.root / '-moved').exists()
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_selection_help(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    for cmd in ('lock', 'unlock', 'move', 'remove', 'repair'):
+        for flag in ('--help', '-hff', '--no-', '--no-r=bad', '--f=bad', '--unknown=bad'):
+            yield step('worktree', cmd, flag, 'linked')
+    for cmd in ('move', 'remove'):
+        yield step('worktree', cmd, '-ffh', 'linked')
+        yield step('worktree', cmd, '--no-f=1', 'linked')
+    for arg in ('--n', '--no'):
+        yield step('worktree', 'move', arg, 'linked', '../other')
+    assert (r.base / 'linked/.git').is_file()
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_selection_negate(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    r.setup('worktree', 'lock', '--reason', 'keep', 'linked')
+    for flag in ('--n', '--no', '--no-f'):
+        yield step('worktree', 'remove', '-ff', flag, 'linked')
+        assert (r.base / 'linked/.git').is_file()
+        assert (r.root / '.git/worktrees/linked/locked').read_bytes() == b'keep\n'
+    yield step('worktree', 'unlock', 'linked')
+    yield step('worktree', 'list', '--porcelain')
+
+
 def worktree_move_destination(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '-b', 'topic', '../linked')
@@ -4810,6 +4898,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'switch.merge': local_merge, 'checkout.merge': lambda r: local_merge(r, True),
          'reset.hooks': reset_hooks, 'reset.option-order': reset_option_order,
          'reset.nonrecursive': reset_nonrecursive, 'checkout-index.filters': filters,
+         'worktree.move-empty': worktree_move_empty, 'worktree.move-invalid': worktree_move_invalid,
+         'worktree.move-prefix': worktree_move_prefix,
+         'worktree.selection-end': worktree_selection_end, 'worktree.selection-help': worktree_selection_help,
+         'worktree.selection-negate': worktree_selection_negate,
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
          'worktree.literal-suffix': worktree_literal_suffix,
          'worktree.folded-suffix': worktree_folded_suffix,
