@@ -231,6 +231,93 @@ def edited_gitfile(base, trace):
     print('PASS nested move retained in-place gitfile edit', flush=True)
 
 
+def move_preimages(base, trace):
+    for change in ('create', 'late', 'replace', 'edit', 'remove', 'symlink', 'parent', 'directory-parent',
+                   'batch-parent', 'batch-source', 'batch-target', 'source-parent'):
+        r = Repo(base/change, FORI, trace, False)
+        dest = r.root/'out'
+        dest.mkdir()
+        source = r.root/'one'
+        command = 'mv -f one out'
+        if change.startswith('batch-'):
+            # The peer edits the last operand. Even the first must not move.
+            command = 'mv -f two one out'
+        elif change in ('directory-parent', 'source-parent'):
+            (r.root/'folder').mkdir()
+            r.git('mv one folder/one')
+            r.git('commit -qm nested')
+            if change == 'directory-parent':
+                source = r.root/'folder'
+                command = 'mv folder out'
+            else:
+                source = r.root/'folder/one'
+                command = 'mv folder/one out'
+        target = dest/source.name
+        if change in ('replace', 'edit', 'remove', 'symlink', 'batch-target'):
+            target.write_bytes(b'prior\n')
+        index = r.dot/'index'
+        before = index.read_bytes()
+        saved = r.root/'saved'
+
+        def peer():
+            if change == 'source-parent':
+                source.parent.rename(saved)
+                source.parent.mkdir()
+                source.write_bytes(b'peer\n')
+            elif change.endswith('parent'):
+                dest.rename(saved)
+                dest.mkdir()
+            elif change == 'batch-source':
+                source.write_bytes(b'peer\n')
+            elif change == 'remove':
+                target.unlink()
+            elif change == 'symlink':
+                target.unlink()
+                target.symlink_to('../two')
+            else:
+                if change in ('replace', 'batch-target'):
+                    target.unlink()
+                target.write_bytes(b'peer!\n')
+
+        gate = 'before-exclusive one' if change == 'late' else 'after-create index.lock'
+        status, _ = r.overlap(command, gate, 'rev-parse HEAD', pause_candidate=True, receipt=peer,
+                              success=(False, True))
+        check(not r.errors and status == 128, (change, status, r.errors))
+        check(index.read_bytes() == before and not (r.dot/'index.lock').exists(), ('changed index', change))
+        check((r.root/'two').read_bytes() == b'two\n' and not (dest/'two').exists(), ('partial move', change))
+        if change == 'source-parent':
+            check((saved/'one').read_bytes() == b'one\n', 'moved detached source')
+        if change in ('source-parent', 'batch-source'):
+            check(source.read_bytes() == b'peer\n' and not target.exists(), ('lost source', change))
+        else:
+            original = source/'one' if source.is_dir() else source
+            check(original.read_bytes() == b'one\n', ('lost original', change))
+            if change.endswith('parent'):
+                check(not any(saved.iterdir()) and not any(dest.iterdir()), ('moved into replaced parent', change))
+            elif change == 'remove':
+                check(not target.exists(), 'recreated deleted destination')
+            elif change == 'symlink':
+                check(target.is_symlink() and os.readlink(target) == '../two', 'replaced peer symlink')
+            else:
+                check(target.read_bytes() == b'peer!\n', ('lost target', change))
+        r.git('fsck --full --strict')
+
+    count, cap = (1500, 256) if os.getenv('GITHUB_ACTIONS') == 'true' else (24, 32)
+    r = Repo(base/'batch', FORI, {}, False)
+    names = [f'd{i}/file{i}' for i in range(count)]
+    for name in names:
+        path = r.root/name
+        path.parent.mkdir()
+        path.write_bytes(name.encode())
+    r.git('add .')
+    (r.root/'out').mkdir()
+    limited(r, ['mv', *names, 'out'], cap=cap)
+    check(len(r.git('ls-files out').splitlines()) == count, 'incomplete batch index')
+    for name in names:
+        check((r.root/'out'/Path(name).name).read_bytes() == name.encode(), ('wrong file', name))
+    r.git('fsck --full --strict')
+
+
 def skipped_move(base, trace):
     for change in ('source', 'destination', 'parent', 'index'):
         r = Repo(base/change, FORI, trace, False)
@@ -2395,6 +2482,7 @@ def main():
         nested_move(base/'nested')
         trace = build_trace(base)
         if FORI != GIT:
+            move_preimages(base/'move-preimages', trace)
             skipped_move(base/'skipped', trace)
             dirty_move_advice(base/'advice')
             tracking_peers(base/'tracking', trace)

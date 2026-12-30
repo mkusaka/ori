@@ -74,6 +74,42 @@ def move_order(r):
     assert r.setup('show', ':b') == b'a\n'
 
 
+def move_replace_link(r):
+    tracked(r, 'source', 'keep')
+    (r.root / 'link').symlink_to('keep')
+    r.setup('add', 'link')
+    os.utime(r.root / 'source', (1550000000,) * 2)
+    yield step('mv', '-fv', 'source', 'link')
+    assert not (r.root / 'link').is_symlink()
+    assert (r.root / 'link').read_bytes() == b'source\n'
+    assert (r.root / 'keep').read_bytes() == b'keep\n'
+    yield step('ls-files', '--stage')
+
+
+def move_replace_batch(r):
+    tracked(r, 'first/a', 'second/b', 'out/a', 'out/b', 'out/keep')
+    r.write('first/a', b'unstaged\n')
+    yield step('mv', '-nfv', 'first/a', 'second/b', 'out')
+    assert (r.root / 'out/a').read_bytes() == b'out/a\n'
+    os.utime(r.root / 'second/b', (1550000000,) * 2)
+    yield step('mv', '-fv', 'first/a', 'second/b', 'out')
+    assert (r.root / 'out/a').read_bytes() == b'unstaged\n'
+    assert r.setup('show', ':out/a') == b'first/a\n'
+    assert r.setup('show', ':out/b') == b'second/b\n'
+    assert (r.root / 'out/keep').read_bytes() == b'out/keep\n'
+    yield step('diff', '--name-only')
+
+
+def move_siblings(r):
+    tracked(r, 'left/a', 'left/b', 'right/c', 'right/d')
+    (r.root / 'out').mkdir()
+    for name in ('left/a', 'left/b'):
+        os.utime(r.root / name, (1550000000,) * 2)
+    yield step('mv', '-v', 'left/a', 'left/b', 'right', 'out')
+    assert r.setup('ls-files') == b'out/a\nout/b\nout/right/c\nout/right/d\n'
+    yield step('ls-files', '--stage')
+
+
 def remove_dash(r):
     tracked(r, '-', '-q', '--cached', 'keep')
     yield step('rm', '-n', '-', '-q', '--no-q')
@@ -160,6 +196,9 @@ cases = {
     'mv.literal-names': move_literal,
     'mv.literal-prefix': move_prefix,
     'mv.option-order': move_order,
+    'mv.replace-link': move_replace_link,
+    'mv.replace-batch': move_replace_batch,
+    'mv.sibling-parents': move_siblings,
     'mv.option-usage': lambda r: usage(r, 'mv'),
     'rm.dash-operands': remove_dash,
     'rm.option-order': remove_order,

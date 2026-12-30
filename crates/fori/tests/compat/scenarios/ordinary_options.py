@@ -2426,10 +2426,12 @@ def batch_options(r):
 
 
 def batch_move(r):
+    # Keep the same-size edit out of Git's racy index window and force a clean refresh for b.
     for name in ('a', 'b'):
-        r.write(name, b'staged\n')
+        os.utime(r.write(name, b'staged\n'), (1600000000,) * 2)
     r.setup('add', 'a', 'b')
-    r.write('a', b'edited\n')
+    os.utime(r.write('a', b'edited\n'), (1700000000,) * 2)
+    os.utime(r.cwd / 'b', (1700000000,) * 2)
     (r.cwd / 'out').mkdir()
     yield step('mv', 'a', 'missing', 'out')
     yield step('mv', '-k', 'a', 'missing', 'b', 'out')
