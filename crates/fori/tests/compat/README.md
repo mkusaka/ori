@@ -182,6 +182,10 @@ An error moving the first manifest must preserve the initial stack. Holding an i
 
 For the reftable `filter-branch` fixture, require the full 27-site schedule and the actual operation prefix through each injected hit. The first 13 sites prepare a rewrite and a backup for one manifest installation. Failure here must preserve the original files and generations, then succeed on a disposable retry. The next 13 sites compact only the rewrite prefix. The final list close guards an already compacted stack.
 
+Derive the pending and compacted records from the original stack, including the rewrite actor, the previous logs, the relative update offsets and the backup at 7. Check the uninterrupted result against that prediction too. A failed table write reports the intended member (6, 7 or 1–6), not the temporary path; other errors must name the exact traced leaf. Only published errors may carry the compaction warning and recovery hint.
+
+A successful retry after a preparation failure must report the three original commits in order and the rewritten topic, with no error output. Ignore elapsed-time samples. Require private table files and preserve the native checkout's index and unrelated file identities. Git's clean-worktree check can refresh the index, so compare its reference records separately from this native generation check.
+
 After publication, `verified filter pair before retry` requires independent `pack-refs --auto` checks by both clients on separate copies. Each must produce layers `[1–6, 7]`, preserve the backup member, and leave the source unchanged. If compaction was already complete, even the manifest must not move. Only the disposable fixture attempts the original command again. Require the exact backup refusal and unchanged files, including raw index, table names and identities. Neither maintenance nor an unchanged refusal counts as a successful retry. Never force the rewrite to obtain a passing result.
 
 ## Review loose filter-branch publication

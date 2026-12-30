@@ -1,5 +1,6 @@
 """A published rewrite needs both the original backup and a verified maintenance path."""
 import errno
+import os
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
@@ -63,6 +64,11 @@ class FilterTables(unittest.TestCase):
                 changed = b | {path: (1, 999, *b[path][2:])}
                 with self.subTest(phase=phase, path=path), self.assertRaises(RuntimeError):
                     tables.filter_preserved(a, changed, phase)
+        for path, entry in clean.items():
+            if path.parent == stack:
+                alias = clean | {path: (*entry[:3], 2, entry[-1])}
+                with self.assertRaisesRegex(RuntimeError, 'shared filter'):
+                    tables.filter_preserved(old, alias, 'guard')
         with self.assertRaisesRegex(RuntimeError, 'replaced filter inputs'):
             tables.filter_preserved(old, image(['41', '55', '66', '77']), 'compact')
         with self.assertRaisesRegex(RuntimeError, 'filter backup'):
@@ -70,15 +76,126 @@ class FilterTables(unittest.TestCase):
 
     def test_preparation_failure_needs_the_injected_errno_and_no_output(self):
         with TemporaryDirectory() as td:
-            repo = SimpleNamespace(root=Path(td))
+            repo = SimpleNamespace(root=Path(td)/'repo', base=Path(td))
+            repo.root.mkdir()
             initial = {'references': {b'refs/heads/topic': (b'', b'old'), b'HEAD': (b'', b'new')}}
-            event = next(iter(tables.filter_schedule()))
+            event = list(tables.filter_schedule())[2]
             site = (*event, errno.ENOSPC)
+            (repo.base/'io.log').write_bytes(b'write .git/reftable/tmp_fori_1_0'.ljust(1024, b'\0')
+                                            +b'write .git/reftable/tmp_fori_1_1'.ljust(1024, b'\0')
+                                            +b'write .git/reftable/tables.list.lock'.ljust(1024, b'\0'))
             with patch.object(writers, 'check_listed_tables'), patch.object(writers, 'retry_state', return_value=initial):
                 for error, out in [(errno.EIO, b''), (errno.ENOSPC, b'other')]:
-                    result = CompletedProcess([], 128, out, f'fatal: error (os error {error})\n'.encode())
-                    with self.assertRaisesRegex(RuntimeError, 'unexpected filter failure'):
-                        tables.check_filter(repo, initial, {}, 'sha1', result, site, 'rewrite', [event], {})
+                    err = io_errors.file_error(b'write tables.list', repo.root/event[2], error)
+                    result = CompletedProcess([], 128, out, b'fatal: '+err+b'\n')
+                    with self.assertRaisesRegex(RuntimeError, 'wrong filter diagnostic'):
+                        tables.check_filter(repo, initial, {}, 'sha1', result, site, 'rewrite',
+                                            list(tables.filter_schedule())[:3], {})
+
+    def test_failed_table_write_identifies_the_intended_generation(self):
+        root = Path('repo')
+        path = '.git/reftable/tmp_fori_123_0'
+        for nth, low, high in ((1, 6, 6), (2, 7, 7), (8, 1, 6)):
+            phase = 'compact' if nth == 8 else 'rewrite'
+            notice = tables.compaction_notice(root) if nth == 8 else b''
+            name = f'0x{low:012x}-0x{high:012x}-1234abcd.ref'
+            for error in (errno.EIO, errno.ENOSPC):
+                site = 'write', nth, '.git/reftable/tmp', error
+                fatal = (b"fatal: cannot write reftable 'repo/.git/reftable/"+name.encode()+b"': "
+                         +os.strerror(error).encode()+f' (os error {error})\n'.encode())
+                message = notice+fatal
+                result = CompletedProcess([], 128, b'', message)
+                tables.filter_error(root, result, site, phase, path)
+                for bad in (message.replace(name.encode(), b'tmp_fori_123_0'),
+                            message.replace(name.encode(), name.replace(f'0x{low:012x}', '0x000000000009').encode()),
+                            message.replace(b'1234abcd', b'1234abc'), message.replace(b'write reftable', b'close'),
+                            message.replace(b'repo/', b'other/'), message+fatal, b'warning: extra\n'+message,
+                            fatal if notice else tables.compaction_notice(root)+fatal):
+                    result.stderr = bad
+                    with self.subTest(site=site, bad=bad), self.assertRaisesRegex(RuntimeError, 'wrong filter'):
+                        tables.filter_error(root, result, site, phase, path)
+
+    def test_random_leaf_and_compaction_warning_must_match_the_hit(self):
+        root = Path('repo')
+        for i in (7, 8, 9, 12, 13, 16, 22, 23, 24, 25, 26):
+            event, phase = list(tables.filter_schedule().items())[i]
+            op, _, path = event
+            path = path.replace('#', '12345678').replace('/tmp', '/tmp_fori_1_2')
+            site = *event, errno.EIO
+            action = b'rename to' if op == 'rename' else op.encode()
+            fatal = b'fatal: '+io_errors.file_error(action, root/path, errno.EIO)+b'\n'
+            notice = b'' if phase == 'rewrite' else tables.compaction_notice(root)
+            result = CompletedProcess([], 128, b'', notice+fatal)
+            tables.filter_error(root, result, site, phase, path)
+            for bad in (notice+fatal.replace(os.fsencode(path), os.fsencode(path+'.other')),
+                        notice+fatal+fatal, fatal if notice else tables.compaction_notice(root)+fatal):
+                result.stderr = bad
+                with self.subTest(site=site), self.assertRaisesRegex(RuntimeError, 'wrong filter diagnostic'):
+                    tables.filter_error(root, result, site, phase, path)
+
+    @unittest.skipUnless(overlap.GIT.is_file(), 'requires the comparison Git')
+    def test_input_predicts_the_git_rewrite_without_learning_from_the_result(self):
+        with TemporaryDirectory() as td:
+            r = overlap.Repo(Path(td).resolve(), overlap.GIT, {}, True, algorithm='sha1')
+            cmd, data = writers.prepare(r, 'filter-branch')
+            r.git('branch keep-tip')
+            initial = writers.retry_state(r, 'sha1')
+            pending, completed = tables.filter_images(initial)
+            result = r.run(cmd, data)
+            tables.filter_success(result, initial)
+            actual = writers.retry_state(r, 'sha1')
+            self.assertEqual(tables.members(completed), tables.members(actual))
+            self.assertEqual(completed['references'], actual['references'])
+            base, keep, rewrite, backup = tables.parts(pending)
+            self.assertEqual([x['range'] for x in (base, keep, rewrite, backup)], [(1, 4), (5, 5), (6, 6), (7, 7)])
+            self.assertEqual([base, keep], tables.parts(initial))
+            merged, saved = tables.parts(actual)
+            self.assertEqual(backup, saved)
+            key = 'log', b'refs/heads/topic', 6
+            self.assertEqual(rewrite[key], merged[key])
+            self.assertEqual(rewrite[key][2:-1], keep['log', b'refs/heads/keep-tip', 5][2:-1])
+            self.assertEqual(rewrite['ref', b'refs/heads/topic'][0], 0)
+            self.assertEqual(merged['ref', b'refs/heads/topic'][0], 5)
+            output = result.stdout
+            for bad in (output.replace(b'topic', b'main'), output.replace(r.a.encode(), r.b.encode()),
+                        output+output, output.split(b'\n', 1)[1], b''):
+                with self.assertRaisesRegex(RuntimeError, 'unexpected successful'):
+                    tables.filter_success(CompletedProcess([], 0, bad, b''), initial)
+            for code, error in [(1, b''), (0, b'warning: unexpected\n')]:
+                with self.assertRaisesRegex(RuntimeError, 'unexpected successful'):
+                    tables.filter_success(CompletedProcess([], code, output, error), initial)
+
+    @unittest.skipUnless(overlap.GIT.is_file(), 'requires the comparison Git')
+    def test_reject_a_damaged_clean_baseline_even_before_publication(self):
+        with TemporaryDirectory() as td:
+            r = overlap.Repo(Path(td).resolve(), overlap.GIT, {}, True, algorithm='sha1')
+            writers.prepare(r, 'filter-branch')
+            r.git('branch keep-tip')
+            initial = writers.retry_state(r, 'sha1')
+            source = io_errors.physical_tree(r.root)
+            _, clean = tables.filter_images(initial)
+            events = list(tables.filter_schedule())[:1]
+            site = (*events[0], errno.EIO)
+            (r.base/'io.log').write_bytes(b'write .git/reftable/tmp_fori_123_0'.ljust(1024, b'\0'))
+            member = r.dot/'reftable/0x000000000006-0x000000000006-1234abcd.ref'
+            error = io_errors.file_error(b'write reftable', member, errno.EIO)
+            result = CompletedProcess([], 128, b'', b'fatal: '+error+b'\n')
+
+            def check(baseline):
+                return tables.check_filter(r, initial, baseline, 'sha1', result, site, 'rewrite', events, source)
+
+            self.assertEqual(check(clean), (initial, source))
+            merged, backup = tables.parts(clean)
+            key = 'log', b'refs/heads/topic', 6
+            wrong_actor = (*merged[key][:2], b'other', *merged[key][3:])
+            missing = merged.copy()
+            del missing['log', b'HEAD', 2]
+            for damaged in (merged | {key: wrong_actor}, missing,
+                            merged | {('ref', b'refs/heads/keep-tip'): (0, *merged['ref', b'refs/heads/keep-tip'][1:])}):
+                with self.assertRaisesRegex(RuntimeError, 'wrong uninterrupted'):
+                    check(clean | tables.assemble(initial, [damaged, backup]))
+            with self.assertRaisesRegex(RuntimeError, 'wrong uninterrupted'):
+                check(clean | {'repo/unrelated': (0o100644, b'peer')})
 
     def test_published_backup_requires_exact_refusal_and_identical_files(self):
         with TemporaryDirectory() as td:

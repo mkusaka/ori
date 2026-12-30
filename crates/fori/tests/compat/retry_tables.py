@@ -1,5 +1,6 @@
 """Physical retry expectations for interrupted reftable writers."""
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -339,10 +340,67 @@ def filter_preserved(original, actual, phase):
         raise RuntimeError('replaced filter inputs before compaction')
     if phase == 'maintenance' and (old[-1] != new[-1] or (old == new and original != actual)):
         raise RuntimeError('maintenance replaced the filter backup or a completed stack')
+    if any(entry[3] != 1 for path, entry in actual.items() if path.parent == manifest.parent):
+        raise RuntimeError('shared filter manifest or member')
     changed = {manifest.parent/name for name in set(old) ^ set(new)}
     for path in original.keys() | actual.keys():
         if path != manifest and path not in changed and original.get(path) != actual.get(path):
             raise RuntimeError(('changed retained filter file', path))
+
+
+def filter_error(root, result, site, phase, path):
+    from io_errors import file_error
+    from state import TABLE
+    op, nth, target, code = site
+    notice = b'' if phase == 'rewrite' else compaction_notice(root)
+    action = {'close': b'close', 'link': b'link', 'rename': b'rename to', 'write': b'write tables.list'}[op]
+    if op == 'write' and target == '.git/reftable/tmp':
+        # A draft write reports the intended installed member, not its temporary name.
+        action = b'write reftable'
+        low, high = {1: (6, 6), 2: (7, 7), 8: (1, 6)}[nth]
+        name = result.stderr.rpartition(b'/reftable/')[2].partition(b"'")[0]
+        match = TABLE.fullmatch(name)
+        if not match or match[1] != f'0x{low:012x}-0x{high:012x}-'.encode():
+            raise RuntimeError(('wrong filter draft range', site, name))
+        path = Path(path).with_name(os.fsdecode(name))
+    expected = notice+b'fatal: '+file_error(action, root/path, code)+b'\n'
+    if result.returncode != 128 or result.stdout or result.stderr != expected:
+        raise RuntimeError(('wrong filter diagnostic', site, phase, result.stderr[:320]))
+
+
+def filter_images(initial):
+    # Derive both legal publication states from the input. The clean run is
+    # itself under test, including the records that compaction must retain.
+    base, keep = parts(initial)
+    refs = initial['references']
+    topic, peer = b'refs/heads/topic', b'refs/heads/keep-tip'
+    backup = b'refs/original/'+topic
+    old, new = refs[topic][1], refs[b'HEAD'][1]
+    if (base['range'] != (1, 4) or keep['range'] != (5, 5) or old == new or backup in refs
+            or refs[peer][1] != new or keep['ref', peer] != (0, 1, (new.decode(),))):
+        raise RuntimeError('unexpected filter input')
+    header = {k: base[k] for k in ('version', 'width')}
+    actor = keep['log', peer, 5][2:-1]
+    log = (old.decode(), new.decode(), *actor, b'filter-branch: rewrite\n')
+    split = header | {'range': (6, 6), ('ref', topic): (0, 1, (new.decode(),)), ('log', topic, 6): log}
+    saved = header | {'range': (7, 7), ('ref', backup): (0, 1, (old.decode(),))}
+    # Ref update offsets are relative to the lower bound of each table.
+    merged = base | keep | split | {'range': (1, 6), ('ref', peer): (4, 1, (new.decode(),)),
+                                    ('ref', topic): (5, 1, (new.decode(),))}
+    layers = members(initial)
+    files = {k: v for k, v in initial.items() if k not in layers}
+    files['references'] = refs | {topic: (b'', new, b''), backup: (b'', old, b'')}
+    return files | assemble(initial, [base, keep, split, saved]), files | assemble(initial, [merged, saved])
+
+
+def filter_success(retry, initial):
+    base, _ = parts(initial)
+    ids = (*base['log', b'HEAD', 3][:2], initial['references'][b'refs/heads/topic'][1].decode())
+    # Timing samples can repeat when a rewrite crosses a clock tick.
+    progress = b''.join(rb'\rRewrite '+oid.encode()+rb' [^\r\n]+' for oid in ids)
+    if (retry.returncode or retry.stderr or not re.fullmatch(
+            progress+rb"\nRef 'refs/heads/topic' was rewritten\n", retry.stdout)):
+        raise RuntimeError(('unexpected successful filter retry', retry.returncode, retry.stdout[:360], retry.stderr[:200]))
 
 
 def check_filter(r, initial, clean, algorithm, result, site, phase, events, original):
@@ -352,41 +410,25 @@ def check_filter(r, initial, clean, algorithm, result, site, phase, events, orig
     filter_preserved(original, source, phase)
     writers.check_listed_tables(r)
     before = writers.retry_state(r, algorithm)
-    topic = b'refs/heads/topic'
-    backup = b'refs/original/' + topic
-    old = initial['references'][topic][1]
-    new = initial['references'][b'HEAD'][1]
-    if (old == new or backup in initial['references'] or result.returncode != 128 or result.stdout
-            or not result.stderr.rstrip().endswith(f'(os error {site[3]})'.encode()) or b'fatal: ' not in result.stderr):
-        raise RuntimeError(('unexpected filter failure', site, result.returncode, result.stderr[:200]))
+    _, path = list(io_errors.records(r.base/'io.log', r.root))[site[1]-1]
+    filter_error(r.root, result, site, phase, path)
+    pending, completed = filter_images(initial)
+    if clean != completed:
+        raise RuntimeError('wrong uninterrupted filter rewrite')
     if phase == 'rewrite':
         if before != initial:
             raise RuntimeError('failed filter preparation changed the original image')
         print('verified filter unchanged before retry', site, flush=True)
         return before, source
     compaction_diagnostic(result, 'filter-branch', site)
-    base, keep = parts(initial)
-    merged, saved = parts(clean)
-    rewrite = ('log', topic, 6)
-    log = merged[rewrite]
-    refs = initial['references'] | {topic: (b'', new, b'')}
-    if (base['range'] != (1, 4) or keep['range'] != (5, 5) or merged['range'] != (1, 6)
-            or log[:2] != (old.decode(), new.decode()) or log[-1] != b'filter-branch: rewrite\n'
-            or merged['ref', topic] != (5, 1, (new.decode(),))
-            or clean['references'] != refs | {backup: (b'', old, b'')}):
-        raise RuntimeError('wrong uninterrupted filter rewrite')
-    header = {k: base[k] for k in ('version', 'width')}
-    if saved != header | {'range': (7, 7), ('ref', backup): (0, 1, (old.decode(),))}:
-        raise RuntimeError('wrong filter backup generation')
-    split = header | {'range': (6, 6), ('ref', topic): (0, 1, (new.decode(),)), rewrite: log}
     compacted = members(clean)
-    expected = {k: v for k, v in clean.items() if k not in compacted}
-    stack = [base, keep, split, saved] if phase == 'compact' else [merged, saved]
-    if before != expected | assemble(clean, stack):
+    if before != (pending if phase == 'compact' else completed):
         raise RuntimeError(('wrong paired filter image', phase, site))
     for exe in (r.upstream, r.exe):
         maintenance_copy(r, algorithm, before, members(before), compacted, exe, source=source, label='filter')
-    print('verified filter pair before retry', phase, site, new.decode(), old.decode(), flush=True)
+    refs = initial['references']
+    print('verified filter pair before retry', phase, site, refs[b'HEAD'][1].decode(),
+          refs[b'refs/heads/topic'][1].decode(), flush=True)
     return before, source
 
 

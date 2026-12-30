@@ -1117,8 +1117,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if filter_phase in ('compact', 'guard'):
                     retry_error = retry_tables.check_filter_refusal(
                         r, filter_image, baseline, opts.kind.split('-')[0], retry, filter_source)
-                elif filter_phase and retry_error:
-                    raise RuntimeError(('failed filter retry before publication', retry_error))
+                elif filter_phase:
+                    if retry_error:
+                        raise RuntimeError(('failed filter retry before publication', retry_error))
+                    retry_tables.filter_success(retry, initial_stack)
+                    # This native rewrite changes only refs, never the checked-out index.
+                    retry_tables.filter_preserved(filter_source, io_errors.physical_tree(r.root), 'guard')
                 refused_merge = merge_pair and writer == 'merge-pending'
                 if refused_merge:
                     late_retry.check_refusal(retry, r.root/'three', addition)
