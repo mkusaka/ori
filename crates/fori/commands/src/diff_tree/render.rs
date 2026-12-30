@@ -69,15 +69,16 @@ impl<H: HashKind> File<'_, H> {
             write!(out, ":{:06o} {:06o} ", p.old.mode, p.new.mode).map_err(output_error)?;
             // A content filter runs a quiet patch before emitting the raw record.
             let unhashed = !opts.content_filter();
-            let unknown = unhashed && p.unknown;
+            let unknown = (unhashed || p.status == b'U') && p.unknown;
+            let reverse = opts.reverse && p.status != b'U';
             let unscored = unhashed && opts.filesystem && (!opts.filesystem_renames || p.status == b'M');
             let copy_source = opts.filesystem_renames && opts.detection == super::Detection::Copies;
-            oid(out, if unscored && !copy_source || unknown && opts.reverse { Id::null() } else { p.old.id }, left);
+            oid(out, if unscored && !copy_source || unknown && reverse { Id::null() } else { p.old.id }, left);
             if opts.ellipsis && left < H::LEN * 2 {
                 out.extend_from_slice(b"...");
             }
             out.push(b' ');
-            oid(out, if unscored || unknown && !opts.reverse { Id::null() } else { p.new.id }, right);
+            oid(out, if unscored || unknown && !reverse { Id::null() } else { p.new.id }, right);
             if opts.ellipsis && right < H::LEN * 2 {
                 out.extend_from_slice(b"...");
             }
@@ -360,6 +361,9 @@ impl Render {
                 self.stats.record(opts, None, &file, false)?;
             }
             if opts.patch {
+                if opts.record_prefix {
+                    self.continuations.push(self.patch.len());
+                }
                 self.patch.extend_from_slice(b"* Unmerged path ");
                 self.patch.extend_from_slice(file.path);
                 self.patch.push(b'\n');

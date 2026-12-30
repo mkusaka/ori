@@ -823,7 +823,6 @@ impl Options {
                 }
                 b"--root" if command != Command::Pairs => options.root = true,
                 b"--no-commit-id" if command != Command::Pairs => options.no_id = true,
-                [b'-', stage @ b'0'..=b'3'] if command == Command::Files => options.worktree_stage = Some(stage - b'0'),
                 b"--cached" if command == Command::Index => options.cached = true,
                 b"--cached" | b"--staged" if command == Command::Diff => options.cached = true,
                 _ if arg.starts_with(b"--diff-filter=") => {
@@ -1064,9 +1063,6 @@ impl Options {
             options.names = Names::Only;
         } else if name_status {
             options.names = Names::Status;
-        }
-        if command == Command::Files && options.combined_tree {
-            options.worktree_stage = None;
         }
         if no_output {
             options.quiet = true;

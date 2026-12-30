@@ -144,7 +144,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
             self.ids.clear();
             if opts.bodies() {
                 for p in group {
-                    if p.status == b'U' || p.directory() {
+                    if p.status == b'U' && opts.pickaxe.is_none() || p.directory() {
                         continue;
                     }
                     if unchanged_blob_stat(opts, p) && q.content(p.old.id).is_none() {
@@ -171,13 +171,13 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 let path = name(&q.paths, pair.path.clone())?;
                 let from = pair.from.clone().map(|r| name(&q.paths, r)).transpose()?;
                 let dirty = pair.dirty != *b"..";
-                let (old, new) = if pair.directory() {
+                let (old, new) = if pair.directory() || pair.status == b'U' && opts.pickaxe.is_none() {
                     (b"".as_slice(), b"".as_slice())
                 } else if unchanged_blob_stat(opts, pair) {
                     let data =
                         body(&mut self.reader, self.display_only, q, pair.old, false, &mut self.old, &mut results)?;
                     (data, data)
-                } else if opts.bodies() && pair.status != b'U' && (pair.old.id != pair.new.id || dirty) {
+                } else if opts.bodies() && (pair.old.id != pair.new.id || dirty) {
                     (
                         body(
                             &mut self.reader,

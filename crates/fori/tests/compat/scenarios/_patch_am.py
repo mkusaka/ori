@@ -683,6 +683,30 @@ def plumbing_filters(repo, client):
             assert repo.state(raw=True) == before
 
 
+def stage_filters(repo, client):
+    from scenarios.patches import stage_changes
+    _, ours, _, _ = stage_changes(repo)
+    repo.write('.gitattributes', b'f filter=probe\n')
+    repo.setup('config', 'filter.probe.clean', 'echo cleaned >&2; cat')
+    repo.write('saved', b'peer\n')
+    before = repo.state(raw=True)
+    for flags in (['-p', '--rotate-to=a'], ['-p', '--ours', '--find-object=' + ours],
+                  ['--raw', '-C', '--skip-to=z'], ['--base', '-Gbase', '--rotate-to=f']):
+        code, out, err = repo.call(client, ['diff-files', *flags])
+        assert code == 128 and not out and b'clean filter before worktree selection' in err
+        assert b'cleaned' not in err and repo.state(raw=True) == before
+    for flags in (['--ours', '--cached'], ['--base', 'HEAD'], ['-n', 'bad']):
+        code, out, err = repo.call(client, ['diff', '--output=saved', *flags])
+        assert code in (128, 129) and not out and b'cleaned' not in err and repo.state(raw=True) == before
+    for tool in (repo.git, client):
+        args = ['diff-files', '--name-status', '--ours', '--find-object=' + ours, '--', 'f']
+        assert repo.call(tool, args) == (0, b'M\tf\n', b'')
+        assert repo.state(raw=True) == before
+        code, out, err = repo.call(tool, ['diff-files', '--ours', '-p', '--', 'f'])
+        assert code == 0 and b'+resolved' in out and b'cleaned' in err and repo.state(raw=True) == before
+    assert (repo.root / 'saved').read_bytes() == b'peer\n'
+
+
 def stream_literals(repo, client):
     from scenarios.patches import detection_commit, requests, stream_edits
     base, _, _, _, _, _ = stream_edits(repo)
@@ -1431,6 +1455,7 @@ if __name__ == '__main__':
         patch_outputs(Repo(Path(directory) / 'format', args.upstream, 'sha256-reftable'), client)
         pair_inputs(Repo(Path(directory) / 'pairs', args.upstream, 'sha1-files'), client)
         plumbing_filters(Repo(Path(directory) / 'selection', args.upstream, 'sha256-reftable'), client)
+        stage_filters(Repo(Path(directory) / 'stages', args.upstream, 'sha1-files'), client)
         stream_literals(Repo(Path(directory) / 'literals', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
         trailer_batch(Repo(Path(directory) / 'batch', args.upstream, 'sha256-reftable'), client)

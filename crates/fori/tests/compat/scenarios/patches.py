@@ -4711,6 +4711,149 @@ def plumbing_edits(r):
     r.write('order', b'd\nb\n')
 
 
+def stage_changes(r):
+    base = detection_commit(r, {'a': b'before\n', 'f': b'base\n', 'z': b'end\n'})
+    r.setup('reset', '--hard', base)
+    zero = '0' * len(base)
+    ids = [r.setup('hash-object', '-w', '--stdin', data=t).strip().decode()
+           for t in (b'base\n', b'ours\n', b'theirs\n')]
+    rows = ''.join(f'100644 {oid} {i}\tf\n' for i, oid in enumerate(ids, 1))
+    r.setup('update-index', '--index-info', data=(f'0 {zero}\tf\n' + rows).encode())
+    r.write('a', b'changed a\n')
+    r.write('z', b'changed z\n')
+    r.write('f', b'resolved\n')
+    return *ids, zero
+
+
+def stage_names(r):
+    stage_changes(r)
+    for command in ('diff-files', 'diff'):
+        for flags in (['--base'], ['--theirs'], ['--ours', '-1'], ['-3', '--base'], ['--ours', '--theirs'],
+                      ['--ours', '--cc'], ['-0'], ['-q', '-3']):
+            yield step(command, '-p', *flags, '--', 'f')
+
+
+def stage_counts(r):
+    stage_changes(r)
+    for command in ('diff-files', 'diff'):
+        for flags in (['-n', '1'], ['-n3'], ['-02'], ['--max-count=0'], ['--max-count', '3'],
+                      ['-n', '-1'], ['--max-count=-2'], ['-4'], ['-n', '2', '--base']):
+            yield step(command, '--raw', '-R', *flags, '--', 'f')
+
+
+def stage_arguments(r):
+    stage_changes(r)
+    for command in ('diff-files', 'diff'):
+        for flags in (['-n'], ['-n', '--', 'f'], ['--max-count'], ['-n', 'bad'], ['--base', 'HEAD'],
+                      ['--ours', '--cached'], ['-S', '--theirs'], ['--', '--ours']):
+            yield step(command, *flags)
+    yield step('diff', '-q', 'HEAD')
+    yield step('diff', '--theirs', 'missing-revision')
+
+
+def stage_objects(r):
+    base, ours, theirs, zero = stage_changes(r)
+    for stage, oid in (('-1', base), ('-2', ours), ('-3', theirs), ('-0', zero), ('-3', zero), ('-2', base)):
+        yield step('diff-files', '--raw', stage, '--find-object=' + oid)
+        yield step('diff', '-R', '--name-status', '--exit-code', stage, '--find-object=' + oid)
+    for revision in ('HEAD:a', 'HEAD', ours):
+        yield step('diff-files', '-p', '--find-object=' + revision)
+        yield step('diff-index', '--raw', '--find-object=' + revision, 'HEAD')
+
+
+def stage_search(r):
+    stage_changes(r)
+    for flag in ('-Gresolved', '-Sbase', '-Gours', '-Gabsent'):
+        yield step('diff-files', '-1', '-p', flag)
+        yield step('diff-files', '-R', '--raw', flag)
+        yield step('diff', '-0', '--numstat', flag)
+        yield step('diff-index', '--cached', '--name-status', '--exit-code', flag, 'HEAD')
+    yield step('diff', '--ours', '-Sresolved', '--pickaxe-all', '--raw')
+
+
+def stage_reverse(r):
+    stage_changes(r)
+    for fmt in ('--numstat', '--raw', '--patch-with-raw', '--name-status'):
+        yield step('diff-files', '-1', '-R', fmt)
+        yield step('diff', '--ours', '-R', fmt)
+        yield step('diff-index', '-R', '--cached', fmt, 'HEAD')
+    yield step('diff-files', '-2', '-C', '-R', '--raw')
+    yield step('diff-files', '-2', '-C', '--raw')
+
+
+def stage_rotation(r):
+    stage_changes(r)
+    for flag in ('--rotate-to=f', '--skip-to=f', '--rotate-to=a', '--skip-to=z'):
+        yield step('diff-files', '-p', flag)
+        yield step('diff-files', '-2', '--name-status', flag)
+        yield step('diff-index', '--numstat', flag, 'HEAD')
+        yield step('diff', '-p', '--stat', flag)
+
+
+def stage_combined(r):
+    stage_changes(r)
+    for command in ('diff-files', 'diff'):
+        for flag in ('--diff-filter=M', '--diff-filter=U*', '-Gabsent', '--find-object=HEAD'):
+            yield step(command, '-p', '--exit-code', flag, '--', 'f')
+            yield step(command, '--cc', '--raw', '-z', flag)
+        yield step(command, '--patch-with-raw', '--line-prefix=|')
+        yield step(command, '--cc', '--name-status', '--skip-to=z')
+
+
+def stage_prefixes(r):
+    stage_changes(r)
+    for flags in (['-p'], ['-p', '--color=always'], ['--patch-with-raw'], ['-p', '--stat'],
+                  ['--word-diff=porcelain', '-p'], ['-p', '-z']):
+        yield step('diff-files', '--ours', '--line-prefix=|', *flags)
+        yield step('diff', '--cached', '--line-prefix=|', *flags)
+
+
+def stage_missing(r):
+    base, ours, theirs, zero = stage_changes(r)
+    (r.root / 'f').unlink()
+    for flag in ['--find-object=' + oid for oid in (base, ours, theirs, zero)] + ['--rotate-to=f', '-Sbase']:
+        yield step('diff-files', '--base', '--raw', flag)
+        yield step('diff-files', '-p', flag)
+        yield step('diff-index', '--name-status', '--exit-code', flag, 'HEAD')
+
+
+def stage_destinations(r):
+    _, ours, _, zero = stage_changes(r)
+    for stage in ('-0', '-2'):
+        yield step('diff-files', stage, '-C', '--raw')
+        yield step('diff-files', stage, '-C', '-R', '--raw')
+        for oid in (ours, zero, 'HEAD:a'):
+            yield step('diff-files', stage, '-C', '-R', '--raw', '--find-object=' + oid)
+
+
+def stage_one_sided(r):
+    base, _, theirs, zero = stage_changes(r)
+    r.setup('update-index', '--index-info', data=(
+        f'0 {zero}\tf\n100644 {base} 1\tf\n100644 {theirs} 3\tf\n').encode())
+    for command in ('diff-files', 'diff'):
+        for stage in ('--base', '--ours', '--theirs', '-0'):
+            yield step(command, '--cc', stage, '--name-status', '--', 'f')
+            yield step(command, '--cc', stage, '-p', '--', 'f')
+
+
+def stage_batches(r):
+    base, _, _, _ = stage_changes(r)
+    # More than one page of deletions before the first combined conflict.
+    rows = ''.join(f'100644 {base}\tb{i:02}\n' for i in range(65))
+    r.setup('update-index', '--index-info', data=rows.encode())
+    for command in ('diff-files', 'diff'):
+        for flags in (['-p'], ['--cc', '--name-only'], ['--cc', '--raw', '-z'], ['-p', '--line-prefix=|']):
+            yield step(command, *flags)
+
+
+def stage_unchanged(r):
+    stage_changes(r)
+    r.write('f', b'ours\n')
+    for command in ('diff-files', 'diff'):
+        for flags in (['--patch-with-raw'], ['-C', '--raw'], ['-Gours', '--raw'], ['-R', '--numstat']):
+            yield step(command, '-2', *flags, '--', 'f')
+
+
 def plumbing_objects(r):
     plumbing_edits(r)
     for cmd in (('diff-files',), ('diff-index', 'HEAD'), ('diff-index', '--cached', 'HEAD')):
@@ -6793,6 +6936,20 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.pair-arguments': pair_arguments,
          'patches.plumbing-usage': plumbing_usage,
          'patches.plumbing-revisions': plumbing_revisions,
+         'patches.stage-names': stage_names,
+         'patches.stage-counts': stage_counts,
+         'patches.stage-arguments': stage_arguments,
+         'patches.stage-objects': stage_objects,
+         'patches.stage-search': stage_search,
+         'patches.stage-reverse': stage_reverse,
+         'patches.stage-rotation': stage_rotation,
+         'patches.stage-combined': stage_combined,
+         'patches.stage-prefixes': stage_prefixes,
+         'patches.stage-missing': stage_missing,
+         'patches.stage-unchanged': stage_unchanged,
+         'patches.stage-destinations': stage_destinations,
+         'patches.stage-one-sided': stage_one_sided,
+         'patches.stage-batches': stage_batches,
          'patches.plumbing-objects': plumbing_objects,
          'patches.worktree-object-ids': worktree_object_ids,
          'patches.stale-object-ids': stale_object_ids,

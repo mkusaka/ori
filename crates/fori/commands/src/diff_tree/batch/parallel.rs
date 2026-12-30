@@ -23,7 +23,7 @@ pub(super) fn workers<H: HashKind>(q: &Queue<H>, opts: &Options) -> usize {
         || opts.source.is_some()
         || opts.destination.is_some()
         || !opts.submodule_prefix.is_empty()
-        || q.pairs.iter().any(|p| p.old.mode == 0o160000 || p.new.mode == 0o160000)
+        || q.pairs.iter().any(|p| p.status == b'U' || p.old.mode == 0o160000 || p.new.mode == 0o160000)
     {
         return 1;
     }

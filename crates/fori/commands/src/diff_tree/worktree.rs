@@ -9,6 +9,70 @@ use fori_index::{Comparison, StatOptions};
 use fori_repo::Repository;
 use fori_work::{Cleaner, Observation, Selection, Untracked, scan_pages};
 
+// Revision counts are parsed first; named stages in the remaining arguments win.
+pub(super) fn stage_args(args: &mut std::borrow::Cow<'_, [std::ffi::OsString]>) -> Result<(Option<u8>, bool)> {
+    let mut quiet = false;
+    let mut named = None;
+    let mut count = None;
+    let mut kept: Option<Vec<_>> = None;
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let mut iter = args[..end].iter().enumerate();
+    while let Some((i, arg)) = iter.next() {
+        let value = arg.as_encoded_bytes();
+        let number = match value {
+            b"--base" | b"--ours" | b"--theirs" => {
+                named = Some(match value {
+                    b"--base" => 1,
+                    b"--ours" => 2,
+                    _ => 3,
+                });
+                None
+            }
+            b"-q" => {
+                quiet = true;
+                None
+            }
+            b"-n" | b"--max-count" => Some(
+                iter.next()
+                    .ok_or_else(|| {
+                        Error::invalid(if value == b"-n" {
+                            "-n requires an argument"
+                        } else {
+                            "Option '--max-count' requires a value"
+                        })
+                    })?
+                    .1
+                    .as_encoded_bytes(),
+            ),
+            [b'-', digits @ ..] if digits.first().is_some_and(u8::is_ascii_digit) => Some(digits),
+            _ if let Some(n) = value.strip_prefix(b"-n").or_else(|| value.strip_prefix(b"--max-count=")) => Some(n),
+            _ => {
+                if let Some(ref mut flags) = kept {
+                    flags.push(arg.clone());
+                }
+                continue;
+            }
+        };
+        kept.get_or_insert_with(|| args[..i].to_vec());
+        if let Some(n) = number {
+            let n = std::str::from_utf8(n)
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .ok_or_else(|| Error::invalid(format!("'{}': not an integer", String::from_utf8_lossy(n))))?;
+            count = match n {
+                -1 => None,
+                ..0 => Some(2),
+                _ => Some(n.min(4) as u8),
+            };
+        }
+    }
+    if let Some(mut flags) = kept {
+        flags.extend_from_slice(&args[end..]);
+        *args = std::borrow::Cow::Owned(flags);
+    }
+    Ok((named.or(count), quiet))
+}
+
 pub(super) fn blob<H: HashKind>(
     ctx: &crate::Context<'_>,
     store: &fori_odb::ObjectStore<H>,
@@ -90,6 +154,11 @@ pub(super) fn compare<H: HashKind>(
     let mut combined = false;
     let mut patch_width = output.opts.default_abbrev;
     let mut stages = base.index.cursor();
+    // Combined conflicts are printed before any ordinary queued changes.
+    let combine =
+        tree.is_none() && (output.opts.combined_tree || output.opts.patch && output.opts.worktree_stage.is_none());
+    output.batches.defer |= combine && base.index.conflicts().len() != 0;
+    let mut conflict_item = None;
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let timestamp = base.timestamp();
     scan_pages(repo, &base.index, Selection::All(Untracked::No), |page| {
@@ -164,30 +233,28 @@ pub(super) fn compare<H: HashKind>(
                 continue;
             }
             if e.stage != 0 {
-                if plumbing_selection {
-                    return Err(Error::unsupported("worktree selection with unmerged stages"));
-                }
                 let first = conflict != path;
                 if first {
                     conflict.clear();
                     conflict.extend_from_slice(path);
                     combined = false;
-                }
-                let combined_names = output.opts.combined_tree && output.opts.names != super::Names::None;
-                if tree.is_none()
-                    && (output.opts.patch || output.opts.combined_tree)
-                    && output.opts.worktree_stage.is_none()
-                {
-                    let show = output.opts.patch || combined_names;
-                    if show
-                        && (output.opts.rotate.is_some()
-                            || output.opts.statuses.all_or_none()
-                            || !output.opts.anchors.is_empty())
+                    conflict_item = None;
+                    if plumbing_selection
+                        && matches!(obs, Observation::Present(_))
+                        && (output.opts.bodies() || output.opts.detection != super::Detection::Off)
+                        && matches!(
+                            source.cleaner.attributes(path, false)?.get(b"filter"),
+                            fori_repo::Attribute::Value(_)
+                        )
                     {
-                        return Err(Error::unsupported("whole-queue options with combined patches"));
+                        return Err(Error::unsupported("clean filter before worktree selection"));
                     }
-                    if show && output.opts.statuses.active() && !output.opts.statuses.matches(b'U') {
-                        continue;
+                }
+                let combined_names = output.opts.names != super::Names::None;
+                if combine {
+                    let show = output.opts.patch || combined_names;
+                    if show && !output.opts.anchors.is_empty() {
+                        return Err(Error::unsupported("anchors with combined patches"));
                     }
                     // Modify/delete conflicts have no second comparison. Git
                     // emits U followed by an ordinary diff against stage 2.
@@ -218,7 +285,6 @@ pub(super) fn compare<H: HashKind>(
                         } else {
                             0
                         };
-                        output.flush()?;
                         let result = Item { mode, id: Id::null() };
                         let path = output.opts.display_path(path);
                         let combined = super::combined::Combined {
@@ -247,7 +313,6 @@ pub(super) fn compare<H: HashKind>(
                         )?;
                         output.out.write_all(&output.render.patch).map_err(crate::output_error)?;
                         output.render.clear_patch();
-                        output.changed = true;
                     }
                     if combined {
                         continue;
@@ -267,24 +332,52 @@ pub(super) fn compare<H: HashKind>(
                             Observation::Missing => None,
                         };
                         let mut change = Change { path, before: None, after, unmerged: true };
-                        // Copy detection hashes the conflict's worktree side against the selected stage.
-                        if command == Command::Files
-                            && output.opts.detection == super::Detection::Copies
+                        let side = if output.opts.detection == super::Detection::Copies {
+                            stages.get(path, output.opts.worktree_stage.unwrap_or(2))?
+                        } else {
+                            None
+                        };
+                        let search = output.opts.pickaxe.is_some();
+                        if (side.is_some() || search)
                             && let Some(item) = &mut change.after
                             && item.mode != 0o160000
-                            && let Some(side) = stages.get(path, output.opts.worktree_stage.unwrap_or(2))?
                             && let Observation::Present(file) = obs
                         {
                             bytes.clear();
                             source.cleaner.read(path, &file, &mut bytes)?;
                             item.id = hash_object(ObjectKind::Blob, &bytes)?;
-                            if item.id == side.id && item.mode == side.mode {
-                                change.before = Some(*item);
+                            output.queue.remember(item.id, &bytes);
+                            conflict_item = Some(*item);
+                            if let Some(side) = side {
+                                let equal = item.id == side.id && item.mode == side.mode;
+                                if equal && auto && !search {
+                                    item.id = Id::null();
+                                } else if output.opts.reverse || equal {
+                                    change.before = Some(*item);
+                                }
                             }
                         }
-                        output.push_matched(change, after.is_some_and(|item| item.mode == 0o160000))?;
+                        if output.opts.detection != super::Detection::Off
+                            && conflict_item.is_none()
+                            && after.is_some_and(|item| item.mode != 0o160000)
+                            && let Observation::Present(file) = obs
+                        {
+                            candidates.push((output.queue.pairs.len(), slot, file));
+                        }
+                        if search && side.is_none() && conflict_item.is_some() {
+                            output.selected(change, true)?;
+                        } else {
+                            output.push_matched(change, after.is_some_and(|item| item.mode == 0o160000))?;
+                        }
                     }
                     if e.stage != output.opts.worktree_stage.unwrap_or(2) {
+                        continue;
+                    }
+                    if let Some(item) = conflict_item {
+                        let known = output.opts.reverse && output.opts.detection == super::Detection::Copies;
+                        if !auto || before != Some(item) {
+                            output.selected(Change { path, before, after: Some(item), unmerged: false }, !known)?;
+                        }
                         continue;
                     }
                 } else if !first {
@@ -391,6 +484,10 @@ pub(super) fn compare<H: HashKind>(
                             updates.push(path, working::Action::Refresh(read.stat.stat));
                         }
                     }
+                    if !auto && e.stage != 0 && before == Some(Item { mode, id }) && opts.names != super::Names::None {
+                        output.selected(Change { path, before, after: before, unmerged: false }, true)?;
+                        continue;
+                    }
                     unknown =
                         id != e.id || mode != e.mode || e.flags.intent_to_add || !auto && cmp != Comparison::Clean;
                     if before != Some(Item { mode, id })
@@ -449,8 +546,9 @@ pub(super) fn compare<H: HashKind>(
             }
         }
     }
+    // A present conflict is a detection destination even though its status stays U.
     if output.opts.detection != super::Detection::Off
-        && output.queue.pairs.iter().any(|p| p.status == b'A')
+        && output.queue.pairs.iter().any(|p| p.status == b'A' || p.status == b'U' && p.new.mode != 0)
         && output.queue.pairs.iter().any(|p| p.rename_source(output.opts.detection))
     {
         // Detection hashes candidates even when the patch reader already has their bytes.
@@ -467,7 +565,7 @@ pub(super) fn compare<H: HashKind>(
             updates.filter_ran |= read.filter_ran;
             let id = hash_object(ObjectKind::Blob, &bytes)?;
             let pair = output.queue.pairs.get_mut(i).ok_or_else(|| Error::corrupt("missing worktree candidate"))?;
-            if output.opts.reverse {
+            if output.opts.reverse && pair.status != b'U' {
                 pair.old.id = id;
             } else {
                 pair.new.id = id;

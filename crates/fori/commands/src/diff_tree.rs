@@ -262,6 +262,10 @@ pub(crate) fn diff(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatu
 
 pub(crate) fn option_error(error: Error) -> Result<ExitStatus> {
     let fori_core::Reason::Invalid(message) = error.reason() else { return Err(error) };
+    if message == "-n requires an argument" {
+        eprintln!("error: {message}");
+        return Ok(ExitStatus::Fatal);
+    }
     if message.ends_with(" from command-line config or configuration file") {
         return Err(error);
     }
@@ -362,12 +366,18 @@ fn parent_revisions<H: HashKind>(ctx: &Context<'_>, command: Command, arg: &[u8]
 }
 
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Result<ExitStatus> {
-    let (args, dest) = if command == Command::Diff {
+    let (mut args, dest) = if command == Command::Diff {
         Destination::extract(Some(ctx), &ctx.cwd, args)?
     } else {
         (std::borrow::Cow::Borrowed(args), None)
     };
+    let (stage, files_quiet) = if matches!(command, Command::Diff | Command::Files) {
+        worktree::stage_args(&mut args)?
+    } else {
+        (None, false)
+    };
     let (mut opts, mut revs, paths) = Options::configured(Some(ctx), &ctx.repo.config, &ctx.cwd, &args, command)?;
+    opts.worktree_stage = stage;
     let expanded;
     if matches!(command, Command::Diff | Command::Tree | Command::Index)
         && let [arg] = revs.as_slice()
@@ -401,8 +411,17 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
             Format::Sha256 => stream::validate_revisions::<Sha256>(ctx, names, explicit),
         }
     };
-    if command == Command::Files && !revs.is_empty() {
-        validate(ctx, &revs)?;
+    if command == Command::Diff && (stage.is_some() || files_quiet) && (opts.cached || !revs.is_empty()) {
+        if !revs.is_empty() {
+            validate(ctx, &revs)?;
+        }
+        eprintln!("{}", include_str!("diff_tree/usage.txt"));
+        return Ok(ExitStatus::Usage);
+    }
+    if command == Command::Files && (!revs.is_empty() || stage.is_some_and(|s| s > 3)) {
+        if !revs.is_empty() {
+            validate(ctx, &revs)?;
+        }
         return crate::help::usage_error(b"diff-files");
     }
     if command == Command::Index && (revs.len() != 1 || revs.iter().any(|rev| crate::ranges::dots(rev).is_some())) {
@@ -449,6 +468,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     }
     opts.record_prefix = !opts.line_prefix.is_empty()
         && (command == Command::Tree
+            || opts.patch && (command != Command::Diff || revs.len() <= 1)
             || opts.z
             || opts.check
             || opts.words.is_some()
@@ -634,7 +654,8 @@ impl<H: HashKind> Output<'_, H> {
         self.with_dirty(c, unknown, *b"..")
     }
     fn with_dirty(&mut self, c: Change<'_, H>, unknown: bool, dirty: [u8; 2]) -> Result<()> {
-        self.queue.add(c, self.opts.reverse);
+        // The unmerged marker is not a comparison against the selected stage.
+        self.queue.add(c, self.opts.reverse && !c.unmerged);
         if let Some(p) = self.queue.pairs.last_mut() {
             p.unknown = unknown;
             p.dirty = dirty;
