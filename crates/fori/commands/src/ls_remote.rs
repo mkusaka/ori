@@ -276,8 +276,10 @@ fn execute(mut location: Location<'_, '_>, args: &[OsString]) -> Result<ExitStat
     };
     opts.patterns = args.map(|arg| Pattern::new(&[b"*/", arg].concat(), false, false)).collect();
     let server = transfer::server::Options::select(config, remote.name, &server)?;
-    let configured = remote.field(config, b".uploadpack")?;
-    let upload = upload.or_else(|| configured.last().copied().map(OsStr::from_bytes));
+    let upload = match upload {
+        Some(program) => Some(program),
+        None => remote.service(config, b".uploadpack")?,
+    };
     let peer = transfer::contact(config, cwd, (remote.name, &remote.url), upload, None, None, transfer::Request::List)?
         .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
     let mut peer = server.apply(peer)?;

@@ -154,6 +154,126 @@ def listing_peeled_replace(r):
     yield step('ls-remote', '--refs', '--tags', '--sort=*objecttype', '.')
 
 
+def identity_refs(r):
+    seed(r)
+    r.setup('branch', 'old')
+    r.setup('tag', 'light')
+    r.setup('tag', 'blob', 'HEAD:a')
+    for branch, author, committer, authored, committed in [
+            ('one', 'Name10', 'Zed', '987654321 +0700', '1700012345 -0400'),
+            ('two', 'Name2', 'Alex', '1700000001 -0700', '1699999999 +0900')]:
+        r.env.update(GIT_AUTHOR_NAME=author, GIT_AUTHOR_EMAIL=author+'@example.org',
+                     GIT_COMMITTER_NAME=committer, GIT_COMMITTER_EMAIL=committer+'@example.org',
+                     GIT_AUTHOR_DATE=authored, GIT_COMMITTER_DATE=committed)
+        r.setup('commit', '-qm', branch, '--allow-empty')
+        r.setup('branch', branch)
+        r.setup('tag', '-am', branch, 'tag-'+branch)
+    r.setup('tag', '-am', 'outer', 'outer', 'tag-one')
+
+
+def listing_dates(r):
+    identity_refs(r)
+    for key in ('authordate', '-authordate:unix', 'committerdate', 'taggerdate', '-creatordate',
+                'creatordate:iso', 'authordate:short', 'authordate:raw', 'committerdate:iso-strict',
+                'creatordate:format:%H', 'v:authordate', 'v:creatordate:unix'):
+        yield step('ls-remote', '--sort=-refname', '--sort='+key, '.')
+    yield step('ls-remote', '--sort=-authordate', '--sort=creatordate:short', '--sort=objecttype', '.')
+
+
+def listing_people(r):
+    identity_refs(r)
+    for key in ('author', 'authorname', 'v:authorname', '-authoremail', 'authoremail:trim',
+                'committer', 'committername', '-committeremail:localpart', 'tagger', 'taggername',
+                'taggeremail:trim,localpart', 'creator'):
+        yield step('ls-remote', '--sort=-refname', '--sort='+key, '.')
+    r.write('.mailmap', b'Alpha <a@example.org> <Test@example.org>\nZulu <z@example.org> <Alex@example.org>\n')
+    for key in ('authorname:mailmap', 'authoremail:trim,mailmap', 'taggername:mailmap',
+                'committeremail:mailmap,localpart'):
+        yield step('ls-remote', '--sort='+key, '.')
+
+
+def listing_peeled_people(r):
+    identity_refs(r)
+    r.setup('-c', 'pack.threads=1', 'repack', '-ad')
+    r.setup('replace', 'refs/heads/one', 'refs/heads/two')
+    for key in ('*authordate', '*authorname', '-*committeremail', '*creatordate:iso', '*creator'):
+        yield step('ls-remote', '--tags', '--sort=-refname', '--sort='+key, '.')
+    r.env['GIT_NO_REPLACE_OBJECTS'] = '1'
+    yield step('ls-remote', '--sort=-*authordate', '--sort=authorname', '--sort=*committerdate', '.')
+    yield step('ls-remote', '--refs', '--sort=-*authorname', '--sort=*objectname:short', '.')
+
+
+def listing_identity_errors(r):
+    identity_refs(r)
+    for key in ('authorname:bad', '*taggername:bad', 'committeremail:trim,unknown', 'authoremail:trim,',
+                'creatordate:bad', 'authordate:format', 'committerdate:', '*taggerdate:bad'):
+        yield step('ls-remote', '--show-object-format', '--sort='+key, '.')
+    yield step('ls-remote', '--sort=authordate:bad', '.', 'one')
+    yield step('ls-remote', '--sort=taggerdate:bad', '--branches', '.')
+    yield step('ls-remote', '--sort=authorname:bad', '--no-sort', '.')
+    yield step('ls-remote', '--sort=taggeremail:bad', '--get-url', '.')
+    r.setup('init', '-q', '--object-format='+r.algo, '../empty')
+    yield step('-C', '../empty', 'ls-remote', '--sort=authordate', '--sort=refname', '../repo')
+    assert not r.setup('-C', '../empty', 'cat-file', '--batch-all-objects', '--batch-check')
+
+
+def upload_selection(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    for name in ('first', 'last', 'override'):
+        r.write(name, ('#!/bin/sh\necho '+name+' >> selected\nexec git upload-pack "$@"\n').encode()).chmod(0o755)
+    key = 'remote.up.uploadpack'
+    for value in ('./first', '', './last'):
+        r.setup('config', '--add', key, value)
+    marker = r.root/'selected'
+    yield step('ls-remote', '--get-url', 'up')
+    yield step('ls-remote', '.')
+    assert not marker.exists()
+    yield step('ls-remote', 'up')
+    yield step('fetch', '-q', '--no-auto-maintenance', 'up')
+    yield step('ls-remote', '--upload-pack=./override', 'up')
+    yield step('fetch', '-q', '--upload-pack=./override', '--no-auto-maintenance', 'up')
+    assert marker.read_bytes() == b'first\nfirst\noverride\noverride\n'
+    r.setup('config', '--unset-all', key)
+    r.setup('config', key, './first')
+    yield step('-c', key+'=./last', 'ls-remote', 'up')
+    assert marker.read_bytes().endswith(b'override\nfirst\n')
+    r.setup('config', '--add', key, './last')
+    yield step('fetch', '-q', '--all', '--jobs=1', '--no-auto-maintenance')
+    r.setup('remote', 'add', 'other', '.')
+    yield step('fetch', '-q', '--all', '--jobs=1', '--no-auto-maintenance')
+    assert marker.read_bytes().endswith(b'override\nfirst\nfirst\nfirst\n')
+
+
+def upload_missing(r):
+    seed(r)
+    r.setup('remote', 'add', 'up', '.')
+    r.write('gate', b'#!/bin/sh\ntouch called\nexit 1\n').chmod(0o755)
+    receipt = r.write('.git/FETCH_HEAD', b'original\n')
+    for key in ('remote.other.uploadpack', 'remote.other.receivepack'):
+        yield step('-c', key, 'ls-remote', '--upload-pack=./gate', 'up')
+        yield step('-c', key, 'fetch', '--upload-pack=./gate', 'up')
+    with (r.root/'.git/config').open('ab') as f:
+        f.write(b'[remote "up"]\n uploadpack = ./gate\n uploadpack\n uploadpack = ./gate\n')
+    yield step('ls-remote', '--get-url', 'up')
+    yield step('ls-remote', '--upload-pack=./gate', '.')
+    yield step('fetch', '--upload-pack=./gate', 'up')
+    assert not (r.root/'called').exists() and receipt.read_bytes() == b'original\n'
+
+
+def upload_lazy(r):
+    client, ids, dot = promisor_without_default(r)
+    for name in ('first', 'last'):
+        helper = r.base/name
+        helper.write_text('#!/bin/sh\necho '+name+' >> ../selected\nexec git upload-pack "$@"\n')
+        helper.chmod(0o755)
+        r.setup(*client, 'config', '--add', 'remote.origin.uploadpack', '../'+name)
+    receipt = (dot/'FETCH_HEAD').read_bytes()
+    yield step(*client, 'cat-file', '-p', ids[0])
+    assert (r.base/'selected').read_bytes() == b'first\n'
+    assert (dot/'FETCH_HEAD').read_bytes() == receipt
+
+
 def listing_storage(r):
     seed(r)
     for i in range(4):
@@ -6519,6 +6639,13 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'ls-remote.peeled-names': listing_peeled_names,
          'ls-remote.peeled-missing': listing_peeled_missing,
          'ls-remote.peeled-replace': listing_peeled_replace,
+         'fetch.upload-selection': upload_selection,
+         'fetch.upload-missing': upload_missing,
+         'fetch.upload-lazy': upload_lazy,
+         'ls-remote.dates': listing_dates,
+         'ls-remote.people': listing_people,
+         'ls-remote.peeled-people': listing_peeled_people,
+         'ls-remote.identity-errors': listing_identity_errors,
          'ls-remote.storage': listing_storage,
          'ls-remote.missing': listing_missing,
          'ls-remote.metadata-errors': listing_metadata_errors,
