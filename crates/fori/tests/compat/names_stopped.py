@@ -685,6 +685,10 @@ def paired_cleanup(base, trace):
     directory = r.dot / 'worktrees/linked/reftable'
     saved = directory / 'tables.list.prev'
     old = (directory / 'tables.list').read_bytes()
+    hook = r.dot / 'hooks/reference-transaction'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_bytes(b'#!/bin/sh\necho "$1" >>trace\ncat >/dev/null\n')
+    hook.chmod(0o755)
     events, hit = base / 'events', base / 'hit'
     events.touch()
     with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP='unlink', OV_IO_UNLINK='1', OV_IO_NTH='1',
@@ -692,12 +696,120 @@ def paired_cleanup(base, trace):
         p = r.run('-C ../linked update-ref HEAD HEAD~', exe=FORI)
     check(hit.is_dir() and p.returncode == 128 and os.fsencode(saved) in p.stderr, p)
     check(b'do not repeat' in p.stderr and saved.read_bytes() == old and r.oid('topic') == r.a, p)
+    check((base / 'linked/trace').read_bytes() == b'preparing\nprepared\n', p)
     for ref in ('HEAD', 'refs/heads/topic'):
         check(r.git(f'-C ../linked rev-parse {ref}@{{0}}') == r.a.encode(), ref)
         check(r.git(f'-C ../linked rev-parse {ref}@{{1}}') == r.b.encode(), ref)
     check(not list(r.dot.rglob('*.lock')), 'left list lock')
     saved.unlink()
     r.git('fsck --full --strict')
+
+
+def compaction_hooks(base, trace, algorithm):
+    # A visible append is not enough for Git to run the committed hook.
+    seed = Repo(base / 'seed', FORI, trace, True, algorithm=algorithm)
+    seed.git('pack-refs --all')
+    seed.git('config reftable.geometricFactor 255')
+    hook = seed.dot / 'hooks/reference-transaction'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_bytes(b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n')
+    hook.chmod(0o755)
+    command = f'update-ref -m moved HEAD {seed.a} {seed.b}'
+    original = (seed.dot / 'reftable/tables.list').read_bytes()
+    old, = original.decode().splitlines()
+    row = f'{seed.b} {seed.a} '.encode()
+    resolved = row + b'refs/heads/main\n'
+    prepared = b'preparing\n' + row + b'HEAD\nprepared\n' + resolved
+    success = prepared + b'committed\n' + resolved
+    warning = f'warning: HEAD was updated to {seed.a} (previously {seed.b}); do not retry'.encode()
+
+    def image(r):
+        directory = r.dot / 'reftable'
+        names = (directory / 'tables.list').read_text().splitlines()
+        check(set(directory.iterdir()) == {directory / name for name in ['tables.list', *names]}, names)
+        return [(name.rsplit('-', 1)[0], (directory / name).read_bytes()) for name in names]
+
+    def receipt(r):
+        logs = [r.git('reflog show --format=%H:%gs ' + name) for name in ('HEAD', 'refs/heads/main')]
+        state = r.snapshot()
+        check(not r.errors, r.errors)
+        return state, logs
+
+    def inject(r, exe, op, leaf, nth):
+        hit, events = r.base / 'hit', r.base / 'events'
+        events.touch()
+        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP=op, OV_IO_LEAF=str(r.dot / 'reftable' / leaf),
+                        OV_IO_NTH=str(nth), OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
+            result = r.run(command, exe=exe)
+        check(hit.is_dir() and result.returncode == 128 and not result.stdout, (op, nth, result))
+        return result
+
+    before, initial = image(seed), receipt(seed)
+    expected = None
+    for client, exe in [('git', seed.upstream), ('candidate', FORI)]:
+        for case in ('clean', 'append', 'busy', 'early', 'merge-close', 'late'):
+            r = Repo(base / client / case, exe, trace, True, seed=seed)
+            listing = r.dot / 'reftable/tables.list'
+            if case == 'append':
+                r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+            if case == 'busy':
+                lock = listing.with_name(old + '.lock')
+                lock.write_bytes(b'peer')
+                inode = lock.stat().st_ino
+            failure = case in ('early', 'merge-close', 'late')
+            if case == 'merge-close':
+                result = inject(r, exe, 'close', 'tables.list.lock', 2)
+            elif failure:
+                result = inject(r, exe, 'rename', 'tables.list', 1 if case == 'early' else 2)
+            else:
+                result = r.run(command, exe=exe)
+                result.check_returncode()
+            if case == 'busy':
+                check(lock.stat().st_ino == inode and lock.read_bytes() == b'peer', result)
+                lock.unlink()
+            hooks = (r.root / 'trace').read_bytes()
+            check(hooks == (prepared if failure else success), (client, case, hooks))
+            if exe != seed.upstream:
+                lines = result.stderr.splitlines()
+                check([s for s in lines if s.startswith(b'warning: HEAD was updated')] ==
+                      ([warning] if case in ('merge-close', 'late') else []), (case, lines))
+            if case == 'early':
+                check(listing.read_bytes() == original and image(r) == before and receipt(r) == initial, client)
+                continue
+            if expected is None:
+                expected = receipt(r)
+            check(r.oid() == seed.a and receipt(r) == expected, (client, case))
+            if case == 'clean':
+                compacted = image(r)
+                check(len(compacted) == 1, compacted)
+            elif case == 'append':
+                appended = image(r)
+                check(len(appended) == 2 and appended[:1] == before, appended)
+            else:
+                check(image(r) == appended and listing.read_bytes().startswith(original), (client, case))
+                r.run('pack-refs --auto', exe=exe).check_returncode()
+                check(image(r) == compacted and receipt(r) == expected, (client, case))
+                check((r.root / 'trace').read_bytes() == hooks, (client, case, 'maintenance ran hooks'))
+
+    # Same second list close, but no merge selected. Git takes no extra guard here.
+    seed.git('config reftable.geometricFactor 2')
+    rows = ''.join(f'create refs/heads/older-{i} {seed.b}\n' for i in range(16))
+    seed.git('-c core.hooksPath=/dev/null update-ref --stdin', rows.encode())
+    seed.git('pack-refs --all')
+    idle = Repo(base / 'idle', FORI, trace, True, seed=seed)
+    idle.run(command, exe=FORI).check_returncode()
+    expected = receipt(idle)
+    check(len(image(idle)) == 2 and (idle.root / 'trace').read_bytes() == success, 'idle finish')
+    oracle = Repo(base / 'idle-git', seed.upstream, trace, True, seed=seed)
+    oracle.git(command)
+    check(len(image(oracle)) == 2 and receipt(oracle) == expected, 'idle Git state')
+    check((oracle.root / 'trace').read_bytes() == success, 'idle Git hooks')
+    if FORI != seed.upstream:
+        failed = Repo(base / 'idle-close', FORI, trace, True, seed=seed)
+        result = inject(failed, FORI, 'close', 'tables.list.lock', 2)
+        check(result.stderr.splitlines().count(warning) == 1, result)
+        check(image(failed) == image(idle) and receipt(failed) == expected, 'idle close state')
+        check((failed.root / 'trace').read_bytes() == success, 'idle close lost committed hook')
 
 
 def late_compaction(base, trace, algorithm):
@@ -774,7 +886,12 @@ def late_compaction(base, trace, algorithm):
                 err = inject(r, command, op, nth, error)
                 check(err.splitlines().count(warning) == 1 and b'pack-refs --auto' in err, err)
                 check(b'is not updated' not in err, err)
-                check(receipt(r) == expected and (r.root / 'trace').read_bytes() == hooks, (command, nth))
+                head = [s for s in err.splitlines() if s.startswith(b'warning: HEAD was updated')]
+                check(head == ([b'warning: HEAD was updated to refs/heads/moved; do not retry'] if nth == 4 else []), err)
+                # A failed HEAD finish omits committed. A separate successful HEAD
+                # move after a failed branch compaction still runs all its hooks.
+                expected_hooks = hooks.partition(b'committed\n')[0] if label == 'update' or nth == 4 else hooks
+                check(receipt(r) == expected and (r.root / 'trace').read_bytes() == expected_hooks, (command, nth))
                 before = members(r)
                 if label != 'move' or nth == 4:
                     check(len(before) == 2, (label, nth))
@@ -783,7 +900,7 @@ def late_compaction(base, trace, algorithm):
                     check(warning not in err and members(r) == before and receipt(r) == expected, err)
                 r.run('pack-refs --auto', exe=FORI).check_returncode()
                 check(members(r) == compacted and receipt(r) == expected, (command, nth))
-                check((r.root / 'trace').read_bytes() == hooks, 'maintenance repeated the transaction')
+                check((r.root / 'trace').read_bytes() == expected_hooks, 'maintenance repeated the transaction')
 
 
 def late_compaction_peer(base, trace, algorithm):
@@ -1944,6 +2061,7 @@ if __name__ == '__main__':
             for change in ('contend', 'guard', 'target', 'source', 'backup', 'branch-log', 'backup-log',
                            'packed', 'directory'):
                 rewrite_peer(root / 'rewrite-peer' / algo / change, injection, algo, change)
+            compaction_hooks(root / 'compact-hooks' / algo, injection, algo)
             late_compaction(root / 'late-compact' / algo, injection, algo)
             late_compaction_peer(root / 'late-peer' / algo, injection, algo)
             for writer in ('push', 'history', 'commit-amend', 'commit-staged'):

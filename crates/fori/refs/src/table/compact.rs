@@ -42,11 +42,26 @@ impl<H: HashKind> Reftable<H> {
     }
 }
 
-pub(super) fn auto<H: HashKind>(dir: &Path, settings: Settings) -> Result<()> {
+enum Mode {
+    Manual,
+    Automatic,
+    NoWork,
+}
+
+pub(super) struct Outcome {
+    pub result: Result<()>,
+    pub finished: bool,
+}
+
+pub(super) fn auto<H: HashKind>(dir: &Path, settings: Settings) -> Outcome {
     if !settings.auto_compact {
-        return Ok(());
+        return Outcome { result: Ok(()), finished: true };
     }
-    automatic(dir, compact_prefix::<H>(dir, true, settings, None, true))
+    let mut mode = Mode::Automatic;
+    let result = automatic(dir, compact_prefix::<H>(dir, true, settings, None, &mut mode));
+    // Git finishes without a list lock when no segment is due. A failure
+    // closing our extra guard must still be reported, but cannot veto the hook.
+    Outcome { finished: result.is_ok() || matches!(mode, Mode::NoWork), result }
 }
 
 // The transaction is already visible. Contention or a superseded segment
@@ -92,7 +107,7 @@ fn compaction_range<H: HashKind>(
 }
 
 fn compact<H: HashKind>(dir: &Path, geometric: bool, settings: Settings) -> Result<()> {
-    compact_prefix::<H>(dir, geometric, settings, None, false)
+    compact_prefix::<H>(dir, geometric, settings, None, &mut Mode::Manual)
 }
 
 /// Replay the first geometric decision of a two-table publication. A concurrent
@@ -101,7 +116,7 @@ pub(super) fn before_second<H: HashKind>(dir: &Path, settings: Settings, boundar
     if !settings.auto_compact {
         return Ok(());
     }
-    automatic(dir, compact_prefix::<H>(dir, true, settings, Some(boundary), true))
+    automatic(dir, compact_prefix::<H>(dir, true, settings, Some(boundary), &mut Mode::Automatic))
 }
 
 fn compact_prefix<H: HashKind>(
@@ -109,8 +124,9 @@ fn compact_prefix<H: HashKind>(
     geometric: bool,
     settings: Settings,
     stop: Option<&str>,
-    background: bool,
+    mode: &mut Mode,
 ) -> Result<()> {
+    let background = matches!(mode, Mode::Automatic);
     let path = dir.join("tables.list");
     let lock = settings.timeout.take(&path)?;
     let list = super::read_list(&path)?;
@@ -121,6 +137,7 @@ fn compact_prefix<H: HashKind>(
         names.truncate(end);
     }
     let Some(mut range) = compaction_range::<H>(dir, &names, geometric, settings.factor)? else {
+        *mode = Mode::NoWork;
         return lock.close().map(drop);
     };
     // Acquire newest first. An older merger may own the base while newer

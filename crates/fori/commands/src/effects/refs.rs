@@ -353,7 +353,7 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
         }
         // A failed state cleanup or index rename cannot undo the committed move.
         let result = prepared.commit().and_then(|()| Moved(state).finish());
-        if result.is_err() && self.hook.committed {
+        if result.as_ref().is_err_and(|error| self.hook.committed || error.is_ref_published()) {
             self.warn_committed_head();
         }
         result
@@ -686,7 +686,7 @@ fn try_publish_checked<H: HashKind>(
         result?;
         return Err(Error::invalid("ref update vetoed"));
     }
-    if result.is_err() && proposal.hook.committed {
+    if result.as_ref().is_err_and(|error| proposal.hook.committed || error.is_ref_published()) {
         proposal.warn_committed_head();
     }
     Ok(result)

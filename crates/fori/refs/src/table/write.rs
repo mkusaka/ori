@@ -21,7 +21,7 @@ pub struct TablePrepared<'a> {
     publications: Vec<Pending>,
     bases: Option<Box<pair::Bases>>,
     settings: Settings,
-    auto_compact: fn(&Path, Settings) -> Result<()>,
+    auto_compact: fn(&Path, Settings) -> super::compact::Outcome,
     hook: Option<&'a mut dyn TransactionHook>,
     lines: Vec<u8>,
 }
@@ -78,7 +78,7 @@ impl Publication {
         let boundary = second.name.clone();
         self.publish(list, original, ListEdit::Append(Some(second)), settings)?;
         super::compact::before_second::<H>(dir, settings, &boundary)?;
-        super::compact::auto::<H>(dir, settings)
+        super::compact::auto::<H>(dir, settings).result
     }
 
     fn prepare(self, mut list: Lock, original: &[u8], edit: ListEdit<'_>, settings: Settings) -> Result<Installed> {
@@ -297,11 +297,17 @@ impl TablePrepared<'_> {
             _ => return Err(Error::invalid("too many reftable stacks")),
         }
         drop(guards);
+        let mut finished = late.is_ok();
         for addition in additions {
-            late = late.and((self.auto_compact)(&addition.dir, self.settings));
+            let outcome = (self.auto_compact)(&addition.dir, self.settings);
+            finished &= outcome.finished;
+            late = late.and(outcome.result);
         }
-        let _ = notify(&mut hook, Phase::Committed, &self.lines);
-        late
+        // Git's committed hook requires a successful backend finish, not just a visible append.
+        if finished {
+            let _ = notify(&mut hook, Phase::Committed, &self.lines);
+        }
+        late.map_err(Error::after_ref_publication)
     }
 }
 
@@ -675,7 +681,7 @@ impl<H: HashKind> Reftable<H> {
             return publication.publish_two::<H>(&backend.dir, list, &snapshot.list, delete, self.settings);
         }
         publication.publish(list, &snapshot.list, ListEdit::Append(None), self.settings)?;
-        super::compact::auto::<H>(&backend.dir, self.settings)
+        super::compact::auto::<H>(&backend.dir, self.settings).result
     }
 
     fn pending(
