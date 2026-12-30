@@ -554,12 +554,16 @@ pub struct Lock {
 impl Lock {
     /// Git follows the final symlink for indexes but not for loose refs.
     pub fn take_index(path: &Path, mode: impl Into<FileMode>) -> Result<Self> {
+        Self::take(&Self::index_target(path)?, mode)
+    }
+
+    fn index_target(path: &Path) -> Result<PathBuf> {
         let mut target = path.to_owned();
         for _ in 0..=5 {
             match fs::read_link(&target) {
                 Ok(link) => target = target.with_file_name(link),
                 Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidInput) => {
-                    return Self::take(&target, mode);
+                    return std::path::absolute(&target).map_err(|e| Error::io("resolve", &target, e));
                 }
                 Err(e) => return Err(Error::io("resolve index", &target, e)),
             }
@@ -639,6 +643,21 @@ impl ClosedLock {
         &self.guard.0
     }
 
+    /// Check the writer's draft and resolve a symlinked index back to the name we locked.
+    pub fn index_target(&self, path: &Path) -> Result<&Path> {
+        let files = live();
+        let draft = files.get(&self.guard.1).ok_or_else(|| Error::invalid("unregistered lock"))?;
+        if draft.moved() || draft.editable {
+            return Err(Error::invalid("unstable index lock"));
+        }
+        draft.check_identity().map_err(|e| Error::io("check index lock", self.path(), e))?;
+        drop(files);
+        if Lock::index_target(path)? != self.target {
+            return Err(Error::invalid("index destination changed while locked"));
+        }
+        Ok(&self.target)
+    }
+
     /// The path to hand to a hook that may atomically replace this private index.
     /// The replacement is then ours to publish or remove.
     pub fn editable_path(&self) -> &Path {
@@ -652,10 +671,19 @@ impl ClosedLock {
 
     /// After message hooks, only the editor's final generation may be removed.
     pub fn seal_edit(&self) -> Result<()> {
+        self.seal(true)
+    }
+
+    /// A partial commit can expose a separate, private index instead of this one.
+    pub fn seal_if_edited(&self) -> Result<()> {
+        self.seal(false)
+    }
+
+    fn seal(&self, required: bool) -> Result<()> {
         let mut files = live();
         let file = files.get_mut(&self.guard.1).ok_or_else(|| Error::invalid("unregistered lock"))?;
         if !file.editable {
-            return Err(Error::invalid("lock is not editable"));
+            return if required { Err(Error::invalid("lock is not editable")) } else { Ok(()) };
         }
         file.editable = false;
         let stat = self.path().symlink_metadata().map_err(|e| Error::io("inspect edited index", self.path(), e))?;

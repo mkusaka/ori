@@ -1,6 +1,9 @@
 mod publication;
 mod split;
-use crate::{Context, stage::Snapshot};
+use crate::{
+    Context,
+    stage::{IndexBase, Snapshot},
+};
 use fori_core::{Error, HashKind, Id, Lock, Result};
 use fori_index::{Edit, Entry, Flags, StatData, StatOptions, Timestamp, WriteOptions};
 use fori_work::FileStat;
@@ -457,6 +460,7 @@ fn write(ctx: &Context<'_>, lock: &mut Lock, bytes: &[u8]) -> Result<()> {
 
 pub(crate) struct LockedIndex<H: HashKind> {
     lock: Lock,
+    original: IndexBase,
     base: Snapshot<H>,
 }
 
@@ -464,6 +468,7 @@ pub(crate) struct LockedIndex<H: HashKind> {
 /// Keep the reservation tied to that image until the last borrow ends.
 pub(crate) struct Reservation {
     lock: Lock,
+    original: IndexBase,
     image: std::rc::Rc<()>,
 }
 
@@ -476,7 +481,7 @@ impl Reservation {
         if !std::rc::Rc::ptr_eq(&self.image, &base.identity()) {
             return Err(Error::invalid("different index image after preflight"));
         }
-        Ok(LockedIndex { lock: self.lock, base })
+        Ok(LockedIndex { lock: self.lock, original: self.original, base })
     }
 }
 
@@ -486,15 +491,14 @@ impl<H: HashKind> LockedIndex<H> {
     pub(crate) fn take(ctx: &Context<'_>) -> Result<Self> {
         let lock = lock_index(ctx)?;
         let base = Snapshot::read(&ctx.repo.layout.index_file)?;
-        Ok(Self { lock, base })
+        let original = base.pin(&ctx.repo.layout.index_file).ok_or_else(|| Error::invalid(STALE_PLAN))?;
+        Ok(Self { lock, original, base })
     }
 
     pub(crate) fn reserve(ctx: &Context<'_>, base: &Snapshot<H>) -> Result<Reservation> {
         let lock = lock_index(ctx)?;
-        if !base.unchanged(&ctx.repo.layout.index_file) {
-            return Err(Error::invalid(STALE_PLAN));
-        }
-        Ok(Reservation { lock, image: base.identity() })
+        let original = base.pin(&ctx.repo.layout.index_file).ok_or_else(|| Error::invalid(STALE_PLAN))?;
+        Ok(Reservation { lock, original, image: base.identity() })
     }
 
     pub(crate) fn after_preflight(ctx: &Context<'_>, base: Snapshot<H>) -> Result<Self> {
@@ -506,7 +510,8 @@ impl<H: HashKind> LockedIndex<H> {
             return None;
         }
         let lock = lock_index(ctx).ok()?;
-        base.unchanged(&ctx.repo.layout.index_file).then_some(Self { lock, base })
+        let original = base.pin(&ctx.repo.layout.index_file)?;
+        Some(Self { lock, original, base })
     }
 
     pub(crate) fn base(&self) -> &Snapshot<H> {
@@ -532,12 +537,13 @@ impl<H: HashKind> LockedIndex<H> {
             return Err(Error::invalid("foreign comparison slot"));
         }
         updates.check_racy(ctx, &self.base, filters)?;
-        Ok(CheckedIndex { lock: self.lock, base: self.base, updates, encoded: None })
+        Ok(CheckedIndex { lock: self.lock, original: self.original, base: self.base, updates, encoded: None })
     }
 }
 
 pub(crate) struct CheckedIndex<H: HashKind> {
     lock: Lock,
+    original: IndexBase,
     base: Snapshot<H>,
     updates: Updates<H>,
     encoded: Option<Vec<u8>>,
@@ -774,11 +780,11 @@ impl<H: HashKind> CheckedIndex<H> {
         }
         let encoded = self.encoded.take().ok_or_else(|| Error::corrupt("index encoding"))?;
         let retired = split::write(ctx, &mut self.lock, &self.base.index, self.base.split_request, Some(encoded))?;
-        let held = self.lock.close()?;
-        std::fs::metadata(held.path()).map_err(|e| Error::io("stat index lock", held.path(), e))?;
+        let (held, _) = self.lock.close_sealed()?;
+        self.original.check(held.index_target(&ctx.repo.layout.index_file)?)?;
         publication::finish(
             edit(),
-            || held.commit(),
+            || install(ctx, held, &self.original),
             retired,
             split::Retired::after_commit,
             || ctx.post_index_change(self.updates.updated_workdir, self.updates.updated_skipworktree),
@@ -793,9 +799,9 @@ impl<H: HashKind> CheckedIndex<H> {
         let retired =
             split::write(ctx, &mut self.lock, &self.base.index, self.base.split_request, self.encoded.take())?;
         let held = self.lock.close()?;
-        std::fs::metadata(held.path()).map_err(|e| Error::io("stat index lock", held.path(), e))?;
+        self.original.check(held.index_target(&ctx.repo.layout.index_file)?)?;
         ctx.post_index_change(self.updates.updated_workdir, self.updates.updated_skipworktree)?;
-        Ok(Held(held, retired))
+        Ok(Held(held, retired, self.original))
     }
 }
 
@@ -815,16 +821,33 @@ impl Private {
 }
 
 /// Hooks can replace the file at this path. Only a completed move may publish it.
-pub(crate) struct Held(fori_core::ClosedLock, Option<split::Retired>);
+pub(crate) struct Held(fori_core::ClosedLock, Option<split::Retired>, IndexBase);
+
+fn install(ctx: &Context<'_>, held: fori_core::ClosedLock, original: &IndexBase) -> Result<()> {
+    original.check(held.index_target(&ctx.repo.layout.index_file)?)?;
+    if original.absent() { held.commit_new() } else { held.commit() }
+}
+
 impl Held {
+    pub(super) fn check(&self, ctx: &Context<'_>) -> Result<()> {
+        self.0.seal_if_edited()?;
+        self.2.check(self.0.index_target(&ctx.repo.layout.index_file)?)
+    }
     pub(crate) fn discard(self) -> Result<()> {
         self.0.unlock()
     }
     pub(crate) fn path(&self) -> &std::path::Path {
         self.0.editable_path()
     }
-    pub(super) fn publish(self) -> Result<()> {
+    pub(super) fn publish(self, ctx: &Context<'_>) -> Result<()> {
         // The hook already ran when this index was closed.
-        publication::finish(Ok(()), || self.0.commit(), self.1, split::Retired::after_commit, || Ok(()), false)
+        publication::finish(
+            Ok(()),
+            || install(ctx, self.0, &self.2),
+            self.1,
+            split::Retired::after_commit,
+            || Ok(()),
+            false,
+        )
     }
 }

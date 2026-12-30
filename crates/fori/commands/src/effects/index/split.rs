@@ -1,5 +1,5 @@
 //! Publish immutable shared entries before the lock can name them.
-use crate::Context;
+use crate::{Context, stage::IndexBase};
 use fori_core::{Error, FileMode, HashKind, Lock, Result, TempFile};
 use fori_index::{Image, Index};
 use std::{io::Write, path::PathBuf};
@@ -7,6 +7,7 @@ use std::{io::Write, path::PathBuf};
 pub(super) struct Retired {
     index: PathBuf,
     old: PathBuf,
+    pin: IndexBase,
     expected: Vec<u8>,
 }
 
@@ -15,10 +16,15 @@ impl Retired {
     // intervened, let a later expiry pass decide what can be removed.
     pub(super) fn after_commit(self) {
         let Ok(_guard) = Lock::take_index(&self.index, FileMode::Normal) else { return };
-        if std::fs::read(&self.index).is_ok_and(|bytes| bytes == self.expected) {
+        if matches_file(&self.index, &self.expected).is_ok() && self.pin.check(&self.old).is_ok() {
             let _ = std::fs::remove_file(self.old);
         }
     }
+}
+
+fn matches_file(path: &std::path::Path, expected: &[u8]) -> Result<()> {
+    let stamp = path.metadata().map_err(|e| Error::io("inspect index", path, e))?;
+    IndexBase::verify(path, &stamp, expected).map(drop)
 }
 
 pub(super) fn configured(ctx: &Context<'_>) -> Result<Option<bool>> {
@@ -57,7 +63,12 @@ fn expiry(ctx: &Context<'_>) -> Result<u64> {
 
 // Only while holding the ordinary index lock. The previous base remains
 // live until commit, even if the caller subsequently abandons the lock.
-fn expire<H: HashKind>(ctx: &Context<'_>, old: Option<&Index<H>>, new: &Index<H>, cutoff: u64) -> Option<PathBuf> {
+fn expire<H: HashKind>(
+    ctx: &Context<'_>,
+    old: Option<&Index<H>>,
+    new: &Index<H>,
+    cutoff: u64,
+) -> Option<(PathBuf, IndexBase)> {
     use std::os::unix::ffi::OsStrExt;
     let dir = &ctx.repo.layout.git_dir;
     if cutoff == 0 || ctx.repo.layout.index_file != dir.join("index") {
@@ -80,8 +91,9 @@ fn expire<H: HashKind>(ctx: &Context<'_>, old: Option<&Index<H>>, new: &Index<H>
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .is_some_and(|time| time.as_secs() <= cutoff)
         {
-            if old.is_some_and(|base| base.checksum() == id) {
-                retired = Some(file.path());
+            if let Some(base) = old.filter(|base| base.checksum() == id) {
+                let path = file.path();
+                retired = IndexBase::verify(&path, &meta, base.as_bytes()).ok().map(|pin| (path, pin));
             } else {
                 let _ = std::fs::remove_file(file.path());
             }
@@ -152,11 +164,13 @@ pub(super) fn write<H: HashKind>(
         retired = expire(ctx, base, &shared, cutoff);
     } else if let Some(shared) = previous {
         let path = ctx.repo.layout.git_dir.join(format!("sharedindex.{}", shared.checksum()));
-        let contents = std::fs::read(&path).map_err(|e| Error::io("read shared index", &path, e))?;
-        if contents != shared.as_bytes() {
-            return Err(Error::invalid("shared index changed during preflight"));
-        }
+        matches_file(&path, shared.as_bytes())?;
     }
     super::write(ctx, lock, &result.delta)?;
-    Ok(retired.map(|old| Retired { index: ctx.repo.layout.index_file.clone(), old, expected: result.delta }))
+    Ok(retired.map(|(old, pin)| Retired {
+        index: ctx.repo.layout.index_file.clone(),
+        old,
+        pin,
+        expected: result.delta,
+    }))
 }

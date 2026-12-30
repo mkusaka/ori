@@ -10,6 +10,7 @@ import io_errors
 import module_retirement
 import names_pairs
 import writers
+from index_preimages import check_indexes
 from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 from path_overlap import trial
 from upkeep_linked import scenario
@@ -181,3 +182,4 @@ if __name__ == '__main__':
             for native in (False, True):
                 scenario(base / f'linked-{native}', trace, 'sha1', False, 'prune', 'commit', native)
         injections(base, trace)
+        check_indexes(base / 'index', trace)

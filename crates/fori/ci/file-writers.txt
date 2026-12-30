@@ -29,7 +29,7 @@ commands/src/effects/download.rs .persist_new TempFile::new*2 fs::create_dir_all
 commands/src/effects/driver.rs TempFile::new temp.write_all
 commands/src/effects/fetch_head.rs .append .create .set_len file.write_all
 commands/src/effects/gitlink.rs .persist_new .set_permissions Lock::take*3 TempFile::new*2 config.write_all fs::create_dir fs::remove_dir fs::remove_file*2 fs::rename gitfile.write_all pointer.write_all
-commands/src/effects/index.rs .set_permissions .unlock*3 Lock::take Lock::take_index lock.write_all
+commands/src/effects/index.rs .commit_new .set_permissions .unlock*3 Lock::take Lock::take_index lock.write_all
 commands/src/effects/index/split.rs .persist .set_modified .set_permissions Lock::take_index TempFile::new fs::remove_file*2 temp.write_all
 commands/src/effects/local.rs .persist_new .set_modified .set_times Lock::take TempFile::new fs::create_dir fs::hard_link fs::remove_file lock.commit lock.write_all*4
 commands/src/effects/marks.rs Lock::take lock.commit lock.write
