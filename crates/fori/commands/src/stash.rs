@@ -1266,14 +1266,14 @@ fn create_inner<H: HashKind>(
         guard.release_submodule()?;
     }
     if reuse {
-        return reset::after_stash(ctx, crate::switch::Scanned { snapshot, tracked: scan.tracked });
+        return reset::after_stash(ctx, Some(crate::switch::Scanned { snapshot, tracked: scan.tracked }));
     }
     paths = selected;
     if sparse && !paths.is_empty() {
         return crate::restore::reverse_stash(ctx, paths);
     }
     let status = if paths.is_empty() {
-        reset::run(ctx, &["--hard".into(), "-q".into()])?
+        reset::after_stash::<H>(ctx, None)?
     } else {
         crate::restore::checkout_paths(ctx, &["--no-overlay".into(), "HEAD".into()], &paths)?
     };

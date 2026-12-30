@@ -649,6 +649,21 @@ impl Worktree {
         self.preimages.take().map_or(Ok(()), |saved| saved.release(published))
     }
 
+    /// A hard reset can restore a missing tracked file, or replace a local
+    /// input at the same name or one of its parent directories.
+    pub fn replaced_input(&self, name: &[u8]) -> bool {
+        self.preimages.as_ref().is_some_and(|saved| {
+            saved.local
+                && (saved.saved(name)
+                    || saved.removed_directory(name)
+                    || saved
+                        .created
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains_key(directory(name)))
+        })
+    }
+
     pub fn has_merge_input(&self, path: RepoPath<'_>) -> bool {
         self.preimages.as_ref().is_some_and(|saved| saved.saved(path.as_bytes()))
     }

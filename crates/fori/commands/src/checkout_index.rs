@@ -558,7 +558,11 @@ impl<H: HashKind> Prepared<H> {
                     }
                     // Dropping an already-restored file would turn the next stash into a deletion.
                     (Some(Ok(Some(e))), None) => (
-                        !e.flags.skip_worktree && !e.flags.intent_to_add && e.id == item.id && e.mode == item.mode,
+                        !e.flags.skip_worktree
+                            && !e.flags.intent_to_add
+                            && e.id == item.id
+                            && e.mode == item.mode
+                            && !work.replaced_input(path),
                         None,
                     ),
                     (Some(Err(_)), _) => (true, None),

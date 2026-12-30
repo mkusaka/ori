@@ -125,7 +125,7 @@ def retirement_editor(r, cmd, edit, link, directory=None):
         first, second, slot = r.root/'one', r.root/'two', '0'
     else:
         first, second = directory/'first', directory/'second'
-        slot = '2' if cmd.startswith('checkout-index') else '0'
+        slot = '0' if cmd.startswith('sparse-checkout') else '2'
     original = first.lstat()
     head = r.oid('HEAD') if cmd.startswith('sparse-checkout') else r.b
     gates = r.base/'moves'
@@ -172,6 +172,7 @@ def path_editor(base, trace):
         ('checkout-index -fu one two', 'link'),
         ('restore -m -- one two', 'conflict'),
         ('reset --hard HEAD', 'create'),
+        ('reset --hard HEAD', 'retired'),
         ('restore -- one two', 'retired'),
         ('restore -p -- one two', 'retired'),
         ('checkout -- one two', 'retired'),
@@ -440,21 +441,14 @@ def directory_editor(base, trace):
             directory = r.root/'two'
             directory.unlink()
         directory.mkdir()
-        for name in ('first', 'second'):
-            (directory/name).write_bytes(b'original\n')
+        (directory/'first').write_bytes(b'first edit\n')
+        (directory/'second').write_bytes(b'second edit\n')
         before = (r.dot/'index').read_bytes()
         def edit():
             (directory/'second').write_bytes(b'peer')
 
-        if cmd.startswith(('checkout-index', 'sparse-checkout')):
-            (directory/'first').write_bytes(b'first edit\n')
-            (directory/'second').write_bytes(b'second edit\n')
-            retirement_editor(r, cmd, edit, False, directory)
-            check((directory/'first').read_bytes() == b'first edit\n', cmd)
-        else:
-            r.overlap(cmd, 'after-unlink first', 'rev-parse HEAD', pause_candidate=True,
-                      held=['index.lock'], receipt=edit, success=(False, True))
-            check(not (directory/'first').exists(), cmd)
+        retirement_editor(r, cmd, edit, False, directory)
+        check((directory/'first').read_bytes() == b'first edit\n', cmd)
         check((directory/'second').read_bytes() == b'peer', cmd)
         check((r.dot/'index').read_bytes() == before, cmd)
         r.verify()

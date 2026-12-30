@@ -933,6 +933,7 @@ pub(super) enum Operation {
     RestoreSaved,
     Discard,
     HardReset,
+    StashReset,
     DiscardTracked,
     Keep,
     Merge,
@@ -1260,13 +1261,14 @@ fn install_checked<H: HashKind>(
     // Applying a clean mail updates only the affected entries. Unlike a
     // fresh merge it keeps undo stages saved by an earlier resolution.
     let preserve_undo = operation == Operation::ApplyPatch;
-    let hard_reset = operation == Operation::HardReset;
+    let standalone = operation == Operation::HardReset && recursion.is_none();
+    let hard_reset = matches!(operation, Operation::HardReset | Operation::StashReset);
     let restore_saved = operation == Operation::RestoreSaved;
     let read_patterns = operation == Operation::Reapply || restore_saved;
     let retain_restored = hard_reset || observed.is_some();
     let operation = match operation {
         Operation::ApplyPatch => Operation::Integrate,
-        Operation::HardReset => Operation::Discard,
+        Operation::HardReset | Operation::StashReset => Operation::Discard,
         Operation::Reapply | Operation::RestoreSaved => Operation::Merge,
         other => other,
     };
@@ -1986,7 +1988,7 @@ fn install_checked<H: HashKind>(
             }
         };
         if let Some(file) = actual {
-            if matches!(file.mode & 0o170000, 0o100000 | 0o120000) {
+            if standalone || matches!(file.mode & 0o170000, 0o100000 | 0o120000) {
                 observed_files.push((state.path, file));
             }
             // Reject a directory-to-file replacement before scheduling any
@@ -2049,7 +2051,9 @@ fn install_checked<H: HashKind>(
                     return Err(Error::unsupported("checkout over populated submodule"));
                 }
             } else if force && next.is_some() && file.mode & 0o170000 == 0o040000 {
-                observed_files.push((state.path, file));
+                if !standalone {
+                    observed_files.push((state.path, file));
+                }
                 work.displace(state.path, &mut obstructions)?;
                 Disk::VacatedDirectory
             } else if entry.is_none() && next.is_some() && file.mode & 0o170000 == 0o040000 {
@@ -2398,7 +2402,18 @@ fn install_checked<H: HashKind>(
         checkout_index::preflight_index(ctx, objects, base, &plan)?;
     }
     let preimages = overlay.as_ref().map(|_| checkout_index::merge_preimages(&work, base, &plan)).transpose()?;
-    let cleanup = prepared.cleanup_paths(base, &plan, retain_restored, preimages.as_deref(), false);
+    // Only a standalone hard reset owns these local edits. Stash and replay
+    // transitions have separate recovery receipts.
+    let local = standalone && !plan.removals.is_empty();
+    let cleanup = prepared.cleanup_paths(base, &plan, retain_restored, preimages.as_deref(), local);
+    let save_reset = |work: &mut Worktree| {
+        crate::restore::save_displaced(
+            ctx,
+            work,
+            &plan,
+            displaced.iter().map(Vec::as_slice).chain(obstructions.iter().map(|(name, _)| name.as_slice())),
+        )
+    };
     if collapsed {
         let rules = sparse_rules.ok_or_else(|| Error::invalid("missing sparse checkout rules"))?;
         if !prime && operation != Operation::Switch {
@@ -2421,7 +2436,10 @@ fn install_checked<H: HashKind>(
         let (retained, absent) = sparse::retain(&plan, &missing, &mut names)?;
         let advise = expanded_on_disk && crate::sparse_checkout::advise_expansion(ctx)?;
         let mut written = Vec::new();
-        updates
+        if local {
+            save_reset(&mut work)?;
+        }
+        let result = updates
             .sparse_reset(
                 ctx,
                 snapshot,
@@ -2448,7 +2466,8 @@ fn install_checked<H: HashKind>(
                         .collect())
                 },
             )
-            .inspect_err(|_| cleanup(ctx, &work, &written))?;
+            .inspect_err(|_| cleanup(ctx, &work, &written));
+        crate::restore::finish_inputs(&mut work, true, result)?;
         return Ok(true);
     }
     if let Some(forward) = forward {
@@ -2459,7 +2478,9 @@ fn install_checked<H: HashKind>(
     if !plan.removals.is_empty() {
         work.verify_absent(&missing)?;
     }
-    if let Some(proven) = preimages.filter(|v| v.iter().any(|&b| b)) {
+    if local {
+        save_reset(&mut work)?;
+    } else if let Some(proven) = preimages.filter(|v| v.iter().any(|&b| b)) {
         let dir = crate::effects::claim::Claimed::create(&ctx.repo.layout.git_dir)?;
         let pin = dir.directory_handle()?.try_clone().map_err(|e| Error::io("pin merge inputs", dir.path(), e))?;
         work.save_merge_inputs(pin, dir.path(), &plan, &proven);
@@ -2530,6 +2551,10 @@ fn install_checked<H: HashKind>(
         })()
         .inspect_err(|_| cleanup(ctx, &work, &stats))
     });
+    if local {
+        crate::restore::finish_inputs(&mut work, true, result)?;
+        return Ok(true);
+    }
     let released = work.release_inputs(result.is_ok());
     if result.is_err()
         && let Err(e) = &released

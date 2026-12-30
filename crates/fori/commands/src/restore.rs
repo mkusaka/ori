@@ -71,6 +71,18 @@ pub(super) fn save_displaced<'a, H: HashKind>(
     plan: &Plan<'_, H>,
     displaced: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<()> {
+    // Displaced entries are moved, never read. Only linked inputs need a descriptor pin at release.
+    if plan.expected.len() != plan.removals.len()
+        || plan.expected.iter().any(|f| {
+            f.is_none_or(|f| {
+                f.nlink > 1
+                    && !matches!(f.mode & 0o170000, 0o040000 | 0o100000 | 0o120000)
+                    && !cfg!(target_os = "linux")
+            })
+        })
+    {
+        return Err(Error::unsupported("unobserved or linked special file in checkout"));
+    }
     let mut removed: std::collections::HashSet<_> = plan.removals.iter().map(|p| p.as_bytes()).collect();
     let keep: Vec<_> = plan.edits.iter().map(|(p, _)| removed.remove(p.as_bytes())).collect();
     for name in displaced {
