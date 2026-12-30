@@ -5,6 +5,47 @@ use std::path::Path;
 use fori_core::{Error, HashKind, Id, ObjectHasher, ObjectKind, Result};
 use zlib_rs::{Inflate, InflateFlush, Status};
 
+/// Reuse only storage: unread compressed bytes and the file belong to this lookup.
+pub(super) struct Input<'a, R> {
+    file: R,
+    buf: &'a mut [u8],
+    unread: std::ops::Range<usize>,
+}
+
+impl<'a, R> Input<'a, R> {
+    pub(super) fn new(file: R, buf: &'a mut Vec<u8>) -> Self {
+        const SIZE: usize = 8192;
+        if buf.len() < SIZE {
+            buf.resize(SIZE, 0);
+        }
+        Self { file, buf: &mut buf[..SIZE], unread: 0..0 }
+    }
+}
+
+impl<R: Read> BufRead for Input<'_, R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.unread.is_empty() {
+            self.unread = 0..self.file.read(self.buf)?;
+        }
+        Ok(&self.buf[self.unread.clone()])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.unread.start += n.min(self.unread.len());
+    }
+}
+
+impl<R: Read> Read for Input<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let n = self.fill_buf()?.read(out)?;
+        self.consume(n);
+        Ok(n)
+    }
+}
+
 pub(super) struct Decoder<R> {
     input: R,
     z: Inflate,
@@ -201,6 +242,76 @@ fn compressed(data: &[u8]) -> Result<Vec<u8>> {
     }
     super::write::compress(&mut z, &[], &mut out)?;
     Ok(out)
+}
+
+#[test]
+fn loose_input_refills_only_after_consumption_and_retries_without_stale_bytes() -> io::Result<()> {
+    struct Short(u8);
+    impl Read for Short {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0 += 1;
+            match self.0 {
+                1 => (&b"abc"[..]).read(buf),
+                2 => Err(io::ErrorKind::Interrupted.into()),
+                3 => (&b"d"[..]).read(buf),
+                _ => Ok(0),
+            }
+        }
+    }
+    let mut buf = vec![0xff; 65536];
+    let mut input = Input::new(Short(0), &mut buf);
+    assert_eq!(input.read(&mut [])?, 0);
+    assert_eq!(input.file.0, 0);
+    assert_eq!(input.fill_buf()?, b"abc");
+    input.consume(1);
+    assert_eq!(input.fill_buf()?, b"bc");
+    let mut bytes = [0; 4];
+    assert_eq!(input.read(&mut bytes)?, 2);
+    assert_eq!(&bytes[..2], b"bc");
+    assert_eq!(input.fill_buf().expect_err("interrupted refill").kind(), io::ErrorKind::Interrupted);
+    assert_eq!(input.fill_buf()?, b"d");
+    input.consume(1);
+    assert!(input.fill_buf()?.is_empty());
+    assert_eq!(buf.len(), 65536);
+    assert!(buf[8192..].iter().all(|&b| b == 0xff));
+    Ok(())
+}
+
+#[test]
+fn reused_input_discards_read_ahead_after_partial_and_failed_loose_reads() -> Result<()> {
+    use fori_core::{Sha256, hash_object};
+    let mut seed = 17u32;
+    let data: Vec<_> = (0..25000)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let id = hash_object::<Sha256>(ObjectKind::Blob, &data)?;
+    let encoded = compressed(&[b"blob 25000\0".as_slice(), &data].concat())?;
+    assert!(encoded.len() > 16384);
+    let small = compressed(b"blob 2\0ok")?;
+    let other = hash_object::<Sha256>(ObjectKind::Blob, b"ok")?;
+    let mut buf = Vec::new();
+    let mut state = None;
+    let mut output = Vec::new();
+    let mut read = |file: &[u8], name, dest: Option<&mut Vec<u8>>| {
+        let input = Input::new(file, &mut buf);
+        decode_with(input, &mut state, Path::new("blob"), &name, dest, |_, _, _| Ok(true))
+    };
+    assert_eq!(read(&encoded, id, None)?, (ObjectKind::Blob, 25000));
+    assert!(read(&[], other, Some(&mut output)).is_err());
+    assert!(read(&encoded[..8192], id, Some(&mut output)).is_err());
+    assert!(read(&[small.as_slice(), b"junk"].concat(), other, Some(&mut output)).is_err());
+    assert!(read(&small, id, Some(&mut output)).is_err());
+    output.clear();
+    read(&small, other, Some(&mut output))?;
+    assert_eq!(output, b"ok");
+    output.clear();
+    read(&encoded, id, Some(&mut output))?;
+    assert_eq!(output, data);
+    assert_eq!(buf.len(), 8192);
+    Ok(())
 }
 
 #[test]

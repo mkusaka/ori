@@ -1,5 +1,5 @@
 use super::{Decoder, Entry, Item, Region, Resolver, invalid};
-use crate::{ObjectStore, index::PackStamp, loose_path};
+use crate::{ObjectStore, index::PackStamp};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use std::io::{self, BufReader, Read, Write};
 
@@ -79,19 +79,11 @@ impl<H: HashKind> Resolver<'_, H> {
             })
         });
         let mut local = Vec::new();
+        let mut path = std::path::PathBuf::new();
         for (key, item) in items.iter().enumerate() {
             let (id, kind) = item.resolved.ok_or_else(invalid)?;
             let first = usize::from(*id.as_bytes().first().ok_or_else(invalid)?);
-            let mut found = false;
-            if fanout[first] {
-                for root in store.dirs() {
-                    let path = loose_path(root, &id);
-                    if path.try_exists().map_err(|e| Error::io("stat", path, e))? {
-                        found = true;
-                        break;
-                    }
-                }
-            }
+            let mut found = fanout[first] && store.loose_exists(&id, &mut path)?;
             if !found {
                 for (n, idx) in indexes.iter().enumerate() {
                     if let Some(offset) = idx.find(&id)?

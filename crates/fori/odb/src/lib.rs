@@ -79,13 +79,19 @@ pub struct ObjectStore<H: HashKind> {
 }
 
 fn loose_path<H: HashKind>(root: &Path, id: &Id<H>) -> PathBuf {
+    let mut path = PathBuf::new();
+    set_loose_path(&mut path, root, id);
+    path
+}
+
+fn set_loose_path<H: HashKind>(path: &mut PathBuf, root: &Path, id: &Id<H>) {
     let hex = id.hex();
     let (dir, name) = hex.as_str().split_at(2);
-    let mut path = PathBuf::with_capacity(root.as_os_str().len() + 2 + hex.as_bytes().len());
+    path.clear();
+    path.reserve(root.as_os_str().len() + 2 + hex.as_bytes().len());
     path.push(root);
     path.push(dir);
     path.push(name);
-    path
 }
 
 #[test]
@@ -95,6 +101,25 @@ fn loose_fanout_preserves_root_and_full_digest() {
     let id = Id::<fori_core::Sha256>::null();
     let expected = root.join("00").join("0".repeat(62));
     assert_eq!(loose_path(root, &id), expected);
+}
+
+#[test]
+fn loose_path_storage_follows_the_longest_root_not_the_probe_count() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut path = PathBuf::new();
+    let longest = Path::new("objects/alternate/longer-root/");
+    set_loose_path(&mut path, longest, &Id::<fori_core::Sha1>::null());
+    let storage = (path.as_os_str().as_bytes().as_ptr(), path.capacity());
+    for byte in 0..=u8::MAX {
+        let id = Id::<fori_core::Sha1>::from_bytes(&[byte; 20]).expect("full id");
+        let name = id.to_string();
+        for root in [Path::new(""), Path::new("./objects//"), longest] {
+            set_loose_path(&mut path, root, &id);
+            let expected = root.join(&name[..2]).join(&name[2..]);
+            assert_eq!(path.as_os_str().as_bytes(), expected.as_os_str().as_bytes());
+            assert_eq!((path.as_os_str().as_bytes().as_ptr(), path.capacity()), storage);
+        }
+    }
 }
 
 impl<H: HashKind> ObjectStore<H> {
@@ -160,17 +185,19 @@ impl<H: HashKind> Reader<'_, H> {
                 Err(e) if !started && matches!(e.reason(), Reason::Corrupt(_) | Reason::Io { .. }) => Some(e),
                 Err(e) => return Err(e),
             };
-            for dir in self.store.dirs() {
-                let path = loose_path(dir, id);
-                let file = match fs::File::open(&path) {
+            let store = self.store;
+            let (path, buf, state) = self.loose_scratch();
+            for dir in store.dirs() {
+                set_loose_path(path, dir, id);
+                let file = match fs::File::open(&*path) {
                     Ok(file) => file,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(Error::io("open loose object", path, e)),
+                    Err(e) => return Err(Error::io("open loose object", &*path, e)),
                 };
                 let result = loose::decode_with(
-                    io::BufReader::new(file),
-                    self.inflate_state(),
-                    &path,
+                    loose::Input::new(file, buf),
+                    state,
+                    path,
                     id,
                     output.as_deref_mut(),
                     |out, kind, size| {
@@ -182,7 +209,7 @@ impl<H: HashKind> Reader<'_, H> {
                     Ok(info) => return Ok(info),
                     Err(err) => err,
                 };
-                let Some(report) = self.store.packs.report.filter(|_| !started) else { return Err(err) };
+                let Some(report) = store.packs.report.filter(|_| !started) else { return Err(err) };
                 match err.reason() {
                     Reason::Io { source, .. } if source.kind() == io::ErrorKind::InvalidData => {
                         report(&format!("inflate: data stream error reading loose object {id}"));
@@ -241,16 +268,23 @@ impl<H: HashKind> ObjectStore<H> {
         if !require_stored && *id == self.empty_tree {
             return Ok(true);
         }
-        for dir in self.dirs() {
-            let path = loose_path(dir, id);
-            if path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
-                return Ok(true);
-            }
+        if self.loose_exists(id, &mut PathBuf::new())? {
+            return Ok(true);
         }
         let catalog = self.indexes(false)?;
         let catalog = if catalog.changed() { self.indexes(true)? } else { catalog };
         for idx in catalog.iter() {
             if idx.find(id)?.is_some() && (!require_stored || !temporary_pack(&idx.path)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn loose_exists(&self, id: &Id<H>, path: &mut PathBuf) -> Result<bool> {
+        for dir in self.dirs() {
+            set_loose_path(path, dir, id);
+            if path.try_exists().map_err(|e| Error::io("stat", &*path, e))? {
                 return Ok(true);
             }
         }

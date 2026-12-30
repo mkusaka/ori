@@ -1,4 +1,4 @@
-use super::{ObjectStore, loose_path};
+use super::ObjectStore;
 use fori_core::{Error, HashKind, Id, Result};
 use std::fs;
 use std::io;
@@ -62,6 +62,7 @@ impl<H: HashKind> ObjectStore<H> {
             }
         }
         let mut loose = None;
+        let mut path = std::path::PathBuf::new();
         'id: for id in ids {
             for index in catalog.iter() {
                 if index.find(id)?.is_some() && !super::temporary_pack(&index.path) {
@@ -72,16 +73,9 @@ impl<H: HashKind> ObjectStore<H> {
             if ids.len() >= 32 && loose.is_none() {
                 loose = Some(self.fanout()?);
             }
-            if loose.as_ref().is_none_or(|dirs| dirs[usize::from(bucket(id))]) {
-                for root in self.dirs() {
-                    let path = loose_path(root, id);
-                    if path.try_exists().map_err(|e| Error::io("stat", path, e))? {
-                        present.push(true);
-                        continue 'id;
-                    }
-                }
-            }
-            present.push(false);
+            present.push(
+                loose.as_ref().is_none_or(|dirs| dirs[usize::from(bucket(id))]) && self.loose_exists(id, &mut path)?,
+            );
         }
         Ok(())
     }

@@ -19,6 +19,7 @@ pub(super) struct Scratch<H: HashKind> {
     pub(super) windows: Vec<Window<H>>,
     pub(super) state: Option<Inflate>,
     pub(super) tree_work: Option<Box<super::TreeWork>>,
+    pub(super) loose_path: std::path::PathBuf,
     pub(super) output: Vec<u8>,
     pub(super) delta: Vec<u8>,
     pub(super) result: Vec<u8>,

@@ -186,6 +186,54 @@ fn prefix_matches_loose_and_packed_alternates() -> Test {
 }
 
 #[test]
+fn loose_reads_and_probes_follow_replacements_across_stores() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::new::<H>("loose-refresh")?;
+        let other = Repo::new::<H>("loose-refresh-longer-alternate")?;
+        let first = repo.git(&["hash-object", "-w", "--stdin"], b"packed");
+        repo.git(&["pack-objects", ".git/objects/pack/pack"], &first);
+        repo.git(&["prune-packed"], &[]);
+        let second = other.git(&["hash-object", "-w", "--stdin"], b"alternate");
+        let third = repo.git(&["hash-object", "-w", "--stdin"], b"local");
+        let store = ObjectStore::<H>::open(
+            repo.objects(),
+            &StoreOptions { alternates: vec![other.objects()], ..Default::default() },
+        )?;
+        let a = Id::parse(first.trim_ascii())?;
+        let b = Id::parse(second.trim_ascii())?;
+        let c = Id::parse(third.trim_ascii())?;
+        let mut reader = store.reader();
+        let mut body = Vec::new();
+        let mut hits = Vec::new();
+        let ids = [a, b, c, Id::null()].repeat(10);
+        store.probe(&ids, &mut hits)?;
+        assert_eq!(hits, [true, true, true, false].repeat(10));
+        assert_eq!(reader.header(&b)?, (ObjectKind::Blob, 9));
+        let name = b.to_string();
+        let path = other.objects().join(&name[..2]).join(&name[2..]);
+        let saved = other.objects().join("saved");
+        fs::rename(&path, &saved)?;
+        assert!(reader.read(&b, &mut body).is_err());
+        assert!(!store.stored(&b)?);
+        store.probe(&ids, &mut hits)?;
+        assert_eq!(hits, [true, false, true, false].repeat(10));
+        fs::write(&path, b"bad")?;
+        assert!(reader.read(&b, &mut body).is_err());
+        fs::rename(saved, path)?;
+        for (id, expected) in [(c, b"local".as_slice()), (a, b"packed"), (b, b"alternate"), (a, b"packed")] {
+            assert_eq!(reader.read(&id, &mut body)?, ObjectKind::Blob);
+            assert_eq!(body, expected);
+        }
+        assert!(store.stored(&b)?);
+        store.probe(&[b, c, a], &mut hits)?;
+        assert_eq!(hits, [true; 3]);
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn patch_reuse_is_display_only_and_respects_page_limits() -> Test {
     let repo = Repo::new::<Sha1>("patch-reuse")?;
     let name = repo.git(&["hash-object", "-w", "--stdin"], b"body");

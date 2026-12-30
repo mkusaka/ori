@@ -758,8 +758,9 @@ fn pack_end<H: HashKind>(
 }
 
 impl<H: HashKind> Reader<'_, H> {
-    pub(super) fn inflate_state(&mut self) -> &mut Option<zlib_rs::Inflate> {
-        &mut self.scratch.state
+    // Packed output is dead by the time a lookup falls back to loose input.
+    pub(super) fn loose_scratch(&mut self) -> (&mut std::path::PathBuf, &mut Vec<u8>, &mut Option<zlib_rs::Inflate>) {
+        (&mut self.scratch.loose_path, &mut self.scratch.output, &mut self.scratch.state)
     }
 
     /// A received link needs a stored copy, not just a readable staging file.
