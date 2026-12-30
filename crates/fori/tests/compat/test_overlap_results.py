@@ -12,9 +12,9 @@ from overlap_results import (CASES, audit, export_branches, folded, helper_archi
                              helper_options, helper_ref_bytes, import_bare, import_branches, import_default, import_duplex,
                              import_namespaces, import_private, import_selected, import_tag_checkout, import_tags,
                              interruptions, pairs, paths,
-                             push_signing, recursive_clone, reference_pairs, stopped_branches,
+                             push_capabilities, push_signing, recursive_clone, reference_pairs, stopped_branches,
                              storage_controls, storage_schedule, trace_controls)
-from path_overlap import replay_stops
+from path_overlap import replay_stops, retained_peers
 
 
 def folded_rows(stopped):
@@ -311,6 +311,12 @@ worktree prune --expire 2.days.ago rename retired update-ref HEAD HEAD^ blocked'
         for case in 'stage pinned config parent directory unchanged commit attach current'.split()[:count]:
             rows.append(f'PASS fetched checkout peer {store} {case}')
         rows.append(f'PASS fetched submodule preserved peer checkout {store} {count}')
+        for phase, cases in [('', 'staged deleted special'), ('init-', 'stage attach config unchanged'),
+                             ('connect-', 'stage file extra attach unchanged'),
+                             ('checkout-', 'index replace file extra attach config pointer unchanged'),
+                             ('fetch-', 'file stage unchanged')]:
+            for case in cases.split():
+                rows.append(f"PASS retained submodule peer {store == 'reftable'} {phase}{case}")
         for case in 'stage attach config index manifest policy unchanged'.split():
             rows.append(f'PASS local sibling peer {store} {case}')
         rows.append(f'PASS local submodule siblings preserved peer and parent changes {store} 7')
@@ -347,6 +353,13 @@ sha1-files blocked stale coverage after a signed child update
 sha1-files blocked changed child policy
 sha1-files blocked changed child provider
 sha1-files blocked changed child capability'''.splitlines()
+
+
+def preview_rows():
+    changes = 'repair tracking urls parent-urls sibling nested'.split()
+    return [f'{group} {change} kept failed preview binding'
+            for group in ('sha1-files signed', 'sha1-files option', 'sha256-reftable signed', 'sha256-reftable option')
+            for change in changes]
 
 
 def references():
@@ -535,6 +548,20 @@ class Evidence(unittest.TestCase):
                 with self.subTest(i=i, replacement=replacement), self.assertRaisesRegex(AssertionError, 'signing'):
                     push_signing(SIGNING[:i] + replacement + SIGNING[i+1:])
 
+    def test_push_previews_require_each_feature_change_and_kind_in_order(self):
+        rows = preview_rows()
+        self.assertEqual(len(set(rows)), 24)
+        push_capabilities(rows)
+        for i, row in enumerate(rows):
+            for replacement in ([], [row, row], [rows[i-1]], [row.replace('kept', 'lost')], [SIGNING[0]]):
+                with self.subTest(i=i, replacement=replacement), self.assertRaisesRegex(AssertionError, 'preview'):
+                    push_capabilities(rows[:i] + replacement + rows[i+1:])
+        for wrong in (rows[12:] + rows[:12], rows[:12] * 2, rows + ['Traceback'], SIGNING):
+            with self.assertRaisesRegex(AssertionError, 'preview'):
+                push_capabilities(wrong)
+        with self.assertRaisesRegex(AssertionError, 'signing'):
+            push_signing(rows)
+
     def test_reference_schedule(self):
         rows = references()
         self.assertEqual(reference_pairs(rows), '340 reference pairs, 1360 orders')
@@ -672,6 +699,21 @@ class Evidence(unittest.TestCase):
             with self.subTest(duplicate=row), self.assertRaises(AssertionError):
                 paths(rows[:i] + rows[i:i+1] + rows[i:])
 
+    @patch('path_overlap.Repo')
+    @patch('path_overlap.retained_peer')
+    def test_retained_submodule_receipts_follow_both_live_schedules(self, peer, repo):
+        repo.return_value.git.return_value = b'tip'
+        for table in (False, True):
+            retained_peers(Path('unused'), {}, table)
+        actual = [f'PASS retained submodule peer {call.args[2]} {call.args[4]}' for call in peer.call_args_list]
+        self.assertEqual(len(set(actual)), 46)
+        self.assertEqual([line for line in controls() if line.startswith('PASS retained submodule peer')], actual)
+        rows = schedules()
+        first = rows.index(actual[0])
+        for wrong in (actual[1], actual[23], actual[0].replace('False', 'files')):
+            with self.assertRaisesRegex(AssertionError, 'retained submodule peer'):
+                paths(rows[:first] + [wrong] + rows[first+1:])
+
     @patch('path_overlap.print')
     def test_live_stop_requires_the_rename_destination(self, output):
         label = ('fori', 'mv-batch', 'path first')
@@ -774,7 +816,7 @@ class Evidence(unittest.TestCase):
                     'import-duplex.txt': duplex_rows(), 'import-tags.txt': tag_rows(),
                     'import-private.txt': private_rows(), 'import-namespaces.txt': private_rows(tags=True),
                     'helper-archive.txt': archive_rows(), 'import-tag-checkout.txt': checkout_rows(),
-                    'import-bare.txt': bare_rows(), 'push-signing.txt': SIGNING}
+                    'import-bare.txt': bare_rows(), 'push-signing.txt': SIGNING, 'push-capabilities.txt': preview_rows()}
             with zipfile.ZipFile(root/'results.zip', 'w') as archive:
                 for name, rows in data.items():
                     (root/name).write_text('\n'.join(rows))
@@ -785,7 +827,7 @@ class Evidence(unittest.TestCase):
             for name in ('import-format.txt', 'helper-export.txt', 'helper-options.txt', 'helper-ref-bytes.txt',
                          'export-branches.txt', 'import-selected.txt', 'import-default.txt', 'import-branches.txt',
                          'import-duplex.txt', 'import-tags.txt', 'import-private.txt', 'import-namespaces.txt',
-                         'import-tag-checkout.txt', 'import-bare.txt', 'push-signing.txt'):
+                         'import-tag-checkout.txt', 'import-bare.txt', 'push-signing.txt', 'push-capabilities.txt'):
                 (root/name).unlink()
                 with self.assertRaisesRegex(AssertionError, name + ':'):
                     audit(root)

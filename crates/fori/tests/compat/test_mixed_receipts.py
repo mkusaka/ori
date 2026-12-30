@@ -41,6 +41,8 @@ class InterruptLog(unittest.TestCase):
                      'import-format', 'helper-export', 'helper-archive', 'push-signing'):
             self.assertIn(f'tee {name}.txt', before)
             self.assertEqual(inventory.count(f'{name}.txt'), 1)
+        self.assertIn('tee -a push-capabilities.txt', before)
+        self.assertEqual(inventory.count('push-capabilities.txt'), 1)
         self.assertIn('if: *checkpoints', before.rsplit('- name:', 1)[1])
         for name in ('helper-options', 'helper-ref-bytes', 'export-branches', 'import-selected',
                      'import-default', 'import-branches', 'import-duplex', 'import-tags', 'import-private', 'import-namespaces',
@@ -84,6 +86,33 @@ python3() { printf '%s\\n' "$@"; echo 'signing failed' >&2; return 128; }
             self.assertEqual(log.read_text().splitlines(), ['-Bu', 'crates/fori/tests/compat/push_signing.py',
                              '--upstream', 'oracle client', '--fori', 'native client', '--kind', 'sha1-files',
                              'signing failed'])
+
+    def test_failed_preview_keeps_both_formats_and_refuses_partial_success(self):
+        workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
+        step = workflow.split('- name: Check failed recursive push previews')[1].split('- name:')[0]
+        self.assertIn('if: *checkpoints', step)
+        self.assertIn('shell: bash', step)
+        script = dedent(step.split('run: |')[1])
+        stub = '''FORI_GIT='oracle client'
+FORI='native client'
+python3() { printf '%s\\n' "$@" >&2; [[ $8 != "$fail" ]]; }
+'''
+        for os_name, fail, code in [('macOS', '', 0), ('Linux', '', 0), ('Linux', 'sha1-files', 1),
+                                    ('Linux', 'sha256-reftable', 1)]:
+            with tempfile.TemporaryDirectory() as tmp:
+                command = stub + f'RUNNER_OS={os_name}\nfail={fail}\n' + script
+                result = subprocess.run(['bash', '-eo', 'pipefail', '-c', command], cwd=tmp,
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, code)
+                log = Path(tmp)/'push-capabilities.txt'
+                if os_name == 'macOS':
+                    self.assertFalse(log.exists())
+                    continue
+                args = ['-Bu', 'crates/fori/tests/compat/push_signing.py', '--upstream', 'oracle client',
+                        '--fori', 'native client', '--kind']
+                self.assertEqual(log.read_text().splitlines(), args + ['sha1-files', '--capability-refusals']
+                                 + args + ['sha256-reftable', '--capability-refusals'])
+                self.assertEqual(log.read_bytes(), result.stdout)
 
     def test_archive_helper_runs_both_clients_independently(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()

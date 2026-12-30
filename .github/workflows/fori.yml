@@ -410,6 +410,7 @@ jobs:
             import-tag-checkout.txt
             import-bare.txt
             push-signing.txt
+            push-capabilities.txt
             helper-archive.txt
             damaged.txt
             damaged.jsonl
@@ -552,6 +553,19 @@ jobs:
         run: |
           if [[ $RUNNER_OS == Linux ]]; then
             python3 -Bu crates/fori/tests/compat/push_signing.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files 2>&1 | tee push-signing.txt
+          fi
+      - name: Check failed recursive push previews after hook changes
+        if: *checkpoints
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            result=0
+            for kind in sha1-files sha256-reftable; do
+              python3 -Bu crates/fori/tests/compat/push_signing.py --upstream "$FORI_GIT" --fori "$FORI" \
+                --kind "$kind" --capability-refusals 2>&1 | tee -a push-capabilities.txt || result=1
+            done
+            exit "$result"
           fi
       - name: Check recursive clone destinations and hook recovery
         if: *checkpoints

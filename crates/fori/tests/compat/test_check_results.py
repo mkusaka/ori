@@ -314,6 +314,69 @@ class SavedCheck(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.audit(require_hg=True)
 
+    def child_rows(self):
+        names = [name for name in run.cases if name.startswith(('push.child-sign-', 'push.child-cap-'))]
+        self.assertEqual(sum(name.startswith('push.child-sign-') for name in names), 18)
+        self.assertEqual(len(names), 41)
+        rows = []
+        for i, name in enumerate(names, 1):
+            if name.endswith('-veto') and not name.endswith('-child-veto'):
+                status = 1
+            elif name.endswith(('-fallback', '-reset', '-covered')) or name in ('push.child-sign-dry',
+                                                                               'push.child-sign-only-dry'):
+                status = 0
+            else:
+                status = 128
+            rows.append(self.row | dict(scenario=name, steps=1, child_push_exits=[status, status],
+                                        timing=dict(workers=1, start_ns=i, elapsed_ns=1)))
+        return rows
+
+    def test_recursive_push_panel_requires_exact_veto_and_signing_exits(self):
+        rows = self.child_rows()
+        checks.child_push(rows)
+        self.assertEqual([sum(row['child_push_exits'][0] == n for row in rows) for n in (0, 1, 128)], [6, 4, 31])
+        for i, row in enumerate(rows):
+            status = row['child_push_exits'][0]
+            wrong = 1 if status == 128 else 128
+            for exits in (None, [status], [wrong, status], [status, wrong], [wrong, wrong], [status, float(status)]):
+                with self.subTest(name=row['scenario'], exits=exits), self.assertRaisesRegex(ValueError, 'paired exit'):
+                    checks.child_push(rows[:i] + [row | dict(child_push_exits=exits)] + rows[i+1:])
+            with self.assertRaisesRegex(ValueError, row['scenario']):
+                checks.child_push(rows[:i] + rows[i+1:])
+
+    def test_recursive_push_panel_is_opt_in_and_checks_both_assignments(self):
+        rows = self.child_rows()
+        with patch.dict(checks.results.cases, {r['scenario']: None for r in rows}):
+            rows[0]['result'] = 'equal, other wording'
+            self.save_pair(rows, rows)
+            self.audit(require_child_push=True, against_self=True)
+            self.assertEqual(self.output.getvalue().count('Recursive child pushes:'), 2)
+            old = deepcopy(rows)
+            del old[-1]['child_push_exits']
+            for native, control in ((old, rows), (rows, old)):
+                self.save_pair(native, control)
+                self.audit(against_self=True)
+                with self.assertRaisesRegex(ValueError, 'expected paired exit'):
+                    self.audit(require_child_push=True, against_self=True)
+            for change in (dict(steps=2), dict(result='not supported'),
+                           dict(fsck={side: dict(exit=2) for side in ('upstream', 'candidate')})):
+                with self.assertRaisesRegex(ValueError, 'matching command'):
+                    checks.child_push([rows[0] | change] + rows[1:])
+        with self.assertRaisesRegex(ValueError, 'require a comparison job'):
+            checks.audit(self.directory, HEAD, ARM, require_child_push=True)
+
+    def test_recursive_push_exits_recorded_even_when_veto_statuses_differ(self):
+        for name in ('push.child-sign-only', 'push.child-cap-sign-veto', 'push.child-track-move'):
+            repos = [Mock(git='git'), Mock(git='git')]
+            for repo, status in zip(repos, (1, 128)):
+                repo.call.return_value = (status, b'', b'')
+                repo.normalize.side_effect = tuple
+            row = dict(scenario=name)
+            with patch.object(run, 'paired_states', return_value=({}, {})):
+                result, _ = run.run_steps(self.directory.parent, repos, 'fori', lambda r: [(('push',), b'')], row)
+            self.assertEqual(result, 'different')
+            self.assertEqual(row.get('child_push_exits'), None if name.endswith('move') else [1, 128])
+
     def usage_rows(self):
         rows = []
         for i, (name, (sizes, fatal)) in enumerate(checks.USAGE_PLAN.items(), 1):

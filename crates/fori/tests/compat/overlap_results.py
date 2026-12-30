@@ -231,6 +231,13 @@ def path_controls(events):
         for peer in peers:
             passed(f'fetched checkout peer {backend} {peer}')
         passed(f'fetched submodule preserved peer checkout {backend} {len(peers)}')
+        # retained_peer prints the table flag, not the backend name.
+        for case in ('staged', 'deleted', 'special', 'init-stage', 'init-attach', 'init-config', 'init-unchanged',
+                     'connect-stage', 'connect-file', 'connect-extra', 'connect-attach', 'connect-unchanged',
+                     'checkout-index', 'checkout-replace', 'checkout-file', 'checkout-extra', 'checkout-attach',
+                     'checkout-config', 'checkout-pointer', 'checkout-unchanged', 'fetch-file', 'fetch-stage',
+                     'fetch-unchanged'):
+            passed(f"retained submodule peer {backend == 'reftable'} {case}")
         for peer in ('stage', 'attach', 'config', 'index', 'manifest', 'policy', 'unchanged'):
             passed(f'local sibling peer {backend} {peer}')
         passed(f'local submodule siblings preserved peer and parent changes {backend} 7')
@@ -513,6 +520,15 @@ def push_signing(lines):
     return 'sha1-files parent and child signatures, stale coverage and three child preflight refusals'
 
 
+def push_capabilities(lines):
+    expected = [f'{kind} {feature} {change} kept failed preview binding'
+                for kind in ('sha1-files', 'sha256-reftable')
+                for feature in ('signed', 'option')
+                for change in ('repair', 'tracking', 'urls', 'parent-urls', 'sibling', 'nested')]
+    check(lines == expected, 'missing or unexpected failed push preview receipts')
+    return '24 failed previews: signing and options on sha1-files and sha256-reftable'
+
+
 def helper_archive(lines):
     sessions = 'wire legacy both rpc named file zip tgz tar.gz override virtual fallback v1'.split()
     routes = 'configured no-url explicit reset legacy branch rewrite override'.split()
@@ -544,7 +560,7 @@ def audit(path, runner_os='Linux', *, require_folded=False):
                'checkout-publication.txt': lambda lines: folded(lines, stopped=False, require_folded=require_folded)}
     check(runner_os in ('Linux', 'macOS'), 'unknown runner OS')
     if runner_os == 'Linux':
-        reviews.update({'push-signing.txt': push_signing,
+        reviews.update({'push-signing.txt': push_signing, 'push-capabilities.txt': push_capabilities,
                         'import-format.txt': helper_imports, 'helper-export.txt': helper_exports,
                         'helper-options.txt': helper_options, 'helper-ref-bytes.txt': helper_ref_bytes,
                         'export-branches.txt': export_branches, 'import-selected.txt': import_selected,

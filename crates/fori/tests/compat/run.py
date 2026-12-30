@@ -268,6 +268,8 @@ def run_steps(base, repos, candidate, scenario, row):
             for field,value in zip(('exit','stdout','stderr'), output):
                 (base/f'{number}.{side}.{field}').write_bytes(value if isinstance(value,bytes) else str(value).encode())
         code,out,err = outputs[1]
+        if row.get('scenario', '').startswith(('push.child-sign-', 'push.child-cap-')):
+            row['child_push_exits'] = [output[0] for output in outputs]
         if row.get('scenario') in DIFF_USAGE_CASES:
             row.setdefault('diff_usage', []).append(dict(
                 step=number, upstream=usage_output(outputs[0]), candidate=usage_output(outputs[1])))

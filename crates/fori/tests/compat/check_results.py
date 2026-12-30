@@ -151,6 +151,34 @@ def diff_usage(rows):
         print(f'{name}: {len(sizes)} exact steps; paired exit 129 at {refused}')
 
 
+# The parent veto exits 1; a child veto or failed child capability exits 128.
+CHILD_PUSH = {
+    0: 'sign-fallback sign-reset sign-dry sign-covered sign-only-dry sign-only-fallback',
+    1: 'sign-parent-veto cap-sign-veto cap-option-veto cap-both-veto',
+    128: ('sign-required sign-optional sign-unsigned sign-both sign-override sign-option sign-porcelain '
+          'sign-no-verify sign-child-veto sign-only sign-only-both '
+          'cap-sign cap-sign-only cap-sign-dry cap-sign-child-veto cap-sign-no-verify cap-sign-porcelain '
+          'cap-sign-quiet cap-sign-verbose cap-option cap-option-config cap-option-only cap-option-dry '
+          'cap-option-child-veto cap-option-no-verify cap-option-porcelain cap-option-quiet cap-option-verbose '
+          'cap-both cap-both-only cap-both-child-veto'),
+}
+
+
+def child_push(rows):
+    by_name = {row['scenario']: row for row in rows}
+    for status, cases in CHILD_PUSH.items():
+        for suffix in cases.split():
+            name = 'push.child-' + suffix
+            row = by_name.get(name, {})
+            if (row.get('steps') != 1 or row.get('result') not in ('equal', 'equal, other wording')
+                    or any(row['fsck'][side]['exit'] for side in ('upstream', 'candidate'))):
+                raise ValueError(f'{name}: expected one matching command and clean fscks')
+            exits = row.get('child_push_exits')
+            if exits != [status, status] or not all(type(n) is int for n in exits):
+                raise ValueError(f'{name}: expected paired exit {status}, got {exits}')
+    print('Recursive child pushes: 18 signing and 23 capability cases, 6 successes, 4 parent vetoes, 31 exit 128')
+
+
 def compare_self(native, control, kind, *, require_usage):
     # Refusals observed in both Linux checks 31 and 32, not equivalences.
     unsupported = {'nested.partial-mapping': (1, 1), 'official-ci.fetch-helper': (1, 1)}
@@ -186,11 +214,13 @@ def compare_self(native, control, kind, *, require_usage):
 
 
 def audit(directory, head, platform, kind=None, require_hg=False, require_usage=False, *, require_folded=False,
-          against_self=False):
+          against_self=False, require_child_push=False):
     if against_self and (not kind or platform in ('self', 'macos-26')):
         raise ValueError('Git control comparison needs a Linux native comparison')
     if require_folded and kind:
         raise ValueError('folded coverage requires an overlap job')
+    if require_child_push and not kind:
+        raise ValueError('recursive push receipts require a comparison job')
     if require_usage and not kind:
         raise ValueError('diff usage requires a comparison job')
     if require_hg and (not kind or platform in ('self', 'macos-26')):
@@ -204,7 +234,8 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
         for target in targets:
             try:
                 reports[target] = review_job(directory, jobs, manifest, target, panel, require_hg=require_hg,
-                                             require_usage=require_usage, require_folded=require_folded)
+                                             require_usage=require_usage, require_folded=require_folded,
+                                             require_child_push=require_child_push)
             except REVIEW_ERRORS as exc:
                 if kind != 'all':
                     raise
@@ -220,7 +251,8 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
         raise ValueError('incomplete or failed panel review:\n' + '\n'.join(errors))
 
 
-def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require_usage, require_folded=False):
+def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require_usage, require_folded=False,
+               require_child_push=False):
     name, owner, phases = assignment(platform, kind)
     job, artifact = evidence(jobs, manifest, name, owner, phases)
     rows = None
@@ -241,6 +273,8 @@ def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require
             hg_dates(rows, require_hg, self_test=platform == 'self')
             if require_usage:
                 diff_usage(rows)
+            if require_child_push:
+                child_push(rows)
         else:
             overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux', require_folded=require_folded)
     if job['conclusion'] != 'success':
@@ -258,11 +292,14 @@ if __name__ == '__main__':
     parser.add_argument('--require-gnu-hg', action='store_true', help='require exact invalid Date line diagnostics')
     parser.add_argument('--require-diff-usage', action='store_true', help='verify exact diff usage and option errors')
     parser.add_argument('--require-folded', action='store_true', help='require folded branch and checkout coverage')
+    parser.add_argument('--require-child-push', action='store_true',
+                        help='verify paired exit statuses for recursive signing and capability checks')
     parser.add_argument('--against-self', action='store_true',
                         help='compare Linux coverage with the Git control from the same run')
     args = parser.parse_args()
     try:
         audit(args.directory, args.head, args.platform, args.kind, args.require_gnu_hg, args.require_diff_usage,
-              require_folded=args.require_folded, against_self=args.against_self)
+              require_folded=args.require_folded, against_self=args.against_self,
+              require_child_push=args.require_child_push)
     except REVIEW_ERRORS as exc:
         parser.error(str(exc))
