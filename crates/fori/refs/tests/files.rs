@@ -309,6 +309,41 @@ fn failed_stack_open_is_empty_only_for_display() -> Test {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn reftable_readers_and_compaction_reject_redirected_inputs() -> Test {
+    use std::os::unix::fs::symlink;
+    let repo = fixture("sha1", true, "redirected-stack")?;
+    let root = repo.0.join(".git");
+    let dir = root.join("reftable");
+    let list = dir.join("tables.list");
+    let status = repo.command(&["branch", "extra"]).env("GIT_TEST_REFTABLE_AUTOCOMPACTION", "0").status()?;
+    assert!(status.success());
+    let names = fs::read_to_string(&list)?;
+    assert!(names.lines().count() >= 2);
+    let backend = || fori_refs::Reftable::<Sha1>::new(&root);
+    let before = listing(&backend(), b"refs/heads/", true)?;
+    let image = table_image(&[&dir], None)?;
+    let peer = repo.0.join("held");
+    for path in [&list, &dir.join(names.lines().next().ok_or("missing table")?)] {
+        // The redirect leads to valid bytes, not to a parse error or missing file.
+        fs::rename(path, &peer)?;
+        symlink(&peer, path)?;
+        assert!(backend().resolve(RefName::new(b"HEAD")?).is_err());
+        assert!(listing(&backend(), b"refs/heads/", true).is_err());
+        assert!(backend().for_display().is_err());
+        assert!(backend().optimize_required().is_err());
+        assert!(backend().pack_refs().is_err());
+        assert!(!dir.join("tables.list.lock").exists());
+        assert_eq!(fs::read_link(path)?, peer);
+        fs::rename(&peer, path)?;
+        assert_eq!(table_image(&[&dir], None)?, image);
+        assert_eq!(listing(&backend(), b"refs/heads/", true)?, before);
+    }
+    repo.git(&["fsck", "--full", "--strict"]);
+    Ok(())
+}
+
 #[test]
 fn display_lookup_skips_only_an_unrequested_broken_head() -> Test {
     let repo = fixture("sha1", true, "broken-head")?;

@@ -17,13 +17,25 @@ use std::{
 };
 pub use write::TablePrepared;
 
-fn read_list(path: &std::path::Path) -> Result<Vec<u8>> {
-    let bytes = fs::read(path).map_err(|e| Error::io("read tables.list", path, e))?;
+// Pin the generation actually read, without following a replacement or chasing a growing file.
+fn read_regular(path: &std::path::Path) -> std::io::Result<(Vec<u8>, fs::Metadata)> {
+    use std::io::Read;
+    let (input, stamp) = fori_core::open_regular(path)?;
+    let mut bytes = Vec::new();
+    input.take(stamp.len().saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != stamp.len() {
+        return Err(std::io::Error::other("reftable changed while reading"));
+    }
+    Ok((bytes, stamp))
+}
+
+fn read_list(path: &std::path::Path) -> Result<(Vec<u8>, fs::Metadata)> {
+    let (bytes, stamp) = read_regular(path).map_err(|e| Error::io("read tables.list", path, e))?;
     // Appending to an incomplete record would concatenate two table names.
     if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         return Err(Error::corrupt("unterminated reftable list"));
     }
-    Ok(bytes)
+    Ok((bytes, stamp))
 }
 
 fn list_names(bytes: &[u8], verify: bool) -> Result<impl Iterator<Item = &str>> {
@@ -184,7 +196,7 @@ impl<H: HashKind> Reftable<H> {
         let path = self.dir.join("tables.list");
         let mut cache = self.cache.lock().map_err(|_| Error::invalid("reftable cache unavailable"))?;
         reload(|| {
-            let list = read_list(&path)?;
+            let (list, _) = read_list(&path)?;
             if !verify && cache.list == list {
                 return Ok(Some(Arc::clone(&cache)));
             }
@@ -194,23 +206,14 @@ impl<H: HashKind> Reftable<H> {
                 if verify && file.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
                     return Err(Error::corrupt("invalid table file type"));
                 }
-                match fori_core::open_regular(&file) {
-                    Ok((input, stamp)) => {
-                        use std::io::Read;
-                        // A cached snapshot must identify the inputs it actually decoded.
-                        let mut data = Vec::new();
-                        input
-                            .take(stamp.len().saturating_add(1))
-                            .read_to_end(&mut data)
-                            .map_err(|e| Error::io("read reftable", &file, e))?;
-                        if data.len() as u64 != stamp.len() {
-                            return Err(Error::invalid("reftable changed while reading"));
-                        }
+                match read_regular(&file) {
+                    Ok((data, stamp)) => {
                         next.apply(&data)?;
                         next.members.push((file, stamp));
                     }
                     Err(e)
-                        if e.kind() == std::io::ErrorKind::NotFound && fs::read(&path).is_ok_and(|new| new != list) =>
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && read_list(&path).is_ok_and(|(new, _)| new != list) =>
                     {
                         return Ok(None);
                     }

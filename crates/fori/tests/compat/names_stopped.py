@@ -1567,6 +1567,61 @@ def compaction_input(base, trace, target):
     r.git('fsck --full --strict')
 
 
+def compaction_generation(base, trace, algorithm, case):
+    r = Repo(base, FORI, trace, True, algorithm=algorithm)
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('branch topic')
+    carried = case in ('prefix', 'suffix')
+    if carried:
+        r.git('pack-refs --all')
+        # A large base before two small tags, or a small tag after the merging segment.
+        for tag in (('p', 'q') if case == 'prefix' else ('p' * 180, 'q' * 180, 'z')):
+            r.git('update-ref refs/tags/' + tag + ' HEAD')
+    command = 'pack-refs --auto' if carried else 'pack-refs --all'
+    directory = r.dot / 'reftable'
+    listing = directory / 'tables.list'
+    members = [directory / name for name in listing.read_text().splitlines()]
+    check(len(members) >= 2, members)
+    early = case.startswith('selected')
+    path = listing if case == 'relocked-list' else members[0 if case in ('selected-first', 'prefix') else -1]
+
+    def image():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+
+    expected = image()
+    if FORI != r.upstream:  # Native lock-release and immutable installation boundaries.
+        peer = base / 'peer'
+        stamp = path.stat()
+        peer.write_bytes(path.read_bytes())
+        os.utime(peer, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        check(peer.stat().st_ino != stamp.st_ino and peer.stat().st_mtime_ns == stamp.st_mtime_ns, case)
+        expected[path] = (peer.stat().st_ino, peer.read_bytes())
+        gate = 'after-unlink tables.list.lock' if early else 'after-link ref'
+        held = tuple('reftable/' + p.name + '.lock' for p in members) if early else ('reftable/tables.list.lock',)
+
+        def replace():
+            if carried:
+                check(not path.with_name(path.name + '.lock').exists(), (case, 'unexpected segment'))
+            peer.replace(path)
+
+        status = r.overlap(command, gate, 'show-ref --verify refs/heads/topic', pause_candidate=True,
+                           held=held, receipt=replace, success=(False, True))
+        check(status[0] != 0 and not r.errors, (case, status, r.errors, r.gated_stderr))
+        check(image() == expected, (case, image().keys(), expected.keys()))
+        writers.check_locks(r)
+        writers.check_listed_tables(r)
+        check(r.oid('topic') == r.b, case)
+        r.git('fsck --full --strict')
+    r.run(command, exe=FORI).check_returncode()
+    after = listing.read_text().splitlines()
+    check(len(after) == (2 if carried else 1) and r.oid('topic') == r.b, case)
+    if carried:
+        check(path.name == after[0 if case == 'prefix' else -1] and image()[path] == expected[path], case)
+    writers.check_locks(r)
+    writers.check_listed_tables(r)
+    r.git('fsck --full --strict')
+
+
 def compaction_retirement(base, trace, algorithm, case):
     r = Repo(base, FORI, trace.copy(), True, algorithm=algorithm)
     if FORI == r.upstream:
@@ -2564,6 +2619,9 @@ if __name__ == '__main__':
             disputed_list(root / 'disputed' / case, trace, case)
         for target in ('member', 'lock'):
             compaction_input(root / 'input' / target, trace, target)
+        for algo in ('sha1', 'sha256'):
+            for case in ('selected-first', 'selected-last', 'relocked-list', 'prefix', 'suffix'):
+                compaction_generation(root / 'generation' / algo / case, trace, algo, case)
         for duplicate in (False, True, 'alias'):
             compaction_suffix(root / f'suffix-{duplicate}', trace, duplicate)
         collapse_replacement(root / 'collapse-peer', trace)

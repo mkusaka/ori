@@ -1,5 +1,7 @@
 use super::{Reftable, Settings, Snapshot, encode::Delta, write::stage};
+use crate::files::same_generation;
 use fori_core::{Error, FileMode, HashKind, Lock, Result};
+use std::os::unix::fs::MetadataExt;
 use std::{cmp::Reverse, collections::BTreeSet, fs, io::Write, ops::Range, path::Path};
 
 // Git reftable/stack.c:suggest_compaction_segment, default factor two.
@@ -23,7 +25,7 @@ impl<H: HashKind> Reftable<H> {
     /// writer repeats this decision under the tables.list lock.
     pub fn optimize_required(&self) -> Result<bool> {
         let path = self.dir.join("tables.list");
-        let list = super::read_list(&path)?;
+        let (list, _) = super::read_list(&path)?;
         let names: Vec<_> = super::list_names(&list, false)?.collect();
         Ok(compaction_range::<H>(&self.dir, &names, true, self.settings.factor)?.is_some())
     }
@@ -86,30 +88,37 @@ fn automatic(dir: &Path, result: Result<()>, mode: &Mode) -> Result<()> {
     })
 }
 
-fn compaction_range<H: HashKind>(
-    dir: &Path,
-    names: &[&str],
-    geometric: bool,
-    factor: u8,
-) -> Result<Option<Range<usize>>> {
+struct Segment {
+    range: Range<usize>,
+    members: Vec<fs::Metadata>,
+}
+
+fn member(path: &Path) -> Result<fs::Metadata> {
+    let meta = path.symlink_metadata().map_err(|e| Error::io("inspect reftable", path, e))?;
+    if !meta.is_file() {
+        return Err(Error::corrupt("invalid reftable stack"));
+    }
+    Ok(meta)
+}
+
+fn compaction_range<H: HashKind>(dir: &Path, names: &[&str], geometric: bool, factor: u8) -> Result<Option<Segment>> {
     let invalid = || Error::corrupt("invalid reftable stack");
     if names.len() < 2 {
         return Ok(None);
     }
-    let mut sizes = Vec::new();
+    let mut sizes = Vec::with_capacity(names.len());
+    let mut members = Vec::with_capacity(names.len());
     for name in names {
-        let file = dir.join(name);
-        let meta = file.symlink_metadata().map_err(|e| Error::io("inspect reftable", &file, e))?;
-        if !meta.is_file() {
-            return Err(invalid());
-        }
+        let meta = member(&dir.join(name))?;
         // Git's table size excludes the footer. The geometric weight further
         // excludes all but one byte of the header, even for an empty table.
         let header = if H::LEN == 20 { 24 } else { 28 };
         let footer = header + 44;
         sizes.push(meta.len().checked_sub(footer + header - 1).ok_or_else(invalid)?);
+        members.push(meta);
     }
-    Ok(if geometric { segment(&sizes, factor) } else { Some(0..names.len()) })
+    let range = if geometric { segment(&sizes, factor) } else { Some(0..names.len()) };
+    Ok(range.map(|range| Segment { range, members }))
 }
 
 fn compact<H: HashKind>(dir: &Path, geometric: bool, settings: Settings) -> Result<()> {
@@ -137,14 +146,14 @@ fn compact_prefix<H: HashKind>(
     let background = matches!(mode, Mode::Automatic);
     let path = dir.join("tables.list");
     let lock = settings.timeout.take(&path)?;
-    let list = super::read_list(&path)?;
+    let (list, _) = super::read_list(&path)?;
     let invalid = || Error::corrupt("invalid reftable stack");
     let mut names: Vec<_> = super::list_names(&list, false)?.collect();
     if let Some(stop) = stop {
         let Some(end) = names.iter().position(|&name| name == stop) else { return lock.close().map(drop) };
         names.truncate(end);
     }
-    let Some(mut range) = compaction_range::<H>(dir, &names, geometric, settings.factor)? else {
+    let Some(Segment { mut range, members }) = compaction_range::<H>(dir, &names, geometric, settings.factor)? else {
         *mode = Mode::NoWork;
         return lock.close().map(drop);
     };
@@ -175,16 +184,14 @@ fn compact_prefix<H: HashKind>(
     if range.start != 0 {
         snapshot.tombstones = Some(Delta::default());
     }
-    let generation = |file: &Path| {
-        use std::os::unix::fs::MetadataExt;
-        let m = file.symlink_metadata().ok()?;
-        m.is_file().then_some((m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
-    };
-    let mut inputs = Vec::with_capacity(selected.len());
-    for name in selected {
+    // Read the generations that determined the range, not new occupants of those names.
+    let inputs = members.get(range.clone()).ok_or_else(invalid)?;
+    for (name, expected) in selected.iter().zip(inputs) {
         let file = dir.join(name);
-        inputs.push(generation(&file).ok_or_else(invalid)?);
-        let bytes = fs::read(&file).map_err(|e| Error::io("read reftable", &file, e))?;
+        let (bytes, opened) = super::read_regular(&file).map_err(|e| Error::io("read reftable", &file, e))?;
+        if !same_generation(expected, &opened) {
+            return Err(Error::invalid(format!("compaction input changed: {name}")));
+        }
         snapshot.apply(&bytes)?;
     }
     let min = snapshot.min.ok_or_else(invalid)?;
@@ -199,15 +206,17 @@ fn compact_prefix<H: HashKind>(
     }
     let publication = stage(dir, min, snapshot.max, &delta.encode(min, snapshot.max, settings)?, settings.sync)?;
     let lock = settings.timeout.take(&path)?;
-    let latest = super::read_list(&path)?;
+    let (latest, manifest) = super::read_list(&path)?;
     let current: Vec<_> = super::list_names(&latest, false)?.collect();
     // A second spelling of an input outside the segment would remain live.
     let mut seen = BTreeSet::new();
+    let mut live = Vec::with_capacity(current.len());
     for name in &current {
-        let (dev, ino, ..) = generation(&dir.join(name)).ok_or_else(invalid)?;
-        if !seen.insert((dev, ino)) {
+        let meta = member(&dir.join(name))?;
+        if !seen.insert((meta.dev(), meta.ino())) {
             return Err(invalid());
         }
+        live.push(meta);
     }
     let Some(start) = current.windows(selected.len()).position(|window| window == selected) else {
         return if background { lock.close().map(drop) } else { Err(Error::invalid("compaction input changed")) };
@@ -216,6 +225,11 @@ fn compact_prefix<H: HashKind>(
         return if background { lock.close().map(drop) } else { Err(Error::invalid("compaction base changed")) };
     }
     let end = start.checked_add(selected.len()).ok_or_else(invalid)?;
+    for (expected, now) in inputs.iter().zip(live.get(start..end).ok_or_else(invalid)?) {
+        if !same_generation(expected, now) {
+            return Err(Error::invalid("compaction input changed"));
+        }
+    }
     let mut prefix = Vec::new();
     for name in current.get(..start).ok_or_else(invalid)? {
         writeln!(&mut prefix, "{name}").map_err(|_| invalid())?;
@@ -225,10 +239,14 @@ fn compact_prefix<H: HashKind>(
         for (guard, owner) in &held {
             crate::publish::check_draft(guard.path(), owner)?;
         }
-        for (name, expected) in selected.iter().zip(&inputs) {
-            if generation(&dir.join(name)) != Some(*expected) {
+        // Include the prefix and any suffix adopted when we reacquired the list lock.
+        for (name, expected) in current.iter().zip(&live) {
+            if !same_generation(expected, &member(&dir.join(name))?) {
                 return Err(Error::invalid(format!("compaction input changed: {name}")));
             }
+        }
+        if !same_generation(&manifest, &member(&path)?) {
+            return Err(Error::invalid("tables.list changed during compaction"));
         }
         Ok(())
     };
@@ -247,9 +265,10 @@ fn compact_prefix<H: HashKind>(
             {
                 adopted.clear();
                 let live = super::write::visit_list(&path, |entry| {
-                    let (dev, ino, ..) = generation(&dir.join(entry)).ok_or_else(invalid)?;
-                    if seen.contains(&(dev, ino)) {
-                        adopted.insert((dev, ino));
+                    let meta = member(&dir.join(entry))?;
+                    let key = (meta.dev(), meta.ino());
+                    if seen.contains(&key) {
+                        adopted.insert(key);
                     }
                     Ok(())
                 });
@@ -261,14 +280,14 @@ fn compact_prefix<H: HashKind>(
                     }
                 }
             }
-            if adopted.contains(&(original.0, original.1)) {
+            if adopted.contains(&(original.dev(), original.ino())) {
                 break;
             }
             if let Err(error) = crate::publish::check_draft(guard.path(), owner) {
                 let _ = writeln!(std::io::stderr(), "warning: retaining compaction input {name}: {error}");
                 break;
             }
-            if generation(&file) != Some(original) {
+            if !member(&file).is_ok_and(|now| same_generation(original, &now)) {
                 break;
             }
             if fs::remove_file(&file).is_ok() {

@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{Next, Query, RefName, RefPage, RefStore, Scope, name::local};
 use fori_core::{Error, HashKind, Result};
-use std::{fs, path::Path};
+use std::path::Path;
 
 struct Member {
     table: Table,
@@ -15,17 +15,20 @@ fn pin<H: HashKind>(dir: &Path, local: Option<bool>, tables: &mut Vec<Member>) -
     let path = dir.join("tables.list");
     super::reload(|| {
         tables.truncate(start);
-        let list = super::read_list(&path)?;
+        let (list, _) = super::read_list(&path)?;
         for name in super::list_names(&list, false)? {
             let file = dir.join(name);
-            let fd = match fs::File::open(&file) {
-                Ok(fd) => fd,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && fs::read(&path).is_ok_and(|new| new != list) => {
+            let (fd, stamp) = match fori_core::open_regular(&file) {
+                Ok(opened) => opened,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && super::read_list(&path).is_ok_and(|(new, _)| new != list) =>
+                {
                     return Ok(None);
                 }
                 Err(e) => return Err(Error::io("open reftable", file, e)),
             };
-            tables.push(Member { table: Table::open::<H>(file, fd)?, local });
+            tables.push(Member { table: Table::open::<H>(file, fd, stamp.len())?, local });
         }
         Ok(Some(()))
     })

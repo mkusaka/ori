@@ -18,8 +18,7 @@ impl Table {
     fn read(&self, pos: u64, out: &mut [u8]) -> Result<()> {
         self.file.read_exact_at(out, pos).map_err(|e| Error::io("read reftable block", &self.path, e))
     }
-    pub(in crate::table) fn open<H: HashKind>(path: PathBuf, file: File) -> Result<Self> {
-        let len = file.metadata().map_err(|e| Error::io("inspect table", &path, e))?.len();
+    pub(in crate::table) fn open<H: HashKind>(path: PathBuf, file: File, len: u64) -> Result<Self> {
         let mut table = Self { path, file, header: 0, end: len, size: 0, index: 0, min: 0, max: 0 };
         let mut head = [0; 28];
         table.read(0, &mut head)?;
