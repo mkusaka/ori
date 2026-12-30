@@ -297,7 +297,12 @@ impl<H: HashKind> Task<H> {
     }
 }
 
-pub(super) struct Plan<H: HashKind> {
+pub(super) enum Plan<H: HashKind> {
+    Ready(Prepared<H>),
+    Refused(Error),
+}
+
+pub(super) struct Prepared<H: HashKind> {
     tasks: Vec<Task<H>>,
     checks: Vec<Task<H>>,
     request: Request,
@@ -329,6 +334,7 @@ impl<H: HashKind> Plan<H> {
         let mut tasks = Vec::new();
         let mut checks = Vec::new();
         let mut modules = WorktreeNames::default();
+        let mut refusal = None;
         for (path, mut required) in gitlinks(ctx, objects, ids, name)? {
             let mut sink = std::io::sink();
             let Some(child) = modules.merge_child(ctx, &path, &mut sink)? else { continue };
@@ -356,32 +362,58 @@ impl<H: HashKind> Plan<H> {
                 checks.push(Task { path, repo: child.repo, head: None, preview, urls: Vec::new() });
                 continue;
             }
-            if name.is_some_and(|name| !names.contains(name)) {
-                return Err(Error::invalid("missing matching submodule remote"));
+            if let Some(name) = name.filter(|name| !names.contains(*name)) {
+                refusal = Some(Error::invalid(format!("remote '{}' not configured", String::from_utf8_lossy(name))));
+                break;
             }
-            let head = revision::head::<H>(&child.repo.layout)?;
+            let refs = revision::refs::<H>(&child.repo.layout)?;
+            let head = refs.resolve(fori_refs::RefName::new(b"HEAD")?)?;
             for spec in &specs {
-                let src = spec.split(|&c| c == b':').next().unwrap_or_default();
-                let src = src.strip_prefix(b"+").or_else(|| src.strip_prefix(b"^")).unwrap_or(src);
-                if Id::<H>::from_hex(src).is_some() {
-                    return Err(Error::invalid("cannot propagate an object ID to a submodule"));
+                let raw = spec.strip_prefix(b"+").unwrap_or(spec);
+                if raw == b":" || raw.contains(&b'*') {
+                    continue;
                 }
-                if matches!(src, b"HEAD" | b"@")
-                    && (head.name == b"HEAD" || revision::head::<H>(&ctx.repo.layout)?.name != head.name)
+                // The source itself may contain a colon, as in HEAD:path:dst.
+                let src = raw.iter().rposition(|&c| c == b':').map_or(raw, |at| &raw[..at]);
+                let name = src.strip_prefix(b"^").unwrap_or(src);
+                if matches!(name, b"HEAD" | b"@") {
+                    if head.name == b"HEAD" || revision::head::<H>(&ctx.repo.layout)?.name != head.name {
+                        refusal = Some(Error::invalid("HEAD does not match the named branch in the superproject"));
+                        break;
+                    }
+                } else if !src.starts_with(b"^")
+                    && (name.is_empty()
+                        || Id::<H>::from_hex(name).is_some()
+                        || !super::send::child_source(&*refs, name)?)
                 {
-                    return Err(Error::invalid("submodule has a different checked out branch"));
+                    refusal = Some(Error::invalid(format!(
+                        "src refspec '{}' must name a ref",
+                        String::from_utf8_lossy(name)
+                    )));
+                    break;
                 }
+            }
+            if refusal.is_some() {
+                break;
             }
             tasks.push(Task { path, repo: child.repo, head: Some(head), preview, urls: Vec::new() });
         }
         modules.finish()?;
+        if let Some(error) = refusal {
+            // Git runs the parent hook before push-check. Retain only the failure:
+            // a hook cannot authorize a child that never passed preflight.
+            if opts.preview || opts.multiple || opts.depth != 0 {
+                return Err(error);
+            }
+            return Ok(Self::Refused(error));
+        }
         let request = Request {
             name: name.map(<[u8]>::to_vec),
             specs,
             options: options.iter().map(|v| v.to_vec()).collect(),
             depth: opts.depth + 1,
         };
-        let mut plan = Self { tasks, checks, request };
+        let mut plan = Prepared { tasks, checks, request };
         if !opts.multiple
             && opts.depth == 0
             && let [task] = plan.tasks.as_mut_slice()
@@ -391,7 +423,7 @@ impl<H: HashKind> Plan<H> {
         for task in &mut plan.tasks {
             plan.request.run(ctx, task, true, true)?;
         }
-        Ok(plan)
+        Ok(Self::Ready(plan))
     }
 }
 
@@ -434,7 +466,7 @@ impl Request {
     }
 }
 
-impl<H: HashKind> Plan<H> {
+impl<H: HashKind> Prepared<H> {
     pub(super) fn publish(mut self, ctx: &Context<'_>, dry: bool) -> Result<()> {
         // Git checks tracking history after pre-push, even for --dry-run --check.
         for task in &self.checks {

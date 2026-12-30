@@ -219,6 +219,12 @@ fn local_match<H: HashKind>(refs: &dyn RefStore<H>, src: &[u8]) -> Result<LocalM
     })
 }
 
+// A child push-check matches refs, not revisions. Keep lookup failures distinct
+// from a successful lookup that found no unique source.
+pub(crate) fn child_source<H: HashKind>(refs: &dyn RefStore<H>, name: &[u8]) -> Result<bool> {
+    Ok(matches!(local_match(refs, name)?, Match::One(..)))
+}
+
 pub(crate) fn check_child_exclusions<H: HashKind>(layout: &fori_repo::Layout, specs: &[Vec<u8>]) -> Result<()> {
     let mut names = specs
         .iter()
@@ -228,8 +234,8 @@ pub(crate) fn check_child_exclusions<H: HashKind>(layout: &fori_repo::Layout, sp
     if names.peek().is_some() {
         let refs = revision::refs::<H>(layout)?;
         for name in names {
-            if !matches!(local_match(&*refs, name)?, Match::One(..)) {
-                return Err(Error::invalid("submodule push exclusion must name a ref"));
+            if !child_source(&*refs, name)? {
+                return Err(Error::invalid(format!("src refspec '{}' must name a ref", String::from_utf8_lossy(name))));
             }
         }
     }

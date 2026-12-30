@@ -1295,6 +1295,16 @@ fn push_url<H: HashKind>(
             return Ok(ExitStatus::Failure);
         }
     }
+    // A failed child push-check cannot be repaired by the hook. Stop before
+    // checking send-pack capabilities or fetching missing parent objects.
+    let child_plan = match child_plan {
+        Some(children::Plan::Refused(error)) => {
+            session.finish().map_err(transfer::transport_error)?;
+            return Err(error);
+        }
+        Some(children::Plan::Ready(plan)) => Some(plan),
+        None => None,
+    };
     // transport_push runs pre-push before send_pack checks capabilities.
     // A veto is recoverable even if the receiver lacks a requested feature.
     if let Some(message) = capability_error {

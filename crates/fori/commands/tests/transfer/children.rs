@@ -1,4 +1,4 @@
-use super::{Decision, Plan, Preview, Request, Row, Task};
+use super::{Decision, Plan, Prepared, Preview, Request, Row, Task};
 use crate::{revision, submodule::children::context};
 use fori_core::{Id, ObjectKind, Sha1};
 use fori_net::session::push::Update;
@@ -93,10 +93,13 @@ fn descendants_use_each_url_preflight_once() -> Result<(), Box<dyn std::error::E
             options: vec![b"forwarded".to_vec()],
             depth: 2,
         };
-        assert!(preview.descendants(true, || Ok(Plan { tasks: Vec::new(), checks: Vec::new(), request }))?.is_none());
+        let plan = Plan::Ready(Prepared { tasks: Vec::new(), checks: Vec::new(), request });
+        assert!(preview.descendants(true, || Ok(plan))?.is_none());
     }
     for spec in [b"first".as_slice(), b"second"] {
-        let plan = preview.descendants(false, unexpected)?.ok_or("missing saved plan")?;
+        let Plan::Ready(plan) = preview.descendants(false, unexpected)?.ok_or("missing saved plan")? else {
+            return Err("unexpected refusal".into());
+        };
         assert_eq!(plan.request.specs, [spec]);
         assert_eq!(plan.request.options, [b"forwarded"]);
     }

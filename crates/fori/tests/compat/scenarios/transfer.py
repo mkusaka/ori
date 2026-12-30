@@ -10578,6 +10578,88 @@ def recursive_selection(r, case):
         r.setup('-C', dest, 'fsck', '--strict')
 
 
+def recursive_hook_order(r, case, veto=False):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    parent, peer = '../parent.git', '../child.git'
+
+    def child(*args):
+        return r.setup('-C', 'sub', *args)
+
+    for repo, dest in (('.', parent), ('sub', peer)):
+        r.setup('-C', repo, 'push', '-q', 'origin', 'main^:refs/heads/keep')
+        r.write(dest+'/hooks/pre-receive', b'#!/bin/sh\ncat >sent\n').chmod(0o755)
+    mode = 'only' if case == 'only' else 'on-demand'
+    flags, specs = [], ['main']
+    target = 'refs/heads/unexpected'
+    if case in ('delete', 'no-verify'):
+        specs.append(':refs/heads/keep')
+        if case == 'no-verify':
+            flags.append('--no-verify')
+    elif case in ('revision', 'atomic'):
+        specs.append('main^:'+target)
+        if case == 'atomic':
+            flags.append('--atomic')
+    elif case == 'object':
+        specs.append(r.setup('rev-parse', 'main^').strip().decode()+':'+target)
+    elif case == 'path':
+        specs.append('HEAD:.gitmodules:refs/data/file')
+    elif case in ('head', 'alias', 'detached'):
+        if case == 'detached':
+            child('switch', '-q', '--detach')
+        else:
+            child('switch', '-qc', 'other')
+        specs = ['@:main' if case == 'alias' else 'HEAD:main']
+    elif case in ('ambiguous', 'upstream'):
+        child('tag', 'main', 'HEAD^')
+        if case == 'upstream':
+            r.setup('branch', '-u', 'origin/main', 'main')
+            r.setup('config', 'push.default', 'upstream')
+            r.setup('config', 'branch.main.merge', target)
+    elif case == 'remote':
+        child('remote', 'rename', 'origin', 'elsewhere')
+    elif case == 'tag':
+        r.setup('tag', 'mark')
+        specs.extend(['tag', 'mark'])
+    elif case == 'negative':
+        specs.append('^refs/heads/never')
+    else:
+        r.setup('branch', 'topic')
+        specs.append(('+topic:' if case == 'forced' else 'topic:')+target)
+        if case == 'dry':
+            flags.append('--dry-run')
+        elif case == 'configured':
+            for spec in specs:
+                r.setup('config', '--add', 'remote.origin.push', spec)
+            specs = []
+        elif case == 'parallel':
+            r.setup('config', 'hook.pre-push.jobs', '2')
+            pre_push_command(r, 'observe', 'cat >configured; :')
+        elif case == 'option':
+            for dest in (parent, peer):
+                r.setup('-C', dest, 'config', 'receive.advertisePushOptions', 'true')
+            flags.extend(['-o', 'data'])
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\nprintf "%s\\n" "$@" >args\ncat >seen\nexit '+
+            (b'4' if veto else b'0')+b'\n').chmod(0o755)
+    r.write('sub/.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\n').chmod(0o755)
+    yield step('push', '--porcelain', '--recurse-submodules='+mode, *flags, 'origin', *specs)
+    if case == 'no-verify':
+        assert not (r.root/'args').exists() and not (r.root/'seen').exists()
+    else:
+        assert (r.root/'args').read_bytes() == b'origin\n../parent.git\n'
+        rows = (r.root/'seen').read_bytes().splitlines()
+        assert len(rows) == (2 if len(specs) > 1 and case != 'negative' or case == 'configured' else 1)
+        assert any(row.split()[1] == r.setup('rev-parse', 'main').strip() for row in rows)
+        if case == 'parallel':
+            assert (r.root/'configured').read_bytes() == (r.root/'seen').read_bytes()
+    assert not (r.root/'sub/seen').exists()
+    for dest in (parent, peer):
+        assert not (r.root/dest/'sent').exists()
+        assert r.setup('-C', dest, 'rev-parse', 'main') == r.setup('-C', dest, 'rev-parse', 'keep')
+        assert not r.setup('-C', dest, 'for-each-ref', target, 'refs/data/file', 'refs/tags/mark')
+        r.setup('-C', dest, 'fsck', '--strict')
+
+
 def recursive_invalid_source(r, case, mirror=False):
     from .nested import recursive_push
     next(recursive_push(r))
@@ -14266,6 +14348,38 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.selection-mixed-tags': lambda r: recursive_selection(r, 'mixed-tags'),
          'push.selection-conflict': lambda r: recursive_selection(r, 'conflict'),
          'push.selection-tags-conflict': lambda r: recursive_selection(r, 'tags-conflict'),
+         'push.hook-order-missing': lambda r: recursive_hook_order(r, 'missing'),
+         'push.hook-order-delete': lambda r: recursive_hook_order(r, 'delete'),
+         'push.hook-order-revision': lambda r: recursive_hook_order(r, 'revision'),
+         'push.hook-order-object': lambda r: recursive_hook_order(r, 'object'),
+         'push.hook-order-path': lambda r: recursive_hook_order(r, 'path'),
+         'push.hook-order-head': lambda r: recursive_hook_order(r, 'head'),
+         'push.hook-order-alias': lambda r: recursive_hook_order(r, 'alias'),
+         'push.hook-order-detached': lambda r: recursive_hook_order(r, 'detached'),
+         'push.hook-order-ambiguous': lambda r: recursive_hook_order(r, 'ambiguous'),
+         'push.hook-order-upstream': lambda r: recursive_hook_order(r, 'upstream'),
+         'push.hook-order-remote': lambda r: recursive_hook_order(r, 'remote'),
+         'push.hook-order-tag': lambda r: recursive_hook_order(r, 'tag'),
+         'push.hook-order-negative': lambda r: recursive_hook_order(r, 'negative'),
+         'push.hook-order-forced': lambda r: recursive_hook_order(r, 'forced'),
+         'push.hook-order-dry': lambda r: recursive_hook_order(r, 'dry'),
+         'push.hook-order-only': lambda r: recursive_hook_order(r, 'only'),
+         'push.hook-order-configured': lambda r: recursive_hook_order(r, 'configured'),
+         'push.hook-order-atomic': lambda r: recursive_hook_order(r, 'atomic'),
+         'push.hook-order-option': lambda r: recursive_hook_order(r, 'option'),
+         'push.hook-order-parallel': lambda r: recursive_hook_order(r, 'parallel'),
+         'push.hook-order-no-verify': lambda r: recursive_hook_order(r, 'no-verify'),
+         'push.hook-order-veto-missing': lambda r: recursive_hook_order(r, 'missing', True),
+         'push.hook-order-veto-delete': lambda r: recursive_hook_order(r, 'delete', True),
+         'push.hook-order-veto-revision': lambda r: recursive_hook_order(r, 'revision', True),
+         'push.hook-order-veto-object': lambda r: recursive_hook_order(r, 'object', True),
+         'push.hook-order-veto-head': lambda r: recursive_hook_order(r, 'head', True),
+         'push.hook-order-veto-detached': lambda r: recursive_hook_order(r, 'detached', True),
+         'push.hook-order-veto-alias': lambda r: recursive_hook_order(r, 'alias', True),
+         'push.hook-order-veto-ambiguous': lambda r: recursive_hook_order(r, 'ambiguous', True),
+         'push.hook-order-veto-remote': lambda r: recursive_hook_order(r, 'remote', True),
+         'push.hook-order-veto-tag': lambda r: recursive_hook_order(r, 'tag', True),
+         'push.hook-order-veto-parallel': lambda r: recursive_hook_order(r, 'parallel', True),
          'push.selection-invalid-delete': lambda r: recursive_invalid_source(r, 'delete'),
          'push.selection-invalid-revision': lambda r: recursive_invalid_source(r, 'revision'),
          'push.selection-invalid-mirror-delete': lambda r: recursive_invalid_source(r, 'delete', True),
