@@ -9229,6 +9229,66 @@ def hook_standalone_jobs(r, settings, options=(), *, runs=False, event='pre-push
     r.cwd = r.root
 
 
+def hook_reopen_input(r, replace):
+    r.write('input', b'original\n')
+    r.write('next', b'replacement\n')
+    edit = 'mv next input' if replace else 'rm input'
+    r.setup('config', 'hook.first.event', 'pre-push')
+    r.setup('config', 'hook.first.command', 'cat >first && '+edit)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >second\n').chmod(0o755)
+    yield step('hook', 'run', '-j1', '--to-stdin=input', 'pre-push')
+    assert (r.root/'first').read_bytes() == b'original\n'
+    if replace:
+        assert (r.root/'second').read_bytes() == b'replacement\n'
+    else:
+        assert not (r.root/'second').exists()
+
+
+def hook_empty_input(r, case):
+    outside = case.startswith('outside')
+    if outside:
+        r.cwd = r.base
+    root = r.cwd
+    flags = ['--to-stdin=']
+    prefix = []
+    if case == 'nested':
+        r.write('nested/input', b'unused')
+        prefix = ['-C', 'nested']
+    if case == 'traditional':
+        r.write('.git/hooks/pre-push', b'#!/bin/sh\necho traditional >>seen\n').chmod(0o755)
+    elif case not in ('missing', 'ignore', 'outside-missing'):
+        for name in ('first', 'second') if case in ('parallel', 'outside-parallel') else ('first',):
+            prefix.extend(['-c', f'hook.{name}.event=pre-push', '-c', f'hook.{name}.parallel=true',
+                           '-c', f'hook.{name}.command=echo {name} >>seen; cat >>seen'])
+        if case == 'disabled':
+            prefix.extend(['-c', 'hook.first.enabled=false'])
+        if case == 'event-disabled':
+            prefix.extend(['-c', 'hook.pre-push.enabled=false'])
+    if case in ('parallel', 'outside-parallel'):
+        flags.append('-j2')
+    if case == 'ignore':
+        flags.append('--ignore-missing')
+    if case in ('not-found', 'outside-not-found'):
+        flags = ['--to-stdin=missing file', '-j2']
+    if case == 'separate':
+        flags = ['--to-stdin', '']
+    if case == 'abbreviated':
+        flags = ['--t=']
+    if case in ('reset', 'outside-reset'):
+        flags.append('--no-to-stdin')
+    if case in ('replace', 'outside-replace', 'last-empty'):
+        r.write('input', b'payload\0line\n')
+        flags.insert(0 if case == 'last-empty' else 1, '--to-stdin=input')
+    yield step(*prefix, 'hook', 'run', *flags, 'pre-push')
+    if case in ('reset', 'outside-reset'):
+        assert (root/'seen').read_bytes() == b'first\n'
+    elif case in ('replace', 'outside-replace'):
+        assert (root/'seen').read_bytes() == b'first\npayload\0line\n'
+    else:
+        assert not (root/'seen').exists()
+    r.cwd = r.root
+
+
 def hook_standalone_scopes(r, source):
     r.cwd = r.base
     r.env['GIT_CONFIG_GLOBAL'] = str(r.write('global', b'[hook "base"]\n event = pre-push\n command = echo base >>seen\n'))
@@ -15758,6 +15818,41 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'hook.parallel': hook_parallel,
          'hook.config-jobs': hook_config_jobs,
          'hook.job-options': hook_job_options,
+         'hook.reopen-delete': lambda r: hook_reopen_input(r, False),
+         'hook.reopen-replace': lambda r: hook_reopen_input(r, True),
+         'hook.empty-input-not-found': lambda r: hook_empty_input(r, 'not-found'),
+         'hook.empty-input-outside-not-found': lambda r: hook_empty_input(r, 'outside-not-found'),
+         'hook.empty-input-config': lambda r: hook_empty_input(r, 'config'),
+         'hook.empty-input-traditional': lambda r: hook_empty_input(r, 'traditional'),
+         'hook.empty-input-separate': lambda r: hook_empty_input(r, 'separate'),
+         'hook.empty-input-abbreviated': lambda r: hook_empty_input(r, 'abbreviated'),
+         'hook.empty-input-nested': lambda r: hook_empty_input(r, 'nested'),
+         'hook.empty-input-parallel': lambda r: hook_empty_input(r, 'parallel'),
+         'hook.empty-input-disabled': lambda r: hook_empty_input(r, 'disabled'),
+         'hook.empty-input-event-disabled': lambda r: hook_empty_input(r, 'event-disabled'),
+         'hook.empty-input-missing': lambda r: hook_empty_input(r, 'missing'),
+         'hook.empty-input-ignore': lambda r: hook_empty_input(r, 'ignore'),
+         'hook.empty-input-reset': lambda r: hook_empty_input(r, 'reset'),
+         'hook.empty-input-replace': lambda r: hook_empty_input(r, 'replace'),
+         'hook.empty-input-last': lambda r: hook_empty_input(r, 'last-empty'),
+         'hook.empty-input-outside': lambda r: hook_empty_input(r, 'outside'),
+         'hook.empty-input-outside-parallel': lambda r: hook_empty_input(r, 'outside-parallel'),
+         'hook.empty-input-outside-missing': lambda r: hook_empty_input(r, 'outside-missing'),
+         'hook.empty-input-outside-reset': lambda r: hook_empty_input(r, 'outside-reset'),
+         'hook.empty-input-outside-replace': lambda r: hook_empty_input(r, 'outside-replace'),
+         'hook.number-global': lambda r: hook_standalone_jobs(r, ['hook.jobs=9223372036854775808']),
+         'hook.number-event': lambda r: hook_standalone_jobs(r, ['hook.pre-push.jobs=-9223372036854775809']),
+         'hook.number-scaled': lambda r: hook_standalone_jobs(r, ['hook.jobs=9007199254740992k']),
+         'hook.number-shadow': lambda r: hook_standalone_jobs(r, ['hook.jobs=9223372036854775808', 'hook.jobs=1'], runs=True),
+         'hook.number-override': lambda r: hook_standalone_jobs(r, ['hook.jobs=9223372036854775808'], ['-j1'], runs=True),
+         'hook.number-reset': lambda r: hook_standalone_jobs(r, ['hook.jobs=9223372036854775808'], ['-j1', '--no-jobs']),
+         'hook.number-short': lambda r: hook_standalone_jobs(r, [], ['-j9223372036854775808']),
+         'hook.number-separate': lambda r: hook_standalone_jobs(r, [], ['-j', '-9223372036854775809']),
+         'hook.number-long': lambda r: hook_standalone_jobs(r, [], ['--jobs=0x10000000000000000']),
+         'hook.number-early': lambda r: hook_standalone_jobs(r, [], ['--jobs=9223372036854775808', '-j1']),
+         'hook.number-suffix': lambda r: hook_standalone_jobs(r, [], ['--jo=9223372036854775808x']),
+         'hook.number-invalid': lambda r: hook_standalone_jobs(r, [], ['--jo=9223372036854775807x']),
+         'hook.number-min': lambda r: hook_standalone_jobs(r, [], ['-j-2g']),
          'hook.standalone-invalid': lambda r: hook_standalone_jobs(r, ['hook.jobs=bad']),
          'hook.standalone-invalid-event': lambda r: hook_standalone_jobs(r, ['hook.pre-push.jobs=bad']),
          'hook.standalone-empty': lambda r: hook_standalone_jobs(r, ['hook.jobs=']),

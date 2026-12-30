@@ -265,6 +265,12 @@ For each files format, `faults.py --io-errors --effects filter-branch` needs 25 
 
 With `FORI_GIT` and `FORI` set, run `python3 -B filter_files_controls.py` here for independent checks against Git's two reference updates. Per hash expect 8 normal, 14 always-log, 12 existing-log and 8 packed recoveries. These checks include persistent log writes and rollback closes; they do not contribute to ordinary totals. Setting both executables to Git checks the clean update oracle and damage controls only. Reftable publication has a different schedule and recovery contract.
 
+## Check explicit hook inputs and job counts
+
+Use `--filter '^hook\.(empty-input-|number-)'` for paired scenarios. Empty input filenames must not start configured or traditional commands. Missing and disabled hooks still skip the open, and a later reset or valid replacement wins.
+
+Run `python3 -B tests/compat/hook_jobs.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` from `crates/fori` and repeat with `--kind sha256-reftable`. This compares the complete stderr for malformed and overflowing global, event and command-line job counts. Expect 52 exact diagnostics per format, no command marker and clean fsck.
+
 ## Check direct push refusals
 
 Use `run.py --filter '^(push|send-pack)\.refused-'` with both Git and the candidate. The receiver records its input before running the normal protocol. Missing required capabilities must leave the input empty, not `0000`, even during a dry run or when a wrapper masks the receiver exit. A local hook veto still sends `0000`. A failed child closes the parent connection, while a parent veto skips the child. A fatal URL stops its remaining URLs, not independent members of a remote group.

@@ -138,7 +138,7 @@ fn standalone_jobs(config: &Config, event: &str) -> Result<usize> {
             let value = String::from_utf8_lossy(raw);
             Error::invalid(format!("bad numeric config value '{value}' for '{key}'{file}: {why}"))
         };
-        let n = crate::config::integer(raw).map_err(|_| invalid("invalid unit"))?;
+        let n = crate::config::checked_integer(raw).map_err(|error| invalid(error.reason()))?;
         let n = i32::try_from(n).map_err(|_| invalid("out of range"))?;
         if let Some(count) = job_count(n) {
             jobs = count;

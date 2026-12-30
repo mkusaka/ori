@@ -4,7 +4,7 @@ use crate::{
     effects::hooks::{Hook, Outcome},
 };
 use fori_core::{Error, Result};
-use fori_repo::Hooks;
+use fori_repo::{ConfigNumberError, Hooks};
 use std::{
     ffi::{OsStr, OsString},
     io::{self, Write},
@@ -184,21 +184,25 @@ fn execute(mut site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
                     eprintln!("error: {flag} requires a value");
                     return Ok(ExitStatus::Usage);
                 };
-                let Ok(n) = fori_repo::config_integer(value) else {
-                    let reason = if value.is_empty() {
-                        "a numerical value"
-                    } else {
-                        "an integer value with an optional k/m/g suffix"
-                    };
-                    eprintln!("error: {flag} expects {reason}");
-                    return Ok(ExitStatus::Usage);
-                };
-                let Ok(n) = i32::try_from(n) else {
-                    let raw = String::from_utf8_lossy(value);
-                    eprintln!("error: value {raw} for {flag} not in range [{},{}]", i32::MIN, i32::MAX);
-                    return Ok(ExitStatus::Usage);
-                };
-                jobs = n;
+                match fori_repo::checked_config_integer(value)
+                    .and_then(|n| i32::try_from(n).map_err(|_| ConfigNumberError::OutOfRange))
+                {
+                    Ok(n) => jobs = n,
+                    Err(ConfigNumberError::InvalidUnit) => {
+                        let reason = if value.is_empty() {
+                            "a numerical value"
+                        } else {
+                            "an integer value with an optional k/m/g suffix"
+                        };
+                        eprintln!("error: {flag} expects {reason}");
+                        return Ok(ExitStatus::Usage);
+                    }
+                    Err(ConfigNumberError::OutOfRange) => {
+                        let raw = String::from_utf8_lossy(value);
+                        eprintln!("error: value {raw} for {flag} not in range [{},{}]", i32::MIN, i32::MAX);
+                        return Ok(ExitStatus::Usage);
+                    }
+                }
             }
             _ => return invalid(),
         }
@@ -243,16 +247,33 @@ fn execute(mut site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
         return list(hooks, out, name, scope, end);
     }
     let event = Event { name, jobs };
+    let input = file.map(|path| {
+        // Joining an empty filename opens the directory instead of failing at dispatch.
+        if path.is_empty() {
+            return std::path::PathBuf::new();
+        }
+        match &site {
+            Site::Repository(ctx) => crate::push::push_dir(ctx).join(path),
+            Site::Outside(ctx) => ctx.cwd.join(path),
+        }
+    });
     let (outcome, status) = match site {
-        Site::Repository(ctx) => {
-            let input = file.map(|path| crate::push::push_dir(ctx).join(path));
-            ctx.hook_status(Hook::Explicit(event, arguments, input.as_deref()))?
+        Site::Repository(ctx) => ctx.hook_status(Hook::Explicit(event, arguments, input.as_deref())),
+        Site::Outside(ctx) => ctx.explicit_hook(event, arguments, input.as_deref()),
+    }
+    .map_err(|error| {
+        // Report the supplied filename, not the absolute path used for dispatch.
+        if let Some(name) = file
+            && let fori_core::Reason::Io { action: "open", path, source } = error.reason()
+            && input.as_ref() == Some(path)
+            && error.is_not_found()
+        {
+            let text = source.to_string();
+            let reason = text.split_once(" (os error ").map_or(text.as_str(), |(s, _)| s);
+            return Error::invalid(format!("could not open '{}' for reading: {reason}", name.to_string_lossy()));
         }
-        Site::Outside(ctx) => {
-            let input = file.map(|path| ctx.cwd.join(path));
-            ctx.explicit_hook(event, arguments, input.as_deref())?
-        }
-    };
+        error
+    })?;
     if outcome == Outcome::Absent && !ignore {
         let _ = writeln!(io::stderr(), "error: cannot find a hook named {name}");
         return Ok(ExitStatus::Failure);
