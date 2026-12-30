@@ -1,7 +1,8 @@
 """Compare recovery at each client's own mutation sites on identical disposable stores."""
 import argparse
-from collections import Counter
+from collections import Counter, namedtuple
 import errno
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ import time
 import zlib
 
 from io_errors import sites
+from tables import table
 from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 
 
@@ -64,7 +66,8 @@ def pattern(name):
     return re.sub(r'(tmp_(?:idx|pack|rev|graph)_|info/(?:refs|packs)_|\.temp\.)[a-zA-Z0-9]{6}', r'\1??????', name)
 
 
-def execute(repo, trace, tool, command, target=None, error=None, peer=None, *, control=False, lock_change=None):
+def execute(repo, trace, tool, command, target=None, error=None, peer=None, *, control=False, lock_change=None,
+            rollback=False):
     log, hit = repo.base / 'io.log', repo.base / 'hit'
     log.write_bytes(b'')
     env = dict(repo.env, **trace, OV_IO_LOG=str(log), OV_IO_UNLINK='1', OV_IO_CREATE='1')
@@ -122,6 +125,8 @@ def execute(repo, trace, tool, command, target=None, error=None, peer=None, *, c
         check(hit.is_dir() and len(events) >= nth and events[nth-1] == (op, nth, path),
               ('missed or shifted injection', op, nth, path, events[nth-1:nth]))
         hit.rmdir()
+        if rollback:
+            check(p.returncode != 0, ('silent table installation failure', target, error))
         killed = error == 'SIGKILL'
         if killed and tool == FORI and command == COMMANDS['maintenance'] and op in ('unlink', 'rmdir') and re.fullmatch(
                 r'\.git/objects/[0-9a-f]{2}(/[0-9a-f]+)?', path):
@@ -219,18 +224,95 @@ def extra_effects(effects, controls):
     return sorted(min(differences, key=Counter.total, default=actual).elements())
 
 
-def recover(repo, tool, command, names, expected, done):
+TableFile = namedtuple('TableFile', 'device inode links ctime mode size digest')
+
+
+def table_inventory(repo, *, clean=False):
+    # Do not use a listed name as a path until it matches a real directory entry.
+    directory = repo.dot / 'reftable'
+    listing = directory / 'tables.list'
+    names = private_stamp(listing)[-1].decode().splitlines()
+    actual = {p.name for p in directory.iterdir() if p != listing}
+    listed = set(names)
+    check(names and len(names) == len(listed) and listed <= actual and (not clean or listed == actual),
+          ('missing, repeated or unlisted table', names, sorted(actual)))
+    records = []
+    for name in names:
+        path = directory / name
+        entry = table(private_stamp(path)[-1])
+        start, end = entry['range']
+        check(name.startswith(f'0x{start:012x}-0x{end:012x}-') and name.endswith('.ref'),
+              ('wrong update range', name, entry['range']))
+        records.append((path.stat().st_mode, entry))
+    # An interrupted link can leave the final name and its staging name on one inode.
+    # Record both without granting cleanup authority over either.
+    residue = {}
+    for name in sorted(actual - listed):
+        if name.endswith('.lock'):
+            continue  # Handled by the dead-lock ownership checks.
+        path = directory / name
+        st = path.lstat()
+        check(stat.S_ISREG(st.st_mode) and path.resolve() == path, ('unexpected reftable entry', name))
+        residue[name] = TableFile(st.st_dev, st.st_ino, st.st_nlink, st.st_ctime_ns, st.st_mode,
+                                  st.st_size, hashlib.sha256(path.read_bytes()).hexdigest())
+        after = path.lstat()
+        check((after.st_dev, after.st_ino, after.st_ctime_ns) == (st.st_dev, st.st_ino, st.st_ctime_ns),
+              ('reftable entry changed while reading', name))
+    return (listing.stat().st_mode, records), residue
+
+
+def table_effects(residue):
+    effects = []
+    aliases = {}
+    for name, stamp in residue.items():
+        if name.endswith('.ref'):
+            effects.append(('orphan', pattern(name)))
+        elif re.fullmatch(r'tmp_fori_\d+_\d+|0x[0-9a-f]+-0x[0-9a-f]+-[0-9a-f]{8}\.temp\.[a-zA-Z0-9]{6}', name):
+            effects.append(('table-stage', 'written' if stamp.size else 'empty'))
+        else:
+            effects.append(('table-extra', name))
+        if stamp.links != 1:
+            aliases.setdefault((stamp.device, stamp.inode, stamp.links), []).append(effects[-1])
+    for (_, _, links), entries in aliases.items():
+        effects.append(('table-alias', (links, tuple(sorted(entries)))))
+    return effects
+
+
+def linked_drafts(targets):
+    # The final link is installed, but the new list has not been published yet.
+    return {number for number, (previous, target) in enumerate(zip(targets, targets[1:]), 2)
+            if previous[0] == 'link' and previous[2].startswith('.git/reftable/') and previous[2].endswith('.ref')
+            and target[0] == 'unlink' and target[2] == '.git/reftable/tmp'}
+
+
+def original_tables(repo):
+    # Only call on the clean seed. Recheck these exact generations before any retry.
+    return {path: private_stamp(path) for path in (repo.dot / 'reftable').iterdir()}
+
+
+def recover(repo, tool, command, names, expected, done, *, stacks):
     # The seed has no locks and the only writer group has exited. Snapshot
     # before even the first retry; a substituted lock must never be removed.
     dead = locks(repo)
     stage = repo.dot / 'packed-refs.new'
     staged = private_stamp(stage, optional=True)
+    check((repo.dot / 'reftable').exists() == (stacks is not None), 'changed reference storage')
+    if stacks is not None:
+        interrupted, residue = table_inventory(repo)
+        check(interrupted in stacks, ('torn interrupted table stack', interrupted))
+        if residue:
+            print('interrupted tables', tool.name, residue, flush=True)
     verify(repo, names, expected)
     retry = repo.run(command, exe=tool)
     verify(repo, names, expected)
     effects = []
     if dead:
         check(locks(repo) == dead, 'lock changed during retry')
+        if stacks is not None:
+            blocked, pending = table_inventory(repo)
+            check(blocked in stacks, ('torn blocked table stack', blocked))
+            if pending != residue:
+                print('blocked retry tables', tool.name, pending, flush=True)
         graph_lock = repo.dot / 'objects/info/commit-graph.lock'
         if command == COMMANDS['gc'] and graph_lock in dead:
             check(retry.returncode == 128 and os.fsencode(graph_lock.resolve()) in retry.stderr,
@@ -265,12 +347,16 @@ def recover(repo, tool, command, names, expected, done):
             effects.append(('pin', path.suffix))
         elif path.suffix in ('.rev', '.pack') and not path.with_suffix('.idx').exists():
             effects.append(('orphan', path.suffix))
-    tables = repo.dot / 'reftable/tables.list'
-    if tables.exists():
-        current = set(tables.read_text().splitlines())
-        for path in tables.parent.glob('*.ref'):
-            if path.name not in current:
-                effects.append(('orphan', pattern(path.name)))
+    if stacks is not None:
+        current, remaining = table_inventory(repo)
+        check(current in stacks, ('torn retry table stack', current))
+        if not retry.returncode:
+            check(current == stacks[-1], ('retry differs from completed table stack', current, stacks[-1]))
+        for name in residue.keys() & remaining.keys():
+            check(remaining[name] == residue[name], ('changed unlisted table entry', name))
+        effects.extend(table_effects(remaining))
+        if remaining:
+            print('retry tables', tool.name, remaining, flush=True)
     return effects
 
 
@@ -318,6 +404,8 @@ def replay(base, trace, args):
     shutil.copytree(r.root, saved)
     command = COMMANDS[args.command]
     check(not locks(r), 'lock in seed')
+    initial = table_inventory(r, clean=True)[0] if refs == 'reftable' else None
+    stacks = None
     deadline = time.monotonic() + 480
     failures = []
     reference = {}
@@ -335,6 +423,13 @@ def replay(base, trace, args):
             check(not r.run(command, exe=tool).returncode, 'clean repeat refused')
             done.append(result(r))
             verify(r, names, expected)
+        if initial is not None:
+            # Expiry is disabled; the fixture can only retain or compact the original stack.
+            completed = table_inventory(r, clean=True)[0]
+            if control:
+                stacks = (initial, completed)
+            else:
+                check(completed == stacks[-1], ('clean table stack differs from Git', completed, stacks[-1]))
         ops = {op for op, *_ in targets}
         check('unlink' in ops and (args.command == 'prune' or 'write' in ops or
               tool == GIT and args.command == 'pack-refs' and 'rename' in ops), ('missing mutation coverage', ops))
@@ -365,6 +460,9 @@ def replay(base, trace, args):
                 old = next((r.dot / 'reftable').glob(Path(retire[2]).name.replace('#', '????????')))
             execute(r, trace, tool, command, retire, 'EIO', peer=old)
             verify(r, names, expected)
+        drafts = linked_drafts(targets)
+        if not control and tool != GIT and initial is not None and args.command in ('gc', 'pack-refs'):
+            check(drafts, 'missing post-link table unlink gate')
         check(not subset or set(subset) <= set(range(1, len(targets)+1)), ('missing requested site', subset))
         for number, target in enumerate(targets, 1):
             if subset and number not in subset:
@@ -375,11 +473,23 @@ def replay(base, trace, args):
             for error in args.error or ERRORS:
                 check(time.monotonic() < deadline, 'replay budget exceeded')
                 reset()
-                unexpected = execute(r, trace, tool, command, target, error, control=control)
+                rollback = not control and error != 'SIGKILL' and number in drafts
+                if rollback:
+                    original = original_tables(r)
+                unexpected = execute(r, trace, tool, command, target, error, control=control, rollback=rollback)
                 if unexpected is not None:
                     print('FAILED CONTROL', number, error, target[:3], *unexpected, flush=True)
                     failures.append(('control', number, error, unexpected[0]))
-                effects = recover(r, tool, command, names, expected, done)
+                if rollback:
+                    active, residue = table_inventory(r)
+                    unchanged = all(private_stamp(p, optional=True) == stamp for p, stamp in original.items())
+                    if not unchanged or active != initial or residue or locks(r):
+                        print('FAILED TABLE ROLLBACK', number, error, 'original stack', active == initial,
+                              'same generations', unchanged, 'residue', residue, flush=True)
+                        failures.append(('table rollback', number, error, sorted(residue)))
+                    else:
+                        print('PASS table rollback before retry', number, error, flush=True)
+                effects = recover(r, tool, command, names, expected, done, stacks=stacks)
                 if effects:
                     print('effects', tool.name, number, error, sorted(effects), flush=True)
                 if tool == FORI and ('pin', '.keep') in effects and error == 'SIGKILL':

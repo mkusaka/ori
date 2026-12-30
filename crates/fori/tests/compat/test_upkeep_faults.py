@@ -50,6 +50,101 @@ class RecoveryControls(unittest.TestCase):
         self.assertEqual(faults.extra_effects([pin, pin], []), [pin, pin])
 
 
+class TableRecovery(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = SimpleNamespace(dot=Path(tmp.name).resolve())
+        self.root = self.repo.dot / 'reftable'
+        self.root.mkdir()
+        self.repo.packs = self.repo.dot / 'packs'
+        self.repo.packs.mkdir()
+        self.listing = self.root / 'tables.list'
+        self.first = self.root / '0x000000000001-0x000000000004-12345678.ref'
+        self.last = self.root / '0x000000000005-0x000000000005-87654321.ref'
+        self.first.write_bytes(b'old')
+        self.last.write_bytes(b'new')
+        self.listing.write_text(self.first.name + '\n' + self.last.name + '\n')
+        self.stage = self.root / 'tmp_fori_42_1'
+        self.final = self.root / '0x000000000001-0x000000000005-abcdefab.ref'
+        self.layers = {b'old': {'range': (1, 4), ('log', b'HEAD', 1): None}, b'new': {'range': (5, 5)}}
+        decode = patch.object(faults, 'table', side_effect=self.layers.__getitem__)
+        decode.start()
+        self.addCleanup(decode.stop)
+        self.seed = faults.table_inventory(self.repo, clean=True)[0]
+
+    def test_unlisted_link_pair_is_not_a_single_temp(self):
+        self.stage.write_bytes(b'contents')
+        self.final.hardlink_to(self.stage)
+        stack, residue = faults.table_inventory(self.repo)
+        self.assertEqual(stack, self.seed)
+        self.assertEqual(residue[self.final.name], residue[self.stage.name])
+        orphan = ('orphan', faults.pattern(self.final.name))
+        draft = ('table-stage', 'written')
+        effects = faults.table_effects(residue)
+        self.assertCountEqual(effects, [orphan, draft, ('table-alias', (2, (orphan, draft)))])
+        self.assertTrue(faults.extra_effects(effects, [Counter([draft, orphan])]))
+        self.assertEqual(self.stage.stat().st_nlink, 2)
+        with self.assertRaisesRegex(AssertionError, 'unlisted table'):
+            faults.table_inventory(self.repo, clean=True)
+
+    def test_suffixes_and_multiplicity_are_not_discarded(self):
+        self.stage.touch()
+        self.final.with_suffix('.temp.a2c4e6').touch()
+        (self.root / 'tables.list.prev').write_bytes(b'prior')
+        (self.root / 'tables.list.lock').touch()
+        _, residue = faults.table_inventory(self.repo)
+        self.assertCountEqual(faults.table_effects(residue), [('table-stage', 'empty')] * 2 +
+                              [('table-extra', 'tables.list.prev')])
+        self.assertEqual(len(faults.locks(self.repo)), 1)
+
+    def test_listed_or_staged_aliases_are_not_followed(self):
+        self.stage.symlink_to(self.first)
+        with self.assertRaisesRegex(AssertionError, 'unexpected reftable entry'):
+            faults.table_inventory(self.repo)
+        self.stage.unlink()
+        self.stage.hardlink_to(self.first)
+        with self.assertRaisesRegex(AssertionError, 'not a private file'):
+            faults.table_inventory(self.repo)
+
+    def test_order_and_shadowed_records_survive_comparison(self):
+        self.listing.write_text(self.last.name + '\n' + self.first.name + '\n')
+        self.assertNotEqual(faults.table_inventory(self.repo)[0], self.seed)
+        self.listing.write_text(self.first.name + '\n' + self.last.name + '\n')
+        self.layers[b'old'] = {'range': (1, 4)}
+        self.assertNotEqual(faults.table_inventory(self.repo)[0], self.seed)
+
+    def test_gate_follows_the_link_not_a_fixed_ordinal(self):
+        link = ('link', 1, '.git/reftable/' + self.final.name, '')
+        remove = ('unlink', 1, '.git/reftable/tmp', '')
+        other = ('link', 1, '.git/objects/pack/other.pack', '')
+        self.assertEqual(faults.linked_drafts([other, remove, link, remove, link, other, remove]), {4})
+
+    def retry(self, run, stacks):
+        self.repo.run = run
+        self.repo.git = Mock()
+        with (redirect_stdout(StringIO()), patch.object(faults, 'verify'), patch.object(faults, 'result', return_value=1)):
+            faults.recover(self.repo, faults.GIT, 'pack-refs --all', None, None, [1], stacks=stacks)
+
+    def test_same_table_count_is_not_retry_success(self):
+        completed = (self.seed[0], list(reversed(self.seed[1])))
+        with self.assertRaisesRegex(AssertionError, 'differs from completed'):
+            self.retry(Mock(return_value=SimpleNamespace(returncode=0)), (self.seed, completed))
+
+    def test_substituted_stage_does_not_inherit_an_allowance(self):
+        self.stage.write_bytes(b'contents')
+        replacement = self.repo.dot / 'replacement'
+        replacement.write_bytes(self.stage.read_bytes())
+
+        def substitute(*args, **kwargs):
+            replacement.replace(self.stage)
+            return SimpleNamespace(returncode=0)
+
+        with self.assertRaisesRegex(AssertionError, 'changed unlisted'):
+            self.retry(substitute, (self.seed, self.seed))
+        self.assertEqual(self.stage.read_bytes(), b'contents')
+
+
 class RetryOwnership(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -65,7 +160,7 @@ class RetryOwnership(unittest.TestCase):
 
     def recover(self):
         with (redirect_stdout(StringIO()), patch.object(faults, 'verify'), patch.object(faults, 'result', return_value=1)):
-            return faults.recover(self.repo, faults.GIT, 'pack-refs --all', None, None, [1])
+            return faults.recover(self.repo, faults.GIT, 'pack-refs --all', None, None, [1], stacks=None)
 
     def test_only_unchanged_named_stage_can_be_a_matched_blocker(self):
         self.repo.run.side_effect = [self.denied, self.blocked]
