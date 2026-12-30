@@ -276,7 +276,9 @@ pub(crate) fn requested(target: Target, args: &[OsString]) -> Option<usize> {
         match arg.as_bytes() {
             b"--" => return patch.then_some(i),
             b"--patch" => patch = true,
-            b"--source" if target == Target::Restore => {
+            [b'-', b'-', name @ ..]
+                if target == Target::Restore && super::SOURCE.starts_with(name) && !super::STAGED.starts_with(name) =>
+            {
                 words.next();
             }
             b"--unified" | b"--inter-hunk-context" => {
@@ -290,7 +292,7 @@ pub(crate) fn requested(target: Target, args: &[OsString]) -> Option<usize> {
                     match c {
                         b'p' => patch = true,
                         b'q' | b'N' if target == Target::Reset => (),
-                        b'S' | b'W' if target == Target::Restore => (),
+                        b'S' | b'W' | b'q' if target == Target::Restore => (),
                         _ => {
                             if j + 1 == short.len() && (c == b'U' || (c == b's' && target == Target::Restore)) {
                                 words.next();
@@ -313,9 +315,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString], end:
     let mut input = crate::reset::PathInput::default();
     let mut overlay = false;
     let mut manual = false;
-    let mut source = None;
-    let mut staged = false;
-    let mut worktree = false;
+    let mut selection = super::Selection::default();
     let mut operands = Vec::new();
     fori_core::trace::mode(if target == Target::Reset { "patch-interactive" } else { "patch" });
     let mut context = -1;
@@ -350,14 +350,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString], end:
             {
                 overlay = value
             }
-            b"S" | b"--staged" if target == Target::Restore => staged = true,
-            b"W" | b"--worktree" if target == Target::Restore => worktree = true,
-            b"s" | b"--source" if target == Target::Restore => {
-                let Some(value) = flags.value() else { return Ok(ExitStatus::Usage) };
-                source = Some(value);
-            }
-            value if target == Target::Restore && value.starts_with(b"--source=") => {
-                source = value.strip_prefix(b"--source=")
+            raw if target == Target::Restore
+                && let Some(flag) = super::selection_option(raw) =>
+            {
+                if let Some(status) = selection.option(flag, || flags.value())? {
+                    return Ok(status);
+                }
             }
             _ => {
                 let mut parts = flag.splitn(2, |&b| b == b'=');
@@ -403,7 +401,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, target: Target, args: &[OsString], end:
     if overlay {
         return Err(Error::invalid("options '-p' and '--overlay' cannot be used together"));
     }
-    let target = match (staged, worktree) {
+    let source = selection.source;
+    let target = match selection.destinations()? {
         (true, true) => Target::RestoreBoth,
         (true, false) => Target::RestoreIndex,
         _ => target,

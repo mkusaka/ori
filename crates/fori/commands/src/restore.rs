@@ -106,6 +106,89 @@ pub(super) fn overlay_option(arg: &[u8]) -> Option<bool> {
     }
 }
 
+#[derive(Default)]
+struct Selection<'a> {
+    staged: Option<bool>,
+    work: Option<bool>,
+    source: Option<&'a [u8]>,
+    quiet: bool,
+}
+
+const SOURCE: &[u8] = b"source";
+const STAGED: &[u8] = b"staged";
+const WORKTREE: &[u8] = b"worktree";
+const QUIET: &[u8] = b"quiet";
+
+fn selection_option(flag: &[u8]) -> Option<&[u8]> {
+    if let Some(name) = flag.strip_prefix(b"--") {
+        let name = name.strip_prefix(b"no-").unwrap_or(name);
+        return matches!(name, [b's' | b'w' | b'q', ..]).then_some(flag);
+    }
+    let short = flag.strip_prefix(b"-").unwrap_or(flag);
+    matches!(short, [b'S' | b'W' | b's' | b'q', ..]).then_some(short)
+}
+
+impl<'a> Selection<'a> {
+    fn option(&mut self, flag: &'a [u8], next: impl FnOnce() -> Option<&'a [u8]>) -> Result<Option<ExitStatus>> {
+        if let Some(long) = flag.strip_prefix(b"--") {
+            let names = &[SOURCE, STAGED, WORKTREE, QUIET];
+            let Some((name, enabled)) = crate::options::long_option(long, names)? else {
+                return Ok(Some(ExitStatus::Usage));
+            };
+            let value = long.splitn(2, |&c| c == b'=').nth(1);
+            if name == SOURCE && enabled {
+                let Some(value) = value.or_else(next) else {
+                    eprintln!("error: option `source' requires a value");
+                    return Ok(Some(ExitStatus::Usage));
+                };
+                self.source = Some(value);
+            } else if value.is_some() {
+                return crate::options::no_value(name, enabled).map(Some);
+            } else {
+                match name {
+                    SOURCE => self.source = None,
+                    STAGED => self.staged = Some(enabled),
+                    WORKTREE => self.work = Some(enabled),
+                    QUIET => self.quiet = enabled,
+                    _ => return Err(Error::unsupported("restore option")),
+                }
+            }
+        } else {
+            for (i, c) in flag.iter().enumerate() {
+                match c {
+                    b'S' => self.staged = Some(true),
+                    b'W' => self.work = Some(true),
+                    b'q' => self.quiet = true,
+                    b's' => {
+                        let tail = &flag[i + 1..];
+                        self.source = if tail.is_empty() { next() } else { Some(tail) };
+                        if self.source.is_none() {
+                            eprintln!("error: switch `s' requires a value");
+                            return Ok(Some(ExitStatus::Usage));
+                        }
+                        break;
+                    }
+                    _ => return Err(Error::unsupported("restore option")),
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn destinations(&self) -> Result<(bool, bool)> {
+        // Worktree is the default only when neither destination was mentioned.
+        let staged = self.staged.unwrap_or(false);
+        let work = self.work.unwrap_or(self.staged.is_none());
+        if !staged && !work {
+            return Err(Error::invalid("neither '--staged' or '--worktree' is specified"));
+        }
+        if self.source == Some(b"") {
+            return Err(Error::invalid("could not resolve ''"));
+        }
+        Ok((staged, work))
+    }
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if let Some(end) = patch::requested(patch::Target::Restore, args) {
         return patch::run(ctx, patch::Target::Restore, args, end);
@@ -146,6 +229,7 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
         recurse: ctx.repo.config.boolean("submodule.recurse", false)?,
         ..Options::default()
     };
+    let mut selection = Selection::default();
     let mut input = crate::reset::PathInput::default();
     let mut incompatible = None;
     let mut args = args.iter();
@@ -162,18 +246,18 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
                 }
             }
             flag if checkout && let Some(option) = crate::switch::detach_option(flag) => incompatible = Some(option),
-            b"--worktree" | b"-W" if !checkout => opts.work = true,
-            flag if let Some(overlay) = overlay_option(flag) => opts.overlay = overlay,
-            b"--staged" | b"-S" if !checkout => opts.staged = true,
-            b"-SW" | b"-WS" if !checkout => (opts.work, opts.staged) = (true, true),
-            b"--source" | b"-s" if !checkout => {
-                let Some(name) = args.next() else { return Ok(ExitStatus::Usage) };
-                opts.source = Some(name.as_bytes());
+            raw if !checkout
+                && raw.starts_with(b"-")
+                && let Some(flag) = selection_option(raw) =>
+            {
+                if let Some(status) = selection.option(flag, || args.next().map(|a| a.as_bytes()))? {
+                    return Ok(status);
+                }
             }
-            name if !checkout && name.starts_with(b"--source=") => opts.source = name.strip_prefix(b"--source="),
+            flag if let Some(overlay) = overlay_option(flag) => opts.overlay = overlay,
             b"--ours" | b"-2" if checkout || opts.stage == 0 => opts.stage = 2,
             b"--theirs" | b"-3" if checkout || opts.stage == 0 => opts.stage = 3,
-            b"--quiet" | b"-q" => (opts.quiet, opts.count) = (true, false),
+            b"--quiet" | b"-q" if checkout => (opts.quiet, opts.count) = (true, false),
             b"--ignore-unmerged" if !checkout => opts.ignore_unmerged = true,
             b"--ignore-skip-worktree-bits" => opts.ignore_skip = true,
             b"--no-progress" if checkout => (),
@@ -198,6 +282,11 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
             }
             _ => return Err(Error::unsupported(if checkout { "path checkout option" } else { "restore option" })),
         }
+    }
+    if !checkout {
+        (opts.staged, opts.work) = selection.destinations()?;
+        opts.source = selection.source;
+        opts.quiet = selection.quiet;
     }
     opts.merge |= opts.style.is_some();
     if (opts.stage != 0 || opts.merge) && (opts.staged || opts.source.is_some()) || opts.merge && opts.stage != 0 {
@@ -231,9 +320,8 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
     dispatch(ctx, opts)
 }
 
-fn dispatch(ctx: &Context<'_>, mut opts: Options<'_>) -> Result<ExitStatus> {
+fn dispatch(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     fori_core::trace::mode("path");
-    opts.work |= !opts.staged;
     if opts.paths.is_empty() {
         return Err(Error::invalid("you must specify path(s) to restore"));
     }

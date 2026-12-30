@@ -1747,6 +1747,73 @@ def invalid_path_file(r, command, args):
     assert os.path.samestat(original, path.stat()) and path.read_bytes() == b'local edits\n'
 
 
+def restore_selection(case, patch):
+    @pin_replaced
+    def scenario(r):
+        names = ('a', 'b', '-sHEAD', '--no-source', '--no-staged', '-qW')
+        for name in names:
+            os.utime(r.write(name, b'base\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        for name in names:
+            os.utime(r.write(name, b'staged\n'), (1577880010,) * 2)
+        r.setup('add', '.')
+        edits = {name: r.write(name, b'unsaved edits\n').stat() for name in names}
+        r.write('list', b'a\n')
+        args, result = {
+            'source': (['-sHEAD'], 'tree'),
+            'attached': (['-qWsHEAD'], 'tree'),
+            'detached': (['-qSs', 'HEAD'], 'index'),
+            'both': (['-WqS'], 'both'),
+            'repeat': (['-SSqS'], 'index'),
+            'work': (['-SW', '--no-staged'], 'work'),
+            'index': (['-SW', '--no-worktree'], 'index'),
+            'enable': (['--no-staged', '--no-worktree', '-W'], 'work'),
+            'abbrev': (['--st', '--no-w', '--q'], 'index'),
+            'abbrev-source': (['--so', 'HEAD', '--w'], 'tree'),
+            'abbrev-clear': (['-sHEAD', '--no-so', '-qW'], 'work'),
+            'clear': (['--source=HEAD', '--no-source'], 'work'),
+            'clear-index': (['-sabsent', '--no-source', '-S'], 'index'),
+            'clear-both': (['-sabsent', '--no-source', '-SW'], 'both'),
+            'replace': (['-sabsent', '--no-source', '-sHEAD'], 'tree'),
+            'quiet': (['-q', '--no-quiet', '--quiet', '-W'], 'work'),
+            'disable': (['-SW', '--no-worktree', '--no-staged'], 'error'),
+            'disable-work': (['--no-worktree'], 'error'),
+            'disable-index': (['--no-staged'], 'error'),
+            'negative-value': (['--no-so=HEAD'], 'error'),
+            'bad-value': (['--st=yes'], 'error'),
+            'empty-source': (['--source='], 'error'),
+            'missing-value': (['-s'], 'error'),
+            'literal': (['-qW'], 'work'),
+            'list': (['-qWsHEAD', '--pathspec-from-file=list'], 'tree'),
+            'list-index': (['-SW', '--no-w', '--pathspec-from-file=list'], 'index'),
+            'cluster': (['-qSp'], 'index'),
+            'cluster-source': (['-WqpsHEAD'], 'tree'),
+            'source-before': (['--so', 'HEAD', '-p'], 'tree'),
+        }[case]
+        if patch and case not in ('cluster', 'cluster-source', 'source-before'):
+            args.insert(0, '-p')
+        if case not in ('missing-value', 'list', 'list-index'):
+            args.extend(['--', '-sHEAD' if case == 'literal' else 'a'])
+        before = (r.root/'.git/index').read_bytes()
+        head = r.setup('reflog', '--format=%H', 'HEAD')
+        yield step('restore', *args, data=b'y\ny\n')
+        assert r.setup('reflog', '--format=%H', 'HEAD') == head and not (r.root/'.git/index.lock').exists()
+        if result == 'error':
+            assert (r.root/'.git/index').read_bytes() == before
+        for name, original in edits.items():
+            chosen = name == ('-sHEAD' if case == 'literal' else 'a')
+            # A divergent combined patch falls back to the worktree only.
+            index = chosen and (result == 'index' or result == 'both' and not patch)
+            assert r.setup('show', ':' + name) == (b'base\n' if index else b'staged\n')
+            path = r.root/name
+            if not chosen or result in ('error', 'index'):
+                assert os.path.samestat(original, path.stat()) and path.read_bytes() == b'unsaved edits\n'
+            else:
+                assert path.read_bytes() == (b'staged\n' if result == 'work' else b'base\n')
+    return scenario
+
+
 @pin_replaced
 def restore(r):
     seed(r)
@@ -6822,6 +6889,13 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{'checkout-index.stage-' + case: lambda r, case=case: index_stage_refresh(r, case)
             for case in ('base', 'all', 'stdin', 'repeat', 'prefix-digit', 'partial', 'blocked', 'missing', 'invalid')},
          'restore.paths': restore, 'restore.list-targets': restore_list_targets,
+         **{f'restore.selection-{mode}-{case}': restore_selection(case, mode == 'patch')
+            for mode in ('paths', 'patch')
+            for case in ('source', 'attached', 'detached', 'both', 'repeat', 'work', 'index', 'enable', 'abbrev',
+                         'abbrev-source', 'abbrev-clear', 'clear', 'clear-index', 'clear-both', 'replace', 'quiet',
+                         'disable', 'disable-work', 'disable-index', 'negative-value', 'bad-value', 'empty-source',
+                         'missing-value', 'literal') + (('list', 'list-index') if mode == 'paths' else
+                                                       ('cluster', 'cluster-source', 'source-before'))},
          **{f'{cmd}.optional-list-{case}': lambda r, cmd=cmd, case=case: optional_paths(r, cmd, case)
             for cmd in ('restore', 'checkout', 'reset')
             for case in ('present', 'detached', 'explicit', 'previous', 'replace', 'negated', 'clear', 'nul',

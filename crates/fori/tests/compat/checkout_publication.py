@@ -12,7 +12,7 @@ from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 
 
 def path_inputs(base, trace, kind):
-    table = kind in ('linked', 'delete', 'checkout-list', 'checkout-optional', 'overlay-both')
+    table = kind in ('linked', 'delete', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     names = ('one', 'two')
     if kind == 'patch-names':
@@ -30,6 +30,8 @@ def path_inputs(base, trace, kind):
            'patch': 'checkout -p -- one two', 'patch-unlock': 'restore -p --source=HEAD -- one two',
            'patch-options': 'checkout -p one -U1 two',
            'patch-list': 'checkout --pathspec-fr -- -p --pathspec-from-file= -- one two',
+           'selection-both': 'restore -qSWsabsent --no-source -- one two',
+           'patch-selection': 'restore -qSWp --no-st --so HEAD --no-source -- one two',
            'patch-manual': 'checkout -p one --no-auto-advance two',
            'patch-binary': 'restore -p -- one picture two',
            'patch-names': ['checkout', '-p', '--', *names],
@@ -40,7 +42,7 @@ def path_inputs(base, trace, kind):
     writer = 'reset-hard' if kind == 'hard' else 'restore'
     args = argv(FORI, cmd)
     answers = {'patch': b'y\ny\n', 'patch-unlock': b'y\ny\n', 'patch-options': b'y\ny\ny\n',
-               'patch-binary': b'y\ny\n', 'patch-names': b'y\ny\n', 'patch-list': b'y\ny\n',
+               'patch-binary': b'y\ny\n', 'patch-names': b'y\ny\n', 'patch-list': b'y\ny\n', 'patch-selection': b'y\ny\n',
                'patch-manual': b'n\n>\ny\n<\ny\nq\n', 'restore-list': b'two\r\n"\\157ne"\n',
                'checkout-list': b'two\0one\0'}.get(kind, b'')
     if kind == 'delete':
@@ -57,11 +59,13 @@ def path_inputs(base, trace, kind):
         (seed.dot/'info/attributes').write_bytes(b'picture -diff\n')
     if kind.startswith('overlay-'):
         extra = 'added'
+    if kind == 'patch-selection':
+        extra = '--no-st'
     if extra:
         (seed.root/extra).write_bytes(b'staged addition\n')
         seed.git(f'add -- {extra}')
         (seed.root/extra).write_bytes(b'unsaved addition\n')
-    if kind == 'patch-unlock':
+    if kind in ('patch-unlock', 'selection-both'):
         for name in names:
             (seed.root/name).write_bytes(b'other staged content\n')
         seed.git('add one two')
@@ -71,7 +75,7 @@ def path_inputs(base, trace, kind):
         a, b = [r.root/n for n in names]
         r.env.update(OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
         a.write_bytes(b'unsaved first\n')
-        if kind in ('linked', 'checkout-list', 'checkout-optional', 'overlay-both'):
+        if kind in ('linked', 'checkout-list', 'checkout-optional', 'overlay-both', 'selection-both'):
             b.unlink()
             os.link(a, b)
         else:
@@ -92,7 +96,9 @@ def path_inputs(base, trace, kind):
     if kind != 'delete':
         targets.extend(next(s for s in sites if s[0] == op and s[2] == name)
                        for op, name in [('write', names[0]), ('close', names[1])])
-    if kind in ('patch', 'patch-options', 'patch-manual', 'patch-binary', 'patch-names', 'patch-list'):
+    if kind == 'selection-both':
+        check([control.git('show :' + name) for name in names] == [b'one', b'two'], cmd)
+    if kind in ('patch', 'patch-options', 'patch-manual', 'patch-binary', 'patch-names', 'patch-list', 'patch-selection'):
         # Fully restored files publish refreshed stats; mismatched staged blobs still require checked unlock.
         targets.extend(next(s for s in sites if s[0] == op and s[2] == '.git/index.lock') for op in ('write', 'close'))
         targets.append(next(s for s in sites if s[0] == 'rename' and s[2] == '.git/index'))
@@ -592,6 +598,34 @@ def binary_patch_inputs(base, trace):
                     check(not two.exists(), case)
             check(not (r.dot/'index.lock').exists() and not list(r.dot.glob('.fori-stage-*')), case)
             r.git('fsck --strict')
+
+
+def restore_selection_preflight(base, trace, table):
+    r = Repo(base, FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    names = ('one', 'two', '-p', '--no-staged', '-qW')
+    for name in names:
+        (r.root/name).write_bytes(b'staged edit\n')
+    r.git(['add', '--', *names])
+    originals = {}
+    for name in names:
+        path = r.root/name
+        path.write_bytes(b'unsaved edits\n')
+        originals[path] = path.stat()
+    index = r.dot/'index'
+    before = index.read_bytes(), r.oid(), r.git('reflog --format=%H HEAD')
+    for patch in ([], ['-p']):
+        for args, status in [(['-qSW', '--no-staged', '--no-worktree'], 128), (['--no-worktree'], 128),
+                             (['-qS', '--no-staged'], 128), (['--so', '-p'], 128), (['--s'], 129),
+                             (['--no-so=HEAD'], 129), (['--worktree=yes'], 129), (['--source='], 128)]:
+            cmd = ['restore', *patch, *args, '--', 'one', 'two']
+            p = r.run(cmd, b'y\ny\n', exe=FORI)
+            check(p.returncode == status and p.stderr and not p.stdout, (cmd, p))
+            check(before == (index.read_bytes(), r.oid(), r.git('reflog --format=%H HEAD')), cmd)
+            for path, original in originals.items():
+                check(os.path.samestat(original, path.stat()) and path.read_bytes() == b'unsaved edits\n', path)
+            check(not list(r.dot.glob('.fori-stage-*')), cmd)
+            writers.check_locks(r)
+    r.git('fsck --strict')
 
 
 def patch_list_preflight(base, trace, table):
@@ -2815,6 +2849,7 @@ if __name__ == '__main__':
             optional_list_preflight(root/f'optional-list-{table}', trace, table)
         path_list_preflight(root/'path-list-preflight', trace)
         for table in (False, True):
+            restore_selection_preflight(root/f'restore-selection-{table}', trace, table)
             patch_list_preflight(root/f'patch-list-{table}', trace, table)
             reset_patch_inputs(root/f'reset-patch-{table}', trace, table)
             reset_patch_inputs(root/f'reset-manual-{table}', trace, table, manual=True)
@@ -2838,7 +2873,8 @@ if __name__ == '__main__':
         overlay_preflight(root/'overlay-preflight', trace)
         for kind in ('work', 'linked', 'index', 'delete', 'patch', 'restore-list', 'checkout-list',
                      'restore-optional', 'checkout-optional',
-                     'overlay-work', 'overlay-both', 'patch-unlock', 'patch-options', 'patch-list', 'patch-manual', 'patch-binary',
+                     'selection-both', 'patch-selection', 'overlay-work', 'overlay-both', 'patch-unlock',
+                     'patch-options', 'patch-list', 'patch-manual', 'patch-binary',
                      'patch-names'):
             path_inputs(root/f'paths-{kind}', trace, kind)
         print('Path checkout restored local edits across retirement, write and publication failures')
