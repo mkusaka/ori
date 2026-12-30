@@ -40,15 +40,19 @@ pub(super) struct Parent(Vec<(PathBuf, Option<Stamp>)>);
 
 impl Parent {
     pub(super) fn capture(ctx: &Context<'_>) -> Result<Self> {
-        let layout = &ctx.repo.layout;
+        let mut inputs = Self::configuration(&ctx.repo.layout)?;
+        for path in [ctx.repo.layout.index_file.clone(), ctx.root()?.join(".gitmodules")] {
+            let stamp = Stamp::get(&path)?;
+            inputs.0.push((path, stamp));
+        }
+        Ok(inputs)
+    }
+
+    pub(super) fn configuration(layout: &fori_repo::Layout) -> Result<Self> {
         let mut inputs = Vec::new();
-        for path in [
-            layout.index_file.clone(),
-            ctx.root()?.join(".gitmodules"),
-            layout.common_dir.join("config"),
-            layout.git_dir.join("config.worktree"),
-            layout.git_dir.join("HEAD"),
-        ] {
+        for path in
+            [layout.common_dir.join("config"), layout.git_dir.join("config.worktree"), layout.git_dir.join("HEAD")]
+        {
             let stamp = Stamp::get(&path)?;
             inputs.push((path, stamp));
         }
@@ -67,13 +71,17 @@ impl Parent {
     }
 
     pub(super) fn check(&self, repo: &Repository) -> Result<()> {
+        self.check_layout(&repo.layout)
+    }
+
+    pub(super) fn check_layout(&self, layout: &fori_repo::Layout) -> Result<()> {
         for (path, stamp) in &self.0 {
             if Stamp::get(path)? != *stamp {
                 return Err(Error::invalid("superproject changed during submodule update"));
             }
         }
-        let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing superproject root"))?;
-        if Repository::resolve_child_git_dir(root)?.as_ref() != Some(&repo.layout.git_dir) {
+        let root = layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing superproject root"))?;
+        if Repository::resolve_child_git_dir(root)?.as_ref() != Some(&layout.git_dir) {
             return Err(Error::invalid("superproject gitdir changed during submodule update"));
         }
         Ok(())

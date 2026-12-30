@@ -74,6 +74,8 @@ pub(super) fn run(
     }
     let root = ctx.root()?;
     mapping::directory(root, path)?;
+    let file = root.join(".gitmodules");
+    let stamp = crate::prune_packed::Stamp::get(&file)?.ok_or_else(|| Error::invalid("missing .gitmodules"))?;
     let (bytes, permissions) = mapping::contents(root)?.ok_or_else(|| Error::invalid("missing .gitmodules"))?;
     let manifest = mapping::parse(&bytes)?;
     let modules = mapping::by_path(&manifest)?;
@@ -85,6 +87,7 @@ pub(super) fn run(
     })?;
     let name = std::str::from_utf8(module.name).map_err(|_| Error::unsupported("non-UTF-8 module name"))?;
     let key = format!("submodule.{name}.{}", if url { "url" } else { "branch" });
+    let parent = url.then(|| super::sync::Inputs::capture(ctx)).transpose()?;
     let sync = url && super::Selection::new(ctx, &[])?.active(ctx, module.name, path)?;
     let mut updated = Vec::new();
     let req = Request::Pair { key: key.as_bytes(), value, matcher: Matcher::Any, all: false, append: false };
@@ -110,9 +113,14 @@ pub(super) fn run(
         }
         Err(e) => return Err(e),
     };
-    let configs = plan.prepare()?;
+    let configs = plan.prepare(ctx, parent)?;
+    if !stamp.matches(&file) {
+        return Err(Error::invalid(".gitmodules changed during edit"));
+    }
     manifest.publish()?;
-    configs.publish()?;
+    configs.publish().inspect_err(|_| {
+        eprintln!("error: published .gitmodules; check submodule URLs before retrying");
+    })?;
     ctx.out.write_all(&plan.messages).map_err(output_error)?;
     Ok(ExitStatus::Success)
 }

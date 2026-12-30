@@ -91,6 +91,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, cached: bool,
         return Err(Error::unsupported("submodule with both prefix and super-prefix"));
     }
     if op == Operation::Sync {
+        let parent = sync::Inputs::capture(ctx)?;
         let mut plan = sync::Plan { quiet, recursive, super_prefix, ..Default::default() };
         let matched = match ctx.repo.layout.format {
             Format::Sha1 => plan.visit::<Sha1>(ctx, &paths, None, 0)?,
@@ -99,7 +100,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, cached: bool,
         if !matched {
             return Ok(ExitStatus::Failure);
         }
-        plan.prepare()?.publish()?;
+        plan.prepare(ctx, Some(parent))?.publish()?;
         ctx.out.write_all(&plan.messages).map_err(output_error)?;
         return Ok(ExitStatus::Success);
     }

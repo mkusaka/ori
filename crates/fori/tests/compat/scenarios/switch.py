@@ -5686,6 +5686,26 @@ def module_helper_init(r):
     assert r.setup('config', 'submodule.sub.url').strip().endswith(b'/child')
 
 
+def module_sync_edits(r):
+    registered_child(r)
+    r.setup('remote', 'add', 'origin', 'host:team/project')
+    r.setup('-C', 'sub', 'remote', 'rename', 'origin', 'source')
+    r.setup('-C', 'sub', 'remote', 'add', 'other', 'host:keep')
+    index = r.setup('ls-files', '--stage')
+    yield step('submodule', 'set-url', 'sub', '../new')
+    assert r.setup('config', '-f', '.gitmodules', 'submodule.sub.url') == b'../new\n'
+    assert r.setup('config', 'submodule.sub.url') == b'host:team/new\n'
+    assert r.setup('-C', 'sub', 'config', 'remote.source.url') == b'host:team/new\n'
+    yield step('submodule--helper', 'set-branch', '-b', 'topic', 'sub')
+    assert r.setup('config', '-f', '.gitmodules', 'submodule.sub.branch') == b'topic\n'
+    r.setup('config', '-f', '.gitmodules', 'submodule.sub.url', '../next')
+    yield step('submodule', 'sync', '--recursive')
+    assert r.setup('config', 'submodule.sub.url') == b'host:team/next\n'
+    assert r.setup('-C', 'sub', 'config', 'remote.source.url') == b'host:team/next\n'
+    assert r.setup('-C', 'sub', 'config', 'remote.other.url') == b'host:keep\n'
+    assert r.setup('ls-files', '--stage') == index
+
+
 def module_helper_sync(r):
     registered_child(r)
     helper = ('submodule--helper', 'sync')
@@ -7035,6 +7055,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.helper-force': module_helper_force,
          'submodule.helper-init': module_helper_init,
          'submodule.helper-sync': module_helper_sync,
+         'submodule.sync-edits': module_sync_edits,
          'submodule.helper-abbreviations': module_helper_abbreviations,
          'submodule.foreach-label': module_foreach_label,
          'submodule.deinit-helper': module_deinit_helper,

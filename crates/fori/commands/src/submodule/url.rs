@@ -24,12 +24,18 @@ pub(super) fn resolve_relative<'a>(ctx: &Context<'_>, value: &'a [u8], warn: boo
     relative(base.unwrap_or(ctx.root()?.as_os_str().as_bytes()), value).map(Cow::Owned)
 }
 
+pub(super) fn branch(layout: &fori_repo::Layout) -> Result<Vec<u8>> {
+    match layout.format {
+        Format::Sha1 => Ok(revision::head::<Sha1>(layout)?.name),
+        Format::Sha256 => Ok(revision::head::<Sha256>(layout)?.name),
+    }
+}
+
 pub(super) fn default_remote(repo: &fori_repo::Repository) -> Result<&[u8]> {
-    let layout = &repo.layout;
-    let branch = match layout.format {
-        Format::Sha1 => revision::head::<Sha1>(layout)?.name,
-        Format::Sha256 => revision::head::<Sha256>(layout)?.name,
-    };
+    remote_for_branch(repo, &branch(&repo.layout)?)
+}
+
+pub(super) fn remote_for_branch<'a>(repo: &'a fori_repo::Repository, branch: &[u8]) -> Result<&'a [u8]> {
     let config = &repo.config;
     let remote = branch
         .strip_prefix(b"refs/heads/")

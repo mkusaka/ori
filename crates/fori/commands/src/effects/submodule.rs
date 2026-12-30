@@ -25,10 +25,21 @@ struct PreparedConfig {
 }
 
 impl PreparedConfig {
-    fn close(path: &Path, original: Image, lock: Lock, bytes: &[u8]) -> Result<Self> {
-        let meta = lock.file().metadata().map_err(|e| Error::io("inspect", lock.path(), e))?;
-        let prepared = Image::new(&meta, bytes)?;
-        Ok(Self { path: path.to_owned(), original, lock: lock.close()?, prepared })
+    fn write(path: PathBuf, original: Image, mut lock: Lock, mode: Permissions, bytes: &[u8]) -> Result<Self> {
+        let written = lock.write_all(bytes).and_then(|()| lock.file().set_permissions(mode));
+        let (lock, draft) = super::seal_draft(lock, bytes, "inspect submodule draft")?;
+        written.map_err(|e| Error::io("prepare submodule file", &path, e))?;
+        Ok(Self { path, original, lock, prepared: Image::new(&draft, bytes)? })
+    }
+
+    fn check(&self) -> Result<()> {
+        self.prepared.check(self.lock.path())?;
+        self.original.check(&self.path)
+    }
+
+    fn publish(self) -> Result<()> {
+        self.check()?;
+        self.lock.commit()
     }
 }
 
@@ -43,7 +54,8 @@ impl Configs {
     pub(crate) fn sync(changes: &BTreeMap<PathBuf, sync::Edits>) -> Result<Self> {
         let mut locks = Vec::new();
         for (file, edits) in changes {
-            let mut lock = Lock::take(file, FileMode::Private)?;
+            let lock = Lock::take(file, FileMode::Private)?;
+            lock.protect_empty()?;
             let (mut old, meta) = read(file, CONFIG_LIMIT)?;
             let original = Image::new(&meta, &old)?;
             let mut new = Vec::new();
@@ -55,18 +67,24 @@ impl Configs {
                 }
                 std::mem::swap(&mut old, &mut new);
             }
-            lock.write_all(&old).map_err(|e| Error::io("write", file, e))?;
-            lock.file().set_permissions(meta.permissions()).map_err(|e| Error::io("chmod", file, e))?;
-            locks.push(PreparedConfig::close(file, original, lock, &old)?);
+            locks.push(PreparedConfig::write(file.clone(), original, lock, meta.permissions(), &old)?);
         }
-        Ok(Self(locks))
+        let configs = Self(locks);
+        configs.check()?;
+        Ok(configs)
+    }
+
+    fn check(&self) -> Result<()> {
+        self.0.iter().try_for_each(PreparedConfig::check)
     }
 
     pub(crate) fn publish(self) -> Result<()> {
-        for PreparedConfig { path, original, lock, prepared } in self.0 {
-            prepared.check(lock.path())?;
-            original.check(&path)?;
-            lock.commit()?;
+        for (published, config) in self.0.into_iter().enumerate() {
+            config.publish().inspect_err(|_| {
+                if published != 0 {
+                    eprintln!("error: published {published} submodule configuration file(s); check remaining configs");
+                }
+            })?;
         }
         Ok(())
     }
@@ -78,32 +96,20 @@ impl Deinit {
     pub(crate) fn prepare(edits: Vec<(PathBuf, Vec<u8>, Vec<u8>)>) -> Result<Self> {
         let mut locks = Vec::new();
         for (path, before, after) in edits {
-            let mut lock = Lock::take(&path, FileMode::Private)?;
+            let lock = Lock::take(&path, FileMode::Private)?;
             lock.protect_empty()?;
             let (current, meta) = read(&path, CONFIG_LIMIT)?;
             if current != before {
                 return Err(Error::invalid("configuration changed during deinit"));
             }
-            let written = lock.write_all(&after).and_then(|()| lock.file().set_permissions(meta.permissions()));
-            let (lock, draft) = super::seal_draft(lock, &after, "inspect deinit config")?;
-            written.map_err(|e| Error::io("prepare deinit config", &path, e))?;
-            locks.push(PreparedConfig {
-                path,
-                original: Image::new(&meta, &current)?,
-                lock,
-                prepared: Image::new(&draft, &after)?,
-            });
+            let original = Image::new(&meta, &current)?;
+            locks.push(PreparedConfig::write(path, original, lock, meta.permissions(), &after)?);
         }
         Ok(Self(Configs(locks)))
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        let Self(Configs(configs)) = self;
-        for config in configs {
-            config.prepared.check(config.lock.path())?;
-            config.original.check(&config.path)?;
-        }
-        Ok(())
+        self.0.check()
     }
 
     pub(crate) fn create(&self, path: PathBuf) -> Result<()> {
@@ -219,22 +225,22 @@ fn busy_child_config_aborts_manifest_and_parent() -> std::result::Result<(), Box
     Ok(())
 }
 
-pub(crate) struct Manifest(fori_core::ClosedLock);
+pub(crate) struct Manifest(PreparedConfig);
 
 impl Manifest {
     pub(crate) fn prepare(root: &Path, bytes: &[u8], permissions: Permissions, updated: &[u8]) -> Result<Self> {
         let file = root.join(".gitmodules");
-        let mut lock = Lock::take(&file, FileMode::Normal)?;
-        if manifest_contents(root)?.is_none_or(|(now, mode)| now != bytes || mode != permissions) {
+        let lock = Lock::take(&file, FileMode::Private)?;
+        lock.protect_empty()?;
+        let (now, meta) = read(&file, CONFIG_LIMIT)?;
+        if now != bytes || meta.permissions() != permissions {
             return Err(Error::invalid(".gitmodules changed during edit"));
         }
-        lock.file().set_permissions(permissions).map_err(|e| Error::io("chmod", &file, e))?;
-        lock.write_all(updated).map_err(|e| Error::io("write", &file, e))?;
-        Ok(Self(lock.close()?))
+        let original = Image::new(&meta, bytes)?;
+        PreparedConfig::write(file, original, lock, permissions, updated).map(Self)
     }
 
     pub(crate) fn publish(self) -> Result<()> {
-        let Self(lock) = self;
-        lock.commit()
+        self.0.publish()
     }
 }

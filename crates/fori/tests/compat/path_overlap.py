@@ -1269,6 +1269,104 @@ def deinit_peers(base, trace, table):
             deinit_peer(base/str(force)/case, trace, table, case, force, seed)
 
 
+def sync_peer(base, trace, table, action, case, seed):
+    r = Repo(base, FORI, trace, table, seed=seed)
+    manifest = r.root/'.gitmodules'
+    parent = r.dot/'config'
+    child = r.dot/'modules/sub/config'
+    draft = {'manifest-draft': r.root/'.gitmodules.lock', 'empty-manifest': r.root/'.gitmodules.lock',
+             'parent-draft': r.dot/'config.lock', 'empty-config': child.with_name('config.lock'),
+             'late-draft': child.with_name('config.lock')}.get(case)
+    command = {'sync': 'sync --recursive', 'set-url': 'set-url sub ../changed',
+               'set-branch': 'set-branch -b topic sub'}[action]
+    check(r.git('-C sub rev-parse --show-ref-format') == seed.env['GIT_DEFAULT_REF_FORMAT'].encode(), case)
+    gate = 'after-create modules/sub/config.lock'
+    if case == 'populate':
+        (r.root/'sub/.git').rename(base/'pointer')
+        gate = 'after-create /.git/config.lock'
+    if action == 'set-branch' or case == 'empty-manifest':
+        gate = 'after-create /.gitmodules.lock'
+    if case == 'private':
+        manifest.chmod(0o600)
+    if case.startswith('late-'):
+        gate = 'after-rename /.git/config'
+    saved = []
+
+    def image():
+        paths = [manifest, parent, child, r.dot/'index', r.root/'sub/.git']
+        if draft:
+            paths.append(draft)
+        return [(path, path.stat().st_ino, path.read_bytes()) for path in paths]
+
+    def peer():
+        if case == 'private':
+            check(not (r.root/'.gitmodules.lock').stat().st_mode & 0o077, 'public manifest draft')
+        if case.startswith('late-'):
+            check(b'changed' in parent.read_bytes() and b'changed' not in child.read_bytes(), 'not between configs')
+        if draft:
+            with draft.open('r+b') as out:
+                out.write(b'# peer\n')
+        elif case in ('manifest', 'parent', 'child', 'late-child'):
+            with {'manifest': manifest, 'parent': parent}.get(case, child).open('ab') as out:
+                out.write(b'# peer\n')
+        elif case == 'replace':
+            shutil.copy2(manifest, base/'copy')
+            (base/'copy').replace(manifest)
+        elif case in ('head', 'child-head'):
+            prefix = '-C sub ' if case == 'child-head' else ''
+            r.git(prefix + 'symbolic-ref HEAD refs/heads/peer')
+        elif case == 'index':
+            r.git('update-index --cacheinfo 160000,' + r.a + ',sub')
+        elif case == 'populate':
+            (base/'pointer').rename(r.root/'sub/.git')
+        elif case == 'gitfile':
+            (r.root/'sub/.git').write_bytes(b'gitdir: ../.git/modules/other\n')
+        elif case in ('unrelated', 'private'):
+            r.git('update-ref refs/heads/unrelated HEAD^')
+        else:
+            raise AssertionError(case)
+        saved.append(image())
+
+    result = r.overlap('submodule ' + command, gate, 'rev-parse HEAD', pause_candidate=True,
+                       receipt=peer, success=(case in ('unrelated', 'private'), True))
+    check(len(saved) == 1 and not result[1], ('missed sync gate', case, result, r.errors))
+    if case == 'private':
+        check(not result[0] and not manifest.stat().st_mode & 0o077, 'public manifest')
+        check(r.git('config -f .gitmodules submodule.sub.branch') == b'topic', 'missing branch edit')
+    elif case == 'unrelated':
+        check(not result[0] and all(b'changed' in p.read_bytes() for p in (parent, child)), ('sync control', result))
+        check(r.oid('unrelated') == r.b, 'lost unrelated ref')
+    else:
+        check(result[0] == 128 and saved[0] == image(), ('partial sync', action, case, result))
+        if draft:
+            draft.unlink()
+    check(not r.errors and not list(r.dot.rglob('*.lock')) and not (r.root/'.gitmodules.lock').exists(),
+          ('sync lock', case, r.errors))
+    r.git('fsck --full --strict')
+    r.git('--git-dir=.git/modules/sub fsck --full --strict')
+
+
+def sync_peers(base, trace, table):
+    seed = Repo(base/'seed', FORI, trace, table)
+    seed.env['GIT_DEFAULT_REF_FORMAT'] = 'reftable' if table else 'files'
+    seed.git('clone -q . ../origin')
+    seed.git('-c protocol.file.allow=always submodule add -q ../origin sub')
+    seed.git('commit -qm register')
+    seed.git('branch peer HEAD')
+    seed.git('-C sub branch peer HEAD')
+    for case in ('empty-manifest', 'replace', 'private'):
+        sync_peer(base/'branch'/case, trace, table, 'set-branch', case, seed)
+    for action in ('set-url', 'sync'):
+        if action == 'sync':
+            seed.git('config -f .gitmodules submodule.sub.url ../changed')
+        else:
+            for case in ('manifest-draft', 'empty-manifest'):
+                sync_peer(base/action/case, trace, table, action, case, seed)
+        for case in ('parent-draft', 'empty-config', 'manifest', 'replace', 'parent', 'child', 'head',
+                     'child-head', 'index', 'gitfile', 'populate', 'late-child', 'late-draft', 'unrelated'):
+            sync_peer(base/action/case, trace, table, action, case, seed)
+
+
 def local_siblings(base, trace, table):
     backend = 'reftable' if table else 'files'
     cases = ('stage', 'attach', 'config', 'index', 'manifest', 'policy', 'unchanged')
@@ -3199,6 +3297,7 @@ def main():
                 retire_refs(base/('retire-' + backend), trace, backend == 'reftable')
                 fetched_checkout(base/('fetched-' + backend), trace, backend == 'reftable')
                 deinit_peers(base/('deinit-' + backend), trace, backend == 'reftable')
+                sync_peers(base/('sync-' + backend), trace, backend == 'reftable')
                 local_siblings(base/('local-' + backend), trace, backend == 'reftable')
         seed = Repo(base/'seed', GIT, {}, False)
         for left in (FORI, GIT):

@@ -48,7 +48,7 @@ commands/src/effects/sequence/session.rs .persist TempFile::new fs::create_dir f
 commands/src/effects/sequence/todo.rs Lock::take lock.commit lock.write_all
 commands/src/effects/shallow.rs .unlock Lock::take*2 fs::remove_file fs::write*2 lock.commit writeln!
 commands/src/effects/sparse.rs .commit_new .set_permissions Lock::take fs::create_dir lock.commit lock.write_all
-commands/src/effects/submodule.rs .set_permissions*5 .unlock Lock::take*6 config_lock.commit config_lock.write_all file_lock.commit file_lock.write_all fs::create_dir fs::unlinkat fs::write lock.commit*2 lock.write_all*3
+commands/src/effects/submodule.rs .set_permissions*3 .unlock Lock::take*6 config_lock.commit config_lock.write_all file_lock.commit file_lock.write_all fs::create_dir fs::unlinkat fs::write lock.commit lock.write_all
 commands/src/fast_export/marks.rs Lock::take lock.commit
 commands/src/fast_import/marks.rs fs::create_dir_all
 commands/src/fast_import/marks/spill.rs TempFile::new

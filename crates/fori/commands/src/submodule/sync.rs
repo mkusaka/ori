@@ -13,8 +13,30 @@ use std::{
 
 pub(crate) type Edits = Vec<(Vec<u8>, Vec<u8>)>;
 
+pub(super) struct Inputs {
+    files: super::fresh::Parent,
+    branch: Vec<u8>,
+}
+
+impl Inputs {
+    pub(super) fn capture(ctx: &Context<'_>) -> Result<Self> {
+        Ok(Self { files: super::fresh::Parent::capture(ctx)?, branch: url::branch(&ctx.repo.layout)? })
+    }
+
+    fn check(&self, layout: &fori_repo::Layout) -> Result<()> {
+        self.files.check_layout(layout)?;
+        // The selected remote depends on the branch, not its current tip.
+        if url::branch(layout)? != self.branch {
+            return Err(Error::invalid("branch changed during submodule sync"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Plan {
+    pub(super) children: Vec<(fori_repo::Layout, Inputs)>,
+    pub(super) unpopulated: Vec<PathBuf>,
     pub(super) edits: BTreeMap<PathBuf, Edits>,
     pub messages: Vec<u8>,
     pub super_prefix: Vec<u8>,
@@ -53,12 +75,20 @@ impl Plan {
         }
         let edits = self.edits.entry(ctx.repo.layout.common_dir.join("config")).or_default();
         if foreach::populated(&ctx.repo, root, path, name)?.is_none() {
+            self.unpopulated.push(dir);
             edits.push((key, value));
             return Ok(());
         }
         let session = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::Exclusive)?;
-        let layout = &session.repo.layout;
-        let remote = url::default_remote(&session.repo)?;
+        let mut sink = std::io::sink();
+        let child = session.context(ctx.cwd.clone(), &mut sink);
+        let inputs = if self.recursive {
+            Inputs::capture(&child)?
+        } else {
+            let layout = &child.repo.layout;
+            Inputs { files: super::fresh::Parent::configuration(layout)?, branch: url::branch(layout)? }
+        };
+        let remote = url::remote_for_branch(&child.repo, &inputs.branch)?;
         if remote.is_empty() || remote.iter().any(u8::is_ascii_control) {
             return Err(Error::invalid("invalid submodule remote"));
         }
@@ -74,12 +104,11 @@ impl Plan {
         }
         child_url.extend_from_slice(&value);
         edits.push((key, value));
-        self.edits.entry(layout.git_dir.join("config")).or_default().push((remote_key, child_url.clone()));
+        self.edits.entry(child.repo.layout.git_dir.join("config")).or_default().push((remote_key, child_url.clone()));
         if self.recursive {
-            let mut sink = std::io::sink();
-            let child = session.context(ctx.cwd.clone(), &mut sink);
             self.visit::<H>(&child, &[], Some(&child_url), depth + 1)?;
         }
+        self.children.push((child.repo.layout, inputs));
         Ok(())
     }
 
@@ -108,8 +137,22 @@ impl Plan {
         Ok(true)
     }
 
-    pub(super) fn prepare(&self) -> Result<Configs> {
-        Configs::sync(&self.edits)
+    pub(super) fn prepare(&self, ctx: &Context<'_>, parent: Option<Inputs>) -> Result<Configs> {
+        let configs = Configs::sync(&self.edits)?;
+        for (layout, inputs) in &self.children {
+            inputs.check(layout)?;
+        }
+        for dir in &self.unpopulated {
+            match dir.join(".git").symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(meta) if meta.is_dir() && fori_repo::Repository::resolve_child_git_dir(dir)?.is_none() => {}
+                _ => return Err(Error::invalid("submodule populated during sync")),
+            }
+        }
+        if let Some(inputs) = parent {
+            inputs.check(&ctx.repo.layout)?;
+        }
+        Ok(configs)
     }
 }
 
