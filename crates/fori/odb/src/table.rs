@@ -245,27 +245,59 @@ impl Table {
     }
 }
 
-// Indexes move through several Result and Option layers during discovery.
-// Keep cumulative counts at their wire width. Only widen the selected
-// bucket for checked byte arithmetic, not every row on every pack open.
-pub(super) struct Fanout(Box<[u32; 257]>);
+type Ends = [[u8; 4]; 256];
+
+// Only a paged read needs its own stable copy of the validated counts.
+pub(super) enum Fanout {
+    Resident(usize),
+    Saved(Box<Ends>),
+}
 impl Fanout {
-    pub(super) fn parse(data: &[u8]) -> Result<Self> {
-        let bytes = data.first_chunk::<1024>().ok_or_else(bad)?;
-        let mut limits = Box::new([0; 257]);
-        for (slot, word) in limits.iter_mut().skip(1).zip(bytes.as_chunks::<4>().0) {
-            *slot = u32::from_be_bytes(*word);
+    #[cfg(test)]
+    pub(super) fn owned_bytes(&self) -> usize {
+        match self {
+            Self::Resident(_) => 0,
+            Self::Saved(words) => size_of_val(&**words),
         }
-        if !limits.is_sorted() {
+    }
+
+    fn resident(table: &Table, at: usize) -> Option<&Ends> {
+        table.image()?.get(at..)?.as_chunks::<4>().0.first_chunk()
+    }
+
+    pub(super) fn parse(table: &Table, at: usize, bytes: &[u8]) -> Result<Self> {
+        let words = bytes.as_chunks::<4>().0.first_chunk::<256>().ok_or_else(bad)?;
+        // Big-endian unsigned words sort in byte order.
+        if !words.is_sorted() {
             return Err(bad());
         }
-        Ok(Self(limits))
+        // A promotion racing a positional read need not contain those bytes.
+        if Self::resident(table, at).is_some_and(|image| std::ptr::eq(image, words)) {
+            Ok(Self::Resident(at))
+        } else {
+            Ok(Self::Saved(Box::new(*words)))
+        }
     }
-    pub(super) fn count(&self) -> usize {
-        self.0[256] as usize
+
+    fn words<'a>(&'a self, table: &'a Table) -> Result<&'a Ends> {
+        match self {
+            Self::Resident(at) => Self::resident(table, *at).ok_or_else(bad),
+            Self::Saved(words) => Ok(words),
+        }
     }
-    pub(super) fn buckets(&self) -> impl Iterator<Item = (u8, usize)> + '_ {
-        (0..=u8::MAX).zip(self.0.iter().skip(1).map(|&n| n as usize))
+
+    pub(super) fn count(&self, table: &Table) -> Result<usize> {
+        Ok(u32::from_be_bytes(self.words(table)?[255]) as usize)
+    }
+
+    pub(super) fn buckets<'a>(&'a self, table: &'a Table) -> Result<impl Iterator<Item = (u8, usize)> + 'a> {
+        Ok((0..=u8::MAX).zip(self.words(table)?.iter().map(|&word| u32::from_be_bytes(word) as usize)))
+    }
+
+    fn bounds(words: &Ends, byte: u8) -> (usize, usize) {
+        let i = usize::from(byte);
+        let lo = if i == 0 { 0 } else { u32::from_be_bytes(words[i - 1]) };
+        (lo as usize, u32::from_be_bytes(words[i]) as usize)
     }
     /// Skip the initial page reads only if the batch will cross the normal
     /// promotion threshold. Cap speculation at one cache worth of data, so
@@ -278,11 +310,12 @@ impl Fanout {
         if buckets.len() <= PROMOTE || data.resident() || data.len() > MAX_BUCKET {
             return Ok(None);
         }
+        let words = self.words(data)?;
         let mut seen = [false; 256];
         let mut distinct = 0;
         for byte in buckets.take(2 * PROMOTE).flatten() {
-            let i = usize::from(byte);
-            if self.0[i] != self.0[i + 1] && !std::mem::replace(&mut seen[i], true) {
+            let (lo, hi) = Self::bounds(words, byte);
+            if lo != hi && !std::mem::replace(&mut seen[usize::from(byte)], true) {
                 distinct += 1;
                 if distinct > PROMOTE {
                     return Ok(Some(data.all()?.len()));
@@ -305,14 +338,13 @@ impl Fanout {
         first: usize,
         stride: usize,
     ) -> Result<(usize, bool, Option<u32>)> {
-        let bucket = usize::from(*key.first().ok_or_else(bad)?);
-        let &[lo, hi] = self.0.get(bucket..).and_then(|tail| tail.first_chunk::<2>()).ok_or_else(bad)?;
-        let (lo, hi) = (lo as usize, hi as usize);
+        let (lo, hi) = Self::bounds(self.words(data)?, *key.first().ok_or_else(bad)?);
         if lo == hi {
             return Ok((lo, false, None));
         }
         let start = lo.checked_mul(stride).and_then(|n| first.checked_add(n)).ok_or_else(bad)?;
-        let len = (hi - lo - 1).checked_mul(stride).and_then(|n| n.checked_add(key.len())).ok_or_else(bad)?;
+        let rows = hi.checked_sub(lo).ok_or_else(bad)?;
+        let len = (rows - 1).checked_mul(stride).and_then(|n| n.checked_add(key.len())).ok_or_else(bad)?;
         let end = start.checked_add(len).filter(|&n| n <= data.len()).ok_or_else(bad)?;
         // Large or skewed buckets can be bigger than the entire cache.
         // Use scalar probes rather than reading the whole index for one ID.
@@ -351,10 +383,9 @@ impl Fanout {
 
 #[test]
 fn fanout_uses_absolute_rows_for_packed_and_strided_names() -> Result<()> {
-    let mut limits = [5; 257];
-    limits[0] = 0;
-    limits[1] = 1;
-    let fan = Fanout(Box::new(limits));
+    let mut limits = [5u32.to_be_bytes(); 256];
+    limits[0] = 1u32.to_be_bytes();
+    let fan = Fanout::Saved(Box::new(limits));
     for padding in [0, 4] {
         let mut bytes = Vec::new();
         for name in [[0, 9], [1, 2], [1, 4], [1, 4], [1, 8]] {

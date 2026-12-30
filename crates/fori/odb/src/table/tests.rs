@@ -249,9 +249,9 @@ fn compare_bucket(width: usize, padding: usize) -> Result<()> {
         }
     }
     names.sort();
-    let mut limits = Box::new([1; 257]);
-    limits.get_mut(129..).ok_or_else(bad)?.fill(u32::try_from(names.len() + 1).map_err(|_| bad())?);
-    let fan = Fanout(limits);
+    let mut limits = Box::new([1u32.to_be_bytes(); 256]);
+    limits[128..].fill(u32::try_from(names.len() + 1).map_err(|_| bad())?.to_be_bytes());
+    let fan = Fanout::Saved(limits);
     let mut raw = vec![0x42; 3 + width + padding];
     for name in &names {
         raw.extend(std::iter::repeat_n(0xff, padding));
@@ -275,21 +275,77 @@ fn compare_bucket(width: usize, padding: usize) -> Result<()> {
 }
 
 #[test]
+fn fanout_keeps_the_inspected_words_when_promotion_races_parsing() -> Test {
+    let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let at = 117;
+    let mut raw = vec![0; SMALL + 1];
+    let original: Vec<_> = (1..=256u32).flat_map(u32::to_be_bytes).collect();
+    raw[at..at + 1024].copy_from_slice(&original);
+    std::fs::write(file.path(), &raw)?;
+    let table = Table::open(file.path())?.ok_or("missing table")?;
+    let saved = table.inspect(at, |header: &[u8; 1024]| {
+        assert!(!table.resident());
+        assert_eq!(table.bytes_read(), 1024);
+        // A different reader promotes after pread but before the fanout is saved.
+        raw[at..at + 1024].fill(0);
+        std::fs::write(file.path(), &raw).map_err(|e| Error::io("write", file.path(), e))?;
+        assert_eq!(table.all()?, raw);
+        Fanout::parse(&table, at, header)
+    })?;
+    assert_eq!(saved.owned_bytes(), 1024);
+    assert_eq!(saved.count(&table)?, 256);
+    let current = table.inspect(at, |header: &[u8; 1024]| Fanout::parse(&table, at, header))?;
+    assert_eq!(current.owned_bytes(), 0);
+    assert_eq!(current.count(&table)?, 0);
+    for byte in 0..=255u8 {
+        let start = usize::from(byte);
+        assert_eq!(Fanout::bounds(saved.words(&table)?, byte), (start, start + 1));
+        assert_eq!(Fanout::bounds(current.words(&table)?, byte), (0, 0));
+    }
+    assert_eq!(table.bytes_read(), 1024 + raw.len());
+    Ok(())
+}
+
+#[test]
+fn resident_and_saved_fanouts_reject_every_decreasing_boundary() -> Result<()> {
+    let mut raw: Vec<_> = (1..=256u32).flat_map(|n| (n << 23).to_be_bytes()).collect();
+    for i in 1..256 {
+        let mut damaged = raw.clone();
+        damaged[i * 4..i * 4 + 4].fill(0);
+        let table = Table::memory(damaged.clone());
+        assert!(Fanout::parse(&table, 0, &damaged).is_err());
+        assert!(Fanout::parse(&table, 0, table.all()?).is_err());
+    }
+    raw[1020..].fill(255);
+    let table = Table::memory(raw.clone());
+    let resident = Fanout::parse(&table, 0, table.all()?)?;
+    let saved = Fanout::parse(&table, 0, &raw)?;
+    assert_eq!((resident.owned_bytes(), saved.owned_bytes()), (0, 1024));
+    assert_eq!(resident.count(&table)?, u32::MAX as usize);
+    assert!(resident.buckets(&table)?.eq(saved.buckets(&table)?));
+    // An offset alone cannot make a truncated or descending range usable.
+    assert!(resident.count(&Table::memory(vec![0; 1023])).is_err());
+    raw[4..8].fill(0);
+    assert!(resident.search(&Table::memory(raw), &[1; 20], 0, 20).is_err());
+    Ok(())
+}
+
+#[test]
 fn fanout_keeps_unsigned_counts_until_checked_offset_arithmetic() -> Result<()> {
     let mut raw = 0x7fff_ffffu32.to_be_bytes().repeat(128);
     raw.extend_from_slice(&0x8000_0000u32.to_be_bytes());
     raw.extend_from_slice(&u32::MAX.to_be_bytes().repeat(127));
-    let fan = Fanout::parse(&raw)?;
-    assert_eq!(std::mem::size_of_val(&*fan.0), 257 * 4);
-    assert_eq!(fan.count(), u32::MAX as usize);
-    assert_eq!(fan.buckets().nth(128), Some((128, 0x8000_0000)));
     let table = Table::memory(Vec::new());
+    let fan = Fanout::parse(&table, 0, &raw)?;
+    assert_eq!(fan.owned_bytes(), 256 * 4);
+    assert_eq!(fan.count(&table)?, u32::MAX as usize);
+    assert_eq!(fan.buckets(&table)?.nth(128), Some((128, 0x8000_0000)));
     assert_eq!(fan.search(&table, &[255; 20], 0, 20)?, (u32::MAX as usize, false));
     assert!(fan.search(&table, &[128; 20], 0, 20).is_err());
     assert!(fan.search(&table, &[129; 32], 1, usize::MAX).is_err());
     raw[128 * 4] = 0;
-    assert!(Fanout::parse(&raw).is_err());
-    assert!(Fanout::parse(&raw[..1023]).is_err());
+    assert!(Fanout::parse(&table, 0, &raw).is_err());
+    assert!(Fanout::parse(&table, 0, &raw[..1023]).is_err());
     Ok(())
 }
 
@@ -305,9 +361,9 @@ fn packed_names_match_byte_order_at_every_position() -> Result<()> {
 
 #[test]
 fn wrong_bucket_byte_never_aliases_a_name() -> Result<()> {
-    let mut limits = Box::new([0; 257]);
-    limits.get_mut(129..).ok_or_else(bad)?.fill(2);
-    let fan = Fanout(limits);
+    let mut limits = Box::new([[0; 4]; 256]);
+    limits[128..].fill(2u32.to_be_bytes());
+    let fan = Fanout::Saved(limits);
     let mut raw = vec![0; 40];
     *raw.first_mut().ok_or_else(bad)? = 127;
     *raw.get_mut(20).ok_or_else(bad)? = 129;

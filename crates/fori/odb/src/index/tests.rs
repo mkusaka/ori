@@ -19,6 +19,49 @@ fn checksum<H: HashKind>(data: &mut Vec<u8>) {
     hash.update(data);
     data.extend_from_slice(hash.finish().as_bytes());
 }
+#[test]
+fn resident_index_fanout_uses_the_original_wire_bytes() -> Test {
+    fn check<H: HashKind>(v2: bool) -> Test {
+        let mut bytes = Vec::new();
+        if v2 {
+            bytes.extend_from_slice(b"\xfftOc\0\0\0\x02");
+        }
+        let first = bytes.len();
+        let name = |bucket: u8| Id::<H>::from_bytes(&vec![bucket; H::LEN]).ok_or_else(invalid);
+        for n in 1..=256u32 {
+            bytes.extend_from_slice(&n.to_be_bytes());
+        }
+        for i in 0..=255u8 {
+            if !v2 {
+                bytes.extend_from_slice(&(u32::from(i) + 12).to_be_bytes());
+            }
+            bytes.extend_from_slice(name(i)?.as_bytes());
+        }
+        if v2 {
+            bytes.extend_from_slice(&[0; 1024]);
+            for n in 12..268u32 {
+                bytes.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+        checksum::<H>(&mut bytes);
+        let index = Index::<H>::parse(PathBuf::new(), bytes)?;
+        index.verify_checksum()?;
+        index.verify_names()?;
+        for i in 0..=255u8 {
+            assert_eq!(index.find(&name(i)?)?, Some(u64::from(i) + 12));
+        }
+        let extra = index.fan.owned_bytes();
+        eprintln!("{} fanout at {first}, {} names, {extra} extra bytes", H::FORMAT.name(), index.count());
+        assert_eq!(extra, 0);
+        Ok(())
+    }
+    for version in [false, true] {
+        check::<Sha1>(version)?;
+        check::<Sha256>(version)?;
+    }
+    Ok(())
+}
+
 fn lookup<H: HashKind>(v2: bool) -> Test {
     let dir = std::env::temp_dir().join(format!("fori-lazy-index-{}-{}-{v2}", std::process::id(), H::FORMAT.name()));
     fs::create_dir(&dir)?;
@@ -422,7 +465,7 @@ fn prepare_counts_only_distinct_nonempty_required_buckets() -> Test {
     let table = Table::open(file.path())?.ok_or("missing table")?;
     // Only the last 49 buckets have names, including the 0xff endpoint.
     let counts = (1..=256u32).flat_map(|n| n.saturating_sub(207).to_be_bytes()).collect::<Vec<_>>();
-    let fan = Fanout::parse(&counts)?;
+    let fan = Fanout::parse(&table, 0, &counts)?;
     assert_eq!(fan.prepare(&table, (207..255).map(Some))?, None);
     assert_eq!(fan.prepare(&table, (0..96).map(Some))?, None);
     assert_eq!(fan.prepare(&table, (0..128).map(|_| Some(255)))?, None);

@@ -112,7 +112,7 @@ odb/src/receive/mutations.rs TempFile::new*4
 odb/src/receive/publish.rs .persist*2 .persist_new .release_private*4 File::create_new TempFile::new*7 file.write_all*3 fs::hard_link*2 fs::remove_file*5 temp.write_all*2
 odb/src/receive/stages.rs .release_private TempFile::new*2 fs::create_dir
 odb/src/receive/thin.rs .write_all_at*3
-odb/src/table/tests.rs TempFile::new*7 fs::rename*2 fs::write*11
+odb/src/table/tests.rs TempFile::new*8 fs::rename*2 fs::write*13
 odb/src/write.rs .set_modified .set_permissions DirBuilder::new TempFile::new*3 fs::create_dir fs::remove_dir import:utimensat linkat utimensat
 odb/src/write/private.rs import:unlinkat unlinkat
 odb/src/write/tests.rs .set_modified*2 TempFile::new*6 fs::create_dir*8 fs::remove_dir*12 fs::remove_dir_all*5 fs::remove_file*9 fs::rename*3 fs::set_permissions fs::symlink fs::write*4

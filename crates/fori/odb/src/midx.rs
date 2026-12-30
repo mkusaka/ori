@@ -286,7 +286,7 @@ impl Layer {
             return Err(malformed("OID fanout", "multi-pack-index OID fanout is of the wrong size"));
         }
         let fan = data.inspect(fanout.start, |raw: &[u8; 1024]| {
-            Fanout::parse(raw).map_err(|_| {
+            Fanout::parse(&data, fanout.start, raw).map_err(|_| {
                 if let Some(report) = report {
                     let mut values = raw.as_chunks::<4>().0.iter().copied().map(u32::from_be_bytes);
                     let mut prev = values.next().unwrap_or_default();
@@ -306,7 +306,7 @@ impl Layer {
                 }
             })
         })?;
-        let count = fan.count();
+        let count = fan.count(&data)?;
         let names = chunks.names.ok_or_else(|| missing("OID lookup"))?;
         let offsets = chunks.offsets.ok_or_else(|| missing("object offsets"))?;
         let large = chunks.large;

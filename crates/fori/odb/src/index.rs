@@ -138,7 +138,7 @@ impl<H: HashKind> Index<H> {
         let data = data.get(self.first..).ok_or_else(invalid)?;
         let mut rows = data.chunks_exact(self.stride);
         let mut start = 0;
-        for (bucket, end) in self.fan.buckets() {
+        for (bucket, end) in self.fan.buckets(&self.bytes)? {
             let mut previous = None;
             for row in start..end {
                 let name = rows.next().and_then(|row| row.get(..H::LEN)).ok_or_else(invalid)?;
@@ -196,10 +196,11 @@ impl<H: HashKind> Index<H> {
             if v2 && header.get(4..8) != Some(b"\0\0\0\x02") {
                 return Err(Error::unsupported("pack index version"));
             }
-            Ok((v2, Fanout::parse(if v2 { &header[8..] } else { header })?))
+            let at = if v2 { 8 } else { 0 };
+            Ok((v2, Fanout::parse(&bytes, at, &header[at..])?))
         })?;
         let start = if v2 { 1032 } else { 1024 };
-        let count = fan.count();
+        let count = fan.count(&bytes)?;
         let end = bytes.len().checked_sub(2 * H::LEN).ok_or_else(invalid)?;
         let tables = count
             .checked_mul(H::LEN + if v2 { 8 } else { 4 })
