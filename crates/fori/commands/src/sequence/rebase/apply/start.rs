@@ -3,7 +3,7 @@
 use super::{Journal, Session, publish};
 use crate::{
     Context, ExitStatus,
-    effects::{hooks::Hook, sequence as state},
+    effects::sequence as state,
     pretty::Person,
     sequence::{
         Ready, Replay, message,
@@ -244,8 +244,7 @@ impl<H: HashKind> Session<'_, H> {
         journal.verify()?;
         if !rewritten.is_empty() {
             notes.publish(ctx, machine.refs, machine.objects, &rewritten, "Notes added by 'git notes copy'")?;
-            let _ = ctx.hook(Hook::Rebased(&rewritten));
-            journal.verify()?;
+            self.post_rewrite(ctx, &rewritten, &journal)?;
         }
         rebase::finish_branch(ctx, machine.refs, action, branch, original, onto, tip)?;
         super::update(ctx, machine.refs, b"REBASE_HEAD", super::Expected::Missing, super::Change::Delete, b"")?;

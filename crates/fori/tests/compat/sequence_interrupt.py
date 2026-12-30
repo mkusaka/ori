@@ -206,6 +206,7 @@ def check_retry(base, trace, kind):
     check_apply_opening(base/'apply-opening', trace, kind)
     check_interrupted_apply(base/'apply-interrupted', trace, kind)
     check_apply_peers(base/'apply-peers', kind)
+    check_apply_rewrite_receipt(base/'apply-rewrite', kind)
     check_rebase_opening(base/'opening', trace, kind)
     check_rescheduled_pick(base/'rescheduled', trace, kind)
     check_apply_publication(base/'published', trace, kind)
@@ -1513,6 +1514,39 @@ def check_apply_opening(base, trace, kind):
         before = snapshot(r.git, trial, r.env, r.algo, raw=True)
         p = subprocess.run([TOOLS[1], 'rebase', '--skip'], cwd=repo, env=r.env, capture_output=True, timeout=15)
         assert p.returncode == 1 and snapshot(r.git, trial, r.env, r.algo, raw=True) == before, (event, p)
+
+
+def check_apply_rewrite_receipt(base, kind):
+    for action in ('continue', 'skip'):
+        r = Repo(base/action, TOOLS[0], kind)
+        args, data = series(r, 'apply')
+        r.write('one', b'private edit\n')
+        args.insert(1, '--autostash')
+        assert r.call(TOOLS[0], args, data)[0] == 1
+        journal = r.root/'.git/rebase-apply'
+        receipt = journal/'autostash'
+        saved = receipt.read_bytes().strip()
+        original = r.setup('rev-parse', 'topic')
+        if action == 'continue':
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+            edit = b'git rev-parse main >"$p.peer"'
+        else:
+            # Equal contents do not authorize retiring a peer's replacement.
+            edit = b'cp "$p" "$p.peer"'
+        r.write('.git/hooks/post-rewrite', b'#!/bin/sh\np=.git/rebase-apply/autostash\n' + edit +
+                b' && mv "$p.peer" "$p"\n').chmod(0o755)
+        inode = receipt.stat().st_ino
+        code, _, err = r.call(TOOLS[1], ['rebase', '--'+action])
+        assert code and b'Applied autostash' not in err and receipt.stat().st_ino != inode, err
+        if action == 'continue':
+            assert b'autostash changed during rebase; verify the original commit ' + saved in err, err
+            assert receipt.read_bytes() == r.setup('rev-parse', 'main')
+        else:
+            assert b'apply rebase state changed' in err and receipt.read_bytes().strip() == saved, err
+        assert r.setup('rev-parse', 'topic') == original and (r.root/'one').read_bytes() == b'first\n'
+        assert r.setup('show', saved.decode()+':one') == b'private edit\n'
+        r.setup('fsck', '--strict')
 
 
 def check_apply_peers(base, kind):

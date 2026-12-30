@@ -383,13 +383,19 @@ impl<H: HashKind> Session<'_, H> {
             advance(&mut journal, ctx, &machine, number, tip, Some(id), Some((id, &mut rewritten)))?;
         }
         journal.verify()?;
-        let _ = ctx.hook(Hook::Rebased(&rewritten));
-        journal.verify()?;
+        self.post_rewrite(ctx, &rewritten, &journal)?;
         super::finish_branch(ctx, refs, &action, branch, original, onto, tip)?;
         update(ctx, refs, b"REBASE_HEAD", Expected::Missing, Change::Delete, b"")?;
         // finish_rebase deletes the ref, not am's MERGE_LABELS file.
         state::operation_head(ctx, refs, b"AUTO_MERGE", None)?;
         self.finish(ctx, refs, tip, restore, journal)
+    }
+
+    fn post_rewrite(&self, ctx: &mut Context<'_>, rewritten: &[u8], journal: &Journal<'_>) -> Result<()> {
+        let _ = ctx.hook(Hook::Rebased(rewritten));
+        // Report the original recovery ID before the broader journal check can mask it.
+        super::check_saved(ctx, true, self.saved)?;
+        journal.verify()
     }
 
     fn finish(
