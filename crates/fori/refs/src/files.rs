@@ -244,6 +244,16 @@ impl<H: HashKind> Files<H> {
         &self,
         prefix: &[u8],
         current: bool,
+        emit: impl FnMut(&[u8], Option<(Target<H>, fs::Metadata)>),
+    ) -> Result<()> {
+        self.walk_entries(prefix, current, false, emit)
+    }
+
+    fn walk_entries(
+        &self,
+        prefix: &[u8],
+        current: bool,
+        names_only: bool,
         mut emit: impl FnMut(&[u8], Option<(Target<H>, fs::Metadata)>),
     ) -> Result<()> {
         let root = if current { &self.git } else { &self.common };
@@ -268,7 +278,7 @@ impl<H: HashKind> Files<H> {
                 let kind = entry.file_type().map_err(|e| Error::io("inspect reference", &path, e))?;
                 // The directory iterator follows links for classification; direct lookup
                 // still interprets a normalized refs/... link even if it dangles on disk.
-                if kind.is_symlink() && !path.is_file() {
+                if !names_only && kind.is_symlink() && !path.is_file() {
                     continue;
                 }
                 if kind.is_dir() {
@@ -285,6 +295,11 @@ impl<H: HashKind> Files<H> {
                     continue;
                 };
                 if self.git != self.common && (name.split_scope().0 == Scope::Current) != current {
+                    continue;
+                }
+                if names_only {
+                    // Even a dangling link blocks a parent. Never open its target.
+                    emit(bytes, None);
                     continue;
                 }
                 match loose_entry(&path) {
@@ -389,6 +404,38 @@ impl<H: HashKind> RefStore<H> for Files<H> {
     }
     fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
         self.reflog(name)
+    }
+    fn first_descendant(
+        &self,
+        names: &[RefName<'_>],
+        removed: &std::collections::BTreeSet<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        let prefixes = crate::store::descendant_prefixes(names)?;
+        let (Some(first), Some(last)) = (prefixes.first(), prefixes.last()) else { return Ok(None) };
+        let shared = first.iter().zip(last).take_while(|(a, b)| a == b).count();
+        let prefix = first.get(..shared).ok_or_else(|| Error::invalid("invalid reference prefix"))?;
+        let mut found: Option<Vec<u8>> = None;
+        let mut consider = |key: &[u8]| {
+            let end = prefixes.partition_point(|p| p.as_slice() <= key);
+            if prefixes.get(..end).and_then(|p| p.last()).is_some_and(|p| key.starts_with(p))
+                && !removed.contains(key)
+                && found.as_deref().is_none_or(|prior| key < prior)
+            {
+                found = Some(key.to_vec());
+            }
+        };
+        self.walk_entries(prefix, false, true, |key, _| consider(key))?;
+        if self.git != self.common {
+            self.walk_entries(prefix, true, true, |key, _| consider(key))?;
+        }
+        // Read packed refs last: concurrent packing installs before pruning loose refs.
+        let data = self.packed()?;
+        for row in PackedRefs::<H>::parse_in(&data, Some(&self.common))?.scan(prefix) {
+            if row.name.split_scope().0 == Scope::Shared {
+                consider(row.name.as_bytes());
+            }
+        }
+        Ok(found)
     }
     fn present(&self, names: &[RefName<'_>]) -> Result<Vec<bool>> {
         self.presence(names, || self.packed())

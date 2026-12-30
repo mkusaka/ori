@@ -117,6 +117,62 @@ fn fixture(algo: &str, tables: bool, suffix: &str) -> std::io::Result<Repo> {
 
 #[cfg(unix)]
 #[test]
+fn raw_descendants_include_dangling_names_and_skip_only_exact_removals() -> Test {
+    use std::collections::BTreeSet;
+    for tables in [false, true] {
+        let repo = fixture("sha1", tables, "descendants")?;
+        let dir = repo.0.join(".git");
+        let store: Box<dyn RefStore<Sha1>> =
+            if tables { Box::new(fori_refs::Reftable::new(&dir)) } else { Box::new(Files::new(&dir, &dir)) };
+        let area = RefName::new(b"refs/tags/area")?;
+        let nested = RefName::new(b"refs/tags/area/sub")?;
+        let other = RefName::new(b"refs/tags/other")?;
+        let names = [other, nested, area, area];
+        repo.git(&["tag", "area-two"]);
+        repo.git(&["tag", "area/first"]);
+        repo.git(&["tag", "area/sub/packed"]);
+        repo.git(&["pack-refs", "--all"]);
+        repo.git(&["symbolic-ref", "refs/tags/other/dangling", "refs/heads/missing"]);
+        let mut removed = BTreeSet::new();
+        assert_eq!(store.first_descendant(&names, &removed)?.as_deref(), Some(b"refs/tags/area/first".as_slice()));
+        removed.insert(b"refs/tags/area/first".as_slice());
+        removed.insert(nested.as_bytes());
+        assert_eq!(store.first_descendant(&names, &removed)?.as_deref(), Some(b"refs/tags/area/sub/packed".as_slice()));
+        repo.git(&["update-ref", "-d", "refs/tags/area/sub/packed"]);
+        assert_eq!(store.first_descendant(&names, &removed)?.as_deref(), Some(b"refs/tags/other/dangling".as_slice()));
+        repo.git(&["symbolic-ref", "--delete", "refs/tags/other/dangling"]);
+        assert_eq!(store.first_descendant(&names, &removed)?, None);
+        if !tables {
+            let link = dir.join("refs/tags/other/link");
+            fs::create_dir_all(dir.join("refs/tags/other"))?;
+            std::os::unix::fs::symlink("refs/heads/missing", &link)?;
+            assert_eq!(store.first_descendant(&names, &removed)?.as_deref(), Some(b"refs/tags/other/link".as_slice()));
+            fs::remove_file(link)?;
+        }
+        repo.git(&["worktree", "add", "-q", "--detach", "linked"]);
+        let linked = dir.join("worktrees/linked");
+        let peer: Box<dyn RefStore<Sha1>> = if tables {
+            Box::new(fori_refs::Reftable::with_common_dir(linked, &dir))
+        } else {
+            Box::new(Files::new(linked, &dir))
+        };
+        let local = RefName::new(b"refs/worktree/area")?;
+        repo.git(&["update-ref", "refs/worktree/area/main", "HEAD"]);
+        assert_eq!(peer.first_descendant(&[local], &removed)?, None);
+        repo.git(&["-C", "linked", "update-ref", "refs/worktree/area/peer", "HEAD"]);
+        assert_eq!(peer.first_descendant(&[local], &removed)?.as_deref(), Some(b"refs/worktree/area/peer".as_slice()));
+        assert_eq!(store.first_descendant(&[local], &removed)?.as_deref(), Some(b"refs/worktree/area/main".as_slice()));
+        assert_eq!(
+            peer.first_descendant(&[area], &BTreeSet::new())?.as_deref(),
+            Some(b"refs/tags/area/first".as_slice())
+        );
+        repo.git(&["fsck", "--strict"]);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn files_auto_pack_threshold() -> Test {
     let repo = fixture("sha1", false, "auto-pack")?;
     repo.git(&["pack-refs", "--all"]);

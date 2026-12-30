@@ -313,6 +313,34 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
     fn resolve_for_display(&self, name: RefName<'_>) -> Result<crate::Resolved<H>> {
         self.display(name)
     }
+    fn first_descendant(
+        &self,
+        names: &[RefName<'_>],
+        removed: &std::collections::BTreeSet<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut shared = None;
+        let mut current = None;
+        for prefix in crate::store::descendant_prefixes(names)? {
+            let (slot, scope) = if self.common.is_some() && crate::name::local(&prefix) {
+                (&mut current, Scope::Current)
+            } else {
+                (&mut shared, Scope::Shared)
+            };
+            let snapshot = match slot {
+                Some(snapshot) => snapshot,
+                None => slot.insert(self.scoped(scope)?),
+            };
+            for (key, _) in snapshot.refs.range(prefix.clone()..) {
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                if !removed.contains(key.as_slice()) {
+                    return Ok(Some(key.clone()));
+                }
+            }
+        }
+        Ok(None)
+    }
     fn present(&self, names: &[RefName<'_>]) -> Result<Vec<bool>> {
         let mut shared = None;
         let mut result = Vec::with_capacity(names.len());

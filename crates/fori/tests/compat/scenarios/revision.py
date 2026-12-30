@@ -736,6 +736,26 @@ def filter_backups(r):
     yield step('filter-branch', '--prune-empty', '--', 'topic')
 
 
+def filter_backup_prefixes(r):
+    seed(r)
+    r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+    empty = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'empty').strip().decode()
+    for name in ('area/tip', 'area-two'):
+        r.setup('branch', name, empty)
+    # The old backup occupies a parent of the new name, but -f deletes it first.
+    r.setup('update-ref', 'refs/original/refs/heads/area', 'HEAD')
+    yield step('filter-branch', '-f', '--prune-empty', '--', 'area/tip', 'area-two')
+    yield step('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads', 'refs/original')
+    r.setup('update-ref', 'refs/heads/area-two', empty)
+    r.setup('update-ref', '-d', 'refs/original/refs/heads/area-two')
+    r.setup('update-ref', 'refs/original/refs/heads/area-two/old', 'HEAD')
+    yield step('filter-branch', '-f', '--prune-empty', '--', 'area-two')
+    yield step('rev-parse', 'area-two', 'refs/original/refs/heads/area-two')
+
+
+filter_backup_prefixes.observe = elapsed_time
+
+
 def filter_delete(r):
     seed(r)
     r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
@@ -1886,6 +1906,7 @@ cases = {
     'revision.graph-layer-spelling': graph_layer_spelling,
     'revision.filter-backups': filter_backups,
     'revision.filter-delete': filter_delete,
+    'revision.filter-backup-prefixes': filter_backup_prefixes,
     'revision.bisect-stale': bisect_stale,
     'revision.bisect-stale-paths': bisect_stale_paths,
     'revision.bisect-paths': bisect_paths,

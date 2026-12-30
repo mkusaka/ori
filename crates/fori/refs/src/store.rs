@@ -101,6 +101,16 @@ pub trait RefStore<H: HashKind> {
     fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>>;
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>>;
 
+    /// First raw child under any of these refs, excluding only exact planned
+    /// removals. For writer preflight, never a substitute for locked checks.
+    fn first_descendant(
+        &self,
+        _names: &[RefName<'_>],
+        _removed: &std::collections::BTreeSet<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        Err(Error::unsupported("raw reference descendant check"))
+    }
+
     /// Raw presence in input order, including dangling symbolic refs. Unlike
     /// resolved candidate pages, a missing target does not mean a missing ref.
     fn present(&self, names: &[RefName<'_>]) -> Result<Vec<bool>> {
@@ -116,6 +126,21 @@ pub trait RefStore<H: HashKind> {
     fn resolve_for_display(&self, name: RefName<'_>) -> Result<Resolved<H>> {
         self.resolve(name)
     }
+}
+
+pub(crate) fn descendant_prefixes(names: &[RefName<'_>]) -> Result<Vec<Vec<u8>>> {
+    let mut prefixes = Vec::with_capacity(names.len());
+    for name in names {
+        let bytes = name.as_bytes();
+        if !bytes.starts_with(b"refs/") {
+            return Err(Error::invalid("expected a reference under refs/"));
+        }
+        prefixes.push([bytes, b"/"].concat());
+    }
+    prefixes.sort_unstable();
+    // Disjoint intervals allow one predecessor lookup per loose or packed key.
+    prefixes.dedup_by(|next, previous| next.starts_with(previous));
+    Ok(prefixes)
 }
 
 impl<H: HashKind> Resolved<H> {

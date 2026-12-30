@@ -10,7 +10,7 @@ use crate::{
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
 use fori_history::{Commit, Options, Order};
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
-use std::{ffi::OsString, os::unix::ffi::OsStrExt, time::Instant};
+use std::{collections::BTreeSet, ffi::OsString, os::unix::ffi::OsStrExt, time::Instant};
 mod state;
 mod tags;
 use std::{ffi::OsStr, io::Write, process::Command};
@@ -334,6 +334,49 @@ fn check_edit<H: HashKind>(refs: &dyn RefStore<H>, edit: &Edit<'_, H>) -> Result
             String::from_utf8_lossy(edit.name.as_bytes())
         ))),
     }
+}
+
+// A missing exact slot does not mean its namespace is available. In particular,
+// a hooked branch update can commit before the backup transaction starts.
+fn check_namespace<'a, H: HashKind>(
+    refs: &dyn RefStore<H>,
+    names: impl Iterator<Item = RefName<'a>>,
+    removed: &BTreeSet<&[u8]>,
+) -> Result<()> {
+    let conflict =
+        |key: &[u8]| Error::invalid(format!("filter-branch reference conflict: {}", String::from_utf8_lossy(key)));
+    let planned: BTreeSet<_> = names.filter(|n| n.as_bytes().starts_with(b"refs/")).collect();
+    let mut parents = BTreeSet::new();
+    for name in &planned {
+        let path = name.as_bytes();
+        for slash in memchr::memchr_iter(b'/', path).skip(1) {
+            let parent = path.get(..slash).ok_or_else(|| Error::invalid("invalid reference prefix"))?;
+            if let Ok(key) = RefName::qualified(parent) {
+                if planned.contains(&key) {
+                    return Err(conflict(parent));
+                }
+                if !removed.contains(parent) {
+                    parents.insert(key);
+                }
+            }
+        }
+    }
+    let parents: Vec<_> = parents.into_iter().collect();
+    for (key, present) in parents.iter().zip(refs.present(&parents)?) {
+        if present {
+            return Err(conflict(key.as_bytes()));
+        }
+    }
+    // Keep independent namespaces separate so checking backups and tags never
+    // forces the files backend to walk unrelated branch or remote directories.
+    let names: Vec<_> = planned.into_iter().collect();
+    let namespace = |name: &RefName<'a>| name.as_bytes().split(|&b| b == b'/').nth(1);
+    for group in names.chunk_by(|a, b| namespace(a) == namespace(b)) {
+        if let Some(child) = refs.first_descendant(group, removed)? {
+            return Err(conflict(&child));
+        }
+    }
+    Ok(())
 }
 
 fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<ExitStatus> {
@@ -744,7 +787,13 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         if undo {
             return Err(Error::refused("filter-branch ref rewrite with resolve-undo (REUC)"));
         }
-        if !filter.scripts.is_empty()
+        let hooks = fori_repo::Hooks::new(&ctx.repo)?;
+        let hooked = hooks.find("reference-transaction").is_some()
+            || hooks.configured("reference-transaction")?.next().is_some();
+        let (dir, common) = ctx.repo.layout.ref_dirs();
+        if hooked
+            || dir != common
+            || !filter.scripts.is_empty()
             || filter.tags.is_some()
             || !obsolete.is_empty()
             || edits.len() + rewrites.len() > 1
@@ -753,19 +802,21 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
             for edit in &edits {
                 check_edit(&*live, edit)?;
             }
-            let removed: std::collections::BTreeSet<_> = obsolete.iter().map(|(key, _)| key.as_slice()).collect();
+            let mut removed: BTreeSet<_> = obsolete.iter().map(|(key, _)| key.as_slice()).collect();
             for (branch, backup, _) in &rewrites {
                 check_edit(&*live, branch)?;
                 if !removed.contains(backup.name.as_bytes()) {
                     check_edit(&*live, backup)?;
                 }
+                if branch.change == Change::Delete {
+                    removed.insert(branch.name.as_bytes());
+                }
             }
+            let creates = edits.iter().filter(|edit| edit.expected == Expected::Missing).map(|edit| edit.name);
+            check_namespace(&*live, creates.chain(rewrites.iter().map(|(_, backup, _)| backup.name)), &removed)?;
         }
         let actor = ctx.repo.config.committer()?;
         refs::log_policy(ctx)?;
-        let hooks = fori_repo::Hooks::new(&ctx.repo)?;
-        let hooked = hooks.find("reference-transaction").is_some()
-            || hooks.configured("reference-transaction")?.next().is_some();
         for bytes in pending {
             objects.write(ObjectKind::Commit, &bytes)?;
         }
@@ -775,7 +826,6 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         for edit in removals {
             publish(std::slice::from_ref(edit))?;
         }
-        let (dir, common) = ctx.repo.layout.ref_dirs();
         for (branch, backup, old) in rewrites {
             if !hooked {
                 if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {

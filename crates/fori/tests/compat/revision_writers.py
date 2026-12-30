@@ -420,6 +420,81 @@ def filter_plan(git, fori, kind):
     print(kind, 'filter preflight preserved earlier targets and forced backups on five late conflicts')
 
 
+def filter_namespace(git, fori, kind):
+    from run import Repo
+    from scenarios import seed
+
+    # An exact lookup misses a blocking ancestor or child. The conflict must
+    # stop the whole plan before even an unrelated forced deletion or hook.
+    for case in ('backup-parent', 'backup-child', 'backup-dangling', 'hook-child',
+                 'tag-parent', 'tag-child', 'tag-pending', 'state-parent', 'state-child', 'state-backup'):
+        with tempfile.TemporaryDirectory() as directory:
+            r = Repo(Path(directory), git, kind)
+            seed(r)
+            r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+            old = r.setup('rev-parse', 'HEAD').strip()
+            for name in ('one', 'area/two'):
+                r.setup('branch', name)
+            kept = 'refs/original/first'
+            r.setup('update-ref', kept, old.decode())
+            dest = 'refs/original/refs/heads/area/two'
+            args = ['filter-branch', '-f']
+            if case.startswith('tag'):
+                dest = 'refs/tags/area/two'
+                r.setup('tag', 'label')
+                rename = 'echo area/two'
+                if case == 'tag-pending':
+                    r.setup('tag', 'other')
+                    rename = 'read name; if test "$name" = label; then echo area; else echo area/two; fi'
+                args.extend(['--tag-name-filter', rename])
+            if case.startswith('state'):
+                dest = 'refs/original' if case == 'state-backup' else 'refs/notes/area/two'
+                args.extend(['--state-branch', dest])
+            if case == 'hook-child':
+                hook = r.root / '.git/hooks/reference-transaction'
+                hook.parent.mkdir(exist_ok=True)
+                hook.write_text('#!/bin/sh\necho "$1" >>"$HOME/events"\n')
+                hook.chmod(0o755)
+            peer = dest + '/sub' if case.endswith(('child', 'dangling')) else dest.rsplit('/', 1)[0]
+            script = 'echo rewritten'
+            if case not in ('tag-pending', 'state-backup'):
+                op = (f'symbolic-ref {peer} refs/heads/gone' if case == 'backup-dangling'
+                      else f'update-ref {peer} HEAD')
+                script = f'"$FORI" -c core.hooksPath=disabled {op} || exit 1; ' + script
+            code, _, err = r.call(fori, [*args, '--msg-filter', script, '--', 'one', 'area/two'])
+            assert code == 128 and b'conflict' in err, (case, code, err)
+            assert not (r.base / 'events').exists(), case
+            for name in (kept, 'one', 'area/two'):
+                assert r.setup('rev-parse', name).strip() == old, (case, name)
+            assert not r.setup('for-each-ref', 'refs/original/refs/heads/one')
+            if case == 'backup-dangling':
+                assert r.setup('symbolic-ref', peer).strip() == b'refs/heads/gone'
+                r.setup('branch', 'gone')
+            elif case not in ('tag-pending', 'state-backup'):
+                assert r.setup('rev-parse', peer).strip() == old, case
+            assert not list((r.root / '.git').glob('.fori-stage-*'))
+            r.setup('fsck', '--strict')
+    # A single hooked rewrite also uses two transactions, even without filters.
+    with tempfile.TemporaryDirectory() as directory:
+        r = Repo(Path(directory), git, kind)
+        seed(r)
+        r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+        old = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'empty').strip()
+        r.setup('branch', 'topic', old.decode())
+        r.setup('update-ref', 'refs/original', 'HEAD')
+        hook = r.root / '.git/hooks/reference-transaction'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('#!/bin/sh\necho "$1" >>"$HOME/events"\n')
+        hook.chmod(0o755)
+        code, _, err = r.call(fori, ['filter-branch', '--prune-empty', '--', 'topic'])
+        assert code == 128 and b'refs/original' in err, err
+        assert not (r.base / 'events').exists() and not list((r.root / '.git').glob('.fori-stage-*'))
+        assert r.setup('rev-parse', 'topic').strip() == old
+        assert r.setup('rev-parse', 'refs/original') == r.setup('rev-parse', 'HEAD')
+        r.setup('fsck', '--strict')
+    print(kind, 'filter namespace conflicts preserved both branches, old backup and peer before hooks')
+
+
 def filter_layout(git, fori, kind):
     from run import Repo
     from scenarios import seed
@@ -593,6 +668,7 @@ if __name__ == '__main__':
         filter_peers(args.upstream.resolve(), args.fori.resolve(), kind)
         filter_checkout(args.upstream.resolve(), args.fori.resolve(), kind)
         filter_plan(args.upstream.resolve(), args.fori.resolve(), kind)
+        filter_namespace(args.upstream.resolve(), args.fori.resolve(), kind)
         filter_layout(args.upstream.resolve(), args.fori.resolve(), kind)
         filter_tables(args.upstream.resolve(), args.fori.resolve(), kind)
         backup_race(args.upstream.resolve(), args.fori.resolve(), kind)
