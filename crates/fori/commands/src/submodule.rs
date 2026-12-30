@@ -78,7 +78,7 @@ fn dispatch(
     let op = match action {
         b"set-branch" | b"set-url" => return edit::run(ctx, rest, action == b"set-url", quiet, helper),
         b"add" => return add::run(ctx, rest, quiet, helper),
-        b"summary" => return summary::run(ctx, rest, cached),
+        b"summary" => return summary::run(ctx, rest, cached, helper),
         b"absorbgitdirs" => return absorb::run(ctx, rest),
         b"deinit" => return deinit::run(ctx, rest, quiet, helper),
         b"update" => return update::run(ctx, rest, quiet, helper),

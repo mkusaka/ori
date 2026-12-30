@@ -2937,6 +2937,75 @@ def module_deinit_empty(r):
     assert b'worktree =' not in (r.root / '.git/modules/sub/config').read_bytes()
 
 
+def module_summary_limits(r):
+    registered_child(r)
+    r.write('sub/a', b'three')
+    r.setup('-C', 'sub', 'commit', '-qam', 'three')
+    r.write('sub/a', b'four')
+    r.setup('-C', 'sub', 'commit', '-qam', 'four')
+    for args in [('-n1',), ('--summary-limit=bad', '-n', '1'), ('-n08', '--summary-limit=0x2'),
+                 ('-n1k',), ('--summary-limit', '-1'), ('-n0', '--cached', '--files'),
+                 ('-n', '08'), ('-n2g',), ('--summary-limit=',), ('--summary-limit',),
+                 ('-n', ''), ('--unsupported',), ('--no-files',)]:
+        yield step('submodule', 'summary', *args)
+    assert r.setup('-C', 'sub', 'show', 'HEAD:a') == b'four'
+
+
+def module_summary_operands(r):
+    registered_child(r)
+    r.setup('-C', 'sub', 'checkout', '-q', 'HEAD^')
+    for args in [('--', 'HEAD'), ('HEAD', '--'), ('HEAD', '--files'), ('sub', '-n0'),
+                 ('--', 'HEAD', '--', 'sub'), ('--cached', 'HEAD'), ('--files', '--', 'HEAD')]:
+        yield step('submodule', 'summary', *args)
+    for args in [('HEAD', '--'), ('sub', '-n0'), ('--', 'sub', '-n0'), ('-n08', '-n1'),
+                 ('-n', 'bad'), ('-n',), ('--summary-limit',), ('--cached', '--no-cached'),
+                 ('--files', '--no-files'), ('--no-summary-limit',)]:
+        yield step('submodule--helper', 'summary', *args)
+
+
+def module_summary_unborn(r):
+    module_source(r)
+    r.setup('-C', '../child', 'commit', '--allow-empty', '-qm', 'initial')
+    r.setup('-c', 'protocol.file.allow=always', 'submodule', 'add', '../child', 'sub')
+    for args in [(), ('HEAD',), ('--', 'HEAD'), ('sub',), ('--files', 'sub'),
+                 ('--files', '--cached', 'sub'), ('-n0', 'sub')]:
+        yield step('submodule', 'summary', *args)
+
+
+def module_summary_subdirectory(r):
+    registered_child(r)
+    (r.root / 'inside').mkdir()
+    (r.root / 'sub').rename(r.base / 'saved')
+    r.write('sub', b'first')
+    r.setup('add', 'sub')
+    r.write('sub', b'second')
+    for args in [('../sub',), ('--cached', '../sub'), ('HEAD', '--', '../sub'), ('.',)]:
+        yield step('-C', 'inside', 'submodule', 'summary', *args)
+    assert r.setup('show', ':sub') == b'first'
+    assert (r.root / 'sub').read_bytes() == b'second'
+
+
+def module_summary_replacement(r):
+    registered_child(r)
+    r.setup('-C', 'sub', 'checkout', '-q', 'HEAD^')
+    r.setup('add', 'sub')
+    (r.root / 'sub').rename(r.base / 'saved')
+    r.write('sub', b'replacement')
+    for flag in ((), ('--files',), ('--cached',), ('--for-status',)):
+        yield step('submodule', 'summary', *flag)
+    r.setup('add', 'sub')
+    index = (r.root / '.git/index').read_bytes()
+    r.write('sub', b'modified replacement')
+    for flag in ((), ('--files',), ('--cached',)):
+        yield step('submodule', 'summary', *flag)
+    assert (r.root / 'sub').read_bytes() == b'modified replacement'
+    (r.root / 'sub').unlink()
+    yield step('submodule', 'summary')
+    yield step('submodule', 'summary', '--cached')
+    assert (r.root / '.git/index').read_bytes() == index
+    assert (r.base / 'saved/a').read_bytes() == b'one'
+
+
 def module_deinit_operands(r):
     registered_child(r)
     r.write('sub/a', b'staged')
@@ -3990,6 +4059,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.deinit-embedded': module_deinit_embedded,
          'submodule.foreach-layout': module_foreach_layout,
          'submodule.deinit-empty': module_deinit_empty,
+         'submodule.summary-limits': module_summary_limits,
+         'submodule.summary-operands': module_summary_operands,
+         'submodule.summary-unborn': module_summary_unborn,
+         'submodule.summary-replacement': module_summary_replacement,
+         'submodule.summary-subdirectory': module_summary_subdirectory,
          'submodule.deinit-operands': module_deinit_operands,
          'submodule.deinit-helper': module_deinit_helper,
          'submodule.path-operands': module_path_operands,
