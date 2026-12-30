@@ -11,7 +11,7 @@ use fori_refs::{Follow, RefName, RefStore, Target};
 use std::path::PathBuf;
 use tracking::Mode;
 
-fn branch_name(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn branch_name(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
     match crate::refs::branch_name(ctx, input) {
         Err(e)
             if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg.ends_with("is not a valid branch name"))
@@ -29,7 +29,7 @@ fn branch_name(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
 }
 
 // -t consumes the rest of its cluster, never the following word.
-pub(super) fn short_track(value: &[u8]) -> Option<Mode> {
+pub(crate) fn short_track(value: &[u8]) -> Option<Mode> {
     match value {
         b"" | b"direct" => Some(Mode::Direct),
         b"inherit" => Some(Mode::Inherit),
@@ -37,7 +37,7 @@ pub(super) fn short_track(value: &[u8]) -> Option<Mode> {
     }
 }
 
-pub(super) fn invalid_track() -> Result<ExitStatus> {
+pub(crate) fn invalid_track() -> Result<ExitStatus> {
     eprintln!("error: option `--track' expects \"direct\" or \"inherit\"");
     Ok(ExitStatus::Usage)
 }

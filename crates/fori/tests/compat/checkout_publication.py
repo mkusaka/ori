@@ -2590,12 +2590,16 @@ def transition_faults(trace, cmd, kind, prepare, verify, output=None):
         before = (r.dot/'index').read_bytes()
         head = r.oid()
         logs = r.git('reflog --format=%H:%gs HEAD')
+        if kind in ('create', 'replace'):
+            branches = r.git('for-each-ref --format=%(refname):%(objectname) refs/heads')
         original = [(f.lstat(), contents(f)) for f in paths]
         full = site[0] == 'write'
         p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'',
                              (*site, errno.ENOSPC if full else errno.EIO), writer, full=full)
         check(p.returncode == 128 and r.oid() == head and (r.dot/'index').read_bytes() == before, (kind, site, p.stderr))
         check(r.git('symbolic-ref --short HEAD') == b'main' and r.git('reflog --format=%H:%gs HEAD') == logs, site)
+        if kind in ('create', 'replace'):
+            check(r.git('for-each-ref --format=%(refname):%(objectname) refs/heads') == branches, site)
         for path, (st, data) in zip(paths, original):
             check(os.path.samestat(st, path.lstat()) and st.st_nlink == path.lstat().st_nlink, (kind, site))
             check(contents(path) == data, (kind, site))
@@ -2655,8 +2659,10 @@ def folded_transition(base, trace, reverse):
 
 
 def forced_transition(base, trace, cmd, kind):
-    table = kind in ('tree', 'ignored', 'delete')
+    table = kind in ('tree', 'ignored', 'delete', 'replace')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
+    if kind == 'replace':
+        seed.git('branch next')
     seed.git('switch -qc target')
     (seed.root/'one').write_bytes(b'new one\n')
     if kind == 'delete':
@@ -2712,8 +2718,11 @@ def forced_transition(base, trace, cmd, kind):
         return r, paths
 
     def verify(r):
-        branch = 'main' if cmd.startswith('read-tree') else 'target'
-        check(r.git('symbolic-ref --short HEAD').decode() == branch and r.oid() == seed.oid(branch), cmd)
+        start = 'main' if cmd.startswith('read-tree') else 'target'
+        branch = 'next' if kind in ('create', 'replace') else start
+        check(r.git('symbolic-ref --short HEAD').decode() == branch and r.oid() == seed.oid(start), cmd)
+        if kind in ('create', 'replace'):
+            check(r.oid('main') == seed.oid('main') and r.oid('target') == seed.oid('target'), cmd)
         check((r.root/'one').read_bytes() == b'new one\n', cmd)
         two = r.root/'two'
         check(not two.exists() if kind == 'delete' else two.read_bytes() == b'new two\n', cmd)
@@ -2908,6 +2917,7 @@ if __name__ == '__main__':
         for cmd, kind in (('switch -f target', 'parent'), ('checkout -f target', 'tree'),
                           ('switch --discard-changes target', 'ignored'), ('switch -f target', 'sparse'),
                           ('checkout -f target', 'conflict'), ('read-tree --reset -u target', 'delete'),
+                          ('checkout -qfbnext target', 'create'), ('switch -fqCnext target', 'replace'),
                           ('switch target', 'plain')):
             forced_transition(root/f'forced-{kind}', trace, cmd, kind)
         print('Forced branch and read-tree updates restored displaced inputs before index publication')

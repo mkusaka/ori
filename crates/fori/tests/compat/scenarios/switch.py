@@ -2397,6 +2397,140 @@ def patch_unmerged(r, cmd, case):
         assert r.setup('show', ':b') == b'base\n'
 
 
+def branch_options(cmd):
+    create = 'b' if cmd == 'checkout' else 'c'
+    replace = create.upper()
+    implicit = 'base' if cmd == 'checkout' else 'local'
+    cases = {
+        'attached': (f'-{create}new', 'new', 'local'),
+        'explicit': (f'-{create}new HEAD', 'new', 'local'),
+        'quiet': (f'-q{create}new', 'new', 'local'),
+        'loud': (f'-q{create}new --no-quiet', 'new', 'local'),
+        'force-name': (f'-{create}f', 'f', 'local'),
+        'patch-name': (f'-{create}p', 'p', 'local'),
+        'cluster-name': (f'-{create}qfd', 'qfd', 'local'),
+        'force-implicit': (f'-f{create}new', 'new', implicit),
+        'late-force': (f'-{create}new -f', 'new', implicit),
+        'force-explicit': (f'-f{create}new HEAD', 'new', 'base'),
+        'force-target': (f'-qf{create}new topic', 'new', 'target'),
+        'detached-value': (f'-fq{create} new topic', 'new', 'target'),
+        'cancel-force': (f'-f{create}new --no-force topic', 'main', 'local'),
+        'dirty-target': (f'-{create}new topic', 'main', 'local'),
+        'existing': (f'-{create}existing', 'main', 'local'),
+        'replace': (f'-{replace}existing', 'existing', 'local'),
+        'force-replace': (f'-f{replace}existing', 'existing', implicit),
+        'replace-target': (f'-qf{replace}existing topic', 'existing', 'target'),
+        'replace-new': (f'-f{replace}new topic', 'new', 'target'),
+        'repeat': (f'-{create}first -{create}new', 'new', 'local'),
+        'repeat-replace': (f'-{replace}first -{replace}new', 'new', 'local'),
+        'mixed': (f'-{create}first -{replace}existing', 'main', 'local'),
+        'mixed-reverse': (f'-{replace}existing -{create}new', 'main', 'local'),
+        'mixed-orphan': (f'--orphan born -{create}new', 'main', 'local'),
+        'detach': (f'-qd{create}new', 'main', 'local'),
+        'cancel-detach': (f'-d{create}new --no-detach', 'new', 'local'),
+        'merge': (f'-m{create}new', 'new', 'local'),
+        'force-merge': (f'-mf{create}new', 'main', 'local'),
+        'tracking': (f'-{create}new -tdirect main', 'new', 'local'),
+        'track-tail': (f'-t{create}new main', 'main', 'local'),
+        'invalid': (f'-{create}-bad', 'main', 'local'),
+        'missing': (f'-q{create}', 'main', 'local'),
+        'missing-late': (f'-{create}new -{create}', 'main', 'local'),
+        'terminator': (f'-{create}new --', 'new', 'local'),
+        'detach-force': ('-qdf topic', None, 'target'),
+        'force-quiet': ('-qqf topic', 'topic', 'target'),
+        'quiet-detach': ('-dq HEAD', None, 'local'),
+    }
+    if cmd == 'checkout':
+        cases.update({'log': ('-qlbnew', 'new', 'local'), 'force-log': ('-flbnew topic', 'new', 'target')})
+    else:
+        cases.update({'long-repeat': ('--create=first -cnew', 'new', 'local'),
+                      'cancel-discard': ('--discard-changes --no-discard-changes topic', 'main', 'local'),
+                      'keep-force': ('-fcnew --no-discard-changes topic', 'new', 'target')})
+    return cases
+
+
+def branch_cluster(cmd, flags, branch, expected):
+    @pin_replaced
+    def scenario(r):
+        patch_seed(r)
+        r.setup('switch', '-qc', 'topic')
+        r.write('a', b'target branch\n')
+        r.setup('commit', '-qam', 'topic')
+        r.setup('branch', 'existing')
+        r.setup('switch', '-q', 'main')
+        path = r.write('a', b'unsaved edits\n')
+        original = path.stat()
+        branches = r.setup('for-each-ref', '--format=%(refname):%(objectname)', 'refs/heads')
+        log = r.setup('reflog', '--format=%H:%gs', 'HEAD')
+        index = r.root/'.git/index'
+        before = index.read_bytes()
+        yield step(cmd, *flags.split())
+        assert not (r.root/'.git/index.lock').exists()
+        assert r.setup('branch', '--show-current') == (b'' if branch is None else branch.encode() + b'\n')
+        assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'topic' if expected == 'target' else 'main')
+        assert r.setup('show', ':a') == (b'target branch\n' if expected == 'target' else b'first\n')
+        if expected == 'local':
+            assert os.path.samestat(original, path.stat()) and path.read_bytes() == b'unsaved edits\n'
+        else:
+            assert path.read_bytes() == (b'target branch\n' if expected == 'target' else b'first\n')
+        if branch == 'main':
+            assert r.setup('for-each-ref', '--format=%(refname):%(objectname)', 'refs/heads') == branches
+            assert r.setup('reflog', '--format=%H:%gs', 'HEAD') == log and index.read_bytes() == before
+        assert not r.setup('for-each-ref', 'refs/heads/first')
+    return scenario
+
+
+BRANCH_TRACKING = {
+    'disabled': '-f --no-track topic',
+    'inherit': '--track=inherit -f topic',
+    'current': '-f --no-track main',
+    'qualified': '--track -f refs/heads/topic',
+    'qualified-disabled': '--no-track -f refs/heads/topic',
+    'cluster': '-ftinherit topic',
+    'direct': '-ftdirect topic',
+    'missing': '-ft',
+    'bad-mode': '-ftq topic',
+    'empty-mode': '--track= -f topic',
+    'detached': '-dft team/feature',
+    'detached-disabled': '--no-track --detach -f team/feature',
+    'create': '-ft team/feature',
+    'create-disabled': '--no-track -f team/feature',
+}
+
+
+def branch_tracking(cmd, case, flags):
+    @pin_replaced
+    def scenario(r):
+        patch_seed(r)
+        r.setup('branch', 'topic')
+        r.setup('branch', 'team/feature')
+        r.write('a', b'second version\n')
+        r.write('b', b'tracked addition\n')
+        r.setup('add', 'a', 'b')
+        r.setup('commit', '-qm', 'second')
+        original = {name: r.write(name, b'private changes\n').stat() for name in ('a', 'b')}
+        def state():
+            return ((r.root/'.git/index').read_bytes(), (r.root/'.git/config').read_bytes(),
+                    r.setup('for-each-ref', '--format=%(refname):%(objectname)'),
+                    r.setup('symbolic-ref', 'HEAD'), r.setup('reflog', '--format=%H:%gs', 'HEAD'))
+        before = state()
+        with (r.root/'b').open('rb'):
+            yield step(cmd, *flags.split())
+            if case.startswith('create'):
+                assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/feature\n'
+                assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'team/feature')
+                assert (r.root/'a').read_bytes() == b'first\n' and not (r.root/'b').exists()
+                upstream = r.setup('for-each-ref', '--format=%(upstream)', 'refs/heads/feature')
+                assert upstream == (b'refs/heads/team/feature\n' if case == 'create' else b'\n')
+            else:
+                assert state() == before
+                for name, old in original.items():
+                    path = r.root/name
+                    assert os.path.samestat(old, path.stat()) and path.read_bytes() == b'private changes\n'
+            assert not (r.root/'.git/index.lock').exists()
+    return scenario
+
+
 def branch_toggle(r, cmd, case):
     seed(r)
     r.setup('switch', '-qc', 'other')
@@ -7280,6 +7414,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          **{f'{cmd}.patch-unmerged-{case}': lambda r, cmd=cmd, case=case: patch_unmerged(r, cmd, case)
             for cmd in ('checkout', 'restore')
             for case in ('only', 'mixed', 'outside', 'clean', 'decline') + (('manual',) if cmd == 'checkout' else ())},
+         **{f'{cmd}.branch-tracking-{case}': branch_tracking(cmd, case, flags)
+            for cmd in ('switch', 'checkout') for case, flags in BRANCH_TRACKING.items()},
+         **{f'{cmd}.branch-cluster-{case}': branch_cluster(cmd, *params)
+            for cmd in ('switch', 'checkout') for case, params in branch_options(cmd).items()},
          **{f'{cmd}.branch-toggle-{case}': lambda r, cmd=cmd, case=case: branch_toggle(r, cmd, case)
             for cmd in ('switch', 'checkout')
             for case in ('cancel', 'resume', 'attach', 'detach') + (('discard',) if cmd == 'switch' else ())},

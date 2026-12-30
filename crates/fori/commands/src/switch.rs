@@ -2,7 +2,7 @@
 //! create/reset a branch if needed, then move HEAD and finish branch state.
 use crate::{
     Context, ExitStatus,
-    branch::change::tracking,
+    branch::change::{self, tracking},
     checkout_index,
     effects::{
         index::{Action, LockedIndex, Updates},
@@ -215,6 +215,22 @@ pub(super) fn detach_path(path: &[u8]) -> Error {
     Error::invalid(format!("git checkout: --detach does not take a path argument '{}'", String::from_utf8_lossy(path)))
 }
 
+impl<'a> Options<'a> {
+    fn create_branch(&mut self, name: &'a [u8], replace: bool, orphan: bool) -> Result<()> {
+        if self.create.is_some() && (self.replace != replace || self.orphan != orphan) {
+            return Err(Error::invalid(if self.checkout {
+                "options '-b', '-B', and '--orphan' cannot be used together"
+            } else {
+                "options '-c', '-C', and '--orphan' cannot be used together"
+            }));
+        }
+        self.create = Some(name);
+        self.replace = replace;
+        self.orphan = orphan;
+        Ok(())
+    }
+}
+
 fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<ExitStatus> {
     // Only the exact `checkout -b <branch>` form gets switch -c's
     // implicit-HEAD shortcut; even an extra -q makes checkout write.
@@ -226,37 +242,30 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
             b"--" if args.len() == 0 => break,
-            b"--quiet" | b"-q" => opts.quiet = true,
+            b"--quiet" => opts.quiet = true,
+            b"--no-quiet" => opts.quiet = false,
             // No progress meter. Branch messages are controlled separately.
             b"--no-progress" if checkout => (),
-            b"-l" if checkout => opts.create_log = true,
             b"--ignore-other-worktrees" => opts.ignore_other_worktrees = true,
             b"--no-ignore-other-worktrees" => opts.ignore_other_worktrees = false,
             b"--guess" => opts.guess = Some(true),
             b"--no-guess" => opts.guess = Some(false),
             b"--no-recurse-submodules" => recurse = false,
             b"--recurse-submodules" => recurse = true,
-            b"--track" | b"--track=direct" | b"-t" => opts.track = tracking::Mode::Direct,
+            b"--track" | b"--track=direct" => opts.track = tracking::Mode::Direct,
             b"--no-track" => opts.track = tracking::Mode::None,
             b"--track=inherit" => opts.track = tracking::Mode::Inherit,
+            value if value.starts_with(b"--track=") => return change::invalid_track(),
             flag if checkout_option(flag, &mut opts.force, &mut opts.detach) => (),
-            b"-d" => opts.detach = true,
-            b"--orphan" if opts.create.is_none() => {
-                let Some(branch) = args.next() else { return Ok(ExitStatus::Usage) };
-                opts.create = Some(branch.as_bytes());
-                opts.orphan = true;
-            }
             value
-                if !checkout
-                    && let Some(at) = value.iter().position(|&b| b == b'=')
-                    && matches!(&value[..at], b"--orphan" | b"--create" | b"--force-create") =>
+                if let Some(flag) = value.split(|&b| b == b'=').next()
+                    && (flag == b"--orphan" || !checkout && matches!(flag, b"--create" | b"--force-create")) =>
             {
-                if opts.create.is_some() {
+                let Some(name) = value.get(flag.len() + 1..).or_else(|| args.next().map(|a| a.as_bytes())) else {
+                    eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(&flag[2..]));
                     return Ok(ExitStatus::Usage);
-                }
-                opts.create = Some(&value[at + 1..]);
-                opts.orphan = &value[..at] == b"--orphan";
-                opts.replace = &value[..at] == b"--force-create";
+                };
+                opts.create_branch(name, flag == b"--force-create", flag == b"--orphan")?;
             }
             b"--no-merge" => merge = Some(false),
             b"--no-conflict" => opts.style = None,
@@ -268,35 +277,42 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
                 };
                 opts.style = Some(style);
             }
-            b"--merge" | b"-m" | b"-qm" | b"-mq" => {
-                merge = Some(true);
-                opts.quiet |= matches!(arg.as_bytes(), b"-qm" | b"-mq");
-            }
+            b"--merge" => merge = Some(true),
             b"--discard-changes" if !checkout => opts.discard = true,
+            b"--no-discard-changes" if !checkout => opts.discard = false,
             b"--no-overwrite-ignore" => opts.preserve_ignored = true,
             b"--overwrite-ignore" => opts.preserve_ignored = false,
-            b"-f" | b"-qf" | b"-fq" => {
-                opts.force = true;
-                opts.quiet |= matches!(arg.as_bytes(), b"-qf" | b"-fq");
-            }
-            b"-c" | b"-C" | b"-qc" | b"-qC" | b"--create" | b"--force-create" if !checkout => {
-                if opts.create.is_some() {
+            [b'-', c, ..] if *c != b'-' => {
+                use crate::options::{Argument, Flags};
+                if matches!(c, b'f' | b'd' | b'm' | b'q')
+                    && crate::options::short_typo(arg.as_bytes(), &[b"force", b"detach", b"merge", b"quiet"])
+                {
                     return Ok(ExitStatus::Usage);
                 }
-                opts.quiet |= arg.as_bytes().starts_with(b"-q");
-                opts.replace = arg.as_bytes().ends_with(b"C") || arg == "--force-create";
-                let Some(branch) = args.next() else { return Ok(ExitStatus::Usage) };
-                opts.create = Some(branch.as_bytes());
-            }
-            b"-b" | b"-B" | b"-qb" | b"-qB" | b"-lb" | b"-lB" if checkout => {
-                if opts.create.is_some() {
-                    return Ok(ExitStatus::Usage);
+                let mut flags = Flags::new(std::slice::from_ref(arg));
+                while let Some(Argument::Flag(flag)) = flags.next() {
+                    match flag {
+                        b"q" => opts.quiet = true,
+                        b"f" => opts.force = true,
+                        b"d" => opts.detach = true,
+                        b"m" => merge = Some(true),
+                        b"l" if checkout => opts.create_log = true,
+                        b"t" => {
+                            let Some(mode) = change::short_track(flags.value().unwrap_or_default()) else {
+                                return change::invalid_track();
+                            };
+                            opts.track = mode;
+                        }
+                        flag if matches!((checkout, flag), (true, b"b" | b"B") | (false, b"c" | b"C")) => {
+                            let Some(name) = flags.value().or_else(|| args.next().map(|a| a.as_bytes())) else {
+                                eprintln!("error: switch `{}' requires a value", char::from(flag[0]));
+                                return Ok(ExitStatus::Usage);
+                            };
+                            opts.create_branch(name, matches!(flag, b"B" | b"C"), false)?;
+                        }
+                        _ => return Err(Error::unsupported("branch checkout option")),
+                    }
                 }
-                opts.quiet |= arg.as_bytes().starts_with(b"-q");
-                opts.create_log |= arg.as_bytes().starts_with(b"-l");
-                opts.replace = arg.as_bytes().ends_with(b"B");
-                let Some(branch) = args.next() else { return Ok(ExitStatus::Usage) };
-                opts.create = Some(branch.as_bytes());
             }
             name if name.starts_with(b"-") && name != b"-" => return Err(Error::unsupported("branch checkout option")),
             name if opts.name.is_none() => opts.name = Some(name),
@@ -307,12 +323,29 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             _ => return Err(Error::unsupported("checkout paths")),
         }
     }
+    // Even --no-track selects a new branch name. Validate it before force can discard edits.
+    if opts.track != tracking::Mode::Auto && opts.create.is_none() {
+        let name = opts.name.ok_or_else(|| Error::invalid("--track needs a branch name"))?;
+        let name = name.strip_prefix(b"refs/").unwrap_or(name);
+        let name = name.strip_prefix(b"remotes/").unwrap_or(name);
+        let short = name.splitn(2, |&b| b == b'/').nth(1).filter(|s| !s.is_empty()).ok_or_else(|| {
+            Error::invalid(if checkout { "missing branch name; try -b" } else { "missing branch name; try -c" })
+        })?;
+        opts.create = Some(short);
+    }
     if opts.create_log && (opts.orphan || opts.create.is_none()) {
         return Err(Error::unsupported("checkout reflog without branch creation"));
     }
     opts.discard |= opts.force;
     opts.merge = merge.unwrap_or(opts.style.is_some());
-    if opts.merge && (opts.discard || opts.orphan) {
+    if opts.merge && opts.discard {
+        return Err(Error::invalid(if opts.force {
+            "'-f' cannot be used with '-m'"
+        } else {
+            "'--discard-changes' cannot be used with '--merge'"
+        }));
+    }
+    if opts.merge && opts.orphan {
         return Err(Error::invalid("incompatible checkout merge options"));
     }
     if opts.orphan && opts.track != tracking::Mode::Auto {
@@ -322,7 +355,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
         return Err(Error::invalid("a start-point is not allowed with --orphan"));
     }
     if opts.detach && opts.create.is_some() {
-        return Err(Error::invalid("cannot create a branch in detached mode"));
+        return Err(Error::invalid("'--detach' cannot be used with '-b/-B/--orphan'"));
     }
     if !checkout && opts.name.is_none() && opts.create.is_none() && !opts.detach {
         return Err(Error::invalid("missing branch or commit argument"));
@@ -431,7 +464,7 @@ fn resolve<H: HashKind>(
         name => name.unwrap_or(b"HEAD").to_vec(),
     };
     let full = match opts.create {
-        Some(name) => crate::refs::branch_name(ctx, name)?,
+        Some(name) => change::branch_name(ctx, name)?,
         None => [b"refs/heads/".as_slice(), &start].concat(),
     };
     let label = full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch name"))?.to_vec();
@@ -605,13 +638,6 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let remote = guess(ctx, &*store, &opts)?;
     let opts = if let Some(start) = remote.as_deref() {
         Options { create: opts.name, name: Some(start), ..opts }
-    } else if opts.track == tracking::Mode::Direct && opts.create.is_none() {
-        let short = opts
-            .name
-            .map(|s| s.strip_prefix(b"refs/remotes/").or_else(|| s.strip_prefix(b"remotes/")).unwrap_or(s))
-            .and_then(|s| s.splitn(2, |b| *b == b'/').nth(1))
-            .ok_or_else(|| Error::invalid("missing branch name"))?;
-        Options { create: Some(short), ..opts }
     } else {
         opts
     };
@@ -714,7 +740,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         Operation::Checkout
     };
     let mut changes = Vec::new();
-    let report = !opts.quiet && !opts.discard && !opts.orphan && (opts.create.is_none() || from != Some(to));
+    let report = !opts.quiet && !opts.discard && !opts.orphan;
     // A branch created from implicit HEAD by switch (or plain checkout -b)
     // skips merge_working_tree altogether. Even -f must not discard edits,
     // lock the index, clear REUC, or recompute the cache tree in this case.
