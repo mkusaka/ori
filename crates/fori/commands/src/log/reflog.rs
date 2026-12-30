@@ -137,6 +137,7 @@ fn display<H: HashKind>(
     let mut non_dense = false;
     let mut full_index = false;
     let mut abbreviate = !rev_list;
+    let mut explicit_abbrev = false;
     let mut rev_style = None;
     let mut header = true;
     let mut colour = None;
@@ -224,6 +225,7 @@ fn display<H: HashKind>(
                 grep.terms.push((super::search::Field::Reflog, pattern));
             }
             b"--oneline" => {
+                explicit_abbrev = true;
                 abbreviate = true;
                 style.select(&ctx.repo.config, b"oneline")?;
             }
@@ -240,7 +242,10 @@ fn display<H: HashKind>(
                     if spec.iter().any(|b| b"*?[".contains(b)) { spec.to_vec() } else { [spec, b"/*"].concat() };
                 branches.push(fori_repo::Pattern::new(&pattern, false, false));
             }
-            b"--abbrev-commit" => abbreviate = true,
+            b"--abbrev-commit" => {
+                explicit_abbrev = true;
+                abbreviate = true;
+            }
             _ if let Some(n) = value.strip_prefix(b"--abbrev=") => {
                 let width = if rev_list { revision::number(n)? } else { revision::abbreviation_value(n) as usize };
                 let width = width.clamp(4, H::LEN * 2);
@@ -264,17 +269,16 @@ fn display<H: HashKind>(
     }
     let (multiline, template) = match style.style.as_slice() {
         b"" | b"oneline" => (None, None),
-        format @ (b"medium" | b"short") => {
+        format @ (b"email" | b"mboxrd") => (Some(format), Some(b"".as_slice())),
+        format @ (b"medium" | b"short" | b"full" | b"fuller" | b"raw") => {
             (Some(format), Some(b"Reflog: %gD (%gn <%ge>)%nReflog message: %gs%n".as_slice()))
         }
         b"reference" => (None, Some(b"%h (%s, %as)".as_slice())),
         _ => (None, Some(style.custom().ok_or_else(|| Error::unsupported("reflog display format"))?)),
     };
     let oneline = template.is_none();
-    if verify {
-        crate::signature::check_verification(ctx)?;
-    }
     let template = template.unwrap_or(b" %gD: %gs");
+    let has_heading = multiline.is_some() || !template.is_empty();
     if !date.is_empty() {
         date_value(b"1700000000 +0000", date, &mut Vec::new())?;
     }
@@ -331,6 +335,9 @@ fn display<H: HashKind>(
         }
     } else if let Some(style) = multiline {
         standard.style = style.to_vec();
+        if style == b"raw" && !explicit_abbrev {
+            standard.abbrev = false;
+        }
     }
     if (multiline.is_some() || filter.as_ref().is_some_and(super::MessageFilter::identities))
         && ctx.repo.config.boolean("log.mailmap", true)?
@@ -458,11 +465,13 @@ fn display<H: HashKind>(
             let reference = RefName::new(&full)?;
             let target = refs.resolve(reference)?;
             let own = refs.reflog_exists(reference)?;
-            // A short tag falls through to DWIM log lookup, unlike a literal full ref.
+            // read_complete_reflog tries the literal label, refs/<label> and
+            // refs/heads/<label>. Only the DWIM fallback changes the label.
             let dwim = !stash_list
                 && label != full
-                && full.starts_with(b"refs/tags/")
-                && (!own || !label.starts_with(b"tags/"));
+                && (!own
+                    || (full.strip_prefix(b"refs/") != Some(label)
+                        && full.strip_prefix(b"refs/heads/") != Some(label)));
             let full = if dwim && !own { target.name } else { full };
             let label = if dwim { full.as_slice() } else { label };
             let log = walk_log(RefName::new(&full)?, !stash_list || start.unwrap_or(0) == 0)?;
@@ -497,26 +506,22 @@ fn display<H: HashKind>(
     if logs.is_empty() && !count {
         return Ok(ExitStatus::Success);
     }
-    let stash = if fields.iter().any(|f| matches!(f, Field::Log(b'd')))
-        && logs.iter().any(|(full, ..)| full == b"refs/stash")
-    {
-        Some(crate::stash::list_name(refs)?)
-    } else {
-        None
-    };
+    // Git reflog-walk.c shortens the displayed selector, not its resolved target.
+    let mut short_names = vec![None; logs.len()];
     let minimum = match abbrev {
         Some(n) => n,
         None => revision::minimum(&ctx.repo.config, &store)?,
     };
     let mut line = Vec::new();
     let mut raw = Vec::new();
-    let output_encoding = super::Encoding::parse(
-        ctx.repo
-            .config
-            .get("i18n.logoutputencoding")
-            .or_else(|| ctx.repo.config.get("i18n.commitencoding"))
-            .unwrap_or(b"UTF-8"),
-    )?;
+    let encoding = ctx
+        .repo
+        .config
+        .get("i18n.logoutputencoding")
+        .or_else(|| ctx.repo.config.get("i18n.commitencoding"))
+        .unwrap_or(b"UTF-8");
+    super::mail_options(ctx, &mut standard, encoding, None)?;
+    let output_encoding = super::Encoding::parse(encoding)?;
     let mut converted = Vec::new();
     let mut stamp = Vec::new();
     // Merge the next visible entry of each log, not all its entries sorted
@@ -650,6 +655,9 @@ fn display<H: HashKind>(
             refs: b"",
             notes: b"",
         };
+        if !first && (style.separator || multiline.is_some()) {
+            ctx.out.write_all(end).map_err(crate::output_error)?;
+        }
         let mut signatures = super::signatures::Fields::new(ctx, &raw);
         if rev_list {
             // rev-list uses the normal commit formatter, without log's %g fields.
@@ -670,13 +678,16 @@ fn display<H: HashKind>(
                 Field::Log(b'n') => line.extend_from_slice(who.name),
                 Field::Log(b'e') => line.extend_from_slice(who.email),
                 Field::Log(key) => {
-                    let name = if *key == b'd' && full == b"refs/stash" {
-                        stash.unwrap_or(label)
-                    } else if *key == b'd' {
-                        full.strip_prefix(b"refs/heads/")
-                            .or_else(|| full.strip_prefix(b"refs/remotes/"))
-                            .or_else(|| full.strip_prefix(b"refs/tags/"))
-                            .unwrap_or(label)
+                    let name = if *key == b'd' {
+                        let slot = short_names.get_mut(pos).ok_or_else(|| Error::invalid("missing reflog"))?;
+                        match *slot {
+                            Some(name) => name,
+                            None => *slot.insert(if full == b"refs/stash" {
+                                crate::stash::list_name(refs)?
+                            } else {
+                                crate::update_ref::shorten(refs, label)?
+                            }),
+                        }
                     } else {
                         label
                     };
@@ -694,12 +705,18 @@ fn display<H: HashKind>(
                 }
             }
         }
+        let mut heading_end = 0;
         if multiline.is_some() {
-            if verify {
-                super::signatures::show(ctx, &standard.colour, id, &raw, &mut line)?;
-            }
             body.clear();
             entry.render(&standard, &mut body)?;
+            heading_end = body.iter().position(|&c| c == b'\n').map_or(body.len(), |i| i + 1);
+            if verify && let Err(error) = super::signatures::show(ctx, &standard.colour, id, &raw, &mut line) {
+                ctx.out
+                    .write_all(&body[..heading_end])
+                    .and_then(|()| ctx.out.write_all(&line))
+                    .map_err(crate::output_error)?;
+                return Err(error);
+            }
         }
         changes.clear();
         let mut separator = b"".as_slice();
@@ -711,7 +728,7 @@ fn display<H: HashKind>(
             let single = if merge { merge_diff == MergeDiff::First } else { !merges_only };
             if merge && merge_diff == MergeDiff::Combined {
                 diff.merge(&store, minimum, &entry.commit, &mut changes)?;
-                if !template.is_empty() {
+                if has_heading {
                     separator = end;
                 }
             } else if single && (parent.is_some() || root) {
@@ -724,16 +741,13 @@ fn display<H: HashKind>(
                     None,
                 )?;
                 // --summary opens a section even for a content-only change.
-                if (!changes.is_empty() || changed) && !oneline && !template.is_empty() {
+                if (!changes.is_empty() || changed) && !oneline && has_heading {
                     separator = if diff.stat_patch() { b"---\n" } else { b"\n" };
                 }
             }
         }
         if multiline.is_some() {
-            let (heading, rest) = body.split_at(body.iter().position(|&c| c == b'\n').map_or(body.len(), |i| i + 1));
-            if !first {
-                ctx.out.write_all(end).map_err(crate::output_error)?;
-            }
+            let (heading, rest) = body.split_at(heading_end);
             first = false;
             ctx.out
                 .write_all(heading)
@@ -743,9 +757,6 @@ fn display<H: HashKind>(
         } else if oneline {
             ctx.line(&line)?;
         } else {
-            if style.separator && !first {
-                ctx.out.write_all(end).map_err(crate::output_error)?;
-            }
             first = false;
             if !style.separator && !template.is_empty() {
                 line.extend_from_slice(end);

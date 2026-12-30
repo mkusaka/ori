@@ -109,6 +109,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     dispatch(ctx, args, Mode::Log)
 }
+
+fn mail_options(ctx: &Context<'_>, fmt: &mut Format, encoding: &[u8], encode_headers: Option<bool>) -> Result<()> {
+    if matches!(fmt.style.as_slice(), b"email" | b"mboxrd") {
+        let charset = if encoding.eq_ignore_ascii_case(b"none") { b"".as_slice() } else { encoding };
+        // The label is a MIME token repeated in every encoded word (RFC 2978, section 2.3).
+        if charset.len() > 40 || !charset.iter().all(|c| c.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(c)) {
+            return Err(Error::invalid("invalid mail encoding name"));
+        }
+        fmt.mail_charset = Some(charset.to_vec());
+        fmt.raw_mail_headers = !encode_headers.unwrap_or(ctx.repo.config.boolean("format.encodeemailheaders", true)?);
+    }
+    Ok(())
+}
+
 pub(crate) fn show(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     dispatch(ctx, args, Mode::Show)
 }
@@ -749,15 +763,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             crate::rev_list::input::append_paths(&mut diff, &paths);
         }
     }
-    if matches!(fmt.style.as_slice(), b"email" | b"mboxrd") {
-        let charset = if encoding.eq_ignore_ascii_case(b"none") { b"".as_slice() } else { encoding };
-        // The label is a MIME token repeated in every encoded word (RFC 2978, section 2.3).
-        if charset.len() > 40 || !charset.iter().all(|c| c.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(c)) {
-            return Err(Error::invalid("invalid mail encoding name"));
-        }
-        fmt.mail_charset = Some(charset.to_vec());
-        fmt.raw_mail_headers = !encode_headers.unwrap_or(ctx.repo.config.boolean("format.encodeemailheaders", true)?);
-    }
+    mail_options(ctx, &mut fmt, encoding, encode_headers)?;
     if fmt.date.is_empty() && fmt.style != b"reference" {
         fmt.date = ctx.repo.config.get("log.date").unwrap_or_default().to_vec();
     }
@@ -778,9 +784,6 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     let filter = grep.compile(ctx, fmt.colour.enabled())?;
     if !show {
         magic_paths(ctx, &mut walk)?;
-    }
-    if verify {
-        crate::signature::check_verification(ctx)?;
     }
     if graph.enabled
         && (graph.linear.is_some()
@@ -903,10 +906,6 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     if follow && (list.walk.paths.len() != 1 || list.walk.reverse) {
         return Err(Error::unsupported("follow requires one path in forward order"));
     }
-    let remerge = merge_diff == Some(MergeDiff::Remerge);
-    if !remerge && status_filter && (merge_diff.is_some_and(|mode| mode != MergeDiff::Off) || list.walk.first_parent) {
-        return Err(Error::unsupported("log diff-filter with merge comparisons"));
-    }
     let pickaxe = pickaxe || status_filter;
     if follow && (filter.is_some() || pickaxe && follow_merges) {
         return Err(Error::unsupported("log search with follow"));
@@ -947,7 +946,10 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     }
     let require_change =
         objects_only && list.has_paths() || matches!(mode, Mode::WhatChanged) && !follow && line_specs.is_empty();
-    let quiet_search = (!output && !show || no_patch) && line_specs.is_empty();
+    // Git diff-merges.c supplies patch output for explicit merge comparisons.
+    // A search also requires diffs for ordinary commits (revision.c).
+    let merge_patch = !per_parent && merge_diff.is_some_and(|mode| mode != MergeDiff::Off);
+    let quiet_search = (!output && !show && !merge_patch || no_patch) && line_specs.is_empty();
     if pickaxe || require_change && no_patch {
         if fold && pickaxe {
             diff.insert(0, "-i".into());
@@ -959,16 +961,7 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             }
         }
     }
-    // An explicit --diff-merges selects a patch for merges even without -p.
-    // It does not request patches for the intervening ordinary commits.
-    let merge_only = !show
-        && !output
-        && !no_patch
-        && !per_parent
-        && matches!(
-            merge_diff,
-            Some(MergeDiff::First | MergeDiff::Separate | MergeDiff::Combined | MergeDiff::Remerge)
-        );
+    let merge_only = !show && !output && !no_patch && !pickaxe && merge_patch;
     if !line_specs.is_empty() {
         if list.has_paths() || follow {
             return Err(Error::invalid("-L cannot be used with pathspec or --follow"));
@@ -987,6 +980,13 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             Ok(args) => args,
             Err(err) => return crate::diff_tree::option_error(err),
         };
+        // shortcut: remove once combined queues reverse parent pairs before status selection.
+        if status_filter
+            && merge_diff == Some(MergeDiff::Combined)
+            && bound.iter().take_while(|arg| *arg != "--").any(|arg| arg == "-R")
+        {
+            return Err(Error::unsupported("reverse combined status filter"));
+        }
         let parsed = match LogDiff::parse(ctx, &bound) {
             Ok(diff) => diff.non_dense(non_dense).collect_rename_limit(),
             Err(err) => return crate::diff_tree::option_error(err),
@@ -1999,11 +1999,6 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             } else {
                 None
             };
-            let mut report = Vec::new();
-            // An explicit report precedes any separate verification requested by %G fields.
-            if opts.verify && opts.fmt.custom().is_some() {
-                signatures::show(ctx, &opts.fmt.colour, id, signed_bytes, &mut report)?;
-            }
             let start = out.len();
             note.clear();
             for source in &mut notes {
@@ -2023,65 +2018,84 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 refs: names.get(&id).map(Vec::as_slice).unwrap_or_default(),
                 notes: &note,
             };
-            if heading {
-                if let Some(filter) = &opts.filter
-                    && opts.fmt.colour.enabled()
-                    && opts.fmt.multiline()
-                {
-                    highlighted.clear();
-                    entry.render_with_parents(&opts.fmt, &mut highlighted, display_parents)?;
-                    if let Some(header) = highlighted.strip_suffix(note.as_slice()) {
-                        filter.highlight(header, &mut out)?;
-                        out.extend_from_slice(&note);
+            let mut emitted_prefix = start;
+            let mut render_title = |out: &mut Vec<u8>| -> Result<usize> {
+                let start = out.len();
+                let mut report = Vec::new();
+                // An explicit report precedes any separate verification requested by %G fields.
+                if opts.verify && opts.fmt.custom().is_some() {
+                    signatures::show(ctx, &opts.fmt.colour, id, signed_bytes, &mut report)?;
+                }
+                if heading {
+                    if let Some(filter) = &opts.filter
+                        && opts.fmt.colour.enabled()
+                        && opts.fmt.multiline()
+                    {
+                        highlighted.clear();
+                        entry.render_with_parents(&opts.fmt, &mut highlighted, display_parents)?;
+                        if let Some(header) = highlighted.strip_suffix(note.as_slice()) {
+                            filter.highlight(header, out)?;
+                            out.extend_from_slice(&note);
+                        } else {
+                            filter.highlight(&highlighted, out)?;
+                        }
                     } else {
-                        filter.highlight(&highlighted, &mut out)?;
+                        let mut fields = signatures::Fields::new(ctx, signed_bytes);
+                        entry.render_fields(&opts.fmt, out, display_parents, Some(&mut fields))?;
                     }
-                } else {
-                    let mut fields = signatures::Fields::new(ctx, signed_bytes);
-                    entry.render_fields(&opts.fmt, &mut out, display_parents, Some(&mut fields))?;
+                    // Both styles return before the normal notes trailer.
+                    if matches!(opts.fmt.style.as_slice(), b"raw" | b"oneline") {
+                        out.extend_from_slice(&note);
+                    }
+                    if !opts.fmt.multiline() && !opts.fmt.separator {
+                        out.push(opts.term);
+                    }
                 }
-                // Both styles return before the normal notes trailer.
-                if matches!(opts.fmt.style.as_slice(), b"raw" | b"oneline") {
-                    out.extend_from_slice(&note);
+                if opts.verify {
+                    let title = out.get(start..).unwrap_or_default();
+                    let offset = if opts.fmt.custom().is_some() || opts.fmt.style == b"reference" {
+                        0
+                    } else if opts.fmt.style == b"oneline" {
+                        title.iter().position(|&c| c == b' ').map_or(0, |p| p + 1)
+                    } else {
+                        title.iter().position(|&c| c == b'\n').map_or(0, |p| p + 1)
+                    };
+                    if opts.fmt.custom().is_none()
+                        && let Err(error) = signatures::show(ctx, &opts.fmt.colour, id, signed_bytes, &mut report)
+                    {
+                        emitted_prefix = start + offset;
+                        return Err(error);
+                    }
+                    if !report.is_empty() {
+                        out.splice(start + offset..start + offset, report);
+                    }
                 }
-                if !opts.fmt.multiline() && !opts.fmt.separator {
-                    out.push(opts.term);
+                let width = out.len().saturating_sub(start);
+                // Even an empty pretty format emits its own prefix before the diff records.
+                if !prefix.is_empty() {
+                    decorated.clear();
+                    if start == out.len() {
+                        decorated.extend_from_slice(prefix);
+                    } else {
+                        crate::diff_tree::options::write_prefixed(&mut decorated, &out[start..], prefix)?;
+                    }
+                    out.truncate(start);
+                    out.extend_from_slice(&decorated);
                 }
-            }
-            if opts.verify {
-                let title = out.get(start..).unwrap_or_default();
-                let offset = if opts.fmt.custom().is_some() {
-                    0
-                } else if opts.fmt.style == b"oneline" {
-                    title.iter().position(|&c| c == b' ').map_or(0, |p| p + 1)
-                } else {
-                    title.iter().position(|&c| c == b'\n').map_or(0, |p| p + 1)
-                };
-                if opts.fmt.custom().is_none()
-                    && let Err(error) = signatures::show(ctx, &opts.fmt.colour, id, signed_bytes, &mut report)
-                {
+                Ok(width)
+            };
+            let width = match render_title(&mut out) {
+                Ok(width) => width,
+                Err(error) => {
+                    // Git has already emitted the separator and any built-in heading.
                     if !defer {
-                        ctx.out.write_all(&out[..start + offset]).map_err(output_error)?;
+                        ctx.out.write_all(&out[..emitted_prefix]).map_err(output_error)?;
                     }
                     return Err(error);
                 }
-                if !report.is_empty() {
-                    out.splice(start + offset..start + offset, report);
-                }
-            }
+            };
             if heading && let Some(g) = &mut graph {
-                g.end_header(out.len().saturating_sub(start));
-            }
-            // Even an empty pretty format emits its own prefix before the diff records.
-            if !prefix.is_empty() {
-                decorated.clear();
-                if start == out.len() {
-                    decorated.extend_from_slice(prefix);
-                } else {
-                    crate::diff_tree::options::write_prefixed(&mut decorated, &out[start..], prefix)?;
-                }
-                out.truncate(start);
-                out.extend_from_slice(&decorated);
+                g.end_header(width);
             }
             if lines.is_some() {
                 if !opts.no_patch && !patch.is_empty() {
@@ -2094,7 +2108,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 && opts.merge_diff == MergeDiff::Separate
                 && let Some(diff) = &opts.diff
             {
-                let title = out.split_off(start);
+                let mut title = out.split_off(start);
+                let verify_each =
+                    opts.verify || opts.fmt.custom().is_some() && entry.commit.signatures().next().is_some();
                 let mut any = false;
                 for (i, from) in parents(&entry.commit, graft).enumerate().skip(first_match.unwrap_or(0)) {
                     if first_match != Some(i) {
@@ -2113,6 +2129,11 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                     }
                     if any && (opts.fmt.multiline() || opts.fmt.separator) {
                         out.push(opts.term);
+                    }
+                    // Each matching parent gets a separate show_log call and verifier transcript.
+                    if any && verify_each {
+                        title.clear();
+                        render_title(&mut title)?;
                     }
                     if heading && opts.fmt.custom().is_none() {
                         let hex = id.hex();

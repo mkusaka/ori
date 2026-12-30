@@ -1210,6 +1210,10 @@ def reflog_tag_order(r):
 
 def signed_fixture(r, armor=b'PGP SIGNATURE'):
     seed(r)
+    return sign_tip(r, armor)
+
+
+def sign_tip(r, armor):
     raw = r.setup('cat-file', 'commit', 'HEAD')
     key = b'gpgsig-sha256' if r.algo == 'sha256' else b'gpgsig'
     header = b'\n' + key + b' -----BEGIN ' + armor + b'-----\n fixture\n -----END ' + armor + b'-----\n\n'
@@ -1310,14 +1314,19 @@ def signature_reports(r):
     yield step('hash-object', 'calls')
 
 
-def signature_report_order(r):
-    signed = signed_fixture(r)
-    r.setup('update-ref', '-m', 'signed', 'refs/heads/main', signed)
+def count_verifications(r):
+    r.write('calls', b'')
     r.write('verify', b'''#!/bin/sh
 cat >/dev/null
 echo check >>calls
 wc -l <calls >&2
 ''').chmod(0o755)
+
+
+def signature_report_order(r):
+    signed = signed_fixture(r)
+    r.setup('update-ref', '-m', 'signed', 'refs/heads/main', signed)
+    count_verifications(r)
     for cmd in (('log',), ('show', '-s'), ('log', '-g'), ('reflog', 'show')):
         yield step(*cmd, '-1', '--show-signature', '--format=%GG:%GG', 'HEAD')
         yield step('hash-object', 'calls')
@@ -1403,6 +1412,87 @@ def signature_bad_armor(r):
 
 def signature_identity(r):
     yield from signature_invalid(r, False)
+
+
+def signed_history(r):
+    signed = signed_fixture(r)
+    r.setup('update-ref', '-m', 'signed', 'refs/heads/main', signed)
+    r.setup('commit', '--allow-empty', '-qm', 'after')
+    r.write('calls', b'')
+
+
+def signature_lazy(r):
+    signed_history(r)
+    for cmd in (('log',), ('show', '-s'), ('log', '-g'), ('reflog', 'show')):
+        for limit in ('-0', '-1'):
+            yield step('-c', 'gpg.minTrustLevel=invalid', *cmd, limit, '--show-signature', '--format=%G? %s', 'HEAD')
+    yield step('hash-object', 'calls')
+
+
+def signature_filtered(r):
+    signed_history(r)
+    config = ('-c', 'log.showSignature=true', '-c', 'gpg.minTrustLevel=invalid')
+    yield step(*config, 'log', '--grep=after', '--format=%G? %s', 'HEAD')
+    yield step(*config, 'log', '-g', '--grep-reflog=after', '--format=%G? %gD', 'HEAD')
+    yield step(*config, 'reflog', 'show', '--oneline', 'HEAD')
+    yield step(*config, 'log', '--no-show-signature', '--format=%%G?', 'HEAD')
+    yield step('hash-object', 'calls')
+
+
+def signature_prefix(r):
+    signed_history(r)
+    for fmt in ('medium', 'oneline', 'reference', 'format:%s', 'email'):
+        yield step('-c', 'gpg.minTrustLevel=invalid', 'log', '-2', '--show-signature', '--format=' + fmt)
+    yield step('hash-object', 'calls')
+
+
+def signature_reflog_prefix(r):
+    signed_history(r)
+    for fmt in ('short', 'fuller', 'raw', 'format:%gD', 'email'):
+        yield step('-c', 'gpg.minTrustLevel=invalid', 'log', '-g', '-2', '--show-signature', '--format=' + fmt)
+    yield step('hash-object', 'calls')
+
+
+def signature_separator(r):
+    signed_history(r)
+    for cmd in (('log',), ('show', '-s'), ('log', '-g'), ('reflog', 'show')):
+        yield step('-c', 'gpg.minTrustLevel=invalid', *cmd, '-2', '--pretty=format:%s:%G?', 'HEAD')
+    yield step('hash-object', 'calls')
+
+
+def signature_reflog_headers(r):
+    signed_history(r)
+    for fmt in ('full', 'fuller', 'raw'):
+        yield step('log', '-g', '--show-signature', '--format=' + fmt, 'HEAD')
+        yield step('reflog', 'show', '--show-signature', '--format=' + fmt, 'HEAD')
+    yield step('reflog', 'show', '--format=raw', '--abbrev-commit', 'HEAD')
+    yield step('hash-object', 'calls')
+
+
+def signature_reflog_mail(r):
+    signed_history(r)
+    for fmt in ('email', 'mboxrd'):
+        yield step('log', '-g', '--show-signature', '--format=' + fmt, 'HEAD')
+        yield step('reflog', 'show', '--show-signature', '--format=' + fmt, '-p', '--stat', 'HEAD')
+    yield step('hash-object', 'calls')
+
+
+def reflog_short_names(r):
+    seed(r)
+    r.setup('update-ref', '--create-reflog', 'refs/tags/main', 'HEAD')
+    r.setup('update-ref', '--create-reflog', 'refs/other/topic', 'HEAD')
+    for name in ('refs/heads/main', 'heads/main', 'refs/tags/main', 'tags/main', 'refs/other/topic', '--all', '--branches'):
+        yield step('log', '-g', '--format=%gD|%gd|%gd', name)
+
+
+def reflog_remote_names(r):
+    seed(r)
+    r.setup('update-ref', '-m', 'entry', 'refs/remotes/origin/main', 'HEAD')
+    r.setup('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
+    for name in ('origin', 'origin@{0}', 'origin/HEAD', 'origin/main', 'remotes/origin/main', 'refs/remotes/origin/HEAD'):
+        yield step('reflog', 'show', '--format=%gD|%gd:%gs', name)
+    r.setup('branch', 'origin/main')
+    yield step('log', '-g', '--format=%gD|%gd', 'refs/remotes/origin/main')
 
 
 def reflog_formats(r):
@@ -1516,6 +1606,41 @@ def object_merges(r):
     yield step('show', '--cc', '--find-object=HEAD:both')
     yield step('log', '-m', '--format=%s', '--find-object=HEAD:both', '-1')
     yield step('log', '-m', '--name-only', '--format=%s', '-Sboth')
+
+
+def signature_merge_parents(r):
+    prefix_history(r)
+    signed = sign_tip(r, b'PGP SIGNATURE')
+    count_verifications(r)
+    for status in ('M', 'A'):
+        for cmd in ('log', 'show'):
+            yield step(cmd, '-1', '-m', '--diff-filter=' + status, '--name-status', '--show-signature',
+                       '--format=%s:%GG%GG', signed)
+            yield step('hash-object', 'calls')
+
+
+def merge_status_combined(r):
+    prefix_history(r)
+    for cmd in ('show', 'log'):
+        for flags in (('--name-status',), ('--raw',), ('--stat', '-p'), ('-p',)):
+            yield step(cmd, '-1', '--format=%s', '--cc', '--diff-filter=A', *flags, 'HEAD')
+        yield step(cmd, '-1', '--format=%s', '-c', '--diff-filter=D', '--name-only', 'HEAD')
+
+
+def merge_status_parents(r):
+    prefix_history(r)
+    for mode in ('--first-parent', '--diff-merges=first-parent', '--diff-merges=separate'):
+        yield step('log', '-1', '--format=%s', mode, '--diff-filter=A', '--name-status', 'HEAD')
+        yield step('show', '--format=%s', mode, '--diff-filter=D', '-R', '-p', 'HEAD')
+        yield step('log', '--format=%s', mode, '--diff-filter=M', '--raw', 'HEAD')
+
+
+def merge_status_implicit(r):
+    prefix_history(r)
+    for mode in ('first-parent', 'separate', 'combined'):
+        yield step('log', '--format=%s', '--diff-merges=' + mode, '--diff-filter=A', 'HEAD')
+        yield step('log', '--format=%s', '--diff-merges=' + mode, '-Gboth', 'HEAD')
+        yield step('log', '--format=%s', '--diff-merges=' + mode, '--diff-filter=A', '-s', 'HEAD')
 
 
 def prefix_combined(r):
@@ -3593,6 +3718,10 @@ cases = {
     'revision.object-errors': object_errors,
     'revision.object-show': object_show,
     'revision.object-merges': object_merges,
+    'revision.signature-merge-parents': signature_merge_parents,
+    'revision.merge-status-combined': merge_status_combined,
+    'revision.merge-status-parents': merge_status_parents,
+    'revision.merge-status-implicit': merge_status_implicit,
     'revision.prefix-combined': prefix_combined,
     'revision.prefix-records': prefix_records,
     'revision.decoration-covers': decoration_covers,
@@ -3630,6 +3759,15 @@ cases = {
     'revision.signature-listing': signature_listing,
     'revision.signature-bad-armor': signature_bad_armor,
     'revision.signature-identity': signature_identity,
+    'revision.signature-lazy': signature_lazy,
+    'revision.signature-filtered': signature_filtered,
+    'revision.signature-prefix': signature_prefix,
+    'revision.signature-reflog-prefix': signature_reflog_prefix,
+    'revision.signature-separator': signature_separator,
+    'revision.signature-reflog-headers': signature_reflog_headers,
+    'revision.signature-reflog-mail': signature_reflog_mail,
+    'revision.reflog-short-names': reflog_short_names,
+    'revision.reflog-remote-names': reflog_remote_names,
     'revision.reflog-formats': reflog_formats,
     'revision.history-options': history_options,
     'revision.bisect-mailmap': bisect_mailmap,

@@ -164,8 +164,8 @@ pub(crate) fn resolve<H: HashKind>(refs: &dyn RefStore<H>, input: &[u8]) -> Resu
 }
 
 pub(crate) fn find<H: HashKind>(refs: &dyn RefStore<H>, input: &[u8]) -> Result<Option<Vec<u8>>> {
-    for prefix in [b"".as_slice(), b"refs/", b"refs/tags/", b"refs/heads/", b"refs/remotes/"] {
-        let full = [prefix, input].concat();
+    for &(prefix, suffix) in revision::REF_RULES {
+        let full = [prefix, input, suffix].concat();
         let Ok(name) = RefName::new(&full) else { continue };
         if !name.is_root()
             && !full.starts_with(b"refs/")
