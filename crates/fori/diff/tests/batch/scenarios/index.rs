@@ -103,6 +103,103 @@ fn staged_merge_guard() -> Result<()> {
 }
 
 #[test]
+fn staged_lookahead_survives_directory_jumps_deletions_and_conflicts() -> Result<()> {
+    use fori_diff::{Intent, staged};
+    use fori_index::{Edit, Entry, Flags, Index};
+
+    struct Visit<'a, H: HashKind>(&'a Memory<H>, bool);
+    impl<H: HashKind> ReadTrees<H> for Visit<'_, H> {
+        fn visit_equal_leaves(&self) -> bool {
+            self.1
+        }
+        fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+            self.0.read_tree(id, out)
+        }
+    }
+    fn check<H: HashKind>() -> Result<()> {
+        let mut db = Memory::<H>::default();
+        let file = db.add(0o100644, b"body".to_vec())?;
+        let executable = Item { mode: 0o100755, ..file };
+        let dir = Item { mode: DIRECTORY, id: db.tree(&[(b"a", file), (b"b", file)])? };
+        let root = db.tree(&[
+            (b"a", file),
+            (b"b", file),
+            (b"d.txt", file),
+            (b"d", dir),
+            (b"d0", file),
+            (b"e", file),
+            (b"f", file),
+        ])?;
+        let put = |path: &'static [u8], item: Item<H>, stage| {
+            Edit::Put(Entry {
+                path,
+                stage,
+                mode: item.mode,
+                id: item.id,
+                stat: Default::default(),
+                flags: Flags { intent_to_add: path == b"g", ..Default::default() },
+            })
+        };
+        let edits = [
+            put(b"d/a", file, 0),
+            put(b"d/b", file, 0),
+            put(b"d0", executable, 0),
+            put(b"e", file, 1),
+            put(b"e", file, 2),
+            put(b"e", executable, 3),
+            put(b"f", file, 0),
+            put(b"g", file, 0),
+            put(b"z", file, 0),
+        ];
+        let index = Index::empty();
+        let splice = index.splice(&edits, &Default::default())?;
+        // Only the exact two-row count may skip d. Short and oversized
+        // claims must descend without consuming either adjacent name.
+        for count in [1, 2, 3] {
+            let mut tree = format!("\0-1 1\nd\0{count} 0\n").into_bytes();
+            tree.extend_from_slice(dir.id.as_bytes());
+            let mut bytes = Vec::new();
+            splice.write(Some(&tree), &mut bytes)?;
+            let image = Image::open_for_diff(bytes)?;
+            for visit in [false, true] {
+                for intent in [Intent::Hide, Intent::Show] {
+                    let mut actual = Vec::new();
+                    db.trees.store(0, Relaxed);
+                    staged(&Visit(&db, visit), Some(root), &image, intent, |change| {
+                        actual.push((change.path.to_vec(), change.before, change.after, change.unmerged));
+                        Ok(())
+                    })?;
+                    let mut expected = vec![
+                        (b"a".to_vec(), Some(file), None, false),
+                        (b"b".to_vec(), Some(file), None, false),
+                        (b"d.txt".to_vec(), Some(file), None, false),
+                    ];
+                    if visit && count != 2 {
+                        for name in [b"d/a", b"d/b"] {
+                            expected.push((name.to_vec(), Some(file), Some(file), false));
+                        }
+                    }
+                    expected.push((b"d0".to_vec(), Some(file), Some(executable), false));
+                    expected.push((b"e".to_vec(), Some(file), None, true));
+                    if visit {
+                        expected.push((b"f".to_vec(), Some(file), Some(file), false));
+                    }
+                    if intent == Intent::Show {
+                        expected.push((b"g".to_vec(), None, Some(file), false));
+                    }
+                    expected.push((b"z".to_vec(), None, Some(file), false));
+                    assert_eq!(actual, expected);
+                    assert_eq!(db.trees.load(Relaxed), if count == 2 { 1 } else { 2 });
+                }
+            }
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn duplicate_tree_entry() -> Result<()> {
     // Git t6422: a gitlink and tree with the same name on one side.
     let mut db = Memory::<Sha1>::default();

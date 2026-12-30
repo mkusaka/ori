@@ -37,6 +37,7 @@ impl Span {
         storage::path(self, names).ok_or_else(bad)
     }
     // The fixed fields stay in the image. Project only when a consumer needs them.
+    #[inline(always)]
     pub(super) fn entry<'a, H: HashKind>(self, bytes: &[u8], path: &'a [u8], valid: bool) -> Result<Entry<'a, H>> {
         let fields = storage::fields(self, bytes, H::LEN).ok_or_else(bad)?;
         let (stat, mode) = stat_words::read(fields.stat, u32::from_be_bytes).ok_or_else(bad)?;

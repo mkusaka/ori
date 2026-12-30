@@ -515,6 +515,67 @@ fn diff_projection_checks_sparse_modes_and_each_unshared_component() -> Result<(
 }
 
 #[test]
+fn staged_rows_keep_only_tree_fields_and_reject_foreign_slots() -> Result<()> {
+    fn check<H: HashKind>() -> Result<()> {
+        assert!(size_of::<DiffEntry<H>>() < size_of::<Entry<H>>());
+        eprintln!(
+            "{} staged/full row: {}/{} bytes",
+            H::FORMAT.name(),
+            size_of::<DiffEntry<H>>(),
+            size_of::<Entry<H>>()
+        );
+        for version in [2u32, 3, 4] {
+            let mut bytes = b"DIRC".to_vec();
+            bytes.extend_from_slice(&version.to_be_bytes());
+            let rows: &[(&[u8], u8, u32)] = &[
+                (b"dir/conflict", 1, 0o100644),
+                (b"dir/conflict", 2, 0o120000),
+                (b"dir/conflict", 3, 0o100755),
+                (b"dir/intent", 0, 0o100644),
+                (b"dir/skip", 0, 0o160000),
+                (b"\xff", 0, 0o100755),
+            ];
+            bytes.extend_from_slice(&(rows.len() as u32).to_be_bytes());
+            let mut previous = b"".as_slice();
+            for (i, &(path, stage, mode)) in rows.iter().enumerate() {
+                let flags = Flags {
+                    assume_valid: i == 5,
+                    intent_to_add: version >= 3 && i == 3,
+                    skip_worktree: version >= 3 && i == 4,
+                    ..Default::default()
+                };
+                let mut id = H::Bytes::default();
+                id.as_mut()[H::LEN - 1] = i as u8 + 1;
+                let entry = Entry::<H> {
+                    path,
+                    mode,
+                    stage,
+                    flags,
+                    id: Id::from_bytes(id.as_ref()).ok_or_else(bad)?,
+                    stat: StatData { size: u32::MAX, uid: 0x12345678, ..Default::default() },
+                };
+                encode::entry(&mut bytes, entry, version == 4, previous)?;
+                previous = path;
+            }
+            encode::finish::<H>(&mut bytes, 0, false)?;
+            let image = Image::<H>::open_for_diff(bytes.clone())?;
+            let other = Image::<H>::open(bytes, Timestamp::default(), true)?;
+            for slot in image.slots() {
+                let full = image.entry(slot)?;
+                let row = image.diff_entry(slot)?;
+                assert_eq!((row.path, row.stage, row.mode, row.id), (full.path, full.stage, full.mode, full.id));
+                assert_eq!(row.skip_worktree, full.flags.skip_worktree);
+                assert_eq!(row.intent_to_add, full.flags.intent_to_add);
+                assert!(other.diff_entry(slot).is_err());
+            }
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<fori_core::Sha256>()
+}
+
+#[test]
 fn stat_words_preserve_wire_order_and_racy_scan_inputs() -> Result<()> {
     let stat = StatData {
         ctime: Timestamp { sec: 0x81020304, nsec: 0x05060708 },

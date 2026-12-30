@@ -25,6 +25,18 @@ impl Slot {
     }
 }
 
+/// Fields used when merging a tree with the logical index. Checkout stat
+/// data and filesystem monitor state cannot affect a staged comparison.
+#[derive(Clone, Copy)]
+pub struct DiffEntry<'a, H: HashKind> {
+    pub path: &'a [u8],
+    pub mode: u32,
+    pub id: Id<H>,
+    pub stage: u8,
+    pub skip_worktree: bool,
+    pub intent_to_add: bool,
+}
+
 /// Validated logical entries. The caller retains the identity of the file
 /// from which this image was read for the check under lock.
 pub struct Image<H: HashKind> {
@@ -169,6 +181,11 @@ impl<H: HashKind> Image<H> {
     }
     pub fn entry(&self, s: Slot) -> Result<Entry<'_, H>> {
         self.index.row(self.checked(s)?)
+    }
+    pub fn diff_entry(&self, s: Slot) -> Result<DiffEntry<'_, H>> {
+        let span = self.layout.rows.get(self.checked(s)?).ok_or_else(bad)?;
+        let Entry { path, mode, id, stage, flags, .. } = span.entry(&self.bytes, span.path(self.names())?, false)?;
+        Ok(DiffEntry { path, mode, id, stage, skip_worktree: flags.skip_worktree, intent_to_add: flags.intent_to_add })
     }
     pub fn path(&self, s: Slot) -> Result<&[u8]> {
         self.layout.rows.get(self.checked(s)?).ok_or_else(bad)?.path(self.names())

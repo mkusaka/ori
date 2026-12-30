@@ -16,7 +16,7 @@ mod extension;
 mod fixed;
 mod flags;
 mod image;
-pub use image::{Image, MonitorView, Slot};
+pub use image::{DiffEntry, Image, MonitorView, Slot};
 mod layout;
 mod merge;
 pub use merge::{Edit, WriteOptions};

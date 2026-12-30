@@ -2,7 +2,7 @@
 //! boundary, after `dir.c` but before all its children.
 use crate::{Change, DIRECTORY, Intent, Item, ReadTrees, TreeIter, bad, walk};
 use fori_core::{Error, HashKind, Id, Result};
-use fori_index::{CacheTree, Image};
+use fori_index::{CacheTree, DiffEntry, Image};
 
 pub(super) fn compare<H: HashKind>(
     store: &impl ReadTrees<H>,
@@ -21,6 +21,7 @@ pub(super) fn compare<H: HashKind>(
     let mut state = Comparison {
         index,
         pos: 0,
+        next: None,
         sparse_path: Vec::new(),
         emit,
         intent,
@@ -28,6 +29,7 @@ pub(super) fn compare<H: HashKind>(
         pool: Vec::new(),
         sparse: Vec::new(),
     };
+    state.seek(0)?;
     if let Some(id) = old {
         state.walk(store, id, cache.as_ref(), 0)?;
     }
@@ -37,6 +39,7 @@ pub(super) fn compare<H: HashKind>(
 struct Comparison<'a, H: HashKind, F> {
     index: &'a Image<H>,
     pos: usize,
+    next: Option<DiffEntry<'a, H>>,
     sparse_path: Vec<u8>,
     emit: F,
     intent: Intent,
@@ -45,6 +48,14 @@ struct Comparison<'a, H: HashKind, F> {
     sparse: Vec<walk::Buffers>,
 }
 impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
+    // Hold one logical row across deleted leaves and directory descent.
+    // Cache-tree jumps must replace it just like a single-row advance.
+    fn seek(&mut self, pos: usize) -> Result<()> {
+        self.next = self.index.slot(pos).map(|slot| self.index.diff_entry(slot)).transpose()?;
+        self.pos = pos;
+        Ok(())
+    }
+
     fn walk(
         &mut self,
         store: &impl ReadTrees<H>,
@@ -83,14 +94,13 @@ impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
         child: Option<&CacheTree<'_, H>>,
         depth: usize,
     ) -> Result<()> {
-        if let Some(slot) = self.index.slot(self.pos)
-            && self.index.path(slot)? == self.path
+        if let Some(entry) = self.next
+            && entry.path == self.path
         {
-            let entry = self.index.entry(slot)?;
-            if entry.mode != DIRECTORY || !entry.flags.skip_worktree {
+            if entry.mode != DIRECTORY || !entry.skip_worktree {
                 return Err(bad());
             }
-            self.pos += 1;
+            self.seek(self.pos + 1)?;
             return walk::walk(
                 store,
                 Some(id),
@@ -115,8 +125,7 @@ impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
                     None => true,
                 }
             {
-                self.pos = end;
-                return Ok(());
+                return self.seek(end);
             }
         }
         self.walk(store, id, child, depth)
@@ -124,16 +133,15 @@ impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
 
     fn drain(&mut self, store: &impl ReadTrees<H>, old: Option<Item<H>>) -> Result<()> {
         let dir = old.is_some_and(|v| v.mode == DIRECTORY);
-        while let Some(slot) = self.index.slot(self.pos) {
-            let order = self.index.path(slot)?.cmp(&self.path);
+        while let Some(entry) = self.next {
+            let order = entry.path.cmp(&self.path);
             let same = old.is_some() && order.is_eq();
             if old.is_some() && (order.is_gt() || (dir && same)) {
                 break;
             }
-            let entry = self.index.entry(slot)?;
-            self.pos += 1;
+            self.seek(self.pos + 1)?;
             if entry.mode == DIRECTORY {
-                if !entry.flags.skip_worktree || !entry.path.ends_with(b"/") {
+                if !entry.skip_worktree || !entry.path.ends_with(b"/") {
                     return Err(bad());
                 }
                 self.sparse_path.clear();
@@ -149,16 +157,14 @@ impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
                 )?;
                 continue;
             }
-            if entry.stage == 0 && entry.flags.intent_to_add && self.intent == Intent::Hide {
+            if entry.stage == 0 && entry.intent_to_add && self.intent == Intent::Hide {
                 continue;
             }
             let before = if same { old } else { None };
             let unmerged = entry.stage != 0;
             if unmerged {
-                while let Some(s) = self.index.slot(self.pos)
-                    && self.index.path(s)? == entry.path
-                {
-                    self.pos += 1;
+                while self.next.is_some_and(|next| next.path == entry.path) {
+                    self.seek(self.pos + 1)?;
                 }
             }
             let after = (!unmerged).then_some(Item { id: entry.id, mode: entry.mode });
