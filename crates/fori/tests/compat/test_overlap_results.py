@@ -343,6 +343,8 @@ def references():
     rows = []
     for n, (first, second) in enumerate(PAIRS, 1):
         results = [(0, 0), (0, 128), (128, 0), (0, 0)]
+        if 'submodule' in (first, second):
+            results = [(0, 0)] * 4
         if n in (138, 260):
             results = [(0, 128), (0, 128), (0, 1), (0, 1)]
         rows.append(f'{n} {first} {second} {results}')
@@ -530,6 +532,19 @@ class Evidence(unittest.TestCase):
                          ('(0, 128)', '(0, 129)'), ('(0, 128), ', ''), (']', ', (0, 0)]'), (']', '] error')]:
             with self.subTest(new=new), self.assertRaisesRegex(AssertionError, 'reference pair 1 '):
                 reference_pairs([rows[0].replace(old, new)] + rows[1:])
+
+    def test_unrelated_peers_cannot_mask_set_url_refusals(self):
+        rows = references()
+        for n in (222, 252, 256, 272, 285, 288, 301, 304, 306, 307, 330):
+            first, second = PAIRS[n-1]
+            for order in range(4):
+                for refusal in ((128, 0), (0, 128), (0, 1)):
+                    results = [(0, 0)] * 4
+                    results[order] = refusal
+                    bad = rows.copy()
+                    bad[n-1] = f'{n} {first} {second} {results}'
+                    with self.assertRaisesRegex(AssertionError, f'wrong set-url receipt for reference pair {n}'):
+                        reference_pairs(bad)
 
     def test_paused_rebase_requires_failed_peer(self):
         for n, peer in ((138, 'pull'), (260, 'merge')):

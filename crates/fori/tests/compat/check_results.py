@@ -1,4 +1,4 @@
-"""Verify one completed fori-ci/check job from its cached snapshots and artifact."""
+"""Verify a completed fori-ci/check job and optionally its independent Git control."""
 import argparse
 import os
 from pathlib import Path
@@ -27,7 +27,7 @@ def assignment(platform, kind):
         'Check release clients and overlap output paths', 'Verify overlap schedules and transport checkpoints']
 
 
-def evidence(directory, head, name, owner, required):
+def snapshots(directory, head):
     if not re.fullmatch('[0-9a-f]{40}', head) or not re.fullmatch('[1-9][0-9]*', directory.name):
         raise ValueError('need a numbered run directory and exact head')
     run = int(directory.name)
@@ -36,9 +36,14 @@ def evidence(directory, head, name, owner, required):
             raise ValueError(f'oversized {key} snapshot')
     jobs = snapshot(directory, 'jobs')
     # Artifact metadata does not identify which attempt produced the bytes.
-    if any((j['run_id'], j['run_attempt'], j['head_sha']) != (run, 1, head)
+    if any(type(j['run_id']) is not int or type(j['run_attempt']) is not int
+           or (j['run_id'], j['run_attempt'], j['head_sha']) != (run, 1, head)
            or j['workflow_name'] != 'fori branch' for j in jobs):
         raise ValueError('wrong workflow, run, head or attempt')
+    return jobs, snapshot(directory, 'artifacts')
+
+
+def evidence(jobs, manifest, name, owner, required):
     matches = [j for j in jobs if j['name'] == owner]
     if len(matches) != 1:
         raise ValueError(f'expected one job: {owner}')
@@ -50,21 +55,23 @@ def evidence(directory, head, name, owner, required):
             phases.append(('upload', step['conclusion']))
         elif label in required:
             phases.append((label, step['conclusion']))
-    if (not job['runner_id'] or job['status'] != 'completed' or job['conclusion'] != 'success'
+    if (type(job['runner_id']) is not int or job['runner_id'] <= 0
+            or job['status'] != 'completed' or job['conclusion'] != 'success'
             or phases != [(label, 'success') for label in (*required, 'upload')]):
         raise ValueError(f'{owner}: need successful checks and publication in order')
-    artifacts = [a for a in snapshot(directory, 'artifacts') if a['name'] == name]
+    artifacts = [a for a in manifest if a['name'] == name]
     if len(artifacts) != 1:
         raise ValueError(f'expected one artifact: {name}')
     artifact = artifacts[0]
     source = artifact['workflow_run']
-    if (source['id'] != run or source['head_sha'] != head or not source['head_branch'].startswith('fori-ci/check')
+    if (source['id'] != job['run_id'] or source['head_sha'] != job['head_sha']
+            or not source['head_branch'].startswith('fori-ci/check')
             or any(j['head_branch'] != source['head_branch'] for j in jobs)):
         raise ValueError(f'{name}: wrong artifact run, branch or head')
     return job['id'], artifact
 
 
-def hg_dates(rows, require_match):
+def hg_dates(rows, require_match, *, self_test=False):
     row = next((r for r in rows if r['scenario'] == 'patches.am-hg-dates'), {})
     errors = row.get('hg_date_errors')
     if (not isinstance(errors, list) or not row['result'].startswith('equal') or row['steps'] != 6
@@ -83,8 +90,10 @@ def hg_dates(rows, require_match):
         if any(e[side] != 'error: invalid Date line' for e in errors for side in ('upstream', 'candidate')):
             raise ValueError('expected invalid Date line on both sides at all five steps')
         if any(e.get('exits') != [128, 128] or not all(type(n) is int for n in e['exits'])
-               or e.get('candidate_unchanged') is not True for e in errors):
-            raise ValueError('need paired Hg refusals and unchanged candidate state at all five steps')
+               for e in errors):
+            raise ValueError('need paired Hg refusals at all five steps')
+        if not self_test and any(e.get('candidate_unchanged') is not True for e in errors):
+            raise ValueError('need unchanged candidate state at all five Hg steps')
 
 
 # Git 2.98.0 stderr lengths on exit 129, including option errors. None marks other exits.
@@ -133,15 +142,63 @@ def diff_usage(rows):
         print(f'{name}: {len(sizes)} exact steps; paired exit 129 at {refused}')
 
 
-def audit(directory, head, platform, kind=None, require_hg=False, require_usage=False, *, require_folded=False):
+def compare_self(native, control, kind, *, require_usage):
+    # Refusals observed in both Linux checks 31 and 32, not equivalences.
+    unsupported = {'nested.partial-mapping': (1, 1), 'official-ci.fetch-helper': (1, 1)}
+    if kind.endswith('-reftable'):
+        unsupported['update-ref.linked'] = (5, 11)
+    oracle = {r['scenario']: r for r in control}
+    refusals = []
+    for row in native:
+        name = row['scenario']
+        reference = oracle[name]
+        expected = reference['steps']
+        if name == 'names.config-edits':
+            # fori.yml enables 500 seeds only in the native SHA-1 files job.
+            if expected != 8:
+                raise ValueError('expected one eight-step config seed in Git control')
+            if kind == 'sha1-files':
+                expected *= 500
+        if row['result'] == 'not supported':
+            if (row['steps'], expected) != unsupported.get(name):
+                raise ValueError(f'{name}: new or displaced unsupported operation at step {row["steps"]}')
+            refusals.append(f'{name} at {row["steps"]}/{expected}')
+        elif row['steps'] != expected:
+            raise ValueError(f'{name}: expected {expected} native steps, got {row["steps"]}')
+        # Damaged repositories can have nonzero fsck exits even in Git against itself.
+        for side in ('upstream', 'candidate'):
+            if row['fsck'][side]['exit'] != reference['fsck']['upstream']['exit']:
+                raise ValueError(f'{name}: {side} fsck exit differs from Git control')
+        if require_usage and name in USAGE_PLAN:
+            for step, (a, b) in enumerate(zip(row['diff_usage'], reference['diff_usage']), 1):
+                if a['upstream'] != b['upstream']:
+                    raise ValueError(f'{name} step {step}: raw usage differs from Git control')
+    print(f'{kind}: {len(native)} scenarios checked against Git control; unsupported: {sorted(refusals)}')
+
+
+def audit(directory, head, platform, kind=None, require_hg=False, require_usage=False, *, require_folded=False,
+          against_self=False):
+    if against_self and (not kind or platform in ('self', 'macos-26')):
+        raise ValueError('Git control comparison needs a Linux native comparison')
     if require_folded and kind:
         raise ValueError('folded coverage requires an overlap job')
     if require_usage and not kind:
         raise ValueError('diff usage requires a comparison job')
     if require_hg and (not kind or platform in ('self', 'macos-26')):
         raise ValueError('the GNU Hg diagnostic check needs a Linux native comparison')
+    jobs, manifest = snapshots(directory, head)
+    native = review_job(directory, jobs, manifest, platform, kind, require_hg=require_hg,
+                        require_usage=require_usage, require_folded=require_folded)
+    if against_self:
+        control = review_job(directory, jobs, manifest, 'self', kind, require_hg=require_hg,
+                             require_usage=require_usage)
+        compare_self(native, control, kind, require_usage=require_usage)
+
+
+def review_job(directory, jobs, manifest, platform, kind, *, require_hg, require_usage, require_folded=False):
     name, owner, phases = assignment(platform, kind)
-    job, artifact = evidence(directory, head, name, owner, phases)
+    job, artifact = evidence(jobs, manifest, name, owner, phases)
+    rows = None
     with zip_evidence(name, {name: directory / (name + '.zip')}, artifact) as (_, stream):
         if os.fstat(stream.fileno()).st_size != artifact['size_in_bytes']:
             raise ValueError(f'{name}: wrong ZIP size')
@@ -150,12 +207,13 @@ def audit(directory, head, platform, kind=None, require_hg=False, require_usage=
             if results.review(rows, kind, self_test=platform == 'self'):
                 raise ValueError(f'{name}: failed or different scenarios')
             results.timings(rows)
-            hg_dates(rows, require_hg)
+            hg_dates(rows, require_hg, self_test=platform == 'self')
             if require_usage:
                 diff_usage(rows)
         else:
             overlap_results.audit(stream, 'macOS' if platform == 'macos-26' else 'Linux', require_folded=require_folded)
-    print(f"run={directory.name} head={head} job={job} artifact={artifact['id']} {name}")
+    print(f"run={directory.name} head={artifact['workflow_run']['head_sha']} job={job} artifact={artifact['id']} {name}")
+    return rows
 
 
 if __name__ == '__main__':
@@ -167,9 +225,11 @@ if __name__ == '__main__':
     parser.add_argument('--require-gnu-hg', action='store_true', help='require exact invalid Date line diagnostics')
     parser.add_argument('--require-diff-usage', action='store_true', help='verify exact diff usage and option errors')
     parser.add_argument('--require-folded', action='store_true', help='require folded branch and checkout coverage')
+    parser.add_argument('--against-self', action='store_true',
+                        help='compare Linux coverage with the Git control from the same run')
     args = parser.parse_args()
     try:
         audit(args.directory, args.head, args.platform, args.kind, args.require_gnu_hg, args.require_diff_usage,
-              require_folded=args.require_folded)
+              require_folded=args.require_folded, against_self=args.against_self)
     except (AssertionError, BadZipFile, KeyError, OSError, TypeError, ValueError) as exc:
         parser.error(str(exc))

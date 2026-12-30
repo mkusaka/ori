@@ -33,6 +33,9 @@ def reference_pairs(lines):
         label = f'{number} {first} {second} '
         check(line.startswith(label) and orders.fullmatch(line[len(label):]),
               f'expected four results for reference pair {label.strip()}, got {line[:150]}')
+        # These peers do not edit the submodule mapping. Neither writer should refuse.
+        if 'submodule' in (first, second):
+            check(line[len(label):] == str([(0, 0)] * 4), f'wrong set-url receipt for reference pair {number}')
         # The last invocation pauses native rebase against Git pull or merge.
         if second == 'rebase' and first in ('pull', 'merge'):
             check(line.endswith(', (0, 1)]'), f'wrong rebase receipt for reference pair {number}')

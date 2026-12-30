@@ -57,6 +57,116 @@ class SavedCheck(unittest.TestCase):
     def audit(self, **kw):
         checks.audit(self.directory, HEAD, ARM, KIND, **kw)
 
+    def save_pair(self, native=(), control=(), *, edit_job=None, edit_artifact=None, hg=None):
+        self.save(extra=native)
+        name, owner, steps = checks.assignment('self', KIND)
+        oracle = self.job | dict(id=13, name=owner, steps=[dict(name=s, conclusion='success') for s in (*steps, UPLOAD)])
+        path = self.directory / (name + '.zip')
+        with ZipFile(path, 'w') as archive:
+            archive.writestr('run.json', json.dumps([hg or self.row, *control]))
+        artifact = self.artifact | dict(id=35, name=name, size_in_bytes=path.stat().st_size,
+                                        digest='sha256:' + sha256(path.read_bytes()).hexdigest())
+        for key, first, second in [('jobs', self.job, oracle | (edit_job or {})),
+                                   ('artifacts', self.artifact, artifact | (edit_artifact or {}))]:
+            (self.directory / (key + '.json')).write_text(json.dumps({'total_count': 2, key: [second, first]}))
+        return path
+
+    def test_independent_control_is_bound_to_the_same_run_format_and_upload(self):
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'expected one job'):
+            self.audit(against_self=True)
+        for platform, kind in [('self', KIND), ('macos-26', KIND), (ARM, None)]:
+            with self.assertRaisesRegex(ValueError, 'Linux native'):
+                checks.audit(self.directory, HEAD, platform, kind, against_self=True)
+        for change in (dict(run_attempt=2), dict(run_attempt=True), dict(run_id=76.0), dict(runner_id=-1),
+                       dict(runner_id=True), dict(run_id=77), dict(head_sha='b'*40), dict(id=12),
+                       dict(name='ci / self-comparison (sha256-files)'), dict(steps=[]), dict(conclusion='failure')):
+            self.save_pair(edit_job=change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.audit(against_self=True)
+        for change in (dict(id=34), dict(digest='sha256:' + 'd'*64), dict(size_in_bytes=1),
+                       dict(workflow_run=self.artifact['workflow_run'] | dict(id=77))):
+            self.save_pair(edit_artifact=change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.audit(against_self=True)
+
+    def test_control_cannot_switch_snapshots_during_native_review(self):
+        self.save_pair()
+        original = checks.results.load_zip
+
+        def replace(stream):
+            for key in ('jobs', 'artifacts'):
+                (self.directory / (key + '.json')).write_text('{}')
+            return original(stream)
+
+        with patch.object(checks.results, 'load_zip', side_effect=replace):
+            self.audit(against_self=True)
+
+    def test_self_hg_checks_diagnostics_and_exits_not_native_state(self):
+        control = deepcopy(self.row)
+        first = control['hg_date_errors'][0]
+        first['candidate_unchanged'] = False
+        self.save_pair(hg=control)
+        self.audit(against_self=True, require_hg=True)
+        self.assertIn('job=13 artifact=35', self.output.getvalue())
+        for change in (dict(exits=[128, 0]), dict(candidate='error: invalid timestamp')):
+            with patch.dict(first, change):
+                self.save_pair(hg=control)
+                self.audit(against_self=True)
+                with self.assertRaises(ValueError):
+                    self.audit(against_self=True, require_hg=True)
+
+    def test_equal_but_shortened_commands_and_changed_damage_status(self):
+        row = self.row | dict(scenario='demo', steps=3, timing=dict(workers=1, start_ns=1, elapsed_ns=1))
+        row['fsck'] = {side: dict(exit=2, stdout='', stderr='broken') for side in row['fsck']}
+        with patch.dict(checks.results.cases, {'demo': None}):
+            self.save_pair([row], [row])
+            self.audit(against_self=True)
+            for change in (dict(steps=2), dict(steps=4), dict(result='not supported'), dict(fsck=self.row['fsck'])):
+                self.save_pair([row | change], [row])
+                self.audit()
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'demo'):
+                    self.audit(against_self=True)
+            self.save_pair([row], [])
+            with self.assertRaisesRegex(ValueError, 'missing scenarios'):
+                self.audit(against_self=True)
+
+    def test_stress_seed_count_and_known_refusal_positions(self):
+        seed = self.row | dict(scenario='names.config-edits', steps=8)
+        linked = self.row | dict(scenario='update-ref.linked', steps=11)
+        refused = linked | dict(steps=5, result='not supported')
+        checks.compare_self([seed | dict(steps=4000)], [seed], KIND, require_usage=False)
+        checks.compare_self([refused, seed], [seed, linked], 'sha1-reftable', require_usage=False)
+        self.assertIn('update-ref.linked at 5/11', self.output.getvalue())
+        checks.compare_self([linked], [linked], 'sha1-reftable', require_usage=False)
+        damaged = deepcopy(refused)
+        damaged['fsck']['candidate']['exit'] = 2
+        with self.assertRaisesRegex(ValueError, 'candidate fsck exit'):
+            checks.compare_self([damaged], [linked], 'sha1-reftable', require_usage=False)
+        for a, b, kind in [(seed, seed, KIND), (seed, seed | dict(steps=1), KIND),
+                           (seed | dict(steps=4000), seed, 'sha256-files'), (refused, linked, KIND),
+                           (refused | dict(steps=4), linked, 'sha1-reftable'),
+                           (refused, linked | dict(steps=10), 'sha1-reftable')]:
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                checks.compare_self([a], [b], kind, require_usage=False)
+
+    def test_same_length_substitution_on_both_sides_needs_independent_git(self):
+        rows = self.usage_rows()
+        control = deepcopy(rows)
+        with patch.dict(checks.results.cases, dict.fromkeys(checks.USAGE_PLAN)):
+            self.save_pair(rows, control[::-1])
+            self.audit(against_self=True, require_usage=True)
+            for row in rows:
+                receipt = next(e for e in row['diff_usage'] if e['upstream']['exit'] == 129)
+                for side in ('upstream', 'candidate'):
+                    receipt[side]['stderr_sha256'] = 'c'*64
+                self.save_pair(rows, control)
+                self.audit(require_usage=True)
+                with self.assertRaisesRegex(ValueError, row['scenario'] + ' step .*raw usage differs'):
+                    self.audit(against_self=True, require_usage=True)
+                for side in ('upstream', 'candidate'):
+                    receipt[side]['stderr_sha256'] = 'b'*64
+
     def test_full_comparison_and_optional_hg_requirement(self):
         self.save()
         self.audit(require_hg=True)

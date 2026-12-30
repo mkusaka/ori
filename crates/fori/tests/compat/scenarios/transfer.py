@@ -6698,16 +6698,20 @@ def clone_selection(r, *flags, version='2', extra=False, local=False, ssh=False,
     bare = mirror or '--bare' in flags
     single = '--single-branch' in flags or '--depth=1' in flags
     branch = next((flag.split('=', 1)[1] for flag in flags if flag.startswith('--branch=')), None)
-    source = '.' if local else r.root.as_uri()
+    source = '.'
+    client = ['-c', 'protocol.version=' + version]
     if ssh:
         ssh_script(r)
         source = 'fixture:' + str(r.root)
+    elif not local:
+        # Different clone URLs can change compressed reflog sizes and reftable compaction.
+        source = 'file://localhost/selection.git'
+        client.extend(['-c', 'url.' + r.root.as_uri() + '.insteadOf=' + source])
     duplicate = mirror and branch and (not single or branch == 'base')
     dest = '../selected/.git' if bare and branch != 'missing' and not duplicate else '../selected'
     mapping = '+refs/heads/*:refs/other/*'
     config = ['-c', 'remote.origin.fetch=' + mapping] if extra else []
-    packets = yield from fetch_packets(r, '-c', 'protocol.version=' + version, 'clone', '-q',
-                                       *flags, *config, source, dest)
+    packets = yield from fetch_packets(r, *client, 'clone', '-q', *flags, *config, source, dest)
     if branch == 'missing' or duplicate:
         assert not (r.base/'selected').exists()
         if branch == 'missing':
@@ -6717,6 +6721,8 @@ def clone_selection(r, *flags, version='2', extra=False, local=False, ssh=False,
     def get(*args):
         return r.setup('-C', dest, *args).strip()
     assert get('rev-parse', 'HEAD') == r.setup('rev-parse', (branch or 'HEAD') + '^{commit}').strip()
+    if not (local or ssh or bare):
+        assert get('reflog', '-1', '--format=%gs') == b'clone: from file://localhost/selection.git'
     names = get('for-each-ref', '--format=%(refname)').splitlines()
     if branch == 'main' and single and not bare:
         assert (b'refs/remotes/origin/HEAD' in names) == (version != '2'), names

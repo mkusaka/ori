@@ -60,6 +60,19 @@ The reader requires one assigned job with successful checks and upload in order.
 
 For comparisons the reader checks the full registry, worker intervals and the five `patches.am-hg-dates` errors followed by the final `show` and both strict fscks. Add `--require-gnu-hg` only for a native GNU Linux comparison that should emit `error: invalid Date line` on both sides at every step. It also requires two exit statuses of 128 and unchanged raw candidate state per refusal. Missing observations cannot establish that result. This optional diagnostic check does not change ordinary wording classification or the paired repository checks. Do not apply it to macOS or Git self-comparisons.
 
+For a Linux native comparison, `--against-self` also verifies the same run's independent Git self-comparison for that format. Keep both ZIPs in the numbered run directory. Each must match a different successful job and upload in the same two metadata snapshots. Use the tested registry. For example:
+
+```sh
+python3 -B check_results.py "$run" ubuntu-24.04-arm sha1-files --head "$head" \
+    --against-self --require-diff-usage --require-gnu-hg
+```
+
+This checks command counts by scenario, not total commands or report order. The Linux SHA-1 files job runs 500 `names.config-edits` seeds (4,000 steps); the Git control and other formats run one seed (8 steps). Both native-job `fsck` exits must match the control. A damaged-repository fixture may intentionally return nonzero in both jobs.
+
+The reader reports unsupported operations separately. It rejects new or displaced refusals relative to Linux checks 31 and 32: `nested.partial-mapping` and `official-ci.fetch-helper` stopped at step 1 of 1, and only reftable stopped at step 5 of 11 in `update-ref.linked`. A formerly unsupported operation that now matches Git must complete the full control schedule. The two `unverified-progress` cases still need their own evidence and do not count as equality.
+
+With both strict diagnostic flags, the reader also checks the Git control's five Hg errors and exit pairs, and compares all 58 usage digests across jobs. This catches a same-length change shared by both clients in only one job. Only the native candidate must supply the unchanged-state proof. Do not pair a macOS comparison with the Linux Git control.
+
 Add `--require-diff-usage` to a self or native comparison from a revision with all five scenarios and `diff_usage` observations. It can be combined with `--require-gnu-hg` on Linux native jobs. The strict check requires exact comparison results and two clean fscks per scenario. It checks both statuses at every step. At each exit 129 it requires empty stdout, the expected stderr byte count and matching SHA-256 digests of the complete raw diagnostics before path normalization. In particular, matching only the first 231 bytes of a 1,755-byte `diff-tree` usage message is not sufficient. A short option diagnostic is not a truncated usage message.
 
 | Scenario | Paired commands | Exit 129 | Exit 128 | Exit 0 |
@@ -418,7 +431,7 @@ With `--before`, `coverage` counts shared, lost and new action keys. The `recove
 
 Add `--details` to print one `action ` line followed by JSON for each missing or new action, changed verdict or exit status, unclassified action or exception. The key is `[format, case, producer, phase, ordinal, path, fault, action]`. `before` and `after` are verdicts; `old` and `new` hold `[producer exit, Git recovery exit, fori recovery exit]`. A missing side has null verdict and statuses. An exception has its own key and no recovery statuses. Only complete traces with matching step verdicts contribute rows.
 
-The reference-pair step writes `names-pairs.txt`, including standard error. Require all 340 ordered rows, not just the four shards covering rows 181–340. Each row reports both command orders with each client paused in turn. In cases 138 and 260 the last result must be `(0, 1)`: native rebase completes while Git pull or merge fails. The producer checks the actual failed peer, index, worktree, references, logs and journals. The archive cannot repeat those live checks.
+The reference-pair step writes `names-pairs.txt`, including standard error. Require all 340 ordered rows, not just the four shards covering rows 181–340. Each row reports both command orders with each client paused in turn. All eleven `submodule set-url` pairs require `(0, 0)` in every order: the peers leave the mapping alone. In cases 138 and 260 the last result must be `(0, 1)`: native rebase completes while Git pull or merge fails. The producer checks the actual failed peer, index, worktree, references, logs and journals. The archive cannot repeat those live checks.
 
 `switch-stopped.txt` records both directions of the case-folded directory/file change under SIGKILL and a competing destination during directory-to-file checkout. `checkout-publication.txt` records recovery and retry in both directions. Require the completion lines as well as the individual markers. `SKIP distinct names` reports a filesystem where the spellings are distinct, not a successful folding test. Do not infer folding from the runner OS.
 

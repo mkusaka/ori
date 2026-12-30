@@ -2,7 +2,7 @@
 
 [DESIGN.md](DESIGN.md#goal-fixed) sets the goal. [STATUS.md](STATUS.md) separates measurements from later changes.
 
-Check the [five diff usage scenarios](tests/compat/README.md#verify-a-saved-branch-check) against Git itself and the native client in all formats. Require all 58 exit-129 diagnostics to match byte for byte, including the short option errors. Verify malformed Hg dates separately on native GNU Linux; Git self-comparisons cannot establish unchanged candidate state.
+Check the [five diff usage scenarios](tests/compat/README.md#verify-a-saved-branch-check) against Git itself and the native client in all formats. Require all 58 exit-129 diagnostics to match byte for byte, including the short option errors. On Linux, use `--against-self --require-diff-usage` to compare the independent Git job as well as the two clients in the native job. Verify malformed Hg dates separately on native GNU Linux; Git self-comparisons cannot establish unchanged candidate state.
 
 Compare new interruption runs by exact action key with [the inverse-tree checks at `6caa20f1`](https://github.com/mkusaka/ori/actions/runs/52748669921). Require separate ambiguous replay refusals and check that an unrelated edit with the same attribution cannot advance a revert. Track the 162 lost `revert --continue` successes separately from matching refusals. Verify the earlier reset and repeated manual resolution controls in each native detach trial. Keep the four `done.lock` write errors (18 with files, 19 with reftable) separate: retaining the original total does not prove that a retry cannot skip a pick.
 
