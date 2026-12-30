@@ -10,6 +10,7 @@ import stat
 import struct
 import sys
 from contextlib import contextmanager
+from copy import copy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -174,7 +175,47 @@ def resolution(initial, algo):
     return objects, tree
 
 
-def interrupted(r, algo, initial, clean, tip, original, inputs):
+def check_publications(receipts, root, exe, action, site=None):
+    # ORIG_HEAD and AUTO_MERGE are separate appends. A retry on the empty
+    # checkout publishes one more tree before compacting the whole stack.
+    ranges = {'append': [(10, 10), (11, 11)], 'rewrite': [(10, 10), (11, 11), (1, 11)],
+              'compact-all': [(12, 12), (1, 12)], 'unchanged': []}[action]
+    expected = []
+    if ranges:
+        manifest = Path('.git/reftable/tables.list')
+        image = io_errors.physical_tree(root)
+        names = image[manifest][-1].splitlines()
+        split = action == 'append'
+        check(len(names) == (4 if split else 1), 'wrong driver publication stack')
+        for i, (low, high) in enumerate(ranges):
+            last = i == len(ranges)-1
+            stem = f'0x{low:012x}-0x{high:012x}-'
+            name = stem+'#.ref'
+            member = None
+            if split or last:
+                name = os.fsdecode(names[i+2] if split else names[0])
+                check(name.startswith(stem) and state.TABLE.fullmatch(os.fsencode(name)),
+                      ('wrong driver publication range', name))
+                member = image[manifest.with_name(name)]
+            expected.append(('rename' if exe == GIT else 'link', str(manifest.with_name(name)), member))
+            expected.append(('rename', str(manifest), image[manifest] if last else None))
+    # Git renames the compacted member before writing the list. At write
+    # 19 that member was installed and then removed, not made live.
+    if exe == GIT and site and site[1] == 19:
+        expected.append(('rename', '.git/reftable/0x000000000001-0x00000000000b-#.ref', None))
+    io_errors.check_publications(receipts, root, expected, 'driver')
+
+
+@contextmanager
+def publication(root, inputs, exe, trace, action, site=None):
+    with TemporaryDirectory() as td:
+        receipts = Path(td).resolve()
+        with tables.table_inputs(root, inputs, action, 'driver'):
+            yield dict(trace, OV_TABLE_PUBLICATIONS=str(receipts))
+        check_publications(receipts, root, exe, action, site)
+
+
+def interrupted(r, algo, initial, clean, tip, original, inputs, trace):
     objects, tree = resolution(initial, algo)
     exact(clean['objects'], objects, 'wrong clean driver objects')
     source = driver_files(r.root, algo, inputs, initial, objects, stopped=True)
@@ -196,7 +237,7 @@ def interrupted(r, algo, initial, clean, tip, original, inputs):
     exact(before, {k: v for k, v in required.items() if k not in compacted} | split, 'driver interruption')
     exact(io_errors.physical_tree(r.root), source, 'changed driver interruption during inspection')
     for exe in (GIT, FORI):
-        tables.maintenance_copy(r, algo, before, split, compacted, exe, source=source)
+        tables.maintenance_copy(r, algo, before, split, compacted, exe, source=source, trace=trace)
     return first, before, source
 
 
@@ -334,7 +375,7 @@ def new_objects(algo, original, current, start, objects):
     return added
 
 
-def recover(r, algo, command, data, original, before, first, compacted, source):
+def recover(r, algo, command, data, original, before, first, compacted, source, trace):
     saved = saved_objects(r, source, before, algo)
 
     def retry(root, exe):
@@ -348,8 +389,11 @@ def recover(r, algo, command, data, original, before, first, compacted, source):
         exact(start, expected, 'copied retry input')
         stages = r.git('ls-files --stage', cwd=root)
         exact(io_errors.physical_tree(r.root), source, 'changed driver source')
-        with driver_inputs(root, inputs, retry=exe):
-            p = r.run(command, data, exe=exe, cwd=root)
+        action = 'compact-all' if before[OUTPUT][1] == b'' else 'unchanged'
+        with publication(root, inputs, exe, trace, action) as observed, driver_inputs(root, inputs, retry=exe):
+            child = copy(r)
+            child.env = dict(r.env, **observed)
+            p = child.run(command, data, exe=exe, cwd=root)
         published = driver_files(root, algo, inputs, start, saved[0])
         check_retry_index(root, start, algo, published[Path('.git/index')][-1])
         check_output(root)
@@ -399,8 +443,9 @@ def run(base, algo):
                   and not r.git('diff-index --name-only HEAD') and not r.git('ls-files --others --exclude-standard'),
                   'dirty driver seed')
             inputs = io_errors.physical_tree(r.root)
-            with driver_inputs(r.root, inputs):
-                p, events = io_errors.run(trace, r.base, r.root, argv(exe, command), r.env, data, site, WRITER,
+            action = 'append' if site else 'rewrite'
+            with publication(r.root, inputs, exe, trace, action, site) as observed, driver_inputs(r.root, inputs):
+                p, events = io_errors.run(observed, r.base, r.root, argv(exe, command), r.env, data, site, WRITER,
                                          full=bool(site))
             if not site:
                 p.check_returncode()
@@ -412,8 +457,8 @@ def run(base, algo):
                 return events, baseline
             check_writes(git if exe == GIT else native, events, site, exe == GIT)
             check_failure(p, r.root, site, exe == GIT)
-            first, before, source = interrupted(r, algo, initial, clean, tip, original, inputs)
-            recover(r, algo, command, data, original, before, first, tables.members(clean), source)
+            first, before, source = interrupted(r, algo, initial, clean, tip, original, inputs, trace)
+            recover(r, algo, command, data, original, before, first, tables.members(clean), source, trace)
             return first
 
     git, clean = trial(GIT)

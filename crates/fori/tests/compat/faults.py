@@ -725,7 +725,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 inputs = nullcontext()
                 if filter_dir:
                     action = {None: 'rewrite', 'rewrite': 'unchanged', 'compact': 'append', 'guard': 'rewrite'}[filter_phase]
-                    inputs = retry_tables.filter_inputs(r.root, filter_source, action)
+                    inputs = retry_tables.table_inputs(r.root, filter_source, action)
                 with inputs:
                     p, events = io_errors.run(trace, base, r.root, args, env, data, io_site, writer, full=full)
                 if message_cut:
@@ -1087,7 +1087,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         inputs = nullcontext()
                         if filter_phase:
                             action = 'rewrite' if filter_phase == 'rewrite' else 'unchanged'
-                            inputs = retry_tables.filter_inputs(r.root, filter_source, action)
+                            inputs = retry_tables.table_inputs(r.root, filter_source, action)
                         with inputs:
                             retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)

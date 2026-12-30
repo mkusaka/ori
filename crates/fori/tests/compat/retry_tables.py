@@ -375,7 +375,7 @@ def table_changes(original, actual):
 
 
 @contextmanager
-def filter_inputs(root, original, action):
+def table_inputs(root, original, action, label='filter'):
     # Final publication receipts cannot show damage to files that disappeared.
     # This fixture has two input members, or four before deferred compaction.
     from state import TABLE
@@ -383,11 +383,11 @@ def filter_inputs(root, original, action):
     names = original[manifest][-1].splitlines()
     if (len(names) not in (2, 4) or len(set(names)) != len(names)
             or not all(TABLE.fullmatch(name) for name in names)):
-        raise RuntimeError('unexpected filter input manifest')
+        raise RuntimeError(f'unexpected {label} input manifest')
     paths = [manifest, *(manifest.with_name(os.fsdecode(name)) for name in names)]
-    retired = {'unchanged': 0, 'append': 1, 'rewrite': 3, 'maintenance': 4}[action]
-    if retired and len(names) != (4 if action == 'maintenance' else 2):
-        raise RuntimeError(('wrong filter input for action', action))
+    retired = {'unchanged': 0, 'append': 1, 'rewrite': 3, 'maintenance': 4, 'compact-all': 5}[action]
+    if retired and len(names) != (4 if retired >= 4 else 2):
+        raise RuntimeError((f'wrong {label} input for action', action))
     with ExitStack() as stack:
         held = []
         for path in paths:
@@ -395,7 +395,7 @@ def filter_inputs(root, original, action):
             info = os.fstat(file.fileno())
             if (info.st_nlink != 1 or not os.path.samestat(info, (root/path).lstat())
                     or (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, file.read()) != original[path]):
-                raise RuntimeError(('changed filter input before command', path))
+                raise RuntimeError((f'changed {label} input before command', path))
             held.append(file)
         yield
         for i, (path, file) in enumerate(zip(paths, held, strict=True)):
@@ -404,7 +404,7 @@ def filter_inputs(root, original, action):
             keep = i >= retired
             if (info.st_nlink != int(keep) or info.st_mode != original[path][2] or file.read() != original[path][-1]
                     or (keep and not os.path.samestat(info, (root/path).lstat()))):
-                raise RuntimeError(('wrong filter input retirement', action, path))
+                raise RuntimeError((f'wrong {label} input retirement', action, path))
 
 
 def filter_preserved(original, actual, phase):
@@ -518,7 +518,7 @@ def check_filter(r, initial, clean, algorithm, result, site, phase, events, orig
         raise RuntimeError(('wrong paired filter image', phase, site))
     for exe in (r.upstream, r.exe):
         maintenance_copy(r, algorithm, before, members(before), compacted, exe, source=source, label='filter',
-                         filter_trace=trace)
+                         trace=trace)
     refs = initial['references']
     print('verified filter pair before retry', phase, site, refs[b'HEAD'][1].decode(),
           refs[b'refs/heads/topic'][1].decode(), flush=True)
@@ -708,7 +708,7 @@ def compact_copy(r, root, exe):
         raise RuntimeError('maintenance changed the raw index')
 
 
-def filter_maintenance(r, root, exe, trace, pending):
+def traced_maintenance(r, root, exe, trace, pending, label='filter'):
     from copy import copy
     import io_errors
     # Keep the loader environment local to the maintenance child, and its
@@ -724,16 +724,16 @@ def filter_maintenance(r, root, exe, trace, pending):
             manifest = Path('.git/reftable/tables.list')
             entry = installed[manifest]
             names = entry[-1].splitlines()
-            if len(names) != 2:
-                raise RuntimeError('wrong filter maintenance member count')
+            if len(names) != (2 if label == 'filter' else 1):
+                raise RuntimeError(f'wrong {label} maintenance member count')
             path = manifest.with_name(os.fsdecode(names[0]))
             op = 'rename' if exe == r.upstream else 'link'
             expected = [(op, str(path), installed[path]), ('rename', str(manifest), entry)]
-        io_errors.check_publications(receipts, root, expected, 'filter maintenance')
+        io_errors.check_publications(receipts, root, expected, label+' maintenance')
         return installed
 
 
-def maintenance_copy(r, algorithm, before, expected, compacted, exe, *, source=None, label='driver', filter_trace=None):
+def maintenance_copy(r, algorithm, before, expected, compacted, exe, *, source=None, label='driver', trace=None):
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
         if source is not None:
@@ -754,18 +754,19 @@ def maintenance_copy(r, algorithm, before, expected, compacted, exe, *, source=N
                 raise RuntimeError(f'changed {label} copy before maintenance')
             if io_errors.physical_tree(r.root) != source:
                 raise RuntimeError(f'changed {label} source before maintenance')
-        if filter_trace is not None:
+        if trace is not None:
             if source is None:
-                raise RuntimeError('missing filter maintenance source')
+                raise RuntimeError(f'missing {label} maintenance source')
             pending = expected != compacted
-            with filter_inputs(copy, copied, 'maintenance' if pending else 'unchanged'):
-                published = filter_maintenance(r, copy, exe, filter_trace, pending)
+            action = 'maintenance' if label == 'filter' else 'compact-all'
+            with table_inputs(copy, copied, action if pending else 'unchanged', label):
+                published = traced_maintenance(r, copy, exe, trace, pending, label)
         else:
             compact_copy(r, copy, exe)
         writers.check_locks(peer)
         writers.check_listed_tables(peer)
         if source is not None:
-            if filter_trace is None:
+            if trace is None:
                 published = io_errors.physical_tree(copy)
             if label == 'filter':
                 filter_preserved(copied, published, 'maintenance')

@@ -56,7 +56,7 @@ class FilterTables(unittest.TestCase):
                 paths.append(member)
             manifest.write_text(''.join(path.name+'\n' for path in paths[1:]))
             source = io_errors.physical_tree(root)
-            with tables.filter_inputs(root, source, action):
+            with tables.table_inputs(root, source, action):
                 if damage == 'alias':
                     os.link(paths[slot], root/'extra')
                 if damage == 'write':
@@ -90,7 +90,7 @@ class FilterTables(unittest.TestCase):
             for rows in (names, names[:1], names[:1]*2, [names[0], '../other']):
                 manifest.write_text(''.join(row+'\n' for row in rows))
                 with self.assertRaisesRegex(RuntimeError, 'unexpected filter input manifest'):
-                    with tables.filter_inputs(root, io_errors.physical_tree(root), 'unchanged'):
+                    with tables.table_inputs(root, io_errors.physical_tree(root), 'unchanged'):
                         self.fail('started with wrong inputs')
             manifest.write_text(''.join(row+'\n' for row in names[:2]))
             for name in names[:2]:
@@ -100,7 +100,7 @@ class FilterTables(unittest.TestCase):
             other.write_bytes(b'table')
             other.replace(folder/names[1])
             with self.assertRaisesRegex(RuntimeError, 'changed filter input before command'):
-                with tables.filter_inputs(root, original, 'rewrite'):
+                with tables.table_inputs(root, original, 'rewrite'):
                     self.fail('used a replacement member')
 
     def test_maintenance_may_only_replace_the_compacted_prefix(self):
@@ -212,12 +212,12 @@ class FilterTables(unittest.TestCase):
             with patch.object(tables, 'compact_copy', side_effect=compact):
                 for exe, operation in [('git', 'rename'), ('native', 'link')]:
                     changed = None
-                    tables.filter_maintenance(repo, root, exe, {}, True)
+                    tables.traced_maintenance(repo, root, exe, {}, True)
                     with self.assertRaisesRegex(RuntimeError, 'incomplete filter maintenance'):
-                        tables.filter_maintenance(repo, root, exe, {}, False)
+                        tables.traced_maintenance(repo, root, exe, {}, False)
                     for changed in (manifest, merged):
                         with self.assertRaisesRegex(RuntimeError, 'wrong installed filter maintenance generation'):
-                            tables.filter_maintenance(repo, root, exe, {}, True)
+                            tables.traced_maintenance(repo, root, exe, {}, True)
 
     def test_preparation_failure_needs_the_injected_errno_and_no_output(self):
         with TemporaryDirectory() as td:

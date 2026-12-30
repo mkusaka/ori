@@ -116,6 +116,12 @@ static void boundary(const char *op, const char *phase, const char *path) {
     if (dir && !strcmp(op,"rename")) deletion(dir,phase,path);
     // Record the installed generation without opening or linking into either stack.
     dir = getenv("OV_LINKED_PUBLICATIONS");
+    // Merge also installs objects relative to directory descriptors. Only
+    // the reftable writer participates in this publication sequence.
+    if (!dir) {
+        dir = getenv("OV_TABLE_PUBLICATIONS");
+        if (dir && !strstr(path,"/.git/reftable/")) return;
+    }
     if (dir && !strcmp(phase,"rename-after")) {
         int saved = errno;
         static _Atomic unsigned seq;

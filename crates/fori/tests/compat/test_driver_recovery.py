@@ -37,6 +37,107 @@ class DriverRecovery(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 driver.schedule(native, git)
 
+    def test_publication_sequence_and_surviving_generations(self):
+        with TemporaryDirectory() as td:
+            root = Path(td).resolve()/'repo'
+            folder = root/'.git/reftable'
+            folder.mkdir(parents=True)
+            manifest = folder/'tables.list'
+            receipts = root.parent/'receipts'
+            receipts.mkdir()
+
+            def table(lo, hi):
+                return folder/f'0x{lo:012x}-0x{hi:012x}-deadbeef.ref'
+
+            orig, auto = table(10, 10), table(11, 11)
+            merged, update, compacted = table(1, 11), table(12, 12), table(1, 12)
+            appends = [orig, manifest, auto, manifest]
+            split = [table(1, 8), table(9, 9), orig, auto]
+            for exe, operation in ((driver.GIT, 'rename'), ('native', 'link')):
+                for action, steps, live in [('append', appends, split),
+                                            ('rewrite', appends+[merged, manifest], [merged]),
+                                            ('compact-all', [update, manifest, compacted, manifest], [compacted]),
+                                            ('unchanged', [], split)]:
+                    manifest.write_text(''.join(p.name+'\n' for p in live))
+                    for p in live:
+                        p.write_bytes(b'member')
+                    for i, p in enumerate(steps):
+                        op = 'rename' if p == manifest else operation
+                        if p in live or i == len(steps)-1:
+                            info = p.stat()
+                            dev, ino = info.st_dev, info.st_ino
+                        else:
+                            dev, ino = 1, i+1
+                        (receipts/f'{i}-{op}-{dev}-{ino}').symlink_to(p)
+
+                    def verify(site=None):
+                        driver.check_publications(receipts, root, exe, action, site)
+
+                    verify()
+                    extra = receipts/f'{len(steps)}-rename-1-10'
+                    extra.symlink_to(merged)
+                    with self.assertRaisesRegex(RuntimeError, 'incomplete driver publication'):
+                        verify()
+                    if action == 'append':
+                        site = 'write', 19, '.git/reftable/tables.list.lock', errno.ENOSPC
+                        if exe == driver.GIT:
+                            verify(site)
+                            extra.unlink()
+                            extra.symlink_to(compacted)
+                            with self.assertRaisesRegex(RuntimeError, 'publication order'):
+                                verify(site)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, 'incomplete driver publication'):
+                                verify(site)
+                    extra.unlink()
+                    for i, row in enumerate(sorted(receipts.iterdir())):
+                        target = Path(os.readlink(row))
+                        row.unlink()
+                        row.symlink_to(folder/'wrong.ref')
+                        with self.subTest(action=action, row=i), self.assertRaisesRegex(RuntimeError, 'publication order'):
+                            verify()
+                        row.unlink()
+                        row.symlink_to(target)
+                        if target in live or i == len(steps)-1:
+                            wrong = row.with_name(row.name+'0')
+                            row.rename(wrong)
+                            with self.assertRaisesRegex(RuntimeError, 'wrong installed driver generation'):
+                                verify()
+                            wrong.rename(row)
+                    for row in receipts.iterdir():
+                        row.unlink()
+
+    def test_whole_stack_compaction_retires_even_the_last_input(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            folder = root/'.git/reftable'
+            folder.mkdir(parents=True)
+            manifest = folder/'tables.list'
+            members = [folder/f'0x{n:012x}-0x{n:012x}-deadbeef.ref' for n in range(8, 12)]
+            for damage in ('retain', 'write', 'alias', 'none'):
+                for p in members:
+                    p.write_bytes(b'original')
+                manifest.write_text(''.join(p.name+'\n' for p in members))
+                before = io_errors.physical_tree(root)
+
+                def compact():
+                    with driver.tables.table_inputs(root, before, 'compact-all', 'driver'):
+                        if damage == 'write':
+                            members[-1].write_bytes(b'changed')
+                        if damage == 'alias':
+                            os.link(members[-1], root/'alias')
+                        manifest.unlink()
+                        for p in members:
+                            if p != members[-1] or damage != 'retain':
+                                p.unlink()
+
+                if damage == 'none':
+                    compact()
+                else:
+                    with self.subTest(damage=damage), self.assertRaisesRegex(RuntimeError, 'driver input retirement'):
+                        compact()
+                (root/'alias').unlink(missing_ok=True)
+
     def test_the_hit_alone_does_not_prove_the_driver_write_sequence(self):
         for git, n in ((True, 16), (True, 19), (False, 17), (False, 18), (False, 19)):
             paths = ['input']*n
@@ -142,7 +243,7 @@ class DriverRecovery(unittest.TestCase):
                 r.git('hash-object -w --stdin', b'unrelated')
                 damaged = writers.retry_state(r, algo)
                 with self.assertRaisesRegex(RuntimeError, 'wrong clean driver objects'):
-                    driver.interrupted(r, algo, initial, damaged, r.oid(), None, {})
+                    driver.interrupted(r, algo, initial, damaged, r.oid(), None, {}, {})
 
     def test_interrupted_driver_only_appends_to_the_original_stack(self):
         with TemporaryDirectory() as td:
