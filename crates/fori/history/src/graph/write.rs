@@ -449,12 +449,22 @@ impl Paths {
     }
 }
 
+#[cfg(test)]
+mod encode_tests;
+
+fn emit(chunk: &mut &mut [u8], bytes: &[u8]) -> Result<()> {
+    chunk.split_off_mut(..bytes.len()).ok_or_else(invalid)?.copy_from_slice(bytes);
+    Ok(())
+}
+
 fn put(output: &mut Vec<u8>, n: u32) {
     output.extend_from_slice(&n.to_be_bytes());
 }
 
 impl<H: HashKind> Plan<'_, H> {
     fn sorted(&self) -> impl Iterator<Item = &Row<H>> {
+        #[cfg(test)]
+        encode_tests::VISITS.set(encode_tests::VISITS.get() + self.order.len());
         self.order.iter().filter_map(|&i| self.rows.get(i))
     }
 
@@ -587,20 +597,22 @@ impl<H: HashKind> Plan<'_, H> {
         if extra >= HIGH as usize {
             return Err(too_large());
         }
-        let mut chunks = vec![
-            (*b"OIDF", 1024),
-            (*b"OIDL", count.checked_mul(H::LEN).ok_or_else(too_large)?),
-            (*b"CDAT", count.checked_mul(H::LEN + 16).ok_or_else(too_large)?),
-        ];
+        let names_len = count.checked_mul(H::LEN).ok_or_else(too_large)?;
+        let data_len = count.checked_mul(H::LEN + 16).ok_or_else(too_large)?;
+        let dates_len = if corrected { count.checked_mul(4).ok_or_else(too_large)? } else { 0 };
+        let overflow_len = overflow.checked_mul(8).ok_or_else(too_large)?;
+        let extra_len = extra.checked_mul(4).ok_or_else(too_large)?;
+        let mut chunks = vec![(*b"OIDF", 1024), (*b"OIDL", names_len), (*b"CDAT", data_len)];
         if corrected {
-            chunks.push((*b"GDA2", count.checked_mul(4).ok_or_else(too_large)?));
+            chunks.push((*b"GDA2", dates_len));
         }
         if overflow > 0 {
-            chunks.push((*b"GDO2", overflow.checked_mul(8).ok_or_else(too_large)?));
+            chunks.push((*b"GDO2", overflow_len));
         }
         if extra > 0 {
-            chunks.push((*b"EDGE", extra.checked_mul(4).ok_or_else(too_large)?));
+            chunks.push((*b"EDGE", extra_len));
         }
+        let row_chunks = chunks.len();
         if let Some(filters) = &filters {
             chunks.push((*b"BIDX", filters.ends.len()));
             chunks.push((*b"BDAT", filters.data.len()));
@@ -613,7 +625,11 @@ impl<H: HashKind> Plan<'_, H> {
         out.push(u8::try_from(chunks.len()).map_err(|_| too_large())?);
         out.push(u8::try_from(depth).map_err(|_| too_large())?);
         let mut cursor = 8 + 12 * (chunks.len() + 1);
-        for (key, len) in chunks.into_iter().chain([([0; 4], 0)]) {
+        let mut rows_end = 0;
+        for (i, (key, len)) in chunks.into_iter().chain([([0; 4], 0)]).enumerate() {
+            if i == row_chunks {
+                rows_end = cursor;
+            }
             out.extend_from_slice(&key);
             out.extend_from_slice(&(cursor as u64).to_be_bytes());
             cursor = cursor.checked_add(len).ok_or_else(too_large)?;
@@ -625,57 +641,50 @@ impl<H: HashKind> Plan<'_, H> {
             total += bucket;
             put(&mut out, total);
         }
+        // Fill disjoint chunks in the final image while each sorted row is hot.
+        let start = out.len();
+        out.resize(rows_end, 0);
+        let payload = out.get_mut(start..).ok_or_else(invalid)?;
+        let (mut names, rest) = payload.split_at_mut_checked(names_len).ok_or_else(invalid)?;
+        let (mut data, rest) = rest.split_at_mut_checked(data_len).ok_or_else(invalid)?;
+        let (mut dates, rest) = rest.split_at_mut_checked(dates_len).ok_or_else(invalid)?;
+        let (mut wide, mut edges) = rest.split_at_mut_checked(overflow_len).ok_or_else(invalid)?;
         for row in self.sorted() {
-            out.extend_from_slice(row.id.as_bytes());
-        }
-        let mut next_edge = 0;
-        for row in self.sorted() {
-            out.extend_from_slice(row.tree.as_bytes());
+            emit(&mut names, row.id.as_bytes())?;
+            emit(&mut data, row.tree.as_bytes())?;
             let parents = self.edges.get(row.parents.clone()).ok_or_else(invalid)?;
-            put(&mut out, parents.first().map(|&p| self.position(p)).transpose()?.unwrap_or(NONE));
+            let first = parents.first().map(|&p| self.position(p)).transpose()?.unwrap_or(NONE);
+            emit(&mut data, &first.to_be_bytes())?;
             let second = match parents {
                 [] | [_] => NONE,
                 [_, p] => self.position(*p)?,
                 [_, rest @ ..] => {
-                    let start = next_edge;
-                    next_edge += rest.len() as u32;
-                    start | HIGH
+                    let index = extra.checked_sub(edges.len() / 4).ok_or_else(invalid)?;
+                    let (last, rest) = rest.split_last().ok_or_else(invalid)?;
+                    for &p in rest {
+                        emit(&mut edges, &self.position(p)?.to_be_bytes())?;
+                    }
+                    emit(&mut edges, &(self.position(*last)? | HIGH).to_be_bytes())?;
+                    index as u32 | HIGH
                 }
             };
-            put(&mut out, second);
+            emit(&mut data, &second.to_be_bytes())?;
             let packed = u64::from(row.generation.level) << 34 | (row.time & DATE_MASK);
-            out.extend_from_slice(&packed.to_be_bytes());
-        }
-        if corrected {
-            let mut next = 0;
-            for row in self.sorted() {
+            emit(&mut data, &packed.to_be_bytes())?;
+            if corrected {
                 let delta = row.offset()?;
-                if delta < u64::from(HIGH) {
-                    put(&mut out, delta as u32);
+                let value = if delta < u64::from(HIGH) {
+                    delta as u32
                 } else {
-                    put(&mut out, HIGH | next);
-                    next += 1;
-                }
-            }
-            if overflow != 0 {
-                for row in self.sorted() {
-                    let delta = row.offset()?;
-                    if delta >= u64::from(HIGH) {
-                        out.extend_from_slice(&delta.to_be_bytes());
-                    }
-                }
+                    let index = overflow.checked_sub(wide.len() / 8).ok_or_else(invalid)?;
+                    emit(&mut wide, &delta.to_be_bytes())?;
+                    HIGH | index as u32
+                };
+                emit(&mut dates, &value.to_be_bytes())?;
             }
         }
-        if extra > 0 {
-            for row in self.sorted().filter(|row| row.parents.len() > 2) {
-                let parents = self.edges.get(row.parents.clone()).ok_or_else(invalid)?;
-                let (_, rest) = parents.split_first().ok_or_else(invalid)?;
-                let (last, rest) = rest.split_last().ok_or_else(invalid)?;
-                for &p in rest {
-                    put(&mut out, self.position(p)?);
-                }
-                put(&mut out, self.position(*last)? | HIGH);
-            }
+        if !names.is_empty() || !data.is_empty() || !dates.is_empty() || !wide.is_empty() || !edges.is_empty() {
+            return Err(invalid());
         }
         if let Some(filters) = filters {
             out.extend_from_slice(&filters.ends);

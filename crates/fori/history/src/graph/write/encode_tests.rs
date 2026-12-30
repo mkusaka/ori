@@ -1,0 +1,113 @@
+use super::{Generation, Graph, HIGH, HashKind, Id, Plan, Row};
+use fori_core::{Sha1, Sha256};
+
+type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+thread_local! {
+    pub(super) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn id<H: HashKind>(rank: u32) -> Id<H> {
+    let mut raw = H::Bytes::default();
+    raw.as_mut().last_chunk_mut::<4>().expect("width").copy_from_slice(&rank.to_be_bytes());
+    Id::from_bytes(raw.as_ref()).expect("width")
+}
+
+// Discovery is the reverse of output order, with adjacent and separated
+// overflows and two distinct parent lists in the optional EDGE chunk.
+fn plan<H: HashKind>() -> Plan<'static, H> {
+    let mut rows = Vec::new();
+    let mut edges = Vec::new();
+    for rank in (0..129u32).rev() {
+        let start = edges.len();
+        let width = match rank {
+            0 => 0,
+            2 => 2,
+            64 => 3,
+            128 => 17,
+            _ => 1,
+        };
+        for parent in (rank - width..rank).rev() {
+            edges.push(128 - parent);
+        }
+        let delta = match rank {
+            22 => u64::from(HIGH - 1),
+            23 => u64::from(HIGH),
+            24 | 100 => (1u64 << 33) + u64::from(rank),
+            _ => 0,
+        };
+        let time = 4_300_000_000 + u64::from(rank);
+        rows.push(Row {
+            id: id(rank + 1),
+            tree: id(rank + 200),
+            position: rank,
+            time,
+            generation: Generation { level: rank + 1, date: time + delta },
+            parents: start..edges.len(),
+        });
+    }
+    Plan { base: None, start: 0, rows, order: (0..129).rev().collect(), edges }
+}
+
+#[test]
+fn all_commit_chunks_share_one_sorted_pass() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let plan = plan::<H>();
+        for corrected in [true, false] {
+            VISITS.set(0);
+            let image = plan.encode(corrected, None)?;
+            let visits = VISITS.get();
+            eprintln!("{} corrected={corrected}: {} rows, {visits} sorted visits", H::FORMAT.name(), image.count);
+            let graph = Graph::<H>::parse(image.bytes).ok_or("layer")?;
+            assert!(graph.verify_checksums());
+            let layer = graph.layers.first().ok_or("layer")?;
+            assert_eq!(layer.chunks.extra.len(), 18 * 4);
+            assert_eq!(layer.chunks.overflow.len(), if corrected { 3 * 8 } else { 0 });
+            for row in &plan.rows {
+                let entry = graph.find(row.id)?.ok_or("commit")?;
+                assert_eq!(entry.tree, row.tree);
+                assert_eq!(entry.time, row.time);
+                assert_eq!(
+                    entry.generation,
+                    if corrected { row.generation.date } else { u64::from(row.generation.level) }
+                );
+                let end = row.position as usize;
+                assert_eq!(
+                    entry.parents().collect::<Vec<_>>(),
+                    (end - row.parents.len()..end).rev().collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(visits, image.count);
+        }
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
+fn optional_chunks_must_fill_their_own_ranges_exactly() {
+    // Keep the row count fixed while substituting a row with more or
+    // fewer extra parents or corrected-date overflow words.
+    for (rank, other) in [(64, 63), (63, 64), (128, 64), (64, 128), (22, 23), (23, 22)] {
+        let mut changed = plan::<Sha256>();
+        changed.order[rank] = changed.order[other];
+        assert!(changed.encode(true, None).is_err(), "{rank} -> {other}");
+    }
+}
+
+#[test]
+fn malformed_plans_cannot_publish_a_partial_chunk() {
+    let mut missing = plan::<Sha1>();
+    missing.order.pop();
+    assert!(missing.encode(true, None).is_err());
+    let mut extra = plan::<Sha256>();
+    extra.order.push(1);
+    assert!(extra.encode(false, None).is_err());
+    let mut parent = plan::<Sha1>();
+    *parent.edges.first_mut().expect("edge") = u32::MAX;
+    assert!(parent.encode(true, None).is_err());
+    let mut date = plan::<Sha256>();
+    date.rows.first_mut().expect("commit").generation.date = 0;
+    assert!(date.encode(true, None).is_err());
+}
