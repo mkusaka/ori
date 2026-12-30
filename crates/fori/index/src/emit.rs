@@ -1,3 +1,4 @@
+pub(super) mod output;
 use super::{
     HashKind, Index, Splice, UntrackedBuilder, UntrackedCache, decode::bad, encode, offsets::raw, splice::Source,
     undo::Undo,
@@ -19,10 +20,7 @@ impl<H: HashKind> Splice<'_, H> {
     fn append(&self, tree: Option<&[u8]>, out: &mut Vec<u8>, offsets: Option<&mut Vec<u32>>) -> Result<()> {
         let start = out.len();
         let result = self.emit(tree, out, offsets);
-        if result.is_err() {
-            out.truncate(start);
-        }
-        result
+        output::finish(out, start, result)
     }
     fn emit(&self, tree: Option<&[u8]>, out: &mut Vec<u8>, mut offsets: Option<&mut Vec<u32>>) -> Result<()> {
         let index = self.index;
@@ -51,9 +49,9 @@ impl<H: HashKind> Splice<'_, H> {
                         super::bitmap::mark(&mut dirty, piece.first)?;
                     }
                     if let Some(v) = &mut offsets {
-                        v.push(u32::try_from(out.len() - start).map_err(|_| bad())?);
+                        output::mark(v, start, out.len()).ok_or_else(bad)?;
                     }
-                    let (_, restart) = blocks.run(piece.first, 1, out.len() - start)?;
+                    let (_, restart) = blocks.run(piece.first, 1, output::position(start, out.len()))?;
                     encode::entry_at(out, *e, self.compressed, previous, restart)?;
                     previous = e.path;
                 }
@@ -68,13 +66,13 @@ impl<H: HashKind> Splice<'_, H> {
                             let i = self.old_blocks.partition_point(|&n| raw::before(n, pos));
                             (end, was_restart) = raw::clip(&self.old_blocks, i, pos, end);
                         }
-                        let (len, restart) = blocks.run(ordinal, end - pos, out.len() - start)?;
+                        let (len, restart) = blocks.run(ordinal, end - pos, output::position(start, out.len()))?;
                         let mut first = pos;
                         let cursor = pos + len;
                         if self.compressed != (index.version == 4) {
                             for n in first..cursor {
                                 if let Some(v) = &mut offsets {
-                                    v.push(u32::try_from(out.len() - start).map_err(|_| bad())?);
+                                    output::mark(v, start, out.len()).ok_or_else(bad)?;
                                 }
                                 let e = index.row(n)?;
                                 encode::entry_at(out, e, self.compressed, previous, restart && n == first)?;
@@ -87,7 +85,7 @@ impl<H: HashKind> Splice<'_, H> {
                             // A changed predecessor or a thread boundary needs a fresh prefix.
                             if super::offsets::block::rewrite(old == previous, first, restart, was_restart) {
                                 if let Some(v) = &mut offsets {
-                                    v.push(u32::try_from(out.len() - start).map_err(|_| bad())?);
+                                    output::mark(v, start, out.len()).ok_or_else(bad)?;
                                 }
                                 encode::entry_at(out, index.row(first)?, true, previous, restart)?;
                                 first += 1;
@@ -97,11 +95,11 @@ impl<H: HashKind> Splice<'_, H> {
                         let from = index.offset(first)?;
                         let to = index.offset(cursor)?;
                         if let Some(v) = &mut offsets {
-                            let base = out.len() - start;
+                            let base = output::position(start, out.len());
                             let rows = index.layout.rows.get(first..cursor).ok_or_else(bad)?;
                             raw::relocate(rows, |span| span.offset, from, base, v).ok_or_else(bad)?;
                         }
-                        out.extend_from_slice(index.bytes.get(from..to).ok_or_else(bad)?);
+                        output::copy(out, &index.bytes, from, to).ok_or_else(bad)?;
                         Ok(len)
                     })?;
                 }

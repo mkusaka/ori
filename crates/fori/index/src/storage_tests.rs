@@ -915,6 +915,28 @@ fn relocated_offsets_stop_at_the_first_unrepresentable_row() {
 }
 
 #[test]
+fn truncated_last_run_rolls_back_the_whole_appended_image() -> Result<()> {
+    let mut index = Index::<Sha1>::parse(encoded(2, &[(b"a", 0), (b"b", 0), (b"c", 0), (b"d", 0)])?)?;
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let mut out = b"existing bytes".to_vec();
+    let start = out.len();
+    let offsets = index.splice(&[], &options)?.with_acceleration(true, 2).write_with_offsets(None, &mut out)?;
+    let complete = out.clone();
+    assert_eq!(offsets.len(), 4);
+    assert_eq!(offsets[2] as usize, index.offset(2)?);
+    assert_eq!(&out[start..start + index.end], &index.bytes[..index.end]);
+
+    // Keep all row starts and the first block intact, but lose the last padding byte.
+    index.bytes.truncate(index.end - 1);
+    let plan = index.splice(&[], &options)?.with_acceleration(true, 2);
+    assert!(plan.write_with_offsets(None, &mut out).is_err());
+    assert_eq!(out, complete);
+    assert!(plan.write(None, &mut out).is_err());
+    assert_eq!(out, complete);
+    Ok(())
+}
+
+#[test]
 fn raw_runs_stop_on_the_failing_block_and_convert_shifted_rows() -> Result<()> {
     let mut calls = Vec::new();
     let result = offsets::walk::runs(3, 11, 1, |pos, ordinal, remaining| {

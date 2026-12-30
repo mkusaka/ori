@@ -173,10 +173,7 @@ impl<H: HashKind> Index<H> {
         span.entry(&self.bytes, span.path(self.names())?, self.monitor.as_ref().is_some_and(|m| m.valid(n)))
     }
     fn offset(&self, n: usize) -> Result<usize> {
-        if n == self.len() {
-            return Ok(self.end);
-        }
-        self.layout.rows.get(n).map(|s| s.offset as usize).ok_or_else(bad)
+        emit::output::boundary(&self.layout.rows, self.end, n, |s| s.offset).ok_or_else(bad)
     }
     fn lower(&self, path: &[u8], stage: u8) -> usize {
         let names = self.names();

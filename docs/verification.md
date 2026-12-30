@@ -1392,6 +1392,28 @@ The proof concerns the cursor and callback contracts, not a trace of side
 effects. It does not verify the caller's partition search, that the closure
 writes the promised rows, byte copying, rollback or the outer piece loop.
 
+### F53 — splice byte ranges and candidate rollback
+
+`compat/verify/fori_output.rs` imports `index/src/emit/output.rs` and F45's
+`offsets/raw.rs`. `Index::offset` uses `boundary` to select a row start,
+return the entry region's exclusive end at the row count, or reject a
+larger ordinal. Given strictly increasing row starts before that end, the
+selected half-open interval contains exactly the requested row starts.
+The boundary at the row count excludes extensions, even for the last run.
+
+`Splice::emit` uses `copy` to append exactly the checked source range or
+leave the buffer unchanged. `position` and `mark` measure offsets from the
+image start, not the start of the output buffer. `mark` rejects an offset
+above the 32-bit limit without changing the offset list. The harness checks
+adjacent copies against one combined copy and proves that each successfully
+relocated row start addresses the corresponding source byte in the output.
+
+`Splice::append` passes the emission result to `finish`. Given a saved
+prefix followed by any candidate bytes, success retains both and failure
+restores exactly the prefix and propagates the original error. This assumes
+emission did not change or remove earlier bytes. The proof does not cover
+all emission paths, row decoding, allocation, panics or on-disk publication.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
