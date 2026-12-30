@@ -1,5 +1,6 @@
 //! IEOT blocks are independently readable, including the first v4 path of
 //! each block. EOIE authenticates the extension headers, not their contents.
+pub(super) mod block;
 use super::{
     Index,
     decode::{bad, take, word},
@@ -53,22 +54,18 @@ pub(super) struct Blocks {
 }
 impl Blocks {
     pub(super) fn new(entries: usize, count: usize) -> Self {
-        let count = count.min(entries);
-        Self { width: if count > 1 { entries.div_ceil(count) } else { 0 }, entries, records: Vec::new() }
+        Self { width: block::width(entries, count), entries, records: Vec::new() }
     }
     /// Return the next run length and whether its first name must be complete.
     pub(super) fn run(&mut self, first: usize, len: usize, offset: usize) -> Result<(usize, bool)> {
-        if self.width == 0 {
-            return Ok((len, false));
-        }
-        let within = first % self.width;
-        if within == 0 {
-            let nr = self.width.min(self.entries.checked_sub(first).ok_or_else(bad)?);
+        let (len, restart) = block::run(self.width, first, len);
+        if restart {
+            let nr = block::rows(self.width, self.entries, first).ok_or_else(bad)?;
             for v in [offset, nr] {
                 self.records.extend_from_slice(&u32::try_from(v).map_err(|_| bad())?.to_be_bytes());
             }
         }
-        Ok((len.min(self.width - within), within == 0))
+        Ok((len, restart))
     }
     pub(super) fn write(self, out: &mut Vec<u8>) -> Result<()> {
         if !self.records.is_empty() {

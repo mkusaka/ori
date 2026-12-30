@@ -1165,6 +1165,29 @@ This does not verify block scheduling, delimiter search, arena mutation,
 allocation or the surrounding entry layout. The F18 runner row includes
 both sets of controls; the compression controls mutate production code.
 
+### F43 — index entry offset table runs and prefix reuse
+
+`compat/verify/fori_block.rs` imports `crates/fori/index/src/offsets/block.rs`
+and F42's compressor and varint dependency. `Blocks::new` uses `width`:
+cap the requested block count at the entry count, disable the table for at
+most one block, otherwise round the entries per block up. The harness checks
+that this width covers all entries and one less would not.
+
+`Blocks::run` uses `run` and `rows`. For a nonempty piece within the output,
+the run advances, never contains an interior output boundary and, if clipped,
+ends at the next boundary. Only a block start signals a restart. Its table
+record counts the **whole** block, even if the piece ends earlier, and the
+last block stops at the entry count. Disabled tables do not split pieces.
+
+For a v4 raw run, `Splice::emit` uses `rewrite` on the first source row.
+A changed predecessor requires rewriting, as does moving on or off a restart
+except at source row zero, whose old predecessor is empty. Given correct
+predecessor equality and an old prefix satisfying F42's `shared` relation,
+reuse preserves that relation, the strip count and reconstructed path.
+This is conditional on the supplied boundary flags. It does not check old
+IEOT parsing, the caller's search for old boundaries, noncanonical input
+prefixes, table byte offsets, or the complete splice loop.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

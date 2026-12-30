@@ -84,6 +84,7 @@ MERGE_REGION = "crates/fori/diff/src/text/merge/region.rs"
 DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
+INDEX_BLOCK = "crates/fori/index/src/offsets/block.rs"
 INDEX_COMPRESS = "crates/fori/index/src/compress.rs"
 INDEX_VARINT = "crates/fori/index/src/varint.rs"
 BITMAP_MARKER = "crates/fori/index/src/bitmap/marker.rs"
@@ -952,6 +953,24 @@ PROOFS = [
         ("supported", INDEX_FLAGS, "extra & !0x6000 == 0", "extra & !0x6001 == 0", "postcondition not satisfied"),
         ("supported", INDEX_FLAGS, "extra & !0x6000 == 0", "extra & !0x4000 == 0", "postcondition not satisfied"),
         ("expected", INDEX_FLAGS, "    (bits & 4095) as usize", "    (bits & 8191) as usize", "postcondition not satisfied"),
+    ]),
+    ("F43", "verus", "compat/verify/fori_block.rs", set(), [
+        ("width", INDEX_BLOCK, "count.min(entries)", "count.min(count)", "possible arithmetic underflow/overflow"),
+        ("width", INDEX_BLOCK, "if count > 1", "if count > 2", "postcondition not satisfied"),
+        ("width", INDEX_BLOCK, "(entries - 1) / count + 1", "entries / count + 1", "postcondition not satisfied"),
+        ("width", INDEX_BLOCK, "(entries - 1) / count + 1", "(entries - 1) / count", "postcondition not satisfied"),
+        ("run", INDEX_BLOCK, "return (len, false)", "return (len, true)", "postcondition not satisfied"),
+        ("run", INDEX_BLOCK, "let within = first % width", "let within = len % width", "postcondition not satisfied"),
+        ("run", INDEX_BLOCK, "len.min(width - within)", "len.min(width)", "postcondition not satisfied"),
+        ("run", INDEX_BLOCK, "len.min(width - within)", "width - within", "postcondition not satisfied"),
+        ("run", INDEX_BLOCK, "within == 0)", "within == 1)", "postcondition not satisfied"),
+        ("rows", INDEX_BLOCK, "entries.checked_sub(first)?", "entries.saturating_sub(first)", "postcondition not satisfied"),
+        ("rows", INDEX_BLOCK, "width.min(entries.checked_sub(first)?)", "entries.checked_sub(first)?", "postcondition not satisfied"),
+        ("rows", INDEX_BLOCK, "width.min(entries.checked_sub(first)?)", "width", "postcondition not satisfied"),
+        ("rewrite", INDEX_BLOCK, "!same_previous ||", "false ||", "postcondition not satisfied"),
+        ("rewrite", INDEX_BLOCK, "restart != was_restart", "restart && !was_restart", "postcondition not satisfied"),
+        ("rewrite", INDEX_BLOCK, "restart != was_restart", "!restart && was_restart", "postcondition not satisfied"),
+        ("rewrite", INDEX_BLOCK, "&& first != 0", "&& first == 0", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

@@ -89,7 +89,7 @@ impl<H: HashKind> Splice<'_, H> {
                         if self.compressed {
                             let old = if first == 0 { b"".as_slice() } else { index.row(first - 1)?.path };
                             // A changed predecessor or a thread boundary needs a fresh prefix.
-                            if old != previous || (restart != was_restart && first != 0) {
+                            if super::offsets::block::rewrite(old == previous, first, restart, was_restart) {
                                 if let Some(v) = &mut offsets {
                                     v.push(u32::try_from(out.len() - start).map_err(|_| bad())?);
                                 }
