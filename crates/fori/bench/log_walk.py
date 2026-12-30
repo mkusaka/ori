@@ -158,6 +158,7 @@ def main():
         with contextlib.chdir(folder):
             delta_headers.check_batches(root, out, binary, args.check)
         delta_headers.check_directions(root, out, binary, args.check)
+        delta_headers.check_indexes(root, out, binary, args.check)
         folder = root / 'streams'
         folder.mkdir()
         with contextlib.chdir(folder):

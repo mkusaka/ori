@@ -1,5 +1,6 @@
 """Check repeated pack ancestry and interleaved reads of distant objects."""
 
+import contextlib
 import hashlib
 import json
 import random
@@ -90,8 +91,6 @@ def ref_chain(depth, siblings, order):
 
 
 def check_directions(root, out, binary, check):
-    import contextlib
-
     depth, siblings = (8, 12) if check else (48, 128)
     original = None
     for order in ('backward', 'forward', 'turn'):
@@ -103,6 +102,45 @@ def check_directions(root, out, binary, check):
                 raise ValueError('different REF targets')
             original = requests
             batches(root, out, binary, check, 'ref-' + order, requests)
+
+
+def check_indexes(root, out, binary, check):
+    # Keep offsets and query order identical. For SHA-1 only the index
+    # changes: v1 interleaves offsets and IDs, v2 stores IDs together.
+    length = 256 if check else 16384
+    bodies = [i.to_bytes(8, 'big') for i in range(length)]
+    pack = b'PACK\0\0\0\2' + length.to_bytes(4, 'big') + b''.join(b'\x38' + zlib.compress(b) for b in bodies)
+    random.Random(38).shuffle(bodies)
+    for algo, versions in [('sha1', (1, 2)), ('sha256', (2,))]:
+        requests = [(hashlib.new(algo, b'blob 8\0' + b).digest(), b) for b in bodies]
+        data = pack + hashlib.new(algo, pack).digest()
+        for version in versions:
+            order = f'index-{algo}-v{version}'
+            folder = root / order
+            folder.mkdir()
+            with contextlib.chdir(folder):
+                bench.git('init', '-q', '-b', 'main', f'--object-format={algo}')
+                sp.run([bench.A, 'index-pack', '--strict', '--stdin', f'--index-version={version}'],
+                       input=data, stdout=sp.DEVNULL, check=True)
+                index, = Path('.git/objects/pack').glob('*.idx')
+                with index.open('rb') as stream:
+                    if (stream.read(8) == b'\xfftOc\0\0\0\2') != (version == 2):
+                        raise ValueError('wrong pack index layout')
+                check_misses(binary, order, requests)
+                batches(root, out, binary, check, order, requests, modes=('--batch-check',))
+
+
+def check_misses(binary, order, requests):
+    # Exercise the final byte after an exact prefix hit. Keep negative
+    # lookups (including catalog refresh) out of the instruction counts.
+    absent = [oid[:-1] + bytes([oid[-1] ^ 1]) for oid, _ in requests[:16]]
+    if set(absent).intersection(oid for oid, _ in requests):
+        raise ValueError('negative control names an existing object')
+    names = b''.join(oid.hex().encode() + b'\n' for oid in absent)
+    expected = b''.join(oid.hex().encode() + b' missing\n' for oid in absent)
+    for exe in (bench.A, binary):
+        if sp.check_output([exe, 'cat-file', '--batch-check'], input=names) != expected:
+            raise ValueError(f'{order}: last-byte misses differ')
 
 
 def streams(length):
@@ -139,10 +177,10 @@ def check_batches(root, out, binary, check):
     batches(root, out, binary, check, 'delta', requests)
 
 
-def batches(root, out, binary, check, order, requests):
+def batches(root, out, binary, check, order, requests, *, modes=('--batch-check', '--batch')):
     names = root / 'delta-ids'
     names.write_bytes(b''.join(oid.hex().encode() + b'\n' for oid, _ in requests))
-    for mode in ('--batch-check', '--batch'):
+    for mode in modes:
         expected = b''.join(f'{oid.hex()} blob {len(body)}\n'.encode() + (body + b'\n' if mode == '--batch' else b'')
                             for oid, body in requests)
         for label, exe in [('git', bench.A), ('fori', binary)]:
@@ -161,7 +199,7 @@ def batches(root, out, binary, check, order, requests):
             if label == 'fori' and not row['.pack']['bytes']:
                 raise RuntimeError('missing packed read observations')
             row['requests'] = len(requests)
-            if order.startswith('ref-'):
+            if order.startswith(('ref-', 'index-')):
                 work = count.linux(cmd, names, lambda: None, root, static=count.static_image(exe))
                 row.update(instructions=work['instructions'], allocations=work['allocations'])
                 print(order, mode, label, row['instructions'], 'instructions', row['allocations'], 'allocations')
