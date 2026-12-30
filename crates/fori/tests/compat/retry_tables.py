@@ -350,13 +350,14 @@ def final_compaction(writer, events):
     return {event for event in phase if event[2].startswith(root) and event[0] in ('write', 'close', 'link', 'rename')}
 
 
-def compaction_diagnostic(result, writer, site):
+def compaction_diagnostic(result, writer, site, *, status=128):
     lines = result.stderr.splitlines()
     warning = b'warning: reference transaction was published; automatic reftable compaction failed; do not repeat the update'
     hints = [line for line in lines if line.startswith(b"hint: after correcting the error, run 'pack-refs --auto'")]
-    if (result.returncode != 128 or lines.count(warning) != 1 or len(hints) != 1
+    prefix = b'error: ' if status == 1 else b'fatal: '
+    if (result.returncode != status or lines.count(warning) != 1 or len(hints) != 1
             or not hints[0].endswith(b'; verify other command outputs separately')
-            or not any(line.startswith(b'fatal: ') for line in lines)):
+            or not any(line.startswith(prefix) for line in lines)):
         raise RuntimeError(('missing published transaction diagnostic', writer, site, result.returncode, lines[:5]))
 
 

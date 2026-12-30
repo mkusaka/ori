@@ -578,7 +578,8 @@ def check_first_failure(r, writer, result, site=None):
                 r.retained_edit[str(path.relative_to(r.base))] = path.stat().st_mode, data
     elif writer == 'reset-hard' and r.git('reflog -1 --format=%gs HEAD') == b'reset: moving to HEAD':
         check_publication(r, writer)
-        r.reset_published = r.oid('ORIG_HEAD') == r.oid('HEAD') == r.oid('keep-tip')
+        if not r.oid('ORIG_HEAD') == r.oid('HEAD') == r.oid('keep-tip'):
+            raise RuntimeError('wrong committed hard reset tips')
     elif writer in STASH_PUSH + STASH_POP + ('stash-save', 'stash-pop'):
         tip = r.run('rev-parse --verify refs/stash')
         if not tip.returncode and tip.stdout.strip() in result.stderr and b'stash@{0}' in result.stderr:
@@ -607,7 +608,6 @@ ACCEPTED_RETRY = {
     'tool-images': 'The failed write-back retained the named input and verified draft for recovery.',
     'merge-backup': 'The retry retained its named input rather than overwriting the original backup.',
     'reset-log': 'Retry can repeat the HEAD line written before the branch log failed.',
-    'reset-table': 'Retry after table publication can repeat the same HEAD reset record during compaction.',
     'rebase-detached': 'With the same pending journal both clients require explicit continuation of the original branch.',
 }
 
@@ -746,14 +746,6 @@ def retry_difference(r, writer, path, changed, expected, actual):
         mode, lines = expected[log]
         if actual[log] == (mode, lines + lines.splitlines(keepends=True)[-1]):
             return 'reset-log'
-    if (writer == 'reset-hard' and path in ('.git/reftable/tmp', '.git/reftable/tables.list.lock')
-            and getattr(r, 'reset_published', False)):
-        old, new = logical_refs(expected), logical_refs(actual)
-        mode, lines = old[log]
-        if lines[-1] and lines[-1][-1].strip() == b'reset: moving to HEAD':
-            old[log] = mode, lines + [lines[-1]]
-            if old == new:
-                return 'reset-table'
     if (writer in TRACKING_FETCH and getattr(r, 'tracking_published', False)
             and path in ('.git/reftable/tmp', '.git/reftable/tables.list.lock') and compacted_fetch(expected, actual)):
         return 'fetch-compaction'
