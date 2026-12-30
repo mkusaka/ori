@@ -1623,6 +1623,137 @@ def ordered_merge(r):
     return requests(merge, left, merge)
 
 
+def multi_rotation(r):
+    ordered_merge(r)
+    for flag in ('--rotate-to=c', '--skip-to=z', '--rotate-to=added', '--skip-to=missing'):
+        for flags in (('--name-status',), ('-Oorder', '--raw', '-z'), ('--stat', '-p'), ('--numstat',)):
+            yield step('diff', flag, *flags, 'HEAD', 'HEAD^', 'HEAD^2')
+
+
+def multi_selection(r):
+    ordered_merge(r)
+    for selection in ('-Gnew', '-Gabsent', '--diff-filter=M', '--diff-filter=D'):
+        for flag in ('--rotate-to=c', '--skip-to=added', '--rotate-to=gone'):
+            yield step('diff', '--cc', selection, flag, '--name-status', 'HEAD^!')
+            yield step('diff', '-c', selection, flag, '--numstat', '-p', 'HEAD^!')
+
+
+def multi_fast_stats(r):
+    searched_merge(r)
+    r.setup('config', 'diff.autoRefreshIndex', 'false')
+    for flag in ('--skip-to=z', '--rotate-to=c', '--rotate-to=missing'):
+        for flags in (('--stat',), ('--raw',), ('--numstat', '-p'), ('--shortstat', '-p')):
+            yield step('diff', '--no-renames', flag, *flags, 'HEAD', 'HEAD^', 'HEAD^2')
+    yield step('diff', '--no-renames', '--stat', '-p', 'HEAD', 'HEAD^', 'HEAD^2')
+
+
+def multi_operands(r):
+    searched_merge(r)
+    for flags in (('--quiet',), ('--check',), ('--exit-code', '--raw')):
+        for revs in (('HEAD', 'HEAD^', 'HEAD:a'), ('HEAD:a', 'HEAD:b', 'HEAD^2'),
+                     ('HEAD:a', 'HEAD:b', 'HEAD:c'), ('HEAD', 'HEAD^', 'unknown'),
+                     ('HEAD', 'HEAD^', 'unknown', '--')):
+            yield step('diff', *flags, *revs)
+        yield step('diff', '--cached', *flags, 'HEAD^!')
+
+
+def multi_tags(r):
+    searched_merge(r)
+    for tag, rev in (('result', 'HEAD'), ('left', 'HEAD^'), ('right', 'HEAD^2'), ('leaf', 'HEAD:a')):
+        r.setup('tag', '-a', '-m', tag, tag, rev)
+    for flags in (('--quiet',), ('--exit-code', '--raw'), ('--stat', '-p'), ('--rotate-to=c', '--name-status')):
+        yield step('diff', *flags, 'result', 'left', 'right')
+        yield step('diff', *flags, 'HEAD', 'left', 'right')
+        yield step('diff', *flags, 'result', 'left', 'leaf')
+
+
+def multi_late_miss(r):
+    left = detection_commit(r, dict(a=b'base\n', b=b'left\n'))
+    right = detection_commit(r, dict(a=b'other\n', b=b'right\n'))
+    merge = detection_commit(r, dict(a=b'final\n', b=b'right\n'), left, right)
+    r.setup('reset', '--hard', merge)
+    for flag in ('--rotate-to=b', '--skip-to=b', '--rotate-to=a'):
+        for flags in (('--stat',), ('--raw',), ('--numstat', '-p'), ('--stat', '-p', '--line-prefix=|')):
+            yield step('diff', '--exit-code', flag, *flags, 'HEAD', 'HEAD^', 'HEAD^2')
+
+
+def multi_paths(r):
+    copied_merge(r, mixed=True)
+    for mode in ('-c', '--cc'):
+        for flags in (('-M',), ('-C',), ('-C', '--skip-to=to'), ('-C', '--rotate-to=more')):
+            yield step('diff', mode, '--combined-all-paths', *flags, '--name-status', 'HEAD^!')
+            yield step('diff', mode, '--combined-all-paths', *flags, '--raw', '-z', 'HEAD', 'HEAD^', 'HEAD^2')
+            yield step('diff', mode, '--combined-all-paths', *flags, '-p', '--line-prefix=|', 'HEAD^!')
+
+
+def combined_mode_lines(r):
+    copied_merge(r, mixed=True)
+    for colour in ('--color=always', '--color=never'):
+        for mode in ('--cc', '-c'):
+            for flags in (('-M',), ('-C', '--combined-all-paths')):
+                yield step('diff-tree', mode, *flags, colour, '--line-prefix=|', '-p', 'HEAD')
+                yield step('diff', mode, *flags, colour, '--line-prefix=|', '-p', 'HEAD^!')
+
+
+def multi_results(r):
+    searched_merge(r)
+    for result in ('--quiet', '--exit-code', '--check'):
+        for flags in ((), ('--stat',), ('--raw', '-z'), ('--numstat', '-p'), ('-p', '--line-prefix=|')):
+            yield step('diff', result, *flags, 'HEAD', 'HEAD^', 'HEAD^2')
+            yield step('diff', '-c', result, *flags, 'HEAD^!')
+
+
+def multi_quick(r):
+    searched_merge(r)
+    for auto in ('true', 'false'):
+        for flags in (('--quiet',), ('--quiet', '--diff-filter=M'), ('-s',), ('-s', '--exit-code'), ('--check',)):
+            for revs in (('HEAD^!',), ('HEAD', 'HEAD^', 'HEAD^2')):
+                yield step('-c', 'diff.autoRefreshIndex=' + auto, 'diff', '-M', '--rotate-to=missing', *flags, *revs)
+
+
+def combined_tree_results(r):
+    searched_merge(r)
+    for result in (('--exit-code',), ('--quiet',), ('--check',), ('--check', '--exit-code'), ('-s',)):
+        for flags in ((), ('--format=%s',), ('--no-commit-id',), ('--pretty=oneline', '--line-prefix=|')):
+            yield step('diff-tree', '--cc', *result, *flags, 'HEAD')
+
+
+def combined_tree_quick(r):
+    searched_merge(r)
+    for result in (('--quiet',), ('--quiet', '--diff-filter=M'), ('-s',), ('--check',), ('--exit-code',)):
+        for flag in ('--rotate-to=missing', '--skip-to=c'):
+            yield step('diff-tree', '-c', '-M', *result, flag, 'HEAD')
+            yield step('diff-tree', '--cc', '-M', *result, flag, '--format=%s', 'HEAD')
+
+
+def combined_stream_quick(r):
+    data = ordered_merge(r)
+    for flags in (('--quiet',), ('-s',), ('--check',), ('--quiet', '--diff-filter=M')):
+        for initial in ((), ('HEAD',)):
+            yield step('diff-tree', '--stdin', '--cc', '-M', *flags, '--rotate-to=missing', *initial, data=data)
+            yield step('diff-tree', '--stdin', '-c', '-M', *flags, '--skip-to=c', *initial, data=data)
+
+
+def combined_word_modes(r):
+    searched_merge(r)
+    for flag in ('--word-diff=plain', '--word-diff=porcelain', '--word-diff-regex=[a-z]+'):
+        for flags in (('-p',), ('--raw',), ('--stat', '-p')):
+            yield step('diff-tree', '--cc', flag, *flags, 'HEAD')
+            yield step('diff', '-c', flag, *flags, 'HEAD^!')
+
+
+def combined_option_errors(r):
+    searched_merge(r)
+    for flags in (('-Inew',), ('--ignore-matching-lines', 'new', '--quiet'), ('-Inew', '--check'), ('-Inew', '-s')):
+        yield step('diff-tree', '--cc', *flags, 'HEAD')
+        yield step('diff-tree', '-c', '--format=%s', *flags, 'HEAD')
+        yield step('diff', *flags, 'HEAD', 'HEAD^', 'HEAD^2')
+        yield step('diff', '-c', *flags, 'HEAD^!')
+    yield step('diff', '--combined-all-paths', 'HEAD', 'HEAD^', 'HEAD^2')
+    yield step('diff-tree', '--combined-all-paths', 'HEAD')
+    yield step('diff', '-Inew', 'HEAD^', 'HEAD')
+
+
 def combined_fast_rotation(r):
     ordered_merge(r)
     for mode in ('-c', '--cc'):
@@ -6937,6 +7068,21 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.apply-sparse-sibling': apply_sparse_sibling,
          'patches.diff-sparse-present': diff_sparse_present,
          'patches.combined-paths': combined_paths,
+         'patches.multi-rotation': multi_rotation,
+         'patches.multi-selection': multi_selection,
+         'patches.multi-fast-stats': multi_fast_stats,
+         'patches.multi-operands': multi_operands,
+         'patches.multi-tags': multi_tags,
+         'patches.multi-late-miss': multi_late_miss,
+         'patches.multi-paths': multi_paths,
+         'patches.combined-mode-lines': combined_mode_lines,
+         'patches.multi-results': multi_results,
+         'patches.multi-quick': multi_quick,
+         'patches.combined-tree-results': combined_tree_results,
+         'patches.combined-tree-quick': combined_tree_quick,
+         'patches.combined-stream-quick': combined_stream_quick,
+         'patches.combined-word-modes': combined_word_modes,
+         'patches.combined-option-errors': combined_option_errors,
          'patches.combined-fast-rotation': combined_fast_rotation,
          'patches.combined-fast-stats': combined_fast_stats,
          'patches.combined-parent-rotation': combined_parent_rotation,

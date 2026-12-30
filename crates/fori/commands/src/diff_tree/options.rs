@@ -203,6 +203,8 @@ pub(super) struct Options {
     pub z: bool,
     pub exit: bool,
     pub quiet: bool,
+    pub quick: bool,
+    pub textconv: bool,
     pub recursive: bool,
     pub max_depth: usize,
     pub big_file_threshold: usize,
@@ -455,6 +457,13 @@ impl Options {
     pub(super) fn write_output(&self, out: &mut dyn std::io::Write, bytes: &[u8]) -> Result<()> {
         write_prefixed(out, bytes, &self.line_prefix)
     }
+    pub(super) fn prepare_combined(&mut self) {
+        // Quick comparisons disable rename detection; -s only suppresses output.
+        if self.quick {
+            self.detection = Detection::Off;
+            self.harder = false;
+        }
+    }
     pub(super) fn queue_rewrites(&self) -> bool {
         self.break_rewrites
             && (self.detection != Detection::Off || self.statuses.active() || self.merge_summary.is_some())
@@ -545,7 +554,6 @@ impl Options {
         let mut suppressed = false;
         let mut external = command == Command::Diff;
         let porcelain = matches!(command, Command::Diff | Command::Log);
-        let mut textconv = porcelain;
         let palette = if let Some(ctx) = ctx {
             ctx.colour("diff")?
         } else {
@@ -557,6 +565,7 @@ impl Options {
             colour: if porcelain { palette } else { palette.force(false) },
             recursive: command != Command::Tree,
             full_raw: !porcelain,
+            textconv: porcelain,
             // Zero defers automatic sizing until an ID is actually displayed.
             default_abbrev: match config.raw("core.abbrev") {
                 None => 0,
@@ -694,7 +703,9 @@ impl Options {
                         })?;
                     options.find_objects.insert(id);
                 }
-                b"--combined-all-paths" if command == Command::Tree => options.combined_paths = true,
+                b"--combined-all-paths" if matches!(command, Command::Tree | Command::Diff) => {
+                    options.combined_paths = true
+                }
                 b"-c" | b"--cc" if matches!(command, Command::Tree | Command::Diff | Command::Files) => {
                     options.separate = false;
                     options.combined_tree = true;
@@ -780,6 +791,7 @@ impl Options {
                     options.names = Names::Raw;
                 }
                 b"--quiet" => {
+                    options.quick = true;
                     options.quiet = true;
                     options.exit = true;
                 }
@@ -828,8 +840,8 @@ impl Options {
                 _ if arg.starts_with(b"--diff-filter=") => {
                     options.statuses.add(arg.strip_prefix(b"--diff-filter=").unwrap_or_default())?;
                 }
-                b"--no-textconv" => textconv = false,
-                b"--textconv" => textconv = true,
+                b"--no-textconv" => options.textconv = false,
+                b"--textconv" => options.textconv = true,
                 _ if let Some(similarity) = similarity(arg, ctx.is_some()) => match similarity? {
                     Similarity::Rename(score) => {
                         options.detection = Detection::Renames;
@@ -1082,9 +1094,7 @@ impl Options {
                 options.names = Names::Raw;
             }
         }
-        if options.rotate.is_some()
-            && (command == Command::Diff && revs.len() >= 3 || command == Command::Tree && options.remerge)
-        {
+        if options.rotate.is_some() && command == Command::Tree && options.remerge {
             return Err(Error::unsupported("rotation with combined output"));
         }
         if !options.anchors.is_empty() && (options.combined_tree || revs.len() >= 3 || options.check) {
@@ -1096,7 +1106,7 @@ impl Options {
                 config,
                 ctx.and_then(|ctx| ctx.repo.layout.worktree.as_deref()).unwrap_or(cwd),
                 external && options.patch,
-                textconv && (options.patch || options.pickaxe.is_some()),
+                options.textconv && (options.patch || options.pickaxe.is_some()),
                 attributes,
             )?;
             if options.pickaxe.is_some() && options.drivers.as_ref().is_some_and(|d| d.has_external()) {
@@ -1122,8 +1132,13 @@ impl Options {
         if options.show_trees && options.tree_levels.is_some() {
             return Err(Error::unsupported("recursive tree entries with depth options"));
         }
-        if options.combined_paths && (!options.combined_tree || revs.len() != 1) {
-            return Err(Error::unsupported("combined paths require one merge"));
+        if options.combined_paths {
+            if !options.combined_tree {
+                return Err(Error::invalid("--combined-all-paths makes no sense without -c or --cc"));
+            }
+            if command == Command::Tree && revs.len() != 1 || command == Command::Diff && revs.is_empty() {
+                return Err(Error::unsupported("combined paths require a merge comparison"));
+            }
         }
         if options.remerge && (options.separate || options.combined_tree) {
             return Err(Error::invalid("incompatible diff options"));

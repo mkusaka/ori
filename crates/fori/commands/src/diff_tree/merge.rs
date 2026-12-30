@@ -36,15 +36,9 @@ pub(super) fn show<H: HashKind>(
         return compare::<H>(ctx, Command::Tree, &opts, &[name], &paths, capture.map(|(bytes, _)| bytes))
             .map(|status| (status, false));
     }
-    if opts.combined_tree && opts.quiet && capture.is_some() {
-        return Ok((ExitStatus::Success, true));
-    }
-    if opts.check
-        || opts.words.is_some()
-        || opts.reverse
+    if opts.reverse
+        || !opts.combined_tree && (opts.check || opts.words.is_some() || opts.quiet || opts.exit)
         || opts.remerge && (opts.pickaxe.is_some() || opts.colour.enabled() || !opts.line_prefix.is_empty())
-        || opts.quiet
-        || opts.exit
     {
         return Err(Error::unsupported("diff-tree merge output options"));
     }
@@ -53,6 +47,9 @@ pub(super) fn show<H: HashKind>(
     let (header, term) = (!opts.no_id, opts.term());
     // Combined output retains the merge heading even when no path survives.
     let combined = opts.combined_tree;
+    if combined {
+        opts.prepare_combined();
+    }
     let prefix = opts.line_prefix.clone();
     let mut append = |body: &[u8]| {
         if body.is_empty() && !combined {

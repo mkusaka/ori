@@ -25,7 +25,6 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => e,
         })
     };
-    let mut quick = false;
     let mut all_paths = false;
     let explicit = args.iter().any(|arg| arg == "--");
     let mut args = args.iter();
@@ -87,10 +86,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--no-notes" => notes = crate::log::notes::Selection { enabled: Some(false), ..Default::default() },
             arg if let Some(name) = arg.strip_prefix(b"--notes=") => notes.add(name),
-            b"--quiet" => {
-                quick = true;
-                flags.push(arg.clone());
-            }
+            b"--quiet" => flags.push(arg.clone()),
             b"--" => {
                 paths = true;
                 flags.push(arg.clone());
@@ -232,8 +228,8 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     };
     let display = Display { fmt, notes, encoding };
     match ctx.repo.layout.format {
-        Format::Sha1 => render::<Sha1>(ctx, &flags, always, display, quick, all_paths),
-        Format::Sha256 => render::<Sha256>(ctx, &flags, always, display, quick, all_paths),
+        Format::Sha1 => render::<Sha1>(ctx, &flags, always, display, all_paths),
+        Format::Sha256 => render::<Sha256>(ctx, &flags, always, display, all_paths),
     }
 }
 
@@ -266,7 +262,6 @@ fn render<H: HashKind>(
     args: &[OsString],
     always: bool,
     Display { mut fmt, notes, encoding }: Display,
-    quick: bool,
     all_paths: bool,
 ) -> Result<ExitStatus> {
     let (mut opts, revs, paths) = Options::parse(ctx, args, Command::Tree)?;
@@ -281,6 +276,9 @@ fn render<H: HashKind>(
     }
     fmt.colour = opts.colour.clone();
     opts.combined_paths = all_paths;
+    if opts.combined_tree {
+        opts.prepare_combined();
+    }
     opts.stream = true;
     opts.record_prefix = !opts.line_prefix.is_empty();
     let limit = opts.walk_limit.insert(Default::default()).clone();
@@ -312,7 +310,7 @@ fn render<H: HashKind>(
     let mut compare = |output: &mut Output<'_, H>, before, after| -> Result<()> {
         // tree-diff.c checks the previous quick result before visiting entries.
         // Each actual diffcore flush then replaces the exit status.
-        let skip = quick && !opts.statuses.active() && output.changed;
+        let skip = opts.quick && !opts.statuses.active() && output.changed;
         // Content comparisons accumulate found_changes, even across empty queues.
         if !opts.content_filter() {
             output.changed = false;
@@ -480,23 +478,15 @@ fn render<H: HashKind>(
                 let merge = list.peek().is_some();
                 let mut shown = false;
                 if merge && opts.combined_tree {
-                    if !opts.ignored.is_empty() {
-                        return Err(Error::invalid(
-                            "combined diff and '--ignore-matching-lines' cannot be used together",
-                        ));
-                    }
                     combined.clear();
-                    let mut late_error = None;
-                    if !opts.quiet && !opts.check {
-                        late_error = super::merge::defer_rotation(diff.combined(
-                            &store,
-                            opts.width(),
-                            commit.tree,
-                            parents,
-                            output.render.request,
-                            &mut combined,
-                        ))?;
-                    }
+                    let late_error = super::merge::defer_rotation(diff.combined(
+                        &store,
+                        opts.width(),
+                        commit.tree,
+                        parents,
+                        output.render.request,
+                        &mut combined,
+                    ))?;
                     // Combined headings precede even an empty path intersection.
                     if !opts.no_id {
                         output.header = Some(header(None)?);

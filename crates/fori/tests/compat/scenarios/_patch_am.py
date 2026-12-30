@@ -707,6 +707,30 @@ def stage_filters(repo, client):
     assert (repo.root / 'saved').read_bytes() == b'peer\n'
 
 
+def combined_options(repo, client):
+    from scenarios.patches import searched_merge
+    searched_merge(repo)
+    repo.write('.gitattributes', b'a diff=probe\n')
+    repo.setup('config', 'diff.probe.textconv', 'echo converted >&2; cat')
+    repo.write('saved', b'peer\n')
+    before = repo.state(raw=True)
+    for flags in (['--output=saved', '--exit-code'], ['--output', 'new', '--rotate-to=a'],
+                  ['-R', '--combined-all-paths'], ['--word-diff=plain', '-Inew']):
+        code, out, err = repo.call(client, ['diff', '--cc', *flags, 'HEAD', 'HEAD^', 'HEAD^2'])
+        assert code == 128 and not out and b'converted' not in err and repo.state(raw=True) == before
+    for flags in (['--quiet', '-p'], ['--exit-code', '--raw'], ['--quiet', '--name-only'], ['--check', '--exit-code']):
+        code, out, err = repo.call(client, ['diff', '--cc', *flags, 'HEAD^!'])
+        assert code == 128 and not out and b'combined exit checks with textconv' in err
+        assert b'converted' not in err and repo.state(raw=True) == before
+    for tool in (repo.git, client):
+        for flags in (['--quiet', '--no-textconv'], ['--check', '-p']):
+            assert repo.call(tool, ['diff', '--cc', *flags, 'HEAD^!']) == (0, b'', b'')
+            assert repo.state(raw=True) == before
+        code, out, err = repo.call(tool, ['diff', '--cc', '-p', 'HEAD^!', '--', 'a'])
+        assert code == 0 and b'diff --cc a' in out and err.count(b'converted') == 3 and repo.state(raw=True) == before
+    assert (repo.root / 'saved').read_bytes() == b'peer\n' and not (repo.root / 'new').exists()
+
+
 def stream_literals(repo, client):
     from scenarios.patches import detection_commit, requests, stream_edits
     base, _, _, _, _, _ = stream_edits(repo)
@@ -1456,6 +1480,7 @@ if __name__ == '__main__':
         pair_inputs(Repo(Path(directory) / 'pairs', args.upstream, 'sha1-files'), client)
         plumbing_filters(Repo(Path(directory) / 'selection', args.upstream, 'sha256-reftable'), client)
         stage_filters(Repo(Path(directory) / 'stages', args.upstream, 'sha1-files'), client)
+        combined_options(Repo(Path(directory) / 'combined-options', args.upstream, 'sha256-reftable'), client)
         stream_literals(Repo(Path(directory) / 'literals', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
         trailer_batch(Repo(Path(directory) / 'batch', args.upstream, 'sha256-reftable'), client)

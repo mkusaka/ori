@@ -127,8 +127,9 @@ impl<H: HashKind> Combined<'_, H> {
             write!(out, "new file mode {:06o}", c.mode).map_err(output_error)?;
             end(out);
         } else if mode_differs {
-            begin(out);
+            // Only creation and deletion carry the metadata prefix and colour.
             if c.mode == 0 {
+                begin(out);
                 out.extend_from_slice(b"deleted file ");
             }
             out.extend_from_slice(b"mode ");

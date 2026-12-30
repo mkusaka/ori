@@ -490,21 +490,26 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         }
         .map(|(status, _)| status);
     }
+    let diagnose = |ctx: &Context<'_>, error| {
+        if revision::is_missing(&error) && !revs.is_empty() {
+            validate(ctx, &revs)?;
+        }
+        Err(error)
+    };
+    if command == Command::Diff && opts.combined_paths && revs.len() < 3 {
+        return Err(Error::unsupported("combined paths require a merge comparison"));
+    }
     if command == Command::Diff && revs.len() >= 3 {
-        if paths.needs_attributes()
-            || dest.is_some()
-            || opts.cached
-            || opts.reverse
-            || opts.exit
-            || opts.words.is_some()
-        {
+        if paths.needs_attributes() || dest.is_some() || opts.reverse || !opts.anchors.is_empty() {
             return Err(Error::unsupported("combined diff options"));
         }
+        opts.prepare_combined();
         let diff = LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? };
         return match ctx.repo.layout.format {
             Format::Sha1 => diff.multi::<Sha1>(ctx, &revs),
             Format::Sha256 => diff.multi::<Sha256>(ctx, &revs),
-        };
+        }
+        .or_else(|error| diagnose(ctx, error));
     }
     // A later child can refuse. Keep recursive output private and skip the
     // optional index refresh until every nested comparison has succeeded.
@@ -517,12 +522,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         Format::Sha1 => compare::<Sha1>(ctx, command, &opts, &revs, &paths, buffered.as_mut()),
         Format::Sha256 => compare::<Sha256>(ctx, command, &opts, &revs, &paths, buffered.as_mut()),
     }
-    .or_else(|error| {
-        if revision::is_missing(&error) && !revs.is_empty() {
-            validate(ctx, &revs)?;
-        }
-        Err(error)
-    })?;
+    .or_else(|error| diagnose(ctx, error))?;
     if let Some(bytes) = buffered {
         if let Some(dest) = dest {
             if opts.record_prefix || opts.line_prefix.is_empty() {
@@ -1714,19 +1714,59 @@ impl LogDiff {
     }
     fn multi<H: HashKind>(&self, ctx: &mut Context<'_>, revs: &[&[u8]]) -> Result<ExitStatus> {
         let store = ctx.objects::<H>()?;
-        let (result, rest) = revs.split_first().ok_or_else(|| Error::invalid("missing result tree"))?;
-        let resolve = |name| revision::resolve::<H>(ctx, name).map(|rev| rev.id);
-        let result = resolve(result)?;
-        let parents = rest.iter().map(|name| resolve(name)).collect::<Result<Vec<_>>>()?;
-        let tree = revision::tree(&store, result, &mut Vec::new())?;
+        // Even suppressed output must validate every operand before a walk can stop early.
+        let mut ids = Vec::with_capacity(revs.len());
+        let mut data = Vec::new();
+        let mut blobs = 0;
+        for &name in revs {
+            let rev = revision::strict_in(ctx, name, &store)?;
+            let (id, kind) = peel(&store, rev.id, Peel::Tags, &mut data)?;
+            if kind == ObjectKind::Blob {
+                blobs += 1;
+                if blobs > 2 {
+                    return Err(Error::invalid(format!(
+                        "more than two blobs given: '{}'",
+                        String::from_utf8_lossy(name)
+                    )));
+                }
+            }
+            ids.push(id);
+        }
+        if blobs != 0 || self.opts.cached {
+            eprintln!("{}", include_str!("diff_tree/usage.txt"));
+            return Ok(ExitStatus::Usage);
+        }
+        // Exit probes can run textconv for each parent even in raw or quiet mode.
+        if self.opts.exit
+            && self.opts.textconv
+            && ctx
+                .repo
+                .config
+                .entries()
+                .any(|(_, key, value)| key.starts_with(b"diff.") && key.ends_with(b".textconv") && value.is_some())
+        {
+            return Err(Error::unsupported("combined exit checks with textconv"));
+        }
+        let (&result, parents) = ids.split_first().ok_or_else(|| Error::invalid("missing result tree"))?;
+        let tree = revision::tree(&store, result, &mut data)?;
         let mut patch = Vec::new();
         let request = if ctx.repo.config.boolean("diff.autorefreshindex", true)? {
             Request::AutoRefresh
         } else {
             Request::Direct
         };
-        self.combined(&store, self.opts.width(), tree, || parents.iter().copied(), request, &mut patch)?;
+        let late_error = merge::defer_rotation(self.combined(
+            &store,
+            self.opts.width(),
+            tree,
+            || parents.iter().copied(),
+            request,
+            &mut patch,
+        ))?;
         ctx.out.write_all(&patch).map_err(output_error)?;
+        if let Some(error) = late_error {
+            return Err(error);
+        }
         Ok(ExitStatus::Success)
     }
     /// A combined diff includes only paths changed against every parent.
@@ -1776,7 +1816,14 @@ impl LogDiff {
         let mut candidates = Queue::default();
         let mut others = Vec::new();
         let mut data = Vec::new();
-        let paths = self.opts.patch || self.opts.names != Names::None;
+        if !self.opts.ignored.is_empty() {
+            return Err(Error::invalid("combined diff and '--ignore-matching-lines' cannot be used together"));
+        }
+        // Combined walks use private parent comparisons. Neither their change
+        // bits nor whitespace checks become the outer command's result.
+        let display = !self.opts.quiet && !self.opts.check;
+        let paths = display && (self.opts.patch || self.opts.names != Names::None);
+        let stats = display && self.opts.summary();
         // Generic combined walks run diffcore on each parent. Only the fast
         // multi-tree walk can select a path by an object on any one side.
         let per_parent = request == Request::AutoRefresh
@@ -1786,7 +1833,7 @@ impl LogDiff {
             || self.opts.break_rewrites;
         // Generic walks flush first-parent statistics from the processed queue.
         // Its rename limit belongs to the private comparison, not the outer walk.
-        let parent_stats = self.opts.summary() && per_parent;
+        let parent_stats = stats && per_parent;
         let check_all = per_parent && request.strict_rotation(&self.opts);
         if paths || parent_stats || check_all {
             let select = self.opts.pickaxe.is_some()
@@ -1850,7 +1897,7 @@ impl LogDiff {
                 }
             }
         }
-        if !parent_stats && self.opts.summary() {
+        if !parent_stats && stats {
             let opts = self.combined_stats();
             let base = parents().next().map(|id| revision::tree(store, id, &mut data)).transpose()?;
             let mut output = Output { opts: &opts, ..self.output(store, minimum, out) };
