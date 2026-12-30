@@ -7,6 +7,14 @@ case ${1:-} in
   *) exit 2 ;;
 esac
 
+test -d "${VOLUME_LOGS:?}" && test ! -L "$VOLUME_LOGS" || exit 1
+log=$VOLUME_LOGS/$log
+test ! -L "$log" || exit 1
+before=0
+if [[ -e $log ]]; then
+  test -f "$log" || exit 1
+  before=$(wc -c < "$log")
+fi
 base=$(mktemp -d "$RUNNER_TEMP/volume.XXXXXXXX")
 image=$base/image
 volume=$base/mount
@@ -28,3 +36,5 @@ mounted=true
 mountpoint -q "$volume"
 sudo chown "$(id -u):$(id -g)" "$volume"
 python3 -u "${trial[@]}" --volume "$volume" 2>&1 | tee -a "$log"
+after=$(wc -c < "$log")
+test "$after" -gt "$before"

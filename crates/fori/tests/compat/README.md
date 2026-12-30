@@ -154,7 +154,11 @@ long and short shards by measured trial time. Each runs its own controls,
 including a durability partition for shards 0–5, and uploads its original
 `writer-errors-macos-26-N` archive before continuing. A failed first step
 or upload does not suppress the second shard after successful client setup.
-A lost runner can still leave an incomplete pair.
+A lost runner can still leave an incomplete pair. Each trial first reserves
+its own directory in the runner's temporary area and publishes only from
+that directory. A failed reservation has no upload path. Never substitute
+checkout logs, the other trial's directory or an archive from a retry.
+Partial logs from a failed trial still help locate the first missing site.
 
 Use `python3 io_assignments.py DIRECTORY` before attributing a writer error
 to a job. Supply one run's complete `jobs.json` and `artifacts.json` API
@@ -162,8 +166,12 @@ responses and the cached `writer-errors-*.zip` files. Use the matching
 shard layout. Job and artifact order are unrelated: `writer errors OS N`
 owns `writer-errors-OS-N`, and `writer errors macos-26 N and M` owns both
 numbered Mac archives. New trial and upload steps name their own shard;
-older jobs show only their combined status. Check the separate kernel and
-blob step outcomes for the volume job.
+older jobs show only their combined status. On named runs, the checker
+requires trial then publication, in primary then peer order. The volume
+row must show successful kernel, add, commit and stash steps in that order
+before publication; the shared matrix skips its numbered writer step.
+The four steps share a fresh log directory but not a filesystem. Each must
+add output even when a previous step has already written to `blobs.log`.
 
 The report checks run and head, unique ownership and each available ZIP
 digest. It refuses reruns because the manifest has no per-artifact attempt.
