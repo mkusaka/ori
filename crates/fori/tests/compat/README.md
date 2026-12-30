@@ -245,6 +245,8 @@ With `FORI_GIT` and `FORI` set, run `python3 -B filter_files_controls.py` here f
 
 From `crates/fori`, run `python3 -B tests/compat/push_exit.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` and repeat with `--kind sha256-reftable`. A wrapper exits 42 after a real receive-pack. Both clients must keep the accepted receipt and update tracking for a creation, advance, up-to-date branch or deletion. A separate candidate check changes the tracking ref before the wrapper exits. The local conflict must take precedence without losing the receipt, retrying the command or overwriting the competing edit.
 
+The probe also filters a real receiver’s report after publication. For one pending ref with an unknown status token, `send-pack --helper-status` must return 255 and name the missing report without echoing the token. The other malformed cases must fail without exposing partial receipts. Each check compares the original receiver rows, resulting peer tips, unchanged tracking refs and invocation count.
+
 ## Verify recursive push certificates
 
 From `crates/fori`, run `python3 -B tests/compat/push_signing.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` with Git 2.98.0, the candidate binary and an OpenSSH `ssh-keygen` that supports signing. Repeat with `--kind sha256-reftable` to check the longer object IDs.

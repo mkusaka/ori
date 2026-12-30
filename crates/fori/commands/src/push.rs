@@ -1465,13 +1465,16 @@ fn push_url<H: HashKind>(
             session = checked(session, plan.check_coverage(ctx))?;
         }
         // A hook, submodule push or signer can run after the first check.
-        let exit;
-        (reports, exit) = match before_send(session)? {
-            Download::Helper(batch) => batch.push(&changes, opts.atomic)?,
+        let outcome = match before_send(session)? {
+            Download::Helper(batch) => Ok(batch.push(&changes, opts.atomic)?),
             Download::Bundle(_) => return Err(Error::unsupported("push to bundle")),
-            Download::Wire(session) => session
-                .with_certificate(certificate)
-                .push_outcome(diagnostics, &changes, opts.atomic, push_options, &shallow, |stdin| {
+            Download::Wire(session) => session.with_certificate(certificate).push_outcome(
+                diagnostics,
+                &changes,
+                opts.atomic,
+                push_options,
+                &shallow,
+                |stdin| {
                     let progress =
                         opts.progress.unwrap_or_else(|| !opts.quiet && io::IsTerminal::is_terminal(&io::stderr()));
                     if progress {
@@ -1509,25 +1512,38 @@ fn push_url<H: HashKind>(
                     fori_core::trace::number("pack-objects", "write_pack_file/wrote_bytes", writer.bytes);
                     fori_core::trace::number("pack-objects", "write_pack_file/wrote", count);
                     Ok(())
-                })
-                .map_err(transfer::transport_error)?,
+                },
+            ),
         };
-        // A failing wrapper can still have forwarded the full receive-pack
-        // report. Keep those decisions for tracking, never retry the push.
-        exit_failed = reports.unpack_failed;
-        if opts.plumbing {
-            receiver = receiver_code(exit);
+        if let Err(error) = &outcome
+            && opts.plumbing
+            && let [row] = rows.as_mut_slice()
+            && fori_net::session::push::invalid_report_status(error)
+        {
+            // Only a single pending command is unambiguous without a parsed report.
+            eprintln!("error: invalid ref status from remote");
+            row.refusal = Some(Refusal::Missing);
+            exit_failed = true;
         } else {
-            exit_failed |= exit.is_err();
+            let exit;
+            (reports, exit) = outcome.map_err(transfer::transport_error)?;
+            // A failing wrapper can still have forwarded the full receive-pack
+            // report. Keep those decisions for tracking, never retry the push.
+            exit_failed = reports.unpack_failed;
+            if opts.plumbing {
+                receiver = receiver_code(exit);
+            } else {
+                exit_failed |= exit.is_err();
+            }
+            for (row, status) in rows.iter_mut().filter(|r| r.decision.send()).zip(reports.statuses) {
+                row.refusal = match status {
+                    Status::Accepted => None,
+                    Status::Missing => Some(Refusal::Missing),
+                    Status::Rejected(reason) | Status::UnpackFailed(reason) => Some(Refusal::Rejected(reason)),
+                };
+            }
+            rewrites = Some(&reports.rewrites);
         }
-        for (row, status) in rows.iter_mut().filter(|r| r.decision.send()).zip(reports.statuses) {
-            row.refusal = match status {
-                Status::Accepted => None,
-                Status::Missing => Some(Refusal::Missing),
-                Status::Rejected(reason) | Status::UnpackFailed(reason) => Some(Refusal::Rejected(reason)),
-            };
-        }
-        rewrites = Some(&reports.rewrites);
     } else if empty && opts.recursion != Recursion::Only {
         use fori_net::endpoint::Endpoint;
         let direct = opts.plumbing

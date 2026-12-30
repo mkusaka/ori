@@ -13508,8 +13508,7 @@ def send_late_report(r, case):
     assert (r.root/'calls').read_bytes() == b'call\n'
 
 
-def send_partial_report(r, mode):
-    upstream_peer(r)
+def filter_receive_report(r, mode):
     # Filter actual receive-pack packets after publication, not the updates.
     r.write('../peer/hooks/receive-report', b'''#!/usr/bin/env python3
 import sys
@@ -13524,11 +13523,74 @@ while True:
     packet = reader.read(size-4)
     if mode == 'unpack' and packet.startswith(b'unpack ok'):
         packet = packet.replace(b'unpack ok', b'unpack no')
-    if packet.startswith(b'ok ') and (mode == 'both' or packet.strip().endswith(b'/'+mode.encode())):
-        continue
+    if packet.startswith(b'ok '):
+        name = packet[3:].rstrip(b'\\n')
+        if isinstance(mode, str) and (mode == 'both' or name.endswith(b'/'+mode.encode())):
+            continue
+        if isinstance(mode, bytes):
+            with open('verdict-input', 'ab') as log:
+                log.write(name+b'\\n')
+        if isinstance(mode, bytes) and name != b'refs/heads/keep':
+            packet = mode.replace(b'%ref', name)+b'\\n'
+            header = b'%04x' % (len(packet)+4)
     writer.write(header+packet)
 sys.exit(mode == 'veto')
 ''').chmod(0o755)
+
+
+def send_invalid_status(r, case, *, helper=True, code=0):
+    upstream_peer(r)
+    peer = url = '../peer'
+    dest = 'main'
+    spec = 'main'
+    flags = [late_receiver(r, code)]
+    if helper:
+        flags.append('--helper-status')
+    if case != 'untracked':
+        flags.append('--remote=origin')
+    if case == 'ssh':
+        ssh_script(r)
+        url = 'fixture:../peer'
+        r.setup('remote', 'set-url', 'origin', url)
+    if case in ('advance', 'delete', 'force', 'lease'):
+        r.setup('push', 'origin', 'main')
+        if case == 'delete':
+            r.setup('-C', peer, 'config', 'receive.denyDeleteCurrent', 'ignore')
+            spec = ':main'
+        elif case == 'force':
+            r.setup('commit', '--amend', '-qm', 'replacement')
+            spec = '+main'
+        else:
+            r.setup('commit', '--allow-empty', '-qm', 'advance')
+            if case == 'lease':
+                flags.append('--force-with-lease')
+    if case == 'unmatched':
+        r.setup('send-pack', peer, 'main:keep')
+    if case == 'rename':
+        dest = 'topic'
+        spec = 'HEAD:refs/heads/topic'
+    if case in ('atomic', 'quiet', 'verbose'):
+        flags.append('--'+case)
+    if case == 'option':
+        r.setup('-C', peer, 'config', 'receive.advertisePushOptions', 'true')
+        flags.append('--push-option=review')
+    before = r.setup('for-each-ref', 'refs/remotes/')
+    filter_receive_report(r, b'no %ref' if case == 'no' else b'unknown-status %ref')
+    if case == 'stdin':
+        yield step('send-pack', *flags, '--stdin', url, data=b'main\n')
+    else:
+        yield step('send-pack', *flags, url, spec)
+    assert (r.root/'calls').read_bytes() == b'call\n'
+    assert (r.root/peer/'verdict-input').read_bytes() == b'refs/heads/'+dest.encode()+b'\n'
+    assert r.setup('for-each-ref', 'refs/remotes/') == before
+    expected = b'' if case == 'delete' else r.setup('rev-parse', 'HEAD')
+    assert r.setup('-C', peer, 'for-each-ref', '--format=%(objectname)', 'refs/heads/'+dest) == expected
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
+def send_partial_report(r, mode):
+    upstream_peer(r)
+    filter_receive_report(r, mode)
     yield step('send-pack', '--helper-status', '--remote=origin', '../peer', 'main:first', 'main:second')
     for branch in ('first', 'second'):
         assert r.setup('-C', '../peer', 'rev-parse', branch) == r.setup('rev-parse', 'HEAD')
@@ -13779,6 +13841,26 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'send-pack.exit-drop-both': lambda r: send_late_report(r, 'both'),
          'send-pack.exit-unpack': lambda r: send_late_report(r, 'unpack'),
          'send-pack.report-unpack': lambda r: send_partial_report(r, 'unpack'),
+         'send-pack.invalid-create': lambda r: send_invalid_status(r, 'create'),
+         'send-pack.invalid-ordinary': lambda r: send_invalid_status(r, 'create', helper=False),
+         'send-pack.invalid-late': lambda r: send_invalid_status(r, 'create', code=42),
+         'send-pack.invalid-late-ordinary': lambda r: send_invalid_status(r, 'create', helper=False, code=42),
+         'send-pack.invalid-no': lambda r: send_invalid_status(r, 'no'),
+         'send-pack.invalid-untracked': lambda r: send_invalid_status(r, 'untracked'),
+         'send-pack.invalid-ssh': lambda r: send_invalid_status(r, 'ssh'),
+         'send-pack.invalid-stdin': lambda r: send_invalid_status(r, 'stdin'),
+         'send-pack.invalid-rename': lambda r: send_invalid_status(r, 'rename'),
+         'send-pack.invalid-advance': lambda r: send_invalid_status(r, 'advance'),
+         'send-pack.invalid-advance-ordinary': lambda r: send_invalid_status(r, 'advance', helper=False),
+         'send-pack.invalid-delete': lambda r: send_invalid_status(r, 'delete'),
+         'send-pack.invalid-delete-ordinary': lambda r: send_invalid_status(r, 'delete', helper=False),
+         'send-pack.invalid-force': lambda r: send_invalid_status(r, 'force'),
+         'send-pack.invalid-lease': lambda r: send_invalid_status(r, 'lease'),
+         'send-pack.invalid-unmatched': lambda r: send_invalid_status(r, 'unmatched'),
+         'send-pack.invalid-atomic': lambda r: send_invalid_status(r, 'atomic'),
+         'send-pack.invalid-option': lambda r: send_invalid_status(r, 'option'),
+         'send-pack.invalid-quiet': lambda r: send_invalid_status(r, 'quiet', helper=False),
+         'send-pack.invalid-verbose': lambda r: send_invalid_status(r, 'verbose', helper=False),
          'send-pack.empty-status': lambda r: empty_push_exchange(r, 'send-pack', 'status'),
          'send-pack.empty-ssh': lambda r: empty_push_exchange(r, 'send-pack', 'ssh'),
          'send-pack.empty-masked': lambda r: empty_push_exchange(r, 'send-pack', 'masked'),
