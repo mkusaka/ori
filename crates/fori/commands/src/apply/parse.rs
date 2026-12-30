@@ -35,6 +35,10 @@ impl Patch<'_> {
         }
         out.extend_from_slice(suffix);
     }
+    pub(super) fn link_source(&self) -> bool {
+        // Exact renames and copies normally have no mode header.
+        self.before == Some(0o120000) || self.before.is_none() && (self.rename || self.copy)
+    }
     pub(super) fn gitlink(&self) -> bool {
         self.before == Some(0o160000) || self.after == Some(0o160000)
     }

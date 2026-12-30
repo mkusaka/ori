@@ -125,7 +125,7 @@ pub(super) fn obstruction<H: HashKind>(
             return Ok(Some(b"does not match index"));
         }
     }
-    if target != Target::Cached && files::stat(root, name)?.is_some() {
+    if target != Target::Cached && files::leaf(root, name)?.is_some() {
         return Ok(Some(b"already exists in working directory"));
     }
     Ok(None)
@@ -198,7 +198,10 @@ impl Source {
         if entry.flags.intent_to_add && target == Target::Both {
             return Ok(Preimage::Mismatch);
         }
-        let link = entry.mode == 0o120000 && patch.before == Some(0o120000);
+        let link = entry.mode == 0o120000 && patch.link_source();
+        if link && (opts.three || entry.flags.skip_worktree && patch.before.is_none()) {
+            return Err(Error::unsupported("sparse or three-way symbolic link move"));
+        }
         if !link && !matches!(entry.mode, 0o100644 | 0o100755) {
             return Err(Error::unsupported("nonregular patch index entry"));
         }
@@ -221,6 +224,13 @@ impl Source {
                 return Err(Error::corrupt("expected patch blob"));
             }
         } else {
+            if (source.mode == Some(0o120000)) != link {
+                if !link || !opts.no_symlinks {
+                    return Ok(Preimage::Mismatch);
+                }
+                // A regular placeholder contains the raw target, not text to convert.
+                source.mode = Some(entry.mode);
+            }
             clean(name, &mut source)?;
             let policy = working::policy(ctx)?;
             let Some(id) = source.identity else { return Ok(Preimage::Mismatch) };
@@ -236,23 +246,16 @@ impl Source {
         Ok(Preimage::Ready(source))
     }
 }
-fn preimage(root: &Path, name: &[u8], patch: &Patch<'_>) -> Result<Option<files::Identity>> {
-    if patch.before == Some(0o120000) {
-        let id = files::reject_target(root, name)?;
-        if id.is_some_and(|id| id.mode() != 0o120000) {
-            return Err(Error::invalid("patch preimage is not a symbolic link"));
-        }
-        Ok(id)
-    } else {
-        files::stat(root, name)
-    }
+pub(super) fn preimage(root: &Path, name: &[u8], patch: &Patch<'_>) -> Result<Option<files::Identity>> {
+    if patch.link_source() { files::leaf(root, name) } else { files::stat(root, name) }
 }
 pub(super) fn worktree(
     root: &Path,
     changes: &[Change],
-    prefix: &[u8],
+    opts: &Options,
     refresh: bool,
 ) -> Result<Vec<(Vec<u8>, fori_index::StatData)>> {
+    let prefix = &opts.prefix;
     let mut written = Vec::new();
     // Keep rename sources until the destinations are complete, except when
     // a file must first make way for its children or vice versa.
@@ -290,7 +293,10 @@ pub(super) fn worktree(
             root,
             &change.name,
             change.expected,
-            change.result.as_ref().map(|(body, mode)| (change.work.as_deref().unwrap_or(body), *mode)),
+            change
+                .result
+                .as_ref()
+                .map(|(body, mode)| (change.work.as_deref().unwrap_or(body), opts.checkout_mode(*mode))),
         )?;
         if refresh
             && let Some(stat) = stat
@@ -573,7 +579,7 @@ pub(super) fn publish_sparse<H: HashKind>(
         if opts.target != Target::Both {
             return Ok(Vec::new());
         }
-        let stats = worktree(ctx.root()?, changes, &opts.prefix, true)?;
+        let stats = worktree(ctx.root()?, changes, opts, true)?;
         replaced = true;
         Ok(stats)
     });
@@ -626,7 +632,7 @@ pub(super) fn publish<H: HashKind>(
 ) -> Result<()> {
     let root = if opts.target == Target::Cached { &ctx.cwd } else { ctx.root()? };
     if opts.target == Target::Worktree && !opts.intent {
-        return worktree(root, changes, &opts.prefix, false).map(|_| ());
+        return worktree(root, changes, opts, false).map(|_| ());
     }
     let locked = locked.ok_or_else(|| Error::corrupt("missing patch index lock"))?;
     let sparse = locked.base().index.extension(b"sdir").is_some();
@@ -673,7 +679,7 @@ pub(super) fn publish<H: HashKind>(
             if added {
                 store.write(ObjectKind::Blob, b"")?;
             }
-            worktree(root, changes, &opts.prefix, false)?;
+            worktree(root, changes, opts, false)?;
             check_entry()
         });
     }
@@ -807,8 +813,7 @@ pub(super) fn publish<H: HashKind>(
             let labels = fallback.map(|subject| [b"constructed fake ancestor".as_slice(), b"HEAD", subject]);
             crate::effects::sequence::auto_merge(ctx, store, id, labels)?;
         }
-        let written =
-            if opts.target == Target::Both { worktree(root, changes, &opts.prefix, true)? } else { Vec::new() };
+        let written = if opts.target == Target::Both { worktree(root, changes, opts, true)? } else { Vec::new() };
         check_entry()?;
         replaced = opts.target == Target::Both;
         Ok(written)

@@ -93,9 +93,9 @@ pub(super) fn stat(root: &Path, name: &[u8]) -> Result<Option<Identity>> {
     let Some(p) = parent(root, name, false)? else { return Ok(None) };
     inspect(&p, false)
 }
-// A reject replaces the leaf itself (including a dangling symlink). Never
-// dereference it or relax the no-follow checks for its parent directories.
-pub(super) fn reject_target(root: &Path, name: &[u8]) -> Result<Option<Identity>> {
+// Inspect the leaf itself (including a dangling symlink). Never dereference
+// it or relax the no-follow checks for its parent directories.
+pub(super) fn leaf(root: &Path, name: &[u8]) -> Result<Option<Identity>> {
     let Some(p) = parent(root, name, false)? else { return Ok(None) };
     inspect(&p, true)
 }

@@ -333,10 +333,10 @@ impl<'a> MailPatch<'a> {
                     || after_skip
                     || three
                     || opts.reject
-                    || !cursor.get(old, 0)?.is_some_and(|e| matches!(e.mode, 0o100644 | 0o100755))
-                    || super::files::stat(ctx.root()?, old)?.is_none()
+                    || !cursor.get(old, 0)?.is_some_and(|e| matches!(e.mode, 0o100644 | 0o100755 | 0o120000))
+                    || super::index::preimage(ctx.root()?, old, patch)?.is_none()
                 {
-                    return Err(Error::unsupported("am copy without a known regular preimage"));
+                    return Err(Error::unsupported("am copy without a known file preimage"));
                 }
             }
             for name in patch.paths() {
@@ -392,7 +392,16 @@ impl<'a> MailPatch<'a> {
                 }
                 if let Some(entry) = entry {
                     // A dirty start saves the series for abort, but never applies it.
-                    if entry.flags.intent_to_add && !dirty || !matches!(entry.mode, 0o100644 | 0o100755 | 0o160000) {
+                    let link = entry.mode == 0o120000
+                        && resumable
+                        && !three
+                        && !opts.reject
+                        && !entry.flags.skip_worktree
+                        && patch.old.as_ref() == Some(name)
+                        && patch.link_source();
+                    if entry.flags.intent_to_add && !dirty
+                        || !link && !matches!(entry.mode, 0o100644 | 0o100755 | 0o160000)
+                    {
                         return Err(Error::unsupported("am index entry"));
                     }
                     if entry.flags.skip_worktree {
