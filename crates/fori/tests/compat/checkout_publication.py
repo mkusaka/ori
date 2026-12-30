@@ -160,18 +160,47 @@ def check_index_stop(r, status, hit, peer_stat):
         check(os.path.samestat(peer_stat, (r.dot/'index').stat()), 'replaced peer index')
 
 
+def index_stdin_preflight(base, trace):
+    r = Repo(base, FORI, trace, False)
+    one = r.root/'one'
+    one.write_bytes(b'local edits\n')
+    original = one.stat()
+    before = (r.dot/'index').read_bytes()
+    for bad, reason in [(b'"bad\\q"', b'badly quoted'), (b'../outside', b'outside repository'),
+                        (b'two\0extra', b'NUL'), (b'"two\\000extra"', b'NUL')]:
+        p = r.run('checkout-index -fu --stdin', b'one\n' + bad + b'\n', exe=FORI)
+        check(p.returncode == 128 and reason in p.stderr, (bad, p.stderr))
+        check(os.path.samestat(original, one.stat()) and one.read_bytes() == b'local edits\n', bad)
+        check((r.dot/'index').read_bytes() == before and not list(r.dot.glob('.fori-stage-*')), bad)
+        writers.check_locks(r)
+
+    # Both paths must be checked together even when they arrive as separate records.
+    r.git('config core.ignoreCase true')
+    target = r.git('hash-object -w --stdin', b'destination').strip()
+    r.git('update-index --index-info', b'120000 ' + target + b'\tLink\n100644 ' + target + b'\tlink/file\n')
+    before = (r.dot/'index').read_bytes()
+    p = r.run('checkout-index -fz --stdin', b'one\0Link\0link/file\0', exe=FORI)
+    check(p.returncode == 128 and b'symbolic link and directory alias' in p.stderr, p.stderr)
+    check(not os.path.lexists(r.root/'Link') and not (r.root/'link').exists(), 'created alias')
+    check(os.path.samestat(original, one.stat()) and one.read_bytes() == b'local edits\n', 'changed one')
+    check((r.dot/'index').read_bytes() == before and not list(r.dot.glob('.fori-stage-*')), 'changed index')
+    writers.check_locks(r)
+    r.git('fsck --strict')
+
+
 def index_inputs(base, trace, kind):
-    table = kind in ('aliases', 'partial')
+    table = kind in ('aliases', 'partial', 'stdin')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     cmd = {'aliases': 'checkout-index -afu', 'plain': 'checkout-index -f -- one two',
-           'stage': 'checkout-index -f --stage=2 -- one two',
+           'stage': 'checkout-index -f --stage=2 -- one two', 'stdin': 'checkout-index -fuz --stdin',
            'partial': 'checkout-index -fu -- one two missing', 'restore': 'restore -- one two'}[kind]
     if kind == 'stage':
         oid = seed.oid(':one')
         seed.git('update-index --force-remove one two')
         seed.git('update-index --index-info', f'100644 {oid} 2\tone\n100644 {oid} 2\ttwo\n'.encode())
     args = argv(FORI, cmd)
-    links = kind in ('aliases', 'restore')
+    links = kind in ('aliases', 'restore', 'stdin')
+    data = b'two\0one\0' if kind == 'stdin' else b''
 
     def prepare(key):
         r = Repo(base/key, FORI, trace, table, seed=seed)
@@ -190,7 +219,7 @@ def index_inputs(base, trace, kind):
         return r, (a, b)
 
     control, outputs = prepare('control')
-    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'checkout-index')
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, data, None, 'checkout-index')
     check(p.returncode == int(kind == 'partial') and not list(control.dot.glob('.fori-stage-*')), (kind, p.stderr))
     check([x.read_bytes() for x in outputs] == [b'one\n', b'one\n' if kind == 'stage' else b'two\n'], cmd)
     first, second = [s for s in sites if s[0] == 'rename' and s[2].isdigit()]
@@ -209,7 +238,7 @@ def index_inputs(base, trace, kind):
         original = files[0].lstat()
         compensate = site == second and error == errno.ENOSPC
         env = dict(r.env, OV_IO_FULL='1') if compensate else r.env
-        p, events = io_errors.run(trace, r.base, r.root, args, env, b'', (*site, error), 'checkout-index',
+        p, events = io_errors.run(trace, r.base, r.root, args, env, data, (*site, error), 'checkout-index',
                                   full=site[0] == 'write')
         if compensate:
             check(events[-3:] == [first, second, ('rename', second[1] + 1, 'one')], events)
@@ -221,7 +250,7 @@ def index_inputs(base, trace, kind):
         if links:
             check((r.root/'outside').read_bytes() == b'untouched\n' and (r.root/'outside').stat().st_nlink == 1, site)
         check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), site)
-        retry = r.run(cmd, exe=FORI)
+        retry = r.run(cmd, data, exe=FORI)
         check(retry.returncode == int(kind == 'partial'), (cmd, retry.stderr))
         check([x.read_bytes() for x in files] == [x.read_bytes() for x in outputs], cmd)
         check(r.git('ls-files -s') == control.git('ls-files -s'), cmd)
@@ -2025,7 +2054,8 @@ if __name__ == '__main__':
         for kind in ('one', 'two', 'linked', 'delete-all', 'conflict', 'sparse-two', 'sparse-three'):
             read_tree_inputs(root/f'unpack-{kind}', trace, kind)
         print('Read-tree recovered clean worktree inputs through failed index publication')
-        for kind in ('aliases', 'plain', 'stage', 'partial', 'restore'):
+        index_stdin_preflight(root/'stdin-preflight', trace)
+        for kind in ('aliases', 'plain', 'stage', 'partial', 'restore', 'stdin'):
             index_inputs(root/f'index-{kind}', trace, kind)
         print('Forced checkout-index preserved local files and symlink aliases through write and publication failures')
         for update in (False, True):

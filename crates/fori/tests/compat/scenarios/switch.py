@@ -398,6 +398,120 @@ def checkout_index(r):
     yield step('checkout-index', 'a')
 
 
+def index_stdin_quoted(r):
+    seed(r)
+    files = {'horizontal\ttab': b'tab', 'line\nbreak': b'line', '"start': b'quote',
+             'trailing\r': b'cr', 'two words': b'space', '-a': b'option'}
+    for name, body in files.items():
+        os.utime(r.write(name, body), (1577880000,) * 2)
+    r.setup('add', '.')
+    for name in files:
+        (r.root / name).unlink()
+    yield step('checkout-index', '--stdin', data=(
+        b'"horizontal\\ttab"\n"line\\012break"\n"\\"start"\ntrailing\r\ntwo words\n-a'))
+    assert all((r.root / name).read_bytes() == body for name, body in files.items())
+
+
+def index_stdin_literal(r):
+    seed(r)
+    files = ['dir/line\nbreak', '"not quoted"', 'back\\slash', ' leading ', '--stdin']
+    for name in files:
+        r.write(name, name.encode())
+    r.setup('add', '.')
+    for name in files:
+        r.write(name, b'changed\n')
+    yield step('checkout-index', '-zfu', '--stdin', data=b'\0'.join(name.encode() for name in files))
+    assert all((r.root / name).read_bytes() == name.encode() for name in files)
+    yield step('diff-files', '--name-only', '-z')
+
+
+@pin_replaced
+def index_stdin_partial(r):
+    seed(r)
+    os.utime(r.root / 'a', (1577880000,) * 2)
+    r.setup('update-index', '--refresh')
+    r.write('a', b'local edit\n')
+    before = (r.root / '.git/index').read_bytes()
+    yield step('checkout-index', '-fu', '--stdin', data=b'missing\n"\\141"\n')
+    assert (r.root / 'a').read_bytes() == b'first\n'
+    assert (r.root / '.git/index').read_bytes() == before
+    lock = r.write('.git/index.lock', b'foreign')
+    r.write('a', b'another edit\n')
+    yield step('checkout-index', '--stdin', '-fz', data=b'a\0')
+    assert (r.root / 'a').read_bytes() == b'first\n' and lock.read_bytes() == b'foreign'
+    lock.unlink()
+
+
+@pin_replaced
+def index_stdin_records(r):
+    seed(r)
+    os.utime(r.root / 'a', (1577880000,) * 2)
+    r.setup('update-index', '--refresh')
+    before = (r.root / '.git/index').read_bytes()
+    for flags, data in [((), b'\na\n'), (('-z',), b'\0a\0'), (('-q',), b'missing\na')]:
+        r.write('a', b'local\n')
+        yield step('checkout-index', '-fu', '--stdin', *flags, data=data)
+        assert (r.root / 'a').read_bytes() == b'first\n'
+        assert (r.root / '.git/index').read_bytes() == before
+
+
+@pin_replaced
+def index_stdin_options(r):
+    seed(r)
+    os.utime(r.root / 'a', (1577880000,) * 2)
+    r.setup('update-index', '--refresh')
+    r.write('a', b'local\n')
+    yield step('checkout-index', '-af', '--stdin', data=b'a\n')
+    yield step('checkout-index', '-f', '--stdin', '--', 'a', data=b'a\n')
+    yield step('checkout-index', '-f', '--stdin', data=b'"unterminated\n')
+    yield step('checkout-index', '-f', '--stdin', data=b'')
+    assert (r.root / 'a').read_bytes() == b'local\n'
+    yield step('checkout-index', '-z', '--stdin', '--no-stdin', '-f', 'a')
+    assert (r.root / 'a').read_bytes() == b'first\n'
+
+
+@pin_replaced
+def index_stdin_subdir(r):
+    seed(r)
+    os.utime(r.write('d/b', b'second\n'), (1577880000,) * 2)
+    r.setup('add', 'd')
+    (r.root / 'd/b').unlink()
+    (r.root / 'a').unlink()
+    yield step('-C', 'd', 'checkout-index', '--stdin', '-n', data=b'../a\nb\n')
+    assert not (r.root / 'a').exists() and not (r.root / 'd/b').exists()
+    yield step('-C', 'd', 'checkout-index', '--stdin', '-u', data=b'../a\n./b\nb\n')
+    assert (r.root / 'a').read_bytes() == b'first\n' and (r.root / 'd/b').read_bytes() == b'second\n'
+
+
+def index_stdin_sparse(collapsed):
+    def scenario(r):
+        for name in ('inside/a', 'out/a', 'out/b', 'out2/c', 'other/d'):
+            os.utime(r.write(name, name.encode()), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        flag = '--sparse-index' if collapsed else '--no-sparse-index'
+        r.setup('sparse-checkout', 'set', '--cone', flag, 'inside')
+        before = (r.root / '.git/index').read_bytes()
+        yield step('checkout-index', '--stdin', data=b'out2/c\nout/\nout/a\n')
+        assert not (r.root / 'out').exists() and not (r.root / 'out2').exists()
+        yield step('checkout-index', '--ignore-skip-worktree-bits', '--stdin', '-z', data=b'out2/c\0out/a\0')
+        assert (r.root / 'out2/c').read_bytes() == b'out2/c'
+        assert (r.root / 'out/a').read_bytes() == b'out/a'
+        assert not (r.root / 'out/b').exists() and not (r.root / 'other').exists()
+        assert (r.root / '.git/index').read_bytes() == before
+    return scenario
+
+
+def index_stdin_stage(r):
+    seed(r)
+    blob = r.setup('rev-parse', ':a').strip()
+    r.setup('update-index', '--index-info', data=b'100644 ' + blob + b' 2\tother\n')
+    yield step('checkout-index', '--stdin', '--stage=2', data=b'other\n')
+    assert (r.root / 'other').read_bytes() == b'first\n'
+    yield step('checkout-index', '--stdin', '--stage=3', data=b'other\n')
+    yield step('checkout-index', '--stdin', '-q', data=b'other\n')
+
+
 def index_force_links(r):
     seed(r)
     r.write('b', b'second\n')
@@ -4873,6 +4987,11 @@ def index_attrs(r):
 
 cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree.index': read_tree, 'read-tree.head': read_head,
          'checkout-index.files': checkout_index, 'checkout-index.attrs': index_attrs,
+         'checkout-index.stdin-quoted': index_stdin_quoted, 'checkout-index.stdin-literal': index_stdin_literal,
+         'checkout-index.stdin-options': index_stdin_options, 'checkout-index.stdin-partial': index_stdin_partial,
+         'checkout-index.stdin-records': index_stdin_records,
+         'checkout-index.stdin-subdir': index_stdin_subdir, 'checkout-index.stdin-stage': index_stdin_stage,
+         'checkout-index.stdin-full': index_stdin_sparse(False), 'checkout-index.stdin-collapsed': index_stdin_sparse(True),
          'checkout-index.force-links': index_force_links, 'checkout-index.force-partial': index_force_partial,
          'restore.link-aliases': restore_link_aliases,
          'checkout-index.refresh': index_refresh, 'restore.paths': restore,

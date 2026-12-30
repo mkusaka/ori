@@ -21,6 +21,8 @@ struct Options<'a> {
     quiet: bool,
     update: bool,
     existing: bool,
+    stdin: bool,
+    nul: bool,
     ignore_skip: bool,
     stage: u8,
     paths: Vec<&'a [u8]>,
@@ -38,6 +40,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--force" => opts.force = true,
             b"--quiet" => opts.quiet = true,
             b"--index" => opts.update = true,
+            b"--stdin" => opts.stdin = true,
+            b"--no-stdin" => opts.stdin = false,
             b"--no-create" => opts.existing = true,
             b"--ignore-skip-worktree-bits" => opts.ignore_skip = true,
             b"--stage=1" => opts.stage = 1,
@@ -51,6 +55,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         b'u' => opts.update = true,
                         b'q' => opts.quiet = true,
                         b'n' => opts.existing = true,
+                        b'z' => opts.nul = true,
                         _ => return Err(Error::unsupported("checkout-index option")),
                     }
                 }
@@ -60,6 +65,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     if opts.all && !opts.paths.is_empty() {
         return Err(Error::invalid("git checkout-index: don't mix '--all' and explicit filenames"));
+    }
+    if opts.stdin && !opts.paths.is_empty() {
+        return Err(Error::invalid("git checkout-index: don't mix '--stdin' and explicit filenames"));
+    }
+    if opts.stdin && opts.all {
+        return Err(Error::invalid("git checkout-index: don't mix '--all' and '--stdin'"));
     }
     if opts.stage != 0 && opts.update {
         return Err(Error::unsupported("checkout-index refresh of conflict stages"));
@@ -71,6 +82,27 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Format::Sha1 => checkout::<Sha1>(ctx, opts),
         Format::Sha256 => checkout::<Sha256>(ctx, opts),
     }
+}
+
+// Preflight the whole stream so a malformed final record or a link alias
+// across records cannot leave a partially applied forced checkout.
+fn stdin_paths(ctx: &Context<'_>, nul: bool) -> Result<Vec<Vec<u8>>> {
+    let mut budget = crate::bounded::Budget::new(64 << 20);
+    let input = budget.stdin()?;
+    let sep = if nul { 0 } else { b'\n' };
+    let mut names = Vec::new();
+    let mut decoded = Vec::new();
+    for record in input.split_inclusive(|&b| b == sep) {
+        let raw = record.strip_suffix(&[sep]).unwrap_or(record);
+        let path = if nul { raw } else { crate::hash_object::unquote(raw, &mut decoded)? };
+        if path.contains(&0) {
+            return Err(Error::invalid("NUL in checkout-index path"));
+        }
+        let name = normalize(ctx, path)?;
+        budget.charge(size_of::<Vec<u8>>() + name.capacity())?;
+        names.push(name);
+    }
+    Ok(names)
 }
 
 fn normalize(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
@@ -144,8 +176,12 @@ fn check_link_aliases<H: HashKind>(entries: &[fori_index::Entry<'_, H>]) -> Resu
 
 fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let mut tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
+    let names = if opts.stdin {
+        stdin_paths(ctx, opts.nul)?
+    } else {
+        opts.paths.iter().map(|name| normalize(ctx, name)).collect::<Result<Vec<_>>>()?
+    };
     let mut snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let names = opts.paths.iter().map(|name| normalize(ctx, name)).collect::<Result<Vec<_>>>()?;
     let probe = ctx.repo.config.boolean("core.sparsecheckout", false)?
         && !ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?;
     let mut expand = false;
@@ -153,6 +189,10 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         if opts.update {
             return Err(Error::unsupported("checkout-index refresh with sparse directories"));
         }
+        // Search large stdin batches without rescanning them for each sparse
+        // directory. Keep the original order for missing-path diagnostics.
+        let mut sorted: Vec<_> = names.iter().map(Vec::as_slice).collect();
+        sorted.sort_unstable();
         for slot in snapshot.index.slots() {
             let entry = snapshot.index.entry(slot)?;
             if entry.mode != 0o040000 {
@@ -161,8 +201,9 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
             // Naming the directory itself is an error, not a request to
             // recursively check out its contents.
             let dir = entry.path.strip_suffix(b"/").ok_or_else(|| Error::corrupt("sparse directory"))?;
+            let next = sorted.partition_point(|&name| name <= entry.path);
             if (opts.all && opts.ignore_skip)
-                || names.iter().any(|name| name.starts_with(entry.path) && name.as_slice() != entry.path)
+                || sorted.get(next).is_some_and(|name| name.starts_with(entry.path))
                 || (probe && tree.stat(RepoPath::new(dir)?)?.is_some())
             {
                 expand = true;
