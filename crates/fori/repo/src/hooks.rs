@@ -8,7 +8,14 @@ use std::{
     path::PathBuf,
 };
 
-type Events<'a> = HashMap<&'a [u8], Vec<(&'a [u8], Scope)>>;
+struct Registration<'a> {
+    name: &'a [u8],
+    scope: Scope,
+    // Disabled registrations stay visible to list but have no runnable command.
+    command: Option<&'a OsStr>,
+}
+
+type Events<'a> = HashMap<&'a [u8], Vec<Registration<'a>>>;
 
 #[derive(Default)]
 struct Registrations<'a> {
@@ -35,7 +42,7 @@ impl<'a> Registrations<'a> {
             Vec::new()
         });
         self.positions.entry(name).or_default().insert(event, entries.len());
-        entries.push((name, scope));
+        entries.push(Registration { name, scope, command: None });
         Ok(())
     }
 
@@ -48,8 +55,8 @@ impl<'a> Registrations<'a> {
             return Err(invalid());
         }
         entries.swap_remove(index);
-        if let Some((moved, _)) = entries.get(index) {
-            let slot = self.positions.get_mut(moved).and_then(|bindings| bindings.get_mut(event));
+        if let Some(moved) = entries.get(index) {
+            let slot = self.positions.get_mut(moved.name).and_then(|bindings| bindings.get_mut(event));
             *slot.ok_or_else(invalid)? = index;
         }
         Ok(())
@@ -60,7 +67,6 @@ pub struct Hooks<'a> {
     directory: Option<PathBuf>,
     repo: Option<&'a Repository>,
     disabled: HashSet<&'a [u8]>,
-    commands: Vec<(&'a [u8], &'a OsStr)>,
     events: Events<'a>,
     disabled_events: HashSet<&'a [u8]>,
     jobs: HashMap<&'a [u8], usize>,
@@ -110,7 +116,7 @@ impl<'a> Hooks<'a> {
     /// Explicit custom events must still be a single hook-directory entry.
     pub fn valid_name(name: &str) -> bool {
         !matches!(name, "" | "." | "..")
-            && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+            && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '+' | '@'))
     }
     pub fn is_known(event: &str) -> bool {
         event_name(event.as_bytes())
@@ -234,10 +240,10 @@ impl<'a> Hooks<'a> {
                 );
             }
         }
-        let mut hooks =
-            Self { directory, repo, disabled, disabled_events, commands: Vec::new(), jobs, events, parallel };
+        let mut hooks = Self { directory, repo, disabled, disabled_events, jobs, events, parallel };
         for event in order {
-            for &(name, _) in hooks.events.get(event).into_iter().flatten() {
+            for entry in hooks.events.get_mut(event).into_iter().flatten() {
+                let name = entry.name;
                 if !hooks.parallel.contains(name) {
                     hooks.jobs.insert(event, 1);
                 }
@@ -253,7 +259,7 @@ impl<'a> Hooks<'a> {
                     )));
                 };
                 if !disabled && !hooks.disabled_events.contains(event) {
-                    hooks.commands.push((event, *cmd))
+                    entry.command = Some(*cmd);
                 }
             }
         }
@@ -308,7 +314,7 @@ impl<'a> Hooks<'a> {
         // Git's run_commit_hook forces these calls to run serially regardless
         // of hook.jobs and the per-command parallel flag.
         let serial = matches!(event, "pre-commit" | "prepare-commit-msg" | "commit-msg" | "post-commit");
-        if !serial && self.jobs(event) > 1 && self.commands.iter().any(|(e, _)| *e == event.as_bytes()) {
+        if !serial && self.jobs(event) > 1 && self.explicit_commands(event).next().is_some() {
             return Err(Error::unsupported("parallel hook execution"));
         }
         Ok(self.explicit_commands(event))
@@ -331,11 +337,11 @@ impl<'a> Hooks<'a> {
         requested
     }
     pub fn explicit_commands<'s>(&'s self, event: &'s str) -> impl Iterator<Item = &'a OsStr> + 's {
-        self.commands.iter().filter_map(move |&(e, cmd)| (e == event.as_bytes()).then_some(cmd))
+        self.events.get(event.as_bytes()).into_iter().flatten().filter_map(|entry| entry.command)
     }
     /// Includes disabled entries, in the same order used for execution.
     pub fn names<'s>(&'s self, event: &'s str) -> impl Iterator<Item = (&'a [u8], Scope)> + 's {
-        self.events.get(event.as_bytes()).into_iter().flatten().copied()
+        self.events.get(event.as_bytes()).into_iter().flatten().map(|entry| (entry.name, entry.scope))
     }
     pub fn disabled(&self, name: &[u8]) -> bool {
         self.disabled.contains(name)

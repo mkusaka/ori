@@ -215,14 +215,14 @@ fn execute(mut site: Site<'_, '_>, args: &[OsString]) -> Result<ExitStatus> {
             return invalid();
         }
     };
-    let Some(name) = name.to_str() else { return Err(Error::unsupported("non-UTF-8 hook name")) };
-    if !allow && !Hooks::is_known(name) {
-        let _ = writeln!(
-            io::stderr(),
-            "error: unknown hook event '{name}';\nuse --allow-unknown-hook-name to allow non-native hook names"
-        );
+    if !allow && !name.to_str().is_some_and(Hooks::is_known) {
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(b"error: unknown hook event '");
+        let _ = err.write_all(name.as_bytes());
+        let _ = err.write_all(b"';\nuse --allow-unknown-hook-name to allow non-native hook names\n");
         return Ok(ExitStatus::Failure);
     }
+    let Some(name) = name.to_str() else { return Err(Error::unsupported("non-UTF-8 hook name")) };
     if !Hooks::valid_name(name) {
         return Err(Error::invalid("invalid hook name"));
     }

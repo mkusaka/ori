@@ -6924,6 +6924,89 @@ def hook_custom_component(r, event):
     assert (r.root/'order').read_bytes() == b'configured\nfile\n'
 
 
+def hook_custom_bindings(r, event, mode):
+    other = event+'-other'
+    for name in ('first', 'second', 'last'):
+        r.setup('config', 'hook.'+name+'.command', 'echo '+name+' >>order')
+        for target in (event, other):
+            r.setup('config', '--add', 'hook.'+name+'.event', target)
+    r.setup('config', 'hook.second.enabled', 'false')
+    r.setup('config', 'hook.last.command', 'echo replaced >>order')
+    options = ['-c', 'hook.first.event='+event]
+    expected = [b'replaced\nfirst\n', b'first\nreplaced\n']
+    if mode == 'reset':
+        options += ['-c', 'hook.last.event=', '-c', 'hook.second.enabled=true']
+        expected = [b'first\nsecond\n', b'first\nsecond\n']
+    elif mode == 'disabled':
+        options += ['-c', 'hook.'+event+'.enabled=false']
+        expected[0] = b''
+    for target, commands in zip((event, other), expected):
+        yield step(*options, 'hook', 'list', '--show-scope', '--allow-unknown-hook-name', '-z', target)
+        yield step(*options, 'hook', 'run', '--allow-unknown-hook-name', target)
+        path = r.root/'order'
+        if commands:
+            assert path.read_bytes() == commands
+            path.unlink()
+        else:
+            assert not path.exists()
+
+
+def hook_custom_input(r, event, parallel):
+    r.setup('config', 'core.hooksPath', 'team')
+    r.setup('config', 'hook.reader.event', event)
+    r.setup('config', 'hook.reader.command', 'sh configured')
+    r.setup('config', 'hook.reader.parallel', 'true')
+    r.write('input', b'line one\nline two\n')
+    for script, dest in [('configured', 'config-result'), ('team/'+event, 'file-result')]:
+        r.write(script, ('#!/bin/sh\nprintf "<%s>\\\\n" "$@" >'+dest+'\ncat >>'+dest+'\n').encode()).chmod(0o755)
+    yield step('hook', 'run', '--allow-unknown-hook-name', '--to-stdin=input', '-j2' if parallel else '-j1',
+               '--end-of-options', event, '--', 'two words', '--flag')
+    for dest in ('config-result', 'file-result'):
+        assert (r.root/dest).read_bytes() == b'<two words>\n<--flag>\nline one\nline two\n'
+
+
+def hook_custom_missing(r):
+    event = 'review:local+quick'
+    yield step('hook', 'list', '--allow-unknown-hook-name', event)
+    yield step('hook', 'run', '--allow-unknown-hook-name', event)
+    yield step('hook', 'run', '--allow-unknown-hook-name', '--ignore-missing', event)
+    r.write('.git/hooks/'+event, b'#!/bin/sh\necho called >unexpected\n').chmod(0o644)
+    yield step('hook', 'run', '--allow-unknown-hook-name', '--ignore-missing', event)
+    yield step('hook', 'list', '--allow-unknown-hook-name', event)
+    assert not (r.root/'unexpected').exists()
+
+
+def hook_custom_veto(r, parallel):
+    event = 'ci:unit@v2'
+    for name, code in [('first', 2), ('second', 4)]:
+        r.setup('config', 'hook.'+name+'.event', event)
+        r.setup('config', 'hook.'+name+'.parallel', 'true')
+        r.setup('config', 'hook.'+name+'.command', 'echo called >'+name+'; exit '+str(code))
+    r.write('.git/hooks/'+event, b'#!/bin/sh\necho called >traditional\nexit 8\n').chmod(0o755)
+    yield step('hook', 'run', '--allow-unknown-hook-name', '-j2' if parallel else '-j1', event)
+    for name in ('first', 'second', 'traditional'):
+        assert (r.root/name).read_bytes() == b'called\n'
+
+
+def hook_custom_global(r):
+    event = 'ci:global'
+    path = r.write('../global', b'[hook "record"]\n  event = ci:global\n  command = sh observe\n')
+    r.env['GIT_CONFIG_GLOBAL'] = str(path)
+    r.cwd = r.base
+    r.write('observe', b'#!/bin/sh\necho "$1" >seen\ncat >>seen\n')
+    r.write('feed', b'payload\n')
+    yield step('hook', 'list', '--allow-unknown-hook-name', '--show-scope', '-z', event)
+    yield step('hook', 'run', '--allow-unknown-hook-name', '--to-stdin=feed', event, '--', 'argument')
+    assert (r.base/'seen').read_bytes() == b'argument\npayload\n'
+    r.cwd = r.root
+
+
+def hook_unknown_bytes(r):
+    for op in ('run', 'list'):
+        yield step('hook', op, b'lint-\xff')
+        yield step('hook', op, '--allow-unknown-hook-name', '--no-allow-unknown-hook-name', b'lint-\xff')
+
+
 def hook_membership(r, operation, change):
     event = {'run': 'post-merge', 'push': 'pre-push', 'ref': 'reference-transaction',
              'commit': 'pre-commit'}[operation]
@@ -11223,6 +11306,21 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'hook.overlap-reset': lambda r: hook_name_overlap(r, 'reset'),
          'hook.overlap-parallel': lambda r: hook_name_overlap(r, 'parallel'),
          'hook.custom-dot': lambda r: hook_custom_component(r, 'lint.check'),
+         'hook.custom-colon': lambda r: hook_custom_component(r, 'ci:lint'),
+         'hook.custom-plus': lambda r: hook_custom_component(r, 'check+format'),
+         'hook.custom-at': lambda r: hook_custom_component(r, 'test@release'),
+         'hook.custom-letter': lambda r: hook_custom_component(r, 'stage-\u03b2'),
+         'hook.custom-number': lambda r: hook_custom_component(r, 'stage-\u2161'),
+         'hook.custom-reassign': lambda r: hook_custom_bindings(r, 'ci:check', 'reassign'),
+         'hook.custom-reset': lambda r: hook_custom_bindings(r, 'check+format', 'reset'),
+         'hook.custom-disabled': lambda r: hook_custom_bindings(r, 'test@release', 'disabled'),
+         'hook.custom-input': lambda r: hook_custom_input(r, '-stage+dev', False),
+         'hook.custom-parallel': lambda r: hook_custom_input(r, 'stage-\u03b2', True),
+         'hook.custom-missing': hook_custom_missing,
+         'hook.custom-veto': lambda r: hook_custom_veto(r, False),
+         'hook.custom-parallel-veto': lambda r: hook_custom_veto(r, True),
+         'hook.custom-global': hook_custom_global,
+         'hook.unknown-bytes': hook_unknown_bytes,
          'hook.custom-underscore': lambda r: hook_custom_component(r, 'lint_check'),
          'hook.membership-add': lambda r: hook_membership(r, 'run', 'add'),
          'hook.membership-enable': lambda r: hook_membership(r, 'run', 'enable'),

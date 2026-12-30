@@ -3,10 +3,29 @@ use fori_repo::{Hooks, Repository};
 use std::{env, fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 #[test]
 fn custom_events_are_single_components() {
-    for name in ["pre-push", "lint.check", "build_1", "qa.dry_run"] {
+    for name in ["pre-push", "lint.check", "build_1", "qa.dry_run", "ci:lint", "a+b", "deploy@v2", "stage-\u{3b2}"] {
         assert!(Hooks::valid_name(name));
     }
-    for name in ["", ".", "..", "../escape", "./hook", "a/b", "/hook", "a\\b", "a\nb", "a\0b"] {
+    for name in [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "./hook",
+        "a/b",
+        "/hook",
+        "a\\b",
+        "a\nb",
+        "a\0b",
+        "a b",
+        "a\tb",
+        "a\u{2028}b",
+        "a\u{ff0f}b",
+        "a\u{200b}b",
+        "ci:../lint",
+        "build+dir/file",
+        "team@a\\b",
+    ] {
         assert!(!Hooks::valid_name(name));
     }
 }
@@ -67,6 +86,7 @@ fn order() {
     }
     tracking_job_limit().unwrap();
     reset_moved_registrations().unwrap();
+    commands_for_each_event().unwrap();
     tracking_checks_missing_values().unwrap();
 }
 
@@ -82,6 +102,37 @@ fn tracking_checks_missing_values() -> Result<(), Box<dyn std::error::Error>> {
     let repo = Repository::discover(Path::new("."), &settings.map(Into::into))?;
     Hooks::check_tracking_jobs(&repo)?;
     assert_eq!(Hooks::new(&repo)?.jobs("pre-push"), 2);
+    Ok(())
+}
+
+fn commands_for_each_event() -> Result<(), Box<dyn std::error::Error>> {
+    let settings = [
+        "hook.one.event=ci:lint",
+        "hook.one.event=ci:build",
+        "hook.one.command=original",
+        "hook.one.parallel=true",
+        "hook.off.event=ci:lint",
+        "hook.off.enabled=false",
+        "hook.two.event=ci:build",
+        "hook.two.command=second",
+        "hook.two.parallel=true",
+        "hook.one.command=replaced",
+        "hook.ci:lint.enabled=false",
+        "hook.jobs=3",
+    ];
+    let repo = Repository::discover(Path::new("."), &settings.map(Into::into))?;
+    let hooks = Hooks::new(&repo)?;
+    let names: Vec<_> = hooks.names("ci:lint").map(|(name, _)| name).collect();
+    assert_eq!(names, [b"one", b"off"]);
+    assert_eq!(hooks.explicit_commands("ci:lint").count(), 0);
+    assert_eq!(hooks.parallel_plan("ci:lint", 3)?.1, 0);
+    assert_eq!(hooks.configured("ci:lint")?.count(), 0);
+    assert_eq!(hooks.jobs("ci:build"), 3);
+    assert!(hooks.configured("ci:build").is_err());
+    assert_eq!(hooks.parallel_plan("ci:build", 3)?.1, 2);
+    assert_eq!(hooks.explicit_commands("ci:build").collect::<Vec<_>>(), ["replaced", "second"]);
+    assert_eq!(hooks.names("ci:missing").count(), 0);
+    assert_eq!(hooks.configured("ci:missing")?.count(), 0);
     Ok(())
 }
 
