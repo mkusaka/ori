@@ -221,8 +221,15 @@ fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()
     if let Some(auto) = opts.rerere_auto {
         writeln!(body, "\tallow-rerere-auto = {auto}").map_err(crate::output_error)?;
     }
-    if opts.scissors {
-        body.extend_from_slice(b"\tdefault-msg-cleanup = scissors\n");
+    if let Some(cleanup) = opts.cleanup {
+        use crate::commit::Cleanup;
+        let name = match cleanup {
+            Cleanup::Whitespace => "whitespace",
+            Cleanup::Verbatim => "verbatim",
+            Cleanup::Scissors => "scissors",
+            Cleanup::Strip => "strip",
+        };
+        writeln!(body, "\tdefault-msg-cleanup = {name}").map_err(crate::output_error)?;
     }
     if !body.is_empty() {
         ReplayFile::Options.write(ctx, &[b"[options]\n".as_slice(), &body].concat())?;
@@ -336,7 +343,8 @@ impl<H: HashKind> Todo<H> {
                 self.text.push(b' ');
                 self.text.extend_from_slice(short);
                 self.text.push(b' ');
-                self.text.extend_from_slice(message::subject(commit.message()));
+                let body = message::body(commit.message());
+                self.text.extend_from_slice(body.split(|&b| b == b'\n').next().unwrap_or_default());
                 self.text.push(b'\n');
             }
             visit(*id, &commit, short)?;

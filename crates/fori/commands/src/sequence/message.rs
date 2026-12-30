@@ -3,6 +3,17 @@ use crate::Context;
 use fori_core::{HashKind, Id, Result};
 use fori_history::Commit;
 
+// Git find_commit_subject skips blank lines, not indentation on the first nonblank line.
+pub(super) fn body(mut message: &[u8]) -> &[u8] {
+    while let Some(line) = message.split_inclusive(|&b| b == b'\n').next() {
+        if !line.trim_ascii().is_empty() {
+            break;
+        }
+        message = &message[line.len()..];
+    }
+    message
+}
+
 pub(super) fn subject(message: &[u8]) -> &[u8] {
     message.trim_ascii_start().split(|b| *b == b'\n').next().unwrap_or_default().trim_ascii_end()
 }
@@ -15,7 +26,7 @@ pub(super) fn prepare<H: HashKind>(
     parent: Option<Id<H>>,
 ) -> Result<Vec<u8>> {
     match machine.action {
-        Action::Pick => Ok(commit.message().to_vec()),
+        Action::Pick => Ok(body(commit.message()).to_vec()),
         Action::Revert => {
             let title = subject(commit.message());
             // Only unwrap a single revert, not a pre-existing nested title.

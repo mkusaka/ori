@@ -4497,6 +4497,109 @@ def pick_saved_empty(mode):
     return run
 
 
+RAW_PICK = b'topic  \n\n# comment\n\n\nbody  \n\n'
+
+
+def cleanup_source(r, conflict=False):
+    divergence(r, conflict)
+    r.setup('switch', '-q', 'topic')
+    if conflict:
+        r.write('tail', b'tail\n')
+        r.setup('add', 'tail')
+    r.setup('commit', *([] if conflict else ['--amend']), '-q', '--cleanup=verbatim', '-m', RAW_PICK.decode())
+    r.setup('switch', '-q', 'main')
+
+
+def check_cleanup(r, mode):
+    actual = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+    if mode == 'verbatim':
+        assert actual == RAW_PICK, actual
+    elif mode in ('strip', 'default'):
+        assert actual == b'topic\n\nbody\n', actual
+    else:
+        assert actual == b'topic\n\n# comment\n\nbody\n', actual
+
+
+def pick_cleanup(mode, source):
+    def run(r):
+        cleanup_source(r)
+        args = ['--cleanup='+mode]
+        if source == 'config':
+            r.setup('config', 'commit.cleanup', mode)
+            args = []
+        elif source == 'cancel':
+            r.setup('config', 'commit.cleanup', mode)
+            args = ['--cleanup=strip', '--no-cleanup']
+        elif source == 'override':
+            r.setup('config', 'commit.cleanup', 'verbatim')
+            args = ['--cleanup=invalid', '--cleanup', mode]
+        yield step('cherry-pick', *args, 'topic')
+        check_cleanup(r, mode)
+    return run
+
+
+def saved_cleanup(mode, git):
+    def run(r):
+        cleanup_source(r, True)
+        args = ['cherry-pick', '--cleanup', mode, 'topic^', 'topic']
+        if git:
+            interrupted(r, *args)
+        else:
+            yield step(*args)
+        seq = r.root/'.git/sequencer'
+        saved = 'strip' if mode == 'default' else mode
+        assert (seq/'opts').read_text() == '[options]\n\tdefault-msg-cleanup = '+saved+'\n'
+        assert (b'>8' in (r.root/'.git/MERGE_MSG').read_bytes()) == (mode == 'scissors')
+        r.setup('config', 'commit.cleanup', 'whitespace' if mode == 'verbatim' else 'verbatim')
+        yield step('cherry-pick', '--skip')
+        assert not seq.exists() and (r.root/'tail').read_bytes() == b'tail\n'
+        check_cleanup(r, mode)
+    return run
+
+
+def edited_cleanup(command, mode):
+    def run(r):
+        cleanup_source(r)
+        r.setup('config', 'commit.cleanup', mode)
+        r.env['GIT_EDITOR'] = ':'
+        pick = command == 'cherry-pick'
+        yield step(command, '-e', '--cleanup=strip', 'topic' if pick else 'HEAD')
+        draft = (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+        actual = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+        if mode in ('whitespace', 'verbatim'):
+            assert b'will be kept;' in draft and b'will be kept;' in actual
+        else:
+            assert (b'>8' in draft) == (mode == 'scissors')
+            if pick:
+                check_cleanup(r, mode)
+            assert b'>8' not in actual
+    return run
+
+
+def cleanup_hook(r):
+    cleanup_source(r)
+    r.setup('switch', '-q', 'topic')
+    r.setup('commit', '--amend', '-q', '--cleanup=verbatim', '-m', '\n \n  '+RAW_PICK.decode())
+    r.setup('switch', '-q', 'main')
+    r.write('.git/hooks/prepare-commit-msg', b'''#!/bin/sh
+printf '# hook  \\n\\n' >>"$1"
+''').chmod(0o755)
+    yield step('cherry-pick', '--cleanup=verbatim', 'topic')
+    actual = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+    assert actual == b'  '+RAW_PICK+b'# hook  \n\n', actual
+
+
+def cleanup_errors(r):
+    cleanup_source(r)
+    before = r.setup('rev-parse', 'HEAD')
+    for command, rev in [('cherry-pick', 'topic'), ('revert', 'HEAD')]:
+        yield step(command, '--cleanup')
+        yield step(command, '--cleanup=', rev)
+        yield step(command, '--cleanup', 'STRIP', rev)
+        assert r.setup('rev-parse', 'HEAD') == before and not r.setup('status', '--porcelain')
+        assert not (r.root/'.git/sequencer').exists()
+
+
 def pick_empty_errors(r):
     divergence(r, False)
     before = r.setup('rev-parse', 'HEAD')
@@ -5057,6 +5160,16 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.pick-empty-legacy': pick_legacy_empty,
          'sequence.pick-empty-initial': pick_initial_empty,
          'sequence.pick-empty-errors': pick_empty_errors,
+         'sequence.cleanup-errors': cleanup_errors,
+         'sequence.cleanup-hook': cleanup_hook,
+         **{'sequence.cleanup-flag-'+k: pick_cleanup(k, 'flag') for k in ('strip', 'default', 'verbatim', 'whitespace', 'scissors')},
+         **{'sequence.cleanup-config-'+k: pick_cleanup(k, 'config') for k in ('strip', 'verbatim', 'whitespace', 'scissors')},
+         'sequence.cleanup-cancel': pick_cleanup('whitespace', 'cancel'),
+         'sequence.cleanup-override': pick_cleanup('strip', 'override'),
+         **{'sequence.cleanup-save-'+k: saved_cleanup(k, False) for k in ('default', 'whitespace', 'verbatim', 'scissors')},
+         'sequence.cleanup-git': saved_cleanup('strip', True),
+         **{'sequence.cleanup-edit-'+k: edited_cleanup('cherry-pick', k) for k in ('strip', 'verbatim', 'whitespace', 'scissors')},
+         **{'sequence.cleanup-revert-'+k: edited_cleanup('revert', k) for k in ('verbatim', 'whitespace', 'scissors')},
          'sequence.pick-empty-saved-keep': pick_saved_empty('keep'),
          'sequence.pick-empty-saved-reverse': pick_saved_empty('reverse'),
          'sequence.pick-empty-saved-cancel': pick_saved_empty('cancel'),

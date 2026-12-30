@@ -1,6 +1,7 @@
 use super::{Action, Progress, Ready, Replay, message};
 use crate::{
     Context,
+    commit::Cleanup,
     config::editor,
     effects::{
         hooks::{Hook, Outcome},
@@ -37,9 +38,7 @@ fn prepare(ctx: &Context<'_>, text: Vec<u8>, edit: bool) -> Result<Option<Vec<u8
             result => result?,
         };
     }
-    let mut cleaned = Vec::new();
-    editor::strip(&prepared, if edit { Some(editor::comment(ctx)?) } else { None }, &mut cleaned);
-    Ok(Some(cleaned))
+    Ok(Some(prepared))
 }
 
 pub(super) const PICK_ADVICE: &[u8] = b"#\n# It looks like you may be committing a cherry-pick.\n# If this is not correct, please run\n#\tgit update-ref -d CHERRY_PICK_HEAD\n# and try again.\n\n";
@@ -57,10 +56,32 @@ fn template<H: HashKind>(
     }
     let pick = machine.action == Action::Pick;
     // Git builtin/commit.c and wt-status.c: editor instructions for a clean pick.
+    let cleanup = super::edited_cleanup(ctx)?;
+    if !text.is_empty() && !text.ends_with(b"\n") {
+        text.push(b'\n');
+    }
     if pick {
+        if cleanup == Cleanup::Scissors {
+            super::resolution::append_cut(text);
+        }
         text.extend_from_slice(PICK_ADVICE);
     }
-    text.extend_from_slice(b"\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n#\n");
+    text.push(b'\n');
+    if cleanup == Cleanup::Scissors {
+        if !pick {
+            super::resolution::append_cut(text);
+        }
+    } else {
+        text.extend_from_slice(
+            b"# Please enter the commit message for your changes. Lines starting\n# with '#' will be ",
+        );
+        text.extend_from_slice(if cleanup == Cleanup::Strip {
+            b"ignored, and an empty message aborts the commit.\n"
+        } else {
+            b"kept; you may remove them yourself if you want to.\n# An empty message aborts the commit.\n"
+        });
+    }
+    text.extend_from_slice(b"#\n");
     if pick && let Some(end) = author.iter().rposition(|b| *b == b'>') {
         let (who, date) = author.split_at(end.saturating_add(1));
         if !ctx.repo.config.committer()?.starts_with(who) {
@@ -172,25 +193,36 @@ pub(super) fn commit<H: HashKind>(
     };
     let edited = machine.opts.edit == Some(true);
     let tree = pending.tree;
-    let mut text = pending.text.clone();
+    let cleanup = if edited {
+        super::edited_cleanup(ctx)?
+    } else {
+        machine.opts.cleanup.unwrap_or(if machine.opts.signoff || machine.opts.origin {
+            Cleanup::Whitespace
+        } else {
+            Cleanup::Verbatim
+        })
+    };
+    let mut text = if edited && cleanup != Cleanup::Verbatim {
+        let mut draft = Vec::new();
+        editor::strip(&pending.text, None, &mut draft);
+        draft
+    } else {
+        pending.text.clone()
+    };
     if edited {
         let start = text.len();
         template(ctx, machine, ready.tip, pending.source, &author, &mut text)?;
         message::comment_instructions(&mut text, start, editor::comment(ctx)?);
     }
     let Some(mut text) = prepare(ctx, text, edited)? else { return Ok(Progress::Stopped) };
-    if !edited
-        && (machine.opts.signoff || machine.opts.origin)
-        && ctx.repo.config.get("commit.cleanup") != Some(b"verbatim")
-    {
-        let comments =
-            if ctx.repo.config.get("commit.cleanup") == Some(b"strip") { Some(editor::comment(ctx)?) } else { None };
-        let mut cleaned = Vec::new();
-        editor::strip(&text, comments, &mut cleaned);
-        text = cleaned;
+    if edited && cleanup == Cleanup::Scissors {
+        text.truncate(super::resolution::cut_at(&text));
     }
-    // Only unedited replay accepts an empty message, regardless of the saved compatibility flag.
-    if edited && crate::commit::message_is_empty(&text) {
+    if cleanup != Cleanup::Verbatim {
+        let comment = if cleanup == Cleanup::Strip { Some(editor::comment(ctx)?) } else { None };
+        editor::strip(&std::mem::take(&mut text), comment, &mut text);
+    }
+    if edited && (text.is_empty() || (cleanup != Cleanup::Verbatim && crate::commit::message_is_empty(&text))) {
         eprintln!("Aborting commit due to empty commit message.");
         return Ok(Progress::Stopped);
     }
@@ -237,7 +269,9 @@ pub(super) fn commit<H: HashKind>(
     ctx.hook(Hook::PostCommit)?;
     machine.check_head(checkout, id).inspect_err(warn)?;
     let show_author = if edited && machine.action == Action::Revert { b"".as_slice() } else { &author };
-    Summary { old: Some(ready.tree), tree, id, author: show_author, title }.show(
+    let mut subject = Vec::new();
+    crate::pretty::commit_subject(&text, &mut subject);
+    Summary { old: Some(ready.tree), tree, id, author: show_author, title: &subject }.show(
         ctx,
         machine.objects,
         checkout,

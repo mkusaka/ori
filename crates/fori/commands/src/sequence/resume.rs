@@ -23,8 +23,11 @@ pub(super) fn read(dir: &Path, file: &str) -> Result<Option<Vec<u8>>> {
 }
 
 fn options(ctx: &Context<'_>, dir: &Path) -> Result<Options> {
-    let mut opts =
-        Options { signing: ctx.repo.config.boolean("commit.gpgsign", false)?.then(Vec::new), ..Default::default() };
+    let mut opts = Options {
+        signing: ctx.repo.config.boolean("commit.gpgsign", false)?.then(Vec::new),
+        cleanup: super::configured_cleanup(ctx),
+        ..Default::default()
+    };
     let Some(raw) = read(dir, "opts")? else { return Ok(opts) };
     let mut section = false;
     for line in raw.split(|b| *b == b'\n').map(<[u8]>::trim_ascii) {
@@ -56,8 +59,8 @@ fn options(ctx: &Context<'_>, dir: &Path) -> Result<Options> {
             opts.strategy.push(value)?;
             continue;
         }
-        if key == b"default-msg-cleanup" && value == b"scissors" {
-            opts.scissors = true;
+        if key == b"default-msg-cleanup" {
+            opts.cleanup = Some(crate::commit::Cleanup::parse(value, true)?);
             continue;
         }
         if key == b"mainline" {
@@ -184,6 +187,7 @@ pub(super) fn run<H: HashKind>(
     super::check_replay_locks(ctx)?;
     let opts = if multiple && control != Control::Abort { options(ctx, &dir)? } else { Options::default() };
     opts.check_forward(action)?;
+    opts.check_message(ctx)?;
     if opts.rerere_auto == Some(true) {
         crate::working::check_write_config(ctx)?;
     }

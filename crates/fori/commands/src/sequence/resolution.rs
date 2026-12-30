@@ -101,7 +101,7 @@ pub(super) fn append_cut(text: &mut Vec<u8>) {
     text.extend_from_slice(b"# Do not modify or remove the line above.\n# Everything below it will be ignored.\n");
 }
 
-fn cut_at(text: &[u8]) -> usize {
+pub(super) fn cut_at(text: &[u8]) -> usize {
     text.split_inclusive(|&b| b == b'\n').take_while(|&line| line != CUT).map(<[u8]>::len).sum()
 }
 

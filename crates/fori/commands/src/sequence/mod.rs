@@ -13,6 +13,7 @@ mod todo;
 
 use crate::{
     Context, ExitStatus,
+    commit::Cleanup,
     effects::{refs, sequence as state},
     merge, revision,
 };
@@ -61,7 +62,7 @@ struct Options {
     drop_redundant: bool,
     keep_redundant: bool,
     empty_message: bool,
-    scissors: bool,
+    cleanup: Option<Cleanup>,
     signoff: bool,
     author_date: bool,
     ignore_date: bool,
@@ -116,6 +117,22 @@ impl Options {
         };
         self.mainline = Some(n);
         true
+    }
+
+    fn check_message(&self, ctx: &Context<'_>) -> Result<()> {
+        if self.cleanup == Some(Cleanup::Scissors) && crate::config::editor::comment(ctx)? != b"#" {
+            return Err(Error::unsupported("replay scissors with custom comment"));
+        }
+        if self.edit == Some(true) && !self.no_commit {
+            let mode = edited_cleanup(ctx)?;
+            if (!self.reference || mode == Cleanup::Scissors) && crate::config::editor::comment(ctx)? != b"#" {
+                return Err(Error::unsupported("replay editor configuration"));
+            }
+            ctx.repo.config.boolean("commit.status", true)?;
+        } else if self.cleanup == Some(Cleanup::Strip) {
+            crate::config::editor::comment(ctx)?;
+        }
+        Ok(())
     }
 
     fn check_forward(&self, action: Action) -> Result<()> {
@@ -240,6 +257,22 @@ enum Progress<H: HashKind> {
     Stopped,
 }
 
+// An edited replay uses the commit editor's configuration, not the sequencer's --cleanup.
+fn edited_cleanup(ctx: &Context<'_>) -> Result<Cleanup> {
+    Cleanup::parse(ctx.repo.config.get("commit.cleanup").unwrap_or(b"default"), true)
+}
+
+fn configured_cleanup(ctx: &Context<'_>) -> Option<Cleanup> {
+    let value = ctx.repo.config.get("commit.cleanup")?;
+    if value != b"default"
+        && let Ok(mode) = Cleanup::parse(value, true)
+    {
+        return Some(mode);
+    }
+    eprintln!("warning: invalid commit message cleanup mode '{}'", String::from_utf8_lossy(value));
+    None
+}
+
 fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) -> Result<ExitStatus> {
     let objects = ctx.objects::<H>()?;
     let refs = refs::store::<H>(ctx)?;
@@ -277,7 +310,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
     }
     let mut opts = Options {
         reference: action == Action::Revert && config.boolean("revert.reference", false)?,
-        scissors: config.get("commit.cleanup") == Some(b"scissors"),
+        cleanup: configured_cleanup(ctx),
         signing: config.boolean("commit.gpgsign", false)?.then(Vec::new),
         ..Default::default()
     };
@@ -287,6 +320,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
     let mut walk = fori_history::Options::default();
     let mut reverse = false;
     let mut empty = Redundant::Stop;
+    let mut cleanup = None;
     while let Some(arg) = args.next() {
         match arg {
             b"--" => {
@@ -334,12 +368,13 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             _ if let Some(key) = arg.strip_prefix(b"--gpg-sign=") => {
                 opts.signing = Some(key.to_vec());
             }
-            b"--cleanup=scissors" => opts.scissors = true,
-            b"--cleanup" => {
-                if args.next() != Some(b"scissors") {
-                    return Err(Error::unsupported("replay cleanup mode"));
+            b"--no-cleanup" => cleanup = None,
+            _ if arg == b"--cleanup" || arg.starts_with(b"--cleanup=") => {
+                cleanup = arg.strip_prefix(b"--cleanup=").or_else(|| args.next());
+                if cleanup.is_none() {
+                    eprintln!("error: option `cleanup' requires a value");
+                    return Ok(ExitStatus::Usage);
                 }
-                opts.scissors = true;
             }
             _ if action == Action::Pick && (arg == b"--no-empty" || arg.starts_with(b"--no-empty=")) => {
                 return crate::help::usage_error(b"cherry-pick");
@@ -414,15 +449,10 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
     {
         return Err(Error::unsupported("replay signing option encoding or strategy"));
     }
-    if opts.scissors && (opts.edit == Some(true) || crate::config::editor::comment(ctx)? != b"#") {
-        return Err(Error::unsupported("replay scissors with editor or custom comment"));
+    if let Some(value) = cleanup {
+        opts.cleanup = Some(Cleanup::parse(value, true)?);
     }
-    if opts.edit == Some(true) && !opts.no_commit {
-        if config.get("commit.cleanup").is_some() || (!opts.reference && crate::config::editor::comment(ctx)? != b"#") {
-            return Err(Error::unsupported("replay editor configuration"));
-        }
-        config.boolean("commit.status", true)?;
-    }
+    opts.check_message(ctx)?;
     if opts.rerere_auto == Some(true) {
         crate::working::check_write_config(ctx)?;
     }
