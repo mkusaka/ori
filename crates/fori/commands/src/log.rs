@@ -846,7 +846,11 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         None => ctx.repo.config.boolean("log.follow", false)?,
     };
     let follow = follow.unwrap_or(!show && list.walk.paths.len() == 1 && !list.walk.reverse && default_follow);
-    if source_header || fmt.custom().is_some_and(|s| s.windows(2).any(|w| w == b"%S")) {
+    if source_header
+        || fmt.custom().is_some_and(|s| {
+            s.windows(2).any(|w| w == b"%S") || s.windows(3).any(|w| matches!(w, [b'%', b'+' | b'-' | b' ', b'S']))
+        })
+    {
         let source = list.revs.first().copied().unwrap_or(b"HEAD");
         let source = source
             .windows(2)
@@ -937,13 +941,6 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 break;
             }
         }
-    }
-    if source_header
-        && (!objects_only && (show || list.walk.reverse)
-            || list.has_paths()
-            || matches!(fmt.style.as_slice(), b"email" | b"mboxrd" | b"reference"))
-    {
-        return Err(Error::unsupported("source labels with filtered history, mail or show traversal"));
     }
     if objects_only && graph.enabled {
         return Err(Error::invalid("options '--no-walk' and '--graph' cannot be used together"));
@@ -1402,7 +1399,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         None
     };
     let mut range = ranges::Range::display();
-    let mut sources = HashMap::<Id<H>, std::rc::Rc<[u8]>>::new();
+    let mut sources = HashMap::<Id<H>, Vec<u8>>::new();
     if !opts.fmt.source.is_empty() {
         range.labels = Some(HashMap::new());
     }
@@ -1509,7 +1506,6 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             range.tips.push(id);
         } else {
             for (index, &arg) in list.revs.iter().enumerate() {
-                let start = range.tips.len();
                 if opts.ignore_missing
                     && let Some(id) = Id::<H>::from_hex(arg)
                     && !store.contains(&id)?
@@ -1522,27 +1518,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                     }
                     return Err(list.range_error(index, arg, err));
                 }
-                if !opts.fmt.source.is_empty() {
-                    let mut labels = arg.windows(3).position(|s| s == b"...").map(|i| {
-                        let (left, right) = arg.split_at(i);
-                        [left, right.strip_prefix(b"...").unwrap_or_default()].into_iter()
-                    });
-                    for &id in range.tips.get(start..).unwrap_or_default() {
-                        let name = labels.as_mut().and_then(Iterator::next).unwrap_or_else(|| {
-                            arg.windows(2)
-                                .position(|s| s == b"..")
-                                .and_then(|i| arg.get(i.saturating_add(2)..))
-                                .unwrap_or(arg)
-                        });
-                        let name = match name {
-                            b"" => b"HEAD".as_slice(),
-                            b"--alternate-refs" => b".alternate",
-                            _ => range.labels.as_ref().and_then(|map| map.get(&id)).map_or(name, Vec::as_slice),
-                        };
-                        sources.entry(id).or_insert_with(|| name.into());
-                    }
-                }
             }
+            sources = range.labels.take().unwrap_or_default();
         }
     }
     let (mut follow, mut skip, mut remaining) = if opts.follow {
@@ -1683,6 +1660,15 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     } else {
         None
     };
+    if let Some(walk) = &mut walk {
+        if sources.len() == 1
+            && let Some(label) = sources.values().next()
+        {
+            opts.fmt.source.clone_from(label);
+        } else if !sources.is_empty() {
+            walk.track_sources(range.tips.iter().chain(&range.negative).copied())?;
+        }
+    }
     let mut previous = Vec::new();
     let mut edges = Vec::new();
     let mut boundary_ids = std::collections::HashSet::new();
@@ -1789,15 +1775,13 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 bytes
             };
             let commit = if std::ptr::eq(raw, bytes) { original } else { Commit::<H>::parse(bytes)? };
-            // A named tip keeps its own source. At a join the first
-            // child reached by the walk paints the shared ancestry.
-            if !sources.is_empty()
-                && let Some(label) = sources.remove(&id)
-            {
-                opts.fmt.source.clear();
-                opts.fmt.source.extend_from_slice(&label);
-                for parent in parents(&commit, graft).take(if first_parent { 1 } else { usize::MAX }) {
-                    sources.entry(parent).or_insert_with(|| label.clone());
+            if !sources.is_empty() {
+                let tip = match &walk {
+                    Some(walk) => walk.source_tip(id)?,
+                    None => id,
+                };
+                if let Some(label) = sources.get(&tip) {
+                    opts.fmt.source.clone_from(label);
                 }
             }
             let raw = bytes;

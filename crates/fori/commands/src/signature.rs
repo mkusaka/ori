@@ -286,7 +286,26 @@ pub(crate) fn verify_status(
     raw: bool,
     diagnostics: &mut dyn Write,
 ) -> Result<bool> {
-    Ok(matches!(inspect(ctx, payload, armor, time, Trust::minimum(ctx)?, raw, diagnostics)?, Verdict::Good(_)))
+    let stream = if raw { Stream::Status } else { Stream::Message };
+    Ok(matches!(inspect(ctx, payload, armor, time, Trust::minimum(ctx)?, stream, diagnostics)?, Verdict::Good(_)))
+}
+
+pub(crate) fn verify_details(
+    ctx: &Context<'_>,
+    payload: &[u8],
+    armor: &[u8],
+    time: u64,
+    status: &mut Vec<u8>,
+    message: &mut Vec<u8>,
+) -> Result<()> {
+    inspect(ctx, payload, armor, time, Trust::minimum(ctx)?, Stream::Both(message), status)?;
+    Ok(())
+}
+
+enum Stream<'a> {
+    Message,
+    Status,
+    Both(&'a mut Vec<u8>),
 }
 
 pub(crate) enum Verdict {
@@ -301,7 +320,7 @@ pub(crate) fn merge_check(ctx: &Context<'_>, payload: &[u8], armor: &[u8], time:
     // explicitly selected a minimum (including `undefined`).
     let minimum =
         if ctx.repo.config.raw("gpg.mintrustlevel").is_none() { Trust::Marginal } else { Trust::minimum(ctx)? };
-    inspect(ctx, payload, armor, time, minimum, false, &mut io::sink())
+    inspect(ctx, payload, armor, time, minimum, Stream::Message, &mut io::sink())
 }
 
 fn inspect(
@@ -310,7 +329,7 @@ fn inspect(
     armor: &[u8],
     time: u64,
     minimum: Trust,
-    raw: bool,
+    stream: Stream<'_>,
     diagnostics: &mut dyn Write,
 ) -> Result<Verdict> {
     // Verification must also work in a read-only repository. Like Git,
@@ -332,9 +351,15 @@ fn inspect(
     }
     command.args(["--status-fd=1", "--verify"]).arg(signature.path()).arg("-");
     let output = child::capture(command, payload)?;
-    diagnostics
-        .write_all(if raw { &output.stdout } else { &output.stderr })
-        .map_err(|e| Error::io("write", "signature diagnostics", e))?;
+    let bytes = match stream {
+        Stream::Message => &output.stderr,
+        Stream::Status => &output.stdout,
+        Stream::Both(message) => {
+            message.extend_from_slice(&output.stderr);
+            &output.stdout
+        }
+    };
+    diagnostics.write_all(bytes).map_err(|e| Error::io("write", "signature diagnostics", e))?;
     let mut signer = None;
     let mut trust = Trust::Undefined;
     for line in output.stdout.split(|&b| b == b'\n') {

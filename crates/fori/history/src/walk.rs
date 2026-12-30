@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use fori_core::{Error, HashKind, Id, Result};
 
@@ -158,6 +158,7 @@ pub struct Walk<'h, 'a, H: HashKind> {
     missing: Option<Missing<H>>,
     crossed_promise: bool,
     child_edges: Option<ChildEdges>,
+    sources: Option<HashMap<Position, Position>>,
     maximal: HashSet<Position>,
 }
 
@@ -391,6 +392,7 @@ impl<'a, H: HashKind> History<'a, H> {
             missing: None,
             crossed_promise: false,
             child_edges: None,
+            sources: None,
             maximal: HashSet::new(),
         };
         for &id in tips {
@@ -429,6 +431,27 @@ struct Missing<H: HashKind> {
 }
 
 impl<H: HashKind> Walk<'_, '_, H> {
+    /// Seed named tips before selection, including tips hidden by path simplification.
+    pub fn track_sources(&mut self, tips: impl Iterator<Item = Id<H>>) -> Result<()> {
+        let mut sources = HashMap::new();
+        for tip in tips {
+            let pos = self.history.position(tip)?;
+            sources.insert(pos, pos);
+        }
+        self.sources = Some(sources);
+        Ok(())
+    }
+
+    pub fn source_tip(&self, id: Id<H>) -> Result<Id<H>> {
+        if let Some(sources) = &self.sources
+            && let Some(pos) = self.history.known_position(id)
+            && let Some(&tip) = sources.get(&pos)
+        {
+            return self.history.id(tip);
+        }
+        Ok(id)
+    }
+
     /// Graft and shallow parents apply before path simplification, including for diffs.
     pub fn graft_parents(&self, id: Id<H>) -> Option<&[Id<H>]> {
         self.history.overrides.parents(id)
@@ -836,6 +859,19 @@ impl<H: HashKind> Walk<'_, '_, H> {
                     row.parents(self.history)?.get(range).ok_or_else(|| Error::corrupt("invalid parent range"))?;
                 for &parent in parents {
                     edges.prepend(parent, pos);
+                }
+            }
+            // Git revision.c:process_parents assigns the first source before filtering or reversal.
+            if let Some(sources) = &mut self.sources
+                && !self.tips_only
+                && let Some(&source) = sources.get(&pos)
+            {
+                let parents = row
+                    .parents(self.history)?
+                    .get(choice.follow.clone())
+                    .ok_or_else(|| Error::corrupt("invalid parent range"))?;
+                for &parent in parents {
+                    sources.entry(parent).or_insert(source);
                 }
             }
             let release = if !self.children.is_empty() && self.order_selected_parents() {

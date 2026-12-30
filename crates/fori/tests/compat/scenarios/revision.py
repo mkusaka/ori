@@ -1146,6 +1146,103 @@ def perl_search(r):
     yield step('grep', '-P', '-o', r'(?P<letter>.)(?P=letter)')
 
 
+def tag_log(r):
+    seed(r)
+    r.setup('tag', '--create-reflog', '-m', 'body', 'demo')
+    r.setup('symbolic-ref', 'refs/tags/alias', 'refs/tags/demo')
+
+
+def reflog_tag_tip(r):
+    tag_log(r)
+    for name in ('demo', 'refs/tags/demo', 'alias', 'refs/tags/alias', '--all'):
+        yield step('reflog', 'show', '--format=%H %gs', name)
+        yield step('log', '-g', '--format=%gD:%gd:%s', name)
+    r.setup('tag', '-f', 'demo', 'HEAD')
+    r.setup('tag', '-f', '-m', 'again', 'demo', 'HEAD')
+    for name in ('demo', 'alias', 'demo@{0}', 'refs/tags/demo', '--all'):
+        yield step('reflog', 'show', '--format=%H %gs', name)
+
+
+def reflog_tag_entries(r):
+    tag_log(r)
+    r.setup('tag', '-f', 'demo', 'HEAD')
+    yield step('reflog', 'show', '--format=%H %gs', 'refs/tags/demo')
+    for name in ('demo', 'alias', 'refs/tags/demo', 'refs/tags/alias', '--all'):
+        yield step('reflog', 'show', '--format=%gD:%gd:%gs', name)
+        yield step('log', '-g', '--skip=1', '--format=%H', name)
+    yield step('rev-list', '--walk-reflogs', 'refs/tags/demo')
+
+
+def reflog_tag_selectors(r):
+    tag_log(r)
+    r.setup('tag', '-f', 'demo', 'HEAD')
+    r.setup('tag', '-f', '-m', 'again', 'demo', 'HEAD')
+    for name in ('demo', 'alias', 'refs/tags/demo', 'refs/tags/alias'):
+        yield step('log', '-g', '--format=%gD:%gd:%s', name + '@{1}')
+        yield step('reflog', 'show', '--format=%H %gs', name + '@{2}')
+
+
+def reflog_tag_missing(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'middle')
+    r.setup('tag', '-a', 'point', '-m', 'middle')
+    r.setup('commit', '--allow-empty', '-qm', 'latest')
+    with missing_loose(r, 'HEAD^'):
+        for name in ('HEAD', 'HEAD@{1}', 'point', '--branches', '--all'):
+            yield step('reflog', 'show', '--format=%gD:%s', name)
+    with missing_loose(r, 'HEAD'):
+        for name in ('HEAD', 'HEAD@{1}', 'main', '--branches', '--all'):
+            yield step('log', '-g', '--format=%gD:%s', name)
+
+
+def reflog_tag_order(r):
+    seed(r)
+    # A hidden tag between commits must not delay its older, later-dated neighbor.
+    for stamp, args in ((40, ('--create-reflog',)), (10, ('-f', '-m', 'middle')), (50, ('-f',))):
+        r.env['GIT_COMMITTER_DATE'] = f'@17000000{stamp} +0000'
+        r.setup('tag', *args, 'demo', 'HEAD')
+    r.env['GIT_COMMITTER_DATE'] = '@1700000020 +0000'
+    r.setup('tag', '--create-reflog', 'other', 'HEAD')
+    for flags in ((), ('-2',), ('--skip=1',)):
+        yield step('reflog', 'show', '--format=%gD:%gd:%s', *flags, 'demo', 'other')
+        yield step('log', '-g', '--format=%gD:%s', *flags, '--all')
+
+
+def signature_capture(r, armor):
+    seed(r)
+    raw = r.setup('cat-file', 'commit', 'HEAD')
+    key = b'gpgsig-sha256' if r.algo == 'sha256' else b'gpgsig'
+    header = b'\n' + key + b' -----BEGIN ' + armor + b'-----\n fixture\n -----END ' + armor + b'-----\n\n'
+    data = raw.replace(b'\n\n', header, 1)
+    signed = r.setup('hash-object', '-w', '-t', 'commit', '--stdin', data=data).strip().decode()
+    r.write('verify', b'''#!/bin/sh
+cat >/dev/null
+echo check >>calls
+echo '[GNUPG:] NEWSIG'
+echo '[GNUPG:] GOODSIG ABC Signer'
+echo '[GNUPG:] VALIDSIG ABC 2023-11-14 1700000000 0 4 0 1 10 00 DEF'
+echo '[GNUPG:] TRUST_FULLY'
+echo diagnostic >&2
+''').chmod(0o755)
+    r.setup('config', 'gpg.program' if armor == b'PGP SIGNATURE' else 'gpg.x509.program', './verify')
+    fmt = '--format=%G? %GT %GK %GS %GF %GP%n%GG%GG'
+    for cmd in (('log', '-1'), ('show', '-s')):
+        yield step(*cmd, fmt, signed)
+        yield step('hash-object', 'calls')
+        yield step(*cmd, '--format=%G? %GK', signed)
+        yield step('hash-object', 'calls')
+    yield step('log', '-1', fmt, 'HEAD')
+    yield step('hash-object', 'calls')
+
+
+def signature_pgp_capture(r):
+    yield from signature_capture(r, b'PGP SIGNATURE')
+
+
+def signature_x509_capture(r):
+    yield from signature_capture(r, b'SIGNED MESSAGE')
+
+
 def reflog_formats(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'second')
@@ -2365,6 +2462,61 @@ def pending_show_groups(r):
         yield step('show', '--reverse', '--oneline', group)
 
 
+def source_branches(r):
+    seed(r)
+    for branch in ('left', 'right'):
+        r.setup('checkout', '-qb', branch, 'main')
+        for i, path in enumerate(('a', 'b', 'c')):
+            r.env['GIT_COMMITTER_DATE'] = f'@{1700000000 + 10 * i + (branch == "right")} +0000'
+            r.write(path, (branch + path + '\n').encode())
+            r.setup('add', '.')
+            r.setup('commit', '-qm', branch + path)
+    r.setup('tag', '-a', 'point', '-m', 'here', 'right~1')
+    merge = r.setup('commit-tree', 'right^{tree}', '-p', 'left', '-p', 'right', '-m', 'join').strip().decode()
+    r.setup('branch', 'join', merge)
+
+
+def source_order(r):
+    source_branches(r)
+    for flags in (('--reverse',), ('--skip=2',), ('--reverse', '-3'), ('--topo-order', '--reverse')):
+        yield step('log', '--format=%S:%s', *flags, 'left', 'right')
+        yield step('log', '--oneline', '--source', *flags, 'left', 'left~1', 'right')
+    yield step('show', '--do-walk', '--source', '-s', '--oneline', 'left', 'right')
+
+
+def source_paths(r):
+    source_branches(r)
+    for names in (('left', 'right'), ('right', 'point'), ('left...right',), ('--branches',)):
+        yield step('log', '--format=%S:%s', *names, '--', 'a')
+        yield step('log', '--pretty=short', '--source', *names, '--', 'b')
+        yield step('log', '--reverse', '--source', '--oneline', *names, '--', 'a')
+
+
+def source_groups(r):
+    source_branches(r)
+    r.setup('checkout', '--detach', '-q', 'left^')
+    for names in (('--all',), ('--glob=refs/heads/*',), ('--exclude=left', '--branches'), ('--tags',)):
+        yield step('log', '--format=%S:%s', *names)
+        yield step('log', '--source', '--oneline', '--reverse', *names)
+    yield step('log', '--format=%S:%s', '--reflog')
+
+
+def source_ranges(r):
+    source_branches(r)
+    for names in (('join^@',), ('join^!',), ('join^-2',), ('left...right',), ('right', '^main'),
+                  ('--not', 'main', '--not', 'left', 'right')):
+        yield step('log', '--boundary', '--format=%S:%s', *names)
+        yield step('log', '--source', '--oneline', '--boundary', *names)
+
+
+def source_formats(r):
+    source_branches(r)
+    for fmt in ('%+S:%s', '% S:%s', '%-S:%s'):
+        yield step('log', '--format=' + fmt, 'left', 'right')
+    for style in ('email', 'mboxrd', 'reference'):
+        yield step('log', '--source', '--pretty=' + style, 'right')
+
+
 def pending_show_sources(r):
     grouped_objects(r)
     r.setup('branch', 'old', 'HEAD^')
@@ -3296,6 +3448,13 @@ cases = {
     'revision.pending-history': pending_history,
     'revision.perl-search': perl_search,
     'revision.tree-attributes': tree_attributes,
+    'revision.reflog-tag-tip': reflog_tag_tip,
+    'revision.reflog-tag-entries': reflog_tag_entries,
+    'revision.reflog-tag-selectors': reflog_tag_selectors,
+    'revision.reflog-tag-order': reflog_tag_order,
+    'revision.reflog-tag-missing': reflog_tag_missing,
+    'revision.signature-pgp-capture': signature_pgp_capture,
+    'revision.signature-x509-capture': signature_x509_capture,
     'revision.reflog-formats': reflog_formats,
     'revision.history-options': history_options,
     'revision.bisect-mailmap': bisect_mailmap,
@@ -3380,6 +3539,11 @@ cases = {
     'revision.pending-show-walk': pending_show_walk,
     'revision.pending-show-groups': pending_show_groups,
     'revision.pending-show-exclusions': pending_show_exclusions,
+    'revision.source-order': source_order,
+    'revision.source-paths': source_paths,
+    'revision.source-groups': source_groups,
+    'revision.source-ranges': source_ranges,
+    'revision.source-formats': source_formats,
     'revision.pending-show-sources': pending_show_sources,
     'revision.missing-commit-walk': missing_commit_walk,
     'revision.missing-commit-limits': missing_commit_limits,

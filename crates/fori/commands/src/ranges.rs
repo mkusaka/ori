@@ -485,6 +485,17 @@ impl<H: HashKind> Range<H> {
         if self.inverted ^ negative { &mut self.negative } else { &mut self.tips }
     }
 
+    fn label(&mut self, id: Id<H>, name: &[u8]) {
+        if let Some(labels) = &mut self.labels {
+            labels.entry(id).or_insert_with(|| name.to_vec());
+        }
+    }
+
+    fn named(&mut self, negative: bool, id: Id<H>, name: &[u8]) {
+        self.label(id, if name.is_empty() { b"HEAD" } else { name });
+        self.side(negative).push(id);
+    }
+
     /// An ID-only rev-list can use a cached commit even after its object
     /// disappeared. Never take this path for connectivity or object walks,
     /// or for users of `add` which may act on the resolved IDs.
@@ -555,7 +566,7 @@ impl<H: HashKind> Range<H> {
                 let mut buf = Vec::new();
                 for id in ids {
                     if let Some(commit) = peel(store, id, &mut buf)? {
-                        self.side(false).push(commit);
+                        self.named(false, commit, b".alternate");
                     }
                 }
                 return Ok(None);
@@ -576,6 +587,7 @@ impl<H: HashKind> Range<H> {
                                 continue;
                             }
                             if let Some(commit) = peel(store, id, &mut bytes)? {
+                                self.label(commit, b"");
                                 self.side(false).push(commit);
                             }
                         }
@@ -594,13 +606,12 @@ impl<H: HashKind> Range<H> {
             let mut buf = Vec::new();
             if !self.group(ctx, arg, |range, named, row| {
                 let Some((name, prefix, id)) = row else {
+                    range.label(named, b"HEAD");
                     tips.push(named);
                     return Ok(());
                 };
                 if let Some(commit) = peel(store, id, &mut buf)? {
-                    if let Some(labels) = &mut range.labels {
-                        labels.entry(commit).or_insert_with(|| name.strip_prefix(prefix).unwrap_or(name).to_vec());
-                    }
+                    range.label(commit, groups::ref_name(name, prefix));
                     tips.push(commit);
                 } else if matches!(range.access, Access::Replay) {
                     return Err(Error::invalid(format!("{}: expected a commit", String::from_utf8_lossy(name))));
@@ -644,15 +655,26 @@ impl<H: HashKind> Range<H> {
                         String::from_utf8_lossy(arg)
                     )));
                 };
-                self.side(true).extend(history.merge_bases(a, &[b])?);
+                for base in history.merge_bases(a, &[b])? {
+                    if let Some(labels) = &mut self.labels {
+                        labels.entry(base).or_insert_with(|| base.to_string().into_bytes());
+                    }
+                    self.side(true).push(base);
+                }
                 self.left.push(a);
             }
-            self.side(!symmetric).extend(left.commit_id());
-            self.side(false).extend(right.commit_id());
+            if let Some(id) = left.commit_id() {
+                self.named(!symmetric, id, first);
+            }
+            if let Some(id) = right.commit_id() {
+                self.named(false, id, last);
+            }
             return Ok(Some([(first, left, self.inverted == symmetric), (last, right, self.inverted)]));
         } else if let Some(name) = arg.strip_prefix(b"^") {
             let tip = pending(ctx, store, name, self.access)?;
-            self.side(true).extend(tip.commit_id());
+            if let Some(id) = tip.commit_id() {
+                self.named(true, id, name);
+            }
         } else if matches!(self.access, Access::Display | Access::Quiet) && object_path(arg) {
             self.add_one(ctx, store, history, arg)?;
         } else if let Some((name, index)) = parent_range(arg)? {
@@ -660,18 +682,18 @@ impl<H: HashKind> Range<H> {
             let pos = history.position(tip)?;
             let parent =
                 *history.get(pos)?.parents.get(index).ok_or_else(|| Error::invalid("invalid parent number"))?;
-            self.side(false).push(tip);
-            self.side(true).push(history.id(parent)?);
+            self.named(false, tip, name);
+            self.named(true, history.id(parent)?, name);
         } else if let Some(name) = arg.strip_suffix(b"^!").or_else(|| arg.strip_suffix(b"^@")) {
             let tip = commit(ctx, store, name)?;
             let exclude = arg.ends_with(b"!");
             if exclude {
-                self.side(false).push(tip);
+                self.named(false, tip, name);
             }
             let pos = history.position(tip)?;
             for i in 0..history.get(pos)?.parents.len() {
                 if let Some(&parent) = history.get(pos)?.parents.get(i) {
-                    self.side(exclude).push(history.id(parent)?);
+                    self.named(exclude, history.id(parent)?, name);
                 }
             }
         } else {
@@ -688,7 +710,9 @@ impl<H: HashKind> Range<H> {
         name: &[u8],
     ) -> Result<()> {
         let tip = walk_with(ctx, store, history, name, self.access)?;
-        self.side(false).extend(tip.commit_id());
+        if let Some(id) = tip.commit_id() {
+            self.named(false, id, name);
+        }
         Ok(())
     }
 }

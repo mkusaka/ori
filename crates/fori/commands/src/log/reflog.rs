@@ -329,6 +329,26 @@ fn display<H: HashKind>(
     let mut changes = Vec::new();
     let mut parent_bytes = Vec::new();
     let mut first = true;
+    let store = ctx.display_objects::<H>()?;
+    // Git revision.c:add_pending_object_with_path validates named tips, but only
+    // direct commits start logs. Missing historical records are skipped instead.
+    let is_commit = |id, tip: Option<&[u8]>| match store.header(&id) {
+        Ok((ObjectKind::Tag, _)) if tip.is_some() => {
+            fori_history::peel(&store, id, fori_history::Peel::Tags, &mut Vec::new()).map_err(|err| {
+                if let fori_core::Reason::Missing(target) = err.reason() {
+                    return Error::invalid(format!("bad object {target}"));
+                }
+                err
+            })?;
+            Ok(false)
+        }
+        Ok((kind, _)) => Ok(kind == ObjectKind::Commit),
+        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => match tip {
+            Some(name) => Err(Error::invalid(format!("bad object {}", String::from_utf8_lossy(name)))),
+            None => Ok(false),
+        },
+        Err(e) => Err(e),
+    };
     let read = |reference: RefName<'_>| refs.reflog_exists(reference)?.then(|| refs.reflog(reference)).transpose();
     let walk_log = |reference: RefName<'_>, follow: bool| -> Result<_> {
         let log = read(reference)?;
@@ -342,10 +362,15 @@ fn display<H: HashKind>(
     };
     let mut logs = Vec::new();
     if all || !branches.is_empty() {
-        let mut add = |full: &[u8], symbolic: bool| -> Result<()> {
+        let mut add = |full: &[u8], symbolic: bool, tip| -> Result<()> {
             let reference = RefName::new(full)?;
+            let label = if all { full } else { full.strip_prefix(b"refs/heads/").unwrap_or(full) };
+            if let Some(id) = tip
+                && !is_commit(id, Some(label))?
+            {
+                return Ok(());
+            }
             if let Some(log) = walk_log(reference, symbolic)? {
-                let label = if all { full } else { full.strip_prefix(b"refs/heads/").unwrap_or(full) };
                 logs.push((full.to_vec(), log, label.to_vec(), None, None));
             }
             Ok(())
@@ -361,14 +386,14 @@ fn display<H: HashKind>(
                         .strip_prefix(b"refs/heads/")
                         .is_some_and(|short| branches.iter().any(|pattern| pattern.matches(short)))
                 {
-                    add(row.name, row.symbolic.is_some())?;
+                    add(row.name, row.symbolic.is_some(), Some(row.id))?;
                 }
             }
             Ok(())
         })?;
         if all {
-            add(b"HEAD", true)?;
-            crate::ranges::other_heads(ctx, refs, |name, _| add(name, true))?;
+            add(b"HEAD", true, refs.resolve(RefName::new(b"HEAD")?)?.id)?;
+            crate::ranges::other_heads(ctx, refs, |name, id| add(name, true, Some(id)))?;
         }
     } else {
         if targets.is_empty() {
@@ -406,7 +431,7 @@ fn display<H: HashKind>(
             let label = if label.is_empty() {
                 current = refs.resolve(RefName::new(b"HEAD")?)?.name;
                 &current
-            } else if stash_list && label == b"@" {
+            } else if label == b"@" {
                 b"HEAD".as_slice()
             } else {
                 label
@@ -418,8 +443,16 @@ fn display<H: HashKind>(
                 crate::reflog::resolve(refs, label)?
             };
             let reference = RefName::new(&full)?;
-            // A nonzero selector must first resolve against the named log itself.
-            let log = walk_log(reference, start.unwrap_or(0) == 0)?;
+            let target = refs.resolve(reference)?;
+            let own = refs.reflog_exists(reference)?;
+            // A short tag falls through to DWIM log lookup, unlike a literal full ref.
+            let dwim = !stash_list
+                && label != full
+                && full.starts_with(b"refs/tags/")
+                && (!own || !label.starts_with(b"tags/"));
+            let full = if dwim && !own { target.name } else { full };
+            let label = if dwim { full.as_slice() } else { label };
+            let log = walk_log(RefName::new(&full)?, !stash_list || start.unwrap_or(0) == 0)?;
             if let Some(n) = start.filter(|&n| n != 0)
                 && log.as_ref().is_none_or(|log| log.at_index(n).is_none())
             {
@@ -431,8 +464,20 @@ fn display<H: HashKind>(
                     format!("log for '{name}' only has {count} entries")
                 }));
             }
+            let tip = match (start, cutoff) {
+                (Some(n), _) if n != 0 => log.as_ref().and_then(|log| log.at_index(n)),
+                (_, Some(time)) => log.as_ref().and_then(|log| log.at_time(time)),
+                _ => target.id,
+            };
+            if !stash_list
+                && let Some(id) = tip
+                && !is_commit(id, Some(input))?
+            {
+                continue;
+            }
             if let Some(log) = log {
-                logs.push((full, log, label.to_vec(), start, cutoff));
+                let label = label.to_vec();
+                logs.push((full, log, label, start, cutoff));
             }
         }
     }
@@ -446,7 +491,6 @@ fn display<H: HashKind>(
     } else {
         None
     };
-    let store = ctx.display_objects::<H>()?;
     let minimum = match abbrev {
         Some(n) => n,
         None => revision::minimum(&ctx.repo.config, &store)?,
@@ -473,40 +517,39 @@ fn display<H: HashKind>(
         })
         .collect();
     let mut pending = std::collections::BinaryHeap::new();
-    for (pos, cursor) in cursors.iter_mut().enumerate() {
-        if let Some((_, record)) = cursor.peek() {
-            pending.push((record.timestamp, std::cmp::Reverse(pos)));
+    let mut refill = 0..cursors.len();
+    while limits.max_count != Some(shown) {
+        // Compare reflog timestamps only after skipping tags, even if clocks ran backwards.
+        for pos in refill {
+            let cursor = cursors.get_mut(pos).ok_or_else(|| Error::invalid("missing reflog cursor"))?;
+            while let Some((_, record)) = cursor.peek() {
+                if !record.new.is_null() && is_commit(record.new, None)? {
+                    pending.push((record.timestamp, std::cmp::Reverse(pos)));
+                    break;
+                }
+                cursor.next();
+            }
         }
-    }
-    while let Some((_, std::cmp::Reverse(pos))) = pending.pop() {
+        let Some((_, std::cmp::Reverse(pos))) = pending.pop() else { break };
+        refill = pos..pos + 1;
         let cursor = cursors.get_mut(pos).ok_or_else(|| Error::invalid("missing reflog cursor"))?;
         let (index, record) = cursor.next().ok_or_else(|| Error::invalid("empty reflog cursor"))?;
-        if let Some((_, next)) = cursor.peek() {
-            pending.push((next.timestamp, std::cmp::Reverse(pos)));
-        }
         let (full, _, label, start, cutoff) = logs.get(pos).ok_or_else(|| Error::invalid("missing reflog"))?;
         let label = label.as_slice();
-        if limits.max_count == Some(shown) {
-            break;
-        }
-        if record.new.is_null()
-            || limits.since.is_some_and(|min| record.timestamp < min)
+        if limits.since.is_some_and(|min| record.timestamp < min)
             || limits.since_as_filter.is_some_and(|min| record.timestamp < min)
             || limits.until.is_some_and(|max| record.timestamp > max)
         {
             continue;
         }
-        // reflog-walk.c:next_reflog_commit skips entries whose commit was
-        // pruned. Keep their selector numbers; never skip an I/O error.
-        let (id, kind) = match fori_history::peel(&store, record.new, fori_history::Peel::Tags, &mut raw) {
+        // Git reflog-walk.c:next_reflog_commit checks the new object itself, not its peel.
+        let id = record.new;
+        match store.read(&id, &mut raw) {
+            Ok(ObjectKind::Commit) => (),
+            Ok(_) => continue,
             Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => continue,
-            result => result?,
-        };
-        // A tag is a valid stash selector but not a commit record in the walk.
-        if kind != ObjectKind::Commit || (stash_list && id != record.new) {
-            continue;
+            Err(e) => return Err(e),
         }
-        store.read(&id, &mut raw)?;
         let original = fori_history::Commit::<H>::parse(&raw)?;
         let n = original.parents().count();
         if n < limits.parents.min || limits.parents.max.is_some_and(|max| n > max) {

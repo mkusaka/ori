@@ -97,7 +97,12 @@ impl Details {
             return Ok(details);
         }
         let mut status = Vec::new();
-        signature::verify_status(ctx, &payload, &armor, commit.time, true, &mut status)?;
+        let mut diagnostic = Vec::new();
+        if message {
+            signature::verify_details(ctx, &payload, &armor, commit.time, &mut status, &mut diagnostic)?;
+        } else {
+            signature::verify_status(ctx, &payload, &armor, commit.time, true, &mut status)?;
+        }
         if armor.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
             details.message = status;
             details.ssh();
@@ -109,9 +114,7 @@ impl Details {
             if details.result == Some(b'G') && matches!(details.trust.as_slice(), b"undefined" | b"never") {
                 details.result = Some(b'U');
             }
-            if message {
-                signature::verify_to(ctx, &payload, &armor, commit.time, &mut details.message)?;
-            }
+            details.message = diagnostic;
         }
         Ok(details)
     }
