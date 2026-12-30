@@ -95,13 +95,6 @@ impl Message {
         Ok(Self::new(ctx, "COMMIT_EDITMSG"))
     }
 
-    pub(crate) fn replay(ctx: &Context<'_>, text: &[u8]) -> Result<Self> {
-        Self::budget().charge(text.len())?;
-        let draft = Self::new(ctx, "COMMIT_EDITMSG");
-        sequence::state(ctx, draft.name, text)?;
-        Ok(draft)
-    }
-
     pub(crate) fn merge<H: HashKind>(ctx: &Context<'_>, next: &[Id<H>], no_ff: bool, text: &[u8]) -> Result<Self> {
         Self::budget().charge(text.len())?;
         sequence::pending_merge(ctx, next, no_ff, text)?;

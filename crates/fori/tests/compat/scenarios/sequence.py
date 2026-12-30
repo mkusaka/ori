@@ -5051,6 +5051,96 @@ def am_fallback(r):
     yield step('am', '--abort')
 
 
+def direct_rebase_draft(r, mode):
+    r.env.update(GIT_EDITOR=':', GIT_SEQUENCE_EDITOR=':')
+    if mode == 'empty':
+        return next(rebase_empty('stop')(r))[0]
+    divergence(r, mode == 'resume')
+    args = ['rebase', 'topic']
+    if mode.startswith('merge'):
+        r.setup('branch', 'start')
+        r.setup('merge', '-qm', 'join', 'topic')
+        r.env['GIT_SEQUENCE_EDITOR'] = 'echo merge -C main topic >"$1"; :'
+        if mode == 'merge-series':
+            r.setup('switch', '-qc', 'other', 'topic^')
+            r.write('next', b'next\n')
+            r.setup('add', 'next')
+            r.setup('commit', '-qm', 'other')
+            # Supply the second join through the editor, not a forced multi-branch rewrite.
+            r.setup('switch', '-qc', 'saved', 'main')
+            r.setup('merge', '-qm', 'second', 'other')
+            r.setup('switch', '-q', 'main')
+            r.env['GIT_SEQUENCE_EDITOR'] = 'echo merge -C main topic >"$1"; echo merge -C saved other >>"$1"; :'
+        args = ['rebase', '-f', '-i', '-r', 'start']
+    elif mode in ('series', 'exec', 'reword', 'resume'):
+        r.write('last', b'last\n')
+        r.setup('add', 'last')
+        r.setup('commit', '-qm', 'last')
+        if mode == 'resume':
+            interrupted(r, 'rebase', 'topic')
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+            args = ['rebase', '--continue']
+        if mode == 'exec':
+            args += ['--exec', 'echo from-exec >.git/COMMIT_EDITMSG']
+        if mode == 'reword':
+            args.insert(1, '-i')
+            r.env['GIT_SEQUENCE_EDITOR'] = 'echo reword main~ >"$1"; echo pick main >>"$1"; :'
+            r.env['GIT_EDITOR'] = 'echo amended >>"$1"; :'
+    elif mode in ('interactive', 'unused'):
+        args.insert(1, '-i')
+    if mode not in ('merge', 'merge-series', 'unused'):
+        r.write('.git/hooks/prepare-commit-msg', b'''#!/bin/sh
+set -e
+echo "$2" >>.git/events
+cp "$1" "$1.new"
+echo changed >>"$1.new"
+mv "$1.new" "$1"
+rm -f .git/prepared
+ln "$1" .git/prepared
+''').chmod(0o755)
+    return args
+
+
+def rebase_atomic_draft(mode):
+    def run(r):
+        args = direct_rebase_draft(r, mode)
+        git = r.root/'.git'
+        draft = git/'COMMIT_EDITMSG'
+        if mode == 'unused':
+            draft.unlink()
+            draft.symlink_to('unrelated')
+        yield step(*args)
+        assert not (git/'rebase-merge').exists()
+        if mode == 'unused':
+            assert draft.is_symlink() and not (git/'unrelated').exists()
+            assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic')
+            return
+        if mode == 'merge-series':
+            assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'other')
+            assert r.setup('rev-parse', 'HEAD^^2') == r.setup('rev-parse', 'topic')
+            assert draft.read_bytes() == b'second\n'
+            return
+        if mode.startswith('merge'):
+            assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'topic')
+        if mode == 'merge':
+            assert draft.read_bytes() == b'join\n'
+            return
+        assert r.setup('log', '-1', '--format=%B').endswith(b'changed\n\n')
+        if mode == 'exec':
+            assert draft.read_bytes() == b'from-exec\n'
+        else:
+            assert draft.samefile(git/'prepared')
+        if mode in ('series', 'exec'):
+            assert (git/'events').read_bytes() == b'message\nmessage\n'
+        if mode == 'resume':
+            assert r.setup('show', 'HEAD:file') == b'resolved\n'
+            assert len((git/'events').read_bytes().splitlines()) == 2
+        if mode == 'reword':
+            assert b'amended' in r.setup('log', '-1', '--format=%B', 'HEAD~')
+    return run
+
+
 def rebase_prepare_hook(veto):
     def run(r):
         divergence(r, False)
@@ -6409,6 +6499,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.am-nul-body': am_nul_body,
          'sequence.apply-auto-obstruction': apply_auto_obstruction,
          'sequence.am-fallback': am_fallback,
+         **{'sequence.rebase-atomic-'+k: rebase_atomic_draft(k) for k in (
+             'pick', 'interactive', 'merge', 'merge-hook', 'series', 'exec', 'reword', 'unused', 'resume', 'merge-series')},
          'sequence.rebase-prepare-change': rebase_prepare_hook(False),
          'sequence.rebase-prepare-veto': rebase_prepare_hook(True),
          'sequence.rebase-post-replace': rebase_post_replace,

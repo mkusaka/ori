@@ -7,9 +7,12 @@ use crate::{
     commit::Cleanup,
     effects::{
         hooks::{Hook, Outcome as HookOutcome},
+        message::Message,
         refs, sequence as state,
     },
-    merge, ranges, revision, stage, switch,
+    merge,
+    prune_packed::Stamp,
+    ranges, revision, stage, switch,
 };
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
 use fori_history::{Commit, Need, Page};
@@ -435,6 +438,7 @@ struct Original<'a, H: HashKind> {
     // argument. Only the selected branch's old tip belongs in ORIG_HEAD.
     original: Id<H>,
     previous_orig: Option<Id<H>>,
+    draft: Option<Stamp>,
     checkout: Ready<H>,
     checkout_name: &'a [u8],
     saved: Option<Receipt<H>>,
@@ -1411,6 +1415,8 @@ fn start<H: HashKind>(
             Err(e) => return Err(Error::io("stat", path, e)),
         }
     }
+    // Refresh, pre-rebase and detach can all run hooks before the first pick.
+    let draft = if request.apply { None } else { chain.capture_draft(ctx, &request)? };
     let _apply_lock = mails.as_ref().map(|_| state::Apply::lock(ctx)).transpose()?;
     // Keep the validated chain and mails, but install their objects in the real repository.
     let installed;
@@ -1608,6 +1614,7 @@ fn start<H: HashKind>(
         notes,
         original: before,
         previous_orig,
+        draft,
         checkout: Ready { tip: current, tree: old },
         checkout_name: checkout.0,
         saved: captured,
@@ -1833,7 +1840,40 @@ fn update<H: HashKind>(
     let edit = Edit { name: RefName::new(name)?, expected, change, follow: Follow::NoDeref, message: log };
     refs::publish(ctx, refs, &[edit], false)
 }
+
+// An editor or exec can add a draft writer. An unused non-file is not an error,
+// but never grant permission to replace it if a later row does need a draft.
+fn optional_draft(ctx: &Context<'_>) -> Result<Option<Stamp>> {
+    let path = ctx.repo.layout.git_dir.join("COMMIT_EDITMSG");
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(meta.is_file().then(|| Stamp::from_metadata(&meta))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io("stat", path, e)),
+    }
+}
+
 impl<H: HashKind> Chain<H> {
+    fn capture_draft(&self, ctx: &Context<'_>, request: &Request<'_>) -> Result<Option<Stamp>> {
+        let prepare = request.commit_hook && has_hook(ctx, "prepare-commit-msg")?;
+        let writes = self.picks.iter().any(|pick| match pick.commit {
+            Outcome::Empty(_) => true,
+            Outcome::Commit(..) => {
+                (pick.mode == fold::Mode::Merge && !request.strategy.specified())
+                    || (prepare && !pick.mode.edits_fold())
+            }
+            _ => false,
+        });
+        if writes {
+            let path = ctx.repo.layout.git_dir.join("COMMIT_EDITMSG");
+            super::check_locks([path.with_extension("lock")])?;
+            Stamp::get(&path)
+        } else if request.interactive {
+            optional_draft(ctx)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// A resolution editor can change the first parent after preflight.
     /// Descendant trees are unchanged; re-encode only their parent links.
     fn reparent(&mut self, tip: Id<H>) -> Result<()> {
@@ -1906,6 +1946,7 @@ impl<H: HashKind> Chain<H> {
         let Original {
             original,
             previous_orig,
+            draft,
             checkout,
             checkout_name,
             saved,
@@ -2116,6 +2157,8 @@ impl<H: HashKind> Chain<H> {
         if skipped != 0 && starts_fold(&journal, skipped)? {
             folding.push(initial);
         }
+        let mut prior = draft;
+        let mut refresh_draft = false;
         let mut cursor = completed;
         let mut reload_from = None;
         loop {
@@ -2141,6 +2184,10 @@ impl<H: HashKind> Chain<H> {
             let count = journal.count();
             if cursor >= count {
                 break;
+            }
+            if refresh_draft {
+                prior = optional_draft(ctx)?;
+                refresh_draft = false;
             }
             let pos = cursor;
             let number = pos.saturating_add(1);
@@ -2221,6 +2268,7 @@ impl<H: HashKind> Chain<H> {
                         std::ops::ControlFlow::Continue(id) => id,
                     };
                     reload_from = Some(head);
+                    refresh_draft = true;
                     head = next;
                     continue;
                 }
@@ -2230,6 +2278,7 @@ impl<H: HashKind> Chain<H> {
             let next_folds = starts_fold(&journal, number)?;
             let mut planned = None;
             let mut prepared = transaction;
+            let mut wrote_draft = false;
             if observed {
                 if !matches!(pick.commit, Outcome::FastForward) {
                     pick.plan.install(objects, &self.pending)?;
@@ -2321,7 +2370,8 @@ impl<H: HashKind> Chain<H> {
                     }
                     prepared = true;
                     if has_hook(ctx, "prepare-commit-msg")? {
-                        let draft = crate::effects::message::Message::replay(ctx, &pick.plan.text)?;
+                        let draft = Message::replay_checked(ctx, &pick.plan.text, prior)?;
+                        wrote_draft = true;
                         let commit = Commit::<H>::parse(body)?;
                         let author = commit
                             .headers()
@@ -2344,7 +2394,9 @@ impl<H: HashKind> Chain<H> {
                             state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
                             return Ok(ExitStatus::Failure);
                         }
-                        let raw = draft.read()?;
+                        // Accept the hook's atomic save, not a later post-commit replacement.
+                        let (raw, meta) = Message::budget().regular_file(draft.path())?;
+                        prior = Some(Stamp::from_metadata(&meta));
                         let text = if pick.mode == fold::Mode::Merge {
                             raw.into()
                         } else {
@@ -2396,6 +2448,7 @@ impl<H: HashKind> Chain<H> {
                     squash.map(|text| (pick.mode, text)),
                 )?;
                 if let Some(new) = edited {
+                    refresh_draft = true;
                     notes.amended(ctx, refs, objects, format!("{head} {new}\n").as_bytes());
                 } else if reword && !matches!(pick.commit, Outcome::FastForward) {
                     if !rewritten.is_empty() {
@@ -2468,7 +2521,7 @@ impl<H: HashKind> Chain<H> {
                 state::auto_merge(ctx, objects, pick.plan.merged.root, None)?;
                 state::state(ctx, "MERGE_MSG", &pick.plan.text)?;
                 state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
-                state::state(ctx, "COMMIT_EDITMSG", &pick.plan.text)?;
+                Message::replay_checked(ctx, &pick.plan.text, prior)?;
                 pause.save(ctx, pick.source, &pick.plan.text)?;
                 state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
                 let position = continue_pick::Position { branch, onto, journal: &journal, completed: number };
@@ -2595,7 +2648,17 @@ impl<H: HashKind> Chain<H> {
                         .ok_or_else(|| Error::corrupt("missing merge parent"))?;
                     format!("merge {other}: Merge made by the 'ort' strategy.").into_bytes()
                 } else {
-                    state::state(ctx, "COMMIT_EDITMSG", &pick.plan.text)?;
+                    // Keep an atomic save by prepare-commit-msg instead of overwriting it again.
+                    if !wrote_draft {
+                        let draft = Message::replay_checked(ctx, &pick.plan.text, prior)?;
+                        if !picks.as_slice().is_empty() {
+                            let (raw, meta) = Message::budget().regular_file(draft.path())?;
+                            if raw != pick.plan.text {
+                                return Err(Error::invalid("commit message changed after rebase merge"));
+                            }
+                            prior = Some(Stamp::from_metadata(&meta));
+                        }
+                    }
                     [request.action, b" (merge): ", title].concat()
                 };
                 advance_head(ctx, refs, head, id, &log)?;

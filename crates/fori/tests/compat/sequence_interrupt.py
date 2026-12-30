@@ -22,7 +22,7 @@ import time
 import io_errors
 import overlap
 from run import Repo, difference
-from scenarios.sequence import (AUTO_BODY, AUTO_FULL, divergence, interrupted, promised_replay, promised_series,
+from scenarios.sequence import (AUTO_BODY, AUTO_FULL, direct_rebase_draft, divergence, interrupted, promised_replay, promised_series,
                                 range_stop, rebase_draft, rebase_updates, replay_gitlink)
 from sequence_results import KEEPS_TOTAL, check_total, first_done, require
 from state import index as parse_index, references, snapshot, verified_subtree
@@ -295,6 +295,7 @@ def check_retry(base, trace, kind):
         check_exhausted_draft(base/'exhausted', kind)
         check_template_draft(base/'template', trace, kind)
         check_resume_draft(base/'resume-draft', trace, kind)
+        check_direct_rebase_draft(base/'direct-draft', trace, kind)
         check_step_draft(base/'step-draft', kind)
     check_replay_input(base/'replay-input', kind)
     for target in ('HEAD', 'topic'):
@@ -1344,6 +1345,70 @@ echo %s >.git/%s/autostash
     assert code and original in err and r.setup('rev-parse', 'stash').strip() == original, err
     assert (journal/'autostash').read_bytes().strip() == peer and r.setup('show', 'stash:one') == b'private edit\n'
     r.setup('fsck', '--strict')
+
+
+def check_direct_rebase_draft(base, trace, kind):
+    for mode in ('pick', 'interactive', 'empty', 'merge', 'merge-hook', 'series', 'resume'):
+        events = ['create', 'replace', 'remove', 'held', 'pre-rebase', 'post-checkout']
+        if mode == 'pick':
+            events.extend(['post-index-change', 'reference-transaction'])
+        if mode == 'series':
+            events = ['post-commit']
+        if mode == 'resume':
+            events = ['post-index-change']
+        for event in events:
+            trial = base/mode/event
+            r = Repo(trial, TOOLS[0], kind)
+            args = direct_rebase_draft(r, mode)
+            git = r.root/'.git'
+            draft = git/'COMMIT_EDITMSG'
+            lock = draft.with_suffix('.lock')
+            journal = git/'rebase-merge'
+            head = r.setup('rev-parse', 'main')
+            tree = r.setup('rev-parse', 'main^{tree}')
+            if event == 'held':
+                lock.write_bytes(b'held\n')
+                before = r.state(raw=True)
+                code, _, err = r.call(TOOLS[1], args)
+                assert code == 128 and b'COMMIT_EDITMSG.lock' in err, (mode, err)
+                assert r.state(raw=True) == before and not journal.exists()
+                assert lock.read_bytes() == b'held\n'
+                r.setup('fsck', '--strict')
+                continue
+            if event in ('create', 'replace', 'remove'):
+                if event == 'create':
+                    draft.unlink()
+                edit = draft.unlink if event == 'remove' else lambda: draft.write_bytes(b'peer\n')
+                stopped_peer(trial, trace, r, [TOOLS[1], *args], 'after-create', lock, edit)
+            else:
+                wait = b'test -e .git/events && test -e last || exit 0\n' if mode == 'resume' else b''
+                hook = r.write('.git/hooks/'+event, b'#!/bin/sh\n'+wait+b'''if ! test -e .git/hit; then
+    echo peer >.git/COMMIT_EDITMSG
+    touch .git/hit
+fi
+''')
+                hook.chmod(0o755)
+                code, _, err = r.call(TOOLS[1], args)
+                assert code == 128 and b'commit message changed before saving draft' in err, (mode, event, err)
+                assert (git/'hit').exists()
+                hook.unlink()
+            assert not lock.exists() and journal.is_dir()
+            assert r.setup('rev-parse', 'main') == head
+            if mode in ('series', 'resume'):
+                assert len((git/'events').read_bytes().splitlines()) == 1
+                assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic')
+                assert r.setup('show', ':last') == b'last\n'
+            else:
+                assert not (git/'events').exists()
+                target = 'start' if mode.startswith('merge') else 'upstream' if mode == 'empty' else 'topic'
+                assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', target)
+            assert not draft.exists() if event == 'remove' else draft.read_bytes() == b'peer\n'
+            code, _, err = r.call(TOOLS[1], ['rebase', '--abort'])
+            assert code == 0 and not journal.exists(), (mode, event, err)
+            assert r.setup('rev-parse', 'HEAD') == head and r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+            assert r.setup('write-tree') == tree and not r.setup('status', '--porcelain')
+            assert not draft.exists() if event == 'remove' else draft.read_bytes() == b'peer\n'
+            r.setup('fsck', '--strict')
 
 
 def check_reword_draft(base, kind, trace=None):

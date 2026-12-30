@@ -920,6 +920,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             return Err(Error::invalid("rescheduled rebase pick changed"));
         }
     }
+    let draft = chain.capture_draft(ctx, &request)?;
     chain.publish(
         ctx,
         &machine,
@@ -927,6 +928,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         super::Original {
             original,
             previous_orig: None,
+            draft,
             checkout: Ready { tip, tree: base },
             checkout_name: &head.name,
             saved,
