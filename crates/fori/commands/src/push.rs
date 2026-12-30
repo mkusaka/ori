@@ -1245,7 +1245,7 @@ fn push_url<H: HashKind>(
         if decision.send()
             && let Download::Helper(batch) = &mut session
         {
-            batch.prepare(&change, force, expected)?;
+            batch.prepare(&change, force || expected.is_some())?;
         }
         rows.push(Row {
             source: plan.name(&candidate.source)?,
@@ -1279,15 +1279,20 @@ fn push_url<H: HashKind>(
             .map_err(transfer::transport_error)?;
     }
     let mut push_options = push_options;
-    if !push_options.is_empty() && rows.iter().any(|r| r.decision.send()) {
-        match &mut session {
-            Download::Helper(batch) => batch.push_options(push_options)?,
-            Download::Wire(wire) if export_options => {
-                wire.prepare_export_options(push_options)?;
-                push_options = &[];
-            }
-            _ => (),
+    let mut outgoing = rows.iter().filter(|r| r.decision.send()).peekable();
+    match &mut session {
+        Download::Helper(batch) if outgoing.peek().is_some() => {
+            let leases = outgoing.filter_map(|r| {
+                let name = r.change.name;
+                expectations.get(name).map(|lease| (name, lease.old))
+            });
+            batch.prepare_options(leases, opts.atomic, push_options)?;
         }
+        Download::Wire(wire) if export_options && !push_options.is_empty() && outgoing.peek().is_some() => {
+            wire.prepare_export_options(push_options)?;
+            push_options = &[];
+        }
+        _ => (),
     }
     if let Some(saved) = preview.as_deref_mut() {
         session = checked(session, saved.verify(ctx, &rows, &bases, &advertised, opts.preview))?;

@@ -103,7 +103,8 @@ impl Helper {
         let inspect = operation == Operation::List;
         let push = matches!(operation, Operation::Push { .. });
         let allow_unknown = inspect || (!push && !self.fetch && self.import);
-        if controls.atomic {
+        // Batch pushes negotiate atomicity after the final connect probe and leases.
+        if controls.atomic && !self.push {
             self.option("atomic true", true)?;
         }
         if let Some(depth) = controls.depth {
@@ -497,24 +498,12 @@ impl Batch {
         pack.file_mut().rewind().map_err(transport_error)?;
         Ok((pack.file().try_clone().map_err(transport_error)?, roots))
     }
-    pub(crate) fn prepare<H: HashKind>(
-        &mut self,
-        change: &Update<'_, H>,
-        force: bool,
-        lease: Option<Id<H>>,
-    ) -> Result<()> {
-        let Operation::Push { quote_high, .. } = self.operation else {
+    pub(crate) fn prepare<H: HashKind>(&mut self, change: &Update<'_, H>, force: bool) -> Result<()> {
+        if !matches!(self.operation, Operation::Push { .. }) {
             return Err(Error::invalid("helper not opened for push"));
-        };
-        super::push_name(change.name)?;
-        if let Some(expected) = lease {
-            // transport-helper.c quotes the entire option value, not the push command's ref name.
-            let value = [change.name, b":", expected.hex().as_str().as_bytes()].concat();
-            let mut option = b"cas ".to_vec();
-            fori_diff::quote_path(&mut option, &value, quote_high);
-            self.helper.option(option, true)?;
         }
-        if force || lease.is_some() {
+        super::push_name(change.name)?;
+        if force {
             self.force.insert(change.name.to_vec());
         }
         Ok(())
@@ -523,15 +512,34 @@ impl Batch {
         self.helper.option && matches!(self.operation, Operation::Push { .. })
     }
 
-    pub(crate) fn push_options(&mut self, values: &[&[u8]]) -> Result<()> {
+    pub(crate) fn prepare_options<'a, H: HashKind>(
+        &mut self,
+        leases: impl Iterator<Item = (&'a [u8], Id<H>)>,
+        atomic: bool,
+        values: &[&[u8]],
+    ) -> Result<()> {
         let Operation::Push { quote_high, .. } = self.operation else {
             return Err(Error::invalid("helper not opened for push"));
         };
-        // Resolve the second connect before disclosing options. Do not probe again at dispatch.
-        self.confirm_batch()?;
-        self.helper.connect = None;
+        let mut leases = leases.peekable();
+        if !atomic && values.is_empty() && leases.peek().is_none() {
+            return Ok(());
+        }
         if !self.helper.option {
             return Err(Error::unsupported("remote helper options"));
+        }
+        // Resolve the second connect before disclosing leases. Do not probe again at dispatch.
+        self.confirm_batch()?;
+        self.helper.connect = None;
+        for (name, expected) in leases {
+            // transport-helper.c quotes the entire option value, not the push command's ref name.
+            let value = [name, b":", expected.hex().as_str().as_bytes()].concat();
+            let mut option = b"cas ".to_vec();
+            fori_diff::quote_path(&mut option, &value, quote_high);
+            self.helper.option(option, true)?;
+        }
+        if atomic {
+            self.helper.option("atomic true", true)?;
         }
         push_options(&mut self.helper.upload, quote_high, values)
     }
