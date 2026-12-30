@@ -90,6 +90,8 @@ impl<H: HashKind> Inputs<H> {
             let layout = &ctx.repo.layout;
             let files = [
                 "MERGE_MSG",
+                "SQUASH_MSG",
+                "COMMIT_EDITMSG",
                 "MERGE_MODE",
                 "MERGE_LABELS",
                 "sequencer/head",

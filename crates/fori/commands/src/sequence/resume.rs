@@ -236,15 +236,10 @@ pub(super) fn run<H: HashKind>(
     } else {
         (revision::tree(objects, tip, &mut Vec::new())?, Default::default())
     };
-    if let Some(id) = resolution
-        && tree == revision::tree(objects, tip, &mut Vec::new())?
-    {
-        let text = crate::effects::message::Message::merge_text(ctx)?;
-        super::record::empty(ctx, &machine, id, &text)?;
-        return Ok(ExitStatus::Failure);
-    }
+    // An empty resolution still prepares the commit draft, but cannot start the tail.
+    let empty = resolution.is_some() && tree == revision::tree(objects, tip, &mut Vec::new())?;
     let mut inputs = None;
-    let batch = if multiple {
+    let batch = if multiple && !empty {
         let text = read(&dir, "todo")?.ok_or_else(|| Error::corrupt("missing sequencer todo"))?;
         // The todo is published before checkout. A missing operation ref does
         // not by itself mean that the first entry was committed manually.
@@ -280,7 +275,7 @@ pub(super) fn run<H: HashKind>(
             return Ok(status);
         }
     }
-    if multiple || control == Control::Continue {
+    if resolution.is_none() && (multiple || control == Control::Continue) {
         let _ = state::refresh_replay(ctx, objects)?;
     }
     let tip = if let Some(id) = resolution {

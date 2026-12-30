@@ -193,6 +193,8 @@ def check_retry(base, trace, kind):
     for event in ('prepare-commit-msg', 'prepared', 'committed', 'post-commit', 'delete', 'edited', 'drop', 'auto',
                   'edited-head', 'drop-head'):
         check_replay_marker(base/'pick-marker'/event, kind, event)
+    for command in ('cherry-pick', 'revert'):
+        check_resolution_draft(base/'resolution'/command, kind, command)
     check_replay_input(base/'replay-input', kind)
     for target in ('HEAD', 'topic'):
         check_local_upstream(base/('upstream-'+target), kind, target)
@@ -688,6 +690,42 @@ git rev-parse HEAD >redirected
     assert (r.root/'file').read_bytes() == (b'base\n' if pick else b'second\n')
     if event == 'cleanup':
         assert (r.root/'one').exists() == (not pick) and (r.root/'three').exists() == (not pick)
+    r.setup('fsck', '--strict')
+
+
+def check_resolution_draft(base, kind, command):
+    r = Repo(base, TOOLS[0], kind)
+    divergence(r, True)
+    assert r.call(TOOLS[0], [command, 'topic'])[0] == 1
+    git = r.root/'.git'
+    head = r.setup('rev-parse', 'HEAD')
+    marker = 'CHERRY_PICK_HEAD' if command == 'cherry-pick' else 'REVERT_HEAD'
+    source = r.setup('rev-parse', marker)
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    (git/'MERGE_MSG').unlink()
+    previous = (git/'COMMIT_EDITMSG').read_bytes()
+    for name in ('MERGE_MSG', 'SQUASH_MSG', 'COMMIT_EDITMSG'):
+        path = git/name
+        if name == 'COMMIT_EDITMSG':
+            path.unlink()
+        path.symlink_to('peer')
+        r.write('.git/peer', b'private\n')
+        before = r.state(raw=True)
+        code, _, err = r.call(TOOLS[1], [command, '--continue'])
+        assert code == 128 and r.state(raw=True) == before, (name, err)
+        path.unlink()
+        r.write('.git/COMMIT_EDITMSG', previous)
+        r.write('.git/hooks/pre-commit', b'#!/bin/sh\necho peer >.git/'+name.encode()+b'\n').chmod(0o755)
+        code, _, err = r.call(TOOLS[1], [command, '--continue'])
+        assert code == 128 and b'message changed during replay' in err, (name, err)
+        assert path.read_bytes() == b'peer\n'
+        assert r.setup('rev-parse', 'HEAD') == head and r.setup('rev-parse', marker) == source
+        assert r.setup('show', ':file') == b'resolved\n' and not (git/'COMMIT_EDITMSG.lock').exists()
+        if name != 'COMMIT_EDITMSG':
+            assert (git/'COMMIT_EDITMSG').read_bytes() == previous
+            path.unlink()
+        (git/'hooks/pre-commit').unlink()
     r.setup('fsck', '--strict')
 
 
@@ -1211,6 +1249,8 @@ def check_promised_peer(base, kind, event):
     action = {
         'todo': 'echo foreign >.git/sequencer/todo',
         'message': 'echo foreign >.git/MERGE_MSG',
+        'squash': 'echo foreign >.git/SQUASH_MSG',
+        'draft': 'echo foreign >.git/COMMIT_EDITMSG',
         'index': 'echo foreign >peer && git add peer',
         'head': 'git branch peer HEAD && git symbolic-ref HEAD refs/heads/peer',
         'marker': 'git update-ref CHERRY_PICK_HEAD HEAD',
@@ -1229,6 +1269,8 @@ def check_promised_peer(base, kind, event):
     assert r.setup(*client, 'rev-parse', 'CHERRY_PICK_HEAD') == (old if event == 'marker' else marker)
     assert (git/'sequencer/todo').read_bytes() == (b'foreign\n' if event == 'todo' else todo)
     assert (git/'MERGE_MSG').read_bytes() == (b'foreign\n' if event == 'message' else message)
+    if event in ('squash', 'draft'):
+        assert (git/('SQUASH_MSG' if event == 'squash' else 'COMMIT_EDITMSG')).read_bytes() == b'foreign\n'
     assert r.setup(*client, 'show', ':a') == b'resolved\n'
     if event == 'index':
         assert r.setup(*client, 'show', ':peer') == b'foreign\n'
@@ -1240,7 +1282,7 @@ def check_promised_peer(base, kind, event):
 def check_promised_refusal(base, kind):
     for command in ('cherry-pick', 'revert'):
         check_promised_series(base.parent/('series-'+command), kind, command)
-    for event in ('todo', 'message', 'index', 'head', 'marker'):
+    for event in ('todo', 'message', 'squash', 'draft', 'index', 'head', 'marker'):
         check_promised_peer(base.parent/('promised-'+event), kind, event)
     r = Repo(base, TOOLS[0], kind)
     steps = promised_replay('rebase')(r)
