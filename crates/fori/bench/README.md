@@ -319,6 +319,26 @@ For matched jobs `hour_compare.py` ranks the three walk counters and the
 unattributed remainder of that same clocked walk. The remainder is clipped
 at zero for microsecond rounding. A large remainder is not body time.
 
+The clocked walk also reports how the excluded parent covers subtrees:
+
+- `walk_seed_trees` counts distinct trees in the initial witness set: the
+  verified parent root and its direct directory entries. Some may not be
+  visited in the new tip. This is not the total number of excluded trees.
+- `walk_negative_edges` counts child directory edges queued from verified
+  trees on the excluded side. Each now carries its marker on the stack
+  instead of inserting the child ID into the witness set.
+- `walk_inherited_trees` counts verified tree visits using that marker
+  instead of probing the set. Repeated children, stops and subtrees first
+  reached through a changed directory can make this smaller than the edge
+  count. Neither number includes the batched blob edges.
+
+For example, two names can point to one subtree. Both edges carry the
+marker, but at most one visit inherits it. If a changed sibling reaches
+that subtree first, its blobs still take the ordinary path. All tree
+bodies must still verify, and batched blob kinds must still match before
+publication. These counts describe avoided set operations, not saved
+wall time. Older profiles omit the entire group; zero is an observation.
+
 Within the same clocked walk, new profiles split `walk_body_ns` for verified
 whole packed trees that fit the decoder buffer. `tree_decode_ns` measures
 inflation including input refills, `tree_hash_ns` covers the canonical Git

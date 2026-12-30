@@ -157,14 +157,15 @@ impl<H: HashKind> Boundary<H> {
         haves: &[Id<H>],
         promised: impl FnMut(&Id<H>, ObjectKind) -> Result<bool>,
     ) -> Result<()> {
-        self.walk_objects(store, tips.iter().map(|&id| (id, None)).collect(), haves, HashSet::new(), promised)
+        let pending = tips.iter().map(|&id| (id, None, false)).collect();
+        self.walk_objects(store, pending, haves, HashSet::new(), promised)
     }
     fn walk_objects(
         &self,
         store: &ObjectStore<H>,
-        mut pending: Vec<(Id<H>, Option<ObjectKind>)>,
+        mut pending: Vec<(Id<H>, Option<ObjectKind>, bool)>,
         haves: &[Id<H>],
-        mut negative_trees: HashSet<Id<H>>,
+        negative_trees: HashSet<Id<H>>,
         mut promised: impl FnMut(&Id<H>, ObjectKind) -> Result<bool>,
     ) -> Result<()> {
         let mut seen = HashSet::new();
@@ -182,8 +183,10 @@ impl<H: HashKind> Boundary<H> {
         let mut links = Duration::ZERO;
         let mut trees = 0usize;
         let mut tree_bytes = 0usize;
+        let mut inherited_trees = 0usize;
+        let mut negative_edges = 0usize;
         let walk = fori_core::trace::region("fetch", "walk_objects");
-        while let Some((id, expected)) = pending.pop() {
+        while let Some((id, expected, inherited)) = pending.pop() {
             if haves.binary_search(&id).is_ok() || !seen.insert((id, expected)) {
                 continue;
             }
@@ -221,16 +224,24 @@ impl<H: HashKind> Boundary<H> {
                     }
                 }
                 let start = detail.then(Instant::now);
-                let negative = kind == ObjectKind::Tree && negative_trees.contains(&id);
+                // Carry the witness on verified tree edges instead of hashing
+                // every descendant twice. Shared trees still use the first
+                // typed visit, and an inherited edge never bypasses a read.
+                let negative = kind == ObjectKind::Tree && (inherited || negative_trees.contains(&id));
+                if detail && inherited {
+                    inherited_trees += 1;
+                }
                 crate::fsck::links(kind, &data, self.current.contains(&id), |child, kind| {
                     if negative {
                         if kind == ObjectKind::Blob {
                             excluded.push(child);
                             return;
                         }
-                        negative_trees.insert(child);
+                        if detail {
+                            negative_edges += 1;
+                        }
                     }
-                    pending.push((child, Some(kind)));
+                    pending.push((child, Some(kind), negative));
                 })?;
                 if let Some(start) = start {
                     links += start.elapsed();
@@ -261,6 +272,9 @@ impl<H: HashKind> Boundary<H> {
             fori_core::trace::number("fetch", "walk_links_ns", links.as_nanos());
             fori_core::trace::number("fetch", "walk_trees", trees);
             fori_core::trace::number("fetch", "walk_tree_bytes", tree_bytes);
+            fori_core::trace::number("fetch", "walk_seed_trees", negative_trees.len());
+            fori_core::trace::number("fetch", "walk_negative_edges", negative_edges);
+            fori_core::trace::number("fetch", "walk_inherited_trees", inherited_trees);
         }
         fori_core::trace::number("fetch", "closure_reused_lookups", reader.reused_lookups());
         fori_core::trace::number("fetch", "closure_objects", seen.len());
@@ -309,12 +323,14 @@ impl<H: HashKind> Boundary<H> {
         // An unrelated pack member may lead to an incomplete local subtree.
         // On failure walk only the requested tips, as before.
         if let Some(roots) = links.and_then(|links| links.frontier) {
-            if self.walk_objects(store, roots.into_iter().collect(), haves, negative, &mut promised).is_ok() {
+            let pending = roots.into_iter().map(|(id, kind)| (id, kind, false)).collect();
+            if self.walk_objects(store, pending, haves, negative, &mut promised).is_ok() {
                 return Ok(());
             }
             return self.verify_objects(store, tips, haves, promised);
         }
-        self.walk_objects(store, tips.iter().map(|&id| (id, None)).collect(), haves, negative, promised)
+        let pending = tips.iter().map(|&id| (id, None, false)).collect();
+        self.walk_objects(store, pending, haves, negative, promised)
     }
 }
 

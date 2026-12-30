@@ -430,6 +430,8 @@ FETCH_PHASES = {
 
 WALK_FIELDS = ('walk_header_ns', 'walk_body_ns', 'walk_links_ns', 'walk_trees', 'walk_tree_bytes')
 TREE_FIELDS = ('tree_count', 'tree_bytes', 'tree_compressed', 'tree_decode_ns', 'tree_hash_ns', 'tree_output_ns')
+WITNESS_FIELDS = ('walk_seed_trees', 'walk_negative_edges', 'walk_inherited_trees')
+WORK_FIELDS = (*WALK_FIELDS, *TREE_FIELDS, *WITNESS_FIELDS)
 SCAN_FIELDS = ('targets', 'bases', 'backward', 'forward', 'split', 'ofs', 'ref', 'prefixes')
 
 
@@ -489,9 +491,9 @@ def fetch_visits(events, boundary=None, ranges=None):
                 boundary.setdefault('collision_index_bytes', []).append(int(value))
         if event['event'] == 'data' and category == 'fetch':
             key = event.get('key')
-            if key in (*WALK_FIELDS, *TREE_FIELDS) and event.get('thread') != 'main':
+            if key in WORK_FIELDS and event.get('thread') != 'main':
                 continue
-            if key in (*WALK_FIELDS, *TREE_FIELDS, 'closure_objects', 'closure_reused_lookups',
+            if key in (*WORK_FIELDS, 'closure_objects', 'closure_reused_lookups',
                        'boundary_blob_edges', 'boundary_headers',
                        'boundary_scan_reads', 'boundary_scan_bytes', 'boundary_direct_rows', 'boundary_direct_hits'):
                 value = event['value']
