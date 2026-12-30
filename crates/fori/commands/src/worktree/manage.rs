@@ -162,11 +162,6 @@ impl<'a> Candidate<'a> {
             if wt.dir == ctx.repo.layout.git_dir || canonical(&wt.dir)? != wt.dir {
                 return Err(Error::invalid("unsafe worktree registration"));
             }
-            // Retirement needs pointer/index locks and a rename into private common storage.
-            writable(&wt.dir)?;
-            if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
-                writable(&wt.dir.join("reftable"))?;
-            }
             retirement_parent(&ctx.repo.layout.common_dir)?;
             Some(Retirement::plan(wt, pin(&wt.dir)?, ctx.repo.layout.ref_storage)?)
         } else {
@@ -255,7 +250,7 @@ fn retirement_parent(common: &Path) -> Result<()> {
     Ok(())
 }
 
-fn writable(dir: &Path) -> Result<()> {
+pub(crate) fn writable(dir: &Path) -> Result<()> {
     use rustix::fs::{Access, AtFlags, CWD, accessat};
     accessat(CWD, dir, Access::WRITE_OK | Access::EXEC_OK, AtFlags::EACCESS)
         .map_err(|e| Error::io("write worktree directory", dir, e.into()))
@@ -313,6 +308,7 @@ pub(super) fn prune(ctx: &Context<'_>, dry: bool, verbose: bool, expiry: u64) ->
     for wt in &trees {
         *roots.entry(&wt.root).or_insert(0usize) += 1;
     }
+    let mut pending = Vec::new();
     for wt in trees.iter().filter(|wt| !wt.main) {
         if roots.get(&wt.root) != Some(&1) {
             if (dry || verbose) && linked_dir(&wt.root).as_ref().ok() != Some(&wt.dir) {
@@ -331,9 +327,14 @@ pub(super) fn prune(ctx: &Context<'_>, dry: bool, verbose: bool, expiry: u64) ->
                 );
             }
             if !dry {
-                Retirement::plan(wt, pin(&wt.dir)?, ctx.repo.layout.ref_storage)?.prune(expired.index)?;
+                let plan = Retirement::plan(wt, pin(&wt.dir)?, ctx.repo.layout.ref_storage)?;
+                pending.push(plan.prepare_prune(expired.index)?);
             }
         }
+    }
+    // Validate all candidates before retiring the first, then reserve one at a time.
+    for prune in pending {
+        prune()?;
     }
     Ok(ExitStatus::Success)
 }

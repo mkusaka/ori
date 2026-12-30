@@ -3196,6 +3196,29 @@ def worktree_replaced(r):
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_prune_batch(r):
+    seed(r)
+    registrations = r.root / '.git/worktrees'
+    for name in ('alpha', 'beta', 'kept'):
+        r.setup('worktree', 'add', '-q', '--detach', '../' + name)
+        admin = registrations / name
+        # Removing these entries needs write permission on their parent only.
+        (admin / 'index').chmod(0o444)
+        (admin / 'empty').mkdir()
+        (admin / 'empty').chmod(0o555)
+        if name == 'kept':
+            r.setup('worktree', 'lock', '../kept')
+        (r.base / name).rename(r.base / ('offline-' + name))
+    yield step('worktree', 'prune', '--dry-run', '--expire=all')
+    assert len(list(registrations.iterdir())) == 3
+    yield step('worktree', 'prune', '--expire=all')
+    assert list(registrations.iterdir()) == [registrations / 'kept']
+    yield step('worktree', 'unlock', '../kept')
+    yield step('worktree', 'prune', '--expire=all')
+    assert not registrations.exists()
+    yield step('worktree', 'list', '--porcelain')
+
+
 def worktree_prune_returned(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '--relative-paths', '--detach', '../linked')
@@ -5628,7 +5651,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.selection-errors': worktree_selection_errors,
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
          'worktree.prune-locked': worktree_prune_locked, 'checkout.symlink-submodule': checkout_symlink_submodule,
-         'worktree.prune-returned': worktree_prune_returned,
+         'worktree.prune-returned': worktree_prune_returned, 'worktree.prune-batch': worktree_prune_batch,
          'worktree.list-expiry': worktree_list_expiry,
          'worktree.prune-boundary': worktree_prune_boundary,
          'worktree.expiry-headers': worktree_expiry_headers,

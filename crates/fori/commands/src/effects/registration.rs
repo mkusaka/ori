@@ -264,7 +264,12 @@ impl Inventory {
         while let Some(relative) = pending.pop() {
             let dir = root.join(&relative);
             let inspect = |e| Error::io("inspect worktree registration", &dir, e);
-            for item in fs::read_dir(&dir).map_err(inspect)? {
+            let mut children = fs::read_dir(&dir).map_err(inspect)?.peekable();
+            // Empty directories can be removed through their parent alone.
+            if children.peek().is_some() {
+                crate::worktree::writable(&dir)?;
+            }
+            for item in children {
                 let item = item.map_err(inspect)?;
                 let name = relative.join(item.file_name());
                 if name == Path::new("modules") {
@@ -325,15 +330,23 @@ impl<'a> OwnedRegistration<'a> {
 
     fn check(&self) -> Result<()> {
         let dir = &self.wt.dir;
-        let link = self.wt.root.join(".git");
+        if !unchanged(dir, &self.directory)
+            || canonical(dir)? != *dir
+            || !unchanged(self.pointer.path(), self.pointer.file())
+        {
+            return Err(Error::invalid("worktree registration changed"));
+        }
+        Self::check_links(self.wt, self.force)
+    }
+
+    fn check_links(wt: &Registration, force: u8) -> Result<()> {
+        let dir = &wt.dir;
+        let link = wt.root.join(".git");
         // A superproject backlink alone does not establish ownership of child repositories.
         if !dir.join("modules").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             return Err(Error::invalid("worktree registration contains submodules"));
         }
-        if !unchanged(dir, &self.directory)
-            || canonical(dir)? != *dir
-            || !unchanged(self.pointer.path(), self.pointer.file())
-            || ownership::blocked(self.force, || Ok::<_, Error>(link_data(&dir.join("locked"))?.is_some()))?
+        if ownership::blocked(force, || Ok::<_, Error>(link_data(&dir.join("locked"))?.is_some()))?
             || link_data(&dir.join("commondir"))?.as_deref() != Some(b"../..")
             || link_data(&dir.join("gitdir"))?.is_none_or(|back| {
                 back != link.as_os_str().as_bytes() && back != crate::rev_parse::relative(dir, &link)
@@ -385,6 +398,9 @@ impl<'a> Retirement<'a> {
         if link_data(&dir.join("HEAD"))?.is_none_or(|head| head.is_empty()) {
             return Err(Error::invalid("missing worktree HEAD"));
         }
+        if storage == fori_repo::RefStorage::Reftable {
+            crate::worktree::writable(&dir.join("reftable"))?;
+        }
         Ok(Self { wt, directory, expected, storage })
     }
 
@@ -397,11 +413,24 @@ impl<'a> Retirement<'a> {
         Ok(())
     }
 
-    pub(crate) fn prune(self, index: Option<Stamp>) -> Result<()> {
-        if self.expected.0.get(Path::new("index")) != index.map(Entry::File).as_ref() {
+    pub(crate) fn prepare_prune(self, index: Option<Stamp>) -> Result<impl FnOnce() -> Result<()> + 'a> {
+        let Self { wt, directory, expected, storage } = self;
+        if expected.0.get(Path::new("index")) != index.map(Entry::File).as_ref() {
             return Err(Error::invalid("worktree index changed during prune"));
         }
-        self.reserve(0)?.erase()
+        OwnedRegistration::check_links(wt, 0)?;
+        // Keep the original inventory across the batch, not one open descriptor per checkout.
+        let stamp = move |file: &fs::File| {
+            file.metadata().map(|m| Stamp::from_metadata(&m)).map_err(|e| Error::io("inspect registration", &wt.dir, e))
+        };
+        let original = stamp(&directory)?;
+        Ok(move || {
+            let directory = pin(&wt.dir)?;
+            if stamp(&directory)? != original {
+                return Err(Error::invalid("worktree registration changed during prune"));
+            }
+            Self { wt, directory, expected, storage }.reserve(0)?.erase()
+        })
     }
 
     pub(crate) fn reserve(self, force: u8) -> Result<Reserved<'a>> {

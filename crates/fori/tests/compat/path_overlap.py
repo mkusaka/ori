@@ -1343,6 +1343,128 @@ def relative_format_peer(base, trace, table, command, enabled=False):
     r.git('fsck --full --strict')
 
 
+def retirement_access(base, trace, table, action):
+    r = Repo(base, FORI, trace, table)
+    root = base/'linked'
+    admin = r.dot/'worktrees/linked'
+    r.git('worktree add -q --detach ../linked HEAD')
+    (root/'pending').write_bytes(b'staged\n')
+    r.git('-C ../linked add pending')
+    r.git('-C ../linked update-ref refs/worktree/private HEAD^')
+    (root/'pending').write_bytes(b'local\n')
+    if action not in ('live', 'late'):
+        root.rename(base/'offline')
+        root = base/'offline'
+    if action == 'move':
+        r.git('worktree add -q --detach ../source HEAD')
+    if action == 'batch':
+        r.git('worktree add -q --detach ../other HEAD')
+        (base/'other').rename(base/'offline-other')
+        _, admin = admin.parent.iterdir()
+    private = admin/'rebase-merge'
+    private.mkdir()
+    (private/'message').write_bytes(b'draft\n')
+    mode = private.stat().st_mode
+    commands = {'live': 'remove -f ../linked', 'missing': 'remove ../linked',
+                'prune': 'prune --expire now', 'batch': 'prune --expire now',
+                'add': 'add -f --relative-paths -b new ../linked HEAD',
+                'move': 'move -f --relative-paths ../source ../linked'}
+
+    def snapshot():
+        return {p: (p.stat().st_ino, p.read_bytes()) for d in (admin.parent, root, base/'source')
+                for p in d.rglob('*') if p.is_file()}
+
+    before = snapshot()
+    config = (r.dot/'config').read_bytes()
+    try:
+        private.chmod(0o555)
+        if os.access(private, os.W_OK):
+            return
+        if action == 'late':
+            private.chmod(mode)
+            status = r.overlap('worktree remove -f ../linked', 'after-create worktrees/linked/gitdir.lock',
+                               'rev-parse HEAD', pause_candidate=True, held=['worktrees/linked/gitdir.lock'],
+                               receipt=lambda: private.chmod(0o555), success=(False, True))
+            check(status == (128, 0) and not r.errors, (status, r.errors))
+        else:
+            result = r.run('worktree ' + commands[action], exe=FORI)
+            check(result.returncode == 128, (action, result.stderr))
+        check(snapshot() == before and not list(r.dot.glob('.fori-stage-*')), ('partial retirement', action))
+        check((r.dot/'config').read_bytes() == config, 'changed link format before access check')
+        check(r.run('rev-parse --verify refs/heads/new').returncode != 0, 'created branch before access check')
+    finally:
+        for directory in r.dot.rglob('rebase-merge'):
+            directory.chmod(mode)
+    check(r.git('show :pending', cwd=root) == b'staged', 'lost pending index')
+    check(r.git('rev-parse refs/worktree/private', cwd=root).decode() == r.a, 'lost private tip')
+    r.git('fsck --full --strict')
+
+
+def prune_descriptors(base, trace, table):
+    r = Repo(base, FORI, trace, table)
+    r.git('worktree add -q --no-checkout --detach ../linked HEAD')
+    (base/'linked').rename(base/'offline')
+    admin = r.dot/'worktrees/linked'
+    # Each candidate has its own registration but none needs an open pin while waiting.
+    for i in range(64):
+        copy = admin.parent/str(i)
+        shutil.copytree(admin, copy)
+        (copy/'gitdir').write_bytes(os.fsencode(base/str(i)/'.git') + b'\n')
+    limited(r, 'worktree prune --expire now', cap=48)
+    check(not admin.parent.exists(), 'incomplete prune under descriptor limit')
+    r.git('fsck --full --strict')
+
+
+def prune_batch(base, trace, table, change):
+    r = Repo(base, FORI, trace, table)
+    for name in ('first', 'second'):
+        root = base/name
+        r.git('worktree add -q --detach ../' + name + ' HEAD')
+        (root/'pending').write_bytes(name.encode())
+        r.git('add pending', cwd=root)
+        root.rename(base/('offline-' + name))
+    # Prune uses directory order, not the lexicographic order of checkout paths.
+    first, last = (r.dot/'worktrees').iterdir()
+    offline = base/('offline-' + last.name)
+    command = 'worktree prune --expire now'
+    if change in ('index', 'ref'):
+        (offline/'pending').write_bytes(b'peer')
+        peer = 'add pending' if change == 'index' else 'update-ref refs/worktree/peer HEAD^'
+        lock = 'worktrees/' + first.name + '/gitdir.lock'
+        result = r.overlap(command, 'after-create ' + lock, '-C ../' + offline.name + ' ' + peer,
+                           pause_candidate=True, held=[lock], success=(False, True))
+        check(result == (128, 0) and not r.errors, (change, result, r.errors))
+        check(not first.exists() and last.exists(), 'lost or skipped wrong registration')
+        if change == 'ref':
+            check(r.git('rev-parse refs/worktree/peer', cwd=offline).decode() == r.a, 'lost peer ref')
+        expected = b'peer' if change == 'index' else last.name.encode()
+        check(r.git('show :pending', cwd=offline) == expected, 'lost later index')
+        check(not list(last.rglob('*.lock')), 'leaked reservation')
+    else:
+        broken = last/change
+        if change == 'HEAD':
+            broken.rename(base/'saved')
+        else:
+            broken.write_bytes(b'peer draft\n')
+
+        def image():
+            return {p: (p.stat().st_ino, p.read_bytes()) for p in first.parent.rglob('*') if p.is_file()}
+
+        before = image()
+        result = r.run(command, exe=FORI)
+        check(result.returncode == 128 and image() == before, ('partial prune', change, result.stderr))
+        if change == 'HEAD':
+            (base/'saved').rename(broken)
+        else:
+            broken.unlink()
+        for directory in (first, last):
+            cwd = base/('offline-' + directory.name)
+            check(r.git('show :pending', cwd=cwd) == directory.name.encode(), 'lost staged content')
+        retry = r.run(command, exe=FORI)
+        check(not retry.returncode and not first.exists() and not last.exists(), ('prune retry', retry.stderr))
+    r.git('fsck --full --strict')
+
+
 def retirement_collision(base, trace, table):
     r = Repo(base, FORI, trace, table)
     root, offline = base/'linked', base/'offline'
@@ -1581,6 +1703,11 @@ def retire_refs(base, trace, table):
         destination_peer(base/'move'/change, trace, table, 'move', change)
     for change in ('edit', 'replace', 'export', 'parent', 'registry', 'nested'):
         removal_peer(base/'remove'/change, trace, table, change)
+    prune_descriptors(base/'prune-descriptors', trace, table)
+    for action in ('live', 'missing', 'prune', 'add', 'move', 'late', 'batch'):
+        retirement_access(base/'access'/action, trace, table, action)
+    for change in ('HEAD', 'index.lock', 'ref', 'index'):
+        prune_batch(base/'batch'/change, trace, table, change)
     retirement_collision(base/'exclusive-restore', trace, table)
     for action in ('prune', 'remove', 'live', 'add', 'move'):
         retirement_reconnect(base/'return'/action, trace, table, action, 'return')

@@ -16,6 +16,8 @@ mod expiry;
 mod manage;
 mod selection;
 
+pub(crate) use manage::writable;
+
 pub(crate) struct Registration {
     pub(crate) dir: PathBuf,
     pub(crate) root: PathBuf,
