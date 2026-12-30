@@ -856,7 +856,8 @@ nonempty directory prefix and its depth together. A mismatch resets both to
 zero. With no saved prefix, the comparison need not be callable. Given a valid
 saved boundary, the retained bytes are equal, end at a slash if nonempty and
 fit the new path. Composition with `separator` checks the first separator after
-reuse, including an empty component and the nesting limit.
+reuse, including an empty component and the nesting limit. F82 extends this
+check through the entire compact component loop.
 
 Both readers use `overlap`. Following an admitted row, a prefix match rejects
 the next row exactly when the previous row is a collapsed directory. Even if an
@@ -2058,6 +2059,31 @@ precedes `link`. An admitted plain index selects exactly the first `FSMN`,
 if present. This checks selection, not parsing that payload (F62), validating
 the linked base, or applying dirty bits after expansion. It describes this
 reader's policy, not another reader's behavior on duplicate extensions.
+
+### F82 — compact component validation after directory reuse
+
+`Layout::read` without directory ranges calls `layout/components.rs::scan`
+on the tail after F28 prefix reuse. The production loop searches for NUL or
+slash, checks each hit with F26 `validate::separator`, and returns the absolute
+start of the final component and the resulting directory depth. Its contract
+compares the loop with a byte-at-a-time walk. NUL or a slash starting an
+empty component is malformed, even at depth 128. Only a slash after a
+nonempty component at that depth gives the nesting-limit error. The first
+error wins. An empty name or a final slash needs separate row policy checks.
+
+`compat/verify/fori_components.rs` proves that replacing everything after
+the last completed directory preserves the walk up to that boundary. Given
+the preceding path's successful result, calling `prefix::reuse` and scanning
+the remaining tail gives exactly the same result as starting the new path at
+byte zero. This covers both success and refusal. On success the new boundary
+is zero or immediately after the last slash, with no NUL or slash remaining.
+The empty initial path gives boundary and depth zero.
+
+The proof assumes correct native prefix equality and first-hit search
+(`memchr2`); the harness verifies a bytewise search witness. It does not
+verify the range-building loop, ordering, sparse flags or the entire row
+reader. Controls change the starting state, searched slice, hit handling,
+error class, progress, result and depth passed after reuse.
 
 ## Properties
 

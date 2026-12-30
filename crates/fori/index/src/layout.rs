@@ -5,6 +5,7 @@ use std::ops::Range;
 
 mod arena;
 pub(super) mod bounds;
+mod components;
 mod compressed;
 mod header;
 mod name;
@@ -206,13 +207,8 @@ impl Layout {
             if RANGES {
                 directories(&mut layout.directories, &mut active, prev, path, i, total)?;
             } else {
-                let mut suffix = tail;
-                while let Some(n) = memchr::memchr2(0, b'/', suffix) {
-                    let byte = *suffix.get(n).ok_or_else(bad)?;
-                    prefix = validate::separator(prefix, prefix + n, byte, depth).map_err(component_error)?;
-                    depth += 1;
-                    suffix = suffix.get(n + 1..).ok_or_else(bad)?;
-                }
+                (prefix, depth) =
+                    components::scan(tail, prefix, depth, |s| memchr::memchr2(0, b'/', s)).map_err(component_error)?;
             }
             if row.stage() != 0 {
                 layout.conflicts.push(i);

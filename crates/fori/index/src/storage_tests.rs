@@ -340,6 +340,33 @@ fn compact_and_full_layouts_agree_at_shared_component_limits() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn compact_scan_distinguishes_bad_components_from_excess_depth_after_reuse() -> Result<()> {
+    use fori_core::Reason;
+
+    let parent = "x/".repeat(127);
+    let first = format!("{parent}!");
+    let second = format!("{parent}a/!");
+    // Reuse 127 components, extend to 128, then reuse all 128.
+    for (leaf, depth) in [("/z", false), ("b/c", true), ("b\0/c", false), ("b/c\0", true)] {
+        let third = format!("{parent}a/{leaf}");
+        let bytes = encoded(2, &[(first.as_bytes(), 0), (second.as_bytes(), 0), (third.as_bytes(), 0)])?;
+        for result in
+            [Image::<Sha1>::open_for_diff(bytes.clone()), Image::<Sha1>::open(bytes, Timestamp::default(), false)]
+        {
+            let Err(error) = result else { panic!("accepted invalid component") };
+            if depth {
+                assert!(
+                    matches!(error.reason(), Reason::Unsupported(msg) if msg == "index nesting exceeds 128 levels")
+                );
+            } else {
+                assert!(matches!(error.reason(), Reason::Corrupt(_)));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn two_word_image() -> Result<Image<Sha1>> {
     let names: Vec<_> = (0..66).map(|i| format!("file{i:02}")).collect();
     let rows: Vec<_> = names.iter().map(|name| (name.as_bytes(), 0)).collect();

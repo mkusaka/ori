@@ -143,6 +143,7 @@ INDEX_METADATA = "crates/fori/index/src/metadata.rs"
 INDEX_DISPATCH = "crates/fori/index/src/dispatch.rs"
 INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
 INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
+INDEX_COMPONENTS = "crates/fori/index/src/layout/components.rs"
 INDEX_STACK = "crates/fori/index/src/layout/stack.rs"
 INDEX_VALIDATE = "crates/fori/index/src/layout/validate.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
@@ -1653,6 +1654,23 @@ PROOFS = [
         ("monitor", INDEX_METADATA, "Ok(get(bytes, rows, &[0x46, 0x53, 0x4d, 0x4e]))", "Ok(marker)", "postcondition not satisfied"),
         ("monitor", INDEX_METADATA, "        Ok(None)\n", "        Ok(link)\n", "postcondition not satisfied"),
         ("monitor", INDEX_METADATA, "        Ok(None)\n", "        Ok(get(bytes, rows, &[0x46, 0x53, 0x4d, 0x4e]))\n", "postcondition not satisfied"),
+    ]),
+    ("F82", "verus", "compat/verify/fori_components.rs", set(), [
+        ("scan", INDEX_COMPONENTS, "let mut start = prefix;", "let mut start = 0usize;", "invariant not satisfied before loop"),
+        ("scan", INDEX_COMPONENTS, "let mut level = depth;", "let mut level = 0usize;", "invariant not satisfied before loop"),
+        ("scan", INDEX_COMPONENTS, "find(suffix) else", "find(tail) else", "precondition not satisfied"),
+        ("scan", INDEX_COMPONENTS, "Ok((start, level))", "Ok((prefix, level))", "postcondition not satisfied"),
+        ("scan", INDEX_COMPONENTS, "Ok((start, level))", "Ok((start, depth))", "postcondition not satisfied"),
+        ("scan", INDEX_COMPONENTS, "Ok((start, level))", "Err(Failure::Invalid)", "postcondition not satisfied"),
+        ("scan", INDEX_COMPONENTS, "start + n, byte, level)?", "start + n, 47, level)?", "postcondition not satisfied"),
+        ("scan", INDEX_COMPONENTS, "start + n, byte, level)?", "start + n, byte, 128)?", "postcondition not satisfied"),
+        ("scan", INDEX_COMPONENTS, "start + n, byte, level)?", "start + n, byte, level).map_err(|_| Failure::Invalid)?", "postcondition not satisfied"),
+        ("scan", INDEX_COMPONENTS, "level += 1;", "level += 0;", "invariant not satisfied at end of loop body"),
+        ("scan", INDEX_COMPONENTS, "suffix.get(n + 1..)", "suffix.get(n..)", "invariant not satisfied at end of loop body"),
+        ("scan", INDEX_COMPONENTS, "suffix.get(n + 1..)", "suffix.get(suffix.len()..)", "invariant not satisfied at end of loop body"),
+        ("find", "compat/verify/fori_components.rs", "s[i] == 0 || s[i] == 47", "s[i] == 47", "invariant not satisfied at end of loop body"),
+        ("find", "compat/verify/fori_components.rs", "s[i] == 0 || s[i] == 47", "s[i] == 0", "invariant not satisfied at end of loop body"),
+        ("check", "compat/verify/fori_components.rs", "components::scan(tail, start, depth, find)", "components::scan(tail, start, 0, find)", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
