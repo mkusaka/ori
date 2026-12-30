@@ -1,5 +1,5 @@
-//! F93: serialization of the merged split-index stream, before extension forwarding.
-use super::{Flags, StatData, expand::{self, Plain}, row};
+//! F93–94: serialize merged split-index rows and recover the finished envelope.
+use super::{Flags, StatData, envelope, expand::{self, Plain}, forward, row, sections, stat_words};
 use vstd::prelude::*;
 verus! {
 
@@ -67,17 +67,17 @@ proof fn grow(rows: Seq<Entry>, ends: Seq<int>, old: Seq<u8>, new: Seq<u8>, pref
     }
 }
 
-fn stream<'a>(rows: &[Entry<'a>], bytes: Vec<u8>, initial: u32, empty: &'a [u8]) -> (result: Result<Plain<'a>, usize>)
-    requires empty@.len() == 0, 2 <= initial <= 4,
+fn stream<'a>(rows: &[Entry<'a>], builder: Plain<'a>) -> (result: Result<Plain<'a>, usize>)
+    requires builder.previous@.len() == 0, 2 <= builder.version <= 4, builder.count == 0,
         forall|i: int| 0 <= i < rows.len() ==> #[trigger] rows@[i].stage <= 3,
     ensures result is Ok <==> rows.len() <= u32::MAX &&
         (forall|i: int| 0 <= i < rows.len() ==> #[trigger] rows@[i].path@.len() > 0),
         result is Ok ==> {
             let out = result->Ok_0;
-            &&& out.count == rows.len() && out.version == version(rows@, rows.len() as int, initial)
-            &&& out.previous == previous(rows@, rows.len() as int, empty)
+            &&& out.count == rows.len() && out.version == version(rows@, rows.len() as int, builder.version)
+            &&& out.previous == previous(rows@, rows.len() as int, builder.previous)
             &&& exists|ends: Seq<int>| ends.len() == rows.len() + 1 &&
-                #[trigger] image(rows@, ends, out.bytes@, bytes@, empty, initial)
+                #[trigger] image(rows@, ends, out.bytes@, builder.bytes@, builder.previous, builder.version)
         },
         result is Err ==> {
             let i = result->Err_0;
@@ -85,7 +85,10 @@ fn stream<'a>(rows: &[Entry<'a>], bytes: Vec<u8>, initial: u32, empty: &'a [u8])
             &&& forall|k: int| 0 <= k < i ==> #[trigger] rows@[k].path@.len() > 0
         },
 {
-    let mut out = Plain { bytes, version: initial, previous: empty, count: 0 };
+    let ghost bytes = builder.bytes;
+    let ghost initial = builder.version;
+    let ghost empty = builder.previous;
+    let mut out = builder;
     let mut i = 0usize;
     let ghost mut ends = seq![bytes@.len() as int];
     assert(bytes@.take(bytes@.len() as int) =~= bytes@);
@@ -114,5 +117,86 @@ fn stream<'a>(rows: &[Entry<'a>], bytes: Vec<u8>, initial: u32, empty: &'a [u8])
         i += 1;
     }
     Ok(out)
+}
+
+proof fn span(old: Seq<u8>, body: Seq<u8>, a: int, b: int)
+    requires 12 <= a <= b <= old.len() <= body.len(), body.subrange(12, old.len() as int) == old.skip(12),
+    ensures body.subrange(a, b) == old.subrange(a, b),
+{
+    assert(body.subrange(a, b) =~= body.subrange(12, old.len() as int).subrange(a-12, b-12));
+    assert(old.subrange(a, b) =~= old.skip(12).subrange(a-12, b-12));
+}
+
+// Header backpatch and extension growth leave every field at its original endpoints.
+proof fn retained(rows: Seq<Entry>, ends: Seq<int>, old: Seq<u8>, body: Seq<u8>, prefix: Seq<u8>,
+    empty: &[u8], v: u32, i: int)
+    requires image(rows, ends, old, prefix, empty, v), prefix.len() == 12,
+        old.len() <= body.len(), body.subrange(12, old.len() as int) == old.skip(12),
+        0 <= i < ends.len()-1,
+    ensures 12 <= ends[i] < ends[i+1] <= old.len(),
+        field(body, ends[i], ends[i+1], rows[i], previous(rows, i, empty), v == 4),
+    decreases i,
+{
+    if i > 0 { retained(rows, ends, old, body, prefix, empty, v, i-1); }
+    reveal(field);
+    let start = ends[i];
+    let end = ends[i+1];
+    let name = start + row::width(rows[i].id@, rows[i].flags);
+    assert(field(old, start, end, rows[i], previous(rows, i, empty), v == 4));
+    span(old, body, start, name);
+    span(old, body, name, end);
+}
+
+fn recover_body(mut body: Vec<u8>, trailer: &[u8], v: u32, count: usize)
+    requires body@.len() >= 12, body@.take(4) == seq![b'D', b'I', b'R', b'C'],
+        2 <= v <= 4, stat_words::be(body@, 4) == v, stat_words::be(body@, 8) == count,
+{
+    let ghost original = body@;
+    body.extend_from_slice(trailer);
+    proof {
+        assert(body@.take(original.len() as int) =~= original);
+        assert(body@.skip(original.len() as int) =~= trailer@);
+        assert(original.take(4)[0] == b'D' && original.take(4)[1] == b'I');
+        assert(original.take(4)[2] == b'R' && original.take(4)[3] == b'C');
+        assert(envelope::be(body@, 4) == v);
+        assert(envelope::be(body@, 8) == count);
+    }
+    let result = envelope::read(&body, trailer.len());
+    assert(result is Ok);
+    let decoded = result.ok().unwrap();
+    assert(decoded.version == v && decoded.count == count);
+    assert(decoded.body@ == original && decoded.trailer@ == trailer@);
+    assert(decoded.rows@ =~= original.skip(12));
+}
+
+fn complete(rows: &[Entry], v: u32, source: &[u8], start: usize, end: usize,
+    consumed: usize, expected: usize, trailer: &[u8])
+    requires 2 <= v <= 4, start <= end <= source.len(),
+        forall|i: int| 0 <= i < rows.len() ==> #[trigger] rows@[i].stage <= 3,
+{
+    let Ok(ext) = sections::read(&source[start..end], end) else { return; };
+    let builder = expand::start(v);
+    let Ok(mut out) = stream(rows, builder) else { return; };
+    let ghost prior = out.bytes@;
+    let ok = expand::finish(&mut out, consumed, expected, &ext, source);
+    assert(ok is Some <==> consumed == expected);
+    if ok.is_none() {
+        assert(out.bytes@ == prior);
+        return;
+    }
+    proof {
+        let ends = choose|ends: Seq<int>| ends.len() == rows.len() + 1 &&
+            #[trigger] image(rows@, ends, prior, builder.bytes@, builder.previous, v);
+        assert(ends[0] == 12 && ends.last() == prior.len());
+        assert forall|i: int| 0 <= i < rows.len() implies
+            field(out.bytes@, #[trigger] ends[i], ends[i+1], rows@[i], previous(rows@, i, builder.previous), v == 4) by {
+            retained(rows@, ends, prior, out.bytes@, builder.bytes@, builder.previous, v, i);
+        }
+        assert(out.bytes@.skip(ends.last()) == forward::kept(ext@, source@, ext@.len() as int, true));
+        assert(out.bytes@.take(4) =~= builder.bytes@.take(4));
+        assert(out.bytes@.take(4) == seq![b'D', b'I', b'R', b'C']);
+        assert(out.version == version(rows@, rows.len() as int, v));
+    }
+    recover_body(out.bytes, trailer, out.version, rows.len());
 }
 }

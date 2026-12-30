@@ -56,7 +56,7 @@ impl<H: HashKind> Index<H> {
         }
         let read = |i| self.row(i);
         let mut next = additions::load(n, len, read)?;
-        let mut out = Plain { bytes: b"DIRC\0\0\0\0\0\0\0\0".to_vec(), previous: b"", version: self.version, count: 0 };
+        let mut out = expand::start(self.version);
         let ((), consumed) = base::scan(
             base.len(),
             &deleted,
@@ -82,12 +82,7 @@ impl<H: HashKind> Index<H> {
         )?
         .ok_or_else(bad)?;
         additions::drain(&mut next, len, (), read, |_| Ok(true), |(), e| out.push(e))?;
-        if consumed != n {
-            return Err(bad());
-        }
-        out.bytes.get_mut(4..8).ok_or_else(bad)?.copy_from_slice(&out.version.to_be_bytes());
-        out.bytes.get_mut(8..12).ok_or_else(bad)?.copy_from_slice(&out.count.to_be_bytes());
-        forward::copy::<true>(&self.extensions, &self.bytes, &mut out.bytes).ok_or_else(bad)?;
+        expand::finish(&mut out, consumed, n, &self.extensions, &self.bytes).ok_or_else(bad)?;
         encode::finish::<H>(&mut out.bytes, 0, self.checksum.is_null())?;
         Ok((Self::parse_at(out.bytes, time, nanos)?, deleted))
     }

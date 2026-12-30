@@ -913,6 +913,28 @@ fn split_round_trip_preserves_extension_bytes_but_not_old_offsets() -> Result<()
 }
 
 #[test]
+fn split_expansion_patches_the_merged_count_before_forwarding_extensions() -> Result<()> {
+    let base = Index::<Sha1>::parse(encoded(4, &[(b"dir/b", 0), (b"dir/d", 0)])?)?;
+    let kept = b"TREE\0\0\0\x04link";
+    let mut bytes = encoded(4, &[(b"dir/a", 0), (b"dir/c", 0)])?;
+    bytes.truncate(bytes.len() - Sha1::LEN);
+    bytes.extend_from_slice(b"IEOT\0\0\0\0link\0\0\0\x14");
+    bytes.extend_from_slice(base.checksum().as_bytes());
+    // Unknown optional tags are skipped by dispatch before forwarding.
+    bytes.extend_from_slice(b"TEST\0\0\0\x04link");
+    bytes.extend_from_slice(kept);
+    bytes.extend_from_slice(b"EOIE\0\0\0\0");
+    encode::finish::<Sha1>(&mut bytes, 0, false)?;
+    let expanded = Index::<Sha1>::parse(bytes)?.expand_split(&base)?;
+    let mut expected = encoded(4, &[(b"dir/a", 0), (b"dir/b", 0), (b"dir/c", 0), (b"dir/d", 0)])?;
+    expected.truncate(expected.len() - Sha1::LEN);
+    expected.extend_from_slice(kept);
+    encode::finish::<Sha1>(&mut expected, 0, false)?;
+    assert_eq!(expanded.as_bytes(), expected);
+    Ok(())
+}
+
+#[test]
 fn split_base_scan_keeps_additions_pending_across_deleted_slots() -> Result<()> {
     let base = Index::<Sha1>::parse(encoded(4, &[(b"b", 0), (b"d", 0), (b"f", 0), (b"h", 0)])?)?;
     let additions = [b"a", b"c", b"e", b"g", b"i"];

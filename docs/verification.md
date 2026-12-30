@@ -2358,6 +2358,29 @@ allocation succeeds and inputs remain available. It does not establish the
 selection of the input stream, validation of path contents, final DIRC
 backpatch, extension forwarding, checksum or reparse.
 
+### F94 — finish the expanded split-index body (F70 root)
+
+`Index::expand_at` uses `split/expand.rs::start` and `finish` around F93.
+The initial builder has a twelve-byte DIRC header, the requested version,
+zero rows and an empty predecessor. `finish` checks the consumed replacement
+count against the expected count, not the merged row count. A mismatch or a
+short header leaves the bytes unchanged. On success it patches the version
+and merged count with `stat_words::bytes`, preserves the signature and all
+row bytes, and calls `split/forward.rs::copy::<true>` at the old end.
+
+`compat/verify/expanded_rows.rs` feeds the builder through F93, using the
+extension ranges returned by `sections::read` on a supplied source interval.
+For successfully serialized streams, each field remains at its original
+endpoints after the backpatch. Immediately after the last endpoint (byte 12
+for zero rows) come exactly the recorded extensions in order, except `link`,
+`IEOT` and `EOIE`. F35 skips unknown optional tags before forwarding.
+Appending arbitrary trailer bytes and calling the real
+`envelope::read` with their width recovers the promoted version, merged
+count, body, post-header slice and trailer. This checks framing, not the
+hash algorithm, row or extension reparse, or how the caller selects the
+source interval, replacement counts and merged input stream. As in F93,
+allocation is assumed to succeed.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
