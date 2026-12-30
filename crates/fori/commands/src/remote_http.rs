@@ -2,6 +2,7 @@
 //! the private binary protocol between fori and its HTTP process.
 use crate::{Context, ExitStatus, Standalone, output_error, transfer};
 use fori_core::{Error, Result};
+use fori_net::http_settings::IpFamily;
 use fori_repo::Config;
 use std::{
     ffi::{OsStr, OsString},
@@ -49,6 +50,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
     let mut refs: Option<(bool, fori_net::session::HttpRefs)> = None;
     let mut object_format = false;
     let mut verbose = false;
+    let mut family = IpFamily::All;
     loop {
         line.clear();
         input.by_ref().take(131073).read_until(b'\n', &mut line).map_err(|e| Error::io("read", "stdin", e))?;
@@ -78,6 +80,20 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 // In stateless mode the caller controls progress through the request packets.
                 b"progress" if matches!(value, b"true" | b"false") => b"ok\n",
                 b"progress" => b"error invalid value\n",
+                b"family" => {
+                    let selected = match value {
+                        b"ipv4" => Some(IpFamily::V4),
+                        b"ipv6" => Some(IpFamily::V6),
+                        b"all" => Some(IpFamily::All),
+                        _ => None,
+                    };
+                    if let Some(selected) = selected {
+                        family = selected;
+                        b"ok\n"
+                    } else {
+                        b"error invalid value\n"
+                    }
+                }
                 b"verbosity" => {
                     match std::str::from_utf8(value).ok().and_then(|s| s.trim_start_matches(' ').parse::<i32>().ok()) {
                         Some(level) => {
@@ -109,7 +125,8 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             let listing = if let Some((_, listing)) = refs.take() {
                 listing
             } else {
-                let settings = transfer::http::authenticated(config, cwd, url)?;
+                let mut settings = transfer::http::authenticated(config, cwd, url)?;
+                settings.family = family;
                 let target = transfer::anonymize(url);
                 if push {
                     settings.list_for_push(cwd, &target, version, normal_ref)
@@ -124,7 +141,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 out.write_all(b"fallback\n").map_err(output_error)?;
             } else {
                 listing
-                    .connect(line.ends_with(b"git-upload-archive"), verbose, &mut input, out)
+                    .connect(line.ends_with(b"git-upload-archive"), verbose, family, &mut input, out)
                     .map_err(transfer::transport_error)?;
                 return Ok(ExitStatus::Success);
             }
@@ -144,7 +161,8 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 listing.finish().map_err(transfer::transport_error)?;
             }
             let file = cwd.join(OsStr::from_bytes(name));
-            let options = transfer::http::authenticated(config, cwd, url)?;
+            let mut options = transfer::http::authenticated(config, cwd, url)?;
+            options.family = family;
             crate::effects::download::Download::get(options, cwd, url, &file)?;
             out.write_all(b"\n").map_err(output_error)?;
         }

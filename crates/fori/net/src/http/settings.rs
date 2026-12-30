@@ -28,6 +28,9 @@ pub trait Credentials: Send + Sync {
 #[path = "policy.rs"]
 mod policy;
 pub use policy::Tls;
+#[path = "../../tls/src/family.rs"]
+mod family;
+pub use family::IpFamily;
 #[path = "target.rs"]
 mod target;
 pub use target::Target;
@@ -71,6 +74,7 @@ pub struct Settings {
     pub tls: Option<Tls>,
     pub credentials: Option<Box<dyn Credentials>>,
     pub follow: u8,
+    pub family: IpFamily,
     pub post_buffer: u64,
     pub report_post: bool,
     pub headers: Vec<Vec<u8>>,
@@ -91,6 +95,7 @@ impl Default for Settings {
             original_only: false,
             tls: None,
             follow: 1,
+            family: IpFamily::All,
             post_buffer: 16 * 65520,
             report_post: false,
             headers: Vec::new(),
@@ -124,6 +129,7 @@ impl Settings {
         // Old helpers reject an unknown redirect mode instead of mistaking
         // the optional address for a URL or an extra header.
         let flags = self.follow
+            | ((self.family as u8) << 2)
             | (u8::from(self.resolve.is_some()) << 7)
             | (u8::from(self.tls.is_some()) << 6)
             | (u8::from(self.retry.attempts > 0) << 5)
@@ -233,7 +239,8 @@ impl Settings {
             original_only: follow & 16 != 0,
             tls,
             resolve,
-            follow: follow & 15,
+            follow: follow & 3,
+            family: IpFamily::try_from((follow >> 2) & 3)?,
             post_buffer: u64::from_be_bytes(size),
             report_post: report_post == 1,
             headers,
@@ -315,6 +322,21 @@ mod tests {
         }
         settings.retry.status_codes(b"");
         assert!(!settings.retry.allows(429));
+        Ok(())
+    }
+
+    #[test]
+    fn family_keeps_redirect_policy() -> io::Result<()> {
+        for family in [IpFamily::All, IpFamily::V4, IpFamily::V6] {
+            for follow in 0..=2 {
+                let mut wire = Vec::new();
+                Settings { family, follow, original_only: true, ..Settings::default() }.send(&mut wire)?;
+                let parsed = Settings::receive(&mut wire.as_slice())?;
+                assert_eq!((parsed.family, parsed.follow, parsed.original_only), (family, follow, true));
+                wire[0] |= 12;
+                assert!(Settings::receive(&mut wire.as_slice()).is_err());
+            }
+        }
         Ok(())
     }
 

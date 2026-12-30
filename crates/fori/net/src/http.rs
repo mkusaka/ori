@@ -16,6 +16,7 @@ pub enum Protocol {
 }
 pub use super::body::Body;
 use super::{
+    http_settings::IpFamily,
     invalid,
     runtime::{Io, Spawn},
     unsupported,
@@ -76,6 +77,7 @@ pub struct Client<C> {
     strict: bool,
     post_buffer: usize,
     pub(crate) verbose_read: bool,
+    family: IpFamily,
     origin: Option<Uri>,
     proxy: Option<Uri>,
     socks: Option<std::path::PathBuf>,
@@ -599,6 +601,7 @@ where
             strict: false,
             post_buffer: 16 * LARGE_PACKET,
             verbose_read: false,
+            family: IpFamily::All,
             origin: None,
             proxy: None,
             socks: None,
@@ -684,10 +687,22 @@ where
         }
         Ok(self)
     }
+    /// Restrict DNS answers at the TCP hop without changing the request authority.
+    pub fn set_family(&mut self, family: IpFamily) {
+        if self.family != family {
+            // A list may have left a reusable connection on the other family.
+            *self.active.get_mut() = None;
+            self.family = family;
+        }
+    }
+
     async fn open(&self, url: &Uri) -> io::Result<Sender> {
         // Substitute only the TCP destination. Host, credential scope and
         // redirect checks always see the original authority.
         let resolved = self.resolved.as_ref().filter(|_| self.origin.as_ref().is_some_and(|base| same(base, url)));
+        if self.socks.is_some() && self.family == IpFamily::V6 {
+            return Err(unsupported("IPv6 over SOCKS4"));
+        }
         if let Some(path) = &self.socks
             && url.scheme_str() == Some("http")
         {
@@ -702,7 +717,7 @@ where
             let (socket, version) = tunnel::open(
                 url,
                 origin,
-                policy,
+                (policy, self.family),
                 resolved,
                 self.proxy.as_ref(),
                 self.proxy_login.as_ref(),
@@ -710,6 +725,28 @@ where
             )
             .await?;
             return Self::handshake(socket, version).await;
+        }
+        if self.family != IpFamily::All && url.scheme_str() == Some("http") {
+            let hop = self.proxy.as_ref().unwrap_or(url);
+            let host = hop.host().ok_or_else(|| invalid("missing host"))?.trim_matches(['[', ']']);
+            let address = if self.proxy.is_none() {
+                resolved
+                    .and_then(Uri::host)
+                    .map(|s| s.trim_matches(['[', ']']).parse().map_err(io::Error::other))
+                    .transpose()?
+            } else {
+                None
+            };
+            let addresses = self.family.resolve(host, hop.port_u16().unwrap_or(80), address).await?;
+            let mut last = invalid("no matching HTTP address");
+            for addr in addresses {
+                let target = format!("http://{addr}/").parse().map_err(io::Error::other)?;
+                match (self.connect)(target).await {
+                    Ok((socket, version)) => return Self::handshake(socket, version).await,
+                    Err(error) => last = error,
+                }
+            }
+            return Err(last);
         }
         let (socket, version) = (self.connect)(self.proxy.as_ref().or(resolved).unwrap_or(url).clone()).await?;
         Self::handshake(socket, version).await

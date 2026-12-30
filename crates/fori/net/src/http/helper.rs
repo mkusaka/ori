@@ -124,7 +124,8 @@ fn run(optional: &mut bool) -> io::Result<()> {
             let mut choice = [0];
             input.read_exact(&mut choice)?;
             verbose_read = choice[0] & 0x80 != 0;
-            match choice[0] & 0x7f {
+            rpc.set_family(fori_net::http_settings::IpFamily::try_from((choice[0] >> 4) & 7)?);
+            match choice[0] & 0x0f {
                 0 => (),
                 3 => rpc = rpc.into_archive()?,
                 _ => return Err(bad()),

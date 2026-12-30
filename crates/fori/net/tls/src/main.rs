@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 mod config;
+pub mod family;
 mod socks;
+use family::IpFamily;
 use rustls::pki_types::ServerName;
 use smol::{
     Async,
@@ -85,7 +87,8 @@ async fn run() -> io::Result<()> {
     let mut header = [0; 6];
     input.read_exact(&mut header)?;
     let socks = &header[..4] == b"TLS2";
-    if !socks && &header[..4] != b"TLS1" || header[4] > 3 {
+    let family = IpFamily::try_from(header[4] >> 2)?;
+    if !socks && &header[..4] != b"TLS1" || socks && family == IpFamily::V6 {
         return Err(invalid());
     }
     let paths = [field(&mut input)?, field(&mut input)?, field(&mut input)?, field(&mut input)?];
@@ -115,15 +118,20 @@ async fn run() -> io::Result<()> {
         return serve(input, socket, config, name).await;
     }
     let socket = if !proxy.is_empty() {
-        let mut socket = TcpStream::connect(std::str::from_utf8(&proxy).map_err(|_| invalid())?)
+        let (proxy_host, proxy_port) =
+            std::str::from_utf8(&proxy).map_err(|_| invalid())?.rsplit_once(':').ok_or_else(invalid)?;
+        let addresses = family
+            .resolve(proxy_host.trim_matches(['[', ']']), proxy_port.parse().map_err(|_| invalid())?, None)
+            .await?;
+        let mut socket = TcpStream::connect(addresses.as_slice())
             .await
             .map_err(|_| io::Error::other("could not connect to HTTP proxy"))?;
         tunnel(&mut socket, &host, port, &login).await?;
         socket
-    } else if address.is_empty() {
-        TcpStream::connect((host.as_str(), port)).await?
     } else {
-        TcpStream::connect((address.parse::<IpAddr>().map_err(|_| invalid())?, port)).await?
+        let address = if address.is_empty() { None } else { Some(address.parse::<IpAddr>().map_err(|_| invalid())?) };
+        let addresses = family.resolve(&host, port, address).await?;
+        TcpStream::connect(addresses.as_slice()).await?
     };
     socket.set_nodelay(true)?;
     serve(input, socket, config, name).await

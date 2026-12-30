@@ -185,6 +185,7 @@ impl Rpc {
             .tls(settings.tls)
             .resolve(&base, settings.resolve)?
             .configure(&base, &settings.proxy, &settings.headers)?;
+        client.set_family(settings.family);
         client.retry = settings.retry;
         client.retry_trace = Some(retry_trace);
         client.original_only = settings.original_only;
@@ -208,6 +209,10 @@ impl Rpc {
             }
         };
         Ok(Self { client, target, prefix, body, speed })
+    }
+
+    pub fn set_family(&mut self, family: crate::http_settings::IpFamily) {
+        self.client.set_family(family);
     }
 
     /// Archive uses the same discovery, effective repository and authenticated client.

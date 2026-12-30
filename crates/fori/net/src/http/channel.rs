@@ -73,6 +73,7 @@ impl HttpRefs {
         self,
         archive: bool,
         verbose: bool,
+        family: crate::http_settings::IpFamily,
         input: &mut impl BufRead,
         out: &mut dyn Write,
     ) -> io::Result<()> {
@@ -88,8 +89,8 @@ impl HttpRefs {
         let Channel::Stateless(response, _) = &mut channel else {
             return Err(crate::invalid("expected HTTP response"));
         };
-        // Options can change after list, so send verbosity at selection, not discovery.
-        let selector = (if archive { 3 } else { 0 }) | (u8::from(verbose) << 7);
+        // Options can change after list. Select the family again before the first POST.
+        let selector = (if archive { 3 } else { 0 }) | ((family as u8) << 4) | (u8::from(verbose) << 7);
         response.get_mut().inner_mut().input.write_all(&[selector])?;
         if archive {
             let mut channel = channel.streaming_pack();

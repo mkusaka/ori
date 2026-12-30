@@ -1,4 +1,4 @@
-use super::super::http_settings::Tls;
+use super::super::http_settings::{IpFamily, Tls};
 use super::{invalid, same};
 use hyper::{Uri, header::HeaderValue};
 use smol::{
@@ -45,14 +45,14 @@ impl AsyncWrite for Tunnel {
 pub(super) async fn open(
     url: &Uri,
     origin: &Uri,
-    policy: &Tls,
+    (policy, family): (&Tls, IpFamily),
     resolved: Option<&Uri>,
     proxy: Option<&Uri>,
     login: Option<&HeaderValue>,
     socks: Option<&std::path::Path>,
 ) -> io::Result<(Tunnel, hyper::Version)> {
     let (mut flags, paths) = policy.transport(same(url, origin));
-    flags[0] |= u8::from(policy.http2) << 1;
+    flags[0] |= (u8::from(policy.http2) << 1) | ((family as u8) << 2);
     let host = url.host().ok_or_else(|| invalid("missing HTTPS host"))?.trim_matches(['[', ']']);
     let port = url.port_u16().unwrap_or(443).to_string();
     let address = resolved.and_then(Uri::host).unwrap_or_default().trim_matches(['[', ']']);
