@@ -786,12 +786,11 @@ fn prepare<'a>(
     if !references.is_empty() {
         if local.is_none()
             && !opts.dissociate
-            && (opts.depth.is_some()
-                || opts.filter.is_some()
+            && (opts.filter.is_some()
                 || config.raw("core.alternaterefscommand").is_some()
                 || config.get("core.alternaterefsprefixes").is_some_and(|s| s.iter().any(|b| b"*?[".contains(b))))
         {
-            return Err(Error::unsupported("non-local clone reference with partial history or custom enumeration"));
+            return Err(Error::unsupported("non-local clone reference with filter or custom enumeration"));
         }
         let source_args = reference::protected(cwd, config, overrides);
         let mut dirs = Vec::new();
@@ -1212,6 +1211,7 @@ fn download<'a, H: HashKind>(
     }
     let mut options = receive::options::<H>(&ctx, true)?;
     options.clone_source(opts.reject_shallow);
+    options.borrowed_depth = opts.depth.is_some() && !opts.alternates.is_empty();
     if let Some(filter) = opts.filter {
         options.filter = filter;
         receive::register(&ctx, remote.name, filter, opts.auto_filter)?;
@@ -1263,7 +1263,9 @@ fn download<'a, H: HashKind>(
         }
         let seeded: std::collections::BTreeMap<_, _> = seeds.iter().flatten().map(|(name, id)| (name, *id)).collect();
         let mut haves = seeded.into_values().collect();
-        if !opts.alternates.is_empty() {
+        // On a depth request negotiate::offers enumerates the alternates;
+        // their tips must not become connectivity stops.
+        if opts.depth.is_none() && !opts.alternates.is_empty() {
             crate::rev_list::alternate_refs(&ctx, &store, &mut haves)?;
         }
         if opts.filter.is_some() && !bare && !opts.no_checkout {
@@ -1278,7 +1280,10 @@ fn download<'a, H: HashKind>(
                 _ => error,
             })?;
         options.checkout_commit = None;
-        if !opts.alternates.is_empty() {
+        // Explicit depth forces receive to check every want through the
+        // negotiated boundary, including borrowed trees. A full walk here
+        // would incorrectly require parents beyond that boundary.
+        if opts.depth.is_none() && !opts.alternates.is_empty() {
             connectivity::check(&store, &tips)?;
         }
         pack

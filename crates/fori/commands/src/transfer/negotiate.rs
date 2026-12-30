@@ -355,6 +355,31 @@ pub(super) fn offers<H: HashKind>(
     Ok(commits)
 }
 
+// A depth request uses a single fetch_with RPC. Fill its first have window
+// from history so a diverged reference can still expose a common parent.
+pub(super) fn clone_window<H: HashKind>(
+    session: &Session<H>,
+    store: &ObjectStore<H>,
+    algorithm: Algorithm,
+    tips: &mut Vec<Id<H>>,
+) -> Result<()> {
+    const INITIAL_FLUSH: usize = 16;
+    if tips.is_empty() || tips.len() >= INITIAL_FLUSH || !session.supports_rounds() {
+        return Ok(());
+    }
+    let mut history = History::new(store, Default::default());
+    let mut queue = Queue::default();
+    for tip in tips.drain(..) {
+        let pos = history.position(tip)?;
+        queue.enqueue(&mut history, pos, State::default())?;
+    }
+    while tips.len() < INITIAL_FLUSH {
+        let Some(id) = queue.next(&mut history, algorithm, session)? else { break };
+        tips.push(id);
+    }
+    Ok(())
+}
+
 pub(super) fn start_with<H: HashKind>(
     mut session: Session<H>,
     store: &ObjectStore<H>,

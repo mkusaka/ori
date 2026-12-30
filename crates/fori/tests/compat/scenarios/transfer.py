@@ -3045,6 +3045,98 @@ def clone_depth_replace(r):
     r.setup('-C', '../short', 'fsck', '--strict')
 
 
+def clone_reference_depth(r, mode):
+    clone_source(r)
+    commits = [r.setup('rev-parse', 'HEAD').strip()]
+    cut = {'empty': 0, 'boundary': 4, 'full': 5, 'revision': 4, 'diverged': 4}.get(mode, 2)
+    if not cut:
+        r.setup('init', '-q', '-b', 'main', '../borrow')
+    for n in range(2, 6):
+        if mode == 'since':
+            r.env['GIT_COMMITTER_DATE'] = str(1700000000 + 2*n) + ' +0000'
+        r.write('a', str(n).encode() + b'\n')
+        r.setup('commit', '-qam', 'change ' + str(n))
+        commits.append(r.setup('rev-parse', 'HEAD').strip())
+        if n == cut:
+            r.setup('clone', '-q', '--no-hardlinks', '.', '../borrow')
+    if mode == 'multiple':
+        r.setup('clone', '-q', '--no-hardlinks', '.', '../second')
+    if mode == 'tagged':
+        r.setup('-C', '../borrow', 'tag', '-am', 'base', 'base')
+    if mode == 'diverged':
+        r.setup('-C', '../borrow', 'remote', 'remove', 'origin')
+        r.setup('-C', '../borrow', 'commit', '-qm', 'other tip', '--allow-empty')
+    reference = r.setup('-C', '../borrow', 'rev-parse', 'HEAD').strip() if cut else None
+    flags = ['--depth=2']
+    tip, count = commits[4], 2
+    if mode == 'exclude':
+        r.setup('branch', 'floor', commits[1].decode())
+        flags = ['--shallow-exclude=floor']
+        count = 3
+    elif mode == 'since':
+        flags = ['--shallow-since=2023-11-14T22:13:27Z']
+    elif mode == 'deep':
+        flags = ['--depth=9']
+        count = 5
+    elif mode == 'revision':
+        flags.append('--revision=' + commits[3].decode())
+        tip = commits[3]
+    elif mode == 'one':
+        flags = ['--depth=1', '--no-checkout']
+        count = 1
+    elif mode == 'bare':
+        flags.append('--bare')
+    elif mode == 'branches':
+        r.setup('branch', 'other', commits[2].decode())
+        flags.append('--no-single-branch')
+    source = r.root.as_uri()
+    if mode == 'ssh':
+        ssh_script(r)
+        source = 'fixture:' + str(r.root)
+    dst = '../copy/.git' if mode == 'bare' else '../copy'
+    option = '--reference-if-able' if mode == 'optional' else '--reference'
+    names = [] if mode == 'plain' else ['borrow']
+    if mode == 'multiple':
+        names.append('second')
+    references = [arg for name in names for arg in (option, '../' + name)]
+    config = ['-c', 'protocol.version=0' if mode == 'legacy' else 'protocol.version=2']
+    if mode == 'noop':
+        config.extend(['-c', 'fetch.negotiationAlgorithm=noop'])
+    if mode in ('prefix', 'tagged'):
+        prefix = 'refs/tags/' if mode == 'tagged' else 'refs/heads/absent'
+        config.extend(['-c', 'core.alternateRefsPrefixes=' + prefix])
+    packets = yield from fetch_packets(r, *config, 'clone', '-q', *references, *flags, source, dst)
+    haves = [line.split(b'> have ')[1] for line in packets.splitlines() if b'> have ' in line]
+    if mode in ('empty', 'noop', 'prefix', 'plain'):
+        assert not haves, haves
+    else:
+        assert reference in haves, haves
+        if mode == 'diverged':
+            assert haves == [reference, *reversed(commits[:cut])], haves
+    assert any(b'> want ' + tip in line for line in packets.splitlines())
+    def get(*args):
+        return r.setup('-C', dst, *args).strip()
+    assert get('rev-parse', 'HEAD') == tip
+    assert get('rev-list', '--count', 'HEAD') == str(count).encode()
+    assert get('rev-parse', '--is-shallow-repository') == (b'false' if count == 5 else b'true')
+    git = r.base/'copy/.git'
+    alternates = git/'objects/info/alternates'
+    if names:
+        paths = [(r.base/name/'.git/objects').resolve() for name in names]
+        assert alternates.read_bytes() == b''.join(str(path).encode() + b'\n' for path in paths)
+    else:
+        assert not alternates.exists()
+    shallow = git/'shallow'
+    roots = [] if count == 5 else [commits[commits.index(tip) + 1 - count]]
+    if mode == 'branches':
+        roots.append(commits[1])
+        assert get('rev-parse', 'refs/remotes/origin/other') == commits[2]
+    assert (shallow.read_bytes().splitlines() if shallow.exists() else []) == sorted(roots)
+    if mode not in ('one', 'bare'):
+        assert (r.base/'copy/a').read_bytes() == r.setup('show', tip.decode() + ':a')
+    get('fsck', '--full', '--strict')
+
+
 def clone_references(r, flags, expected):
     clone_source(r)
     for name in ['one', 'two', 'three']:
@@ -6322,6 +6414,25 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'clone.reference-local-skip': lambda r: clone_skipped_reference(r, True),
          'clone.reference-depth-skip': lambda r: clone_skipped_reference(r, False),
          'clone.reference-contact': lambda r: clone_reference_contact(r, False),
+         'clone.borrow-empty': lambda r: clone_reference_depth(r, 'empty'),
+         'clone.borrow-boundary': lambda r: clone_reference_depth(r, 'boundary'),
+         'clone.borrow-full': lambda r: clone_reference_depth(r, 'full'),
+         'clone.borrow-deep': lambda r: clone_reference_depth(r, 'deep'),
+         'clone.borrow-one': lambda r: clone_reference_depth(r, 'one'),
+         'clone.borrow-optional': lambda r: clone_reference_depth(r, 'optional'),
+         'clone.borrow-bare': lambda r: clone_reference_depth(r, 'bare'),
+         'clone.borrow-ssh': lambda r: clone_reference_depth(r, 'ssh'),
+         'clone.borrow-exclude': lambda r: clone_reference_depth(r, 'exclude'),
+         'clone.borrow-revision': lambda r: clone_reference_depth(r, 'revision'),
+         'clone.borrow-branches': lambda r: clone_reference_depth(r, 'branches'),
+         'clone.borrow-diverged': lambda r: clone_reference_depth(r, 'diverged'),
+         'clone.borrow-noop': lambda r: clone_reference_depth(r, 'noop'),
+         'clone.borrow-prefix': lambda r: clone_reference_depth(r, 'prefix'),
+         'clone.borrow-plain': lambda r: clone_reference_depth(r, 'plain'),
+         'clone.borrow-multiple': lambda r: clone_reference_depth(r, 'multiple'),
+         'clone.borrow-tagged': lambda r: clone_reference_depth(r, 'tagged'),
+         'clone.borrow-since': lambda r: clone_reference_depth(r, 'since'),
+         'clone.borrow-legacy': lambda r: clone_reference_depth(r, 'legacy'),
          'clone.reference-mixed': lambda r: clone_reference_contact(r, True),
          'clone.settings': clone_settings,
          'clone.dissociate': clone_dissociate,
