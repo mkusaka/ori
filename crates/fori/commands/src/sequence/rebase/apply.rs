@@ -24,7 +24,7 @@ pub(super) struct Session<'a, H: HashKind> {
     pub original: Id<H>,
     pub onto: Id<H>,
     pub before: Ready<H>,
-    pub saved: Option<Id<H>>,
+    pub saved: Option<super::Receipt<H>>,
 }
 
 pub(super) fn envelope<H: HashKind>(mail: &[u8]) -> Result<Id<H>> {
@@ -179,7 +179,7 @@ impl<H: HashKind> Session<'_, H> {
             eprintln!("error: no valid current patch in rebase-apply; verify HEAD and the original branch");
             return refuse(snapshot);
         }
-        let restore = saved.map(|id| crate::pull::autostash::Saved::resume(ctx, id)).transpose()?;
+        let restore = saved.map(|receipt| crate::pull::autostash::Saved::resume(ctx, receipt.id)).transpose()?;
         let patch = crate::am::decode_options(&required("apply-opt")?)?;
         crate::apply::validate_mail_options(ctx, &patch)?;
         if ctx.repo.config.boolean("commit.gpgsign", false)? {
@@ -412,11 +412,12 @@ impl<H: HashKind> Session<'_, H> {
             // Applying progress on stdout precedes the autostash result on stderr.
             ctx.out.flush().map_err(crate::output_error)?;
             super::check_saved(ctx, true, self.saved)?;
+            journal.verify()?;
             super::check_restore(ctx, refs, self.branch, tip)?;
             stash.apply_detached(ctx)?;
         }
         super::check_saved(ctx, true, self.saved)?;
-        state::retire_rebase_with(self.dir, self.saved, || journal.verify())?;
+        state::retire_rebase_with(self.dir, self.saved.map(|s| s.id), || journal.verify())?;
         Ok(ExitStatus::Success)
     }
 }

@@ -436,7 +436,7 @@ struct Original<'a, H: HashKind> {
     previous_orig: Option<Id<H>>,
     checkout: Ready<H>,
     checkout_name: &'a [u8],
-    saved: Option<Id<H>>,
+    saved: Option<Receipt<H>>,
     branch: &'a [u8],
     updates: updates::Updates<H>,
     labels: topology::Labels<H>,
@@ -770,7 +770,7 @@ fn clean_saved<H: HashKind>(
     image: &stage::Snapshot<H>,
     id: Id<H>,
     apply: bool,
-) -> Result<()> {
+) -> Result<Receipt<H>> {
     let receipt = format!("{id}\n");
     if apply {
         state::Apply::create(ctx)?;
@@ -778,11 +778,13 @@ fn clean_saved<H: HashKind>(
     } else {
         state::RebaseDir::create_saved(ctx, receipt.as_bytes())?;
     }
+    let dir = ctx.repo.layout.git_dir.join(if apply { "rebase-apply" } else { "rebase-merge" });
+    let saved = Receipt::read(&dir)?.filter(|saved| saved.id == id).ok_or_else(|| changed_stash(id))?;
     let hex = id.hex();
     let short = revision::abbreviated(machine.objects, id, &hex, machine.minimum)?;
     ctx.line(&[b"Created autostash: ".as_slice(), short].concat())?;
     ctx.out.flush().map_err(crate::output_error)?;
-    check_saved(ctx, apply, Some(id))?;
+    check_saved(ctx, apply, Some(saved))?;
     check_checkout(machine.refs, checkout_name, checkout.tip)?;
     if !image.unchanged(&ctx.repo.layout.index_file) {
         return Err(Error::invalid("repository changed while stashing"));
@@ -790,26 +792,53 @@ fn clean_saved<H: HashKind>(
     if !switch::restore_saved(ctx, machine.objects, checkout.tree, switch::Operation::DiscardTracked)? {
         return Err(Error::invalid("could not reset --hard"));
     }
-    Ok(())
+    check_saved(ctx, apply, Some(saved))?;
+    Ok(saved)
 }
 
-// A hook can replace the receipt without changing HEAD. Never adopt its stash
-// or retire the replacement as part of this replay.
-fn check_saved<H: HashKind>(ctx: &Context<'_>, apply: bool, saved: Option<Id<H>>) -> Result<()> {
+// A hook can replace a receipt with the same bytes, or move the journal.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Receipt<H: HashKind> {
+    id: Id<H>,
+    file: crate::prune_packed::Stamp,
+    directory: (u64, u64),
+}
+
+fn changed_stash<H: HashKind>(id: Id<H>) -> Error {
+    Error::invalid(format!(
+        "autostash changed during rebase; verify the original commit {id} instead of using the current receipt"
+    ))
+}
+
+impl<H: HashKind> Receipt<H> {
+    fn read(dir: &std::path::Path) -> Result<Option<Self>> {
+        use crate::prune_packed::Stamp;
+        let path = dir.join("autostash");
+        let Some(file) = Stamp::get(&path)? else { return Ok(None) };
+        let directory = journal::identity(dir)?;
+        let (bytes, meta) = crate::bounded::Budget::new(64 * 1024 * 1024).regular_file(&path)?;
+        if file != Stamp::from_metadata(&meta) || !file.matches(&path) || directory != journal::identity(dir)? {
+            return Err(Error::invalid("autostash changed while reading the rebase journal"));
+        }
+        Ok(Some(Self { id: Id::parse(bytes.trim_ascii_end())?, file, directory }))
+    }
+}
+
+fn check_saved<H: HashKind>(ctx: &Context<'_>, apply: bool, saved: Option<Receipt<H>>) -> Result<()> {
     let dir = ctx.repo.layout.git_dir.join(if apply { "rebase-apply" } else { "rebase-merge" });
-    let raw = super::resume::read(&dir, "autostash").inspect_err(|_| {
-        if let Some(id) = saved {
+    let current = Receipt::read(&dir).inspect_err(|_| {
+        if let Some(Receipt { id, .. }) = saved {
             eprintln!("hint: Verify the original autostash {id} before restoring.");
         }
     })?;
-    match (saved, raw) {
+    match (saved, current) {
         (None, None) => Ok(()),
-        (Some(id), Some(bytes)) if Id::<H>::from_hex(bytes.trim_ascii_end()) == Some(id) => {
-            super::check_locks([dir.join("autostash.lock")])
-        }
-        (Some(id), _) => Err(Error::invalid(format!(
-            "autostash changed during rebase; verify the original commit {id} instead of using the current receipt"
+        (Some(old), Some(now)) if old == now => super::check_locks([dir.join("autostash.lock")]),
+        (Some(old), Some(now)) if apply && old.id == now.id => Err(Error::invalid(format!(
+            "apply rebase state changed; verify the original autostash {} before restoring",
+            old.id
         ))),
+        (Some(receipt), _) => Err(changed_stash(receipt.id)),
         (None, Some(_)) => Err(Error::invalid("unexpected autostash appeared during rebase")),
     }
 }
@@ -818,10 +847,10 @@ fn finish_saved<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
     checkout: (&[u8], Id<H>),
-    saved: Option<Id<H>>,
+    saved: Option<Receipt<H>>,
     apply: bool,
 ) -> Result<()> {
-    if let Some(id) = saved {
+    if let Some(Receipt { id, .. }) = saved {
         let stash = crate::pull::autostash::Saved::resume(ctx, id)?;
         check_saved(ctx, apply, saved)?;
         check_restore(ctx, refs, checkout.0, checkout.1)?;
@@ -829,7 +858,7 @@ fn finish_saved<H: HashKind>(
     }
     if apply || saved.is_some() {
         check_saved(ctx, apply, saved)?;
-        if let Some(id) = saved {
+        if let Some(Receipt { id, .. }) = saved {
             state::RebaseDir::finish_saved(ctx, id, apply)?;
         } else {
             let dir = ctx.repo.layout.git_dir.join("rebase-apply");
@@ -1191,10 +1220,12 @@ fn start<H: HashKind>(
         if let Some(fetch) = deferred {
             fetch.publish_pull(ctx)?;
         }
-        let saved = capture(ctx, &machine, request.autostash)?;
-        if let Some(id) = saved {
-            clean_saved(ctx, &machine, Ready { tip: current, tree: old }, checkout.0, &image, id, false)?;
-        } else if let Some(updates) = refresh {
+        let saved = capture(ctx, &machine, request.autostash)?
+            .map(|id| clean_saved(ctx, &machine, Ready { tip: current, tree: old }, checkout.0, &image, id, false))
+            .transpose()?;
+        if saved.is_none()
+            && let Some(updates) = refresh
+        {
             crate::effects::index::LockedIndex::after_preflight(ctx, image)?.check(ctx, updates)?.publish(ctx)?;
         }
         if let Some((name, target)) = target {
@@ -1381,9 +1412,14 @@ fn start<H: HashKind>(
         machine.objects = &fetched;
     }
     // The pre-rebase hook sees the clean checkout and only the stash receipt.
-    if let Some(id) = captured {
-        clean_saved(ctx, &machine, Ready { tip: current, tree: old }, checkout.0, &image, id, mails.is_some())?;
-    } else if let Some(updates) = refresh {
+    let captured = captured
+        .map(|id| {
+            clean_saved(ctx, &machine, Ready { tip: current, tree: old }, checkout.0, &image, id, mails.is_some())
+        })
+        .transpose()?;
+    if captured.is_none()
+        && let Some(updates) = refresh
+    {
         crate::effects::index::LockedIndex::after_preflight(ctx, image)?.check(ctx, updates)?.publish(ctx)?;
     }
     let hook_arg = if request.root { b"--root".as_slice() } else { request.upstream };
@@ -1490,7 +1526,7 @@ fn start<H: HashKind>(
         check_orig()?;
         updates.check(ctx)?;
         if matches!(&edited, Ok(edit::Edited::Cancelled) | Err(_))
-            && let Some(id) = captured
+            && let Some(Receipt { id, .. }) = captured
         {
             // Restore against the current index, preserving an editor's
             // conflicting edits. If publication itself fails, keep the
@@ -1960,7 +1996,7 @@ impl<H: HashKind> Chain<H> {
                 return Err(Error::invalid("could not discard worktree changes"));
             }
             if resume.is_none() {
-                if let Some(id) = saved {
+                if let Some(Receipt { id, .. }) = saved {
                     // No HEAD update took place. Restore against the original
                     // tree, retaining the journal until the changes are safe.
                     let restore = merge::restore::Restore::plan(ctx, objects, id, checkout.tree)?;
@@ -1970,7 +2006,7 @@ impl<H: HashKind> Chain<H> {
                 }
                 if let Some(opening) = &opening {
                     let dir = ctx.repo.layout.git_dir.join("rebase-merge");
-                    state::retire_rebase_with(&dir, saved, || opening.check(ctx))?;
+                    state::retire_rebase_with(&dir, saved.map(|s| s.id), || opening.check(ctx))?;
                 } else {
                     updates.check(ctx)?;
                     check_saved(ctx, false, saved)?;
@@ -2623,7 +2659,7 @@ impl<H: HashKind> Chain<H> {
             let _ = ctx.hook(Hook::Rebased(&rewritten));
             check_checkout(refs, branch, head)?;
         }
-        if let Some(id) = saved {
+        if let Some(Receipt { id, .. }) = saved {
             let restore = merge::restore::Restore::plan(ctx, objects, id, self.end.tree)?;
             check_saved(ctx, false, saved)?;
             check_restore(ctx, refs, branch, head)?;

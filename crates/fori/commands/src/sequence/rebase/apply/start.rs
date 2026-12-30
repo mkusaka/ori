@@ -249,7 +249,7 @@ impl<H: HashKind> Session<'_, H> {
         rebase::finish_branch(ctx, machine.refs, action, branch, original, onto, tip)?;
         super::update(ctx, machine.refs, b"REBASE_HEAD", super::Expected::Missing, super::Change::Delete, b"")?;
         state::finish_merge(ctx, machine.refs)?;
-        let restore = saved.map(|id| crate::pull::autostash::Saved::resume(ctx, id)).transpose()?;
+        let restore = saved.map(|receipt| crate::pull::autostash::Saved::resume(ctx, receipt.id)).transpose()?;
         self.finish(ctx, machine.refs, tip, restore, journal)
     }
 }

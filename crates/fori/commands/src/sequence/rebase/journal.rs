@@ -7,7 +7,15 @@ use crate::{Context, diff_tree::LogDiff, effects::sequence as state, pretty, rev
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
 use fori_odb::ObjectStore;
-use std::io::Write;
+use std::{io::Write, os::unix::fs::MetadataExt, path::Path};
+
+pub(super) fn identity(dir: &Path) -> Result<(u64, u64)> {
+    let meta = dir.symlink_metadata().map_err(|e| Error::io("inspect", dir, e))?;
+    if !meta.is_dir() {
+        return Err(Error::invalid("invalid rebase directory"));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
 
 // Editor help from Git's sequencer.c, append_todo_help.
 pub(super) const HELP: &[u8] = br#"#
@@ -418,9 +426,14 @@ impl Journal {
         let _ = state::TodoFile::Rebase.prepare(self.split(pos)?.1, ()).publish(ctx)?;
         Ok(crate::ExitStatus::Failure)
     }
-    pub(super) fn finish<H: HashKind>(self, ctx: &Context<'_>, saved: Option<Id<H>>) -> Result<()> {
+    pub(super) fn finish<H: HashKind>(self, ctx: &Context<'_>, saved: Option<super::Receipt<H>>) -> Result<()> {
         let dir = ctx.repo.layout.git_dir.join("rebase-merge");
-        state::retire_rebase_checked(&dir, saved)
+        match saved {
+            Some(receipt) => {
+                state::retire_rebase_with(&dir, Some(receipt.id), || super::check_saved(ctx, false, saved))
+            }
+            None => state::retire_rebase_checked::<H>(&dir, None),
+        }
     }
 }
 

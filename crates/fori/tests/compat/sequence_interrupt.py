@@ -180,6 +180,7 @@ def check_retry(base, trace, kind):
         for event in ('replace', 'remove', 'lock', 'rewrite', 'insert'):
             check_saved_receipt(base/backend/event, kind, backend, event)
         check_saved_retirement(base/backend/'retire', kind, backend)
+        check_saved_identity(base/backend/'identity', kind, backend)
         for action in ('--abort', '--continue', '--skip'):
             check_rebase_redirect(base/backend/'redirect'/action, kind, action, backend)
     for event in ('pre-orig', 'orig', 'detach', 'detached', 'pick', 'picked', 'finish', 'symbolic', 'return',
@@ -954,6 +955,79 @@ def check_saved_receipt(base, kind, backend, event):
         assert receipt.read_bytes() == r.setup('rev-parse', 'stash')
         assert r.setup('show', 'stash:file') == b'peer edit\n'
     r.setup('fsck', '--strict')
+
+
+def check_saved_identity(base, kind, backend):
+    apply = backend == 'apply'
+    directory = 'rebase-apply' if apply else 'rebase-merge'
+    for hook in ('pre-rebase', 'post-rewrite'):
+        r = Repo(base/hook, TOOLS[0], kind)
+        divergence(r, False)
+        r.write('file', b'private edit\n')
+        receipt = r.root/'.git'/directory/'autostash'
+        script = f'''#!/bin/sh
+p=.git/{directory}/autostash
+mv "$p" .git/original && cp .git/original "$p" || exit 2
+exit 1
+'''
+        r.write('.git/hooks/'+hook, script.encode()).chmod(0o755)
+        code, _, err = r.call(TOOLS[1], ['rebase', '--apply' if apply else '--merge', '--autostash', 'topic'])
+        original = r.root/'.git/original'
+        saved = original.read_bytes().strip()
+        assert code and saved in err and b'Applied autostash' not in err, err
+        assert receipt.read_bytes().strip() == saved and not receipt.samefile(original)
+        assert (r.root/'file').read_bytes() == b'main\n'
+        assert r.setup('show', saved.decode()+':file') == b'private edit\n'
+        r.setup('fsck', '--strict')
+
+    for action in ('continue', 'skip', 'abort', 'quit'):
+        keys = ['autostash', '0001'] if apply else ['autostash']
+        if action == 'abort':
+            keys.append('directory')
+        for key in keys:
+            r = Repo(base/action/key, TOOLS[0], kind)
+            args, data = series(r, backend)
+            r.write('one', b'private edit\n')
+            args.insert(1, '--autostash')
+            assert r.call(TOOLS[0], args, data)[0] == 1
+            journal = r.root/'.git'/directory
+            saved = (journal/'autostash').read_bytes().strip()
+            if action == 'continue':
+                r.write('file', b'resolved\n')
+                r.setup('add', 'file')
+            # Substitute identical bytes after publication, later than post-rewrite.
+            ref = {'abort': 'HEAD', 'quit': 'refs/stash'}.get(action, 'refs/heads/topic')
+            script = f'''#!/bin/sh
+test "$1" = committed && grep -q ' {ref}$' || exit 0
+p=.git/{directory}
+'''
+            if key == 'directory':
+                # All files, including the receipt, retain the very same inodes.
+                peer = shutil.copytree(journal, r.root/'.git/peer', copy_function=os.link)
+                peer_inode = peer.stat().st_ino
+                script += 'test ! -d .git/peer || { mv "$p" .git/old && mv .git/peer "$p"; }\n'
+                entry = journal/'autostash'
+            else:
+                script += f'cp "$p/{key}" "$p/peer" && mv "$p/peer" "$p/{key}"\n'
+                entry = journal/key
+            r.write('.git/hooks/reference-transaction', script.encode()).chmod(0o755)
+            old = entry.stat().st_ino
+            expected = entry.read_bytes()
+            code, _, err = r.call(TOOLS[1], ['rebase', '--'+action])
+            assert code and b'Applied autostash' not in err, (action, key, err)
+            if key == 'directory':
+                assert journal.stat().st_ino == peer_inode and entry.stat().st_ino == old
+            else:
+                assert entry.stat().st_ino != old
+            assert entry.read_bytes() == expected and (r.root/'one').read_bytes() == b'first\n'
+            assert r.setup('show', saved.decode()+':one') == b'private edit\n'
+            if key != '0001':
+                assert saved in err, err
+            else:
+                assert b'apply rebase state changed' in err, err
+            if action == 'quit':
+                assert r.setup('rev-parse', 'stash').strip() == saved
+            r.setup('fsck', '--strict')
 
 
 def check_saved_retirement(base, kind, backend):

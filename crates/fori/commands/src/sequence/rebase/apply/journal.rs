@@ -1,8 +1,9 @@
 //! Remember the mail session across reference, checkout and rewrite hooks.
+use super::super::journal::identity;
 use super::{Apply, Context, state};
 use crate::prune_packed::Stamp;
 use fori_core::{Error, Result};
-use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 #[derive(PartialEq, Eq)]
 pub(in crate::sequence::rebase) struct Journal<'a> {
@@ -13,14 +14,6 @@ pub(in crate::sequence::rebase) struct Journal<'a> {
 
 fn changed() -> Error {
     Error::invalid("apply rebase state changed; inspect HEAD and the journal before retrying")
-}
-
-fn identity(dir: &Path) -> Result<(u64, u64)> {
-    let meta = dir.symlink_metadata().map_err(|e| Error::io("inspect", dir, e))?;
-    if !meta.is_dir() {
-        return Err(changed());
-    }
-    Ok((meta.dev(), meta.ino()))
 }
 
 impl<'a> Journal<'a> {

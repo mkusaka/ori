@@ -233,7 +233,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         return crate::log::show(ctx, &args);
     }
     let mail = apply.then(|| super::apply::Journal::read(&dir)).transpose()?;
-    let saved = read(&dir, "autostash")?.map(|v| Id::<H>::parse(v.trim_ascii_end())).transpose()?;
+    let saved = super::Receipt::<H>::read(&dir)?;
     if saved.is_some() {
         crate::pull::autostash::check(ctx)?;
     }
@@ -243,16 +243,21 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     } else {
         super::topology::Labels::load(&*refs, read(&dir, "refs-to-delete")?.unwrap_or_default())?
     };
-    let remove = |ctx: &Context<'_>| {
+    let verify = |ctx: &Context<'_>| {
         super::check_saved(ctx, apply, saved)?;
-        state::retire_rebase_with(&dir, saved, || match &mail {
+        match &mail {
             Some(journal) => journal.verify(),
             None => Ok(()),
-        })
+        }
+    };
+    let remove = |ctx: &Context<'_>| {
+        super::check_saved(ctx, apply, saved)?;
+        state::retire_rebase_with(&dir, saved.map(|s| s.id), || verify(ctx))
     };
     if command == b"--quit" {
-        if let Some(id) = saved {
+        if let Some(super::Receipt { id, .. }) = saved {
             crate::pull::autostash::Saved::resume(ctx, id)?;
+            verify(ctx)?;
             crate::stash::save(ctx, &*refs::store::<H>(ctx)?, id, b"autostash")?;
             eprintln!(
                 "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
@@ -395,7 +400,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     if command == b"--abort" {
         let old = revision::tree(&objects, original, &mut Vec::new())?;
         merge::preflight::target(ctx, &objects, tree, old, None)?;
-        let restore = saved.map(|id| merge::restore::Restore::plan(ctx, &objects, id, old)).transpose()?;
+        let restore = saved.map(|s| merge::restore::Restore::plan(ctx, &objects, s.id, old)).transpose()?;
         // A held MERGE_RR lock must leave the conflict and journal intact.
         crate::rerere::run(ctx, &["clear".into()])?;
         if !switch::transition(
@@ -420,7 +425,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         state::operation_head(ctx, &*refs, b"REBASE_HEAD", None)?;
         state::finish_merge(ctx, &*refs)?;
         if let Some(restore) = restore {
-            super::check_saved(ctx, apply, saved)?;
+            verify(ctx)?;
             super::check_restore(ctx, &*refs, branch, original)?;
             restore.apply(ctx, &objects, &*refs)?;
         }
