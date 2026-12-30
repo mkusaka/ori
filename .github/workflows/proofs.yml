@@ -37,6 +37,8 @@ on:
       - 'crates/fori/index/src/bitmap/marker.rs'
       - 'crates/fori/index/src/bitmap/slot.rs'
       - 'crates/fori/index/src/bitmap/dirty.rs'
+      - 'crates/fori/index/src/bitmap/evidence.rs'
+      - 'crates/fori/index/src/changes/event.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'
