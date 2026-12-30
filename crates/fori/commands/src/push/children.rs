@@ -47,18 +47,6 @@ pub(super) fn parse(key: &str, value: Option<&[u8]>) -> Result<Recursion> {
     }
 }
 
-pub(super) fn configured(repo: &Repository) -> Result<Recursion> {
-    let mut mode = Recursion::No;
-    for (_, key, value) in repo.config.entries() {
-        match key {
-            b"push.recursesubmodules" => mode = parse("push.recursesubmodules", value)?,
-            b"submodule.recurse" => mode = if config::boolean(key, value)? { Recursion::Demand } else { Recursion::No },
-            _ => (),
-        }
-    }
-    Ok(mode)
-}
-
 fn gitlinks<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
@@ -160,7 +148,6 @@ struct Task<H: HashKind> {
     repo: Repository,
     head: fori_refs::Resolved<H>,
     required: Vec<Id<H>>,
-    recursion: Recursion,
 }
 
 impl<H: HashKind> Task<H> {
@@ -251,8 +238,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
                     return Err(Error::invalid("submodule has a different checked out branch"));
                 }
             }
-            let recursion = configured(&child.repo)?;
-            tasks.push(Task { path, repo: child.repo, head, required, recursion });
+            tasks.push(Task { path, repo: child.repo, head, required });
         }
         let plan = Self { tasks, name, specs, options: options.to_vec(), depth: opts.depth + 1 };
         for task in &plan.tasks {
@@ -268,16 +254,14 @@ impl<'a, H: HashKind> Plan<'a, H> {
         if !preview {
             eprintln!("Pushing submodule '{}'", String::from_utf8_lossy(&task.path));
         }
-        let opts = Options {
-            dry,
-            preview,
-            recursion: task.recursion.for_child(!preview),
-            depth: self.depth,
-            thin: true,
-            // With no forwarded -o arguments the child's own defaults apply.
-            push_options: (!self.options.is_empty()).then(|| self.options.clone()),
-            ..Default::default()
-        };
+        let mut opts = super::upstream::defaults::<H>(&child.repo.config, false)?;
+        opts.dry = dry;
+        opts.preview = preview;
+        opts.recursion = opts.recursion.for_child(!preview);
+        opts.depth = self.depth;
+        if !self.options.is_empty() {
+            opts.push_options.clone_from(&self.options);
+        }
         if super::push::<H>(
             &child,
             opts,

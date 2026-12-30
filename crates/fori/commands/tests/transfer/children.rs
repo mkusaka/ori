@@ -1,4 +1,4 @@
-use super::{Recursion, Task};
+use super::Task;
 use crate::{revision, submodule::children::context};
 use fori_core::Sha1;
 use fori_repo::Repository;
@@ -22,13 +22,7 @@ fn child_preview_cannot_authorize_a_different_repository_state() -> Result<(), B
     let original = b"[remote \"origin\"]\nurl = ../peer\n";
     fs::write(&config, original)?;
     let repo = Repository::discover_child(&child, &[])?;
-    let task = Task {
-        path: b"sub".to_vec(),
-        head: revision::head::<Sha1>(&repo.layout)?,
-        repo,
-        required: Vec::new(),
-        recursion: Recursion::No,
-    };
+    let task = Task { path: b"sub".to_vec(), head: revision::head::<Sha1>(&repo.layout)?, repo, required: Vec::new() };
     task.open(&parent)?;
     fs::write(&config, b"[remote \"origin\"]\nurl = ../other\n")?;
     assert!(task.open(&parent).is_err());

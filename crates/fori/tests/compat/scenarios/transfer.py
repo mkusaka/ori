@@ -8933,6 +8933,60 @@ def push_local_setup_partial(r):
     assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(refname)') == b'refs/heads/main\nrefs/tags/label\n'
 
 
+def push_policy_order(r, declarations, plumbing=False):
+    upstream_peer(r)
+    r.write('receive', b'#!/bin/sh\ntouch contacted\nexec git-receive-pack "$@"\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch ran\n').chmod(0o755)
+    before = (r.root / '.git/config').read_bytes()
+    command = 'send-pack' if plumbing else 'push'
+    target = ('../peer', 'main:refs/heads/main') if plumbing else ('origin', 'main')
+    settings = [arg for value in declarations for arg in ('-c', value)]
+    # Configuration errors take precedence over usage and invalid lease arguments.
+    for flags in [('--bad-option',), ('--force-with-lease=main:missing',), ('--no-signed',)]:
+        yield step(*settings, command, '--receive-pack=./receive', *flags, *target)
+        assert not (r.root / 'contacted').exists() and not (r.root / 'ran').exists()
+        assert not r.setup('-C', '../peer', 'for-each-ref')
+        assert (r.root / '.git/config').read_bytes() == before
+
+
+def push_policy_child(r):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    for value in ('invalid', 'false'):
+        r.setup('-C', 'sub', 'config', '--add', 'push.gpgSign', value)
+    r.write('sub/.git/hooks/pre-push', b'#!/bin/sh\ntouch ran\n').chmod(0o755)
+    yield step('push', '--recurse-submodules=on-demand', 'origin', 'HEAD:main')
+    assert not (r.root / 'sub/ran').exists()
+    for src, dest in [('.', '../parent.git'), ('sub', '../child.git')]:
+        before = r.setup('-C', src, 'rev-parse', 'HEAD^')
+        assert r.setup('-C', src, 'rev-parse', 'origin/main') == before
+        assert r.setup('-C', dest, 'rev-parse', 'main') == before
+
+
+def push_policy_group(r):
+    upstream_peer(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../other')
+    r.setup('remote', 'add', 'other', '../other')
+    r.setup('config', 'remotes.both', 'origin other')
+    for peer in ('../peer', '../other'):
+        r.setup('-C', peer, 'config', 'receive.advertisePushOptions', 'true')
+        r.write(peer + '/hooks/pre-receive', b'#!/bin/sh\ncat >/dev/null\n'
+                b'printf "%s:%s:%s\\n" "$GIT_PUSH_OPTION_COUNT" "$GIT_PUSH_OPTION_0" '
+                b'"$GIT_PUSH_OPTION_1" >options\n').chmod(0o755)
+    for value in ('discard', '', 'first', 'two words'):
+        r.setup('config', '--add', 'push.pushOption', value)
+    # Invalid defaults fail once, not as independent errors from each remote.
+    yield step('-c', 'push.default=invalid', 'push', 'both', 'main')
+    yield step('-c', 'push.pushOption', 'push', '-ooverride', 'both', 'main')
+    for peer in ('../peer', '../other'):
+        assert not (r.root / peer / 'options').exists()
+        assert not r.setup('-C', peer, 'for-each-ref')
+    yield step('push', '-oreplaced', '--no-push-option', 'both', 'main')
+    for peer in ('../peer', '../other'):
+        assert (r.root / peer / 'options').read_bytes() == b'2:first:two words\n'
+        assert r.setup('-C', peer, 'rev-parse', 'main') == r.setup('rev-parse', 'main')
+
+
 def push_invalid_defaults(r):
     upstream_peer(r)
     r.setup('config', 'remote.origin.receivepack', 'touch contacted; git-receive-pack')
@@ -9844,6 +9898,20 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.local-setup': push_local_setup,
          'push.local-alias-setup': push_local_alias_setup,
          'push.local-setup-partial': push_local_setup_partial,
+         'push.policy-default': lambda r: push_policy_order(r, ['push.default=bad', 'push.gpgSign=bad']),
+         'push.policy-rebase': lambda r: push_policy_order(r, ['branch.autoSetupRebase', 'submodule.recurse=bad']),
+         'push.policy-merge': lambda r: push_policy_order(r, ['branch.autoSetupMerge=bad', 'push.default=bad']),
+         'push.policy-auto': lambda r: push_policy_order(r, ['push.autoSetupRemote', 'push.autoSetupRemote=bad']),
+         'push.policy-option': lambda r: push_policy_order(r, ['push.pushOption', 'push.pushOption=']),
+         'push.policy-tags': lambda r: push_policy_order(r, ['push.followTags=bad', 'push.followTags=false']),
+         'push.policy-includes': lambda r: push_policy_order(r, ['push.useForceIfIncludes=bad', 'push.gpgSign=bad']),
+         'push.policy-sign': lambda r: push_policy_order(r, ['push.gpgSign=bad', 'push.recurseSubmodules=bad']),
+         'push.policy-child': push_policy_child,
+         'push.policy-group': push_policy_group,
+         'send-pack.policy-default': lambda r: push_policy_order(r, ['push.default', 'push.gpgSign=bad'], True),
+         'send-pack.policy-rebase': lambda r: push_policy_order(r, ['branch.autoSetupRebase=bad'], True),
+         'send-pack.policy-merge': lambda r: push_policy_order(r, ['push.followTags=bad', 'branch.autoSetupMerge=bad'], True),
+         'send-pack.policy-sign': lambda r: push_policy_order(r, ['push.gpgSign=bad', 'push.gpgSign=no'], True),
          'push.invalid-defaults': push_invalid_defaults,
          'push.upstream': push_upstream,
          'push.upstream-receipts': push_upstream_receipts,

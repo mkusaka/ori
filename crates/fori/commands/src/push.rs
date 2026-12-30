@@ -58,7 +58,9 @@ struct Options<'a, H: HashKind> {
     dry: bool,
     force: bool,
     tags: bool,
-    follow_tags: Option<bool>,
+    follow_tags: bool,
+    auto: bool,
+    rebase: bool,
     prune: bool,
     progress: Option<bool>,
     mirror: bool,
@@ -70,9 +72,9 @@ struct Options<'a, H: HashKind> {
     transport: crate::colour::Palette,
     errors: crate::colour::Palette,
     no_verify: bool,
-    includes: Option<bool>,
+    includes: bool,
     leases: Leases<'a, H>,
-    push_options: Option<Vec<&'a [u8]>>,
+    push_options: Vec<&'a [u8]>,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -91,16 +93,10 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
 }
 
 fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<ExitStatus> {
-    let mut recurse = if plumbing { Recursion::No } else { children::configured(&ctx.repo)? };
-    let mut opts = Options { plumbing, no_verify: plumbing, thin: !plumbing, ..Options::default() };
+    let mut opts = upstream::defaults::<H>(&ctx.repo.config, plumbing)?;
     opts.transport = send::colour(ctx, "transport")?;
     opts.errors = send::colour(ctx, "push")?;
-    for value in ctx.repo.config.all("push.gpgsign") {
-        let policy = signing(value)?;
-        if !plumbing {
-            opts.signed = policy;
-        }
-    }
+    let mut push_options = Vec::new();
     let mut repo = None;
     let mut positional = Vec::new();
     let mut verbosity = 0i32;
@@ -135,7 +131,14 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
                 opts.receive = Some(OsStr::from_bytes(value));
             }
             b"--atomic" | b"--no-atomic" => opts.atomic = arg == b"--atomic",
-            b"--signed" => opts.signed = signing(attached)?,
+            b"--signed" => {
+                opts.signed = signing(attached).map_err(|_| {
+                    Error::invalid(format!(
+                        "bad signed argument: {}",
+                        String::from_utf8_lossy(attached.unwrap_or_default())
+                    ))
+                })?;
+            }
             b"--no-signed" => opts.signed = Signing::Off,
             b"--no-ipv4" | b"--no-ipv6" if !plumbing => {
                 eprintln!("error: unknown option `{}'", String::from_utf8_lossy(&arg[2..]));
@@ -151,12 +154,12 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
                 }
             }
             b"--no-force-with-lease" => opts.leases = Leases::default(),
-            b"--force-if-includes" => opts.includes = Some(true),
-            b"--no-force-if-includes" => opts.includes = Some(false),
+            b"--force-if-includes" => opts.includes = true,
+            b"--no-force-if-includes" => opts.includes = false,
             b"--dry-run" | b"n" => opts.dry = true,
             b"--no-dry-run" => opts.dry = false,
             b"--tags" | b"--no-tags" if !plumbing => opts.tags = arg == b"--tags",
-            b"--follow-tags" | b"--no-follow-tags" if !plumbing => opts.follow_tags = Some(arg == b"--follow-tags"),
+            b"--follow-tags" | b"--no-follow-tags" if !plumbing => opts.follow_tags = arg == b"--follow-tags",
             b"--prune" | b"--no-prune" if !plumbing => opts.prune = arg == b"--prune",
             b"--progress" | b"--no-progress" => opts.progress = Some(arg == b"--progress"),
             b"--delete" | b"d" | b"--no-delete" if !plumbing => opts.delete = arg != b"--no-delete",
@@ -165,19 +168,19 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
             b"--verbose" | b"v" => verbosity = verbosity.max(0) + 1,
             b"--no-quiet" | b"--no-verbose" => verbosity = 0,
             b"--no-verify" | b"--verify" if !plumbing => opts.no_verify = arg == b"--no-verify",
-            b"--no-recurse-submodules" if !plumbing => recurse = Recursion::No,
+            b"--no-recurse-submodules" if !plumbing => opts.recursion = Recursion::No,
             b"--recurse-submodules" if !plumbing => {
                 let Some(mode) = value() else { return Ok(ExitStatus::Usage) };
-                recurse = if mode == b"only-is-on-demand" {
-                    recurse.for_child(true)
+                opts.recursion = if mode == b"only-is-on-demand" {
+                    opts.recursion.for_child(true)
                 } else {
                     push_recursion("recurse-submodules", Some(mode))?
                 };
             }
-            b"--no-push-option" => opts.push_options = None,
+            b"--no-push-option" => push_options.clear(),
             b"--push-option" | b"o" if !plumbing || arg == b"--push-option" => {
                 let Some(value) = value() else { return Ok(ExitStatus::Usage) };
-                opts.push_options.get_or_insert_default().push(value);
+                push_options.push(value);
             }
             _ if plumbing => {
                 if !plumbing::option(&mut opts, arg, value) {
@@ -194,10 +197,12 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
         opts.quiet = verbosity < 0;
         opts.verbosity = u8::try_from(verbosity.clamp(0, 3)).unwrap_or_default();
     }
-    if opts.signed != Signing::Off && recurse != Recursion::No {
+    if opts.signed != Signing::Off && opts.recursion != Recursion::No {
         return Err(Error::unsupported("recursive signed push"));
     }
-    opts.recursion = recurse;
+    if !push_options.is_empty() {
+        opts.push_options = push_options;
+    }
     let mut rest = positional.into_iter();
     // A positional repository takes precedence over push --repo.
     let requested = rest.next().or(repo);
@@ -688,7 +693,7 @@ fn push_url<H: HashKind>(
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
     let partial = crate::fsck::has_promisor(ctx)?;
-    if opts.depth != 0 && config.raw("push.gpgsign").map(signing).transpose()?.unwrap_or_default() != Signing::Off {
+    if opts.depth != 0 && opts.signed != Signing::Off {
         return Err(Error::unsupported("recursive signed push"));
     }
     if partial && opts.preview && opts.depth == 0 {
@@ -712,8 +717,7 @@ fn push_url<H: HashKind>(
         }
         opts.mirror = true;
     }
-    let defaults = upstream::defaults(config, opts.plumbing)?;
-    let follow_tags = !opts.mirror && opts.follow_tags.unwrap_or(defaults.follow_tags);
+    let follow_tags = !opts.mirror && opts.follow_tags;
     let receive = opts.receive;
     if receive.is_some_and(|program| program.as_bytes().trim_ascii().is_empty()) {
         return Err(Error::invalid("empty receive-pack program"));
@@ -732,17 +736,7 @@ fn push_url<H: HashKind>(
         transfer::check_url(config, url)?;
         transfer::version(config)?;
     }
-    let mut configured_options = Vec::new();
-    if !opts.plumbing {
-        for value in config.all("push.pushoption") {
-            match value {
-                Some(b"") => configured_options.clear(),
-                Some(value) => configured_options.push(value),
-                None => return Err(Error::invalid("missing value for 'push.pushoption'")),
-            }
-        }
-    }
-    let push_options = opts.push_options.as_deref().unwrap_or(&configured_options);
+    let push_options = opts.push_options.as_slice();
     if push_options.iter().any(|v| v.contains(&b'\n')) {
         return Err(Error::invalid("push options must not have new line characters"));
     }
@@ -776,7 +770,7 @@ fn push_url<H: HashKind>(
     } else {
         send::Walk::Plain
     };
-    let includes = opts.includes.unwrap_or(defaults.includes);
+    let includes = opts.includes;
     let leases = &opts.leases;
     let diagnostics = transfer::diagnostics::style(config);
     let advice = send::colour(ctx, "advice")?;
@@ -813,7 +807,7 @@ fn push_url<H: HashKind>(
     let default_spec = if !opts.mirror && specs.is_empty() && !opts.tags {
         let default = config.get("push.default").unwrap_or(b"simple");
         // -u records a successful push; only autoSetupRemote can supply a missing upstream.
-        auto_setup = defaults.auto
+        auto_setup = opts.auto
             && !remote.has_merge
             && branch.is_some()
             && matches!(default, b"current" | b"simple" | b"upstream" | b"tracking");
@@ -1396,7 +1390,7 @@ fn push_url<H: HashKind>(
         report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out, exit_failed)
     };
     if let Some(branches) = branches {
-        upstream::install(ctx, &opts, remote.name, &branches, defaults.rebase, auto_setup, receipts)?;
+        upstream::install(ctx, &opts, remote.name, &branches, auto_setup, receipts)?;
     }
     if !opts.dry && track {
         // --atomic applies to receive-pack. Each local tracking update has
