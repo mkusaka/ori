@@ -69,6 +69,11 @@ impl Drop for Recovery {
 
 const STASH: &[u8] = b"refs/stash";
 
+// Only a literal slot precedes refs/stash in the non-strict shortening rules.
+pub(crate) fn list_name<H: HashKind>(refs: &dyn RefStore<H>) -> Result<&'static [u8]> {
+    Ok(if refs.resolve(RefName::new(b"stash")?)?.id.is_some() { STASH } else { b"stash" })
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     match ctx.repo.layout.format {
         Format::Sha1 => command::<Sha1>(ctx, args),
@@ -130,34 +135,12 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             }
             return result;
         }
+        b"list" if matches!(args, [flag] if flag == "-h") => {
+            ctx.line(b"usage: git stash list [<log-options>]\n")?;
+        }
         b"list" => {
-            let (mut limit, mut selector_only, mut patch, mut combined) = (usize::MAX, false, false, false);
-            for arg in args {
-                match arg.as_bytes() {
-                    b"--format=%gd" => selector_only = true,
-                    b"-p" | b"--patch" => patch = true,
-                    b"--cc" => {
-                        combined = true;
-                        patch = true;
-                    }
-                    word => {
-                        let digits = word
-                            .strip_prefix(b"--max-count=")
-                            .or_else(|| word.strip_prefix(b"-"))
-                            .filter(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
-                            .ok_or_else(|| Error::unsupported("stash list options"))?;
-                        limit = revision::number(digits)?;
-                    }
-                }
-            }
             let Some(tip) = store.resolve(name)?.id else { return Ok(ExitStatus::Success) };
             let objects = ctx.display_objects::<H>()?;
-            let render = if patch {
-                let min = revision::minimum(&ctx.repo.config, &objects)?;
-                Some((min, LogDiff::parse(ctx, &[OsString::from("-p")])?))
-            } else {
-                None
-            };
             let mut out = Vec::new();
             let mut buf = Vec::new();
             let mut reader = objects.reader();
@@ -172,7 +155,54 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                 return Err(Error::invalid("bad object refs/stash"));
             }
             Commit::<H>::parse(&buf)?;
+            let args = match args.split_last() {
+                Some((last, rest)) if last == "--" => rest,
+                _ => args,
+            };
+            if !args.iter().any(|s| matches!(s.as_bytes(), b"-p" | b"--patch" | b"--cc")) {
+                // Like log -g, but always target the stash log even with a same-named branch.
+                let mut options = vec![OsString::from("--format=%gd: %gs"), OsString::from("refs/stash")];
+                if !ctx.repo.config.boolean("log.abbrevcommit", false)? {
+                    options.push("--no-abbrev-commit".into());
+                }
+                for arg in args {
+                    match arg.as_bytes() {
+                        b"--" => return Err(Error::unsupported("stash list paths")),
+                        b"--first-parent" => (),
+                        b"--reverse" => {
+                            return Err(Error::invalid(
+                                "options '--reverse' and '--walk-reflogs' cannot be used together",
+                            ));
+                        }
+                        _ => options.push(arg.clone()),
+                    }
+                }
+                return crate::log::show_reflog(ctx, &*store, &options, false);
+            }
+            // Stash patches compare against the first parent, not the previous log entry.
+            let (mut limit, mut selector_only, mut combined) = (usize::MAX, false, false);
+            let mut end = b'\n';
+            for arg in args {
+                match arg.as_bytes() {
+                    b"--format=%gd" | b"--format=tformat:%gd" | b"--pretty=tformat:%gd" => selector_only = true,
+                    b"-z" => end = 0,
+                    b"-p" | b"--patch" => (),
+                    b"--cc" => combined = true,
+                    word => {
+                        let digits = word
+                            .strip_prefix(b"--max-count=")
+                            .or_else(|| word.strip_prefix(b"-"))
+                            .filter(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
+                            .ok_or_else(|| Error::unsupported("stash list options"))?;
+                        limit = revision::number(digits)?;
+                    }
+                }
+            }
+            let label = list_name(&*store)?;
+            let min = revision::minimum(&ctx.repo.config, &objects)?;
+            let diff = LogDiff::parse(ctx, &[OsString::from("-p")])?;
             let mut shown = 0;
+            let mut patch = Vec::new();
             for (n, entry) in store.reflog(name)?.entries().rev().enumerate() {
                 if shown == limit {
                     break;
@@ -181,32 +211,25 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                     continue;
                 }
                 let commit = Commit::<H>::parse(&buf)?;
-                if shown != 0 && patch {
-                    out.push(b'\n');
-                }
-                write!(out, "stash@{{{n}}}").map_err(crate::output_error)?;
+                out.extend_from_slice(label);
+                write!(out, "@{{{n}}}").map_err(crate::output_error)?;
                 if !selector_only {
                     out.extend_from_slice(b": ");
                     out.extend_from_slice(entry.message);
                 }
-                out.push(b'\n');
-                if let Some((min, diff)) = &render {
-                    let mut patch = Vec::new();
-                    if combined {
-                        diff.merge(&objects, *min, &commit, &mut patch)?;
-                    } else {
-                        diff.render(&objects, *min, commit.parents().next(), commit.tree, &mut patch)?;
-                    }
+                out.push(end);
+                patch.clear();
+                if combined {
+                    // Combined output terminates the header even for an empty diff.
+                    out.push(end);
+                    diff.merge(&objects, min, &commit, &mut patch)?;
+                } else {
+                    diff.render(&objects, min, commit.parents().next(), commit.tree, &mut patch)?;
                     if !patch.is_empty() {
                         out.push(b'\n');
-                        out.extend_from_slice(&patch);
                     }
                 }
-                // Patch rendering can still refuse an unsupported option.
-                if !patch {
-                    ctx.out.write_all(&out).map_err(crate::output_error)?;
-                    out.clear();
-                }
+                out.extend_from_slice(&patch);
                 shown += 1;
             }
             ctx.out.write_all(&out).map_err(crate::output_error)?;
