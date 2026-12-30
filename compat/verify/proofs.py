@@ -92,6 +92,7 @@ BITMAP_EVIDENCE = "crates/fori/index/src/bitmap/evidence.rs"
 MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
+INDEX_LINK = "crates/fori/index/src/split/link.rs"
 INDEX_EXTENSION = "crates/fori/index/src/extension.rs"
 INDEX_PREFIX = "crates/fori/index/src/layout/prefix.rs"
 INDEX_STACK = "crates/fori/index/src/layout/stack.rs"
@@ -735,6 +736,23 @@ PROOFS = [
         ("admit", INDEX_EXTENSION, "data.len() < width", "data.len() < 20", "postcondition not satisfied"),
         ("admit", INDEX_EXTENSION, "Some(_) => Ok(false)", "Some(_) => Ok(true)", "postcondition not satisfied"),
         ("admit", INDEX_EXTENSION, "None => Ok(true)", "None => Ok(false)", "postcondition not satisfied"),
+    ]),
+    ("F30", "verus", "compat/verify/fori_link.rs", set(), [
+        ("parts", INDEX_LINK, "data.split_at_checked(width)", "data.split_at_checked(20)", "postcondition not satisfied"),
+        ("parts", INDEX_LINK, "data.split_at_checked(width)", "data.split_at_checked(data.len())", "postcondition not satisfied"),
+        ("parts", INDEX_LINK, "data.split_at_checked(width)", "Some((data, data))", "postcondition not satisfied"),
+        ("accepts", INDEX_LINK, "equal && !nested()", "equal && nested()", "postcondition not satisfied"),
+        ("accepts", INDEX_LINK, "equal && !nested()", "!nested()", r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("accepts", INDEX_LINK, "equal && !nested()", "equal", "postcondition not satisfied"),
+        ("maps", INDEX_LINK, "if input.is_empty()", "if !input.is_empty()", "postcondition not satisfied"),
+        ("maps", INDEX_LINK, "return Ok(Some((Vec::new(), Vec::new())));", "return Ok(None);", "postcondition not satisfied"),
+        ("maps", INDEX_LINK, "read(rest)?", "read(input)?", "postcondition not satisfied"),
+        ("maps", INDEX_LINK, "if !tail.is_empty()", "if tail.is_empty()", "postcondition not satisfied"),
+        ("maps", INDEX_LINK, "if !tail.is_empty()", "if !rest.is_empty()", "postcondition not satisfied"),
+        ("maps", INDEX_LINK, "return Ok(None);", "return Ok(Some((deleted, replaced)));", "postcondition not satisfied"),
+        ("maps", INDEX_LINK, "Ok(Some((deleted, replaced)))", "Ok(Some((replaced, deleted)))", "postcondition not satisfied"),
+        ("maps", INDEX_LINK, "Ok(Some((deleted, replaced)))", "Ok(Some((Vec::new(), replaced)))", "postcondition not satisfied"),
+        ("maps", INDEX_LINK, "Ok(Some((deleted, replaced)))", "Ok(Some((deleted, Vec::new())))", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

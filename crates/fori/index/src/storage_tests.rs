@@ -26,16 +26,50 @@ fn encoded(version: u32, rows: &[(&[u8], u8)]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn parse<H: HashKind>(extensions: &[u8]) -> Result<Index<H>> {
+    let mut bytes = b"DIRC\0\0\0\x02\0\0\0\0".to_vec();
+    bytes.extend_from_slice(extensions);
+    encode::finish::<H>(&mut bytes, 0, false)?;
+    Index::parse(bytes)
+}
+
+#[test]
+fn split_links_require_a_matching_plain_base_and_complete_bitmap_pair() -> Result<()> {
+    fn delta<H: HashKind>(base: &Index<H>, maps: &[u8]) -> Result<Index<H>> {
+        let mut ext = b"link".to_vec();
+        ext.extend_from_slice(&((H::LEN + maps.len()) as u32).to_be_bytes());
+        ext.extend_from_slice(base.checksum().as_bytes());
+        ext.extend_from_slice(maps);
+        parse(&ext)
+    }
+
+    fn check<H: HashKind>() -> Result<()> {
+        let base = parse::<H>(b"")?;
+        let other = parse::<H>(b"TEST\0\0\0\0")?;
+        let split = delta(&base, b"")?;
+        assert_eq!(split.shared_id()?, Some(base.checksum()));
+        assert_ne!(base.checksum(), other.checksum());
+        assert!(split.expand_split(&other).is_err());
+        let nested = delta(&split, b"")?;
+        assert_eq!(nested.shared_id()?, Some(split.checksum()));
+        assert!(nested.expand_split(&split).is_err());
+        let mut maps = Vec::new();
+        bitmap::write(&mut maps, &[])?;
+        assert!(delta(&base, &maps)?.expand_split(&base).is_err());
+        bitmap::write(&mut maps, &[])?;
+        assert!(delta(&base, &maps)?.expand_split(&base)?.is_empty());
+        maps.push(0);
+        assert!(delta(&base, &maps)?.expand_split(&base).is_err());
+        Ok(())
+    }
+
+    check::<Sha1>()?;
+    check::<fori_core::Sha256>()
+}
+
 #[test]
 fn extension_payloads_stop_before_the_trailer_and_split_monitors_wait() -> Result<()> {
     use fori_core::{Reason, Sha256};
-
-    fn parse<H: HashKind>(extensions: &[u8]) -> Result<Index<H>> {
-        let mut bytes = b"DIRC\0\0\0\x02\0\0\0\0".to_vec();
-        bytes.extend_from_slice(extensions);
-        encode::finish::<H>(&mut bytes, 0, false)?;
-        Index::parse(bytes)
-    }
 
     fn check<H: HashKind>() -> Result<()> {
         let mut data = b"TEST\0\0\0\x01xsdir\0\0\0\0link".to_vec();

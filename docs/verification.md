@@ -890,6 +890,27 @@ This assumes correct header decoding, body boundary, layout flags and first
 matching extension lookup. It does not verify tag dispatch, duplicate handling,
 checksum computation, base identity, bitmap contents or the expansion loop.
 
+### F30 — split index base and bitmap handoff
+
+`compat/verify/fori_link.rs` imports `crates/fori/index/src/split/link.rs` and
+F29's `extension.rs`. `Index::shared_id` and `Index::expand_at` use `parts` to
+separate the exact identifier prefix from the remaining link bytes. For either
+20 or 32 bytes, F29 admission with a link and no sparse rows agrees with this
+boundary. `accepts` requires an equal stored trailer and a base that is not
+itself split. The nested-link lookup need not be callable on a mismatch.
+
+`maps` returns empty deletion and replacement vectors for an empty suffix.
+Otherwise it passes the first successful decoder's remainder to the second,
+propagates either error, rejects trailing bytes and preserves deletion then
+replacement order. The harness also exercises distinct decoder results and
+arbitrary positive frame lengths. Controls change the identifier width, bypass
+base checks, reuse the original input, discard or swap maps and accept residue.
+
+This assumes accurate native equality and extension lookup. A matching stored
+trailer does not prove the base contents, freshness or checksum validity. The
+callback contract describes result and remainder flow, not the bitmap decoder,
+its side effects, or the subsequent merge of base rows and additions.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
