@@ -118,6 +118,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             b"u" | b"--set-upstream" if !plumbing => opts.set_upstream = true,
             b"--no-set-upstream" if !plumbing => opts.set_upstream = false,
             b"--mirror" | b"--no-mirror" => opts.mirror = arg == b"--mirror",
+            b"--no-receive-pack" | b"--no-exec" if !plumbing => opts.receive = None,
             b"--receive-pack" | b"--exec" => {
                 let Some(value) = args.value() else { return Ok(ExitStatus::Usage) };
                 opts.receive = Some(OsStr::from_bytes(value));
@@ -363,9 +364,6 @@ fn push_targets<'a, H: HashKind>(
     if opts.atomic {
         return Err(Error::invalid("--atomic can only be used when pushing to one remote"));
     }
-    if opts.receive.is_some() {
-        return Err(Error::unsupported("custom group receiver"));
-    }
     let group = requested.ok_or_else(|| Error::invalid("missing group name"))?;
     if groups.len() >= 32 || groups.contains(&group) {
         return Err(Error::unsupported("cyclic or excessively nested push group"));
@@ -549,9 +547,27 @@ fn rewritten<'a, H: HashKind>(
     Ok(expanded)
 }
 
+// Unlike a URL list, receivepack is a single command. Later declarations
+// neither replace the first one nor clear it with an empty value.
+fn configured_receiver<'a>(config: &'a fori_repo::Config, name: &[u8], preview: bool) -> Result<Option<&'a OsStr>> {
+    let mut receivers = HashMap::new();
+    for (_, key, value) in config.entries() {
+        let Some(remote) = key.strip_prefix(b"remote.").and_then(|key| key.strip_suffix(b".receivepack")) else {
+            continue;
+        };
+        let value = value.ok_or_else(|| Error::invalid("missing value for remote receivepack"))?;
+        if let std::collections::hash_map::Entry::Vacant(slot) = receivers.entry(remote) {
+            slot.insert(OsStr::from_bytes(value));
+        } else if !preview {
+            eprintln!("error: more than one receivepack given, using the first");
+        }
+    }
+    Ok(receivers.get(name).copied())
+}
+
 fn push<'a, H: HashKind>(
     ctx: &'a Context<'_>,
-    opts: Options<'_>,
+    mut opts: Options<'a>,
     requested: Option<&'a [u8]>,
     specs: Vec<&'a [u8]>,
     out: &mut Receipts,
@@ -563,6 +579,10 @@ fn push<'a, H: HashKind>(
     let head = revision::head::<H>(layout)?;
     if opts.plumbing {
         let dest = requested.ok_or_else(|| Error::invalid("missing destination"))?;
+        if let Some(name) = opts.tracking_remote {
+            // Named plumbing parses the remote but never adopts its receiver.
+            configured_receiver(config, name, false)?;
+        }
         let remote = plumbing::destination(config, layout, dest, opts.tracking_remote)?;
         return push_url(ctx, opts, (&remote, dest), &head, specs, out, required);
     }
@@ -586,14 +606,15 @@ fn push<'a, H: HashKind>(
         .or_else(|| config.get("remote.pushdefault"));
     let remote = config::remote_for_head(config, Some((layout, &head.name)), requested.or(override_name))?
         .ok_or_else(|| Error::invalid("no remote configured"))?;
+    opts.receive = opts.receive.or(configured_receiver(config, remote.name, opts.preview)?);
     let urls = remote.push_urls(config)?;
     if let [url] = urls.as_slice()
         && !opts.multiple
     {
         return push_url(ctx, opts, (&remote, url), &head, specs, out, required);
     }
-    if urls.is_empty() || opts.receive.is_some() {
-        return Err(Error::unsupported("multiple push URLs with custom receiver"));
+    if urls.is_empty() {
+        return Err(Error::invalid("no push URL"));
     }
     // Keep the named remote's refspecs and tracking rules for every URL.
     push_many(opts, urls.iter().map(Vec::as_slice), out, checks, false, |url, opts, out, _| {
@@ -638,13 +659,23 @@ fn push_url<H: HashKind>(
     }
     let defaults = upstream::defaults(config, opts.plumbing)?;
     let follow_tags = opts.follow_tags.unwrap_or(defaults.follow_tags);
-    let receive = if opts.plumbing || opts.receive.is_some() {
-        opts.receive
-    } else {
-        remote.field(config, b".receivepack")?.last().copied().map(OsStr::from_bytes)
-    };
+    let receive = opts.receive;
+    if receive.is_some_and(|program| program.as_bytes().trim_ascii().is_empty()) {
+        return Err(Error::invalid("empty receive-pack program"));
+    }
     if receive.is_some() && opts.preview {
-        return Err(Error::unsupported("custom receiver during push preflight"));
+        use fori_net::endpoint::Endpoint;
+        // A receiver can mutate state even during discovery. Only preview
+        // direct local pushes whose checks don't need its advertisement.
+        if opts.depth != 0
+            || opts.recursion != Recursion::No
+            || config::vcs_url(config, remote.name, url)?.is_some()
+            || !matches!(Endpoint::parse_user(url)?, Endpoint::Local(_) | Endpoint::File(_))
+        {
+            return Err(Error::unsupported("custom receiver during push preflight"));
+        }
+        transfer::check_url(config, url)?;
+        transfer::version(config)?;
     }
     let mut configured_options = Vec::new();
     if !opts.plumbing {
@@ -825,6 +856,9 @@ fn push_url<H: HashKind>(
     let setup = opts.set_upstream || auto_setup;
     if setup {
         upstream::check_destination(config, remote.name)?;
+    }
+    if opts.preview && receive.is_some() {
+        return Ok(ExitStatus::Success);
     }
     let tracking = if fetch.is_empty() { &alias_specs } else { &fetch };
     let observed = if tracking.is_empty() || opts.dry && !leases.uses_tracking() {
