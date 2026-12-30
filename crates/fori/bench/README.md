@@ -269,6 +269,21 @@ This avoids preliminary page reads, not the fresh catalog after publication.
 Look for fewer receiver index calls and repeated bytes, not necessarily
 fewer large prefix reads. Ordinary promotions do not emit this event.
 
+`boundary_direct_rows` and `boundary_direct_hits` cover the selected index
+of each successful boundary batch. The first edge selects a pack normally.
+If its index is already resident, has 4,096 to 65,535 rows and the remaining
+requests number at least half the rows, a temporary 128 KiB table records
+one candidate row per two-byte prefix. Its construction checks strict name
+order and fanout. Only exact full-name matches bypass the binary search;
+collisions fall back to normal lookup. A skipped or rejected table reports
+zero rows and zero hits. Older traces omit both fields.
+
+`hour_compare.py` shows rows indexed, hits and ordinary searches in the
+selected index. Repeated edges count again; this does not include probes
+of other packs or lookups for delta bases. Compare `boundary_lookup` on
+matching CPUs: building the table costs time even when many searches hit.
+No object or type check is removed, and none of these are syscall counts.
+
 `boundary_scan_reads` and `boundary_scan_bytes` report successful reads and
 returned bytes from the ordered header stream of each completed batch. They
 include continuation reads for long delta prefixes. Out-of-order base lookups

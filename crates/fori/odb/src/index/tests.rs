@@ -52,6 +52,16 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
     checksum::<H>(&mut rev);
     fs::write(pack.with_extension("rev"), &rev)?;
     let index = Index::<H>::open(pack.clone(), &path)?.ok_or("missing index")?;
+    // Even a long batch can miss immediately. Never promote a cold index
+    // to construct the direct table; the first miss needs only one bucket.
+    let cold = Index::<H>::open(pack.clone(), &path)?.ok_or("missing index")?;
+    let mut absent = H::Bytes::default();
+    absent.as_mut()[1] = 1;
+    let absent = Id::from_bytes(absent.as_ref()).ok_or_else(invalid)?;
+    let mut offsets = Vec::new();
+    assert_eq!(cold.boundary_offsets(&vec![absent; COUNT as usize / 2], &mut offsets)?, None);
+    assert!(offsets.is_empty());
+    assert!(cold.bytes.bytes_read() < 8192);
     let wide = Index::<H>::open(pack.clone(), &path)?.ok_or("missing index")?;
     let prepared = wide.prepare_lookups((0..128).map(Some))?;
     // Both SHA-256 layouts exceed the one-cache limit; keep lazy paging.
@@ -143,6 +153,90 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+#[test]
+fn dense_boundary_lookups_require_full_names_and_preserve_offsets() -> Test {
+    fn check<H: HashKind>(v2: bool) -> Test {
+        use std::sync::atomic::Ordering;
+
+        const N: usize = 4096;
+        let mut raw = Vec::new();
+        if v2 {
+            raw.extend_from_slice(b"\xfftOc\0\0\0\x02");
+        }
+        for bucket in 1..=256u32 {
+            raw.extend_from_slice(&(bucket * 16).to_be_bytes());
+        }
+        // Two names share a prefix and differ only in their last byte.
+        let mut names = Vec::new();
+        let first = raw.len() + if v2 { 0 } else { 4 };
+        for i in 0..N {
+            let mut name = vec![0; H::LEN];
+            let prefix = ((i / 2) as u16 * 32) | 31;
+            name[..2].copy_from_slice(&prefix.to_be_bytes());
+            name[H::LEN - 1] = (i % 2) as u8;
+            names.push(Id::<H>::from_bytes(&name).ok_or_else(invalid)?);
+            if !v2 {
+                raw.extend_from_slice(&(12 + i as u32).to_be_bytes());
+            }
+            raw.extend_from_slice(&name);
+        }
+        let table = raw.len() + N * 4;
+        if v2 {
+            raw.resize(table, 0);
+            for i in 0..N - 1 {
+                raw.extend_from_slice(&(12 + i as u32).to_be_bytes());
+            }
+            raw.extend_from_slice(&0x8000_0000u32.to_be_bytes());
+            raw.extend_from_slice(&(1u64 << 34).to_be_bytes());
+        }
+        checksum::<H>(&mut raw);
+        let index = Index::<H>::parse(PathBuf::new(), raw.clone())?;
+        let mut ids: Vec<_> = names.iter().rev().copied().collect();
+        ids.push(ids[0]);
+        let mut result = vec![7];
+        let counts = index.boundary_offsets(&ids, &mut result)?;
+        assert_eq!(counts, Some((N, N / 2 + 1)));
+        assert_eq!(index.searches.load(Ordering::Relaxed), N / 2);
+        let mut expected = vec![7];
+        for id in &ids {
+            expected.push(index.find(id)?.ok_or_else(invalid)?);
+        }
+        assert_eq!(result, expected);
+        assert_eq!(result[1], if v2 { 1 << 34 } else { 12 + N as u64 - 1 });
+        assert_eq!(index.boundary_offsets(&ids[..N / 2 - 1], &mut Vec::new())?, Some((0, 0)));
+        assert_eq!(index.boundary_offsets(&ids[..N / 2], &mut Vec::new())?, Some((N, N / 4)));
+        eprintln!("{} v{}: {counts:?} for {} requests", H::FORMAT.name(), if v2 { 2 } else { 1 }, ids.len());
+
+        let mut missing = ids[0].as_bytes().to_vec();
+        missing[H::LEN - 1] = 2;
+        ids[1] = Id::from_bytes(&missing).ok_or_else(invalid)?;
+        let mut found = Vec::new();
+        assert_eq!(index.boundary_offsets(&ids, &mut found)?, None);
+        assert_eq!(found, &expected[1..2]);
+        if v2 {
+            let mut bad = raw.clone();
+            bad[table + N * 4 - 1] = 1;
+            let broken = Index::<H>::parse(PathBuf::new(), bad)?;
+            assert!(broken.find(&ids[0]).is_err());
+            assert!(broken.boundary_offsets(&ids, &mut Vec::new()).is_err());
+        }
+        // A duplicate must still resolve to the first row, not the last
+        // row written to the direct table. A late defect invalidates it all.
+        let last = first + (N - 1) * index.stride;
+        raw[last + H::LEN - 1] = 0;
+        let duplicate = Index::<H>::parse(PathBuf::new(), raw)?;
+        let mut found = Vec::new();
+        assert_eq!(duplicate.boundary_offsets(&names[..N - 1], &mut found)?, Some((0, 0)));
+        assert_eq!(found.last(), Some(&(12 + N as u64 - 2)));
+        Ok(())
+    }
+    for v2 in [false, true] {
+        check::<Sha1>(v2)?;
+        check::<Sha256>(v2)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn verify_pinned_pack_ignores_path_replacement_and_cursor() -> Test {
     use fori_core::{FileMode, TempFile};

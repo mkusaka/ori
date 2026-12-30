@@ -86,6 +86,7 @@ def load(root, platform):
         model(job.values())
         for name, row in job.items():
             join.closure_visits(row)
+            boundary_searches(row)
             check_phases(row)
             if (row['state'] != 'ok' or row['cold'] or row['reference'] != 'plain'
                     or (row['group'], row['starts']) != schedule[name] or len(row['pairs']) != 20):
@@ -99,6 +100,25 @@ def load(root, platform):
                         raise ValueError(f'invalid service observation for {name}')
     print(f'Run {run[0]} candidate SHA-256:', candidate(row for job in jobs for row in job.values()))
     return run, jobs
+
+
+def boundary_searches(row):
+    if 'boundary_direct_rows' not in row and 'boundary_direct_hits' not in row:
+        return ''
+    rows, hits = row.get('boundary_direct_rows'), row.get('boundary_direct_hits')
+    edges, headers = row.get('boundary_blob_edges', []), row.get('boundary_headers', [])
+    if (not isinstance(rows, list) or not isinstance(hits, list) or not rows
+            or not len(rows) == len(hits) == len(edges) == len(headers)):
+        raise ValueError('incomplete boundary searches')
+    parts = []
+    for count, direct, total, parsed in zip(rows, hits, edges, headers):
+        # The first edge selects the pack. Repeated IDs can hit the same row.
+        if (type(count) is not int or type(direct) is not int or not 0 <= direct < total
+                or (count == 0 and direct)
+                or (count and not max(4096, parsed) <= count <= min(65535, 2 * (total - 1)))):
+            raise ValueError('invalid boundary searches')
+        parts.append(f'{count}/{direct}/{total - direct}')
+    return ' (index rows/direct hits/ordinary searches: ' + ' + '.join(parts) + ')'
 
 
 def check_phases(row):
@@ -134,7 +154,7 @@ def phase_report(rows):
             print('\nSeparate fori Trace2 probes (µs in execution order; not paired timings or service gaps):')
             heading = True
         phases = ', '.join(f'{name}={us}' for name, us in row['fetch_phases_us'])
-        print(f'- {label}: {phases}')
+        print(f'- {label}: {phases}{boundary_searches(row)}')
 
 
 def rank_fetch_phases(jobs):
@@ -325,7 +345,7 @@ def overlap_report(row):
 
 
 def receiver(row):
-    visits = join.closure_visits(row)
+    visits = join.closure_visits(row) + boundary_searches(row)
     check_phases(row)
     if 'pack_overlap' in row:
         overlap_report(row)
