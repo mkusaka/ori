@@ -119,6 +119,9 @@ fn legacy<H: HashKind>(
             if session.pack.thin {
                 buf.extend_from_slice(b" thin-pack");
             }
+            if session.pack.include_tag {
+                buf.extend_from_slice(b" include-tag");
+            }
             if caps.ofs_delta {
                 buf.extend_from_slice(b" ofs-delta");
             }
@@ -206,10 +209,9 @@ impl<H: HashKind> Session<H> {
         self.pack.thin = !self.legacy || self.caps.thin;
     }
 
-    /// Ask a v2 server for annotated tags pointing at objects in this pack.
-    /// Missing tags are still eligible for a subsequent backfill.
+    /// Ask for annotated tags pointing at objects in this pack.
     pub fn request_tags(&mut self) {
-        self.pack.include_tag = !self.legacy;
+        self.pack.include_tag = !self.legacy || self.caps.include_tag;
     }
 
     pub fn supports_depth(&self) -> bool {

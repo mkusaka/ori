@@ -135,6 +135,17 @@ impl<H: HashKind> Listing<H> {
         Ok(list)
     }
 
+    /// Single-branch clone applies even configured refspecs to just this tip.
+    pub(crate) fn only(&self, name: Option<&[u8]>) -> Self {
+        let mut selected = Self::default();
+        if let Some(name) = name
+            && let Some(tip) = self.tips().find(|tip| tip.name == name)
+        {
+            selected.record(name, tip.id, tip.peeled);
+        }
+        selected
+    }
+
     fn record(&mut self, name: &[u8], id: Id<H>, peeled: Option<Id<H>>) {
         let start = self.names.len();
         self.names.extend_from_slice(name);

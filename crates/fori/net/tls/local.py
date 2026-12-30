@@ -70,6 +70,35 @@ def probe_sections():
     print('fetch-only v2 peer: probe, listing refusal, four section names and three markers passed')
 
 
+def followed_tag_guard():
+    run('clone', '-q', 'src', 'tag-source')
+    run('-C', 'tag-source', 'tag', '-am', 'release', 'release')
+    tip = run('-C', 'tag-source', 'rev-parse', 'HEAD')
+    hook = root / 'tag-hooks/reference-transaction'
+    hook.parent.mkdir()
+    hook.write_text('''#!/bin/sh
+set -e
+rows=$(cat)
+case "$1:$rows" in
+    preparing:*' refs/tags/release'*)
+        if mkdir "$HOME/injected" 2>/dev/null; then
+            git -c core.hooksPath=/dev/null update-ref refs/tags/release refs/remotes/origin/main
+        fi ;;
+esac
+''')
+    hook.chmod(0o700)
+    url = (root / 'tag-source').as_uri()
+    run('-c', 'core.hooksPath=' + str(hook.parent), 'clone', '-q', '--single-branch', url, 'raced-tag',
+        exe=cli, fail=True)
+    assert (root / 'injected').is_dir()
+    assert run('-C', 'raced-tag', 'rev-parse', 'refs/tags/release') == tip
+    assert not list((root / 'raced-tag/.git').rglob('*.lock'))
+    run('clone', '-q', '--single-branch', url, 'clean-tag', exe=cli)
+    assert run('-C', 'clean-tag', 'cat-file', '-t', 'refs/tags/release') == b'tag'
+    run('-C', 'clean-tag', 'fsck', '--strict')
+    print('followed tag: concurrent creation preserved and fresh clone passed')
+
+
 def reference_guards():
     for name in ['first-store', 'next-store']:
         run('init', '-q', '--bare', name)
@@ -394,6 +423,7 @@ if __name__ == '__main__':
         run('-C', 'src', 'add', 'file')
         run('-C', 'src', 'commit', '-qm', 'base')
         probe_sections()
+        followed_tag_guard()
         reference_guards()
         shallow_guards()
         borrowed_depth()
