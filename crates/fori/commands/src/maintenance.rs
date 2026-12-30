@@ -63,6 +63,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         eprintln!("error: unknown subcommand: `{}'\n{USAGE}", action.to_string_lossy());
         return Ok(ExitStatus::Usage);
     }
+    gc::check_expiries(ctx)?;
     let (child, rest) = if query { (false, rest) } else { background::enter(rest)? };
     let (watched, rest) = background::watched(rest)?;
     let mut detach = false;
@@ -275,6 +276,7 @@ pub(super) fn automatic<H: fori_core::HashKind>(
         let flag = if quiet { "--quiet" } else { "--no-quiet" };
         return run(ctx, &["run".into(), "--auto".into(), flag.into(), "--detach".into()]);
     }
+    gc::check_expiries(ctx)?;
     let tasks = configured(ctx, None)?;
     let run = Invocation { auto: true, quiet, child: false, companion: None, phase: Phase::Acquire };
     if run.blocked(ctx)? {

@@ -26,7 +26,27 @@ struct Options {
     expiry: u64,
 }
 
+// GC reads these defaults before command-line overrides or maintenance task selection.
+// Only the literal "now" opts into an immediate cutoff in configuration.
+pub(super) fn check_expiries(ctx: &Context<'_>) -> Result<()> {
+    for key in ["gc.pruneexpire", "gc.worktreepruneexpire", "gc.logexpiry"] {
+        let Some(value) = ctx.repo.config.raw(key) else { continue };
+        let invalid = || Error::invalid(format!("invalid {key}"));
+        let value = value.ok_or_else(invalid)?;
+        if value == b"now" {
+            continue;
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("clock"))?;
+        let cutoff = if key == "gc.pruneexpire" { prune::cutoff(value)? } else { prune::expiry(value)? };
+        if value == b"false" || cutoff >= now.as_secs() {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    check_expiries(ctx)?;
     start(ctx, args, None)
 }
 
@@ -103,7 +123,7 @@ fn start(
             _ => return Err(Error::unsupported("gc option")),
         }
     }
-    opts.expiry = prune::expiry(date)?;
+    opts.expiry = prune::cutoff(date)?;
     if let Some(task) = invocation {
         opts.auto = task.auto;
         opts.quiet = task.quiet;
