@@ -4,8 +4,10 @@ use crate::{
     config::editor,
     effects::{
         hooks::{Hook, Outcome},
+        message::Message,
         sequence as state,
     },
+    prune_packed::Stamp,
     revision,
     sequence::resolution,
 };
@@ -200,9 +202,9 @@ impl<H: HashKind> Resolution<H> {
         ctx: &Context<'_>,
         machine: &Replay<'_, H>,
         ready: Ready<H>,
-        position: Position<'_, H>,
         amend: Option<Id<H>>,
     ) -> Result<Option<Self>> {
+        check_todo(ctx)?;
         let dir = ctx.repo.layout.git_dir.join("rebase-merge");
         let required =
             |name| crate::sequence::resume::read(&dir, name)?.ok_or_else(|| Error::invalid("missing replay metadata"));
@@ -252,13 +254,7 @@ impl<H: HashKind> Resolution<H> {
                 purpose = Purpose::EditFold;
             }
         }
-        if amend.is_some() {
-            let raw = std::mem::take(&mut template);
-            editor::strip(&raw, None, &mut template);
-        }
-        Self { tree: ready.tree, author, template, purpose, parent, second: None }
-            .describe(ctx, machine, position, None)
-            .map(Some)
+        Ok(Some(Self { tree: ready.tree, author, template, purpose, parent, second: None }))
     }
     pub(super) fn amend(
         ctx: &mut Context<'_>,
@@ -269,6 +265,7 @@ impl<H: HashKind> Resolution<H> {
         squash: Option<(super::fold::Mode, &[u8])>,
     ) -> Result<Option<Id<H>>> {
         let mut raw = Vec::new();
+        check_todo(ctx)?;
         machine.objects.read(&head, &mut raw)?;
         let base = Commit::<H>::parse(&raw)?;
         let author =
@@ -310,7 +307,7 @@ impl<H: HashKind> Resolution<H> {
         };
         let second = base.parents().nth(1);
         let edit = Self { tree, author, template, purpose, parent, second };
-        edit.commit(ctx, machine, Ready { tip: head, tree: base.tree }, Some(position))
+        edit.commit(ctx, machine, Ready { tip: head, tree: base.tree }, position)
     }
     fn describe(
         self,
@@ -318,11 +315,11 @@ impl<H: HashKind> Resolution<H> {
         machine: &Replay<'_, H>,
         position: Position<'_, H>,
         before_hook: Option<crate::stage::Snapshot<H>>,
+        prefix: &[u8],
     ) -> Result<Self> {
         let Position { branch, onto, .. } = position;
         let Self { tree, author, mut template, purpose, parent, second } = self;
         let config = &ctx.repo.config;
-        check_todo(ctx)?;
         if purpose != Purpose::CleanFold && config.boolean("commit.status", true)? {
             let start = template.len();
             let picking = machine.refs.resolve(fori_refs::RefName::new(b"CHERRY_PICK_HEAD")?)?.id.is_some();
@@ -332,7 +329,8 @@ impl<H: HashKind> Resolution<H> {
             let hex = onto.hex();
             let short = revision::abbreviated(machine.objects, onto, &hex, machine.minimum)?;
             // Commit editor instructions and progress from Git builtin/commit.c and wt-status.c.
-            template.extend_from_slice(b"\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n#\n");
+            message::instructions(&mut template, commit::Cleanup::Strip);
+            template.extend_from_slice(b"#\n");
             let (who, date) = super::identity(&author)?;
             let show_author = !config.committer()?.starts_with(who);
             if show_author {
@@ -366,7 +364,7 @@ impl<H: HashKind> Resolution<H> {
                 template.extend_from_slice(b"'.\n#\n");
             }
             resolution::append_changes(ctx, machine.objects, parent, &mut template, false, before_hook)?;
-            message::comment_instructions(&mut template, start, editor::comment(ctx)?);
+            message::comment_instructions(&mut template, start, prefix);
         }
         Ok(Self { tree, author, template, purpose, parent, second })
     }
@@ -375,7 +373,7 @@ impl<H: HashKind> Resolution<H> {
         ctx: &mut Context<'_>,
         machine: &Replay<'_, H>,
         before: Ready<H>,
-        position: Option<Position<'_, H>>,
+        position: Position<'_, H>,
     ) -> Result<Option<Id<H>>> {
         let old = if self.second.is_some() {
             Some(self.tree)
@@ -395,6 +393,8 @@ impl<H: HashKind> Resolution<H> {
         let before_hook = (verify && super::has_hook(ctx, "pre-commit")?)
             .then(|| crate::stage::Snapshot::read(&ctx.repo.layout.index_file))
             .transpose()?;
+        let draft_path = ctx.repo.layout.git_dir.join("COMMIT_EDITMSG");
+        let prior = if verify { Stamp::get(&draft_path)? } else { None };
         if verify {
             match ctx.commit_hook(Hook::PreCommit(&ctx.repo.layout.index_file), true)? {
                 Outcome::Veto => return Ok(None),
@@ -402,10 +402,27 @@ impl<H: HashKind> Resolution<H> {
                 Outcome::Absent => (),
             }
         }
-        if let Some(position) = position {
-            self = self.describe(ctx, machine, position, before_hook)?;
+        // Select before adding editor advice, and keep the choice across hooks and edits.
+        self.template = message::draft(&self.template);
+        let prefix = commit::draft_prefix(ctx, &self.template);
+        if let Ok(prefix) = &prefix {
+            self = self.describe(ctx, machine, position, before_hook, prefix)?;
         }
-        let draft = crate::effects::message::Message::replay(ctx, &self.template)?;
+        let draft = if verify {
+            if Stamp::get(&draft_path)? != prior {
+                return Err(Error::invalid("commit message changed during rebase pre-commit hook"));
+            }
+            Message::replay_checked(ctx, &self.template, prior)?
+        } else {
+            Message::replay(ctx, &self.template)?
+        };
+        let prefix = match prefix {
+            Ok(prefix) => prefix,
+            Err(error) => {
+                eprintln!("fatal: {error}");
+                return Ok(None);
+            }
+        };
         let hook = if verify {
             Hook::ReuseMessage(&ctx.repo.layout.index_file, draft.argument(ctx)?, std::ffi::OsStr::new("HEAD"))
         } else {
@@ -433,11 +450,12 @@ impl<H: HashKind> Resolution<H> {
             edited = draft.read()?;
         }
         let mut text = Vec::new();
-        editor::strip(&edited, Some(editor::comment(ctx)?), &mut text);
-        if text.is_empty() {
+        editor::strip(&edited, Some(&prefix), &mut text);
+        if text.is_empty() || (self.purpose != Purpose::CleanFold && commit::message_is_empty(&text)) {
+            eprintln!("Aborting commit due to empty commit message.");
             return Ok(None);
         }
-        let title = message::subject(&text);
+        let title = message::reflog_title(&text);
         let parents: &[Id<H>] = match (self.parent, self.second) {
             (Some(first), Some(other)) => &[first, other],
             _ => self.parent.as_slice(),

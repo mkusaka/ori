@@ -892,7 +892,7 @@ pub(crate) fn execute<H: HashKind>(
     deferred: Option<crate::fetch::submodules::Pending<H>>,
     upkeep: Option<crate::commit::Auto>,
 ) -> Result<ExitStatus> {
-    edit::warn_auto_comment(ctx);
+    crate::commit::warn_auto(ctx);
     if matches!(args, [arg] if arg == "--continue" || arg == "--skip") {
         super::record::summary_options(ctx)?;
     }
@@ -2363,6 +2363,7 @@ impl<H: HashKind> Chain<H> {
             let reword = pick.mode == fold::Mode::Reword
                 || (pick.mode == fold::Mode::Merge
                     && matches!(line.split(u8::is_ascii_whitespace).nth(1), Some(b"-c")));
+            let subject = || line.splitn(3, |b| *b == b' ').nth(2).unwrap_or_default();
             let mut amend = |ctx: &mut Context<'_>, head: Id<H>, squash: Option<&[u8]>| {
                 let at = continue_pick::Position { branch, onto, journal: &journal, completed: number };
                 let edited = continue_pick::Resolution::amend(
@@ -2388,6 +2389,13 @@ impl<H: HashKind> Chain<H> {
                         &pick.plan.text,
                     )?;
                     state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
+                    let hex = pick.source.hex();
+                    let short = revision::abbreviated(objects, pick.source, &hex, machine.minimum)?;
+                    eprintln!(
+                        "Could not apply {}... {}",
+                        String::from_utf8_lossy(short),
+                        String::from_utf8_lossy(subject())
+                    );
                 }
                 // A staging pre-commit hook changes the base of every remaining pick.
                 reload_from = match edited {
@@ -2408,12 +2416,11 @@ impl<H: HashKind> Chain<H> {
                 state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
                 let hex = pick.source.hex();
                 let short = revision::abbreviated(objects, pick.source, &hex, machine.minimum)?;
-                let subject = line.splitn(3, |b| *b == b' ').nth(2).unwrap_or_default();
                 let mut text = pick.plan.text.clone();
                 if matches!(pick.commit, Outcome::FastForward) {
                     text.push(b'\n');
                 }
-                pause.amend(ctx, pick.source, head, &text, short, subject)
+                pause.amend(ctx, pick.source, head, &text, editing.then(|| (short, subject())))
             };
             if matches!(pick.commit, Outcome::FastForward) {
                 let log = [request.action, b": fast-forward"].concat();
@@ -2498,10 +2505,7 @@ impl<H: HashKind> Chain<H> {
                 pause.save(ctx, pick.source, text)?;
                 state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
                 if combined.is_some() {
-                    // Git sequencer.c:error_with_patch for a failed fixup.
-                    eprintln!(
-                        "You can amend the commit now, with\n\n  git commit --amend \n\nOnce you are satisfied with your changes, run\n\n  git rebase --continue"
-                    );
+                    Pause::amend_advice();
                 } else {
                     eprintln!("Could not apply {short}... # {title}");
                 }
@@ -2531,6 +2535,7 @@ impl<H: HashKind> Chain<H> {
                     state::state(ctx, "MERGE_MSG", &text)?;
                     state::state(ctx, "rebase-merge/amend", format!("{head}\n").as_bytes())?;
                     pause.save(ctx, pick.source, &text)?;
+                    Pause::amend_advice();
                     return Ok(ExitStatus::Failure);
                 };
                 head = id;

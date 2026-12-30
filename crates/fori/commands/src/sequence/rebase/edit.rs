@@ -244,24 +244,6 @@ fn editor_verbs(text: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(super) fn warn_auto_comment(ctx: &Context<'_>) {
-    let config = &ctx.repo.config;
-    let (key, value) = match config.get("core.commentstring") {
-        Some(value) => ("core.commentString", Some(value)),
-        None => ("core.commentChar", config.get("core.commentchar")),
-    };
-    if !value.is_some_and(|v| v.eq_ignore_ascii_case(b"auto"))
-        || std::env::var_os("GIT_AUTO_COMMENT_CHAR_CONFIG_WARNING_GIVEN").is_some_and(|v| v == "true" || v == "1")
-    {
-        return;
-    }
-    // Git config.c: check_auto_comment_char_config and add_comment_char_advice.
-    eprintln!("warning: Support for '{key}=auto' is deprecated and will be removed in Git 3.0");
-    eprintln!(
-        "hint:\nhint: To use the default comment string (#) please run\nhint:\nhint:     git config unset {key}\nhint:\nhint: To set a custom comment string please run\nhint:\nhint:     git config set {key} <comment string>\nhint:\nhint: where '<comment string>' is the string you wish to use."
-    );
-}
-
 fn help(ctx: &Context<'_>, text: &[u8]) -> Result<Vec<u8>> {
     // Git rebase-interactive.c:append_todo_help switches the warning
     // only in error mode. Do not substitute in commit subjects.

@@ -80,6 +80,15 @@ impl Message {
         Ok(draft)
     }
 
+    pub(crate) fn replay_checked(
+        ctx: &Context<'_>,
+        text: &[u8],
+        prior: Option<crate::prune_packed::Stamp>,
+    ) -> Result<Self> {
+        sequence::save_failed_message(ctx, text, prior)?;
+        Ok(Self::new(ctx, "COMMIT_EDITMSG"))
+    }
+
     pub(crate) fn replay(ctx: &Context<'_>, text: &[u8]) -> Result<Self> {
         Self::budget().charge(text.len())?;
         let draft = Self::new(ctx, "COMMIT_EDITMSG");

@@ -2703,6 +2703,109 @@ def rebase_reword_reload(r):
     assert (r.root / 'seen').read_bytes() == b'replayed\nreplayed\n'
 
 
+def rebase_draft(r, verb, body):
+    divergence(r, verb == 'continue')
+    if verb == 'continue':
+        r.setup('commit', '--amend', '--cleanup=verbatim', '-qm', body.decode())
+        interrupted(r, 'rebase', 'topic')
+        r.write('file', b'resolved\n')
+        r.setup('add', 'file')
+        args = ('rebase', '--continue')
+    else:
+        r.write('more', b'more\n')
+        r.setup('add', 'more')
+        r.setup('commit', '--cleanup=verbatim', '-qm', body.decode())
+        r.env['GIT_SEQUENCE_EDITOR'] = 'echo pick main~ >"$1"; echo '+verb+' main >>"$1"; :'
+        args = ('rebase', '-i', 'HEAD~2')
+    r.setup('config', 'core.commentChar', 'auto')
+    r.env['GIT_EDITOR'] = ':'
+    return args
+
+
+def rebase_auto(verb, mode='body'):
+    def run(r):
+        body, expected, prefix = AUTO_BODY, AUTO_BODY, b'@'
+        if mode == 'first':
+            body = expected = b'# keep\n'
+            prefix = b';'
+        elif mode == 'tail':
+            body, expected, prefix = b'title\n\n# old\n', b'title\n', b'#'
+        elif mode == 'spaces':
+            body, expected = b'  spaced   \n\n\nbody  \n', b'  spaced\n\nbody\n'
+            prefix = b'#'
+        elif mode == 'last':
+            body = expected = AUTO_FULL[:-len(b': used\n')]
+            prefix = b':'
+        args = rebase_draft(r, verb, body)
+        if mode == 'status':
+            r.setup('config', 'commit.status', 'false')
+        if mode == 'alias':
+            r.setup('config', 'core.commentString', '//')
+            prefix = b'//'
+        if mode == 'editor':
+            r.env['GIT_EDITOR'] = 'printf "# edited\\n@ discard\\n; kept\\n" >"$1"; :'
+            expected = b'# edited\n; kept\n'
+        if mode == 'hook':
+            r.write('.git/hooks/prepare-commit-msg',
+                    b'#!/bin/sh\nprintf "# prepared\\n@ discard\\n" >"$1"\n').chmod(0o755)
+            expected = b'# prepared\n'
+        yield step(*args)
+        text = r.setup('cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1]
+        draft = (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+        if mode not in ('editor', 'hook', 'status'):
+            assert b'\n'+prefix+b' Please enter the commit message' in draft
+            assert b'\n'+prefix+b" with '"+prefix+b"' will be ignored" in draft
+        if mode == 'status':
+            assert draft == body
+        if mode == 'spaces':
+            assert draft.startswith(expected+b'\n# Please')
+        if verb == 'continue' and mode not in ('editor', 'hook'):
+            expected += b'\n# Conflicts:\n#\tfile\n'
+        if verb in ('squash', 'fixup -c') and mode == 'body':
+            assert text.startswith(b'# This is a combination of 2 commits.\n')
+            assert text.endswith(b'\n\n'+body)
+        else:
+            assert text == expected
+        assert not (r.root/'.git/rebase-merge').exists()
+    return run
+
+
+def rebase_message_failure(verb, exhausted, replay=False):
+    def run(r):
+        args = rebase_draft(r, verb, AUTO_FULL if exhausted else AUTO_BODY)
+        if replay:
+            args = ('rebase', '-i', 'topic')
+        original = r.setup('rev-parse', 'main')
+        if exhausted:
+            r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\necho "$2" >>hook-ran\n').chmod(0o755)
+            r.env['GIT_EDITOR'] = 'touch editor-ran; :'
+        else:
+            r.env['GIT_EDITOR'] = 'echo Signed-off-by: somebody >"$1"; :'
+        yield step(*args)
+        assert (r.root/'.git/rebase-merge').is_dir()
+        assert r.setup('rev-parse', 'main') == original
+        if exhausted:
+            assert not (r.root/'editor-ran').exists()
+            # On a different base both picks run the message hook before the reword amendment.
+            hooks = r.root/'hook-ran'
+            if replay:
+                assert hooks.read_bytes() == b'message\nmessage\n'
+            else:
+                assert not hooks.exists()
+            assert AUTO_FULL in (r.root/'.git/COMMIT_EDITMSG').read_bytes()
+        if verb == 'continue':
+            assert r.setup('diff', '--cached', '--name-only') == b'file\n'
+            r.setup('config', 'core.commentChar', '?')
+            r.env['GIT_EDITOR'] = 'echo repaired >"$1"; :'
+            yield step('rebase', '--continue')
+            assert r.setup('log', '-1', '--format=%s') == b'repaired\n'
+        else:
+            yield step('rebase', '--abort')
+            assert r.setup('rev-parse', 'HEAD') == original
+        assert not (r.root/'.git/rebase-merge').exists()
+    return run
+
+
 def rebase_message(fold):
     def run(r):
         divergence(r, False)
@@ -5259,6 +5362,28 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-graph-pause': lambda r: rebase_graph(r, edit='pause'),
          'sequence.rebase-graph-tail': lambda r: rebase_graph(r, tail=True),
          'sequence.rebase-graph-amend': lambda r: rebase_graph(r, edit=True, tail=True),
+         'sequence.rebase-auto-body': rebase_auto('reword'),
+         'sequence.rebase-auto-first': rebase_auto('reword', 'first'),
+         'sequence.rebase-auto-tail': rebase_auto('reword', 'tail'),
+         'sequence.rebase-auto-last': rebase_auto('reword', 'last'),
+         'sequence.rebase-auto-spaces': rebase_auto('reword', 'spaces'),
+         'sequence.rebase-auto-status': rebase_auto('reword', 'status'),
+         'sequence.rebase-auto-alias': rebase_auto('reword', 'alias'),
+         'sequence.rebase-auto-editor': rebase_auto('reword', 'editor'),
+         'sequence.rebase-auto-hook': rebase_auto('reword', 'hook'),
+         'sequence.rebase-auto-squash': rebase_auto('squash'),
+         'sequence.rebase-auto-fixup': rebase_auto('fixup -c'),
+         'sequence.rebase-auto-resolve': rebase_auto('continue'),
+         'sequence.rebase-auto-resolve-editor': rebase_auto('continue', 'editor'),
+         'sequence.rebase-auto-resolve-hook': rebase_auto('continue', 'hook'),
+         'sequence.rebase-auto-full': rebase_message_failure('reword', True),
+         'sequence.rebase-auto-full-squash': rebase_message_failure('squash', True),
+         'sequence.rebase-auto-full-fixup': rebase_message_failure('fixup -c', True),
+         'sequence.rebase-auto-full-replay': rebase_message_failure('reword', True, replay=True),
+         'sequence.rebase-auto-full-resolve': rebase_message_failure('continue', True),
+         'sequence.rebase-auto-signoff': rebase_message_failure('reword', False),
+         'sequence.rebase-auto-signoff-squash': rebase_message_failure('squash', False),
+         'sequence.rebase-auto-signoff-resolve': rebase_message_failure('continue', False),
          'sequence.rebase-reword': rebase_message(None), 'sequence.rebase-squash': rebase_message('squash'),
          'sequence.rebase-reword-reload': rebase_reword_reload,
          'sequence.rebase-reword-fold-reload': rebase_reword_fold_reload,

@@ -855,17 +855,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         }
     }
     if tree != base || finish_fold {
-        let Some(resolution) = super::continue_pick::Resolution::prepare(
-            ctx,
-            &machine,
-            Ready { tip, tree: base },
-            super::continue_pick::Position { branch, onto, journal: &journal, completed },
-            amend,
-        )?
+        let Some(resolution) =
+            super::continue_pick::Resolution::prepare(ctx, &machine, Ready { tip, tree: base }, amend)?
         else {
             return Ok(ExitStatus::Failure);
         };
-        let Some(new_tip) = resolution.commit(ctx, &machine, Ready { tip, tree }, None)? else {
+        let position = super::continue_pick::Position { branch, onto, journal: &journal, completed };
+        let Some(new_tip) = resolution.commit(ctx, &machine, Ready { tip, tree }, position)? else {
+            eprintln!("error: could not commit staged changes.");
             return Ok(ExitStatus::Failure);
         };
         if amend.is_some() {

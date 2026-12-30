@@ -498,18 +498,21 @@ impl Pause {
         source: Id<H>,
         head: Id<H>,
         text: &[u8],
-        short: &[u8],
-        subject: &[u8],
+        stop: Option<(&[u8], &[u8])>,
     ) -> Result<crate::ExitStatus> {
         self.save(ctx, source, text)?;
         write(ctx, "amend", format!("{head}\n").as_bytes())?;
-        // Git sequencer.c: error_with_patch, advice for an edit stop.
-        eprintln!(
-            "Stopped at {}...  {}\nYou can amend the commit now, with\n\n  git commit --amend \n\nOnce you are satisfied with your changes, run\n\n  git rebase --continue",
-            String::from_utf8_lossy(short),
-            String::from_utf8_lossy(subject)
-        );
+        if let Some((short, subject)) = stop {
+            eprintln!("Stopped at {}...  {}", String::from_utf8_lossy(short), String::from_utf8_lossy(subject));
+        }
+        Self::amend_advice();
         Ok(crate::ExitStatus::Success)
+    }
+    pub(super) fn amend_advice() {
+        // Git sequencer.c:error_with_patch for both edits and failed amendments.
+        eprintln!(
+            "You can amend the commit now, with\n\n  git commit --amend \n\nOnce you are satisfied with your changes, run\n\n  git rebase --continue"
+        );
     }
     pub(super) fn save<H: HashKind>(self, ctx: &Context<'_>, id: Id<H>, text: &[u8]) -> Result<()> {
         write(ctx, "author-script", &self.author)?;

@@ -22,8 +22,8 @@ import time
 import io_errors
 import overlap
 from run import Repo, difference
-from scenarios.sequence import (divergence, interrupted, promised_replay, promised_series, range_stop,
-                                rebase_updates, replay_gitlink)
+from scenarios.sequence import (AUTO_BODY, AUTO_FULL, divergence, interrupted, promised_replay, promised_series,
+                                range_stop, rebase_draft, rebase_updates, replay_gitlink)
 from sequence_results import KEEPS_TOTAL, check_total, first_done, require
 from state import index as parse_index, references, snapshot, verified_subtree
 
@@ -253,6 +253,8 @@ def check_retry(base, trace, kind):
     for event in ('same', 'same-create', 'same-symbolic', 'same-race', 'create', 'replace', 'symbolic', 'alias', 'abort'):
         check_rebase_origin(base/'origin'/event, kind, event)
     check_checkout_hook(base/'checkout', kind)
+    check_reword_draft(base/'reword-draft', kind)
+    check_reword_draft(base/'reword-publication', kind, trace)
     for event in ('preparing', 'committed', 'lock', 'staged'):
         check_forward_checkout(base/'pick-forward'/event, kind, event)
     for event in ('prepare-commit-msg', 'prepared', 'committed', 'post-commit', 'delete', 'edited', 'drop', 'auto',
@@ -1144,6 +1146,36 @@ echo %s >.git/%s/autostash
     assert code and original in err and r.setup('rev-parse', 'stash').strip() == original, err
     assert (journal/'autostash').read_bytes().strip() == peer and r.setup('show', 'stash:one') == b'private edit\n'
     r.setup('fsck', '--strict')
+
+
+def check_reword_draft(base, kind, trace=None):
+    for mode, body in (('normal', AUTO_BODY), ('exhausted', AUTO_FULL)):
+        for event in ('replace', 'create', 'remove'):
+            r = Repo(base/mode/event, TOOLS[0], kind)
+            args = rebase_draft(r, 'reword', body)
+            original = r.setup('rev-parse', 'main')
+            draft = r.root/'.git/COMMIT_EDITMSG'
+            if event == 'create':
+                draft.unlink()
+            r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\ntouch hook-ran\n').chmod(0o755)
+            r.env['GIT_EDITOR'] = 'touch editor-ran; :'
+            if trace is None:
+                action = b'rm .git/COMMIT_EDITMSG' if event == 'remove' else b'echo peer >.git/COMMIT_EDITMSG'
+                r.write('.git/hooks/pre-commit', b'#!/bin/sh\n'+action+b'\n').chmod(0o755)
+                code, _, err = r.call(TOOLS[1], args)
+                assert code == 128 and b'commit message changed during rebase pre-commit hook' in err, (mode, event, err)
+            else:
+                edit = draft.unlink if event == 'remove' else lambda: draft.write_bytes(b'peer\n')
+                stopped_peer(base/mode/event, trace, r, [TOOLS[1], *args], 'after-create', draft.with_suffix('.lock'), edit)
+            assert (r.root/'.git/rebase-merge').is_dir()
+            assert not (r.root/'hook-ran').exists() and not (r.root/'editor-ran').exists()
+            assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'main') == original
+            assert not draft.exists() if event == 'remove' else draft.read_bytes() == b'peer\n'
+            assert r.call(TOOLS[1], ['rebase', '--abort'])[0] == 0
+            assert not draft.exists() if event == 'remove' else draft.read_bytes() == b'peer\n'
+            assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+            assert r.setup('rev-parse', 'HEAD') == original and not (r.root/'.git/rebase-merge').exists()
+            r.setup('fsck', '--strict')
 
 
 def check_checkout_hook(base, kind):
