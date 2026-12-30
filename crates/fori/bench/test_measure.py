@@ -965,6 +965,16 @@ class Measurement(unittest.TestCase):
         counts = bench.fetch_visits(map(json.dumps, events), boundary)
         self.assertEqual(join.closure_visits(dict(closure_objects=counts, **boundary)),
                          '21 (batched blob edges: 31) (headers parsed: 34)')
+        scan = dict(closure_objects=counts, **boundary, boundary_scan_reads=[2], boundary_scan_bytes=[8192])
+        self.assertIn('ordered reads/B: 2/8192', join.closure_visits(scan))
+        for key in ('boundary_scan_reads', 'boundary_scan_bytes', 'boundary_headers'):
+            incomplete = scan.copy()
+            del incomplete[key]
+            with self.assertRaisesRegex(ValueError, 'boundary scan'):
+                join.closure_visits(incomplete)
+        for invalid in ([], [0], [1], [3, 4], ['8192'], [True], [131073]):
+            with self.assertRaisesRegex(ValueError, 'boundary scan'):
+                join.closure_visits(dict(scan, boundary_scan_bytes=invalid))
         for invalid in ([], [0], [-1], [3, 4], ['34']):
             with self.assertRaises(ValueError):
                 join.closure_visits(dict(closure_objects=counts, boundary_blob_edges=[31], boundary_headers=invalid))
@@ -991,6 +1001,8 @@ class Measurement(unittest.TestCase):
                 observed.append((cmd[0], bool(trace)))
                 if trace:
                     events = [dict(event='cmd_name', name='fetch'),
+                              dict(event='data', category='fetch', key='boundary_scan_reads', value='2'),
+                              dict(event='data', category='fetch', key='boundary_scan_bytes', value='8000'),
                               dict(event='data', category='fetch', key='boundary_headers', value='29'),
                               dict(event='data', category='fetch', key='boundary_blob_edges', value='34'),
                               dict(event='data', category='fetch', key='closure_objects', value='5'),
@@ -1016,6 +1028,8 @@ class Measurement(unittest.TestCase):
             self.assertEqual(row['closure_objects'], [5])
             self.assertEqual(row['boundary_blob_edges'], [34])
             self.assertEqual(row['boundary_headers'], [29])
+            self.assertEqual(row['boundary_scan_reads'], [2])
+            self.assertEqual(row['boundary_scan_bytes'], [8000])
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_service_gaps(self):
