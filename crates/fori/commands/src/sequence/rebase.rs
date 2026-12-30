@@ -409,6 +409,7 @@ mod equivalent;
 mod fold;
 mod journal;
 mod missing;
+mod rollback;
 mod topology;
 mod updates;
 mod usage;
@@ -1574,6 +1575,10 @@ fn check_restore<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, branch:
     })
 }
 
+fn finish_log<H: HashKind>(action: &[u8], branch: &[u8], onto: Id<H>) -> Vec<u8> {
+    [action, b" (finish): ", branch, b" onto ", onto.hex().as_bytes()].concat()
+}
+
 fn finish_branch<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
@@ -1595,7 +1600,7 @@ fn finish_branch<H: HashKind>(
     if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
         super::check_locks([ctx.repo.layout.git_dir.join("HEAD.lock")])?;
     }
-    let log = [action, b" (finish): ", branch, b" onto ", onto.hex().as_bytes()].concat();
+    let log = finish_log(action, branch, onto);
     update_direct(ctx, refs, (previous, head), branch, Some(original), head, &log)?;
     let log = [action, b" (finish): returning to ", branch].concat();
     let target = RefName::new(branch)?;

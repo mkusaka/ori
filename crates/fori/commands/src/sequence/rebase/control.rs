@@ -185,6 +185,17 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     };
     let destination = target.map(|name| refs.resolve(name)).transpose()?;
     let moved = destination.as_ref().is_some_and(|dest| dest.name != branch || dest.id != Some(original));
+    if moved
+        && command == b"--abort"
+        && !apply
+        && saved.is_none()
+        && head.name == b"HEAD"
+        && let Some(tip) = head.id
+        && destination.as_ref().is_some_and(|dest| dest.name == branch && dest.id == Some(tip))
+        && super::rollback::published(ctx, &objects, &*refs, branch, original, onto, tip)?
+    {
+        return Ok(ExitStatus::Success);
+    }
     if (attached && initial.is_none()) || moved {
         eprintln!("error: branch changed during rebase");
         if moved && head.id.is_some() && destination.is_some_and(|dest| dest.id == head.id) {
