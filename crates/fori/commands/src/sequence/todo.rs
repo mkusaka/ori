@@ -435,7 +435,12 @@ impl<H: HashKind> Batch<H> {
                 return Err(Error::corrupt("invalid index tree"));
             }
         }
+        machine.check_head(checkout, ready.tip)?;
         let mut blocked = todo.begin(ctx, machine, ready.tip, resuming, refreshed)?;
+        if todo.persist {
+            // Clearing transient refs runs hooks even when the refs were absent.
+            machine.check_head(checkout, ready.tip)?;
+        }
         let count = plans.len();
         for (number, ((id, offset), step)) in todo.steps.into_iter().zip(plans).enumerate() {
             let step = if todo.persist {
@@ -473,13 +478,19 @@ impl<H: HashKind> Batch<H> {
                 // With -n and no observers, the intermediate trees are private.
                 // Keep the whole todo restartable until the one final checkout.
                 state::auto_merge(ctx, machine.objects, step.plan.merged.root, None)?;
+                machine.check_head(checkout, ready.tip)?;
                 continue;
             }
-            let progress = ready.step(ctx, machine, id, step)?;
+            let before = ready.tip;
+            let progress = ready.step(ctx, machine, checkout, id, step)?;
             if todo.persist {
-                let head =
-                    machine.refs.resolve(RefName::new(b"HEAD")?)?.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
-                ReplayFile::AbortSafety.write(ctx, &[head.hex().as_bytes(), b"\n"].concat())?;
+                // Never authorize a rollback from a peer's tip observed after a hook.
+                let tip = match &progress {
+                    Progress::Advanced(next) => next.tip,
+                    Progress::Stopped => before,
+                };
+                machine.check_head(checkout, tip)?;
+                ReplayFile::AbortSafety.write(ctx, &[tip.hex().as_bytes(), b"\n"].concat())?;
             }
             match progress {
                 Progress::Advanced(next) => ready = next,

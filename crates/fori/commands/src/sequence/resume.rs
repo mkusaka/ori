@@ -100,6 +100,7 @@ pub(super) fn parent_busy(git: &Path) -> Result<bool> {
 }
 
 struct Stopped<H: HashKind> {
+    checkout: Vec<u8>,
     tip: Id<H>,
     operation: Option<Id<H>>,
     start: Option<Id<H>>,
@@ -110,7 +111,7 @@ impl<H: HashKind> Stopped<H> {
         if parent_busy(git)? || git.join("MERGE_HEAD").exists() || git.join("MERGE_AUTOSTASH").exists() {
             return Err(Error::unsupported("another operation in progress"));
         }
-        let tip = refs.resolve(RefName::new(b"HEAD")?)?.id.unwrap_or_else(Id::null);
+        let head = refs.resolve(RefName::new(b"HEAD")?)?;
         let operation = refs.resolve(RefName::new(action.head())?)?.id;
         let dir = git.join("sequencer");
         let start = if dir.try_exists().map_err(|e| Error::io("stat", &dir, e))? {
@@ -122,7 +123,7 @@ impl<H: HashKind> Stopped<H> {
         } else {
             None
         };
-        Ok(Self { tip, operation, start })
+        Ok(Self { checkout: head.name, tip: head.id.unwrap_or_else(Id::null), operation, start })
     }
 
     // A torn rollback receipt cannot authorize a rewind. Continuing a pick doesn't need one.
@@ -134,12 +135,13 @@ impl<H: HashKind> Stopped<H> {
         Ok(expected == Some(self.tip))
     }
 
-    fn reset(self, ctx: &mut Context<'_>, machine: &Replay<'_, H>, target: Id<H>) -> Result<ExitStatus> {
+    fn reset(&self, ctx: &mut Context<'_>, machine: &Replay<'_, H>, target: Id<H>) -> Result<ExitStatus> {
         let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         merge::preflight::index(ctx, &image.index)?;
         let before = revision::tree(machine.objects, self.tip, &mut Vec::new())?;
         let after = revision::tree(machine.objects, target, &mut Vec::new())?;
         merge::preflight::target(ctx, machine.objects, before, after, None)?;
+        machine.check_head(&self.checkout, self.tip)?;
         crate::reset::replay(ctx, self.tip, target, self.operation.map(|_| machine.action.head()))
     }
 }
@@ -178,8 +180,7 @@ pub(super) fn run<H: HashKind>(
         }
         return Err(Error::unsupported("replay onto unborn branch"));
     }
-    let checkout = refs.resolve(RefName::new(b"HEAD")?)?.name;
-    super::check_reset_locks(ctx, &checkout)?;
+    super::check_reset_locks(ctx, &stopped.checkout)?;
     super::check_replay_locks(ctx)?;
     let opts = if multiple && control != Control::Abort { options(ctx, &dir)? } else { Options::default() };
     opts.check_forward(action)?;
@@ -277,6 +278,7 @@ pub(super) fn run<H: HashKind>(
         let _ = state::refresh_replay(ctx, objects)?;
     }
     let tip = if let Some(id) = resolution {
+        machine.check_head(&stopped.checkout, tip)?;
         let kind = super::resolution::Kind::Replay(action, id);
         let Some(next) = super::resolution::finish(ctx, objects, refs, kind, Ready { tip, tree })? else {
             return Ok(ExitStatus::Failure);
@@ -286,7 +288,7 @@ pub(super) fn run<H: HashKind>(
         tip
     };
     if let Some(batch) = batch {
-        batch.publish(ctx, &machine, &checkout, Ready { tip, tree }, true)
+        batch.publish(ctx, &machine, &stopped.checkout, Ready { tip, tree }, true)
     } else {
         Ok(ExitStatus::Success)
     }

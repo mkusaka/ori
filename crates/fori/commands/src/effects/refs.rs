@@ -596,8 +596,9 @@ pub(crate) fn publish_as_in<H: HashKind>(
     refs: &dyn RefStore<H>,
     edits: &[Edit<'_, H>],
     committer: &[u8],
+    between: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    Move::checked_in(ctx, edits, committer, log_policy(ctx)?, Some(objects))?.apply(refs, || Ok(()), || Ok(()))
+    Move::checked_in(ctx, edits, committer, log_policy(ctx)?, Some(objects))?.apply(refs, between, || Ok(()))
 }
 
 pub(crate) fn publish_as_then<H: HashKind>(

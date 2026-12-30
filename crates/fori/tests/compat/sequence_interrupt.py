@@ -156,6 +156,10 @@ def check_retry(base, trace, kind):
     assert (r.root/'file').read_bytes() == b'saved\n' and (r.root/'extra').read_bytes() == b'untracked edit\n'
 
     for command in ('cherry-pick', 'revert'):
+        for event in ('prepare-commit-msg', 'preparing', 'committed', 'post-commit', 'cleanup'):
+            check_replay_checkout(base/command/event, kind, command, event)
+        if kind.endswith('-files'):
+            check_replay_checkout(base/command/'prepared', kind, command, 'prepared')
         for action in ('--skip', '--continue'):
             check_torn_receipt(base/command/action, kind, command, action)
     for name in ('rebase', 'apply', 'cherry-pick', 'revert'):
@@ -177,6 +181,9 @@ def check_retry(base, trace, kind):
     check_checkout_hook(base/'checkout', kind)
     for event in ('preparing', 'committed', 'lock', 'staged'):
         check_forward_checkout(base/'pick-forward'/event, kind, event)
+    for event in ('prepare-commit-msg', 'prepared', 'committed', 'post-commit', 'delete', 'edited', 'drop', 'auto',
+                  'edited-head', 'drop-head'):
+        check_replay_marker(base/'pick-marker'/event, kind, event)
     check_replay_input(base/'replay-input', kind)
     for target in ('HEAD', 'topic'):
         check_local_upstream(base/('upstream-'+target), kind, target)
@@ -344,6 +351,123 @@ def check_local_upstream(base, kind, target):
     code, _, err = r.call(TOOLS[1], args+['--autostash'])
     assert code == 0 and r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic'), (target, err)
     assert (r.root/'file').read_bytes() == b'private edit\n' and peer() == original
+    r.setup('fsck', '--strict')
+
+
+def check_replay_checkout(base, kind, command, event):
+    r = Repo(base, TOOLS[0], kind)
+    series(r, 'rebase')
+    pick = command == 'cherry-pick'
+    r.setup('switch', '-q', 'main')
+    r.setup('reset', '--hard', 'topic~3' if pick else 'topic')
+    old = r.setup('rev-parse', 'HEAD')
+    late = event in ('committed', 'post-commit')
+    hook = event
+    script = b'#!/bin/sh\nset -e\n'
+    if event == 'prepared':
+        # The files backend already holds HEAD.lock; simulate a non-cooperating writer.
+        r.setup('branch', 'peer')
+        hook = 'reference-transaction'
+        script += b'''test "$1" = prepared && grep -q ' refs/heads/main$' || exit 0
+git reflog show --format='%H %gs' peer >peer-log
+echo 'ref: refs/heads/peer' >.git/HEAD
+git rev-parse HEAD >redirected
+exit 0
+'''
+    elif event in ('preparing', 'committed', 'cleanup'):
+        hook = 'reference-transaction'
+        phase, ref = {'preparing': ('preparing', 'HEAD'), 'committed': ('committed', 'refs/heads/main'),
+                      'cleanup': ('committed', 'REBASE_HEAD')}[event]
+        script += f'''test "$1" = {phase} && grep -q ' {ref}$' || exit 0\n'''.encode()
+    # The hook creates its peer at exactly the observed tip, even after publication.
+    script += b'''test ! -f redirected || exit 0
+git -c core.hooksPath=/dev/null branch peer HEAD
+git reflog show --format='%H %gs' peer >peer-log
+git -c core.hooksPath=/dev/null symbolic-ref HEAD refs/heads/peer
+git rev-parse HEAD >redirected
+'''
+    r.write('.git/hooks/'+hook, script).chmod(0o755)
+    code, _, err = r.call(TOOLS[1], [command, 'topic~3..topic'])
+    assert code == 128 and b'HEAD changed' in err, err
+    peer = (r.root/'redirected').read_bytes()
+    assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/peer\n'
+    assert r.setup('rev-parse', 'main') == peer == r.setup('rev-parse', 'peer')
+    assert r.setup('reflog', 'show', '--format=%H %gs', 'peer') == (r.root/'peer-log').read_bytes()
+    if late:
+        assert peer != old and r.setup('rev-parse', 'main^') == old
+        assert old.strip() in err and peer.strip() in err and b'do not retry' in err, err
+    else:
+        assert peer == old and b'do not retry' not in err, err
+    seq = r.root/'.git/sequencer'
+    assert (seq/'head').read_bytes() == (seq/'abort-safety').read_bytes() == old
+    if event != 'cleanup':
+        todo = (seq/'todo').read_bytes().splitlines()
+        assert len(todo) == 3 and todo[0].endswith(b' first' if pick else b' third'), todo
+    assert (r.root/'file').read_bytes() == (b'base\n' if pick else b'second\n')
+    if event == 'cleanup':
+        assert (r.root/'one').exists() == (not pick) and (r.root/'three').exists() == (not pick)
+    r.setup('fsck', '--strict')
+
+
+def check_replay_marker(base, kind, event):
+    r = Repo(base, TOOLS[0], kind)
+    series(r, 'rebase')
+    r.setup('switch', '-q', 'main')
+    mode = event.removesuffix('-head')
+    r.setup('reset', '--hard', 'topic~2' if mode == 'drop' else 'topic~3')
+    old = r.setup('rev-parse', 'HEAD')
+    source = r.setup('rev-parse', 'topic~2')
+    git = r.root/'.git'
+    hook = event
+    script = b'#!/bin/sh\nset -e\n'
+    if event in ('prepared', 'committed'):
+        hook = 'reference-transaction'
+        script += b'''test "$1" = %s && grep -Eq ' (HEAD|refs/heads/main)$' || exit 0
+''' % event.encode()
+    elif event == 'auto':
+        hook = 'reference-transaction'
+        script += b'''test "$1" = preparing && grep -Eq ' 0+ AUTO_MERGE$' || exit 0
+'''
+    elif mode in ('delete', 'edited', 'drop'):
+        hook = 'reference-transaction'
+        script += b'''test "$1" = committed && grep -Eq ' 0+ CHERRY_PICK_HEAD$' || exit 0
+'''
+    if event in ('prepare-commit-msg', 'post-commit'):
+        script += b'git -c core.hooksPath=/dev/null update-ref CHERRY_PICK_HEAD topic\n'
+    elif event == 'auto':
+        script += b'git -c core.hooksPath=/dev/null update-ref AUTO_MERGE topic^{tree}\n'
+    elif event.endswith('-head'):
+        script += b'git rev-parse topic >.git/MERGE_HEAD\n'
+    elif event == 'prepared':
+        # Same bytes on a new inode are still a peer's receipt.
+        script += b'cp .git/MERGE_MSG replacement && mv replacement .git/MERGE_MSG\n'
+    else:
+        script += b'echo peer >.git/MERGE_MSG\n'
+    r.write('.git/hooks/'+hook, script+b'echo fired >hit\n').chmod(0o755)
+    r.env['GIT_EDITOR'] = ':'
+    opts = {'edited': ['--edit'], 'auto': ['--edit'], 'drop': ['--empty=drop']}.get(mode, [])
+    code, _, err = r.call(TOOLS[1], ['cherry-pick', *opts, 'topic~2'])
+    assert code == 128 and (r.root/'hit').read_bytes() == b'fired\n', (event, err)
+    tip = r.setup('rev-parse', 'HEAD')
+    if mode in ('prepare-commit-msg', 'prepared', 'drop'):
+        assert tip == old and b'do not retry' not in err, err
+    else:
+        assert tip != old and r.setup('rev-parse', 'HEAD^') == old
+        assert old.strip() in err and tip.strip() in err and b'do not retry' in err, err
+    if mode in ('delete', 'edited', 'drop', 'auto'):
+        assert r.call(TOOLS[0], ['rev-parse', '--verify', '-q', 'CHERRY_PICK_HEAD'])[0] == 1
+    else:
+        expected = r.setup('rev-parse', 'topic') if event in ('prepare-commit-msg', 'post-commit') else source
+        assert r.setup('rev-parse', 'CHERRY_PICK_HEAD') == expected
+    if event.endswith('-head'):
+        assert (git/'MERGE_HEAD').read_bytes() == r.setup('rev-parse', 'topic')
+    expected = b'peer\n' if event in ('committed', 'delete', 'edited', 'drop') else b'first\n'
+    if event == 'auto':
+        assert not (git/'MERGE_MSG').exists() and r.setup('rev-parse', 'AUTO_MERGE') == r.setup('rev-parse', 'topic^{tree}')
+    else:
+        assert (git/'MERGE_MSG').read_bytes() == expected
+    assert not (git/'MERGE_MSG.lock').exists()
+    assert r.setup('show', ':one') == b'first\n'
     r.setup('fsck', '--strict')
 
 
