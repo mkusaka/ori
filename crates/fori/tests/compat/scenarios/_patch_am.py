@@ -756,6 +756,30 @@ def combined_options(repo, client):
     assert (repo.root / 'saved').read_bytes() == b'peer\n' and not (repo.root / 'new').exists()
 
 
+def remerge_options(repo, client):
+    from scenarios.patches import resolve_merge
+    resolve_merge(repo)
+    repo.write('.gitattributes', b'a diff=probe\n')
+    repo.setup('config', 'diff.probe.textconv', 'echo converted >&2; cat')
+    repo.write('saved', b'peer\n')
+    before = repo.state(raw=True)
+    for flags in (['--diff-merges=r', '--textconv', '--format=%s'], ['--diff-merges=remerge', '--output=saved'],
+                  ['--remerge-diff', '--output=new'], ['--diff-merges', 'r', '--stdin'],
+                  ['--remerge-diff', '--stdin', '--textconv'], ['--diff-merges=r', '-C', '-C'],
+                  ['--remerge-diff', '-B']):
+        code, out, err = repo.call(client, ['diff-tree', *flags, '-p', 'HEAD', '--', 'a'], b'literal\n')
+        assert code in (128, 129) and not out and b'converted' not in err and repo.state(raw=True) == before
+    for flags in (['--diff-merges=r', '--no-textconv', '--format=%s'], ['--remerge-diff', '--textconv'],
+                  ['--remerge-diff', '--no-textconv', '-R']):
+        args = ['diff-tree', *flags, '-p', 'HEAD', '--', 'a']
+        expected = repo.call(repo.git, args)
+        assert expected[0] == 0 and b'remerge CONFLICT' in expected[1]
+        assert expected[2].count(b'converted') == (2 if '--textconv' in flags else 0)
+        before = repo.state(raw=True)
+        assert repo.call(client, args, b'literal\n') == expected and repo.state(raw=True) == before
+    assert (repo.root / 'saved').read_bytes() == b'peer\n' and not (repo.root / 'new').exists()
+
+
 def stream_literals(repo, client):
     from scenarios.patches import detection_commit, requests, stream_edits
     base, _, _, _, _, _ = stream_edits(repo)
@@ -1506,6 +1530,7 @@ if __name__ == '__main__':
         plumbing_filters(Repo(Path(directory) / 'selection', args.upstream, 'sha256-reftable'), client)
         stage_filters(Repo(Path(directory) / 'stages', args.upstream, 'sha1-files'), client)
         combined_options(Repo(Path(directory) / 'combined-options', args.upstream, 'sha256-reftable'), client)
+        remerge_options(Repo(Path(directory) / 'remerge-options', args.upstream, 'sha1-files'), client)
         stream_literals(Repo(Path(directory) / 'literals', args.upstream, 'sha256-reftable'), client)
         combined_outputs(Repo(Path(directory) / 'combined', args.upstream, 'sha1-files'), client)
         trailer_batch(Repo(Path(directory) / 'batch', args.upstream, 'sha256-reftable'), client)

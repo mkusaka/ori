@@ -79,7 +79,14 @@ fn tree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if flags.clone().any(|s| {
         matches!(
             s.as_bytes(),
-            b"--stdin" | b"-m" | b"--dd" | b"-v" | b"--always" | b"--no-diff-merges" | b"--diff-merges"
+            b"--stdin"
+                | b"-m"
+                | b"--dd"
+                | b"-v"
+                | b"--always"
+                | b"--no-diff-merges"
+                | b"--diff-merges"
+                | b"--remerge-diff"
         ) || s.as_bytes().starts_with(b"--diff-merges=")
     }) {
         return stream::run(ctx, args);

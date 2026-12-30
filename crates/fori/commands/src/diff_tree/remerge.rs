@@ -1,7 +1,11 @@
 use super::{Change, LogDiff, Output, queue};
 use crate::{Context, merge, pretty, revision, stage};
 use fori_core::{Error, HashKind, Id, Result};
-use fori_diff::{ReadTrees, merge::Plan, tree_to_tree_with_limit};
+use fori_diff::{
+    ReadTrees,
+    merge::{Merged, Plan},
+    tree_to_tree_with_limit,
+};
 use fori_history::Commit;
 use fori_odb::ObjectStore;
 
@@ -19,6 +23,12 @@ impl<H: HashKind> ReadTrees<H> for Trees<'_, H> {
     }
 }
 
+pub(super) struct Reconstruction<H: HashKind> {
+    merged: Merged<H>,
+    left: Vec<u8>,
+    right: Vec<u8>,
+}
+
 impl LogDiff {
     pub(crate) fn remerge<H: HashKind>(
         &self,
@@ -28,14 +38,30 @@ impl LogDiff {
         commit: &Commit<'_, H>,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
-        let parents = commit.parents().collect::<Vec<_>>();
-        let &[a, b] = parents.as_slice() else { return Err(Error::unsupported("octopus remerge")) };
+        let plan = self.reconstruct(ctx, store, commit)?;
+        let mut output = self.output(store, minimum, out);
+        output.remerge(plan, commit.tree)?;
+        Ok(output.render.selected)
+    }
+
+    pub(super) fn reconstruct<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        commit: &Commit<'_, H>,
+    ) -> Result<Reconstruction<H>> {
+        let mut parents = commit.parents();
+        let (Some(a), Some(b), None) = (parents.next(), parents.next(), parents.next()) else {
+            return Err(Error::unsupported("octopus remerge"));
+        };
         if self.opts.harder
             || self.opts.break_rewrites
             || self.opts.reverse && self.opts.drivers.as_ref().is_some_and(|d| d.has_program())
         {
             return Err(Error::unsupported("remerge with transformed sources"));
         }
+        // Conflict markers use the repository abbreviation, not the patch's --abbrev.
+        let minimum = revision::minimum(&ctx.repo.config, store)?;
         let label = |id: Id<H>| -> Result<Vec<u8>> {
             let mut raw = Vec::new();
             store.read(&id, &mut raw)?;
@@ -49,24 +75,29 @@ impl LogDiff {
         let mut settings = merge::settings(&ctx.repo.config)?;
         settings.labels = [b"", &left, &right];
         let (merged, _) = merge::integrate(ctx, store, merge::Input::Heads([a, b], true), &settings)?;
+        Ok(Reconstruction { merged, left, right })
+    }
+}
+
+impl<H: HashKind> Output<'_, H> {
+    pub(super) fn remerge(
+        &mut self,
+        Reconstruction { merged, left, right }: Reconstruction<H>,
+        tree: Id<H>,
+    ) -> Result<()> {
         let mut plan = merged.plan;
-        let mut output = self.output(store, minimum, out);
         // Keep every synthetic object private to this comparison.
         for (id, data) in std::mem::take(&mut plan.blobs) {
-            output.queue.remember(id, &data);
+            self.queue.remember(id, &data);
         }
-        tree_to_tree_with_limit(
-            &Trees(&plan, store),
-            Some(merged.root),
-            Some(commit.tree),
-            self.opts.max_depth,
-            |c| {
-                if self.paths.matches(c.path, None)? {
-                    output.queue.add(c, self.opts.reverse);
-                }
-                Ok(())
-            },
-        )?;
+        // Quick mode stops queuing before pickaxe and rotation, not after them.
+        let quick = self.opts.quick && !self.opts.statuses.active() && !self.opts.content_filter();
+        tree_to_tree_with_limit(&Trees(&plan, self.store), Some(merged.root), Some(tree), self.opts.max_depth, |c| {
+            if (!quick || self.queue.pairs.is_empty()) && self.paths.matches(c.path, None)? {
+                self.queue.add(c, self.opts.reverse);
+            }
+            Ok(())
+        })?;
         for message in std::mem::take(&mut plan.messages) {
             let Some(path) = message.paths.first() else { return Err(Error::corrupt("empty merge message")) };
             if !self.paths.matches(path, None)? || message.kind == fori_diff::merge::Kind::AutoMerging {
@@ -77,20 +108,17 @@ impl LogDiff {
             let mut text = Vec::new();
             merge::display(&mut text, &plan, [&left, &right], false)?;
             plan.messages.clear();
-            let header = output.render.conflicts.entry(path).or_default();
+            let header = self.render.conflicts.entry(path).or_default();
             header.extend_from_slice(b"remerge ");
             header.extend_from_slice(&text);
         }
         // Git sorts the patch by source path after emitting ordered records.
         // A pathspec without matching conflict messages needs no such pass.
-        output.render.remerge_order =
-            self.opts.patch && (self.paths.patterns().next().is_none() || !output.render.conflicts.is_empty());
-        output.flush()?;
-        Ok(output.changed)
+        self.render.remerge_order =
+            self.opts.patch && (self.paths.patterns().next().is_none() || !self.render.conflicts.is_empty());
+        self.flush()
     }
-}
 
-impl<H: HashKind> Output<'_, H> {
     pub(super) fn conflict_headers(&mut self) -> Result<()> {
         let paths = &self.queue.paths;
         let mut missing = self.render.conflicts.keys().map(Vec::as_slice).collect::<std::collections::BTreeSet<_>>();

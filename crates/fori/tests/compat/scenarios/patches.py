@@ -1784,6 +1784,75 @@ def resolve_merge(r):
     r.write('order', b'z\nf\n')
 
 
+def remerge_modes(r):
+    resolve_merge(r)
+    for mode in (('--diff-merges=r',), ('--diff-merges', 'remerge'), ('-m', '--remerge-diff'),
+                 ('--dd', '--diff-merges=remerge'), ('--remerge-diff', '--diff-merges=off')):
+        for rev in (('HEAD',), ('HEAD', '--', 'a'), ('HEAD', '--', 'absent'), ('HEAD^',), ('HEAD^', 'HEAD')):
+            yield step('diff-tree', *mode, '--format=%s', '-p', *rev)
+
+
+def remerge_headings(r):
+    resolve_merge(r)
+    r.setup('notes', 'add', '-m', 'resolution')
+    for heading in ('--pretty=medium', '--pretty=short', '--pretty=email', '--format=%s%n%N', '-v'):
+        for flags in (('-s',), ('-p',), ('--stat', '-p'), ('--raw', '-z')):
+            yield step('diff-tree', '--remerge-diff', heading, '--notes', '--line-prefix=|', *flags, 'HEAD')
+
+
+def remerge_selection(r):
+    resolve_merge(r)
+    for flag in ('-Sresolved', '-Gfinal', '-Sabsent', '--find-object=HEAD:g', '--diff-filter=D'):
+        for flags in (('-p',), ('--raw', '-z'), ('--stat', '-p'), ('--always', '--name-only')):
+            yield step('diff-tree', '--diff-merges=r', '--format=%s', '--exit-code', flag, *flags, 'HEAD')
+
+
+def remerge_quick(r):
+    resolve_merge(r)
+    for flags in (('-Gfinal',), ('-Gfinal', '-w'), ('-Gfinal', '--diff-filter=M'), ('-Sadded',),
+                  ('--find-object=HEAD:g',), ('--skip-to=g',), ('--rotate-to=f',), ('-Sresolved',)):
+        for result in (('--quiet',), ('-s', '--exit-code')):
+            yield step('diff-tree', '--remerge-diff', *result, *flags, 'HEAD')
+
+
+def remerge_checks(r):
+    resolve_merge(r)
+    merge = detection_commit(r, dict(a=b'bad  \n', f=b'final\n'), 'HEAD^', 'HEAD^2')
+    for flags in ((), ('--exit-code',), ('-R',), ('--color=always',), ('--line-prefix=|',)):
+        for fmt in ((), ('--format=%s',), ('--no-commit-id',)):
+            yield step('diff-tree', '--diff-merges=remerge', '--check', *flags, *fmt, merge)
+
+
+def remerge_notifications(r):
+    resolve_merge(r)
+    for fmt in ((), ('--format=%s',), ('--line-prefix=|', '--color=always')):
+        for flags in (('-p',), ('--stat', '-p'), ('--raw',), ('--check',), ('--quiet',), ('-s',)):
+            yield step('diff-tree', '--remerge-diff', '--diff-filter=U', '--exit-code', *fmt, *flags, 'HEAD')
+
+
+def remerge_labels(r):
+    resolve_merge(r)
+    r.setup('config', 'core.abbrev', '10')
+    for width in ('--abbrev=4', '--abbrev=12', '--no-abbrev', '--full-index'):
+        for flags in (('-p',), ('-p', '-R'), ('--raw',), ('--stat', '-p')):
+            yield step('diff-tree', '--remerge-diff', width, *flags, 'HEAD')
+
+
+def remerge_paint(r):
+    resolve_merge(r)
+    for style in ('--color=always', '--color-words', '--word-diff=plain', '--word-diff=porcelain'):
+        for flags in ((), ('-R',), ('--stat',), ('--raw', '-z')):
+            yield step('diff-tree', '--remerge-diff', '-p', '--line-prefix=|', style, *flags, 'HEAD')
+
+
+def remerge_octopus(r):
+    resolve_merge(r)
+    merge = detection_commit(r, dict(a=b'final\n'), 'HEAD', 'HEAD^', 'HEAD^2')
+    for heading in ('--format=%s', '--pretty=medium', '--no-commit-id', '--line-prefix=|'):
+        for flags in (('-s',), ('--check',), ('--raw', '-z'), ('--exit-code', '-p'), ('--quiet',)):
+            yield step('diff-tree', '--diff-merges=r', heading, *flags, merge)
+
+
 def reverse_remerge(r):
     resolve_merge(r)
     for flags in (('--raw',), ('--name-status',), ('--stat', '-p'), ('--summary', '-p'), ('--format=%s', '-p')):
@@ -7282,6 +7351,15 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.separate-octopus': separate_octopus,
          'patches.stream-parent-modes': stream_parent_modes,
          'patches.separate-late-miss': separate_late_miss,
+         'patches.remerge-modes': remerge_modes,
+         'patches.remerge-headings': remerge_headings,
+         'patches.remerge-selection': remerge_selection,
+         'patches.remerge-quick': remerge_quick,
+         'patches.remerge-checks': remerge_checks,
+         'patches.remerge-notifications': remerge_notifications,
+         'patches.remerge-labels': remerge_labels,
+         'patches.remerge-paint': remerge_paint,
+         'patches.remerge-octopus': remerge_octopus,
          'patches.reverse-remerge': reverse_remerge,
          'patches.remerge-order': remerge_order,
          'patches.remerge-headers': remerge_headers,

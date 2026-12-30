@@ -234,7 +234,8 @@ pub(super) fn run(ctx: &mut Context<'_>, original: &[OsString]) -> Result<ExitSt
         Mode::Off => (),
         Mode::Separate | Mode::First => flags.insert(0, "-m".into()),
         Mode::Combined { dense, .. } => flags.insert(0, if dense { "--cc" } else { "-c" }.into()),
-        Mode::Remerge => return Err(Error::unsupported("diff-tree request with remerge")),
+        Mode::Remerge if invocation.stdin => return Err(Error::unsupported("diff-tree --stdin with remerge")),
+        Mode::Remerge => flags.insert(0, "--remerge-diff".into()),
     }
     // A merge-base request compares two trees without a commit heading.
     if merge_base {
@@ -325,7 +326,7 @@ fn render<H: HashKind>(
     }
     fmt.colour = opts.colour.clone();
     opts.combined_paths = all_paths;
-    if opts.combined_tree {
+    if opts.combined_tree || opts.remerge {
         opts.prepare_combined();
     }
     opts.stream = stdin;
@@ -357,6 +358,26 @@ fn render<H: HashKind>(
     } else {
         None
     };
+    // Reconstruct only a direct two-parent commit, before lending stdout to the renderer.
+    let mut parent_data = Vec::new();
+    let mut raw = Vec::new();
+    let mut initial_commit = None;
+    let mut reconstruction = None;
+    if let [id] = pending.as_slice() {
+        let (id, kind) = peel(&store, *id, Peel::Tags, &mut parent_data)?;
+        if kind == ObjectKind::Commit {
+            initial_commit = Some(id);
+            store.read(&id, &mut raw)?;
+            if opts.remerge {
+                let commit = Commit::<H>::parse(&raw)?;
+                if commit.parents().take(3).count() == 2 {
+                    reconstruction = Some(diff.reconstruct(ctx, &store, &commit)?);
+                }
+            }
+        } else {
+            eprintln!("error: object {id} is a {}, not a commit", kind.name());
+        }
+    }
     let mut output = diff.output(&store, opts.width(), ctx.out);
     output.links = Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Tree));
     let mut compare = |output: &mut Output<'_, H>, before, after| -> Result<()> {
@@ -380,7 +401,6 @@ fn render<H: HashKind>(
         Ok(())
     };
     let mut grafts = HashMap::new();
-    let mut parent_data = Vec::new();
     let mut combined = Vec::new();
     let mut converted = Vec::new();
     let mut utf8 = Vec::new();
@@ -394,32 +414,18 @@ fn render<H: HashKind>(
         opts.width()
     };
     // Command-line pairs have no input-line banner and precede stream advice collection.
-    let mut initial_commit = match pending.as_slice() {
-        [id] => {
-            let (id, kind) = peel(&store, *id, Peel::Tags, &mut parent_data)?;
-            if kind == ObjectKind::Commit {
-                Some(id)
-            } else {
-                eprintln!("error: object {id} is a {}, not a commit", kind.name());
-                None
+    if let [a, b] = pending.as_slice() {
+        let mut tree = |id| {
+            let (target, kind) = peel(&store, id, Peel::Tags, &mut parent_data)?;
+            if kind == ObjectKind::Blob {
+                return Err(Error::invalid(format!("unable to read tree ({id})")));
             }
-        }
-        [a, b] => {
-            let mut tree = |id| {
-                let (target, kind) = peel(&store, id, Peel::Tags, &mut parent_data)?;
-                if kind == ObjectKind::Blob {
-                    return Err(Error::invalid(format!("unable to read tree ({id})")));
-                }
-                revision::tree(&store, target, &mut parent_data)
-            };
-            compare(&mut output, Some(tree(*a)?), tree(*b)?)?;
-            None
-        }
-        _ => None,
-    };
+            revision::tree(&store, target, &mut parent_data)
+        };
+        compare(&mut output, Some(tree(*a)?), tree(*b)?)?;
+    }
     let mut input = stdin.then(|| io::stdin().lock());
     let mut line = Vec::new();
-    let mut raw = Vec::new();
     loop {
         let positional = initial_commit.take();
         // Only the command-line comparison requires an exact rotation target.
@@ -453,10 +459,14 @@ fn render<H: HashKind>(
             let Some(rest) = rest.strip_suffix(b"\n") else { continue };
             (id, rest)
         };
-        let kind = match store.read(&id, &mut raw) {
-            Ok(kind) => kind,
-            Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
-            Err(err) => return Err(err),
+        let kind = if positional.is_some() {
+            ObjectKind::Commit
+        } else {
+            match store.read(&id, &mut raw) {
+                Ok(kind) => kind,
+                Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => continue,
+                Err(err) => return Err(err),
+            }
         };
         match kind {
             ObjectKind::Commit => {
@@ -530,7 +540,20 @@ fn render<H: HashKind>(
                 let first = list.next();
                 let merge = list.peek().is_some();
                 let mut shown = false;
-                if merge && opts.combined_tree {
+                if merge && opts.remerge {
+                    output.header = Some(header(None)?);
+                    if let Some(plan) = reconstruction.take() {
+                        output.remerge(plan, commit.tree)?;
+                        shown = output.header.is_none();
+                    } else {
+                        output.heading(false)?;
+                        output
+                            .out
+                            .write_all(b"diff: warning: Skipping remerge-diff for octopus merges.\n")
+                            .map_err(output_error)?;
+                        shown = true;
+                    }
+                } else if merge && opts.combined_tree {
                     combined.clear();
                     let late_error = super::merge::defer_rotation(diff.combined(
                         &store,

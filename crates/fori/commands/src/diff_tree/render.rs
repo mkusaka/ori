@@ -344,17 +344,27 @@ impl Render {
             }
             Ok(true)
         };
-        if opts.check && !opts.content_filter() {
+        let notification = p.status == b'U' && self.conflicts.contains_key(file.path);
+        if opts.check && !opts.content_filter() && !notification {
             return check(self);
         }
         // Driver lookup and conversion use repository paths. Only the
         // labels and statistics use the caller's requested prefix.
         let file = File { path: opts.display_path(file.path), from: file.from.map(|p| opts.display_path(p)), ..file };
-        if p.status == b'U' && self.conflicts.contains_key(file.path) {
+        if notification {
             if opts.patch && !opts.quiet {
+                let start = self.patch.len();
                 self.patch(&file, opts, Stat::Text { added: 0, deleted: 0 })?;
+                if opts.colour.enabled() {
+                    self.scratch.clear();
+                    self.scratch.extend_from_slice(&self.patch[start..]);
+                    self.patch.truncate(start);
+                    super::colour::patch(&opts.colour, &self.scratch, &mut self.patch);
+                }
             }
-            return Ok(true);
+            // A synthetic conflict notification selects the heading, not a changed pair.
+            self.selected = true;
+            return Ok(false);
         }
         if p.status == b'U' && !opts.quiet {
             if opts.summary() {
