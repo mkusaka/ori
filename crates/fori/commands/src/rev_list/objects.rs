@@ -146,7 +146,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
         // Aggressive hints include even positive tips hidden by another
         // argument. Git appends these in command-line order after real edges.
         let mut explicit = Vec::new();
-        for &arg in &list.revs {
+        for (index, &arg) in list.revs.iter().enumerate() {
             if arg == b"--indexed-objects" {
                 let index = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?.index;
                 let mut indexed = Vec::new();
@@ -274,7 +274,7 @@ impl<'p, H: HashKind> Objects<'p, H> {
                 }
             }
             let (before, excluded) = (range.tips.len(), range.negative.len());
-            range.add(ctx, store, history, arg)?;
+            range.add(ctx, store, history, arg).map_err(|err| list.range_error(index, arg, err))?;
             if list.aggressive {
                 explicit.extend(range.negative.iter().skip(excluded));
                 explicit.extend(range.tips.iter().skip(before));

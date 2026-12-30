@@ -153,6 +153,72 @@ def ancestry(r):
     yield step('rev-list', '--objects', 'HEAD^-1')
 
 
+def linked_reflogs(r):
+    seed(r)
+    r.setup('worktree', 'add', '--detach', '-q', '../offline')
+    r.setup('-C', '../offline', 'commit', '--allow-empty', '-qm', 'linked')
+    args = ('reflog', 'show', '--all', '--date=raw', '--format=%gD:%H:%gn:%ge:%gs')
+    yield step(*args)
+    yield step('-C', '../offline', *args)
+    yield step('rev-parse', 'worktrees/offline/HEAD')
+    yield step('-C', '../offline', 'rev-parse', 'main-worktree/HEAD')
+    yield step('rev-list', '--all')
+    yield step('rev-list', '--exclude=worktrees/offline/HEAD', '--all')
+    peer = r.root.parent / 'offline'
+    moved = r.root.parent / 'away'
+    peer.rename(moved)
+    yield step(*args)
+    yield step('log', '-g', '--all', '--format=%gd:%gs')
+    yield step('rev-list', '--all')
+    moved.rename(peer)
+
+
+def metadata_names(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('symbolic-ref', 'refs/heads/link', 'refs/heads/main')
+    r.setup('update-ref', 'refs/worktree/custom', 'HEAD^')
+    yield step('rev-parse', 'link', 'HEAD', 'refs/worktree/custom')
+    for name in ('config', 'description', 'index'):
+        r.setup('tag', name, 'HEAD^')
+        r.setup('branch', name)
+        yield step('rev-parse', name)
+        yield step('rev-parse', '--symbolic-full-name', name)
+        yield step('rev-list', '-1', name)
+        yield step('rev-parse', '--abbrev-ref', 'refs/tags/' + name)
+        yield step('rev-parse', '--abbrev-ref=loose', 'refs/tags/' + name)
+    yield step('rev-parse', '--abbrev-ref', '--tags')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'config')
+    yield step('rev-parse', '--symbolic-full-name', '@{u}')
+    yield step('rev-parse', '--verify', '@{u}')
+
+
+def local_upstream(r):
+    seed(r)
+    r.setup('tag', 'topic')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'topic')
+    yield step('rev-parse', '--symbolic-full-name', '@{u}')
+    yield step('rev-list', '-1', 'main@{upstream}')
+    r.setup('branch', 'topic')
+    yield step('rev-parse', '@{u}')
+    yield step('rev-parse', '--symbolic-full-name', '@{u}')
+    yield step('rev-parse', '--verify', 'main@{upstream}', '--abbrev-ref')
+    yield step('rev-list', '-1', '@{u}')
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'rev-parse', '@{u}')
+    r.setup('update-ref', 'refs/tags/topic', 'HEAD', 'HEAD^')
+    yield step('rev-parse', '--symbolic-full-name', '@{u}')
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'rev-parse', '--symbolic-full-name', '@{u}')
+    r.setup('config', 'branch.main.merge', 'refs/heads/topic')
+    yield step('rev-parse', '--symbolic-full-name', '@{u}')
+    yield step('rev-parse', '--verify', '@{u}')
+    r.setup('config', 'branch.main.merge', 'absent')
+    yield step('rev-parse', '@{u}')
+    yield step('rev-list', '-1', '@{u}')
+
+
 def selectors(r):
     seed(r)
     r.setup('checkout', '-qb', 'topic', '--track', 'main')
@@ -1256,6 +1322,54 @@ def promised_fork(r):
     return middle
 
 
+def promisor_marks(r):
+    middle = promised_fork(r)
+    args = ('rev-list', '--exclude-promisor-objects')
+    yield step(*args, '--left-right', 'side...other')
+    yield step(*args, '--boundary', '--left-right', '--count', 'side...other')
+    yield step(*args, '--boundary', '--parents', 'HEAD', '^side')
+    yield step(*args, '--boundary', '--children', '--first-parent', 'HEAD')
+    yield step(*args, '--boundary', '-z', '-1', 'HEAD')
+    (r.root / '.git/objects' / middle[:2] / middle[2:]).unlink()
+    yield step(*args, '--boundary', '--parents', 'HEAD')
+    yield step(*args, '--boundary', '--reverse', '--children', 'HEAD')
+    yield step(*args, '--boundary', '--author-date-order', 'HEAD')
+    yield step(*args, '--boundary', '--author-date-order', '--count', 'HEAD')
+    yield step(*args, '--left-right', 'side...other')
+    yield step(*args, '--objects', 'side...other', '--')
+    yield step(*args, '--stdin', data=b'side...other\n')
+    mark_promisor(r, 'side')
+    yield step(*args, '--boundary', '--parents', '--first-parent', 'HEAD')
+    yield step(*args, '--boundary', '--parents', '--first-parent', 'HEAD', '^other')
+    yield step(*args, '--boundary', '--children', '--date-order', 'HEAD')
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    yield step('cat-file', '-e', middle)
+
+
+def promisor_tips(r):
+    middle = promised_fork(r)
+    args = ('rev-list', '--exclude-promisor-objects')
+    yield step(*args, '--no-walk', 'base', 'HEAD', '--')
+    yield step(*args, '--no-walk=unsorted', 'other', 'side', '--')
+    yield step(*args, '--no-walk', '--children', '--all')
+    yield step(*args, '--no-walk', '--objects-edge', 'HEAD', '^side')
+    mark_promisor(r, 'side')
+    (r.root / '.git/objects' / middle[:2] / middle[2:]).unlink()
+    yield step(*args, '--no-walk', '--objects', '--all')
+    yield step(*args, '--no-walk', '--count', 'side', 'other', '--')
+    yield step(*args, '--no-walk', '--parents', 'HEAD', '^side')
+
+
+def boundary_order(r):
+    promised_fork(r)
+    for order in ('--topo-order', '--date-order', '--author-date-order'):
+        yield step('rev-list', '--boundary', '--first-parent', '--parents', order, '--all')
+        yield step('rev-list', '--boundary', order, '-1', 'HEAD')
+    yield step('rev-list', '--boundary', '--parents', 'HEAD', '^side')
+    yield step('rev-list', '--boundary', '--children', '--first-parent', 'HEAD')
+    yield step('rev-list', '--boundary', '--reverse', '-1', 'HEAD')
+
+
 def promisor_order(r):
     middle = promised_fork(r)
     args = ('rev-list', '--exclude-promisor-objects')
@@ -1402,6 +1516,9 @@ cases = {
     'revision.promisor-boundary': promisor_boundary,
     'revision.promisor-gaps': promisor_gaps,
     'revision.promisor-connectivity': promisor_connectivity,
+    'revision.promisor-marks': promisor_marks,
+    'revision.promisor-tips': promisor_tips,
+    'revision.boundary-order': boundary_order,
     'revision.promisor-order': promisor_order,
     'revision.promisor-edges': promisor_edges,
     'revision.promisor-input': promisor_input,
@@ -1429,6 +1546,9 @@ cases = {
     'rev-parse.selection': parse_selection,
     'rev-parse.ref-names': parse_ref_names,
     'revision.ancestry': ancestry,
+    'revision.linked-reflogs': linked_reflogs,
+    'revision.local-upstream': local_upstream,
+    'revision.metadata-names': metadata_names,
     'revision.selectors': selectors,
     'revision.counts': counts,
     'revision.bitmap': bitmap,

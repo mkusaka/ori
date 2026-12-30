@@ -174,6 +174,30 @@ pub(super) fn peel<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec
     Ok((kind == ObjectKind::Commit).then_some(id))
 }
 
+// Other HEADs are scoped refs in the common repository. Their checkout
+// directories need not be mounted for either the tip or the log to exist.
+pub(crate) fn other_heads<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    mut visit: impl FnMut(&[u8], Id<H>) -> Result<()>,
+) -> Result<()> {
+    let layout = &ctx.repo.layout;
+    let directory = layout.common_dir.join("worktrees");
+    if layout.git_dir == layout.common_dir
+        && !directory.try_exists().map_err(|e| Error::io("inspect", &directory, e))?
+    {
+        return Ok(());
+    }
+    for wt in crate::worktree::registrations(ctx)? {
+        if wt.dir != layout.git_dir
+            && let Some(id) = refs.resolve(fori_refs::RefName::new(&wt.head)?)?.id
+        {
+            visit(&wt.head, id)?;
+        }
+    }
+    Ok(())
+}
+
 fn refs<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
@@ -209,6 +233,14 @@ fn refs<H: HashKind>(
         && let Some(id) = refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id
     {
         tips.push(id);
+    }
+    if prefix == b"refs/" && glob.is_none() && matches!(access, Access::Display) {
+        other_heads(ctx, &*refs, |name, id| {
+            if !exclusions.excludes(name) {
+                tips.push(id);
+            }
+            Ok(())
+        })?;
     }
     Ok(tips)
 }
