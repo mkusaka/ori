@@ -1290,6 +1290,208 @@ def check_index_outside(repo, tool, case):
     check_duplicate_receipts(repo, tool, case, data, present, incoming, {entries[i] for i in expected})
 
 
+def check_shallow_protection(repo, tool, case):
+    git = repo.setup
+    dot = repo.root / '.git'
+    ids = mixed_chain(repo, 5)
+    # Positions 0 and 1 are the common blob and tree. Send only the new
+    # tip unless the cut itself has a second incoming commit as its parent.
+    cuts, first, remove = {
+        'index-cut-missing': ([3], 3, True),
+        'index-cut-present': ([3], 3, False),
+        'index-cut-near': ([5], 5, True),
+        'index-cut-several': ([3, 5], 5, True),
+        'index-cut-tip': ([6], 6, False),
+        'index-cut-internal': ([6], 2, False),
+        'index-cut-override': ([3], 5, False),
+        'index-cut-ignore': ([3], 2, False),
+        'index-cut-invalid': ([3], 3, False),
+    }[case]
+    incoming = ids[5:] if case == 'index-cut-internal' else ids[6:]
+    data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(reversed(incoming)) + b'\n')
+    removed = ids[2:min(cuts)] if remove else []
+    for oid in [*removed, ids[-1]]:
+        (dot / 'objects' / oid[:2].decode() / oid[2:].decode()).unlink()
+    boundary = dot / 'shallow'
+    if case == 'index-cut-invalid':
+        boundary.write_bytes(b'invalid\n')
+        before = boundary.stat().st_ino
+        code, out, err = repo.call(tool, ['index-pack', '--stdin', '--promisor=original'], data)
+        assert (code, out) == (128, b''), (code, out, err)
+        assert boundary.stat().st_ino == before and boundary.read_bytes() == b'invalid\n'
+        assert not list((dot / 'objects/pack').glob('pack-*'))
+        if tool != repo.git:
+            assert not list((dot / 'objects/pack').iterdir())
+    boundary.write_bytes(b''.join(ids[n] + b'\n' for n in cuts))
+    files = [boundary]
+    if case == 'index-cut-override':
+        override = repo.root / 'other'
+        override.write_bytes(ids[5] + b'\n')
+        repo.env['GIT_SHALLOW_FILE'] = 'other'
+        files.append(override)
+    elif case == 'index-cut-ignore':
+        repo.env['GIT_SHALLOW_FILE'] = ''
+    saved = {p: (p.stat().st_ino, p.read_bytes()) for p in files}
+    expected = {ids[0], ids[1], *ids[first:-len(incoming)]}
+    check_duplicate_receipts(repo, tool, case, data, set(ids) - set(removed), incoming, expected)
+    assert all((p.stat().st_ino, p.read_bytes()) == image for p, image in saved.items())
+    assert not (dot / 'shallow.lock').exists()
+
+
+def check_empty_protection(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    blob, tree, commit = mixed_chain(repo, 1)
+    entries = [blob, tree, commit]
+    incoming = entries.copy()
+    # A tree lookup starts the child. The child's include check then sees
+    # the incoming marker and stops at the tree without emitting a row.
+    expect = case not in ('index-zero-fresh', 'index-zero-marked', 'index-zero-leaf')
+    missing = []
+    if case == 'index-zero-tag':
+        git('tag', '-a', 'tt', '-m', 'tip', tree.decode())
+        incoming[-1] = git('rev-parse', 'tt').strip()
+        entries.append(incoming[-1])
+    elif case == 'index-zero-leaf':
+        incoming.pop()
+    elif case == 'index-zero-filtered':
+        incoming.remove(blob)
+    elif case == 'index-zero-fresh':
+        missing = [tree]
+    elif case == 'index-zero-local-tree':
+        missing = [blob, commit]
+    elif case in ('index-zero-subtree', 'index-zero-order'):
+        top = git('mktree', data=b'040000 tree ' + tree + b'\td\n').strip()
+        entries.append(top)
+        incoming[-1] = top
+        if case == 'index-zero-order':
+            tip = git('commit-tree', top.decode(), '-m', 'x').strip()
+            entries.append(tip)
+            incoming.append(tip)
+            missing = [top]
+            # Only SHA256 visits the stored subtree before the absent top.
+            expect = repo.algo == 'sha256'
+    data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(reversed(incoming)) + b'\n')
+    if case in ('index-zero-packed', 'index-zero-marked'):
+        git('pack-objects', str(directory / 'pack'), data=tree + b'\n')
+        donor, = directory.glob('*.pack')
+        os.utime(donor, (1500000000, 1500000000))
+        if case == 'index-zero-marked':
+            donor.with_suffix('.promisor').write_bytes(b'peer\n')
+        git('prune-packed')
+    for oid in missing:
+        (directory.parent / oid[:2].decode() / oid[2:].decode()).unlink()
+    check_duplicate_receipts(repo, tool, case, data, entries, incoming, set(), empty_pack=expect)
+    if expect:
+        empty = git('pack-objects', '--stdout')
+        path = directory / f'pack-{empty[-len(blob)//2:].hex()}.pack'
+        assert path.read_bytes() == empty and path.with_suffix('.promisor').read_bytes() == b''
+
+
+def check_zero_blocked(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    entries = mixed_chain(repo, 1)
+    data = git('pack-objects', '--stdout', data=b'\n'.join(reversed(entries)) + b'\n')
+    digest = data[-hashlib.new(repo.algo).digest_size:].hex()
+    peers = []
+    for version in (2, 3):
+        body = b'PACK' + version.to_bytes(4, 'big') + bytes(4)
+        checksum = hashlib.new(repo.algo, body).digest()
+        git('index-pack', '--stdin', '--keep=peer', data=body + checksum)
+        peers.append(directory / f'pack-{checksum.hex()}.pack')
+    if case == 'index-zero-blocked':
+        # The second peer has not yet published its index. Its drafts do
+        # not establish an existing, verified empty pack.
+        peers[1].with_suffix('.idx').rename(repo.root / 'pending-index')
+    saved = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+    args = ['index-pack', '--stdin', '--promisor=original']
+    code, out, err = repo.call(tool, args, data)
+    if tool == repo.git:
+        assert (code, out) == (0, b'pack\t' + digest.encode() + b'\n'), (code, out, err)
+        assert peers[0].with_suffix('.promisor').read_bytes() == b''
+        assert not peers[1].with_suffix('.promisor').exists()
+    elif case == 'index-zero-both':
+        assert (code, out) == (0, b'pack\t' + digest.encode() + b'\n'), (code, out, err)
+        assert all((p.stat().st_ino, p.read_bytes()) == image for p, image in saved.items())
+        assert not any(peer.with_suffix('.promisor').exists() for peer in peers)
+        assert len(list(directory.glob('*.idx'))) == 3
+    else:
+        # An incomplete peer must not be adopted or overwritten.
+        assert (code, out) == (128, b''), (code, out, err)
+        assert {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()} == saved
+        # Move the second fixture away and retry without the conflict.
+        for path in directory.glob(peers[1].stem + '.*'):
+            path.rename(repo.root / path.name)
+        code, out, err = repo.call(tool, args, data)
+        assert (code, out) == (0, b'pack\t' + digest.encode() + b'\n'), (code, out, err)
+        assert peers[1].with_suffix('.promisor').read_bytes() == b''
+        assert not peers[1].with_suffix('.keep').exists()
+        assert not peers[0].with_suffix('.promisor').exists()
+        for path, image in saved.items():
+            if path.stem == peers[0].stem:
+                assert (path.stat().st_ino, path.read_bytes()) == image
+    assert peers[0].with_suffix('.keep').read_bytes() == b'peer\n'
+    assert (directory / f'pack-{digest}.pack').read_bytes() == data
+    assert (directory / f'pack-{digest}.promisor').read_bytes() == b'original\n'
+    git('fsck', '--strict', '--full')
+
+
+def check_zero_collision(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    empty = git('pack-objects', '--stdout')
+    size = hashlib.new(repo.algo).digest_size
+    canonical = directory / f'pack-{empty[-size:].hex()}.pack'
+    prior = case == 'index-zero-prior'
+    ordinary = case in ('index-zero-ordinary', 'index-zero-kept')
+    if ordinary or prior:
+        flags = ['--promisor=prior'] if prior else ['--keep=peer'] if case == 'index-zero-kept' else []
+        git('index-pack', '--stdin', *flags, data=empty)
+        assert canonical.read_bytes() == empty
+    # A second, unrelated tree must not create another empty pack. Native
+    # publication uses a distinct encoding rather than marking a peer's pack.
+    for i in range(2):
+        blob = git('hash-object', '-w', '--stdin', data=str(i).encode()).strip()
+        tree = git('mktree', data=b'100644 blob ' + blob + b'\tf\n').strip()
+        tip = git('commit-tree', tree.decode(), '-m', str(i)).strip()
+        data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join([tip, tree, blob]) + b'\n')
+        digest = data[-size:].hex()
+        primary = directory / f'pack-{digest}.pack'
+        saved = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+        code, out, err = repo.call(tool, ['index-pack', '--stdin', '--promisor=original'], data)
+        assert (code, out) == (0, b'pack\t' + digest.encode() + b'\n'), (code, out, err)
+        assert primary.read_bytes() == data and primary.with_suffix('.promisor').read_bytes() == b'original\n'
+        if tool != repo.git:
+            assert all((p.stat().st_ino, p.read_bytes()) == s for p, s in saved.items())
+        zero = []
+        for idx in directory.glob('*.idx'):
+            git('verify-pack', str(idx))
+            rows = git('show-index', data=idx.read_bytes()).splitlines()
+            if not rows:
+                zero.append(idx.with_suffix('.pack'))
+            elif idx == primary.with_suffix('.idx'):
+                assert len(rows) == 3 and {row.split()[1] for row in rows} == {blob, tree, tip}
+        assert canonical.read_bytes() == empty
+        if ordinary and tool != repo.git:
+            assert not canonical.with_suffix('.promisor').exists()
+            alternate, = set(zero) - {canonical}
+            body = b'PACK' + (3).to_bytes(4, 'big') + bytes(4)
+            assert alternate.read_bytes() == body + hashlib.new(repo.algo, body).digest()
+            assert alternate.with_suffix('.promisor').read_bytes() == b''
+        else:
+            assert zero == [canonical]
+            assert canonical.with_suffix('.promisor').read_bytes() == (b'prior\n' if prior else b'')
+        assert len(list(directory.glob('*.idx'))) == len(zero) + i + 1
+        if case == 'index-zero-kept':
+            assert canonical.with_suffix('.keep').read_bytes() == b'peer\n'
+        else:
+            assert not list(directory.glob('*.keep'))
+        assert not list(directory.glob('tmp*')) and not list(directory.glob('*.lock'))
+        git('prune-packed')
+        git('fsck', '--strict', '--full')
+
+
 def check_index_mixed(repo, tool, case):
     git = repo.setup
     directory = repo.root / '.git/objects'
@@ -1409,7 +1611,7 @@ def check_index_duplicate(repo, tool, case):
     check_duplicate_receipts(repo, tool, case, data, entries, incoming, protected, tree if empty else None)
 
 
-def check_duplicate_receipts(repo, tool, case, data, entries, incoming, protected, empty_tree=None):
+def check_duplicate_receipts(repo, tool, case, data, entries, incoming, protected, empty_tree=None, *, empty_pack=False):
     git = repo.setup
     directory = repo.root / '.git/objects/pack'
     digest = data[-hashlib.new(repo.algo).digest_size:].hex()
@@ -1444,7 +1646,7 @@ def check_duplicate_receipts(repo, tool, case, data, entries, incoming, protecte
             # Git also repacks its virtual tree by itself on the second write.
             assert len(extra) == 2 and {empty_tree} in extra and protected in extra, extra
         else:
-            assert extra == ([protected] if protected else []), (case, attempt, extra, protected)
+            assert extra == ([protected] if protected or empty_pack else []), (case, attempt, extra, protected)
         after = inventory()
         assert all(p.suffix in ('.idx', '.rev', '.pack', '.promisor') for p in after.keys() - before.keys())
         if case not in ('index-tag-packed', 'index-tag-marked'):
@@ -6366,6 +6568,31 @@ def main():
                   'index-outside-repeat',
                   'index-outside-parent',
                   'index-outside-several',
+                  'index-cut-missing',
+                  'index-cut-present',
+                  'index-cut-near',
+                  'index-cut-several',
+                  'index-cut-tip',
+                  'index-cut-internal',
+                  'index-cut-override',
+                  'index-cut-ignore',
+                  'index-cut-invalid',
+                  'index-zero-blocked',
+                  'index-zero-both',
+                  'index-zero-loose',
+                  'index-zero-tag',
+                  'index-zero-filtered',
+                  'index-zero-leaf',
+                  'index-zero-fresh',
+                  'index-zero-local-tree',
+                  'index-zero-subtree',
+                  'index-zero-order',
+                  'index-zero-packed',
+                  'index-zero-marked',
+                  'index-zero-second',
+                  'index-zero-ordinary',
+                  'index-zero-kept',
+                  'index-zero-prior',
                   'index-mixed-tree',
                   'index-mixed-forward',
                   'index-mixed-merge',
@@ -6523,6 +6750,14 @@ def main():
                 check_outside_errors(repo, args.fori.resolve(), case)
             elif case.startswith('index-outside-'):
                 check_index_outside(repo, args.fori.resolve(), case)
+            elif case.startswith('index-cut-'):
+                check_shallow_protection(repo, args.fori.resolve(), case)
+            elif case in ('index-zero-blocked', 'index-zero-both'):
+                check_zero_blocked(repo, args.fori.resolve(), case)
+            elif case in ('index-zero-ordinary', 'index-zero-kept', 'index-zero-prior', 'index-zero-second'):
+                check_zero_collision(repo, args.fori.resolve(), case)
+            elif case.startswith('index-zero-'):
+                check_empty_protection(repo, args.fori.resolve(), case)
             elif case.startswith('index-mixed-'):
                 check_index_mixed(repo, args.fori.resolve(), case)
             elif case.startswith('index-virtual-'):

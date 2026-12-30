@@ -773,7 +773,7 @@ fn select<H: HashKind>(
         let marked;
         let mode = match &plan.filter {
             None if plan.best_effort => {
-                marked =
+                (marked, _) =
                     marked_members(store, ctx.repo.config.boolean("core.multipackindex", true)?, &mut HashSet::new())?;
                 Walk::BestEffort { marked: &marked, endpoints: None }
             }
@@ -990,20 +990,38 @@ fn marked_members<H: HashKind>(
     store: &ObjectStore<H>,
     midx: bool,
     pending: &mut HashSet<Id<H>>,
-) -> Result<HashSet<Id<H>>> {
+) -> Result<(HashSet<Id<H>>, bool)> {
     use crate::prune_packed::{Stamp, midx_catalogs};
     let mut marked = HashSet::new();
+    let mut skip_empty = false;
     // Apply the lowest priority copies first. A local pack beats any
     // alternate; within one directory the newest pack wins outside MIDX.
     for dir in store.dirs().collect::<Vec<_>>().into_iter().rev() {
         let mut packs = midx_catalogs::<H>(&dir.join("pack"))?;
         packs.sort_by_key(|pack| pack.seconds());
+        // Two complete ordinary empty packs occupy both supported encodings.
+        // There are no objects at risk: leave both peers untouched instead
+        // of failing the primary receive or converting either to a promise.
+        if !pending.is_empty() && Some(dir) == store.dirs().next() {
+            let mut empty = packs.iter_mut().filter(|pack| {
+                pack.catalog.count() == 0
+                    && pack.path == dir.join("pack").join(format!("pack-{}.pack", pack.catalog.checksum()))
+            });
+            if let (Some(first), Some(second)) = (empty.next(), empty.next()) {
+                first.verify()?;
+                second.verify()?;
+                skip_empty = true;
+            }
+        }
         let mut markers = Vec::with_capacity(packs.len());
         for pack in &mut packs {
             let marker = Stamp::get(&pack.path.with_extension("promisor"))?;
             markers.push(marker);
             if marker.is_some() {
                 pack.verify_source()?;
+                if pack.catalog.count() == 0 && Some(dir) == store.dirs().next() {
+                    skip_empty = true;
+                }
                 // Any verified marked copy satisfies a duplicate request, even
                 // when a different pack owns the lookup (e.g. after a retry).
                 for row in 0..pack.catalog.count() {
@@ -1048,7 +1066,7 @@ fn marked_members<H: HashKind>(
             }
         }
     }
-    Ok(marked)
+    Ok((marked, skip_empty))
 }
 
 pub(super) fn local_dependencies<H: HashKind>(
@@ -1056,20 +1074,32 @@ pub(super) fn local_dependencies<H: HashKind>(
     incoming: impl Iterator<Item = Id<H>>,
     mut roots: Vec<Id<H>>,
     midx: bool,
-) -> Result<Vec<Id<H>>> {
+    cut: &std::collections::BTreeSet<Id<H>>,
+) -> Result<Option<Vec<Id<H>>>> {
     let mut seen: HashSet<_> = incoming.collect();
     let mut pending = roots.iter().copied().filter(|id| seen.contains(id)).collect();
-    let marked = marked_members(store, midx, &mut pending)?;
-    // Keep the incoming boundary intact. Explicit internal roots are emitted
-    // once, without expanding through the as-yet unpublished pack.
+    let (marked, skip_empty) = marked_members(store, midx, &mut pending)?;
+    // A local lookup can start Git's child even if every root is an
+    // incoming tree. Only the virtual empty tree survives that boundary.
     let mut copies = Vec::new();
-    roots.retain(|id| {
-        if pending.remove(id) {
-            copies.push(*id);
+    let mut tree_root = false;
+    if !pending.is_empty() {
+        let mut reader = store.reader();
+        for id in &roots {
+            if pending.remove(id) {
+                match reader.stored_header(id)? {
+                    (ObjectKind::Tree, size) if size != 0 => tree_root = true,
+                    _ => copies.push(*id),
+                }
+            }
         }
-        !seen.contains(id) && !marked.contains(id)
-    });
-    let mut history = History::new(store, Default::default());
+    }
+    roots.retain(|id| !seen.contains(id) && !marked.contains(id));
+    let mut boundary = fori_history::Overrides::default();
+    for &id in cut {
+        boundary.shallow(id);
+    }
+    let mut history = History::new(store, boundary);
     let mut endpoints = BTreeMap::new();
     let mode = Walk::BestEffort { marked: &marked, endpoints: Some(&mut endpoints) };
     copies.extend(walk(store, &mut history, &roots, &mut seen, None, |_| Ok(true), mode)?);
@@ -1086,7 +1116,8 @@ pub(super) fn local_dependencies<H: HashKind>(
             }
         }
     }
-    Ok(copies)
+    // None skips publication. Some([]) installs one marked zero-row pack.
+    Ok((!copies.is_empty() || (tree_root && !skip_empty)).then_some(copies))
 }
 
 enum Walk<'a, H: HashKind> {

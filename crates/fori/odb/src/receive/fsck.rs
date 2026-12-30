@@ -444,7 +444,9 @@ impl<H: HashKind> Resolver<'_, H> {
             if !options.strict && !fetch {
                 return Ok(());
             }
-            let outgoing = kind == ObjectKind::Tag || expected != ObjectKind::Blob;
+            let parent = kind == ObjectKind::Commit && expected == ObjectKind::Commit;
+            let outgoing =
+                (kind == ObjectKind::Tag || expected != ObjectKind::Blob) && !(parent && links.shallow_cut(source));
             let index = self.ids.get(&id).copied();
             if outgoing && let Some(table) = &mut order {
                 // Give repeated external edges one slot beyond the incoming
@@ -474,13 +476,14 @@ impl<H: HashKind> Resolver<'_, H> {
                     let copy = local.get_mut(index).ok_or_else(invalid)?;
                     if matches!(copy, CopyState::Absent) {
                         all_local = false;
-                    } else if kind != ObjectKind::Tree && expected != ObjectKind::Tree {
-                        // The child walk emits explicit parents and tag targets but stops at marked trees.
+                    } else {
+                        // A local tree starts dependency packing even when the
+                        // child walk later excludes it and emits no objects.
                         *copy = CopyState::Protect;
                     }
                 }
                 Ok(())
-            } else if kind == ObjectKind::Commit && expected == ObjectKind::Commit {
+            } else if parent {
                 links.check_parent(source, &id)
             } else {
                 match links.check(&id, expected) {

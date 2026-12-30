@@ -35,7 +35,28 @@ pub(crate) fn pack_header(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(header)
 }
 
+use std::collections::BTreeSet;
+
+fn local_cut<H: HashKind>(ctx: &Context<'_>) -> Result<BTreeSet<Id<H>>> {
+    use std::io::BufRead;
+    let path = match ctx.repo.local_env("GIT_SHALLOW_FILE") {
+        Some(path) if path.is_empty() => return Ok(BTreeSet::new()),
+        Some(path) => ctx.cwd.join(path),
+        None => ctx.repo.layout.common_dir.join("shallow"),
+    };
+    let read = |e| Error::io("read shallow file", &path, e);
+    let file = match fori_core::open_regular(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        result => result.map_err(read)?.0,
+    };
+    io::BufReader::new(file)
+        .split(b'\n')
+        .map(|line| Id::from_hex(&line.map_err(read)?).ok_or_else(|| Error::corrupt("invalid shallow boundary")))
+        .collect()
+}
+
 struct Links<'a, H: HashKind> {
+    cut: BTreeSet<Id<H>>,
     history: fori_history::History<'a, H>,
     external: bool,
     promisor: bool,
@@ -48,6 +69,15 @@ impl<H: HashKind> Connectivity<H> for Links<'_, H> {
     }
     fn local_link(&mut self, id: &Id<H>) {
         self.local.push(*id);
+    }
+    fn shallow_cut(&self, commit: &Id<H>) -> bool {
+        self.cut.contains(commit)
+    }
+    fn check_parent(&mut self, commit: &Id<H>, parent: &Id<H>) -> Result<()> {
+        if self.shallow_cut(commit) {
+            return Ok(());
+        }
+        self.check(parent, ObjectKind::Commit)
     }
     fn check(&mut self, id: &Id<H>, kind: ObjectKind) -> Result<()> {
         match self.history.check(id, kind) {
@@ -72,13 +102,23 @@ pub(crate) fn protect_links<H: HashKind>(
     opts: &ReceiveOptions,
     midx: bool,
 ) -> Result<Option<fori_odb::ReceivedPack<H>>> {
+    protect_links_at(store, incoming, local, opts, midx, &BTreeSet::new())
+}
+
+pub(crate) fn protect_links_at<H: HashKind>(
+    store: &fori_odb::ObjectStore<H>,
+    incoming: impl Iterator<Item = Id<H>>,
+    local: Vec<Id<H>>,
+    opts: &ReceiveOptions,
+    midx: bool,
+    cut: &BTreeSet<Id<H>>,
+) -> Result<Option<fori_odb::ReceivedPack<H>>> {
     if local.is_empty() {
         return Ok(None);
     }
-    let ids = crate::pack_objects::local_dependencies(store, incoming, local, midx)?;
-    if ids.is_empty() {
+    let Some(ids) = crate::pack_objects::local_dependencies(store, incoming, local, midx, cut)? else {
         return Ok(None);
-    }
+    };
     let options = ReceiveOptions {
         keep: Some(Vec::new()),
         promisor: Some(Vec::new()),
@@ -411,6 +451,10 @@ fn receive<H: HashKind>(
     stdin: bool,
     mode: Mode,
 ) -> Result<ExitStatus> {
+    let cut = match &location {
+        Location::Repository(ctx) if opts.promisor.is_some() => local_cut(ctx)?,
+        _ => BTreeSet::new(),
+    };
     let (store, mut out) = match location {
         Location::Repository(ctx) => (ctx.objects::<H>()?, &mut *ctx.out),
         Location::Standalone(ctx) => (fori_odb::ObjectStore::<H>::standalone()?, &mut *ctx.out),
@@ -432,6 +476,7 @@ fn receive<H: HashKind>(
     };
     drop(progress);
     let mut links = Links {
+        cut,
         history: fori_history::History::new(&store, Default::default()),
         external: false,
         promisor: opts.promisor.is_some(),
@@ -474,7 +519,11 @@ fn receive<H: HashKind>(
         }
         return Ok(status);
     }
-    let _protection = protect_links(&store, verified.ids(), links.local, &opts, mode.midx)?;
+    let _protection = if links.cut.is_empty() {
+        protect_links(&store, verified.ids(), links.local, &opts, mode.midx)?
+    } else {
+        protect_links_at(&store, verified.ids(), links.local, &opts, mode.midx, &links.cut)?
+    };
     let result = verified.install()?;
     if let Some(guard) = result.guard {
         guard.persist();

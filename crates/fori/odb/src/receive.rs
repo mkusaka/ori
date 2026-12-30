@@ -36,6 +36,12 @@ pub trait Connectivity<H: HashKind> {
     /// An internal promisor edge eligible for a separate local copy, not an external dependency.
     fn local_link(&mut self, _id: &Id<H>) {}
 
+    /// Omit a cut commit's parents from promisor probe order. External
+    /// connectivity remains the responsibility of check_parent.
+    fn shallow_cut(&self, _commit: &Id<H>) -> bool {
+        false
+    }
+
     /// A shallow boundary may omit parents, never the tree or a tag target.
     fn check_parent(&mut self, _commit: &Id<H>, parent: &Id<H>) -> Result<()> {
         self.check(parent, ObjectKind::Commit)

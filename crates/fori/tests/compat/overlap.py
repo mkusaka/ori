@@ -2021,6 +2021,8 @@ def filter_peer(r):
         check(original.exists() and (dest / 'peer').exists(), 'retired after loss of external index')
 
 
+@case('index-zero-before')
+@case('index-zero-after')
 @case('index-crossing-before')
 @case('index-crossing-after')
 @case('index-outside-before')
@@ -2032,7 +2034,12 @@ def filter_peer(r):
 def index_duplicate(r):
     # The native protection index must become visible before the incoming
     # one, while its own pin is live.
-    if r.name.startswith(('index-mixed-', 'index-outside-', 'index-crossing-')):
+    if r.name.startswith('index-zero-'):
+        # The root commit has a stored tree but no parents. Its protection
+        # pack has no rows, yet must follow the same index-last protocol.
+        data = r.run('pack-objects --stdout --revs', r.a.encode() + b'\n')
+        protected = set()
+    elif r.name.startswith(('index-mixed-', 'index-outside-', 'index-crossing-')):
         # Match the fixed object IDs in index-mixed-tree without changing
         # the dates or identity used by either concurrent writer.
         blob = r.git('hash-object -w --stdin', b'obj')
@@ -2099,6 +2106,11 @@ def index_duplicate(r):
     check(len(rows) == len(protected) and {row.split()[1] for row in rows} == protected,
           'wrong protected parents')
     check(extra.with_suffix('.promisor').read_bytes() == b'', 'wrong protected marker')
+    if r.name.startswith('index-zero-'):
+        r.git(['verify-pack', extra])
+        body = extra.with_suffix('.pack').read_bytes()
+        check(len(body) == 12 + len(r.b)//2 and body[8:12] == bytes(4), 'not an empty pack')
+        check(int.from_bytes(body[4:8], 'big') == (3 if fail else 2), 'wrong empty pack generation')
     if r.name.startswith(('index-outside-', 'index-crossing-')):
         primary_rows = r.git('show-index', primary.read_bytes()).splitlines()
         check({row.split()[1] for row in primary_rows} == {*sent, tree, blob}, 'unsent parent in incoming pack')
