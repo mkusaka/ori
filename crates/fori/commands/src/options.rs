@@ -74,7 +74,7 @@ pub(super) fn long_option(arg: &[u8], names: &[&'static [u8]]) -> Result<Option<
     let prefix = if negative { name.strip_prefix(b"no-").unwrap_or_default() } else { name };
     let mut candidates = names.iter().copied().rev().filter(|n| n.starts_with(prefix));
     let Some(found) = candidates.next() else {
-        eprintln!("error: unknown option `{}'", String::from_utf8_lossy(name));
+        eprintln!("error: unknown option `{}'", String::from_utf8_lossy(arg));
         return Ok(None);
     };
     if found != prefix {
@@ -91,7 +91,7 @@ pub(super) fn long_option(arg: &[u8], names: &[&'static [u8]]) -> Result<Option<
             let neg = if negative { "no-" } else { "" };
             eprintln!(
                 "error: ambiguous option: {} (could be --{neg}{} or --{neg}{})",
-                String::from_utf8_lossy(name),
+                String::from_utf8_lossy(arg),
                 String::from_utf8_lossy(other),
                 String::from_utf8_lossy(found)
             );

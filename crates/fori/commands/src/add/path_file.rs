@@ -10,10 +10,14 @@ use std::{
 #[derive(Default)]
 pub(crate) struct PathFile<'a> {
     file: Option<&'a OsStr>,
-    nul: bool,
+    pub(crate) nul: bool,
 }
 
 impl<'a> PathFile<'a> {
+    pub(crate) fn source(&mut self, file: &'a [u8]) {
+        self.file = Some(OsStr::from_bytes(file));
+    }
+
     pub(crate) fn option(&mut self, flag: &'a [u8], args: &mut std::slice::Iter<'a, OsString>) -> Result<bool> {
         match flag {
             b"--pathspec-file-nul" => self.nul = true,
@@ -21,9 +25,7 @@ impl<'a> PathFile<'a> {
             b"--pathspec-from-file" => {
                 self.file = Some(args.next().ok_or_else(|| Error::invalid("--pathspec-from-file requires a value"))?);
             }
-            _ if let Some(file) = flag.strip_prefix(b"--pathspec-from-file=") => {
-                self.file = Some(OsStr::from_bytes(file))
-            }
+            _ if let Some(file) = flag.strip_prefix(b"--pathspec-from-file=") => self.source(file),
             _ => return Ok(false),
         }
         Ok(true)

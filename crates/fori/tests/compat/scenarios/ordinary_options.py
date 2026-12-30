@@ -998,6 +998,144 @@ def stash_negations(r):
     yield step('stash', 'list')
 
 
+def stash_short_names(r):
+    stash_operands(r)
+    r.write('extra', b'untracked\n')
+    yield step('stash', 'push', '--q', '--inc', '--mess=first')
+    assert r.setup('show', 'refs/stash^3:extra') == b'untracked\n'
+    r.write('a', b'staged\n')
+    r.setup('add', 'a')
+    r.write('b', b'unstaged\n')
+    yield step('stash', 'push', '--sta', '--qu', '--m', '--help')
+    assert (r.root / 'b').read_bytes() == b'unstaged\n'
+    yield step('stash', '--qui', '--me=last', '--', 'b')
+    yield step('stash', 'list')
+
+
+def stash_short_negations(r):
+    stash_operands(r)
+    r.write('extra', b'untracked\n')
+    r.write('.git/info/exclude', b'ignored\n')
+    r.write('ignored', b'ignored\n')
+    yield step('stash', 'push', '--q', '--no-q', '--al', '--no-i', '--me=old', '--no-m')
+    assert (r.root / 'extra').is_file() and (r.root / 'ignored').is_file()
+    r.write('a', b'again\n')
+    yield step('stash', '--q', '--st', '--no-st', '--no-au', '--au', '--incl', '--no-al')
+    assert (r.root / 'extra').is_file()
+    yield step('stash', 'push', '--al', '--q', '--me=all')
+    assert r.setup('show', 'refs/stash^3:ignored') == b'ignored\n'
+    yield step('stash', 'list')
+
+
+def stash_short_keep(r):
+    stash_operands(r)
+    r.setup('add', 'a')
+    r.write('b', b'outside\n')
+    yield step('stash', 'push', '--ke', '--q', '--mes', '-h')
+    assert r.setup('show', ':a') == b'worktree edit\n'
+    assert (r.root / 'b').read_bytes() == b'base\n'
+    yield step('stash', 'push', '--k', '--no-k', '--q', '--m=-q')
+    assert r.setup('show', ':a') == b'base\n'
+    yield step('stash', 'list')
+
+
+def stash_short_save(r):
+    stash_operands(r)
+    yield step('stash', 'save', 'first', '--pa', '--no-p', '--qu', 'message', '--m=ignored')
+    r.write('a', b'second\n')
+    yield step('stash', 'save', '--m', '--no-q', '--qu')
+    r.write('b', b'third\n')
+    yield step('stash', 'save', '--q', '--end-of-options', '--i', '--help')
+    yield step('stash', 'list')
+
+
+def stash_short_paths(r):
+    stash_operands(r)
+    r.write('b', b'second\n')
+    r.write('-u', b'third\n')
+    yield step('stash', 'push', '--pathspec-fr=-', '--no-pathspec-fr', '--pathspec-fi', '--q', data=b'a\0-u\0')
+    assert (r.root / 'b').read_bytes() == b'second\n'
+    assert (r.root / '-u').read_bytes() == b'base\n'
+    r.write('a', b'unselected\n')
+    r.write('-h', b'"b"\n')
+    yield step('stash', 'push', '--pathspec-fi', '--no-pathspec-fi', '--pathspec-fro', '-h', '--q')
+    assert (r.root / 'a').read_bytes() == b'unselected\n'
+    yield step('stash', 'push', '--mes=only a', '--q', '--', 'a')
+    yield step('stash', 'list')
+
+
+def stash_short_conflicts(r):
+    stash_operands(r)
+    for args in (('--sta',), ('--patch',), ('a',), ('--', 'a')):
+        yield step('stash', 'push', '--pathspec-fr=missing', *args)
+    yield step('stash', 'push', '--pathspec-fi')
+    yield step('stash', 'push', '--pathspec-fr=-', data=b'"bad\\q"\n')
+    yield step('stash', 'push', '--pathspec-fr=-', '--pathspec-fi', data=b'\0')
+    assert not r.setup('stash', 'list')
+    assert (r.root / 'a').read_bytes() == b'worktree edit\n'
+
+
+def stash_short_ambiguous(r):
+    stash_operands(r)
+    for flag in ('--a', '--i', '--p', '--pat', '--pathspec-f', '--no-a', '--no-p', '--n', '--no', '--no-',
+                 '--pat=x', '--unknown=value', '--no-u', '--no-inter-hunk-context'):
+        yield step('stash', 'push', flag)
+    for flag in ('--n', '--a', '--i', '--pathspec-fr=-'):
+        yield step('stash', 'save', 'message', flag)
+    yield step('stash', '--q', '--a')
+    assert not r.setup('stash', 'list')
+
+
+def stash_short_values(r):
+    stash_operands(r)
+    for flag in ('--m', '--un', '--int', '--pathspec-fr', '--qu=1', '--no-me=1', '--no-i=1',
+                 '--no-pathspec-fr=1', '--pathspec-fi=1', '--s=1', '--un=bad', '--int=', '--un=2',
+                 '--int=3', '--no-au'):
+        yield step('stash', 'push', flag)
+    assert not r.setup('stash', 'list')
+
+
+def stash_short_help(r):
+    stash_operands(r)
+    for args in (('push', '--q', '--help'), ('save', 'message', '-qh'), ('push', 'a', '--help-all'),
+                 ('push', '--pathspec-fr=missing', '-h'), ('push', '--m', '-h', '--help'),
+                 ('save', '--q', '--no-pa', '--help'), ('-qh',), ('--q', '--help-all')):
+        yield step('stash', *args)
+    assert not r.setup('stash', 'list')
+
+
+def stash_short_patch(r):
+    stash_operands(r)
+    yield step('stash', 'push', '--patch', '--un=2', '--int', '1', '--au', '--', 'a', data=b'y\n')
+    assert r.setup('show', 'refs/stash:a') == b'worktree edit\n'
+    r.write('a', b'another edit\n')
+    yield step('stash', 'save', '--pa', '--uni=1', '--inter=0', 'skip', data=b'n\n')
+    assert (r.root / 'a').read_bytes() == b'another edit\n'
+    yield step('stash', 'list')
+
+
+def stash_short_boundaries(r):
+    stash_operands(r)
+    r.write('b', b'second\n')
+    yield step('stash', 'push', 'a', '--q', '--me', '--')
+    assert (r.root / 'b').read_bytes() == b'second\n'
+    yield step('stash', 'push', '--qu', '--me', '--pathspec-fr=missing', '--', 'b')
+    r.write('-u', b'literal\n')
+    yield step('stash', 'push', '--q', '--me=last', '--end-of-options', '-u')
+    assert (r.root / '-u').read_bytes() == b'base\n'
+    yield step('stash', 'list')
+
+
+def stash_short_strict(r):
+    stash_operands(r)
+    r.env['GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS'] = '1'
+    for flag in ('--q', '--no-q', '--mess=note', '--a', '--pathspec-fr=-', '--no-i', '--unknown=value'):
+        yield step('stash', 'push', flag)
+    assert not r.setup('stash', 'list')
+    yield step('stash', 'push', '--quiet', '--no-keep-index', '--message=exact')
+    yield step('stash', 'list')
+
+
 def stash_save_options(r):
     stash_operands(r)
     r.write('extra', b'untracked\n')
@@ -3299,6 +3437,18 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.reflog-patch-widths': reflog_patch_widths,
          'ordinary.stash-clusters': stash_clusters,
          'ordinary.stash-negations': stash_negations,
+         'ordinary.stash-short-names': stash_short_names,
+         'ordinary.stash-short-negations': stash_short_negations,
+         'ordinary.stash-short-keep': stash_short_keep,
+         'ordinary.stash-short-save': stash_short_save,
+         'ordinary.stash-short-paths': stash_short_paths,
+         'ordinary.stash-short-conflicts': stash_short_conflicts,
+         'ordinary.stash-short-ambiguous': stash_short_ambiguous,
+         'ordinary.stash-short-values': stash_short_values,
+         'ordinary.stash-short-help': stash_short_help,
+         'ordinary.stash-short-strict': stash_short_strict,
+         'ordinary.stash-short-patch': stash_short_patch,
+         'ordinary.stash-short-boundaries': stash_short_boundaries,
          'ordinary.stash-save-options': stash_save_options,
          'ordinary.stash-save-rejections': stash_save_rejections,
          'ordinary.stash-dash-paths': stash_dash_paths,

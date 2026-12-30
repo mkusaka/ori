@@ -75,8 +75,8 @@ pub(crate) fn list_name<H: HashKind>(refs: &dyn RefStore<H>) -> Result<&'static 
     Ok(if refs.resolve(RefName::new(b"stash")?)?.id.is_some() { STASH } else { b"stash" })
 }
 
-fn push_usage(save: bool) -> String {
-    let (verb, operands, files) = if save {
+fn push_usage(op: &[u8]) -> String {
+    let (verb, operands, files) = if op == b"save" {
         ("save", "[<message>]", "")
     } else {
         (
@@ -85,9 +85,16 @@ fn push_usage(save: bool) -> String {
             "    --[no-]pathspec-from-file <file>\n                          read pathspec from file\n    --[no-]pathspec-file-nul\n                          with --pathspec-from-file, pathspec elements are separated with NUL character\n",
         )
     };
+    let synopsis = if op.is_empty() {
+        crate::help::reserved_usage(b"stash").unwrap_or_default().to_owned()
+    } else {
+        format!(
+            "usage: git stash {verb} [-p | --patch] [-S | --staged] [-k | --[no-]keep-index] [-q | --quiet]
+                 [-u | --include-untracked] [-a | --all] {operands}"
+        )
+    };
     format!(
-        "usage: git stash {verb} [-p | --patch] [-S | --staged] [-k | --[no-]keep-index] [-q | --quiet]
-                 [-u | --include-untracked] [-a | --all] {operands}
+        "{synopsis}
 
     -k, --[no-]keep-index keep index
     -S, --[no-]staged     stash staged changes only
@@ -125,7 +132,7 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         _ => (b"".as_slice(), args),
     };
     if matches!(op, b"push" | b"save") && matches!(args, [flag] if flag == "-h") {
-        ctx.line(push_usage(op == b"save").as_bytes())?;
+        ctx.line(push_usage(op).as_bytes())?;
         return Ok(ExitStatus::Success);
     }
     if matches!(op, b"" | b"push" | b"save" | b"create" | b"export") {
@@ -498,14 +505,30 @@ fn create_inner<H: HashKind>(
     let mut paths = Vec::new();
     let mut message = Vec::new();
     if push {
+        // Only the context options forbid negation; save has no path-file options.
+        const NAMES: &[&[u8]] = &[
+            b"unified",
+            b"inter-hunk-context",
+            b"keep-index",
+            b"staged",
+            b"patch",
+            b"auto-advance",
+            b"quiet",
+            b"include-untracked",
+            b"all",
+            b"message",
+            b"pathspec-from-file",
+            b"pathspec-file-nul",
+        ];
+        let names = if op == b"save" { &NAMES[..NAMES.len() - 2] } else { NAMES };
         let mut file = crate::add::PathFile::default();
         let mut args = args.iter();
         let mut cluster = b"".as_slice();
         loop {
-            let (flag, inline) = if let Some((letter, tail)) = cluster.split_at_checked(1) {
+            let (flag, positive, inline) = if let Some((letter, tail)) = cluster.split_at_checked(1) {
                 cluster = tail;
                 let value = (matches!(letter, b"m" | b"U") && !tail.is_empty()).then(|| std::mem::take(&mut cluster));
-                (letter, value)
+                (letter, true, value)
             } else {
                 let Some(arg) = args.next() else { break };
                 match arg.as_bytes() {
@@ -517,16 +540,15 @@ fn create_inner<H: HashKind>(
                         paths.extend(args.cloned());
                         break;
                     }
-                    b"--pathspec-from-file" if op != b"save" && args.as_slice().is_empty() => {
-                        eprintln!("error: option `pathspec-from-file' requires a value");
-                        return Ok(ExitStatus::Usage);
-                    }
-                    // The negated filename switch does not discard an earlier input.
-                    b"--no-pathspec-from-file" if op != b"save" => continue,
-                    bytes if op != b"save" && file.option(bytes, &mut args)? => continue,
-                    long @ [b'-', b'-', ..] => {
-                        let mut parts = long.splitn(2, |&c| c == b'=');
-                        (parts.next().unwrap_or_default(), parts.next())
+                    b"--help" | b"--help-all" => (b"h".as_slice(), true, None),
+                    [b'-', b'-', long @ ..] => {
+                        let candidates =
+                            if long.starts_with(b"no-") || matches!(long, b"n" | b"no") { &names[2..] } else { names };
+                        let Some((name, positive)) = crate::options::long_option(long, candidates)? else {
+                            eprintln!("{}", push_usage(op));
+                            return Ok(ExitStatus::Usage);
+                        };
+                        (name, positive, long.splitn(2, |&c| c == b'=').nth(1))
                     }
                     [b'-', short @ ..] if !short.is_empty() => {
                         cluster = short;
@@ -542,20 +564,32 @@ fn create_inner<H: HashKind>(
                     }
                 }
             };
-            let label = || match flag.strip_prefix(b"--") {
-                Some(name) => format!("option `{}'", String::from_utf8_lossy(name)),
-                None => format!("switch `{}'", String::from_utf8_lossy(flag)),
+            let label = || {
+                let name = String::from_utf8_lossy(flag);
+                if flag.len() == 1 {
+                    format!("switch `{name}'")
+                } else if positive {
+                    format!("option `{name}'")
+                } else {
+                    format!("option `no-{name}'")
+                }
             };
             match flag {
-                b"m" | b"--message" | b"U" | b"--unified" | b"--inter-hunk-context" => {
+                b"h" => {
+                    ctx.line(push_usage(op).as_bytes())?;
+                    return Ok(ExitStatus::Success);
+                }
+                b"m" | b"message" | b"U" | b"unified" | b"inter-hunk-context" | b"pathspec-from-file" if positive => {
                     let Some(value) = inline.or_else(|| args.next().map(|s| s.as_bytes())) else {
                         eprintln!("error: {} requires a value", label());
                         return Ok(ExitStatus::Usage);
                     };
-                    if matches!(flag, b"m" | b"--message") {
+                    if flag == b"pathspec-from-file" {
+                        file.source(value);
+                    } else if matches!(flag, b"m" | b"message") {
                         message = value.to_vec();
                     } else if let Some(n) = fori_repo::config_integer(value).ok().and_then(|v| i32::try_from(v).ok()) {
-                        if flag == b"--inter-hunk-context" {
+                        if flag == b"inter-hunk-context" {
                             inter_hunk = n;
                         } else {
                             context = n;
@@ -574,24 +608,23 @@ fn create_inner<H: HashKind>(
                     eprintln!("error: {} takes no value", label());
                     return Ok(ExitStatus::Usage);
                 }
-                b"--no-message" => message.clear(),
-                b"p" | b"--patch" | b"--no-patch" => patch = flag != b"--no-patch",
-                b"--auto-advance" | b"--no-auto-advance" => manual = flag == b"--no-auto-advance",
-                b"k" | b"--keep-index" | b"--no-keep-index" => {
-                    keep = flag != b"--no-keep-index";
+                // Negating the filename does not discard an earlier input.
+                b"pathspec-from-file" => continue,
+                b"pathspec-file-nul" => file.nul = positive,
+                b"message" => message.clear(),
+                b"p" | b"patch" => patch = positive,
+                b"auto-advance" => manual = !positive,
+                b"k" | b"keep-index" => {
+                    keep = positive;
                     unstage = !keep;
                 }
-                b"S" | b"--staged" | b"--no-staged" => staged = flag != b"--no-staged",
-                b"u" | b"--include-untracked" => include = Some(fori_work::Untracked::All),
-                b"a" | b"--all" => include = Some(fori_work::Untracked::Unfiltered),
-                b"--no-all" | b"--no-include-untracked" => include = None,
-                b"q" | b"--quiet" | b"--no-quiet" => quiet = flag != b"--no-quiet",
+                b"S" | b"staged" => staged = positive,
+                b"u" | b"include-untracked" => include = positive.then_some(fori_work::Untracked::All),
+                b"a" | b"all" => include = positive.then_some(fori_work::Untracked::Unfiltered),
+                b"q" | b"quiet" => quiet = positive,
                 _ => {
                     eprintln!("error: unknown {}", label());
-                    if op.is_empty() {
-                        return crate::help::usage_error(b"stash");
-                    }
-                    eprintln!("{}", push_usage(op == b"save"));
+                    eprintln!("{}", push_usage(op));
                     return Ok(ExitStatus::Usage);
                 }
             }
