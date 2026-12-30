@@ -80,6 +80,41 @@ fn bloom_prefixes_match_git_across_file_and_directory_swaps() -> Test {
     Ok(())
 }
 
+#[test]
+fn limited_rewrites_keep_cached_filters_out_of_the_new_budget() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-budget-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let repo = Fixture(dir);
+    let date = "@1700000000 +0000";
+    repo.git(&["init", "-q", "-b", "main", "--object-format=sha256", "--ref-format=files"], date)?;
+    let tree = repo.git(&["write-tree"], date)?;
+    let mut tip = repo.git(&["commit-tree", &tree, "-m", "root"], date)?;
+    for i in 1..17 {
+        let earlier = format!("@{} +0000", 1700000000 - i);
+        tip = repo.git(&["commit-tree", &tree, "-m", &i.to_string(), "-p", &tip], &earlier)?;
+    }
+    repo.git(&["update-ref", "HEAD", &tip], date)?;
+    let objects = repo.0.join(".git/objects");
+    let store = ObjectStore::<Sha256>::open(&objects, &Default::default())?;
+    let tip = Id::parse(tip.as_bytes())?;
+    let mut prior = None;
+    for (limit, count) in [(1, 1), (0, 1), (2, 3), (5, 8), (12, 17), (0, 17)] {
+        repo.git(
+            &["commit-graph", "write", "--reachable", "--changed-paths", &format!("--max-new-filters={limit}")],
+            date,
+        )?;
+        let settings = BloomWrite { limit: Some(limit), prior: prior.as_ref(), ..BloomWrite::new(1) };
+        let image = Graph::encode_layer_with_budget(&store, &[tip], None, true, Some(settings))?.ok_or("layer")?;
+        let expected = fs::read(objects.join("info/commit-graph"))?;
+        assert_eq!(image.bytes.len(), expected.len());
+        assert_eq!(image.bytes.iter().zip(expected).position(|(&a, b)| a != b), None, "limit {limit}");
+        let graph = Graph::<Sha256>::parse(image.bytes).ok_or("graph")?;
+        assert_eq!(graph.commit_ids().filter(|&id| graph.filter(id).is_some()).count(), count);
+        prior = Some(graph);
+    }
+    Ok(())
+}
+
 fn compare<H: HashKind>(backend: &str) -> Test {
     let name = H::FORMAT.name();
     let dir = std::env::temp_dir().join(format!("fori-graph-{name}-{}", std::process::id()));

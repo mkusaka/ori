@@ -458,6 +458,41 @@ impl<H: HashKind> Plan<'_, H> {
         self.order.iter().filter_map(|&i| self.rows.get(i))
     }
 
+    fn filter_cutoff(
+        &self,
+        limit: usize,
+        corrected: bool,
+        mut needs: impl FnMut(Id<H>) -> bool,
+    ) -> Option<(u64, u64, u32)> {
+        if limit >= self.rows.len() {
+            return None;
+        }
+        if limit == 0 {
+            // Cached filters are copied before applying this inclusive bound.
+            return Some((0, 0, 0));
+        }
+        let keep = limit + 1;
+        let batch = keep.saturating_mul(2);
+        let key = |row: &&Row<H>| row.priority(corrected);
+        let mut candidates = Vec::new();
+        for row in self.rows.iter().filter(|r| needs(r.id)) {
+            if candidates.len() == batch {
+                // Later rows can only lower the first skipped key. Discard
+                // the upper half and amortize selection over the next batch.
+                candidates.select_nth_unstable_by_key(limit, key);
+                candidates.truncate(keep);
+            }
+            candidates.push(row);
+            #[cfg(test)]
+            budget_tests::observe(&candidates);
+        }
+        if candidates.len() <= limit {
+            return None;
+        }
+        let (_, first_skipped, _) = candidates.select_nth_unstable_by_key(limit, key);
+        Some(key(first_skipped))
+    }
+
     fn filters(&self, store: &ObjectStore<H>, settings: BloomWrite<'_, H>, corrected: bool) -> Result<Filters> {
         settings.validate()?;
         let BloomWrite { version, hashes, bits, max_paths, limit, prior } = settings;
@@ -467,24 +502,8 @@ impl<H: HashKind> Plan<'_, H> {
         }
         let prior = prior.filter(|graph| graph.reusable_filters());
         let cached = |id| prior?.filter(id).filter(|f| f.hashes() == hashes && f.bytes().len() <= 65536);
-        // The budget applies to new filters only.
-        // Git commit-graph.c:commit_gen_cmp prioritizes low generations,
-        // then old dates; equal rows started in object ID order.
-        let key = |row: &Row<H>| {
-            let generation = if corrected { row.generation.date } else { u64::from(row.generation.level) };
-            (generation, row.time, row.id)
-        };
         let cutoff = limit.and_then(|limit| {
-            if limit >= self.rows.len() {
-                return None;
-            }
-            let mut candidates: Vec<_> =
-                self.rows.iter().filter(|r| cached(r.id).is_none_or(|f| f.version() != version)).map(key).collect();
-            if candidates.len() <= limit {
-                return None;
-            }
-            let (_, first_skipped, _) = candidates.select_nth_unstable(limit);
-            Some(*first_skipped)
+            self.filter_cutoff(limit, corrected, |id| cached(id).is_none_or(|f| f.version() != version))
         });
         let (mut skipped, mut empty, mut large, mut upgraded) = (0usize, 0usize, 0usize, 0usize);
         let mut paths = Paths::default();
@@ -497,7 +516,7 @@ impl<H: HashKind> Plan<'_, H> {
                 put(&mut filters.ends, u32::try_from(filters.data.len() - 12).map_err(|_| too_large())?);
                 continue;
             }
-            if cutoff.is_some_and(|first| key(row) >= first) {
+            if cutoff.is_some_and(|first| row.priority(corrected) >= first) {
                 skipped = skipped.saturating_add(1);
                 // A repeated BIDX end offset denotes an absent filter, not
                 // a negative answer for every path.
@@ -678,7 +697,17 @@ impl<H: HashKind> Plan<'_, H> {
     }
 }
 
+#[cfg(test)]
+mod budget_tests;
+
 impl<H: HashKind> Row<H> {
+    // Git commit_gen_cmp orders by generation then date. Plan::collect
+    // assigns positions in object ID order, breaking ties without copying IDs.
+    fn priority(&self, corrected: bool) -> (u64, u64, u32) {
+        let generation = if corrected { self.generation.date } else { u64::from(self.generation.level) };
+        (generation, self.time, self.position)
+    }
+
     fn offset(&self) -> Result<u64> {
         self.generation.date.checked_sub(self.time & DATE_MASK).ok_or_else(invalid)
     }
