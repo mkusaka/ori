@@ -1,5 +1,6 @@
 //! Materialize a plain index only when the caller supplies the named shared index.
 mod link;
+mod merge;
 mod write;
 pub use write::SplitWrite;
 
@@ -19,13 +20,9 @@ struct Plain {
 }
 impl Plain {
     fn push<H: HashKind>(&mut self, e: Entry<'_, H>) -> Result<()> {
-        if e.path.is_empty() {
-            return Err(bad());
-        }
-        if self.version == 2 && (e.flags.intent_to_add || e.flags.skip_worktree) {
-            self.version = 3;
-        }
-        self.count = self.count.checked_add(1).ok_or_else(bad)?;
+        (self.version, self.count) =
+            merge::header(self.version, self.count, e.path.is_empty(), e.flags.intent_to_add, e.flags.skip_worktree)
+                .ok_or_else(bad)?;
         encode::entry(&mut self.bytes, e, self.version == 4, &self.previous)?;
         if self.version == 4 {
             self.previous.clear();
@@ -74,13 +71,10 @@ impl<H: HashKind> Index<H> {
                 }
             }
             while let Some(e) = next
-                && (e.path, e.stage) < (entry.path, entry.stage)
+                && merge::addition_first(e.path.cmp(entry.path), e.stage, entry.stage).ok_or_else(bad)?
             {
                 out.push(e)?;
                 next = additions.raw_advance()?;
-            }
-            if next.is_some_and(|e| (e.path, e.stage) == (entry.path, entry.stage)) {
-                return Err(bad());
             }
             out.push(entry)?;
         }
