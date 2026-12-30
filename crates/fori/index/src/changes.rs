@@ -4,6 +4,8 @@ use crate::{Image, Slot, Splice, bitmap::Monitor};
 use fori_core::{Error, HashKind, RepoPath, Result};
 use std::path::Path;
 
+pub(super) mod event;
+
 pub trait Changes {
     type Token: ?Sized + ToOwned;
     fn since(self, root: &Path, from: Option<&Self::Token>) -> Coverage<<Self::Token as ToOwned>::Owned>;
@@ -104,13 +106,11 @@ impl<H: HashKind> Image<H> {
                 if fold {
                     // A case-insensitive volume can expose one file under
                     // several stage-zero spellings. Do not pick just one.
-                    let Some(left) = aliases.checked_sub(self.len()) else {
-                        return self.monitor_update(coverage.through().map(Vec::as_slice));
-                    };
-                    aliases = left;
+                    if !next.charge(self.len(), &mut aliases, self.len(), 0) {
+                        return Ok(update);
+                    }
                     for slot in self.slots() {
-                        if let Some((prefix, tail)) = self.path(slot)?.split_at_checked(path.len())
-                            && (tail.is_empty() || tail.starts_with(b"/"))
+                        if let Some(prefix) = event::prefix(self.path(slot)?, path.len())
                             && prefix.eq_ignore_ascii_case(path)
                         {
                             next.invalidate(slot.index())?;
@@ -120,10 +120,9 @@ impl<H: HashKind> Image<H> {
                 }
                 let exact = self.lower(path, 0)..self.lower(path, 4);
                 let below = self.directory(path);
-                let Some(rest) = budget.checked_sub(exact.len().saturating_add(below.len())) else {
-                    return self.monitor_update(coverage.through().map(Vec::as_slice));
-                };
-                budget = rest;
+                if !next.charge(self.len(), &mut budget, exact.len(), below.len()) {
+                    return Ok(update);
+                }
                 for pos in exact.chain(below) {
                     next.invalidate(pos)?;
                 }

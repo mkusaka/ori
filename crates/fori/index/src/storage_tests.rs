@@ -96,6 +96,34 @@ fn monitor_delta_preserves_omitted_clean_words_and_rejects_foreign_slots() -> Re
 }
 
 #[test]
+fn monitor_budget_exhaustion_discards_inherited_clean_bits() -> Result<()> {
+    let original = entries(4, &[(b"Dir", 0), (b"dir/a", 0), (b"dir/b", 0), (b"direct", 0)])?;
+    let options = WriteOptions { allow_null: true, ..Default::default() };
+    let mut clean = original.monitor_update(Some(b"before"))?;
+    for slot in original.slots() {
+        clean.checked(slot)?;
+    }
+    let mut bytes = Vec::new();
+    original.splice(&[], &options)?.with_monitor(&clean)?.write(None, &mut bytes)?;
+    let image = Image::<Sha1>::open(bytes, Timestamp::default(), false)?;
+    let observe = |events, fold| image.after_monitor(&changes::Coverage::reported(b"after".to_vec(), events), fold);
+    let folded = observe(b"DIR/\0".to_vec(), true)?;
+    let valid = |update: &changes::MonitorUpdate| image.slots().map(|slot| update.valid(slot)).collect::<Vec<_>>();
+    assert_eq!(valid(&folded), [false, false, false, true]);
+    // Two descendants per event, 4 + 1024 visits available. An exact fit is allowed.
+    assert_eq!(valid(&observe(b"dir/\0".repeat(514), false)?), [true, false, false, true]);
+    let full = observe(b"dir/\0".repeat(515), false)?;
+    assert_eq!(valid(&full), [false; 4]);
+    let mut result = Vec::new();
+    image.splice(&[], &options)?.with_monitor(&full)?.write(None, &mut result)?;
+    let reopened = Image::<Sha1>::open(result, Timestamp::default(), false)?;
+    let saved = reopened.monitor().ok_or_else(bad)?;
+    assert_eq!(saved.token(), b"after");
+    assert!(reopened.slots().all(|slot| !saved.valid(slot)));
+    Ok(())
+}
+
+#[test]
 fn ordinals_are_bound_to_one_open_image() -> Result<()> {
     let a = entries(2, &[(b"a", 0)])?;
     let b = entries(2, &[(b"b", 0)])?;
