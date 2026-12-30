@@ -10,8 +10,8 @@ use crate::{
 pub use diagnostics::{Controls, Diagnostics};
 
 pub type PackWriter<'a> = Box<dyn FnOnce(&mut dyn Write) -> io::Result<()> + 'a>;
-pub type Export = fn(&mut crate::process::Upload, &str, &[u8], PackWriter<'_>) -> io::Result<Status>;
-use fori_core::{HashKind, Id};
+pub type Export = fn(&mut crate::process::Upload, Format, &str, &[u8], PackWriter<'_>) -> io::Result<Status>;
+use fori_core::{Format, HashKind, Id};
 use std::{
     collections::HashMap,
     io::{self, BufReader, Read, Write},
@@ -241,7 +241,7 @@ impl<H: HashKind> Session<H> {
             let super::Channel::Stream(helper) = &mut self.upload else {
                 return Err(invalid("invalid export channel"));
             };
-            let status = export(helper, change.new.hex().as_str(), change.name, Box::new(write_pack))?;
+            let status = export(helper, H::FORMAT, change.new.hex().as_str(), change.name, Box::new(write_pack))?;
             return Ok((
                 Reports { unpack_failed: false, statuses: vec![status], rewrites: HashMap::new() },
                 self.upload.finish(),

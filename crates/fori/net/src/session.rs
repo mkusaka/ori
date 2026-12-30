@@ -315,11 +315,11 @@ fn discover<R: Read>(reader: &mut Reader<R>) -> io::Result<(Capabilities, Greeti
 }
 
 impl Negotiated {
-    /// A helper that returned an empty list for-push. Keep native push planning and hooks.
-    pub fn empty_export(upload: Upload, export: push::Export) -> Self {
+    /// A helper that advertised no destination refs. Keep native push planning and hooks.
+    pub fn empty_export(upload: Upload, format: Format, export: push::Export) -> Self {
         Self {
             upload: Channel::Stream(upload),
-            caps: Capabilities { report: true, export: Some(export), ..Default::default() },
+            caps: Capabilities { format: Some(format), report: true, export: Some(export), ..Default::default() },
             greeting: Greeting::Legacy(None),
         }
     }

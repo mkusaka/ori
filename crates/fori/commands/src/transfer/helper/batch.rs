@@ -109,7 +109,10 @@ impl Helper {
             self.option(&format!("depth {n}"), true)?;
         }
         let negotiated = self.object_format && self.option("object-format true", false)?;
-        self.upload.input.write_all(if push { b"list for-push\n" } else { b"list\n" }).map_err(transport_error)?;
+        // Git requests list for-push only for the push capability. Keep the original
+        // command for legacy export-only helpers without options or connect.
+        let for_push = push && (self.push || self.connect.is_none() && !self.option && !self.object_format);
+        self.upload.input.write_all(if for_push { b"list for-push\n" } else { b"list\n" }).map_err(transport_error)?;
         let mut input = BufReader::new(&mut self.upload.output);
         let mut refs: Vec<Listed> = Vec::new();
         let mut advertised = None;
@@ -223,6 +226,14 @@ impl Batch {
             return Err(Error::unsupported("remote helper changed mode after listing"));
         }
         Ok(())
+    }
+
+    pub(super) fn empty_export(mut self) -> Result<(Helper, Format)> {
+        if !self.refs.is_empty() {
+            return Err(Error::unsupported("helper export requires an empty destination"));
+        }
+        self.confirm_batch()?;
+        Ok((self.helper, self.format))
     }
 
     pub(super) fn snapshot(mut self) -> Result<crate::bundle::Source> {

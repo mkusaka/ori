@@ -124,6 +124,7 @@ pub(super) fn start(
     let (mut export, mut no_update, mut heads) = (false, false, false);
     let (mut fetch, mut push, mut option) = (false, false, false);
     let mut object_format = false;
+    let mut marks = false;
     for _ in 0..128 {
         if input.fill_buf().map_err(transport_error)?.is_empty() {
             return Err(aborted());
@@ -143,7 +144,7 @@ pub(super) fn start(
                     initial_config,
                     import,
                     mapped,
-                    export: export && no_update && heads,
+                    export: export && no_update && heads && !marks,
                 });
             }
             b"fetch" | b"*fetch" => fetch = true,
@@ -159,6 +160,7 @@ pub(super) fn start(
             }
             b"import" | b"*import" => import = true,
             b"export" => export = true,
+            c if c.starts_with(b"export-marks ") || c.starts_with(b"import-marks ") => marks = true,
             b"no-private-update" => no_update = true,
             c if let Some(raw) = c.strip_prefix(b"refspec ") => {
                 super::refspec::Spec::fetch(raw).map_err(|_| Error::invalid("invalid remote helper refspec"))?;
@@ -216,6 +218,7 @@ impl Helper {
         };
         let snapshot =
             matches!(operation, Operation::Clone { .. } | Operation::Fetch { .. }) && self.import && !self.mapped;
+        let export = push && self.export;
         if self.connect.is_some() || batch || family.is_some() {
             let accepted = self.standard_options(&controls, family)?;
             if self.try_connect(operation)? {
@@ -231,13 +234,13 @@ impl Helper {
             if batch {
                 return self.list(operation, controls).map(Peer::Helper);
             }
-            if self.connect.is_some() && !snapshot {
+            if self.connect.is_some() && !snapshot && !export {
                 return Err(Error::unsupported("remote helper declined connect"));
             }
-        } else if snapshot {
-            // Plain import has always supported quiet helpers without a verbosity option.
+        } else if snapshot || export && self.option {
+            // Keep legacy optionless exports and quiet imports working.
             if !self.standard_options(&controls, None)? && (controls.progress.is_some() || controls.verbose != 0) {
-                return Err(Error::unsupported("helper progress or verbosity without fetch capability"));
+                return Err(Error::unsupported("helper snapshot progress or verbosity"));
             }
         }
         if snapshot {
@@ -246,14 +249,9 @@ impl Helper {
             }
             return self.list(operation, controls)?.snapshot().map(Peer::Bundle);
         }
-        if push && self.export {
-            self.upload.input.write_all(b"list for-push\n").map_err(transport_error)?;
-            let mut input = BufReader::new(self.upload.output);
-            if !line(&mut input)?.is_empty() {
-                return Err(Error::unsupported("helper export requires an empty destination"));
-            }
-            self.upload.output = Box::new(input);
-            return Ok(Peer::Wire(Negotiated::empty_export(self.into_upload(), export_branch)));
+        if export {
+            let (helper, format) = self.list(operation, controls)?.empty_export()?;
+            return Ok(Peer::Wire(Negotiated::empty_export(helper.into_upload(), format, export_branch)));
         }
         Err(Error::unsupported("remote helper without connect"))
     }
@@ -348,6 +346,7 @@ fn native(
 // Build from the pack selected by the push driver, not a second lookup of mutable refs.
 fn export_branch(
     helper: &mut Upload,
+    format: Format,
     tip: &str,
     name: &[u8],
     pack: fori_net::session::push::PackWriter<'_>,
@@ -357,7 +356,7 @@ fn export_branch(
     let branch = std::str::from_utf8(name).map_err(io::Error::other)?;
     fori_refs::RefName::qualified(name).map_err(io::Error::other)?;
     let dir = Claimed::scratch(None).map_err(io::Error::other)?;
-    native(&dir, &["init", "--bare", "-q", "."], Stdio::null(), |_| Ok(()))?;
+    native(&dir, &["init", "--bare", "-q", "--object-format", format.name(), "."], Stdio::null(), |_| Ok(()))?;
     native(&dir, &["index-pack", "--stdin"], Stdio::null(), pack)?;
     native(&dir, &["update-ref", branch, tip], Stdio::null(), |_| Ok(()))?;
     let mut data = fori_core::TempFile::new(dir.path(), fori_core::FileMode::Private).map_err(io::Error::other)?;
@@ -376,6 +375,11 @@ fn export_branch(
         return Err(io::Error::other("extra helper export status"));
     }
     helper.input.write_all(b"\n")?;
+    // Close the command pipe before checking EOF: some helpers wait for it before exiting.
+    helper.input = Box::new(io::sink());
+    if !input.fill_buf()?.is_empty() {
+        return Err(io::Error::other("trailing helper export response"));
+    }
     if status == format!("ok {branch}").as_bytes() {
         Ok(Status::Accepted)
     } else if status == format!("error {branch}").as_bytes()
