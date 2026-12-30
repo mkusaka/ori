@@ -1,5 +1,5 @@
 -m --message <text> --no-message|set or clear the stash message
---help --help-all|show list, show, store or clear subcommand usage
+--help --help-all|show list, show, store, clear, export or import subcommand usage
 -k --keep-index --no-keep-index|preserve staged changes in the worktree
 -S --staged --no-staged|control whether to save only staged changes
 -p --patch --no-patch|control hunk selection when saving or patch output when listing or showing changes
@@ -25,7 +25,7 @@
 --no-walk|accept a revision walk setting in show without limiting the tree comparison
 -c --cc|show combined or dense combined changes in stash list
 --dd --diff-merges=<format> --no-diff-merges|select first-parent, combined or suppressed merge output in stash list
---print --to-ref <ref>|select the export destination
+--print --to-ref <ref> --no-to-ref|print the export ID or select or clear its destination
 -q --quiet --no-quiet|control progress messages; show uses --quiet for difference status without output
 -i --regexp-ignore-case|ignore case in stash show searches
 -S<string> -G<regex>|search for changes in stash show

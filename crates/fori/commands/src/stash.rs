@@ -147,8 +147,7 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         return Ok(ExitStatus::Fatal);
     }
     match op {
-        b"export" => return exchange::export(ctx, &*store, args),
-        b"import" => return exchange::import(ctx, &*store, args),
+        b"export" | b"import" => return exchange::run(ctx, &*store, op, args),
         b"branch" if args.is_empty() => {
             eprintln!("No branch name specified");
             return Ok(ExitStatus::Fatal);

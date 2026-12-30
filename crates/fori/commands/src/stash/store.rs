@@ -13,10 +13,16 @@ const STORE: &[u8] = b"usage: git stash store [(-m | --message) <message>] [-q |
 const CLEAR: &str = "usage: git stash clear\n\n";
 
 pub(super) fn tip<H: HashKind>(store: &dyn RefStore<H>) -> Result<Option<Id<H>>> {
-    match store.read(RefName::new(STASH)?)? {
+    direct(store, RefName::new(STASH)?)
+}
+
+pub(super) fn direct<H: HashKind>(store: &dyn RefStore<H>, name: RefName<'_>) -> Result<Option<Id<H>>> {
+    match store.read(name)? {
         None => Ok(None),
         Some(Target::Direct(id, _)) => Ok(Some(id)),
-        Some(Target::Symbolic(_)) => Err(Error::invalid("refusing to update symbolic refs/stash")),
+        Some(Target::Symbolic(_)) => {
+            Err(Error::invalid(format!("refusing to update symbolic {}", String::from_utf8_lossy(name.as_bytes()))))
+        }
     }
 }
 

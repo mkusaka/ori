@@ -2205,6 +2205,99 @@ def stash_list_names(r):
     yield step('stash', 'list', '--format=%gd', '-p')
 
 
+def stash_transfer(r):
+    listed_stashes(r)
+    r.setup('mktree')
+    r.setup('stash', 'export', '--to-ref', 'refs/heads/transfer')
+
+
+def stash_exchange_help(r):
+    seed(r)
+    for verb in ('export', 'import'):
+        for flag in ('-h', '--help', '--help-all', '-hq', '--unknown', '-q'):
+            yield step('stash', verb, flag)
+        yield step('stash', verb, 'absent', '-h')
+        yield step('stash', verb)
+    yield step('stash', 'import', 'one', 'two')
+    yield step('stash', 'import', '--', 'HEAD')
+
+
+def stash_export_options(r):
+    stash_transfer(r)
+    target = 'refs/heads/result'
+    yield step('stash', 'export', '--print', '--print')
+    yield step('stash', 'export', '1', '--pr', '0')
+    yield step('stash', 'export', '--print', '--end-of-options', '1')
+    yield step('stash', 'export', '--to-ref=refs/heads/unused', '--to-r', target, '0')
+    yield step('rev-parse', target)
+    yield step('stash', 'export', '2', '--to-ref=' + target)
+    yield step('stash', 'export', '--print', '--to-ref=' + target, '--no-to-ref', '0', '2')
+    yield step('stash', 'export', '--to-ref=refs/bad..name', '--no-to', '--print', '1')
+    yield step('reflog', 'show', '--format=%H %gs', target)
+
+
+def stash_export_errors(r):
+    stash_transfer(r)
+    for args in [('bad',), ('--print', '--to-ref', 'refs/heads/transfer'), ('--no-print',),
+                 ('--print=yes',), ('--to-ref',), ('--no-to-ref=x',), ('--to-ref=x', '--no-to-ref'),
+                 ('--print', '--'), ('--print', '--', '1'), ('--print', '-'), ('--print', 'not-found'),
+                 ('--print', '12'), ('--print', 'HEAD'), ('--print', 'HEAD:a'), ('--print', 'HEAD^{tree}'),
+                 ('--to-ref', 'refs/heads/transfer', '1', 'HEAD'), ('--print', 'HEAD', 'missing'),
+                 ('--to-ref=refs/bad..name',), ('--to-ref=',), ('--pr=1',), ('--no-to=1',)]:
+        yield step('stash', 'export', *args)
+    yield step('rev-parse', 'transfer')
+
+
+def stash_export_selectors(r):
+    stash_transfer(r)
+    r.setup('tag', '-am', 'named', 'named', 'stash@{1}')
+    for args in [('named',), ('refs/stash',), ('stash',), ('0', '1', '0'), ('2', '0'),
+                 ('stash@{1}', 'refs/stash@{0}'), ('1', 'named'), ('transfer^2',)]:
+        yield step('stash', 'export', '--print', *args)
+    yield step('stash', 'export', '--to-ref=refs/heads/result', 'named', '0')
+    yield step('rev-parse', 'result^2', 'result^^2')
+
+
+def stash_import_options(r):
+    stash_transfer(r)
+    r.setup('tag', '-am', 'portable', 'portable', 'transfer')
+    r.setup('stash', 'clear')
+    yield step('stash', 'import', '--end-of-options', 'portable')
+    yield step('stash', 'list', '--format=%H %gs')
+    yield step('stash', 'import', 'transfer^')
+    yield step('stash', 'list', '--format=%H %gs')
+    yield step('stash', 'import', 'transfer~3')
+    yield step('stash', 'list', '--format=%H %gs')
+
+
+def stash_import_errors(r):
+    stash_transfer(r)
+    for arg in ('--', 'missing', 'HEAD', 'HEAD:a', 'HEAD^{tree}', 'transfer^2'):
+        yield step('stash', 'import', arg)
+    yield step('stash', 'list', '--format=%H %gs')
+
+
+def stash_import_chain_guard(r):
+    stash_transfer(r)
+    tree = r.setup('mktree').strip().decode()
+    bad_root = r.setup('commit-tree', tree, data=b'wrong identity\n').strip().decode()
+    for previous, item, message in [(bad_root, 'refs/stash', b'git stash: valid tip\n'),
+                                    ('transfer', 'HEAD', b'git stash: wrong parent\n'),
+                                    ('transfer', 'refs/stash', b'wrong prefix\n')]:
+        node = r.setup('commit-tree', tree, '-p', previous, '-p', item, data=message).strip().decode()
+        yield step('stash', 'import', node)
+    yield step('stash', 'list', '--format=%H %gs')
+
+
+def stash_exchange_hooks(r):
+    stash_transfer(r)
+    r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho "$1" >&2\ncat >&2\n').chmod(0o755)
+    yield step('stash', 'export', '--to-ref', 'refs/heads/outgoing', '0')
+    yield step('stash', 'export', '--to-ref', 'refs/heads/outgoing', '2', '0')
+    yield step('stash', 'import', 'outgoing')
+    yield step('stash', 'list', '--format=%H %gs')
+
+
 def stash_store_ids(r):
     seed(r)
     r.write('a', b'one\n')
@@ -2904,6 +2997,14 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.stash-option-values': stash_option_values,
          'ordinary.stash-patch-options': stash_patch_options,
          'ordinary.stash-cleanup-order': stash_cleanup_order,
+         'ordinary.stash-exchange-help': stash_exchange_help,
+         'ordinary.stash-export-options': stash_export_options,
+         'ordinary.stash-export-errors': stash_export_errors,
+         'ordinary.stash-export-selectors': stash_export_selectors,
+         'ordinary.stash-import-options': stash_import_options,
+         'ordinary.stash-import-errors': stash_import_errors,
+         'ordinary.stash-exchange-hooks': stash_exchange_hooks,
+         'ordinary.stash-import-chain-guard': stash_import_chain_guard,
          'ordinary.stash-store-options': stash_store_options,
          'ordinary.stash-store-errors': stash_store_errors,
          'ordinary.stash-clear-options': stash_clear_options,

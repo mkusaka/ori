@@ -515,7 +515,76 @@ fi
             else:
                 check(r.oid('refs/heads/peer') == old, (case, 'changed peer target'))
             r.git('fsck --strict')
+        stash_exchange_peers(base/str(table)/'exchange', table)
     print('PASS stash publication retained peer slots and hook observations', flush=True)
+
+
+def stash_exchange_peers(base, table):
+    for case in ('redirect', 'replace', 'create', 'symbolic', 'advance', 'delete', 'alias'):
+        r = Repo(base/case, FORI, {}, table)
+        r.git('mktree')
+        head = r.oid()
+        r.git('branch peer')
+        for message in ('first', 'second'):
+            (r.root/'two').write_text(message + '\n')
+            r.git('stash push -qm ' + message)
+        first, last = r.oid('stash@{1}'), r.oid('refs/stash')
+        (r.root/'two').write_text('pending\n')
+        importing = case in ('advance', 'delete', 'alias')
+        if importing:
+            r.git('stash export --to-ref refs/heads/transfer')
+            r.git('stash clear')
+            target, phase, cmd = 'refs/stash', 'committed', 'stash import transfer'
+        else:
+            target, phase, cmd = 'refs/heads/outgoing', 'preparing', 'stash export --to-ref refs/heads/outgoing'
+            if case != 'create':
+                r.git('branch outgoing')
+        if case == 'replace' and not table:
+            log = r.dot/'logs/refs/stash'
+            original = log.read_bytes()
+            for tail in (b'invalid entry\n', b'incomplete'):
+                log.write_bytes(original + tail)
+                try:
+                    result = r.run(cmd, exe=FORI)
+                    check(result.returncode == 128 and b'invalid reflog line' in result.stderr, result.stderr)
+                    check(r.oid(target) == head and log.read_bytes() == original + tail, 'exported damaged log')
+                finally:
+                    log.write_bytes(original)
+        action = 'symbolic-ref ' + target + ' refs/heads/peer'
+        if case == 'symbolic':
+            r.git(action)
+        elif case in ('replace', 'create'):
+            action = 'update-ref ' + target + ' refs/stash'
+        elif case == 'advance':
+            action = 'update-ref refs/stash HEAD'
+        elif case == 'delete':
+            action = 'update-ref -d refs/stash'
+        hook = r.dot/'hooks/reference-transaction'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f'''#!/bin/sh
+if test "$1" = {phase} && grep ' {target}$' >>.git/observed && test ! -e .git/swapped; then
+    git -c core.hooksPath=/dev/null {action} && echo yes >.git/swapped || exit 1
+fi
+''')
+        hook.chmod(0o755)
+        p = r.run(cmd, exe=FORI)
+        check(p.returncode == 128 and (r.dot/'swapped').exists() == (case != 'symbolic'), (case, p.stderr))
+        if case == 'symbolic':
+            check(not (r.dot/'observed').exists(), case)
+        else:
+            old, new, name = (r.dot/'observed').read_text().split()
+            check(old == '0' * len(head) and name == target, case)
+            if importing:
+                check(new == first and first.encode() in p.stderr and b'git stash list' in p.stderr, (case, p.stderr))
+        if case in ('redirect', 'symbolic', 'alias'):
+            check(r.git('symbolic-ref ' + target) == b'refs/heads/peer', case)
+        elif case == 'delete':
+            check(r.run('rev-parse --verify refs/stash').returncode != 0, case)
+        else:
+            check(r.oid(target) == (head if importing else last), case)
+        check(r.oid('peer') == head and (r.root/'two').read_text() == 'pending\n', case)
+        check(not list(r.dot.rglob('*.lock')), case)
+        r.git('fsck --strict')
 
 
 def stash_cleanup_peers(base):

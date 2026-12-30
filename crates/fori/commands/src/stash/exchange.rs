@@ -2,7 +2,7 @@
 //! reflog entry. The second parent is the original, unmodified stash.
 use super::{
     Change, Commit, Context, Error, ExitStatus, Expected, Follow, HashKind, Id, ObjectKind, ObjectStore, OsStrExt,
-    OsString, RefName, RefStore, Result, STASH, commit, hash_object, refs, revision, save, select,
+    OsString, RefName, RefStore, Result, STASH, commit, hash_object, refs, revision, store,
 };
 
 const ROOT: &[u8] = b"git stash <git@stash> 1000684800 +0000";
@@ -40,52 +40,136 @@ fn fail(message: std::fmt::Arguments<'_>) -> Result<ExitStatus> {
     Ok(ExitStatus::Fatal)
 }
 
-pub(super) fn export<H: HashKind>(
+const EXPORT: &str = "usage: git stash export (--print | --to-ref <ref>) [<stash>...]
+
+    --print               print the object ID instead of writing it to a ref
+    --[no-]to-ref <ref>   save the data to the given ref
+
+";
+const IMPORT: &str = "usage: git stash import <commit>\n\n";
+
+pub(super) fn run<H: HashKind>(
     ctx: &mut Context<'_>,
     store: &dyn RefStore<H>,
+    op: &[u8],
     args: &[OsString],
 ) -> Result<ExitStatus> {
+    let export = op == b"export";
+    let usage = if export { EXPORT } else { IMPORT };
     let mut print = false;
     let mut target = None;
-    let mut ids = Vec::new();
-    let mut args = args.iter();
+    let mut revisions = Vec::new();
+    let mut args = args.iter().map(|a| a.as_bytes());
     while let Some(arg) = args.next() {
-        match arg.as_bytes() {
-            b"--print" => print = true,
-            b"--to-ref" => {
-                let Some(name) = args.next() else { return Ok(ExitStatus::Usage) };
-                target = Some(RefName::new(name.as_bytes())?);
+        match arg {
+            b"--" | b"--end-of-options" => {
+                if arg == b"--" {
+                    revisions.push(arg);
+                }
+                revisions.extend(args);
+                break;
             }
-            arg if arg.starts_with(b"--to-ref=") => {
-                target = Some(RefName::new(arg.strip_prefix(b"--to-ref=").unwrap_or_default())?)
+            [b'-', b'h', ..] | b"--help" | b"--help-all" => {
+                ctx.out.write_all(usage.as_bytes()).map_err(crate::output_error)?;
+                return Ok(ExitStatus::Success);
             }
-            arg if arg.starts_with(b"-") => return Err(Error::unsupported("stash export option")),
-            arg => {
-                let Some((id, _)) = select(ctx, store, Some(arg))? else { return Ok(ExitStatus::Failure) };
-                ids.push(id);
+            [b'-', b'-', key @ ..] if export => {
+                let mut parts = key.splitn(2, |&b| b == b'=');
+                let name = parts.next().unwrap_or_default();
+                let value = parts.next();
+                let names: &[&[u8]] = if name.starts_with(b"no-") || matches!(name, b"n" | b"no") {
+                    &[b"to-ref"]
+                } else {
+                    &[b"print", b"to-ref"]
+                };
+                let Some((flag, positive)) = crate::options::long_option(key, names)? else {
+                    eprint!("{usage}");
+                    return Ok(ExitStatus::Usage);
+                };
+                if flag == b"to-ref" && positive {
+                    let Some(name) = value.or_else(|| args.next()) else {
+                        eprintln!("error: option `to-ref' requires a value");
+                        return Ok(ExitStatus::Usage);
+                    };
+                    target = Some(name);
+                } else if value.is_some() {
+                    let option = if positive { "print" } else { "no-to-ref" };
+                    eprintln!("error: option `{option}' takes no value");
+                    return Ok(ExitStatus::Usage);
+                } else if positive {
+                    print = true;
+                } else {
+                    target = None;
+                }
             }
+            [b'-', _, ..] => {
+                let (kind, key) =
+                    if let Some(key) = arg.strip_prefix(b"--") { ("option", key) } else { ("switch", &arg[1..2]) };
+                eprint!("error: unknown {kind} `{}'\n{usage}", String::from_utf8_lossy(key));
+                return Ok(ExitStatus::Usage);
+            }
+            _ => revisions.push(arg),
         }
+    }
+    if !export {
+        let [name] = revisions.as_slice() else {
+            eprint!("fatal: a revision is required\n\n{usage}");
+            return Ok(ExitStatus::Usage);
+        };
+        return import(ctx, store, name);
     }
     if print == target.is_some() {
         return fail(format_args!("exactly one of --print and --to-ref is required"));
     }
-    if target.is_some() {
+    let target = if let Some(raw) = target {
+        let name = RefName::new(raw).map_err(|_| {
+            let name = String::from_utf8_lossy(raw);
+            Error::invalid(format!("update_ref failed for ref '{name}': refusing to update ref with bad name '{name}'"))
+        })?;
+        if !name.is_root() && !name.is_branch_slot() && !raw.starts_with(b"refs/") {
+            return Err(Error::invalid("invalid stash export destination"));
+        }
         refs::log_policy(ctx)?;
         ctx.repo.config.reflog_ident()?;
+        Some((name, store::direct(store, name)?))
+    } else {
+        None
+    };
+    export_chain(ctx, store, target, revisions)
+}
+
+fn resolve<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Option<Id<H>>> {
+    match revision::resolve::<H>(ctx, name) {
+        Ok(rev) => Ok(Some(rev.id)),
+        Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(_)) => Ok(None),
+        Err(err) => Err(err),
     }
-    if ids.is_empty() {
-        let name = RefName::new(STASH)?;
-        if store.resolve(name)?.id.is_some() {
-            ids.extend(store.reflog(name)?.entries().rev().map(|entry| entry.new));
-        }
+}
+
+fn peel<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<Option<Id<H>>> {
+    let (id, kind) = fori_history::peel(objects, id, fori_history::Peel::Tags, buf)?;
+    if kind != ObjectKind::Commit {
+        eprintln!("error: object {id} is a {}, not a commit", kind.name());
+        return Ok(None);
     }
+    Ok(Some(id))
+}
+
+fn export_chain<H: HashKind>(
+    ctx: &mut Context<'_>,
+    store: &dyn RefStore<H>,
+    target: Option<(RefName<'_>, Option<Id<H>>)>,
+    revisions: Vec<&[u8]>,
+) -> Result<ExitStatus> {
     let objects = ctx.objects::<H>()?;
     let mut buf = Vec::new();
     let mut entries = Vec::new();
-    for id in ids.into_iter().rev() {
+    // Validate in argument order, before writing any chain objects.
+    let mut collect = |id| -> Result<bool> {
+        let Some(id) = peel(&objects, id, &mut buf)? else { return Ok(false) };
         let entry = read(&objects, id, &mut buf)?;
         if !topology(&objects, &entry)? {
-            return fail(format_args!("{} does not look like a stash commit", id.hex().as_str()));
+            return Ok(false);
         }
         let field = |name: &[u8]| {
             entry
@@ -100,18 +184,46 @@ pub(super) fn export<H: HashKind>(
             message.push(b'\n');
         }
         entries.push((id, ident, message));
+        Ok(true)
+    };
+    if revisions.is_empty() {
+        let name = RefName::new(STASH)?;
+        if store.resolve(name)?.id.is_some() {
+            for entry in store.reflog(name)?.checked_entries().rev() {
+                let id = entry?.new;
+                if !collect(id)? {
+                    return fail(format_args!("{id} does not look like a stash commit"));
+                }
+            }
+        }
+    } else {
+        for arg in revisions {
+            let expanded;
+            let name = if arg.iter().all(u8::is_ascii_digit) {
+                expanded = [b"refs/stash@{".as_slice(), arg, b"}"].concat();
+                &expanded
+            } else {
+                arg
+            };
+            let Some(id) = resolve(ctx, name)? else {
+                return fail(format_args!("unable to find stash entry {}", String::from_utf8_lossy(arg)));
+            };
+            if !collect(id)? {
+                return fail(format_args!("{} does not look like a stash commit", String::from_utf8_lossy(name)));
+            }
+        }
     }
     let empty = hash_object::<H>(ObjectKind::Tree, b"")?;
     let mut chain = commit(&objects, empty, &[], &identity(ROOT, ROOT), b"")?;
-    for (id, ident, message) in entries {
+    for (id, ident, message) in entries.into_iter().rev() {
         chain = commit(&objects, empty, &[chain, id], &ident, &message)?;
     }
-    if let Some(name) = target {
+    if let Some((name, previous)) = target {
         let edit = fori_refs::Edit {
             name,
             change: Change::Set(chain),
-            expected: Expected::Any,
-            follow: Follow::Dereference,
+            expected: previous.map_or(Expected::Missing, Expected::ObservedDirect),
+            follow: Follow::NoDeref,
             message: b"",
         };
         refs::publish(ctx, store, &[edit], false)?;
@@ -121,12 +233,16 @@ pub(super) fn export<H: HashKind>(
     Ok(ExitStatus::Success)
 }
 
-pub(super) fn import<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, args: &[OsString]) -> Result<ExitStatus> {
-    let [name] = args else { return Ok(ExitStatus::Usage) };
+fn import<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, name: &[u8]) -> Result<ExitStatus> {
     let objects = ctx.objects::<H>()?;
-    let rev = revision::resolve::<H>(ctx, name.as_bytes())?;
+    let Some(rev) = resolve(ctx, name)? else {
+        return fail(format_args!("not a valid revision: {}", String::from_utf8_lossy(name)));
+    };
     let mut buf = Vec::new();
-    let mut id = fori_history::peel(&objects, rev.id, fori_history::Peel::To(ObjectKind::Commit), &mut buf)?.0;
+    let Some(mut id) = peel(&objects, rev, &mut buf)? else {
+        return fail(format_args!("not a commit: {}", String::from_utf8_lossy(name)));
+    };
+    let mut previous_tip = store::tip(store)?;
     let empty = hash_object::<H>(ObjectKind::Tree, b"")?;
     let mut entries = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -162,8 +278,18 @@ pub(super) fn import<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, ar
         entries.push((item, entry.message().to_vec()));
         id = previous;
     }
-    for (id, message) in entries.into_iter().rev() {
-        save(ctx, store, id, &message).map_err(|e| Error::invalid(e.to_string()))?;
+    // Each committed hook can change the slot. Only our own last write can
+    // authorize the next append, never a fresh observation of a peer's tip.
+    for (count, (id, message)) in entries.into_iter().rev().enumerate() {
+        if let Err(err) = store::publish(ctx, store, previous_tip, id, &message) {
+            if count != 0
+                && let Some(last) = previous_tip
+            {
+                eprintln!("Last completed stash import: {last}. Inspect 'git stash list' before retrying.");
+            }
+            return Err(Error::invalid(err.to_string()));
+        }
+        previous_tip = Some(id);
     }
     Ok(ExitStatus::Success)
 }
