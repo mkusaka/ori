@@ -33,11 +33,77 @@ struct Request {
     banded: bool,
 }
 
+/// A remote helper answers repeated list requests from the same discovery.
+#[derive(Default)]
+pub struct HttpRefs {
+    format: Option<fori_core::Format>,
+    lines: Vec<u8>,
+}
+
+impl HttpRefs {
+    pub fn write(&self, out: &mut dyn Write, object_format: bool) -> io::Result<()> {
+        if object_format && let Some(format) = self.format {
+            writeln!(out, ":object-format {}", format.name())?;
+        }
+        out.write_all(&self.lines)?;
+        out.write_all(b"\n")
+    }
+
+    pub fn legacy(&self) -> bool {
+        self.format.is_some()
+    }
+
+    fn record<H: fori_core::HashKind>(
+        &mut self,
+        line: &[u8],
+        caps: &mut super::Capabilities,
+        first: bool,
+    ) -> io::Result<()> {
+        use crate::protocol::{Advertisement, advertise};
+        let (id, name, capabilities) = match advertise::<H>(line)? {
+            Advertisement::Reference { id, name, capabilities } => (id, name, capabilities),
+            Advertisement::Shallow(_) => return Ok(()),
+            _ => return Err(crate::invalid("unexpected version in advertisement")),
+        };
+        super::check_name(name)?;
+        if !capabilities.is_empty() {
+            if !first {
+                return Err(crate::invalid("misplaced capabilities"));
+            }
+            for word in capabilities.split(|&b| b == b' ') {
+                if word.starts_with(b"symref=") || word.starts_with(b"object-format=") {
+                    caps.record(word)?;
+                }
+            }
+            if caps.format.is_some_and(|format| format != H::FORMAT) {
+                return Err(crate::invalid("inconsistent object format"));
+            }
+        }
+        if id.is_null() && name == b"capabilities^{}" {
+            return Ok(());
+        }
+        let target = caps.symrefs.get(name);
+        let hex = id.hex();
+        let value = target.map_or(hex.as_bytes(), Vec::as_slice);
+        // Repeated symbolic targets must not expand a bounded advertisement without limit.
+        if self.lines.len() + value.len() + name.len() + 3 > 64 << 20 {
+            return Err(crate::invalid("HTTP ref listing too large"));
+        }
+        if target.is_some() {
+            self.lines.push(b'@');
+        }
+        self.lines.extend_from_slice(value);
+        self.lines.push(b' ');
+        self.lines.extend_from_slice(name);
+        self.lines.push(b'\n');
+        Ok(())
+    }
+}
+
 // The worker has already verified the smart HTTP preamble. A legacy server
 // declines stateless-connect; malformed discovery is not a fallback signal.
-fn discovery(mut reader: Reader<impl Read>, out: &mut dyn Write) -> io::Result<bool> {
-    use crate::protocol::{Advertisement, advertise};
-    use fori_core::{Sha1, Sha256};
+fn discovery(mut reader: Reader<impl Read>, out: &mut dyn Write) -> io::Result<HttpRefs> {
+    use fori_core::{Format, Sha1, Sha256};
 
     let first = reader.read_untraced()?;
     if matches!(first, Packet::Data(b"version 2\n" | b"version 2")) {
@@ -55,7 +121,7 @@ fn discovery(mut reader: Reader<impl Read>, out: &mut dyn Write) -> io::Result<b
             packet.encode(&mut buf)?;
             out.write_all(&buf)?;
             if packet == Packet::Flush {
-                return Ok(true);
+                return Ok(HttpRefs::default());
             }
             buf.clear();
         }
@@ -64,23 +130,25 @@ fn discovery(mut reader: Reader<impl Read>, out: &mut dyn Write) -> io::Result<b
         Packet::Data(b"version 1\n" | b"version 1") => reader.read_untraced()?,
         packet => packet,
     };
-    let mut sha256 = None;
+    let format = match packet {
+        Packet::Data(line) if line.iter().position(|&b| b == b' ') == Some(64) => Format::Sha256,
+        _ => Format::Sha1,
+    };
+    let mut refs = HttpRefs { format: Some(format), lines: Vec::new() };
+    let mut caps = super::Capabilities::default();
+    let mut first = true;
     while let Packet::Data(line) = packet {
-        let long = *sha256.get_or_insert_with(|| line.split(|&b| b == b' ').next().is_some_and(|id| id.len() == 64));
-        let valid = if long {
-            matches!(advertise::<Sha256>(line)?, Advertisement::Reference { .. } | Advertisement::Shallow(_))
-        } else {
-            matches!(advertise::<Sha1>(line)?, Advertisement::Reference { .. } | Advertisement::Shallow(_))
-        };
-        if !valid {
-            return Err(crate::invalid("unexpected version in advertisement"));
+        match format {
+            Format::Sha256 => refs.record::<Sha256>(line, &mut caps, first)?,
+            Format::Sha1 => refs.record::<Sha1>(line, &mut caps, first)?,
         }
+        first = false;
         packet = reader.read_untraced()?;
     }
     if packet != Packet::Flush {
         return Err(crate::invalid("missing advertisement flush"));
     }
-    Ok(false)
+    Ok(refs)
 }
 
 // Only the helper may emit the response-end packet between HTTP entities.
@@ -162,14 +230,29 @@ fn pack_packets(mut reader: Reader<impl Read>, out: &mut dyn Write) -> io::Resul
 }
 
 impl crate::http_settings::Settings {
-    fn discover_service(self, cwd: &Path, url: &[u8], service: u8, out: &mut dyn Write) -> io::Result<Option<Channel>> {
+    pub fn list_refs(self, cwd: &Path, url: &[u8], version: Version) -> io::Result<HttpRefs> {
+        let mut channel = Channel::http(cwd, url, version, false, self)?;
+        let refs = discovery(Reader::new(&mut channel), &mut io::sink())?;
+        channel.finish()?;
+        Ok(refs)
+    }
+
+    fn discover_service(
+        self,
+        cwd: &Path,
+        url: &[u8],
+        service: u8,
+        out: &mut dyn Write,
+        fallback: &mut HttpRefs,
+    ) -> io::Result<Option<Channel>> {
         let mut channel = Channel::start(cwd, url, Version::V2, service, self)?;
-        let v2 = discovery(Reader::new(&mut channel), out)?;
+        let refs = discovery(Reader::new(&mut channel), out)?;
         if channel.read(&mut [0])? != 0 {
             return Err(crate::invalid("trailing HTTP response data"));
         }
-        if !v2 {
+        if refs.legacy() {
             channel.finish()?;
+            *fallback = refs;
             return Ok(None);
         }
         Ok(Some(channel))
@@ -182,8 +265,9 @@ impl crate::http_settings::Settings {
         url: &[u8],
         input: &mut impl BufRead,
         out: &mut dyn Write,
+        fallback: &mut HttpRefs,
     ) -> io::Result<bool> {
-        let Some(mut channel) = self.discover_service(cwd, url, 0, out)? else { return Ok(false) };
+        let Some(mut channel) = self.discover_service(cwd, url, 0, out, fallback)? else { return Ok(false) };
         out.flush()?;
         while !input.fill_buf()?.is_empty() {
             let mut request = Request::default();
@@ -206,8 +290,8 @@ impl crate::http_settings::Settings {
     }
 
     /// The v2 capability listing belongs to upload-pack, not to the archive client.
-    fn archive_channel(self, cwd: &Path, url: &[u8]) -> io::Result<Option<Channel>> {
-        Ok(self.discover_service(cwd, url, 3, &mut io::sink())?.map(Channel::streaming_pack))
+    fn archive_channel(self, cwd: &Path, url: &[u8], fallback: &mut HttpRefs) -> io::Result<Option<Channel>> {
+        Ok(self.discover_service(cwd, url, 3, &mut io::sink(), fallback)?.map(Channel::streaming_pack))
     }
 
     pub fn archive<T>(
@@ -217,8 +301,9 @@ impl crate::http_settings::Settings {
         request: &[u8],
         receive: impl FnOnce(&mut dyn Read) -> io::Result<T>,
     ) -> io::Result<T> {
-        let mut channel =
-            self.archive_channel(cwd, url)?.ok_or_else(|| unsupported("stateless-connect requires protocol v2"))?;
+        let mut channel = self
+            .archive_channel(cwd, url, &mut HttpRefs::default())?
+            .ok_or_else(|| unsupported("stateless-connect requires protocol v2"))?;
         channel.send(|body| body.write_all(request))?;
         let result = receive(&mut channel)?;
         channel.finish()?;
@@ -232,8 +317,9 @@ impl crate::http_settings::Settings {
         url: &[u8],
         input: &mut impl BufRead,
         out: &mut dyn Write,
+        fallback: &mut HttpRefs,
     ) -> io::Result<bool> {
-        let Some(mut channel) = self.archive_channel(cwd, url)? else { return Ok(false) };
+        let Some(mut channel) = self.archive_channel(cwd, url, fallback)? else { return Ok(false) };
         out.write_all(b"\n")?;
         out.flush()?;
         channel.send(|body| archive_packets(input.take(64 << 20), body, true))?;
@@ -386,17 +472,44 @@ fn stateless_metadata_budget() -> io::Result<()> {
 }
 
 #[test]
+fn helper_list_keeps_only_refs() -> io::Result<()> {
+    let oid = "1".repeat(40);
+    let mut wire = Vec::new();
+    for line in [
+        format!("{oid} HEAD\0symref=HEAD:refs/heads/main\n"),
+        format!("{oid} refs/heads/main\n"),
+        format!("shallow {oid}\n"),
+    ] {
+        Packet::Data(line.as_bytes()).encode(&mut wire)?;
+    }
+    Packet::Flush.encode(&mut wire)?;
+    let mut out = Vec::new();
+    let listing = discovery(Reader::new(wire.as_slice()), &mut out)?;
+    assert!(out.is_empty());
+    listing.write(&mut out, true)?;
+    assert_eq!(out, format!(":object-format sha1\n@refs/heads/main HEAD\n{oid} refs/heads/main\n\n").as_bytes());
+    let sentinel = format!("{} capabilities^{{}}\0object-format=sha256\n", "0".repeat(64));
+    wire.clear();
+    Packet::Data(sentinel.as_bytes()).encode(&mut wire)?;
+    Packet::Flush.encode(&mut wire)?;
+    out.clear();
+    discovery(Reader::new(wire.as_slice()), &mut out)?.write(&mut out, true)?;
+    assert_eq!(out, b":object-format sha256\n\n");
+    Ok(())
+}
+
+#[test]
 fn stateless_packets() -> io::Result<()> {
     let mut out = Vec::new();
     let mut input = b"000eversion 2\n00000001".as_slice();
-    assert!(discovery(Reader::new(&mut input), &mut out)?);
+    assert!(!discovery(Reader::new(&mut input), &mut out)?.legacy());
     assert_eq!(out, b"\n000eversion 2\n0000");
     assert_eq!(input, b"0001");
     for bad in [b"0002".as_slice(), b"0005x", b"0006x"] {
         assert!(relay(Reader::new(bad), &mut io::sink()).is_err());
     }
     out.clear();
-    assert!(!discovery(Reader::new(b"0000".as_slice()), &mut out)?);
+    assert!(discovery(Reader::new(b"0000".as_slice()), &mut out)?.legacy());
     assert!(out.is_empty());
     for bad in [b"0001".as_slice(), b"0002", b"000eversion 1\n", b"000eversion 2\n0001", b"000eversion 3\n0000"] {
         assert!(discovery(Reader::new(bad), &mut out).is_err());

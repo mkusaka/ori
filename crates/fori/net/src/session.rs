@@ -13,6 +13,7 @@ use std::io::{BufReader, Read, Write};
 #[path = "http/channel.rs"]
 mod channel;
 use channel::Channel;
+pub use channel::HttpRefs;
 mod fetch;
 mod object_info;
 pub mod push;

@@ -28,6 +28,7 @@ class Peer(BaseHTTPRequestHandler):
         assert self.path == '/repo/info/refs?service=git-upload-pack'
         self.server.service = 'upload-pack'
         self.server.discoveries += 1
+        self.server.protocol = self.headers.get('Git-Protocol')
         self.respond('advertisement', self.server.advert)
 
     def do_POST(self):
@@ -42,7 +43,7 @@ def fallback(root, git, tool, peer, url, env):
     preamble = pkt(b'# service=git-upload-pack\n') + b'0000'
     requests = [b'stateless-connect git-upload-'+service+b'\n' for service in (b'pack', b'archive')]
 
-    def run(client, advert, data, bad=False):
+    def run(client, advert, data, bad=False, protocol='2'):
         peer.advert = advert
         peer.seen = []
         peer.replies = []
@@ -50,9 +51,10 @@ def fallback(root, git, tool, peer, url, env):
         trace = root/'legacy.trace'
         trace.unlink(missing_ok=True)
         settings = dict(env, GIT_TRACE_PACKET=str(trace)) if client != git else env
-        result = sp.run([client, '-c', 'protocol.version=2', 'remote-http', 'origin', url], input=data,
+        result = sp.run([client, '-c', 'protocol.version='+protocol, 'remote-http', 'origin', url], input=data,
                         cwd=root, env=settings, capture_output=True, timeout=15)
         assert not peer.seen and peer.discoveries == 1, (peer.seen, peer.discoveries)
+        assert peer.protocol == (None if protocol == '0' else 'version='+protocol), peer.protocol
         if bad:
             assert result.returncode and not result.stdout, (result.returncode, result.stdout[:64])
         else:
@@ -66,6 +68,18 @@ def fallback(root, git, tool, peer, url, env):
     def upstream(*args, **settings):
         return sp.check_output([git, *args], cwd=root, env=dict(env, **settings))
 
+    for data, status, answer in [(b'option object-format\n', 0, b'ok\n'),
+                                 (b'option object-format true\noption x-fixture true\n', 0, b'ok\nunsupported\n'),
+                                 (b'option object-format false\n', 128, b'')]:
+        peer.discoveries = 0
+        peer.seen = []
+        for client in (git, tool):
+            result = sp.run([client, 'remote-http', 'origin', url], input=data+b'\n', cwd=root, env=env,
+                            capture_output=True, timeout=15)
+            assert (result.returncode, result.stdout) == (status, answer), (result.returncode, result.stdout)
+            assert not peer.discoveries and not peer.seen
+        print('option', data.splitlines()[-1], 'paired')
+
     for fmt in ('sha1', 'sha256'):
         repo = root/fmt
         upstream('init', '-qb', 'main', '--object-format='+fmt, repo)
@@ -74,16 +88,37 @@ def fallback(root, git, tool, peer, url, env):
                 upstream('-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                          'commit', '-qm', 'base', '--allow-empty')
                 upstream('-C', repo, 'branch', 'fixture-private')
+                upstream('-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                         'tag', '-a', 'release', '-m', 'release')
             for version in ('0', '1'):
                 advert = preamble + upstream('upload-pack', '--stateless-rpc', '--advertise-refs', repo,
                                              GIT_PROTOCOL='version='+version)
+                option = b'option object-format true\n'
+                lines = b'list\n'+option+b'list\n\n'
+                expected = run(git, advert, lines, protocol=version)
+                plain, formatted = expected.split(b'ok\n')
+                assert formatted.startswith(b':object-format ') and formatted.split(b'\n', 1)[1] == plain
+                if populated:
+                    assert plain.startswith(b'@refs/heads/main HEAD\n') and b' refs/tags/release^{}\n' in plain
+                    assert formatted.startswith(b':object-format '+fmt.encode()+b'\n')
+                else:
+                    assert plain == b'\n'
+                assert run(tool, advert, lines, protocol=version) == expected
+                print('list', fmt, version, 'refs' if populated else 'empty', 'paired')
                 for request in requests:
+                    data = request+option+b'list\nlist\n\n'
+                    expected = b'fallback\nok\n'+formatted*2
+                    assert run(git, advert, data) == expected
+                    assert run(tool, advert, data) == expected
+                    assert run(tool, advert, data, protocol=version) == run(git, advert, data, protocol=version)
+                    print('cached', fmt, version, 'refs' if populated else 'empty', request.split()[-1], 'paired')
                     expected = run(git, advert, request+b'\n')
                     assert expected == b'fallback\n', expected
                     assert run(tool, advert, request+b'\n') == expected
                     if tool != git:
                         # The helper still speaks lines and advertises only its own implemented commands.
-                        assert run(tool, advert, request+b'capabilities\n\n') == b'fallback\nstateless-connect\nget\n\n'
+                        caps = b'fallback\nstateless-connect\nget\noption\nobject-format\n\n'
+                        assert run(tool, advert, request+b'capabilities\n\n') == caps
                     print('legacy', fmt, version, 'refs' if populated else 'empty', request.split()[-1], 'paired')
     # Direct archive has no helper command loop to fall back to.
     for client in (git, tool):
@@ -98,6 +133,10 @@ def fallback(root, git, tool, peer, url, env):
         else:
             (root/'legacy.tar').unlink(missing_ok=True)
     print('legacy direct archive refusal paired')
+    v2 = pkt(b'version 2\n') + pkt(b'ls-refs\n') + b'0000'
+    for client in (git, tool):
+        assert run(client, v2, b'option object-format true\nlist\nlist\n\n') == b'ok\n\n\n'
+    print('capabilities-only list paired')
     if tool == git:
         return
     first = pkt(b'1'*40+b' HEAD\0multi_ack\n')
@@ -108,7 +147,13 @@ def fallback(root, git, tool, peer, url, env):
                         ('mixed', first+pkt(b'2'*64+b' refs/heads/other\n')+b'0000')]:
         for request in requests:
             run(tool, preamble+body, request+b'\n', bad=True)
+        run(tool, preamble+body, b'list\n\n', bad=True)
         print('legacy', label, 'both refused without fallback')
+    for body in [pkt(b'1'*40+b' HEAD\0object-format=sha256\n'),
+                 pkt(b'1'*40+b' refs/heads/fixture-private\nextra'),
+                 first+pkt(b'1'*40+b' refs/heads/main\0multi_ack\n')]:
+        run(tool, preamble+body+b'0000', b'list\n\n', bad=True)
+    print('invalid lists refused before output')
     for request in requests:
         assert run(tool, preamble+first+b'0000', request+b'\n') == b'fallback\n'
     print('legacy retry passed')

@@ -1,4 +1,4 @@
-//! The remote-helper `get` and `stateless-connect` commands. This is distinct from
+//! The remote-helper `get`, `list` and `stateless-connect` commands. This is distinct from
 //! the private binary protocol between fori and its HTTP process.
 use crate::{Context, ExitStatus, Standalone, output_error, transfer};
 use fori_core::{Error, Result};
@@ -41,6 +41,8 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
     transfer::check_url(config, url)?;
     let mut input = io::stdin().lock();
     let mut line = Vec::new();
+    let mut refs = None;
+    let mut object_format = false;
     loop {
         line.clear();
         input.by_ref().take(131073).read_until(b'\n', &mut line).map_err(|e| Error::io("read", "stdin", e))?;
@@ -51,25 +53,53 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             return Err(Error::invalid("invalid remote-http request"));
         }
         if line == b"capabilities" {
-            if named {
-                out.write_all(b"stateless-connect\n").map_err(output_error)?;
-            }
-            out.write_all(b"get\n\n").map_err(output_error)?;
+            let capabilities: &[u8] =
+                if named { b"stateless-connect\nget\noption\nobject-format\n\n" } else { b"get\n\n" };
+            out.write_all(capabilities).map_err(output_error)?;
+        } else if named && matches!(line.as_slice(), b"option object-format" | b"option object-format true") {
+            object_format = true;
+            out.write_all(b"ok\n").map_err(output_error)?;
+        } else if named && line.starts_with(b"option object-format ") {
+            return Err(Error::invalid("invalid object-format option"));
+        } else if named && line.starts_with(b"option ") {
+            out.write_all(b"unsupported\n").map_err(output_error)?;
         } else if named
-            && matches!(line.as_slice(), b"stateless-connect git-upload-archive" | b"stateless-connect git-upload-pack")
+            && matches!(
+                line.as_slice(),
+                b"list" | b"stateless-connect git-upload-archive" | b"stateless-connect git-upload-pack"
+            )
         {
-            let settings = transfer::http::authenticated(config, cwd, url)?;
-            let target = transfer::anonymize(url);
-            let connected = if line.ends_with(b"git-upload-archive") {
-                settings.stateless_archive(cwd, &target, &mut input, out)
+            let version = transfer::version(config)?;
+            let list = line == b"list";
+            if refs.is_none() && (list || !matches!(version, fori_net::process::Version::V2)) {
+                refs = Some(
+                    transfer::http::authenticated(config, cwd, url)?
+                        .list_refs(cwd, &transfer::anonymize(url), version)
+                        .map_err(transfer::transport_error)?,
+                );
+            }
+            let listing = refs.get_or_insert_default();
+            if list {
+                listing.write(out, object_format).map_err(output_error)?;
             } else {
-                settings.stateless_connect(cwd, &target, &mut input, out)
+                if !listing.legacy() {
+                    if !matches!(version, fori_net::process::Version::V2) {
+                        return Err(Error::invalid("unexpected protocol version"));
+                    }
+                    let settings = transfer::http::authenticated(config, cwd, url)?;
+                    let target = transfer::anonymize(url);
+                    let connected = if line.ends_with(b"git-upload-archive") {
+                        settings.stateless_archive(cwd, &target, &mut input, out, listing)
+                    } else {
+                        settings.stateless_connect(cwd, &target, &mut input, out, listing)
+                    }
+                    .map_err(transfer::transport_error)?;
+                    if connected {
+                        return Ok(ExitStatus::Success);
+                    }
+                }
+                out.write_all(b"fallback\n").map_err(output_error)?;
             }
-            .map_err(transfer::transport_error)?;
-            if connected {
-                return Ok(ExitStatus::Success);
-            }
-            out.write_all(b"fallback\n").map_err(output_error)?;
         } else {
             // Bind each operation to the explicit command-line URL. A line
             // read from stdin cannot select another host or replace a file.
