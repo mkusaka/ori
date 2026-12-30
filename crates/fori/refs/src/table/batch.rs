@@ -17,6 +17,7 @@ fn pin<H: HashKind>(dir: &Path, local: Option<bool>, tables: &mut Vec<Member>) -
         tables.truncate(start);
         let (list, _) = super::read_list(&path)?;
         let mut pins = Pins::default();
+        let mut previous = None;
         for (index, name) in super::list_names(&list, false)?.enumerate() {
             let file = dir.join(name);
             let (fd, stamp) = match fori_core::open_regular(&file) {
@@ -31,7 +32,9 @@ fn pin<H: HashKind>(dir: &Path, local: Option<bool>, tables: &mut Vec<Member>) -
             };
             // Keep the older, usually larger tables on disk. Bound descriptors per stack.
             let overflow = (index >= 8).then_some(&mut pins);
-            tables.push(Member { table: Table::open::<H>(file, fd, stamp.len(), overflow)?, local });
+            let table = Table::open::<H>(file, fd, stamp.len(), overflow)?;
+            previous = Some(table.after(previous)?);
+            tables.push(Member { table, local });
         }
         Ok(Some(()))
     })

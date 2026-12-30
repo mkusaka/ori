@@ -230,6 +230,23 @@ fn compact_prefix<H: HashKind>(
             return Err(Error::invalid("compaction input changed"));
         }
     }
+    // An independent append or compaction may have changed either neighbor.
+    // Check the live ranges, not filenames or the list seen before unlocking.
+    let mut previous = None;
+    for (i, (name, expected)) in current.iter().zip(&live).enumerate() {
+        if i == start {
+            super::decode::check_range(previous, min, snapshot.max)?;
+            previous = Some(snapshot.max);
+        } else if !(start..end).contains(&i) {
+            let file = dir.join(name);
+            let (fd, stamp) = fori_core::open_regular(&file).map_err(|e| Error::io("open reftable", &file, e))?;
+            if !same_generation(expected, &stamp) {
+                return Err(Error::invalid(format!("compaction input changed: {name}")));
+            }
+            let table = super::decode::seek::Table::open::<H>(file, fd, stamp.len(), None)?;
+            previous = Some(table.after(previous)?);
+        }
+    }
     let mut prefix = Vec::new();
     for name in current.get(..start).ok_or_else(invalid)? {
         writeln!(&mut prefix, "{name}").map_err(|_| invalid())?;

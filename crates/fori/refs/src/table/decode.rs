@@ -75,6 +75,18 @@ fn log<H: HashKind>(data: &mut Input<'_>) -> Result<Vec<u8>> {
     Ok(line)
 }
 
+// The last table supplies the next transaction index. Reusing an index can
+// replace a live reflog row. Compaction may leave gaps, but never overlaps.
+pub(super) fn check_range(previous: Option<u64>, min: u64, max: u64) -> Result<()> {
+    if min > max {
+        return Err(bad());
+    }
+    if previous.is_some_and(|end| min <= end) {
+        return Err(Error::invalid("overlapping or out-of-order reftable update ranges"));
+    }
+    Ok(())
+}
+
 struct Layout {
     blocks: std::collections::BTreeMap<u64, u8>,
     object_len: usize,
@@ -204,9 +216,7 @@ impl<H: HashKind> Snapshot<H> {
         let size = input.u24()?;
         let min = u64::from_be_bytes(input.array()?);
         let max = u64::from_be_bytes(input.array()?);
-        if max < min {
-            return Err(bad());
-        }
+        check_range(self.min.map(|_| self.max), min, max)?;
         self.min.get_or_insert(min);
         self.max = max;
         let header: usize = match version {

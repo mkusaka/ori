@@ -198,6 +198,83 @@ fn indexed_tail<H: HashKind>(algo: &str, padding: usize) -> Test {
     Ok(())
 }
 
+#[test]
+fn expiry_and_writes_require_ordered_table_ranges() -> Test {
+    table_ranges::<Sha1>("sha1")?;
+    table_ranges::<Sha256>("sha256")
+}
+
+fn table_ranges<H: HashKind>(algo: &str) -> Test {
+    use fori_refs::{LogCut, Query, RefPage};
+    let repo = fixture(algo, true, "table-ranges")?;
+    let root = repo.0.join(".git");
+    let dir = root.join("reftable");
+    let list = dir.join("tables.list");
+    repo.git(&["pack-refs", "--all"]);
+    for (message, tip) in [("first", "HEAD^"), ("second", "HEAD")] {
+        assert!(
+            repo.command(&["update-ref", "-m", message, "refs/heads/topic", tip])
+                .env("GIT_TEST_REFTABLE_AUTOCOMPACTION", "0")
+                .status()?
+                .success()
+        );
+    }
+    let original = fs::read_to_string(&list)?;
+    let names: Vec<_> = original.lines().collect();
+    let [base, first, second] = names.as_slice() else { return Err("expected three tables".into()) };
+    let name = RefName::new(b"refs/heads/topic")?;
+    let id = Id::<H>::parse(repo.git(&["rev-parse", "HEAD"]).trim_ascii())?;
+    let edits =
+        [Edit { name, change: Change::Set(id), expected: Expected::Any, follow: Follow::NoDeref, message: b"third" }];
+    let store = || Reftable::<H>::new(&root);
+    let last = dir.join(second);
+    let saved = fs::read(&last)?;
+    for case in ["reverse", "repeat", "copy"] {
+        match case {
+            "reverse" => fs::write(&list, format!("{base}\n{second}\n{first}\n"))?,
+            "repeat" => fs::write(&list, format!("{original}{first}\n"))?,
+            // Distinct inodes, canonical names, identical embedded range.
+            _ => fs::write(&last, fs::read(dir.join(first))?)?,
+        }
+        let before = super::table_image(&[&dir], None)?;
+        let backend = store();
+        assert!(backend.verify(std::path::Path::new(""), |_| {}).is_err(), "{case}");
+        assert!(backend.resolve(name).is_err());
+        assert!(backend.read_batch(Query::Candidates(&[name]), &mut RefPage::default()).is_err());
+        assert!(store().for_display().is_err());
+        assert!(
+            backend
+                .prepare(Transaction { edits: &edits, committer: IDENT, logs: LogPolicy::Normal, hook: None })
+                .is_err()
+        );
+        assert!(backend.prune_log(name, LogCut::All, false).is_err());
+        assert!(backend.prune_log_update(name, LogCut::Before(0), true).is_err());
+        assert!(backend.pack_refs().is_err());
+        assert_eq!(super::table_image(&[&dir], None)?, before, "{case}");
+        assert!(!dir.join("tables.list.lock").exists());
+        fs::write(&list, &original)?;
+        fs::write(&last, &saved)?;
+    }
+    // A gap is valid. Restore the full history before testing compaction and expiry.
+    let held = repo.0.join("held");
+    fs::rename(dir.join(first), &held)?;
+    fs::write(&list, format!("{base}\n{second}\n"))?;
+    let backend = store();
+    backend.verify(std::path::Path::new(""), |_| {})?;
+    assert_eq!(store().for_display()?.resolve(name)?.id, Some(id));
+    assert_eq!(backend.reflog(name)?.entries().count(), 1);
+    fs::rename(held, dir.join(first))?;
+    fs::write(&list, original)?;
+    assert_eq!(backend.reflog(name)?.entries().count(), 2);
+    backend.pack_refs()?;
+    assert_eq!(backend.reflog(name)?.entries().count(), 2);
+    backend.prune_log(name, LogCut::All, false)?;
+    assert!(backend.reflog_exists(name)? && backend.reflog(name)?.entries().next().is_none());
+    assert_eq!(backend.resolve(name)?.id, Some(id));
+    repo.git(&["fsck", "--full", "--strict"]);
+    Ok(())
+}
+
 fn log_creation<H: HashKind>(algo: &str, tables: bool) -> Test {
     let ours = fixture(algo, tables, "logs")?;
     let git = fixture(algo, tables, "logs-control")?;

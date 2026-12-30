@@ -18,6 +18,10 @@ pub(in crate::table) struct Table {
     max: u64,
 }
 impl Table {
+    pub(in crate::table) fn after(&self, previous: Option<u64>) -> Result<u64> {
+        super::check_range(previous, self.min, self.max)?;
+        Ok(self.max)
+    }
     fn read(&self, pos: u64, out: &mut [u8]) -> Result<()> {
         self.file.read_exact_at(out, pos).map_err(|e| Error::io("read reftable block", &self.path, e))
     }

@@ -1671,6 +1671,62 @@ def compaction_generation(base, trace, algorithm, case):
     r.git('fsck --full --strict')
 
 
+def compaction_ranges(base, trace, algorithm, case):
+    r = Repo(base, FORI, trace, True, algorithm=algorithm)
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    # Keep the base outside the geometric merge even after a third tag arrives.
+    r.git('update-ref --stdin', ''.join(f'create refs/tags/base{i} {r.b}\n' for i in range(16)).encode())
+    r.git('pack-refs --all')
+    for tag in ('p', 'q'):
+        r.git('update-ref refs/tags/' + tag + ' HEAD')
+    directory = r.dot / 'reftable'
+    listing = directory / 'tables.list'
+    bottom, left, right = [directory / name for name in listing.read_text().splitlines()]
+    command = 'pack-refs --auto'
+    peer = 'update-ref refs/tags/peer HEAD~' if case == 'suffix' else 'show-ref --verify refs/heads/main'
+
+    def image():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir() if not p.name.endswith('.lock')}
+
+    if FORI == r.upstream:
+        r.git(peer)
+    else:
+        saved = base / 'saved'
+        expected = {}
+
+        def replace_neighbor():
+            # Keep the live path and a plausible filename, but give an unlocked
+            # neighbor a separate copy of a selected table's embedded range.
+            path = bottom if case == 'prefix' else directory / listing.read_text().splitlines()[-1]
+            check(path not in (left, right) and not path.with_name(path.name + '.lock').exists(), case)
+            path.rename(saved)
+            source = left if case == 'prefix' else right
+            path.write_bytes(source.read_bytes())
+            check(not path.samefile(source), case)
+            expected.update(image())
+
+        status = r.overlap(command, 'after-unlink tables.list.lock', peer, pause_candidate=True,
+                           held=tuple(f'reftable/{p.name}.lock' for p in (left, right)),
+                           receipt=replace_neighbor, success=(False, True))
+        check(status[0] and not r.errors and b'reftable update ranges' in r.gated_stderr,
+              (algorithm, case, status, r.errors, r.gated_stderr))
+        check(expected and image() == expected, (algorithm, case, 'lost disputed generation'))
+        writers.check_locks(r)
+        writers.check_listed_tables(r)
+        saved.replace(bottom if case == 'prefix' else directory / listing.read_text().splitlines()[-1])
+
+    # A fresh invocation may compact the repaired stack, including a real suffix.
+    before = r.git('for-each-ref --format=%(refname):%(objectname)')
+    if case == 'suffix':
+        check(f'refs/tags/peer:{r.a}'.encode() in before, case)
+    r.run(command, exe=FORI).check_returncode()
+    check(len(listing.read_text().splitlines()) == 2, (algorithm, case, listing.read_bytes()))
+    check(r.git('for-each-ref --format=%(refname):%(objectname)') == before, case)
+    writers.check_locks(r)
+    writers.check_listed_tables(r)
+    r.git('fsck --full --strict')
+
+
 def compaction_retirement(base, trace, algorithm, case):
     r = Repo(base, FORI, trace.copy(), True, algorithm=algorithm)
     if FORI == r.upstream:
@@ -2675,6 +2731,8 @@ if __name__ == '__main__':
             compaction_input(root / 'input' / target, trace, target)
         for algo in ('sha1', 'sha256'):
             deep_stack_display(root / 'deep-stack' / algo, algo)
+            for case in ('prefix', 'suffix'):
+                compaction_ranges(root / 'compaction-ranges' / algo / case, trace, algo, case)
             for case in ('selected-first', 'selected-last', 'relocked-list', 'prefix', 'suffix'):
                 compaction_generation(root / 'generation' / algo / case, trace, algo, case)
         for duplicate in (False, True, 'alias'):

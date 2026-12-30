@@ -86,6 +86,31 @@ fn mutated_tables_packed_and_loose() -> Result<()> {
 }
 
 #[test]
+fn expiry_may_replace_old_log_keys_but_not_reuse_a_table_range() -> Result<()> {
+    let mut snapshot = Snapshot::<Sha1>::default();
+    let mut base = Delta::<Sha1>::default();
+    let name = b"refs/heads/main".to_vec();
+    let id = Id::<Sha1>::parse("ab".repeat(20).as_bytes())?;
+    let key = (name.clone(), Reverse(2));
+    let entry = log_record(Id::null(), id, b"Test <test@example.org> 1700000000 +0000", b"initial");
+    base.logs.insert(key.clone(), Some(entry.clone()));
+    let settings = super::Settings::default();
+    snapshot.apply(&base.encode(1, 4, settings)?)?;
+    let mut expiry = Delta::<Sha1>::default();
+    expiry.logs.insert(key, None);
+    // Increasing maxima alone would accept both of these overlapping segments.
+    for min in [3, 4] {
+        assert!(snapshot.apply(&expiry.encode(min, 7, settings)?).is_err());
+        assert_eq!((snapshot.min, snapshot.max), (Some(1), 4));
+        assert_eq!(snapshot.logs.get(&name).and_then(|log| log.get(&2)), Some(&entry));
+    }
+    snapshot.apply(&expiry.encode(5, 7, settings)?)?;
+    assert_eq!((snapshot.min, snapshot.max), (Some(1), 7));
+    assert!(snapshot.logs.get(&name).is_none_or(|log| log.is_empty()));
+    Ok(())
+}
+
+#[test]
 fn indexed_object_and_ref_blocks_validate_pointers() -> Result<()> {
     let mut delta = Delta::<Sha1>::default();
     for i in 0..800u32 {
