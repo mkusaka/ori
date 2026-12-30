@@ -4,7 +4,7 @@ use super::{
 };
 use crate::transfer::{
     map::{Entry, Listing},
-    updates::{Action, Decided, FollowHead, Publication},
+    updates::{Action, Decided, Publication, RemoteHead},
 };
 use effects::claim::Claimed;
 use fori_odb::ReceivedPack;
@@ -64,7 +64,7 @@ pub(crate) struct Pending<H: HashKind> {
     action: Vec<u8>,
     name: Vec<u8>,
     url: Vec<u8>,
-    head: Option<Vec<u8>>,
+    head: Option<(RemoteHead<H>, Vec<u8>)>,
     widths: super::super::DisplayWidths,
     children: Vec<Child<H>>,
 }
@@ -121,7 +121,7 @@ pub(super) fn prepare<H: HashKind>(
     fallback: Option<&[u8]>,
     depth: usize,
 ) -> Result<Option<Pending<H>>> {
-    let Request { action, opts, remote, specs, configured, observed } = request;
+    let Request { action, opts, remote, specs, configured, observed, mut follow } = request;
     let layout = &ctx.repo.layout;
     if opts.depth.is_some()
         || opts.integrate != crate::fetch::Integration::None
@@ -150,6 +150,9 @@ pub(super) fn prepare<H: HashKind>(
     let plan = opts.plan(&list, remote, &specs, &configured, &store)?;
     let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, opts.force, opts.update_head)?;
     let stale = super::super::stale_refs(ctx, &*refs, &list, &opts, &specs, &configured)?;
+    if let Some(policy) = &mut follow {
+        policy.plan_prune(remote.name, &stale)?;
+    }
     if stale.iter().any(|(name, id)| observed.get(name) != Some(id)) {
         return Err(Error::invalid("tracking reference changed during transfer"));
     }
@@ -264,11 +267,7 @@ pub(super) fn prepare<H: HashKind>(
     }
     check_writes(ctx, &opts, &rows)?;
     let widths = super::super::display_widths(ctx, &store, &opts, &rows)?;
-    let head = match opts.follow_head(&ctx.repo.config, remote, &specs, &configured)? {
-        FollowHead::Never => None,
-        FollowHead::Create => list.unique_head().map(<[u8]>::to_vec),
-        _ => return Err(Error::unsupported("recursive fetch followRemoteHEAD policy")),
-    };
+    let head = follow.and_then(|policy| Some((policy, list.unique_head()?.to_vec())));
     let shallow =
         opts.update_shallow.then(|| transfer::shallow::Boundary::staged(shallow, scratch.path())).transpose()?;
     let mut children = children(ctx, &store, tips, shallow.as_ref(), &opts, depth)?;
@@ -552,8 +551,8 @@ impl<H: HashKind> Pending<H> {
         updates::publish(ctx, &*refs, &self.action, &rows, &deletions, mode, prune_receipt)?;
         let displayed =
             super::super::report_prune(out, &self.opts, &self.url, &*refs, &self.stale, &self.prune_widths)?;
-        if let Some(head) = self.head {
-            updates::remote_head(ctx, &*refs, &self.name, &head, FollowHead::Create, out)?;
+        if let Some((policy, head)) = self.head {
+            policy.apply(ctx, &*refs, &self.name, &head, self.opts.dry_run, out)?;
         }
         report(out, &self.opts, &rows, &self.url, displayed, &self.widths, &Default::default());
         if let Some((retry, ids)) = &retry {

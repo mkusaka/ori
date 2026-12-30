@@ -9,6 +9,78 @@ import overlap
 import writers
 
 
+def competing_head(base, cli, trace, table):
+    r = overlap.Repo(base, cli, trace, table)
+    r.git('branch side')
+    r.git('remote add origin .')
+    r.git('fetch -q origin')
+    r.git('config remote.origin.followRemoteHEAD always')
+    name = 'refs/remotes/origin/HEAD'
+    peer = base/'retarget'
+    peer.write_text('''#!/bin/sh
+set -e
+git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/side
+git symbolic-ref refs/remotes/origin/HEAD >../accepted
+exec git-upload-pack "$@"
+''')
+    peer.chmod(0o755)
+    for staged in (False, True):
+        if staged:
+            (r.dot/'modules').mkdir(exist_ok=True)
+        for previous in ('symbolic', 'direct', 'missing'):
+            if previous == 'direct':
+                r.git('update-ref --no-deref '+name+' HEAD')
+            elif previous == 'missing':
+                r.git('symbolic-ref --delete '+name)
+            # The peer and both previous targets resolve to the same commit.
+            result = r.run('fetch --upload-pack=../retarget origin', exe=cli)
+            assert (base/'accepted').read_bytes() == b'refs/remotes/origin/side\n'
+            (base/'accepted').unlink()
+            assert result.returncode == 128 and b'remote HEAD changed during fetch' in result.stderr, result
+            assert r.git('symbolic-ref '+name) == b'refs/remotes/origin/side'
+            assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
+            assert r.run('fetch origin', exe=cli).returncode == 0
+            assert r.git('symbolic-ref '+name) == b'refs/remotes/origin/main'
+        r.git('fsck --full --strict')
+        print('reftable' if table else 'files', 'staged' if staged else 'ordinary',
+              'same-ID HEAD peer retained from symbolic/direct/missing; fresh fetch PASS', flush=True)
+
+
+def locked_submodule_head(base, cli, trace):
+    r = overlap.Repo(base, cli, trace, False)
+    r.git('clone -q . ../source')
+    permit = '-c protocol.file.allow=always submodule '
+    r.git(permit+'add -q ../source child')
+    r.git('commit -qm child')
+    r.git('-C child config remote.origin.followRemoteHEAD always')
+    r.git('switch -qc next', cwd=base/'source')
+    r.git('commit --allow-empty -qm next', cwd=base/'source')
+    before = r.git('-C child rev-parse HEAD')
+    after = r.git('rev-parse next', cwd=base/'source')
+    assert before != after
+    lock = r.dot/'modules/child/refs/remotes/origin/HEAD.lock'
+    lock.write_bytes(b'peer\n')
+    cmd = permit+'update --remote child'
+    for case in ('unchanged', 'force', 'third'):
+        if case == 'third':
+            r.git('-C child switch -q --detach HEAD^')
+        captured = r.git('-C child rev-parse HEAD')
+        if case == 'third':
+            assert captured not in (before, after)
+        result = r.run(permit+'update --remote --force child' if case == 'force' else cmd, exe=cli)
+        assert result.returncode == 128 and b'remote HEAD did not resolve' in result.stderr, result
+        assert lock.read_bytes() == b'peer\n'
+        assert r.git('-C child rev-parse HEAD') == captured
+        assert r.git('-C child rev-parse origin/HEAD') == before
+        assert r.git('-C child rev-parse origin/next') == after
+        print('locked submodule HEAD', case, '128 peer and checkout retained', flush=True)
+    lock.unlink()
+    assert r.run(cmd, exe=cli).returncode == 0
+    assert r.git('-C child rev-parse HEAD') == r.git('-C child rev-parse origin/HEAD') == after
+    r.git('-C child fsck --strict --full')
+    print('locked submodule remote HEAD: peer and checkout retained, fresh update PASS', flush=True)
+
+
 def competing_tracking(base, cli, trace, table, peer):
     r = overlap.Repo(base, cli, trace, table)
     r.env['GIT_CONFIG_VALUE_0'] = 'true'  # maintenance.auto
@@ -177,7 +249,9 @@ def check(base, cli):
     shallow_retry(base/'shallow', cli)
     trace = overlap.build_trace(base)
     overlap.require_dynamic(cli, trace, base)
+    locked_submodule_head(base/'locked-child', cli, trace)
     for table in (False, True):
+        competing_head(base/('head'+str(table)), cli, trace, table)
         protected_prune(base/('protected'+str(table)), cli, trace, table)
         for peer in ('fetch', 'push'):
             competing_tracking(base/(peer+str(table)), cli, trace, table, peer)

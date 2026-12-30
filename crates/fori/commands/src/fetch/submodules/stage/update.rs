@@ -14,6 +14,7 @@ pub(crate) enum UpdateTarget<H: HashKind> {
 pub(crate) struct PreparedUpdate<H: HashKind> {
     pending: Pending<H>,
     admin: PathBuf,
+    remote_head: Option<Vec<u8>>,
     target: Id<H>,
 }
 
@@ -32,7 +33,15 @@ impl<H: HashKind> PreparedUpdate<H> {
         }
         let mut out = Vec::new();
         self.pending.publish(child, &mut out)?;
-        child.out.write_all(&out).map_err(crate::output_error)
+        child.out.write_all(&out).map_err(crate::output_error)?;
+        // Updating the tracking symref is best effort for fetch, but a
+        // checkout must never use a predicted update that did not happen.
+        if let Some(name) = self.remote_head
+            && effects::refs::store::<H>(child)?.resolve(RefName::qualified(&name)?)?.id != Some(self.target)
+        {
+            return Err(Error::invalid("submodule remote HEAD did not resolve to the prepared checkout"));
+        }
+        Ok(())
     }
 }
 
@@ -58,7 +67,8 @@ pub(crate) fn prepare_update<H: HashKind>(child: &Context<'_>, target: UpdateTar
     let configured = remote.field(cfg, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
     let opts = Options { default_mode: Some(super::super::configured(child, None)?), ..Default::default() };
     let observed = transfer::updates::tracking(&*effects::refs::store::<H>(child)?, &[], &configured)?;
-    let request = Request { action: b"fetch", opts, remote: &remote, specs: Vec::new(), configured, observed };
+    let follow = opts.follow_head::<H>(child, &remote, &[], &configured)?;
+    let request = Request { action: b"fetch", opts, remote: &remote, specs: Vec::new(), configured, observed, follow };
     let endpoint = fori_net::endpoint::Endpoint::parse(&remote.url).map_err(|e| Error::invalid(e.to_string()))?;
     if !transfer::allowed(cfg, endpoint.protocol(), false)? {
         return Err(Error::invalid("transport not allowed for submodule update"));
@@ -66,28 +76,32 @@ pub(crate) fn prepare_update<H: HashKind>(child: &Context<'_>, target: UpdateTar
     let peer = transfer::open_remote(cfg, &child.cwd, &remote)?;
     let pending = super::prepare(child, request, peer, wants, Some(remote.name), 0)?
         .ok_or_else(|| Error::invalid("submodule fetch rejected"))?;
+    let mut remote_head = None;
     let target = match target {
         UpdateTarget::Pinned(id) => id,
         UpdateTarget::Remote { remote, branch } => {
             let name = [b"refs/remotes/".as_slice(), &remote, b"/", &branch].concat();
             let refs = effects::refs::store::<H>(child)?;
             let existing = refs.resolve(RefName::qualified(&name)?)?;
-            let tracking = if branch == b"HEAD" && existing.name == name && existing.id.is_none() {
-                let head = pending
-                    .head
-                    .as_deref()
-                    .and_then(|h| h.strip_prefix(b"refs/heads/"))
-                    .ok_or_else(|| Error::invalid("missing remote submodule HEAD"))?;
-                [b"refs/remotes/".as_slice(), &remote, b"/", head].concat()
-            } else {
-                existing.name
-            };
+            let mut tracking = existing.name;
+            let mut current = existing.id;
+            if branch == b"HEAD"
+                && let Some((policy, head)) = &pending.head
+                && (matches!(policy, super::RemoteHead::Replace { .. }) || tracking == name && current.is_none())
+                && let Some(short) = head.strip_prefix(b"refs/heads/")
+            {
+                tracking = [b"refs/remotes/".as_slice(), &remote, b"/", short].concat();
+                current = refs.resolve(RefName::qualified(&tracking)?)?.id;
+            }
+            if branch == b"HEAD" {
+                remote_head = Some(name);
+            }
             pending
                 .rows
                 .iter()
                 .find(|row| row.dest.as_deref() == Some(tracking.as_slice()))
                 .map(|r| r.new)
-                .or(existing.id)
+                .or(current)
                 .ok_or_else(|| Error::invalid("missing submodule remote branch"))?
         }
     };
@@ -98,5 +112,5 @@ pub(crate) fn prepare_update<H: HashKind>(child: &Context<'_>, target: UpdateTar
     if store.header(&target)?.0 != fori_core::ObjectKind::Commit {
         return Err(Error::invalid("submodule update target is not a commit"));
     }
-    Ok(PreparedUpdate { pending, admin: layout.git_dir.clone(), target })
+    Ok(PreparedUpdate { pending, admin: layout.git_dir.clone(), remote_head, target })
 }
