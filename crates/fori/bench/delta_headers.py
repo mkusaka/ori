@@ -171,6 +171,13 @@ def check_streams(root, out, binary, check):
                             ('interleaved', interleaved), ('shuffled', shuffled)]:
         batches(root, out, binary, check, order, requests)
 
+    # The second object promotes a scan. The other group starts 98,976
+    # bytes later: beyond one span but within the two-span scan radius.
+    first, second = objects[2:9], objects[50:57]
+    alternating = [item for pair in zip(first, second, strict=True) for item in pair]
+    batches(root, out, binary, check, 'near-linear', objects[:1] + first + second)
+    batches(root, out, binary, check, 'near-alternating', objects[:1] + alternating)
+
 
 def check_batches(root, out, binary, check):
     requests = fixture(2, 6, 12) if check else fixture(32, 16, 128)

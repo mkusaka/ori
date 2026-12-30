@@ -162,6 +162,8 @@ def pack_overlap(events, probe):
         raise ValueError('expected one ordinary walk and one boundary scan')
     streams = {key: dict(calls=0, bytes=0) for key in ('walk', 'ordered', 'base')}
     points = collections.defaultdict(list)
+    recent = {}
+    immediate = alternating = 0
     boundary = None
     for phase, key, value in events:
         if not isinstance(value, str):
@@ -185,6 +187,15 @@ def pack_overlap(events, probe):
         start, size = map(int, value.split())
         if not 0 < size <= 65536 or start + size >= 1 << 64:
             raise ValueError('invalid pack range')
+        if stream == 'walk':
+            # Attribute a repeated byte to the most recent matching read.
+            # With A, B, A, only the part of A outside B counts as alternating.
+            (left, right), older = recent.get(pack, ((0, 0), (0, 0)))
+            stop = start + size
+            immediate += max(0, min(stop, right) - max(start, left))
+            a, b = max(start, older[0]), min(stop, older[1])
+            alternating += max(0, b - a) - max(0, min(b, right) - max(a, left))
+            recent[pack] = (start, stop), (left, right)
         streams[stream]['calls'] += 1
         streams[stream]['bytes'] += size
         points[pack].extend(((start, stream, 1), (start + size, stream, -1)))
@@ -202,7 +213,8 @@ def pack_overlap(events, probe):
                 coverage[group] += pos - last
             active[stream] += delta
             last = pos
-    result = dict(streams=streams, coverage=dict(coverage))
+    result = dict(streams=streams, coverage=dict(coverage),
+                  walk_repeats=dict(immediate=immediate, alternating=alternating))
     if 'scan_sources' in probe:
         check_sources(probe['scan_sources'], probe, streams['base']['calls'])
         result['sources'] = probe['scan_sources']

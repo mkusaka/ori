@@ -455,6 +455,11 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
                 hour_compare.load(None, 'transfer')
             other['walk_work'] = sample['walk_work']
+            hour_compare.load(None, 'transfer')
+            sample['pack_overlap'] = dict(probe['pack_overlap'], walk_repeats=dict(immediate=0, alternating=0))
+            with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
+                hour_compare.load(None, 'transfer')
+            other['pack_overlap'] = sample['pack_overlap']
             _, measured = hour_compare.load(None, 'transfer')
             for counts_only in (False, True):
                 with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -462,6 +467,7 @@ class Measurement(unittest.TestCase):
                 self.assertIn('verified trees/B 1/29', out.getvalue())
                 self.assertIn('buffered tree compressed B 25', out.getvalue())
                 self.assertIn('witness seeds/child edges/inherited trees 2/0/0', out.getvalue())
+                self.assertIn('walk repeats B immediate/alternating/older 0/0/0', out.getvalue())
                 self.assertEqual('6011/2101/205, other 4028' in out.getvalue(), not counts_only)
                 self.assertEqual('1001/12345/710' in out.getvalue(), not counts_only)
                 self.assertEqual('unattributed 35.9, body 12.3, header 1.0, links 0.7' in out.getvalue(), not counts_only)
@@ -1063,8 +1069,10 @@ class Measurement(unittest.TestCase):
             with patch.object(delta_headers, 'batches', wraps=delta_headers.batches) as run, \
                     contextlib.redirect_stdout(io.StringIO()) as out:
                 delta_headers.check_streams(root, None, bench.A, True)
-            self.assertEqual(out.getvalue().count('requests equal'), 8)
-            ordered, reverse, mixed, shuffled = [call.args[-1] for call in run.call_args_list]
+            self.assertEqual(out.getvalue().count('requests equal'), 12)
+            ordered, reverse, mixed, shuffled, linear, alternating = [call.args[-1] for call in run.call_args_list]
+            self.assertEqual(len(set(linear)), 15)
+            self.assertEqual(alternating[:1] + alternating[1::2] + alternating[2::2], linear)
             self.assertEqual(len(set(ordered)), 64)
             self.assertEqual(reverse, ordered[::-1])
             self.assertEqual(mixed[::2] + mixed[1::2], ordered)
@@ -1074,6 +1082,9 @@ class Measurement(unittest.TestCase):
             listing = bench.git('verify-pack', '-v', index).splitlines()
             offsets = {bytes.fromhex(row.split()[0].decode()): int(row.split()[4])
                        for row in listing if b' blob ' in row}
+            self.assertEqual(offsets[linear[1][0]] - offsets[linear[0][0]], 4124)
+            for left, right in zip(alternating[1::2], alternating[2::2], strict=True):
+                self.assertEqual(offsets[right[0]] - offsets[left[0]], 98976)
             for left, right in zip(mixed[::2], mixed[1::2]):
                 self.assertGreater(offsets[right[0]] - offsets[left[0]], 2 * 65536)
 
@@ -1240,6 +1251,8 @@ class Measurement(unittest.TestCase):
             for _ in range(32):
                 events = []
                 covered = collections.defaultdict(set)
+                previous = collections.defaultdict(list)
+                expected_repeats = dict(immediate=0, alternating=0)
                 ordered = []
                 for name in ('walk', 'ordered', 'base'):
                     phase = 'walk_objects' if name == 'walk' else 'boundary_parse'
@@ -1248,6 +1261,14 @@ class Measurement(unittest.TestCase):
                     for _ in range(rng.randrange(int(name == 'ordered'), 8)):
                         start, size = rng.randrange(32), rng.randrange(1, 16)
                         source = 'b' * width if name == 'walk' and rng.randrange(2) else pack
+                        if name == 'walk':
+                            history = previous[source]
+                            current = set(range(start, start + size))
+                            if history:
+                                expected_repeats['immediate'] += len(current & history[-1])
+                            if len(history) >= 2:
+                                expected_repeats['alternating'] += len((current & history[-2]) - history[-1])
+                            history.append(current)
                         for pos in range(start, start + size):
                             covered[source, pos].add(name)
                         if name == 'ordered':
@@ -1261,7 +1282,38 @@ class Measurement(unittest.TestCase):
                                                for names in covered.values())
                 detail = tp.pack_overlap(events, probe)
                 self.assertEqual(detail['coverage'], dict(expected))
+                self.assertEqual(detail['walk_repeats'], expected_repeats)
                 hc.overlap_report(dict(probe, pack_overlap=detail))
+
+    def test_walk_repeat_distances(self):
+        import transfer_profile as tp
+        import hour_compare as hc
+
+        pack = 'a' * 40
+        probe = dict(fetch_phases_us=[['walk_objects', 0], ['boundary_parse', 0]],
+                     boundary_scan_reads=[1], boundary_scan_bytes=[10])
+        reads = [('walk_objects', 'pack_window', f'{pack} {start} 10') for start in (0, 5, 0, 20, 40, 0)]
+        scan = [('boundary_parse', 'boundary_pack', pack), ('boundary_parse', 'pack_ordered', '0 10')]
+        detail = tp.pack_overlap(reads + scan, probe)
+        self.assertEqual(detail['walk_repeats'], dict(immediate=10, alternating=5))
+        row = dict(probe, pack_overlap=detail)
+        self.assertIn('immediate/alternating/older 10/5/10', hc.overlap_report(row))
+        for bad in (None, {}, dict(immediate=0), dict(immediate=1, alternating=False),
+                    dict(immediate=-1, alternating=0), dict(immediate=20, alternating=6)):
+            with self.assertRaisesRegex(ValueError, 'walk repeats'):
+                hc.overlap_report(dict(row, pack_overlap=dict(detail, walk_repeats=bad)))
+        for count in (2, 3):
+            detail = tp.pack_overlap(reads[:count] + scan, probe)
+            detail['walk_repeats'] = dict(immediate=0, alternating=0)
+            with self.assertRaisesRegex(ValueError, 'inconsistent walk repeats'):
+                hc.overlap_report(dict(row, pack_overlap=detail))
+        # Three identical reads repeat 20 bytes, but only the last call
+        # could contribute alternating bytes and it cannot exceed 10.
+        detail = tp.pack_overlap(reads[:1] * 3 + scan, probe)
+        self.assertEqual(detail['walk_repeats'], dict(immediate=20, alternating=0))
+        detail['walk_repeats'] = dict(immediate=9, alternating=11)
+        with self.assertRaisesRegex(ValueError, 'inconsistent walk repeats'):
+            hc.overlap_report(dict(row, pack_overlap=detail))
 
     def test_fetch_receiver_reads(self):
         import transfer_profile

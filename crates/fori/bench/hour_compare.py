@@ -345,7 +345,8 @@ def transfer(root):
                     transfer_profile.check_walk(row['walk_work'], row.get('closure_objects', []),
                                                 row.get('boundary_blob_edges', []))
                 overlaps.add(('pack_overlap' in row, 'walk_work' in row, 'sources' in row.get('pack_overlap', {}),
-                              'tree_count' in row.get('walk_work', {}), 'walk_seed_trees' in row.get('walk_work', {})))
+                              'tree_count' in row.get('walk_work', {}), 'walk_seed_trees' in row.get('walk_work', {}),
+                              'walk_repeats' in row.get('pack_overlap', {})))
             elif 'pack_overlap' in row or 'walk_work' in row:
                 raise ValueError('unexpected pack overlap probe')
             if row['op'].startswith('fetch-'):
@@ -424,6 +425,20 @@ def overlap_report(row):
                                   or row.get('boundary_scan_bytes') != [size]):
             raise ValueError('pack stream disagrees with boundary scan')
         fields.append(f'{name} {calls}/{size}/{size - union}')
+        if name == 'walk' and 'walk_repeats' in summary:
+            repeats = summary['walk_repeats']
+            if (not isinstance(repeats, dict) or repeats.keys() != {'immediate', 'alternating'}
+                    or any(type(n) is not int or n < 0 for n in repeats.values())):
+                raise ValueError('invalid walk repeats')
+            immediate, alternating = repeats['immediate'], repeats['alternating']
+            older = size - union - immediate - alternating
+            # The first two reads cannot contribute alternating bytes, nor
+            # the first three older bytes. One call cannot exceed the union.
+            limit = min(union, 65536)
+            if (older < 0 or alternating + older > max(0, calls - 2) * limit
+                    or older > max(0, calls - 3) * limit):
+                raise ValueError('inconsistent walk repeats')
+            fields.append(f'walk repeats B immediate/alternating/older {immediate}/{alternating}/{older}')
     shared = [f'{key} {coverage.get(key, 0)}' for key in groups if '+' in key]
     result = ', '.join(fields) + '; exclusive overlaps B: ' + ', '.join(shared)
     if 'sources' in summary:

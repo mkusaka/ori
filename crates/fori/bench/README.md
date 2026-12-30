@@ -379,6 +379,18 @@ targets reached early. The report partitions these parses:
   `walk+ordered` excludes bytes also in `base`. For total repeated bytes add
   each stream's internal repeats, each two-way bucket once and the three-way
   bucket twice. A missing bucket in a recorded probe means zero.
+- `walk_repeats` separates repeats within the walk by read order. For
+  each pack checksum, `immediate` counts bytes also in its preceding walk
+  read. `alternating` counts bytes in the read before that but not in the
+  preceding read. The remainder, `older`, last appeared at least three
+  reads ago. A byte in three consecutive reads contributes two immediate
+  repeats, not an alternating repeat. Reads from another pack do not move
+  this history. The three values sum to the existing within-walk repeat
+  total. Older archives have no split; the reader does not infer one.
+- Alternation is a locality signal, not a count of avoidable reads. A
+  partially overlapping range can include required new bytes, and a read
+  that hits a resident span produces no new range event. Check total calls,
+  usable bytes and repeat bytes alongside this breakdown.
 - This is not process-wide `pread64` accounting. It excludes the parent
   witness, pack framing, index reads and other phases. A cross-stream overlap
   is not necessarily removable: widely separated reads might need different
@@ -846,6 +858,17 @@ pack. Only the order changes. Compare `*-batch-check-fori.json` and
 should reduce calls on the alternating runs without increasing calls on
 a single stream. Check bytes too: promoting a sparse header stream can
 copy more even when calls fall. The small check uses 64 IDs.
+
+`near-linear` and `near-alternating` isolate two groups closer together
+in that same pack. Both request the same 15 objects, starting with the
+first object and jumping 4,124 bytes to promote a scan. The two groups of
+seven start 98,976 bytes apart, outside one 64 KiB span but inside the
+128 KiB scan radius. One order finishes a group before the next, the
+other switches after each object. Both groups fit in two resident spans.
+Compare the `.pack` calls, bytes and repeats between orders, separately
+for headers and bodies. Alternating should not reread each group on every
+switch. The distant and shuffled controls above still matter: retaining a
+nearby span must not displace a distant stream or widen isolated reads.
 
 `shallow-{512,2000}-{count,log,path}-*` records work counts without CPU
 sampling on a 2,500-blob snapshot plus 128 commits in another pack. With
