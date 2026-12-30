@@ -176,6 +176,188 @@ class TableRecovery(unittest.TestCase):
         self.assertEqual(self.stage.read_bytes(), b'contents')
 
 
+class FileRecovery(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.refs = self.root / 'refs/heads'
+        self.refs.mkdir(parents=True)
+        self.packed = self.root / 'packed-refs'
+        self.stage = self.root / 'packed-refs.new'
+        self.lock = self.root / 'packed-refs.lock'
+        self.repo = Mock(dot=self.root, packs=self.root / 'objects/pack')
+        self.repo.packs.mkdir(parents=True)
+        self.main = self.refs / 'main'
+        self.witness = self.refs / 'witness'
+        self.main.write_bytes(b'a' * 40 + b'\n')
+        self.witness.write_bytes(b'b' * 40 + b'\n')
+        self.header = b'# pack-refs with: peeled fully-peeled sorted \n'
+        self.first = b'a' * 40 + b' refs/heads/main\n'
+        self.second = b'b' * 40 + b' refs/heads/witness\n'
+        self.complete = self.header + self.first + self.second
+        self.packed.write_bytes(self.header + b'c' * 40 + b' refs/heads/main\n')
+        self.done = ((self.packed.stat().st_mode, self.complete), {})
+        self.files = faults.FilePublication(self.repo, self.done)
+        self.ok = SimpleNamespace(returncode=0, stderr=b'')
+        self.denied = SimpleNamespace(returncode=128, stderr=b'packed-refs.lock')
+
+    def recover(self):
+        with (redirect_stdout(StringIO()), patch.object(faults, 'verify'), patch.object(faults, 'result', return_value=1)):
+            return faults.recover(self.repo, faults.GIT, 'pack-refs --all', None, None, [1],
+                                  stacks=None, protected={}, files=self.files)
+
+    def test_one_publication_then_incremental_loose_pruning(self):
+        self.files.observe(self.repo, None)
+        self.assertFalse(self.files.finished())
+        self.packed.write_bytes(self.complete)
+        self.files.observe(self.repo, None)
+        self.witness.unlink()
+        self.files.observe(self.repo, None)
+        self.assertFalse(self.files.finished())
+        self.main.unlink()
+        self.files.observe(self.repo, None)
+        self.assertTrue(self.files.finished())
+
+    def test_early_loose_prune_does_not_reach_retry(self):
+        self.main.unlink()
+        with self.assertRaisesRegex(AssertionError, 'before packed publication'):
+            self.recover()
+        self.repo.run.assert_not_called()
+
+    def test_wrong_packed_rows_cannot_hide_behind_loose_refs(self):
+        for wrong in (self.complete[:-1], self.header + self.second + self.first,
+                      self.complete + self.second, self.complete.replace(b'a' * 40, b'd' * 40)):
+            self.packed.write_bytes(wrong)
+            with self.assertRaisesRegex(AssertionError, 'torn or reverted'):
+                self.recover()
+            self.repo.run.assert_not_called()
+
+    def test_original_packed_image_cannot_return_after_publication(self):
+        old = self.packed.read_bytes()
+        self.packed.write_bytes(self.complete)
+        self.files.observe(self.repo, None)
+        self.packed.write_bytes(old)
+        with self.assertRaisesRegex(AssertionError, 'torn or reverted'):
+            self.recover()
+
+    def test_partial_draft_must_be_an_exact_prefix(self):
+        for size in (0, 1, len(self.header), len(self.complete) - 1, len(self.complete)):
+            self.stage.write_bytes(self.complete[:size])
+            self.files.observe(self.repo, faults.private_stamp(self.stage))
+        self.stage.write_bytes(self.header + self.second)
+        with self.assertRaisesRegex(AssertionError, 'invalid packed reference draft'):
+            self.recover()
+        self.repo.run.assert_not_called()
+
+    def test_published_stack_cannot_also_have_a_draft(self):
+        self.packed.write_bytes(self.complete)
+        self.stage.write_bytes(self.complete)
+        with self.assertRaisesRegex(AssertionError, 'invalid packed reference draft'):
+            self.recover()
+        self.repo.run.assert_not_called()
+
+    def test_changed_packed_mode_fails_before_lock_removal(self):
+        self.lock.touch()
+        self.packed.write_bytes(self.complete)
+
+        def retry(*args, **kwargs):
+            self.packed.chmod(self.packed.stat().st_mode ^ 0o100)
+            return self.denied
+
+        self.repo.run.side_effect = retry
+        with self.assertRaisesRegex(AssertionError, 'torn or reverted'):
+            self.recover()
+        self.assertTrue(self.lock.exists())
+
+    def test_same_bytes_cannot_replace_locked_packed_generation(self):
+        self.lock.touch()
+        peer = self.root / 'peer'
+        peer.write_bytes(self.packed.read_bytes())
+        inode = peer.stat().st_ino
+
+        def retry(*args, **kwargs):
+            peer.replace(self.packed)
+            return self.denied
+
+        self.repo.run.side_effect = retry
+        with self.assertRaisesRegex(AssertionError, 'packed reference generation under lock'):
+            self.recover()
+        self.assertTrue(self.lock.exists())
+        self.assertEqual(self.packed.stat().st_ino, inode)
+        self.assertEqual(self.repo.run.call_count, 1)
+
+    def test_unrelated_command_cannot_prune_a_clean_survivor(self):
+        files = faults.FilePublication(self.repo, faults.file_image(self.repo))
+        self.witness.unlink()
+        with self.assertRaisesRegex(AssertionError, 'lost or resurrected loose'):
+            files.observe(self.repo, None)
+
+    def test_equal_byte_loose_replacement_stops_before_unlock(self):
+        self.lock.touch()
+        peer = self.root / 'peer'
+        peer.write_bytes(self.main.read_bytes())
+
+        def retry(*args, **kwargs):
+            peer.replace(self.main)
+            return self.denied
+
+        self.repo.run.side_effect = retry
+        with self.assertRaisesRegex(AssertionError, 'changed loose reference generation'):
+            self.recover()
+        self.assertTrue(self.lock.exists())
+        self.assertEqual(self.repo.run.call_count, 1)
+
+    def test_loose_name_cannot_reappear_between_retries(self):
+        self.packed.write_bytes(self.complete)
+        self.witness.unlink()
+        self.files.observe(self.repo, None)
+        self.witness.write_bytes(b'b' * 40 + b'\n')
+        with self.assertRaisesRegex(AssertionError, 'resurrected loose'):
+            self.recover()
+
+    def test_new_draft_stops_before_lock_removal(self):
+        self.lock.touch()
+
+        def retry(*args, **kwargs):
+            self.stage.write_bytes(self.header)
+            return self.denied
+
+        self.repo.run.side_effect = retry
+        with self.assertRaisesRegex(AssertionError, 'changed staging file'):
+            self.recover()
+        self.assertTrue(self.lock.exists())
+        self.assertEqual(self.stage.read_bytes(), self.header)
+
+    def test_success_at_valid_prefix_is_not_completion(self):
+        self.repo.run.return_value = self.ok
+        self.packed.write_bytes(self.complete)
+        self.main.unlink()
+        self.assertEqual(self.recover(), [('incomplete', 0)])
+
+    def test_actual_loose_tip_masks_wrong_packed_row_until_retry(self):
+        seed = faults.Repo(self.root / 'seed', faults.GIT, {}, False)
+        seed.git('branch witness HEAD^')
+        seed.git('pack-refs --all --no-prune')
+        seed.commit('three')
+        names = seed.git('cat-file --batch-all-objects --batch-check=%(objectname)') + b'\n'
+        expected = faults.receipts(seed, faults.GIT, names)
+        clean = faults.Repo(self.root / 'clean', faults.GIT, {}, False, seed=seed)
+        clean.git('pack-refs --all')
+        done = faults.file_image(clean)
+        publication = faults.FilePublication(seed, done)
+        path = seed.dot / 'packed-refs'
+        path.write_bytes(done[0][1].replace(seed.oid().encode(), seed.a.encode()))
+        faults.verify(seed, names, expected)
+        with self.assertRaisesRegex(AssertionError, 'torn or reverted'):
+            faults.recover(seed, faults.GIT, 'pack-refs --all', names, expected, [faults.result(clean)],
+                           stacks=None, protected={}, files=publication)
+        self.assertNotEqual(path.read_bytes(), done[0][1])
+        # Running the writer first would erase the evidence of the wrong row.
+        seed.git('pack-refs --all')
+        self.assertEqual(faults.file_image(seed), done)
+
+
 class RetryOwnership(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
