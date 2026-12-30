@@ -16,7 +16,7 @@ use crate::{
 };
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_net::endpoint::Endpoint;
-use fori_refs::{Change, Edit, Expected, Follow, RefName, Target};
+use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
 use fori_repo::{Config, Repository};
 use std::{
     collections::HashSet,
@@ -1039,9 +1039,30 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
     Ok(Selection { listing, single, session, branch, revision: None, head, prefix, mapping })
 }
 
+// Compare the immediate links too: resolving to the same commit on another branch
+// does not authorize checkout or a post-checkout hook for the selected HEAD.
+fn verify_head<H: HashKind>(refs: &dyn RefStore<H>, branch: Option<&[u8]>, tip: Option<Id<H>>) -> Result<()> {
+    let head = RefName::new(b"HEAD")?;
+    let name = if let Some(full) = branch {
+        if !matches!(refs.read(head)?, Some(Target::Symbolic(target)) if target == full) {
+            return Err(Error::invalid("HEAD changed during clone"));
+        }
+        RefName::qualified(full)?
+    } else {
+        head
+    };
+    match (refs.read(name)?, tip) {
+        (Some(Target::Direct(id, _)), Some(expected)) if id == expected => Ok(()),
+        (None, None) if branch.is_some() => Ok(()),
+        _ => Err(Error::invalid("selected tip changed during clone")),
+    }
+}
+
 // Release the download and publication frames before entering checkout.
 struct Checkout<'a, H: HashKind> {
     ctx: Context<'a>,
+    refs: Box<dyn RefStore<H>>,
+    branch: Option<Vec<u8>>,
     store: fori_odb::ObjectStore<H>,
     id: Id<H>,
     url: Vec<u8>,
@@ -1070,11 +1091,14 @@ fn create<H: HashKind>(
         publish()?;
         return Ok(ExitStatus::Success);
     };
-    let Checkout { mut ctx, store, id, url } = *checkout;
+    let Checkout { mut ctx, store, refs, branch, id, url } = *checkout;
+    let verify = || verify_head(&*refs, branch.as_deref(), Some(id));
     let tree = crate::revision::tree(&store, id, &mut Vec::new())?;
-    if !switch::transition(&ctx, &store, None, tree, (switch::Operation::Clone, switch::Ignored::Overwrite), true)? {
+    if !switch::clone_checkout(&ctx, &store, tree, &verify)? {
         return Ok(ExitStatus::Failure);
     }
+    // Filters and post-index-change can run after the last pre-write check.
+    verify()?;
     // builtin/clone.c:checkout retains the hook's actual nonzero code.
     let old = Id::<H>::null().hex();
     let (_, code) =
@@ -1666,21 +1690,15 @@ fn download<'a, H: HashKind>(
             };
             update(edit, branch.as_deref().or(bootstrap.as_deref()))?;
         }
+        // Committed hooks can move attached or detached HEAD after the locks are released.
+        if !bare && (branch.is_some() || checkout.is_some()) {
+            verify_head(&*refs, branch.as_deref(), checkout).inspect_err(|_| keep())?;
+        }
         if !bare
             && let Some(short) = short
             && let Some(name) = branch_name
         {
-            // A committed hook can switch HEAD after the ref locks have been released.
             let full = name.as_bytes();
-            let unchanged = match (refs.read(name), checkout) {
-                (Ok(Some(Target::Direct(id, _))), Some(tip)) => id == tip,
-                (Ok(None), None) => true,
-                _ => false,
-            };
-            if !unchanged || !matches!(refs.read(head_name), Ok(Some(Target::Symbolic(target))) if target == full) {
-                keep();
-                return Err(Error::invalid("branch changed before configuring clone upstream"));
-            }
             transfer::config::with_upstream(&ctx.repo.config, short, remote.name, full, |pairs| {
                 // Unlike a user-managed config, this file was created by clone. Never
                 // follow a replacement link or recreate a peer's removed configuration.
@@ -1748,7 +1766,7 @@ fn download<'a, H: HashKind>(
                 id.hex().as_str()
             );
         }
-        return Ok(Some(Box::new(Checkout { ctx, store, id, url: remote.url })));
+        return Ok(Some(Box::new(Checkout { ctx, store, refs, branch, id, url: remote.url })));
     }
     Ok(None)
 }

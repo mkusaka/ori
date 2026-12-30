@@ -1045,6 +1045,24 @@ pub(super) fn restore_saved<H: HashKind>(
     Ok(false)
 }
 
+pub(super) fn clone_checkout<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    tree: Id<H>,
+    verify: &dyn Fn() -> Result<()>,
+) -> Result<bool> {
+    // Even ignored paths in a previously empty destination belong to another writer.
+    install(
+        ctx,
+        objects,
+        None,
+        tree,
+        Operation::Clone,
+        true,
+        Extras { preserve_ignored: true, verify: Some(verify), ..Extras::EMPTY },
+    )
+}
+
 pub(super) fn transition<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
