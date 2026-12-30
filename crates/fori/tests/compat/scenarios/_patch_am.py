@@ -657,6 +657,12 @@ def patch_outputs(repo, client):
         result = repo.call(client, ['format-patch', '--output=saved-series', option])
         assert result == (128, b'', b"fatal: '2147483648': not an integer\n"), (option, result)
         assert repo.state(raw=True) == before, option
+    for args in (['--max-count-oldest=2', '--skip=1'], ['--max-count-oldest=2147483648'],
+                 ['--no-walk', '--graph', '--root']):
+        before = repo.state(raw=True)
+        code, out, err = repo.call(client, ['format-patch', '--output=saved-series', *args])
+        assert code == 128 and not out and err.startswith(b'fatal: ') and b'not supported' not in err, (args, err)
+        assert repo.state(raw=True) == before, args
     # Zero is a valid patch serial but cannot share a file with the cover.
     repo.write('numbered/0', b'keep cover')
     for args in (['--numbered-files', '-o', 'numbered'], ['--filename-max-length=10', '-o', 'new']):

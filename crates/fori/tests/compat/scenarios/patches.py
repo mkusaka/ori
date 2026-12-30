@@ -2030,6 +2030,74 @@ def mail_counts(r):
         yield step('format-patch', '--stdout', *args)
 
 
+def mail_oldest(r):
+    walk_series(r)
+    for args in (('--max-count-oldest=0',), ('--max-count-oldest=2',), ('--max-count-oldest=12',),
+                 ('--max-count-oldest=3', 'HEAD~1'), ('--max-count-oldest=1', 'HEAD~4..HEAD'),
+                 ('--max-count-oldest=2', '--max-count-oldest=3'), ('--max-count-oldest=3', '-2'),
+                 ('--skip=0', '--max-count-oldest=2'), ('--max-count-oldest=2', '--topo-order')):
+        yield step('format-patch', '--stdout', *args)
+
+
+def mail_oldest_matches(r):
+    walk_series(r)
+    for args in (('--grep=odd',), ('--grep=odd', '--reverse'), ('--grep=odd', '--cover-letter'),
+                 ('--grep=absent',), ('--', 'p'), ('--', 'q'), ('--since=@1100000200',),
+                 ('--before=@1100000400',), ('--grep=odd', '--', 'p')):
+        yield step('format-patch', '--stdout', '--max-count-oldest=2', *args)
+
+
+def mail_oldest_encoding(r):
+    output_series(r)
+    raw = r.setup('cat-file', 'commit', 'HEAD').replace(b'\n\nchange 2', b'\nencoding ISO-8859-1\n\ncaf\xe9')
+    tip = r.setup('hash-object', '-t', 'commit', '-w', '--stdin', data=raw).strip().decode()
+    for args in (('--grep=café',), ('--grep=café', '--cover-letter'), ('--grep=change', '--', 'f')):
+        yield step('format-patch', '--stdout', '--max-count-oldest=1', tip, *args)
+
+
+def mail_oldest_output(r):
+    walk_series(r)
+    yield step('format-patch', '-o', 'early', '--max-count-oldest=3', '--cover-letter')
+    yield step('format-patch', '--output=letters', '--max-count-oldest=2', '--reverse', '--cover-letter')
+    yield step('format-patch', '--stdout', '--max-count-oldest=2', '--cover-letter', 'HEAD~4..HEAD')
+    yield step('format-patch', '--stdout', '--max-count-oldest=3', '--attach=part', '--reverse')
+
+
+def mail_oldest_errors(r):
+    output_series(r)
+    for args in (('--max-count-oldest',), ('--max-count-oldest=bad',), ('--max-count-oldest=2147483648',),
+                 ('--skip', '1', '--max-count-oldest=2'), ('--max-count-oldest=2', '--skip=0'),
+                 ('--max-count-oldest=2', '--skip=1'), ('--max-count=2', '--max-count-oldest=3'),
+                 ('--max-count-oldest=2', '--max-count=3'), ('-2', '--max-count-oldest=3')):
+        yield step('format-patch', '-o', 'missing', *args)
+
+
+def mail_tip_order(r):
+    walk_series(r)
+    tips = ('HEAD~4', 'HEAD', 'HEAD~3', 'HEAD~4')
+    for mode in ('--no-walk', '--no-walk=sorted', '--no-walk=unsorted'):
+        for args in ((), ('--reverse',), ('--cover-letter',), ('--skip=1',), ('--grep=odd',), ('--topo-order',)):
+            yield step('format-patch', '--stdout', mode, *args, *tips)
+    yield step('format-patch', '--no-walk=unsorted', '--numbered-files', '-o', 'tips', *tips)
+
+
+def mail_tip_ranges(r):
+    walk_series(r)
+    for args in (('--no-walk', 'HEAD~3'), ('--no-walk', 'HEAD'), ('--no-walk', '--root'),
+                 ('--no-walk', 'HEAD~4..HEAD'), ('HEAD~4..HEAD', '--no-walk'), ('--no-walk', '^HEAD~3', 'HEAD'),
+                 ('--no-walk', 'HEAD~4', 'HEAD~2', 'HEAD', '--', 'p'), ('--no-walk', '--root', 'HEAD', '--', 'q')):
+        yield step('format-patch', '--stdout', *args)
+
+
+def mail_tip_switches(r):
+    walk_series(r)
+    for args in (('--no-walk', '-2'), ('-2', '--no-walk'), ('--no-walk', '--max-count=2'),
+                 ('--no-walk', '--max-count-oldest=2'), ('--no-walk', '--do-walk', '--root'),
+                 ('--no-walk=bad',), ('--no-walk', '--graph', '--root')):
+        yield step('format-patch', '--stdout', *args, 'HEAD')
+    yield step('format-patch', '--stdout', '--max-count-oldest=2', '--no-walk=unsorted', 'HEAD~3', 'HEAD', 'HEAD~1')
+
+
 def mail_limit_errors(r):
     output_series(r)
     for flag in ('--skip', '--skip=bad', '--skip=2147483648', '--max-count=2147483648', '-2147483648',
@@ -4097,6 +4165,14 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-diff-errors': mail_diff_errors,
          'patches.mail-diff-operands': mail_diff_operands,
          'patches.mail-counts': mail_counts,
+         'patches.mail-oldest': mail_oldest,
+         'patches.mail-oldest-matches': mail_oldest_matches,
+         'patches.mail-oldest-encoding': mail_oldest_encoding,
+         'patches.mail-oldest-output': mail_oldest_output,
+         'patches.mail-oldest-errors': mail_oldest_errors,
+         'patches.mail-tip-order': mail_tip_order,
+         'patches.mail-tip-ranges': mail_tip_ranges,
+         'patches.mail-tip-switches': mail_tip_switches,
          'patches.mail-limit-errors': mail_limit_errors,
          'patches.mail-skip-matches': mail_skip_matches,
          'patches.mail-cover-boundaries': mail_cover_boundaries,

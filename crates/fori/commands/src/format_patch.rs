@@ -32,6 +32,9 @@ struct Mail<'a> {
     right_only: bool,
     cherry_pick: bool,
     walk: Options,
+    oldest: bool,
+    no_walk: Option<usize>,
+    unsorted: bool,
     encoding: &'a [u8],
     paths: &'a [OsString],
     multipart: Option<Multipart<'a>>,
@@ -138,6 +141,9 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         right_only: false,
         cherry_pick: false,
         walk: Options { parents: fori_history::Parents { min: 0, max: Some(1) }, ..Default::default() },
+        oldest: false,
+        no_walk: None,
+        unsorted: false,
         encoding: &encoding,
         paths: &[],
         multipart: attach
@@ -452,6 +458,16 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             b"--first-parent" => opts.walk.first_parent = true,
             b"--exclude-first-parent-only" => opts.walk.exclude_first_parent = true,
             b"--reverse" => opts.walk.reverse = !opts.walk.reverse,
+            b"--no-walk" => opts.no_walk = Some(opts.revs.len()),
+            b"--no-walk=sorted" | b"--no-walk=unsorted" => {
+                opts.no_walk = Some(opts.revs.len());
+                opts.unsorted = arg == "--no-walk=unsorted";
+            }
+            v if v.starts_with(b"--no-walk=") => {
+                eprintln!("error: invalid argument to --no-walk");
+                return Err(Error::invalid(format!("unrecognized argument: {}", arg.to_string_lossy())));
+            }
+            b"--do-walk" => opts.no_walk = None,
             b"--encoding" | b"--grep" => {
                 let value = iter
                     .next()
@@ -525,7 +541,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             b"--min-parents" | b"--max-parents" => {
                 return Err(Error::invalid(format!("unrecognized argument: {}", arg.to_string_lossy())));
             }
-            v if options::walk_limit(&mut opts.walk, v, &mut iter)? => (),
+            v if options::walk_limit(&mut opts, v, &mut iter)? => (),
             [b'-', ..] => return Err(Error::unsupported("format-patch option")),
             v => opts.revs.push(v),
         }
@@ -619,6 +635,66 @@ fn patch_replacement_keeps_old_descriptor_intact() -> std::result::Result<(), Bo
     Ok(())
 }
 
+fn decoded<'a, H: HashKind>(
+    raw: &'a [u8],
+    encoding: &crate::log::Encoding,
+    charset: &[u8],
+    converted: &'a mut Vec<u8>,
+) -> Result<&'a [u8]> {
+    let source = Commit::<H>::parse(raw)?.encoding();
+    let bytes = encoding.convert(source, raw, converted)?;
+    if std::ptr::eq(bytes, raw)
+        && (charset != b"UTF-8"
+            || source.is_some_and(|s| !s.eq_ignore_ascii_case(b"UTF-8") && !s.eq_ignore_ascii_case(b"utf8")))
+    {
+        return Err(Error::unsupported("unconvertible patch encoding"));
+    }
+    Ok(bytes)
+}
+
+const MAX_PATCHES: usize = 65_536;
+
+// Keep just the tail of the matching walk. Discarded commits need no diff or mail buffers.
+fn oldest<H: HashKind>(
+    mut walk: fori_history::Walk<'_, '_, H>,
+    count: usize,
+    filter: Option<&crate::log::MessageFilter>,
+    encoding: &crate::log::Encoding,
+    charset: &[u8],
+) -> Result<Vec<fori_core::Id<H>>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut tail = std::collections::VecDeque::new();
+    let mut keep = |id| {
+        if tail.len() == count {
+            tail.pop_front();
+        }
+        if tail.len() >= MAX_PATCHES {
+            return Err(Error::invalid("too many patches in series"));
+        }
+        tail.push_back(id);
+        Ok(())
+    };
+    if let Some(filter) = filter {
+        let mut page = Page::default();
+        let mut converted = Vec::new();
+        while walk.read_page(Need::Bodies, 128, &mut page)? {
+            for (id, raw) in page.bodies() {
+                let bytes = decoded::<H>(raw, encoding, charset, &mut converted)?;
+                if filter.matches_message(Commit::<H>::parse(bytes)?.message())? {
+                    keep(id)?;
+                }
+            }
+        }
+    } else {
+        for id in walk {
+            keep(id?)?;
+        }
+    }
+    Ok(tail.into())
+}
+
 fn series<H: HashKind>(
     ctx: &mut Context<'_>,
     opts: &Mail<'_>,
@@ -631,8 +707,17 @@ fn series<H: HashKind>(
     let store = ctx.objects::<H>()?;
     let mut history = ranges::history(ctx, &store)?;
     let mut range = ranges::Range::default();
-    for &rev in &opts.revs {
+    let mut no_walk = opts.no_walk.is_some();
+    for (index, &rev) in opts.revs.iter().enumerate() {
+        let excluded = range.negative.len();
         range.add(ctx, &store, &mut history, rev)?;
+        // An explicit exclusion clears an earlier --no-walk, not a later one.
+        if opts.no_walk.is_some_and(|at| index >= at) && range.negative.len() != excluded {
+            no_walk = false;
+        }
+    }
+    if no_walk && opts.graph {
+        return Err(Error::invalid("options '--no-walk' and '--graph' cannot be used together"));
     }
     if !range.left.is_empty() {
         let ([left], [_, right]) = (range.left.as_slice(), range.tips.as_slice()) else {
@@ -671,9 +756,13 @@ fn series<H: HashKind>(
     } else {
         None
     };
-    let filter = crate::log::MessageFilter::messages(ctx, &opts.grep)?;
+    let mut filter = crate::log::MessageFilter::messages(ctx, &opts.grep)?;
     let mut walk_opts = opts.walk.clone();
-    // Select newest matches before reversing. The mail buffers already hold the selected series.
+    if no_walk {
+        walk_opts.order = fori_history::Order::Default;
+    }
+    let tail_count = if opts.oldest { walk_opts.max_count.take() } else { None };
+    // Select matches before reversing. The mail buffers already hold the selected series.
     let reverse = std::mem::take(&mut walk_opts.reverse);
     let (mut skip, mut remaining) = if filter.is_some() {
         (std::mem::take(&mut walk_opts.skip), walk_opts.max_count.take().unwrap_or(usize::MAX))
@@ -708,6 +797,13 @@ fn series<H: HashKind>(
         walk_opts.parents.max = None;
     }
     let mut walk = history.excluding(&range.tips, &range.negative, walk_opts)?;
+    if no_walk {
+        walk.tips_only(!opts.unsorted)?;
+    }
+    if let Some(count) = tail_count {
+        let ids = oldest(walk, count, filter.take().as_ref(), &encoding, charset)?;
+        walk = history.tip_walk(&ids, Options::default(), false)?;
+    }
     let mut page = Page::default();
     let mut scratch = Vec::new();
     // No numbered file can be published until the entire series is supported.
@@ -735,16 +831,7 @@ fn series<H: HashKind>(
             if remaining == 0 {
                 break 'pages;
             }
-            let original = Commit::<H>::parse(raw)?;
-            let source = original.encoding();
-            let bytes = encoding.convert(source, raw, &mut converted)?;
-            if std::ptr::eq(bytes, raw)
-                && (charset != b"UTF-8"
-                    || source.is_some_and(|s| !s.eq_ignore_ascii_case(b"UTF-8") && !s.eq_ignore_ascii_case(b"utf8")))
-            {
-                return Err(Error::unsupported("unconvertible patch encoding"));
-            }
-            let raw = bytes;
+            let raw = decoded::<H>(raw, &encoding, charset, &mut converted)?;
             let commit = Commit::<H>::parse(raw)?;
             if let Some(filter) = &filter {
                 if !filter.matches_message(commit.message())? {
@@ -767,7 +854,7 @@ fn series<H: HashKind>(
             }
             let mut patch = Vec::new();
             diff.render(&store, minimum, parent, commit.tree, &mut patch)?;
-            if series.len() >= 65_536 {
+            if series.len() >= MAX_PATCHES {
                 return Err(Error::invalid("too many patches in series"));
             }
             budget.charge(patch.len())?;

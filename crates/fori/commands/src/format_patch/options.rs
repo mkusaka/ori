@@ -73,11 +73,46 @@ pub(super) fn complete(out: &mut dyn Write) -> Result<ExitStatus> {
 }
 
 pub(super) fn walk_limit<'a>(
-    walk: &mut fori_history::Options,
+    mail: &mut super::Mail<'_>,
     word: &'a [u8],
     args: &mut impl Iterator<Item = &'a std::ffi::OsString>,
 ) -> Result<bool> {
     use std::os::unix::ffi::OsStrExt;
+    let incompatible = |name: &str| {
+        super::Error::invalid(format!("options '{name}' and '--max-count-oldest' cannot be used together"))
+    };
+    let walk = &mut mail.walk;
+    if word == b"--max-count-oldest" || word.starts_with(b"--max-count-oldest=") {
+        if !mail.oldest && walk.max_count.is_some() {
+            return Err(incompatible("--max-count"));
+        }
+        if walk.skip != 0 {
+            return Err(incompatible("--skip"));
+        }
+        let Some(count) = word.strip_prefix(b"--max-count-oldest=") else {
+            if args.next().is_none() {
+                return Err(super::Error::invalid("Option '--max-count-oldest' requires a value"));
+            }
+            return Err(super::Error::unsupported("detached --max-count-oldest value"));
+        };
+        crate::rev_list::walk_limit(walk, b"--max-count", &mut std::iter::once(count))?;
+        if walk.max_count.is_none() {
+            return Err(super::Error::unsupported("negative --max-count-oldest"));
+        }
+        mail.oldest = true;
+        mail.no_walk = None;
+        return Ok(true);
+    }
+    if word == b"--max-count" || word.starts_with(b"--max-count=") {
+        if mail.oldest {
+            return Err(incompatible("--max-count"));
+        }
+        mail.no_walk = None;
+    } else if matches!(word, [b'-', b'0'..=b'9', ..]) {
+        mail.no_walk = None;
+    } else if mail.oldest && (word == b"--skip" || word.starts_with(b"--skip=")) {
+        return Err(incompatible("--skip"));
+    }
     let value = match word {
         b"--max-count" | b"--skip" | b"--since" | b"--after" | b"--since-as-filter" | b"--until" | b"--before"
         | b"--max-age" | b"--min-age" => Some(
