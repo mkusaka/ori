@@ -524,6 +524,120 @@ def update_untracked(r):
     yield step('diff', '--cached', '--name-only')
 
 
+def status_attributes(r):
+    r.write('.gitattributes', b'*.sel pick lang=en\n*.bin -pick\n')
+    r.write('nested/.gitattributes', b'local.sel lang=fr\n')
+    for name in ('plain', 'a.sel', 'nested/local.sel', 'nested/data.bin', 'gone.sel'):
+        os.utime(r.write(name, b'base\n'), (1600000000, 1600000000))
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'attributes')
+    r.write('nested/local.sel', b'staged\n')
+    r.write('staged.sel', b'new\n')
+    r.setup('add', 'nested/local.sel', 'staged.sel')
+    for name in ('plain', 'a.sel', 'nested/local.sel', 'nested/data.bin', 'nested/new.sel'):
+        r.write(name, b'worktree\n')
+    (r.root / 'gone.sel').unlink()
+    (r.root / 'nested/.gitattributes').unlink()
+    for spec in ('pick', '-pick', '!pick', 'pick lang=fr', 'lang=en'):
+        yield step('status', '--porcelain=v2', '-z', '--', ':(attr:' + spec + ')')
+    yield step('status', '-s', '-uno', ':(attr:pick)', ':(exclude,attr:lang=fr)')
+    yield step('status', '--', ':(attr:pick)*.sel')
+    yield step('-C', 'nested', 'status', '-s', ':(attr:pick)')
+    r.write('nested/.gitattributes', b'local.sel -pick\n')
+    yield step('status', '-s', ':(attr:-pick)')
+
+
+def status_filter_selection(r):
+    r.write('.gitattributes', b'filtered filter=probe\nselected pick\n')
+    for name in ('filtered', 'selected'):
+        os.utime(r.write(name, b'old\n'), (1600000000, 1600000000))
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'selection')
+    r.setup('config', 'filter.probe.clean', 'echo clean >>.git/filter-calls; cat')
+    r.write('filtered', b'new\n')
+    r.write('selected', b'changed\n')
+    calls = r.write('.git/filter-calls', b'')
+    for spec in ('selected', ':(attr:pick)', ':(exclude)filtered', ':(attr:builtin_objectmode=100755)'):
+        yield step('status', '-s', '--', spec)
+        assert calls.read_bytes() == b''
+    yield step('status', '-s', ':(attr:!pick)filtered')
+    assert calls.read_bytes() == b'clean\n'
+
+
+def attribute_directories(r):
+    r.write('.gitattributes', b'*.sel pick\nallowed pick\nother/ pick\n')
+    r.write('indexed/keep', b'tracked\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'directories')
+    for directory in ('indexed', 'allowed', 'other', 'blocked', 'allowed/deep'):
+        r.write(directory + '/a.sel', b'new\n')
+        r.write(directory + '/plain', b'new\n')
+    for spec in (':(attr:pick)', ':(attr:!pick)', ':(attr:pick)*.sel', ':(attr:pick)blocked/a.sel',
+                 ':(attr:pick)allowed/a.sel', ':(exclude,attr:pick)', ':(attr:builtin_objectmode=100644)'):
+        yield step('status', '-s', '--', spec)
+        yield step('status', '-suall', '--', spec)
+        yield step('ls-files', '-o', '--', spec)
+
+
+def attribute_modes(r):
+    seed(r)
+    exe = r.write('mode_exec_file', b'pending\n')
+    yield step('status', '-s', ':(attr:builtin_objectmode=100644)mode_exec_*')
+    r.setup('add', 'mode_exec_file')
+    exe.chmod(0o755)
+    yield step('status', '-s', ':(attr:builtin_objectmode=100755)mode_exec_*')
+    r.write('mode_1_regular', b'regular\n')
+    r.write('mode_1_exec', b'executable\n').chmod(0o755)
+    (r.root / 'mode_link').symlink_to('mode_exec_file')
+    for mode in ('100644', '100755'):
+        yield step('status', '-s', ':(exclude,attr:builtin_objectmode=' + mode + ')', 'mode_1_*')
+    yield step('status', '--porcelain=v2', '-z', ':(attr:builtin_objectmode=120000)')
+    yield step('ls-files', '--error-unmatch', ':(attr:builtin_objectmode=100755)')
+    yield step('ls-files', '-o', ':(attr:builtin_objectmode=120000)')
+    yield step('check-attr', 'builtin_objectmode', '--', 'mode_exec_file', 'mode_link')
+    yield step('check-attr', '--cached', 'builtin_objectmode', '--', 'mode_exec_file', 'mode_link')
+    exe.unlink()
+    yield step('status', '-s', 'mode_1_*', ':(exclude,attr:builtin_objectmode=100755)')
+    yield step('status', '-s', ':(attr:builtin_objectmode=100755)')
+
+
+def attribute_gitlinks(r):
+    seed(r)
+    r.setup('init', '-qb', 'main', '--object-format=' + r.algo, 'child')
+    r.setup('-C', 'child', 'commit', '-qm', 'first', '--allow-empty')
+    spec = ':(attr:builtin_objectmode=160000)'
+    yield step('status', '-s', spec)
+    yield step('ls-files', '-o', spec)
+    r.setup('add', 'child')
+    r.setup('-C', 'child', 'commit', '-qm', 'second', '--allow-empty')
+    yield step('status', '-s', spec)
+    yield step('ls-files', spec)
+    yield step('add', '-u', '-n', spec)
+
+
+def update_modes(r):
+    for name in ('exe', 'plain'):
+        os.utime(r.write(name, b'base\n'), (1600000000, 1600000000))
+    (r.root / 'link').symlink_to('plain')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'modes')
+    r.write('exe', b'executable\n').chmod(0o755)
+    r.write('plain', b'changed\n')
+    (r.root / 'link').unlink()
+    (r.root / 'link').symlink_to('exe')
+    yield step('add', '-u', '-n', ':(attr:builtin_objectmode=100755)')
+    index = r.root / '.git/index'
+    before = index.read_bytes()
+    yield step('add', '-u', ':(attr:!builtin_objectmode)')
+    assert index.read_bytes() == before
+    yield step('add', '-u', ':(exclude,attr:builtin_objectmode=100755)')
+    yield step('ls-files', '--stage')
+    yield step('add', '-u', ':(attr:builtin_objectmode=100755)')
+    yield step('ls-files', '--stage')
+    (r.root / 'plain').unlink()
+    yield step('add', '-u', ':(attr:builtin_objectmode=100644)')
+
+
 def update_attributes(r):
     r.write('.gitattributes', b'*.txt pick lang=en\n*.bin -pick\n')
     r.write('dir/.gitattributes', b'local.txt lang=fr\n')
@@ -1297,6 +1411,12 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.split-status': split_status,
          'ordinary.directory-patterns': directory_patterns,
          'ordinary.worktree-config': worktree_config,
+         'ordinary.status-attributes': status_attributes,
+         'ordinary.status-filter-selection': status_filter_selection,
+         'ordinary.attribute-directories': attribute_directories,
+         'ordinary.attribute-modes': attribute_modes,
+         'ordinary.attribute-gitlinks': attribute_gitlinks,
+         'ordinary.update-modes': update_modes,
          'ordinary.update-attributes': update_attributes,
          'ordinary.interactive-path-file': interactive_path_file,
          'ordinary.collapsed-move': collapsed_move,

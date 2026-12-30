@@ -297,8 +297,15 @@ fn report(
     }
     if !paths.is_empty() {
         let paths = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &paths)?;
-        if paths.needs_attributes() {
-            return Err(Error::unsupported("attribute status pathspec"));
+        if paths.needs_attributes()
+            && (preview
+                || opts.ignored.is_some()
+                || opts.verbose != 0
+                || ctx.repo.config.boolean("core.sparsecheckout", false)?
+                || std::env::var_os("GIT_ATTR_SOURCE").is_some()
+                || ctx.repo.config.raw("attr.tree").is_some())
+        {
+            return Err(Error::unsupported("attribute pathspec outside ordinary status"));
         }
         opts.paths = Some(paths);
     }
@@ -361,6 +368,33 @@ fn materialized_directory<H: HashKind>(ctx: &Context<'_>, base: &Snapshot<H>) ->
         }
     }
     Ok(false)
+}
+
+fn path_filter<'a, H: HashKind>(
+    ctx: &'a Context<'_>,
+    base: &'a Snapshot<H>,
+    store: &'a fori_odb::ObjectStore<H>,
+    paths: Option<&'a fori_repo::Pathspec>,
+) -> Result<impl FnMut(&[u8], bool) -> Result<bool> + 'a> {
+    let mut source = paths
+        .filter(|s| s.needs_attributes())
+        .map(|_| {
+            crate::check_attr::PathAttributes::new(&ctx.repo, &ctx.overrides, &base.index, move |id, data| {
+                crate::merge::read_blob(store, *id, data)
+            })
+        })
+        .transpose()?;
+    Ok(move |path: &[u8], untracked: bool| {
+        let Some(spec) = paths else { return Ok(true) };
+        if untracked
+            && let Some(source) = &mut source
+            && !source.reachable(spec, path)?
+        {
+            return Ok(false);
+        }
+        let attrs = source.as_mut().map(|s| s.resolve(spec, path)).transpose()?;
+        spec.matches(path, attrs.as_ref())
+    })
 }
 
 fn collect<H: HashKind>(
@@ -508,7 +542,7 @@ fn collect<H: HashKind>(
             &base,
             &store,
             &observed,
-            Some(Refresh::Status(opts.untracked, opts.ignore)),
+            Some(Refresh::Status(opts.untracked, opts.ignore, if opts.preview { None } else { opts.paths.as_ref() })),
             |slot, y, disk, sub| dirty.push((slot, y, disk, sub)),
             || Ok(()),
         )?;
@@ -542,10 +576,9 @@ fn collect<H: HashKind>(
     } else {
         head.id
     };
+    let mut selected_path = path_filter(ctx, &base, &store, opts.paths.as_ref())?;
     stage::changes(&store, baseline, &base.index, false, |change| {
-        if let Some(spec) = &opts.paths
-            && !spec.matches(change.path, None)?
-        {
+        if !selected_path(change.path, false)? {
             return Ok(());
         }
         if !change.unmerged
@@ -583,9 +616,7 @@ fn collect<H: HashKind>(
     let staged = records.len();
     for (slot, y, disk, sub) in dirty {
         let entry = base.index.entry(slot)?;
-        if let Some(spec) = &opts.paths
-            && !spec.matches(entry.path, None)?
-        {
+        if !selected_path(entry.path, false)? {
             continue;
         }
         let existing = records
@@ -667,6 +698,23 @@ fn collect<H: HashKind>(
     if timed && std::env::var_os("GIT_TEST_UF_DELAY_WARNING").is_some() {
         elapsed = 3250;
     }
+    let selected = if opts.paths.is_some() {
+        let mut selected = Vec::new();
+        for path in observed.untracked.iter() {
+            if !selected_path(path, true)? {
+                continue;
+            }
+            if let Some(name) = collapse(opts, &base, path, |dir| selected_path(dir, false))?
+                && selected.last() != Some(&name)
+            {
+                selected.push(name);
+            }
+        }
+        Some(selected)
+    } else {
+        None
+    };
+    drop(selected_path);
     // Render before the optional refresh: an unsupported diff driver must
     // never leave the index changed or a partial status on stdout.
     let mut patch = Vec::new();
@@ -690,27 +738,13 @@ fn collect<H: HashKind>(
     }
     let mut listing = Listing {
         untracked: &observed.untracked,
-        selected: None,
+        selected,
         ignored: fori_work::Paths::default(),
         summaries,
         elapsed,
         monitored,
         patch,
     };
-    if let Some(spec) = &opts.paths {
-        let mut selected = Vec::new();
-        for path in observed.untracked.iter() {
-            if !spec.matches(path, None)? {
-                continue;
-            }
-            if let Some(name) = collapse(opts, &base, spec, path)?
-                && selected.last() != Some(&name)
-            {
-                selected.push(name);
-            }
-        }
-        listing.selected = Some(selected);
-    }
     if opts.ignored.is_some() && opts.untracked != Untracked::No {
         let options = fori_work::Listing {
             paths: opts.paths.as_ref(),
@@ -843,14 +877,14 @@ pub(super) fn refresh<H: HashKind>(
     untracked: Untracked,
     changed: impl FnMut(fori_index::Slot, u8, u32, [u8; 4]),
 ) -> Result<Updates<H>> {
-    refresh_after(ctx, base, store, scan, Some(Refresh::Status(untracked, None)), changed, || Ok(()))
+    refresh_after(ctx, base, store, scan, Some(Refresh::Status(untracked, None, None)), changed, || Ok(()))
         .map(|(_, updates)| updates)
 }
 
 // Plain commit refreshes stat data only. It must not run a nested status
 // (or a submodule's filters) while holding the superproject index lock.
-pub(super) enum Refresh {
-    Status(Untracked, Option<Ignore>),
+pub(super) enum Refresh<'a> {
+    Status(Untracked, Option<Ignore>, Option<&'a fori_repo::Pathspec>),
     Commit,
     Checkout,
     UpdateIndex { really: bool, ignore_submodules: bool },
@@ -861,7 +895,7 @@ pub(super) fn refresh_after<H: HashKind, T>(
     base: &Snapshot<H>,
     store: &fori_odb::ObjectStore<H>,
     scan: &fori_work::Scan,
-    refresh: Option<Refresh>,
+    refresh: Option<Refresh<'_>>,
     mut changed: impl FnMut(fori_index::Slot, u8, u32, [u8; 4]),
     reserve: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Updates<H>)> {
@@ -884,8 +918,19 @@ pub(super) fn refresh_after<H: HashKind, T>(
         && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let mut checks = Vec::new();
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
+    // builtin/commit.c passes the status pathspec to refresh_index itself.
+    // Filtering only the output would run clean filters on excluded paths.
+    let mut selected = match refresh {
+        Some(Refresh::Status(_, _, Some(paths))) => Some(path_filter(ctx, base, store, Some(paths))?),
+        _ => None,
+    };
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
         let entry = base.index.entry(slot)?;
+        if let Some(matches) = &mut selected
+            && !matches(entry.path, false)?
+        {
+            continue;
+        }
         if entry.stage != 0 {
             let disk = actual
                 .as_ref()
@@ -914,7 +959,7 @@ pub(super) fn refresh_after<H: HashKind, T>(
                 }
                 continue;
             }
-            let Some(Refresh::Status(untracked, explicit)) = refresh else { continue };
+            let Some(Refresh::Status(untracked, explicit, _)) = refresh else { continue };
             let ignore = submodules::policy(ctx, &base.index, entry.path, explicit)?;
             if ignore == Ignore::All {
                 continue;
@@ -1090,15 +1135,15 @@ fn submodule<H: HashKind>(
 fn collapse<'a, H: HashKind>(
     opts: &Options,
     base: &Snapshot<H>,
-    spec: &fori_repo::Pathspec,
     path: &'a [u8],
+    mut selected: impl FnMut(&[u8]) -> Result<bool>,
 ) -> Result<Option<&'a [u8]>> {
     if opts.untracked == Untracked::Normal {
         for (i, &c) in path.iter().enumerate() {
             if c == b'/'
                 && let Some(dir) = path.get(..=i)
                 && base.index.directory(dir).is_empty()
-                && spec.matches(dir, None)?
+                && selected(dir)?
             {
                 // The index may still contain a file (or conflict) at this name.
                 let mut cursor = base.index.cursor();

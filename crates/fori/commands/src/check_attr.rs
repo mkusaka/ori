@@ -79,6 +79,74 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
+fn work_mode<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>>(
+    cleaner: &mut Cleaner<'_, H, F>,
+    repo: &fori_repo::Repository,
+    overrides: &[OsString],
+    path: &[u8],
+    indexed: Option<u32>,
+) -> Result<u32> {
+    let stat = cleaner.stat(path)?.ok_or_else(|| {
+        Error::invalid(format!("unable to stat '{}': No such file or directory", String::from_utf8_lossy(path)))
+    })?;
+    Ok(match stat.mode & 0o170000 {
+        0o040000 if indexed == Some(0o160000) => 0o160000,
+        0o040000 if indexed.is_none() && crate::ls_files::gitlink::<H>(repo, overrides, path)?.is_some() => 0o160000,
+        0o100000 if stat.mode & 0o100 != 0 => 0o100755,
+        0o100000 => 0o100644,
+        other => other,
+    })
+}
+
+pub(super) struct PathAttributes<'a, H: HashKind, F> {
+    pub(super) cleaner: Cleaner<'a, H, F>,
+    repo: &'a fori_repo::Repository,
+    overrides: &'a [OsString],
+    index: &'a fori_index::Image<H>,
+}
+
+impl<'a, H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> PathAttributes<'a, H, F> {
+    pub(super) fn new(
+        repo: &'a fori_repo::Repository,
+        overrides: &'a [OsString],
+        index: &'a fori_index::Image<H>,
+        read: F,
+    ) -> Result<Self> {
+        Ok(Self { cleaner: Cleaner::with_blobs(repo, index, read)?, repo, overrides, index })
+    }
+
+    pub(super) fn mode(&mut self, spec: &fori_repo::Pathspec, path: &[u8]) -> Result<Option<u32>> {
+        if !spec.needs_object_mode(path) {
+            return Ok(None);
+        }
+        let path = path.strip_suffix(b"/").unwrap_or(path);
+        let indexed = self.index.cursor().get(path, 0)?.map(|e| e.mode);
+        work_mode(&mut self.cleaner, self.repo, self.overrides, path, indexed).map(Some)
+    }
+
+    pub(super) fn resolve(&mut self, spec: &fori_repo::Pathspec, path: &[u8]) -> Result<fori_repo::Resolved<'_>> {
+        let mode = self.mode(spec, path)?;
+        let directory = path.ends_with(b"/");
+        let path = path.strip_suffix(b"/").unwrap_or(path);
+        let attrs =
+            if directory { self.cleaner.attributes(path, true)? } else { self.cleaner.checkout_attributes(path)? };
+        Ok(attrs.with_object_mode(mode))
+    }
+
+    pub(super) fn reachable(&mut self, spec: &fori_repo::Pathspec, path: &[u8]) -> Result<bool> {
+        for (i, &byte) in path.iter().enumerate() {
+            if byte == b'/'
+                && let Some(dir) = path.get(..=i)
+                && self.index.directory(dir).is_empty()
+                && !spec.descend_with_attributes(dir, &self.resolve(spec, dir)?)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     // Attribute lookup follows sparse trees, but objectmode needs the leaf entry itself.
@@ -130,24 +198,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatu
         let mode = if o.attrs.contains(&b"builtin_objectmode".as_slice()) {
             let indexed = cursor.get(&path, 0)?.map(|e| e.mode);
             if let Some(cleaner) = &mut work {
-                let stat = cleaner.stat(&path)?.ok_or_else(|| {
-                    Error::invalid(format!(
-                        "unable to stat '{}': No such file or directory",
-                        String::from_utf8_lossy(&path)
-                    ))
-                })?;
-                Some(match stat.mode & 0o170000 {
-                    0o040000 if indexed == Some(0o160000) => 0o160000,
-                    0o040000
-                        if indexed.is_none()
-                            && crate::ls_files::gitlink::<H>(repo, &ctx.overrides, &path)?.is_some() =>
-                    {
-                        0o160000
-                    }
-                    0o100000 if stat.mode & 0o100 != 0 => 0o100755,
-                    0o100000 => 0o100644,
-                    other => other,
-                })
+                Some(work_mode(cleaner, repo, &ctx.overrides, &path, indexed)?)
             } else {
                 indexed
             }
@@ -159,7 +210,8 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatu
             (_, Some(cleaner)) if directory => cleaner.attributes(&path, true)?,
             (_, Some(cleaner)) => cleaner.checkout_attributes(&path)?,
             _ => return Err(Error::invalid("missing attributes source")),
-        };
+        }
+        .with_object_mode(mode);
         for _ in warned..attrs.negative_patterns() {
             // Diagnostic from Git attr.c, parse_attr_line.
             let _ = std::io::stderr().write_all(
@@ -182,14 +234,6 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatu
                 Attribute::Set => b"set".as_slice(),
                 Attribute::Unset => b"unset",
                 Attribute::Value(v) => v,
-                Attribute::Unspecified if key == b"builtin_objectmode" => match mode {
-                    Some(0o040000) => b"040000",
-                    Some(0o100644) => b"100644",
-                    Some(0o100755) => b"100755",
-                    Some(0o120000) => b"120000",
-                    Some(0o160000) => b"160000",
-                    _ => b"unspecified",
-                },
                 Attribute::Unspecified => b"unspecified",
             };
             for bytes in [quoted.as_slice(), sep, key, sep, value, end] {

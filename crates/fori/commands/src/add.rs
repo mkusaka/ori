@@ -398,11 +398,8 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
             return Err(Error::unsupported("attribute add pathspec outside ordinary --update"));
         }
         let store = ctx.objects::<H>()?;
-        Some(Cleaner::with_blobs(&ctx.repo, &base.index, move |id, buf| {
-            if store.read(id, buf)? != ObjectKind::Blob {
-                return Err(Error::corrupt("expected attribute blob"));
-            }
-            Ok(())
+        Some(crate::check_attr::PathAttributes::new(&ctx.repo, &ctx.overrides, &base.index, move |id, buf| {
+            crate::merge::read_blob(&store, *id, buf)
         })?)
     } else {
         None
@@ -423,7 +420,12 @@ fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Sn
         }
         let (name, skip) = candidate?;
         let outside = skip || opts.rules.as_ref().is_some_and(|r| !r.includes(name));
-        let attrs = source.as_mut().map(|s| s.attributes(name, false)).transpose()?;
+        let attrs = if let Some(source) = &mut source {
+            let mode = source.mode(&parsed, name)?;
+            Some(source.cleaner.attributes(name, false)?.with_object_mode(mode))
+        } else {
+            None
+        };
         parsed.mark_matches(name, attrs.as_ref(), if outside { &mut skipped } else { &mut found })?;
         if attrs.is_some() {
             selection.push(parsed.matches(name, attrs.as_ref())?);
