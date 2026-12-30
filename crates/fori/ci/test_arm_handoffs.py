@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+import warnings
 from zipfile import ZipFile
 
 from arm_handoffs import check, plan
@@ -24,7 +25,7 @@ class Handoffs(unittest.TestCase):
         self.root = Path(tmp.name)
         self.build('transfer')
 
-    def build(self, panel):
+    def build(self, panel, *, change=None):
         self.panel = panel
         self.jobs, self.items = [], []
         producer, client, trials = plan(panel)
@@ -42,13 +43,24 @@ class Handoffs(unittest.TestCase):
                     events.extend(['  FORI_CLIENT_DIGEST: ' + DIGEST, LINE])
             if panel == 'hour':
                 name += ' more arguments...'
-            self.record(name, events + self.artifact(result)[2])
+            timing = panel != 'transfer' and source == client
+            self.record(name, events + self.artifact(result, timing, change)[2])
 
-    def artifact(self, name):
+    def artifact(self, name, timing=False, change=None, candidate=CANDIDATE):
         number = len(self.items) + 90
         path = self.root / (name + '.zip')
         with ZipFile(path, 'w') as archive:
-            archive.writestr('data', name)
+            if timing:
+                samples = json.dumps([dict(host=dict(candidate_sha256=candidate))]).encode()
+                receipt = dict(artifact=name, run='42', commit=HEAD, client=LINE.split()[1],
+                               candidate_sha256=candidate, samples_sha256=hashlib.sha256(samples).hexdigest())
+                if change:
+                    change(receipt, archive)
+                if receipt:
+                    archive.writestr('client.json', json.dumps(receipt))
+                archive.writestr('samples.json', samples)
+            else:
+                archive.writestr('data', name)
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         self.items.append(dict(id=number, name=name, digest='sha256:' + digest,
                                workflow_run=dict(id=42, head_sha=HEAD)))
@@ -139,6 +151,104 @@ class Handoffs(unittest.TestCase):
         self.assertEqual(self.run_check()[0], 1)
         path.write_text(''.join(lines[:last] + lines[last:] + lines[last:last+1]))
         self.assertEqual(self.run_check()[0], 1)
+
+    def bundle(self, *, duplicate=False):
+        with ZipFile(self.root / 'logs.zip', 'w') as archive:
+            for j in self.jobs:
+                path = self.root / f"{j['id']}.log"
+                archive.write(path, f"{100 + j['id']}_irrelevant.txt")
+                archive.writestr(f"{j['id']}_steps/1_Step.txt", 'not a full log')
+            if duplicate:
+                archive.write(self.root / '1.log', '201_other.txt')
+            # Unrelated summaries may have many download markers.
+            source = '\n2026-01-01T10:00:02.1234567Z '.join([LINE] * 40)
+            archive.writestr('200_summary.txt', log('join', 1, 5, source=source))
+
+    def test_full_logs_recover_chains_but_not_missing_job_assignments(self):
+        self.bundle()
+        for path in self.root.glob('*.log'):
+            path.unlink()
+        status, text = self.run_check()
+        self.assertEqual(status, 0)
+        self.assertIn('logged=3/3 archives=3/3 handoffs=3/3', text)
+        self.jobs.pop()
+        status, text = self.run_check()
+        self.assertEqual(status, 1)
+        self.assertIn('transfer-profile-go job=None', text)
+        self.assertIn('logged=3/3 archives=3/3 handoffs=2/3', text)
+        self.jobs[0].update(status='queued', conclusion=None, runner_id=None)
+        self.assertIn('logged=3/3 archives=3/3 handoffs=0/3', self.run_check()[1])
+
+    def test_different_or_duplicate_log_sources_are_not_cherry_picked(self):
+        self.bundle(duplicate=True)
+        with self.assertRaisesRegex(ValueError, 'duplicate full log'):
+            self.run_check()
+        self.bundle()
+        self.assertEqual(self.run_check()[0], 0)
+        path = self.root / '2.log'
+        path.write_text(path.read_text().replace(DIGEST, '0' * 64))
+        with self.assertRaisesRegex(ValueError, 'conflicting log evidence'):
+            self.run_check()
+
+    def test_selected_log_marker_overflow_is_rejected(self):
+        path = self.root / '2.log'
+        path.write_text(path.read_text() + f'2026-01-01T10:00:02.1234567Z {LINE}\n' * 20)
+        with self.assertRaisesRegex(ValueError, 'excess handoff'):
+            self.run_check()
+
+    def test_receipt_presence_and_restore_are_independent(self):
+        for panel in ('hour', 'upkeep'):
+            self.build(panel, change=lambda receipt, _: receipt.clear())
+            status, text = self.run_check()
+            self.assertEqual(status, 1)
+            self.assertIn('receipts=0/10', text)
+            self.assertIn('handoffs=0/10' if panel == 'hour' else 'handoffs=9/19', text)
+        self.build('hour')
+        for path in self.root.glob('*.log'):
+            path.unlink()
+        status, text = self.run_check()
+        self.assertEqual(status, 1)
+        self.assertIn('receipts=10/10', text)
+        self.assertIn('logged=0/10 archives=10/10 handoffs=0/10', text)
+        self.assertIn('returned=' + CANDIDATE, text)
+
+    def test_matched_zip_digest_does_not_excuse_wrong_receipt_or_sample(self):
+        for field, value, error in [('artifact', 'other', 'wrong replica'), ('run', '43', 'wrong replica'),
+                                    ('commit', '0' * 40, 'wrong replica'), ('samples_sha256', '0' * 64, 'sample bytes'),
+                                    ('client', 'target/other/release/fori', 'wrong ARM'),
+                                    ('candidate_sha256', '0' * 64, 'sample candidate')]:
+            with self.subTest(field=field):
+                self.build('hour', change=lambda receipt, _: receipt.update({field: value}))
+                with self.assertRaisesRegex(ValueError, error):
+                    self.run_check()
+
+    def test_returned_client_must_match_independent_build_even_if_rows_agree(self):
+        self.build('hour')
+        other = LINE.replace(CANDIDATE, 'd' * 64)
+        path = self.root / '1.log'
+        path.write_text(path.read_text().replace(LINE, other))
+        with self.assertRaisesRegex(ValueError, 'inconsistent returned client'):
+            self.run_check()
+
+    def test_missing_producer_does_not_allow_mixed_clients(self):
+        self.build('hour')
+        for path in self.root.glob('*.log'):
+            path.unlink()
+        name = self.items.pop()['name']
+        self.artifact(name, timing=True, candidate='c' * 64)
+        with self.assertRaisesRegex(ValueError, 'inconsistent returned client'):
+            self.run_check()
+
+    def test_oversize_and_repeated_zip_members_are_rejected(self):
+        self.build('hour', change=lambda receipt, _: receipt.update(extra='x' * 4096))
+        with self.assertRaisesRegex(ValueError, 'invalid client.json'):
+            self.run_check()
+        for member in ('samples.json', 'client.json'):
+            with warnings.catch_warnings():
+                warnings.filterwarnings('ignore', 'Duplicate name:')
+                self.build('hour', change=lambda _, archive: archive.writestr(member, '{}'))
+            with self.assertRaisesRegex(ValueError, 'duplicate'):
+                self.run_check()
 
     def test_reject_wrong_local_bytes(self):
         (self.root / 'transfer-profile-small.zip').write_bytes(b'wrong')
