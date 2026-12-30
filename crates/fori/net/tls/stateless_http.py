@@ -1,5 +1,5 @@
 """Compare standalone smart HTTP helper framing against a disposable loopback peer."""
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 import os
 from pathlib import Path
 import select
@@ -7,6 +7,8 @@ import subprocess as sp
 import sys
 import tempfile
 import threading
+
+from loopback import HTTPServer
 
 
 def pkt(data):

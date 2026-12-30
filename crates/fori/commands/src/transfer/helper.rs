@@ -139,6 +139,8 @@ pub(super) fn start(
     let mut object_format = false;
     let mut marks = false;
     let mut private = Vec::new();
+    const MAPPING_LIMIT: usize = 64 * 1024;
+    let mut private_bytes = 0;
     let mut bidi = false;
     for _ in 0..128 {
         if input.fill_buf().map_err(transport_error)?.is_empty() {
@@ -164,7 +166,11 @@ pub(super) fn start(
                     import,
                     mapped,
                     marks,
-                    private: if marks || bidi { Vec::new() } else { private_specs(private) },
+                    private: if marks || bidi || private_bytes > MAPPING_LIMIT {
+                        Vec::new()
+                    } else {
+                        private_specs(private)
+                    },
                     export: export && no_update && heads && !marks,
                 });
             }
@@ -185,8 +191,9 @@ pub(super) fn start(
             c if let Some(raw) = c.strip_prefix(b"refspec ") => {
                 super::refspec::Spec::fetch(raw).map_err(|_| Error::invalid("invalid remote helper refspec"))?;
                 heads |= raw.starts_with(b"refs/heads/*:refs/") && raw.ends_with(b"/*");
-                // A third mapping disqualifies snapshot import regardless of later capabilities.
-                if private.len() < 3 {
+                // Never use a truncated prefix of the advertised mappings.
+                private_bytes += raw.len();
+                if private_bytes <= MAPPING_LIMIT {
                     private.push(raw.to_vec());
                 }
                 mapped = true;
@@ -204,18 +211,35 @@ pub(super) fn start(
     Err(Error::invalid("too many remote helper capabilities"))
 }
 
+fn exact_specs(specs: &[Vec<u8>]) -> bool {
+    let mut sources = std::collections::HashSet::new();
+    let mut destinations = Vec::new();
+    for raw in specs {
+        let mut fields = raw.splitn(2, |&b| b == b':');
+        let source = fields.next().unwrap_or_default();
+        let Some(dst) = fields.next().and_then(|name| name.strip_prefix(b"refs/private/")) else {
+            return false;
+        };
+        if raw.contains(&b'*')
+            || !(source == b"HEAD" || source.starts_with(b"refs/heads/") || source.starts_with(b"refs/tags/"))
+            || !sources.insert(source)
+        {
+            return false;
+        }
+        // Sort with a separator so a sibling like 'main-alt' cannot hide 'main/child'.
+        destinations.push([dst, b"/"].concat());
+    }
+    destinations.sort_unstable();
+    !destinations.windows(2).any(|pair| pair[1].starts_with(&pair[0]))
+}
+
 // Multiple destinations must be disjoint so validation never depends on mapping order.
 fn private_specs(mut specs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     if specs.len() == 2 && specs[0].starts_with(b"refs/tags/*:") {
         specs.swap(0, 1);
     }
     let valid = match specs.as_slice() {
-        [raw] if !raw.contains(&b'*') => {
-            let mut fields = raw.splitn(2, |&b| b == b':');
-            let source = fields.next().unwrap_or_default();
-            (source == b"HEAD" || source.starts_with(b"refs/heads/") || source.starts_with(b"refs/tags/"))
-                && fields.next().is_some_and(|dst| dst.starts_with(b"refs/private/"))
-        }
+        [first, ..] if !first.contains(&b'*') => exact_specs(&specs),
         [heads] => heads.starts_with(b"refs/heads/*:refs/private/") && heads.ends_with(b"/*"),
         [heads, tags] if heads.ends_with(b"/*") && tags.ends_with(b"/*") => {
             let head = heads.strip_prefix(b"refs/heads/*:refs/private/").and_then(|s| s.strip_suffix(b"*"));

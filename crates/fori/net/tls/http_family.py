@@ -1,6 +1,6 @@
 """Compare HTTP helper address selection using only loopback listeners."""
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import os
 from pathlib import Path
 import select
@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 
+from loopback import ThreadingHTTPServer
 from stateless_http import pkt
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'tests/compat'))
 from https import certificates, server

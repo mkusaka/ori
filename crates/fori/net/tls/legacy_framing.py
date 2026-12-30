@@ -1,6 +1,6 @@
 """Exercise old upload-pack framing using a capability-limited Git server."""
 import hashlib
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 import os
 from pathlib import Path
 import subprocess as sp
@@ -98,6 +98,9 @@ def serve():
 
 
 def check(root, client):
+    # The upload service runs from a standalone copy of this file.
+    from loopback import HTTPServer
+
     git = Path(os.environ['FORI_GIT']).resolve()
     service = root/'limited'
     service.write_text('#!'+sys.executable+'\n'+Path(__file__).read_text())

@@ -1,6 +1,6 @@
 """Compare small receive-pack authentication, proxy and redirect exchanges."""
 import base64
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import os
 from pathlib import Path
 import secrets
@@ -9,6 +9,8 @@ import sys
 import tempfile
 import threading
 from urllib.parse import urlsplit
+
+from loopback import ThreadingHTTPServer
 
 
 class Server(BaseHTTPRequestHandler):
@@ -71,7 +73,8 @@ def setup(*args):
 
 
 if __name__ == '__main__':
-    git = os.environ['FORI_GIT']
+    git = Path(os.environ['FORI_GIT']).resolve()
+    cli = Path(sys.argv[1]).resolve()
     password = secrets.token_hex(16)
     expected = 'Basic ' + base64.b64encode(('test:' + password).encode()).decode()
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Server) as server:
@@ -92,7 +95,8 @@ if __name__ == '__main__':
         address = f'http://127.0.0.1:{server.server_port}'
         setup('remote', 'add', 'origin', address + '/peer.git')
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        for name, exe in [('Git', git), ('fori', Path(sys.argv[1]).resolve())]:
+        baseline = {}
+        for name, exe in [('Git', git), ('Git-self' if cli == git else 'fori', cli)]:
             setup('clone', '-q', '--bare', '.', name + '.git')
             (root / (name + '.git')).rename(root / 'peer.git')
             setup('-C', 'peer.git', 'config', 'http.receivepack', 'true')
@@ -107,6 +111,10 @@ if __name__ == '__main__':
                 result = run(exe, *args)
                 print(name, mode, result.returncode, events, flush=True)
                 assert events and not any(k == 'leak' for k, _ in events)
+                if name == 'Git':
+                    baseline[mode] = result.returncode, events
+                elif name == 'Git-self':
+                    assert (result.returncode, events) == baseline[mode]
                 if mode == 'redirect':
                     assert events == [('GET', True), ('GET', False)]
                 if mode == 'reject':

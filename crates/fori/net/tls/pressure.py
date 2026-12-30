@@ -1,6 +1,6 @@
 """Small loopback smart HTTP exchanges. Count bytes and connections, not timings."""
 import base64
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import os
 from pathlib import Path
 import secrets
@@ -11,6 +11,8 @@ import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
+
+from loopback import ThreadingHTTPServer
 
 
 class Peer(BaseHTTPRequestHandler):
@@ -91,7 +93,7 @@ def setup(*args):
 
 
 if __name__ == '__main__':
-    git = os.environ['FORI_GIT']
+    git = Path(os.environ['FORI_GIT']).resolve()
     cli = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Peer) as server:
         root = Path(tmp)
@@ -127,7 +129,7 @@ if __name__ == '__main__':
             'reject': 128,
         }
         for mode, expected in cases.items():
-            for name, exe in [('Git', git), ('fori', cli)]:
+            for name, exe in [('Git', git), ('Git-self' if cli == git else 'fori', cli)]:
                 if mode == 'reject' and name == 'Git':
                     continue
                 events = []
@@ -157,7 +159,9 @@ if __name__ == '__main__':
                 print(name, mode, r.returncode, counts, 'connections', len({e[1] for e in events}),
                       'max request/response bytes', max((e[3] for e in events), default=0), max(responses, default=0),
                       r.stderr[:135] if r.returncode else '', flush=True)
-                assert r.returncode == expected and events
+                # Git reports a rejected HTTP push as 1; the native transport reports 128.
+                status = 1 if mode == 'reject' and exe == git else expected
+                assert r.returncode == status and events
                 if mode in ('429', '503', 'persistent'):
                     assert counts.count('get') == 2
                 if mode in ('post429', 'post503'):

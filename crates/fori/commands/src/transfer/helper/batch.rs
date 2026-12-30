@@ -313,12 +313,16 @@ impl Batch {
             }
             _ => None,
         };
-        let private = std::mem::take(&mut self.helper.private);
+        let mut private = std::mem::take(&mut self.helper.private);
+        if private.first().is_some_and(|raw| !raw.contains(&b'*')) {
+            // Only the requested source has an imported private result, even for same-tip aliases.
+            private.retain(|raw| raw.split(|&b| b == b':').next() == selected.as_deref());
+            if private.is_empty() {
+                return Err(Error::unsupported("selection outside exact helper mapping"));
+            }
+        }
         let mapping = private.first().map(|s| crate::transfer::refspec::Spec::fetch(s)).transpose()?;
         let exact = mapping.filter(|spec| !spec.wildcard());
-        if exact.is_some_and(|spec| Some(spec.source) != selected.as_deref()) {
-            return Err(Error::unsupported("selection outside exact helper mapping"));
-        }
         let import_head = exact.is_some_and(|spec| spec.source == b"HEAD");
         let follow = matches!(selection, Some(Snapshot::Single { no_tags: false, .. }));
         // Single-branch requests need a name now. A full import can resolve '?' before choosing.

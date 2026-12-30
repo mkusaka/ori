@@ -1,5 +1,4 @@
 """Check read-only HTTP receiver discovery and service changes against Git."""
-from http.server import HTTPServer
 import os
 from pathlib import Path
 import subprocess as sp
@@ -7,6 +6,7 @@ import sys
 import tempfile
 import threading
 
+from loopback import HTTPServer
 from stateless_http import Peer, pkt
 
 

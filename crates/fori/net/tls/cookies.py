@@ -1,5 +1,5 @@
 """Compare cookie expiry and deletion across two smart HTTP sessions."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import os
 from pathlib import Path
 import secrets
@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+
+from loopback import ThreadingHTTPServer
 
 
 class Peer(BaseHTTPRequestHandler):

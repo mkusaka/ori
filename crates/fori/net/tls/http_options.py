@@ -1,6 +1,5 @@
 """Compare remote-http option replies and POST diagnostics with the actual wire encoding."""
 import gzip
-from http.server import HTTPServer
 import os
 from pathlib import Path
 import select
@@ -9,6 +8,7 @@ import sys
 import tempfile
 import threading
 
+from loopback import HTTPServer
 from stateless_http import Peer, pkt
 
 
