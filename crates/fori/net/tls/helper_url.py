@@ -36,7 +36,8 @@ def check(root, client):
                DRIVER=str(Path(__file__).resolve()), SERVER=str(git), GIT_AUTHOR_NAME='Test',
                GIT_AUTHOR_EMAIL='test@example.invalid', GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='test@example.invalid')
     log = root/'calls'
-    for name in ('sample', 'sample-2', 'alternate'):
+    schemes = ('bridge+ssh', 'bridge.v2', 'BridgeMix', '3bridge', 'v2-Bridge+ssh.test')
+    for name in ('sample', 'sample-2', 'alternate', *schemes):
         helper = root/('git-remote-'+name)
         helper.write_text('#!/bin/sh\nexec python3 "$DRIVER" --serve "${0##*git-remote-}" "$1" "$2"\n')
         helper.chmod(0o700)
@@ -117,8 +118,60 @@ def check(root, client):
         flags = ['--dry-run'] if preview else []
         pair('preview' if preview else 'send', [*named, 'push', '-q', *flags, 'Team.one', 'main:refs/heads/new'],
              'Team.one', second, helper='sample-2', service='receive-pack', update=not preview)
+    for scheme in schemes:
+        permission = ['protocol.'+scheme+'.allow=always']
+        endpoint = scheme+'://host/project'
+        pair('scheme-'+scheme, ['ls-remote', endpoint, 'refs/heads/main'], endpoint, endpoint,
+             helper=scheme, grants=permission, output=expected)
+        forced = scheme+'::project'
+        pair('forced-'+scheme, ['ls-remote', forced, 'refs/heads/main'], forced, 'project',
+             helper=scheme, grants=permission, output=expected)
+        pair('vcs-'+scheme, listing, 'Team.one', url, helper=scheme, grants=permission,
+             config=['remote.Team.one.vcs='+scheme], output=expected)
+    pair('scheme-precedence', listing, 'Team.one', 'project', helper='bridge+ssh',
+         config=['remote.Team.one.vcs=alternate', 'remote.Team.one.url=', 'remote.Team.one.url=bridge+ssh::project'],
+         grants=['protocol.bridge+ssh.allow=always'], output=expected)
+    for value in ('Always', 'USER', 'uSeR'):
+        pair('grant-'+value, listing, 'Team.one', url, grants=['protocol.sample.allow='+value], output=expected)
+    for value in ('True', 'ON', 'YeS'):
+        pair('source-'+value, listing, 'Team.one', url, grants=['protocol.sample.allow=user'],
+             extra={'GIT_PROTOCOL_FROM_USER': value}, output=expected)
+    # A protocol subsection is case-sensitive even though its policy value is not.
+    mixed = 'BridgeMix://host/project'
+    request = ['ls-remote', mixed, 'refs/heads/main']
+    pair('exact-list', request, mixed, mixed, helper='BridgeMix', output=expected, grants=(),
+         extra={'GIT_ALLOW_PROTOCOL': 'bridge.v2:BridgeMix'})
+    setup('config', '--file', 'protected', 'protocol.BridgeMix.allow', 'UsEr')
+    pair('protected-file', request, mixed, mixed, helper='BridgeMix', output=expected, grants=(),
+         extra={'GIT_CONFIG_GLOBAL': str(root/'protected'), 'GIT_PROTOCOL_FROM_USER': 'YES'})
     if client == git:
         return
+    for policy in ('user', 'always'):
+        for setting in ('bridgemix', 'Bridge', 'BridgeMix.sub'):
+            wrong = ['protocol.'+setting+'.allow='+policy]
+            result, calls = run(client, request, wrong)
+            assert result.returncode == 128 and not calls and not result.stdout, (policy, setting, calls)
+    # A local override cannot grant what the last protected entry denied, or undo a policy refusal.
+    for protected, local in [('nEver', 'Always'), ('User', 'NEVER')]:
+        setup('config', '--file', 'protected', 'protocol.BridgeMix.allow', protected)
+        setup('-C', 'sender', 'config', 'protocol.BridgeMix.allow', local)
+        result, calls = run(client, [*named, *request], [], {'GIT_CONFIG_GLOBAL': str(root/'protected')})
+        assert result.returncode == 128 and not calls and not result.stdout, (protected, local, calls)
+    setup('-C', 'sender', 'config', '--unset', 'protocol.BridgeMix.allow')
+    for label, config, extra in [
+        ('case-list', [], {'GIT_ALLOW_PROTOCOL': 'bridgemix'}),
+        ('prefix-list', [], {'GIT_ALLOW_PROTOCOL': 'Bridge'}),
+        ('deny-last', ['protocol.BridgeMix.allow=Always', 'protocol.BridgeMix.allow=NeVeR'], {}),
+        ('deny-typo', ['protocol.BridgeMix.allow=Use'], {}),
+        ('deny-space', ['protocol.BridgeMix.allow=user '], {}),
+    ]:
+        result, calls = run(client, request, config, extra)
+        assert result.returncode == 128 and not calls and not result.stdout, (label, calls)
+    for value in ('', '0', 'Off', 'FALSE', 'No', 'tru', 'y', '1x'):
+        for grant in ({'GIT_ALLOW_PROTOCOL': 'BridgeMix'}, {'GIT_CONFIG_GLOBAL': str(root/'protected')}):
+            result, calls = run(client, request, [], {**grant, 'GIT_PROTOCOL_FROM_USER': value})
+            assert result.returncode == 128 and not calls and not result.stdout, (value, calls)
+    print('mismatched grants, denied and invalid user sources refused before launch', flush=True)
     setup('config', '--file', 'global', 'protocol.sample.allow', 'always')
     setup('-C', 'sender', 'config', 'protocol.sample.allow', 'never')
     result, calls = run(client, listing, [], {'GIT_CONFIG_GLOBAL': str(root/'global')})

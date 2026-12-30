@@ -227,10 +227,7 @@ pub(crate) fn vcs_url(config: &Config, name: &[u8], url: &[u8]) -> Result<Option
         return Err(Error::invalid("invalid helper name"));
     }
     // transport_get lets an explicit scheme::address select its own helper and protocol policy.
-    if forced.is_some()
-        && prefix.first().is_some_and(u8::is_ascii_alphanumeric)
-        && prefix.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    {
+    if forced.is_some() && Endpoint::valid_scheme(prefix) {
         return Ok(None);
     }
     Ok(Some(address))

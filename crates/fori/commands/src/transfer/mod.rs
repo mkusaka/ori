@@ -59,6 +59,16 @@ pub(crate) fn transport_error(e: io::Error) -> Error {
     }
 }
 
+fn user_transport() -> bool {
+    env::var_os("GIT_PROTOCOL_FROM_USER").is_none_or(|value| {
+        let value = value.as_bytes();
+        value == b"1"
+            || value.eq_ignore_ascii_case(b"yes")
+            || value.eq_ignore_ascii_case(b"true")
+            || value.eq_ignore_ascii_case(b"on")
+    })
+}
+
 pub(super) fn allowed(config: &Config, protocol: &str, from_user: bool) -> Result<bool> {
     if let Some(list) = env::var_os("GIT_ALLOW_PROTOCOL") {
         return Ok(list.as_bytes().split(|&c| c == b':').any(|p| p == protocol.as_bytes()));
@@ -73,10 +83,7 @@ pub(super) fn allowed(config: &Config, protocol: &str, from_user: bool) -> Resul
         Some(Some(value)) if value.eq_ignore_ascii_case(b"user") => true,
         _ => return Err(Error::invalid("invalid protocol policy")),
     };
-    Ok(!user
-        || from_user
-            && env::var_os("GIT_PROTOCOL_FROM_USER")
-                .is_none_or(|v| matches!(v.as_bytes(), b"1" | b"yes" | b"true" | b"on")))
+    Ok(!user || from_user && user_transport())
 }
 
 fn git_proxy(config: &Config, host: &[u8]) -> Result<std::ffi::OsString> {

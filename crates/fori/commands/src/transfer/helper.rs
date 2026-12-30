@@ -22,12 +22,13 @@ pub(super) fn authorize(config: &Config, name: &str) -> Result<()> {
     let grant = config.entries().rev().find(|(source, k, _)| {
         *k == key.as_bytes() && matches!(source.scope, Scope::System | Scope::Global | Scope::Command)
     });
-    if std::env::var_os("GIT_PROTOCOL_FROM_USER")
-        .is_some_and(|v| !matches!(v.as_bytes(), b"1" | b"yes" | b"true" | b"on"))
-    {
+    if !super::user_transport() {
         return Err(Error::invalid("remote helper requires a user transport"));
     }
-    if std::env::var_os("GIT_ALLOW_PROTOCOL").is_none() && !matches!(grant, Some((_, _, Some(b"always" | b"user")))) {
+    let permitted = grant
+        .and_then(|(_, _, value)| value)
+        .is_some_and(|value| value.eq_ignore_ascii_case(b"always") || value.eq_ignore_ascii_case(b"user"));
+    if std::env::var_os("GIT_ALLOW_PROTOCOL").is_none() && !permitted {
         return Err(Error::unsupported("remote helper requires explicit protocol permission"));
     }
     Ok(())

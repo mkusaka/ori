@@ -114,13 +114,21 @@ impl Endpoint {
         }
     }
 
+    /// Git url.c:is_urlschemechar also permits an initial digit for older helpers.
+    pub fn valid_scheme(scheme: &[u8]) -> bool {
+        scheme.first().is_some_and(u8::is_ascii_alphanumeric)
+            && scheme.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    }
+
     fn helper(scheme: &[u8], address: &[u8]) -> Result<Self> {
+        // A case-insensitive executable lookup must not turn another spelling into a built-in helper.
+        const RESERVED: &[&[u8]] =
+            &[b"http", b"https", b"ftp", b"ftps", b"file", b"ssh", b"git", b"git+ssh", b"ssh+git", b"fd", b"ext"];
         if address.is_empty()
             || address.starts_with(b"-")
             || address.iter().any(u8::is_ascii_control)
-            || !scheme.first().is_some_and(u8::is_ascii_lowercase)
-            || !scheme.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-            || matches!(scheme, b"http" | b"https" | b"ftp" | b"ftps" | b"file" | b"ssh" | b"git" | b"fd" | b"ext")
+            || !Self::valid_scheme(scheme)
+            || RESERVED.iter().any(|reserved| scheme.eq_ignore_ascii_case(reserved))
         {
             return Err(Error::unsupported("remote helper name or address"));
         }
@@ -154,7 +162,7 @@ impl Endpoint {
             b"https" => return Ok(Self::Https),
             b"http" => return Ok(Self::Http),
             b"git" | b"file" | b"ssh" | b"git+ssh" | b"ssh+git" => {}
-            b"rsync" => return Err(Error::unsupported("remote URL scheme")),
+            _ if scheme.eq_ignore_ascii_case(b"rsync") => return Err(Error::unsupported("remote URL scheme")),
             // Unlike name::address, an external URL is passed verbatim, including the scheme.
             _ => return Self::helper(scheme, url),
         }
@@ -281,6 +289,29 @@ mod tests {
             b"sample://host/\0",
         ] {
             assert!(Endpoint::parse_user(url).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn helper_scheme_spelling() -> Result<()> {
+        for name in ["a", "0", "Bridge", "git-2.1", "3Bridge.test+v2"] {
+            for (separator, stripped) in [("::", true), ("://", false)] {
+                let url = format!("{name}{separator}repo");
+                let endpoint = Endpoint::parse_user(url.as_bytes())?;
+                assert_eq!(endpoint.protocol(), name);
+                let Endpoint::Helper { address, .. } = endpoint else { panic!() };
+                assert_eq!(address, OsStr::new(if stripped { "repo" } else { &url }));
+                assert!(Endpoint::parse(url.as_bytes()).is_err());
+            }
+        }
+        for name in ["", "+cmd", "-cmd", ".cmd", "a_b", "a b", "a@b", "a%2Fb", "é", "a\nb", "a\\b"] {
+            assert!(Endpoint::parse_user(format!("{name}::repo").as_bytes()).is_err());
+        }
+        for name in ["HTTP", "Https", "fTP", "Ftps", "FILE", "Ssh", "Git", "git+Ssh", "SSH+Git", "Fd", "EXT"] {
+            for separator in ["::", "://"] {
+                assert!(Endpoint::parse_user(format!("{name}{separator}repo").as_bytes()).is_err());
+            }
         }
         Ok(())
     }
