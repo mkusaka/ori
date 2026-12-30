@@ -380,6 +380,8 @@ impl<H: HashKind> ObjectStore<H> {
             store: self,
             catalog: None,
             last: None,
+            next_body: None,
+            reused_lookups: 0,
             scratch: Scratch::default(),
             headers: Default::default(),
             pin: true,
@@ -387,8 +389,7 @@ impl<H: HashKind> ObjectStore<H> {
     }
     pub(super) fn with_reader<T>(&self, f: impl FnOnce(&mut Reader<'_, H>) -> Result<T>) -> Result<T> {
         let scratch = self.packs.scratch.lock().map_err(|_| invalid())?.take().unwrap_or_default();
-        let mut reader =
-            Reader { store: self, catalog: None, last: None, scratch, headers: Default::default(), pin: false };
+        let mut reader = Reader { scratch, pin: false, ..self.reader() };
         let result = f(&mut reader);
         *self.packs.scratch.lock().map_err(|_| invalid())? = Some(reader.scratch);
         result
@@ -400,6 +401,8 @@ pub struct Reader<'a, H: HashKind> {
     pub(super) store: &'a ObjectStore<H>,
     catalog: Option<Catalog<H>>,
     last: Option<usize>,
+    next_body: Option<(Id<H>, usize, u64)>,
+    reused_lookups: usize,
     scratch: Scratch<H>,
     headers: headers::Headers,
     pin: bool,
@@ -525,6 +528,11 @@ impl<H: HashKind> Reader<'_, H> {
         Ok(info)
     }
 
+    /// Index searches skipped by verified reads after an exact header lookup.
+    pub fn reused_lookups(&self) -> usize {
+        self.reused_lookups
+    }
+
     pub(super) fn catalog_moved(&self) -> bool {
         self.catalog.as_ref().is_none_or(|snapshot| snapshot.changed())
     }
@@ -547,11 +555,17 @@ impl<H: HashKind> Reader<'_, H> {
         mut output: Option<&mut W>,
         mut prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
     ) -> Result<Option<(ObjectKind, u64)>> {
-        if refresh || self.catalog.is_none() {
+        // Only reuse the index result, never a header or body. Preserve pack
+        // search order, even if the header used a different display hint.
+        let location = self.next_body.take();
+        let location = if refresh || self.catalog.is_none() {
             self.catalog = Some(self.store.catalog(refresh)?);
             self.last = None;
             self.headers = Default::default();
-        }
+            None
+        } else {
+            location.filter(|(name, _, _)| VERIFY && name == id)
+        };
         let catalog = self.catalog.as_ref().ok_or_else(invalid)?;
         let preferred = catalog.preferred(id)?;
         // Display walks often stay in a small history pack. Avoid promoting an
@@ -567,15 +581,28 @@ impl<H: HashKind> Reader<'_, H> {
             if excluded == Some(idx.path.as_path()) {
                 continue;
             }
-            let offset = match known {
-                Some(offset) => offset,
-                None => {
+            const PINNED: usize = 64;
+            // Check residency before lookup: an offset read from disk during
+            // concurrent promotion need not come from the resident image.
+            let remember = !VERIFY
+                && output.is_none()
+                && self.pin
+                && i < PINNED
+                && known.is_none()
+                && !catalog.has_temporary
+                && idx.resident();
+            let offset = match (known, &location) {
+                (Some(offset), _) => offset,
+                (None, Some((_, slot, offset))) if *slot == i => {
+                    self.reused_lookups = self.reused_lookups.saturating_add(1);
+                    *offset
+                }
+                _ => {
                     let Some(offset) = idx.find(id)? else { continue };
                     offset
                 }
             };
             // Keep a window per pinned descriptor for interleaved batch requests.
-            const PINNED: usize = 64;
             let slot = if self.pin { i.min(PINNED) } else { 0 };
             // Bound descriptors per snapshot. A descriptor pinned for batch display stays
             // valid across a rename, without sharing seek positions between readers.
@@ -630,6 +657,9 @@ impl<H: HashKind> Reader<'_, H> {
                 Ok(info) => {
                     if display {
                         self.last = Some(i);
+                    }
+                    if remember && info.0 != ObjectKind::Blob {
+                        self.next_body = Some((*id, i, offset));
                     }
                     return Ok(Some(info));
                 }

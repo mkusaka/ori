@@ -1135,6 +1135,28 @@ class Measurement(unittest.TestCase):
             with self.assertRaises(ValueError):
                 visits(*bad)
 
+    def test_fetch_verified_lookup_reuse(self):
+        import hour_compare as hc
+
+        start = dict(sid='client', event='cmd_name', name='fetch')
+        done = dict(sid='client', event='exit', code=0)
+        reused = dict(sid='client', event='data', category='fetch', key='closure_reused_lookups', value='3')
+        visits = dict(reused, key='closure_objects', value='5')
+        events = [start, dict(reused, sid='client/server'), reused, visits,
+                  dict(reused, value=0), dict(visits, value=0), done]
+        row = {}
+        row['closure_objects'] = bench.fetch_visits(map(json.dumps, events), row)
+        self.assertEqual(row, dict(closure_objects=[5, 0], closure_reused_lookups=[3, 0]))
+        self.assertIn('reused lookups: 3 + 0', hc.receiver(row)[0])
+        self.assertNotIn('reused lookups', hc.receiver(dict(closure_objects=[5, 0]))[0])
+        for counts in ([], [1], [6, 0], [0, 1], [-1, 0], [True, 0], ['1', 0], None):
+            with self.assertRaisesRegex(ValueError, 'lookup reuse'):
+                hc.receiver(dict(row, closure_reused_lookups=counts))
+        with self.assertRaisesRegex(ValueError, 'lookup reuse'):
+            hc.receiver(dict(closure_reused_lookups=[1]))
+        with self.assertRaisesRegex(ValueError, 'closure_reused_lookups'):
+            bench.fetch_visits(map(json.dumps, [start, dict(reused, value=-1), done]), {})
+
     def test_fetch_phase_trace(self):
         import hour_compare as hc
 
@@ -1240,7 +1262,12 @@ class Measurement(unittest.TestCase):
                  dict(a=arm(2, 5, 12), b=arm(2, 6, 13)),
                  dict(a=arm(2, 5, 31), b=arm(3, 6, 33))]
         jobs = [{name: dict(pairs=pairs[:2])}, {}, {name: dict(pairs=pairs[2:])}]
-        count, gaps, excess = hc.fetch_tail(name, jobs)
+        count, gaps, excess, typical, largest = hc.fetch_tail(name, jobs)
+        self.assertEqual((typical, largest), (2, 5))
+        stalled = copy.deepcopy(jobs)
+        stalled[0][name]['pairs'][0]['b'] = arm(1, 6, 117)
+        self.assertEqual(hc.fetch_tail(name, stalled)[3:], (2, 105))
+        self.assertEqual(hc.fetch_tail(name, stalled)[1][2], 36)
         self.assertEqual(count, 3)
         self.assertEqual(gaps, [0, 1, 8 / 3, 11 / 3])
         self.assertEqual(excess, 2)  # paired excesses are 4, 1 and 2, not a difference of medians

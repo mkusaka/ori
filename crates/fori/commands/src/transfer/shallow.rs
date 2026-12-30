@@ -225,6 +225,7 @@ impl<H: HashKind> Boundary<H> {
                 }
             }
         }
+        fori_core::trace::number("fetch", "closure_reused_lookups", reader.reused_lookups());
         fori_core::trace::number("fetch", "closure_objects", seen.len());
         Ok(())
     }

@@ -102,6 +102,12 @@ def load(root, platform):
 
 
 def check_phases(row):
+    if 'closure_reused_lookups' in row:
+        counts = row['closure_reused_lookups']
+        visits = row.get('closure_objects', [])
+        if (not isinstance(counts, list) or not counts or len(counts) != len(visits)
+                or any(type(n) is not int or not 0 <= n <= total for n, total in zip(counts, visits))):
+            raise ValueError('invalid closure lookup reuse')
     if 'collision_index_bytes' in row:
         sizes = row['collision_index_bytes']
         if (not isinstance(sizes, list) or not sizes
@@ -149,7 +155,8 @@ def fetch_tail(name, jobs):
     gaps = [statistics.mean(p['b'][key] - p['a'][key] for p in pairs) / 1e6
             for key in ('before_server_ns', 'server_ns', 'after_server_ns', 'wall_ns')]
     excess = statistics.median(p['b']['wall_ns'] - p['a']['wall_ns'] / .95 for p in pairs) / 1e6
-    return len(pairs), gaps, excess
+    tails = [(p['b']['after_server_ns'] - p['a']['after_server_ns']) / 1e6 for p in pairs]
+    return len(pairs), gaps, excess, statistics.median(tails), max(tails)
 
 
 def compare(before, after):
@@ -179,11 +186,12 @@ def compare(before, after):
             continue
         for side, jobs in [('old', before), ('new', after)]:
             if tail := fetch_tail(name, jobs):
-                count, gaps, excess = tail
+                count, gaps, excess, typical, largest = tail
                 first, service, last, wall = gaps
                 print(f'\n{side} {name} ({count} pairs): mean fori − Git ms, before {first:+.3f}, '
                       f'service {service:+.3f}, after {last:+.3f}, wall {wall:+.3f}; '
-                      f'median paired fori − Git/0.95 {excess:+.3f} ms.')
+                      f'median paired fori − Git/0.95 {excess:+.3f} ms; '
+                      f'paired after gap median/max {typical:+.3f}/{largest:+.3f} ms.')
     phase_report((f'{side} job {i} {name}', row)
                  for side, jobs in [('old', before), ('new', after)]
                  for i, job in enumerate(jobs, 1) for name, row in job.items())
@@ -267,6 +275,8 @@ def read_parts(part, field, minimum, label):
 def receiver(row):
     visits = join.closure_visits(row)
     check_phases(row)
+    if 'closure_reused_lookups' in row:
+        visits += ' (reused lookups: ' + ' + '.join(map(str, row['closure_reused_lookups'])) + ')'
     if 'collision_index_bytes' in row:
         visits += ' (collision index B: ' + ' + '.join(map(str, row['collision_index_bytes'])) + ')'
     if 'receiver_pread' not in row:
