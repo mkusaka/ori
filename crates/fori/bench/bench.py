@@ -431,7 +431,10 @@ FETCH_PHASES = {
 WALK_FIELDS = ('walk_header_ns', 'walk_body_ns', 'walk_links_ns', 'walk_trees', 'walk_tree_bytes')
 TREE_FIELDS = ('tree_count', 'tree_bytes', 'tree_compressed', 'tree_decode_ns', 'tree_hash_ns', 'tree_output_ns')
 WITNESS_FIELDS = ('walk_seed_trees', 'walk_negative_edges', 'walk_inherited_trees')
-WORK_FIELDS = (*WALK_FIELDS, *TREE_FIELDS, *WITNESS_FIELDS)
+STREAM_TYPES = ('stored', 'fixed', 'dynamic', 'multi', 'split')
+STREAM_METRICS = ('count', 'bytes', 'compressed', 'decode_ns')
+STREAM_FIELDS = tuple(f'tree_{kind}_{metric}' for kind in STREAM_TYPES for metric in STREAM_METRICS)
+WORK_FIELDS = (*WALK_FIELDS, *TREE_FIELDS, *WITNESS_FIELDS, *STREAM_FIELDS)
 SCAN_FIELDS = ('targets', 'bases', 'backward', 'forward', 'split', 'ofs', 'ref', 'prefixes')
 
 

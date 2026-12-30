@@ -434,7 +434,7 @@ def transfer(root):
                                                 row.get('boundary_blob_edges', []))
                 overlaps.add(('pack_overlap' in row, 'walk_work' in row, 'sources' in row.get('pack_overlap', {}),
                               'tree_count' in row.get('walk_work', {}), 'walk_seed_trees' in row.get('walk_work', {}),
-                              'walk_repeats' in row.get('pack_overlap', {})))
+                              'walk_repeats' in row.get('pack_overlap', {}), 'tree_split_count' in row.get('walk_work', {})))
             elif 'pack_overlap' in row or 'walk_work' in row:
                 raise ValueError('unexpected pack overlap probe')
             if row['op'].startswith('fetch-'):
@@ -602,6 +602,14 @@ def compare_transfer(before, after, *, counts_only=False):
                           f"{w['walk_negative_edges']}/{w['walk_inherited_trees']}")
                 if 'tree_count' in w:
                     print(f"  buffered tree compressed B {w['tree_compressed']}")
+                if 'tree_split_count' in w:
+                    metrics = bench.STREAM_METRICS[:-1] if counts_only else bench.STREAM_METRICS
+                    groups = []
+                    for kind in bench.STREAM_TYPES:
+                        values = '/'.join(str(w[f'tree_{kind}_{k}']) for k in metrics)
+                        groups.append(f'{kind} {values}')
+                    print('  tree streams count/B/compressed B' + ('' if counts_only else '/decode ns')
+                          + ': ' + ', '.join(groups))
                 if not counts_only:
                     print(f"  separate walk µs {w['walk_us']}, header/body/links ns "
                           f"{w['walk_header_ns']}/{w['walk_body_ns']}/{w['walk_links_ns']}")

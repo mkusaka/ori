@@ -470,12 +470,21 @@ class Measurement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
                 hour_compare.load(None, 'transfer')
             other['pack_overlap'] = sample['pack_overlap']
+            hour_compare.load(None, 'transfer')  # Complete pre-stream walk evidence.
+            streams = dict.fromkeys(bench.STREAM_FIELDS, 0)
+            streams.update(tree_fixed_count=1, tree_fixed_bytes=29, tree_fixed_compressed=25, tree_fixed_decode_ns=6011)
+            sample['walk_work'] = dict(sample['walk_work'], **streams)
+            with self.assertRaisesRegex(ValueError, 'inconsistent receiver evidence'):
+                hour_compare.load(None, 'transfer')
+            other['walk_work'] = sample['walk_work']
             _, measured = hour_compare.load(None, 'transfer')
             for counts_only in (False, True):
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     hour_compare.compare_transfer(old, measured, counts_only=counts_only)
                 self.assertIn('verified trees/B 1/29', out.getvalue())
                 self.assertIn('buffered tree compressed B 25', out.getvalue())
+                self.assertIn('fixed 1/29/25', out.getvalue())
+                self.assertEqual('fixed 1/29/25/6011' in out.getvalue(), not counts_only)
                 self.assertIn('witness seeds/child edges/inherited trees 2/0/0', out.getvalue())
                 self.assertIn('walk repeats B immediate/alternating/older 0/0/0', out.getvalue())
                 self.assertEqual('6011/2101/205, other 4028' in out.getvalue(), not counts_only)
@@ -1149,7 +1158,14 @@ class Measurement(unittest.TestCase):
                   for k, v in zip(bench.TREE_FIELDS, [2, 519, 399, 9000, 8000, 1000])]
         witness = [dict(root, event='data', category='fetch', key=k, value=str(v))
                    for k, v in zip(bench.WITNESS_FIELDS, [2, 3, 2])]
-        events = [start, enter, leave, *clocks, *nested, *witness, dict(clocks[0], thread='worker'),
+        streams = dict.fromkeys(bench.STREAM_FIELDS, 0)
+        streams.update(tree_stored_count=1, tree_stored_bytes=259, tree_stored_compressed=270,
+                       tree_stored_decode_ns=1000, tree_split_count=1, tree_split_bytes=260,
+                       tree_split_compressed=129, tree_split_decode_ns=8000)
+        stream_events = [dict(root, event='data', category='fetch', key=k, value=str(v)) for k, v in streams.items()]
+        events = [start, enter, leave, *clocks, *nested, *witness, *stream_events,
+                  dict(stream_events[0], thread='worker'), dict(stream_events[1], sid='root/server'),
+                  dict(clocks[0], thread='worker'),
                   dict(witness[0], thread='worker'), dict(witness[1], sid='root/server'),
                   dict(nested[0], thread='worker'), dict(nested[1], sid='root/server'), done]
         bench.fetch_visits(map(json.dumps, events), timed)
@@ -1160,7 +1176,19 @@ class Measurement(unittest.TestCase):
         for blobs in ([25], [False], [1, 1], [-1]):
             with self.assertRaisesRegex(ValueError, 'tree witness'):
                 tp.check_walk(work, [4], blobs)
-        for field in (*bench.TREE_FIELDS, *bench.WITNESS_FIELDS):
+        self.assertEqual({key: work[key] for key in bench.STREAM_FIELDS}, streams)
+        for metric in bench.STREAM_METRICS:
+            key = f'tree_split_{metric}'
+            with self.assertRaisesRegex(ValueError, 'inconsistent tree stream'):
+                tp.check_walk(dict(work, **{key: work[key] + 1}), [4])
+        # Preserve totals but move a byte or a clock tick to an impossible group.
+        for wrong in [dict(tree_stored_compressed=269, tree_split_compressed=130),
+                      dict(tree_fixed_decode_ns=1, tree_split_decode_ns=7999),
+                      dict(tree_dynamic_compressed=1, tree_split_compressed=128),
+                      dict(tree_multi_bytes=1, tree_split_bytes=259)]:
+            with self.assertRaisesRegex(ValueError, 'impossible'):
+                tp.check_walk(dict(work, **wrong), [4])
+        for field in (*bench.TREE_FIELDS, *bench.WITNESS_FIELDS, *bench.STREAM_FIELDS):
             partial = work.copy()
             del partial[field]
             with self.assertRaises(ValueError):
@@ -1192,6 +1220,8 @@ class Measurement(unittest.TestCase):
                     walk_trees=1, walk_tree_bytes=25)
         tp.check_walk(work, [2])
         work.update(dict.fromkeys(bench.WITNESS_FIELDS, 0))
+        tp.check_walk(work, [2])
+        work.update(dict.fromkeys(bench.STREAM_FIELDS, 0))
         tp.check_walk(work, [2])
         with self.assertRaisesRegex(ValueError, 'tree witness'):
             tp.check_walk(work, [2], [1])  # No seed could have supplied this blob.
