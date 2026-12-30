@@ -415,17 +415,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
         local: Option<&fori_odb::ObjectStore<H>>,
     ) -> Result<Self> {
         let mut plan = Self::default();
-        let default = [Spec::fetch(b"HEAD")?];
-        // Git builtin/fetch.c:get_ref_map always merges the implicit HEAD.
-        // branch.merge for a different remote only suppresses a configured refspec.
-        let implicit_head = explicit.is_empty() && configured.is_empty() && remote.merge.is_empty();
-        let specs = if !explicit.is_empty() {
-            explicit
-        } else if !configured.is_empty() || !remote.merge.is_empty() {
-            configured
-        } else {
-            &default
-        };
+        let specs = if explicit.is_empty() { configured } else { explicit };
         // Git builtin/fetch.c:add_merge_config resolves each branch.merge,
         // including short names in multi-head (octopus) configurations.
         let merges: Vec<_> = remote.merge.iter().filter_map(|name| list.resolve(name)).collect();
@@ -459,8 +449,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
                 if !selected.map_or_else(|| spec.matches(tip.name), |name| name == tip.name) {
                     continue;
                 }
-                let merge = implicit_head
-                    || !explicit.is_empty()
+                let merge = !explicit.is_empty()
                     || merges.iter().any(|target| target.name == tip.name)
                     || (i == 0 && !spec.wildcard() && !remote.has_merge);
                 if !excluded(specs, tip.name) {

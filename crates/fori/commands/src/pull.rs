@@ -113,7 +113,7 @@ impl Options {
                 raw if let Some(value) = raw.strip_prefix(b"--rebase=") => {
                     opts.rebase = Some(rebase_mode(Some(value), &mut interactive)?)
                 }
-                b"--no-write-fetch-head" | b"--no-porcelain" | b"--noshallow" | b"--no-stdin" => {
+                b"--no-write-fetch-head" | b"--no-porcelain" | b"--noshallow" | b"--no-stdin" | b"--no-prefetch" => {
                     eprintln!("error: unknown option `{}'", String::from_utf8_lossy(&arg.as_bytes()[2..]));
                     return Ok(None);
                 }

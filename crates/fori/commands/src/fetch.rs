@@ -64,6 +64,7 @@ struct Options {
     prune: Option<bool>,
     prune_tags: Option<bool>,
     prefetch: bool,
+    prefetch_explicit: bool,
     set_upstream: bool,
     refmap: bool,
     empty_refmap: bool,
@@ -248,7 +249,7 @@ fn execute_for<H: HashKind>(
                 }
             }
             b"-k" | b"--keep" => opts.keep = true,
-            b"--prefetch" => opts.prefetch = true,
+            b"--prefetch" | b"--no-prefetch" => opts.prefetch = opt == b"--prefetch",
             b"--update-shallow" => opts.update_shallow = true,
             b"--update-head-ok" | b"-u" => opts.update_head = true,
             b"--no-update-head-ok" => opts.update_head = false,
@@ -529,6 +530,21 @@ fn execute_for<H: HashKind>(
     } else {
         rest.map(explicit_spec).collect::<Result<Vec<_>>>()?
     };
+    let mut configured = if refmap.is_empty() {
+        remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?
+    } else {
+        refmap.into_iter().map(explicit_spec).collect::<Result<Vec<_>>>()?
+    };
+    // fetch_one adds the tag mapping before reading stdin. A named remote's
+    // mapping is opportunistic with explicit input; a literal URL's is primary.
+    if specs.is_empty() && opts.prune_tags == Some(true) {
+        let tag = Spec::fetch(b"refs/tags/*:refs/tags/*")?;
+        if !remote.configured(config) {
+            specs.push(tag);
+        } else if !opts.refmap {
+            configured.push(tag);
+        }
+    }
     let mut input = Vec::new();
     if stdin {
         const LIMIT: u64 = 64 * 1024 * 1024;
@@ -542,28 +558,16 @@ fn execute_for<H: HashKind>(
             specs.push(explicit_spec(line.strip_suffix(b"\n").unwrap_or(line))?);
         }
     }
-    let mut configured = if refmap.is_empty() {
-        remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?
-    } else {
-        refmap.into_iter().map(explicit_spec).collect::<Result<Vec<_>>>()?
-    };
-    if specs.is_empty() && opts.prune_tags == Some(true) {
-        let tag = Spec::fetch(b"refs/tags/*:refs/tags/*")?;
-        if configured.is_empty() || opts.refmap && !config::names(config).contains(remote.name) {
-            specs.push(tag);
-        } else {
-            configured.push(tag);
-        }
-    }
     let (explicit_maps, config_maps);
     if opts.prefetch {
-        opts.tags = Tags::None;
+        // do_fetch decides whether to follow HEAD before filtering refspecs.
+        opts.prefetch_explicit = !specs.is_empty();
         explicit_maps = prefetch(&specs);
-        config_maps = prefetch(&configured);
         specs = explicit_maps.iter().map(|v| Spec::fetch(v)).collect::<Result<_>>()?;
-        configured = config_maps.iter().map(|v| Spec::fetch(v)).collect::<Result<_>>()?;
-        if specs.is_empty() && configured.is_empty() {
-            return Ok(ExitStatus::Success);
+        // Git filters remote.fetch, not the separate --refmap override.
+        if !opts.refmap {
+            config_maps = prefetch(&configured);
+            configured = config_maps.iter().map(|v| Spec::fetch(v)).collect::<Result<_>>()?;
         }
     }
     let maintenance = maintenance_options(ctx, &opts)?;
@@ -630,6 +634,48 @@ fn forced_updates(config: &fori_repo::Config, opts: &mut Options, show_forced: O
 }
 
 impl Options {
+    fn plan<'a, H: HashKind>(
+        &self,
+        list: &'a Listing<H>,
+        remote: &Remote<'_>,
+        specs: &[Spec<'a>],
+        configured: &[Spec<'a>],
+        store: &fori_odb::ObjectStore<H>,
+    ) -> Result<Plan<'a, H>> {
+        // Prefetch still contacts the peer and applies the tag policy, but
+        // never falls back to an implicit HEAD after filtering the refspecs.
+        let head;
+        let specs = if !self.prefetch && specs.is_empty() && configured.is_empty() && remote.merge.is_empty() {
+            head = [Spec::fetch(b"HEAD")?];
+            &head[..]
+        } else {
+            specs
+        };
+        Plan::select(list, remote, specs, configured, self.tags, Some(store))
+    }
+
+    fn follow_head<'a>(
+        &self,
+        config: &'a fori_repo::Config,
+        remote: &'a Remote<'_>,
+        specs: &[Spec<'_>],
+        configured: &[Spec<'_>],
+    ) -> Result<FollowHead<'a>> {
+        if self.dry_run || self.prefetch_explicit || !specs.is_empty() || configured.is_empty() {
+            return Ok(FollowHead::Never);
+        }
+        let setting = remote
+            .field(config, b".followremotehead")?
+            .last()
+            .copied()
+            .or_else(|| config.get("fetch.followremotehead"))
+            .unwrap_or(b"create");
+        Ok(match FollowHead::parse(setting)? {
+            FollowHead::Warn(_) if self.quiet => FollowHead::Create,
+            policy => policy,
+        })
+    }
+
     fn negotiation_defaults(&mut self, config: &fori_repo::Config, remote: &Remote<'_>) -> Result<()> {
         if self.restrict.is_empty() {
             self.restrict = remote.field(config, b".negotiationrestrict")?.into_iter().map(<[u8]>::to_vec).collect();
@@ -936,21 +982,7 @@ fn fetch<H: HashKind>(
     let refs = effects::refs::store::<H>(ctx)?;
     let store = ctx.objects::<H>()?;
     let mut haves = receive::Haves::resolve(ctx, &store, &opts.restrict, &opts.include)?;
-    let follow = if !specs.is_empty() || configured.is_empty() || opts.dry_run || opts.prefetch {
-        FollowHead::Never
-    } else {
-        let config = &ctx.repo.config;
-        let setting = remote
-            .field(config, b".followremotehead")?
-            .last()
-            .copied()
-            .or_else(|| config.get("fetch.followremotehead"))
-            .unwrap_or(b"create");
-        match FollowHead::parse(setting)? {
-            FollowHead::Warn(_) if opts.quiet => FollowHead::Create,
-            policy => policy,
-        }
-    };
+    let follow = opts.follow_head(&ctx.repo.config, remote, &specs, &configured)?;
     let (list, mut session) = match peer {
         transfer::source::Peer::Wire(peer)
             if peer.is_v2()
@@ -1010,7 +1042,7 @@ fn fetch<H: HashKind>(
     let selection = if missing_sources {
         Err(Error::invalid("--refmap option is only meaningful with command-line refspec(s)"))
     } else {
-        Plan::select(&list, remote, &specs, &configured, opts.tags, Some(&store))
+        opts.plan(&list, remote, &specs, &configured, &store)
     };
     // Git opens FETCH_HEAD before constructing and checking the ref map.
     // Never truncate it for a preflight refusal of an unsupported operation.

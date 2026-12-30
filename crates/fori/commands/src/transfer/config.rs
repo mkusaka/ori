@@ -103,6 +103,10 @@ impl<'r> Remote<'r> {
         Self { name, url, merge: Vec::new(), has_merge: false, legacy: None }
     }
 
+    pub(crate) fn configured(&self, config: &Config) -> bool {
+        self.legacy.is_some() || ordered_names(config).any(|name| name == self.name)
+    }
+
     pub(crate) fn alias_fetch<'a>(&self, config: &'a Config) -> Result<Vec<&'a [u8]>> {
         if self.legacy.is_none()
             && let Some(alias) = push_tracking(config, self.name)?

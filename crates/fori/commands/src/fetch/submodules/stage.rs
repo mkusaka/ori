@@ -3,7 +3,7 @@ use super::{
     fetch_head, receive, report, revision, transfer, updates,
 };
 use crate::transfer::{
-    map::{Entry, Listing, Plan},
+    map::{Entry, Listing},
     updates::{Action, Decided, FollowHead, Publication},
 };
 use effects::claim::Claimed;
@@ -128,7 +128,6 @@ pub(super) fn prepare<H: HashKind>(
             && (opts.filter.is_some() || opts.existing_promises || opts.prune == Some(true))
         || opts.auto_filter && opts.filter.is_none()
         || opts.update_shallow && (opts.integrate != crate::fetch::Integration::None || opts.dry_run)
-        || opts.prefetch
         || opts.set_upstream
         || opts.register
         || opts.refetch
@@ -148,7 +147,7 @@ pub(super) fn prepare<H: HashKind>(
     if session.shallow() && !opts.update_shallow {
         return Err(Error::unsupported("shallow source"));
     }
-    let plan = Plan::select(&list, remote, &specs, &configured, opts.tags, Some(&store))?;
+    let plan = opts.plan(&list, remote, &specs, &configured, &store)?;
     let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, opts.force, opts.update_head)?;
     let stale = super::super::stale_refs(ctx, &*refs, &list, &opts, &specs, &configured)?;
     if stale.iter().any(|(name, id)| observed.get(name) != Some(id)) {
@@ -265,20 +264,10 @@ pub(super) fn prepare<H: HashKind>(
     }
     check_writes(ctx, &opts, &rows)?;
     let widths = super::super::display_widths(ctx, &store, &opts, &rows)?;
-    let head = if !specs.is_empty() || configured.is_empty() || opts.dry_run {
-        None
-    } else {
-        let follow = remote
-            .field(&ctx.repo.config, b".followremotehead")?
-            .last()
-            .copied()
-            .or_else(|| ctx.repo.config.get("fetch.followremotehead"))
-            .unwrap_or(b"create");
-        match FollowHead::parse(follow)? {
-            FollowHead::Never => None,
-            FollowHead::Create => list.unique_head().map(<[u8]>::to_vec),
-            _ => return Err(Error::unsupported("recursive fetch followRemoteHEAD policy")),
-        }
+    let head = match opts.follow_head(&ctx.repo.config, remote, &specs, &configured)? {
+        FollowHead::Never => None,
+        FollowHead::Create => list.unique_head().map(<[u8]>::to_vec),
+        _ => return Err(Error::unsupported("recursive fetch followRemoteHEAD policy")),
     };
     let shallow =
         opts.update_shallow.then(|| transfer::shallow::Boundary::staged(shallow, scratch.path())).transpose()?;
