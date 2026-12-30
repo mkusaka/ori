@@ -1,6 +1,7 @@
 """Offline planning checks. No fixtures, compilers or benchmark processes."""
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from textwrap import dedent
 import unittest
 
 from check_samples import check, summarize
+from client_receipt import record, verify
 
 
 HERE = Path(__file__).resolve().parent
@@ -48,6 +50,16 @@ class BenchInventory(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.results = {LINUX: 'success', MAC: 'success'}
+        self.clients = {}
+        self.producers = {}
+        for system, host in [(LINUX, 'aarch64-unknown-linux-gnu'), (MAC, 'aarch64-apple-darwin')]:
+            client = self.root / 'target' / host / 'release/fori'
+            client.parent.mkdir(parents=True)
+            client.write_text(system)
+            self.clients[system] = client
+            digest = hashlib.sha256(system.encode()).hexdigest()
+            manifest = f'{digest}  target/{host}/release/fori\n'
+            self.producers[system] = hashlib.sha256(manifest.encode()).hexdigest()
         self.replicas = [dict(os=os_name, job=1) for os_name in self.results]
         self.shards = [dict(id='hour-go'), dict(id='hour-linux')]
         for os_name in self.results:
@@ -84,7 +96,8 @@ class BenchInventory(unittest.TestCase):
 
     def summary(self, ref='fori-ci/bench-hour-1', download='success'):
         with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
-            code = summarize(self.root, self.replicas, self.shards, self.results, 'a' * 40, ref, download)
+            code = summarize(self.root, self.replicas, self.shards, self.results, 'a' * 40, ref, download,
+                             '123', self.producers)
         return code, output.getvalue(), errors.getvalue()
 
     def samples(self):
@@ -92,6 +105,87 @@ class BenchInventory(unittest.TestCase):
         for path in self.root.glob('raw-*/samples.json'):
             path.write_text(json.dumps([dict(name=path.parent.name, group='test', reference='plain',
                                              cold=False, state='failed', error='fixture')]))
+            system = LINUX if path.parent.name.startswith('raw-ubuntu-') else MAC
+            self.receipt(path.parent, system)
+
+    def receipt(self, directory, system):
+        record(directory, self.clients[system], self.root, directory.name, '123', 'a' * 40, self.producers[system])
+
+    def test_receipt_cli_matches_native_manifest_through_release_link(self):
+        crate = self.root / 'crates/fori'
+        crate.mkdir(parents=True)
+        (self.root / 'target').rename(crate / 'target')
+        link = crate / 'target/release/fori'
+        link.parent.mkdir()
+        link.symlink_to('../aarch64-apple-darwin/release/fori')
+        manifest = subprocess.check_output(['shasum', '-a', '256', 'target/aarch64-apple-darwin/release/fori'],
+                                          cwd=crate)
+        producer = hashlib.sha256(manifest).hexdigest()
+        digest = hashlib.sha256(MAC.encode()).hexdigest()
+        samples = self.root / 'samples.json'
+        samples.write_text(json.dumps([dict(host=dict(candidate_sha256=digest))]))
+        env = dict(self.environment(), FORI=str(link), SAMPLE_NAME=self.root.name, PRODUCER=producer)
+        subprocess.run([sys.executable, '-B', HERE / 'client_receipt.py'], env=env, cwd=self.root, check=True)
+        verify(samples, '123', 'a' * 40, producer)
+        receipt = json.loads((self.root / 'client.json').read_text())
+        self.assertEqual(receipt['client'], 'target/aarch64-apple-darwin/release/fori')
+        self.assertNotIn(str(self.root), str(receipt))
+
+    def test_post_measurement_hash_must_match_both_producer_and_sample(self):
+        directory = self.root / 'raw-macos-26-1-hour-go'
+        samples = directory / 'samples.json'
+        digest = hashlib.sha256(MAC.encode()).hexdigest()
+        samples.write_text(json.dumps([dict(host=dict(candidate_sha256=digest)),
+                                       dict(host=dict(candidate_sha256='0' * 64))]))
+        with self.assertRaisesRegex(ValueError, 'sample candidate'):
+            self.receipt(directory, MAC)
+        samples.write_text(json.dumps([dict(host=dict(candidate_sha256=digest))]))
+        client = self.clients[MAC]
+        client.write_text('changed')
+        with self.assertRaisesRegex(ValueError, 'native producer'):
+            self.receipt(directory, MAC)
+        self.assertFalse((directory / 'client.json').exists())
+        client.write_text(MAC)
+        self.receipt(directory, MAC)
+        with self.assertRaises(FileExistsError):
+            self.receipt(directory, MAC)
+
+    def test_receipts_are_specific_to_replica_run_head_and_producer(self):
+        self.samples()
+        directory = self.root / 'raw-macos-26-1-hour-go'
+        path = directory / 'samples.json'
+        for run, head, system in [('456', 'a' * 40, MAC), ('123', 'b' * 40, MAC), ('123', 'a' * 40, LINUX)]:
+            with self.subTest(run=run, head=head, system=system), self.assertRaises(ValueError):
+                verify(path, run, head, self.producers[system])
+        (directory / 'client.json').write_bytes(b' ' * 4097)
+        with self.assertRaisesRegex(ValueError, 'oversized'):
+            verify(path, '123', 'a' * 40, self.producers[MAC])
+        other = self.root / 'raw-macos-26-1-hour-linux/client.json'
+        (directory / 'client.json').write_bytes(other.read_bytes())
+        code, report, errors = self.summary()
+        self.assertEqual(code, 1)
+        self.assertIn('wrong replica', errors)
+        self.assertNotIn(directory.name, report)
+        self.assertIn('raw-macos-26-1-hour-linux', report)
+
+    def test_missing_receipt_and_replaced_samples_cannot_reach_the_join(self):
+        self.samples()
+        (self.root / 'raw-ubuntu-24.04-arm-1-hour-go/client.json').unlink()
+        (self.root / 'raw-ubuntu-24.04-arm-1-hour-linux/samples.json').write_text('[{}]')
+        code, report, errors = self.summary()
+        self.assertEqual(code, 1)
+        self.assertEqual(errors.count('invalid client receipt'), 2)
+        self.assertIn('sample bytes differ', errors)
+        self.assertIn('No planned samples returned', report)
+        self.assertIn('raw-macos-26-1-hour-go', report)
+
+    def replace_for_join_error(self, path, content):
+        # Keep the transport checks valid while exercising malformed input at the join itself.
+        path.write_text(content)
+        receipt = path.with_name('client.json')
+        data = json.loads(receipt.read_text())
+        data['samples_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+        receipt.write_text(json.dumps(data))
 
     def test_unplanned_samples_never_contribute_to_statistics(self):
         self.samples()
@@ -117,7 +211,7 @@ class BenchInventory(unittest.TestCase):
     def test_second_join_cannot_erase_first_or_leave_a_partial_table(self):
         self.samples()
         # Missing group fails after the join has printed the table header.
-        (self.root / 'raw-macos-26-1-hour-go/samples.json').write_text('[{"name":"bad"}]')
+        self.replace_for_join_error(self.root / 'raw-macos-26-1-hour-go/samples.json', '[{"name":"bad"}]')
         result = subprocess.run([sys.executable, HERE / 'check_samples.py', '--summary'],
                                 cwd=self.root, env=self.environment(), capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
@@ -145,7 +239,8 @@ class BenchInventory(unittest.TestCase):
 
     def environment(self):
         return dict(os.environ, REPLICAS=json.dumps(self.replicas), SHARDS=json.dumps(self.shards),
-                    GITHUB_STEP_SUMMARY='step.md', GITHUB_OUTPUT='outputs', GITHUB_SHA='a' * 40,
+                    GITHUB_STEP_SUMMARY='step.md', GITHUB_OUTPUT='outputs', GITHUB_SHA='a' * 40, GITHUB_RUN_ID='123',
+                    LINUX_PRODUCER=self.producers[LINUX], MACOS_PRODUCER=self.producers[MAC],
                     GITHUB_REF_NAME='fori-ci/bench-hour-1', LINUX='success', MACOS='success', DOWNLOAD='success')
 
     def test_workflow_publishes_the_other_platform_without_hiding_join_failure(self):
@@ -155,7 +250,7 @@ class BenchInventory(unittest.TestCase):
         self.assertIn("!cancelled() && steps.report.outputs.ready == 'true'", block)
         script = dedent(block.split('run: |\n', 1)[1].split('      - if:', 1)[0])
         (self.root / 'crates').symlink_to(HERE.parents[1], target_is_directory=True)
-        (self.root / 'raw-ubuntu-24.04-arm-1-hour-go/samples.json').write_text('invalid')
+        self.replace_for_join_error(self.root / 'raw-ubuntu-24.04-arm-1-hour-go/samples.json', 'invalid')
 
         def run():
             return subprocess.run(['bash', '-e', '-c', script], env=self.environment(), cwd=self.root,
