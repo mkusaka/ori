@@ -2016,6 +2016,54 @@ def filter_peer(r):
         check(original.exists() and (dest / 'peer').exists(), 'retired after loss of external index')
 
 
+@case('index-duplicate-before')
+@case('index-duplicate-after')
+def index_duplicate(r):
+    # Both commits already exist loose. The native protection index must
+    # become visible before the incoming one, while its own pin is live.
+    data = r.run('pack-objects --stdout --revs', b'HEAD\n')
+    data.check_returncode()
+    digest = data.stdout[-len(r.b)//2:].hex()
+    primary = r.packs / f'pack-{digest}.idx'
+    before = r.name == 'index-duplicate-before'
+    fail = before and r.exe != GIT
+    saved = []
+
+    def replace():
+        if r.exe == GIT:
+            # Git installs the incoming pack first without a temporary pin.
+            pin = primary.with_suffix('.keep')
+        else:
+            pin, = r.packs.glob('*.keep')
+            idx = pin.with_suffix('.idx')
+            check(idx != primary and not primary.exists(), 'incoming index visible before protection')
+            check(pin.with_suffix('.promisor').read_bytes() == b'', 'missing protection marker')
+            check(idx.exists() != before, 'wrong protection publication order')
+            pin.rename(r.base / 'old-pin')
+        pin.write_bytes(b'peer\n')
+        saved.append((pin, pin.stat().st_ino))
+
+    cmd = 'index-pack --stdin --rev-index --promisor=original'
+    receipt = b'pack\t' + digest.encode() + b'\n'
+    status, _ = r.overlap(cmd, 'after-link .rev' if fail else 'after-link .idx', 'branch peer',
+                          pause_candidate=True, stdin=data.stdout, receipt=replace,
+                          success=(not fail, True), expected_stdout=b'' if fail else receipt)
+    pin, inode = saved[0]
+    if fail:
+        check(status == 128 and not primary.exists(), 'incoming promise escaped failed protection')
+        check(not pin.with_suffix('.idx').exists(), 'published through a replaced pin')
+        retry = r.run(cmd, data.stdout, r.exe)
+        check(not retry.returncode and retry.stdout == receipt, 'protection retry failed')
+    check(pin.stat().st_ino == inode and pin.read_bytes() == b'peer\n', 'lost peer pin')
+    check(list(r.packs.glob('*.keep')) == [pin], 'extra protection pin')
+    check(primary.with_suffix('.promisor').read_bytes() == b'original\n', 'lost incoming marker')
+    check(primary.exists() and primary.with_suffix('.pack').read_bytes() == data.stdout, 'wrong incoming pack')
+    extra, = set(r.packs.glob('*.idx')) - {primary}
+    rows = r.git('show-index', extra.read_bytes()).splitlines()
+    check(len(rows) == 1 and rows[0].split()[1] == r.a.encode(), 'wrong protected parent')
+    check(extra.with_suffix('.promisor').read_bytes() == b'', 'wrong protected marker')
+
+
 @case('index-promise-lock')
 @case('index-promise-peer')
 def index_promise(r):

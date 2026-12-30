@@ -1069,6 +1069,88 @@ def check_index_promisor(repo, tool):
     git('fsck', '--full', '--strict')
 
 
+def check_index_duplicate(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    git('config', 'remote.origin.promisor', 'true')
+    empty = case == 'index-duplicate-empty'
+    entries = []
+    if not empty:
+        blob = git('hash-object', '-w', '--stdin', data=b'content').strip()
+        entries.append(blob)
+    tree = git('mktree', data=b'' if empty else b'100644 blob ' + blob + b'\tf\n').strip()
+    entries.append(tree)
+    commits = []
+    for i in range(4):
+        parents = commits[-1:]
+        if case == 'index-duplicate-merge':
+            # The two siblings reference the same root. Emit that root once.
+            parents = [commits[0]] if i == 2 else commits[1:] if i == 3 else parents
+        flags = [arg for parent in parents for arg in ('-p', parent.decode())]
+        commits.append(git('commit-tree', tree.decode(), '-m', str(i), *flags).strip())
+    entries.extend(commits)
+    incoming = entries.copy()
+    if case == 'index-duplicate-external':
+        incoming.remove(commits[0])
+    data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(reversed(incoming)) + b'\n')
+    digest = data[-hashlib.new(repo.algo).digest_size:].hex()
+    primary = directory / f'pack-{digest}.idx'
+    protected = set(commits[:-1])
+    if empty:
+        protected.add(tree)
+    if case in ('index-duplicate-packed', 'index-duplicate-marked'):
+        source = git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(entries) + b'\n').strip().decode()
+        assert source != digest
+        pack = directory / f'pack-{source}.pack'
+        os.utime(pack, (1500000000, 1500000000))
+        if case == 'index-duplicate-marked':
+            pack.with_suffix('.promisor').write_bytes(b'peer\n')
+            protected.clear()
+        git('prune-packed')
+    elif case in ('index-duplicate-fresh', 'index-duplicate-tip'):
+        # Neither a new tip nor a direct blob is a parent or tree lookup.
+        missing = entries if case == 'index-duplicate-fresh' else [commits[-1], blob]
+        for oid in missing:
+            name = oid.decode()
+            (directory.parent / name[:2] / name[2:]).unlink()
+        if case == 'index-duplicate-fresh':
+            protected.clear()
+    before = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+    args = ['index-pack', '--stdin', '--promisor=original']
+    for attempt in range(2):
+        code, out, err = repo.call(tool, args, data)
+        assert (code, out) == (0, b'pack\t' + digest.encode() + b'\n'), (code, out, err)
+        assert primary.with_suffix('.pack').read_bytes() == data
+        assert primary.with_suffix('.promisor').read_bytes() == b'original\n'
+        for path, saved in before.items():
+            assert (path.stat().st_ino, path.read_bytes()) == saved
+        extra = []
+        for idx in directory.glob('*.idx'):
+            git('verify-pack', str(idx))
+            rows = git('show-index', data=idx.read_bytes()).splitlines()
+            ids = {row.split()[1] for row in rows}
+            assert len(ids) == len(rows)
+            if idx == primary:
+                assert ids == set(incoming)
+            elif idx not in before:
+                assert idx.with_suffix('.promisor').read_bytes() == b''
+                extra.append(ids)
+        if empty and attempt and tool == repo.git:
+            # Git also repacks its virtual tree by itself on the second write.
+            assert len(extra) == 2 and {tree} in extra and protected in extra, extra
+        else:
+            assert extra == ([protected] if protected else []), (case, attempt, extra, protected)
+        assert not list(directory.glob('*.keep')) and not list(directory.glob('*.lock'))
+        if not attempt:
+            first = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+            git('prune-packed')
+        elif tool != repo.git:
+            assert {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()} == first
+        assert objects(repo) == set(entries)
+        git('fsck', '--strict', '--full')
+
+
 def check_index_local_links(repo, tool):
     git = repo.setup
     directory = repo.root / '.git/objects/pack'
@@ -5693,6 +5775,14 @@ def main():
                   'stale-pack-bitmap',
                   'index-promisor',
                   'index-local-links',
+                  'index-duplicate-loose',
+                  'index-duplicate-merge',
+                  'index-duplicate-empty',
+                  'index-duplicate-external',
+                  'index-duplicate-packed',
+                  'index-duplicate-marked',
+                  'index-duplicate-fresh',
+                  'index-duplicate-tip',
                   'index-partial-links',
                   'index-promisor-boundary',
                   'pack-best-effort',
@@ -5858,6 +5948,8 @@ def main():
                 check_auto_temp(repo, args.fori.resolve())
             elif case == 'index-promisor':
                 check_index_promisor(repo, args.fori.resolve())
+            elif case.startswith('index-duplicate-'):
+                check_index_duplicate(repo, args.fori.resolve(), case)
             elif case == 'index-local-links':
                 check_index_local_links(repo, args.fori.resolve())
             elif case == 'index-promisor-boundary':

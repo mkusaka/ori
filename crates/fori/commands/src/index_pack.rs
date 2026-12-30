@@ -46,6 +46,9 @@ impl<H: HashKind> Connectivity<H> for Links<'_, H> {
     fn received(&mut self, _: Id<H>, kind: ObjectKind, _: Option<&[u8]>) {
         self.tag = kind == ObjectKind::Tag;
     }
+    fn local_link(&mut self, id: &Id<H>) {
+        self.local.push(*id);
+    }
     fn check(&mut self, id: &Id<H>, kind: ObjectKind) -> Result<()> {
         match self.history.check(id, kind) {
             Err(e) if self.promisor && matches!(e.reason(), Reason::Missing(_)) => return Ok(()),

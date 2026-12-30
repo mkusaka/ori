@@ -422,17 +422,32 @@ impl<H: HashKind> Resolver<'_, H> {
         options: &ReceiveOptions,
         store: &crate::ObjectStore<H>,
         fetch: bool,
+        local: &mut [super::existing::CopyState],
     ) -> Result<()> {
+        use super::existing::CopyState;
         let fsck = options.strict || options.fsck_objects;
         let mut special = BTreeSet::new();
         let suppressed = Fsck { suppress: true, ..Default::default() };
-        let check = |links: &mut C, source: Option<&Id<H>>, id, expected| {
+        let mut all_local = !local.is_empty();
+        let mut check = |links: &mut C, source: Option<&Id<H>>, id, expected| {
             if !options.strict && !fetch {
                 return Ok(());
             }
             if let Some(&index) = self.ids.get(&id) {
                 if items.get(index).and_then(|item| item.resolved).ok_or_else(invalid)?.1 != expected {
                     return Err(Error::corrupt("object link type mismatch"));
+                }
+                // A missing target can refresh Git's pack list. Only reproduce
+                // duplicate roots when all internal non-blob targets were local.
+                if all_local && expected != ObjectKind::Blob {
+                    let copy = local.get_mut(index).ok_or_else(invalid)?;
+                    if matches!(copy, CopyState::Absent) {
+                        all_local = false;
+                    } else if source.is_some() && (expected == ObjectKind::Commit || id == store.empty_tree) {
+                        // The child walk emits explicit parents but stops at marked
+                        // trees, except for the virtual empty tree.
+                        *copy = CopyState::Protect;
+                    }
                 }
                 Ok(())
             } else if let Some(commit) = source
@@ -478,6 +493,13 @@ impl<H: HashKind> Resolver<'_, H> {
         }
         if fsck {
             self.check_special(store, items, special, &options.fsck, options.promisor.is_some())?;
+        }
+        if all_local {
+            for (item, copy) in items.iter().zip(local) {
+                if matches!(copy, CopyState::Protect) {
+                    links.local_link(&item.resolved.ok_or_else(invalid)?.0);
+                }
+            }
         }
         Ok(())
     }

@@ -3,6 +3,12 @@ use crate::{ObjectStore, index::PackStamp, loose_path};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use std::io::{self, BufReader, Read, Write};
 
+pub(super) enum CopyState {
+    Absent,
+    Local,
+    Protect,
+}
+
 struct Compare<R> {
     input: R,
     differs: bool,
@@ -37,12 +43,14 @@ fn check<H: HashKind>(store: &ObjectStore<H>, id: &Id<H>, kind: ObjectKind, inpu
     Ok(())
 }
 impl<H: HashKind> Resolver<'_, H> {
+    /// Record byte-checked local copies only for promisor link selection.
     pub(super) fn check_existing(
         &self,
         store: &ObjectStore<H>,
         items: &[Item<H>],
         source: Option<Id<H>>,
-    ) -> Result<()> {
+        promisor: bool,
+    ) -> Result<Vec<CopyState>> {
         let indexes = store.indexes(true)?;
         // An empty receiver has no fanout directories. Avoid one failed stat per incoming object.
         let fanout = store.fanout()?;
@@ -59,7 +67,7 @@ impl<H: HashKind> Resolver<'_, H> {
                 }
             }
         } else if !fanout.contains(&true) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // verify-pack on a repository pack has just inflated and hashed
         // that pack. Its own index is not a second copy of the object.
@@ -70,6 +78,7 @@ impl<H: HashKind> Resolver<'_, H> {
                 index.checksum() == checksum && index.path.metadata().is_ok_and(|meta| PackStamp::from(meta) == stamp)
             })
         });
+        let mut local = Vec::new();
         for (key, item) in items.iter().enumerate() {
             let (id, kind) = item.resolved.ok_or_else(invalid)?;
             let first = usize::from(*id.as_bytes().first().ok_or_else(invalid)?);
@@ -93,6 +102,9 @@ impl<H: HashKind> Resolver<'_, H> {
                     }
                 }
             }
+            if promisor {
+                local.push(if found { CopyState::Local } else { CopyState::Absent });
+            }
             if !found {
                 continue;
             }
@@ -104,6 +116,6 @@ impl<H: HashKind> Resolver<'_, H> {
                 check(store, &id, kind, bytes.as_slice())?;
             }
         }
-        Ok(())
+        Ok(local)
     }
 }

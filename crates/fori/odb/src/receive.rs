@@ -33,6 +33,8 @@ pub trait Connectivity<H: HashKind> {
 
     /// Observe a resolved pack member during link verification. Blobs have no edges.
     fn received(&mut self, _id: Id<H>, _kind: ObjectKind, _body: Option<&[u8]>) {}
+    /// An internal promisor edge eligible for a separate local copy, not an external dependency.
+    fn local_link(&mut self, _id: &Id<H>) {}
 
     /// A shallow boundary may omit parents, never the tree or a tag target.
     fn check_parent(&mut self, _commit: &Id<H>, parent: &Id<H>) -> Result<()> {

@@ -773,7 +773,8 @@ fn select<H: HashKind>(
         let marked;
         let mode = match &plan.filter {
             None if plan.best_effort => {
-                marked = marked_members(store, ctx.repo.config.boolean("core.multipackindex", true)?)?;
+                marked =
+                    marked_members(store, ctx.repo.config.boolean("core.multipackindex", true)?, &mut HashSet::new())?;
                 Walk::BestEffort(&marked)
             }
             Some(filter) => Walk::Filtered(filter),
@@ -985,7 +986,11 @@ pub(super) fn cruft_closure<H: HashKind>(
 
 // Best-effort exclusion uses physical membership, not the missing edges
 // promised by a pack. A marker is meaningful even without remote config.
-fn marked_members<H: HashKind>(store: &ObjectStore<H>, midx: bool) -> Result<HashSet<Id<H>>> {
+fn marked_members<H: HashKind>(
+    store: &ObjectStore<H>,
+    midx: bool,
+    pending: &mut HashSet<Id<H>>,
+) -> Result<HashSet<Id<H>>> {
     use crate::prune_packed::{Stamp, midx_catalogs};
     let mut marked = HashSet::new();
     // Apply the lowest priority copies first. A local pack beats any
@@ -999,7 +1004,15 @@ fn marked_members<H: HashKind>(store: &ObjectStore<H>, midx: bool) -> Result<Has
             markers.push(marker);
             if marker.is_some() {
                 pack.verify_source()?;
-                pack.mark(&mut marked)?;
+                // Any verified marked copy satisfies a duplicate request, even
+                // when a different pack owns the lookup (e.g. after a retry).
+                for row in 0..pack.catalog.count() {
+                    let id = pack.catalog.id(row)?;
+                    if !pending.is_empty() {
+                        pending.remove(&id);
+                    }
+                    marked.insert(id);
+                }
             } else if !marked.is_empty() {
                 for row in 0..pack.catalog.count() {
                     marked.remove(&pack.catalog.id(row)?);
@@ -1044,12 +1057,21 @@ pub(super) fn local_dependencies<H: HashKind>(
     mut roots: Vec<Id<H>>,
     midx: bool,
 ) -> Result<Vec<Id<H>>> {
-    let marked = marked_members(store, midx)?;
-    // index-pack only feeds local, unmarked outgoing links to pack-objects.
-    roots.retain(|id| !marked.contains(id));
-    let mut seen = incoming.collect();
+    let mut seen: HashSet<_> = incoming.collect();
+    let mut pending = roots.iter().copied().filter(|id| seen.contains(id)).collect();
+    let marked = marked_members(store, midx, &mut pending)?;
+    // Keep the incoming boundary intact. Explicit internal roots are emitted
+    // once, without expanding through the as-yet unpublished pack.
+    let mut copies = Vec::new();
+    roots.retain(|id| {
+        if pending.remove(id) {
+            copies.push(*id);
+        }
+        !seen.contains(id) && !marked.contains(id)
+    });
     let mut history = History::new(store, Default::default());
-    walk(store, &mut history, &roots, &mut seen, None, |_| Ok(true), Walk::BestEffort(&marked))
+    copies.extend(walk(store, &mut history, &roots, &mut seen, None, |_| Ok(true), Walk::BestEffort(&marked))?);
+    Ok(copies)
 }
 
 enum Walk<'a, H: HashKind> {

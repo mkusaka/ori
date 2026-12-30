@@ -101,10 +101,10 @@ impl<'a, H: HashKind> Received<'a, H> {
             }
         }
         let source = matches!(self.source, Source::Existing(_)).then_some(self.batch.checksum);
-        resolver.check_existing(self.store, items, source)?;
+        let mut local = resolver.check_existing(self.store, items, source, self.options.promisor.is_some())?;
         let check_links = tips.is_some() || self.options.promisor.is_some();
         if check_links || self.options.strict || self.options.fsck_objects {
-            resolver.strict(items, links, &self.options, self.store, check_links)?;
+            resolver.strict(items, links, &self.options, self.store, check_links, &mut local)?;
         }
         if let Some(tips) = tips {
             let mut local = self.store.reader();
