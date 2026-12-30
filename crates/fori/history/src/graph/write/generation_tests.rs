@@ -1,0 +1,132 @@
+use super::{Generation, MAX_LEVEL, Plan, Row};
+use fori_core::{Id, Result, Sha1};
+use std::cell::Cell;
+
+thread_local! {
+    pub(super) static EDGES: Cell<usize> = const { Cell::new(0) };
+    pub(super) static STEPS: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn observe<T>(frames: &[T]) {
+    PEAK.set(PEAK.get().max(std::mem::size_of_val(frames)));
+}
+
+fn plan(parents: &[Vec<u32>]) -> Plan<'static, Sha1> {
+    let mut edges = Vec::new();
+    let mut rows = Vec::new();
+    for (index, list) in parents.iter().enumerate() {
+        let start = edges.len();
+        edges.extend(list);
+        rows.push(Row {
+            id: Id::null(),
+            tree: Id::null(),
+            position: index as u32,
+            parents: start..edges.len(),
+            generation: Generation::default(),
+            time: (index as u64 * 31) % 101,
+        });
+    }
+    Plan { base: None, start: 0, rows, edges, order: Vec::new() }
+}
+
+#[test]
+fn linear_generations_need_no_extra_frames_or_edge_replays() -> Result<()> {
+    let mut parents: Vec<_> = (1..129).map(|p| vec![p]).collect();
+    parents.push(Vec::new());
+    let mut graph = plan(&parents);
+    PEAK.set(0);
+    EDGES.set(0);
+    graph.generations()?;
+    eprintln!("129 rows: {} auxiliary frame bytes, {} edge reads", PEAK.get(), EDGES.get());
+    assert_eq!(PEAK.get(), 0);
+    assert_eq!(EDGES.get(), 128);
+    assert_eq!(STEPS.get(), 257);
+    assert_eq!(graph.rows[0].generation.level, 129);
+    assert!(graph.order.is_empty());
+    Ok(())
+}
+
+#[test]
+fn nested_merges_resume_after_the_exact_parent_and_keep_both_maxima() -> Result<()> {
+    for seed in 0..32u32 {
+        let mut state = seed;
+        let mut parents = Vec::new();
+        for child in 0..65u32 {
+            let mut edges = Vec::new();
+            if child < 64 {
+                edges.push(child + 1);
+                for _ in 0..(state % 5) {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    edges.push(child + 1 + state % (64 - child));
+                }
+                if child % 2 == 0 {
+                    edges.reverse();
+                }
+            }
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            parents.push(edges);
+        }
+        let mut graph = plan(&parents);
+        let mut expected = vec![(0u32, 0u64); parents.len()];
+        for (child, list) in parents.iter().enumerate().rev() {
+            let level = list.iter().map(|&p| expected[p as usize].0).max().unwrap_or(0) + 1;
+            let date = list.iter().map(|&p| expected[p as usize].1).max().unwrap_or(0) + 1;
+            expected[child] = (level, date.max(graph.rows[child].time));
+        }
+        EDGES.set(0);
+        graph.generations()?;
+        assert_eq!(graph.rows.iter().map(|r| (r.generation.level, r.generation.date)).collect::<Vec<_>>(), expected);
+        assert_eq!(EDGES.get(), graph.edges.len());
+        assert!(graph.order.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_merges_and_disconnected_tips_reuse_the_path_buffer() -> Result<()> {
+    let mut parents = vec![(1..=64).collect()];
+    parents.resize(65, Vec::new());
+    parents.push(vec![0, 63, 66]);
+    parents.push(vec![67]);
+    parents.push(Vec::new());
+    let mut graph = plan(&parents);
+    EDGES.set(0);
+    PEAK.set(0);
+    graph.generations()?;
+    assert_eq!(graph.rows[0].generation.level, 2);
+    assert_eq!(graph.rows[65].generation.level, 3);
+    assert_eq!(EDGES.get(), 68);
+    assert_eq!(STEPS.get(), 68 + 66);
+    assert_eq!(PEAK.get(), size_of::<(usize, Generation)>());
+    assert!(graph.order.is_empty());
+    let buffer = graph.order.as_ptr();
+    graph.order.extend(0..graph.rows.len());
+    assert_eq!(graph.order.as_ptr(), buffer);
+    Ok(())
+}
+
+#[test]
+fn resumed_merges_preserve_separate_level_and_date_sources() -> Result<()> {
+    let mut graph = plan(&[vec![1, 2, 3, 1], vec![], vec![4], vec![], vec![]]);
+    graph.rows[1].generation = Generation { level: MAX_LEVEL, date: 5 };
+    graph.rows[3].time = 500;
+    graph.rows[4].time = 700;
+    graph.generations()?;
+    assert_eq!(graph.rows[0].generation.level, MAX_LEVEL);
+    assert_eq!(graph.rows[0].generation.date, 702);
+    assert_eq!(graph.rows[2].generation.date, 701);
+    assert_eq!(graph.rows[3].generation.date, 500);
+    Ok(())
+}
+
+#[test]
+fn invalid_parent_cycles_and_date_overflow_still_fail() {
+    for parents in [vec![vec![0]], vec![vec![1, 2], vec![], vec![3], vec![1, 0]]] {
+        assert_eq!(plan(&parents).generations().unwrap_err().to_string(), "corrupt data: cycle in commit ancestry");
+    }
+    assert!(plan(&[vec![1]]).generations().is_err());
+    let mut graph = plan(&[vec![1], vec![]]);
+    graph.rows[1].generation = Generation { level: MAX_LEVEL, date: u64::MAX };
+    assert!(graph.generations().is_err());
+}

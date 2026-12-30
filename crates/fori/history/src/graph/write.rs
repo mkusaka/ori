@@ -130,6 +130,9 @@ impl<H: HashKind> Graph<H> {
     }
 }
 
+#[cfg(test)]
+mod generation_tests;
+
 impl<'a, H: HashKind> Plan<'a, H> {
     fn intern(&mut self, slots: &mut HashMap<Id<H>, u32>, id: Id<H>) -> Result<u32> {
         if let Some(&pos) = slots.get(&id) {
@@ -198,59 +201,85 @@ impl<'a, H: HashKind> Plan<'a, H> {
     fn collect(store: &ObjectStore<H>, tips: &[Id<H>], base: Option<&'a Graph<H>>) -> Result<Self> {
         let mut plan = Self::discover(store, tips, base, usize::MAX)?;
         let start = plan.start;
-        plan.order = (0..plan.rows.len()).collect();
+        plan.generations()?;
+        plan.order.extend(0..plan.rows.len());
         plan.order.sort_unstable_by_key(|&i| plan.rows.get(i).map(|row| row.id));
         for (rank, &i) in plan.order.iter().enumerate() {
             plan.rows.get_mut(i).ok_or_else(invalid)?.position = (start + rank) as u32;
         }
-        plan.generations()?;
         Ok(plan)
     }
 
     fn generations(&mut self) -> Result<()> {
-        // level == 0 is unseen; HIGH is on the current path. Resume each
-        // parent range where it stopped, even for very wide merges.
-        // One DFS step ends on descent to an unseen parent or on completion
-        // of the row, not on each edge examined in a wide merge.
+        // Borrow the future sort buffer for the active path. Only merges
+        // need a continuation: a single parent completes its child directly.
+        let path = &mut self.order;
+        debug_assert!(path.is_empty());
+        path.reserve_exact(self.rows.len());
+        let mut merges = Vec::new();
         let mut steps = 0usize;
-        let mut stack = Vec::new();
-        for i in 0..self.rows.len() {
-            let row = self.rows.get_mut(i).ok_or_else(invalid)?;
+        for mut index in 0..self.rows.len() {
+            let row = self.rows.get_mut(index).ok_or_else(invalid)?;
             if row.generation.level != 0 {
                 continue;
             }
             row.generation.level = HIGH;
-            stack.push((i, row.parents.clone(), Generation::default()));
-            while let Some((index, range, maximum)) = stack.last_mut() {
-                let Some(edge) = range.clone().next() else {
-                    let row = self.rows.get_mut(*index).ok_or_else(invalid)?;
+            let mut range = row.parents.clone();
+            let mut maximum = Generation::default();
+            loop {
+                let parent = if let Some(edge) = range.next() {
+                    #[cfg(test)]
+                    generation_tests::EDGES.set(generation_tests::EDGES.get() + 1);
+                    let pos = *self.edges.get(edge).ok_or_else(invalid)? as usize;
+                    if let Some(local) = pos.checked_sub(self.start) {
+                        let parent = self.rows.get(local).ok_or_else(invalid)?.generation;
+                        if parent.level == HIGH {
+                            return Err(Error::corrupt("cycle in commit ancestry"));
+                        }
+                        if parent.level == 0 {
+                            path.push(index);
+                            if self.rows.get(index).ok_or_else(invalid)?.parents.len() > 1 {
+                                merges.push((range.start, maximum));
+                                #[cfg(test)]
+                                generation_tests::observe(&merges);
+                            }
+                            index = local;
+                            let row = self.rows.get_mut(index).ok_or_else(invalid)?;
+                            row.generation.level = HIGH;
+                            range = row.parents.clone();
+                            maximum = Generation::default();
+                            steps = steps.saturating_add(1);
+                            continue;
+                        }
+                        parent
+                    } else {
+                        self.base.ok_or_else(invalid)?.generation_at(pos)?
+                    }
+                } else {
+                    let row = self.rows.get_mut(index).ok_or_else(invalid)?;
                     row.generation.level = maximum.level.saturating_add(1).min(MAX_LEVEL);
                     row.generation.date = row.time.max(maximum.date.checked_add(1).ok_or_else(too_large)?);
                     steps = steps.saturating_add(1);
-                    stack.pop();
-                    continue;
-                };
-                let pos = *self.edges.get(edge).ok_or_else(invalid)? as usize;
-                let parent = if let Some(local) = pos.checked_sub(self.start) {
-                    let row = self.rows.get_mut(local).ok_or_else(invalid)?;
-                    match row.generation.level {
-                        HIGH => return Err(Error::corrupt("cycle in commit ancestry")),
-                        0 => {
-                            row.generation.level = HIGH;
-                            steps = steps.saturating_add(1);
-                            stack.push((local, row.parents.clone(), Generation::default()));
-                            continue;
-                        }
-                        _ => row.generation,
+                    let Some(child) = path.pop() else { break };
+                    let parent = row.generation;
+                    index = child;
+                    let edges = &self.rows.get(index).ok_or_else(invalid)?.parents;
+                    if edges.len() == 1 {
+                        // The exhausted range is also correct for this child.
+                        maximum = parent;
+                        continue;
                     }
-                } else {
-                    self.base.ok_or_else(invalid)?.generation_at(pos)?
+                    let (next, saved) = merges.pop().ok_or_else(invalid)?;
+                    range = next..edges.end;
+                    maximum = saved;
+                    parent
                 };
                 maximum.level = maximum.level.max(parent.level);
                 maximum.date = maximum.date.max(parent.date);
-                range.next();
             }
         }
+        #[cfg(test)]
+        generation_tests::STEPS.set(steps);
         fori_core::trace::number("commit-graph", "generation-dfs-steps", steps);
         Ok(())
     }
