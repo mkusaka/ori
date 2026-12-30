@@ -231,7 +231,7 @@ fn fetch<'a, H: HashKind>(
         }
     }
     let request = receive::Plumbing { selected: &selected, listing: &listing, verbose: opts.verbose };
-    let pack = receive::fetch_pack(&options, session, opts.depth, &*refs, &store, request)?;
+    let (pack, accepted) = receive::fetch_pack(&options, session, opts.depth, &*refs, &store, request)?;
     let report_pack = !opts.report_lock && !options.strict();
     let connected = options.connectivity.is_some_and(|result| result.get());
     // Plumbing transfers ownership of the keep to the caller, whereas
@@ -259,7 +259,7 @@ fn fetch<'a, H: HashKind>(
     if connected {
         ctx.out.write_all(b"connectivity-ok\n").map_err(crate::output_error)?;
     }
-    if selected.is_empty() {
+    if !accepted || selected.is_empty() {
         return Ok(ExitStatus::Failure);
     }
     for (name, id) in selected {

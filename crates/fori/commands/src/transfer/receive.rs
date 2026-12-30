@@ -280,10 +280,16 @@ pub(crate) fn fetch_pack<H: HashKind>(
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
     advertised: Plumbing<'_, H>,
-) -> Result<Option<ReceivedPack<H>>> {
+) -> Result<(Option<ReceivedPack<H>>, bool)> {
     let haves = Haves { seeds: Vec::new(), restricted: None, include: Default::default() };
     let tips = advertised.selected.iter().map(|(_, id)| *id).collect();
-    receive(options, session, depth, refs, store, (tips, Sources::Advertised(advertised)), &haves)?.into_pack()
+    match receive(options, session, depth, refs, store, (tips, Sources::Advertised(advertised)), &haves)? {
+        Receipt::DepthRejected(installed, error) => {
+            eprintln!("fatal: {error}\nerror: remote did not send all necessary objects");
+            Ok((installed.into_pack(), false))
+        }
+        receipt => Ok((receipt.into_pack()?, true)),
+    }
 }
 
 pub(crate) enum Installation<H: HashKind> {
@@ -292,22 +298,31 @@ pub(crate) enum Installation<H: HashKind> {
     InstalledPack(ReceivedPack<H>),
 }
 
+impl<H: HashKind> Installation<H> {
+    fn into_pack(self) -> Option<ReceivedPack<H>> {
+        match self {
+            Self::InstalledPack(pack) => Some(pack),
+            Self::AlreadyHere | Self::InstalledLoose => None,
+        }
+    }
+}
+
 pub(crate) enum Receipt<H: HashKind> {
     Success(Installation<H>),
     Shallow(Installation<H>, Vec<Id<H>>),
     MissingPrerequisites,
     Incomplete(Error),
+    DepthRejected(Installation<H>, Error),
 }
 
 impl<H: HashKind> Receipt<H> {
     // Staged and by-ID fetches need the pack keep, not the storage choice.
     pub(crate) fn into_pack(self) -> Result<Option<ReceivedPack<H>>> {
         match self {
-            Self::Success(Installation::InstalledPack(pack)) => Ok(Some(pack)),
-            Self::Success(Installation::AlreadyHere | Installation::InstalledLoose) => Ok(None),
+            Self::Success(installed) => Ok(installed.into_pack()),
             Self::Shallow(_, _) => Err(Error::invalid("shallow roots are not allowed to be updated")),
             Self::MissingPrerequisites => Err(Error::invalid("bundle prerequisite check failed")),
-            Self::Incomplete(error) => Err(error),
+            Self::Incomplete(error) | Self::DepthRejected(_, error) => Err(error),
         }
     }
 }
@@ -425,10 +440,20 @@ fn receive<H: HashKind>(
     if options.from_promisor && !matches!(session, Download::Wire(_)) {
         return Err(Error::unsupported("promisor fetch-pack without a wire session"));
     }
-    if (options.filtered_plumbing.is_some() || options.from_promisor)
-        && (depth.is_some() || !boundary.original.is_empty() || session.shallow())
+    let partial_pack = options.filtered_plumbing.is_some() || options.from_promisor;
+    if partial_pack
+        && (session.shallow() || !boundary.original.is_empty() && (depth.is_none() || options.source == Source::Clone))
     {
         return Err(Error::unsupported("filtered fetch-pack with shallow history"));
+    }
+    let partial_depth = partial_pack && depth.is_some();
+    let registered = partial_depth && crate::fsck::has_promisor(options.ctx)?;
+    // A filter that omits commits can omit the very cut we must validate.
+    if partial_depth
+        && (registered || options.source == Source::Clone)
+        && options.filtered_plumbing.is_some_and(|policy| policy.parents)
+    {
+        return Err(Error::unsupported("promised shallow commits in fetch-pack"));
     }
     let ordinary = options.source == Source::Fetch && depth.is_none();
     let updating = options.source == Source::UpdateShallow && depth.is_none();
@@ -712,13 +737,13 @@ fn receive<H: HashKind>(
     } else {
         None
     };
+    if prepared.is_some() && (check_objects || partial_depth) {
+        // Deepening exposes parents even when the wanted tip is an existing ref.
+        wants.extend(boundary.original.iter().copied().filter(|id| !boundary.current().contains(id)));
+    }
     let installed = if let Some(policy) = options.filtered_plumbing.filter(|_| filtered && !unfiltered) {
         install(options, store, &boundary, stream, keep, &wants, Check::Plumbing(policy))?
     } else if check_objects && (ordinary || updating || prepared.is_some() || boundary.changed()) {
-        // Deepening exposes parents even when the wanted tip is an existing ref.
-        if prepared.is_some() && !boundary.original.is_empty() {
-            wants.extend(boundary.original.iter().copied().filter(|id| !boundary.current().contains(id)));
-        }
         let mut links = boundary.links(store);
         let installed = match install(options, store, &boundary, stream, keep, &wants, Check::Track(&mut links)) {
             Err(error) if matches!(error.reason(), fori_core::Reason::Missing(_)) => {
@@ -741,6 +766,18 @@ fn receive<H: HashKind>(
         install(options, store, &boundary, stream, keep, &wants, links)?
     };
     if let Some(prepared) = prepared {
+        // A valid filtered pack need not connect the proposed history. Like
+        // fetch-pack, retain its receipt but discard the cut and all tip results.
+        if partial_depth && options.source != Source::Clone {
+            let check =
+                boundary.verify_objects(store, &wants, &[], |id, kind| Ok(registered && promises.promised(id, kind)?));
+            if let Err(error) = check {
+                if matches!(error.reason(), fori_core::Reason::Missing(_)) {
+                    return Ok(Receipt::DepthRejected(installed, error));
+                }
+                return Err(error);
+            }
+        }
         prepared.commit(store)?;
         return Ok(Receipt::Success(installed));
     }
@@ -1015,7 +1052,7 @@ fn install<'a, H: HashKind>(
     };
     let verified = if options.from_promisor || options.borrowed && receive.promisor.is_some() {
         let mode = if options.from_promisor {
-            promises::LocalMode::Plumbing
+            promises::LocalMode::Plumbing(boundary.current())
         } else {
             promises::LocalMode::Borrowed { filtered }
         };

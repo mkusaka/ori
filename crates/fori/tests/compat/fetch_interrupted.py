@@ -799,7 +799,67 @@ def pack_receipts(base, cli, trace, table):
     print('reftable' if table else 'files', 'fetch-pack lock and adopted keep receipts PASS', flush=True)
 
 
-def competing_pack_depth(base, cli, trace, table, staged=False):
+def partial_depth_retry(base, cli, trace, table):
+    algo = 'sha256' if table else 'sha1'
+    r = overlap.Repo(base, cli, trace, table, algorithm=algo)
+    r.env.update(GIT_DEFAULT_HASH=algo, GIT_DEFAULT_REF_FORMAT='reftable' if table else 'files')
+    r.git('config uploadpack.allowFilter true')
+    r.git('init -qb local ../client')
+    client = ['-C', '../client']
+    dot = base/'client/.git'
+    packs = dot/'objects/pack'
+    receipt = dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    config = (dot/'config').read_bytes()
+    shallow = dot/'shallow'
+    lock = dot/'shallow.lock'
+    args = [*client, 'fetch-pack', '--no-progress', '--depth=1', '--filter=blob:none',
+            '--from-promisor', '-k', '--lock-pack']
+    target = ['../repo', 'HEAD']
+    lock.write_bytes(b'peer\n')
+    result = r.run([*args, *target], exe=cli)
+    assert result.returncode == 128 and not result.stdout and lock.read_bytes() == b'peer\n', result
+    assert not shallow.exists() and not list(packs.iterdir())
+    lock.unlink()
+    # A cut only exempts parents. Even a cloning request needs the root tree.
+    hook = r.dot/'send'
+    hook.write_text('#!/bin/sh\ncat >/dev/null\ncat response.pack\n')
+    hook.chmod(0o755)
+    upload = '--upload-pack=git -c uploadpack.packObjectsHook=./send upload-pack'
+    raw = r.run('pack-objects --stdout', r.b.encode()+b'\n')
+    assert raw.returncode == 0, raw
+    (r.dot/'response.pack').write_bytes(raw.stdout)
+    for extra in ([], ['--cloning']):
+        result = r.run([*args, upload, *extra, *target], exe=cli)
+        assert result.returncode == 128 and not result.stdout and b'expected object' in result.stderr, result
+        assert not list(packs.iterdir()) and not shallow.exists() and not lock.exists()
+    result = r.run([*args, '--cloning', '--filter=object:type=tree', *target], exe=cli)
+    assert result.returncode == 128 and b'promised shallow commits' in result.stderr, result
+    assert not list(packs.iterdir()) and not shallow.exists() and not lock.exists()
+    # A complete filtered pack can still fail the independent connectivity check.
+    result = r.run([*args, *target], exe=cli)
+    keep, = packs.glob('*.keep')
+    marker = keep.with_suffix('.promisor')
+    assert result.returncode == 1 and b'remote did not send all necessary objects' in result.stderr, result
+    assert result.stdout == b'lock '+str(keep.relative_to(dot.parent)).encode()+b'\n', result
+    assert marker.read_bytes() == b'0'*len(r.b)+b' HEAD\n'
+    assert not shallow.exists() and not lock.exists() and not r.git([*client, 'for-each-ref'])
+    assert (dot/'config').read_bytes() == config and receipt.read_bytes() == b'previous\n'
+    for path in (keep, marker):
+        path.write_bytes(b'accepted by peer\n')
+    stamps = {p: p.stat().st_ino for p in (keep, marker)}
+    # Repeat with a legitimate promise. The previous keep belongs to the caller.
+    retry = r.run([*client, '-c', 'remote.origin.promisor=true', *args[2:], *target], exe=cli)
+    assert retry.returncode == 0 and retry.stdout == r.b.encode()+b' HEAD\n', retry
+    assert shallow.read_bytes() == r.b.encode()+b'\n' and not lock.exists()
+    assert all(p.stat().st_ino == ino and p.read_bytes() == b'accepted by peer\n' for p, ino in stamps.items())
+    assert (dot/'config').read_bytes() == config and receipt.read_bytes() == b'previous\n'
+    assert not r.git([*client, 'for-each-ref']) and not list(dot.rglob('*.lock'))
+    r.git([*client, 'fsck', '--full', '--strict'])
+    print(algo, 'partial depth: private refusal, retained lock receipt, peer-safe retry PASS', flush=True)
+
+
+def competing_pack_depth(base, cli, trace, table, staged=False, partial=False):
     r = overlap.Repo(base, cli, trace, table)
     r.git('clone -q . ../source')
     r.git('-C ../source branch old')
@@ -823,8 +883,13 @@ exec git upload-pack --stateless-rpc "$@"
         args = '--shallow-exclude=old origin main'
     else:
         command, args = 'fetch-pack', '--shallow-exclude=old ../source HEAD'
+    if partial:
+        r.git('-C ../source config uploadpack.allowFilter true')
+        args = '--filter=blob:none '+args
     result = r.run(f'{command} --upload-pack=../gate {args}', exe=cli)
     assert result.returncode == 128 and b'shallow file changed' in result.stderr, result
+    if partial:
+        assert not result.stdout and r.run('cat-file -e '+next_tip.decode()).returncode != 0
     shallow = r.dot/'shallow'
     assert shallow.read_bytes() == (base/'accepted').read_bytes() == r.b.encode()+b'\n'
     if staged:
@@ -975,6 +1040,8 @@ def check(base, cli):
         repo = promisor_receipts(base/('promisor-receipts'+str(table)), cli, trace, table)
         blocked_parent_marker(repo, cli)
         filtered_pack_retry(base/('filter-retry'+str(table)), cli, trace, table)
+        partial_depth_retry(base/('partial-retry'+str(table)), cli, trace, table)
+        competing_pack_depth(base/('partial-depth'+str(table)), cli, trace, table, partial=True)
         competing_pack_depth(base/('pack-depth'+str(table)), cli, trace, table)
         competing_pack_depth(base/('stage-depth'+str(table)), cli, trace, table, staged=True)
         competing_staged_shallow(base/('stage-shallow'+str(table)), cli, trace, table)

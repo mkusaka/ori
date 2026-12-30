@@ -3,16 +3,16 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Reason, Result};
 use fori_odb::{Connectivity, ObjectStore, PackIndex};
 use std::{collections::HashSet, fs, io::ErrorKind};
 
-pub(super) enum LocalMode {
+pub(super) enum LocalMode<'a, H: HashKind> {
     Borrowed { filtered: bool },
-    Plumbing,
+    Plumbing(&'a std::collections::BTreeSet<Id<H>>),
 }
 
 // index-pack protects external dependencies and verified pre-existing internal
 // targets. Borrowed clones need only the closure outside the incoming pack.
 pub(super) struct LocalLinks<'a, H: HashKind, C> {
     links: &'a mut C,
-    mode: LocalMode,
+    mode: LocalMode<'a, H>,
     tag: bool,
     roots: std::collections::BTreeSet<Id<H>>,
 }
@@ -23,9 +23,17 @@ impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for LocalLinks<'_, H, C> {
     }
 
     fn local_link(&mut self, id: &Id<H>) {
-        if matches!(self.mode, LocalMode::Plumbing) {
+        if matches!(self.mode, LocalMode::Plumbing(_)) {
             self.roots.insert(*id);
         }
+    }
+
+    fn check_parent(&mut self, commit: &Id<H>, parent: &Id<H>) -> Result<()> {
+        // A cut edge is neither a required object nor a local protection root.
+        if matches!(self.mode, LocalMode::Plumbing(cut) if cut.contains(commit)) {
+            return Ok(());
+        }
+        self.check(parent, ObjectKind::Commit)
     }
 
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
@@ -39,7 +47,7 @@ impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for LocalLinks<'_, H, C> {
             }
             Err(e) if matches!(e.reason(), Reason::Missing(_)) => match self.mode {
                 LocalMode::Borrowed { filtered: false } => Err(Error::corrupt("missing object in unfiltered clone")),
-                LocalMode::Borrowed { filtered: true } | LocalMode::Plumbing => Err(e),
+                LocalMode::Borrowed { filtered: true } | LocalMode::Plumbing(_) => Err(e),
             },
             Err(e) => Err(e),
         }
@@ -56,10 +64,17 @@ fn internal_copies_are_plumbing_only() -> Result<()> {
         }
     }
     let id = Id::<Sha1>::parse(b"1111111111111111111111111111111111111111")?;
-    for mode in [LocalMode::Plumbing, LocalMode::Borrowed { filtered: true }, LocalMode::Borrowed { filtered: false }] {
-        let plumbing = matches!(mode, LocalMode::Plumbing);
+    let cut = [id].into();
+    for mode in
+        [LocalMode::Plumbing(&cut), LocalMode::Borrowed { filtered: true }, LocalMode::Borrowed { filtered: false }]
+    {
+        let plumbing = matches!(mode, LocalMode::Plumbing(_));
         let mut store = Store;
         let mut local = LocalLinks::new(&mut store, mode);
+        if plumbing {
+            local.check_parent(&id, &Id::null())?;
+            assert!(local.roots.is_empty());
+        }
         let mut filtered = super::filter::FilterLinks::new(&mut local, Default::default());
         filtered.local_link(&id);
         filtered.local_link(&id);
@@ -70,7 +85,7 @@ fn internal_copies_are_plumbing_only() -> Result<()> {
 }
 
 impl<'a, H: HashKind, C> LocalLinks<'a, H, C> {
-    pub(super) fn new(links: &'a mut C, mode: LocalMode) -> Self {
+    pub(super) fn new(links: &'a mut C, mode: LocalMode<'a, H>) -> Self {
         Self { links, mode, tag: false, roots: Default::default() }
     }
 
@@ -83,7 +98,7 @@ impl<'a, H: HashKind, C> LocalLinks<'a, H, C> {
         if self.roots.is_empty() {
             return Ok(());
         }
-        if matches!(self.mode, LocalMode::Plumbing) {
+        if matches!(self.mode, LocalMode::Plumbing(_)) {
             let protection = crate::index_pack::protect_links(
                 store,
                 verified.ids(),

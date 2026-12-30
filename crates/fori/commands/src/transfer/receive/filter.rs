@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub(crate) struct Omissions {
     blobs: bool,
     trees: bool,
-    parents: bool,
+    pub(super) parents: bool,
     depth: Option<usize>,
 }
 

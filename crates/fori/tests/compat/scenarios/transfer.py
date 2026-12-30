@@ -3931,6 +3931,88 @@ def pack_unadvertised(r):
     r.setup('-C', '../client', 'fsck', '--full', '--strict')
 
 
+def pack_partial_depth(r, mode):
+    clone_source(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.write('rules', b'/dir/\n')
+    r.write('dir/b', b'included\n')
+    for n in range(3):
+        r.write('a', str(n).encode()+b'\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', str(n))
+    r.setup('branch', 'old', 'HEAD~2')
+    ids = r.setup('rev-parse', 'HEAD', 'HEAD^', 'HEAD~2', 'HEAD~3', 'HEAD:', 'HEAD^:',
+                  'HEAD:a', 'HEAD:dir/b', 'HEAD:rules').splitlines()
+    client = ('-C', '../client')
+    r.setup('init', '-qb', 'local', '../client')
+    dot = r.base/'client/.git'
+    packs = dot/'objects/pack'
+    shallow = dot/'shallow'
+    receipt = dot/'FETCH_HEAD'
+    prior = mode in ('relative', 'absolute', 'unshallow', 'same')
+    if prior:
+        r.setup(*client, 'fetch', '-q', '--depth=1', '--no-write-fetch-head', '../repo', 'HEAD:refs/heads/base')
+        assert shallow.read_bytes() == ids[0]+b'\n'
+    registered = mode in ('registered', 'registered-tree', 'unmarked')
+    if registered:
+        r.setup(*client, 'config', 'remote.origin.promisor', 'true')
+    receipt.write_bytes(b'previous\n')
+    config = (dot/'config').read_bytes()
+    refs = r.setup(*client, 'for-each-ref')
+    depth = {'same': '1', 'unshallow': '2147483647'}.get(mode, '2')
+    args = ['--shallow-exclude=old' if mode == 'exclude' else '--depth='+depth]
+    if mode == 'relative':
+        args.append('--deepen-relative')
+    if mode in ('clone', 'clone-tree'):
+        args.append('--cloning')
+    marked = mode in ('marked', 'full', 'registered', 'registered-tree', 'strict', 'strict-full', 'clone-tree')
+    if marked:
+        args.append('--from-promisor')
+    if mode in ('strict', 'strict-full'):
+        args.append('--check-self-contained-and-connected')
+    if mode not in ('full', 'strict-full'):
+        spec = {'sparse': 'sparse:oid=main:rules', 'limit': 'blob:limit=3', 'type': 'object:type=tree',
+                'registered-tree': 'tree:0', 'clone-tree': 'tree:0'}.get(mode, 'blob:none')
+        args.append('--filter='+spec)
+    if mode == 'combined':
+        args.append('--filter=blob:limit=3')
+    packets = yield from fetch_packets(r, *client, '-c', 'protocol.version='+('0' if mode == 'legacy' else '2'),
+                                       'fetch-pack', '--no-progress', *args, '../repo', 'HEAD')
+    if mode != 'legacy':
+        requests = (line.split(b'fetch-pack> ', 1)[1] for line in packets.splitlines() if b'fetch-pack> ' in line)
+        sent = [line for line in requests if line.startswith((b'shallow ', b'deepen', b'filter '))]
+        expected = [b'shallow '+ids[0]] if prior else []
+        expected.append(b'deepen-not old' if mode == 'exclude' else b'deepen '+depth.encode())
+        if mode == 'relative':
+            expected.append(b'deepen-relative')
+        if mode not in ('full', 'strict-full'):
+            expected.append(b'filter '+(b'combine:blob:none+blob:limit=3' if mode == 'combined' else spec.encode()))
+        assert sent == expected, (sent, expected)
+    # A wire omission is not evidence of a registered promise. A rejected
+    # deepening leaves the verified objects but must not move the old cut.
+    if prior:
+        assert shallow.read_bytes() == ids[0]+b'\n'
+    elif mode in ('clone', 'clone-tree', 'registered', 'registered-tree', 'full', 'strict-full'):
+        assert shallow.read_bytes() == ids[1]+b'\n'
+    else:
+        assert not shallow.exists()
+    expected = {'relative': '111011111', 'absolute': '110011111', 'unshallow': '111111111',
+                'same': '100010111', 'full': '110011111', 'strict-full': '110011111',
+                'clone-tree': '110000000', 'registered-tree': '110000000', 'strict': '000000000',
+                'sparse': '110011010', 'limit': '110011100', 'type': '100011000'}.get(mode, '110011000')
+    objects = set(r.setup(*client, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)').splitlines())
+    assert ''.join('1' if oid in objects else '0' for oid in ids) == expected, (mode, objects)
+    markers = list(packs.glob('*.promisor'))
+    assert len(markers) == int(marked and mode != 'strict')
+    for marker in markers:
+        assert marker.read_bytes() == b''
+        r.setup(*client, 'verify-pack', str(marker.with_suffix('.idx')))
+    assert not list(dot.rglob('*.lock')) and not list(packs.glob('*.keep'))
+    assert (dot/'config').read_bytes() == config and receipt.read_bytes() == b'previous\n'
+    assert r.setup(*client, 'for-each-ref') == refs
+    r.setup(*client, 'fsck', '--full', '--strict')
+
+
 def pack_depth(r, mode):
     clone_source(r)
     ids = [r.setup('rev-parse', 'HEAD').strip()]
@@ -10597,6 +10679,26 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch-pack.sought-blank': lambda r: pack_sought(r, 'blank'),
          'fetch-pack.sought-nul': lambda r: pack_sought(r, 'nul'),
          'fetch-pack.unadvertised': pack_unadvertised,
+         'fetch-pack.partial-loose': lambda r: pack_partial_depth(r, 'loose'),
+         'fetch-pack.partial-marked': lambda r: pack_partial_depth(r, 'marked'),
+         'fetch-pack.partial-full': lambda r: pack_partial_depth(r, 'full'),
+         'fetch-pack.partial-legacy': lambda r: pack_partial_depth(r, 'legacy'),
+         'fetch-pack.partial-relative': lambda r: pack_partial_depth(r, 'relative'),
+         'fetch-pack.partial-absolute': lambda r: pack_partial_depth(r, 'absolute'),
+         'fetch-pack.partial-unshallow': lambda r: pack_partial_depth(r, 'unshallow'),
+         'fetch-pack.partial-same': lambda r: pack_partial_depth(r, 'same'),
+         'fetch-pack.partial-registered': lambda r: pack_partial_depth(r, 'registered'),
+         'fetch-pack.partial-registered-tree': lambda r: pack_partial_depth(r, 'registered-tree'),
+         'fetch-pack.partial-unmarked': lambda r: pack_partial_depth(r, 'unmarked'),
+         'fetch-pack.partial-clone': lambda r: pack_partial_depth(r, 'clone'),
+         'fetch-pack.partial-clone-tree': lambda r: pack_partial_depth(r, 'clone-tree'),
+         'fetch-pack.partial-strict': lambda r: pack_partial_depth(r, 'strict'),
+         'fetch-pack.partial-strict-full': lambda r: pack_partial_depth(r, 'strict-full'),
+         'fetch-pack.partial-sparse': lambda r: pack_partial_depth(r, 'sparse'),
+         'fetch-pack.partial-limit': lambda r: pack_partial_depth(r, 'limit'),
+         'fetch-pack.partial-type': lambda r: pack_partial_depth(r, 'type'),
+         'fetch-pack.partial-combined': lambda r: pack_partial_depth(r, 'combined'),
+         'fetch-pack.partial-exclude': lambda r: pack_partial_depth(r, 'exclude'),
          'fetch-pack.depth-relative': lambda r: pack_depth(r, 'relative'),
          'fetch-pack.depth-reset': lambda r: pack_depth(r, 'reset'),
          'fetch-pack.depth-revisions': lambda r: pack_depth(r, 'revisions'),
