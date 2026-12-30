@@ -5,43 +5,70 @@ use crate::config::{
     LocalPair::{Append, Check, Single},
 };
 
-#[derive(Default)]
-pub(super) struct Defaults {
-    pub auto: bool,
-    pub rebase: bool,
-    pub follow_tags: bool,
-    pub includes: bool,
-}
-
-/// Git validates each occurrence, even with an explicit refspec or a later override.
-pub(super) fn defaults(config: &fori_repo::Config, plumbing: bool) -> Result<Defaults> {
-    let mut result = Defaults::default();
-    for (_, key, value) in config.entries() {
+/// Git reads each declaration before parsing options, including superseded values.
+pub(super) fn defaults<H: HashKind>(config: &fori_repo::Config, plumbing: bool) -> Result<Options<'_, H>> {
+    use super::{Recursion, config::boolean};
+    let mut opts = Options { plumbing, no_verify: plumbing, thin: !plumbing, ..Options::default() };
+    for (source, key, value) in config.entries() {
+        super::config::check_branch_default(source, key, value)?;
+        let invalid = |message: &str| {
+            let key = String::from_utf8_lossy(key);
+            eprintln!("error: {message} for '{key}'");
+            let origin = if source.scope == fori_repo::Scope::Command { "command-line config" } else { "config" };
+            Error::invalid(format!("unable to parse '{key}' from {origin}"))
+        };
         match key {
-            b"push.default" => match value {
-                Some(b"current" | b"simple" | b"upstream" | b"tracking" | b"nothing" | b"matching") => (),
-                None => return Err(Error::invalid("missing value for 'push.default'")),
-                _ => return Err(Error::invalid("malformed value for push.default")),
+            b"push.gpgsign" => {
+                let policy = super::signing(value).map_err(|_| invalid("invalid value"))?;
+                // send-pack validates this setting but takes its final policy from the CLI.
+                if !plumbing {
+                    opts.signed = policy;
+                }
+            }
+            _ if plumbing => (),
+            b"branch.autosetuprebase" => opts.rebase = matches!(value, Some(b"remote" | b"always")),
+            // Git only sets AUTO_UPSTREAM, never clears it.
+            b"push.autosetupremote" => opts.auto |= boolean(key, value)?,
+            b"push.followtags" => opts.follow_tags = boolean(key, value)?,
+            b"push.useforceifincludes" => opts.includes = boolean(key, value)?,
+            b"push.recursesubmodules" => opts.recursion = super::children::parse("push.recursesubmodules", value)?,
+            b"submodule.recurse" => {
+                opts.recursion = if boolean(key, value)? { Recursion::Demand } else { Recursion::No };
+            }
+            b"push.pushoption" => match value {
+                Some(b"") => opts.push_options.clear(),
+                Some(value) => opts.push_options.push(value),
+                None => return Err(invalid("missing value")),
             },
-            b"branch.autosetupmerge" if !matches!(value, Some(b"always" | b"inherit" | b"simple")) => {
-                fori_repo::config_boolean(value)?;
-            }
-            b"branch.autosetuprebase" => {
-                result.rebase = match value {
-                    Some(b"never" | b"local") => false,
-                    Some(b"remote" | b"always") => true,
-                    None => return Err(Error::invalid("missing value for 'branch.autosetuprebase'")),
-                    _ => return Err(Error::invalid("malformed value for branch.autosetuprebase")),
-                };
-            }
-            // Unlike the other two flags, Git only sets AUTO_UPSTREAM, never clears it.
-            b"push.autosetupremote" if !plumbing => result.auto |= fori_repo::config_boolean(value)?,
-            b"push.followtags" if !plumbing => result.follow_tags = fori_repo::config_boolean(value)?,
-            b"push.useforceifincludes" if !plumbing => result.includes = fori_repo::config_boolean(value)?,
             _ => (),
         }
     }
-    Ok(result)
+    Ok(opts)
+}
+
+#[test]
+fn ordered_defaults_keep_plumbing_separate() -> Result<()> {
+    use super::{Recursion, Signing};
+    use fori_core::Sha1;
+    use fori_repo::{Config, Scope, Source};
+    let mut config = Config::default();
+    config.parse(
+        Source { scope: Scope::Local, file: None },
+        b"[push]\nautoSetupRemote\nfollowTags\ngpgSign = if-asked\npushOption = old\nrecurseSubmodules = only\n",
+    )?;
+    config.parse(
+        Source { scope: Scope::Command, file: None },
+        b"[submodule]\nrecurse\n[push]\nautoSetupRemote = false\nfollowTags = false\nuseForceIfIncludes\n\
+          pushOption =\npushOption = new\n[branch]\nautoSetupRebase = remote\n",
+    )?;
+    let push = defaults::<Sha1>(&config, false)?;
+    assert!(push.auto && !push.follow_tags && push.includes && push.rebase);
+    assert!(push.recursion == Recursion::Demand && push.signed == Signing::IfAsked);
+    assert_eq!(push.push_options, [b"new"]);
+    let send = defaults::<Sha1>(&config, true)?;
+    assert!(!send.auto && !send.follow_tags && !send.includes && send.push_options.is_empty());
+    assert!(send.recursion == Recursion::No && send.signed == Signing::Off);
+    Ok(())
 }
 
 /// Compare names, not resolved URLs. With multiple remotes the fallback is
@@ -98,7 +125,6 @@ pub(super) fn install(
     opts: &Options<'_, impl HashKind>,
     remote: &[u8],
     branches: &[(&[u8], &[u8])],
-    rebase: bool,
     auto_setup: bool,
     receipts: &mut super::Receipts,
 ) -> Result<()> {
@@ -121,7 +147,7 @@ pub(super) fn install(
         for (origin, merge, mode, target) in &keys {
             // Git branch.c still appends after an unset warns about multiple values.
             changes.extend([Single(origin, Some(remote)), Single(merge, None), Append(merge, target)]);
-            if rebase {
+            if opts.rebase {
                 changes.push(Single(mode, Some(b"true")));
             }
         }
@@ -141,7 +167,7 @@ pub(super) fn install(
                 &[b"Would set upstream of '".as_slice(), branch, b"' to '", target, b"' of '", remote, b"'\n"].concat(),
             );
         } else {
-            let end = if rebase { b"' by rebasing.\n".as_slice() } else { b"'.\n" };
+            let end = if opts.rebase { b"' by rebasing.\n".as_slice() } else { b"'.\n" };
             out.extend_from_slice(
                 &[b"branch '".as_slice(), branch, b"' set up to track '", remote, b"/", target, end].concat(),
             );
