@@ -4,6 +4,7 @@ mod search;
 use fori_core::{Error, Result};
 use search::lower_bound;
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{self, Read},
     ops::Range,
@@ -25,9 +26,24 @@ struct Backing {
 }
 #[derive(Default)]
 struct Cache {
-    pages: Vec<(usize, Vec<u8>)>,
+    pages: VecDeque<(usize, Vec<u8>)>,
     misses: usize,
     bytes: usize,
+}
+impl Cache {
+    // Keep FIFO order and the same byte budget. Recycle only exact-sized
+    // pages so a small tail cannot retain a much larger allocation.
+    fn make_room(&mut self, len: usize) -> Option<Vec<u8>> {
+        let mut reuse = None;
+        while self.pages.len() >= 32 || self.bytes.saturating_add(len) > MAX_BUCKET {
+            let Some((_, page)) = self.pages.pop_front() else { break };
+            self.bytes -= page.len();
+            if page.len() == len {
+                reuse = Some(page);
+            }
+        }
+        reuse
+    }
 }
 pub(super) struct Table {
     len: usize,
@@ -145,7 +161,10 @@ impl Table {
         while bytes.len() < range.len() {
             let at = range.start + bytes.len();
             if bytes.len() == bytes.capacity() {
-                bytes.try_reserve((range.end - at).min(MAX_BUCKET)).map_err(|_| bad())?;
+                // Grow geometrically after the first chunk, but don't double
+                // past the original extent on the final read.
+                let grow = (range.end - at).min(bytes.len().max(MAX_BUCKET));
+                bytes.try_reserve_exact(grow).map_err(|_| bad())?;
             }
             match rustix::io::pread(&backing.file, rustix::buffer::spare_capacity(&mut bytes), at as u64) {
                 Ok(0) => return Err(Error::io("read index", &backing.path, io::ErrorKind::UnexpectedEof.into())),
@@ -180,17 +199,16 @@ impl Table {
             return read(self.promote(&mut cache)?.get(range).ok_or_else(bad)?);
         }
         cache.misses += 1;
-        while cache.pages.len() >= 32 || cache.bytes.saturating_add(range.len()) > MAX_BUCKET {
-            if cache.pages.is_empty() {
-                break;
-            }
-            let (_, old) = cache.pages.remove(0);
-            cache.bytes = cache.bytes.saturating_sub(old.len());
-        }
-        let data = self.read_range(range.clone())?;
+        let data = if let Some(mut page) = cache.make_room(range.len()) {
+            // The evicted bytes are initialized but not valid for this range.
+            self.pread(range.start, &mut page)?;
+            page
+        } else {
+            self.read_range(range.clone())?
+        };
         let value = read(&data)?;
         cache.bytes += data.len();
-        cache.pages.push((range.start, data));
+        cache.pages.push_back((range.start, data));
         Ok(value)
     }
     #[cfg(test)]

@@ -349,8 +349,13 @@ durations are printed for unmatched jobs. Look for these labels:
 
 - `verify_received` drains pending work, resolves deltas and checks existing
   objects and links. `install_loose` or `install_pack` publishes objects.
-- `negative_trees` identifies the direct parent witness. `walk_objects`
-  checks the ordinary closure and collects excluded blob edges.
+- `negative_trees` verifies an excluded parent and its root. A kept pack can
+  also connect the wanted commit to this parent through a short chain of
+  received single-parent commits. A merge, shallow cut, missing edge or
+  full 64-entry table prevents the chain shortcut. `walk_objects` checks
+  the ordinary closure and collects excluded blob edges. A many-commit
+  fetch can therefore move work from the walk into the three batch phases
+  below; compare the complete paths, not the walk times alone.
 - `boundary_lookup` finds packed offsets, `boundary_sort` orders and
   deduplicates them, and `boundary_parse` checks headers, delta prefixes
   and pack identity. `boundary_retry` means individual checks were needed.

@@ -700,7 +700,14 @@ fn receive<H: HashKind>(
         && session.supports_filter();
     // Seeded tag backfills and plumbing calls have no mapped rows. Their
     // unpublished tips are not local refs for marking negative trees.
-    let mark_boundary = ordinary && !rows.is_empty() && !hide && !filtered;
+    let mark_boundary = ordinary
+        && !rows.is_empty()
+        && !hide
+        && !filtered
+        && seeds.is_empty()
+        && !options.borrowed
+        && !options.protect_local
+        && !options.from_promisor;
     let accept_boundary = options.source != Source::Fetch;
     if !session.shallow.is_empty() && options.source == Source::RejectShallow {
         return Err(Error::invalid("source repository is shallow, reject to clone."));

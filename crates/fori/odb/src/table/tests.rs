@@ -1,4 +1,147 @@
 use super::*;
+use fori_core::{FileMode, TempFile};
+
+type Test = std::result::Result<(), Box<dyn std::error::Error>>;
+
+#[test]
+fn final_growth_stops_at_the_original_index_extent() -> Test {
+    let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let mut raw = vec![0x42; MAX_BUCKET + 17];
+    raw[MAX_BUCKET..].fill(0x71);
+    std::fs::write(file.path(), &raw)?;
+    let table = Table::open(file.path())?.ok_or("missing index")?;
+    // The pinned descriptor can grow between stat and promotion. Check the
+    // actual buffer extent, not just the returned (possibly truncated) slice.
+    raw.extend_from_slice(&[0x99; 128]);
+    std::fs::write(file.path(), &raw)?;
+    let expected = &raw[..MAX_BUCKET + 17];
+    assert_eq!(table.all()?, expected);
+    let full = table.full.get().ok_or("not promoted")?;
+    eprintln!("promoted {} bytes into {}", full.len(), full.capacity());
+    assert_eq!(full.capacity(), expected.len());
+    assert_eq!(table.bytes_read(), expected.len());
+    Ok(())
+}
+
+#[test]
+fn short_metadata_ranges_reserve_only_their_own_bytes() -> Test {
+    let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    std::fs::write(file.path(), vec![0x17; SMALL + 1])?;
+    let table = Table::open(file.path())?.ok_or("missing index")?;
+    for len in 1..=9 {
+        table.with(10..10 + len, |bytes| {
+            assert_eq!(bytes, vec![0x17; len]);
+            Ok(())
+        })?;
+    }
+    let cache = table.cache.lock().map_err(|_| bad())?;
+    assert_eq!(cache.bytes, 45);
+    assert_eq!(cache.pages.iter().map(|(_, page)| page.capacity()).sum::<usize>(), cache.bytes);
+    Ok(())
+}
+
+#[test]
+fn fifo_pages_reuse_storage_but_not_the_old_row() -> Test {
+    // Match the 256-word pages used for reverse index lookup.
+    const PAGE: usize = 256 * 4;
+    let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let bytes: Vec<_> = (0..80u8).flat_map(|n| [n; PAGE]).collect();
+    std::fs::write(file.path(), &bytes)?;
+    let table = Table::open(file.path())?.ok_or("missing index")?;
+    let mut recycled = 0;
+    for n in 0..PROMOTE {
+        let range = n * PAGE..(n + 1) * PAGE;
+        let oldest = {
+            let cache = table.cache.lock().map_err(|_| bad())?;
+            cache.pages.front().map(|(_, page)| page.as_ptr())
+        };
+        table.with(range.clone(), |data| {
+            assert_eq!(data, &bytes[range.clone()]);
+            if n >= 32 {
+                assert_eq!(Some(data.as_ptr()), oldest);
+                recycled += 1;
+            }
+            Ok(())
+        })?;
+        // A hit at the oldest resident page must not change FIFO order or
+        // trigger promotion even after the last allowed miss.
+        let first = (n + 1).saturating_sub(32) * PAGE;
+        table.with(first..first + PAGE, |data| {
+            assert_eq!(data, &bytes[first..first + PAGE]);
+            Ok(())
+        })?;
+        let cache = table.cache.lock().map_err(|_| bad())?;
+        assert_eq!(cache.pages.front().map(|(start, _)| *start), Some(first));
+        assert_eq!(cache.bytes, (n + 1).min(32) * PAGE);
+        assert_eq!(table.bytes_read(), (n + 1) * PAGE);
+        assert!(!table.resident());
+    }
+    assert_eq!(recycled, 16);
+    eprintln!("{PROMOTE} reverse pages: {recycled} recycled, {} bytes read", table.bytes_read());
+    table.with(0..PAGE, |data| {
+        assert_eq!(data, &bytes[..PAGE]);
+        Ok(())
+    })?;
+    assert!(table.resident());
+    assert_eq!(table.bytes_read(), PROMOTE * PAGE + bytes.len());
+    assert!(table.cache.lock().map_err(|_| bad())?.pages.is_empty());
+    Ok(())
+}
+
+#[test]
+fn byte_budget_evicts_only_the_required_prefix() {
+    let mut cache = Cache::default();
+    let unit = MAX_BUCKET / 8;
+    for (i, units) in [1, 2, 3, 2].into_iter().enumerate() {
+        cache.pages.push_back((i, vec![i as u8; units * unit]));
+        cache.bytes += units * unit;
+    }
+    // Freeing one unit is insufficient. The second victim is an exact fit.
+    let page = cache.make_room(2 * unit).expect("second victim fits");
+    assert_eq!(page.len(), 2 * unit);
+    assert!(page.iter().all(|b| *b == 1));
+    assert_eq!(cache.bytes, 5 * unit);
+    assert_eq!(cache.pages.front().map(|p| p.0), Some(2));
+    assert!(cache.make_room(3 * unit).is_none());
+    assert_eq!(cache.bytes, 5 * unit);
+    assert!(cache.make_room(4 * unit).is_none());
+    assert_eq!(cache.bytes, 2 * unit);
+    assert_eq!(cache.pages.front().map(|p| p.0), Some(3));
+}
+
+#[test]
+fn failed_refills_and_callbacks_never_publish_evicted_bytes() -> Test {
+    let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let mut bytes = vec![0x31; SMALL + 1];
+    std::fs::write(file.path(), &bytes)?;
+    let table = Table::open(file.path())?.ok_or("missing index")?;
+    for start in (0..512).step_by(16) {
+        table.with(start..start + 16, |_| Ok(()))?;
+    }
+    // An exact read can overwrite part of a victim before it hits EOF.
+    std::fs::write(file.path(), &bytes[..520])?;
+    assert!(table.with(512..528, |_| -> Result<()> { panic!("short page exposed") }).is_err());
+    assert_eq!(table.cache.lock().map_err(|_| bad())?.bytes, 31 * 16);
+    bytes[..16].fill(0x42);
+    bytes[512..528].fill(0x53);
+    std::fs::write(file.path(), &bytes)?;
+    let get = |start| table.with(start..start + 16, |data| Ok(data.to_vec()));
+    assert_eq!(get(0)?, [0x42; 16]);
+    assert!(
+        table
+            .with(512..528, |data| {
+                assert_eq!(data, [0x53; 16]);
+                Err::<(), _>(bad())
+            })
+            .is_err()
+    );
+    assert_eq!(table.cache.lock().map_err(|_| bad())?.bytes, 31 * 16);
+    bytes[512..528].fill(0x64);
+    std::fs::write(file.path(), &bytes)?;
+    assert_eq!(get(512)?, [0x64; 16]);
+    assert_eq!(table.cache.lock().map_err(|_| bad())?.bytes, 32 * 16);
+    Ok(())
+}
 
 // Check the actual fanout path against a linear bytewise oracle. The padding
 // preceding each v1 name is an offset, not part of its ordering key.

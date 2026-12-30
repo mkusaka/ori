@@ -6,7 +6,7 @@ use fori_history::{Commit, History};
 use fori_net::protocol::Depth;
 use fori_odb::{Connectivity, ObjectStore};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs, io,
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -383,6 +383,7 @@ impl<H: HashKind> Boundary<H> {
             history: History::new(store, Default::default()),
             boundary: &self.current,
             frontier: None,
+            parents: HashMap::new(),
             external: false,
         }
     }
@@ -403,7 +404,7 @@ impl<H: HashKind> Boundary<H> {
             && !self.current.contains(tip)
             && !self.changed()
         {
-            negative_trees(store, tip, haves).unwrap_or_default()
+            negative_trees(store, tip, haves, links.as_ref()).unwrap_or_default()
         } else {
             HashSet::new()
         };
@@ -421,9 +422,14 @@ impl<H: HashKind> Boundary<H> {
     }
 }
 
-// Only the actual excluded parent of the wanted commit is a witness. An
-// unrelated ref with the same tree, or a negotiation offer, is not an edge.
-fn negative_trees<H: HashKind>(store: &ObjectStore<H>, tip: &Id<H>, haves: &[Id<H>]) -> Result<HashSet<Id<H>>> {
+// Only a verified parent edge to a stop can supply a witness, either
+// directly from the wanted commit or through its kept, received chain.
+fn negative_trees<H: HashKind>(
+    store: &ObjectStore<H>,
+    tip: &Id<H>,
+    haves: &[Id<H>],
+    links: Option<&Links<'_, H>>,
+) -> Result<HashSet<Id<H>>> {
     let _witness = fori_core::trace::region("fetch", "negative_trees");
     let mut trees = HashSet::new();
     let mut reader = store.reader();
@@ -431,7 +437,8 @@ fn negative_trees<H: HashKind>(store: &ObjectStore<H>, tip: &Id<H>, haves: &[Id<
     if reader.stored_header(tip)?.0 != ObjectKind::Commit || reader.read(tip, &mut data)? != ObjectKind::Commit {
         return Ok(trees);
     }
-    let Some(parent) = Commit::<H>::parse(&data)?.parents().find(|id| haves.binary_search(id).is_ok()) else {
+    let direct = Commit::<H>::parse(&data)?.parents().find(|id| haves.binary_search(id).is_ok());
+    let Some(parent) = direct.or_else(|| links?.linear_stop(*tip, haves)) else {
         return Ok(trees);
     };
     if reader.stored_header(&parent)?.0 != ObjectKind::Commit || reader.read(&parent, &mut data)? != ObjectKind::Commit
@@ -485,15 +492,39 @@ fn reachable<H: HashKind>(
     Ok(true)
 }
 
+#[cfg(test)]
+mod chain;
+
+// Bound both retained edges and speculative work independently of pack size.
+const MAX_CHAIN: usize = 64;
+
 pub(crate) struct Links<'a, H: HashKind> {
     history: History<'a, H>,
     boundary: &'a BTreeSet<Id<H>>,
     frontier: Option<HashSet<(Id<H>, Option<ObjectKind>)>>,
+    parents: HashMap<Id<H>, Id<H>>,
     pub(super) external: bool,
 }
 impl<H: HashKind> Links<'_, H> {
     pub(super) fn track(&mut self, tips: &[Id<H>]) {
         self.frontier = Some(tips.iter().map(|&id| (id, None)).collect());
+    }
+
+    fn linear_stop(&self, mut id: Id<H>, haves: &[Id<H>]) -> Option<Id<H>> {
+        let roots = self.frontier.as_ref()?;
+        if self.parents.len() == MAX_CHAIN {
+            return None;
+        }
+        // Pack order need not be ancestry order. Never choose an external
+        // parent just because another received commit happens to name it.
+        for _ in 0..self.parents.len() {
+            let &parent = self.parents.get(&id)?;
+            if haves.binary_search(&parent).is_ok() {
+                return roots.contains(&(parent, Some(ObjectKind::Commit))).then_some(parent);
+            }
+            id = parent;
+        }
+        None
     }
 }
 impl<H: HashKind> Connectivity<H> for Links<'_, H> {
@@ -511,10 +542,21 @@ impl<H: HashKind> Connectivity<H> for Links<'_, H> {
         roots.remove(&(id, None));
         // The receiver can suppress fsck diagnostics (e.g. unsorted trees).
         // Keep the closure walk's structural parser, using the bytes already in hand.
-        if let Some(data) = body
-            && crate::fsck::links::<H>(kind, data, self.boundary.contains(&id), |_, _| {}).is_err()
-        {
+        let Some(data) = body else { return };
+        let mut parent = None;
+        let mut merge = false;
+        let result = crate::fsck::links::<H>(kind, data, self.boundary.contains(&id), |child, expected| {
+            if kind == ObjectKind::Commit && expected == ObjectKind::Commit && parent.replace(child).is_some() {
+                merge = true;
+            }
+        });
+        if result.is_err() {
             self.frontier = None;
+        } else if !merge
+            && self.parents.len() < MAX_CHAIN
+            && let Some(parent) = parent
+        {
+            self.parents.insert(id, parent);
         }
     }
     fn check_parent(&mut self, commit: &Id<H>, parent: &Id<H>) -> Result<()> {

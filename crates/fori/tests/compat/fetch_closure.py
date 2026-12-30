@@ -125,6 +125,54 @@ def boundary(root, cli):
                     print(case, counts)
         print(case, 'both refused without publication' if missing else 'both connected')
 
+    # A kept pack can bridge several verified commits to the actual stop.
+    # Also send an unrelated commit pointing to a different potential stop:
+    # taking the first external parent anywhere in the pack is not sufficient.
+    git(source, 'fast-import', '--quiet', data=commit + b'from refs/heads/main^0\n' + commit * 22)
+    end = git(source, 'rev-parse', 'main').strip()
+    assert git(source, 'rev-parse', 'main~24').strip() == old
+    decoy = git(source, 'hash-object', '-w', '-t', 'commit', '--stdin',
+                data=git(source, 'cat-file', 'commit', tip).replace(old, other)).strip()
+    incoming = git(source, 'rev-list', '--objects', '--no-object-names', end, b'^' + old)
+    assert len(incoming.splitlines()) == 26
+    # Reverse the chain independently of parent order. In the decoy case
+    # only, put the unrelated edge to the excluded commit first.
+    payload = b'\n'.join(reversed(incoming.splitlines())) + b'\n'
+    for case, stop, missing in [('chain', old, None), ('decoy', other, leaf), ('hidden-chain', old, leaf)]:
+        send = decoy + b'\n' + payload if case == 'decoy' else payload
+        (source / '.git/next.pack').write_bytes(git(source, 'pack-objects', '--stdout', data=send))
+        for name, tool in [('reference', reference), ('candidate', cli)]:
+            client = root / (case + '-' + name)
+            git(root, 'init', '-q', '-b', 'unborn', client)
+            subset = b''.join(oid + b'\n' for oid in stored if oid != missing)
+            git(client, 'index-pack', '--stdin', data=git(source, 'pack-objects', '--stdout', data=subset))
+            git(client, 'update-ref', 'refs/remotes/prior/main', stop)
+            git(client, 'config', 'fetch.unpackLimit', '1')
+            if case == 'hidden-chain':
+                git(client, 'config', 'fetch.hideRefs', 'refs/remotes/')
+            trace = client / 'events'
+            env = dict(os.environ, GIT_TRACE2_EVENT=str(trace))
+            result = subprocess.run([tool, 'fetch', '--no-tags', upload, '../server', 'main:' + dest],
+                                    cwd=client, capture_output=True, env=env)
+            actual = git(client, 'for-each-ref', '--format=%(objectname)', dest).strip()
+            receipt = (client / '.git/FETCH_HEAD').read_bytes()
+            assert result.returncode == int(missing is not None), (case, name, result)
+            if missing:
+                assert not actual and not receipt and not (client / '.git/shallow').exists()
+            else:
+                assert actual == end and receipt.startswith(end)
+                git(client, 'fsck', '--strict', '--no-dangling')
+            if not os.path.samefile(tool, reference):
+                counts = {e['key']: int(e['value']) for e in map(json.loads, trace.read_bytes().splitlines())
+                          if e.get('key') in ('boundary_headers', 'boundary_blob_edges', 'closure_objects')}
+                print(case, counts)
+                if missing:
+                    assert 'boundary_headers' not in counts, counts
+                else:
+                    assert counts.get('boundary_headers') == counts.get('boundary_blob_edges') == 12, counts
+                    assert counts['closure_objects'] == 8, counts
+        print(case, 'both refused without publication' if missing else 'both connected')
+
 
 def packed_boundary(root, cli, batch=8193):
     """Check wrong-kind refusals and valid deltas in controlled physical order."""
@@ -187,14 +235,21 @@ def packed_boundary(root, cli, batch=8193):
     data = magic + batch.to_bytes(4, 'big') + wide_payload
     git(source, 'index-pack', '--strict', '--stdin', data=data + hashlib.new(algo, data).digest())
     wide = obj('tree', entries + entry(b'100644', b'z', wrong))
-    for layout, subtree in [('whole', sub), ('ref', sub), ('ofs', sub), ('deep', fixed), ('wide', wide)]:
+    for layout, subtree in [('whole', sub), ('ref', sub), ('ofs', sub), ('deep', fixed), ('wide', wide),
+                            ('chain-wrong', sub)]:
         old_root, old, tip = advance(subtree)
+        if layout == 'chain-wrong':
+            root_id = git(source, 'rev-parse', 'main:').strip()
+            middle = tip
+            tip = commit(root_id, b'parent ' + middle + b'\n')
+            git(source, 'update-ref', 'refs/heads/main', tip)
+            (source / '.git/next.pack').write_bytes(pack(middle, tip, root_id, change))
         if layout == 'wide':
             data = magic + (batch + 5).to_bytes(4, 'big') + wide_payload + pack(old, old_root, wide, wrong, leaf)[12:-width]
             local = data + hashlib.new(algo, data).digest()
         elif layout == 'deep':
             local = pack(old, old_root, fixed, nested, sub, wrong, leaf)
-        elif layout == 'whole':
+        elif layout in ('whole', 'chain-wrong'):
             local = pack(old, old_root, sub, wrong, leaf)
         else:
             # Append a literal delta to a one-entry pack, so the base is
@@ -219,7 +274,8 @@ def packed_boundary(root, cli, batch=8193):
                 git(client, 'config', 'fetch.unpackLimit', '1')
                 git(client, 'config', 'maintenance.auto', 'false')
             trace = client / 'trace'
-            env = dict(os.environ, GIT_TRACE2_EVENT=str(trace), FORI_TRACE_PACK_RANGES='1') if layout == 'wide' else None
+            traced_retry = layout == 'wide' or (layout == 'chain-wrong' and name == 'kept')
+            env = dict(os.environ, GIT_TRACE2_EVENT=str(trace), FORI_TRACE_PACK_RANGES='1') if traced_retry else None
             result = subprocess.run([tool, 'fetch', '--no-tags',
                                      '--upload-pack=git -c uploadpack.packObjectsHook=./send upload-pack',
                                      '../damaged', 'main:' + dest], cwd=client, capture_output=True, env=env)
@@ -233,7 +289,7 @@ def packed_boundary(root, cli, batch=8193):
             else:
                 assert result.returncode == 128 and b'unexpected object type for ' + wrong in result.stderr, result
                 assert not actual and (not receipt.exists() or not receipt.read_bytes())
-                if layout == 'wide':
+                if traced_retry:
                     events = [e for e in map(json.loads, trace.read_bytes().splitlines()) if '/' not in e['sid']]
                     scanned = next(i for i, e in enumerate(events) if e.get('key') == 'pack_ordered')
                     assert any(e.get('label') == 'boundary_retry' and e['event'] == 'region_enter'
