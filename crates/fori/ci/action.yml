@@ -8,7 +8,7 @@ inputs:
     description: Install the HTTP and TLS helpers alongside the selected CLI
     default: 'false'
   mode:
-    description: lint, tests, controls, release or interpose (Linux dynamic clients only)
+    description: lint, tests, fast-tests, controls, release or interpose (Linux dynamic clients only)
     default: release
 runs:
   using: composite
@@ -35,6 +35,10 @@ runs:
           ~/.cargo/registry
           crates/fori/${{ inputs.mode == 'interpose' && 'target-dynamic' || 'target' }}
         key: fori-rust-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ inputs.mode }}-${{ hashFiles('crates/fori/Cargo.lock', 'crates/fori/net/tls/Cargo.lock', 'crates/fori/.cargo/config.toml') }}
+    # The mode also separates the two test profiles in the Rust cache key.
+    - if: inputs.mode == 'fast-tests'
+      shell: bash
+      run: echo 'CARGO_PROFILE_TEST_OPT_LEVEL=0' >> "$GITHUB_ENV"
     - if: inputs.mode == 'release'
       shell: bash
       working-directory: crates/fori

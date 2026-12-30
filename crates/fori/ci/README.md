@@ -88,6 +88,34 @@ An unsuccessful shared native setup leaves both controls and workspace
 coverage missing. The Linux configuration diagnostic is for setup or
 workspace failures, not a control mismatch or artifact delivery failure.
 
+## Check the fast main test profile
+
+Only a push to `main` selects `fast-tests`. It sets Cargo's test optimization
+level to zero in the tests job, with a separate Rust cache key. It does not
+change debug assertions, debug line tables, static linking, stress settings,
+test selection or the optional HTTP feature run. PRs, scheduled checks and
+`fori-ci/check*` keep the normal optimized test profile. Release clients and
+timing measurements do not use the fast profile. Main alone does not prove
+that the optimized binaries behave identically.
+
+Compare saved full and fast test logs at the same head and on the same
+runner labels. Use timestamped Actions job logs, named by numeric job ID,
+each beside its complete `jobs.json` response:
+
+```sh
+python3 crates/fori/ci/compare_test_jobs.py full/101.log main/202.log
+```
+
+Check the printed build profiles as well as elapsed seconds. Compare warm
+and cold cache cases separately. The tool counts Cargo targets, harness
+summaries, and passed and ignored test names with multiplicity, separately
+for workspace and HTTP. Interleaved output can put a new target header
+before the previous test finishes, so these are independent inventories,
+not a proof of which binary printed each name. Exit 0 means these rows
+match, 1 lists changes, and 2 means missing, failed or incompatible evidence.
+Do not infer a speedup from compiler time alone: compare queue plus whole
+job time and check for slower tests or timeouts.
+
 ## Measure an existing run
 
 ```sh
