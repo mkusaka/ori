@@ -124,6 +124,33 @@ Exit 1 requests review of incomplete or unsuccessful assignments. Exit 2
 indicates invalid or ambiguous input. Exit 0 checks the handoff only, not
 the writer receipts, durability or recovery verdicts.
 
+For the expanded retirement suite, check each numbered matrix separately:
+
+```sh
+python3 io_platform.py DIRECTORY ubuntu-24.04-arm FULL_HEAD_SHA
+python3 io_platform.py DIRECTORY macos-26 FULL_HEAD_SHA
+```
+
+Use `ubuntu-24.04` instead of ARM for a numbered x64 matrix. Use the tested
+revision's `mixed_jobs.py` and `writers.py`: the head argument checks the
+saved metadata, not your local source tree. The native matrix may finish
+before the other platform has any assigned jobs. This check requires its
+own named trial and publish steps, the planned Mac pairings, matching ZIP
+digests, exact per-format baseline order and trial totals. It excludes the
+standalone x64 volume and does not certify durability or the other platform.
+Run the full assignment check as well once all metadata is available.
+
+The 36 retirement selections are nine writers in four formats per platform.
+The report counts distinct `verified retirement` lines, not ordinary retry
+successes. Older layouts without the additional commit and stash probes
+will remain incomplete. In addition to eight merge-driver retirement labels,
+require four separate `verified merge cleanup without replay` lines, one
+per stage suffix and error combination.
+Review actual labels, phase order, traced close/unlink ordinals, peer bytes,
+linked damage and compensation separately. Exit 0 checks inventory and
+reported outcomes only; exit 1 requests review of missing or red evidence;
+exit 2 indicates invalid or mismatched inputs.
+
 Run `python3 replay_io.py DIRECTORY` here on the tested revision with the
 24 Mac ZIP files from one attempt. It checks log names, baseline order and
 writer totals against that revision's plan. Exit 1 requests review of failed

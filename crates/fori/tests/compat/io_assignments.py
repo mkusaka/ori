@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+from contextlib import contextmanager
 from pathlib import Path
 import re
 
@@ -49,7 +50,7 @@ def owners(jobs):
     return result
 
 
-def assignments(directory):
+def inputs(directory):
     jobs = snapshot(directory, 'jobs')
     identities = {(job['run_id'], job['run_attempt'], job['head_sha']) for job in jobs}
     if len(identities) != 1:
@@ -69,6 +70,27 @@ def assignments(directory):
             raise ValueError(f'{name}: wrong run, head or duplicate artifact')
         artifacts[name] = artifact
     files = {path.stem: path for path in directory.glob('writer-errors-*.zip')}
+    return run, attempt, head, by_name, artifacts, files
+
+
+@contextmanager
+def zip_evidence(name, files, artifact):
+    if not artifact or name not in files:
+        yield ('no-zip' if artifact else 'no-manifest'), None
+        return
+    digest = hashlib.sha256()
+    with files[name].open('rb') as stream:
+        for chunk in iter(lambda: stream.read(65536), b''):
+            digest.update(chunk)
+        if artifact['digest'] != 'sha256:' + digest.hexdigest():
+            raise ValueError(f'{name}: digest mismatch')
+        # A concurrent cache refresh can replace the path after verification.
+        stream.seek(0)
+        yield 'verified-zip', stream
+
+
+def assignments(directory):
+    run, attempt, head, by_name, artifacts, files = inputs(directory)
     observed = by_name.keys() | artifacts.keys() | files.keys()
     platforms = {m[1] for name in observed
                  if (m := re.fullmatch(r'writer-errors-(ubuntu-24\.04(?:-arm)?)-\d+', name))}
@@ -87,16 +109,8 @@ def assignments(directory):
         job, phases = by_name.get(name, ({}, None))
         artifact = artifacts.get(name, {})
         state = job.get('conclusion') or job.get('status', 'missing')
-        evidence = 'no-manifest' if not artifact else 'no-zip'
-        if name in files and artifact:
-            digest = hashlib.sha256()
-            with files[name].open('rb') as stream:
-                for chunk in iter(lambda: stream.read(65536), b''):
-                    digest.update(chunk)
-            if artifact['digest'] != 'sha256:' + digest.hexdigest():
-                raise ValueError(f'{name}: digest mismatch')
-            evidence = 'verified-zip'
-            verified += 1
+        with zip_evidence(name, files, artifact) as (evidence, stream):
+            verified += stream is not None
         if (state != 'success' or job.get('status') != 'completed' or not job.get('runner_id')
                 or evidence != 'verified-zip'):
             review = True
