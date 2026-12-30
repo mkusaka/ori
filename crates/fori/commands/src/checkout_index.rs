@@ -324,10 +324,9 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     if !plan.removals.is_empty() {
         tree.verify_absent(&missing)?;
     }
-    // Displaced parents and directory contents have no matching index edit.
-    let local = displaced.is_empty() && crate::restore::can_save_inputs(&plan);
+    let local = crate::restore::can_save_inputs(&plan);
     if local {
-        crate::restore::save_inputs(ctx, &mut tree, &plan)?;
+        crate::restore::save_displaced(ctx, &mut tree, &plan, &displaced)?;
     }
     let cleanup = opts.update.then(|| prepared.cleanup_paths(base, &plan, false, None, local));
     let stats = match materialize(ctx, &store, prepared, &tree, &plan) {

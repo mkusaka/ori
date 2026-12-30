@@ -1561,6 +1561,27 @@ def checkout_blocker(r):
         yield step('checkout-index', '-f', '-a')
 
 
+def index_displaced_tree(r):
+    seed(r)
+    r.write('nested/deep/child', b'child\n')
+    r.setup('add', 'nested')
+    (r.root / 'nested/deep/child').unlink()
+    (r.root / 'nested/deep').rmdir()
+    (r.root / 'nested').rmdir()
+    (r.root / 'a').unlink()
+    local = r.write('a/sub/local', b'untracked\n')
+    (r.root / 'a/empty').mkdir()
+    (r.root / 'a/link').symlink_to('../outside')
+    r.write('outside', b'untouched\n')
+    os.link(local, r.root / 'nested')
+    os.link(local, r.root / 'alias')
+    yield step('checkout-index', '-fau')
+    assert (r.root / 'a').read_bytes() == b'first\n'
+    assert (r.root / 'nested/deep/child').read_bytes() == b'child\n'
+    assert (r.root / 'outside').read_bytes() == b'untouched\n'
+    assert (r.root / 'alias').read_bytes() == b'untracked\n' and (r.root / 'alias').stat().st_nlink == 1
+
+
 def cwd_replace(r):
     seed(r)
     r.write('d', b'flat\n')
@@ -4453,6 +4474,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.during-rebase-apply': lambda r: stash_during_rebase(r, '--apply'),
          'stash.during-rebase-merge': lambda r: stash_during_rebase(r, '--merge'),
          'checkout.dirty': checkout_dirty, 'checkout-index.blocker': checkout_blocker,
+         'checkout-index.displaced-tree': index_displaced_tree,
          'checkout.overlay-shape': checkout_overlay_shape,
          'restore.hardlinks': restore_hardlinks,
          'restore.patch-hardlinks': lambda r: patch_hardlinks(r, 'restore'),
