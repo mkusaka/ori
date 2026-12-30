@@ -272,7 +272,7 @@ jobs:
         run: python3 "$SUITE/upkeep_gc_limits.py" --kind '${{ matrix.kind }}'
       - name: Check reflog cutoff validation before publication
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
-        run: python3 "$SUITE/upkeep_cutoffs.py" --kind '${{ matrix.kind }}'
+        run: python3 "$SUITE/upkeep_cutoffs.py" --kind '${{ matrix.kind }}' --native
       - name: Check worktree pruning thresholds and late locks
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_worktrees.py" --kind '${{ matrix.kind }}' --native

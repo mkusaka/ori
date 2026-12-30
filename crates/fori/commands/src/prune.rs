@@ -313,9 +313,41 @@ struct Options<'a> {
     tips: Vec<&'a [u8]>,
 }
 
+fn zoned_expiry(value: &[u8]) -> Result<u64> {
+    let unsupported = || Error::unsupported("zoned expiry date");
+    let (clock, zone) = value.split_at_checked(19).ok_or_else(unsupported)?;
+    // Git falls back to approximate dates outside its calendar range. Never
+    // let a wider parser authorize deletion or infer the local time zone.
+    if !matches!(clock, [_, _, _, _, b'-', _, _, b'-', _, _, b'T' | b' ', _, _, b':', _, _, b':', _, _])
+        || &clock[..4] < b"1970"
+        || &clock[..4] > b"2099"
+        || &clock[17..] == b"60"
+    {
+        return Err(unsupported());
+    }
+    let zone = zone.strip_prefix(b" ").unwrap_or(zone);
+    // Git reserves offset -1 minute for an unspecified zone.
+    match zone {
+        b"-0001" | b"-00:01" => return Err(unsupported()),
+        b"Z" => (),
+        [b'+' | b'-', _, _, _, _] | [b'+' | b'-', _, _, b':', _, _] if &zone[1..3] < b"24" => (),
+        _ => return Err(unsupported()),
+    }
+    let text = |s| std::str::from_utf8(s).map_err(|_| unsupported());
+    let normalized = format!("{}{}", text(clock)?, text(zone)?);
+    let stamp = normalized.parse::<jiff::Timestamp>().map_err(|_| unsupported())?;
+    match stamp.as_second() {
+        seconds @ 0..=4_102_444_799 => Ok(seconds as u64),
+        _ => Err(unsupported()),
+    }
+}
+
 // Only an exact object-header date bypasses Git's 1970–2099 calendar conversion.
 // Short numbers go through approxidate, not seconds since the epoch.
 pub(super) fn expiry_timestamp(value: &[u8]) -> Result<Option<u64>> {
+    if value.get(4) == Some(&b'-') && matches!(value.get(10), Some(b'T' | b' ')) {
+        return zoned_expiry(value).map(Some);
+    }
     let invalid = || Error::invalid("invalid expiry timestamp");
     let raw = value.strip_prefix(b"@").unwrap_or(value);
     let (digits, zone) = match raw.iter().position(|&c| c == b' ') {
