@@ -1,12 +1,93 @@
 //! Each edited section is bound to a file and index image we showed.
 use super::{Context, Selection, Stage, Style, Target, Whitespace};
-use crate::{bounded::Budget, config::editor, effects::message::Message, restore::patch::WhitespaceErrors};
+use crate::{bounded::Budget, config::editor, effects::message::Message, restore::patch::WhitespaceErrors, revision};
 use fori_core::{ClosedTemp, Error, HashKind, Result};
 use std::{
     collections::HashMap,
+    ffi::OsStr,
     fs::Metadata,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
 };
+
+// setup_revisions sees the operands left by add's option parser, not its consumed `--`.
+pub(in crate::add) fn edit_paths<'a>(ctx: &Context<'_>, paths: &'a [&'a [u8]]) -> Result<&'a [&'a [u8]]> {
+    let separator = paths.iter().position(|arg| *arg == b"--");
+    let mut start = 0;
+    for (i, &arg) in paths.iter().enumerate() {
+        if Some(i) == separator {
+            start = i + 1;
+            break;
+        }
+        if arg.starts_with(b"-") {
+            if i != start {
+                return Err(Error::invalid(format!(
+                    "option '{}' must come before non-option arguments",
+                    String::from_utf8_lossy(arg)
+                )));
+            }
+            return Err(Error::unsupported("revision option in patch paths"));
+        }
+        let pattern = arg.starts_with(b":(") || has_glob(arg);
+        let rev = arg.strip_prefix(b"^").unwrap_or(arg);
+        let revision =
+            i == start && (!pattern || revision::message_search(arg)) && crate::rev_list::resolves(ctx, rev)?;
+        if separator.is_some() || i == start && arg.starts_with(b"^") {
+            if !revision {
+                return Err(Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(arg))));
+            }
+            start += 1;
+            continue;
+        }
+        if !revision && pattern {
+            continue;
+        }
+        let (base, name) = match arg {
+            [b':', b'/', name @ ..] => (ctx.root()?, name),
+            [b':', b'!' | b'^', name @ ..] => (ctx.cwd.as_path(), name),
+            _ => (ctx.cwd.as_path(), arg),
+        };
+        let path = base.join(OsStr::from_bytes(name));
+        let exists = match path.symlink_metadata() {
+            Ok(_) => !arg.is_empty(),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => false,
+            Err(e) => return Err(Error::io("failed to stat", &path, e)),
+        };
+        if revision {
+            if exists {
+                return Err(revision::ambiguous_argument(arg, "both revision and filename"));
+            }
+            start += 1;
+        } else if !exists {
+            return Err(if i == start {
+                revision::unknown_argument(arg)
+            } else {
+                Error::invalid(format!(
+                    "{}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.",
+                    String::from_utf8_lossy(arg)
+                ))
+            });
+        }
+    }
+    // Do not turn an apparent path into an unbounded selection on revision lookup alone.
+    if start == paths.len() && separator.unwrap_or(start) != 0 {
+        return Err(Error::unsupported("revision-only standalone patch selection"));
+    }
+    Ok(&paths[start..])
+}
+
+fn has_glob(arg: &[u8]) -> bool {
+    let mut bytes = arg.iter();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' => {
+                bytes.next();
+            }
+            b'*' | b'?' | b'[' => return true,
+            _ => (),
+        }
+    }
+    false
+}
 
 pub(super) struct Draft {
     file: ClosedTemp,

@@ -973,7 +973,54 @@ esac
         r.git('fsck --strict')
 
 
+def edit_path_selection(base):
+    for case in ('selected', 'writer', 'lock', 'alternate', 'revision', 'missing'):
+        r = Repo(base/case, FORI, {}, False)
+        (r.root/'one').write_bytes(b'reviewed\n')
+        (r.root/'two').write_bytes(b'unselected\n')
+        rules = r.root/'.gitattributes'
+        rules.write_bytes(b'one pick\ntwo filter=unexpected\n')
+        r.git(['config', 'filter.unexpected.clean', 'touch ../filtered; cat'])
+        editor = r.base/'editor'
+        editor.write_text('''#!/bin/sh
+set -e
+cp "$1" ../review
+printf 'two pick\\n' >.gitattributes
+case "$CASE" in
+    writer) "$PEER" add two; cp .git/index ../published ;;
+    lock) printf peer >.git/index.lock ;;
+esac
+''')
+        editor.chmod(0o755)
+        r.env.update(GIT_EDITOR='../editor', CASE=case, PEER=str(GIT))
+        index = r.dot/'index'
+        before = index.read_bytes()
+        if case == 'alternate':
+            r.env['GIT_ATTR_SOURCE'] = 'HEAD'
+        paths = {'revision': ['HEAD'], 'missing': ['one', 'absent']}.get(case, [':(attr:pick)'])
+        result = r.run(['add', '-e', *paths], exe=FORI)
+        check(not (r.base/'filtered').exists(), ('excluded filter ran', case))
+        guide = r.base/'review'
+        if case in ('alternate', 'revision', 'missing'):
+            check(not guide.exists() and not (r.dot/'ADD_EDIT.patch').exists(), case)
+        else:
+            check(b'+reviewed' in guide.read_bytes() and b'unselected' not in guide.read_bytes(), case)
+            check(rules.read_bytes() == b'two pick\n', case)
+        if case == 'selected':
+            check(result.returncode == 0 and r.git('show :one') == b'reviewed' and r.git('show :two') == b'two', case)
+        else:
+            expected = (r.base/'published').read_bytes() if case == 'writer' else before
+            check(result.returncode == 128 and index.read_bytes() == expected, (case, result.stderr))
+            if case in ('lock', 'writer'):
+                check((r.dot/'ADD_EDIT.patch').read_bytes() == guide.read_bytes(), case)
+        lock = r.dot/'index.lock'
+        check(lock.read_bytes() == b'peer' if case == 'lock' else not lock.exists(), case)
+        check((r.root/'two').read_bytes() == b'unselected\n', case)
+        r.git('fsck --strict')
+
+
 def replaced_hunk(base):
+    edit_path_selection(base/'selection')
     edited_file_peers(base/'standalone')
     edited_file_peers(base/'batch', batch=True)
     for option, kind in ((opt, save) for opt in ('-p', '-e') for save in ('symlink', 'fifo', 'regular')):

@@ -326,11 +326,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 Format::Sha256 => interactive::run::<Sha256>(ctx, &paths, settings),
             };
         }
-        let specs = if mode == patch::Mode::Edit {
-            opts.paths.iter().map(|path| normalize(&ctx.repo.layout.prefix, path)).collect::<Result<Vec<_>>>()?
-        } else {
-            opts.paths.iter().map(|path| path.to_vec()).collect()
-        };
+        let paths = if mode == patch::Mode::Edit { patch::edit_paths(ctx, &opts.paths)? } else { &opts.paths };
+        let specs = paths.iter().map(|path| path.to_vec()).collect::<Vec<_>>();
         return match ctx.repo.layout.format {
             Format::Sha1 => patch::select(ctx, Snapshot::<Sha1>::read(&ctx.repo.layout.index_file)?, &specs, mode),
             Format::Sha256 => patch::select(ctx, Snapshot::<Sha256>::read(&ctx.repo.layout.index_file)?, &specs, mode),

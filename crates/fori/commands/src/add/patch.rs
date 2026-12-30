@@ -11,8 +11,9 @@ use crate::{
 };
 use fori_core::{Error, HashKind, ObjectKind, Result, hash_object};
 use fori_diff::text::{Workspace, is_binary};
-use fori_work::{Cleaner, Untracked};
+use fori_work::Untracked;
 use pieces::Pieces;
+pub(super) use standalone::edit_paths;
 use std::io::{self, BufRead, Write};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -168,12 +169,16 @@ fn plan_with_draft<H: HashKind>(
     };
     // Menu selections are already literal repository-relative names. Only
     // compile user-supplied pathspecs; do not reinterpret a selected filename.
-    let patterns = if matches!(mode, Mode::Configured(_)) && !specs.is_empty() {
+    let patterns = if matches!(mode, Mode::Configured(_) | Mode::Edit) && !specs.is_empty() {
         use std::os::unix::ffi::OsStrExt;
         let args: Vec<_> = specs.iter().map(|s| std::ffi::OsStr::from_bytes(s).to_owned()).collect();
         let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &args)?;
-        if spec.needs_attributes() {
-            return Err(Error::unsupported("attribute patch pathspec"));
+        if spec.needs_attributes()
+            && (ctx.repo.config.boolean("core.sparsecheckout", false)?
+                || std::env::var_os("GIT_ATTR_SOURCE").is_some()
+                || ctx.repo.config.raw("attr.tree").is_some())
+        {
+            return Err(Error::unsupported("attribute patch pathspec with sparse or alternate rules"));
         }
         Some(spec)
     } else {
@@ -184,7 +189,9 @@ fn plan_with_draft<H: HashKind>(
     let store = ctx.objects::<H>()?;
     let minimum = revision::minimum(&ctx.repo.config, &store)?;
     let scan = fori_work::scan(&ctx.repo, &base.index, Untracked::No)?;
-    let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, out| store.read(id, out).map(|_| ()))?;
+    let mut attrs = crate::check_attr::PathAttributes::new(&ctx.repo, &ctx.overrides, &base.index, |id, out| {
+        store.read(id, out).map(|_| ())
+    })?;
     let mut files = Vec::new();
     for (slot, file) in base.index.slots().zip(&scan.tracked) {
         let e = base.index.entry(slot)?;
@@ -192,11 +199,15 @@ fn plan_with_draft<H: HashKind>(
             || e.flags.assume_valid
             || e.flags.skip_worktree
             || match &patterns {
-                Some(p) => !p.matches(e.path, None)?,
+                Some(p) => {
+                    let rules =
+                        p.needs_attributes().then(|| attrs.resolve_entry(p, e.path, e.mode == 0o160000)).transpose()?;
+                    !p.matches(e.path, rules.as_ref())?
+                }
                 None if matches!(mode, Mode::Picked(_)) => {
                     specs.binary_search_by(|p| p.as_slice().cmp(e.path)).is_err()
                 }
-                None => !specs.is_empty() && !specs.iter().any(|p| super::matches(p, e.path)),
+                None => false,
             }
         {
             continue;
@@ -222,10 +233,11 @@ fn plan_with_draft<H: HashKind>(
             if !e.flags.intent_to_add && unchanged(e, *f, base.timestamp(), policy) {
                 continue;
             }
-            cleaner.preflight(e.path)?;
+            attrs.cleaner.preflight(e.path)?;
         }
         files.push((e, file, None));
     }
+    let mut cleaner = attrs.cleaner;
     let mut batch = standalone::Batch::new();
     working::preflight_racy(&base, &mut cleaner)?;
     let mut workspace = Workspace::default();
