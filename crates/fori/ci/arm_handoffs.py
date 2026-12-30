@@ -15,6 +15,11 @@ from client_receipt import check_candidates, client_digest, read_receipt
 
 CLI = 'target/aarch64-unknown-linux-gnu/release/fori'
 RELEASE = 'upkeep-release-ARM64'
+UPKEEP_PAIRS = {
+    f'storage and random (ubuntu-24.04-arm, {kind}, {start})':
+        (f'storage ({kind})', f'random (ubuntu-24.04-arm, {start})')
+    for kind, start in [('sha1-files', 150), ('sha256-files', 0), ('sha1-reftable', 100), ('sha256-reftable', 50)]
+}
 
 
 def plan(panel):
@@ -113,6 +118,8 @@ def job_logs(root, run, head, jobs, panel, selected):
         if panel == 'hour' and name.startswith('sample (ubuntu-24.04-arm, '):
             key = ','.join(name.split(',', 4)[:4]) + ','
         if key not in selected:
+            if panel == 'upkeep' and name.startswith(('storage and random (', 'storage (', 'random (')):
+                raise ValueError(f'unexpected functional job: {name}')
             continue
         if key in logs:
             raise ValueError(f'ambiguous job: {key}')
@@ -170,7 +177,15 @@ def check(root, panel):
     if extra:
         raise ValueError(f'unplanned results: {sorted(extra)}')
     print(f'run={run} head={head} panel={panel}')
-    logs = job_logs(root, run, head, jobs, panel, trials.keys() | {producer})
+    pairs = UPKEEP_PAIRS if panel == 'upkeep' else {}
+    logs = job_logs(root, run, head, jobs, panel, trials.keys() | {producer} | pairs.keys())
+    owners = {}
+    if logs.keys() & pairs.keys():
+        for owner, keys in pairs.items():
+            if logs.keys() & set(keys):
+                raise ValueError('mixed paired and standalone upkeep jobs')
+            for key in keys:
+                owners[key] = owner
     missing = None, [], False, False
     number, events, closed, assigned = logs.get(producer, missing)
     outputs = [client, RELEASE] if panel == 'upkeep' else [client]
@@ -184,7 +199,14 @@ def check(root, panel):
     verified = archives = chains = receipts = 0
     expected_client = candidate
     for key, (source, target) in trials.items():
-        number, events, closed, assigned = logs.get(key, missing)
+        owner = owners.get(key, key)
+        number, events, closed, assigned = logs.get(owner, missing)
+        results = [trials[k][1] for k in pairs.get(owner, (key,))]
+        if assigned and owner in pairs:
+            phases = [(s['name'], s['conclusion']) for s in jobs[owner]['steps']
+                      if s['name'].startswith(('Trial ', 'Publish '))]
+            assigned = phases == [(f'{phase} {result}', 'success')
+                                  for result in results for phase in ('Trial', 'Publish')]
         timing = panel != 'transfer' and source == client
         returned = None
         path = root / (target + '.zip')
@@ -212,7 +234,8 @@ def check(root, panel):
             if source == client:
                 expected.extend([('expected', digest), ('cli', candidate)])
         chain = (archive and closed and (source is None or (published and source in items))
-                 and events == expected + upload(items, target))
+                 and all(result in items for result in results)
+                 and events == expected + [event for result in results for event in upload(items, result)])
         chains += int(chain)
         linked = chain and assigned and (source is None or proven) and (not timing or returned is not None)
         verified += int(linked)

@@ -150,6 +150,13 @@ class Timings(unittest.TestCase):
                             '2026-01-01T01:00:15.0000000Z ##[group]Run actions/cache@outside\n')
             self.assertEqual(native_times(path)['build'], 3)
 
+    def test_upkeep_trials_and_publications_across_the_pairing_change(self):
+        for trial in ('random', 'storage'):
+            self.assertEqual(stage(f'Run python3 "$SUITE/upkeep_{trial}.py" --upstream "$FORI_GIT"'), 'checks')
+        for name in ('random-ubuntu-24.04-arm-150', 'storage-sha1-files', 'random-macos-26-0'):
+            self.assertEqual(stage('Trial ' + name), 'checks')
+            self.assertEqual(stage('Publish ' + name), 'artifacts')
+
     def test_sequence_composites_include_upload_but_not_build_or_restore(self):
         self.assertEqual(stage('Build interposable clients once for all interruption shards'), 'build')
         self.assertEqual(stage('Run bash crates/fori/ci/transfer.sh restore-sequence clients.tar'), 'setup')

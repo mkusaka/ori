@@ -161,9 +161,17 @@ python3 crates/fori/ci/arm_handoffs.py transfer DIRECTORY
 `transfer` checks the three transfer profiles. `hour` checks ten Linux ARM
 hour samples (not the Mac panel). `upkeep` expects the shared hosted build
 with both Linux variables unset: two uploads from `bench-tools`, ten timing
-samples, four random and four storage jobs on ARM, and the independent
+samples, four random and four storage archives on ARM, and the independent
 Mac random job on the default label. Do not apply that inventory to configured
 pools, earlier split builds or the companion Mac workflow.
+
+For each paired Linux job, expect one functional download followed by two
+uploads in order: storage, then random. The checker associates both artifacts
+with the same job ID and requires both named trials and publications to have
+succeeded for handoff credit. A failed job can still leave useful independent
+results: inspect the separate step outcomes and logs. Older snapshots with
+eight standalone functional jobs remain readable, but a mixture of paired
+and standalone owners is ambiguous and rejected.
 
 Compare the run and head with the intended revision. Each selected job needs
 its exact checkout, job name, successful assigned metadata and cleanup. The

@@ -53,7 +53,7 @@ def stage(name):
     if name.startswith(('Run actions/cache', 'Post Run actions/cache', 'Post Run ./crates/fori/ci')):
         return 'cache/post'
     if name.startswith(('Run actions/download-artifact@', 'Run actions/upload-artifact@',
-                        'Publish writer-errors-', 'Publish concurrent seed ')):
+                        'Publish writer-errors-', 'Publish concurrent seed ', 'Publish storage-', 'Publish random-')):
         return 'artifacts'
     if name.startswith(('Set up ', 'Run actions/checkout@', 'Post Run actions/checkout@', 'Complete ',
                         'Reserve fresh race evidence directories')):
@@ -62,7 +62,9 @@ def stage(name):
                 'Test HTTPS with disposable certificates and Git http-backend',
                 'Verify the public repository with the system trust store'):
         return 'checks'
-    if name.startswith(('Trial writer-errors-', 'Trial concurrent seed ', 'Verify stopped stash for seed ',
+    if name.startswith(('Trial storage-', 'Trial random-', 'Run python3 "$SUITE/upkeep_storage.py" ',
+                        'Run python3 "$SUITE/upkeep_random.py" ', 'Trial writer-errors-',
+                        'Trial concurrent seed ', 'Verify stopped stash for seed ',
                         'Check shared race controls', 'Run cargo test ', 'Run cargo clippy ', 'Run cargo fmt ',
                         'Run sh compat/verify/ci.sh run ', 'Run python3 -B -m unittest ',
                         'Run bash crates/fori/ci/compare.sh ', 'Run FORI="$FORI_GIT" bash crates/fori/ci/compare.sh ')):

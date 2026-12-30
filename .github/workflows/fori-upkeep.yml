@@ -73,17 +73,24 @@ jobs:
           path: linked-tools.tgz
           retention-days: 1
           if-no-files-found: error
-  random:
+  storage:
     needs: release
-    strategy: &random-matrix
-      max-parallel: 2
+    name: &storage-name storage and random (${{ matrix.os }}, ${{ matrix.kind }}, ${{ matrix.start }})
+    strategy: &storage-matrix
+      # The two previous matrices each had two slots.
+      max-parallel: 4
       fail-fast: false
       matrix:
         os: ["${{ vars.FORI_LINUX_X64 && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}"]
-        start: [0, 50, 100, 150]
+        kind: &kinds [sha1-files, sha256-files, sha1-reftable, sha256-reftable]
+        include:
+          - {kind: sha1-files, start: 150}
+          - {kind: sha256-files, start: 0}
+          - {kind: sha1-reftable, start: 100}
+          - {kind: sha256-reftable, start: 50}
     runs-on: *linux
-    timeout-minutes: 45
-    steps: &random-steps
+    timeout-minutes: 95
+    steps: &storage-steps
       - *checkout
       - &download-release
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -118,23 +125,66 @@ jobs:
           test -f "$probe/.git/info/exclude"
           "$git_bin" -C "$probe" submodule status
           echo "FORI_GIT=$git_bin" >> "$GITHUB_ENV"
-      - &random-trial
+      - if: matrix.kind == 'sha1-files'
+        timeout-minutes: 5
+        run: python3 -m unittest discover -s "$SUITE" -p 'test_upkeep_*.py' -v
+      - id: storage
+        name: Trial storage-${{ matrix.kind }}
+        timeout-minutes: 25
         shell: bash
-        run: python3 "$SUITE/upkeep_random.py" --upstream "$FORI_GIT" --fori "$FORI" --start '${{ matrix.start }}' --count 50 2>&1 | tee run.log
+        run: |
+          out=$(mktemp -d "$RUNNER_TEMP/storage.XXXXXXXX")
+          echo "dir=$out" >> "$GITHUB_OUTPUT"
+          python3 "$SUITE/upkeep_storage.py" --upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}' 2>&1 | tee "$out/run.log"
+          python3 "$SUITE/run.py" --upstream "$FORI_GIT" --fori "$FORI" --kinds '${{ matrix.kind }}' --filter 'upkeep|commit\.maintenance' --json "$out/run.json"
+          python3 - "$out/run.json" <<'PY'
+          import json, sys
+          rows = json.load(open(sys.argv[1]))
+          refused = [r['scenario'] for r in rows if not r['result'].startswith('equal')]
+          assert rows and not refused, refused
+          PY
+          python3 "$SUITE/upkeep_schedule.py" --kind '${{ matrix.kind }}' 2>&1 | tee -a "$out/run.log"
+          python3 "$SUITE/upkeep_graph_gc.py" --kind '${{ matrix.kind }}' 2>&1 | tee -a "$out/run.log"
+          test -s "$out/run.log"
+          test -s "$out/run.json"
+      - name: Publish storage-${{ matrix.kind }}
+        if: ${{ !cancelled() && steps.storage.outputs.dir != '' }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: storage-${{ matrix.kind }}
+          if-no-files-found: error
+          path: |
+            ${{ steps.storage.outputs.dir }}/run.log
+            ${{ steps.storage.outputs.dir }}/run.json
+      # Storage assertions and publication failures must not suppress the random trial.
+      - id: random
+        name: Trial random-${{ matrix.os }}-${{ matrix.start }}
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        timeout-minutes: 45
+        shell: bash
+        run: &random-command |
+          out=$(mktemp -d "$RUNNER_TEMP/random.XXXXXXXX")
+          echo "dir=$out" >> "$GITHUB_OUTPUT"
+          python3 "$SUITE/upkeep_random.py" --upstream "$FORI_GIT" --fori "$FORI" --start '${{ matrix.start }}' --count 50 2>&1 | tee "$out/run.log"
+          test -s "$out/run.log"
       - &random-log
-        if: ${{ !cancelled() }}
+        name: Publish random-${{ matrix.os }}-${{ matrix.start }}
+        if: ${{ !cancelled() && steps.random.outputs.dir != '' }}
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: random-${{ matrix.os }}-${{ matrix.start }}
-          path: run.log
-  random-hosted:
+          if-no-files-found: error
+          path: ${{ steps.random.outputs.dir }}/run.log
+  storage-hosted:
     needs: bench-tools
-    if: &shared-release ${{ !cancelled() && needs.bench-tools.outputs.functional == 'success' }}
-    name: random (${{ matrix.os }}, ${{ matrix.start }})
+    if: ${{ !cancelled() && needs.bench-tools.outputs.functional == 'success' }}
+    name: *storage-name
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
-    strategy: *random-matrix
-    steps: *random-steps
+    timeout-minutes: 95
+    strategy: *storage-matrix
+    steps: *storage-steps
   random-macos:
     if: ${{ !startsWith(github.ref_name, 'fori-ci/upkeep-mac-') }}
     runs-on: ${{ vars.FORI_MACOS || 'macos-26' }}
@@ -147,53 +197,11 @@ jobs:
     steps:
       - *checkout
       - uses: ./crates/fori/ci
-      - *random-trial
+      - &random-trial
+        id: random
+        shell: bash
+        run: *random-command
       - *random-log
-  storage:
-    needs: release
-    runs-on: *linux
-    timeout-minutes: 25
-    strategy: &storage-matrix
-      max-parallel: 2
-      fail-fast: false
-      matrix:
-        kind: &kinds [sha1-files, sha256-files, sha1-reftable, sha256-reftable]
-    steps: &storage-steps
-      - *checkout
-      - *download-release
-      - *install-release
-      - *local-git
-      - *verify-release
-      - *verify-tools
-      - if: matrix.kind == 'sha1-files'
-        run: python3 -m unittest discover -s "$SUITE" -p 'test_upkeep_*.py' -v
-      - shell: bash
-        run: |
-          python3 "$SUITE/upkeep_storage.py" --upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}' 2>&1 | tee run.log
-          python3 "$SUITE/run.py" --upstream "$FORI_GIT" --fori "$FORI" --kinds '${{ matrix.kind }}' --filter 'upkeep|commit\.maintenance' --json run.json
-          python3 - <<'PY'
-          import json
-          rows = json.load(open('run.json'))
-          refused = [r['scenario'] for r in rows if not r['result'].startswith('equal')]
-          assert rows and not refused, refused
-          PY
-          python3 "$SUITE/upkeep_schedule.py" --kind '${{ matrix.kind }}' 2>&1 | tee -a run.log
-          python3 "$SUITE/upkeep_graph_gc.py" --kind '${{ matrix.kind }}' 2>&1 | tee -a run.log
-      - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: storage-${{ matrix.kind }}
-          path: |
-            run.log
-            run.json
-  storage-hosted:
-    needs: bench-tools
-    if: *shared-release
-    name: storage (${{ matrix.kind }})
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
-    strategy: *storage-matrix
-    steps: *storage-steps
   linked:
     needs: interpose
     runs-on: *recovery-runner

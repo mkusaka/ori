@@ -187,7 +187,9 @@ class RecoveryPlatform(unittest.TestCase):
                       ' && (vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM) }}', workflow)
         self.assertIn('random-macos:\n    if: ${{ ' + ordinary + ' }}', workflow)
         self.assertIn('hosted-release:\n    if: ${{ ' + ordinary + ' && !vars.FORI_LINUX_X64 }}', workflow)
-        for name in ('random', 'storage', 'stress', 'hosted-stress'):
+        self.assertNotIn('\n  random:', workflow)
+        self.assertNotIn('\n  random-hosted:', workflow)
+        for name in ('storage', 'stress', 'hosted-stress'):
             producer = 'hosted-release' if name == 'hosted-stress' else 'release'
             self.assertIn(f'\n  {name}:\n    needs: {producer}\n', workflow)
 
@@ -195,14 +197,14 @@ class RecoveryPlatform(unittest.TestCase):
         root = Path(__file__).resolve().parents[4]
         workflow = (root / '.github/workflows/fori-upkeep.yml').read_text()
         self.assertIn("startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && 'Darwin' || 'Linux'", workflow)
-        producer = workflow.split('\n  interpose:', 1)[1].split('\n  random:', 1)[0]
+        producer = workflow.split('\n  interpose:', 1)[1].split('\n  storage:', 1)[0]
         self.assertIn('runs-on: &recovery-runner', producer)
         self.assertIn("startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && (vars.FORI_MACOS || 'macos-26')", producer)
         self.assertIn("runner.os == 'macOS' && 'release' || 'interpose'", producer)
         self.assertLess(producer.index('require_dynamic(tool, trace, root)'), producer.index('--pack-linked'))
         guard = 'test "$(uname -s)" = "$UPKEEP_SYSTEM"'
         self.assertIn(guard, producer)
-        oracle = workflow.split('- &verify-tools', 1)[1].split('- &random-trial', 1)[0]
+        oracle = workflow.split('- &verify-tools', 1)[1].split('      - if: matrix.kind', 1)[0]
         self.assertIn(guard, oracle)
         for name in ('linked', 'recovery', 'random-macos-shared'):
             start = workflow.split(f'\n  {name}:', 1)[1]
