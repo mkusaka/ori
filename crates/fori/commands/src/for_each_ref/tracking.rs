@@ -15,7 +15,7 @@ use std::{
 pub(crate) struct Tracking<'a> {
     pub branch: &'a [u8],
     pub owner: &'a [u8],
-    remote: &'a [u8],
+    pub(crate) remote: &'a [u8],
     pub(crate) merge: &'a [u8],
     pub(crate) target: Vec<u8>,
 }
@@ -326,6 +326,45 @@ pub(crate) fn branches<'a, H: HashKind>(config: &'a Config, store: &dyn RefStore
     Ok(rows)
 }
 
+pub(crate) fn write_counts(
+    out: &mut Vec<u8>,
+    counts: Option<fori_history::Counts>,
+    short: bool,
+    bracket: bool,
+) -> Result<()> {
+    let Some(fori_history::Counts { ahead: a, behind: b }) = counts else {
+        if !short {
+            out.extend_from_slice(if bracket { b"[gone]" } else { b"gone" });
+        }
+        return Ok(());
+    };
+    if short {
+        out.extend_from_slice(match (a, b) {
+            (0, 0) => b"=",
+            (0, _) => b"<",
+            (_, 0) => b">",
+            _ => b"<>",
+        });
+    } else if a != 0 || b != 0 {
+        if bracket {
+            out.push(b'[');
+        }
+        if a != 0 {
+            write!(out, "ahead {a}").map_err(output_error)?;
+        }
+        if a != 0 && b != 0 {
+            out.extend_from_slice(b", ");
+        }
+        if b != 0 {
+            write!(out, "behind {b}").map_err(output_error)?;
+        }
+        if bracket {
+            out.push(b']');
+        }
+    }
+    Ok(())
+}
+
 impl<H: HashKind> Reader<'_, H> {
     pub(super) fn tracking_field(
         &mut self,
@@ -406,39 +445,13 @@ impl<H: HashKind> Reader<'_, H> {
                 };
                 let upstream =
                     id.map(|id| crate::ranges::peel(self.objects.store, id, &mut self.scratch)).transpose()?.flatten();
-                let (Some(tip), Some(upstream)) = (tip, upstream) else {
-                    if !short {
-                        out.extend_from_slice(if bracket { b"[gone]" } else { b"gone" });
-                    }
-                    return Ok(());
+                let counts = if let Some((tip, upstream)) = tip.zip(upstream) {
+                    let history = self.history.as_mut().ok_or_else(|| Error::invalid("missing tracking walk"))?;
+                    Some(history.ahead_behind(tip, upstream)?)
+                } else {
+                    None
                 };
-                let history = self.history.as_mut().ok_or_else(|| Error::invalid("missing tracking walk"))?;
-                let counts = history.ahead_behind(tip, upstream)?;
-                let (a, b) = (counts.ahead, counts.behind);
-                if short {
-                    out.extend_from_slice(match (a, b) {
-                        (0, 0) => b"=",
-                        (0, _) => b"<",
-                        (_, 0) => b">",
-                        _ => b"<>",
-                    });
-                } else if a != 0 || b != 0 {
-                    if bracket {
-                        out.push(b'[');
-                    }
-                    if a != 0 {
-                        write!(out, "ahead {a}").map_err(output_error)?;
-                    }
-                    if a != 0 && b != 0 {
-                        out.extend_from_slice(b", ");
-                    }
-                    if b != 0 {
-                        write!(out, "behind {b}").map_err(output_error)?;
-                    }
-                    if bracket {
-                        out.push(b']');
-                    }
-                }
+                write_counts(out, counts, short, bracket)?;
             }
             _ => self.name(target, arg, out)?,
         }

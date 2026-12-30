@@ -642,6 +642,80 @@ def listing_short_names(r):
     yield step('ls-remote', '--branches', '--sort=refname:short', '.')
 
 
+def listing_tracking(r, field, mode):
+    seed(r)
+    for branch in ('alpha', 'beta', 'gone', 'side', 'topic/v2', 'topic/v10'):
+        r.setup('branch', branch)
+    r.setup('commit', '--allow-empty', '-qm', 'ahead')
+    r.setup('branch', 'same')
+    r.setup('tag', 'light')
+    r.setup('clone', '-q', '--bare', '.', '../source')
+    r.setup('-C', '../source', 'remote', 'set-url', 'origin', '../repo')
+    for remote in ('one', 'two'):
+        r.setup('remote', 'add', remote, '../source')
+        r.setup('config', 'remote.'+remote+'.push', 'refs/heads/*:refs/heads/out/*')
+    for branch, remote, merge in [('main', 'one', 'a'), ('alpha', 'two', 'z'), ('beta', '.', 'main'),
+                                  ('same', 'two', 'a'), ('gone', 'one', 'absent'), ('side', 'one', 'other'),
+                                  ('topic/v2', 'two', 'v2'), ('topic/v10', 'two', 'v10')]:
+        r.setup('config', 'branch.'+branch+'.remote', remote)
+        r.setup('config', 'branch.'+branch+'.merge', 'refs/heads/'+merge)
+    r.setup('config', 'branch.same.pushRemote', 'one')
+    diverged = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD^', '-m', 'other').decode().strip()
+    r.setup('branch', '-f', 'side', 'HEAD')
+    for name, target in [('one/a', 'HEAD^'), ('two/z', 'HEAD'), ('two/a', 'HEAD'), ('one/other', diverged),
+                         ('one/out/main', 'HEAD^'), ('two/out/alpha', 'HEAD'), ('one/out/same', 'HEAD'),
+                         ('one/out/side', diverged)]:
+        r.setup('update-ref', 'refs/remotes/'+name, target)
+    r.setup('tag', 'one/a')
+    r.setup('tag', 'one/out/main')
+    r.setup('pack-refs', '--all')
+    if mode == 'names':
+        keys = ['', ':short', ':strip=2', ':lstrip=-1', ':rstrip=1', ':remotename', ':remoteref']
+        yield step('ls-remote', '--sort=-refname', '--sort=-v:'+field+':short', 'one')
+        yield step('-c', 'core.warnAmbiguousRefs=false', 'ls-remote', '--sort='+field+':short', 'one')
+        if field == 'upstream':
+            yield step('ls-remote', '--sort=-refname', '--sort=*upstream:short', 'one')
+    else:
+        # The remote tip is absent locally. Tracking compares two local refs.
+        unknown = r.setup('-C', '../source', 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'remote').strip()
+        r.setup('-C', '../source', 'update-ref', 'refs/heads/main', unknown.decode())
+        r.setup('branch', '-D', 'alpha')
+        keys = [':track', ':trackshort', ':track,nobracket', ':nobracket,track', ':track,trackshort']
+        yield step('ls-remote', '--sort='+field+':short', '--sort='+field+':trackshort', '--sort='+field+':track', 'one')
+    for modifier in keys:
+        yield step('ls-remote', '--sort=-refname', '--sort='+field+modifier, 'one')
+    if mode != 'names':
+        assert r.call(r.git, ['--no-lazy-fetch', 'cat-file', '-e', unknown.decode()])[0] != 0
+
+
+def listing_push_policy(r):
+    seed(r)
+    r.setup('branch', 'other')
+    r.setup('branch', 'implicit')
+    r.setup('remote', 'add', 'publish', '.')
+    r.setup('config', 'branch.main.remote', 'publish')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    r.setup('config', 'branch.other.remote', 'publish')
+    r.setup('config', 'branch.other.merge', 'refs/heads/main')
+    args = ('ls-remote', '--sort=-refname', '--sort=push')
+    for mode in ('current', 'nothing', 'upstream'):
+        yield step('-c', 'push.default='+mode, *args, 'publish')
+    yield step('-c', 'remote.publish.mirror=true', *args, 'publish')
+    r.setup('config', 'remote.publish.push', 'refs/heads/*:refs/heads/topic/*')
+    for source in ('publish', '.'):
+        yield step(*args, source)
+        yield step('ls-remote', '--sort=-refname', '--sort=push:remoteref', source)
+    r.setup('remote', 'add', 'alternate', '.')
+    yield step('-c', 'remote.pushDefault=alternate', *args, 'publish')
+
+
+def listing_tracking_errors(r):
+    seed(r)
+    for key in ('upstream:bad', 'push:short,track', 'upstream:track,short', '*upstream:bad',
+                'push:rstrip=x', 'upstream:strip=2x', '-v:push:track,', 'push:nobracket', 'upstream:'):
+        yield step('ls-remote', '--sort='+key, '.')
+
+
 def listing_local_head(r):
     seed(r)
     r.setup('branch', 'side')
@@ -12225,6 +12299,12 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'ls-remote.legacy-metadata': legacy_listing_metadata,
          'ls-remote.short-names': listing_short_names,
          'ls-remote.local-head': listing_local_head,
+         'ls-remote.upstream-names': lambda r: listing_tracking(r, 'upstream', 'names'),
+         'ls-remote.upstream-counts': lambda r: listing_tracking(r, 'upstream', 'counts'),
+         'ls-remote.push-names': lambda r: listing_tracking(r, 'push', 'names'),
+         'ls-remote.push-counts': lambda r: listing_tracking(r, 'push', 'counts'),
+         'ls-remote.push-policy': listing_push_policy,
+         'ls-remote.tracking-errors': listing_tracking_errors,
          'ls-remote.short-ids': listing_short_ids,
          'ls-remote.versions': listing_versions,
          'ls-remote.sort-errors': listing_sort_errors,

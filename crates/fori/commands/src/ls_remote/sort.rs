@@ -1,6 +1,7 @@
 //! Sort advertisements locally, loading object data only for requested keys.
 mod identity;
 mod message;
+mod tracking;
 use super::Row;
 use crate::revision;
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
@@ -32,6 +33,7 @@ enum Field {
     ContentSize,
     Raw,
     Head,
+    Remote(tracking::Remote),
     Empty,
 }
 
@@ -94,7 +96,7 @@ impl Key {
         let field = version.unwrap_or(key);
         let mut parts = field.strip_prefix(b"*").unwrap_or(field).splitn(2, |&b| b == b':');
         let atom = parts.next().unwrap_or_default();
-        let arg = parts.next().unwrap_or_default();
+        let mut arg = parts.next().unwrap_or_default();
         let identity = matches!(
             atom,
             b"author"
@@ -195,6 +197,11 @@ impl Key {
                 })?;
                 Field::Empty
             }
+            b"upstream" | b"push" if repository && !field.starts_with(b"*push") => {
+                let (remote, modifier) = tracking::Remote::parse(atom == b"push", arg);
+                arg = modifier;
+                Field::Remote(remote)
+            }
             b"upstream" | b"push" | b"HEAD" => return Err(Error::unsupported("ls-remote sort key")),
             _ if identity => Field::Identity(Identity::parse(field, version.is_some())?),
             _ if object => return Err(Error::unsupported("ls-remote sort key")),
@@ -271,6 +278,9 @@ impl Key {
         let name = match self.field {
             Field::Symref => row.target.as_ref().map_or(&[][..], |range| &arena[range.clone()]),
             Field::Head => return if arena[row.name.clone()] == local.head { b"*" } else { b" " },
+            Field::Remote(field) => {
+                local.tracking.get(&(&arena[row.name.clone()], field)).map_or(&[][..], Vec::as_slice)
+            }
             Field::Empty => return b"",
             _ => &arena[row.name.clone()],
         };
@@ -293,8 +303,8 @@ impl Key {
     }
 }
 
-#[derive(Default)]
 struct Local<'a> {
+    tracking: &'a tracking::Values<'a>,
     head: Vec<u8>,
     names: BTreeMap<&'a [u8], &'a [u8]>,
 }
@@ -723,11 +733,19 @@ pub(super) fn apply<H: HashKind>(
     keys: &mut [Key],
     rows: &mut [Row<H>],
     arena: &[u8],
+    requested: Option<&[u8]>,
 ) -> Result<()> {
     if keys.is_empty() || rows.len() < 2 {
         return Ok(());
     }
-    let mut local = Local::default();
+    let tracking = match ctx {
+        Some(ctx) if keys.iter().any(|k| matches!(k.field, Field::Remote(_))) => match ctx.repo.layout.format {
+            Format::Sha1 => tracking::collect::<Sha1, H>(ctx, keys, rows, arena, requested)?,
+            Format::Sha256 => tracking::collect::<Sha256, H>(ctx, keys, rows, arena, requested)?,
+        },
+        _ => tracking::Values::new(),
+    };
+    let mut local = Local { tracking: &tracking, names: BTreeMap::new(), head: Vec::new() };
     if let Some(ctx) = ctx {
         let layout = &ctx.repo.layout;
         let short = |field: Field| keys.iter().any(|k| k.short.is_some() && k.field == field);
@@ -741,6 +759,16 @@ pub(super) fn apply<H: HashKind>(
             for range in rows.iter().filter_map(|r| r.target.clone()) {
                 let name = &arena[range];
                 local.names.insert(name, name);
+            }
+        }
+        for push in [false, true] {
+            let field = tracking::Remote::target(push);
+            if short(Field::Remote(field)) {
+                for row in rows.iter() {
+                    if let Some(name) = tracking.get(&(&arena[row.name.clone()], field)) {
+                        local.names.insert(name, name);
+                    }
+                }
             }
         }
         let head = keys.iter().any(|k| matches!(k.field, Field::Head));

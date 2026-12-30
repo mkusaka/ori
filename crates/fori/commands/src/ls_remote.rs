@@ -120,6 +120,7 @@ fn list<H: HashKind>(
     opts: &Options,
     mut location: Location<'_, '_>,
     keys: Result<Vec<sort::Key>>,
+    requested: Option<&[u8]>,
 ) -> io::Result<bool> {
     let mut arena = Vec::new();
     let mut rows = Vec::new();
@@ -154,7 +155,7 @@ fn list<H: HashKind>(
         Location::Repository(ctx) => (&ctx.repo.config, Some(&**ctx)),
         Location::Standalone(ctx) => (&ctx.config, None),
     };
-    sort::apply(config, ctx, &mut keys, &mut rows, &arena).map_err(io::Error::other)?;
+    sort::apply(config, ctx, &mut keys, &mut rows, &arena, requested).map_err(io::Error::other)?;
     let out = location.out();
     for row in &rows {
         let name = &arena[row.name.clone()];
@@ -367,8 +368,8 @@ fn execute(mut location: Location<'_, '_>, args: &[OsString]) -> Result<ExitStat
         let _ = writeln!(io::stderr().lock(), "From {}", String::from_utf8_lossy(&remote.url));
     }
     let found = match peer.format() {
-        Format::Sha1 => list::<Sha1>(peer, &opts, location, keys),
-        Format::Sha256 => list::<Sha256>(peer, &opts, location, keys),
+        Format::Sha1 => list::<Sha1>(peer, &opts, location, keys, requested),
+        Format::Sha256 => list::<Sha256>(peer, &opts, location, keys, requested),
     }
     .map_err(transport_error)?;
     Ok(if opts.exit_code && !found { ExitStatus::NoMatch } else { ExitStatus::Success })
