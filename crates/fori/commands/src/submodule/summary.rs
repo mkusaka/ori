@@ -25,63 +25,85 @@ struct Summary {
     limit: usize,
 }
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], cached: bool) -> Result<ExitStatus> {
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], cached: bool, helper: bool) -> Result<ExitStatus> {
     let mut opts = Summary { for_status: false, cached, files: false, limit: usize::MAX };
     let mut iter = args.iter();
     let mut paths = Vec::new();
-    let mut literal = false;
-    while let Some(arg) = iter.next() {
+    let mut limit = None;
+    // The script keeps only the final limit. Direct helper calls parse every occurrence.
+    loop {
+        let arg = iter.next();
+        if (helper || arg.is_none())
+            && let Some((label, value)) = limit.take()
+        {
+            let Some(n) = super::options::integer(label, value) else { return Ok(ExitStatus::Usage) };
+            opts.limit = usize::try_from(n).unwrap_or(usize::MAX);
+        }
+        let Some(arg) = arg else { break };
         match arg.as_bytes() {
-            b"--" => {
-                literal = paths.is_empty();
-                paths.extend(iter.cloned());
-                break;
-            }
             b"--cached" => opts.cached = true,
             b"--files" => opts.files = true,
             b"--for-status" => opts.for_status = true,
-            a if a.starts_with(b"-n") || a == b"--summary-limit" || a.starts_with(b"--summary-limit=") => {
-                let value = a
-                    .strip_prefix(b"-n")
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| a.strip_prefix(b"--summary-limit="))
-                    .or_else(|| iter.next().map(|s| s.as_bytes()));
-                let Some(n) = value.and_then(|v| std::str::from_utf8(v).ok()?.parse::<i32>().ok()) else {
+            b"--no-cached" if helper => opts.cached = false,
+            b"--no-files" if helper => opts.files = false,
+            b"--no-for-status" if helper => opts.for_status = false,
+            b"--no-summary-limit" if helper => opts.limit = 0,
+            b"-n" | b"--summary-limit" => {
+                let label = if helper && arg == "-n" { "switch `n'" } else { "option `summary-limit'" };
+                let Some(value) = iter.next().filter(|v| helper || !v.is_empty()) else {
+                    if !helper {
+                        return super::options::usage();
+                    }
+                    eprintln!("error: {label} requires a value");
                     return Ok(ExitStatus::Usage);
                 };
-                opts.limit = usize::try_from(n).unwrap_or(usize::MAX);
+                limit = Some((label, value.as_bytes()));
             }
+            [b'-', b'n', value @ ..] => limit = Some(("switch `n'", value)),
+            a if let Some(value) = a.strip_prefix(b"--summary-limit=") => {
+                limit = Some(("option `summary-limit'", value))
+            }
+            b"--" => paths.extend(iter.by_ref().cloned()),
+            a if a.starts_with(b"-") && !helper => return super::options::usage(),
             a if a.starts_with(b"-") => return Err(Error::unsupported("submodule summary option")),
-            _ => paths.push(arg.clone()),
+            _ => {
+                paths.push(arg.clone());
+                if !helper {
+                    paths.extend(iter.by_ref().cloned());
+                }
+            }
         }
     }
     if opts.limit == 0 {
         return Ok(ExitStatus::Success);
     }
-    if opts.cached && opts.files {
-        return Err(Error::invalid("options '--cached' and '--files' cannot be used together"));
-    }
     match ctx.repo.layout.format {
-        Format::Sha1 => opts.execute::<Sha1>(ctx, &paths, literal),
-        Format::Sha256 => opts.execute::<Sha256>(ctx, &paths, literal),
+        Format::Sha1 => opts.execute::<Sha1>(ctx, &paths),
+        Format::Sha256 => opts.execute::<Sha256>(ctx, &paths),
     }
 }
 
 impl Summary {
-    fn execute<H: HashKind>(&self, ctx: &mut Context<'_>, mut paths: &[OsString], literal: bool) -> Result<ExitStatus> {
+    fn execute<H: HashKind>(&self, ctx: &mut Context<'_>, mut paths: &[OsString]) -> Result<ExitStatus> {
         let root = ctx.root()?;
-        let (base, _) = sparse_checkout::read_expanded::<H>(ctx)?;
-        let cfg = mapping::load(ctx, &base)?;
-        let modules = mapping::by_path(&cfg)?;
         let mut start = revision::head::<H>(&ctx.repo.layout)?.id;
-        if !literal && let Some((arg, rest)) = paths.split_first() {
+        // The helper tries the first remaining operand as a revision even after `--`.
+        if let Some((arg, rest)) = paths.split_first() {
             if arg == "HEAD" {
                 paths = rest;
             } else if let Ok(rev) = revision::resolve::<H>(ctx, arg.as_bytes()) {
                 start = Some(rev.id);
                 paths = rest;
+            } else if start.is_none() {
+                return Err(Error::invalid("could not fetch a revision for HEAD"));
             }
         }
+        if self.cached && self.files {
+            return Err(Error::invalid("options '--cached' and '--files' cannot be used together"));
+        }
+        let (base, _) = sparse_checkout::read_expanded::<H>(ctx)?;
+        let cfg = mapping::load(ctx, &base)?;
+        let modules = mapping::by_path(&cfg)?;
         let mut selection = Selection::new(ctx, paths)?;
         let mut links = BTreeMap::new();
         let disk = fori_work::checkout::Worktree::open(root, &ctx.repo.config)?;
@@ -136,18 +158,33 @@ impl Summary {
                 continue;
             }
             let file = disk.stat(fori_core::RepoPath::new(&path)?)?;
-            if kind == Change::ToBlob && !file.is_some_and(|f| f.mode & 0o170000 == 0o040000) {
-                if !self.cached {
+            let regular = file.is_some_and(|f| f.mode & 0o170000 == 0o100000);
+            let dir = root.join(std::ffi::OsStr::from_bytes(&path));
+            let display = rev_parse::relative(&ctx.cwd, &dir);
+            if index.is_null() || !self.cached && file.is_none() {
+                if !old.is_null() {
+                    out.extend_from_slice(b"* ");
+                    out.extend_from_slice(&display);
+                    writeln!(out, " {:.7}...0000000:\n", old.hex().as_str()).map_err(output_error)?;
+                }
+                continue;
+            }
+            if regular && (kind == Change::FromBlob || old.is_null() || self.cached && kind == Change::Link) {
+                continue;
+            }
+            if regular || kind == Change::ToBlob && !file.is_some_and(|f| f.mode & 0o170000 == 0o040000) {
+                let blob = if self.cached {
+                    index
+                } else {
                     let mut data = Vec::new();
                     let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
-                    if !file.is_some_and(|f| f.mode & 0o170000 == 0o100000)
-                        || cleaner.would_convert(&path)?
-                        || !cleaner.read_raw(&path, &mut data)?
-                        || fori_core::hash_object::<H>(ObjectKind::Blob, &data)? != index
-                    {
-                        return Err(Error::unsupported("submodule summary with modified replacement blob"));
+                    if !regular || cleaner.would_convert(&path)? || !cleaner.read_raw(&path, &mut data)? {
+                        return Err(Error::unsupported(
+                            "submodule summary with converted or unstable replacement blob",
+                        ));
                     }
-                }
+                    fori_core::hash_object::<H>(ObjectKind::Blob, &data)?
+                };
                 // The old gitlink's abbreviation is looked up from the
                 // child directory; a replacement file prevents that lookup.
                 diagnostics.extend_from_slice(b"fatal: exec 'rev-parse': cd to '");
@@ -157,23 +194,13 @@ impl Summary {
                 } else {
                     b"' failed: No such file or directory\n"
                 });
-                let dir = root.join(std::ffi::OsStr::from_bytes(&path));
                 out.extend_from_slice(b"* ");
-                out.extend_from_slice(&rev_parse::relative(&ctx.cwd, &dir));
-                writeln!(out, " {:.7}(submodule)->{:.7}(blob):\n", old.hex().as_str(), index.hex().as_str())
+                out.extend_from_slice(&display);
+                writeln!(out, " {:.7}(submodule)->{:.7}(blob):\n", old.hex().as_str(), blob.hex().as_str())
                     .map_err(output_error)?;
                 continue;
             }
             let dir = mapping::directory(root, &path)?;
-            let display = rev_parse::relative(&ctx.cwd, &dir);
-            if index.is_null() || (!self.cached && !dir.exists()) {
-                if !old.is_null() {
-                    out.extend_from_slice(b"* ");
-                    out.extend_from_slice(&display);
-                    writeln!(out, " {:.7}...0000000:\n", old.hex().as_str()).map_err(output_error)?;
-                }
-                continue;
-            }
             let name = modules.get(path.as_slice()).map_or(path.as_slice(), |m| m.name);
             if self.for_status && kind == Change::Link && !old.is_null() && modules.contains_key(path.as_slice()) {
                 let name = std::str::from_utf8(name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
