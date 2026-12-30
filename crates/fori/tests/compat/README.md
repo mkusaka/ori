@@ -214,6 +214,12 @@ For each files format, `faults.py --io-errors --effects filter-branch` needs 25 
 
 With `FORI_GIT` and `FORI` set, run `python3 -B filter_files_controls.py` here for independent checks against Git's two reference updates. Per hash expect 8 normal, 14 always-log, 12 existing-log and 8 packed recoveries. These checks include persistent log writes and rollback closes; they do not contribute to ordinary totals. Setting both executables to Git checks the clean update oracle and damage controls only. Reftable publication has a different schedule and recovery contract.
 
+## Verify recursive push certificates
+
+From `crates/fori`, run `python3 -B tests/compat/push_signing.py --upstream "$FORI_GIT" --fori "$FORI" --kind sha1-files` with Git 2.98.0, the candidate binary and an OpenSSH `ssh-keygen` that supports signing. Repeat with `--kind sha256-reftable` to check the longer object IDs.
+
+The probe uses disposable keys. Because signatures, timestamps and nonces vary, the receiver checks the signature and nonce instead of comparing certificate files byte for byte. Both clients must sign the exact parent command and push option in `check` and `on-demand` modes. A separate candidate check moves the child tracking tip during signing. It must block the parent without undoing the child update or the tracking edit.
+
 ## Audit saved push faults
 
 Run `python3 -B push_results.py RUN_DIRECTORY ubuntu-24.04-arm` from this directory after checking the archive digests and ordinary `io_delta.py` results. Use `ubuntu-24.04` or `macos-26` for a complete run on that platform. Run the reader at the tested revision: the numbered assignments and the tracking schedule belong to that revision.

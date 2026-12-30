@@ -11209,6 +11209,59 @@ def push_child_mode(r, mode):
         assert r.setup('-C', src, 'rev-parse', 'origin/main') == tip
 
 
+def push_recursive_signing(r, mode, case):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    parent, child = '../parent.git', '../child.git'
+    covered = mode == 'check' and case != 'missing' or case == 'covered'
+    if covered:
+        r.setup('-C', 'sub', 'push', '-q', 'origin', 'main')
+    if case not in ('fallback', 'no-capability'):
+        r.setup('-C', parent, 'config', 'receive.certNonceSeed', 'fixture')
+    r.setup('config', 'user.signingKey', 'fixture')
+    r.setup('config', 'gpg.program', './decline')
+    r.write('decline', b'#!/bin/sh\ncat >/dev/null\necho sign >>events\nexit 1\n').chmod(0o755)
+    for path, event, veto in (('.git/hooks/pre-push', 'parent', 'veto'),
+                              ('sub/.git/hooks/pre-push', 'child', 'child-veto')):
+        log = 'events' if event == 'parent' else '../events'
+        script = f'#!/bin/sh\ncat >feed\necho {event} >>{log}\n'
+        if case == veto:
+            script += 'exit 1\n'
+        r.write(path, script.encode()).chmod(0o755)
+    for dest in (parent, child):
+        r.write(dest+'/hooks/pre-receive', b'#!/bin/sh\ncat >input\ntest -z "$GIT_PUSH_CERT"\n').chmod(0o755)
+    args = ['--recurse-submodules='+mode]
+    if case in ('config', 'reset'):
+        r.setup('config', 'push.gpgSign', 'true')
+        if case == 'reset':
+            args.append('--no-signed')
+    elif case in ('optional', 'fallback'):
+        args.append('--signed=if-asked')
+    else:
+        args.append('--signed')
+    if case == 'dry':
+        args.append('--dry-run')
+    if case == 'porcelain':
+        args.append('--porcelain')
+    yield step('push', *args, 'origin', 'HEAD:main')
+
+    child_hook = not covered and mode != 'check' and case != 'veto'
+    child_sent = child_hook and case not in ('child-veto', 'dry')
+    parent_sent = mode != 'only' and case in ('fallback', 'reset')
+    sign = mode != 'only' and case in ('decline', 'covered', 'config', 'optional', 'porcelain')
+    events = ['parent'] + (['child'] if child_hook else []) + (['sign'] if sign else [])
+    assert (r.root/'events').read_text().splitlines() == events
+    assert (r.root/'feed').read_bytes().split()[2] == b'refs/heads/main'
+    assert (r.root/'sub/feed').exists() == child_hook
+    assert (r.root/parent/'input').exists() == parent_sent
+    assert (r.root/child/'input').exists() == child_sent
+    for source, peer, updated in (('.', parent, parent_sent), ('sub', child, covered or child_sent)):
+        expected = r.setup('-C', source, 'rev-parse', 'HEAD' if updated else 'HEAD^')
+        assert r.setup('-C', peer, 'rev-parse', 'main') == expected
+        assert r.setup('-C', source, 'rev-parse', 'origin/main') == expected
+        r.setup('-C', peer, 'fsck', '--strict')
+
+
 def push_child_options(r, mode):
     from .nested import recursive_push
     next(recursive_push(r))
@@ -14969,6 +15022,27 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.child-mode-configured-check': lambda r: push_child_mode(r, 'configured-check'),
          'push.child-mode-only': lambda r: push_child_mode(r, 'only'),
          'push.child-mode-invalid': lambda r: push_child_mode(r, 'invalid'),
+         'push.recursive-sign-check': lambda r: push_recursive_signing(r, 'check', 'decline'),
+         'push.recursive-sign-check-dry': lambda r: push_recursive_signing(r, 'check', 'dry'),
+         'push.recursive-sign-check-missing': lambda r: push_recursive_signing(r, 'check', 'missing'),
+         'push.recursive-sign-check-veto': lambda r: push_recursive_signing(r, 'check', 'veto'),
+         'push.recursive-sign-check-no-capability': lambda r: push_recursive_signing(r, 'check', 'no-capability'),
+         'push.recursive-sign-check-fallback': lambda r: push_recursive_signing(r, 'check', 'fallback'),
+         'push.recursive-sign-demand': lambda r: push_recursive_signing(r, 'on-demand', 'decline'),
+         'push.recursive-sign-covered': lambda r: push_recursive_signing(r, 'on-demand', 'covered'),
+         'push.recursive-sign-dry': lambda r: push_recursive_signing(r, 'on-demand', 'dry'),
+         'push.recursive-sign-optional': lambda r: push_recursive_signing(r, 'on-demand', 'optional'),
+         'push.recursive-sign-fallback': lambda r: push_recursive_signing(r, 'on-demand', 'fallback'),
+         'push.recursive-sign-config': lambda r: push_recursive_signing(r, 'on-demand', 'config'),
+         'push.recursive-sign-reset': lambda r: push_recursive_signing(r, 'on-demand', 'reset'),
+         'push.recursive-sign-porcelain': lambda r: push_recursive_signing(r, 'on-demand', 'porcelain'),
+         'push.recursive-sign-veto': lambda r: push_recursive_signing(r, 'on-demand', 'veto'),
+         'push.recursive-sign-child-veto': lambda r: push_recursive_signing(r, 'on-demand', 'child-veto'),
+         'push.recursive-sign-only': lambda r: push_recursive_signing(r, 'only', 'decline'),
+         'push.recursive-sign-only-config': lambda r: push_recursive_signing(r, 'only', 'config'),
+         'push.recursive-sign-only-dry': lambda r: push_recursive_signing(r, 'only', 'dry'),
+         'push.recursive-sign-only-no-capability': lambda r: push_recursive_signing(r, 'only', 'no-capability'),
+         'push.recursive-sign-only-porcelain': lambda r: push_recursive_signing(r, 'only', 'porcelain'),
          'push.child-options-reset': lambda r: push_child_options(r, 'reset'),
          'push.child-options-local': lambda r: push_child_options(r, 'local'),
          'push.child-options-override': lambda r: push_child_options(r, 'override'),

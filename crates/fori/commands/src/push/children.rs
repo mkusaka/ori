@@ -467,7 +467,7 @@ impl Request {
 }
 
 impl<H: HashKind> Prepared<H> {
-    pub(super) fn publish(mut self, ctx: &Context<'_>, dry: bool) -> Result<()> {
+    pub(super) fn publish(&mut self, ctx: &Context<'_>, dry: bool) -> Result<()> {
         // Git checks tracking history after pre-push, even for --dry-run --check.
         for task in &self.checks {
             task.check(ctx)?;
@@ -483,9 +483,14 @@ impl<H: HashKind> Prepared<H> {
         // A sibling hook can invalidate earlier evidence. An accepted child
         // update also need not have a matching local tracking refspec.
         if !dry && !self.tasks.is_empty() {
-            for task in self.checks.iter().chain(&self.tasks) {
-                task.check(ctx)?;
-            }
+            self.check_coverage(ctx)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_coverage(&self, ctx: &Context<'_>) -> Result<()> {
+        for task in self.checks.iter().chain(&self.tasks) {
+            task.check(ctx)?;
         }
         Ok(())
     }

@@ -233,8 +233,9 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
         opts.quiet = verbosity < 0;
         opts.verbosity = u8::try_from(verbosity.clamp(0, 3)).unwrap_or_default();
     }
-    if opts.signed != Signing::Off && opts.recursion != Recursion::No {
-        return Err(Error::unsupported("recursive signed push"));
+    // --signed applies to the parent, never to the separate child invocations.
+    if opts.recursion == Recursion::Only {
+        opts.signed = Signing::Off;
     }
     if !push_options.is_empty() {
         opts.push_options = push_options;
@@ -1325,7 +1326,7 @@ fn push_url<H: HashKind>(
     }
     // A failed child push-check cannot be repaired by the hook. Stop before
     // checking send-pack capabilities or fetching missing parent objects.
-    let child_plan = match child_plan {
+    let mut child_plan = match child_plan {
         Some(children::Plan::Refused(error)) => {
             session.finish().map_err(transfer::transport_error)?;
             return Err(error);
@@ -1435,7 +1436,7 @@ fn push_url<H: HashKind>(
     };
     let before_send = |session| checked(session, verify());
     // A rejected sibling must not let an accepted parent bypass its gitlinks.
-    if let Some(plan) = child_plan {
+    if let Some(plan) = &mut child_plan {
         session = before_send(session)?;
         session = checked(session, plan.publish(ctx, opts.dry))?;
         if opts.recursion == Recursion::Only {
@@ -1456,6 +1457,10 @@ fn push_url<H: HashKind>(
         };
         let certificate =
             nonce.as_deref().map(|n| certificate::sign(ctx, url, n, push_options, &changes)).transpose()?;
+        // A signer can invalidate a child's tracking evidence after publication.
+        if let Some(plan) = child_plan.filter(|_| certificate.is_some()) {
+            session = checked(session, plan.check_coverage(ctx))?;
+        }
         // A hook, submodule push or signer can run after the first check.
         let exit;
         (reports, exit) = match before_send(session)? {
