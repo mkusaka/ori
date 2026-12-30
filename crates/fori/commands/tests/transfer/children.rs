@@ -22,7 +22,8 @@ fn child_preview_cannot_authorize_a_different_repository_state() -> Result<(), B
     let original = b"[remote \"origin\"]\nurl = ../peer\n";
     fs::write(&config, original)?;
     let repo = Repository::discover_child(&child, &[])?;
-    let task = Task { path: b"sub".to_vec(), head: revision::head::<Sha1>(&repo.layout)?, repo, required: Vec::new() };
+    let task =
+        Task { path: b"sub".to_vec(), head: Some(revision::head::<Sha1>(&repo.layout)?), repo, required: Vec::new() };
     task.open(&parent)?;
     fs::write(&config, b"[remote \"origin\"]\nurl = ../other\n")?;
     assert!(task.open(&parent).is_err());

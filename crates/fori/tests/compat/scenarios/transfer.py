@@ -7721,6 +7721,97 @@ def push_urls_option(r, veto=False):
     assert not r.setup('-C', '../second', 'for-each-ref')
 
 
+def push_child_tracking(r, case):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    track = 'refs/remotes/origin/main'
+    old = r.setup('-C', 'sub', 'rev-parse', 'main^')
+    new = r.setup('-C', 'sub', 'rev-parse', 'main')
+    before = r.setup('rev-parse', 'main^')
+    mode = 'check'
+    action = ':'
+    if case == 'veto':
+        action = 'exit 7'
+    elif 'unmapped' in case:
+        mode = 'only' if case == 'only-unmapped' else 'on-demand'
+        r.setup('-C', 'sub', 'config', 'remote.origin.fetch', '+refs/heads/other:refs/remotes/origin/other')
+    elif case != 'missing':
+        r.setup('-C', 'sub', 'push', '-q', 'origin', 'main')
+        move = 'git -C sub update-ref ' + track + ' '
+        action = move + 'main^'
+        if case == 'delete':
+            r.setup('-C', 'sub', 'update-ref', 'refs/remotes/other/old', 'main^')
+            action = 'git -C sub update-ref -d ' + track
+        elif case == 'packed':
+            r.setup('-C', 'sub', 'pack-refs', '--all')
+            action += ' && git -C sub pack-refs --all'
+        elif case == 'alternate':
+            action += ' && git -C sub update-ref refs/remotes/other/tip main'
+        elif case == 'advance':
+            r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'later')
+            action = move + 'main'
+        elif case in ('restore', 'late', 'dry-late'):
+            r.setup('-C', 'sub', 'update-ref', track, 'main^')
+            action = move + 'main'
+            if case != 'restore':
+                mode = 'on-demand'
+    r.write('.git/hooks/pre-push', ('#!/bin/sh\ncat >seen\n' + action + '\n').encode()).chmod(0o755)
+    r.write('sub/.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\n').chmod(0o755)
+    flags = ['--dry-run'] if case.startswith('dry-') else []
+    yield step('push', '--recurse-submodules='+mode, *flags, 'origin', 'HEAD:main')
+    assert (r.root / 'seen').read_bytes().split()[2] == b'refs/heads/main'
+    assert (r.root / 'sub/seen').exists() == ('unmapped' in case)
+    sent = case in ('alternate', 'advance', 'restore', 'late')
+    expected = r.setup('rev-parse', 'main') if sent else before
+    assert r.setup('-C', '../parent.git', 'rev-parse', 'main') == expected
+    assert r.setup('rev-parse', 'origin/main') == expected
+    child = old if case in ('missing', 'veto', 'dry-unmapped') else new
+    assert r.setup('-C', '../child.git', 'rev-parse', 'main') == child
+
+
+def push_child_sibling(r):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    before = r.setup('rev-parse', 'origin/main')
+    r.setup('-C', 'sub', 'push', '-q', 'origin', 'main')
+    r.setup('init', '-qb', 'main', 'two')
+    r.setup('-C', 'two', 'commit', '--allow-empty', '-qm', 'initial')
+    r.setup('submodule', 'add', './two', 'two')
+    r.setup('init', '-q', '--bare', '-b', 'main', '../two.git')
+    r.setup('-C', 'two', 'remote', 'add', 'origin', '../../two.git')
+    r.setup('-C', 'two', 'push', '-q', 'origin', 'main')
+    r.setup('-C', 'two', 'commit', '--allow-empty', '-qm', 'next')
+    r.setup('commit', '-qam', 'second child')
+    r.write('two/.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\n'
+            b'git -C ../sub update-ref refs/remotes/origin/main main^\n').chmod(0o755)
+    yield step('push', '--recurse-submodules=on-demand', 'origin', 'HEAD:main')
+    assert (r.root / 'two/seen').read_bytes().split()[2] == b'refs/heads/main'
+    assert r.setup('-C', '../two.git', 'rev-parse', 'main') == r.setup('-C', 'two', 'rev-parse', 'main')
+    assert r.setup('-C', 'sub', 'rev-parse', 'origin/main') == r.setup('-C', 'sub', 'rev-parse', 'main^')
+    assert r.setup('-C', '../parent.git', 'rev-parse', 'main') == before
+    assert r.setup('rev-parse', 'origin/main') == before
+
+
+def push_child_mixed(r, mode, flag=None):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    r.setup('branch', 'topic', 'HEAD^')
+    r.setup('-C', 'sub', 'branch', 'topic', 'HEAD^')
+    r.setup('push', '-q', 'origin', 'main:topic')
+    r.setup('update-ref', '-d', 'refs/remotes/origin/topic')
+    r.setup('-C', 'sub', 'push', '-q', 'origin', 'topic')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.write('sub/.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\n').chmod(0o755)
+    flags = [flag] if flag else []
+    yield step('push', '--porcelain', *flags, '--recurse-submodules='+mode, 'origin', 'main', 'topic')
+    assert (r.root / 'sub/seen').read_bytes().split()[2] == b'refs/heads/main'
+    parent = 'main' if mode == 'on-demand' and not flag else 'main^^'
+    child = 'main^' if flag == '--dry-run' else 'main'
+    assert r.setup('-C', '../parent.git', 'rev-parse', 'main') == r.setup('rev-parse', parent)
+    assert r.setup('-C', '../parent.git', 'rev-parse', 'topic') == r.setup('rev-parse', 'main^')
+    assert r.setup('-C', '../child.git', 'rev-parse', 'main') == r.setup('-C', 'sub', 'rev-parse', child)
+
+
 def push_child_mode(r, mode):
     from .nested import recursive_push
     next(recursive_push(r))
@@ -10138,6 +10229,26 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.urls-option': push_urls_option,
          'push.urls-option-veto': lambda r: push_urls_option(r, veto=True),
          'push.urls-signed': push_urls_signed,
+         'push.child-track-sibling': push_child_sibling,
+         'push.child-track-missing': lambda r: push_child_tracking(r, 'missing'),
+         'push.child-track-veto': lambda r: push_child_tracking(r, 'veto'),
+         'push.child-track-move': lambda r: push_child_tracking(r, 'move'),
+         'push.child-track-delete': lambda r: push_child_tracking(r, 'delete'),
+         'push.child-track-packed': lambda r: push_child_tracking(r, 'packed'),
+         'push.child-track-alternate': lambda r: push_child_tracking(r, 'alternate'),
+         'push.child-track-advance': lambda r: push_child_tracking(r, 'advance'),
+         'push.child-track-restore': lambda r: push_child_tracking(r, 'restore'),
+         'push.child-track-late': lambda r: push_child_tracking(r, 'late'),
+         'push.child-track-dry-late': lambda r: push_child_tracking(r, 'dry-late'),
+         'push.child-track-dry-move': lambda r: push_child_tracking(r, 'dry-move'),
+         'push.child-track-unmapped': lambda r: push_child_tracking(r, 'unmapped'),
+         'push.child-track-only-unmapped': lambda r: push_child_tracking(r, 'only-unmapped'),
+         'push.child-track-dry-unmapped': lambda r: push_child_tracking(r, 'dry-unmapped'),
+         'push.child-mixed': lambda r: push_child_mixed(r, 'on-demand'),
+         'push.child-mixed-atomic': lambda r: push_child_mixed(r, 'on-demand', '--atomic'),
+         'push.child-mixed-dry': lambda r: push_child_mixed(r, 'on-demand', '--dry-run'),
+         'push.child-mixed-only': lambda r: push_child_mixed(r, 'only'),
+         'push.child-mixed-only-atomic': lambda r: push_child_mixed(r, 'only', '--atomic'),
          'push.child-mode-default': lambda r: push_child_mode(r, 'default'),
          'push.child-mode-reset': lambda r: push_child_mode(r, 'reset'),
          'push.child-mode-repeat': lambda r: push_child_mode(r, 'repeat'),

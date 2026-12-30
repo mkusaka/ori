@@ -1198,6 +1198,7 @@ fn push_url<H: HashKind>(
         return Ok(if opts.plumbing { ExitStatus::Fatal } else { ExitStatus::Failure });
     }
     if opts.atomic
+        && opts.recursion != Recursion::Only
         && let Some(rejection) = rows.iter().find(|r| matches!(r.decision, Decision::Reject(_)))
     {
         // Git send-pack.c prints the remote.h status number before aborting.
@@ -1286,20 +1287,18 @@ fn push_url<H: HashKind>(
         Ok(())
     };
     let before_send = |session| checked(session, verify());
-    if let Some(plan) = child_plan
-        && !rows.iter().any(|row| matches!(row.decision, Decision::Reject(_)))
-    {
+    // A rejected sibling must not let an accepted parent bypass its gitlinks.
+    if let Some(plan) = child_plan {
         session = before_send(session)?;
         session = checked(session, plan.publish(ctx, opts.dry))?;
         if opts.recursion == Recursion::Only {
-            session.finish().map_err(transfer::transport_error)?;
-            return Ok(ExitStatus::Success);
+            // Keep real rejections, never report or track unsent parent updates.
+            rows.retain(|row| matches!(row.decision, Decision::Reject(_)));
+            if rows.is_empty() {
+                session.finish().map_err(transfer::transport_error)?;
+                return Ok(ExitStatus::Success);
+            }
         }
-    }
-    // With --only, a local rejection can prevent child publication. Do not
-    // report or track other parent updates that were never submitted.
-    if opts.recursion == Recursion::Only {
-        rows.retain(|row| matches!(row.decision, Decision::Reject(_)));
     }
     let reports;
     let mut rewrites = None;

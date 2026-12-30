@@ -7,7 +7,7 @@ use super::{
 use crate::submodule::children::{Check, Child, WorktreeNames, check_refresh};
 use fori_core::ObjectKind;
 use fori_repo::Repository;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[cfg(test)]
 #[path = "../../tests/transfer/children.rs"]
@@ -95,33 +95,46 @@ fn gitlinks<H: HashKind>(
 
 fn covered<H: HashKind>(ctx: &Context<'_>, required: &[Id<H>], tips: &[Id<H>]) -> Result<bool> {
     let store = ctx.objects::<H>()?;
-    let mut history = ranges::history(ctx, &store)?;
+    let mut missing = HashSet::new();
     for &id in required {
-        if !store.contains(&id)? {
-            continue;
-        }
         let kind = store.header(&id)?.0;
         if kind != ObjectKind::Commit {
             let label = if kind == ObjectKind::Tag { "tag" } else { "non-commit object" };
             return Err(Error::invalid(format!("submodule entry {id} is a {label}, not a commit")));
         }
-        let mut found = false;
-        for &tip in tips {
-            if id == tip
-                || !tip.is_null()
-                    && store.contains(&tip)?
-                    && store.header(&tip)?.0 == ObjectKind::Commit
-                    && history.is_ancestor(id, tip)?
-            {
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return Ok(false);
+        missing.insert(id);
+    }
+    for tip in tips {
+        missing.remove(tip);
+    }
+    if missing.is_empty() {
+        return Ok(true);
+    }
+    // Walk the union once, not one history for each gitlink and tracking tip.
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    for &tip in tips {
+        if !tip.is_null() && seen.insert(tip) && store.contains(&tip)? && store.header(&tip)?.0 == ObjectKind::Commit {
+            roots.push(tip);
         }
     }
-    Ok(true)
+    let mut history = ranges::history(ctx, &store)?;
+    for id in history.walk(&roots, Default::default())? {
+        if missing.remove(&id?) && missing.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn tracked<H: HashKind>(child: &Context<'_>, required: &[Id<H>]) -> Result<bool> {
+    let refs = revision::refs::<H>(&child.repo.layout)?;
+    let mut tips = Vec::new();
+    ranges::ref_pages(&*refs, b"refs/remotes/", |page| {
+        tips.extend(page.rows().filter(|row| row.symbolic.is_none()).map(|row| row.id));
+        Ok(())
+    })?;
+    covered(child, required, &tips)
 }
 
 pub(super) fn verify<H: HashKind>(
@@ -146,29 +159,48 @@ pub(super) fn verify<H: HashKind>(
 struct Task<H: HashKind> {
     path: Vec<u8>,
     repo: Repository,
-    head: fori_refs::Resolved<H>,
+    head: Option<fori_refs::Resolved<H>>,
     required: Vec<Id<H>>,
 }
 
 impl<H: HashKind> Task<H> {
-    fn open<'a>(&self, parent: &'a Context<'_>) -> Result<Child<'a>> {
+    fn reopen<'a>(&self, parent: &'a Context<'_>) -> Result<Child<'a>> {
         let layout = &self.repo.layout;
         let cwd = layout.worktree.as_deref().ok_or_else(|| Error::invalid("no submodule worktree"))?;
         check_refresh(&parent.repo, &self.repo, &self.path)?;
         let child = Child::open(cwd, H::FORMAT, &parent.overrides, Check::Exclusive)?;
         let current = &child.repo.layout;
-        // A hook can change the destination, helper policy or checked-out branch
-        // after the preview. Equal values from a different scope need not be trusted.
-        let entries = child.repo.config.entries().map(|(s, k, v)| (s.scope, &s.file, k, v));
         if current.git_dir != layout.git_dir
             || current.ref_storage != layout.ref_storage
             || current.ref_dirs() != layout.ref_dirs()
-            || !entries.eq(self.repo.config.entries().map(|(s, k, v)| (s.scope, &s.file, k, v)))
         {
             return Err(Error::invalid("submodule changed during push"));
         }
-        let head = revision::head::<H>(current)?;
-        if head.name != self.head.name || head.id != self.head.id {
+        Ok(child)
+    }
+
+    fn check(&self, parent: &Context<'_>) -> Result<()> {
+        let child = self.reopen(parent)?;
+        let cwd = child.repo.layout.worktree.clone().ok_or_else(|| Error::invalid("no submodule worktree"))?;
+        let mut sink = std::io::sink();
+        if !tracked(&child.context(cwd, &mut sink), &self.required)? {
+            return Err(Error::invalid(format!(
+                "The following submodule paths contain changes that can not be found on any remote:\n  {}",
+                String::from_utf8_lossy(&self.path)
+            )));
+        }
+        Ok(())
+    }
+
+    fn open<'a>(&self, parent: &'a Context<'_>) -> Result<Child<'a>> {
+        let child = self.reopen(parent)?;
+        // A hook can change the destination, helper policy or checked-out branch
+        // after the preview. Equal values from a different scope need not be trusted.
+        let entries = child.repo.config.entries().map(|(s, k, v)| (s.scope, &s.file, k, v));
+        let head = revision::head::<H>(&child.repo.layout)?;
+        if !entries.eq(self.repo.config.entries().map(|(s, k, v)| (s.scope, &s.file, k, v)))
+            || self.head.as_ref().is_none_or(|old| head.name != old.name || head.id != old.id)
+        {
             return Err(Error::invalid("submodule changed during push"));
         }
         Ok(child)
@@ -177,6 +209,7 @@ impl<H: HashKind> Task<H> {
 
 pub(super) struct Plan<'a, H: HashKind> {
     tasks: Vec<Task<H>>,
+    checks: Vec<Task<H>>,
     name: Option<&'a [u8]>,
     specs: Vec<&'a [u8]>,
     options: Vec<&'a [u8]>,
@@ -199,6 +232,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
         let name = config::names(&ctx.repo.config).contains(name).then_some(name);
         let specs = if name.is_some() { specs } else { Vec::new() };
         let mut tasks = Vec::new();
+        let mut checks = Vec::new();
         let mut modules = WorktreeNames::default();
         for (path, mut required) in gitlinks(ctx, objects, ids, name)? {
             let mut sink = std::io::sink();
@@ -208,22 +242,23 @@ impl<'a, H: HashKind> Plan<'a, H> {
             if names.is_empty() {
                 continue;
             }
-            let refs = revision::refs::<H>(&child.repo.layout)?;
-            let mut tips = Vec::new();
-            ranges::ref_pages(&*refs, b"refs/remotes/", |page| {
-                tips.extend(page.rows().filter(|row| row.symbolic.is_none()).map(|row| row.id));
-                Ok(())
-            })?;
             required.sort_unstable();
             required.dedup();
-            if covered(&child, &required, &tips)? {
+            // An initially unknown gitlink is optional. Losing a known commit later is not.
+            let store = child.objects::<H>()?;
+            let mut known = Vec::new();
+            for id in required {
+                if store.contains(&id)? {
+                    known.push(id);
+                }
+            }
+            let required = known;
+            if required.is_empty() {
                 continue;
             }
-            if opts.recursion == Recursion::Check {
-                return Err(Error::invalid(format!(
-                    "The following submodule paths contain changes that can not be found on any remote:\n  {}",
-                    String::from_utf8_lossy(&path)
-                )));
+            if opts.recursion == Recursion::Check || tracked(&child, &required)? {
+                checks.push(Task { path, repo: child.repo, head: None, required });
+                continue;
             }
             if name.is_some_and(|name| !names.contains(name)) {
                 return Err(Error::invalid("missing matching submodule remote"));
@@ -239,10 +274,10 @@ impl<'a, H: HashKind> Plan<'a, H> {
                     return Err(Error::invalid("submodule has a different checked out branch"));
                 }
             }
-            tasks.push(Task { path, repo: child.repo, head, required });
+            tasks.push(Task { path, repo: child.repo, head: Some(head), required });
         }
         modules.finish()?;
-        let plan = Self { tasks, name, specs, options: options.to_vec(), depth: opts.depth + 1 };
+        let plan = Self { tasks, checks, name, specs, options: options.to_vec(), depth: opts.depth + 1 };
         for task in &plan.tasks {
             plan.run(ctx, task, true, true)?;
         }
@@ -254,6 +289,9 @@ impl<'a, H: HashKind> Plan<'a, H> {
         let mut sink = std::io::sink();
         let child = task.open(parent)?.context(cwd, &mut sink);
         if !preview {
+            if tracked(&child, &task.required)? {
+                return Ok(());
+            }
             eprintln!("Pushing submodule '{}'", String::from_utf8_lossy(&task.path));
         }
         let mut opts = super::upstream::defaults::<H>(&child.repo.config, false)?;
@@ -280,12 +318,23 @@ impl<'a, H: HashKind> Plan<'a, H> {
     }
 
     pub(super) fn publish(self, ctx: &Context<'_>, dry: bool) -> Result<()> {
+        // Git checks tracking history after pre-push, even for --dry-run --check.
+        for task in &self.checks {
+            task.check(ctx)?;
+        }
         // Check later siblings before the first send, then reopen each at use.
         for task in self.tasks.iter().skip(1) {
             task.open(ctx)?;
         }
         for task in &self.tasks {
             self.run(ctx, task, dry, false)?;
+        }
+        // A sibling hook can invalidate earlier evidence. An accepted child
+        // update also need not have a matching local tracking refspec.
+        if !dry && !self.tasks.is_empty() {
+            for task in self.checks.iter().chain(&self.tasks) {
+                task.check(ctx)?;
+            }
         }
         Ok(())
     }
