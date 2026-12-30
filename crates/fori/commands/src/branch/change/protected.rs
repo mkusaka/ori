@@ -60,6 +60,15 @@ pub(super) struct Protected {
 
 impl Protected {
     pub(super) fn read<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, moving: Option<&[u8]>) -> Result<Self> {
+        Self::collect(ctx, store, moving, false)
+    }
+
+    fn collect<H: HashKind>(
+        ctx: &Context<'_>,
+        store: &dyn RefStore<H>,
+        moving: Option<&[u8]>,
+        finishing_rebase: bool,
+    ) -> Result<Self> {
         let layout = &ctx.repo.layout;
         let mut uses = Self {
             root: (layout.ref_storage == fori_repo::RefStorage::Files).then(|| layout.ref_dirs().1.to_owned()),
@@ -87,6 +96,9 @@ impl Protected {
                 uses.insert(store.resolve(head)?.name)?;
             }
             for file in ["rebase-merge/head-name", "rebase-apply/head-name", "rebase-merge/update-refs"] {
+                if finishing_rebase && wt.dir == layout.git_dir && file == "rebase-merge/update-refs" {
+                    continue;
+                }
                 if let Some(data) = read(&wt.dir.join(file))? {
                     for line in data.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
                         uses.operation(line)?;
@@ -144,9 +156,27 @@ pub(crate) fn in_use_batch<H: HashKind>(
     store: &dyn RefStore<H>,
     names: &[&[u8]],
 ) -> Result<Vec<Option<Occupant>>> {
+    occupied(ctx, store, names, false)
+}
+
+/// Ignore only the reservations this rebase is about to publish.
+pub(crate) fn in_use_rebase_batch<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    names: &[&[u8]],
+) -> Result<Vec<Option<Occupant>>> {
+    occupied(ctx, store, names, true)
+}
+
+fn occupied<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    names: &[&[u8]],
+    finishing_rebase: bool,
+) -> Result<Vec<Option<Occupant>>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let uses = Protected::read(ctx, store, None)?;
+    let uses = Protected::collect(ctx, store, None, finishing_rebase)?;
     names.iter().map(|name| uses.get(name)).collect()
 }

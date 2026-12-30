@@ -391,24 +391,32 @@ impl<H: HashKind> RefStore<H> for Files<H> {
         self.reflog(name)
     }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
-        self.read_with(name, || self.packed())
+        self.read_with(name, || {
+            Ok(PackedRefs::lookup(&self.packed()?, &self.common, name)?.map(|r| Target::Direct(r.id, r.peel)))
+        })
     }
 }
 
 impl<H: HashKind> Files<H> {
-    fn read_with<B: std::ops::Deref<Target = [u8]>>(
+    fn read_with(
         &self,
         name: RefName<'_>,
-        packed_image: impl FnOnce() -> Result<B>,
+        packed_lookup: impl FnOnce() -> Result<Option<Target<H>>>,
     ) -> Result<Option<Target<H>>> {
-        if let Some(value) = loose(&self.path(name, false)?)? {
+        let path = self.path(name, false)?;
+        let (_, bare) = name.split_scope();
+        if !bare.as_bytes().starts_with(b"refs/") && bare.as_bytes().contains(&b'/') {
+            crate::publish::check_path(&path, bare, false)?;
+            match path.symlink_metadata() {
+                Ok(m) if m.is_symlink() => return Err(Error::invalid("symlink in literal reference path")),
+                Err(e) if !missing(&e) => return Err(Error::io("inspect literal reference", &path, e)),
+                _ => (),
+            }
+        }
+        if let Some(value) = loose(&path)? {
             return Ok(crate::store::observed(name, Some(value), false));
         }
-        let packed = if name.split_scope().0 == Scope::Shared {
-            PackedRefs::lookup(&packed_image()?, &self.common, name)?.map(|r| Target::Direct(r.id, r.peel))
-        } else {
-            None
-        };
+        let packed = if name.split_scope().0 == Scope::Shared { packed_lookup()? } else { None };
         Ok(crate::store::observed(name, packed, true))
     }
 }

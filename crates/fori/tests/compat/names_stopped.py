@@ -1358,6 +1358,121 @@ def deletion_config(base, trace, table, algorithm):
         r.git('fsck --full --strict')
 
 
+def current_reservations(base, table, algorithm):
+    for case in ('self', 'checkout', 'peer', 'bisect'):
+        r = Repo(base / case, FORI, {}, table, algorithm=algorithm)
+        r.git('branch mid')
+        r.commit('third')
+        r.git('checkout -qb topic ' + r.a)
+        r.commit('other')
+        r.git('checkout -q main')
+        r.env['GIT_SEQUENCE_EDITOR'] = 'printf "break\\n" >>"$1"; :'
+        r.run('rebase -i --update-refs topic', exe=FORI).check_returncode()
+        saved = (r.dot / 'rebase-merge/update-refs').read_bytes()
+        name, old, new = saved.splitlines()
+        check(name == b'refs/heads/mid' and old.decode() == r.b and new != old, case)
+        if case == 'checkout':
+            r.git('worktree add -q -f ../peer mid')
+        elif case == 'peer':
+            r.git('worktree add -q --detach ../peer')
+            journal = r.dot / 'worktrees/peer/rebase-merge'
+            journal.mkdir()
+            (journal / 'update-refs').write_bytes(saved)
+        elif case == 'bisect':
+            (r.dot / 'BISECT_LOG').touch()
+            (r.dot / 'BISECT_START').write_bytes(b'mid\n')
+        log = 'reflog show --format=%H:%gs mid'
+        before = r.git(log)
+        result = r.run('rebase --continue', exe=FORI)
+        if case == 'self':
+            check(not result.returncode and r.oid('mid') == new.decode(), result)
+        else:
+            check(result.returncode and r.oid('mid') == r.b and r.git(log) == before, (case, result))
+            if case == 'peer':
+                check((journal / 'update-refs').read_bytes() == saved, case)
+        r.git('fsck --full --strict')
+
+
+def head_branch_races(base, trace, table, algorithm):
+    branch = 'refs/heads/HEAD'
+    gate = 'create ' + ('tables.list.lock' if table else branch + '.lock')
+    for action in ('ordinary', 'bulk'):
+        for change, peer in (
+            ('owner', 'symbolic-ref HEAD refs/heads/other'),
+            ('detach', 'update-ref --no-deref HEAD refs/heads/main'),
+            ('config', 'config branch.main.merge refs/heads/older'),
+            ('base', 'update-ref refs/heads/base refs/heads/older'),
+        ):
+            r = Repo(base / action / change, FORI, trace, table, algorithm=algorithm)
+            r.git('branch older HEAD~')
+            r.git('branch other')
+            r.git('branch base')
+            r.git('config branch.main.remote .')
+            r.git('config branch.main.merge refs/heads/base')
+            r.git('config branch.other.remote .')
+            r.git('config branch.other.merge refs/heads/older')
+            r.git('update-ref --create-reflog ' + branch + ' refs/heads/main')
+            cmd = 'branch -d HEAD' if action == 'ordinary' else 'branch --delete-merged=base'
+            observed = []
+
+            def state():
+                return (r.git('show-ref --head'), r.run('symbolic-ref -q HEAD').stdout,
+                        r.git('reflog show --format=%H:%gs ' + branch), (r.dot / 'config').read_bytes())
+
+            status = r.overlap(cmd, gate, peer, pause_candidate=True, success=(False, True),
+                               receipt=lambda: observed.append(state()))
+            check(status == (128, 0) and not r.errors, (action, change, status, r.errors))
+            check(observed == [state()] and r.oid(branch) == r.b, (action, change))
+            check(not list(r.dot.rglob('*.lock')), (action, change))
+            r.git('fsck --full --strict')
+
+    r = Repo(base / 'literal', FORI, trace, table, algorithm=algorithm)
+    r.git('branch area/base')
+    r.git('branch topic')
+    r.git('config branch.topic.remote .')
+    r.git('config branch.topic.merge area/base')
+    gate = 'create ' + ('tables.list.lock' if table else 'refs/heads/topic.lock')
+    status = r.overlap('branch -d topic', gate, 'update-ref area/base HEAD~',
+                       pause_candidate=True, success=(False, True))
+    check(status == (128, 0) and not r.errors, (status, r.errors))
+    check(r.oid('topic') == r.b and r.oid('refs/heads/area/base') == r.b, 'lost literal shadow')
+    check(r.oid('area/base') == r.a, 'changed literal upstream')
+    r.git('fsck --full --strict')
+
+    if not table:
+        for case in ('parent', 'leaf'):
+            r = Repo(base / case, FORI, trace, False, algorithm=algorithm)
+            r.git('branch topic')
+            r.git('config branch.topic.remote .')
+            r.git('config branch.topic.merge area/base')
+            peer = r.base / 'peer'
+            peer.mkdir()
+            (peer / 'base').write_text(r.b + '\n')
+            if case == 'parent':
+                (r.dot / 'area').symlink_to(peer)
+            else:
+                (r.dot / 'area').mkdir()
+                (r.dot / 'area/base').symlink_to(peer / 'base')
+            config = (r.dot / 'config').read_bytes()
+            result = r.run('branch -d topic', exe=FORI)
+            check(result.returncode == 128 and b'symlink' in result.stderr, (case, result))
+            check(r.oid('topic') == r.b and config == (r.dot / 'config').read_bytes(), case)
+            check((peer / 'base').read_text() == r.b + '\n', case)
+
+    # A different tag object can still peel to the same commit.
+    r = Repo(base / 'tag', FORI, trace, table, algorithm=algorithm)
+    r.git('branch topic')
+    r.git('tag -am original tracked')
+    r.git('config branch.topic.remote .')
+    r.git('config branch.topic.merge refs/tags/tracked')
+    old = r.oid('refs/tags/tracked')
+    status = r.overlap('branch -d topic', gate, 'tag -fam replacement tracked',
+                       pause_candidate=True, success=(False, True))
+    check(status == (128, 0) and not r.errors, (status, r.errors))
+    check(r.oid('refs/tags/tracked') != old and r.oid('topic') == r.b, 'lost changed upstream tag')
+    r.git('fsck --full --strict')
+
+
 def branch_races(base, trace, table, algorithm):
     gate = 'create ' + ('tables.list.lock' if table else 'refs/heads/topic.lock')
     for name, command, peer in (
@@ -1544,6 +1659,8 @@ if __name__ == '__main__':
             pop_close(root / f'pop-{algo}', injection, algo)
             for tables in (False, True):
                 deletion_config(root / f'delete-config-{algo}-{tables}', trace, tables, algo)
+                current_reservations(root / f'reserve-{algo}-{tables}', tables, algo)
+                head_branch_races(root / f'head-{algo}-{tables}', trace, tables, algo)
                 branch_races(root / f'{algo}-{tables}', trace, tables, algo)
                 overwrite_races(root / f'overwrite-{algo}-{tables}', trace, tables, algo)
         print('Stopped branch changes passed in all four formats')

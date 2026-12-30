@@ -27,7 +27,7 @@ impl<'a, H: HashKind> PackedRefs<'a, H> {
     }
 
     pub(crate) fn parse_in(input: &'a [u8], common: Option<&std::path::Path>) -> Result<Self> {
-        Self::select(input, common, None)
+        Self::select(input, common, |_| true)
     }
 
     /// Point queries on sorted images retain only the requested row. Still
@@ -37,10 +37,14 @@ impl<'a, H: HashKind> PackedRefs<'a, H> {
         common: &std::path::Path,
         name: RefName<'_>,
     ) -> Result<Option<PackedRef<'a, H>>> {
-        Ok(Self::select(input, Some(common), Some(name))?.get(name))
+        Ok(Self::select(input, Some(common), |key| key == name)?.get(name))
     }
 
-    fn select(input: &'a [u8], common: Option<&std::path::Path>, wanted: Option<RefName<'_>>) -> Result<Self> {
+    pub(crate) fn select(
+        input: &'a [u8],
+        common: Option<&std::path::Path>,
+        wanted: impl Fn(RefName<'_>) -> bool,
+    ) -> Result<Self> {
         let bad_line = |reason: &str, line: &[u8]| {
             let Some(common) = common else { return malformed() };
             let path = common.join("packed-refs");
@@ -88,7 +92,7 @@ impl<'a, H: HashKind> PackedRefs<'a, H> {
                 if previous.replace(name).is_some_and(|old| old >= name) {
                     return Err(malformed());
                 }
-                if wanted.is_some_and(|key| key != name) {
+                if !wanted(name) {
                     continue;
                 }
             }
@@ -99,6 +103,7 @@ impl<'a, H: HashKind> PackedRefs<'a, H> {
             if !records.is_sorted_by(|a, b| a.name < b.name) {
                 return Err(malformed());
             }
+            records.retain(|r| wanted(r.name));
         }
         Ok(Self(records))
     }

@@ -277,7 +277,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if !forks.is_empty() {
         fn select<H: HashKind>(ctx: &Context<'_>, opts: &mut List, forks: &[&[u8]]) -> Result<()> {
             let refs = revision::refs::<H>(&ctx.repo.layout)?;
-            let tracking = for_each_ref::tracking::read_with(&ctx.repo.config, &*refs)?;
+            let tracking = for_each_ref::tracking::branches(&ctx.repo.config, &*refs)?;
             opts.fork(&ctx.repo.config, &*refs, forks, &tracking)
         }
         match ctx.repo.layout.format {

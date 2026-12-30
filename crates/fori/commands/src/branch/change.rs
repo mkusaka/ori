@@ -1,7 +1,7 @@
 mod deletion;
 mod merged;
 mod protected;
-pub(crate) use protected::in_use_batch;
+pub(crate) use protected::{in_use_batch, in_use_rebase_batch};
 mod recursive;
 mod relocate;
 pub(crate) mod tracking;
@@ -386,6 +386,8 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
         if marks || !opts.force && !opts.remote { upstream::read_with(&ctx.repo.config, store)? } else { Vec::new() };
     let mut bases = std::collections::BTreeMap::new();
     let mut local = std::collections::BTreeMap::new();
+    let mut check_checkout = false;
+    let mut scratch = Vec::new();
     let mut history = None;
     let prefix = if opts.remote { b"refs/remotes/".as_slice() } else { b"refs/heads/" };
     let kind = if opts.remote { "remote-tracking branch" } else { "branch" };
@@ -436,9 +438,28 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             && !opts.force
             && !opts.remote
         {
-            let tracked = upstream::find(&upstreams, short).filter(|r| !r.target.is_empty());
-            let upstream = tracked.map(|r| store.resolve(RefName::new(&r.target)?)).transpose()?;
-            let tip = upstream.as_ref().and_then(|r| r.id);
+            // branch_get("HEAD") selects the checkout for tracking, not for deletion.
+            let owner = if short == b"HEAD" {
+                check_checkout = true;
+                head.name.strip_prefix(b"refs/heads/")
+            } else {
+                Some(short)
+            };
+            let tracked = owner.and_then(|b| upstream::find(&upstreams, b)).filter(|r| !r.target.is_empty());
+            let upstream = tracked
+                .map(|r| {
+                    let name =
+                        upstream::candidate(&r.target).ok_or_else(|| Error::unsupported("special upstream name"))?;
+                    store.resolve(name)
+                })
+                .transpose()?;
+            let raw = upstream.as_ref().and_then(|r| r.id);
+            let tip = raw
+                .map(|id| {
+                    ranges::peel(&objects, id, &mut scratch)?
+                        .ok_or_else(|| Error::invalid(format!("object {id} is not a commit")))
+                })
+                .transpose()?;
             let walk = match &mut history {
                 Some(walk) => walk,
                 None => history.insert(ranges::history(ctx, &objects)?),
@@ -465,7 +486,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
                     if record.shorthand() {
                         local.insert(record.merge, record.target.as_slice());
                     }
-                    if bases.insert(record.target.as_slice(), tip).is_some_and(|prior| prior != tip) {
+                    if bases.insert(record.target.as_slice(), raw).is_some_and(|prior| prior != raw) {
                         return Err(Error::invalid("merge target changed during branch deletion"));
                     }
                 }
@@ -523,8 +544,11 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
                 return Err(Error::invalid("local upstream changed during branch deletion"));
             }
         }
+        if check_checkout && store.resolve(RefName::new(b"HEAD")?)?.name != head.name {
+            return Err(Error::invalid("checkout changed during branch deletion"));
+        }
         for (&base, &expected) in &bases {
-            if store.resolve(RefName::new(base)?)?.id != expected {
+            if upstream::target_id(store, base)? != expected {
                 return Err(Error::invalid("merge target changed during branch deletion"));
             }
         }

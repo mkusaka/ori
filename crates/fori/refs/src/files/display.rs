@@ -1,23 +1,25 @@
 //! Reuse packed bytes across independent display queries. Always inspect
 //! loose candidates first: a pack-refs may migrate one between queries.
 use super::{Files, RefName, RefStore, Target, missing};
-use crate::{Next, Query, RefPage};
+use crate::{Next, PackedRefs, Query, RefPage};
 use fori_core::{Error, HashKind, Result};
 use std::{
-    cell::{Ref, RefCell},
+    cell::{RefCell, RefMut},
+    collections::HashMap,
     fs,
     io::Read,
 };
 
 #[derive(Default)]
-struct Image {
+struct Image<H: HashKind> {
     metadata: Option<fs::Metadata>,
     bytes: Vec<u8>,
+    literals: Option<HashMap<Vec<u8>, Target<H>>>,
 }
 
 struct Display<H: HashKind> {
     files: Files<H>,
-    image: RefCell<Image>,
+    image: RefCell<Image<H>>,
 }
 
 impl<H: HashKind> Files<H> {
@@ -38,7 +40,7 @@ pub(crate) fn same(_: &fs::Metadata, _: &fs::Metadata) -> bool {
 }
 
 impl<H: HashKind> Display<H> {
-    fn packed(&self) -> Result<Ref<'_, [u8]>> {
+    fn packed(&self) -> Result<RefMut<'_, Image<H>>> {
         let path = self.files.common.join("packed-refs");
         let busy = || Error::invalid("recursive packed reference read");
         let mut image = self.image.try_borrow_mut().map_err(|_| busy())?;
@@ -46,12 +48,14 @@ impl<H: HashKind> Display<H> {
             Ok(now) => !image.metadata.as_ref().is_some_and(|old| same(old, &now)),
             Err(e) if missing(&e) => {
                 image.metadata = None;
+                image.literals = None;
                 image.bytes.clear();
                 false
             }
             Err(e) => return Err(Error::io("stat packed references", path, e)),
         };
         if load {
+            image.literals = None;
             image.metadata = None;
             image.bytes.clear();
             // Stamp the open file, not a possibly replaced pathname.
@@ -65,17 +69,33 @@ impl<H: HashKind> Display<H> {
                 Err(e) => return Err(Error::io("read packed references", path, e)),
             }
         }
-        drop(image);
-        Ok(Ref::map(self.image.try_borrow().map_err(|_| busy())?, |i| i.bytes.as_slice()))
+        Ok(image)
     }
 }
 
 impl<H: HashKind> RefStore<H> for Display<H> {
     fn read_batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
-        self.files.observe(query, page, || self.packed())
+        self.files.observe(query, page, || Ok(RefMut::map(self.packed()?, |i| i.bytes.as_mut_slice())))
     }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
-        self.files.read_with(name, || self.packed())
+        self.files.read_with(name, || {
+            let mut image = self.packed()?;
+            if name.as_bytes().starts_with(b"refs/") {
+                return Ok(
+                    PackedRefs::lookup(&image.bytes, &self.files.common, name)?.map(|r| Target::Direct(r.id, r.peel))
+                );
+            }
+            // A :short listing probes one literal per row. Scan the packed image only once.
+            if image.literals.is_none() {
+                let packed = PackedRefs::select(&image.bytes, Some(&self.files.common), |key| {
+                    !key.as_bytes().starts_with(b"refs/")
+                })?;
+                image.literals = Some(
+                    packed.scan(b"").map(|r| (r.name.as_bytes().to_vec(), Target::Direct(r.id, r.peel))).collect(),
+                );
+            }
+            Ok(image.literals.as_ref().and_then(|m| m.get(name.as_bytes())).cloned())
+        })
     }
     fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
         self.files.reflog(name)

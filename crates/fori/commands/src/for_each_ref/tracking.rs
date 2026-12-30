@@ -4,15 +4,17 @@ use crate::{
     transfer::refspec::{Mode, Spec},
 };
 use fori_core::{Error, HashKind, Id, Result};
-use fori_refs::RefStore;
+use fori_refs::{RefName, RefStore};
 use fori_repo::Config;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
 };
 
+#[derive(Clone)]
 pub(crate) struct Tracking<'a> {
     pub branch: &'a [u8],
+    pub owner: &'a [u8],
     remote: &'a [u8],
     pub(crate) merge: &'a [u8],
     pub(crate) target: Vec<u8>,
@@ -91,7 +93,7 @@ impl<'a> FetchMap<'a> {
     }
 }
 
-pub(crate) fn find<'a>(records: &'a [Tracking<'_>], branch: &[u8]) -> Option<&'a Tracking<'a>> {
+pub(crate) fn find<'a, 'cfg>(records: &'a [Tracking<'cfg>], branch: &[u8]) -> Option<&'a Tracking<'cfg>> {
     records.binary_search_by(|record| record.branch.cmp(branch)).ok().and_then(|i| records.get(i))
 }
 
@@ -140,7 +142,7 @@ pub(crate) fn read(config: &Config) -> Result<Vec<Tracking<'_>>> {
         } else if let Some(specs) = fetch.get(remote) {
             target = specs.lookup(merge).unwrap_or_default();
         }
-        records.push(Tracking { branch, remote, merge, target });
+        records.push(Tracking { branch, owner: branch, remote, merge, target });
     }
     Ok(records)
 }
@@ -151,6 +153,18 @@ pub(crate) fn local_target<H: HashKind>(config: &Config, store: &dyn RefStore<H>
     Ok(dwim_target(config, store, merge)?.unwrap_or_else(|| merge.to_vec()))
 }
 
+// A configured upstream may be a literal like area/base. Never treat a
+// repository metadata directory or a worktree qualifier as a slot.
+pub(crate) fn candidate(bytes: &[u8]) -> Option<RefName<'_>> {
+    crate::revision::ref_candidate(bytes).or_else(|| {
+        let first = bytes.get(..bytes.iter().position(|&b| b == b'/')?)?;
+        if first.eq_ignore_ascii_case(b"main-worktree") || !RefName::new(first).ok()?.is_branch_slot() {
+            return None;
+        }
+        RefName::new(bytes).ok()
+    })
+}
+
 pub(crate) fn dwim_target<H: HashKind>(
     config: &Config,
     store: &dyn RefStore<H>,
@@ -159,8 +173,8 @@ pub(crate) fn dwim_target<H: HashKind>(
     let warn = config.boolean("core.warnambiguousrefs", true)?;
     let mut found = None;
     for &(prefix, suffix) in crate::revision::REF_RULES {
-        let candidate = [prefix, merge, suffix].concat();
-        let Some(name) = crate::revision::ref_candidate(&candidate) else { continue };
+        let key = [prefix, merge, suffix].concat();
+        let Some(name) = candidate(&key) else { continue };
         let resolved = store.resolve(name)?;
         if resolved.id.is_some() {
             if found.replace(resolved.name).is_some() {
@@ -176,17 +190,34 @@ pub(crate) fn dwim_target<H: HashKind>(
 
 // A missing or ambiguous shorthand is a display label, not a path to read inside the repository.
 pub(crate) fn target_id<H: HashKind>(store: &dyn RefStore<H>, target: &[u8]) -> Result<Option<Id<H>>> {
-    let Some(name) = crate::revision::ref_candidate(target) else { return Ok(None) };
+    let Some(name) = candidate(target) else { return Ok(None) };
     Ok(store.resolve(name)?.id)
 }
 
-// Non-strict shortening: only higher-priority spellings can shadow this one.
 pub(crate) fn short_name<'a, H: HashKind>(refs: &dyn RefStore<H>, target: &'a [u8]) -> Result<&'a [u8]> {
+    shorten(target, false, &mut Vec::new(), |name| Ok(target_id(refs, name)?.is_some()))
+}
+
+// Strict shortening also rejects lower-priority spellings of the candidate.
+pub(super) fn shorten<'a>(
+    target: &'a [u8],
+    strict: bool,
+    scratch: &mut Vec<u8>,
+    mut exists: impl FnMut(&[u8]) -> Result<bool>,
+) -> Result<&'a [u8]> {
     use crate::revision::REF_RULES;
-    'rules: for (i, &(prefix, suffix)) in REF_RULES.iter().enumerate().rev() {
+    'rules: for (i, &(prefix, suffix)) in REF_RULES.iter().enumerate().skip(1).rev() {
         let Some(short) = target.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) else { continue };
-        for &(before, after) in &REF_RULES[..i] {
-            if target_id(refs, &[before, short, after].concat())?.is_some() {
+        let rules = if strict { REF_RULES } else { &REF_RULES[..i] };
+        for (j, &(before, after)) in rules.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            scratch.clear();
+            scratch.extend_from_slice(before);
+            scratch.extend_from_slice(short);
+            scratch.extend_from_slice(after);
+            if exists(scratch)? {
                 continue 'rules;
             }
         }
@@ -222,6 +253,22 @@ pub(crate) fn read_with<'a, H: HashKind>(config: &'a Config, store: &dyn RefStor
     Ok(records)
 }
 
+// Git's branch_get("HEAD") uses the checkout's configuration even when
+// the ref being listed or deleted is literally refs/heads/HEAD.
+pub(crate) fn branches<'a, H: HashKind>(config: &'a Config, store: &dyn RefStore<H>) -> Result<Vec<Tracking<'a>>> {
+    let mut rows = read_with(config, store)?;
+    if !rows.is_empty() && store.read(RefName::new(b"refs/heads/HEAD")?)?.is_some() {
+        let head = store.resolve(RefName::new(b"HEAD")?)?;
+        let owner = head.name.strip_prefix(b"refs/heads/").and_then(|b| find(&rows, b)).cloned();
+        rows.retain(|row| row.branch != b"HEAD");
+        if let Some(mut row) = owner {
+            row.branch = b"HEAD";
+            rows.insert(rows.partition_point(|r| r.branch < row.branch), row);
+        }
+    }
+    Ok(rows)
+}
+
 impl<H: HashKind> Reader<'_, H> {
     pub(super) fn tracking_field(
         &mut self,
@@ -230,6 +277,13 @@ impl<H: HashKind> Reader<'_, H> {
         atom: super::Atom<'_>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        let head;
+        let (name, tip) = if name == b"refs/heads/HEAD" {
+            head = self.store.resolve(RefName::new(b"HEAD")?)?;
+            (head.name.as_slice(), head.id)
+        } else {
+            (name, Some(tip))
+        };
         let Some(branch) = name.strip_prefix(b"refs/heads/") else { return Ok(()) };
         let arg = atom.arg;
         let pushed;
@@ -293,7 +347,9 @@ impl<H: HashKind> Reader<'_, H> {
                 } else {
                     target_id(self.store, target)?
                 };
-                let Some(upstream) = id else {
+                let upstream =
+                    id.map(|id| crate::ranges::peel(self.objects.store, id, &mut self.scratch)).transpose()?.flatten();
+                let (Some(tip), Some(upstream)) = (tip, upstream) else {
                     if !short {
                         out.extend_from_slice(if bracket { b"[gone]" } else { b"gone" });
                     }

@@ -938,6 +938,101 @@ def local_merge_target(r):
     yield step('branch', '-d', 'topic')
 
 
+def head_branch(r, bulk=False):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'refs/heads/base')
+    r.setup('config', 'branch.HEAD.remote', '.')
+    r.setup('config', 'branch.HEAD.merge', 'refs/heads/main')
+    r.setup('update-ref', '--create-reflog', 'refs/heads/HEAD', 'refs/heads/main')
+    fmt = '--format=%(refname)|%(refname:short)|%(upstream)|%(upstream:track)|%(upstream:trackshort)'
+    yield step('for-each-ref', fmt, 'refs/heads/HEAD')
+    yield step('branch', '--forked=base')
+    yield step('branch', '--forked=main')
+    if bulk:
+        yield step('branch', '--delete-merged=main')
+        yield step('show-ref', '--verify', 'refs/heads/HEAD')
+    delete = ('branch', '--delete-merged=base') if bulk else ('branch', '-d', 'HEAD')
+    yield step(*delete)
+    yield step('show-ref', '--verify', 'refs/heads/HEAD')
+    yield step('reflog', 'show', '--format=%H:%gs', 'refs/heads/HEAD')
+    r.setup('update-ref', 'refs/heads/base', 'refs/heads/main')
+    yield step(*delete)
+    yield step('show-ref', '--verify', '--quiet', 'refs/heads/HEAD')
+    yield step('symbolic-ref', 'HEAD')
+    yield step('config', '--get-regexp', '^branch\\.')
+
+
+def head_branch_owner(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'refs/heads/base')
+    r.setup('update-ref', 'refs/heads/HEAD', 'refs/heads/base')
+    fmt = '--format=%(refname):%(upstream:short):%(upstream:track):%(upstream:remotename)'
+    yield step('for-each-ref', fmt, 'refs/heads/HEAD')
+    r.setup('checkout', '-q', '--detach', 'refs/heads/main')
+    yield step('for-each-ref', fmt, 'refs/heads/HEAD')
+    yield step('branch', '-d', 'HEAD')
+    yield step('rev-parse', '--verify', 'HEAD')
+
+
+def tag_upstream(r):
+    seed(r)
+    r.setup('tag', '-am', 'older', 'old')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('tag', '-am', 'newer', 'new')
+    r.setup('branch', 'victim')
+    r.setup('config', 'branch.victim.remote', '.')
+    for tag in ('old', 'new'):
+        r.setup('config', 'branch.victim.merge', 'refs/tags/' + tag)
+        yield step('for-each-ref', '--format=%(upstream:short):%(upstream:track):%(upstream:trackshort)',
+                   'refs/heads/victim')
+        yield step('branch', '-d', 'victim')
+        yield step('show-ref', '--verify', '--quiet', 'refs/heads/victim')
+
+
+def nested_upstream(r):
+    seed(r)
+    r.setup('update-ref', 'area/base', 'HEAD')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', 'area/base')
+    r.setup('branch', 'victim')
+    r.setup('config', 'branch.victim.remote', '.')
+    r.setup('config', 'branch.victim.merge', 'area/base')
+    for strict in ('true', 'false'):
+        r.setup('config', 'core.warnAmbiguousRefs', strict)
+        yield step('for-each-ref', '--format=%(refname:short)|%(upstream)|%(upstream:track)')
+        yield step('branch', '-d', 'victim')
+        yield step('show-ref', '--verify', 'refs/heads/victim')
+        yield step('reflog', 'show', '--format=%H:%gs', 'refs/heads/victim')
+    r.setup('config', 'branch.victim.merge', 'missing/branch')
+    yield step('branch', '-d', 'victim')
+
+
+def short_collisions(r):
+    seed(r)
+    for name in ('slot', 'refs/heads/slot', 'refs/tags/slot', 'refs/heads/team', 'refs/remotes/team/HEAD',
+                 'refs/heads/topic', 'refs/tags/topic', 'refs/tags/heads/topic', 'refs/other', 'refs/heads/other',
+                 'refs/heads/config', 'refs/heads/index', 'refs/heads/packed-refs'):
+        r.setup('update-ref', name, 'HEAD')
+    r.setup('branch', 'scratch')
+    r.write('.git/scratch', b'not an object id\n')
+    r.setup('symbolic-ref', 'refs/heads/link', 'refs/heads/topic')
+    r.setup('config', 'branch.main.remote', '.')
+    r.setup('config', 'branch.main.merge', 'refs/heads/topic')
+    fmt = '--format=%(refname):%(refname:short):%(symref:short):%(upstream:short)'
+    for strict in ('true', 'false'):
+        r.setup('config', 'core.warnAmbiguousRefs', strict)
+        yield step('for-each-ref', '--sort=refname:short', fmt)
+        yield step('branch', '--list', fmt)
+        yield step('tag', '--list', fmt)
+        yield step('symbolic-ref', '--short', 'refs/heads/link')
+
+
 def literal_upstream(r):
     seed(r)
     r.setup('update-ref', 'slot', 'HEAD')
@@ -1934,6 +2029,12 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.log-only': log_only, 'names.refs-changes': refs_changes, 'names.startup-queries': startup_queries, 'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.quarantine': quarantine, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
          'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.rewrite-notes': rewrite_notes, 'names.edit-notes': edit_notes, 'names.migration': migration, 'names.update-log': update_log,
          'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,
+         'names.head-branch': head_branch,
+         'names.head-merged': lambda r: head_branch(r, True),
+         'names.head-owner': head_branch_owner,
+         'names.tag-upstream': tag_upstream,
+         'names.short-collisions': short_collisions,
+         'names.nested-upstream': nested_upstream,
          'names.literal-upstream': literal_upstream,
          'names.pack-configured': pack_configured,
          'names.pack-hooks': pack_hooks,

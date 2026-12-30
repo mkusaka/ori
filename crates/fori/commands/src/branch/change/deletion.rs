@@ -39,7 +39,9 @@ pub(super) fn publish<H: HashKind>(
     }
     let layout = &ctx.repo.layout;
     let expected = &ctx.repo.config;
-    let dependents = !opts.merged.is_empty() || opts.names.iter().any(|name| super::upstream_mark(name).is_some());
+    let dependents = !opts.merged.is_empty()
+        || opts.names.iter().any(|name| super::upstream_mark(name).is_some())
+        || !opts.remote && !opts.force && selected.contains(b"branch.HEAD".as_slice());
     let tracking = dependents || !opts.remote && !opts.force;
     let deleted = refs::delete_names(ctx, store, names, || {
         // Re-expand includes and worktree config after the prepared hook, not once per branch.

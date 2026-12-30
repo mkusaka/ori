@@ -138,6 +138,26 @@ impl<H: HashKind> Updates<H> {
         self.save(ctx)
     }
     pub(super) fn finish(self, ctx: &Context<'_>, store: &dyn RefStore<H>, quiet: bool) -> Option<Vec<Vec<u8>>> {
+        let names: Vec<_> =
+            self.0.iter().filter(|(_, (_, new))| !new.is_null()).map(|(key, _)| key.as_slice()).collect();
+        match crate::branch::change::in_use_rebase_batch(ctx, store, &names) {
+            Ok(owners) => {
+                for (name, owner) in names.iter().zip(owners) {
+                    if let Some((path, _)) = owner {
+                        eprintln!(
+                            "error: cannot update '{}' used by worktree at '{}'",
+                            String::from_utf8_lossy(name),
+                            path.display()
+                        );
+                        return None;
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("error: cannot check branches for --update-refs: {error}");
+                return None;
+            }
+        }
         let mut updated = Vec::new();
         let mut failed = Vec::new();
         for (key, (old, new)) in self.0 {
