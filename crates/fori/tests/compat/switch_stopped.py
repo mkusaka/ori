@@ -208,6 +208,66 @@ def guarded_read_tree(base, trace):
             r.git('fsck --strict')
 
 
+def index_sparse_refresh(base, trace):
+    for collapsed in (False, True):
+        flag = '--sparse-index' if collapsed else '--no-sparse-index'
+        for case in ('early', 'late', 'expect', 'disable', 'same'):
+            r = Repo(base/flag/case, FORI, trace, collapsed, algorithm='sha256' if collapsed else 'sha1')
+            outside = r.root/'outside'
+            outside.mkdir()
+            (outside/'b').write_bytes(b'cached\n')
+            (outside/'c').write_bytes(b'other\n')
+            r.git('add .')
+            r.git('commit -qm base')
+            r.git(f'sparse-checkout set --cone {flag} inside')
+            check((b'outside/' in r.git('ls-files --sparse').splitlines()) == collapsed, flag)
+            outside.mkdir()
+            one, b = r.root/'one', outside/'b'
+            for path in (one, b):
+                path.write_bytes(b'local edits\n')
+            original = one.stat(), b.stat()
+            index, rules = r.dot/'index', r.dot/'info/sparse-checkout'
+            before, identity, patterns = index.read_bytes(), index.stat(), rules.read_bytes()
+            early = case in ('early', 'disable')
+            success = case == 'same'
+
+            def edit():
+                check(os.path.samestat(identity, index.stat()) and index.read_bytes() == before, case)
+                if early:
+                    check(one.read_bytes() == b.read_bytes() == b'local edits\n', case)
+                else:
+                    check(one.read_bytes() == b'one\n' and not b.exists(), case)
+                    check(len(list(r.dot.glob('.fori-stage-*/*'))) == 2, case)
+                if case == 'expect':
+                    r.git('config sparse.expectFilesOutsideOfPatterns true')
+                elif case == 'disable':
+                    r.git('config --worktree core.sparseCheckout false')
+                else:
+                    rules.write_bytes(patterns if success else b'/*\n!/*/\n/outside/\n')
+
+            gate = 'after-create index.lock' if early else 'create b'
+            status = r.overlap('checkout-index -afu', gate, 'rev-parse HEAD', pause_candidate=True,
+                               held=['index.lock'], receipt=edit, success=(success, True))
+            check(status == (0 if success else 128, 0) and not r.errors, (case, status, r.errors, r.gated_stderr))
+            if success:
+                check(one.read_bytes() == b'one\n' and b.read_bytes() == b'cached\n', case)
+                check(index.read_bytes() != before, case)
+            else:
+                check(b'changed during checkout-index' in r.gated_stderr, r.gated_stderr)
+                check(os.path.samestat(identity, index.stat()) and index.read_bytes() == before, case)
+                for path, st in zip((one, b), original):
+                    check(os.path.samestat(st, path.stat()) and path.read_bytes() == b'local edits\n', case)
+                if case == 'expect':
+                    check(r.git('config --bool sparse.expectFilesOutsideOfPatterns') == b'true', case)
+                elif case == 'disable':
+                    check(r.git('config --bool core.sparseCheckout') == b'false', case)
+                else:
+                    check(rules.read_bytes() == b'/*\n!/*/\n/outside/\n', case)
+            check(not (outside/'c').exists() and not (r.dot/'index.lock').exists(), case)
+            check(not list(r.dot.glob('.fori-stage-*')), case)
+            r.git('fsck --strict')
+
+
 def read_tree_publication(base, trace):
     r = Repo(base/'search', FORI, trace, False)
     r.git('sparse-checkout set --no-sparse-index in')
@@ -793,6 +853,8 @@ def main():
         print('Three-tree checkout kept late edits and additions')
         guarded_read_tree(root/'guarded-read', trace)
         print('One-tree updates kept peer index and HEAD changes before planning and under reservation')
+        index_sparse_refresh(root/'index-sparse-refresh', trace)
+        print('Sparse checkout-index refresh preserved peer settings and local files')
         read_tree_publication(root/'read-publication', trace)
         print('Read-tree preserved peer index and sparse settings through materialization')
         for algorithm in ('sha1', 'sha256'):

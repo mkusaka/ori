@@ -860,6 +860,66 @@ def checkout_skipped(version, collapsed):
     return scenario
 
 
+def checkout_refresh(collapsed, mode):
+    def scenario(r):
+        for path in ('inside/a', 'outside/b', 'outside/c', 'other/d'):
+            os.utime(r.write(path, path.encode() + b'\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        flag = '--sparse-index' if collapsed else '--no-sparse-index'
+        r.setup('sparse-checkout', 'set', '--cone', flag, 'inside')
+        hook = r.write('.git/hooks/post-index-change', b'#!/bin/sh\necho "$@" >>.git/calls\n')
+        hook.chmod(0o755)
+        calls = r.root / '.git/calls'
+        before = (r.root / '.git/index').read_bytes()
+        inside = r.write('inside/a', b'local change\n')
+        outside = r.root / 'outside/b'
+        if mode == 'partial':
+            yield step('checkout-index', '-fuz', '--stdin', data=b'inside/a\0outside/b\0')
+            assert inside.read_bytes() == b'inside/a\n' and not outside.exists()
+            assert not calls.exists() and (r.root / '.git/index').read_bytes() == before
+            return
+        if mode in ('present', 'unselected', 'expect'):
+            r.write('outside/b', b'outside change\n')
+        if mode == 'blocked':
+            blocker = r.write('outside', b'untracked\n')
+            identity = blocker.stat()
+            yield step('checkout-index', '-afu')
+            assert inside.read_bytes() == b'inside/a\n'
+            assert os.path.samestat(identity, blocker.stat()) and blocker.read_bytes() == b'untracked\n'
+        elif mode == 'ignore':
+            yield step('checkout-index', '-fu', '--ignore-skip-worktree-bits', 'outside/b')
+            assert inside.read_bytes() == b'local change\n' and outside.read_bytes() == b'outside/b\n'
+        elif mode == 'all':
+            yield step('checkout-index', '-afu', '--ignore-skip-worktree-bits')
+            assert inside.read_bytes() == b'inside/a\n' and outside.read_bytes() == b'outside/b\n'
+            assert (r.root / 'other/d').read_bytes() == b'other/d\n'
+        elif mode == 'present':
+            yield step('checkout-index', '-afu')
+            assert inside.read_bytes() == b'inside/a\n' and outside.read_bytes() == b'outside/b\n'
+        else:
+            opts = ('-c', 'sparse.expectFilesOutsideOfPatterns=true') if mode == 'expect' else ()
+            yield step(*opts, 'checkout-index', '-fu', '--stdin', data=b'inside/a\n')
+            assert inside.read_bytes() == b'inside/a\n'
+            if mode == 'included':
+                assert not outside.exists()
+            else:
+                assert outside.read_bytes() == b'outside change\n'
+        assert calls.read_bytes() == b'0 0\n'
+        if mode != 'all':
+            assert not (r.root / 'outside/c').exists() and not (r.root / 'other').exists()
+        # Inspect the published skip bits without clearing them on this read.
+        listing = ('-c', 'sparse.expectFilesOutsideOfPatterns=true', 'ls-files', '--sparse', '-t')
+        rows = r.setup(*listing).splitlines()
+        if mode in ('present', 'unselected'):
+            assert b'H outside/b' in rows and b'S outside/c' in rows
+        else:
+            assert (b'S outside/' if collapsed else b'S outside/b') in rows
+        assert (b'S other/' if collapsed else b'S other/d') in rows
+        yield step(*listing)
+    return scenario
+
+
 def staged_conversion(version, collapsed):
     def scenario(r):
         for path in ('top', 'in/file', 'out/file', 'other/file'):
@@ -1837,6 +1897,11 @@ cases.update({
 cases.update({
     f'sparse.checkout-skipped.v{v}.{form}': checkout_skipped(v, form == 'collapsed')
     for v in (2, 4) for form in ('full', 'collapsed')
+})
+cases.update({
+    f'sparse.checkout-refresh.{mode}.{form}': checkout_refresh(form == 'collapsed', mode)
+    for form in ('full', 'collapsed')
+    for mode in ('included', 'partial', 'ignore', 'all', 'present', 'unselected', 'expect', 'blocked')
 })
 cases.update({f'split.path.v{v}': shared_path(v) for v in (2, 4)})
 cases.update({f'split.merge.v{v}': split_merge(v) for v in (2, 4)})

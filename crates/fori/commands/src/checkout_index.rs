@@ -75,9 +75,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.stage != 0 && opts.update {
         return Err(Error::unsupported("checkout-index refresh of conflict stages"));
     }
-    if opts.update && ctx.repo.config.boolean("core.sparsecheckout", false)? {
-        return Err(Error::unsupported("checkout-index refresh during sparse checkout"));
-    }
     match ctx.repo.layout.format {
         Format::Sha1 => checkout::<Sha1>(ctx, opts),
         Format::Sha256 => checkout::<Sha256>(ctx, opts),
@@ -182,13 +179,18 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         opts.paths.iter().map(|name| normalize(ctx, name)).collect::<Result<Vec<_>>>()?
     };
     let mut snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let probe = ctx.repo.config.boolean("core.sparsecheckout", false)?
-        && !ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?;
+    let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    let probe = sparse && !ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?;
+    let collapsed = snapshot.index.extension(b"sdir").is_some();
+    let rules = if opts.update && collapsed {
+        snapshot.sparse_rules_with_patterns(ctx)?
+    } else if opts.update && sparse {
+        crate::sparse_checkout::Rules::snapshot(&ctx.repo)?
+    } else {
+        None
+    };
     let mut expand = false;
-    if snapshot.index.extension(b"sdir").is_some() {
-        if opts.update {
-            return Err(Error::unsupported("checkout-index refresh with sparse directories"));
-        }
+    if collapsed {
         // Search large stdin batches without rescanning them for each sparse
         // directory. Keep the original order for missing-path diagnostics.
         let mut sorted: Vec<_> = names.iter().map(Vec::as_slice).collect();
@@ -204,25 +206,53 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
             let next = sorted.partition_point(|&name| name <= entry.path);
             if (opts.all && opts.ignore_skip)
                 || sorted.get(next).is_some_and(|name| name.starts_with(entry.path))
-                || (probe && tree.stat(RepoPath::new(dir)?)?.is_some())
+                || (probe && tree.stat(RepoPath::new(dir)?)?.is_some_and(|file| file.mode & 0o170000 == 0o040000))
             {
                 expand = true;
                 break;
             }
         }
         if expand {
-            snapshot = crate::sparse_checkout::read_expanded(ctx)?.0;
+            if opts.update && snapshot.index.conflicts().len() != 0 {
+                return Err(Error::unsupported("checkout-index refresh of an unmerged sparse directory"));
+            }
+            snapshot = crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0;
             if crate::sparse_checkout::advise_expansion(ctx)? {
                 crate::sparse_checkout::expansion_advice(ctx);
             }
         }
     }
     let base = &snapshot;
+    // Only paths already present before checkout lose their skip bit. This
+    // includes unselected paths, but not new --ignore-skip-worktree-bits outputs.
+    let mut present = std::collections::BTreeMap::new();
+    if opts.update && probe {
+        use fori_core::Reason;
+        use std::io::ErrorKind;
+        let mut inspect = tree.candidates(true);
+        for slot in base.index.slots() {
+            let entry = base.index.entry(slot)?;
+            if !entry.flags.skip_worktree || entry.mode == 0o040000 {
+                continue;
+            }
+            match inspect(RepoPath::new(entry.path)?) {
+                Ok(Some(_)) => {
+                    present.insert(entry.path, entry);
+                }
+                Ok(None) => (),
+                // A file blocking a skipped subtree isn't a materialized child.
+                Err(e) if matches!(e.reason(), Reason::Io { source, .. } if source.kind() == ErrorKind::NotADirectory) =>
+                    {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
     let selected = |entry: fori_index::Entry<'_, H>| -> Result<bool> {
         Ok(entry.mode != 0o040000
             && (opts.ignore_skip
                 || !entry.flags.skip_worktree
-                || (probe && tree.stat(RepoPath::new(entry.path)?)?.is_some())))
+                || present.contains_key(entry.path)
+                || (!opts.update && probe && tree.stat(RepoPath::new(entry.path)?)?.is_some())))
     };
     let mut entries = Vec::new();
     let mut status = ExitStatus::Success;
@@ -362,6 +392,24 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         crate::effects::index::preflight_racy(base, &mut cleaner)?;
     }
     let lock = opts.update.then(|| LockedIndex::reserve(ctx, base)).transpose()?;
+    let verify = || -> Result<()> {
+        if let Some((_, patterns)) = &rules {
+            let repo = crate::sparse_checkout::current_repo(ctx)?;
+            for key in [
+                "core.sparsecheckout",
+                "core.sparsecheckoutcone",
+                "index.sparse",
+                "sparse.expectfilesoutsideofpatterns",
+            ] {
+                if repo.config.boolean(key, false)? != ctx.repo.config.boolean(key, false)? {
+                    return Err(Error::invalid("sparse settings changed during checkout-index"));
+                }
+            }
+            crate::sparse_checkout::verify_patterns(ctx, Some(patterns), "checkout-index")?;
+        }
+        Ok(())
+    };
+    verify()?;
     if !plan.removals.is_empty() {
         tree.verify_absent(&missing)?;
     }
@@ -390,10 +438,28 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         if publish {
             let mut updates = Updates::for_image(base);
             updates.force_write = true;
+            // Stage is needed for the flag change, but no tree object changed.
+            let cache =
+                if !expand && !present.is_empty() { base.index.extension(b"TREE").map(<[u8]>::to_vec) } else { None };
+            let clear_skip = |entry: fori_index::Entry<'_, H>, stat| {
+                let flags = fori_index::Flags { skip_worktree: false, ..entry.flags };
+                Action::Stage(0, entry.id, entry.mode, stat, flags)
+            };
             for ((path, _), &stat) in plan.files.iter().zip(&stats) {
-                updates.push(path.as_bytes(), Action::Refresh(stat));
+                let action = present.remove(path.as_bytes()).map_or(Action::Refresh(stat), |e| clear_skip(e, stat));
+                updates.push(path.as_bytes(), action);
             }
-            held.bind(snapshot).and_then(|lock| lock.check(ctx, updates)).and_then(|checked| checked.publish(ctx))
+            for (path, entry) in present {
+                updates.push(path, clear_skip(entry, entry.stat));
+            }
+            held.bind(snapshot).and_then(|lock| lock.check(ctx, updates)).and_then(|mut checked| {
+                if expand && let Some((rules, _)) = &rules {
+                    checked.recollapse(ctx, rules)?;
+                } else if let Some(cache) = cache {
+                    checked.prime(ctx, &cache)?;
+                }
+                checked.publish_after(ctx, verify)
+            })
         } else {
             held.release_submodule()
         }

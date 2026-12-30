@@ -189,17 +189,26 @@ def index_stdin_preflight(base, trace):
 
 
 def index_inputs(base, trace, kind):
-    table = kind in ('aliases', 'partial', 'stdin')
+    table = kind in ('aliases', 'partial', 'stdin', 'collapsed')
     seed = Repo(base/'seed', FORI, trace, table, algorithm='sha256' if table else 'sha1')
     cmd = {'aliases': 'checkout-index -afu', 'plain': 'checkout-index -f -- one two',
+           'full': 'checkout-index -afu', 'collapsed': 'checkout-index -afu',
            'stage': 'checkout-index -f --stage=2 -- one two', 'stdin': 'checkout-index -fuz --stdin',
            'partial': 'checkout-index -fu -- one two missing', 'restore': 'restore -- one two'}[kind]
+    if kind in ('full', 'collapsed'):
+        (seed.root/'outside').mkdir()
+        (seed.root/'outside/b').write_bytes(b'base\n')
+        seed.git('add .')
+        seed.git('commit -qm sparse')
+        flag = '--sparse-index' if table else '--no-sparse-index'
+        seed.git(f'sparse-checkout set --cone {flag} inside')
+        check((b'outside/' in seed.git('ls-files --sparse').splitlines()) == table, kind)
     if kind == 'stage':
         oid = seed.oid(':one')
         seed.git('update-index --force-remove one two')
         seed.git('update-index --index-info', f'100644 {oid} 2\tone\n100644 {oid} 2\ttwo\n'.encode())
     args = argv(FORI, cmd)
-    links = kind in ('aliases', 'restore', 'stdin')
+    links = kind in ('aliases', 'restore', 'stdin', 'full', 'collapsed')
     data = b'two\0one\0' if kind == 'stdin' else b''
 
     def prepare(key):
@@ -2055,7 +2064,7 @@ if __name__ == '__main__':
             read_tree_inputs(root/f'unpack-{kind}', trace, kind)
         print('Read-tree recovered clean worktree inputs through failed index publication')
         index_stdin_preflight(root/'stdin-preflight', trace)
-        for kind in ('aliases', 'plain', 'stage', 'partial', 'restore', 'stdin'):
+        for kind in ('aliases', 'plain', 'stage', 'partial', 'restore', 'stdin', 'full', 'collapsed'):
             index_inputs(root/f'index-{kind}', trace, kind)
         print('Forced checkout-index preserved local files and symlink aliases through write and publication failures')
         for update in (False, True):
