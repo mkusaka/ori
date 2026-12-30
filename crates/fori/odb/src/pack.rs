@@ -274,15 +274,23 @@ fn indexed_pack(dir: &std::path::Path, name: &std::ffi::OsStr) -> Option<std::pa
     if std::path::Path::new(name).extension()? != "idx" {
         return None;
     }
+    let mut pack = std::path::PathBuf::new();
+    set_pack_path(&mut pack, dir, name);
+    Some(pack)
+}
+
+pub(super) fn set_pack_path(pack: &mut std::path::PathBuf, dir: &std::path::Path, name: &std::ffi::OsStr) {
     // with_extension and set_extension can differ for dot-only stems.
     if name.as_encoded_bytes().starts_with(b".") {
-        return Some(dir.join(name).with_extension("pack"));
+        *pack = dir.join(name).with_extension("pack");
+        return;
     }
-    let mut pack = std::path::PathBuf::with_capacity(dir.as_os_str().len() + name.len() + 2);
+    pack.clear();
+    let extra = if name.as_encoded_bytes().ends_with(b".idx") { 2 } else { 6 };
+    pack.reserve(dir.as_os_str().len() + name.len() + extra);
     pack.push(dir);
     pack.push(name);
     pack.set_extension("pack");
-    Some(pack)
 }
 
 // MIDX slots refer to names, not the order in which indexes are opened.
@@ -479,6 +487,7 @@ impl<H: HashKind> ObjectStore<H> {
         }
         let mut indexes = Vec::new();
         let mut multi = Vec::new();
+        let mut slots = super::midx::PackSlots::default();
         let mut directories = Vec::new();
         let mut local = Vec::new();
         for dir in self.dirs() {
@@ -502,7 +511,7 @@ impl<H: HashKind> ObjectStore<H> {
             // Prefer fresh packs within each directory, never ahead of a local store.
             local.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
             indexes.extend(local.drain(..).map(|(_, path)| Slot::new(path)));
-            if let Some(m) = self.packs.midx.load(path, &indexes)? {
+            if let Some(m) = self.packs.midx.load(path, &indexes, &mut slots)? {
                 multi.push(m);
             }
         }

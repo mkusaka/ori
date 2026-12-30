@@ -38,6 +38,28 @@ fn catalog_filters_names_before_joining_without_changing_pack_spelling() {
 }
 
 #[test]
+fn pack_name_scratch_reuses_space_and_preserves_exact_diagnostic_paths() {
+    let dir = Path::new("objects/pack");
+    let mut path = std::path::PathBuf::new();
+    set_pack_path(&mut path, dir, OsStr::new(&format!("pack-{}.idx", "a".repeat(64))));
+    let allocation = path.as_os_str().as_bytes().as_ptr();
+    let mut saved = Vec::new();
+    for raw in [b"pack-a.idx".as_slice(), b"pack-b.pack", b"odd\xff.idx", b"short", b"two.dots.idx"] {
+        let name = OsStr::from_bytes(raw);
+        set_pack_path(&mut path, dir, name);
+        assert_eq!(path.as_os_str(), dir.join(name).with_extension("pack").as_os_str());
+        assert_eq!(path.as_os_str().as_bytes().as_ptr(), allocation);
+    }
+    for name in [".", "..", "..idx", "...idx", ".idx", ".tmp.idx", "normal.idx"] {
+        set_pack_path(&mut path, dir, OsStr::new(name));
+        saved.push((name, std::mem::take(&mut path)));
+    }
+    for (name, path) in saved {
+        assert_eq!(path.as_os_str(), dir.join(name).with_extension("pack").as_os_str());
+    }
+}
+
+#[test]
 fn catalog_keeps_store_order_and_observes_missing_pack_directories() -> Test {
     fn check<H: HashKind>() -> Test {
         let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;

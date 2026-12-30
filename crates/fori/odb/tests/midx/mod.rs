@@ -45,6 +45,62 @@ fn incremental_lookup_reopens_the_chain_and_checks_each_layer() -> Test {
 }
 
 #[test]
+fn alternate_layers_keep_global_slots_across_unindexed_stores_and_refresh() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let local = Repo::new::<H>("local-midx")?;
+        let gap = Repo::new::<H>("no-midx")?;
+        let chain = Repo::new::<H>("chain-midx")?;
+        let last = Repo::new::<H>("last-midx")?;
+        let pack = |repo: &Repo, bytes: &[u8]| -> Result<fori_core::Id<H>, Box<dyn std::error::Error>> {
+            let hex = repo.git(&["hash-object", "-w", "--stdin"], bytes);
+            repo.git(&["pack-objects", ".git/objects/pack/pack"], &hex);
+            repo.git(&["prune-packed"], &[]);
+            Ok(fori_core::Id::parse(hex.trim_ascii_end())?)
+        };
+        let shared = pack(&local, b"shared")?;
+        local.git(&["multi-pack-index", "write"], &[]);
+        let plain = pack(&gap, b"plain")?;
+        let first = pack(&chain, b"first")?;
+        chain.git(&["multi-pack-index", "write", "--incremental"], &[]);
+        let second = pack(&chain, b"second")?;
+        chain.git(&["multi-pack-index", "write", "--incremental"], &[]);
+        // Identical pack basenames must remain scoped to their directories.
+        assert_eq!(pack(&last, b"shared")?, shared);
+        let tail = pack(&last, b"last")?;
+        last.git(&["multi-pack-index", "write"], &[]);
+        let options = fori_odb::StoreOptions {
+            alternates: vec![gap.objects(), chain.objects(), last.objects()],
+            ..Default::default()
+        };
+        let store = ObjectStore::<H>::open(local.objects(), &options)?;
+        let mut reader = store.reader();
+        let mut body = Vec::new();
+        for (id, data) in
+            [(tail, b"last".as_slice()), (second, b"second"), (plain, b"plain"), (shared, b"shared"), (first, b"first")]
+        {
+            assert_eq!(reader.read(&id, &mut body)?, fori_core::ObjectKind::Blob);
+            assert_eq!(body, data);
+        }
+        for (repo, count) in [(&local, 1), (&gap, 0), (&chain, 2), (&last, 2)] {
+            let dir = repo.objects().canonicalize()?.join("pack");
+            let paths = store.visit_multi_pack_paths(&repo.objects(), |_, _| {})?;
+            assert_eq!(paths.len(), count);
+            assert!(paths.iter().all(|p| p.parent() == Some(dir.as_path())));
+        }
+        let added = pack(&gap, b"new")?;
+        gap.git(&["multi-pack-index", "write"], &[]);
+        assert_eq!(reader.read(&added, &mut body)?, fori_core::ObjectKind::Blob);
+        assert_eq!(body, b"new");
+        assert_eq!(reader.read(&tail, &mut body)?, fori_core::ObjectKind::Blob);
+        assert_eq!(body, b"last");
+        store.verify_multi_pack_index(&gap.objects())?;
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn write_and_verify() -> Test {
     compare::<Sha1>()?;
     compare::<Sha256>()

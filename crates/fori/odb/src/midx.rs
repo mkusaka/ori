@@ -4,7 +4,13 @@ use super::{
     table::{Fanout, Table},
 };
 use fori_core::{Error, HashKind, Id, Result};
-use std::{collections::HashMap, ops::Range, os::unix::ffi::OsStrExt, path::Path};
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    ops::Range,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 
 struct Unavailable {
     report: fn(&str),
@@ -96,12 +102,17 @@ pub(super) enum ReadPolicy {
 }
 
 impl ReadPolicy {
-    pub(super) fn load<H: HashKind>(&self, dir: &Path, indexes: &[Slot<H>]) -> Result<Option<MultiIndex>> {
+    pub(super) fn load<H: HashKind>(
+        &self,
+        dir: &Path,
+        indexes: &[Slot<H>],
+        slots: &mut PackSlots,
+    ) -> Result<Option<MultiIndex>> {
         match self {
-            Self::Strict => MultiIndex::read(dir, indexes, None, false),
+            Self::Strict => MultiIndex::read(dir, indexes, slots, None, false),
             Self::Disabled => Ok(None),
             Self::Display(report) => {
-                MultiIndex::read(dir, indexes, Some(*report), false).map_err(|err| match err.reason() {
+                MultiIndex::read(dir, indexes, slots, Some(*report), false).map_err(|err| match err.reason() {
                     fori_core::Reason::Corrupt(message) => Error::invalid(message.to_string()),
                     _ => err,
                 })
@@ -114,24 +125,65 @@ pub(super) fn display_path(path: &Path) -> &Path {
     std::env::current_dir().ok().and_then(|cwd| path.strip_prefix(cwd).ok()).unwrap_or(path)
 }
 
-// Match full paths once per chain. Repeated slots still resolve to the first
-// catalog entry, without opening an index or scanning the catalog per name.
-fn pack_slots<H: HashKind>(indexes: &[Slot<H>]) -> HashMap<&Path, usize> {
-    let mut slots = HashMap::with_capacity(indexes.len());
-    for (i, index) in indexes.iter().enumerate() {
-        slots.entry(index.path.as_path()).or_insert(i);
+// One append-only catalog per discovery. Populate only on MIDX hits;
+// repeated paths must still select the first global slot.
+#[derive(Default)]
+pub(super) struct PackSlots {
+    indexed: usize,
+    paths: HashMap<Box<Path>, usize>,
+    #[cfg(test)]
+    visits: usize,
+}
+
+impl PackSlots {
+    fn extend<H: HashKind>(&mut self, indexes: &[Slot<H>]) -> &HashMap<Box<Path>, usize> {
+        let added = indexes.iter().enumerate().skip(self.indexed);
+        self.paths.reserve(added.len());
+        for (i, index) in added {
+            #[cfg(test)]
+            {
+                self.visits += 1;
+            }
+            self.paths.entry(index.path.as_path().into()).or_insert(i);
+        }
+        self.indexed = indexes.len();
+        &self.paths
     }
-    slots
+}
+
+#[test]
+fn alternate_slot_work_tracks_new_indexes_not_catalog_prefixes() {
+    let mut indexes = Vec::new();
+    let mut map = PackSlots::default();
+    for store in 0..32 {
+        let first = indexes.len();
+        for pack in 0..3 {
+            indexes.push(Slot::<fori_core::Sha1>::new(format!("store-{store}/pack-{pack}.pack").into()));
+        }
+        let slots = map.extend(&indexes);
+        assert_eq!(slots.get(indexes[first].path.as_path()), Some(&first));
+        assert_eq!(slots.get(Path::new("store-0/pack-2.pack")), Some(&2));
+        // A retry opens new layer files against the same catalog prefix.
+        assert_eq!(map.extend(&indexes).len(), indexes.len());
+    }
+    let visits = map.visits;
+    eprintln!("32 stores: {} slots, {visits} path insertions", indexes.len());
+    assert_eq!(visits, indexes.len());
 }
 
 #[test]
 fn pack_slots_distinguish_stores_without_opening_indexes() {
     let indexes = ["local/p.pack", "other/p.pack", "local/p.pack"].map(|p| Slot::<fori_core::Sha1>::new(p.into()));
-    let slots = pack_slots(&indexes);
+    let mut map = PackSlots::default();
+    assert_eq!(map.extend(&indexes[..1]).len(), 1);
+    let slots = map.extend(&indexes);
     assert_eq!(slots.get(Path::new("local/p.pack")), Some(&0));
     assert_eq!(slots.get(Path::new("other/p.pack")), Some(&1));
     assert_eq!(slots.get(Path::new("unknown/p.pack")), None);
     assert!(indexes.iter().all(|index| index.loaded().is_none()));
+    assert_eq!(map.visits, 3);
+    assert_eq!(map.extend(&indexes).len(), 2);
+    assert_eq!(map.visits, 3);
 }
 
 impl MultiIndex {
@@ -140,12 +192,13 @@ impl MultiIndex {
         self.layers.iter().map(|layer| layer.data.bytes_read()).sum()
     }
     pub(super) fn load<H: HashKind>(dir: &Path, indexes: &[Slot<H>]) -> Result<Option<Self>> {
-        Self::read(dir, indexes, None, true)
+        Self::read(dir, indexes, &mut PackSlots::default(), None, true)
     }
 
     fn read<H: HashKind>(
         dir: &Path,
         indexes: &[Slot<H>],
+        slots: &mut PackSlots,
         report: Option<fn(&str)>,
         verify: bool,
     ) -> Result<Option<Self>> {
@@ -157,15 +210,15 @@ impl MultiIndex {
         path.push(dir);
         path.push(INDEX);
         if let Some(data) = Table::open(&path)? {
-            return Ok(Layer::read::<H>(dir, &path, data, &pack_slots(indexes), report)?
+            return Ok(Layer::read::<H>(dir, &path, data, slots.extend(indexes), report)?
                 .map(|layer| Self { layers: vec![layer], incremental: false }));
         }
         // A writer can retire a layer between reading the chain and opening it.
         // Only an explicit verification needs the index itself to be usable.
         path.set_extension("d");
         path.push(CHAIN);
-        match Self::chain(dir, &path, indexes, report) {
-            Err(_) if !verify => Self::chain(dir, &path, indexes, report).or_else(|err| {
+        match Self::chain(dir, &path, indexes, slots, report) {
+            Err(_) if !verify => Self::chain(dir, &path, indexes, slots, report).or_else(|err| {
                 eprintln!("warning: ignoring multi-pack-index chain: {err}");
                 Ok(None)
             }),
@@ -177,6 +230,7 @@ impl MultiIndex {
         dir: &Path,
         chain: &Path,
         indexes: &[Slot<H>],
+        slots: &mut PackSlots,
         report: Option<fn(&str)>,
     ) -> Result<Option<Self>> {
         let Some(table) = Table::open(chain)? else { return Ok(None) };
@@ -184,7 +238,7 @@ impl MultiIndex {
         let raw = table.all()?.strip_suffix(b"\n").ok_or_else(invalid)?;
         let mut seen = std::collections::HashSet::new();
         let mut layers = Vec::new();
-        let slots = pack_slots(indexes);
+        let slots = slots.extend(indexes);
         for line in raw.split(|&b| b == b'\n') {
             let sum = Id::<H>::from_hex(line).ok_or_else(invalid)?;
             if !seen.insert(sum) {
@@ -194,7 +248,7 @@ impl MultiIndex {
             let data = Table::open(&path)?.ok_or_else(invalid)?;
             let end = data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
             data.with(end..data.len(), |trailer| if trailer == sum.as_bytes() { Ok(()) } else { Err(invalid()) })?;
-            layers.push(Layer::read::<H>(dir, &path, data, &slots, report)?.ok_or_else(invalid)?);
+            layers.push(Layer::read::<H>(dir, &path, data, slots, report)?.ok_or_else(invalid)?);
         }
         Ok(Some(Self { layers, incremental: true }))
     }
@@ -226,7 +280,7 @@ impl Layer {
         dir: &Path,
         path: &Path,
         data: Table,
-        slots: &HashMap<&Path, usize>,
+        slots: &HashMap<Box<Path>, usize>,
         report: Option<fn(&str)>,
     ) -> Result<Option<Self>> {
         if let Some(report) = report
@@ -322,13 +376,12 @@ impl Layer {
         let mut unavailable = std::collections::BTreeMap::new();
         let mut first_missing = None;
         let packs = data.with(pack_names, |raw| {
-            let mut packs = Vec::new();
+            let mut packs = Vec::with_capacity(count_packs.min(slots.len()).min(raw.len() / 2));
+            let mut pack = PathBuf::new();
             let mut previous = None;
             let mut rest = raw;
             for _ in 0..count_packs {
-                let nul = rest
-                    .iter()
-                    .position(|&b| b == 0)
+                let nul = memchr::memchr(0, rest)
                     .ok_or_else(|| Error::corrupt("multi-pack-index pack-name chunk is too short"))?;
                 let (name, tail) = rest.split_at(nul);
                 rest = tail.strip_prefix(&[0]).ok_or_else(invalid)?;
@@ -346,10 +399,10 @@ impl Layer {
                     )));
                 }
                 previous = Some(name);
-                let pack = dir.join(std::ffi::OsStr::from_bytes(name)).with_extension("pack");
+                super::pack::set_pack_path(&mut pack, dir, OsStr::from_bytes(name));
                 let slot = slots.get(pack.as_path()).copied();
                 if slot.is_none() && first_missing.is_none() {
-                    first_missing = Some(std::ffi::OsStr::from_bytes(name).to_owned());
+                    first_missing = Some(OsStr::from_bytes(name).to_owned());
                 }
                 // Keep diagnostics lazy: an unavailable pack matters only
                 // when a requested object actually points into it.
@@ -357,7 +410,7 @@ impl Layer {
                     && let Some(report) = report
                     && pack.is_file()
                 {
-                    unavailable.insert(packs.len(), Unavailable { report, pack });
+                    unavailable.insert(packs.len(), Unavailable { report, pack: std::mem::take(&mut pack) });
                 }
                 packs.push(slot);
             }
