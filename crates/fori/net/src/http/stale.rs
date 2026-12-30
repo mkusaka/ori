@@ -26,6 +26,7 @@ async fn read_post(socket: TcpStream, expected: &[u8]) -> io::Result<TcpStream> 
 #[derive(Clone, Copy)]
 enum Stop {
     BeforeReady,
+    TunnelEof,
     Queued,
     Sent,
     Partial,
@@ -57,13 +58,28 @@ async fn run(stop: Stop, service: Service, payload: &[u8]) -> io::Result<()> {
     client.headers.insert("x-route", "fixture".parse().unwrap());
     let socket = TcpStream::connect(addr).await?;
     let (mut old, _) = listener.accept().await?;
-    let (tx, driver) = http1::handshake(Io::new(socket)).await.map_err(io::Error::other)?;
+    let (mut tx, driver) = http1::handshake(Io::new(socket)).await.map_err(io::Error::other)?;
     let mut driver = Box::pin(driver);
-    if !matches!(stop, Stop::BeforeReady) {
+    assert!(poll_once(driver.as_mut()).await.is_none());
+    assert!(tx.is_ready());
+    // Hyper starts ready. Hold a real response open to make the next request wait.
+    let first = if matches!(stop, Stop::BeforeReady | Stop::TunnelEof) {
+        let empty = Full::new(Bytes::new()).map_err(|never| match never {}).boxed_unsync();
+        let response = tx.send_request(Request::new(empty));
         assert!(poll_once(driver.as_mut()).await.is_none());
-        assert!(tx.is_ready());
-    }
-    *client.active.lock().await = Some((url.clone(), Sender::One(tx)));
+        let mut headers = String::new();
+        let mut input = BufReader::new(&mut old);
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(input.read_line(&mut headers).await?, 0);
+        }
+        assert!(headers.starts_with("GET / HTTP/1.1\r\n"));
+        assert!(!tx.is_ready());
+        Some(response)
+    } else {
+        None
+    };
+    let closed = matches!(stop, Stop::TunnelEof).then(Arc::<AtomicBool>::default);
+    *client.active.lock().await = Some((url.clone(), Sender::One(tx, closed.clone())));
     let op = if payload.len() > 65536 {
         use std::io::Write;
         let tmp =
@@ -91,7 +107,15 @@ async fn run(stop: Stop, service: Service, payload: &[u8]) -> io::Result<()> {
         assert!(pending.await.is_err());
         assert_eq!(opens.get(), 0);
     } else {
-        drop(driver);
+        if let Some(closed) = closed {
+            // EOF becomes visible after cache selection. Keep the driver live to catch any POST.
+            closed.store(true, Ordering::Relaxed);
+            smol::spawn(driver).detach();
+            old.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await?;
+            assert!(first.unwrap().await.unwrap().status().is_success());
+        } else {
+            drop(driver);
+        }
         let replacement = async {
             let mut original = Vec::new();
             old.read_to_end(&mut original).await?;
@@ -117,6 +141,11 @@ async fn run(stop: Stop, service: Service, payload: &[u8]) -> io::Result<()> {
 #[test]
 fn stale_before_ready() -> io::Result<()> {
     smol::block_on(exercise(Stop::BeforeReady, Service::Upload, b"0000"))
+}
+
+#[test]
+fn tunnel_closes_while_waiting_for_ready() -> io::Result<()> {
+    smol::block_on(exercise(Stop::TunnelEof, Service::Receive, b"update"))
 }
 
 #[test]

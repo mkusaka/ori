@@ -8,21 +8,38 @@ use smol::{
 use std::{
     io,
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, ready},
 };
+
+#[cfg(test)]
+#[path = "tunnel/tests.rs"]
+mod tests;
 
 pub(super) struct Tunnel {
     input: ChildStdin,
     output: ChildStdout,
     status: Pin<Box<dyn Future<Output = io::Result<()>> + Send>>,
+    closed: Arc<AtomicBool>,
     eof: bool,
+}
+
+impl Tunnel {
+    pub(super) async fn http_one(self) -> io::Result<super::Sender> {
+        let closed = self.closed.clone();
+        super::http_one(self, Some(closed)).await
+    }
 }
 
 impl AsyncRead for Tunnel {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         let n = ready!(Pin::new(&mut self.output).poll_read(cx, buf))?;
         if n == 0 && !buf.is_empty() && !self.eof {
-            // A failed TLS record is not an end-of-body for close-delimited HTTP.
+            // Stop reuse immediately, but keep checking the worker for close-delimited HTTP.
+            self.closed.store(true, Ordering::Relaxed);
             let result = ready!(self.status.as_mut().poll(cx));
             self.eof = true;
             result?;
@@ -95,5 +112,5 @@ pub(super) async fn open(
         Box::pin(
             async move { if child.status().await?.success() { Ok(()) } else { Err(invalid("TLS transport failed")) } },
         );
-    Ok((Tunnel { input, output, status, eof: false }, version))
+    Ok((Tunnel { input, output, status, closed: Arc::default(), eof: false }, version))
 }

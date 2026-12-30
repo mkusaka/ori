@@ -39,6 +39,10 @@ use smol::{
 };
 use std::{
     io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -177,7 +181,7 @@ fn pack_body(file: std::sync::Arc<std::fs::File>, size: u64) -> Data {
     StreamBody::new(frames).boxed_unsync()
 }
 enum Sender {
-    One(http1::SendRequest<Data>),
+    One(http1::SendRequest<Data>, Option<Arc<AtomicBool>>),
     Two(http2::SendRequest<Data>),
 }
 
@@ -574,7 +578,10 @@ fn redirect(base: &Uri, location: &str) -> io::Result<Uri> {
     Ok(target)
 }
 
-async fn http_one(socket: impl AsyncRead + AsyncWrite + Send + Unpin + 'static) -> io::Result<Sender> {
+async fn http_one(
+    socket: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    closed: Option<Arc<AtomicBool>>,
+) -> io::Result<Sender> {
     let (send, conn) = http1::Builder::new()
         .max_buf_size(64 * 1024)
         .allow_obsolete_multiline_headers_in_responses(true)
@@ -582,7 +589,7 @@ async fn http_one(socket: impl AsyncRead + AsyncWrite + Send + Unpin + 'static) 
         .await
         .map_err(io::Error::other)?;
     smol::spawn(conn).detach();
-    Ok(Sender::One(send))
+    Ok(Sender::One(send, closed))
 }
 
 impl<C, F, T> Client<C>
@@ -712,7 +719,7 @@ where
             let host = resolved.unwrap_or(url).host().ok_or_else(|| invalid("missing SOCKS4 destination"))?;
             let socket = socks::connect(path, host, url.port_u16().unwrap_or(80)).await?;
             fori_core::trace::curl_info("SOCKS4 request granted");
-            return http_one(socket).await;
+            return http_one(socket, None).await;
         }
         if self.strict && url.scheme_str() == Some("https") {
             let policy = self.tls.as_ref().ok_or_else(|| unsupported("HTTPS requires TLS policy"))?;
@@ -727,6 +734,9 @@ where
                 self.socks.as_deref(),
             )
             .await?;
+            if version == Version::HTTP_11 {
+                return socket.http_one().await;
+            }
             return Self::handshake(socket, version).await;
         }
         if self.family != IpFamily::All && url.scheme_str() == Some("http") {
@@ -764,7 +774,7 @@ where
                 smol::spawn(conn).detach();
                 Ok(Sender::Two(send))
             }
-            Version::HTTP_11 => http_one(socket).await,
+            Version::HTTP_11 => http_one(socket, None).await,
             _ => Err(unsupported("HTTP version")),
         }
     }
@@ -799,14 +809,16 @@ where
         self.attempt(url, op, true).await?.ok_or_else(|| invalid("fresh HTTP connection closed"))
     }
 
-    // None means a cached HTTP/1 connection closed before Hyper took the POST.
+    // None means a cached HTTP/1 connection closed before Hyper took the request.
     async fn attempt(&self, url: &Uri, op: &Operation, fresh: bool) -> io::Result<Option<Response<Incoming>>> {
         let mut active = self.active.lock().await;
         let reused = !fresh
             && active.as_ref().is_some_and(|(old, sender)| {
                 same(old, url)
                     && match sender {
-                        Sender::One(tx) => !tx.is_closed(),
+                        Sender::One(tx, closed) => {
+                            !tx.is_closed() && !closed.as_ref().is_some_and(|v| v.load(Ordering::Relaxed))
+                        }
                         Sender::Two(tx) => !tx.is_closed(),
                     }
             });
@@ -831,7 +843,7 @@ where
                 if !matches!(self.service, Service::Receive) {
                     return Err(invalid("unexpected receive pack"));
                 }
-                if matches!(sender, Sender::One(_))
+                if matches!(sender, Sender::One(..))
                     && size.saturating_add(LARGE_PACKET as u64) > self.post_buffer as u64
                 {
                     builder = builder.header("transfer-encoding", "chunked");
@@ -846,7 +858,7 @@ where
                     if report {
                         eprintln!("POST {service} (chunked)");
                     }
-                    if matches!(sender, Sender::One(_)) {
+                    if matches!(sender, Sender::One(..)) {
                         builder = builder.header("transfer-encoding", "chunked");
                     }
                     bytes.clone()
@@ -907,7 +919,7 @@ where
             builder = builder.header("content-length", length);
         }
         match sender {
-            Sender::One(tx) => {
+            Sender::One(tx, closed) => {
                 let request = builder
                     .header(HOST, url.authority().ok_or_else(|| invalid("missing authority"))?.as_str())
                     .uri(if forward {
@@ -924,6 +936,14 @@ where
                         return Ok(None);
                     }
                     return Err(io::Error::other(error));
+                }
+                // The TLS worker may have closed its output while we waited for readiness.
+                if closed.as_ref().is_some_and(|v| v.load(Ordering::Relaxed)) {
+                    *active = None;
+                    if reused {
+                        return Ok(None);
+                    }
+                    return Err(invalid("TLS transport closed before request"));
                 }
                 if self.strict {
                     trace_header(true, format!("{} {} HTTP/1.1", request.method(), request.uri()), request.headers());
