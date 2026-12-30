@@ -110,6 +110,111 @@ def move_siblings(r):
     yield step('ls-files', '--stage')
 
 
+def move_skip(r):
+    tracked(r, 'a', 'b', 'c', 'out/a', 'out/b/child')
+    r.write('loose', b'untracked\n')
+    args = ('a', 'missing', 'b', 'c', 'loose', 'out')
+    yield step('mv', '-nk', *args)
+    yield step('mv', '-nkfv', *args)
+    for name in ('a', 'c'):
+        os.utime(r.root / name, (1550000000,) * 2)
+    yield step('mv', '-kfv', *args)
+    assert r.setup('show', ':out/a') == b'a\n'
+    assert r.setup('show', ':out/c') == b'c\n'
+    assert (r.root / 'b').read_bytes() == b'b\n'
+    assert (r.root / 'out/b/child').read_bytes() == b'out/b/child\n'
+    assert (r.root / 'loose').read_bytes() == b'untracked\n'
+    yield step('ls-files', '--stage')
+
+
+def move_duplicate(r):
+    tracked(r, 'left/a', 'right/a', 'other/b')
+    (r.root / 'out').mkdir()
+    args = ('left/a', 'right/a', 'other/b', 'out')
+    yield step('mv', '-n', *args)
+    yield step('mv', *args)
+    assert not any((r.root / 'out').iterdir())
+    yield step('mv', '-nk', *args)
+    r.write('left/a', b'dirty\n')
+    os.utime(r.root / 'other/b', (1550000000,) * 2)
+    yield step('mv', '-kv', *args)
+    assert r.setup('show', ':out/a') == b'left/a\n'
+    assert (r.root / 'out/a').read_bytes() == b'dirty\n'
+    assert (r.root / 'right/a').read_bytes() == b'right/a\n'
+    yield step('diff', '--name-only')
+
+
+def move_skip_directory(r):
+    tracked(r, 'dir/file', 'tree/child', 'out/dir/keep')
+    (r.root / 'empty').mkdir()
+    args = ('empty', 'tree', 'dir', 'missing', 'out')
+    yield step('mv', '-n', 'dir', 'out')
+    yield step('mv', '-n', 'empty', 'out')
+    yield step('mv', '-nkf', *args)
+    yield step('mv', '-kvf', *args)
+    assert (r.root / 'dir/file').read_bytes() == b'dir/file\n'
+    assert (r.root / 'out/tree/child').read_bytes() == b'tree/child\n'
+    assert (r.root / 'empty').is_dir()
+    yield step('ls-files', '-z')
+
+
+def move_error_order(r):
+    tracked(r, 'a', 'b', 'out/b')
+    r.write('loose', b'loose\n')
+    yield step('mv', '-n', 'a', 'b', 'missing', 'out')
+    yield step('mv', '-n', 'a', 'missing', 'b', 'out')
+    yield step('mv', '-n', 'missing', 'out')
+    yield step('mv', '-n', 'loose', 'out')
+    yield step('mv', '-n', 'a', 'b', 'absent/')
+    yield step('mv', '-n', 'a', 'absent/')
+    yield step('mv', '-nk', 'a', 'absent/')
+    yield step('mv', '-nk', 'b', 'missing', 'loose', 'out')
+    assert (r.root / 'out/b').read_bytes() == b'out/b\n'
+    assert not (r.root / 'out/a').exists()
+
+
+def move_destination_parent(r):
+    tracked(r, 'a', 'block', 'dir/keep')
+    (r.root / 'link').symlink_to('dir')
+    for target in ('absent/file', 'block/file', 'link/file'):
+        yield step('mv', '-n', 'a', target)
+        yield step('mv', '-kv', 'a', target)
+    assert (r.root / 'a').read_bytes() == b'a\n'
+    assert not (r.root / 'dir/file').exists()
+    assert not (r.root / 'absent').exists()
+    yield step('ls-files', '-z')
+
+
+def move_self(r):
+    tracked(r, 'top', 'sub/file', 'sub/other')
+    yield step('mv', '-n', 'top', '.')
+    yield step('mv', '-n', 'sub', 'sub')
+    yield step('mv', '-n', 'sub', 'sub/new')
+    yield step('mv', '-nkf', 'sub/file', 'top', 'sub')
+    os.utime(r.root / 'top', (1550000000,) * 2)
+    yield step('mv', '-kvf', 'sub/file', 'top', 'sub')
+    assert (r.root / 'sub/file').read_bytes() == b'sub/file\n'
+    assert (r.root / 'sub/top').read_bytes() == b'top\n'
+    yield step('ls-files', '-z')
+
+
+def move_skip_conflict(r):
+    tracked(r, 'conflict', 'a', 'b')
+    (r.root / 'out').mkdir()
+    oid = r.setup('rev-parse', ':conflict').strip()
+    r.setup('update-index', '--index-info', data=b'0 ' + b'0' * len(oid) + b'\tconflict\n100644 ' + oid + b' 3\tconflict\n')
+    stages = r.setup('ls-files', '-u')
+    yield step('mv', '-n', 'conflict', 'out')
+    yield step('mv', '-nk', 'a', 'conflict', 'b', 'out')
+    for name in ('a', 'b'):
+        os.utime(r.root / name, (1550000000,) * 2)
+    yield step('mv', '-kv', 'a', 'conflict', 'b', 'out')
+    assert stages and r.setup('ls-files', '-u') == stages
+    assert (r.root / 'conflict').read_bytes() == b'conflict\n'
+    assert (r.root / 'out/b').read_bytes() == b'b\n'
+    yield step('ls-files', '--stage')
+
+
 def remove_dash(r):
     tracked(r, '-', '-q', '--cached', 'keep')
     yield step('rm', '-n', '-', '-q', '--no-q')
@@ -199,6 +304,13 @@ cases = {
     'mv.replace-link': move_replace_link,
     'mv.replace-batch': move_replace_batch,
     'mv.sibling-parents': move_siblings,
+    'mv.skip': move_skip,
+    'mv.duplicate': move_duplicate,
+    'mv.skip-directory': move_skip_directory,
+    'mv.error-order': move_error_order,
+    'mv.destination-parent': move_destination_parent,
+    'mv.self': move_self,
+    'mv.skip-conflict': move_skip_conflict,
     'mv.option-usage': lambda r: usage(r, 'mv'),
     'rm.dash-operands': remove_dash,
     'rm.option-order': remove_order,

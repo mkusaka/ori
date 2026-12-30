@@ -233,13 +233,16 @@ def edited_gitfile(base, trace):
 
 def move_preimages(base, trace):
     for change in ('create', 'late', 'replace', 'edit', 'remove', 'symlink', 'parent', 'directory-parent',
-                   'batch-parent', 'batch-source', 'batch-target', 'source-parent'):
+                   'batch-parent', 'batch-source', 'batch-target', 'source-parent', 'skip-one', 'skip-batch'):
         r = Repo(base/change, FORI, trace, False)
         dest = r.root/'out'
         dest.mkdir()
         source = r.root/'one'
         command = 'mv -f one out'
-        if change.startswith('batch-'):
+        if change in ('skip-one', 'skip-batch'):
+            # -k skips bad operands, not a peer change to a selected destination.
+            command = 'mv -kf missing one out' if change == 'skip-one' else 'mv -kf two missing one out'
+        elif change.startswith('batch-'):
             # The peer edits the last operand. Even the first must not move.
             command = 'mv -f two one out'
         elif change in ('directory-parent', 'source-parent'):
@@ -253,7 +256,7 @@ def move_preimages(base, trace):
                 source = r.root/'folder/one'
                 command = 'mv folder/one out'
         target = dest/source.name
-        if change in ('replace', 'edit', 'remove', 'symlink', 'batch-target'):
+        if change in ('replace', 'edit', 'remove', 'symlink', 'batch-target', 'skip-one', 'skip-batch'):
             target.write_bytes(b'prior\n')
         index = r.dot/'index'
         before = index.read_bytes()
