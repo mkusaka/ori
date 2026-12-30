@@ -21,7 +21,6 @@ pub(super) struct Batches<'a, H: HashKind> {
     old: Vec<u8>,
     new: Vec<u8>,
     minimum: usize,
-    pub full_raw: bool,
     pub high: bool,
 }
 
@@ -68,7 +67,7 @@ fn body<'a, 'p: 'a, H: HashKind>(
 }
 
 impl<'a, H: HashKind> Batches<'a, H> {
-    pub(super) fn new(store: &'a ObjectStore<H>, minimum: usize, full_raw: bool, high: bool) -> Self {
+    pub(super) fn new(store: &'a ObjectStore<H>, minimum: usize, high: bool) -> Self {
         Self {
             store,
             reader: store.reader(),
@@ -80,7 +79,6 @@ impl<'a, H: HashKind> Batches<'a, H> {
             old: Vec::new(),
             new: Vec::new(),
             minimum,
-            full_raw,
             high,
         }
     }
@@ -117,7 +115,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
         let mut changed = false;
         // Probe each loose fanout directory once per queue slice, not once per body page.
         self.widths.clear();
-        if opts.patch && !opts.full_index || opts.names == Names::Raw && !self.full_raw {
+        if opts.patch && !opts.full_index || opts.names == Names::Raw && !opts.full_raw {
             self.ids.clear();
             for p in pairs {
                 self.ids.extend([p.old.id, p.new.id]);
@@ -190,8 +188,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 };
                 #[cfg(test)]
                 tests::observe(new);
-                changed |=
-                    out.file(opts, File { pair, from, path, old, new, widths, high: self.high }, self.full_raw, links)?;
+                changed |= out.file(opts, File { pair, from, path, old, new, widths, high: self.high }, links)?;
             }
         }
         Ok(changed)

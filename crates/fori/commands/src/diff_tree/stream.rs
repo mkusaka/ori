@@ -34,8 +34,10 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--stdin" => (),
             b"--always" => always = true,
-            b"-r" | b"-z" | b"--root" | b"--raw" | b"--no-commit-id" | b"--name-only" | b"--name-status"
-            | b"--no-abbrev" | b"--quiet" | b"--exit-code" => flags.push(arg.clone()),
+            b"-p" | b"--patch" | b"--patch-with-raw" | b"--full-index" | b"-r" | b"-z" | b"--root" | b"--raw"
+            | b"--no-commit-id" | b"--name-only" | b"--name-status" | b"--abbrev" | b"--no-abbrev" | b"--quiet"
+            | b"--exit-code" => flags.push(arg.clone()),
+            value if value.starts_with(b"--abbrev=") => flags.push(arg.clone()),
             _ => return Err(Error::unsupported("diff-tree --stdin option, revision or pathspec")),
         }
     }
@@ -59,19 +61,21 @@ fn render<H: HashKind>(
 ) -> Result<ExitStatus> {
     let (mut opts, _, paths) = Options::parse(ctx, args, Command::Tree)?;
     if subject {
+        if opts.patch {
+            return Err(Error::unsupported("diff-tree --stdin formatted patch headings"));
+        }
         opts.no_id = true;
         if suppress {
             opts.names = super::options::Names::None;
         }
     }
     let store = ctx.objects::<H>()?;
-    let minimum = revision::minimum(&ctx.repo.config, &store)?;
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
     let mut output = Output {
         store: &store,
         opts: &opts,
         paths: &paths,
-        batches: Batches::new(&store, minimum, true, high),
+        batches: Batches::new(&store, opts.width(), high),
         links: Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, Command::Tree)),
         queue: Queue::default(),
         render: Render::default(),
@@ -158,6 +162,7 @@ fn render<H: HashKind>(
         if always && kind == ObjectKind::Commit && (opts.no_id || output.header.is_some()) {
             heading(&mut output, id)?;
         }
+        output.out.flush().map_err(output_error)?;
     }
     Ok(if opts.exit && output.changed { ExitStatus::Failure } else { ExitStatus::Success })
 }

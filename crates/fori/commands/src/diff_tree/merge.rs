@@ -58,10 +58,7 @@ pub(super) fn show<H: HashKind>(
             append(&body);
         }
     } else {
-        let minimum = match opts.abbrev {
-            Some(n) if n != 0 => n,
-            _ => revision::minimum(&ctx.repo.config, &store)?,
-        };
+        let minimum = if opts.remerge && opts.width() == 0 { revision::auto_minimum(&store)? } else { opts.width() };
         let diff = LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? };
         if diff.opts.remerge {
             diff.remerge(ctx, &store, minimum, &commit, &mut body)?;

@@ -53,7 +53,7 @@ pub(super) fn render<H: HashKind>(
             handles.push(
                 std::thread::Builder::new()
                     .spawn_scoped(scope, move || {
-                        let mut local = Batches::new(store, minimum, false, high);
+                        let mut local = Batches::new(store, minimum, high);
                         local.display_only = display;
                         let options = Options {
                             patch: true,

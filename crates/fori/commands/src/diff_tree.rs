@@ -429,8 +429,6 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         {
             return Err(Error::unsupported("combined diff options"));
         }
-        // Porcelain raw records abbreviate by default, unlike diff-tree.
-        opts.abbrev.get_or_insert(0);
         let diff = LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? };
         return match ctx.repo.layout.format {
             Format::Sha1 => diff.multi::<Sha1>(ctx, &revs),
@@ -582,8 +580,7 @@ impl<H: HashKind> Output<'_, H> {
             ids.retain(|id| self.queue.content(*id).is_none());
             if crate::transfer::promisor::ensure(ctx, self.store, ids)? {
                 let store = ctx.objects::<H>()?;
-                let mut batches =
-                    Batches::new(&store, self.batches.minimum()?, self.batches.full_raw, self.batches.high);
+                let mut batches = Batches::new(&store, self.batches.minimum()?, self.batches.high);
                 batches.display_only = self.batches.display_only;
                 let mut output = Output {
                     store: &store,
@@ -965,13 +962,6 @@ fn compare<H: HashKind>(
     if blobs.is_some() && paths.needs_attributes() {
         return Err(Error::unsupported("attribute pathspec for a blob comparison"));
     }
-    let full_raw = command != Command::Diff && opts.abbrev.is_none();
-    let minimum = match opts.abbrev {
-        Some(n) if n != 0 => n,
-        // A clean worktree diff needs no pack catalog. Still validate explicit widths now.
-        _ if matches!(ctx.repo.config.get("core.abbrev"), None | Some(b"auto")) => 0,
-        _ => revision::minimum(&ctx.repo.config, &store)?,
-    };
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
     let policy = if !opts.cached && blobs.is_none() && after.is_none() && revs.len() < 2 && command != Command::Tree {
         Some(crate::working::policy(ctx)?)
@@ -1030,7 +1020,7 @@ fn compare<H: HashKind>(
         store: &store,
         opts,
         paths,
-        batches: Batches::new(&store, minimum, full_raw, high),
+        batches: Batches::new(&store, opts.width(), high),
         links: Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, command)),
         queue: Queue::default(),
         render: Render::default(),
@@ -1175,7 +1165,7 @@ impl LogDiff {
             store,
             opts: &self.opts,
             paths: &self.paths,
-            batches: Batches::new(store, minimum, false, self.high),
+            batches: Batches::new(store, self.minimum(minimum), self.high),
             links: None,
             queue: Queue::default(),
             render: Render::default(),
@@ -1183,6 +1173,9 @@ impl LogDiff {
             header: None,
             changed: false,
         }
+    }
+    fn minimum(&self, inherited: usize) -> usize {
+        if self.opts.abbrev.is_some() { self.opts.width() } else { inherited }
     }
     pub(crate) fn find_object<H: HashKind>(&mut self, id: Id<H>) {
         self.opts.find_object = Some(id.as_bytes().to_vec());
@@ -1322,17 +1315,13 @@ impl LogDiff {
     }
     fn multi<H: HashKind>(&self, ctx: &mut Context<'_>, revs: &[&[u8]]) -> Result<ExitStatus> {
         let store = ctx.objects::<H>()?;
-        let minimum = match self.opts.abbrev {
-            Some(n) if n != 0 => n,
-            _ => revision::minimum(&ctx.repo.config, &store)?,
-        };
         let (result, rest) = revs.split_first().ok_or_else(|| Error::invalid("missing result tree"))?;
         let resolve = |name| revision::resolve::<H>(ctx, name).map(|rev| rev.id);
         let result = resolve(result)?;
         let parents = rest.iter().map(|name| resolve(name)).collect::<Result<Vec<_>>>()?;
         let tree = revision::tree(&store, result, &mut Vec::new())?;
         let mut patch = Vec::new();
-        self.combined(&store, minimum, tree, || parents.iter().copied(), &mut patch)?;
+        self.combined(&store, self.opts.width(), tree, || parents.iter().copied(), &mut patch)?;
         self.opts.write_output(ctx.out, &patch)?;
         Ok(ExitStatus::Success)
     }
@@ -1416,8 +1405,8 @@ impl LogDiff {
             tree_to_tree_with_limit(&stage::Store(store), base, Some(tree), self.opts.max_depth, |c| output.push(c))?;
             output.flush()?;
         }
-        if !out.is_empty() && !candidates.pairs.is_empty() {
-            out.push(b'\n');
+        if candidates.pairs.is_empty() || self.opts.quiet {
+            return Ok(());
         }
         if self.opts.order.is_some() {
             candidates
@@ -1426,44 +1415,54 @@ impl LogDiff {
         }
         let mut items = Vec::new();
         let mut sources = Vec::new();
-        for pair in &candidates.pairs {
-            let path = queue::name(&candidates.paths, pair.path.clone())?;
-            items.clear();
-            sources.clear();
-            let rest = others.iter().map(|side| -> Result<_> {
-                let i = side
-                    .pairs
-                    .binary_search_by(|p| side.paths.get(p.path.clone()).cmp(&Some(path)))
-                    .map_err(|_| Error::corrupt("missing combined path"))?;
-                Ok((side, &side.pairs[i]))
-            });
-            for parent in std::iter::once(Ok((&candidates, pair))).chain(rest) {
-                let (side, parent) = parent?;
-                items.push(parent.old);
-                if self.opts.combined_paths || self.opts.detection == Detection::Renames {
-                    sources.push(self.opts.display_path(queue::name(
-                        &side.paths,
-                        parent.from.clone().unwrap_or_else(|| parent.path.clone()),
-                    )?));
+        let mut render = |names, width, out: &mut Vec<u8>| -> Result<()> {
+            let mut separate = names == Names::None && (self.opts.names != Names::None || self.opts.summary());
+            for pair in &candidates.pairs {
+                let path = queue::name(&candidates.paths, pair.path.clone())?;
+                items.clear();
+                sources.clear();
+                let rest = others.iter().map(|side| -> Result<_> {
+                    let i = side
+                        .pairs
+                        .binary_search_by(|p| side.paths.get(p.path.clone()).cmp(&Some(path)))
+                        .map_err(|_| Error::corrupt("missing combined path"))?;
+                    Ok((side, &side.pairs[i]))
+                });
+                for parent in std::iter::once(Ok((&candidates, pair))).chain(rest) {
+                    let (side, parent) = parent?;
+                    items.push(parent.old);
+                    if self.opts.combined_paths || self.opts.detection == Detection::Renames {
+                        sources.push(self.opts.display_path(queue::name(
+                            &side.paths,
+                            parent.from.clone().unwrap_or_else(|| parent.path.clone()),
+                        )?));
+                    }
                 }
+                if let Some(id) = &self.opts.find_object
+                    && !items.iter().chain([&pair.new]).any(|item| item.mode != 0 && item.id.as_bytes() == id)
+                {
+                    continue;
+                }
+                if !path.starts_with(&self.opts.relative) {
+                    continue;
+                }
+                let path = self.opts.display_path(path);
+                if separate {
+                    out.push(self.opts.term());
+                    separate = false;
+                }
+                combined::Combined { path, parents: &items, sources: &sources, result: pair.new, work: None }
+                    .render(store, &self.opts, self.high, width, names, out)?;
             }
-            if let Some(id) = &self.opts.find_object
-                && !items.iter().chain([&pair.new]).any(|item| item.mode != 0 && item.id.as_bytes() == id)
-            {
-                continue;
-            }
-            if !path.starts_with(&self.opts.relative) {
-                continue;
-            }
-            let path = self.opts.display_path(path);
-            combined::Combined { path, parents: &items, sources: &sources, result: pair.new, work: None }.render(
-                store,
-                &self.opts,
-                self.high,
-                minimum,
-                self.opts.combined_tree && self.opts.abbrev.is_none(),
-                out,
-            )?;
+            Ok(())
+        };
+        // Emit all records before any patch, without buffering a second copy of the patches.
+        let width = |n| if n == 0 { revision::auto_minimum(store) } else { Ok(n) };
+        if self.opts.names != Names::None {
+            render(self.opts.names, width(self.minimum(minimum))?, out)?;
+        }
+        if self.opts.patch {
+            render(Names::None, width(self.opts.default_abbrev)?, out)?;
         }
         Ok(())
     }

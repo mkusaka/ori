@@ -1,4 +1,4 @@
-use super::{Batches, Change, LogDiff, Output, Queue, Render, queue};
+use super::{Change, LogDiff, Output, queue};
 use crate::{Context, merge, pretty, revision, stage};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_diff::{ReadTrees, merge::Plan, tree_to_tree_with_limit};
@@ -47,18 +47,7 @@ impl LogDiff {
         settings.labels = [b"", &left, &right];
         let (merged, _) = merge::integrate(ctx, store, merge::Input::Heads([a, b], true), &settings)?;
         let mut plan = merged.plan;
-        let mut output = Output {
-            store,
-            opts: &self.opts,
-            paths: &self.paths,
-            batches: Batches::new(store, minimum, false, self.high),
-            links: None,
-            queue: Queue::default(),
-            render: Render::default(),
-            out,
-            header: None,
-            changed: false,
-        };
+        let mut output = self.output(store, minimum, out);
         // Keep every synthetic object private to this comparison.
         for (id, data) in std::mem::take(&mut plan.blobs) {
             output.queue.remember(id, &data);

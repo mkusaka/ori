@@ -5,7 +5,7 @@ use super::{
     queue::{Pair, Queue, name},
     render::File,
 };
-use crate::{Standalone, revision};
+use crate::Standalone;
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
 use fori_diff::Item;
 use fori_repo::{Config, Pathspec};
@@ -345,7 +345,7 @@ impl<H: HashKind> Comparison<H> {
                 widths: [self.width; 2],
                 high: self.high,
             };
-            self.changed |= self.render.file(&self.opts, file, false, None)?;
+            self.changed |= self.render.file(&self.opts, file, None)?;
         }
         if let Some(quote) = self.opts.merge_summary {
             q.pairs.retain(|p| !self.render.omitted.contains(&p.path.start));
@@ -407,13 +407,9 @@ fn run<H: HashKind>(
             }
         }
     }
-    let width = match opts.abbrev {
-        Some(n) if n != 0 => n,
-        _ => match config.get("core.abbrev") {
-            None | Some(b"auto") => 7,
-            Some(b"no") => usize::MAX,
-            Some(n) => revision::number(n)?.max(4),
-        },
+    let width = match opts.width() {
+        0 => 7,
+        n => n,
     };
     let mut compare = Comparison {
         queue: Queue::<H>::default(),
