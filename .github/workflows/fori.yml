@@ -371,6 +371,7 @@ jobs:
             names-pairs.txt
             names-stopped.txt
             trace-gates.txt
+            storage-closes.txt
             damaged.txt
             damaged.jsonl
         run: |
@@ -440,8 +441,8 @@ jobs:
       - name: Check delayed closes before loose object publication
         if: *checkpoints
         timeout-minutes: 5
-        working-directory: crates/fori
-        run: python3 -Bu tests/compat/storage_closes.py
+        shell: bash
+        run: python3 -Bu crates/fori/tests/compat/storage_closes.py 2>&1 | tee storage-closes.txt
       - name: Check path and collector stops with and without error injection
         if: *checkpoints
         timeout-minutes: 5

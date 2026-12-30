@@ -57,12 +57,24 @@ def stopped_branches(lines):
 
 def trace_controls(lines):
     # Other suites share this log. Keep their diagnostics out of these receipts.
-    prefixes = ('PASS rejected damaged rebase receipts', 'PASS rejected damaged object directory receipts',
-                'PASS Git removal baseline', 'injected unlink tmp ', 'injected rmdir tmp_objdir ')
+    prefixes = ('PASS git ', 'PASS fori ', 'PASS git/fori ', 'PASS fori/git ',
+                'PASS rejected damaged rebase receipts', 'PASS rejected damaged object directory receipts',
+                'PASS Git removal baseline', 'injected unlink ', 'injected rmdir ', 'injected rename ',
+                'PASS draft creation', 'Index preimages:', 'PASS hook indexes', 'PASS graft retirement',
+                'PASS journal reservations', 'PASS compaction boundary')
     events = iter(line for line in lines if line.startswith(prefixes))
-    for kind in ('sha1 files', 'sha256 reftable'):
-        check(next(events, '') == f'PASS rejected damaged rebase receipts {kind} 14',
-              f'missing damaged rebase controls for {kind}')
+    for errors in (False, True):
+        for client in ('git', 'fori'):
+            for writer in ('mv-batch', 'module-rm-populated', 'module-rm-embedded'):
+                expected = f'PASS {client} {writer} IO_ERRORS {errors}'
+                check(next(events, '') == expected, f'missing path trace: {expected}')
+        if not errors:
+            for kind in ('sha1 files', 'sha256 reftable'):
+                check(next(events, '') == f'PASS rejected damaged rebase receipts {kind} 14',
+                      f'missing damaged rebase controls for {kind}')
+        for order in ('git/fori', 'fori/git'):
+            expected = f"PASS {order} prune commit receipts 13 before+after {{'loose': 2}}"
+            check(next(events, '') == expected, f'missing linked collector trace: {order} IO_ERRORS {errors}')
     for writer in ('module-rm-populated', 'module-rm-embedded'):
         for site in ('unlink tmp', 'rmdir tmp_objdir'):
             for error in ('ENOSPC', 'EIO'):
@@ -71,8 +83,83 @@ def trace_controls(lines):
                           f'missing damaged directory controls for {writer}')
                 expected = f'injected {site} exit 128 {writer} {error} peer preserved, retry 0'
                 check(next(events, '') == expected, f'missing retirement receipt: {expected}')
+    controls = [
+        'injected unlink one exit 128',
+        'injected rename .gitmodules exit 128',
+        'PASS draft creation edit 5 link 5 close 10',
+        'Index preimages: full and sparse close 6, exclusive 1, FIFO 4, before rm 2, commit hooks 2, split 2, clean 8',
+        'PASS hook indexes regular 4 rejected 6 veto 6',
+    ]
+    for kind in ('sha1-files', 'sha256-reftable'):
+        controls.append(f'PASS graft retirement {kind} reservation 1 initial 1 hooks 14 faults 6')
+    for backend in ('merge', 'apply'):
+        controls.append(f'PASS journal reservations {backend} created 3 moved 2 close 2')
+    for algorithm in ('sha1', 'sha256'):
+        for client, late in (('Git', 26), ('native', 23)):
+            controls.append(f'PASS compaction boundary {algorithm} {client} early 2 contention 1 late {late} '
+                            'exact [1-3,4] maintenance [1-4]')
+    for expected in controls:
+        check(next(events, '') == expected, f'missing trace receipt: {expected}')
     check(next(events, None) is None, 'unexpected trace control')
-    return '28 damaged rebase controls, 10 damaged directory controls, 8 removal retries'
+    return ('12 path traces, 4 linked collectors, 28 damaged rebase controls, 10 damaged directory controls, '
+            '8 removal retries, 2 injected failures, 11 draft, index, graft, journal and compaction controls')
+
+
+def storage_schedule():
+    """Expected publication boundaries, independently of the producer's observed trace."""
+    pack = '.git/objects/pack/tmp'
+    barrier = '.git/objects/tmp'
+    directory = '.git/objects/tmp_objdir'
+    loose = directory + '/tmp'
+    release = ('ENOSPC', 'EIO', 'EACCES')
+    close = ('EIO', 'ENOSPC')
+
+    def faults(site, errors, outcome):
+        for error in errors:
+            yield f'PASS {site} {error} 128, {outcome}'
+
+    intact = 'receipts intact, retry 0'
+    for mode, extensions in [('publish', '.pack .keep .promisor .rev .idx'), ('adopt', '.pack .keep .rev .idx')]:
+        yield f'PASS {mode} Git pack publication'
+        for number, ext in enumerate(extensions.split(), 1):
+            yield from faults(f'{mode} {ext} unlink {number} {pack}', release, intact)
+    yield 'PASS tag-return Git pack membership'
+    for number in (5, 9):
+        yield from faults(f'tag-return unlink {number} {pack}', (*close, 'EACCES'), intact)
+
+    for mode, path, number in [('named', barrier, 1), ('loose', pack, 2)]:
+        yield f'PASS {mode} Git pack output'
+        for op, ordinal in [('close', number), ('unlink', 1)]:
+            yield from faults(f'{mode} {op} {ordinal} {path}', ('ENOSPC', 'EIO'), 'no publication, retry 0')
+    for mode, path, number in [('split-named', barrier, 1), ('split-cruft', pack, 5), ('split-filter', pack, 5)]:
+        yield f'PASS {mode} Git split output'
+        for op in ('close', 'unlink'):
+            yield from faults(f'{mode} {op} {number} {path}', close, 'donor intact, retry split')
+    for mode, number in [('single', 1), ('loosen', 5)]:
+        yield f'PASS {mode} loose object Git publication'
+        for site in (f'unlink {number} {loose}', f'rmdir 1 {directory}'):
+            yield from faults(f'{mode} {site}', ('ENOSPC', 'EIO'), 'publication intact, retry 0')
+
+    for mode, objects, inputs in [('unpack', 2, [pack, loose, loose, pack, barrier]),
+                                  ('import', 3, [pack, pack, pack, loose, loose, loose, pack, barrier])]:
+        yield f'PASS {mode} Git object set {objects}'
+        for number in range(1, 5 if mode == 'import' else 2):
+            yield from faults(f'{mode} unlink {number} {pack}', release, 'no publication retry matches Git')
+        if mode == 'import':
+            # The last empty pack is private, but its checkpoint is already visible.
+            for site in ('unlink 10', 'close 12'):
+                yield from faults(f'import {site} {pack}', release, 'checkpoint intact retry matches Git')
+        for number, path in enumerate(inputs, 1):
+            yield from faults(f'{mode} close {number} {path}', close, 'no publication, retry matches Git')
+
+
+def storage_controls(lines):
+    events = iter(lines)
+    for number, expected in enumerate(storage_schedule(), 1):
+        actual = next(events, '')
+        check(actual == expected, f'line {number}: expected {expected}, got {actual[:150]}')
+    check(next(events, None) is None, 'unexpected storage receipt')
+    return '12 Git baselines, 108 storage faults and retries'
 
 
 def path_controls(events):
@@ -206,7 +293,7 @@ def interruptions(lines):
 def audit(path):
     reviews = {'overlap.txt': pairs, 'interrupt.txt': interruptions, 'path-overlap.txt': paths,
                'names-stopped.txt': stopped_branches, 'names-pairs.txt': reference_pairs,
-               'trace-gates.txt': trace_controls}
+               'trace-gates.txt': trace_controls, 'storage-closes.txt': storage_controls}
     failures = []
     with (nullcontext(None) if path.is_dir() else zipfile.ZipFile(path)) as archive:
         for name, review in reviews.items():

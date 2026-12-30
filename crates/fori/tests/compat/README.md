@@ -201,7 +201,7 @@ A linked table draft requires separate pre-retry rollback evidence for ENOSPC, E
 
 ## Deterministic overlaps
 
-Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision and archive digest separately. The reviewer checks six logs independently, each at most 8 MiB. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
+Review a new CI archive from the tested checkout with `python3 -B overlap_results.py ARCHIVE.zip` (or pass the extracted directory). Verify the run revision and archive digest separately. The reviewer checks seven logs independently, each at most 8 MiB. In `overlap.txt` it expects the lost-ref control, every registered pair in order, and the zero-failure summary after cleanup. A detached HEAD must produce exit 1 and no symbolic name; a failed observer cannot stand in for it.
 
 The CI reviewer requires `path-overlap.txt` even when the reader runs outside a full checkout. Each of the 16 schedules announces its baseline stop count before replay. Require exactly that many contiguous checkpoints starting at one, a pass for the schedule and a final cleanup verdict. Checkpoint lines are printed before the attempted stop for diagnosis; a line without the corresponding verdict does not prove the stop succeeded. The replay must hit the same phase and, for renames, the same destination leaf. Temporary names used during cleanup can change between runs.
 
@@ -287,7 +287,15 @@ Add `--details` to print one `action ` line followed by JSON for each missing or
 
 The reference-pair step writes `names-pairs.txt`, including standard error. Require all 340 ordered rows, not just the four shards covering rows 181–340. Each row reports both command orders with each client paused in turn. In cases 138 and 260 the last result must be `(0, 1)`: native rebase completes while Git pull or merge fails. The producer checks the actual failed peer, index, worktree, references, logs and journals. The archive cannot repeat those live checks.
 
-`names-stopped.txt` must include the linked draft damage, replacement and obstruction counts for both hashes and the final four-format verdict. In `trace-gates.txt`, require both sets of 14 damaged rebase controls, five damaged directory controls per submodule layout and eight checked unlink or directory removal errors. Each must report exit 128, a preserved peer and retry 0. Git-only removal baselines are not native receipts. Review the independent step outcomes too; these lines do not cover every test in the trace step.
+Check `storage-closes.txt` against the schedule at the tested revision. The 12 Git baselines and 108 native injections are ordered, not interchangeable. Require exit 128 at the recorded operation, ordinal, path and error, then the expected publication state and retry result. In particular:
+
+- Publishing a pack retires five private files; adopting it retires four. Both tag-return index releases (unlink 5 and 9) must preserve receipts under EIO, ENOSPC and EACCES.
+- Discarded split attempts must leave the donor intact. Private spools must publish nothing, while loose object retirement must preserve the publication.
+- The final import pack closes after the checkpoint. Its unlink 10 and close 12 must keep the checkpoint, unlike the earlier input faults. An ordinary private close cannot stand in for either one.
+
+A changed ordinal needs review against the producer trace, not a change to the expected total alone. Older archives have no separate storage log. Review them with their own reader and check the delayed-close step separately.
+
+`names-stopped.txt` must include the linked draft damage, replacement and obstruction counts for both hashes and the final four-format verdict. In `trace-gates.txt`, require both sets of 14 damaged rebase controls, five damaged directory controls per submodule layout and eight checked unlink or directory removal errors. Each must report exit 128, a preserved peer and retry 0. Git-only removal baselines are not native receipts. Check both path clients and both linked collector orders with and without injection, plus the separate unlink and rename errors. The reader also requires the native draft, index preimage, hook, graft and journal controls before both clients' compaction checks for each hash. Review independent step outcomes too; a receipt does not cover later cleanup.
 
 For editable commit indexes, require `PASS hook indexes regular 4 rejected 6 veto 6` in `trace-gates.txt`. A `commit-msg` hook replaces a full or partial commit index. Normal private replacements must work, including cleanup on veto. A hard-linked index, symlink or FIFO must survive either a failed seal or a veto without publishing HEAD or changing the real index. Only the fixture releases the disputed path before a retry against a clean Git baseline. `Git only regular 4` checks regular replacements and vetoes only.
 

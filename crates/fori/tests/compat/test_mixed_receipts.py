@@ -21,12 +21,15 @@ class InterruptLog(unittest.TestCase):
     def test_trace_gate_failure_keeps_stderr_and_status(self):
         self.check_reference_log('Check path and collector stops', 'gates', prefix='trace')
 
-    def test_audit_follows_all_six_logs(self):
+    def test_storage_failure_keeps_stderr_and_status(self):
+        self.check_reference_log('Check delayed closes', 'closes', prefix='storage')
+
+    def test_audit_follows_all_seven_logs(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
         steps = workflow.split('steps: &overlap-steps')[1].split('\n  overlap-macos:')[0]
         before, after = steps.split('python3 -B crates/fori/tests/compat/overlap_results.py .')
         inventory = before.split('FILES: &overlap-files |')[1].split('run:')[0].split()
-        for name in ('overlap', 'path-overlap', 'interrupt', 'trace-gates', 'names-pairs', 'names-stopped'):
+        for name in ('overlap', 'path-overlap', 'interrupt', 'trace-gates', 'names-pairs', 'names-stopped', 'storage-closes'):
             self.assertIn(f'tee {name}.txt', before)
             self.assertEqual(inventory.count(f'{name}.txt'), 1)
         self.assertIn('if: *checkpoints', before.rsplit('- name:', 1)[1])

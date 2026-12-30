@@ -8,7 +8,8 @@ import zipfile
 
 from overlap import Repo, compare
 from names_pairs import PAIRS
-from overlap_results import CASES, audit, interruptions, pairs, paths, reference_pairs, stopped_branches, trace_controls
+from overlap_results import (CASES, audit, interruptions, pairs, paths, reference_pairs, stopped_branches,
+                             storage_controls, storage_schedule, trace_controls)
 from path_overlap import replay_stops
 
 
@@ -134,33 +135,91 @@ def stopped():
 
 
 def gates():
-    lines = ['PASS rejected damaged rebase receipts sha1 files 14',
-             'PASS rejected damaged rebase receipts sha256 reftable 14']
+    lines = []
+    for enabled in ('False', 'True'):
+        for client in ('git', 'fori'):
+            lines.extend(f'PASS {client} {name} IO_ERRORS {enabled}'
+                         for name in ('mv-batch', 'module-rm-populated', 'module-rm-embedded'))
+        if enabled == 'False':
+            lines.extend(['PASS rejected damaged rebase receipts sha1 files 14',
+                          'PASS rejected damaged rebase receipts sha256 reftable 14'])
+        lines.extend(["PASS git/fori prune commit receipts 13 before+after {'loose': 2}",
+                      "PASS fori/git prune commit receipts 13 before+after {'loose': 2}"])
     for writer in ('module-rm-populated', 'module-rm-embedded'):
         lines.extend((f'injected unlink tmp exit 128 {writer} ENOSPC peer preserved, retry 0',
                       f'injected unlink tmp exit 128 {writer} EIO peer preserved, retry 0',
                       f'injected rmdir tmp_objdir exit 128 {writer} ENOSPC peer preserved, retry 0',
                       f'PASS rejected damaged object directory receipts {writer} 5',
                       f'injected rmdir tmp_objdir exit 128 {writer} EIO peer preserved, retry 0'))
+    lines.extend([
+        'injected unlink one exit 128',
+        'injected rename .gitmodules exit 128',
+        'PASS draft creation edit 5 link 5 close 10',
+        'Index preimages: full and sparse close 6, exclusive 1, FIFO 4, before rm 2, commit hooks 2, split 2, clean 8',
+        'PASS hook indexes regular 4 rejected 6 veto 6',
+        'PASS graft retirement sha1-files reservation 1 initial 1 hooks 14 faults 6',
+        'PASS graft retirement sha256-reftable reservation 1 initial 1 hooks 14 faults 6',
+        'PASS journal reservations merge created 3 moved 2 close 2',
+        'PASS journal reservations apply created 3 moved 2 close 2',
+        'PASS compaction boundary sha1 Git early 2 contention 1 late 26 exact [1-3,4] maintenance [1-4]',
+        'PASS compaction boundary sha1 native early 2 contention 1 late 23 exact [1-3,4] maintenance [1-4]',
+        'PASS compaction boundary sha256 Git early 2 contention 1 late 26 exact [1-3,4] maintenance [1-4]',
+        'PASS compaction boundary sha256 native early 2 contention 1 late 23 exact [1-3,4] maintenance [1-4]',
+    ])
     return lines
 
 
 class Evidence(unittest.TestCase):
     def test_trace_receipts_are_independent(self):
         rows = gates()
-        self.assertEqual(trace_controls(['PASS git mv-batch IO_ERRORS False'] + rows + ['injected unlink one exit 1']),
-                         '28 damaged rebase controls, 10 damaged directory controls, 8 removal retries')
+        self.assertEqual(trace_controls(['module-rm-populated baseline git'] + rows + ['verified removal retry']),
+                         '12 path traces, 4 linked collectors, 28 damaged rebase controls, 10 damaged directory controls, '
+                         '8 removal retries, 2 injected failures, 11 draft, index, graft, journal and compaction controls')
         for i, row in enumerate(rows):
             for replacement in ([], [row, row]):
                 with self.subTest(row=row), self.assertRaises(AssertionError):
                     trace_controls(rows[:i] + replacement + rows[i+1:])
         for old, new in [('sha256 reftable', 'sha1 files'), ('14', '13'), ('5', '4'), ('EIO', 'ENOSPC'),
                          ('exit 128', 'exit 0'), ('retry 0', 'retry 128'), ('peer preserved', 'peer lost'),
-                         ('embedded', 'populated'), ('tmp_objdir', 'tmp')]:
+                         ('IO_ERRORS True', 'IO_ERRORS False'), ('fori/git', 'git/fori'), ("'loose': 2", "'loose': 1"),
+                         ('receipts 13', 'receipts 12'), ('unlink one exit 128', 'unlink one exit 1'),
+                         ('embedded', 'populated'), ('tmp_objdir', 'tmp'), ('rejected 6 veto 6', 'Git only'),
+                         ('reservation 1 initial 1 hooks 14 faults 6', 'Git only'), ('apply created', 'merge created'),
+                         ('link 5 close 10', 'link 5 close 9'), ('FIFO 4', 'FIFO 3'), ('native early', 'Git early'),
+                         ('late 23', 'late 26'), ('exact [1-3,4]', 'exact [1-4]'), ('maintenance [1-4]', 'maintenance []')]:
             with self.subTest(old=old), self.assertRaises(AssertionError):
                 trace_controls([line.replace(old, new) for line in rows])
         with self.assertRaises(AssertionError):
             trace_controls(rows[:2] + ['PASS Git removal baseline module-rm-populated'] + rows[2:])
+
+    def test_storage_boundaries(self):
+        rows = list(storage_schedule())
+        self.assertEqual(storage_controls(rows), '12 Git baselines, 108 storage faults and retries')
+        self.assertEqual(len(set(rows)), 120)
+        self.assertEqual(sum(' Git ' in row for row in rows), 12)
+        self.assertEqual(sum(' 128, ' in row for row in rows), 108)
+        for number in (5, 9):
+            for error in ('EIO', 'ENOSPC', 'EACCES'):
+                self.assertIn(f'PASS tag-return unlink {number} .git/objects/pack/tmp {error} 128, receipts intact, retry 0', rows)
+        for i, row in enumerate(rows):
+            for replacement in ([], [row, row], [rows[i - 1]]):
+                with self.subTest(row=row), self.assertRaises(AssertionError):
+                    storage_controls(rows[:i] + replacement + rows[i+1:])
+
+    def test_storage_retries_do_not_substitute_for_publication(self):
+        rows = list(storage_schedule())
+        for old, new in [('import Git object set 3', 'import Git object set 2'),
+                         ('publish .promisor', 'publish .rev'), ('adopt .idx', 'publish .idx'),
+                         ('tag-return unlink 9', 'tag-return unlink 5'), ('EACCES', 'EIO'),
+                         ('ENOSPC 128', 'ENOSPC 0'), ('receipts intact', 'no publication'),
+                         ('retry 0', 'retry 128'), ('retry split', 'retry 0'),
+                         ('tmp_objdir/tmp', 'pack/tmp'), ('publication intact', 'no publication'),
+                         ('import close 12', 'import close 8'), ('checkpoint intact', 'no publication'),
+                         ('retry matches Git', 'retry differs'), ('unpack close 5', 'unpack close 4')]:
+            with self.subTest(old=old), self.assertRaises(AssertionError):
+                storage_controls([line.replace(old, new) for line in rows])
+        with self.assertRaisesRegex(AssertionError, 'unexpected storage receipt'):
+            storage_controls(rows + [rows[-1]])
 
     def test_reference_schedule(self):
         rows = references()
@@ -364,19 +423,20 @@ class Evidence(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             data = {'overlap.txt': registry(), 'path-overlap.txt': schedules(), 'interrupt.txt': transport(),
-                    'names-pairs.txt': references(), 'names-stopped.txt': stopped(), 'trace-gates.txt': gates()}
+                    'names-pairs.txt': references(), 'names-stopped.txt': stopped(), 'trace-gates.txt': gates(),
+                    'storage-closes.txt': list(storage_schedule())}
             with zipfile.ZipFile(root/'results.zip', 'w') as archive:
                 for name, rows in data.items():
                     (root/name).write_text('\n'.join(rows))
                     archive.write(root/name, name)
             audit(root)
             audit(root/'results.zip')
-            for name in ('names-pairs.txt', 'names-stopped.txt', 'trace-gates.txt'):
+            for name in ('names-pairs.txt', 'names-stopped.txt', 'trace-gates.txt', 'storage-closes.txt'):
                 with patch.object(zipfile.ZipFile, 'namelist', return_value=[*data, name]):
                     with self.assertRaisesRegex(AssertionError, f'expected one {name}'):
                         audit(root/'results.zip')
                 (root/name).unlink()
-            with self.assertRaisesRegex(AssertionError, 'names-stopped.txt: .*names-pairs.txt: .*trace-gates.txt:'):
+            with self.assertRaisesRegex(AssertionError, 'names-stopped.txt: .*names-pairs.txt: .*trace-gates.txt: .*storage-closes.txt:'):
                 audit(root)
             (root/'interrupt.txt').unlink()
             (root/'overlap.txt').write_text('')
