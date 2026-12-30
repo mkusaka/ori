@@ -1,6 +1,7 @@
 mod inspect;
 pub use inspect::Inspection;
 mod names;
+mod outgoing;
 mod settings;
 mod special;
 use super::{Connectivity, Item, ReceiveOptions, Resolver, invalid};
@@ -428,13 +429,32 @@ impl<H: HashKind> Resolver<'_, H> {
         let fsck = options.strict || options.fsck_objects;
         let mut special = BTreeSet::new();
         let suppressed = Fsck { suppress: true, ..Default::default() };
+        // Only mixed stores need the probe order. Delta workers can visit
+        // non-blob objects in a different order from their wire positions.
+        let mut order = (local.iter().any(|s| matches!(s, CopyState::Local))
+            && local.iter().any(|s| matches!(s, CopyState::Absent))
+            && items.iter().all(|item| {
+                matches!(item.entry, super::Entry::Whole(_))
+                    || item.resolved.is_some_and(|(_, kind)| kind == ObjectKind::Blob)
+            }))
+        .then(outgoing::Order::default);
         let mut all_local = !local.is_empty();
         let mut virtual_tree = false;
         let mut check = |links: &mut C, kind, source: &Id<H>, id, expected| {
             if !options.strict && !fetch {
                 return Ok(());
             }
-            if let Some(&index) = self.ids.get(&id) {
+            let outgoing = kind == ObjectKind::Tag || expected != ObjectKind::Blob;
+            let index = self.ids.get(&id).copied();
+            // External targets have independent availability. Do not guess
+            // where they would trigger a refresh in a mixed walk.
+            if outgoing
+                && let Some(table) = &mut order
+                && index.and_then(|row| table.insert(row, id.as_bytes())).is_none()
+            {
+                order = None;
+            }
+            if let Some(index) = index {
                 if items.get(index).and_then(|item| item.resolved).ok_or_else(invalid)?.1 != expected {
                     return Err(Error::corrupt("object link type mismatch"));
                 }
@@ -444,7 +464,7 @@ impl<H: HashKind> Resolver<'_, H> {
                     // Git's in-memory tree is available even in an empty store
                     // and survives a refresh caused by another missing edge.
                     virtual_tree |= options.promisor.is_some() && kind != ObjectKind::Tree;
-                } else if all_local && (kind == ObjectKind::Tag || expected != ObjectKind::Blob) {
+                } else if outgoing && (all_local || order.is_some()) {
                     let copy = local.get_mut(index).ok_or_else(invalid)?;
                     if matches!(copy, CopyState::Absent) {
                         all_local = false;
@@ -502,6 +522,15 @@ impl<H: HashKind> Resolver<'_, H> {
             for (item, copy) in items.iter().zip(local) {
                 if matches!(copy, CopyState::Protect) {
                     links.local_link(&item.resolved.ok_or_else(invalid)?.0);
+                }
+            }
+        } else if let Some(order) = order {
+            for row in order.rows() {
+                let id = items.get(row).and_then(|item| item.resolved).ok_or_else(invalid)?.0;
+                match local.get(row).ok_or_else(invalid)? {
+                    CopyState::Absent if id != store.empty_tree => break,
+                    CopyState::Protect => links.local_link(&id),
+                    _ => (),
                 }
             }
         }

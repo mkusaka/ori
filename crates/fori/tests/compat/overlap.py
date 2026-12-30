@@ -2019,16 +2019,35 @@ def filter_peer(r):
         check(original.exists() and (dest / 'peer').exists(), 'retired after loss of external index')
 
 
+@case('index-mixed-before')
+@case('index-mixed-after')
 @case('index-duplicate-before')
 @case('index-duplicate-after')
 def index_duplicate(r):
-    # Both commits already exist loose. The native protection index must
-    # become visible before the incoming one, while its own pin is live.
-    data = r.run('pack-objects --stdout --revs', b'HEAD\n')
+    # The native protection index must become visible before the incoming
+    # one, while its own pin is live.
+    if r.name.startswith('index-mixed-'):
+        # Match the fixed object IDs in index-mixed-tree without changing
+        # the dates or identity used by either concurrent writer.
+        blob = r.git('hash-object -w --stdin', b'obj')
+        tree = r.git('mktree', b'100644 blob ' + blob + b'\tf\n')
+        who = b'Test <test@example.org> 1700000000 +0000\n'
+        commits = []
+        for i in range(4):
+            parent = b'parent ' + commits[-1] + b'\n' if commits else b''
+            body = (b'tree ' + tree + b'\n' + parent + b'author ' + who + b'committer ' + who +
+                    b'\n' + str(i).encode() + b'\n')
+            commits.append(r.git('hash-object -t commit -w --stdin', body))
+        data = r.run('pack-objects --stdout --window=0', b'\n'.join([*reversed(commits), tree, blob]) + b'\n')
+        (r.dot / 'objects' / tree[:2].decode() / tree[2:].decode()).unlink()
+        protected = {commits[0], commits[2]}
+    else:
+        data = r.run('pack-objects --stdout --revs', b'HEAD\n')
+        protected = {r.a.encode()}
     data.check_returncode()
     digest = data.stdout[-len(r.b)//2:].hex()
     primary = r.packs / f'pack-{digest}.idx'
-    before = r.name == 'index-duplicate-before'
+    before = r.name.endswith('-before')
     fail = before and r.exe != GIT
     saved = []
 
@@ -2063,7 +2082,8 @@ def index_duplicate(r):
     check(primary.exists() and primary.with_suffix('.pack').read_bytes() == data.stdout, 'wrong incoming pack')
     extra, = set(r.packs.glob('*.idx')) - {primary}
     rows = r.git('show-index', extra.read_bytes()).splitlines()
-    check(len(rows) == 1 and rows[0].split()[1] == r.a.encode(), 'wrong protected parent')
+    check(len(rows) == len(protected) and {row.split()[1] for row in rows} == protected,
+          'wrong protected parents')
     check(extra.with_suffix('.promisor').read_bytes() == b'', 'wrong protected marker')
 
 

@@ -1069,6 +1069,54 @@ def check_index_promisor(repo, tool):
     git('fsck', '--full', '--strict')
 
 
+def check_index_mixed(repo, tool, case):
+    git = repo.setup
+    directory = repo.root / '.git/objects'
+    blob = git('hash-object', '-w', '--stdin', data=b'obj').strip()
+    tree = git('mktree', data=b'100644 blob ' + blob + b'\tf\n').strip()
+    # Git's first lookup miss refreshes the pack list. Keep the inputs fixed:
+    # the protected subset depends on object IDs and insertion order, not age.
+    count = {'index-mixed-repeat': 6, 'index-mixed-grow': 10, 'index-mixed-large': 20}.get(case, 4)
+    commits = []
+    for i in range(count):
+        parents = ['-p', commits[-1].decode()] if commits else []
+        if case == 'index-mixed-merge' and i == count - 1:
+            parents.extend(['-p', commits[0].decode()])
+        commits.append(git('commit-tree', tree.decode(), '-m', str(i), *parents).strip())
+    entries = [blob, tree, *commits]
+    order = entries if case == 'index-mixed-forward' else reversed(entries)
+    data = git('pack-objects', '--stdout', '--window=0', data=b'\n'.join(order) + b'\n')
+    if case in ('index-mixed-packed', 'index-mixed-marked'):
+        git('pack-objects', str(directory / 'pack/pack'), data=b'\n'.join(commits) + b'\n')
+        donor, = (directory / 'pack').glob('*.pack')
+        os.utime(donor, (1500000000, 1500000000))
+        if case == 'index-mixed-marked':
+            donor.with_suffix('.promisor').touch()
+        git('prune-packed')
+    # Positions in entries, independently observed with Git 2.98. The tree
+    # occupies a slot even when its own contents are not being recopied.
+    sha1 = repo.algo == 'sha1'
+    missing, protected = {
+        'index-mixed-tree': ([1], [2, 4]),
+        'index-mixed-forward': ([1], [2, 4]),
+        'index-mixed-merge': ([1], [2, 4]),
+        'index-mixed-packed': ([1], [2, 4]),
+        'index-mixed-marked': ([1], []),
+        'index-mixed-parent': ([4], [2]),
+        'index-mixed-parents-only': ([0, 1, 5], [2, 4]),
+        'index-mixed-first': ([2], []),
+        'index-mixed-several': ([1, 3, 4], [2]),
+        'index-mixed-repeat': ([6], [2, 3, 4, 5] if sha1 else [2]),
+        'index-mixed-grow': ([1], [3, 8, 9] if sha1 else [2, 6, 8, 9]),
+        'index-mixed-large': ([1], [4, 6, 8, 10, 11, 12, 14, 16, 17, 18, 19, 20] if sha1 else [6, 9, 16]),
+    }[case]
+    for i in missing:
+        name = entries[i].decode()
+        (directory / name[:2] / name[2:]).unlink()
+    assert objects(repo) == set(entries) - {entries[i] for i in missing}
+    check_duplicate_receipts(repo, tool, case, data, entries, entries, {entries[i] for i in protected})
+
+
 def check_index_virtual_tree(repo, tool, case):
     git = repo.setup
     directory = repo.root / '.git/objects'
@@ -6066,6 +6114,18 @@ def main():
                   'index-tag-return-tree-type',
                   'index-tag-return-conflict',
                   'index-tag-return-selected',
+                  'index-mixed-tree',
+                  'index-mixed-forward',
+                  'index-mixed-merge',
+                  'index-mixed-packed',
+                  'index-mixed-marked',
+                  'index-mixed-parent',
+                  'index-mixed-parents-only',
+                  'index-mixed-first',
+                  'index-mixed-several',
+                  'index-mixed-repeat',
+                  'index-mixed-grow',
+                  'index-mixed-large',
                   'index-virtual-root',
                   'index-virtual-chain',
                   'index-virtual-absent',
@@ -6201,6 +6261,8 @@ def main():
                 check_auto_temp(repo, args.fori.resolve())
             elif case == 'index-promisor':
                 check_index_promisor(repo, args.fori.resolve())
+            elif case.startswith('index-mixed-'):
+                check_index_mixed(repo, args.fori.resolve(), case)
             elif case.startswith('index-virtual-'):
                 check_index_virtual_tree(repo, args.fori.resolve(), case)
             elif case.startswith('index-duplicate-'):
