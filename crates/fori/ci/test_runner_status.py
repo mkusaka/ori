@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from runner_status import classify, delay_for, inspect, job_times, native_times, peak, queue_report
+from runner_status import classify, delay_for, inspect, job_times, native_times, peak, queue_report, stage
 
 
 START = '2026-01-01T01:00:00Z'
@@ -107,6 +107,10 @@ class Timings(unittest.TestCase):
         totals, _ = job_times(dict(JOB, steps=steps))
         self.assertEqual(totals['artifacts'], 60)
         self.assertEqual(sum(totals.values()), 180)
+
+    def test_named_writer_uploads_still_count_as_artifacts(self):
+        self.assertEqual(stage('Trial writer-errors-macos-26-7'), 'checks')
+        self.assertEqual(stage('Publish writer-errors-macos-26-7'), 'artifacts')
 
     def test_nested_estimates_stop_at_other_steps_or_a_truncated_log(self):
         with TemporaryDirectory() as tmp:
