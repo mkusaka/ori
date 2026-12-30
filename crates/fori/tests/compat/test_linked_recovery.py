@@ -82,6 +82,44 @@ class LinkedPublication(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'wrong linked injection'):
                         io.linked_trace(target, sync, prefix, (op, n+50, path, errno.EIO))
 
+    def test_failure_requires_the_actual_path_and_operation_before_replay(self):
+        root = Path('repo')
+        for target in ('HEAD', io.linked_sites.BRANCH):
+            for sync in (False, True):
+                plan = io.linked_sites.publication(target, sync)
+                for site, _ in io.linked_trials(plan, sync, False):
+                    op, _, path, code = site
+                    if path.endswith('.prev') and op == 'unlink':
+                        continue
+                    raw = path.replace('#', 'abcd1234').replace('/tmp', '/tmp_fori_42_0')
+                    reported = raw
+                    action = {'rename': 'rename to', 'fsync': 'sync'}.get(op, op)
+                    if op in ('write', 'fsync'):
+                        if path.endswith('/tmp'):
+                            n = 4 if 'worktrees/' in path else 5
+                            reported = path[:-3]+f'0x{n:012x}-0x{n:012x}-abcd1234.ref'
+                            action += ' reftable'
+                        else:
+                            action += ' paired tables.list' if path.endswith('.new') else ' tables.list'
+                    if path.endswith('.prev'):
+                        action = 'save tables.list'
+                    message = b'fatal: '+io.file_error(action.encode(), root/reported, code)+b'\n'
+
+                    def verify(status=128, out=b'', err=message):
+                        io.linked_failure(root, CompletedProcess([], status, out, err), site, raw)
+
+                    verify()
+                    for args in ((0,), (128, b'extra'), (128, b'', message+b'warning: other\n'),
+                                 (128, b'', message.replace(b'error 5', b'error 28')),
+                                 (128, b'', message.replace(b'cannot ', b'cannot remove ')),
+                                 (128, b'', message.replace(os.fsencode(reported), os.fsencode(reported+'.other')))):
+                        with self.subTest(site=site, args=args), self.assertRaises(RuntimeError):
+                            verify(*args)
+                    if raw != reported:
+                        for bad in (raw, reported.replace(f'{n:012x}', '000000000006'), reported.replace('abcd', 'abc')):
+                            with self.assertRaisesRegex(RuntimeError, 'wrong linked draft range'):
+                                verify(err=message.replace(reported.encode(), bad.encode()))
+
     def test_discard_failure_requires_the_original_link_and_exact_diagnostics(self):
         with TemporaryDirectory() as td:
             live = Path(td)/'tables.list'
@@ -117,6 +155,54 @@ class LinkedRecovery(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.seed = overlap.Repo(Path(tmp.name).resolve()/'seed', overlap.GIT, {}, True, algorithm='sha1')
+
+    def test_both_compacted_stacks_are_predicted_from_the_git_inputs(self):
+        for target in ('HEAD', io.linked_sites.BRANCH):
+            r = overlap.Repo(self.seed.base.parent/target, overlap.GIT, {}, True, seed=self.seed)
+            r.git('worktree add -q -b linked ../linked main')
+            before = io.physical_tree(r.base)
+            r.git('-C ../linked update-ref -m inspected '+target+' HEAD~ HEAD')
+            after = io.physical_tree(r.base)
+            first, second = Path(io.linked_sites.PRIVATE), Path(io.linked_sites.COMMON)
+            if target != 'HEAD':
+                first, second = second, first
+            receipts = r.base.parent/'receipts'
+            receipts.mkdir()
+            plan = [(op, path.replace('#', '1234abcd')) for op, _, path in io.linked_sites.publication(target, False)
+                    if op in ('link', 'rename')]
+            for directory in (first, second):
+                manifest = directory/'tables.list'
+                member = directory/os.fsdecode(after[Path('repo')/manifest][-1].strip())
+                plan.extend([('link', str(member)), ('rename', str(manifest))])
+            for i, (op, name) in enumerate(plan):
+                path = Path('repo')/name
+                entry = before[path.with_suffix('')] if name.endswith('.prev') else after.get(path, (1, 2))
+                (receipts/f'{i}-{op}-{entry[0]}-{entry[1]}').symlink_to(r.root/name)
+
+            def verify(image, phase='complete'):
+                io.linked_prefix(r, before, first, second, phase, current=image)
+                io.linked_installed(receipts, r.root, before, image, target)
+
+            verify(after)
+            backup = Path('repo')/first/'tables.list.prev'
+            verify(after | {backup: before[backup.with_suffix('')]}, 'discard')
+            with self.assertRaisesRegex(RuntimeError, 'boundary'):
+                verify(after, 'discard')
+            for path, entry in after.items():
+                if path.suffix != '.ref' and path.name not in ('tables.list', 'config', 'index', 'gitdir', '.git', 'one'):
+                    continue
+                with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, 'generation|boundary'):
+                    verify(after | {path: (entry[0], 0, *entry[2:])})
+                if path.suffix == '.ref':
+                    with self.assertRaisesRegex(RuntimeError, 'unexpected linked draft'):
+                        verify(after | {path: (*entry[:3], 2, entry[-1])})
+            row = next(receipts.glob('2-link-*'))
+            row.rename(receipts/'2-link-0-1')
+            with self.assertRaisesRegex(RuntimeError, 'generation'):
+                verify(after)
+            (receipts/'2-link-0-1').unlink()
+            with self.assertRaisesRegex(RuntimeError, 'incomplete'):
+                verify(after)
 
     def test_ordinary_retry_stops_on_same_byte_peer_replacement(self):
         opts = SimpleNamespace(io_seed=self.seed, fori=overlap.GIT, trace_env={}, kind='sha1-reftable')

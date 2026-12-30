@@ -114,6 +114,19 @@ static void deletion(const char *, const char *, const char *);
 static void boundary(const char *op, const char *phase, const char *path) {
     const char *dir = getenv("OV_MOVE_DIR");
     if (dir && !strcmp(op,"rename")) deletion(dir,phase,path);
+    // Record the installed generation without opening or linking into either stack.
+    dir = getenv("OV_LINKED_PUBLICATIONS");
+    if (dir && !strcmp(phase,"rename-after")) {
+        int saved = errno;
+        static _Atomic unsigned seq;
+        char receipt[4096];
+        struct stat st;
+        if (lstat(path,&st) || !S_ISREG(st.st_mode)) _exit(125);
+        int n = snprintf(receipt,sizeof receipt,"%s/%u-%s-%llu-%llu",dir,atomic_fetch_add(&seq,1),op,
+                         (unsigned long long)st.st_dev,(unsigned long long)st.st_ino);
+        if (n < 0 || n >= sizeof receipt || symlink(path,receipt)) _exit(125);
+        errno = saved;
+    }
 }
 #define TWO(f) WRAP(f)(const char *a, const char *b) { \
     if (event(#f,b)) return -1; \
@@ -123,7 +136,8 @@ TWO(rename)
 TWO(link)
 WRAP(linkat)(int x, const char *a, int y, const char *b, int flags) {
     if (event("link",b)) return -1;
-    gate("link",b); int r = REAL(linkat)(x,a,y,b,flags); if (!r) gate("after-link",b); return r;
+    gate("link",b); int r = REAL(linkat)(x,a,y,b,flags);
+    if (!r) { gate("after-link",b); boundary("link","rename-after",b); } return r;
 }
 RECORD(linkat)
 // The linked-worktree matrix also follows deletions in child processes.
