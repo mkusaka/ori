@@ -3881,6 +3881,53 @@ def pack_promisor(r, mode):
     r.setup(*client, 'fsck', '--full', '--strict')
 
 
+def pack_diagnostic(r, *addresses, config=None):
+    # A diagnostic must never run an upload service, SSH command or proxy.
+    gate = r.write('gate', b'#!/bin/sh\ntouch called\nexit 1\n')
+    gate.chmod(0o755)
+    r.env.update(GIT_SSH_COMMAND='./gate', GIT_PROXY_COMMAND='./gate')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    prefix = ['-c', config] if config else []
+    for address in addresses:
+        yield step(*prefix, 'fetch-pack', '--diag-url', '--upload-pack=./gate', address)
+        assert not (r.root/'called').exists()
+        assert receipt.read_bytes() == b'previous\n'
+
+
+def pack_diag_escapes(r):
+    yield from pack_diagnostic(r, 'file://host%2Frepo', 'file:///a%20b+%2B', 'git://h%3A22/%7Erepo',
+                               'ssh://host%2Fdir/repo', 'ssh://host%2frepo', 'file://host/%7Erepo',
+                               'git://host/%ff%00%zz', 'ssh://host/%252f', 'host:repo%20name', './repo%20name')
+
+
+def pack_diag_ports(r):
+    yield from pack_diagnostic(r, 'ssh://host:00022/repo', 'ssh://host:65535/repo', 'ssh://host:65536/repo',
+                               'ssh://host:service/repo', 'ssh://host:/repo', 'ssh://host:%2022/repo',
+                               'ssh://host:-1/repo', 'ssh://host:+22/repo', 'ssh://host:22:33/repo')
+
+
+def pack_diag_brackets(r):
+    yield from pack_diagnostic(r, 'ssh://user@[::1]:0022/~repo', 'ssh://[::1]:bad/repo', 'ssh://[host:22]/repo',
+                               'git+ssh://%5B::1%5D:22/repo', 'ssh+git://[::1]/repo', '[::1]:repo',
+                               'user@[::1]:/~repo', 'git://[::1]:9418/repo')
+
+
+def pack_diag_paths(r):
+    yield from pack_diagnostic(r, 'host:', 'host::repo', 'host:-repo', 'host:/~repo', './host:repo',
+                               'host:dir/repo', 'file://host', 'ssh://host', 'git://host', 'https://host/repo')
+
+
+def pack_diag_policy(r):
+    yield from pack_diagnostic(r, 'host:repo', 'git+ssh://host/repo', 'file://host/repo', 'git://host/repo',
+                               config='protocol.allow=never')
+    r.env['GIT_ALLOW_PROTOCOL'] = 'file'
+    yield from pack_diagnostic(r, 'ssh://host/repo', config='protocol.ssh.allow=always')
+    r.env['GIT_ALLOW_PROTOCOL'] = 'ssh'
+    yield from pack_diagnostic(r, 'host:repo', config='protocol.ssh.allow=never')
+    del r.env['GIT_ALLOW_PROTOCOL']
+    yield from pack_diagnostic(r, 'file://host/repo', 'host:repo', config='protocol.version=9')
+
+
 def pack_filter_parts(r, specs, expected, **options):
     clone_source(r)
     r.write('dir/b', b'b\n')
@@ -9826,6 +9873,11 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch-pack.promisor-tree': lambda r: pack_promisor(r, 'tree'),
          'fetch-pack.promisor-tree-checked': lambda r: pack_promisor(r, 'tree-checked'),
          'fetch-pack.tree-filter': pack_tree_filter,
+         'fetch-pack.diag-escapes': pack_diag_escapes,
+         'fetch-pack.diag-ports': pack_diag_ports,
+         'fetch-pack.diag-brackets': pack_diag_brackets,
+         'fetch-pack.diag-paths': pack_diag_paths,
+         'fetch-pack.diag-policy': pack_diag_policy,
          'fetch-pack.type-commit': lambda r: pack_filter_type(r, ['object:type=commit'], '1100000000'),
          'fetch-pack.type-tree': lambda r: pack_filter_type(r, ['object:type=tree'], '1011010000', marked=True),
          'fetch-pack.type-blob': lambda r: pack_filter_type(r, ['object:type=blob'], '1000101000'),

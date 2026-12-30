@@ -1,5 +1,7 @@
 //! Fetch objects and print the requested advertised names. Unlike fetch,
 //! this plumbing command never publishes tracking refs or FETCH_HEAD.
+mod diagnostic;
+
 use crate::transfer::source::Peer;
 use crate::{
     Context, ExitStatus,
@@ -99,7 +101,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let Some(url) = args.next() else { return crate::help::usage_error(b"fetch-pack") };
     if diagnostic {
-        return diagnose(ctx, url);
+        return diagnostic::run(ctx, url);
     }
     if let Some(raw) = depth {
         // Unlike fetch, fetch-pack accepts base-zero integers and a zero reset.
@@ -139,53 +141,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Format::Sha1 => fetch::<Sha1>(ctx, opts, peer, requested),
         Format::Sha256 => fetch::<Sha256>(ctx, opts, peer, requested),
     }
-}
-
-// Diagnostics accept authorities that the actual transport cannot connect to.
-fn diagnose(ctx: &mut Context<'_>, url: &[u8]) -> Result<ExitStatus> {
-    use fori_net::endpoint::Endpoint;
-    let mut output = [b"Diag: url=".as_slice(), url, b"\nDiag: protocol="].concat();
-    if let Some(rest) = url.strip_prefix(b"git://").or_else(|| url.strip_prefix(b"file://")) {
-        if rest.contains(&b'%') {
-            return Err(Error::unsupported("escaped diagnostic URL"));
-        }
-        let slash = rest.iter().position(|&c| c == b'/').ok_or_else(|| Error::invalid("missing repository path"))?;
-        let (authority, mut path) = rest.split_at(slash);
-        if url.starts_with(b"git:") {
-            output.extend_from_slice(b"git");
-            if path.starts_with(b"/~") {
-                path = &path[1..];
-            }
-        } else {
-            output.extend_from_slice(b"file");
-        }
-        output.extend_from_slice(b"\nDiag: hostandport=");
-        output.extend_from_slice(authority);
-        output.extend_from_slice(b"\nDiag: path=");
-        output.extend_from_slice(path);
-    } else {
-        match Endpoint::parse(url)? {
-            Endpoint::Ssh { host, port, path } => {
-                if path.is_empty() {
-                    return Err(Error::invalid("missing repository path"));
-                }
-                output.extend_from_slice(b"ssh\nDiag: userandhost=");
-                output.extend_from_slice(host.as_bytes());
-                output.extend_from_slice(b"\nDiag: port=");
-                output.extend_from_slice(port.as_deref().unwrap_or("NONE").as_bytes());
-                output.extend_from_slice(b"\nDiag: path=");
-                output.extend_from_slice(path.as_bytes());
-            }
-            Endpoint::Local(path) => {
-                output.extend_from_slice(b"file\nDiag: hostandport=\nDiag: path=");
-                output.extend_from_slice(path.as_os_str().as_bytes());
-            }
-            _ => return Err(Error::unsupported("diagnostic URL scheme")),
-        }
-    }
-    output.push(b'\n');
-    ctx.out.write_all(&output).map_err(crate::output_error)?;
-    Ok(ExitStatus::Success)
 }
 
 fn fetch<'a, H: HashKind>(
