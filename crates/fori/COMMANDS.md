@@ -136,10 +136,12 @@ refusals, not instructions to invoke another Git client.
   regex syntax and `-G` inputs larger than 1023 MiB. No non-UTF-8 pickaxe
   regular expressions. Word driver support is limited to built-in and
   supported byte regexes; root attribute files must be smaller than 16 MiB.
-- `--no-index`: no cached/staged or root comparisons, attribute pathspecs,
+- `--no-index`: no cached/staged or root comparisons, top or attribute pathspecs,
   ambiguous directory rename candidates, directory copies, custom directory
   rename thresholds, descent past 256 levels, or devices other than `/dev/null`.
-  Standalone parsing shares the repository output options, without an index.
+  Options may follow operands until `--`. Order files apply before rotation.
+  `--max-depth` is validated but does not limit filesystem traversal. Standalone
+  parsing shares the repository output options, without an index.
 - `range-diff`: no non-UTF-8 series, binary patches,
   duplicate fanout notes, large assignments or merge patches other than
   first-parent. `format-patch --range-diff` needs a cover letter for

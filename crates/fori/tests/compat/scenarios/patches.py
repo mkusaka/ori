@@ -2038,6 +2038,93 @@ def identities(r):
     yield step('shortlog', '-nse', data=r.setup('log'))
 
 
+def filesystem_pair(r):
+    for path, data in [('left/a', b'before'), ('right/a', b'after'), ('left/d/n', b'x'), ('right/d/n', b'y'),
+                       ('left/f', b'same'), ('right/g', b'same'), ('left/z', b'gone'), ('right/h', b'added')]:
+        r.write(path, data + b'\n')
+
+
+def filesystem_order(r):
+    filesystem_pair(r)
+    r.write('order', b'/dev/null\nright/h\nright/d\nleft/d\n*/g\n')
+    for extra in ([], ['-R'], ['--no-renames'], ['--skip-to=right/a'], ['--rotate-to=right/d/n']):
+        yield step('diff', '--no-index', '-O', 'order', '--name-status', *extra, 'left', 'right')
+    yield step('-c', 'diff.orderFile=order', 'diff', '--no-index', '--name-only', 'left', 'right')
+
+
+def filesystem_trailing(r):
+    filesystem_pair(r)
+    for extra in (['-R'], ['--stat-count', '1'], ['--name-only', 'd'], ['--no-renames', '--name-status']):
+        yield step('diff', '--no-index', 'left', 'right', *extra)
+    yield step('diff', '--no-index', 'left', '--stat', 'right')
+    r.write('kept', b'peer\n')
+    yield step('diff', '--no-index', 'left', 'right', '--line-prefix', '--output=kept')
+    assert (r.root / 'kept').read_bytes() == b'peer\n'
+
+
+def filesystem_literals(r):
+    filesystem_pair(r)
+    r.write('left/-R', b'old\n')
+    r.write('right/-R', b'new\n')
+    yield step('diff', '--no-index', '--', 'left', 'right', '-R')
+    yield step('diff', '--no-index', 'left', 'right', '--', '-R')
+    yield step('diff', '--no-index', 'left', 'right', '--', '--line-prefix')
+    yield step('diff', '--no-index', 'left', 'right', '--name-only', '--', 'd')
+
+
+def filesystem_pathspec(r):
+    filesystem_pair(r)
+    for path in ('../a', 'd/../../a', 'd/../a', ':(glob)../a', ':/a', ':!/a', ':(top,glob)*',
+                 ':(attr:group)a', ':(top,attr:group)a', r':(attr:group=x\,top)a', ':(literal):/a'):
+        yield step('diff', '--no-index', '--name-only', 'left', 'right', '--', path)
+    yield step('--literal-pathspecs', 'diff', '--no-index', 'left', 'right', '--', ':/a')
+
+
+def filesystem_depth(r):
+    filesystem_pair(r)
+    for depth in ('0', '1', '-1', '2k', 'bad'):
+        yield step('diff', '--no-index', '--max-depth', depth, '--name-status', 'left', 'right')
+    yield step('diff', '--no-index', 'left', 'right', '--max-depth=0', 'd')
+
+
+def filesystem_abbrev(r):
+    filesystem_pair(r)
+    for value in ('0', '2', '-1', '9', '', '4abc'):
+        yield step('diff', '--no-index', '--raw', '--abbrev=' + value, 'left', 'right')
+
+
+def filesystem_usage(r):
+    filesystem_pair(r)
+    for flag in ('--cached', '--root', '--merge-base', '--no-rename', '--unknown=value', '-Q'):
+        yield step('diff', '--no-index', flag, 'left', 'right')
+    yield step('diff', '--no-index', 'left')
+    yield step('diff', '--no-index', 'left/a', 'right/a', 'extra')
+
+
+def filesystem_formats(r):
+    filesystem_pair(r)
+    for flags in (['--name-status', '--name-only'], ['--check', '--name-only'], ['--name-status', '--raw'],
+                  ['--name-only', '--name-only'], ['--name-status', '--check', '-s'], ['-s', '--raw', '--name-only']):
+        yield step('diff', '--no-index', 'left', 'right', *flags)
+        yield step('diff', *flags)
+
+
+def filesystem_compact(r):
+    filesystem_pair(r)
+    (r.root / 'left/link').symlink_to('dest')
+    (r.root / 'right/new-link').symlink_to('other')
+    for extra in ([], ['-R'], ['--no-renames']):
+        yield step('diff', '--no-index', '--compact-summary', *extra, 'left', 'right')
+
+
+def filesystem_dirstat(r):
+    filesystem_pair(r)
+    r.write('right/empty', b'')
+    for measure in ('files', 'changes', 'lines', 'files,cumulative'):
+        for extra in ([], ['--no-renames']):
+            yield step('diff', '--no-index', '--dirstat=' + measure + ',0', *extra, 'left', 'right')
+
+
 def filesystem(r):
     r.write('left/f', b'before\n')
     r.write('right/f', b'after\n')
@@ -2839,6 +2926,16 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.combined-paths': combined_paths,
          'patches.commit-trailers': commit_trailers,
          'patches.everyday': everyday,
+         'patches.filesystem-order': filesystem_order,
+         'patches.filesystem-trailing': filesystem_trailing,
+         'patches.filesystem-literals': filesystem_literals,
+         'patches.filesystem-pathspec': filesystem_pathspec,
+         'patches.filesystem-depth': filesystem_depth,
+         'patches.filesystem-abbrev': filesystem_abbrev,
+         'patches.filesystem-usage': filesystem_usage,
+         'patches.filesystem-formats': filesystem_formats,
+         'patches.filesystem-compact': filesystem_compact,
+         'patches.filesystem-dirstat': filesystem_dirstat,
          'patches.filesystem': filesystem,
          'patches.builtin-attributes': builtin_attributes,
          'patches.algorithms': _patch_pairs.algorithms,

@@ -357,7 +357,8 @@ impl Render {
                     stat
                 };
                 if let Some(settings) = opts.dirstat {
-                    self.directories.record(settings, file.path, counts, raw.0, raw.1);
+                    let path = if opts.filesystem && p.new.mode == 0 { b"/dev/null" } else { file.path };
+                    self.directories.record(settings, path, counts, raw.0, raw.1, opts.filesystem);
                 }
                 if opts.stat || opts.shortstat || opts.numstat {
                     self.stats.record(opts, Some(counts), &file, unchanged_blob)?;

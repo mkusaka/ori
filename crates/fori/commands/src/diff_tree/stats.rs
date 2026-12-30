@@ -78,12 +78,12 @@ fn shortened(path: &[u8], mut width: usize, room: usize) -> &[u8] {
     tail.iter().position(|&c| c == b'/').and_then(|at| tail.get(at..)).unwrap_or(tail)
 }
 
-fn mode_note(old: u32, new: u32) -> &'static [u8] {
+fn mode_note(old: u32, new: u32, renamed: bool) -> &'static [u8] {
     match (old, new) {
-        (0, 0o120000) => b" (new +l)",
-        (0, 0o100755) => b" (new +x)",
-        (0, _) => b" (new)",
-        (_, 0) => b" (gone)",
+        (0, 0o120000) if !renamed => b" (new +l)",
+        (0, 0o100755) if !renamed => b" (new +x)",
+        (0, _) if !renamed => b" (new)",
+        (_, 0) if !renamed => b" (gone)",
         _ if old == new => b"",
         (0o120000, _) => b" (mode -l)",
         (_, 0o120000) => b" (mode +l)",
@@ -119,7 +119,7 @@ impl Stats {
             quote_path(&mut self.names, path, high);
         }
         let note = if opts.compact_summary && stat.is_some() {
-            mode_note(file.pair.old.mode, file.pair.new.mode)
+            mode_note(file.pair.old.mode, file.pair.new.mode, old.is_some())
         } else {
             b""
         };

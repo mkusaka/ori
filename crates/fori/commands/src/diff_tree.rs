@@ -229,10 +229,6 @@ pub(crate) fn diff(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatu
         Err(error) if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.starts_with("invalid option: ")) =>
         {
             let flags = args.iter().take_while(|a| *a != "--");
-            if flags.clone().any(|a| a == "--no-index") {
-                eprintln!("error: {error}");
-                return Ok(no_index::usage());
-            }
             // Only the files-to-index form identifies a leftover switch by name.
             if !flags.into_iter().any(|a| {
                 matches!(a.as_bytes(), b"--cached" | b"--staged")
@@ -256,6 +252,7 @@ fn option_error(error: Error) -> Result<ExitStatus> {
         "option `",
         "switch `",
         "option diff-algorithm ",
+        "invalid value for '--max-depth': ",
         "unknown color-moved-ws mode ",
         "color-moved-ws: ",
         "color moved setting must ",
