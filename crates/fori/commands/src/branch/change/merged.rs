@@ -41,16 +41,7 @@ pub(super) fn run<H: HashKind>(
     store: &dyn RefStore<H>,
     opts: &Options<'_>,
 ) -> Result<ExitStatus> {
-    if opts.delete
-        || opts.copy
-        || opts.rename
-        || opts.force
-        || opts.describe
-        || opts.unset
-        || opts.upstream.is_some()
-        || opts.track != super::Mode::Auto
-        || opts.log
-    {
+    if opts.force || opts.track != super::Mode::Auto || opts.log {
         return Ok(ExitStatus::Usage);
     }
     let mut filter = List::default();

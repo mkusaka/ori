@@ -168,6 +168,68 @@ impl List {
     }
 }
 
+pub(super) fn usage(out: &mut dyn std::io::Write) -> Result<ExitStatus> {
+    let synopsis = crate::help::reserved_usage(b"branch").ok_or_else(|| Error::invalid("missing branch usage"))?;
+    writeln!(
+        out,
+        "{synopsis}\n
+Generic options
+    -v, --[no-]verbose    show hash and subject, give twice for upstream branch
+    -q, --[no-]quiet      suppress informational messages
+    -t, --[no-]track[=(direct|inherit)]
+                          set branch tracking configuration
+    -u, --[no-]set-upstream-to <upstream>
+                          change the upstream info
+    --[no-]unset-upstream unset the upstream info
+    --[no-]color[=<when>] use colored output
+    -r, --remotes         act on remote-tracking branches
+    --contains <commit>   print only branches that contain the commit
+    --no-contains <commit>
+                          print only branches that don't contain the commit
+    --[no-]abbrev[=<n>]   use <n> digits to display object names
+
+Specific git-branch actions:
+    -a, --all             list both remote-tracking and local branches
+    -d, --[no-]delete     delete fully merged branch
+    -D                    delete branch (even if not merged)
+    -m, --[no-]move       move/rename a branch and its reflog
+    -M                    move/rename a branch, even if target exists
+    --[no-]omit-empty     do not output a newline after empty formatted refs
+    -c, --[no-]copy       copy a branch and its reflog
+    -C                    copy a branch, even if target exists
+    -l, --[no-]list       list branch names
+    --[no-]show-current   show current branch name
+    --[no-]create-reflog  create the branch's reflog
+    --[no-]edit-description
+                          edit the description for the branch
+    --delete-merged <pattern>
+                          delete merged branches whose upstream matches <pattern> (repeatable)
+    --[no-]dry-run        with --delete-merged, only print which branches would be deleted
+    -f, --[no-]force      force creation, move/rename, deletion
+    --merged <commit>     print only branches that are merged
+    --no-merged <commit>  print only branches that are not merged
+    --forked <branch>     print only branches whose upstream matches <branch> (repeatable)
+    --[no-]column[=<style>]
+                          list branches in columns
+    --[no-]sort <key>     field name to sort on
+    --[no-]points-at <object>
+                          print only branches of the object
+    -i, --[no-]ignore-case
+                          sorting and filtering are case insensitive
+    --[no-]recurse-submodules
+                          recurse through submodules
+    --[no-]format <format>
+                          format to use for the output\n"
+    )
+    .map_err(crate::output_error)?;
+    Ok(ExitStatus::Success)
+}
+
+fn usage_error() -> Result<ExitStatus> {
+    usage(&mut std::io::stderr().lock())?;
+    Ok(ExitStatus::Usage)
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     for value in ctx.repo.config.all("branch.autosetuprebase") {
         if !matches!(value, Some(b"never" | b"local" | b"remote" | b"always")) {
@@ -199,8 +261,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             continue;
         }
         match bytes {
-            b"--" => options = false,
-            b"-h" => return crate::help::usage(ctx.out, b"branch"),
+            b"--" | b"--end-of-options" => options = false,
+            b"-h" => return usage(ctx.out),
             b"--show-current" => current = true,
             b"--list" => list = true,
             b"--no-sort" | b"--omit-empty" | b"--no-omit-empty" => forwarded.push(arg.clone()),
@@ -210,9 +272,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     "error: unknown option `{}'",
                     String::from_utf8_lossy(bytes.strip_prefix(b"--").unwrap_or(bytes))
                 );
-                return Ok(ExitStatus::Usage);
+                return usage_error();
             }
-            b"--quiet" | b"--track" | b"--no-track" | b"--track=direct" | b"--track=inherit" => (),
+            b"--quiet" | b"--track" | b"--no-track" | b"--track=direct" | b"--track=inherit" | b"--force"
+            | b"--create-reflog" | b"--set-upstream" => (),
             b"--abbrev" => opts.abbrev = None,
             b"--no-abbrev" => opts.abbrev = Some(usize::MAX),
             b"--column" => columns = Some(b"always".as_slice()),
@@ -267,20 +330,31 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
             }
             [b'-', flags @ ..] if !flags.is_empty() => {
-                for flag in flags {
+                let mut flags = flags.iter();
+                while let Some(flag) = flags.next() {
                     match flag {
+                        b'h' => return usage(ctx.out),
+                        b't' => {
+                            if change::short_track(flags.as_slice()).is_none() {
+                                return change::invalid_track();
+                            }
+                            break;
+                        }
                         b'a' => opts.scope = Scope::Both,
                         b'r' => opts.scope = Scope::Remote,
                         b'v' => opts.verbose = opts.verbose.saturating_add(1),
                         b'l' => list = true,
                         b'i' => ignore_case = true,
-                        b'q' => (),
+                        b'q' | b'f' => (),
                         _ => return Err(Error::unsupported("branch option")),
                     }
                 }
             }
             _ => return Err(Error::unsupported("branch operation")),
         }
+    }
+    if current && list {
+        return usage_error();
     }
     if !forks.is_empty() {
         fn select<H: HashKind>(ctx: &Context<'_>, opts: &mut List, forks: &[&[u8]]) -> Result<()> {
@@ -297,7 +371,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         forwarded.push(OsString::from("--ignore-case"));
     }
     opts.patterns = patterns.into_iter().map(|p| Pattern::new(p, false, ignore_case)).collect();
-    if !opts.patterns.is_empty() && !list {
+    if !opts.patterns.is_empty() && !list && !current {
         return Err(Error::unsupported("branch creation"));
     }
     if current {

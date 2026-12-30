@@ -798,6 +798,64 @@ def ref_languages(r):
     yield step('branch', '--list', '--ignore-case', '--omit-empty', '--format=%(refname)', 'MA*')
 
 
+def branch_tracking_switches(r):
+    seed(r)
+    r.setup('branch', '--track', 'side', 'main')
+    r.setup('pack-refs', '--all')
+    # Everything after -t is its mode, even if it spells a forced deletion.
+    for arg in ('-tD', '-qtd', '-tM', '-tC', '-tf', '-t=direct', '-tinvalid', '--track=', '--track=bad'):
+        yield step('branch', arg, 'side')
+    yield step('show-ref', '--verify', 'refs/heads/side')
+    yield step('config', '--get-regexp', '^branch\\.side\\.')
+    yield step('branch', '-tdirect', 'direct', 'main')
+    yield step('branch', '-qtinherit', 'child', 'side')
+    yield step('branch', '--list', '--format=%(refname) %(upstream)')
+    for arg in ('-t', '-tdirect', '-tinherit', '-f', '--force', '--create-reflog', '--set-upstream'):
+        yield step('branch', arg)
+    yield step('branch', '--list', '-ft', 'side')
+    yield step('branch', '--list', '--force', 'side')
+    yield step('branch', '--list', '--create-reflog', 'side')
+    yield step('branch', '--set-upstream', 'origin/main')
+    yield step('branch', '-u')
+    yield step('branch', '--set-upstream-to')
+
+
+def branch_action_errors(r):
+    seed(r)
+    r.setup('branch', '--track', 'side', 'main')
+    for args in [('--list', '-d', 'side'), ('-Dl', 'side'), ('-ld', 'side'), ('--show-current', '-D', 'side'),
+                 ('--show-current', '--list'), ('-l', '--show-current'), ('--show-current', '--contains=HEAD'),
+                 ('--points-at=HEAD', '-m', 'side', 'new'), ('--merged=HEAD', '-c', 'side', 'new'),
+                 ('--forked=main', '--delete', 'side'), ('-mc', 'side', 'new'), ('-D', '-M', 'side'),
+                 ('--unset-upstream', '-d', 'side'), ('--unset-upstream', '-u', 'main', 'side'),
+                 ('--edit-description', '--copy', 'side', 'new'), ('--delete-merged=*', '--dry-run', '-d', 'side'),
+                 ('-m', 'one', 'two', 'three'), ('-C', 'one', 'two', 'three'), ('one', 'two', 'three'),
+                 ('--edit-description', 'one', 'two'), ('--dry-run', '-m'), ('--dry-run', '-d')]:
+        yield step('branch', *args)
+    yield step('branch', '--show-current', 'side')
+    yield step('branch', '--show-current', '--show-current')
+    yield step('branch', '--list', '--list', 'side')
+    yield step('branch', '--list', '--format=%(refname) %(upstream)')
+    yield step('show-ref', '--verify', 'refs/heads/side')
+
+
+def branch_option_boundaries(r):
+    seed(r)
+    r.setup('branch', 'side')
+    for marker in ('--', '--end-of-options'):
+        yield step('branch', '--list', marker, '-d', 'side')
+        yield step('branch', '-l', marker, '--move', '--delete', 'main')
+    for arg in ('-D', '-mt', '--delete', '--set-upstream-to', '--dry-run'):
+        yield step('branch', '--format', arg)
+    for arg in ('--contains', '--no-merged', '--points-at', '--sort'):
+        yield step('branch', arg, '-D')
+    yield step('branch', '--list', '-h')
+    yield step('branch', '-lh')
+    yield step('branch', '--list', '--no-remotes')
+    yield step('branch', '--list', '--no-all')
+    yield step('show-ref', '--verify', 'refs/heads/side')
+
+
 def branch_options(r):
     seed(r)
     yield step('branch', '--quiet', 'side', 'HEAD')
@@ -2403,4 +2461,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.numeric-sort': numeric_sort,
          'names.ref-formats': ref_formats, 'names.ref-expansions': ref_expansions,
          'names.ref-languages': ref_languages, 'names.branch-options': branch_options,
+         'names.branch-tracking-switches': branch_tracking_switches,
+         'names.branch-action-errors': branch_action_errors,
+         'names.branch-option-boundaries': branch_option_boundaries,
          'names.packing': packing, 'names.batch-delete': batch_delete, 'names.veto': veto}

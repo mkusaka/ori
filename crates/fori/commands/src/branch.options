@@ -23,3 +23,4 @@
 --color[=<when>] --no-color|control colors
 --abbrev[=<n>] --no-abbrev|set object name length
 -q --quiet -v --verbose|adjust reporting detail
+--end-of-options|treat remaining arguments as names or patterns

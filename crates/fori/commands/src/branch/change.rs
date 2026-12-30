@@ -31,31 +31,40 @@ fn branch_name(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
 pub(super) fn handles(args: &[OsString]) -> bool {
     let mut positional = false;
     let mut list = false;
-    for arg in args {
-        match arg.as_bytes() {
-            b"--list" | b"--show-current" | b"--all" | b"--remotes" => list = true,
-            b"--quiet" | b"--track" | b"--no-track" | b"--track=direct" | b"--track=inherit" => (),
+    let mut args = args.iter().map(|s| s.as_bytes());
+    while let Some(arg) = args.next() {
+        match arg {
+            b"--" | b"--end-of-options" => {
+                positional |= args.next().is_some();
+                break;
+            }
+            // A listing argument can itself spell a mutation switch.
+            b"--format" | b"--sort" | b"--forked" | b"--points-at" | b"--contains" | b"--no-contains" | b"--merged"
+            | b"--no-merged" => {
+                args.next();
+                list = true;
+            }
+            b"--quiet" | b"--track" | b"--no-track" | b"--track=direct" | b"--track=inherit" | b"--force"
+            | b"--create-reflog" | b"--set-upstream" => (),
             b"--recurse-submodules"
             | b"--no-recurse-submodules"
             | b"--delete"
-            | b"--set-upstream"
             | b"--dry-run"
             | b"--delete-merged"
             | b"--move"
             | b"--copy"
             | b"--edit-description"
-            | b"--unset-upstream"
-            | b"--force"
-            | b"--create-reflog" => return true,
+            | b"--unset-upstream" => return true,
             opt if opt.starts_with(b"--set-upstream-to")
                 || opt.starts_with(b"--track=")
                 || opt.starts_with(b"--delete-merged=") =>
             {
                 return true;
             }
-            opt if opt.starts_with(b"--") && opt != b"--" => list = true,
+            opt if opt.starts_with(b"--") => list = true,
             [b'-', flags @ ..] => {
-                if flags.iter().any(|c| b"dDmMcCftu".contains(c)) {
+                let flags = flags.split(|&c| c == b't').next().unwrap_or_default();
+                if flags.iter().any(|c| b"dDmMcCu".contains(c)) {
                     return true;
                 }
                 list |= flags.iter().any(|c| b"lar".contains(c));
@@ -64,6 +73,20 @@ pub(super) fn handles(args: &[OsString]) -> bool {
         }
     }
     positional && !list
+}
+
+// -t consumes the rest of its cluster, never the following word.
+pub(super) fn short_track(value: &[u8]) -> Option<Mode> {
+    match value {
+        b"" | b"direct" => Some(Mode::Direct),
+        b"inherit" => Some(Mode::Inherit),
+        _ => None,
+    }
+}
+
+pub(super) fn invalid_track() -> Result<ExitStatus> {
+    eprintln!("error: option `--track' expects \"direct\" or \"inherit\"");
+    Ok(ExitStatus::Usage)
 }
 
 #[derive(Default)]
@@ -90,7 +113,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(arg) = args.next() {
         match arg {
-            b"--" => {
+            b"--" | b"--end-of-options" => {
                 opts.names.extend(args);
                 break;
             }
@@ -98,17 +121,25 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--delete" => opts.delete = true,
             b"--set-upstream" => {
                 return Err(Error::invalid(
-                    "the '--set-upstream' option is no longer supported. Please use '--track' or '--set-upstream-to' instead.",
+                    "the '--set-upstream' option is no longer supported. Please use '--track' or '--set-upstream-to' instead",
                 ));
             }
             b"--remotes" => opts.remote = true,
             _ if matches!(
                 arg.split(|&b| b == b'=').next(),
-                Some(b"--list" | b"--contains" | b"--no-contains" | b"--merged" | b"--no-merged" | b"--points-at")
+                Some(
+                    b"--list"
+                        | b"--show-current"
+                        | b"--contains"
+                        | b"--no-contains"
+                        | b"--merged"
+                        | b"--no-merged"
+                        | b"--points-at"
+                        | b"--forked"
+                )
             ) =>
             {
-                eprintln!("usage: git branch [--list] [<pattern>...]");
-                return Ok(ExitStatus::Usage);
+                return super::usage_error();
             }
             b"--dry-run" => opts.dry = true,
             b"--delete-merged" => {
@@ -126,18 +157,26 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-track" => opts.track = Mode::None,
             b"--track" | b"--track=direct" => opts.track = Mode::Direct,
             b"--track=inherit" => opts.track = Mode::Inherit,
+            _ if arg.starts_with(b"--track=") => return invalid_track(),
             b"--unset-upstream" => opts.unset = true,
             b"--edit-description" => opts.describe = true,
             b"--set-upstream-to" | b"-u" => {
-                opts.upstream = Some(args.next().ok_or_else(|| Error::invalid("missing upstream"))?);
+                let Some(target) = args.next() else {
+                    let option = if arg == b"-u" { "switch `u'" } else { "option `set-upstream-to'" };
+                    eprintln!("error: {option} requires a value");
+                    return Ok(ExitStatus::Usage);
+                };
+                opts.upstream = Some(target);
             }
             [b'-', b'u', target @ ..] => opts.upstream = Some(target),
             arg if arg.starts_with(b"--set-upstream-to=") => opts.upstream = arg.strip_prefix(b"--set-upstream-to="),
             b"--quiet" => opts.quiet = true,
             b"--verbose" if opts.delete || opts.rename || opts.copy => (),
             [b'-', flags @ ..] if !flags.is_empty() => {
-                for &flag in flags {
+                let mut flags = flags.iter();
+                while let Some(&flag) = flags.next() {
                     match flag {
+                        b'l' => return super::usage_error(),
                         b'd' => opts.delete = true,
                         b'r' => opts.remote = true,
                         b'm' | b'M' => {
@@ -153,7 +192,11 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                             opts.delete = true;
                         }
                         b'f' => opts.force = true,
-                        b't' => opts.track = Mode::Direct,
+                        b't' => {
+                            let Some(mode) = short_track(flags.as_slice()) else { return invalid_track() };
+                            opts.track = mode;
+                            break;
+                        }
                         b'q' => opts.quiet = true,
                         b'v' => (),
                         _ => return Err(Error::unsupported("branch option")),
@@ -163,7 +206,24 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => opts.names.push(arg),
         }
     }
-    if !opts.dry || opts.merged.is_empty() {
+    // Repeated switches for one action are allowed, but distinct actions conflict.
+    let actions = [
+        opts.delete,
+        opts.rename,
+        opts.copy,
+        opts.describe,
+        opts.upstream.is_some(),
+        opts.unset,
+        !opts.merged.is_empty(),
+    ];
+    let action_count = actions.into_iter().filter(|active| *active).count();
+    if action_count > 1 {
+        return super::usage_error();
+    }
+    if opts.dry && opts.merged.is_empty() {
+        return Err(Error::invalid("--dry-run requires --delete-merged"));
+    }
+    if !opts.dry {
         ctx.repo.layout.check_ref_writer()?;
     }
     if opts.recurse == Some(true) {
@@ -172,15 +232,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 "branch with --recurse-submodules can only be used if submodule.propagateBranches is enabled",
             ));
         }
-        if opts.delete
-            || opts.copy
-            || opts.rename
-            || opts.describe
-            || opts.unset
-            || opts.upstream.is_some()
-            || !opts.merged.is_empty()
-            || opts.names.is_empty()
-        {
+        if action_count != 0 || opts.names.is_empty() {
             return Err(Error::invalid("--recurse-submodules can only be used to create branches"));
         }
     }
@@ -239,15 +291,7 @@ fn local_name<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, input: &[
 }
 
 fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitStatus> {
-    if opts.remote
-        && (!opts.delete
-            || opts.copy
-            || opts.rename
-            || opts.describe
-            || opts.upstream.is_some()
-            || opts.unset
-            || !opts.merged.is_empty())
-    {
+    if opts.remote && !opts.delete {
         return Ok(ExitStatus::Usage);
     }
     if opts.names.is_empty() && (opts.rename || opts.copy || opts.delete) {
@@ -257,18 +301,15 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
     if !opts.merged.is_empty() {
         return merged::run(ctx, &*store, opts);
     }
-    if opts.dry {
-        return Err(Error::invalid("--dry-run requires --delete-merged"));
-    }
     if opts.rename || opts.copy {
-        if opts.rename == opts.copy
-            || opts.describe
-            || opts.unset
-            || opts.upstream.is_some()
-            || opts.delete
-            || opts.track != Mode::Auto
-            || opts.log
-        {
+        if opts.names.len() > 2 {
+            return Err(Error::invalid(if opts.copy {
+                "too many branches for a copy operation"
+            } else {
+                "too many arguments for a rename operation"
+            }));
+        }
+        if opts.track != Mode::Auto || opts.log {
             return Ok(ExitStatus::Usage);
         }
         return relocate::run(ctx, &*store, opts);
@@ -277,9 +318,6 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
         return description(ctx, &*store, opts);
     }
     if opts.upstream.is_some() || opts.unset {
-        if opts.upstream.is_some() && opts.unset {
-            return Ok(ExitStatus::Usage);
-        }
         return tracking::update(ctx, &*store, opts);
     }
     if opts.delete {
@@ -291,7 +329,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
     );
     let [short, rest @ ..] = opts.names.as_slice() else { return Ok(ExitStatus::Usage) };
     if rest.len() > 1 {
-        return Ok(ExitStatus::Usage);
+        return super::usage_error();
     }
     let full = local_name(ctx, &*store, short)?;
     let name = RefName::new(&full)?;
@@ -569,8 +607,8 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
 
 fn description<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &Options<'_>) -> Result<ExitStatus> {
     use config::editor;
-    if opts.delete || opts.upstream.is_some() || opts.unset || opts.names.len() > 1 {
-        return Ok(ExitStatus::Usage);
+    if opts.names.len() > 1 {
+        return Err(Error::invalid("cannot edit description of more than one branch"));
     }
     let full = match opts.names.first() {
         Some(name) => local_name(ctx, store, name)?,

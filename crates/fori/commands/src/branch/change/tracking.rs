@@ -231,7 +231,7 @@ pub(super) fn update<H: HashKind>(
             "too many arguments to set new upstream"
         }));
     }
-    if opts.delete || opts.force || opts.track != Mode::Auto {
+    if opts.force || opts.track != Mode::Auto {
         return Ok(ExitStatus::Usage);
     }
     let full = match opts.names.first() {
