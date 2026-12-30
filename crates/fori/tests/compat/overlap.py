@@ -2041,6 +2041,57 @@ def acknowledged(r):
         check(r.run('cat-file -e ' + old).returncode != 0, 'old cruft was not expired')
 
 
+@case('gc-retire-sequencer')
+@case('gc-retire-shallow')
+@case('gc-retire-linked')
+@case('gc-retire-between')
+def gc_late_retention(r):
+    r.git('config gc.pruneExpire never')
+    r.git('repack -adn')
+    r.commit('later')
+    r.git('repack -dn')
+    r.git('multi-pack-index write')
+    marker = r.dot / 'sequencer'
+    if r.name == 'gc-retire-linked':
+        r.git('worktree add -q --detach ../linked')
+        marker = r.dot / 'worktrees/linked/rebase-merge'
+    elif r.name == 'gc-retire-shallow':
+        marker = r.dot / 'shallow'
+    old = list(r.packs.glob('*.idx'))
+    check(len(old) == 2, 'expected two packs')
+    paths = old + [p.with_suffix('.pack') for p in old] + [r.packs / 'multi-pack-index']
+    saved = {p: (p.stat().st_ino, p.read_bytes()) for p in paths}
+
+    between = r.name == 'gc-retire-between'
+
+    def protect():
+        if between and r.exe != GIT:
+            remaining, = [p for p in old if p.exists()]
+            for path in list(saved):
+                if path.stem != remaining.stem:
+                    del saved[path]
+        if marker.name == 'shallow':
+            marker.write_text(r.a + '\n')
+        else:
+            marker.mkdir()
+
+    control = r.exe == GIT
+    point = 'after-rename .idx' if control else 'after-link .idx'
+    status, _ = r.overlap('gc --quiet --no-detach', 'after-unlink .idx' if between else point,
+                          'branch peer', pause_candidate=True, receipt=protect, success=(control, True))
+    r.expect(marker.exists(), 'late protection removed')
+    if not control:
+        r.expect(status == 128, 'GC did not refuse late retention')
+        for path, identity in saved.items():
+            r.expect(path.exists() and (path.stat().st_ino, path.read_bytes()) == identity,
+                     'retired protected input: ' + path.name)
+    if marker.is_dir():
+        marker.rmdir()
+    else:
+        marker.unlink()
+    r.git('multi-pack-index verify')
+
+
 @case('gc-roots')
 def gc_roots(r):
     oid = r.git('hash-object -w --stdin', b'late-root').decode()

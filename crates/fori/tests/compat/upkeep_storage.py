@@ -3181,6 +3181,88 @@ def check_bitmap_runs(repo, tool):
     assert status and b'CRC' in err, (status, err)
 
 
+def check_layer_groups(repo, tool, case):
+    git = repo.setup
+    seed(repo)
+    git('tag', 'base')
+    git('repack', '-adn')
+    write = ['multi-pack-index', 'write', '--bitmap', '--incremental']
+    directory = repo.root / '.git/objects/pack'
+    layers = directory / 'multi-pack-index.d'
+    chain = layers / 'multi-pack-index-chain'
+    flat = case == 'flat-group-snapshot'
+    if not flat:
+        git(*write)
+    prefix = len(objects(repo)) if not flat else 0
+    before = {p: p.read_bytes() for p in layers.glob('*')}
+    git('commit', '--allow-empty', '-qm', 'tip')
+    git('tag', 'fresh')
+    git('repack', '-dn')
+    snapshot = case in ('layer-group-snapshot', 'flat-group-snapshot')
+    if flat:
+        write.remove('--incremental')
+    if snapshot:
+        repo.write('snapshot', git('rev-parse', 'base'))
+        write.append('--refs-snapshot=snapshot')
+    if case == 'layer-group-errors':
+        code, out, err = repo.call(tool, ['-c', 'bitmapPseudoMerge.tags.pattern', *write])
+        assert code == 128 and not out and b'missing value' in err, (code, err)
+        assert before == {p: p.read_bytes() for p in layers.iterdir()}
+        return
+    pattern = 'refs/tags/base' if case == 'layer-group-base' else 'refs/tags/'
+    options = ['-c', 'bitmapPseudoMerge.tags.pattern=' + pattern]
+    if case == 'layer-group-overlap':
+        options.extend(['-c', 'bitmapPseudoMerge.all.pattern=refs/'])
+    lookup = case == 'layer-group-overlap'
+    options.extend(['-c', 'pack.writeBitmapLookupTable=' + str(lookup).lower()])
+    candidate(repo, tool, *options, *write)
+    if flat:
+        bitmap, = directory.glob('multi-pack-index-*.bitmap')
+    else:
+        names = chain.read_bytes().splitlines()
+        assert len(names) == 2 and names[0] == before[chain].strip()
+        bitmap = layers / ('multi-pack-index-' + names[1].decode() + '.bitmap')
+        assert all(p.read_bytes() == data for p, data in before.items() if p != chain)
+    data = bitmap.read_bytes()
+    samples = int.from_bytes(data[8:12], 'big')
+    assert samples == int(not snapshot) + int(flat)
+    assert bool(data[7] & 32) == (case != 'layer-group-base')
+    if data[7] & 32:
+        # The name cache is local, but group positions include the base.
+        end = len(data) - hashlib.new(repo.algo).digest_size
+        if data[7] & 4:
+            end -= 4 * (len(objects(repo)) - prefix)
+        if data[7] & 16:
+            end -= 16 * samples
+        count = int.from_bytes(data[end-24:end-20], 'big')
+        members = int.from_bytes(data[end-20:end-16], 'big')
+        assert count == 1 + int(lookup) and members == 1 + int(flat), (count, members)
+        start = end - int.from_bytes(data[end-8:end], 'big')
+        table = start + int.from_bytes(data[end-16:end-8], 'big')
+        if not flat:
+            assert int.from_bytes(data[table:table+4], 'big') == prefix
+            assert bool(data[table+4] & 128) == lookup
+            # Each tiny nonuniform EWAH has one literal word. Only the new
+            # commit is a parent, but the closure must include the whole prefix.
+            cursor = start
+            for _ in range(count):
+                for bits in (1 << prefix, (1 << (prefix + 1)) - 1):
+                    assert int.from_bytes(data[cursor+4:cursor+8], 'big') == 2
+                    assert int.from_bytes(data[cursor+8:cursor+16], 'big') == 1 << 33
+                    assert int.from_bytes(data[cursor+16:cursor+24], 'big') == bits
+                    cursor += 28
+            assert cursor == table
+    git('multi-pack-index', 'verify')
+    git('rev-list', '--test-bitmap', 'base')
+    assert (repo.call(repo.git, ['rev-list', '--test-bitmap', 'fresh'])[0] == 0) != snapshot
+    args = ['rev-list', '--objects', '--no-object-names', '--all']
+    expected = sorted(git(*args).splitlines())
+    for binary in (repo.git, tool):
+        code, out, err = repo.call(binary, [*args, '--use-bitmap-index'])
+        assert not code and sorted(out.splitlines()) == expected, err
+    git('fsck', '--full', '--strict')
+
+
 def check_group_bitmap(repo, tool):
     seed(repo)
     repo.setup('tag', 'v1')
@@ -4696,6 +4778,12 @@ def main():
                   'sparse-edges',
                   'pack-runs',
                   'bitmap-runs',
+                  'layer-group',
+                  'layer-group-base',
+                  'layer-group-overlap',
+                  'layer-group-snapshot',
+                  'flat-group-snapshot',
+                  'layer-group-errors',
                   'group-bitmap',
                   'cruft-options',
                   'cruft-split',
@@ -4839,6 +4927,9 @@ def main():
                 check_pack_runs(repo, args.fori.resolve())
             elif case == 'bitmap-runs':
                 check_bitmap_runs(repo, args.fori.resolve())
+            elif case in ('layer-group', 'layer-group-base', 'layer-group-overlap', 'layer-group-snapshot',
+                          'flat-group-snapshot', 'layer-group-errors'):
+                check_layer_groups(repo, args.fori.resolve(), case)
             elif case == 'group-bitmap':
                 check_group_bitmap(repo, args.fori.resolve())
             elif case == 'cruft-split':

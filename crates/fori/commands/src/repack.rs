@@ -106,6 +106,7 @@ struct Options {
     expiry: u64,
     expire_logs: bool,
     incremental_gc: bool,
+    full_gc: bool,
     recent_hook: bool,
     shallow: Option<Stamp>,
     islands: Option<bool>,
@@ -568,6 +569,7 @@ pub(super) fn gc<H: HashKind>(
     opts.expiry = expiry;
     opts.expire_logs = expire_logs;
     opts.incremental_gc = !full;
+    opts.full_gc = full;
     if let Some(raw) = cfg.get("gc.repackfilter") {
         opts.filter = Some(filtered::spec(&[raw])?);
         opts.filter_to = cfg.get("gc.repackfilterto").map(|path| filtered::destination(ctx, path)).transpose()?;
@@ -1646,6 +1648,15 @@ fn apply<H: HashKind>(
         copies.push((path, stamp));
     }
     drop(reader);
+    // Full GC planned retirement without any protected worktree or shallow
+    // boundary. A late todo may name objects only by abbreviation.
+    let check_retention = || -> Result<()> {
+        if opts.full_gc && crate::maintenance::protected_logs(ctx)? {
+            return Err(Error::invalid("object retention changed during gc repack"));
+        }
+        Ok(())
+    };
+    check_retention()?;
     let published = if let Some(writer) = plan.midx {
         let mut packs =
             if plan.midx_ids.is_some() { prune_packed::midx_catalogs::<H>(&dir)? } else { catalogs::<H>(&dir)? };
@@ -1706,6 +1717,7 @@ fn apply<H: HashKind>(
                     && let Some(stamp) = old.bitmap
                 {
                     let path = old.pack.path.with_extension("bitmap");
+                    check_retention()?;
                     if stamp.matches(&path) && Stamp::get(&path.with_extension("promisor"))?.is_none() {
                         fs::remove_file(&path).map_err(|e| Error::io("remove old bitmap", &path, e))?;
                     }
@@ -1725,6 +1737,7 @@ fn apply<H: HashKind>(
             replacements.push(new);
         }
         drop(check);
+        check_retention()?;
         let chain = plan.tip.map(|tip| tip.publish(ctx, &plan.old, &replacements)).transpose()?;
         let _phase = fori_core::trace::region("fori-repack", "retire");
         let published = match plan.existing {
@@ -1737,6 +1750,7 @@ fn apply<H: HashKind>(
             if replacements.iter().any(|p| p.path == prior.pack.path) {
                 continue;
             }
+            check_retention()?;
             prior.retire(ReplacementProof::Repacked {
                 packs: &replacements,
                 copies: &copies,
@@ -1749,6 +1763,7 @@ fn apply<H: HashKind>(
         }
     }
     if opts.delete {
+        check_retention()?;
         let _phase = fori_core::trace::region("fori-repack", "prune-packed");
         prune_packed::duplicates_with(ctx, false, replacements)?;
     }

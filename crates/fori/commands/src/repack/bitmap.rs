@@ -1,7 +1,7 @@
 use crate::{Context, effects::bitmap::Sidecar, fsck};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::{Commit, History, Need, Page, Peel, peel};
-use fori_odb::{ObjectStore, PackIndex, encode_grouped_bitmap};
+use fori_odb::{ObjectStore, PackIndex, encode_grouped_bitmap_layer};
 mod pseudo;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -417,6 +417,14 @@ impl Bitmaps {
         }
         drop(reader);
         drop(scratch);
+        // Pseudo-merges use live refs into this layer, even when a snapshot
+        // restricts the ordinary samples. Preserve dates before filtering.
+        let group_dates = ctx
+            .repo
+            .config
+            .entries()
+            .any(|(_, key, _)| key.starts_with(b"bitmappseudomerge."))
+            .then(|| candidates.iter().map(|&(time, row, _)| (row, time)).collect::<HashMap<_, _>>());
         let preferred = match source {
             Source::Multi(_, path) | Source::Layer(_, path) => {
                 let mut tips = Vec::new();
@@ -469,8 +477,10 @@ impl Bitmaps {
         // Selection scans from newest to oldest, but the bitmap stream
         // starts at the oldest selected commit for backward XOR references.
         commits.reverse();
-        let mut groups =
-            if base == 0 { pseudo::select(ctx, store, &positions, &candidates, &commits)? } else { Vec::new() };
+        let mut groups = match group_dates {
+            Some(dates) => pseudo::select(ctx, store, &positions, &dates, &commits)?,
+            None => Vec::new(),
+        };
         for group in &mut groups {
             group.sort_unstable();
             group.dedup();
@@ -620,19 +630,15 @@ impl Bitmaps {
             }
             Ok(())
         };
-        let bytes = if base == 0 {
-            encode_grouped_bitmap(sum, &groups, &kinds, &self.commits, self.lookup, self.hashes.as_deref(), propagate)?
-        } else {
-            fori_odb::encode_bitmap_layer(
-                sum,
-                base,
-                kinds.get(base..).ok_or_else(invalid)?,
-                &self.commits,
-                self.lookup,
-                self.hashes.as_deref(),
-                propagate,
-            )?
-        };
+        let bytes = encode_grouped_bitmap_layer(
+            sum,
+            (base, &groups),
+            kinds.get(base..).ok_or_else(invalid)?,
+            &self.commits,
+            self.lookup,
+            self.hashes.as_deref(),
+            propagate,
+        )?;
         if !groups.is_empty() {
             fori_core::trace::number("pack-bitmap-write", "building_bitmaps_pseudo_merge_reused", reused);
         }

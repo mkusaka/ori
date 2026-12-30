@@ -27,7 +27,7 @@ pub(super) fn select<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
     positions: &HashMap<&Id<H>, usize>,
-    candidates: &[(u64, u32, bool)],
+    dates: &HashMap<u32, u64>,
     commits: &[u32],
 ) -> Result<Vec<Vec<u32>>> {
     let mut configs = BTreeMap::new();
@@ -45,7 +45,6 @@ pub(super) fn select<H: HashKind>(
         return Ok(Vec::new());
     }
     let selected: HashSet<_> = commits.iter().copied().collect();
-    let dates: HashMap<_, _> = candidates.iter().map(|&(time, row, _)| (row, time)).collect();
     let refs = crate::revision::refs::<H>(&ctx.repo.layout)?;
     let mut result = Vec::new();
     let mut scratch = Vec::new();
@@ -96,7 +95,8 @@ pub(super) fn select<H: HashKind>(
                 }
                 let Some(&pos) = positions.get(&id) else { continue };
                 let pos = pos as u32;
-                let time = *dates.get(&pos).ok_or_else(error)?;
+                // A ref into an earlier layer is not in the pack being written.
+                let Some(&time) = dates.get(&pos) else { continue };
                 if time > recent || (time > stable && selected.contains(&pos)) {
                     continue;
                 }

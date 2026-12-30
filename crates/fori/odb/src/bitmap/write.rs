@@ -49,12 +49,17 @@ fn write_groups(
     let start = out.len();
     let mut entries = std::collections::BTreeMap::<u32, Vec<u64>>::new();
     let mut offsets = Vec::new();
-    let mut words = vec![0u64; kinds.len().div_ceil(64)];
+    // Type rows describe just the suffix; both group bitmaps and the
+    // reverse lookup table use physical positions across the entire chain.
+    let total = masks.len();
+    let base = total.checked_sub(kinds.len()).ok_or_else(invalid)?;
+    let mut words = vec![0u64; total.div_ceil(64)];
     for batch in groups.chunks(64) {
         masks.fill(0);
         for (i, group) in batch.iter().enumerate() {
             for &pos in group {
-                if kinds.get(pos as usize) != Some(&ObjectKind::Commit) {
+                let local = (pos as usize).checked_sub(base).ok_or_else(invalid)?;
+                if kinds.get(local) != Some(&ObjectKind::Commit) {
                     return Err(invalid());
                 }
                 *masks.get_mut(pos as usize).ok_or_else(invalid)? |= 1 << i;
@@ -69,11 +74,11 @@ fn write_groups(
                 entries.entry(pos).or_default().push(at);
                 *words.get_mut(pos as usize / 64).ok_or_else(invalid)? |= 1 << (pos % 64);
             }
-            ewah(out, kinds.len(), &words)?;
+            ewah(out, total, &words)?;
             for (word, block) in words.iter_mut().zip(masks.chunks(64)) {
                 *word = block.iter().rev().fold(0u64, |bits, &mask| bits << 1 | ((mask >> i) & 1));
             }
-            ewah(out, kinds.len(), &words)?;
+            ewah(out, total, &words)?;
         }
     }
     let table = out.len();
@@ -130,7 +135,7 @@ pub fn encode_bitmap_layer<H: HashKind>(
     hashes: Option<&[u32]>,
     propagate: impl FnMut(&[u32], &mut [u64]) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    encode(checksum, (base, &[]), kinds, commits, lookup, hashes, propagate)
+    encode_grouped_bitmap_layer(checksum, (base, &[]), kinds, commits, lookup, hashes, propagate)
 }
 
 /// Group members are physical commit positions. An empty callback batch
@@ -144,10 +149,12 @@ pub fn encode_grouped_bitmap<H: HashKind>(
     hashes: Option<&[u32]>,
     propagate: impl FnMut(&[u32], &mut [u64]) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    encode(checksum, (0, groups), kinds, commits, lookup, hashes, propagate)
+    encode_grouped_bitmap_layer(checksum, (0, groups), kinds, commits, lookup, hashes, propagate)
 }
 
-fn encode<H: HashKind>(
+/// Group parents must be commits in this layer, but their closure can reach
+/// earlier layers. The layout pairs the prefix length with global group rows.
+pub fn encode_grouped_bitmap_layer<H: HashKind>(
     checksum: Id<H>,
     (base, groups): (usize, &[Vec<u32>]),
     kinds: &[ObjectKind],
@@ -255,6 +262,43 @@ fn encode<H: HashKind>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn group_parent_and_closure_span_different_layers() -> fori_core::Result<()> {
+        use fori_core::{Id, ObjectKind, Sha1};
+        let kinds = [ObjectKind::Blob, ObjectKind::Commit];
+        let encode = |parent| {
+            super::encode_grouped_bitmap_layer(
+                Id::<Sha1>::null(),
+                (64, &[vec![parent]]),
+                &kinds,
+                &[],
+                false,
+                None,
+                |batch, masks| {
+                    assert!(batch.is_empty());
+                    assert_eq!(masks.len(), 66);
+                    assert_eq!(masks[65], 1);
+                    masks[0] = 1;
+                    masks[64] = 1;
+                    Ok(())
+                },
+            )
+        };
+        assert!(encode(63).is_err()); // prefix
+        assert!(encode(64).is_err()); // blob
+        assert!(encode(66).is_err()); // out of range
+        let data = encode(65)?;
+        let end = data.len() - 20;
+        let start = end - u64::from_be_bytes(data[end - 8..end].try_into().unwrap()) as usize;
+        let mut rows = Vec::new();
+        super::ewah(&mut rows, 66, &[0, 2])?;
+        super::ewah(&mut rows, 66, &[1, 3])?;
+        let table = start + rows.len();
+        assert_eq!(data.get(start..table), Some(rows.as_slice()));
+        assert_eq!(data.get(table..table + 4), Some(65u32.to_be_bytes().as_slice()));
+        Ok(())
+    }
+
     #[test]
     fn xor_across_batches() -> fori_core::Result<()> {
         use fori_core::{Id, ObjectKind, Sha1};
