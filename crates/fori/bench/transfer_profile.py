@@ -18,6 +18,7 @@ import tempfile
 
 import bench
 import cases
+import fetch_structure
 import file_trace
 import push_wire
 
@@ -45,20 +46,27 @@ def connectivity(root, old, tip):
     return dict(emitted=len(ids), pack_accesses=len(accesses), distinct_offsets=len(set(accesses)))
 
 
-def events(cmd, root, data):
+def events(cmd, root, data, *, little=None):
     trace = root / "events"
     trace.unlink(missing_ok=True)
+    env = dict(os.environ, GIT_TRACE2_EVENT=str(trace))
+    if little is not None:
+        env.pop('GIT_TRACE2_PARENT_SID', None)
+        env['GIT_TRACE2_EVENT_NESTING'] = '20'
     with data.open("rb") as stdin:
         sp.run(
             cmd,
             stdin=stdin,
             stdout=sp.DEVNULL,
             check=True,
-            env=dict(os.environ, GIT_TRACE2_EVENT=str(trace)),
+            env=env,
         )
     rows = []
-    for line in trace.read_text().splitlines():
-        item = json.loads(line)
+    records = [json.loads(line) for line in trace.read_bytes().splitlines()]
+    if little is not None:
+        little['timeline'] = fetch_structure.timeline(records, cmd[0] != bench.A)
+        print('fetch-ssh-little', little['client'], little['timeline'])
+    for item in records:
         if item["event"] == "child_start":
             rows.append(
                 dict(args=item["argv"][:4], pid=item["sid"], child=item["child_id"])
@@ -487,11 +495,19 @@ def profile(args, root):
                 restore()
                 if label == 'fetch-ssh-little':
                     old = bench.git('rev-parse', 'refs/remotes/origin/main')
-                row["git_children"] = events(cmd, root, data)
+                row["git_children"] = events(cmd, root, data, little=row if label == 'fetch-ssh-little' else None)
                 if label == 'fetch-ssh-little':
                     tip = cases.check_edit(bench.git, label, cmd)
                     row['connectivity'] = connectivity(root, old, tip)
                     print(label, 'Git connectivity', row['connectivity'])
+                    restore()
+                    row['receiver'] = fetch_structure.inspect_git(cmd, data, root, by_pid=not args.smoke)
+                    cases.check_edit(bench.git, label, cmd)
+                    print(label, 'Git receiver', row['receiver'])
+            elif label == 'fetch-ssh-little':
+                restore()
+                events(cmd, root, data, little=row)
+                cases.check_edit(bench.git, label, cmd)
             if not args.smoke:
                 restore()
                 row.update(syscalls(cmd, root))

@@ -357,6 +357,31 @@ Older rows omit both fields. The read planner groups offsets within 64 KiB,
 skips gaps over 16 KiB and asks for 128 bytes past the last offset. That
 allowance is not a validation limit; a slow-to-inflate prefix can need more.
 
+For `fetch-ssh-little`, `transfer_profile.py` records a `timeline` for each
+client in a separate restored fetch. `spans_us` uses Trace2 timestamps
+relative to the client's start on this loopback host, not the order in
+which buffered events reach the file. Use upload-pack's own start and exit:
+its parent may wait for unpack-objects before reaping the server. The three
+intersections use upload-pack, install (Git unpack-objects or native receive
+verification and loose installation), and check (Git rev-list or native
+object walk and boundary parse). They exclude process launch and gaps between
+regions. Do not add them to child durations or to the paired observations.
+
+`receiver` describes a second Git fetch, not the post-fetch connectivity
+replay. The server disables packed-access logging. Map each receiver pack
+and offset through its index, then ask Git for the requested object types
+and logical sizes. `before` is the parent before connectivity, `update` is
+the parent after rev-list until consume_refs returns, and `after` is the
+rest. On Linux, require each process's packed trace writes to agree with
+these assignments and report successful read-only loose object opens by
+process (`loose-*`). Smoke mode omits that check and loose counts. Within
+each group and type, `requests` and `bytes` include repeats; `unique` and
+`unique_bytes` count each object ID once. These are not physical reads,
+mapped pages, delta base decodes, or proof that an entire body was used.
+An absent loose group in smoke mode is unknown, not zero. The one-behind
+fixture expects unpack-objects and full connectivity; a different receive
+path needs a new comparison, not a relabeled index-pack interval.
+
 For `fetch-ssh-little`, `transfer_profile.py` restores the fori receiver
 again for a separate `FORI_TRACE_PACK_RANGES=1` Trace2 probe. It checks the
 new tip, the ordinary and batched counts and ordered read totals against

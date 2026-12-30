@@ -1624,7 +1624,70 @@ class Measurement(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'pack overlap split'):
             hc.receiver(dict(receiver_pread={'.pack': bad, '.idx': index}))
 
+    def test_fetch_process_intersections(self):
+        import fetch_structure
+
+        def event(sid, kind, us, **extra):
+            return dict(sid=sid, thread='main', event=kind, time=f'2026-01-01T00:00:00.{us:06}Z', **extra)
+
+        events = []
+        for name, start, stop in [('fetch', 1, 100), ('upload-pack', 2, 45), ('pack-objects', 6, 40),
+                                  ('unpack-objects', 42, 64), ('rev-list', 70, 90)]:
+            sid = 'root' if name == 'fetch' else 'root/' + name
+            events.extend([event(sid, 'start', start), event(sid, 'cmd_name', start, name=name),
+                           event(sid, 'exit', stop, code=0)])
+        events.extend([event('root', 'child_exit', 68, child_id=0),
+                       event('root', 'region_enter', 69, label='consume_refs'),
+                       event('root', 'region_leave', 99, label='consume_refs')])
+        result = fetch_structure.timeline(events, False)
+        self.assertEqual(result['server_install_us'], 3)  # not 22 from the delayed reap
+        self.assertEqual(result['server_check_us'], 0)
+        self.assertEqual(result['spans_us']['rev-list'], [69, 89])
+        for bad in (events[:-1], events + events[:1], [*events[:2], dict(events[2], code=1), *events[3:]]):
+            with self.assertRaises(ValueError):
+                fetch_structure.timeline(bad, False)
+
+        # The native client can flush after the server; both installation
+        # intervals and both checking intervals contribute, not their gaps.
+        native = events[3:9] + events[:3]
+        for label, start, end in [('verify_received', 20, 25), ('install_loose', 26, 28),
+                                  ('walk_objects', 30, 38), ('boundary_parse', 42, 60)]:
+            native.extend([event('root', 'region_enter', start, label=label),
+                           event('root', 'region_leave', end, label=label)])
+        result = fetch_structure.timeline(native, True)
+        self.assertEqual(result['server_install_us'], 7)
+        self.assertEqual(result['server_check_us'], 11)
+        self.assertEqual(result['install_check_us'], 0)
+        with self.assertRaises(ValueError):
+            fetch_structure.timeline(native[:-1], True)
+
+    def test_fetch_process_accesses(self):
+        import fetch_structure
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            directory = Path.cwd()
+            log = directory / 'access'
+            pack = 'pack-' + 'a' * 40 + '.pack'
+            processes = {'fetch': 10, 'rev-list': 11, 'unpack-objects': 12}
+            packed = dict.fromkeys(('before', 'after', 'update', 'unpack-objects'), [])
+            packed['rev-list'] = [(pack, 14)]
+            (directory / 'calls.10').write_text('')
+            (directory / 'calls.12').write_text('')
+            trace = directory / 'calls.11'
+            for width in (40, 64):
+                suffix = 'c' * (width - 2)
+                line = f'write(4<{log}>, ".git/objects/pack/{pack} 14\\n", 71) = 71\n'
+                opening = f'openat(AT_FDCWD, "x", O_RDONLY) = 5<{directory}/.git/objects/aa/{suffix}>\n'
+                trace.write_text(opening + line + line.replace(str(log), str(log) + '.other'))
+                loose = fetch_structure.process_accesses(directory, log, processes, packed)
+                self.assertEqual(loose, {'rev-list': ['aa' + suffix]})
+                for bad in ('', line * 2, line.replace('= 71', '= 7'), line.replace('14', '15')):
+                    trace.write_text(bad)
+                    with self.assertRaises(ValueError):
+                        fetch_structure.process_accesses(directory, log, processes, packed)
+
     def test_git_fetch_boundary_replay(self):
+        import fetch_structure
         import transfer_profile
 
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), patch.dict(os.environ), \
@@ -1633,15 +1696,25 @@ class Measurement(unittest.TestCase):
             root = Path.cwd()
             bench.environment(root)
             repo = bench.fixture('small', root)
-            for _, _, _, _, cmd, save in bench.workloads(repo, root, ['fetch-ssh-little']):
+            for _, _, _, data, cmd, save in bench.workloads(repo, root, ['fetch-ssh-little']):
                 restore = save('base')
                 old = bench.git('rev-parse', 'origin/main')
+                access = fetch_structure.inspect_git(cmd(bench.A), data, root)
+                self.assertFalse(access['pid_checked'])
+                objects = access['objects']
+                self.assertEqual(objects['rev-list']['tree_unique'], 3)
+                self.assertGreater(objects['rev-list']['tree_unique_bytes'], 0)
+                self.assertNotIn('blob_requests', objects['rev-list'])
+                self.assertGreater(objects['update']['commit_requests'], 0)
+                restore()
                 sp.run(cmd(bench.A), capture_output=True, check=True)
                 tip = bench.git('rev-parse', 'origin/main')
                 result = transfer_profile.connectivity(root, old, tip)
                 self.assertEqual(result['emitted'], 3)
                 self.assertGreater(result['distinct_offsets'], result['emitted'])
                 self.assertGreaterEqual(result['pack_accesses'], result['distinct_offsets'])
+                self.assertEqual(result['pack_accesses'], sum(v for k, v in objects['rev-list'].items()
+                                                             if k.endswith('_requests')))
                 self.assertEqual(bench.git('rev-parse', 'origin/main'), old)
                 restore()
                 self.assertNotEqual(sp.run([bench.A, 'cat-file', '-e', tip.strip()]).returncode, 0)
