@@ -972,21 +972,22 @@ pub(crate) struct WhitespaceErrors {
     details: Vec<u8>,
     pub(crate) count: usize,
     corrected: usize,
+    squelched: bool,
 }
 
 impl WhitespaceErrors {
-    pub(crate) fn collect(
+    pub(crate) fn append(
+        &mut self,
         rules: &Rules,
-        source: &[u8],
-        header_lines: usize,
+        (source, header_lines): (&[u8], usize),
         hunks: &[u8],
         forward: bool,
         blank: bool,
         all: bool,
-    ) -> Result<Self> {
-        let mut errors = Self::default();
+    ) -> Result<()> {
+        let errors = self;
         if rules.whitespace == Whitespace::Ignore {
-            return Ok(errors);
+            return Ok(());
         }
         let added = if forward { b'+' } else { b'-' };
         let first = header_lines + 1;
@@ -1000,6 +1001,8 @@ impl WhitespaceErrors {
                 errors.details.extend_from_slice(source);
                 writeln!(errors.details, ":{number}: {message}.").map_err(output_error)?;
                 errors.details.extend_from_slice(text);
+            } else {
+                errors.squelched = true;
             }
             Ok(())
         };
@@ -1038,12 +1041,7 @@ impl WhitespaceErrors {
         if crlf {
             errors.corrected -= cr_only;
         }
-        if !all && errors.count > 5 {
-            let plural = if errors.count == 6 { "" } else { "s" };
-            writeln!(errors.details, "warning: squelched {} whitespace error{plural}", errors.count - 5)
-                .map_err(output_error)?;
-        }
-        Ok(errors)
+        Ok(())
     }
 
     pub(crate) fn report(&self, policy: Whitespace) -> Result<()> {
@@ -1053,6 +1051,10 @@ impl WhitespaceErrors {
         }
         let mut err = io::stderr().lock();
         err.write_all(&self.details).map_err(output_error)?;
+        if self.squelched {
+            let plural = if count == 6 { "" } else { "s" };
+            writeln!(err, "warning: squelched {} whitespace error{plural}", count - 5).map_err(output_error)?;
+        }
         if policy == Whitespace::Fix && self.corrected > 0 {
             let plural = if self.corrected == 1 { "" } else { "s" };
             writeln!(err, "warning: {} line{plural} applied after fixing whitespace errors.", self.corrected)
@@ -1170,7 +1172,8 @@ impl CheckoutEdit<'_> {
             return Ok(false);
         }
         let lines = memchr::memchr_iter(b'\n', self.header).count();
-        let errors = WhitespaceErrors::collect(&self.rules, b"<stdin>", lines, &hunks, self.forward, blank, self.all)?;
+        let mut errors = WhitespaceErrors::default();
+        errors.append(&self.rules, (b"<stdin>", lines), &hunks, self.forward, blank, self.all)?;
         let policy = self.rules.whitespace;
         errors.report(if policy == Whitespace::Fix { Whitespace::Warn } else { policy })?;
         Ok(policy != Whitespace::Error || errors.count == 0)
@@ -1338,12 +1341,11 @@ fn interact<H: HashKind>(
             let rules = Rules { whitespace, style: file.whitespace.unwrap_or_default(), ..Rules::default() };
             let (data, blank) = crate::apply::selected_with_rules(image, &hunks, !forward, true, &rules)?
                 .map_err(|_| Error::invalid("patch does not apply"))?;
-            let errors = if destination == Destination::Stash {
-                WhitespaceErrors::default()
-            } else {
+            let mut errors = WhitespaceErrors::default();
+            if destination != Destination::Stash {
                 let lines = memchr::memchr_iter(b'\n', &header).count();
-                WhitespaceErrors::collect(&rules, b"<stdin>", lines, &hunks, forward, blank, all)?
-            };
+                errors.append(&rules, (b"<stdin>", lines), &hunks, forward, blank, all)?;
+            }
             // Combined mode checks both destinations first; only explicit policies diagnose checks.
             if both && explicit {
                 let check = if whitespace == Whitespace::Fix { Whitespace::Warn } else { whitespace };

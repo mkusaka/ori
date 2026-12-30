@@ -893,20 +893,28 @@ def stash_reservation_closes(base):
         print('PASS stash reservation close EIO', name, site, flush=True)
 
 
-def edited_file_peers(base):
-    for case in ('lock', 'writer', 'failed', 'redirect', 'worktree', 'success', 'vacant', 'arrival'):
+def edited_file_peers(base, batch=False):
+    cases = ('lock', 'writer', 'failed', 'redirect', 'worktree', 'success', 'vacant', 'arrival')
+    for case in cases + (('repeat', 'late', 'binary', 'unmerged') if batch else ()):
         r = Repo(base/case, FORI, {}, False)
         (r.root/'one').write_bytes(b'changed\n')
         (r.root/'two').write_bytes(b'peer contents\n')
+        if case == 'unmerged':
+            oid = r.git('rev-parse :two')
+            r.git('update-index --force-remove two')
+            r.git('update-index --index-info', b'100644 ' + oid + b' 2\ttwo\n100644 ' + oid + b' 3\ttwo\n')
         index = r.dot/'index'
         before = index.read_bytes()
         lock = r.dot/'index.lock'
         reserved = r.dot/'ADD_EDIT.patch'
         if case not in ('vacant', 'arrival'):
             reserved.write_bytes(b'peer draft')
+        if case == 'binary':
+            (r.root/'two').write_bytes(b'not\0text')
         editor = r.base/'editor'
         editor.write_text('''#!/bin/sh
 set -e
+test ! -e ../review
 printf '%s' "$1" >../draft
 cp "$1" ../review
 case "$CASE" in
@@ -914,6 +922,8 @@ case "$CASE" in
     writer) "$PEER" add two; cp .git/index ../published ;;
     failed) exit 1 ;;
     redirect) sed 's|a/one|a/two|g;s|b/one|b/two|g' ../review >"$1" ;;
+    repeat) cat ../review >>"$1" ;;
+    late) sed 's/^-two$/-wrong/' ../review >"$1" ;;
     worktree) printf later >one ;;
     arrival) ln -s ../two .git/ADD_EDIT.patch; printf '+bad  \\n' >>"$1" ;;
     vacant) printf '+bad  \\n' >>"$1" ;;
@@ -921,7 +931,17 @@ esac
 ''')
         editor.chmod(0o755)
         r.env.update(GIT_EDITOR='../editor', CASE=case, PEER=str(GIT))
-        result = r.run('-c apply.whitespace=error stage -e one', exe=FORI)
+        result = r.run('-c apply.whitespace=error stage -e' + ('' if batch else ' one'), exe=FORI)
+        if case in ('binary', 'unmerged'):
+            check(result.returncode == 128 and not (r.base/'review').exists(), case)
+            check(index.read_bytes() == before and reserved.read_bytes() == b'peer draft', case)
+            work = b'not\0text' if case == 'binary' else b'peer contents\n'
+            check(not lock.exists() and (r.root/'two').read_bytes() == work, case)
+            check((r.root/'one').read_bytes() == b'changed\n', case)
+            r.git('fsck --strict')
+            continue
+        if batch:
+            check((r.base/'review').read_bytes().count(b'diff --git ') == 2, case)
         draft = Path((r.base/'draft').read_text())
         check(reserved != draft, case)
         if case == 'arrival':
@@ -931,9 +951,14 @@ esac
         if case in ('success', 'worktree'):
             check(result.returncode == 0 and r.git('show :one') == b'changed', (case, result.stderr))
             check(not draft.exists(), case)
+            if batch:
+                check(r.git('show :two') == b'peer contents', case)
         else:
             expected = (r.base/'published').read_bytes() if case == 'writer' else before
             check(result.returncode == 128 and index.read_bytes() == expected, (case, result.stderr))
+            if batch:
+                first = r.git('hash-object one').decode()
+                check(r.run('cat-file -e ' + first).returncode != 0, ('published first blob', case))
             if case == 'vacant':
                 check(not draft.exists() and b'could not apply' in result.stderr, case)
                 draft = reserved
@@ -950,6 +975,7 @@ esac
 
 def replaced_hunk(base):
     edited_file_peers(base/'standalone')
+    edited_file_peers(base/'batch', batch=True)
     for option, kind in ((opt, save) for opt in ('-p', '-e') for save in ('symlink', 'fifo', 'regular')):
         r = Repo(base/option/kind, FORI, {}, False)
         (r.root/'one').write_bytes(b'changed\n')
