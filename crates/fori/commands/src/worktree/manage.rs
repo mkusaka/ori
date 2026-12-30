@@ -223,72 +223,38 @@ fn dirty(ctx: &Context<'_>, wt: &Registration, refresh: bool) -> Result<bool> {
     let status = crate::status::run(&mut child, &["--porcelain".into(), "--ignore-submodules=none".into()])?;
     Ok(status != ExitStatus::Success || output.0)
 }
-pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString]) -> Result<ExitStatus> {
-    if cmd == b"prune" {
-        let (mut dry, mut verbose, mut expiry) = (false, false, u64::MAX);
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            match arg.as_bytes() {
-                b"-n" | b"--dry-run" => dry = true,
-                b"-v" | b"--verbose" => verbose = true,
-                b"--expire" => {
-                    let Some(date) = args.next() else { return Ok(ExitStatus::Usage) };
-                    expiry = crate::prune::expiry(date.as_bytes())?;
-                }
-                value if let Some(date) = value.strip_prefix(b"--expire=") => expiry = crate::prune::expiry(date)?,
-                value if !value.starts_with(b"-") => {
-                    eprintln!("usage: git worktree prune [-n] [-v] [--expire <expire>]");
-                    return Ok(ExitStatus::Usage);
-                }
-                _ => return Err(Error::unsupported("worktree prune option")),
-            }
-        }
-        let trees = super::enumerate(ctx, Some(dry || verbose))?;
-        let mut roots = std::collections::HashMap::new();
-        for wt in &trees {
-            *roots.entry(&wt.root).or_insert(0usize) += 1;
-        }
-        for wt in trees.iter().filter(|wt| !wt.main) {
-            if roots.get(&wt.root) != Some(&1) {
-                if (dry || verbose) && linked_dir(&wt.root).as_ref().ok() != Some(&wt.dir) {
-                    eprintln!(
-                        "Skipping worktrees/{}: duplicate entry",
-                        wt.dir.file_name().unwrap_or_default().to_string_lossy()
-                    );
-                }
-                continue;
-            }
-            let file = wt.root.join(".git");
-            if let Err(err) = file.symlink_metadata() {
-                if !matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
-                    return Err(Error::io("inspect worktree", &file, err));
-                }
-                let index = wt.dir.join("index");
-                let expected = match index.symlink_metadata() {
-                    Ok(meta) if !meta.is_file() => continue,
-                    Ok(meta) => {
-                        use std::os::unix::fs::MetadataExt;
-                        if meta.mtime().max(0) as u64 > expiry {
-                            continue;
-                        }
-                        Some(crate::prune_packed::Stamp::from_metadata(&meta))
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(Error::io("inspect worktree index", index, e)),
-                };
-                if dry || verbose {
-                    eprintln!(
-                        "Removing worktrees/{}: gitdir file points to non-existent location",
-                        wt.dir.file_name().unwrap_or_default().to_string_lossy()
-                    );
-                }
-                if !dry {
-                    Retirement::plan(wt, pin(&wt.dir)?, ctx.repo.layout.ref_storage)?.prune(expected)?;
-                }
-            }
-        }
-        return Ok(ExitStatus::Success);
+pub(super) fn prune(ctx: &Context<'_>, dry: bool, verbose: bool, expiry: u64) -> Result<ExitStatus> {
+    let trees = super::enumerate(ctx, Some(dry || verbose))?;
+    let mut roots = std::collections::HashMap::new();
+    for wt in &trees {
+        *roots.entry(&wt.root).or_insert(0usize) += 1;
     }
+    for wt in trees.iter().filter(|wt| !wt.main) {
+        if roots.get(&wt.root) != Some(&1) {
+            if (dry || verbose) && linked_dir(&wt.root).as_ref().ok() != Some(&wt.dir) {
+                eprintln!(
+                    "Skipping worktrees/{}: duplicate entry",
+                    wt.dir.file_name().unwrap_or_default().to_string_lossy()
+                );
+            }
+            continue;
+        }
+        if let Some(expired) = wt.expired(expiry)? {
+            if dry || verbose {
+                eprintln!(
+                    "Removing worktrees/{}: gitdir file points to non-existent location",
+                    wt.dir.file_name().unwrap_or_default().to_string_lossy()
+                );
+            }
+            if !dry {
+                Retirement::plan(wt, pin(&wt.dir)?, ctx.repo.layout.ref_storage)?.prune(expired.index)?;
+            }
+        }
+    }
+    Ok(ExitStatus::Success)
+}
+
+pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString]) -> Result<ExitStatus> {
     let trees = registrations(ctx)?;
     if cmd == b"repair" {
         let mut relative = ctx.repo.config.boolean("worktree.userelativepaths", false)?;

@@ -2162,6 +2162,64 @@ def worktree_expire(r):
     assert not (r.root / '.git/worktrees/linked').exists()
 
 
+def worktree_list_expiry(r):
+    seed(r)
+    # Compare seconds, not elapsed wall time. A missing index has no grace period.
+    for name in ('younger', 'boundary', 'absent', 'locked'):
+        r.setup('worktree', 'add', '-q', '--detach', '../' + name)
+        if name == 'locked':
+            r.setup('worktree', 'lock', '--reason', 'keep\nthis', '../locked')
+        (r.base / name).rename(r.base / ('gone-' + name))
+        index = r.root / '.git/worktrees' / name / 'index'
+        if name == 'absent':
+            index.unlink()
+        else:
+            stamp = 1700000001 if name == 'younger' else 1700000000
+            os.utime(index, (stamp, stamp))
+    yield step('worktree', 'list', '--expire=@1700000000')
+    yield step('worktree', 'list', '--verbose', '--expire', '@1699999999')
+    yield step('worktree', 'list', '--porcelain', '--expire', '@1700000000')
+    yield step('worktree', 'list', '--porcelain', '-z', '--expire=2023-11-15T00:13:19+02:00')
+    yield step('worktree', 'list', '--porcelain', '--expire=2023-11-14T22:13:20Z')
+    yield step('worktree', 'list', '--porcelain', '-z', '--expire=now', '--no-expire')
+    yield step('worktree', 'list', '--porcelain', '--expire=never', '--expire=all')
+    assert len(list((r.root / '.git/worktrees').iterdir())) == 4
+
+
+def worktree_prune_boundary(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    (r.base / 'linked').rename(r.base / 'gone')
+    admin = r.root / '.git/worktrees/linked'
+    os.utime(admin / 'index', (1700000000, 1700000000))
+    yield step('worktree', 'prune', '-nv', '--expire=@1700000000')
+    yield step('worktree', 'prune', '--expire=all', '--no-expire')
+    yield step('worktree', 'prune', '--expire', '1699999999', '--verbose')
+    yield step('worktree', 'prune', '--expire=2023-11-15T00:13:19+02:00')
+    assert (admin / 'index').is_file()
+    yield step('worktree', 'prune', '-n', '--no-dry-run', '-v', '--expire=@1700000000')
+    assert not admin.exists()
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
+def worktree_expiry_options(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    (r.base / 'linked').rename(r.base / 'gone')
+    yield step('worktree', 'list', '--porc', '-z', '--exp=never')
+    yield step('worktree', 'list', '--porcelain', '--no-porcelain', '-vv', '--no-verbose', '--')
+    yield step('worktree', 'list', '-zv', '--porcelain')
+    yield step('worktree', 'list', '--porcelain=yes')
+    for command in ('list', 'prune'):
+        yield step('worktree', command, '-h')
+        yield step('worktree', command, '--expire')
+        yield step('worktree', command, '--expire=')
+        yield step('worktree', command, '--', '--expire=now')
+        yield step('worktree', command, '-')
+        yield step('worktree', command, '--unknown')
+    assert (r.root / '.git/worktrees/linked/index').is_file()
+
+
 def worktree_prune(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '../linked')
@@ -3601,6 +3659,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
          'worktree.prune-locked': worktree_prune_locked, 'checkout.symlink-submodule': checkout_symlink_submodule,
+         'worktree.list-expiry': worktree_list_expiry,
+         'worktree.prune-boundary': worktree_prune_boundary,
+         'worktree.expiry-options': worktree_expiry_options,
          'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn, 'worktree.bare-config': worktree_bare_config,
     'worktree.bare-common': worktree_bare_common, 'worktree.bad-head': worktree_bad_head,
          'update-ref.linked': linked_transaction,
