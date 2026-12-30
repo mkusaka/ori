@@ -21,9 +21,11 @@ TESTS = [NATIVE, 'Run cargo test --locked --workspace --no-fail-fast',
 
 
 def step_key(name):
-    for action in ('checkout', 'upload-artifact'):
+    if name in ('checkout', 'upload', 'download'):
+        raise ValueError('expected a pinned action in check inventory')
+    for action in ('checkout', 'upload-artifact', 'download-artifact'):
         if re.fullmatch(rf'Run actions/{action}@[0-9a-f]{{40}}', name):
-            return 'upload' if action == 'upload-artifact' else action
+            return action.removesuffix('-artifact')
     return name
 
 
@@ -50,7 +52,7 @@ def check_steps(job, expected):
                 and not step['name'].startswith('Post Run ')):
             steps.append(step)
     if [step_key(s['name']) for s in steps] != ['checkout', *expected]:
-        raise ValueError(f"{job['id']}: unexpected fast check inventory")
+        raise ValueError(f"{job['id']}: unexpected check inventory")
     return steps
 
 
