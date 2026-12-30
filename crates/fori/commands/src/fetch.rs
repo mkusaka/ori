@@ -369,18 +369,13 @@ fn execute_for<H: HashKind>(
         if !ctx.repo.layout.common_dir.join("shallow").try_exists().map_err(|e| Error::io("stat", "shallow", e))? {
             return Err(Error::invalid("--unshallow on a complete repository does not make sense"));
         }
-        opts.depth = Some(Depth::Unshallow);
-    } else if let Some(raw) = depth {
-        opts.depth = Some(Depth::Absolute(fetch_depth(raw)?));
-    } else {
-        opts.depth = std::num::NonZeroU32::new(deepen as u32).map(Depth::Relative);
     }
-    // A want-less probe never builds a deepen request or resolves its exclusions.
-    if !probe && (since.is_some() || !exclusions.is_empty()) {
-        if opts.depth.is_some() {
-            return Err(Error::invalid("incompatible depth options"));
+    // Only the positive decimal prefix is checked before choosing a transport.
+    if let Some(raw) = depth {
+        let digits = depth_digits(raw);
+        if !digits.iter().take_while(|c| c.is_ascii_digit()).any(|&c| c != b'0') {
+            return Err(Error::invalid(format!("depth {} is not a positive number", String::from_utf8_lossy(raw))));
         }
-        opts.depth = Some(transfer::shallow::revisions(since, &exclusions)?);
     }
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
@@ -421,13 +416,6 @@ fn execute_for<H: HashKind>(
         }
     }
     let missing_probe_remote = || Error::invalid("must supply remote when using --negotiate-only");
-    if !probe && (all || many) && (!opts.restrict.is_empty() || !opts.include.is_empty()) {
-        return Err(Error::unsupported("negotiation tips with multiple remotes"));
-    }
-    if !probe && (all || many) && opts.upload.is_some() {
-        return Err(Error::unsupported("custom upload-pack with multiple remotes"));
-    }
-    let multiple_stdin = || Error::invalid("--stdin can only be used when fetching from one remote");
     if all || many && !positional.is_empty() {
         if all && !positional.is_empty() {
             return Err(Error::invalid(if positional.len() == 1 {
@@ -494,10 +482,6 @@ fn execute_for<H: HashKind>(
         } else if probe {
             // A probe never dispatches fetch_multiple or clears its shared receipt.
             return Err(missing_probe_remote());
-        } else if stdin {
-            return Err(multiple_stdin());
-        } else if opts.refmap {
-            return Err(Error::invalid("--refmap option is only meaningful with command-line refspec(s)"));
         } else {
             let names: Vec<OsString> =
                 remotes.iter().map(|name| std::ffi::OsStr::from_bytes(name).to_owned()).collect();
@@ -507,11 +491,28 @@ fn execute_for<H: HashKind>(
                 opts.recursion = opts.forward_recursion(config);
                 opts.no_recurse = opts.recursion == Some(Mode::No);
             }
-            return multiple(ctx, &opts, &names, inherited.then_some(action));
+            return multiple(ctx, &opts, &names, stdin, inherited.then_some(action));
         }
     }
+    let mut rest = positional.into_iter();
+    let Some(remote) = resolve(rest.next())? else {
+        if probe {
+            return Err(missing_probe_remote());
+        }
+        // No default remote: Git dispatches an empty fetch_multiple.
+        forced_updates(config, &mut opts, show_forced)?;
+        return multiple(ctx, &opts, &[], stdin, inherited.then_some(action));
+    };
+    // --all with one eligible remote and --multiple without operands both
+    // use fetch_one. Only this path prepares the caller's transport options.
+    if let Some(raw) = depth {
+        opts.depth = Some(Depth::Absolute(fetch_depth(raw)?));
+    } else if unshallow {
+        opts.depth = Some(Depth::Unshallow);
+    } else {
+        opts.depth = std::num::NonZeroU32::new(deepen as u32).map(Depth::Relative);
+    }
     if probe {
-        let remote = resolve(positional.first().copied())?.ok_or_else(missing_probe_remote)?;
         opts.negotiation_defaults(config, &remote)?;
         if opts.restrict.is_empty() {
             return Err(Error::invalid("--negotiate-only needs one or more --negotiation-restrict=*"));
@@ -525,16 +526,13 @@ fn execute_for<H: HashKind>(
         ctx.out.write_all(&output).map_err(crate::output_error)?;
         return Ok(ExitStatus::Success);
     }
-    forced_updates(config, &mut opts, show_forced)?;
-    let mut rest = positional.into_iter();
-    let Some(remote) = resolve(rest.next())? else {
-        if stdin {
-            return Err(multiple_stdin());
+    if since.is_some() || !exclusions.is_empty() {
+        if opts.depth.is_some() {
+            return Err(Error::invalid("incompatible depth options"));
         }
-        // Git dispatches an empty fetch_multiple when remote_get(NULL)
-        // finds no default, e.g. detached HEAD with no origin or sole peer.
-        return multiple(ctx, &opts, &[], inherited.then_some(action));
-    };
+        opts.depth = Some(transfer::shallow::revisions(since, &exclusions)?);
+    }
+    forced_updates(config, &mut opts, show_forced)?;
     // Only a single-remote dispatch owns this request. Neither fetch_multiple
     // nor submodule workers inherit the caller's branch.
     opts.upstream_head = set_upstream.then_some(head);
@@ -762,20 +760,20 @@ impl Options {
     }
 }
 
+fn depth_digits(raw: &[u8]) -> &[u8] {
+    let value = raw.trim_ascii_start();
+    value.strip_prefix(b"+").unwrap_or(value)
+}
+
 fn fetch_depth(raw: &[u8]) -> Result<std::num::NonZeroU32> {
-    // fetch checks for a positive decimal prefix before the transport parses base zero.
-    let label = String::from_utf8_lossy(raw);
-    let value = label.trim_ascii_start();
-    let digits = value.strip_prefix('+').unwrap_or(value);
-    if !digits.bytes().take_while(u8::is_ascii_digit).any(|c| c != b'0') {
-        return Err(Error::invalid(format!("depth {label} is not a positive number")));
-    }
-    let base = if digits.starts_with('0') { 8 } else { 10 };
-    u32::from_str_radix(digits, base)
+    let digits = depth_digits(raw);
+    let base = if digits.starts_with(b"0") { 8 } else { 10 };
+    std::str::from_utf8(digits)
         .ok()
+        .and_then(|value| u32::from_str_radix(value, base).ok())
         .filter(|&n| n <= i32::MAX as u32)
         .and_then(std::num::NonZeroU32::new)
-        .ok_or_else(|| Error::invalid(format!("transport: invalid depth option '{label}'")))
+        .ok_or_else(|| Error::invalid(format!("transport: invalid depth option '{}'", String::from_utf8_lossy(raw))))
 }
 
 fn explicit_spec<H: HashKind>(raw: &[u8]) -> Result<Spec<'_>> {
@@ -864,7 +862,22 @@ fn maintain(ctx: &mut Context<'_>, maintenance: Option<(bool, bool)>) {
     }
 }
 
-fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString], inherited: Option<&[u8]>) -> Result<ExitStatus> {
+fn multiple(
+    ctx: &mut Context<'_>,
+    opts: &Options,
+    names: &[OsString],
+    stdin: bool,
+    inherited: Option<&[u8]>,
+) -> Result<ExitStatus> {
+    if opts.filter.is_some() || opts.auto_filter {
+        return Err(Error::invalid("--filter can only be used with the remote configured in extensions.partialclone"));
+    }
+    if opts.atomic {
+        return Err(Error::invalid("--atomic can only be used when fetching from one remote"));
+    }
+    if stdin {
+        return Err(Error::invalid("--stdin can only be used when fetching from one remote"));
+    }
     let maintenance = maintenance_options(ctx, opts)?;
     let status = fetch_many(ctx, opts, names, inherited)?;
     if opts.write_graph {
@@ -889,9 +902,6 @@ fn fetch_many(
 ) -> Result<ExitStatus> {
     if opts.integrate != Integration::None {
         return Err(Error::unsupported("recursive pull from multiple remotes"));
-    }
-    if opts.atomic || opts.depth.is_some() || opts.filter.is_some() || opts.auto_filter {
-        return Err(Error::invalid("incompatible options for multiple fetch"));
     }
     let jobs = match opts.jobs {
         Some(n) => n,

@@ -4934,6 +4934,97 @@ def named_http(r, mode):
         assert not list((r.root/'.git').rglob('*.lock'))
 
 
+def dispatch_transport(r, mode):
+    clone_source(r)
+    calls = family_ssh(r)
+    client = ('-C', '../client')
+    dot = r.base/'client/.git'
+    r.setup('init', '-qb', 'local', '../client')
+    r.setup(*client, 'fetch', '-qu', '../repo', 'main:local')
+    base = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '--allow-empty', '-qm', 'middle')
+    middle = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    for name in ('one', 'two'):
+        r.setup(*client, 'remote', 'add', name, name+':src')
+        r.setup(*client, 'config', 'remote.'+name+'.uploadpack', 'configured-'+name)
+    r.setup(*client, 'config', 'remote.two.skipFetchAll', 'true')
+    r.setup(*client, 'config', 'branch.local.remote', 'one')
+    r.setup(*client, 'config', 'remote.one.negotiationRestrict', 'local')
+    if mode == 'staged':
+        (dot/'modules').mkdir()
+    single = mode in ('all-one', 'default')
+    flags = ['--all'] if mode == 'all-one' else ['--multiple']
+    if not single:
+        flags.append('one')
+    # A one-member explicit list still starts a child. With no operands
+    # --multiple uses the default remote, as does --all with one candidate.
+    options = ['--depth=1', '--upload-pack=chosen', '--negotiation-tip=missing', '--negotiation-include=missing']
+    if not single:
+        options += ['--refetch', '--refmap=refs/heads/main:refs/test/discarded']
+    trace = yield from fetch_packets(r, *client, 'fetch', '-q', '--jobs=1', '--no-tags', '-4', *options, *flags)
+    service = 'chosen' if single else 'configured-one'
+    assert calls.read_text().splitlines() == [f"-o SendEnv=GIT_PROTOCOL -4 one {service} 'src'"]
+    assert (b'fetch> deepen 1' in trace) == single
+    assert (b'fetch> have '+base in trace) != single
+    assert b'fetch> want '+tip in trace
+    assert r.setup(*client, 'rev-parse', 'one/main').strip() == tip
+    assert not r.setup(*client, 'for-each-ref', 'refs/test', 'refs/remotes/two')
+    if single:
+        assert (dot/'shallow').read_bytes() == tip+b'\n'
+    else:
+        assert not (dot/'shallow').exists()
+        assert r.setup(*client, 'rev-parse', 'one/main^').strip() == middle
+        subject = r.setup(*client, 'reflog', 'show', '-1', '--format=%gs', 'one/main')
+        assert b' --ipv4 ' in subject and b'--depth' not in subject and b'--upload-pack' not in subject
+    assert (dot/'FETCH_HEAD').read_bytes().startswith(tip+b'\t')
+    assert not list(dot.rglob('*.lock')) and not list(dot.rglob('*.keep'))
+    r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
+def dispatch_group(r, staged):
+    seed(r)
+    calls = family_ssh(r)
+    if staged:
+        (r.root/'.git/modules').mkdir()
+    for name in ('one', 'two'):
+        r.setup('remote', 'add', name, name+':src')
+        r.setup('config', 'remote.'+name+'.uploadpack', 'configured-'+name)
+    r.setup('config', 'remotes.pair', 'one two')
+    for selection, options in [(['pair'], ['--depth=08', '--shallow-since=', '--negotiation-tip=missing']),
+                               (['--all'], ['--deepen=1', '--shallow-exclude=missing', '--refmap=']),
+                               (['--multiple', 'one', 'two'], ['--depth=1', '--shallow-since=2020-01-01'])]:
+        calls.write_bytes(b'')
+        r.setup('commit', '--allow-empty', '-qm', 'next')
+        trace = yield from fetch_packets(r, 'fetch', '-q', '--jobs=1', '--upload-pack=ignored', '--server-option=sent',
+                                         *options, *selection)
+        assert calls.read_text().splitlines() == [f"-o SendEnv=GIT_PROTOCOL {name} configured-{name} 'src'"
+                                                  for name in ('one', 'two')]
+        assert fetch_server_values(trace) == [b'sent', b'sent']
+        assert b'fetch> deepen' not in trace and not (r.root/'.git/shallow').exists()
+        for name in ('one', 'two'):
+            assert r.setup('rev-parse', name+'/main') == r.setup('rev-parse', 'HEAD')
+        assert len((r.root/'.git/FETCH_HEAD').read_bytes().splitlines()) == 2
+
+
+def dispatch_refusals(r):
+    seed(r)
+    calls = family_ssh(r)
+    r.setup('remote', 'add', 'one', 'one:src')
+    receipt = r.write('.git/FETCH_HEAD', b'previous\n')
+    before = r.setup('for-each-ref')
+    for flags in [('--filter=blob:none', '--atomic', '--stdin'), ('--atomic', '--stdin'), ('--stdin',),
+                  ('--depth=0',), ('--deepen=-1',), ('--depth=2', '--deepen=1'), ('--unshallow',),
+                  ('--refmap=bad:bad:bad',), ('--negotiate-only', '--negotiation-tip=HEAD')]:
+        yield step('fetch', '--multiple', '--upload-pack=ignored', *flags, 'one')
+        assert not calls.exists() and receipt.read_bytes() == b'previous\n'
+        assert r.setup('for-each-ref') == before and not list((r.root/'.git').rglob('*.lock'))
+    r.setup('config', 'remote.one.skipFetchAll', 'true')
+    yield step('fetch', '--all', '--negotiation-tip=missing', '--depth=08', '--refmap=')
+    assert not calls.exists() and receipt.read_bytes() == b''
+
+
 def family_multiple(r, staged):
     seed(r)
     calls = family_ssh(r)
@@ -15070,6 +15161,13 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.family-invalid': lambda r: family_invalid(r, 'pull'),
          'fetch.family-tags': lambda r: family_backfill(r, False),
          'fetch.family-staged-tags': lambda r: family_backfill(r, True),
+         'fetch.dispatch-one': lambda r: dispatch_transport(r, 'one'),
+         'fetch.dispatch-staged': lambda r: dispatch_transport(r, 'staged'),
+         'fetch.dispatch-all-one': lambda r: dispatch_transport(r, 'all-one'),
+         'fetch.dispatch-default': lambda r: dispatch_transport(r, 'default'),
+         'fetch.dispatch-group': lambda r: dispatch_group(r, False),
+         'fetch.dispatch-group-staged': lambda r: dispatch_group(r, True),
+         'fetch.dispatch-refusals': dispatch_refusals,
          'fetch.family-multiple': lambda r: family_multiple(r, False),
          'fetch.family-staged': lambda r: family_multiple(r, True),
          'fetch.family-child': lambda r: family_recursive(r, False),

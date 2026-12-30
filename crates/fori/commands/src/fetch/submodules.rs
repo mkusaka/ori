@@ -492,10 +492,33 @@ pub(super) fn multiple<H: HashKind>(
     let results = super::parallel::remotes(ctx, names, jobs, |ctx, name| {
         let config = &ctx.repo.config;
         let remote = config::fetch_remote(config, Some(&ctx.repo.layout), Some(name.as_bytes()))?;
-        let mut child = opts.clone();
-        // Like child_args, Git's fetch_multiple does not forward --prefetch.
-        child.prefetch = false;
-        child.append = true;
+        // Staging bypasses the child argument parser. Copy only child_args
+        // options and the display/recursion defaults resolved from config.
+        let mut child = Options {
+            append: true,
+            no_auto_gc: true,
+            server: opts.server.clone(),
+            family: opts.family,
+            dry_run: opts.dry_run,
+            prune: opts.prune,
+            prune_tags: opts.prune_tags,
+            update_head: opts.update_head,
+            force: opts.force,
+            keep: opts.keep,
+            recursion: opts.recursion,
+            default_mode: opts.default_mode,
+            no_recurse: opts.no_recurse,
+            tags: opts.tags,
+            verbose: opts.verbose.min(2),
+            quiet: opts.quiet,
+            no_head: opts.no_head,
+            porcelain: opts.porcelain,
+            compact: opts.compact,
+            skip_forced_check: opts.skip_forced_check,
+            warn_forced: opts.warn_forced,
+            strict_children: opts.strict_children,
+            ..Options::default()
+        };
         super::remote_policy(ctx, &remote, &mut child)?;
         let configured = configured_specs::<H>(config, &remote, &child)?;
         let mut args = super::child_args(opts, jobs > 1);
