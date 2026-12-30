@@ -826,6 +826,27 @@ separator positions, current depth and decoded fields. They do not prove the
 active directory stack, the full traversal, split-index unnamed rows, sparse
 extension presence or exclusion of subsequent rows under a collapsed directory.
 
+### F27 — closing index directory spans
+
+`compat/verify/fori_stack.rs` imports `crates/fori/index/src/layout/stack.rs`,
+used by `layout::directories` in the full reader. `open` appends the directory
+with its first row, provisional end and prefix length. It pushes the previous
+**table length**, not the row number or stack depth. Closed siblings remain in
+the table, so the active indexes need not be consecutive.
+
+`close` checks the deepest prefix first. Given valid table indexes and a total
+prefix predicate, the loop terminates and returns the length of the deepest
+retained prefix, or zero for an empty stack. Only entries indexed by the popped
+suffix change, and only their exclusive ends change, to the current row.
+For a predicate accepting exactly the ancestors no longer than a common prefix,
+the harness proves the exact retained stack and composes a sibling transition.
+Controls substitute row ordinals and stack depths, change the selected field or
+prefix decision, overwrite the wrong span, or discard all ancestors at once.
+
+The caller supplies sorted rows, correct positions, prefix comparisons and
+component lengths. This does not verify the enclosing scan, allocation, the
+compact reader or binary search over the completed directory table.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

@@ -92,6 +92,7 @@ BITMAP_EVIDENCE = "crates/fori/index/src/bitmap/evidence.rs"
 MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
+INDEX_STACK = "crates/fori/index/src/layout/stack.rs"
 INDEX_VALIDATE = "crates/fori/index/src/layout/validate.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
@@ -683,6 +684,23 @@ PROOFS = [
         ("sparse", INDEX_VALIDATE, "stage == 0 && slash).then_some", "slash).then_some", "postcondition not satisfied"),
         ("sparse", INDEX_VALIDATE, "&& slash).then_some(true)", ").then_some(true)", "postcondition not satisfied"),
         ("sparse", INDEX_VALIDATE, "(!slash).then_some(false)", "Some(false)", "postcondition not satisfied"),
+    ]),
+    ("F27", "verus", "compat/verify/fori_stack.rs", set(), [
+        ("open", INDEX_STACK, "active.push(dirs.len());", "active.push(active.len());", "postcondition not satisfied"),
+        ("open", INDEX_STACK, "active.push(dirs.len());", "active.push(pos as usize);", "postcondition not satisfied"),
+        ("open", INDEX_STACK, "dirs.push(Directory { first: pos", "dirs.push(Directory { first: count", "postcondition not satisfied"),
+        ("open", INDEX_STACK, "end: count, len });", "end: pos, len });", "postcondition not satisfied"),
+        ("open", INDEX_STACK, "end: count, len });", "end: count, len: pos });", "postcondition not satisfied"),
+        ("close", INDEX_STACK, "else { return Some(0) }", "else { return None }", "postcondition not satisfied"),
+        ("close", INDEX_STACK, "else { return Some(0) }", "else { return Some(1) }", "postcondition not satisfied"),
+        ("close", INDEX_STACK, "let d = dirs.get_mut(i)?;", "let d = dirs.get_mut(0)?;", "postcondition not satisfied"),
+        ("close", INDEX_STACK, "let n = d.len as usize;", "let n = d.first as usize;", "postcondition not satisfied"),
+        ("close", INDEX_STACK, "if shared(n)", "if !shared(n)", "postcondition not satisfied"),
+        ("close", INDEX_STACK, "return Some(n);", "return Some(0);", "postcondition not satisfied"),
+        ("close", INDEX_STACK, "d.end = pos;", "d.end = d.first;", "invariant not satisfied at end of loop body"),
+        ("close", INDEX_STACK, "d.end = pos;", "d.first = pos;", "invariant not satisfied at end of loop body"),
+        ("close", INDEX_STACK, "d.end = pos;", "d.len = pos;", "invariant not satisfied at end of loop body"),
+        ("close", INDEX_STACK, "active.pop();", "active.clear();", "assertion failed"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
