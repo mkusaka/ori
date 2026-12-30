@@ -584,7 +584,15 @@ fn prepare<H: HashKind>(
         }
         let hex = source.hex();
         let short = revision::abbreviated(machine.objects, source, &hex, machine.minimum)?;
-        let mut step = plan::for_commit(ctx, machine, tree, (source, &original, short), &mut pending, &mut integrate)?;
+        let mut step = plan::for_commit(
+            ctx,
+            machine,
+            machine.objects,
+            tree,
+            (source, &original, short),
+            &mut pending,
+            &mut integrate,
+        )?;
         if (!folding || matches!(mode, fold::Mode::Replace | fold::Mode::EditFixup)) && !request.trailers.is_empty() {
             crate::mail::commit_trailers(&ctx.repo.config, &request.trailers, &mut step.text)?;
         }

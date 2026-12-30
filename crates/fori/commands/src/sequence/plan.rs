@@ -134,7 +134,7 @@ pub(super) fn prepare<H: HashKind>(
     let commit = Commit::<H>::parse(&raw)?;
     let hex = id.hex();
     let short = revision::abbreviated(store, id, &hex, machine.minimum)?;
-    for_commit(ctx, machine, ours, (id, &commit, short), pending, integrate)
+    for_commit(ctx, machine, machine.objects, ours, (id, &commit, short), pending, integrate)
 }
 
 pub(super) fn parent<H: HashKind>(mainline: Option<usize>, commit: &Commit<'_, H>) -> Result<Option<Id<H>>> {
@@ -152,12 +152,12 @@ pub(super) fn parent<H: HashKind>(mainline: Option<usize>, commit: &Commit<'_, H
 pub(super) fn for_commit<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
+    store: &ObjectStore<H>,
     ours: Id<H>,
     (id, commit, short): (Id<H>, &Commit<'_, H>, &[u8]),
     pending: &mut Plan<H>,
     integrate: &mut impl merge::ReplayMerge<H>,
 ) -> Result<Prepared<H>> {
-    let store = machine.objects;
     let parent = parent(machine.opts.mainline, commit)?;
     let mut synthetic = false;
     let base = if let Some(p) = parent {
