@@ -3861,10 +3861,13 @@ def check_filter_options(repo, tool):
     for oid in ids[:2]:
         (root / oid[:2].decode() / oid[2:].decode()).unlink()
     before = repo.state(raw=True)
-    for extra in ([], ['-d']):
+    for extra in ([], ['-d'], ['--max-pack-size=1m']):
         code, out, err = repo.call(tool, args + extra)
         assert not code and out.splitlines() == [ids[1]], (code, out, err)
         assert repo.state(raw=True) == before
+    code, out, err = repo.call(tool, ['-c', 'pack.packSizeLimit=1m', *args])
+    assert not code and out.splitlines() == [ids[1]], (code, out, err)
+    assert repo.state(raw=True) == before
     git('update-index', '--add', '--cacheinfo', '100644,' + ids[1].decode() + ',large')
     code, out, err = repo.call(tool, args)
     assert code and not out and b'referenced by the current index' in err, err
@@ -5886,6 +5889,90 @@ def check_limited_bitmap(repo, tool):
     assert not code and out.startswith(b'PACK') and b'requires --name-hash' not in err, err
 
 
+def check_repack_limit(repo, tool, case):
+    git = repo.setup
+    mode = case.removeprefix('repack-limit-')
+    directory = repo.root / '.git/objects/pack'
+    if mode == 'invalid':
+        seed(repo)
+        git('repack', '-ad')
+        before = repo.state(raw=True)
+        donor = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+        for value in ('-0', '-1', '1z', str(2**64)):
+            args = ['-c', 'pack.packSizeLimit=' + value, 'repack', '-ad', '--max-pack-size=1m']
+            code, out, err = repo.call(tool, args)
+            assert code == 128 and not out, (args, code, out, err)
+            assert repo.state(raw=True) == before
+            assert {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()} == donor
+        return
+    small = mode in ('fit', 'maximum', 'kept')
+    size = 4096 if small else (1 << 19)
+    for name in ('left', 'right'):
+        length = (1 << 20) + 32 if name == 'left' and mode == 'singleton' else size
+        repo.write(name, hashlib.shake_256(name.encode()).digest(length))
+    if mode == 'delta':
+        data = (repo.root / 'left').read_bytes()
+        repo.write('similar', data[:-8] + b'changed!')
+    git('add', '.')
+    git('commit', '-qm', 'limited')
+    protected = {}
+    if mode in ('packed', 'rewrite', 'delta', 'kept', 'replace-bitmap', 'replace-midx'):
+        flags = ['-adb'] if mode.startswith('replace-') else ['-ad']
+        if mode == 'replace-midx':
+            flags.append('--write-midx')
+        git('repack', *flags)
+        old, = directory.glob('pack-*.pack')
+        if mode == 'kept':
+            old.with_suffix('.keep').write_bytes(b'peer\n')
+            protected = {p: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir()}
+            repo.write('new', b'more')
+            git('add', 'new')
+            git('commit', '-qm', 'more')
+    expected = objects(repo)
+    flags = ['-d'] if mode == 'incremental' else ['-ad']
+    if mode in ('bitmap', 'fit', 'replace-bitmap', 'midx-bitmap', 'replace-midx'):
+        flags.append('--write-bitmap-index')
+    if mode in ('midx', 'midx-bitmap', 'replace-midx'):
+        flags.append('--write-midx')
+    if mode in ('config', 'override', 'zero', 'disabled'):
+        git('config', 'pack.packSizeLimit', '0' if mode == 'disabled' else '1m')
+    if mode not in ('config', 'disabled'):
+        value = {'clamp': '1', 'maximum': str(2**64 - 1), 'override': '2m', 'zero': '0'}.get(mode, '1m')
+        flags.append('--max-pack-size=' + value)
+    split = not small and mode not in ('override', 'disabled')
+    for _ in range(2 if mode in ('rewrite', 'replace-midx') else 1):
+        code, out, err = repo.call(tool, ['repack', *flags])
+        assert code == 0, (mode, code, out, err)
+        if mode in ('bitmap', 'replace-bitmap'):
+            assert b'disabling bitmap writing' in err, err
+        if mode == 'clamp':
+            assert b'minimum pack size' in err, err
+        indexes = sorted(directory.glob('pack-*.idx'))
+        assert len(indexes) > 1 if split or protected else len(indexes) == 1, (mode, indexes)
+        seen = set()
+        for idx in indexes:
+            git('verify-pack', str(idx))
+            rows = git('show-index', data=idx.read_bytes()).splitlines()
+            ids = {line.split()[1] for line in rows}
+            assert ids and not ids.intersection(seen) and len(ids) == len(rows)
+            seen.update(ids)
+            pack = idx.with_suffix('.pack')
+            if split and pack.stat().st_size > 1 << 20:
+                assert mode == 'singleton' and len(rows) == 1, (mode, rows)
+        assert seen == expected == objects(repo)
+        assert {p: (p.stat().st_ino, p.read_bytes()) for p in protected} == protected
+        assert set(directory.glob('*.keep')) == {p for p in protected if p.suffix == '.keep'}
+        assert not [p for p in directory.iterdir() if p.name.startswith(('tmp', '.tmp')) or p.suffix == '.lock']
+        assert set(directory.glob('*.pack')) == {idx.with_suffix('.pack') for idx in indexes}
+        if '--write-midx' in flags:
+            git('multi-pack-index', 'verify')
+            assert (directory / 'multi-pack-index').exists()
+        assert len(list(directory.glob('*.bitmap'))) == int(mode in ('fit', 'midx-bitmap', 'replace-midx'))
+        if mode in ('fit', 'midx-bitmap', 'replace-midx'):
+            git('rev-list', '--test-bitmap', 'HEAD')
+        git('fsck', '--strict', '--full')
+
+
 def check_split_bitmap(repo, tool):
     git = repo.setup
     for name in ('left', 'right'):
@@ -7557,6 +7644,26 @@ def main():
                   'loose-retry',
                   'tag-headers',
                   'limited-bitmap',
+                  'repack-limit-invalid',
+                  'repack-limit-fit',
+                  'repack-limit-maximum',
+                  'repack-limit-clamp',
+                  'repack-limit-loose',
+                  'repack-limit-incremental',
+                  'repack-limit-packed',
+                  'repack-limit-rewrite',
+                  'repack-limit-delta',
+                  'repack-limit-kept',
+                  'repack-limit-singleton',
+                  'repack-limit-config',
+                  'repack-limit-override',
+                  'repack-limit-zero',
+                  'repack-limit-disabled',
+                  'repack-limit-bitmap',
+                  'repack-limit-replace-bitmap',
+                  'repack-limit-midx',
+                  'repack-limit-midx-bitmap',
+                  'repack-limit-replace-midx',
                   'split-bitmap',
                   'pack-lazy',
                   'pack-lazy-filter',
@@ -7902,6 +8009,8 @@ def main():
                 check_compact(repo, args.fori.resolve(), case)
             elif case == 'incremental-midx':
                 check_incremental_midx(repo, args.fori.resolve())
+            elif case.startswith('repack-limit-'):
+                check_repack_limit(repo, args.fori.resolve(), case)
             elif case == 'split-bitmap':
                 check_split_bitmap(repo, args.fori.resolve())
             elif case == 'limited-bitmap':

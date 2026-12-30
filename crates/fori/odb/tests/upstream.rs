@@ -366,6 +366,34 @@ fn compatibility_mapping_checks_both_directions() -> Test {
 }
 
 #[test]
+fn repack_split_counts_trailers_and_bounds_live_pins_before_install() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::new::<H>("repack-split")?;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let mut ids = Vec::new();
+        for byte in 0..17 {
+            let name = repo.git(&["hash-object", "-w", "--stdin"], &[byte]);
+            ids.push(Id::<H>::parse(name.trim_ascii())?);
+        }
+        let tuning = fori_odb::PackOptions { window: 0, ..Default::default() };
+        let mut pair = Vec::new();
+        store.write_pack(&ids[..2], &[], &tuning, &mut pair)?;
+        let size = pair.len() as u64;
+        let split = |count, limit| store.split_repack(&ids[..count], &tuning, &[], limit);
+        assert_eq!(split(4, size)?, [&ids[..2], &ids[2..4]]);
+        assert_eq!(split(4, size - 1)?.len(), 4);
+        let parts = split(16, 1)?;
+        assert_eq!(parts.len(), 16);
+        assert_eq!(parts.concat(), ids[..16]);
+        assert!(matches!(split(17, 1), Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_))));
+        assert_eq!(fs::read_dir(repo.objects().join("pack"))?.count(), 0);
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn protection_rechecks_the_verified_source_before_publishing() -> Test {
     fn check<H: HashKind>() -> Test {
         use fori_odb::ReceiveOptions;

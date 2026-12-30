@@ -48,6 +48,42 @@ impl<H: HashKind> ObjectStore<H> {
             .ok_or_else(invalid)
     }
 
+    /// Partition an oversized repack before publishing any part. Each receipt
+    /// holds a live keep descriptor through retirement, so bound their number.
+    /// The installer must still check the actual encoded size of every part.
+    pub fn split_repack<'a>(
+        &self,
+        ids: &'a [Id<H>],
+        pack: &PackOptions,
+        prior: &[&PackIndex<H>],
+        limit: u64,
+    ) -> Result<Vec<&'a [Id<H>]>> {
+        const MAX_PARTS: usize = 16;
+        if ids.len() < 2 || limit == 0 {
+            return Err(invalid());
+        }
+        let mut parts = Vec::new();
+        let (left, right) = ids.split_at(ids.len() / 2);
+        let mut pending = vec![right, left];
+        while let Some(batch) = pending.pop() {
+            // Re-encode independently: a delta may lose its base at a cut.
+            if batch.len() > 1 {
+                let input = super::Input::Indexed(prior, None);
+                let result = self.pack_ids(batch, &[], &Default::default(), pack, std::io::sink(), Some(input))?;
+                if result.bytes > limit {
+                    if parts.len() + pending.len() + 2 > MAX_PARTS {
+                        return Err(Error::unsupported("too many pinned repack outputs"));
+                    }
+                    let (left, right) = batch.split_at(batch.len() / 2);
+                    pending.extend([right, left]);
+                    continue;
+                }
+            }
+            parts.push(batch);
+        }
+        Ok(parts)
+    }
+
     /// Return None before publication when the encoded pack needs splitting.
     /// Like Git, allow a single indivisible object to exceed the limit.
     pub fn install_repack_bounded(

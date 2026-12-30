@@ -98,7 +98,7 @@ struct Options {
     pack: PackOptions,
     filter: Option<Vec<u8>>,
     pack_kept: bool,
-    filter_limit: u64,
+    pack_limit: Option<u64>,
     filter_to: Option<PathBuf>,
     cruft_limit: u64,
     combine_below: u64,
@@ -190,7 +190,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--path-walk" | b"--no-path-walk" => path_walk = Some(arg == "--path-walk"),
             raw if let Some(value) = raw.strip_prefix(b"--max-pack-size=") => {
                 let Some(size) = pack_size(Some(value)) else { return Ok(ExitStatus::Usage) };
-                opts.filter_limit = pack_limit(size);
+                opts.pack_limit = Some(pack_limit(size));
             }
             raw if let Some(value) = raw.strip_prefix(b"--window=") => opts.pack.window = revision::number(value)?,
             raw if let Some(value) = raw.strip_prefix(b"--window-memory=") => {
@@ -281,8 +281,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => return Err(Error::unsupported("repack option")),
         }
     }
-    if opts.filter_limit != 0 && external.is_none() {
-        return Err(Error::unsupported("ordinary pack size limit"));
+    if let Some(value) = cfg.raw("pack.packsizelimit") {
+        let configured = pack_size(value).ok_or_else(|| Error::invalid("invalid pack.packSizeLimit"))?;
+        if opts.pack_limit.unwrap_or_default() == 0 {
+            opts.pack_limit = Some(pack_limit(configured));
+        }
+    }
+    if opts.pack_limit.unwrap_or_default() != 0
+        && !dropping
+        && external.is_none()
+        && (incremental || geometry.is_some() || cruft || !filters.is_empty() || crate::fsck::has_promisor(ctx)?)
+    {
+        return Err(Error::unsupported("pack size limit with special repack layout"));
     }
     let kept_geometry = geometry.is_some() && !incremental && !cruft && !opts.local;
     if opts.pack_kept && ((filters.is_empty() && !kept_geometry) || dropping) {
@@ -721,7 +731,9 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared
     if storage.shared_repository != 0 && (opts.selection != Selection::Incremental || opts.delete || opts.midx) {
         return Err(Error::unsupported("shared repack layout"));
     }
-    if cfg.get("pack.packsizelimit").is_some() || cfg.get("repack.packkeptobjects").is_some() {
+    if (opts.pack_limit.is_none() && cfg.get("pack.packsizelimit").is_some())
+        || cfg.get("repack.packkeptobjects").is_some()
+    {
         return Err(Error::unsupported("repack layout settings"));
     }
     let partial = crate::fsck::has_promisor(ctx)?;
@@ -1521,26 +1533,39 @@ fn apply<H: HashKind>(
     }
     let sources = plan.old.iter().map(|old| &old.pack.catalog).collect::<Vec<_>>();
     let options = receive_options(ctx)?;
-    let installed = if plan.ids.is_empty() {
+    let limit = opts.pack_limit.unwrap_or_default();
+    let mut installed = Vec::new();
+    if plan.ids.is_empty() {
         if !opts.quiet {
             ctx.line(b"Nothing new to pack.")?;
         }
-        None
     } else {
-        Some(
-            store
-                .install_repack_bounded(&plan.ids, &opts.pack, &options, (&sources, None), opts.filter_limit, |_| {
-                    Ok(None)
-                })?
-                .ok_or_else(|| Error::unsupported("split primary filtered pack"))?,
-        )
-    };
+        let install = |ids: &[Id<H>]| {
+            store.install_repack_bounded(ids, &opts.pack, &options, (&sources, None), limit, |_| Ok(None))
+        };
+        if let Some(receipt) = install(&plan.ids)? {
+            installed.push((receipt, plan.ids.as_slice()));
+        } else {
+            if opts.filter_to.is_some() {
+                return Err(Error::unsupported("split primary filtered pack"));
+            }
+            let parts = store.split_repack(&plan.ids, &opts.pack, &sources, limit)?;
+            // Only a MIDX bitmap can cover more than one new pack.
+            if plan.bitmap.take().is_some() {
+                eprintln!("warning: disabling bitmap writing, packs are split due to pack.packSizeLimit");
+            }
+            for ids in parts {
+                let receipt = install(ids)?.ok_or_else(|| Error::invalid("repack part exceeded planned size"))?;
+                installed.push((receipt, ids));
+            }
+        }
+    }
     if plan.old.iter().any(|old| old.pack.prepared() && !old.pack.source_unchanged()) {
         return Err(Error::invalid("incomplete or changed repack source"));
     }
     #[cfg(test)]
     tests::pause(tests::Phase::Published, ctx.repo.layout.worktree.as_deref());
-    if let (Some(bitmap), Some(result)) = (&plan.bitmap, &installed) {
+    if let (Some(bitmap), [(result, _)]) = (&plan.bitmap, installed.as_slice()) {
         let output = dir.join(format!("pack-{}.pack", result.checksum));
         let pack = catalogs::<H>(&dir)?
             .into_iter()
@@ -1564,9 +1589,7 @@ fn apply<H: HashKind>(
         (Some(ids), Some(prefix)) if !ids.is_empty() => {
             let mut pending = vec![ids.as_slice()];
             while let Some(batch) = pending.pop() {
-                if let Some(receipt) =
-                    install_loose_batch(ctx, store, batch, &opts.pack, Some(prefix), Some(opts.filter_limit))?
-                {
+                if let Some(receipt) = install_loose_batch(ctx, store, batch, &opts.pack, Some(prefix), Some(limit))? {
                     filtered::check_output(prefix, receipt.checksum, batch, &mut copies)?;
                     external.push(receipt);
                 } else {
@@ -1670,7 +1693,9 @@ fn apply<H: HashKind>(
         let mut packs =
             if plan.midx_ids.is_some() { prune_packed::midx_catalogs::<H>(&dir)? } else { catalogs::<H>(&dir)? };
         let mut removed = plan.old.iter().map(|old| pack_name(&old.pack.path)).collect::<HashSet<_>>();
-        for receipt in installed.iter().chain(filtered_pack.iter()).chain(cruft_packs.iter().map(|(p, _)| p)) {
+        for receipt in
+            installed.iter().map(|(p, _)| p).chain(filtered_pack.iter()).chain(cruft_packs.iter().map(|(p, _)| p))
+        {
             removed.remove(OsStr::new(&format!("pack-{}.pack", receipt.checksum)));
         }
         packs.retain(|p| !removed.contains(pack_name(&p.path)));
@@ -1706,9 +1731,9 @@ fn apply<H: HashKind>(
         let mut inventory = catalogs::<H>(&dir)?;
         let expected = installed
             .iter()
-            .map(|p| (p, &plan.ids))
-            .chain(filtered_pack.iter().zip(&plan.filtered))
-            .chain(cruft_packs.iter().map(|(p, ids)| (p, ids)));
+            .map(|(p, ids)| (p, *ids))
+            .chain(filtered_pack.iter().zip(plan.filtered.as_deref()))
+            .chain(cruft_packs.iter().map(|(p, ids)| (p, ids.as_slice())));
         for (receipt, ids) in expected {
             let output = dir.join(format!("pack-{}.pack", receipt.checksum));
             let slot = inventory

@@ -4,6 +4,7 @@ use fori_core::{Error, FileDigest, HashKind, Id, ObjectKind, Result};
 use std::io::Write;
 
 pub(super) struct Finished<H: HashKind> {
+    pub(super) bytes: u64,
     pub(super) checksum: Id<H>,
     pub(super) stats: PackStats<H>,
     pub(super) rows: Option<Vec<Row<H>>>,
@@ -125,7 +126,8 @@ impl<H: HashKind, W: Write> Output<H, W> {
         let id = self.hash.ok_or_else(invalid)?.finish();
         self.sink.write_all(id.as_bytes()).map_err(io)?;
         self.sink.flush().map_err(io)?;
-        Ok(Finished { checksum: id, stats: self.stats, rows: self.rows })
+        let bytes = self.pos.checked_add(H::LEN as u64).ok_or_else(invalid)?;
+        Ok(Finished { bytes, checksum: id, stats: self.stats, rows: self.rows })
     }
 }
 fn offset(mut distance: u64, out: &mut Vec<u8>) {

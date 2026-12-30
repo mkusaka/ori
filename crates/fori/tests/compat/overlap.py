@@ -2430,6 +2430,54 @@ def promisor_retirement(r):
     check(r.oid('peer') == r.oid(), 'lost peer ref')
 
 
+@case('repack-limit-pin')
+@case('repack-limit-midx')
+def repack_limit(r):
+    r.git('repack -ad')
+    old, = r.packs.glob('*.idx')
+    for name in ('left', 'right'):
+        (r.root / name).write_bytes(hashlib.shake_256(name.encode()).digest(1 << 19))
+    r.git('add left right')
+    r.git('commit -qm split')
+    before = r.git('rev-list --objects --no-object-names HEAD').splitlines()
+    saved = []
+    peer_index = r.name == 'repack-limit-midx'
+
+    def inspect():
+        # Git has already staged later parts under .tmp-* names.
+        indexes = set(r.packs.glob('pack-*.idx')) - {old}
+        check(len(indexes) == 1, sorted(p.name for p in indexes))
+        first, = indexes
+        if r.exe != GIT:
+            check(first.with_suffix('.keep').exists(), 'first split part not pinned')
+        if peer_index:
+            path = r.packs / 'multi-pack-index'
+            r.git('multi-pack-index verify')
+        else:
+            path = first.with_suffix('.keep')
+            path.write_bytes(b'peer\n')
+        saved.append((path, path.stat().st_ino, path.read_bytes()))
+
+    point = 'after-rename .idx' if r.exe == GIT else 'after-link .idx'
+    r.overlap('repack -ad --max-pack-size=1m', point, 'multi-pack-index write' if peer_index else 'branch peer',
+              pause_candidate=True, receipt=inspect)
+    (path, inode, data), = saved
+    if not peer_index or r.exe != GIT:
+        check(path.stat().st_ino == inode and path.read_bytes() == data, 'lost split peer change')
+    if peer_index and r.exe != GIT:
+        check(old.exists(), 'retired a newly indexed source')
+        r.git('multi-pack-index verify')
+    check(not list(r.packs.glob('.tmp-*')), 'left staged split parts')
+    parts = set(r.packs.glob('pack-*.idx')) - {old}
+    check(len(parts) > 1, 'expected split replacements')
+    for part in parts:
+        r.git('verify-pack ' + str(part))
+        check(part.with_suffix('.pack').stat().st_size <= 1 << 20, 'oversized split output')
+    check(set(r.packs.glob('*.keep')) == (set() if peer_index else {path}), 'leaked split pins')
+    check(before == r.git('rev-list --objects --no-object-names HEAD').splitlines(), 'lost split objects')
+    r.git('fsck --strict --full')
+
+
 @case('repack-pin-edit')
 def repack_pin_edit(r):
     r.git('repack -ad')
