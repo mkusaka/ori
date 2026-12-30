@@ -886,8 +886,8 @@ index can parse its monitor immediately. A split index must wait for merged row
 ordinals. Controls change the offset, consumed slice, required markers, error
 class, hash width and monitor permission.
 
-This assumes correct header decoding, body boundary, layout flags and first
-matching extension lookup. It does not verify tag dispatch, duplicate handling,
+This assumes correct header decoding, body boundary and layout flags. F35
+checks tag dispatch and first-match lookup separately. F29 does not verify
 checksum computation, base identity, bitmap contents or the expansion loop.
 
 ### F30 — split index base and bitmap handoff
@@ -998,6 +998,26 @@ caller assumption, not a new trusted specification. The F33 runner row covers
 both results. Additional controls reject valid streams selectively, including
 zero or all-one literals, partial final words and later markers, so a decoder
 that only accepts the empty-output examples cannot pass.
+
+### F35 — index extension dispatch and first-match lookup
+
+`compat/verify/fori_dispatch.rs` imports `crates/fori/index/src/dispatch.rs`
+and F29's `extension.rs`. After validating a payload, `Index::decode` calls
+`record`. It appends exactly one unchanged tag and range for `TREE`, `REUC`,
+`UNTR`, `FSMN`, `EOIE`, `IEOT`, `link` or `sdir`, preserving all earlier
+entries. Other tags leave the list unchanged and are accepted exactly when
+the first byte is ASCII `A` through `Z`. In particular an unknown mandatory
+tag cannot silently disable split or sparse handling.
+
+`Index::extension` calls `first`. The scan terminates and returns the earliest
+row matching all four bytes, or `None` exactly when there is no match. The
+harness composes two payload splits with two records of the same known tag:
+even an empty first payload wins. This describes the existing lookup policy,
+not a claim about how other readers interpret duplicates. Controls change tag
+bytes, optional boundaries, retained ranges and search order.
+
+The proof starts with a decoded tag and range. It does not verify the outer
+header loop, the final slice lookup, allocation or individual payload parsers.
 
 ## Properties
 

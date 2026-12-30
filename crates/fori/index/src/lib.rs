@@ -7,6 +7,7 @@ pub use cache::CacheTree;
 pub mod changes;
 mod cursor;
 mod decode;
+mod dispatch;
 mod emit;
 mod encode;
 mod extension;
@@ -32,6 +33,7 @@ mod untracked;
 mod untracked_builder;
 mod varint;
 use decode::{bad, take, word};
+use dispatch::Extension;
 use fori_core::{Error, FileDigest, HashKind, Id, Result};
 pub use stat::{Comparison, StatData, StatOptions, Timestamp};
 use std::ops::Range;
@@ -55,10 +57,6 @@ pub struct Entry<'a, H: HashKind> {
     pub stat: StatData,
 }
 
-struct Extension {
-    tag: [u8; 4],
-    payload: Range<usize>,
-}
 /// Physical index, possibly the delta half of a split index. Use `Image`
 /// to resolve a shared base and obtain logical slots.
 pub struct Index<H: HashKind> {
@@ -118,12 +116,8 @@ impl<H: HashKind> Index<H> {
             let tag: [u8; 4] = take(&mut data, 4)?.try_into().map_err(|_| bad())?;
             let len = word(&mut data)? as usize;
             let payload = extension::payload(&mut data, body.len(), len).ok_or_else(bad)?;
-            match &tag {
-                b"TREE" | b"REUC" | b"UNTR" | b"FSMN" | b"EOIE" | b"IEOT" | b"link" | b"sdir" => {
-                    extensions.push(Extension { tag, payload })
-                }
-                [b'A'..=b'Z', ..] => (),
-                _ => return Err(Error::unsupported("mandatory index extension")),
+            if !dispatch::record(&mut extensions, tag, payload) {
+                return Err(Error::unsupported("mandatory index extension"));
             }
         }
         let mut index = Self { bytes, version, end, checksum, layout, extensions, monitor: None };
@@ -170,7 +164,7 @@ impl<H: HashKind> Index<H> {
         self.version
     }
     pub fn extension(&self, tag: &[u8; 4]) -> Option<&[u8]> {
-        let ext = self.extensions.iter().find(|e| &e.tag == tag)?;
+        let ext = dispatch::first(&self.extensions, tag)?;
         self.bytes.get(ext.payload.clone())
     }
     pub fn cursor(&self) -> Cursor<'_, H> {
