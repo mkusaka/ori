@@ -678,6 +678,79 @@ def paired_peer(base, trace, target):
     check(set(private.glob('*.ref')) == {private / n for n in listing.read_text().splitlines()}, target)
 
 
+def verified_stack_peer(base, trace, algorithm, case, shared):
+    r = Repo(base, FORI, trace, True, algorithm=algorithm)
+    if FORI == r.upstream and case != 'clean':
+        return  # Displaced guards and native install boundaries.
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('worktree add -qb topic ../linked')
+    common = r.dot / 'reftable'
+    private = r.dot / 'worktrees/linked/reftable'
+    source, destination = (common, private) if shared else (private, common)
+    listing, guard = source / 'tables.list', source / 'tables.list.lock'
+    verify, create = ('refs/heads/check', 'refs/bisect/new') if shared else ('refs/bisect/check', 'refs/heads/new')
+    if case == 'same-stack':
+        create = verify.replace('/check', '/new')
+    command = '-C ../linked update-ref --stdin'
+    data = f'start\nverify {verify}\ncreate {create} HEAD\nprepare\ncommit\n'.encode()
+    hook = r.dot / 'hooks/reference-transaction'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_bytes(b'#!/bin/sh\nset -e\ncat >/dev/null\necho "$1" >>phases\n'
+                     b'if test "$1" = prepared && test -n "$REPLACE_LIST"; then mv "$PEER" "$REPLACE_LIST"; fi\n')
+    hook.chmod(0o755)
+
+    def image(directory):
+        return {p.name: (p.stat().st_ino, p.read_bytes()) for p in directory.iterdir() if p != guard}
+
+    before = image(destination)
+    expected = image(source)
+    peer = base / 'peer'
+
+    def copy_peer(path):
+        stamp = path.stat()
+        peer.write_bytes(path.read_bytes())
+        os.utime(peer, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        expected[path.name] = (peer.stat().st_ino, peer.read_bytes())
+
+    if case in ('staged', 'member', 'same-stack'):
+        def move():
+            if case != 'staged':
+                member = source / listing.read_text().splitlines()[0]
+                copy_peer(member)
+                peer.replace(member)
+                return
+            # The verified stack is unlocked only for the controlled peer.
+            guard.rename(peer)
+            try:
+                r.git(f'-C ../linked -c core.hooksPath=/dev/null update-ref -m peer {verify} HEAD^')
+                expected.update(image(source))
+            finally:
+                peer.rename(guard)
+
+        status = r.overlap(command, 'after-link ref', 'rev-parse HEAD', pause_candidate=True, stdin=data,
+                           held=(str(guard.relative_to(r.dot)),), receipt=move, success=(False, True))
+        check(status == (128, 0) and not r.errors, (status, r.errors, r.gated_stderr))
+        if case == 'staged':
+            check(r.git(f'-C ../linked rev-parse {verify}') == r.a.encode(), verify)
+    else:
+        if case == 'prepared':
+            copy_peer(listing)
+            r.env.update(PEER=str(peer), REPLACE_LIST=str(listing))
+        result = r.run(command, data=data, exe=FORI)
+        if case == 'prepared':
+            check(result.returncode == 128 and result.stdout == b'start: ok\n', result)
+        else:
+            check(result.returncode == 0 and result.stdout == b'start: ok\nprepare: ok\ncommit: ok\n', result)
+            check(r.git(f'-C ../linked rev-parse {create}') == r.b.encode(), create)
+    phases = (base / 'linked/phases').read_bytes().splitlines()
+    end = {'clean': [b'committed'], 'prepared': [b'aborted']}.get(case, [])
+    check(phases == [b'preparing', b'prepared'] + end, (case, shared, phases))
+    check(image(source) == expected and not guard.exists(), (case, shared))
+    if case != 'clean':
+        check(image(destination) == before, (case, shared, image(destination).keys()))
+    r.git('fsck --full --strict')
+
+
 def paired_cleanup(base, trace):
     r = Repo(base, FORI, trace, True)
     r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
@@ -2308,6 +2381,9 @@ if __name__ == '__main__':
             verify_guard_hooks(root / 'verify-guard' / algo, injection, algo)
             compaction_hooks(root / 'compact-hooks' / algo, injection, algo)
             late_compaction(root / 'late-compact' / algo, injection, algo)
+            for case in ('clean', 'prepared', 'staged', 'member', 'same-stack'):
+                for shared in (False, True):
+                    verified_stack_peer(root / 'verified' / algo / f'{case}-{shared}', injection, algo, case, shared)
             late_compaction_peer(root / 'late-peer' / algo, injection, algo)
             for writer in ('push', 'history', 'commit-amend', 'commit-staged'):
                 append_retry(root / 'append' / algo / writer, injection, algo, writer)

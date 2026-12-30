@@ -990,6 +990,132 @@ fn linked_reftable_locks_only_stacks_with_updates() -> Test {
 
 #[cfg(unix)]
 #[test]
+fn verification_rejects_a_cached_member_replaced_under_the_same_name() -> Test {
+    let repo = fixture("sha256", true, "verify-cache")?;
+    repo.git(&["pack-refs", "--all"]);
+    let git = repo.0.join(".git");
+    let dir = git.join("reftable");
+    let list = dir.join("tables.list");
+    let original = fs::read_to_string(&list)?;
+    let store = fori_refs::Reftable::<Sha256>::new(&git);
+    let name = RefName::new(b"refs/heads/side")?;
+    let old = store.resolve(name)?.id.ok_or("missing side")?;
+    repo.git(&["update-ref", "refs/heads/side", "HEAD"]);
+    repo.git(&["pack-refs", "--all"]);
+    let changed = fs::read_to_string(&list)?;
+    assert_eq!((original.lines().count(), changed.lines().count()), (1, 1));
+    fs::rename(dir.join(changed.trim_end()), dir.join(original.trim_end()))?;
+    fs::write(&list, &original)?;
+    let current = repo.git(&["rev-parse", "side"]);
+    assert_ne!(old, Id::parse(current.trim_ascii())?);
+    let edits =
+        [Edit { name, expected: Expected::Id(old), change: Change::Verify, follow: Follow::NoDeref, message: b"" }];
+    let mut hook = Recorder::default();
+    let result = store.prepare(Transaction {
+        edits: &edits,
+        committer: b"Test <test@example.org> 1700000000 +0000",
+        logs: LogPolicy::Normal,
+        hook: Some(&mut hook),
+    });
+    assert!(result.is_err());
+    drop(result);
+    assert!(!hook.0.split(|&b| b == b'\n').any(|s| s == b"prepared"));
+    assert!(!dir.join("tables.list.lock").exists());
+    assert_eq!(repo.git(&["rev-parse", "side"]), current);
+    repo.git(&["fsck", "--full", "--strict"]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn prepared_verification_keeps_its_locked_stack() -> Test {
+    use std::os::unix::fs::MetadataExt;
+    let names = ["refs/heads/candidate", "refs/bisect/candidate"];
+    for change in ["append", "list", "member", "lock", "edit", "unchanged"] {
+        for targets in [&names[..0], &names[..1], &names[1..], &names[..]] {
+            let repo = fixture("sha1", true, "verify-guard")?;
+            repo.git(&["worktree", "add", "-qb", "topic", "linked"]);
+            let common = repo.0.join(".git");
+            let private = common.join("worktrees/linked");
+            let store = fori_refs::Reftable::<Sha1>::with_common_dir(&private, &common);
+            let dir = private.join("reftable");
+            let list = dir.join("tables.list");
+            let guard = dir.join("tables.list.lock");
+            let member = dir.join(fs::read_to_string(&list)?.lines().next().ok_or("no private table")?);
+            let id = Id::parse(repo.git(&["rev-parse", "HEAD"]).trim_ascii())?;
+            let verify = Edit {
+                name: RefName::new(b"refs/bisect/absent")?,
+                expected: Expected::Missing,
+                change: Change::Verify,
+                follow: Follow::NoDeref,
+                message: b"",
+            };
+            let mut edits = vec![verify];
+            for name in targets {
+                edits.push(Edit { name: RefName::new(name.as_bytes())?, change: Change::Set(id), ..verify });
+            }
+            let mut hook = Recorder::default();
+            let prepared = store.prepare(Transaction {
+                edits: &edits,
+                committer: b"Test <test@example.org> 1700000000 +0000",
+                logs: LogPolicy::Normal,
+                hook: Some(&mut hook),
+            })?;
+            let saved = repo.0.join("saved");
+            match change {
+                "append" => {
+                    fs::rename(&guard, &saved)?;
+                    repo.git(&["-C", "linked", "update-ref", "refs/bisect/absent", "HEAD"]);
+                    fs::rename(&saved, &guard)?;
+                }
+                "edit" => fs::write(&guard, b"peer")?,
+                "unchanged" => (),
+                _ => {
+                    let path = match change {
+                        "lock" => &guard,
+                        "list" => &list,
+                        _ => &member,
+                    };
+                    let m = path.metadata()?;
+                    fs::copy(path, &saved)?;
+                    fs::File::open(&saved)?.set_modified(m.modified()?)?;
+                    fs::rename(&saved, path)?;
+                    assert_ne!(path.metadata()?.ino(), m.ino());
+                }
+            }
+            let image = || -> std::io::Result<_> {
+                let mut files = std::collections::BTreeMap::new();
+                for root in [&dir, &common.join("reftable")] {
+                    for entry in fs::read_dir(root)? {
+                        let path = entry?.path();
+                        if !path.ends_with("tables.list.lock") || change == "lock" && path == guard {
+                            files.insert(path.clone(), (path.metadata()?.ino(), fs::read(path)?));
+                        }
+                    }
+                }
+                Ok(files)
+            };
+            let before = image()?;
+            let result = prepared.commit();
+            assert_eq!(result.is_ok(), change == "unchanged", "{change} {targets:?}: {result:?}");
+            assert_eq!(hook.0.split(|&b| b == b'\n').any(|s| s == b"committed"), result.is_ok());
+            for name in &names {
+                let expected = (targets.contains(name) && result.is_ok()).then_some(id);
+                assert_eq!(store.resolve(RefName::new(name.as_bytes())?)?.id, expected);
+            }
+            if result.is_err() {
+                assert_eq!(image()?, before);
+            }
+            assert_eq!(guard.exists(), change == "lock");
+            assert!(!common.join("reftable/tables.list.lock").exists());
+            repo.git(&["fsck", "--full", "--strict"]);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn replaced_list_lock_cannot_publish_a_prepared_stack() -> Test {
     let repo = fixture("sha1", true, "replaced-list")?;
     let git = repo.0.join(".git");

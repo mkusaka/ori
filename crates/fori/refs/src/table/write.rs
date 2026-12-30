@@ -19,6 +19,7 @@ use std::{
 #[must_use]
 pub struct TablePrepared<'a> {
     publications: Vec<Pending>,
+    verified: Verification,
     bases: Option<Box<pair::Bases>>,
     settings: Settings,
     auto_compact: fn(&Path, Settings) -> super::compact::Outcome,
@@ -29,6 +30,42 @@ enum Pending {
     Verify(Lock),
     Write { dir: PathBuf, list: Lock, prefix: Vec<u8>, min: u64, index: u64, bytes: Vec<u8> },
 }
+// A verified stack can gate a publication in a different worktree stack.
+// Keep the generations, not a descriptor per immutable table.
+#[derive(Default)]
+struct Verification {
+    inputs: Vec<(PathBuf, fs::Metadata)>,
+    locks: Vec<(PathBuf, fs::Metadata)>,
+}
+
+impl Verification {
+    fn capture<H: HashKind>(&mut self, pending: &Pending, snapshot: &Snapshot<H>, verify: bool) -> Result<()> {
+        let lock = match pending {
+            Pending::Verify(lock) => lock,
+            Pending::Write { list, .. } if verify => list,
+            Pending::Write { .. } => return Ok(()),
+        };
+        let path = lock.path().with_file_name("tables.list");
+        let stamp = path.symlink_metadata().map_err(|e| Error::io("inspect tables.list", &path, e))?;
+        fori_core::verify_file(&path, &stamp, &snapshot.list)?;
+        let owner = lock.file().metadata().map_err(|e| Error::io("inspect list lock", lock.path(), e))?;
+        self.inputs.extend_from_slice(&snapshot.members);
+        self.inputs.push((path, stamp));
+        self.locks.push((lock.path().to_owned(), owner));
+        Ok(())
+    }
+
+    fn check(&self) -> Result<()> {
+        for (path, expected) in self.inputs.iter().chain(&self.locks) {
+            let current = path.symlink_metadata().map_err(|e| Error::io("inspect verified stack", path, e))?;
+            if !crate::files::same_generation(expected, &current) {
+                return Err(Error::invalid(format!("{} changed during reference verification", path.display())));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Publication {
     table: TempFile,
     path: PathBuf,
@@ -270,10 +307,15 @@ impl TablePrepared<'_> {
     pub fn abort(self) {
         drop(self);
     }
-    pub fn commit(mut self) -> Result<()> {
+    fn check_bases(&self) -> Result<()> {
         if let Some(bases) = &self.bases {
             bases.check(&self.publications)?;
         }
+        self.verified.check()
+    }
+
+    pub fn commit(mut self) -> Result<()> {
+        self.check_bases()?;
         let mut hook = self.hook.take();
         // A linked HEAD log and its shared branch must both be ready before either list moves.
         let mut additions = Vec::new();
@@ -296,11 +338,17 @@ impl TablePrepared<'_> {
             }
         }
 
+        // Staged list drafts have their own publication checks. Only unused locks stay unchanged.
+        self.verified.locks.retain(|(path, _)| guards.iter().any(|guard| guard.path() == path));
         let mut late = Ok(());
         match additions.as_mut_slice() {
-            [] => (),
-            [one] => one.stack.commit(&one.original)?,
+            [] => self.verified.check()?,
+            [one] => one.stack.commit_with(
+                |stack| stack.check_tables(&one.original).and_then(|()| self.verified.check()),
+                |_| Ok(()),
+            )?,
             [first, second] => {
+                self.verified.check()?;
                 let bases = self.bases.take().ok_or_else(|| Error::invalid("missing paired list generations"))?;
                 late =
                     pair::commit(first, second, *bases, self.settings)?.discard(&first.original).inspect_err(|error| {
@@ -812,6 +860,7 @@ impl<H: HashKind> Reftable<H> {
         };
         let mut prepared = TablePrepared {
             publications: vec![pending],
+            verified: Verification::default(),
             bases: None,
             settings: self.settings,
             auto_compact: super::compact::auto::<H>,
@@ -838,6 +887,7 @@ impl<H: HashKind> Reftable<H> {
         tx.begin_log(name, message)?;
         let mut prepared = TablePrepared {
             publications: Vec::new(),
+            verified: Verification::default(),
             bases: None,
             settings: self.settings,
             auto_compact: super::compact::auto::<H>,
@@ -878,6 +928,7 @@ impl<H: HashKind> Reftable<H> {
         if tx.edits.is_empty() {
             let mut prepared = TablePrepared {
                 publications: Vec::new(),
+                verified: Verification::default(),
                 bases: None,
                 settings: self.settings,
                 auto_compact: super::compact::auto::<H>,
@@ -910,6 +961,8 @@ impl<H: HashKind> Reftable<H> {
         let index = if need_shared { snapshot.max } else { current.max }.checked_add(1).ok_or_else(overflow)?;
         let (mut delta, lines) = view.plan(&mut tx, index, self.settings, None, rejected)?;
         let mut publications = Vec::new();
+        let mut verified = Verification::default();
+        let verify = tx.edits.iter().any(|edit| edit.change == Change::Verify);
         if let Some(lock) = current_lock {
             let local_index = current.max.checked_add(1).ok_or_else(overflow)?;
             let mut private = Delta::<H>::default();
@@ -920,10 +973,14 @@ impl<H: HashKind> Reftable<H> {
                 let key = if line.is_some() { Reverse(local_index) } else { rev };
                 private.logs.insert((name, key), line);
             }
-            publications.push(self.pending(lock, current, local_index, &private, self.settings)?);
+            let pending = self.pending(lock, current, local_index, &private, self.settings)?;
+            verified.capture(&pending, current, verify)?;
+            publications.push(pending);
         }
         if let Some(list) = list {
-            publications.push(shared.pending(list, &snapshot, index, &delta, self.settings)?);
+            let pending = shared.pending(list, &snapshot, index, &delta, self.settings)?;
+            verified.capture(&pending, &snapshot, verify)?;
+            publications.push(pending);
         } else if !delta.refs.is_empty() || !delta.logs.is_empty() {
             return Err(Error::invalid("unlocked shared reference update"));
         }
@@ -933,17 +990,18 @@ impl<H: HashKind> Reftable<H> {
         let mut prepared = TablePrepared {
             bases: None,
             publications,
+            verified,
             settings: self.settings,
             auto_compact: super::compact::auto::<H>,
             hook: tx.hook,
             lines,
         };
         prepared.bases = pair::Bases::capture(&prepared.publications)?;
+        // Never offer a displaced cached member to the prepared hook.
+        prepared.verified.check()?;
         notify(&mut prepared.hook, Phase::Prepared, &prepared.lines)?;
         // Do not acknowledge prepare or release the caller to publish other effects after a hook changed a base.
-        if let Some(bases) = &prepared.bases {
-            bases.check(&prepared.publications)?;
-        }
+        prepared.check_bases()?;
         Ok(prepared)
     }
 }

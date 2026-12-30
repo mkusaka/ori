@@ -63,6 +63,7 @@ fn reload<T>(mut attempt: impl FnMut() -> Result<Option<T>>) -> Result<T> {
 #[derive(Default)]
 struct Snapshot<H: HashKind> {
     list: Vec<u8>,
+    members: Vec<(PathBuf, fs::Metadata)>,
     min: Option<u64>,
     max: u64,
     tombstones: Option<encode::Delta<H>>,
@@ -193,8 +194,21 @@ impl<H: HashKind> Reftable<H> {
                 if verify && file.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
                     return Err(Error::corrupt("invalid table file type"));
                 }
-                match fs::read(&file) {
-                    Ok(data) => next.apply(&data)?,
+                match fori_core::open_regular(&file) {
+                    Ok((input, stamp)) => {
+                        use std::io::Read;
+                        // A cached snapshot must identify the inputs it actually decoded.
+                        let mut data = Vec::new();
+                        input
+                            .take(stamp.len().saturating_add(1))
+                            .read_to_end(&mut data)
+                            .map_err(|e| Error::io("read reftable", &file, e))?;
+                        if data.len() as u64 != stamp.len() {
+                            return Err(Error::invalid("reftable changed while reading"));
+                        }
+                        next.apply(&data)?;
+                        next.members.push((file, stamp));
+                    }
                     Err(e)
                         if e.kind() == std::io::ErrorKind::NotFound && fs::read(&path).is_ok_and(|new| new != list) =>
                     {
