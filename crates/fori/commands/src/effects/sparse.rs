@@ -1,30 +1,27 @@
 //! Hold the second half of the sparse transition across the worktree update.
-use crate::config::{Matcher, Outcome, Request, edit};
-use fori_core::{ClosedLock, Error, FileMode, Lock, Result};
-use std::{
-    fs,
-    io::{ErrorKind, Write},
-    path::{Path, PathBuf},
+use crate::{
+    bounded::Budget,
+    config::{Matcher, Outcome, Request, edit},
+    prune_packed::Stamp,
 };
+use fori_core::{ClosedLock, Error, FileMode, Lock, Result, verify_file};
+use std::{fs, io::Write, os::unix::fs::MetadataExt, path::PathBuf};
 
 pub(crate) struct File {
     path: PathBuf,
     before: Option<Vec<u8>>,
+    original: Option<fs::Metadata>,
     after: Vec<u8>,
-}
-
-fn read(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => crate::sparse_checkout::read_rules(path).map(Some),
-        Ok(_) => Err(Error::invalid("expected a regular sparse-checkout metadata file")),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::io("stat", path, e)),
-    }
 }
 
 impl File {
     pub(crate) fn config(path: PathBuf, pairs: &[(&[u8], bool)]) -> Result<Self> {
-        let before = read(&path)?;
+        let (before, original) = if Stamp::get(&path)?.is_some() {
+            let (bytes, meta) = Budget::new(100 * 1024 * 1024 - 1).regular_file(&path)?;
+            (Some(bytes), Some(meta))
+        } else {
+            (None, None)
+        };
         let mut after = before.clone().unwrap_or_default();
         let mut output = Vec::new();
         for &(key, enabled) in pairs {
@@ -37,20 +34,54 @@ impl File {
             std::mem::swap(&mut after, &mut output);
         }
         fori_repo::parse(&after, |_, _| Ok(()))?;
-        Ok(Self { path, before, after })
+        Ok(Self { path, before, original, after })
     }
 
-    fn lock(self) -> Result<ClosedLock> {
-        let mut lock = Lock::take(&self.path, FileMode::Normal)?;
-        if read(&self.path)? != self.before {
-            return Err(Error::invalid("sparse-checkout metadata changed during preflight"));
+    fn check(&self) -> Result<()> {
+        if let (Some(meta), Some(bytes)) = (&self.original, &self.before) {
+            verify_file(&self.path, meta, bytes)?;
         }
-        if self.before.is_some() {
-            let permissions = fs::metadata(&self.path).map_err(|e| Error::io("stat", &self.path, e))?.permissions();
-            lock.file().set_permissions(permissions).map_err(|e| Error::io("chmod", &self.path, e))?;
+        if Stamp::get(&self.path)? != self.original.as_ref().map(Stamp::from_metadata) {
+            return Err(Error::invalid("sparse-checkout metadata changed during update"));
+        }
+        Ok(())
+    }
+
+    fn lock(mut self) -> Result<Pending> {
+        let mut lock = Lock::take(&self.path, FileMode::Normal)?;
+        // The pattern parser supplies bytes, not a generation. Bind them under the lock.
+        if self.before.is_some() && self.original.is_none() {
+            self.original = Some(self.path.symlink_metadata().map_err(|e| Error::io("stat", &self.path, e))?);
+        }
+        self.check()?;
+        if let Some(meta) = &self.original {
+            lock.file().set_permissions(meta.permissions()).map_err(|e| Error::io("chmod", &self.path, e))?;
         }
         lock.write_all(&self.after).map_err(|e| Error::io("write", &self.path, e))?;
-        lock.close()
+        let (lock, draft) = lock.close_sealed()?;
+        Ok(Pending { file: self, lock, draft })
+    }
+}
+
+struct Pending {
+    file: File,
+    lock: ClosedLock,
+    draft: fs::Metadata,
+}
+
+impl Pending {
+    fn check(&self) -> Result<()> {
+        verify_file(self.lock.path(), &self.draft, &self.file.after)?;
+        let current = self.lock.path().symlink_metadata().map_err(|e| Error::io("stat", self.lock.path(), e))?;
+        if current.nlink() != 1 || Stamp::from_metadata(&self.draft) != Stamp::from_metadata(&current) {
+            return Err(Error::invalid("sparse-checkout lock changed during update"));
+        }
+        self.file.check()
+    }
+
+    fn publish(self) -> Result<()> {
+        self.check()?;
+        if self.file.before.is_some() { self.lock.commit() } else { self.lock.commit_new() }
     }
 }
 
@@ -66,7 +97,7 @@ impl Update {
         Self { config, patterns: None, disable }
     }
     pub(crate) fn patterns(&mut self, path: PathBuf, before: Option<Vec<u8>>, after: Vec<u8>) {
-        self.patterns = Some(File { path, before, after });
+        self.patterns = Some(File { path, before, original: None, after });
     }
 
     pub(crate) fn start(self) -> Result<Finish> {
@@ -88,18 +119,23 @@ impl Update {
         if self.disable {
             return Ok(Finish(config));
         }
-        for lock in config {
-            lock.commit()?;
+        if let Some(patterns) = &patterns {
+            patterns.check()?;
         }
+        Finish(config).publish()?;
         Ok(Finish(patterns.into_iter().collect()))
     }
 }
 
-pub(crate) struct Finish(Vec<ClosedLock>);
+pub(crate) struct Finish(Vec<Pending>);
 impl Finish {
     pub(crate) fn publish(self) -> Result<()> {
-        for lock in self.0 {
-            lock.commit()?;
+        // Do not move the first config if a hook already invalidated the second.
+        for pending in self.0.iter().skip(1) {
+            pending.check()?;
+        }
+        for pending in self.0 {
+            pending.publish()?;
         }
         Ok(())
     }

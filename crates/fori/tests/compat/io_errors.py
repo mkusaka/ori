@@ -1512,6 +1512,13 @@ def effects(opts, trial):
         import midx_faults
         import pending_merge
         import resolution_retirement
+        if 'sparse-set' in opts.effects:
+            import sparse_metadata
+            try:
+                sparse_metadata.controls(opts, base/'sparse-metadata')
+            except Exception as exc:
+                failures += 1
+                print('FAIL sparse metadata', repr(exc), flush=True)
         from retirement import LEGACY, gitfile_trials, legacy_trials, relink_trials
         for writer, cases, trials in (('commit-staged', commit_retirement.CASES, commit_retirement.trials),
                                       ('commit-staged', index_retirement.CASES, index_retirement.trials),

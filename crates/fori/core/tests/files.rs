@@ -143,6 +143,34 @@ fn replaced_lock_is_not_published_or_used_for_rollback() -> Test {
 }
 
 #[test]
+fn sealed_publication_and_cleanup_refuse_late_edits() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-sealed-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    for action in ["drop", "publish", "new"] {
+        let target = dir.join(action);
+        let mut lock = Lock::take(&target, FileMode::Private)?;
+        lock.write_all(b"draft")?;
+        let (lock, stamp) = lock.close_sealed()?;
+        let path = lock.path().to_owned();
+        fori_core::verify_file(&path, &stamp, b"draft")?;
+        fs::write(&path, b"later edit")?;
+        match action {
+            "publish" => assert!(lock.commit().is_err()),
+            "new" => assert!(lock.commit_new().is_err()),
+            _ => drop(lock),
+        }
+        assert!(!target.exists());
+        assert_eq!(fs::read(&path)?, b"later edit");
+    }
+    let lock = Lock::take(&dir.join("shared"), FileMode::Private)?;
+    fs::hard_link(lock.path(), dir.join("other"))?;
+    assert!(lock.close_sealed().is_err());
+    assert!(dir.join("shared.lock").exists());
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn private_index_cleanup_stops_following_edits_after_seal() -> Test {
     let dir = std::env::temp_dir().join(format!("fori-private-index-{}", std::process::id()));
     fs::create_dir(&dir)?;
