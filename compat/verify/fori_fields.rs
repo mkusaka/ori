@@ -37,6 +37,13 @@ mod extension;
 #[path = "../../crates/fori/index/src/sections.rs"]
 mod sections;
 mod handoff;
+#[path = "../../crates/fori/index/src/offsets/table.rs"]
+mod table;
+#[path = "../../crates/fori/index/src/metadata.rs"]
+mod metadata;
+mod retained_rows;
+mod restart_lookup;
+mod observed;
 use stat::StatData;
 use vstd::prelude::*;
 verus! {

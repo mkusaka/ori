@@ -1915,6 +1915,9 @@ PROOFS = [
         ("project", PLAIN_PROJECTION, "fields.stat, word", "body, word", "assertion failed"),
         ("project", PLAIN_PROJECTION, "span.extra, valid)", "span.extra, !valid)", "assertion failed"),
         ("project", PLAIN_PROJECTION, "let header = first - at;", "let header = first;", "assertion failed"),
+        ("span", INDEX_STORAGE, "offset: offset as u32", "offset: name as u32", "postcondition not satisfied"),
+        ("read", INDEX_TABLE, "!matches(pos, offset)", "!matches(0, offset)", "postcondition not satisfied"),
+        ("positions", V4_FIELDS, "12 + input.len() - row.remaining;", "input.len() - row.remaining;", "invariant not satisfied at end of loop body"),
     ]),
     ("F79", "verus", "compat/verify/fori_envelope.rs", set(), [
         ("word", INDEX_ENVELOPE, "(s[at] as u32) * 0x1000000", "(s[at] as u32) * 0x10000", "postcondition not satisfied"),

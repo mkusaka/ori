@@ -5,6 +5,33 @@ use vstd::prelude::*;
 
 verus! {
 
+pub(super) fn positions<'a>(body: &[u8], input: &'a [u8], width: u8, count: usize)
+    -> (ret: Option<(Vec<usize>, &'a [u8])>)
+    requires 12 <= body.len() <= u32::MAX, input@ == body@.skip(12),
+    ensures ret is Some ==> ({
+        let (at, rest) = ret->Some_0;
+        &&& at.len() == count
+        &&& rest@.len() <= input.len() && rest@ == input@.skip(input.len() - rest.len())
+        &&& exists|rows: Seq<Row>| #[trigger] partition(input@, width, rows, rest@) && rows.len() == count &&
+            forall|j: int| 0 <= j < count ==> #[trigger] at@[j] == body.len() - rows[j].1
+    }),
+{
+    let (rows, rest) = collect(input, width, count)?;
+    let mut at = Vec::new();
+    while at.len() < count
+        invariant
+            12 <= body.len() <= u32::MAX, input@ == body@.skip(12),
+            at.len() <= count == rows.len(), partition(input@, width, rows@, rest@),
+            forall|j: int| 0 <= j < at.len() ==> #[trigger] at@[j] == body.len() - rows@[j].1,
+        decreases count - at.len(),
+    {
+        let span = project(body, width, &rows, rest, at.len(), false);
+        at.push(span.offset as usize);
+    }
+    assert(partition(input@, width, rows@, rest@));
+    Some((at, rest))
+}
+
 spec fn offset(body: Seq<u8>, row: Row) -> int { body.len() - row.1 }
 
 spec fn header_len(width: u8, bits: u16) -> int {

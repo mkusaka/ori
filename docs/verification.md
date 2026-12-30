@@ -3191,7 +3191,8 @@ cannot repair a disagreement at a restart in the first table.
 
 This assumes the generated IEOT starts at the supplied row cut and uses
 F119's framing assumptions for the remaining records. F124 covers disabled
-generation. Neither proof derives row offsets or verifies the outer checksum. The regression places good and misplaced tables in both
+generation. Neither proof derives row offsets or verifies the outer
+checksum. The regression places good and misplaced tables in both
 orders around a monitor and an unknown optional extension, rebuilds EOIE
 and the checksum, and checks that only the first table controls acceptance.
 
@@ -3217,6 +3218,35 @@ in the monitor, digest or trailer cannot supply a restart table. The proof
 checks lookup, not the enclosing `Index::blocks` branch. A Rust regression
 reopens splices with acceleration disabled or zero or one surviving row,
 then contrasts a nested IEOT header with a real empty record.
+
+### F125 — check restart offsets against decoded rows (F44/F77)
+
+`compat/verify/observed.rs` checks the reader side without a caller-supplied
+position vector. It opens the envelope, uses the declared version and count
+and the production name budget, and measures rows from the bytes after the
+12-byte header. The same scan supplies both the observations and the cursor
+for `envelope::finish`. The checksum trailer is not part of the body.
+
+For v2/v3, `plain_projection::positions` takes the offset from each F100
+compact span, including relative padding between rows. For v4,
+`v4_fields::positions` uses F99's measured header and name boundaries and
+`storage::span`. In both cases every observation equals the body length
+minus the bytes remaining at that ordinal, not an offset into the names.
+
+F81's wire search identifies the first IEOT returned by `metadata::get`.
+F44 and F77 share `restart_lookup.rs`, which calls production `table::read`.
+For every accepted pair its offset equals the scan observation at the sum
+of prior counts. Starts increase from zero and the last count reaches the
+header count. No generated block width or ordering of input offsets is
+assumed. A regression checks hand-calculated plain and compressed positions,
+including two stages of one path, and substitutes neighboring row starts,
+the extension cut and a trailer-width displacement.
+
+This is conditional on successful field and extension scans and a present,
+accepted table. It checks the field-level scan adapters, not the enclosing
+`Layout::read` or `Index::blocks`, path policy, independent decoding of a
+v4 block, checksum validity or equality with a particular writer's offsets.
+The observation vector is proof-only.
 
 ## Properties
 

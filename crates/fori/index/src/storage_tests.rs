@@ -2151,6 +2151,39 @@ fn untracked_all_invalidates_only_the_containing_directory() -> Result<()> {
 }
 
 #[test]
+fn offset_table_uses_decoded_boundaries_before_the_first_extension() -> Result<()> {
+    let rows: &[(&[u8], u8)] = &[(b"aa", 0), (b"bbbbbbbbb", 0), (b"c", 1), (b"c", 3)];
+    // Plain rows round up separately. The last v4 row has an empty suffix.
+    for (version, starts, cut) in [(3, [12, 84, 156, 220], 284), (4, [12, 78, 151, 216], 280)] {
+        let mut body = encoded(version, rows)?;
+        body.truncate(body.len() - Sha1::LEN);
+        assert_eq!(body.len(), cut);
+        body.extend_from_slice(b"TEST\0\0\0\x08IEOT\0\0\0\0");
+        body.extend_from_slice(b"IEOT\0\0\0\x1c");
+        for candidate in [starts[2], starts[1], starts[3], cut, starts[2] + Sha1::LEN] {
+            let mut bytes = body.clone();
+            for word in [1, starts[0], 1, starts[1], 1, candidate, 2] {
+                bytes.extend_from_slice(&(word as u32).to_be_bytes());
+            }
+            encode::finish::<Sha1>(&mut bytes, 0, false)?;
+            let index = Index::<Sha1>::parse(bytes)?;
+            index.verify_checksum()?;
+            assert_eq!(index.end, cut);
+            for (i, expected) in starts.iter().enumerate() {
+                assert_eq!(index.offset(i)?, *expected);
+                assert_eq!(index.row(i)?.stage, rows[i].1);
+            }
+            if candidate == starts[2] {
+                assert_eq!(index.blocks()?, [0, 1, 2]);
+            } else {
+                assert!(index.blocks().is_err());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn offset_table_requires_exact_row_starts_and_complete_coverage() -> Result<()> {
     let mut bytes = encoded(4, &[(b"aa", 0), (b"ab", 0), (b"ac", 0)])?;
     let original = Index::<Sha1>::parse(bytes.clone())?;

@@ -265,6 +265,50 @@ pub(super) fn check(input: &[u8], width: u8, count: usize, limit: usize) -> (ret
     Some(cursor.data)
 }
 
+// F125: project each measured start before the final extension lookup.
+pub(super) closed spec fn measured(input: &[u8], width: u8, limit: usize, at: Seq<usize>, rest: &[u8]) -> bool {
+    let initial = Cursor { data: input, width, used: 0, limit };
+    exists|rows: Seq<Row>, current: Cursor| #[trigger] wire(rows, initial, current) &&
+        valid(rows, current) && current.data == rest && rows.len() == at.len() &&
+        forall|j: int| 0 <= j < rows.len() ==> #[trigger] at[j] == 12 + input.len() - rows[j].remaining
+}
+
+pub(super) fn positions(input: &[u8], width: u8, count: usize, limit: usize)
+    -> (ret: Option<(Vec<usize>, &[u8])>)
+    requires 12 + input.len() <= u32::MAX, limit <= u32::MAX,
+    ensures ret is Some ==> ({
+        let (at, rest) = ret->Some_0;
+        &&& at.len() == count && measured(input, width, limit, at@, rest)
+        &&& rest.len() <= input.len() && rest@ == input@.skip(input.len() - rest.len())
+    }),
+{
+    let (rows, current) = collect(input, width, count, limit)?;
+    let initial = Cursor { data: input, width, used: 0, limit };
+    proof { prefix(rows@, initial, current); }
+    let mut at = Vec::new();
+    while at.len() < count
+        invariant
+            12 + input.len() <= u32::MAX, limit <= u32::MAX,
+            initial == (Cursor { data: input, width, used: 0, limit }),
+            at.len() <= count == rows.len() <= u32::MAX,
+            scan::chain(read, rows@, initial, current), valid(rows@, current), current.limit == limit,
+            forall|j: int| 0 <= j < at.len() ==> #[trigger] at@[j] == 12 + input.len() - rows@[j].remaining,
+        decreases count - at.len(),
+    {
+        let j = at.len();
+        proof {
+            locate(rows@, initial, current, j as int);
+            assert(stored(rows@, j as int));
+        }
+        let row = rows[j];
+        let start = 12 + input.len() - row.remaining;
+        let span = storage::span(start, row.start, row.len, row.bits, row.extra);
+        at.push(span.offset as usize);
+    }
+    assert(wire(rows@, initial, current));
+    Some((at, current.data))
+}
+
 // F99: keep row starts relative to the end until the body is known.
 spec fn after(rows: Seq<Row>, current: Cursor, j: int) -> int {
     if j+1 == rows.len() { current.data@.len() as int } else { rows[j+1].remaining as int }
