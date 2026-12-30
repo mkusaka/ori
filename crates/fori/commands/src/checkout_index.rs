@@ -407,7 +407,17 @@ pub(super) fn preflight_tree<H: HashKind>(
     Ok(())
 }
 
-type Recipe = (Option<(Smudge, fori_work::CheckoutEol)>, Option<Vec<u8>>);
+pub(super) type Recipe = (Option<(Smudge, fori_work::CheckoutEol)>, Option<Vec<u8>>);
+
+pub(super) fn recipe(attrs: &fori_repo::Resolved<'_>, config: &fori_repo::Conversion) -> Result<Recipe> {
+    let (builtin, filter) = Smudge::recipe(attrs, config)?;
+    let driver = match filter {
+        fori_repo::Attribute::Value(name) if config.driver(name).is_some() => Some(name.to_owned()),
+        _ => None,
+    };
+    Ok((builtin, driver))
+}
+
 pub(super) struct Prepared<H: HashKind> {
     pub(super) source: Option<fori_core::Id<H>>,
     pub(super) reference: Option<Vec<u8>>,
@@ -573,11 +583,25 @@ impl<H: HashKind> Prepared<H> {
         ctx: &Context<'_>,
         base: &Snapshot<H>,
         plan: &Plan<'_, H>,
-        mut load: impl FnMut(Id<H>, &mut Vec<u8>) -> Result<()>,
+        load: impl FnMut(Id<H>, &mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         if !self.has_filters() {
             return Ok(());
         }
+        self.preconvert(ctx, base, plan, load)
+    }
+
+    pub(super) fn recipes(&self) -> &[Recipe] {
+        &self.recipes
+    }
+
+    pub(super) fn preconvert(
+        &mut self,
+        ctx: &Context<'_>,
+        base: &Snapshot<H>,
+        plan: &Plan<'_, H>,
+        mut load: impl FnMut(Id<H>, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
         let config = &ctx.repo.policies()?.conversion;
         if plan.files.len() > 128
             || self
@@ -780,12 +804,7 @@ pub(super) fn prepare_with_attributes<H: HashKind>(
                 (_, _, Some(attrs)) => attrs.query(path.as_bytes(), false)?,
                 _ => return Err(Error::invalid("missing attribute source")),
             };
-            let (builtin, filter) = Smudge::recipe(&resolved, config)?;
-            let driver = match filter {
-                fori_repo::Attribute::Value(name) if config.driver(name).is_some() => Some(name.to_owned()),
-                _ => None,
-            };
-            (builtin, driver)
+            recipe(&resolved, config)?
         } else {
             (None, None)
         };
@@ -845,6 +864,27 @@ fn populate_range<H: HashKind>(
     writer.write(&[] as &[&[u8]])
 }
 
+/// Write already prepared bytes, retaining them for exact partial-write cleanup.
+pub(super) fn write_bodies<H: HashKind>(
+    tree: &Worktree,
+    plan: &Plan<'_, H>,
+    bodies: &[impl AsRef<[u8]> + Sync],
+) -> Result<Vec<StatData>> {
+    if bodies.len() != plan.files.len() {
+        return Err(Error::invalid("checkout body count"));
+    }
+    let failed = |stats: &[StatData]| {
+        for (((path, _), &stat), data) in plan.files.iter().zip(stats).zip(bodies) {
+            discard_filtered(tree, path.as_bytes(), stat, data.as_ref());
+        }
+    };
+    let mut remaining = bodies;
+    tree.execute_pages(plan, failed, |files, writer| {
+        let page = remaining.split_off(..files.len()).ok_or_else(|| Error::invalid("checkout batch"))?;
+        writer.write(page)
+    })
+}
+
 /// A path checkout reports successful entries even after a missing blob or
 /// an omitted filter response. A partial result never carries index stats.
 pub(super) fn materialize_paths<H: HashKind>(
@@ -859,17 +899,7 @@ pub(super) fn materialize_paths<H: HashKind>(
     let mut failed = 0usize;
     let Prepared { source, recipes, reference, delay, refreshed, filtered } = prepared;
     if let Some(bodies) = filtered {
-        let failed = |stats: &[StatData]| {
-            for (((path, _), &stat), data) in plan.files.iter().zip(stats).zip(bodies.iter()) {
-                discard_filtered(tree, path.as_bytes(), stat, data);
-            }
-        };
-        let mut remaining = bodies.as_ref();
-        let stats = tree.execute_pages(plan, failed, |files, writer| {
-            let page = remaining.split_off(..files.len()).ok_or_else(|| Error::invalid("filtered checkout batch"))?;
-            writer.write(page)
-        })?;
-        return Ok((stats, ExitStatus::Success));
+        return Ok((write_bodies(tree, plan, &bodies)?, ExitStatus::Success));
     }
     let store = refreshed.as_ref().unwrap_or(store);
     // The writer has not returned to its caller to publish an index yet.

@@ -78,6 +78,43 @@ def read_tree_editor(base, trace):
         check(not r.errors, r.errors)
 
 
+def patch_filters(base, trace):
+    for case in ('rules', 'failure', 'peer', 'index', 'process'):
+        r = Repo(base/case, FORI, trace, False)
+        one, two = r.root/'one', r.root/'two'
+        one.write_bytes(b'first edit\n')
+        two.write_bytes(b'second edit\n')
+        rules = r.dot/'info/attributes'
+        rules.write_text('* filter=view\n')
+        r.git('config filter.view.required true')
+        r.git('config filter.view.clean cat')
+        action = {'failure': 'exit 1', 'peer': 'echo peer >one',
+                  'index': 'cp .git/index .git/new && mv .git/new .git/index'}.get(case, ':')
+        script = f'echo %f >>.git/calls; if test %f = two; then {action}; fi; cat'
+        r.git(['config', 'filter.view.smudge', script])
+        before = (r.dot/'index').read_bytes()
+        cmd = 'restore -p -- one two'
+        answers = b'y\ny\n'
+        calls = r.dot/'calls'
+        if case == 'rules':
+            r.overlap(cmd, 'after-create index.lock', 'rev-parse HEAD', stdin=answers, pause_candidate=True,
+                      held=['index.lock'], receipt=lambda: rules.write_text('* text eol=crlf\n'), success=(False, True))
+            check(not r.errors and not calls.exists(), (case, r.errors))
+        else:
+            if case == 'process':
+                r.git(['config', 'filter.view.process', 'echo started >>.git/calls; exit 1'])
+            p = r.run(cmd, answers, exe=FORI)
+            check(p.returncode == 128, (case, p.stderr))
+            if case == 'process':
+                check(not calls.exists() and not p.stdout, case)
+            else:
+                check(calls.read_text().splitlines() == ['one', 'two'], case)
+        check(one.read_bytes() == (b'peer\n' if case == 'peer' else b'first edit\n'), case)
+        check(two.read_bytes() == b'second edit\n' and (r.dot/'index').read_bytes() == before, case)
+        check(not (r.dot/'index.lock').exists(), case)
+        r.git('fsck --strict')
+
+
 def path_editor(base, trace):
     for i, (cmd, change) in enumerate((
         ('restore .', 'replace'),
@@ -217,6 +254,8 @@ def main():
             require_dynamic(exe, trace, root)
         directory_editor(root/'directories', trace)
         print('Forced replacements and sparse cleanup kept late directory edits')
+        patch_filters(root/'patch-filters', trace)
+        print('Interactive conversion refused stale rules and preserved peer edits before removal')
         path_editor(root/'paths', trace)
         print('Path checkout kept peer changes before and during removals')
         reset_patterns(root/'reset-patterns', trace)

@@ -544,7 +544,13 @@ impl Worktree {
 
     /// The caller owns the private staging directory and keeps it pinned until release.
     pub fn save_merge_inputs<H: HashKind>(&mut self, dir: File, location: &Path, plan: &Plan<'_, H>, proven: &[bool]) {
-        self.preimages = Some(super::preimages::Preimages::new(dir, location.to_owned(), plan, proven));
+        self.preimages = Some(super::preimages::Preimages::new(dir, location.to_owned(), plan, proven, false));
+    }
+
+    /// Unselected hunks cannot be recovered from an index blob. Never fall
+    /// back to unlinking their only copy when a private move fails.
+    pub fn save_patch_inputs<H: HashKind>(&mut self, dir: File, location: &Path, plan: &Plan<'_, H>, keep: &[bool]) {
+        self.preimages = Some(super::preimages::Preimages::new(dir, location.to_owned(), plan, keep, true));
     }
 
     /// A later removal or directory creation can fail before any output is
@@ -559,7 +565,7 @@ impl Worktree {
         }
     }
 
-    pub fn release_merge_inputs(&mut self, published: bool) -> Result<()> {
+    pub fn release_inputs(&mut self, published: bool) -> Result<()> {
         self.preimages.take().map_or(Ok(()), |saved| saved.release(published))
     }
 
@@ -1218,9 +1224,12 @@ impl Worktree {
                 let _ = stderr.write_all(b"'\n");
             }
         }
-        if failures
-            .iter()
-            .any(|error| matches!(error.reason(), fori_core::Reason::Io { action: "write file" | "close file", .. }))
+        // A peer can fill a retired patch path before exclusive create. Recover
+        // the other proven outputs even when no write or close was attempted there.
+        if !failures.is_empty() && self.preimages.as_ref().is_some_and(|saved| saved.patch)
+            || failures.iter().any(|error| {
+                matches!(error.reason(), fori_core::Reason::Io { action: "write file" | "close file", .. })
+            })
         {
             failed(&stats);
         }

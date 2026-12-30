@@ -9,6 +9,68 @@ import writers
 from overlap import FORI, Repo, argv, build_trace, check, require_dynamic
 
 
+def partial_hunks(base, trace, filtered):
+    seed = Repo(base/'seed', FORI, trace, False)
+    names = ('one', 'two')
+    original = b''.join(b'%02d\n' % i for i in range(20))
+    for name in names:
+        (seed.root/name).write_bytes(original)
+    seed.git('commit -qam base')
+    if filtered:
+        (seed.dot/'info/attributes').write_text('* text eol=crlf filter=view\n')
+        seed.git('config filter.view.required true')
+        seed.git('config filter.view.clean cat')
+        seed.git(['config', 'filter.view.smudge', 'echo %f >>.git/receipt; cat'])
+        original = original.replace(b'\n', b'\r\n')
+    dirty = original.replace(b'03', b'first').replace(b'18', b'unsaved')
+    for name in names:
+        (seed.root/name).write_bytes(dirty)
+    cmd = 'restore -p -- one two'
+    args = argv(FORI, cmd)
+    answers = b'y\nn\ny\nn\n'
+    control = Repo(base/'control', FORI, trace, False, seed=seed)
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, 'restore')
+    check(not p.returncode, p.stderr)
+    expected = dirty.replace(b'first', b'03')
+    check(all((control.root/n).read_bytes() == expected for n in names), 'wrong selected hunks')
+    for op, leaf in [('rename', '1'), ('write', 'one'), ('close', 'two')]:
+        site = next(s for s in sites if s[0] == op and s[2] == leaf)
+        r = Repo(base/op, FORI, trace, False, seed=seed)
+        files = [r.root/n for n in names]
+        before = (r.dot/'index').read_bytes()
+        inodes = [file.stat().st_ino for file in files]
+        error = errno.ENOSPC if op == 'write' else errno.EIO
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, error), 'restore', full=op == 'write')
+        check(p.returncode and (r.dot/'index').read_bytes() == before, (site, p.stderr))
+        check(not list(r.dot.glob('.fori-stage-*')) and not (r.dot/'index.lock').exists(), site)
+        check([file.stat().st_ino for file in files] == inodes and all(file.read_bytes() == dirty for file in files), site)
+        if filtered:
+            check((r.dot/'receipt').read_text().splitlines() == list(names), 'replayed patch filter')
+        r.run(cmd, answers, exe=FORI).check_returncode()
+        check(all(file.read_bytes() == expected for file in files), (site, 'lost rejected hunks'))
+        r.git('fsck --strict')
+
+    # A peer fills the first gap before exclusive creation. Keep the disputed
+    # original privately; the second input must return to its original name.
+    r = Repo(base/'peer', FORI, trace, False, seed=seed)
+    before = (r.dot/'index').read_bytes()
+    one, two = r.root/'one', r.root/'two'
+    first, second = one.stat().st_ino, two.stat().st_ino
+
+    def fill_gap():
+        check(not one.exists() and not two.exists(), 'missed patch retirement')
+        one.write_bytes(b'peer\n')
+
+    r.overlap(cmd, 'create one', 'rev-parse HEAD', stdin=answers, pause_candidate=True,
+              held=['index.lock'], receipt=fill_gap, success=(False, True))
+    check(not r.errors and one.read_bytes() == b'peer\n', r.errors)
+    saved, = r.dot.glob('.fori-stage-*/*')
+    check(saved.stat().st_ino == first and saved.read_bytes() == dirty, 'lost disputed patch input')
+    check(two.stat().st_ino == second and two.read_bytes() == dirty, 'lost sibling patch input')
+    check((r.dot/'index').read_bytes() == before and not (r.dot/'index.lock').exists(), 'patch index changed')
+    r.git('fsck --strict')
+
+
 def checkout_filters(base, trace):
     for prefix in (False, True):
         seed = Repo(base/str(prefix), FORI, trace, False)
@@ -696,6 +758,9 @@ if __name__ == '__main__':
         trace = build_trace(root, io_errors=True)
         require_dynamic(FORI, trace, root)
         directory_blocker(root/'blocker')
+        for filtered in (False, True):
+            partial_hunks(root/f'hunks-{filtered}', trace, filtered)
+        print('Partial checkout kept rejected hunks through retirement, write and close failures')
         checkout_filters(root/'filters', trace)
         print('Conflict and prefix filters preserved edits and cleaned proven outputs without replay')
         read_tree_conversion(root/'read-tree')
