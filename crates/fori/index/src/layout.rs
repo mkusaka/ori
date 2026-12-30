@@ -2,7 +2,7 @@
 use super::{
     Entry, Slot, StatData, Timestamp,
     decode::{bad, take, varint},
-    flags,
+    fixed, flags,
 };
 use fori_core::{Error, HashKind, Id, Result};
 use std::ops::Range;
@@ -41,9 +41,9 @@ impl Span {
     // The fixed fields stay in the image. Project only when a consumer needs them.
     pub(super) fn entry<'a, H: HashKind>(self, bytes: &[u8], path: &'a [u8], valid: bool) -> Result<Entry<'a, H>> {
         let row = bytes.get(self.offset as usize..).ok_or_else(bad)?;
-        let (words, tail) = row.split_at_checked(40).ok_or_else(bad)?;
+        let fields = fixed::split(row, H::LEN).ok_or_else(bad)?;
         let [cs, cn, ms, mn, dev, ino, mode, uid, gid, size] =
-            *words.as_chunks::<4>().0.first_chunk::<10>().ok_or_else(bad)?;
+            *fields.stat.as_chunks::<4>().0.first_chunk::<10>().ok_or_else(bad)?;
         let stat = StatData {
             ctime: Timestamp { sec: u32::from_be_bytes(cs), nsec: u32::from_be_bytes(cn) },
             mtime: Timestamp { sec: u32::from_be_bytes(ms), nsec: u32::from_be_bytes(mn) },
@@ -54,7 +54,7 @@ impl Span {
             size: u32::from_be_bytes(size),
         };
         let flags = flags::decode(self.bits, self.extra, valid);
-        let id = Id::from_bytes(tail.get(..H::LEN).ok_or_else(bad)?).ok_or_else(bad)?;
+        let id = Id::from_bytes(fields.id).ok_or_else(bad)?;
         Ok(Entry { path, stat, flags, stage: self.stage(), mode: u32::from_be_bytes(mode), id })
     }
 }
@@ -164,8 +164,8 @@ impl Layout {
         if size > u32::MAX as usize {
             return Err(Error::unsupported("index exceeds 4 GiB"));
         }
-        let fixed = 42 + H::LEN;
-        if count > data.len() / fixed {
+        let minimum = 42 + H::LEN;
+        if count > data.len() / minimum {
             return Err(bad());
         }
         let mut layout = Self { owner: super::image::identity()?, rows: Vec::with_capacity(count), ..Self::default() };
@@ -178,26 +178,24 @@ impl Layout {
             let offset = size - data.len();
             // Keep one bounds check for the fixed header, including the
             // few stat fields needed to collect racy slots.
-            let Some((fields, rest)) = data.split_at_checked(fixed) else { return Err(bad()) };
-            *data = rest;
-            let Some([_, _, sec, nsec, _, _, mode]) = fields.as_chunks::<4>().0.first_chunk::<7>() else {
+            if data.len() < minimum {
+                return Err(bad());
+            }
+            let fields = fixed::split(data, H::LEN).ok_or_else(bad)?;
+            *data = fields.tail;
+            let Some([_, _, sec, nsec, _, _, mode]) = fields.stat.as_chunks::<4>().0.first_chunk::<7>() else {
                 return Err(bad());
             };
             let mtime = Timestamp { sec: u32::from_be_bytes(*sec), nsec: u32::from_be_bytes(*nsec) };
             let mode = u32::from_be_bytes(*mode);
-            layout.has_null |= fields.get(40..40 + H::LEN).ok_or_else(bad)?.iter().all(|&b| b == 0);
-            let Some(raw) = fields.last_chunk() else { return Err(bad()) };
-            let bits = u16::from_be_bytes(*raw);
-            let extra = if flags::extended(bits) {
-                let extra = u16::from_be_bytes(take(data, 2)?.try_into().map_err(|_| bad())?);
-                if !flags::supported(extra) {
-                    return Err(Error::unsupported("index entry flags"));
-                }
+            layout.has_null |= fields.id.iter().all(|&b| b == 0);
+            let (bits, extra) = fixed::read(data).map_err(|e| match e {
+                fixed::Failure::Truncated => bad(),
+                fixed::Failure::Unsupported => Error::unsupported("index entry flags"),
+            })?;
+            if flags::extended(bits) {
                 layout.extended.push(i);
-                extra
-            } else {
-                0
-            };
+            }
             let expected = flags::expected(bits);
             let (name, len, names) = if version == 4 {
                 let (name, len) = compressed(data, &mut layout.names, previous.map_or(0, |p| p.len as usize), limit)?;

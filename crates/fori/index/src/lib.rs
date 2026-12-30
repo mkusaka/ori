@@ -12,6 +12,7 @@ mod dispatch;
 mod emit;
 mod encode;
 mod extension;
+mod fixed;
 mod flags;
 mod image;
 pub use image::{Image, MonitorView, Slot};

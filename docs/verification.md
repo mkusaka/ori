@@ -1255,6 +1255,28 @@ The caller supplies a valid row start and header, stage 0–3 and the
 first-zero search. This does not verify `memchr`, header serialization,
 allocation or the validity of a path as an index entry.
 
+### F47 — index object ID and flag boundaries
+
+`compat/verify/fori_fixed.rs` imports `crates/fori/index/src/fixed.rs` and
+F41's `flags.rs`. `Layout::read` and `Span::entry` use the same `split`
+to separate the first 40 bytes, exactly the supplied object ID width and
+the remaining bytes. This keeps the ID used for the null check and the ID
+projected on demand at the same position. The splitter needs no flag bytes.
+
+`encode::entry_at` uses `write` to append the ID and big-endian flag words.
+`read` consumes the primary word and, only when marked, the extra word.
+Truncation consumes only complete words. Unsupported extra bits are reported
+after both words, independently of the following path. An explicitly marked
+zero extra word is accepted. With F41's encoder and a valid stage, the
+harness proves exact ID and flag recovery, preservation of the preceding
+buffer and stat bytes, and an untouched arbitrary suffix. It also checks
+that a row shorter than the stat fields, ID and primary word cannot pass
+both steps.
+
+The caller supplies the width, row start, stat bytes and path length.
+The proof does not verify the stat values, hash type selection, ID conversion,
+null test, allocation or complete layout scan.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

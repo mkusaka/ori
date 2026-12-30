@@ -27,12 +27,8 @@ pub(super) fn entry_at<H: HashKind>(
     for n in [s.ctime.sec, s.ctime.nsec, s.mtime.sec, s.mtime.nsec, s.dev, s.ino, e.mode, s.uid, s.gid, s.size] {
         out.extend_from_slice(&n.to_be_bytes());
     }
-    out.extend_from_slice(e.id.as_bytes());
     let (flags, extra) = e.flags.encode(e.stage, e.path.len());
-    out.extend_from_slice(&flags.to_be_bytes());
-    if extra != 0 {
-        out.extend_from_slice(&extra.to_be_bytes());
-    }
+    super::fixed::write(out, e.id.as_bytes(), flags, extra);
     if compressed {
         super::compress::write(out, previous, e.path, restart).ok_or_else(bad)?;
     } else {

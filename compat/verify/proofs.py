@@ -84,6 +84,7 @@ MERGE_REGION = "crates/fori/diff/src/text/merge/region.rs"
 DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 INDEX_NAME = "crates/fori/index/src/layout/name.rs"
+INDEX_FIXED = "crates/fori/index/src/fixed.rs"
 INDEX_PLAIN = "crates/fori/index/src/plain.rs"
 INDEX_RAW = "crates/fori/index/src/offsets/raw.rs"
 INDEX_TABLE = "crates/fori/index/src/offsets/table.rs"
@@ -1032,6 +1033,27 @@ PROOFS = [
         ("write", INDEX_PLAIN, "[0; 8][..pad]", "[1; 8][..pad]", "postcondition not satisfied"),
         ("write", INDEX_PLAIN, "[0; 8][..pad]", "[0; 8][..pad % 8]", "postcondition not satisfied"),
         ("write", INDEX_PLAIN, "[0; 8][..pad]", "[0; 8][..pad - 1]", "postcondition not satisfied"),
+    ]),
+    ("F47", "verus", "compat/verify/fori_fixed.rs", set(), [
+        ("split", INDEX_FIXED, "row.split_at_checked(40)", "row.split_at_checked(39)", "postcondition not satisfied"),
+        ("split", INDEX_FIXED, "row.split_at_checked(40)", "row.split_at_checked(41)", "postcondition not satisfied"),
+        ("split", INDEX_FIXED, "rest.split_at_checked(width)", "rest.split_at_checked(20)", "postcondition not satisfied"),
+        ("split", INDEX_FIXED, "Some(Fields { stat, id, tail })", "Some(Fields { stat, id: stat, tail })", "postcondition not satisfied"),
+        ("split", INDEX_FIXED, "Some(Fields { stat, id, tail })", "Some(Fields { stat, id, tail: rest })", "postcondition not satisfied"),
+        ("take", INDEX_FIXED, "data.split_at_checked(2)", "data.split_at_checked(3)", "postcondition not satisfied"),
+        ("take", INDEX_FIXED, "*data = rest;", "*data = pair;", "postcondition not satisfied"),
+        ("take", INDEX_FIXED, "(pair[0] as u16) * 256", "(pair[1] as u16) * 256", "postcondition not satisfied"),
+        ("take", INDEX_FIXED, "+ pair[1] as u16", "+ pair[0] as u16", "postcondition not satisfied"),
+        ("read", INDEX_FIXED, "if flags::extended(bits)", "if !flags::extended(bits)", "postcondition not satisfied"),
+        ("read", INDEX_FIXED, "if !flags::supported(extra)", "if !flags::supported(bits)", "postcondition not satisfied"),
+        ("read", INDEX_FIXED, "return Err(Failure::Unsupported);", "return Err(Failure::Truncated);", "postcondition not satisfied"),
+        ("read", INDEX_FIXED, "Ok((bits, extra))", "Ok((extra, bits))", "postcondition not satisfied"),
+        ("push", INDEX_FIXED, "&[(bits / 256) as u8", "&[(bits % 256) as u8", "postcondition not satisfied"),
+        ("push", INDEX_FIXED, "(bits % 256) as u8]);", "(bits / 256) as u8]);", "postcondition not satisfied"),
+        ("write", INDEX_FIXED, "out.extend_from_slice(id);", "out.extend_from_slice(&[]);", "postcondition not satisfied"),
+        ("write", INDEX_FIXED, "push(out, bits);", "push(out, extra);", "postcondition not satisfied"),
+        ("write", INDEX_FIXED, "    if extra != 0 {\n        push", "    if extra == 0 {\n        push", "postcondition not satisfied"),
+        ("write", INDEX_FIXED, "push(out, extra);", "push(out, bits);", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
