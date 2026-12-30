@@ -33,8 +33,15 @@ if [[ $OSTYPE == darwin* ]]; then
     brew list --versions "$dep" || brew install "$dep"
   done
 else
+  packages=(libcurl4-openssl-dev libexpat1-dev libpcre2-dev libssl-dev gettext strace)
+  # Direct callers include instruction counts and the static metrics fallback.
+  if [[ ${FORI_FUNCTIONAL_ONLY:-} != true ]]; then
+    packages+=(valgrind linux-tools-common linux-tools-generic)
+  fi
   sudo apt-get update -qq
-  sudo apt-get install -y libcurl4-openssl-dev libexpat1-dev libpcre2-dev libssl-dev gettext strace valgrind linux-tools-common linux-tools-generic
+  echo "Installing Linux dependencies: ${packages[*]}"
+  sudo apt-get install -y "${packages[@]}"
+  echo 'Linux dependencies installed'
 fi
 if [[ ! -x $FORI_GIT ]]; then
   git clone --quiet --no-progress --depth=1 --branch "$tag" https://github.com/git/git "$ORI_GIT_SRC"

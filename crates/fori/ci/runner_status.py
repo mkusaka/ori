@@ -88,24 +88,46 @@ def native_times(path):
                 'actions/cache@': 'restore', 'bash crates/fori/ci/upstream.sh': 'git',
                 'host=$(rustc -vV': 'build'}
     previous = None
+    cache_key = outcome = installed = None
     with path.open(encoding='utf-8-sig', errors='replace') as lines:
         for line in lines:
-            stamp, sep, command = line.partition(' ##[group]Run ')
-            if not sep or len(stamp) not in (20, 27, 28) or not stamp.endswith('Z'):
+            stamp, _, message = line.partition(' ')
+            if len(stamp) not in (20, 27, 28) or not stamp.endswith('Z'):
+                continue
+            message = message.strip()
+            if previous and previous[0] == 'restore':
+                if message.startswith(('key: fori-git-', 'key: fori-rust-')):
+                    cache_key = message[5:]
+                elif cache_key and message == 'Cache restored from key: ' + cache_key:
+                    outcome = 'hit'
+                elif cache_key and message == 'Cache not found for input keys: ' + cache_key:
+                    outcome = 'miss'
+            if not message.startswith('##[group]Run ') and message != 'Linux dependencies installed':
                 continue
             # Actions logs use seven fractional digits; older Python accepts six.
             try:
                 instant = datetime.fromisoformat(stamp[:-1][:26])
             except ValueError:
                 continue
+            if message == 'Linux dependencies installed':
+                if previous and previous[0] == 'git':
+                    installed = instant
+                continue
+            command = message[len('##[group]Run '):]
             if previous is None:
-                if command.strip() == './crates/fori/ci':
+                if command == './crates/fori/ci':
                     previous = 'wrapper', instant
                 continue
             label, start = previous
             if instant < start:
                 break
+            if label == 'restore' and outcome:
+                label = f"{cache_key.split('-')[1]}-{outcome}"
+            if label == 'git' and installed and start <= installed <= instant:
+                times['packages'] += (installed - start).total_seconds()
+                start = installed
             times[label] += (instant - start).total_seconds()
+            cache_key = outcome = installed = None
             label = next((v for k, v in commands.items() if command.startswith(k)), None)
             if not label:
                 break
