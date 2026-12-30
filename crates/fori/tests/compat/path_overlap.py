@@ -532,6 +532,102 @@ def prune_index(base, trace):
     print('PASS prune preserved concurrent index updates and reserved retirement', flush=True)
 
 
+def fetched_checkout(base, trace, table):
+    backend = 'reftable' if table else 'files'
+    point = 'rename modules/sub/' + ('reftable/tables.list' if table else 'refs/remotes/origin/main')
+    peers = {'stage': 'rev-parse HEAD', 'pinned': 'rev-parse HEAD', 'config': 'config test.value peer',
+             'directory': 'rev-parse HEAD', 'unchanged': 'rev-parse HEAD'}
+    if not table:
+        # A reftable writer already holds the entire list at this gate.
+        peers.update(commit='commit --allow-empty -qm peer', attach='switch -qc peer',
+                     current='switch -qc peer')
+    for case, command in peers.items():
+        r = Repo(base/case, FORI, trace, table)
+        r.env['GIT_DEFAULT_REF_FORMAT'] = backend
+        r.git('clone -q . ../origin')
+        r.git('-c protocol.file.allow=always submodule add -q ../origin sub')
+        r.git('commit -qm register')
+        r.git('-C sub switch -q --detach')
+        check(r.git('-C sub rev-parse --show-ref-format') == backend.encode(), backend)
+        if case == 'current':
+            r.git('-C ../origin switch -qc side')
+            r.git('config submodule.sub.branch main')
+        r.git('-C ../origin commit --allow-empty -qm remote')
+        tip = r.git('-C ../origin rev-parse HEAD')
+        if case == 'pinned':
+            r.git('update-index --cacheinfo 160000,' + tip.decode() + ',sub')
+        root = r.root/'sub'
+        admin = r.dot/'modules/sub'
+        index = admin/'index'
+        saved = []
+
+        def state():
+            return (root.stat().st_ino, (root/'.git').read_bytes(), (admin/'config').read_bytes(),
+                    r.git('-C sub rev-parse HEAD'), r.run('-C sub symbolic-ref -q HEAD').stdout,
+                    index.stat().st_ino, index.read_bytes(), (root/'one').read_bytes())
+
+        def receipt():
+            if case in ('stage', 'pinned'):
+                (root/'one').write_bytes(b'staged by peer\n')
+                r.git('-C sub add one')
+                check(r.git('-C sub show :one') == b'staged by peer', case)
+            if case == 'directory':
+                old = r.root/'old'
+                root.rename(old)
+                root.mkdir()
+                for path in old.iterdir():
+                    path.rename(root/path.name)
+            saved.append(state())
+
+        force = '' if case in ('attach', 'current') else ' --force'
+        remote = '' if case == 'pinned' else ' --remote'
+        update = '-c protocol.file.allow=always submodule update' + remote + force + ' sub'
+        ok = case == 'unchanged'
+        gate = point.replace('origin/main', 'origin/side') if case == 'current' else point
+        result = r.overlap(update, gate, '-C sub ' + command, pause_candidate=True,
+                           receipt=receipt, success=(ok, True))
+        check(result == (0 if ok else 128, 0) and not r.errors, (case, result, r.errors))
+        tracking = 'origin/side' if case == 'current' else 'origin/main'
+        check(r.git('-C sub rev-parse ' + tracking) == tip, (case, 'fetch not published'))
+        if ok:
+            check(r.git('-C sub rev-parse HEAD') == tip, (case, 'checkout not advanced'))
+        else:
+            check([state()] == saved, (case, 'peer checkout changed'))
+        r.git('-C sub fsck --full --strict')
+    print('PASS fetched submodule preserved peer checkout', backend, len(peers))
+
+
+def fetched_sibling(base, trace):
+    r = Repo(base, FORI, trace, False)
+    r.env['GIT_DEFAULT_REF_FORMAT'] = 'files'
+    r.git('clone -q . ../origin')
+    for name in ('first', 'second'):
+        r.git('-c protocol.file.allow=always submodule add -q ../origin ' + name)
+    r.git('commit -qm registered')
+    r.git('-C ../origin commit --allow-empty -qm remote')
+    new = r.git('-C ../origin rev-parse HEAD')
+    prior = r.git('-C second rev-parse HEAD')
+    index = r.dot/'modules/second/index'
+    saved = []
+
+    def stage():
+        (r.root/'second/one').write_bytes(b'sibling edit\n')
+        r.git('-C second add one')
+        saved.append((index.stat().st_ino, index.read_bytes()))
+
+    update = '-c protocol.file.allow=always submodule update --remote --force'
+    result = r.overlap(update, 'rename modules/first/refs/remotes/origin/main', '-C second rev-parse HEAD',
+                       pause_candidate=True, receipt=stage, success=(False, True))
+    check(result == (128, 0) and not r.errors, (result, r.errors))
+    check(r.git('-C first rev-parse HEAD') == new, 'first checkout did not complete')
+    check(r.git('-C second rev-parse HEAD') == prior, 'second checkout moved')
+    check(r.git('-C second rev-parse origin/main') == prior, 'stale second fetch published')
+    check([(index.stat().st_ino, index.read_bytes())] == saved, 'second index changed')
+    check(r.git('-C second show :one') == b'sibling edit', 'lost staged sibling edit')
+    check((r.root/'second/one').read_bytes() == b'sibling edit\n', 'lost sibling file')
+    print('PASS fetched sibling rechecked before publication')
+
+
 def retire_refs(base, trace, table):
     prune = 'worktree prune --expire 2.days.ago'
     private = 'update-ref refs/worktree/peer HEAD^'
@@ -634,8 +730,10 @@ def main():
             failed_difftool(base/'tool')
             edited_gitfile(base/'edited', trace)
             prune_index(base/'prune', trace)
+            fetched_sibling(base/'fetched-sibling', trace)
             for backend in ('files', 'reftable'):
                 retire_refs(base/('retire-' + backend), trace, backend == 'reftable')
+                fetched_checkout(base/('fetched-' + backend), trace, backend == 'reftable')
         seed = Repo(base/'seed', GIT, {}, False)
         for left in (FORI, GIT):
             require_dynamic(left, trace, base)
