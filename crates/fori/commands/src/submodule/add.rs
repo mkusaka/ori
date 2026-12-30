@@ -24,17 +24,25 @@ struct Add<'a> {
     branch: Option<&'a [u8]>,
     force: bool,
     quiet: bool,
-    progress: bool,
     clone: crate::clone::modules::Policy,
     references: crate::clone::modules::References,
 }
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool, helper: bool) -> Result<ExitStatus> {
+pub(super) struct Options<'a> {
+    pub name: Option<&'a [u8]>,
+    pub branch: Option<&'a [u8]>,
+    pub quiet: bool,
+    pub force: bool,
+    pub clone: crate::clone::modules::Policy,
+    pub references: crate::clone::modules::References,
+}
+
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> Result<ExitStatus> {
     let mut iter = args.iter().map(|s| s.as_bytes()).peekable();
     let (mut name, mut branch, mut force) = (None, None, false);
     let mut clone = crate::clone::modules::Policy::default();
     let mut storage = b"files".as_slice();
-    let (mut progress, mut refs, mut depth) = (false, None, None);
+    let (mut refs, mut depth) = (None, None);
     let mut references = crate::clone::modules::References::default();
     while let Some(&arg) = iter.peek() {
         match arg {
@@ -44,9 +52,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool, hel
             }
             b"-q" | b"--quiet" => quiet = true,
             b"-f" | b"--force" => force = true,
-            b"--no-progress" if helper => progress = false,
-            b"--no-dissociate" if helper => references.dissociate = false,
-            b"--progress" => progress = true,
+            b"--progress" => clone.progress = true,
             b"--dissociate" => references.dissociate = true,
             [b'-', b'b', value @ ..] if !value.is_empty() => branch = Some(value),
             a if a.starts_with(b"-") => {
@@ -66,15 +72,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool, hel
                     b"--reference" => references.paths = vec![OsStr::from_bytes(value).into()],
                     b"--ref-format" | b"--ref-storage-format" => refs = Some(value),
                     b"--object-storage-format" => storage = value,
-                    b"--depth" => {
-                        // Only the shell wrapper drops earlier values before integer parsing.
-                        if let Some(previous) = depth.replace(value)
-                            && helper
-                            && options::integer("option `depth'", previous).is_none()
-                        {
-                            return Ok(ExitStatus::Usage);
-                        }
-                    }
+                    b"--depth" => depth = Some(value),
                     _ => return options::usage(),
                 }
             }
@@ -89,8 +87,15 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool, hel
     }
     let explicit = iter.next();
     if iter.next().is_some() {
-        eprintln!(
-            "usage: git submodule add [<options>] [--] <repository> [<path>]
+        eprint!("{USAGE}");
+        return Ok(ExitStatus::Usage);
+    }
+    clone.refs = refs.map(options::refs).transpose()?;
+    super::check_object_storage(storage)?;
+    Options { name, branch, force, quiet, clone, references }.register(ctx, url, explicit)
+}
+
+pub(super) const USAGE: &str = "usage: git submodule add [<options>] [--] <repository> [<path>]
 
     -b, --[no-]branch <branch>
                           branch of repository to add as submodule
@@ -105,55 +110,55 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool, hel
                           specify the object storage format to use
     --[no-]dissociate     borrow the objects from reference repositories
     --[no-]name <name>    sets the submodule's name to the given string instead of defaulting to its path
-    --[no-]depth <n>      depth for shallow clones\n"
-        );
-        return Ok(ExitStatus::Usage);
-    }
-    clone.refs = refs.map(options::refs).transpose()?;
-    super::check_object_storage(storage)?;
-    if !(url.starts_with(b"/") || url.starts_with(b"./") || url.starts_with(b"../") || url.contains(&b':')) {
-        return Err(Error::invalid(format!(
-            "repo URL: '{}' must be absolute or begin with ./|../",
-            String::from_utf8_lossy(url)
-        )));
-    }
-    let inferred;
-    let path = match explicit {
-        Some(path) => path,
-        None => {
-            inferred = crate::clone::guess(url, false, false)?;
-            inferred.as_os_str().as_bytes()
+    --[no-]depth <n>      depth for shallow clones\n\n";
+
+impl Options<'_> {
+    pub(super) fn register(self, ctx: &mut Context<'_>, url: &[u8], explicit: Option<&[u8]>) -> Result<ExitStatus> {
+        let Self { name, branch, force, quiet, mut clone, references } = self;
+        if !(url.starts_with(b"/") || url.starts_with(b"./") || url.starts_with(b"../") || url.contains(&b':')) {
+            return Err(Error::invalid(format!(
+                "repo URL: '{}' must be absolute or begin with ./|../",
+                String::from_utf8_lossy(url)
+            )));
         }
-    };
-    // Use the same repository-relative spelling for the gitlink, manifest and gitdir.
-    let prefix = &ctx.repo.layout.prefix;
-    if !prefix.is_empty() && (url.starts_with(b"./") || url.starts_with(b"../")) {
-        return Err(Error::invalid("Relative path can only be used from the toplevel of the working tree"));
-    }
-    if path.starts_with(b"/") {
-        return Err(Error::unsupported("absolute submodule mapping"));
-    }
-    let normalized = revision::prefix_path(prefix, path)?;
-    let path = normalized.as_slice();
-    if path.contains(&b':')
-        && (explicit.is_none()
-            || !mapping::literal_colon(path)
-            || !(url.starts_with(b"/") || url.starts_with(b"./") || url.starts_with(b"../")))
-        || name.is_some_and(|n| n.contains(&b':') && n != path)
-    {
-        return Err(Error::unsupported("submodule add path normalization"));
-    }
-    let name = name.unwrap_or(path);
-    if name.is_empty() {
-        return Err(Error::invalid("'' is not a valid submodule name"));
-    }
-    mapping::validate(name)?;
-    mapping::validate(path)?;
-    clone.single = clone.depth.is_some();
-    let opts = Add { path, name, url, branch, force, quiet, progress, clone, references };
-    match ctx.repo.layout.format {
-        Format::Sha1 => opts.execute::<Sha1>(ctx),
-        Format::Sha256 => opts.execute::<Sha256>(ctx),
+        let inferred;
+        let path = match explicit {
+            Some(path) => path,
+            None => {
+                inferred = crate::clone::guess(url, false, false)?;
+                inferred.as_os_str().as_bytes()
+            }
+        };
+        // Use the same repository-relative spelling for the gitlink, manifest and gitdir.
+        let prefix = &ctx.repo.layout.prefix;
+        if !prefix.is_empty() && (url.starts_with(b"./") || url.starts_with(b"../")) {
+            return Err(Error::invalid("Relative path can only be used from the toplevel of the working tree"));
+        }
+        if path.starts_with(b"/") {
+            return Err(Error::unsupported("absolute submodule mapping"));
+        }
+        let normalized = revision::prefix_path(prefix, path)?;
+        let path = normalized.as_slice();
+        if path.contains(&b':')
+            && (explicit.is_none()
+                || !mapping::literal_colon(path)
+                || !(url.starts_with(b"/") || url.starts_with(b"./") || url.starts_with(b"../")))
+            || name.is_some_and(|n| n.contains(&b':') && n != path)
+        {
+            return Err(Error::unsupported("submodule add path normalization"));
+        }
+        let name = name.unwrap_or(path);
+        if name.is_empty() {
+            return Err(Error::invalid("'' is not a valid submodule name"));
+        }
+        mapping::validate(name)?;
+        mapping::validate(path)?;
+        clone.single = clone.depth.is_some();
+        let opts = Add { path, name, url, branch, force, quiet, clone, references };
+        match ctx.repo.layout.format {
+            Format::Sha1 => opts.execute::<Sha1>(ctx),
+            Format::Sha256 => opts.execute::<Sha256>(ctx),
+        }
     }
 }
 
@@ -442,14 +447,33 @@ impl Add<'_> {
                 return Err(Error::unsupported("submodule add index overlap"));
             }
         }
-        if !self.force
-            && let Some((&other, _)) = modules.iter().find(|(p, m)| **p != self.path && m.name == self.name)
-        {
-            return Err(Error::invalid(format!(
-                "submodule name '{name}' already used for path '{}'",
-                String::from_utf8_lossy(other)
-            )));
-        }
+        let generated;
+        let name = if let Some((&other, _)) = modules.iter().find(|(p, m)| **p != self.path && m.name == self.name) {
+            if !self.force {
+                return Err(Error::invalid(format!(
+                    "submodule name '{name}' already used for path '{}'",
+                    String::from_utf8_lossy(other)
+                )));
+            }
+            // A section without a path still occupies a name. Index the names once, not per suffix.
+            let names: std::collections::HashSet<_> = current
+                .entries()
+                .filter_map(|(_, key, _)| key.strip_prefix(b"submodule.")?.rsplitn(2, |&b| b == b'.').nth(1))
+                .collect();
+            generated = (1..=names.len() + 1)
+                .map(|i| format!("{name}{i}"))
+                .find(|n| !names.contains(n.as_bytes()))
+                .ok_or_else(|| Error::invalid("no available submodule name"))?;
+            mapping::validate(generated.as_bytes())?;
+            let prefix = format!("submodule.{generated}.");
+            if ctx.repo.config.entries().any(|(_, k, _)| k.starts_with(prefix.as_bytes())) {
+                return Err(Error::unsupported("existing configuration for generated submodule name"));
+            }
+            generated.as_str()
+        } else {
+            name
+        };
+        let module_name = name.as_bytes();
         let resolved = url::resolve(ctx, self.url)?;
         // Add tests raw wildmatch patterns, unlike init's pathspec selection.
         let mut covered = false;
@@ -476,10 +500,10 @@ impl Add<'_> {
                 return Err(Error::unsupported("untracked .gitmodules"));
             }
             manifest.clear();
-        } else if !reconfigure && (modules.contains_key(self.path) || modules.values().any(|m| m.name == self.name)) {
+        } else if !reconfigure && modules.contains_key(self.path) {
             return Err(Error::unsupported("existing submodule mapping"));
         }
-        let (child, fresh, head) = if let Some(dir) = foreach::populated(&ctx.repo, root, self.path, self.name)? {
+        let (child, fresh, head) = if let Some(dir) = foreach::populated(&ctx.repo, root, self.path, module_name)? {
             let child = Repository::discover_child(&dir, &ctx.overrides)?;
             if child.layout.format != H::FORMAT {
                 return Err(Error::invalid("cannot add a submodule of a different hash algorithm"));
@@ -528,10 +552,10 @@ impl Add<'_> {
             let (plan, head) = super::fresh::Fresh::<H>::for_add(
                 ctx,
                 self.path,
-                self.name,
+                module_name,
                 &resolved,
                 self.branch,
-                self.force && self.clone.refs.is_none() && self.clone.depth.is_none(),
+                self.force && module_name == self.name && self.clone.refs.is_none() && self.clone.depth.is_none(),
             )?;
             if !plan.retained() {
                 self.references.check(ctx, self.clone)?;
@@ -590,7 +614,7 @@ impl Add<'_> {
         }
         let parsed = mapping::for_add(&manifest)?;
         let checked = mapping::by_path(&parsed)?;
-        if checked.get(self.path).is_none_or(|m| m.name != self.name || m.url != Some(self.url)) {
+        if checked.get(self.path).is_none_or(|m| m.name != module_name || m.url != Some(self.url)) {
             return Err(Error::invalid("invalid submodule registration"));
         }
         let config = ctx.repo.layout.common_dir.join("config");
@@ -632,10 +656,10 @@ impl Add<'_> {
                     registration.check()?;
                     check_parent()?;
                     check_index()?;
-                    plan.attach(ctx, self.quiet, self.branch, self.clone, self.progress, &self.references)?;
+                    plan.attach(ctx, self.quiet, self.branch, self.clone, &self.references)?;
                     let dir = mapping::directory(root, self.path)?;
                     let modules = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
-                    let admin = mapping::directory(&modules, self.name)?;
+                    let admin = mapping::directory(&modules, module_name)?;
                     if Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&admin) {
                         return Err(Error::invalid("submodule gitdir changed during registration"));
                     }

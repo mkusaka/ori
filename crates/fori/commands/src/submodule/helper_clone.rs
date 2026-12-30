@@ -1,5 +1,5 @@
-//! Parse the direct no-checkout helper separately from the update wrapper.
-use super::{fresh, options};
+//! Direct add and clone share clone options, but not operands or checkout behavior.
+use super::{add, fresh, options};
 use crate::{
     Context, ExitStatus,
     clone::modules,
@@ -33,13 +33,20 @@ const USAGE: &str = "usage: git submodule--helper clone [--prefix=<path>] [--qui
     --[no-]single-branch  clone only one branch, HEAD or --branch
     --[no-]filter <args>  object filtering\n\n";
 
-fn usage() -> Result<ExitStatus> {
-    eprint!("{USAGE}");
-    Ok(ExitStatus::Usage)
-}
-
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    const NAMES: &[&[u8]] = &[
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], add: bool) -> Result<ExitStatus> {
+    const ADD: &[&[u8]] = &[
+        b"branch",
+        b"force",
+        b"quiet",
+        b"progress",
+        b"reference",
+        b"ref-format",
+        b"object-storage-format",
+        b"dissociate",
+        b"name",
+        b"depth",
+    ];
+    const CLONE: &[&[u8]] = &[
         b"prefix",
         b"path",
         b"name",
@@ -55,31 +62,56 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         b"single-branch",
         b"filter",
     ];
+    let (help, names) = if add { (add::USAGE, ADD) } else { (USAGE, CLONE) };
+    let usage = || {
+        eprint!("{help}");
+        Ok(ExitStatus::Usage)
+    };
+    // -branch consumes an attached branch name instead of suggesting --branch.
+    let typos = if add { &ADD[1..] } else { CLONE };
     let mut flags = Flags::with_dash_operand(args);
     let mut policy = modules::Policy::default();
     let mut references = modules::References::default();
     let (mut path, mut name, mut url, mut refs, mut single) = (None, None, None, None, None);
     let mut storage = b"files".as_slice();
-    let (mut quiet, mut extra) = (false, false);
+    let (mut quiet, mut extra, mut force, mut branch) = (false, false, false, None);
     loop {
-        if flags.path_typo(NAMES) || flags.path_typo(&[b"ref-storage-format"]) {
+        if flags.path_typo(typos) || flags.path_typo(&[b"ref-storage-format"]) {
             return Ok(ExitStatus::Usage);
         }
         let long = match flags.next_with_end_of_options() {
             None => break,
-            Some(Argument::Operand(_)) => {
-                extra = true;
+            Some(Argument::Operand(arg)) => {
+                if add && url.is_none() {
+                    url = Some(arg.as_bytes());
+                } else if add && path.is_none() {
+                    path = Some(arg.as_bytes());
+                } else {
+                    extra = true;
+                }
                 continue;
             }
             Some(Argument::Flag(arg)) => match arg {
                 b"h" | b"--help" | b"--help-all" => {
                     if arg == b"--help-all" {
-                        let all = USAGE.replace("    --[no-]object-storage", "    --[no-]ref-format <format>\n                          alias of --ref-storage-format\n    --[no-]object-storage");
+                        let all = help.replace("    --[no-]object-storage", "    --[no-]ref-format <format>\n                          alias of --ref-storage-format\n    --[no-]object-storage");
                         ctx.out.write_all(all.as_bytes()).map_err(output_error)?;
                     } else {
-                        ctx.out.write_all(USAGE.as_bytes()).map_err(output_error)?;
+                        ctx.out.write_all(help.as_bytes()).map_err(output_error)?;
                     }
                     return Ok(ExitStatus::Success);
+                }
+                b"b" if add => {
+                    let Some(value) = flags.value() else {
+                        eprintln!("error: switch `b' requires a value");
+                        return Ok(ExitStatus::Usage);
+                    };
+                    branch = Some(value);
+                    continue;
+                }
+                b"f" if add => {
+                    force = true;
+                    continue;
                 }
                 b"q" => {
                     quiet = true;
@@ -96,11 +128,12 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         let names: &[&[u8]] = if long.strip_prefix(b"no-").unwrap_or(long).starts_with(b"ref-s") {
             &[b"ref-storage-format"]
         } else {
-            NAMES
+            names
         };
         let Some((key, on)) = long_option(long, names)? else { return usage() };
         let attached = long.splitn(2, |&b| b == b'=').nth(1);
-        let boolean = matches!(key, b"dissociate" | b"quiet" | b"progress" | b"require-init" | b"single-branch");
+        let boolean =
+            matches!(key, b"force" | b"dissociate" | b"quiet" | b"progress" | b"require-init" | b"single-branch");
         let value = if !on || boolean {
             if attached.is_some() {
                 return no_value(key, on);
@@ -114,15 +147,22 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Some(value)
         };
         match key {
+            b"branch" => branch = value,
+            b"force" => force = on,
             b"path" => path = value,
             b"name" => name = value,
             b"url" => url = value,
             // Git anchors this helper at the worktree root; Fresh always requires an empty target.
             b"prefix" | b"require-init" => (),
-            b"reference" => match value {
-                Some(raw) => references.paths.push(PathBuf::from(OsStr::from_bytes(raw))),
-                None => references.paths.clear(),
-            },
+            b"reference" => {
+                // add takes a string, clone takes a string list.
+                if add || value.is_none() {
+                    references.paths.clear();
+                }
+                if let Some(raw) = value {
+                    references.paths.push(PathBuf::from(OsStr::from_bytes(raw)));
+                }
+            }
             b"ref-format" | b"ref-storage-format" => refs = value,
             b"object-storage-format" => storage = value.unwrap_or(b"files"),
             b"dissociate" => references.dissociate = on,
@@ -139,8 +179,14 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => return usage(),
         }
     }
+    if add && (extra || url.is_none()) {
+        return usage();
+    }
     policy.refs = refs.map(options::refs).transpose()?;
     super::check_object_storage(storage)?;
+    if add && let Some(url) = url {
+        return add::Options { name, branch, force, quiet, clone: policy, references }.register(ctx, url, path);
+    }
     let (Some(path), Some(url)) = (path.filter(|p| !p.is_empty()), url) else { return usage() };
     if extra {
         return usage();

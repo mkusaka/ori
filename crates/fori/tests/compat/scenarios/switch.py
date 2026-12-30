@@ -7643,6 +7643,71 @@ def module_add_rejections(r):
     assert r.setup('rev-parse', ':new') == r.setup('-C', '../child', 'rev-parse', 'HEAD')
 
 
+def module_add_helper_arguments(r):
+    registered_child(r)
+    files = [r.root/name for name in ('.gitmodules', '.git/config', '.git/index')]
+    original = [f.read_bytes() for f in files]
+    for args in [(), ('-h',), ('--help-all',), ('../child', 'new', '-qh'), ('-quiet',), ('-force',),
+                 ('-branch',), ('-qfb',), ('--branch',), ('--name',), ('--n',), ('--no-',), ('--ref',),
+                 ('--ref-',), ('--ref-s',), ('--no-d',), ('--depth=bad', '--no-depth'), ('--no-name=bad',),
+                 ('--no-quiet=1',), ('--ref-format=bad',), ('../child', 'new', '--ref-format=bad'),
+                 ('../child', '--object-storage-format=bad', 'new'), ('../child', 'new', '-qx'),
+                 ('--end-of-options', '../child', 'new', '--quiet'), ('../child', 'new', '--depth=08')]:
+        yield step('submodule--helper', 'add', *args)
+        assert [f.read_bytes() for f in files] == original
+        assert not (r.root/'new').exists() and not (r.root/'.git/modules/new').exists()
+
+
+def module_add_helper_policy(r):
+    registered_child(r)
+    r.setup('-C', '../child', 'branch', 'side', 'HEAD~')
+    helper = ('-c', 'protocol.file.allow=always', 'submodule--helper', 'add')
+    yield step(*helper, '../child', '-qfbside', '--no-force', 'other', '--na=old', '--name=lib',
+               '--depth=1', '--no-depth', '--ref-format=bad', '--ref-s=files', '--progress', '--no-pro')
+    assert r.setup('-C', 'other', 'symbolic-ref', 'HEAD') == b'refs/heads/side\n'
+    assert r.setup('-C', 'other', 'rev-parse', '--show-ref-format') == b'files\n'
+    assert r.setup('config', '--blob', ':.gitmodules', 'submodule.lib.branch') == b'side\n'
+    assert r.setup('rev-parse', ':other') == r.setup('-C', '../child', 'rev-parse', 'side')
+    yield step(*helper, '--br=missing', '--no-branch', '--name=wrong', '--no-na', '--reference=missing',
+               '--refe', '../child', '--di', '--no-dis', '-qq', '--end-of-options', '../child', 'borrow')
+    assert r.setup('config', '--blob', ':.gitmodules', 'submodule.borrow.path') == b'borrow\n'
+    assert (r.root/'.git/modules/borrow/objects/info/alternates').read_text().splitlines() == [str(r.base/'child/.git/objects')]
+    assert r.setup('rev-parse', ':borrow') == r.setup('-C', '../child', 'rev-parse', 'HEAD')
+    r.setup('-C', 'borrow', 'fsck', '--full', '--strict')
+
+
+def module_add_progress(r):
+    from .transfer import fetch_packets
+    registered_child(r)
+    # Keep the recorded URL relative so both clients stage the same manifest blob.
+    r.setup('config', 'remote.origin.url', r.root.as_uri())
+    for path, cmd, flags in [('forced', 'submodule', ['--progress']),
+                             ('silent', 'submodule--helper', ['--progress', '--no-progress'])]:
+        packets = yield from fetch_packets(r, '-c', 'protocol.version=2', '-c', 'protocol.file.allow=always',
+                                           cmd, 'add', '-q', *flags, '../child', path)
+        assert b'> want ' in packets and (b'> no-progress' in packets) == (path == 'silent')
+        assert r.setup('rev-parse', ':' + path) == r.setup('-C', path, 'rev-parse', 'HEAD')
+        r.setup('-C', path, 'fsck', '--full', '--strict')
+
+
+def module_add_collisions(r):
+    registered_child(r)
+    add = ('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', '--name', 'sub')
+    original = r.setup('ls-files', '--stage')
+    yield step(*add, '../child', 'other')
+    assert r.setup('ls-files', '--stage') == original and not (r.root/'other').exists()
+    for number, path in enumerate(('other', 'third'), 1):
+        yield step(*add, '--force', '../child', path)
+        key = 'submodule.sub' + str(number)
+        assert r.setup('config', '--blob', ':.gitmodules', key + '.path') == path.encode() + b'\n'
+        assert r.setup('config', key + '.url').strip().endswith(b'/child')
+        assert (r.root/'.git/modules'/('sub' + str(number))/'HEAD').exists()
+        assert r.setup('rev-parse', ':' + path) == r.setup('-C', path, 'rev-parse', 'HEAD')
+        r.setup('-C', path, 'fsck', '--full', '--strict')
+    assert r.setup('config', '--blob', ':.gitmodules', 'submodule.sub.path') == b'sub\n'
+    assert (r.root/'sub/a').read_bytes() == b'two'
+
+
 def module_add_values(r):
     registered_child(r)
     r.setup('-C', '../child', 'branch', 'side', 'HEAD^')
@@ -8596,6 +8661,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.duplicate-link': module_duplicate,
          'submodule.add-rejections': module_add_rejections,
          'submodule.add-values': module_add_values,
+         'submodule.add-helper-arguments': module_add_helper_arguments,
+         'submodule.add-helper-policy': module_add_helper_policy,
+         'submodule.add-progress': module_add_progress,
+         'submodule.add-collisions': module_add_collisions,
          'submodule.add-inferred': module_add_inferred,
          'submodule.add-paths': module_add_paths,
          'submodule.add-ignored': module_add_ignored,

@@ -73,7 +73,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, cached: bool,
     }
     let op = match action {
         b"set-branch" | b"set-url" => return edit::run(ctx, rest, action, quiet, helper),
-        b"add" => return add::run(ctx, rest, quiet, helper),
+        b"add" => return add::run(ctx, rest, quiet),
         b"summary" => return summary::run(ctx, rest, cached, helper),
         b"absorbgitdirs" => return absorb::run(ctx, rest),
         b"deinit" => return deinit::run(ctx, rest, quiet, helper),
@@ -120,9 +120,9 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, cached: bool,
 
 pub(crate) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if let [action, rest @ ..] = args
-        && action == "clone"
+        && (action == "clone" || action == "add")
     {
-        return helper_clone::run(ctx, rest);
+        return helper_clone::run(ctx, rest, action == "add");
     }
     if let [action, rest @ ..] = args
         && action == "update"
@@ -159,11 +159,6 @@ pub(crate) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         && action == "foreach"
     {
         return foreach::run(ctx, rest, false, true);
-    }
-    if let [action, rest @ ..] = args
-        && action == "add"
-    {
-        return add::run(ctx, rest, false, true);
     }
     if args.first().is_some_and(|a| {
         a == "summary"

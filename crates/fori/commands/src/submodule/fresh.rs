@@ -296,10 +296,8 @@ impl<H: HashKind> Fresh<H> {
         quiet: bool,
         branch: Option<&[u8]>,
         policy: clone::modules::Policy,
-        progress: bool,
         references: &clone::modules::References,
     ) -> Result<()> {
-        let progress = progress && !self.retained();
         let locate = if self.retained() { locations } else { destination };
         if locate(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
             != (self.dir.clone(), self.admin.clone())
@@ -363,9 +361,6 @@ impl<H: HashKind> Fresh<H> {
                 staged = Some(stage);
             }
         }
-        if progress {
-            eprintln!("Preparing submodule: 50% (1/2), cloned");
-        }
         verify(&child.repo)?;
         let start;
         let (actual, target) = if let Some(branch) = branch {
@@ -390,9 +385,6 @@ impl<H: HashKind> Fresh<H> {
         }
         if let Some(stage) = staged {
             stage.publish(ctx, &self.path, &self.name, &child.repo)?;
-        }
-        if progress {
-            eprintln!("Preparing submodule: 100% (2/2), checked out");
         }
         Ok(())
     }
