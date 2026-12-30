@@ -16,6 +16,7 @@ use std::{fs::File, io::Write, os::unix::fs::MetadataExt, path::Path};
 pub struct Worktree {
     root: OwnedFd,
     preimages: Option<super::preimages::Preimages>,
+    directory_aliases: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     cwd: fs::Stat,
     symlinks: bool,
     ignore_case: bool,
@@ -287,6 +288,7 @@ impl Worktree {
         Ok(Self {
             root,
             preimages: None,
+            directory_aliases: Default::default(),
             cwd,
             symlinks: config.boolean("core.symlinks", true)?,
             ignore_case: config.boolean("core.ignorecase", false)?,
@@ -586,6 +588,15 @@ impl Worktree {
         self.preimages = Some(super::preimages::Preimages::new(dir, location.to_owned(), plan, keep, true));
     }
 
+    /// Match an output to its proven displaced input without folding unrelated names.
+    pub fn record_directory_alias(&mut self, name: &[u8], old: RepoPath<'_>) {
+        self.directory_aliases.insert(name.to_vec(), old.as_bytes().to_vec());
+    }
+
+    fn input_name<'a>(&'a self, name: &'a [u8]) -> &'a [u8] {
+        self.directory_aliases.get(name).map_or(name, Vec::as_slice)
+    }
+
     /// A later removal or directory creation can fail before any output is
     /// opened. Never recreate a previously installed file a peer has removed.
     pub fn restore_unopened(&self) {
@@ -634,7 +645,7 @@ impl Worktree {
         for ((path, _), &stat) in plan.files.iter().zip(stats) {
             let name = path.as_bytes();
             if stat != StatData::default()
-                && (created.contains_key(directory(name)) || saved.removed_directory(name))
+                && (created.contains_key(directory(name)) || saved.removed_directory(self.input_name(name)))
                 && self.stat(*path)?.is_none_or(|f| f.stat != stat)
             {
                 return Err(changed(name));
@@ -653,7 +664,7 @@ impl Worktree {
         self.preimages.as_ref().is_some_and(|saved| {
             saved.local
                 && (saved.saved(name)
-                    || saved.removed_directory(name)
+                    || saved.removed_directory(self.input_name(name))
                     || saved
                         .created
                         .lock()
@@ -800,7 +811,7 @@ impl Worktree {
                     return Err(failed(Errno::AGAIN));
                 }
                 created = Some(dirs);
-            } else if saved.saved(name) {
+            } else if saved.saved(self.input_name(name)) {
                 created = Some(dirs);
             }
         }

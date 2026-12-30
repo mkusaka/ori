@@ -46,6 +46,29 @@ def directory_to_file(r, obstructed):
         assert (r.root / 'gitweb/subdir/extra').read_bytes() == b'untracked\n'
 
 
+def nested_transition(r, reverse, dirty):
+    file = r.write('outer/Fold', b'file\n')
+    r.setup('add', 'outer')
+    r.setup('commit', '-qm', 'file')
+    r.setup('branch', 'file-target')
+    r.setup('checkout', '-qb', 'directory')
+    r.setup('rm', '-q', 'outer/Fold')
+    child = r.write('outer/fold/deep/sub/file', b'child\n')
+    r.setup('add', 'outer')
+    r.setup('commit', '-qm', 'directory')
+    if reverse:
+        r.setup('checkout', '-q', 'file-target')
+    source, target = (file, child) if reverse else (child, file)
+    if dirty:
+        source.write_bytes(b'unsaved edits\n')
+    yield step('switch', 'directory' if reverse else 'file-target')
+    if dirty:
+        assert source.read_bytes() == b'unsaved edits\n'
+    else:
+        assert target.read_bytes() == (b'child\n' if reverse else b'file\n')
+    yield step('status', '--porcelain')
+
+
 def protected_links(r):
     r.write('keep', b'original\n')
     r.setup('add', 'keep')
@@ -92,6 +115,10 @@ cases = {'platform.directory-case': directory_case,
          'platform.protected-add': protected_add,
          'platform.protected-links': protected_links,
          'platform.directory-file': lambda r: directory_to_file(r, False),
+         'platform.nested-directory-file': lambda r: nested_transition(r, False, False),
+         'platform.nested-file-directory': lambda r: nested_transition(r, True, False),
+         'platform.dirty-directory-file': lambda r: nested_transition(r, False, True),
+         'platform.dirty-file-directory': lambda r: nested_transition(r, True, True),
          'platform.directory-obstructed': lambda r: directory_to_file(r, True),
          'platform.link-case': lambda r: link_directory(r, 'A', 'a'),
          'platform.link-composition': lambda r: link_directory(r, 'a\u0308', 'ä')}

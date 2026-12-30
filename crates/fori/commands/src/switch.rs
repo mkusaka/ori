@@ -2237,7 +2237,9 @@ fn install_checked<H: HashKind>(
         }
     }
     let mut folded = Vec::new();
+    let mut directory_aliases = std::collections::BTreeMap::new();
     for (slot, parent, leaf) in blocked {
+        let mut original = None;
         // A directory may be opened through the target's spelling. Only
         // accept aliases of clean leaves actually scheduled for deletion.
         if leaf
@@ -2246,10 +2248,17 @@ fn install_checked<H: HashKind>(
             && work.vacant_after(parent, |name| {
                 folded.clear();
                 folded.extend(name.iter().map(u8::to_ascii_lowercase));
-                matches!(removing.get(&folded), Some(&(old, true))
-                    if RepoPath::new(name).and_then(|path| work.same_file(old, path)).unwrap_or(false))
+                let Some(&(old, true)) = removing.get(&folded) else { return false };
+                if !RepoPath::new(name).and_then(|path| work.same_file(old, path)).unwrap_or(false) {
+                    return false;
+                }
+                let Some(prefix) = old.as_bytes().get(..parent.as_bytes().len()) else { return false };
+                *original.get_or_insert(prefix) == prefix
             })?
         {
+            if let Some(prefix) = original.filter(|p| *p != parent.as_bytes()) {
+                directory_aliases.insert(parent.as_bytes(), RepoPath::new(prefix)?);
+            }
             directories.remove(parent.as_bytes());
             paths.get_mut(slot).ok_or_else(|| Error::invalid("checkout directory alias"))?.disk =
                 Disk::VacatedDirectory;
@@ -2266,6 +2275,8 @@ fn install_checked<H: HashKind>(
                 // Only remove the old name. A second unlink could delete a
                 // replacement created between the two removals.
                 paths.get_mut(slot).ok_or_else(|| Error::invalid("checkout alias"))?.disk = Disk::Missing;
+            } else if alias != parent {
+                directory_aliases.insert(parent.as_bytes(), alias);
             }
             continue;
         }
@@ -2340,6 +2351,15 @@ fn install_checked<H: HashKind>(
     }
     plan.displace(displaced.iter().chain(obstructions.iter().map(|(p, _)| p)))?;
     plan.expect_removals(observed_files)?;
+    // Pruning and recovery must use the same spelling as the outgoing children.
+    // Keep the observed directory identity and the target's spelling for installation.
+    if !directory_aliases.is_empty() {
+        for name in &mut plan.removals {
+            if let Some(old) = directory_aliases.get(name.as_bytes()) {
+                *name = *old;
+            }
+        }
+    }
     // Unlike reset/read-tree, unpack-trees repairs TREE from the resulting entries.
     let repair = !incremental
         && !physical
@@ -2463,7 +2483,9 @@ fn install_checked<H: HashKind>(
         checkout_index::preflight_index(ctx, objects, base, &plan)?;
     }
     let preimages = overlay.as_ref().map(|_| checkout_index::merge_preimages(&work, base, &plan)).transpose()?;
-    let local = standalone && !plan.removals.is_empty() && (unpack || discard || !exclusions.is_empty());
+    let local = standalone
+        && !plan.removals.is_empty()
+        && (unpack || discard || !exclusions.is_empty() || !directory_aliases.is_empty());
     let cleanup = prepared.checkout_cleanup(base, &plan, retain_restored, preimages.as_deref(), local || unpack);
     let check_index = unpack.then(|| checkout_index::index_guard(base));
     let after_unpack = || -> Result<()> {
@@ -2477,11 +2499,18 @@ fn install_checked<H: HashKind>(
         Ok(())
     };
     let save_inputs = |work: &mut Worktree| {
+        for (&name, &old) in &directory_aliases {
+            work.record_directory_alias(name, old);
+        }
         crate::restore::save_displaced(
             ctx,
             work,
             &plan,
-            displaced.iter().map(Vec::as_slice).chain(obstructions.iter().map(|(name, _)| name.as_slice())),
+            displaced
+                .iter()
+                .map(Vec::as_slice)
+                .chain(obstructions.iter().map(|(name, _)| name.as_slice()))
+                .chain(directory_aliases.values().map(|path| path.as_bytes())),
         )
     };
     if collapsed {

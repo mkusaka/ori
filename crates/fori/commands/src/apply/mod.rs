@@ -135,16 +135,25 @@ impl Options {
 }
 /// Apply only the selected @@ fragments to a single in-memory preimage.
 /// No patch pathname participates in interactive staging.
-pub(crate) fn selected(base: &[u8], mut hunks: &[u8], reverse: bool, recount: bool) -> Result<Option<Vec<u8>>> {
+pub(crate) fn selected(base: &[u8], hunks: &[u8], reverse: bool, recount: bool) -> Result<Option<Vec<u8>>> {
+    Ok(selected_with_position(base, hunks, reverse, recount)?.ok())
+}
+
+pub(crate) fn selected_with_position(
+    base: &[u8],
+    mut hunks: &[u8],
+    reverse: bool,
+    recount: bool,
+) -> Result<std::result::Result<Vec<u8>, usize>> {
     let mut image = Image::new(base);
     let rules = Rules::default();
     while !hunks.is_empty() {
         let h = hunk::parse(&mut hunks, reverse, recount)?;
         if !image.apply(&h, &rules)? {
-            return Ok(None);
+            return Ok(Err(h.old));
         }
     }
-    Ok(Some(image.finish()))
+    Ok(Ok(image.finish()))
 }
 fn whitespace(value: &[u8]) -> Result<Whitespace> {
     match value {

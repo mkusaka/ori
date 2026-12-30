@@ -221,7 +221,7 @@ def intent_patch_guards(base, trace):
             r.git('update-index --skip-worktree two')
         if case == 'assume':
             r.git('update-index --assume-unchanged two')
-        if case == 'converted':
+        if case in ('converted', 'both'):
             (r.dot/'info/attributes').write_bytes(b'new text eol=crlf\n')
         cmd = {'protect': '-c core.protectNTFS=false checkout -p',
                'sparse': '-c core.sparseCheckout=true restore -p',
@@ -241,6 +241,54 @@ def intent_patch_guards(base, trace):
         if case in ('symlink', 'replaced'):
             check(os.readlink(path) == 'one', case)
         check(not list(r.dot.glob('.fori-stage-*')) and not (r.root/'copy').exists(), case)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+
+def patch_fallback_inputs(base, trace):
+    seed = Repo(base/'seed', FORI, trace, False)
+    (seed.root/'new').write_bytes(b'local content\n')
+    seed.git('add -N new')
+    (seed.root/'one').write_bytes(b'first edit\n')
+    cmd = 'checkout -p HEAD -- one new'
+    answers = b'y\ny\ny\n'
+    before = (seed.dot/'index').read_bytes()
+    for i, decline in enumerate((b'y\nn\nn\n', b'y\n', b'y\ninvalid\nno\nn\n')):
+        oracle = Repo(base/f'decline-{i}', GIT, trace, False, seed=seed)
+        expected = oracle.run(cmd, decline, exe=GIT)
+        original = [(path, path.stat(), path.read_bytes()) for path in (seed.root/'new', seed.root/'one')]
+        p = seed.run(cmd, decline, exe=FORI)
+        check(not p.returncode and (p.stdout, p.stderr) == (expected.stdout, expected.stderr), (cmd, p))
+        check((seed.dot/'index').read_bytes() == before, cmd)
+        for file, stat, data in original:
+            check(os.path.samestat(file.stat(), stat) and file.read_bytes() == data, cmd)
+        writers.check_locks(seed)
+
+    # The first y selects the addition. Only the second y authorizes worktree-only removal.
+    reference = Repo(base/'reference', GIT, trace, False, seed=seed)
+    expected = reference.run(cmd, answers, exe=GIT)
+    check(not expected.returncode and not (reference.root/'new').exists(), cmd)
+    check((reference.root/'one').read_bytes() == b'first edit\n', cmd)
+    args = argv(FORI, cmd)
+    control = Repo(base/'control', FORI, trace, False, seed=seed)
+    control.env.update(OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, answers, None, 'restore')
+    check(not p.returncode and (p.stdout, p.stderr) == (expected.stdout, expected.stderr), p)
+    check(not (control.root/'new').exists() and (control.dot/'index').read_bytes() == before, cmd)
+    for op, leaf in (('rename', '0'), ('close', '.git/index.lock'), ('unlink', '.git/index.lock')):
+        site = next(s for s in sites if s[0] == op and s[2] == leaf)
+        r = Repo(base/op, FORI, trace, False, seed=seed)
+        r.env.update(OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
+        new, one = r.root/'new', r.root/'one'
+        original, retained = new.stat(), one.stat()
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, errno.EIO), 'restore')
+        check(p.returncode == 128 and (r.dot/'index').read_bytes() == before, (site, p.stderr))
+        check(os.path.samestat(new.stat(), original) and new.read_bytes() == b'local content\n', site)
+        check(not list(r.dot.glob('.fori-stage-*')), site)
+        writers.check_locks(r)
+        r.run(cmd, answers, exe=FORI).check_returncode()
+        check(not new.exists() and (r.dot/'index').read_bytes() == before, site)
+        check(os.path.samestat(one.stat(), retained) and one.read_bytes() == b'first edit\n', site)
         writers.check_locks(r)
         r.git('fsck --strict')
 
@@ -2188,7 +2236,7 @@ def reset_inputs(base, trace, kind):
     transition_faults(trace, cmd, kind, prepare, verify)
 
 
-def transition_faults(trace, cmd, kind, prepare, verify):
+def transition_faults(trace, cmd, kind, prepare, verify, output=None):
     def contents(path):
         if stat.S_ISFIFO(path.lstat().st_mode):
             return None
@@ -2207,7 +2255,7 @@ def transition_faults(trace, cmd, kind, prepare, verify):
     if not reset:
         targets.append(next(s for s in sites if s[0] == 'close' and s[2] == '.git/index.lock'))
     if kind != 'delete-all' and (not reset or kind != 'delete'):
-        first = 'two' if reset else 'one'
+        first = output or ('two' if reset else 'one')
         targets.append(next(s for s in sites if s[0] == 'write' and s[2] == first))
     for i, site in enumerate(targets):
         r, paths = prepare(str(i))
@@ -2241,6 +2289,37 @@ def transition_faults(trace, cmd, kind, prepare, verify):
         r.run(cmd, exe=FORI).check_returncode()
         check(r.oid() == control.oid() and r.git('ls-files -st') == control.git('ls-files -st'), (kind, site))
         verify(r)
+
+
+def folded_transition(base, trace, reverse):
+    seed = Repo(base/'seed', FORI, trace, reverse, algorithm='sha256' if reverse else 'sha1')
+    if not (seed.root/'One').exists():
+        return  # Case-sensitive volumes do not displace the same directory.
+    if not reverse:
+        seed.git('branch -m target')
+    seed.git('switch -qc target' if reverse else 'switch -qc main')
+    seed.git('rm one')
+    child = seed.root/'One/sub/one'
+    child.parent.mkdir(parents=True)
+    child.write_bytes(b'child\n')
+    seed.git('add .')
+    seed.git('commit -qm directory')
+    if reverse:
+        seed.git('switch -q main')
+    original, output = ('one', 'One/sub/one') if reverse else ('One/sub/one', 'one')
+
+    def prepare(key):
+        r = Repo(base/key, FORI, trace, reverse, seed=seed)
+        return r, [r.root/original]
+
+    def verify(r):
+        check(r.git('symbolic-ref --short HEAD') == b'target', output)
+        check((r.root/output).read_bytes() == (b'child\n' if reverse else b'one\n'), output)
+        check(not list(r.dot.glob('.fori-stage-*')), output)
+        writers.check_locks(r)
+        r.git('fsck --strict')
+
+    transition_faults(trace, 'switch target' if reverse else 'checkout target', 'folded', prepare, verify, output)
 
 
 def forced_transition(base, trace, cmd, kind):
@@ -2462,6 +2541,10 @@ if __name__ == '__main__':
             reset_patch_inputs(root/f'reset-patch-{table}', trace, table)
             reset_patch_inputs(root/f'reset-manual-{table}', trace, table, manual=True)
         intent_patch_guards(root/'intent-guards', trace)
+        patch_fallback_inputs(root/'patch-fallback', trace)
+        for reverse in (False, True):
+            folded_transition(root/f'folded-{reverse}', trace, reverse)
+        print('Interactive worktree-only fallback preserved staged entries and recovered local additions')
         for destination in ('work', 'both'):
             empty_patch_inputs(root/f'intent-patch-{destination}', trace, intent=destination)
         print('Interactive intent-to-add edits retained preflight guards and recovered mixed changes')

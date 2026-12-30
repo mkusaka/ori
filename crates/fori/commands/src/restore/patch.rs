@@ -862,9 +862,6 @@ fn collect<H: HashKind>(
         if old == new {
             continue;
         }
-        if intent && matches!(destination, Destination::Both | Destination::ApplyBoth) && new != index {
-            return Err(Error::unsupported("interactive intent-to-add with different worktree content"));
-        }
         if skipped
             && let Some(work) = &work
             && work.stat(RepoPath::new(name)?)?.is_some()
@@ -915,6 +912,22 @@ fn collect<H: HashKind>(
         files.push(Some(File { name: name.to_vec(), old, new, stat, recipe, index, before, after }));
     }
     Ok((files, updates))
+}
+
+fn index_failure(path: &[u8], position: Option<usize>) -> Result<()> {
+    let mut err = io::stderr().lock();
+    if let Some(line) = position {
+        err.write_all(b"error: patch failed: ")
+            .and_then(|()| err.write_all(path))
+            .and_then(|()| writeln!(err, ":{line}"))
+            .map_err(output_error)?;
+    } else {
+        writeln!(err, "error: removal patch leaves file contents").map_err(output_error)?;
+    }
+    err.write_all(b"error: ")
+        .and_then(|()| err.write_all(path))
+        .and_then(|()| err.write_all(b": patch does not apply\n"))
+        .map_err(output_error)
 }
 
 fn interact<H: HashKind>(
@@ -1043,17 +1056,21 @@ fn interact<H: HashKind>(
             let mut work_only = false;
             let mut index_data = None;
             if let Some(index) = file.index {
-                if let Some(bytes) =
-                    crate::apply::selected(&index, &hunks, !forward, true)?.filter(|v| mode != 0 || v.is_empty())
+                let applied = crate::apply::selected_with_position(&index, &hunks, !forward, true)?;
+                if let Ok(bytes) = &applied
+                    && (mode != 0 || bytes.is_empty())
                 {
-                    if mode != 0 && bytes != data {
-                        index_data = Some(bytes);
+                    if mode != 0 && *bytes != data {
+                        index_data = applied.ok();
                     }
                 } else {
-                    eprintln!("error: {}: patch does not apply", String::from_utf8_lossy(path));
+                    index_failure(path, applied.err())?;
                     ctx.line(b"The selected hunks do not apply to the index!")?;
                     if crate::add::patch::answer(ctx.out, &mut input, b"Apply them to the worktree anyway? ")? != b'y' {
-                        ctx.line(b"Nothing was applied.\n\n")?;
+                        ctx.line(b"Nothing was applied.\n")?;
+                        if !manual {
+                            ctx.line(b"")?;
+                        }
                         if quit {
                             break;
                         }

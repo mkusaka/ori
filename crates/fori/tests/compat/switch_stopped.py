@@ -461,16 +461,17 @@ def read_tree_publication(base, trace):
 
 
 def intent_patch_peers(base, trace):
-    for cmd in ('checkout -p', 'restore -p', 'checkout -p HEAD', 'restore -SWp', 'reset -p', 'restore -Sp'):
+    commands = ('checkout -p', 'restore -p', 'checkout -p HEAD', 'restore -SWp', 'reset -p', 'restore -Sp')
+    for cmd, fallback in [(cmd, False) for cmd in commands] + [('checkout -p HEAD', True), ('restore -SWp', True)]:
         staged = cmd in ('reset -p', 'restore -Sp')
         for dispute in ('index', 'file'):
             if staged and dispute == 'file':
                 continue
-            r = Repo(base/cmd/dispute, FORI, trace, staged, algorithm='sha256' if staged else 'sha1')
+            r = Repo(base/cmd/str(fallback)/dispute, FORI, trace, staged, algorithm='sha256' if staged else 'sha1')
             index = r.dot/'index'
             clean = index.read_bytes()
             path = r.root/'placeholder'
-            data = b'' if cmd in ('checkout -p HEAD', 'restore -SWp') else b'new content\n'
+            data = b'' if not fallback and cmd in ('checkout -p HEAD', 'restore -SWp') else b'new content\n'
             path.write_bytes(data)
             r.git('add -N placeholder')
             before = index.read_bytes()
@@ -485,7 +486,8 @@ def intent_patch_peers(base, trace):
                 peer.replace(target)
                 receipt.append((target, target.stat()))
 
-            r.overlap(cmd + ' -- placeholder', 'after-create index.lock', 'rev-parse HEAD', stdin=b'y\n',
+            r.overlap(cmd + ' -- placeholder', 'after-create index.lock', 'rev-parse HEAD',
+                      stdin=b'y\ny\n' if fallback else b'y\n',
                       pause_candidate=True, held=['index.lock'], receipt=replace, success=(False, True),
                       expected_status=128)
             check(not r.errors and len(receipt) == 1, (cmd, dispute, r.errors))
@@ -714,6 +716,64 @@ def patch_filters(base, trace):
         check(one.read_bytes() == (b'peer\n' if case == 'peer' else b'first edit\n'), case)
         check(two.read_bytes() == b'second edit\n' and (r.dot/'index').read_bytes() == before, case)
         check(not (r.dot/'index.lock').exists(), case)
+        r.git('fsck --strict')
+
+
+def folded_interruption(base, trace):
+    for reverse, obstruct in ((False, False), (True, False), (False, True)):
+        r = Repo(base/str(reverse)/str(obstruct), FORI, trace, reverse, algorithm='sha256' if reverse else 'sha1')
+        file = r.root/'outer/Fold'
+        file.parent.mkdir()
+        file.write_bytes(b'file\n')
+        if not (r.root/'outer/fold').exists():
+            return  # Case-sensitive volumes have two independent paths.
+        r.git('add .')
+        r.git('commit -qm file')
+        r.git('switch -qc directory')
+        r.git('rm outer/Fold')
+        child = r.root/'outer/fold/deep/sub/file'
+        child.parent.mkdir(parents=True)
+        child.write_bytes(b'child\n')
+        r.git('add .')
+        r.git('commit -qm directory')
+        if reverse:
+            r.git('switch -q main')
+        source = file if reverse else child
+        before, body = source.stat(), source.read_bytes()
+        head, index = r.oid(), (r.dot/'index').read_bytes()
+        cmd = 'switch directory' if reverse else 'checkout main'
+        gates = r.base/'moves'
+        gates.mkdir()
+        env = dict(r.env, **r.trace, OV_MOVE_DIR=str(gates))
+        saved = None
+        peer = child.parent/'extra'
+        with subprocess.Popen(argv(FORI, cmd), cwd=r.root, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as proc:
+            try:
+                deadline = time.monotonic() + TIMEOUT
+                while proc.poll() is None and (saved is None or obstruct):
+                    check(time.monotonic() < deadline, cmd)
+                    for marker in gates.iterdir():
+                        if saved is None and marker.name.startswith('rename-after-') and Path(os.readlink(marker)).name.isdigit():
+                            saved, = r.dot.glob('.fori-stage-*/*')
+                            check(not source.exists() and (r.dot/'index.lock').exists(), cmd)
+                            check(os.path.samestat(before, saved.stat()) and saved.read_bytes() == body, cmd)
+                            if not obstruct:
+                                break
+                            peer.write_bytes(b'peer data\n')
+                        marker.unlink()
+                    time.sleep(.002)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=TIMEOUT)
+        check(saved is not None and proc.returncode == (128 if obstruct else -9), (cmd, proc.returncode))
+        if obstruct:
+            check(peer.read_bytes() == b'peer data\n' and not (r.dot/'index.lock').exists(), cmd)
+            check(not list(r.dot.glob('.fori-stage-*')), cmd)
+        original = source if obstruct else saved
+        check(os.path.samestat(before, original.stat()) and original.read_bytes() == body, cmd)
+        check(r.oid() == head and (r.dot/'index').read_bytes() == index, cmd)
         r.git('fsck --strict')
 
 
@@ -1137,6 +1197,7 @@ def main():
         print('Manual checkout and reset preserved disputed files and indexes after revisiting hunks')
         patch_filters(root/'patch-filters', trace)
         print('Interactive conversion refused stale rules and preserved peer edits before removal')
+        folded_interruption(root/'folded', trace)
         path_editor(root/'paths', trace)
         print('Path checkout kept peer changes before and during removals')
         reset_patterns(root/'reset-patterns', trace)

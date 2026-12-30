@@ -391,6 +391,58 @@ def manual_source_help(r, command):
     assert (r.root / 'a').read_bytes() == r.setup('show', ':a') == b'next\n'
 
 
+def patch_fallback(command, kind, decision):
+    def scenario(r):
+        seed(r)
+        name = 'new file' if kind in ('intent', 'empty') else 'tracked'
+        path = r.root / name
+        if kind == 'second':
+            middle = b''.join(b'line %d\n' % n for n in range(30))
+            source = b'first\n' + middle + b'last\n'
+            staged = b'expanded\nextra\n' + middle + b'staged\n'
+            local = b'expanded\nextra\n' + middle + b'working\n'
+        else:
+            source, staged, local = b'base\n', b'staged\n', b'working\n'
+        if kind in ('tracked', 'second'):
+            r.write(name, source)
+            r.setup('add', '--', name)
+        r.setup('commit', '--allow-empty', '-qm', 'original')
+        r.setup('commit', '--allow-empty', '-qm', 'next')
+        if kind == 'intent':
+            r.write(name, local)
+            r.setup('add', '-N', '--', name)
+        else:
+            os.utime(r.write(name, staged), (1577880000,) * 2)
+            r.setup('add', '--', name)
+            if kind == 'empty':
+                local = b''
+            os.utime(r.write(name, local), (1577880010,) * 2)
+        before = path.stat()
+        index = r.setup('ls-files', '--debug', '--stage', '--', name)
+        revision = 'HEAD^' if decision.startswith('forward') else 'HEAD'
+        args = ('-p', revision) if command == 'checkout' else ('-SWp', '--source=' + revision)
+        if decision == 'split':
+            yield step(command, *args, '--', name, data=b'y\nn\n')
+            assert path.read_bytes() == b'first\n' + middle + b'working\n'
+            assert r.setup('show', ':' + name) == b'first\n' + middle + b'staged\n'
+            return
+        answers = b'y\ny\n' if kind == 'second' else b'y\n'
+        if decision.startswith('manual'):
+            args += ('--no-auto-advance',)
+            answers += b'q\n'
+        if decision != 'eof':
+            answers += b'yes\n' if decision.endswith('yes') else b'no\n'
+        yield step(command, *args, '--', name, data=answers)
+        assert r.setup('ls-files', '--debug', '--stage', '--', name) == index
+        if not decision.endswith('yes'):
+            assert os.path.samestat(before, path.stat()) and path.read_bytes() == local
+        elif kind in ('intent', 'empty'):
+            assert not path.exists()
+        else:
+            assert path.read_bytes() == source
+    return scenario
+
+
 def patch_intent(destination, case):
     def scenario(r):
         seed(r)
@@ -2837,15 +2889,22 @@ def overlay_list_errors(r, command):
 
 
 def overlay_patch(r, command):
-    seed(r)
+    # The accepted hunk restores the staged size. Make the old mtime unambiguously different.
+    os.utime(r.write('a', b'first\n'), (1577880000,) * 2)
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'first')
     a = r.write('a', b'local edits\n')
     index = r.root / '.git/index'
     before = index.read_bytes()
     for flags in (('-p', '--overlay'), ('--overlay', '--patch')):
         yield step(command, *flags, '--', 'a', data=b'y\n')
         assert index.read_bytes() == before and a.read_bytes() == b'local edits\n'
-    yield step(command, '-p', '--overlay', '--no-overlay', '--', 'a', data=b'y\n')
+    with a.open('rb'):
+        yield step(command, '-p', '--overlay', '--no-overlay', '--', 'a', data=b'y\n')
     assert a.read_bytes() == b'first\n'
+    debug = r.setup('ls-files', '--debug', 'a')
+    assert b'ctime: %d:%d' % divmod(a.stat().st_ctime_ns, 10**9) in debug
+    assert b'mtime: %d:%d' % divmod(a.stat().st_mtime_ns, 10**9) in debug
 
 
 @pin_replaced
@@ -6261,6 +6320,12 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'reset.manual-hunks': pin_replaced(lambda r: manual_hunks(r, 'reset')),
          'checkout.manual-source-help': lambda r: manual_source_help(r, 'checkout'),
          'reset.manual-source-help': lambda r: manual_source_help(r, 'reset'),
+         **{f'{cmd}.patch-split-stage': patch_fallback(cmd, 'second', 'split') for cmd in ('checkout', 'restore')},
+         **{f'{cmd}.patch-fallback-{kind}-{decision}': patch_fallback(cmd, kind, decision)
+            for cmd in ('checkout', 'restore') for kind in ('intent', 'empty', 'tracked', 'second')
+            for decision in ('yes', 'no', 'eof', 'forward-yes', 'forward-no')},
+         **{f'checkout.patch-fallback-{kind}-manual-{choice}': patch_fallback('checkout', kind, 'manual-' + choice)
+            for kind in ('intent', 'second') for choice in ('yes', 'no')},
          **{f'checkout.patch-intent-{dest}-{case}': patch_intent(dest, case)
             for dest in ('work', 'restore', 'reset', 'staged', 'both', 'combined')
             for case in ('exec', 'decline', 'missing', 'outside', 'mixed')},

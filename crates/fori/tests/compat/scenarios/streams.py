@@ -525,15 +525,22 @@ def export_anonymous(r):
 
 
 def export(r):
+    import os
     r.write('file', b'one\ntwo\n')
     r.write('dir/a b', b'binary\0blob')
     r.setup('add', '.')
     r.setup('commit', '-qm', 'base')
     r.setup('tag', '-am', 'release', 'v1')
     r.setup('mv', 'dir/a b', 'moved')
+    # Force commit -a to refresh the post-rename ctime even with second-resolution stat checks.
+    moved = r.root / 'moved'
+    os.utime(moved, (1577880000,) * 2)
     r.write('file', b'one\nnew\n')
     r.setup('commit', '-qam', 'new')
     r.setup('repack', '-ad')
+    debug = r.setup('ls-files', '--debug', 'moved')
+    assert b'mtime: 1577880000:0' in debug
+    assert b'ctime: %d:%d' % divmod(moved.stat().st_ctime_ns, 10**9) in debug
     for args in [('--signed-tags=verbatim',), ('--use-done-feature',),
                  ('HEAD',), ('--all',), ('--no-data', 'HEAD'),
                  ('--show-original-ids', '--use-done-feature', '--all'),
