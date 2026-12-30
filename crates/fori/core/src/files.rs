@@ -155,6 +155,26 @@ struct OwnedFile {
 }
 
 impl OwnedFile {
+    fn fresh(stat: &fs::Metadata) -> bool {
+        stat.len() == 0 && stat.nlink() == 1
+    }
+
+    // A second observation after a failed stat is for guarded cleanup only.
+    fn cleanup_failed_creation(path: &Path, parent: Option<Parent>, file: &File) {
+        if let Ok(stat) = file.metadata()
+            && Self::fresh(&stat)
+        {
+            Self {
+                path: path.into(),
+                parent,
+                id: (stat.dev(), stat.ino()),
+                editable: false,
+                sealed: Some(Box::new(stat)),
+            }
+            .cleanup();
+        }
+    }
+
     fn moved(&self) -> bool {
         let Some(parent) = &self.parent else { return false };
         !self.path.parent().is_some_and(|p| fs::metadata(p).is_ok_and(|m| identity(m) == parent.id))
@@ -458,13 +478,20 @@ impl TempFile {
                 .map_err(|e| Error::io("create", &path, e))?;
             (file, None)
         };
+        // O_EXCL reserves the name, not the contents. Do not write through a
+        // peer's hard link or adopt its edit for signal or error cleanup.
         let id = match file.metadata() {
-            Ok(stat) => identity(stat),
+            Ok(stat) if OwnedFile::fresh(&stat) => identity(stat),
+            Ok(_) => {
+                drop(files);
+                crate::close(file).map_err(|e| Error::io("close disputed draft", &path, e))?;
+                return Err(Error::invalid(format!("new draft changed; leaving '{}' in place", path.display())));
+            }
             Err(e) => {
-                // Retry only to identify our draft for cleanup, never infer ownership from the path.
-                if let Ok(stat) = file.metadata() {
-                    OwnedFile { path: path.clone().into(), parent, id: identity(stat), editable: false, sealed: None }
-                        .cleanup();
+                OwnedFile::cleanup_failed_creation(&path, parent, &file);
+                drop(files);
+                if let Err(close) = crate::close(file) {
+                    let _ = writeln!(io::stderr(), "warning: cannot close '{}': {close}", path.display());
                 }
                 return Err(Error::io("stat newly created file", &path, e));
             }

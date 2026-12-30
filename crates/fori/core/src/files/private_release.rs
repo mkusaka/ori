@@ -14,6 +14,43 @@ fn first_error(error: &Error, expected: i32) {
 }
 
 #[test]
+fn failed_creation_only_reclaims_its_empty_private_draft() -> Test {
+    let dir = fixture("failed-creation")?;
+    for name in ["draft", "ref.lock"] {
+        for change in ["none", "edit", "link", "replace"] {
+            let path = dir.join(name);
+            let other = dir.join("peer");
+            let TempFile { guard, file } = TempFile::create(path.clone(), FileMode::Private)?;
+            let owner = live().remove(&guard.1).unwrap();
+            match change {
+                "edit" => fs::write(&path, b"peer")?,
+                "link" => fs::hard_link(&path, &other)?,
+                "replace" => {
+                    fs::rename(&path, &other)?;
+                    fs::write(&path, b"peer")?;
+                }
+                _ => (),
+            }
+            OwnedFile::cleanup_failed_creation(&path, owner.parent, &file);
+            crate::close(file)?;
+            match change {
+                "none" => assert!(!path.exists()),
+                "link" => assert_eq!(identity(path.metadata()?), identity(other.metadata()?)),
+                _ => assert_eq!(fs::read(&path)?, b"peer"),
+            }
+            if path.exists() {
+                fs::remove_file(&path)?;
+            }
+            if other.exists() {
+                fs::remove_file(&other)?;
+            }
+        }
+    }
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
+#[test]
 fn release_only_the_private_name() -> Test {
     let dir = fixture("linked")?;
     let published = dir.join("published");

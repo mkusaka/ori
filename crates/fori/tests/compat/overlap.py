@@ -368,7 +368,7 @@ class Repo:
 
     def overlap(self, first, point, second, *, pause_candidate=False, stdin=b'', other_input=b'',
                 held=(), receipt=None, success=(True, True), expected_stdout=None, next_gate=None, gate_dir=None,
-                failed_peer=None):
+                failed_peer=None, expected_status=None):
         """1 start, 2 intercept exactly point, 3 complete peer + receipt, 4 release."""
         op, path = point.split(' ', 1)
         gate_dir = gate_dir or self.base
@@ -416,10 +416,12 @@ class Repo:
                     p.communicate()
                     raise
         self.gated_stderr = err
-        for cmd, status, msg, want in zip((first, second), (p.returncode, q.returncode),
-                                          (err, q.stderr), success):
+        normal = (0, 1, 2, 128, 129, 255)
+        first_codes = normal if expected_status is None else (expected_status,)
+        for cmd, status, msg, want, allowed in zip((first, second), (p.returncode, q.returncode),
+                                                   (err, q.stderr), success, (first_codes, normal)):
             self.detail.append(str(status))
-            self.expect(status in (0, 1, 2, 128, 129, 255), f'{cmd}: abnormal status {status}')
+            self.expect(status in allowed, f'{cmd}: abnormal status {status}')
             if want is not None and (status == 0) != want:
                 self.errors.append(f'{cmd}: exit {status} {stderr_excerpt(msg, 180)!r}')
         if expected_stdout is not None:

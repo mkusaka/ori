@@ -11,6 +11,7 @@ import module_retirement
 import names_pairs
 import writers
 from compaction_gate import check_compaction
+from draft_creation import check_drafts
 from graft_retirement import check_grafts
 from index_preimages import check_indexes
 from journal_locks import check_journals
@@ -185,6 +186,7 @@ if __name__ == '__main__':
             for native in (False, True):
                 scenario(base / f'linked-{native}', trace, 'sha1', False, 'prune', 'commit', native)
         injections(base, trace)
+        check_drafts(base / 'drafts', trace)
         check_indexes(base / 'index', trace)
         check_grafts(base / 'grafts', trace)
         check_journals(base / 'journals', trace)
