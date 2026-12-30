@@ -29,6 +29,7 @@ pub use produce::{OpenPack, PackOptions, PackStats, RepackBlobs, RepackReceipt};
 mod receive;
 pub use receive::{
     Connectivity, Fsck, FsckScope, Inspection, KeepGuard, PackStat, ReceiveOptions, Received, ReceivedPack, Verified,
+    discard_pack_draft,
 };
 mod write;
 pub use write::Transaction;

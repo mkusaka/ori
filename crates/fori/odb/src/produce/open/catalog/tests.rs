@@ -81,6 +81,37 @@ fn loose_import_validates_the_batch_before_publication() -> Test {
 }
 
 #[test]
+fn replaced_catalog_blocks_import_without_removing_the_peer() -> Test {
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let dir = guard.path().with_extension("objects");
+    fs::create_dir(&dir)?;
+    let pack_dir = dir.join("pack");
+    fs::create_dir(&pack_dir)?;
+    let store = ObjectStore::<Sha1>::open(&dir, &Default::default())?;
+    for (limit, merge) in [(1, false), (0, false), (0, true)] {
+        let mut pack = store.open_pack(&Default::default(), 4096)?;
+        let id = pack.append(ObjectKind::Blob, b"pending")?;
+        pack.entries.spill(&pack_dir)?;
+        let path = pack.entries.runs.first().ok_or("missing spill")?.file.path().to_owned();
+        let peer = TempFile::new(&pack_dir, FileMode::Private)?;
+        fs::copy(&path, peer.path())?;
+        let pinned = fs::File::open(peer.path())?;
+        fs::rename(peer.path(), &path)?;
+        if merge {
+            pack.append(ObjectKind::Blob, b"second run")?;
+        }
+        assert!(pack.finish_import(&ReceiveOptions::default(), limit).is_err());
+        assert!(!store.contains(&id)?);
+        assert_eq!(fs::read_dir(&pack_dir)?.count(), 1);
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(pinned.metadata()?.ino(), fs::metadata(&path)?.ino());
+        fs::remove_file(path)?;
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn spilled_catalog() -> Test {
     compare::<Sha1>(false)?;
     compare::<Sha1>(true)?;

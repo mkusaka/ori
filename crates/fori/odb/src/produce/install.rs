@@ -70,6 +70,7 @@ impl<H: HashKind> ObjectStore<H> {
         let stat = |e| Error::io("stat", temp.path(), e);
         let before = temp.file().metadata().map_err(stat)?;
         if limit != 0 && count > 1 && before.len() > limit {
+            crate::discard_pack_draft(temp)?;
             return Ok(None);
         }
         let mut publication = options.clone();
@@ -87,7 +88,7 @@ impl<H: HashKind> ObjectStore<H> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                 Err(e) => return Err(Error::io("stat", &sidecar, e)),
                 Ok(_) if !pack.version_three => {
-                    temp.discard()?;
+                    crate::discard_pack_draft(temp)?;
                     drop(rows);
                     let alternate = PackOptions { version_three: true, ..pack.clone() };
                     return self.install_repack_bounded(ids, &alternate, options, sources, limit, ages);

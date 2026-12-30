@@ -95,8 +95,8 @@ impl Run {
         }
         writer.flush().map_err(failure)?;
         drop(writer);
-        self.file.discard()?;
-        other.file.discard()?;
+        crate::discard_pack_draft(self.file)?;
+        crate::discard_pack_draft(other.file)?;
         Ok(Self { file: out, count })
     }
 }
@@ -143,7 +143,7 @@ impl<H: HashKind> Catalog<H> {
                 let row = record?;
                 visit(row.id()?, row.slot()?.offset)?;
             }
-            run.file.discard()?;
+            crate::discard_pack_draft(run.file)?;
         }
         Ok(())
     }
@@ -182,7 +182,7 @@ impl<H: HashKind> Catalog<H> {
         install_index_files(Some(temp), self.count, checksum, dir, options, mode, |_, _| {
             let index = run.index(dir, checksum, options.index_v1, options.inline_limit())?;
             let reverse = if options.no_reverse_index { None } else { Some(run.reverse(dir, checksum)?) };
-            run.file.discard()?;
+            crate::discard_pack_draft(run.file)?;
             Ok((index, reverse, None))
         })
     }

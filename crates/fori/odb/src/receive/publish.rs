@@ -80,6 +80,12 @@ fn indexes<H: HashKind>(mut rows: Vec<Row<H>>, v1: bool, limit: u64) -> Result<(
     Ok((index, reverse))
 }
 
+/// Finish an unpublished pack attempt before retrying or publishing other output.
+pub fn discard_pack_draft(mut file: TempFile) -> Result<()> {
+    close_writer(&mut file)?;
+    file.release_private()
+}
+
 pub(super) fn close_writer(file: &mut TempFile) -> Result<PackStamp> {
     let (reader, opened) = fori_core::open_regular(file.path()).map_err(io_error)?;
     let stamp = PackStamp::from(opened);

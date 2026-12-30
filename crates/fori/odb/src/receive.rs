@@ -21,7 +21,7 @@ pub use stats::PackStat;
 #[cfg(test)]
 mod mutations;
 mod publish;
-pub use publish::KeepGuard;
+pub use publish::{KeepGuard, discard_pack_draft};
 pub(crate) use publish::{Row, build_sidecars, install_index_files, install_rows};
 pub(crate) use thin::seal;
 mod thin;

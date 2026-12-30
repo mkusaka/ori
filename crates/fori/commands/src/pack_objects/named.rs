@@ -67,6 +67,8 @@ pub(super) fn write<H: HashKind>(
                         // Discard the entire unpublished attempt. Rebuild from verified
                         // objects, which may have intact copies outside the damaged pack.
                         eprintln!("warning: cannot reuse packed data: {err}");
+                        drop(output.into_parts());
+                        fori_odb::discard_pack_draft(file)?;
                         encoding.reuse_objects = false;
                         encoding.reuse_deltas = false;
                         continue;
@@ -78,6 +80,7 @@ pub(super) fn write<H: HashKind>(
             // Never publish an oversized result unless the object cannot be split.
             let size = file.file_mut().stream_position().map_err(|e| Error::io("measure pack", file.path(), e))?;
             if plan.limit != 0 && count > 1 && size > plan.limit {
+                fori_odb::discard_pack_draft(file)?;
                 count /= 2;
                 continue;
             }
