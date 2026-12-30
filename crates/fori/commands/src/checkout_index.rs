@@ -486,6 +486,18 @@ pub(super) fn index_identity<H: HashKind>(snapshot: &Snapshot<H>) -> (Option<(u6
     (file, digest.finish())
 }
 
+// Compare the physical input, not the projected image owned by publication.
+pub(super) fn index_guard<H: HashKind>(snapshot: &Snapshot<H>) -> impl Fn(&Context<'_>) -> Result<()> + use<H> {
+    let original = index_identity(snapshot);
+    move |ctx| {
+        let current = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        if index_identity(&current) != original {
+            return Err(Error::invalid(crate::effects::index::STALE_PLAN));
+        }
+        Ok(())
+    }
+}
+
 impl<H: HashKind> Prepared<H> {
     // The plan borrows the old index, which publication consumes. Keep only
     // the output names and recipes; reopen blobs only on publication failure.

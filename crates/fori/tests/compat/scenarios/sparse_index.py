@@ -378,10 +378,46 @@ def move_dirty(version):
     return scenario
 
 
+def move_force(link):
+    def scenario(r):
+        for path in ('inside/b', 'outside/b', 'sentinel'):
+            os.utime(r.write(path, path.encode() + b'\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('sparse-checkout', 'set', '--cone', '--no-sparse-index', 'inside')
+        dest = r.root / 'inside/b'
+        alias = r.root / 'keep'
+        if link:
+            dest.unlink()
+            dest.symlink_to('../sentinel')
+        else:
+            dest.write_bytes(b'local edits\n')
+        os.link(dest, alias, follow_symlinks=False)
+        before = alias.lstat()
+        yield step('mv', '--sparse', 'outside/b', 'inside')
+        assert os.path.samestat(before, dest.lstat()) and alias.lstat().st_nlink == 2
+        yield step('mv', '--sparse', '--force', 'outside/b', 'inside')
+        assert not dest.is_symlink() and dest.read_bytes() == b'outside/b\n'
+        assert os.path.samestat(before, alias.lstat()) and alias.lstat().st_nlink == 1
+        if link:
+            assert os.readlink(alias) == '../sentinel'
+        else:
+            assert alias.read_bytes() == b'local edits\n'
+        assert (r.root / 'sentinel').read_bytes() == b'sentinel\n'
+        assert not (r.root / 'outside').exists()
+        assert not list((r.root / '.git').glob('.fori-stage-*'))
+        yield step('ls-files', '-t')
+        yield step('status', '--porcelain')
+    return scenario
+
+
 def move_sparse(version, cone):
     def scenario(r):
         for path in ('inside/a', 'inside/c', 'outside/b', 'outside/c'):
-            r.write(path, path.encode() + b'\n')
+            file = r.write(path, path.encode() + b'\n')
+            # Incoming mv carries the skipped source stat until status refreshes it.
+            if cone and path.startswith('outside/'):
+                os.utime(file, (1577880000,) * 2)
         r.setup('add', '.')
         r.setup('commit', '-qm', 'base')
         r.setup('update-index', f'--index-version={version}')
@@ -400,7 +436,19 @@ def move_sparse(version, cone):
             yield step('mv', '--sparse', 'inside/a', 'outside/c')
             assert (r.root / 'outside/moved').read_bytes() == b'changed\n'
         yield step('ls-files', '-t')
+        if cone:
+            for path in ('inside/b', 'inside/c'):
+                assert b'mtime: 1577880000:0' in r.setup('ls-files', '--debug', path)
         yield step('status', '--porcelain')
+        if cone:
+            for path in ('inside/b', 'inside/c'):
+                file = r.root / path
+                assert file.read_bytes() == f'outside/{file.name}\n'.encode()
+                disk = file.stat()
+                cached = r.setup('ls-files', '--debug', path).splitlines()
+                for key, stamp in (('ctime', disk.st_ctime_ns), ('mtime', disk.st_mtime_ns)):
+                    seconds, nanos = divmod(stamp, 10**9)
+                    assert f'  {key}: {seconds}:{nanos}'.encode() in cached, cached
     return scenario
 
 
@@ -1807,6 +1855,8 @@ cases.update({
     f'sparse.racy-siblings.v{v}.{form}': racy_siblings(v, form == 'collapsed')
     for v in (2, 4) for form in ('full', 'collapsed')
 })
+cases['sparse.move-force-file'] = move_force(False)
+cases['sparse.move-force-link'] = move_force(True)
 cases['sparse.move-batch.full'] = move_batch(False)
 cases['sparse.move-batch.collapsed'] = move_batch(True)
 cases.update({f'sparse.mv.v{v}': move_outside(v) for v in (2, 4)})

@@ -15,7 +15,7 @@ pub(super) fn check<H: HashKind>(
     to: &[u8],
     opts: &Options,
 ) -> Result<Option<ExitStatus>> {
-    let Some(rules) = Rules::open(ctx)? else { return Ok(None) };
+    let Some((rules, patterns)) = Rules::snapshot(&ctx.repo)? else { return Ok(None) };
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     if base.index.conflicts().next().is_some() {
         return Err(fori_core::Error::unsupported("move with unmerged sparse index"));
@@ -66,7 +66,7 @@ pub(super) fn check<H: HashKind>(
             }
             return directory::explicit(ctx, opts, base, &rules, from, &dest, true);
         }
-        return explicit(ctx, opts, base, &rules, from, &dest);
+        return explicit(ctx, opts, base, &rules, &patterns, from, &dest);
     }
     rejected.pop();
     crate::sparse_checkout::rejected(ctx, &rejected)?;
@@ -118,6 +118,7 @@ fn explicit<H: HashKind>(
     opts: &Options,
     base: Snapshot<H>,
     rules: &Rules,
+    patterns: &[u8],
     from: &[u8],
     dest: &[u8],
 ) -> Result<Option<ExitStatus>> {
@@ -134,8 +135,9 @@ fn explicit<H: HashKind>(
     {
         return Err(Error::unsupported("sparse move of a special entry"));
     }
-    let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
-    let actual = tree.stat(RepoPath::new(from)?)?;
+    let mut tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
+    let source = RepoPath::new(from)?;
+    let actual = tree.stat(source)?;
     let path = RepoPath::new(dest)?;
     let target = tree.stat(path)?;
     let cone = ctx.repo.config.boolean("core.sparsecheckoutcone", false)?;
@@ -206,19 +208,64 @@ fn explicit<H: HashKind>(
             target: Some(fori_diff::Item { id: entry.id, mode: entry.mode }),
             disk: if target.is_some() { Disk::Modified } else { Disk::Missing },
         };
-        let Decision::Ready(plan) = plan([state], Mode::Discard)? else {
+        let Decision::Ready(mut plan) = plan([state], Mode::Discard)? else {
             return Err(Error::invalid("sparse move refused"));
         };
+        if let Some(file) = target {
+            plan.expect_removals(vec![(path, file)])?;
+        }
+        let parent = |tree: &Worktree| -> Result<_> {
+            if let Some(i) = dest.iter().rposition(|&b| b == b'/')
+                && tree.stat(RepoPath::new(&dest[..i])?)?.is_none()
+            {
+                return Ok(None);
+            }
+            let dir = work_path::parent(ctx.root()?, dest)?;
+            let st = fs::fstat(&dir.dir).map_err(|e| Error::io("stat move parent", dir.leaf, e.into()))?;
+            Ok(Some((st.st_dev, st.st_ino)))
+        };
+        let original_parent = parent(&tree)?;
         let prepared = crate::checkout_index::prepare_paths(ctx, &objects, &base, None, &plan, true)?;
         if prepared.has_filters() || objects.header(&entry.id)?.0 != fori_core::ObjectKind::Blob {
             return Err(Error::unsupported("sparse move with filters or non-blob"));
         }
+        let check_index = crate::checkout_index::index_guard(&base);
+        let cleanup = prepared.cleanup_for_unpack(&base, &plan);
         let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
-        // Unlike checkout-index -u, mv checks out the skipped blob without
-        // refreshing the renamed entry's cached stat.
-        checked.publish_after(ctx, || {
-            crate::checkout_index::materialize(ctx, &objects, prepared, &tree, &plan).map(|_| ())
-        })?;
+        if target.is_some() {
+            crate::restore::save_inputs(ctx, &mut tree, &plan)?;
+        }
+        let verify = || {
+            let repo = crate::sparse_checkout::current_repo(ctx)?;
+            if !repo.config.boolean("core.sparsecheckout", false)?
+                || !repo.config.boolean("core.sparsecheckoutcone", false)?
+                || repo.config.boolean("index.sparse", false)? != ctx.repo.config.boolean("index.sparse", false)?
+            {
+                return Err(Error::invalid("sparse settings changed during move"));
+            }
+            crate::sparse_checkout::verify_patterns(ctx, Some(patterns), "move")?;
+            check_index(ctx)?;
+            tree.verify_absent(&[source])
+        };
+        // Git keeps the skipped source stat. The written stat is only a recovery receipt.
+        let mut written = Vec::new();
+        let result = checked
+            .publish_after(ctx, || {
+                verify()?;
+                if parent(&tree)? != original_parent || tree.stat(path)? != target {
+                    return Err(Error::invalid("sparse move destination changed"));
+                }
+                written = crate::checkout_index::materialize(ctx, &objects, prepared, &tree, &plan)?;
+                verify()?;
+                if original_parent.is_some() && parent(&tree)? != original_parent
+                    || tree.stat(path)?.is_none_or(|file| Some(&file.stat) != written.first())
+                {
+                    return Err(Error::invalid("sparse move output changed"));
+                }
+                Ok(())
+            })
+            .inspect_err(|_| cleanup(ctx, &tree, &written));
+        crate::restore::finish_inputs(&mut tree, true, result)?;
     }
     Ok(Some(ExitStatus::Success))
 }
