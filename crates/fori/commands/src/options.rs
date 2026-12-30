@@ -136,6 +136,9 @@ fn config_env(pair: &[u8]) -> Result<OsString> {
 // Include object/checkout policies, tracking and sort-dependent fields,
 // not just the keys consumed directly by the top-level listing command.
 fn ref_config(key: &[u8]) -> bool {
+    if matches!(key, b"push.default" | b"submodule.recurse" | b"submodule.propagatebranches") {
+        return true;
+    }
     matches!(
         key.split(|b| *b == b'.').next(),
         Some(

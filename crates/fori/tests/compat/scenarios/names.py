@@ -1150,6 +1150,94 @@ done
     yield step('branch', '-m', 'main', 'moved')
 
 
+def branch_config_guards(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('config', 'branch.side.description', 'retain')
+    for setting in ('branch.sort', 'branch.autoSetupMerge=ALWAYS', 'branch.autoSetupRebase=LOCAL',
+                    'branch.autoSetupRebase', 'submodule.recurse=bad', 'submodule.propagateBranches=bad',
+                    'color.branch=bad', 'color.ui=bad', 'color.branch.current', 'color.branch.remote=broken'):
+        yield step('-c', setting, 'branch', '-d', 'side')
+        yield step('-c', setting, 'branch', '--show-current')
+    yield step('-c', 'branch.sort', 'branch', '--no-sort', '--list')
+    yield step('-c', 'branch.sort=missing', 'branch', '--show-current')
+    yield step('-c', 'branch.sort=missing', 'branch', 'created')
+    yield step('-c', 'branch.sort=missing', 'branch', '-d', 'created')
+    yield step('-c', 'branch.autoSetupMerge=bad', 'branch', '--no-track', 'new')
+    yield step('-c', 'color.branch.local=broken', 'branch', '--no-color', '-m', 'side', 'moved')
+    yield step('show-ref', '--verify', 'refs/heads/side')
+    yield step('reflog', 'show', 'refs/heads/side')
+    yield step('config', 'get', 'branch.side.description')
+
+
+def ref_config_guards(r):
+    seed(r)
+    r.setup('branch', 'side')
+    r.setup('tag', '--create-reflog', 'release')
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/side')
+    for args in [('update-ref', '-d', 'refs/tags/release'), ('symbolic-ref', '-d', 'refs/heads/alias'),
+                 ('refs', 'delete', 'refs/heads/side'), ('refs', 'rename', 'refs/heads/side', 'refs/heads/moved'),
+                 ('refs', 'create', 'refs/heads/new', 'HEAD'), ('refs', 'update', 'refs/heads/side', 'HEAD'),
+                 ('tag', '-d', 'release'), ('pack-refs', '--all'), ('refs', 'optimize'),
+                 ('show-ref',), ('for-each-ref',), ('refs', 'list'), ('refs', 'verify')]:
+        yield step('-c', 'branch.autoSetupMerge=bad', *args)
+        yield step('-c', 'branch.autoSetupRebase=bad', *args)
+    yield step('-c', 'push.default=invalid', 'update-ref', '--stdin', data=b'delete refs/tags/release\n')
+    yield step('-c', 'color.pager=bad', 'tag', '-d', 'release')
+    yield step('-c', 'pager.color=bad', 'symbolic-ref', '-d', 'refs/heads/alias')
+    yield step('-c', 'branch.autoSetupMerge=bad', 'refs', 'exists', 'refs/heads/side')
+    yield step('-c', 'branch.autoSetupMerge=bad', 'check-ref-format', 'refs/heads/side')
+    yield step('symbolic-ref', 'refs/heads/alias')
+    yield step('reflog', 'show', 'refs/tags/release')
+    yield step('show-ref')
+
+
+def ref_config_order(r):
+    seed(r)
+    r.setup('tag', 'release')
+    config = r.cwd / '.git/config'
+    original = config.read_bytes()
+    for text, command in [(b'[branch]\n sort\n sort = refname', 'branch'),
+                          (b'[branch]\n autoSetupRebase = broken\n autoSetupRebase = never', 'tag'),
+                          (b'[color "branch"]\n current = broken\n current = green', 'branch'),
+                          (b'[submodule]\n recurse = broken', 'branch'),
+                          (b'[submodule]\n propagateBranches = broken', 'branch'),
+                          (b'[push]\n default = broken', 'show-ref')]:
+        config.write_bytes(original + b'\n' + text + b'\n')
+        # The no-argument query uses a projected config; an explicit option reads all keys.
+        yield step(command)
+        yield step(command, '--heads' if command == 'show-ref' else '--list')
+        config.write_bytes(original)
+    for command in ('branch', 'tag'):
+        yield step('-c', 'branch.autoSetupMerge=bad', '-c', 'branch.autoSetupMerge=true', command, '--list')
+        yield step('-c', 'branch.autoSetupRebase', '-c', 'column.ui=broken', command, '--list')
+        yield step('-c', 'column.ui=broken', '-c', 'branch.autoSetupRebase', command, '--list')
+        yield step('-c', 'color.ui=bad', '-c', 'color.ui=never', command, '--no-color')
+    for value in ('always', 'inherit', 'simple', 'yes', 'OFF', '2', ''):
+        yield step('-c', 'branch.autoSetupMerge=' + value, 'show-ref')
+    yield step('-c', 'branch.autoSetupMerge', 'show-ref')
+    yield step('-c', 'branch.autoSetupRebase=local', 'branch', '--track', 'topic', 'main')
+    yield step('config', 'get', 'branch.topic.rebase')
+
+
+def ref_config_colours(r):
+    seed(r)
+    r.setup('tag', 'release')
+    r.setup('branch', 'side')
+    fmt = '--format=%(color:red)%(refname)'
+    for args in [('for-each-ref',), ('refs', 'list'), ('tag', '-l')]:
+        for setting in ('color.ui=bad', 'color.ui=always', 'color.tag=bad', 'color.tag=always'):
+            yield step('-c', setting, *args, fmt)
+        yield step('-c', 'color.ui=never', *args, '--color', fmt)
+        yield step('-c', 'color.ui=always', *args, '--no-color', fmt)
+    yield step('-c', 'color.branch.reset=red', 'branch', '--color')
+    yield step('-c', 'color.branch.unknown=broken', 'branch', '--color')
+    yield step('-c', 'color.branch.current=blue', '-c', 'color.branch.local=bold yellow', 'branch', '--color')
+    yield step('-c', 'color.branch=never', '-c', 'color.ui=always', 'branch')
+    yield step('-c', 'color.ui=bad', 'tag', '-d', 'release')
+    yield step('show-ref', '--verify', 'refs/tags/release')
+
+
 def column_guards(r):
     seed(r)
     r.setup('branch', 'side')
@@ -2853,6 +2941,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.prune-prepared': lambda r: pack_hooks(r, b'prune-prepared'),
          'names.relocation-preparing': lambda r: relocation_veto(r, b'preparing'),
          'names.relocation-prepared': lambda r: relocation_veto(r, b'prepared'),
+         'names.branch-config-guards': branch_config_guards, 'names.ref-config-guards': ref_config_guards,
+         'names.ref-config-order': ref_config_order, 'names.ref-config-colours': ref_config_colours,
          'names.column-guards': column_guards, 'names.column-switches': column_switches,
          'names.column-records': column_records,
          'names.tag-filter-order': tag_filter_order, 'names.tag-sort-actions': tag_sort_actions,

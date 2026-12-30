@@ -67,6 +67,7 @@ fn usage_error(sym: bool) -> Result<ExitStatus> {
 }
 
 fn parse(ctx: &mut Context<'_>, args: &[OsString], sym: bool) -> Result<ExitStatus> {
+    crate::refs::default_config(ctx)?;
     let mut opts = Options::default();
     let mut message = None;
     let mut args = args.iter().map(|arg| arg.as_bytes());

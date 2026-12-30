@@ -161,7 +161,7 @@ impl List {
 
     pub(crate) fn upstream_colour(&self) -> Option<(&[u8], &[u8])> {
         (!self.custom && self.colour.enabled())
-            .then(|| (self.colour.slot("upstream", b"\x1b[34m"), self.colour.reset()))
+            .then(|| (self.colour.slot("upstream", b"\x1b[34m"), self.colour.slot("reset", b"\x1b[m")))
     }
 
     pub(crate) fn prefix(&self, name: &[u8], symref: &[u8], marker: u8, width: usize, out: &mut Vec<u8>) -> bool {
@@ -181,7 +181,7 @@ impl List {
         if self.verbose != 0 {
             out.extend(std::iter::repeat_n(b' ', width.saturating_sub(self.width(name))));
         }
-        out.extend_from_slice(self.colour.reset());
+        out.extend_from_slice(self.colour.slot("reset", b"\x1b[m"));
         // Ref-filter renders the arrow with the same ambiguity rules as %(symref:short).
         if !symref.is_empty() && (self.verbose == 0 || name.starts_with(b"refs/remotes/")) {
             return false;
@@ -273,15 +273,33 @@ fn set_column(columns: &mut crate::refs::Columns, long: &[u8]) -> Result<bool> {
     Ok(columns.option(if enabled { value.unwrap_or(b"always") } else { b"never" }))
 }
 
+pub(super) fn colour_slot(slot: &[u8]) -> bool {
+    matches!(slot, b"reset" | b"plain" | b"remote" | b"local" | b"current" | b"upstream" | b"worktree")
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut columns = crate::refs::Columns::default();
+    let mut forwarded = Vec::new();
     for (index, (source, key, value)) in ctx.repo.config.entries().enumerate() {
         match key {
             b"column.ui" | b"column.branch" => columns.configure(ctx, index, source, key, value)?,
-            b"branch.autosetuprebase" if !matches!(value, Some(b"never" | b"local" | b"remote" | b"always")) => {
-                return Err(Error::invalid("malformed value for branch.autosetuprebase"));
+            b"branch.sort" => {
+                let value = crate::refs::required(ctx, index, source, key, value)?;
+                forwarded.push(OsString::from("--sort"));
+                forwarded.push(std::ffi::OsStr::from_bytes(value).to_owned());
             }
-            _ => (),
+            b"submodule.recurse" | b"submodule.propagatebranches" => {
+                crate::transfer::config::boolean(key, value)?;
+            }
+            b"color.ui" | b"color.branch" => crate::refs::color_setting(key, value)?,
+            _ if key.strip_prefix(b"color.branch.").is_some_and(colour_slot) => {
+                let value = crate::refs::required(ctx, index, source, key, value)?;
+                if crate::colour::parse(value).is_err() {
+                    eprintln!("error: invalid color value: {}", String::from_utf8_lossy(value));
+                    return Err(crate::refs::config_error(ctx, index, source, key));
+                }
+            }
+            _ => crate::refs::default_entry(ctx, index, source, key, value)?,
         }
     }
     if change::handles(args) {
@@ -289,14 +307,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let mut opts = List { colour: ctx.colour("branch")?, ..Default::default() };
     let mut forks = Vec::new();
-    let mut forwarded = Vec::new();
     let mut patterns = Vec::new();
     let mut ignore_case = false;
-    for value in ctx.repo.config.all("branch.sort") {
-        let value = value.ok_or_else(|| Error::invalid("missing branch.sort"))?;
-        forwarded.push(OsString::from("--sort"));
-        forwarded.push(std::ffi::OsStr::from_bytes(value).to_owned());
-    }
     let mut args = args.iter();
     let mut options = true;
     while let Some(arg) = args.next() {

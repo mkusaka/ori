@@ -369,6 +369,7 @@ enum Listing<'a> {
 }
 
 pub(crate) fn list_command(ctx: &mut Context<'_>, args: &[OsString], name: &str) -> Result<ExitStatus> {
+    crate::refs::default_config(ctx)?;
     dispatch(ctx, args, Listing::Refs(name))
 }
 
@@ -444,7 +445,7 @@ impl<H: HashKind> TagFilters<H> {
     ) -> Result<ExitStatus> {
         let colour = match self.colour {
             Some(colour) => colour,
-            None => ctx.colour("tag")?,
+            None => ctx.reference_colour(true)?,
         };
         let query = Query {
             format: format::Format::parse(template, Some(colour.enabled()), None).map_err(ParseError::fatal)?,
@@ -483,7 +484,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], listing: Listing<'_>) -> R
 fn prepare<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], listing: Listing<'_>) -> Result<ExitStatus> {
     let mut input = Vec::new();
     let colour = match &listing {
-        Listing::Refs(_) => ctx.colour("ui")?.auto(),
+        Listing::Refs(_) => ctx.reference_colour(false)?,
         Listing::Branches(opts) => opts.colour.clone(),
     };
     let mut store = None;

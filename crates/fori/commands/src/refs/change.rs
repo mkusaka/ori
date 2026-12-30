@@ -59,6 +59,7 @@ pub(super) fn run(ctx: &Context<'_>, action: Action, args: &[OsString]) -> Resul
     if message == Some(b"") {
         return Err(Error::invalid("refusing to perform update with empty message"));
     }
+    super::default_config(ctx)?;
     let name = match action {
         Action::Delete => RefName::for_deletion(name)?,
         Action::Rename => qualified(name)?,

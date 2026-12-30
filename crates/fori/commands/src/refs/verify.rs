@@ -23,6 +23,7 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
             _ => return Ok(ExitStatus::Usage),
         }
     }
+    super::default_config(ctx)?;
     let mut severity = Severity::Error;
     for (_, key, value) in ctx.repo.config.entries().filter(|(_, k, _)| k.starts_with(b"fsck.")) {
         if key != b"fsck.badrefname" {

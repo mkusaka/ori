@@ -102,13 +102,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         match key {
             b"column.ui" | b"column.tag" => opt.columns.configure(ctx, index, source, key, value)?,
             b"tag.sort" => {
-                let Some(value) = value else {
-                    eprintln!("error: missing value for 'tag.sort'");
-                    return Err(crate::refs::config_error(ctx, index, source, key));
-                };
+                let value = crate::refs::required(ctx, index, source, key, value)?;
                 opt.sorts.push(value.to_vec());
             }
-            _ => (),
+            b"color.ui" => crate::refs::color_setting(key, value)?,
+            _ => crate::refs::default_entry(ctx, index, source, key, value)?,
         }
     }
     let mut mode = Mode::default();
@@ -273,7 +271,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             b"color" => {
                 let colour = match filters.colour.take() {
                     Some(colour) => colour,
-                    None => ctx.colour("tag")?,
+                    None => ctx.reference_colour(true)?,
                 };
                 let value = if enabled { value.unwrap_or(b"always") } else { b"never" };
                 match for_each_ref::colour_option(colour, value) {

@@ -119,6 +119,7 @@ fn usage_error() -> Result<ExitStatus> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    crate::refs::default_config(ctx)?;
     let mut opts = Options::default();
     let mut literal = false;
     for arg in args {

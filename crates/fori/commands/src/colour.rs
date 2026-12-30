@@ -17,24 +17,34 @@ impl Context<'_> {
     pub(crate) fn colour(&self, group: &str) -> Result<Palette> {
         Palette::configured(&self.repo.config, group, self.paging)
     }
+
+    pub(crate) fn reference_colour(&self, use_ui: bool) -> Result<Palette> {
+        let config = &self.repo.config;
+        Palette::base(config, self.paging, if use_ui { config.raw("color.ui") } else { None })
+    }
 }
 impl Palette {
-    pub(crate) fn configured(config: &fori_repo::Config, group: &str, paging: bool) -> Result<Self> {
-        let key = format!("color.{group}");
+    fn base(config: &fori_repo::Config, paging: bool, setting: Option<Option<&[u8]>>) -> Result<Self> {
         let pager = env::var_os("GIT_PAGER_IN_USE")
             .is_some_and(|v| fori_repo::config_boolean(Some(v.as_encoded_bytes())).unwrap_or(false));
         let terminal = !paging && std::io::stdout().is_terminal();
         let interactive = terminal || paging || pager;
         let automatic = (terminal || (paging || pager) && config.boolean("color.pager", true)?)
             && env::var_os("TERM").is_some_and(|term| term != "dumb");
-        let group_value = config.raw(&key).or_else(|| if group == "diff" { config.raw("diff.color") } else { None });
-        let enabled = match group_value.or_else(|| config.raw("color.ui")) {
+        let enabled = match setting {
             None => automatic,
             Some(Some(v)) if v.eq_ignore_ascii_case(b"always") => true,
             Some(Some(v)) if v.eq_ignore_ascii_case(b"never") => false,
             Some(Some(v)) if v.eq_ignore_ascii_case(b"auto") => automatic,
             Some(v) => fori_repo::config_boolean(v)? && automatic,
         };
+        Ok(Palette { enabled, automatic, interactive, slots: None })
+    }
+
+    pub(crate) fn configured(config: &fori_repo::Config, group: &str, paging: bool) -> Result<Self> {
+        let key = format!("color.{group}");
+        let group_value = config.raw(&key).or_else(|| if group == "diff" { config.raw("diff.color") } else { None });
+        let base = Self::base(config, paging, group_value.or_else(|| config.raw("color.ui")))?;
         let mut slots = Vec::new();
         for (_, name, value) in config.entries() {
             let Some(slot) = name.strip_prefix(key.as_bytes()).and_then(|v| v.strip_prefix(b".")).or_else(|| {
@@ -57,12 +67,15 @@ impl Palette {
             }) else {
                 continue;
             };
+            if group == "branch" && !crate::branch::colour_slot(slot) {
+                continue;
+            }
             let value = value
                 .ok_or_else(|| Error::invalid(format!("missing value for '{}'", String::from_utf8_lossy(name))))?;
             slots.push((slot.to_vec(), parse(value)?));
         }
         let slots = (!slots.is_empty()).then(|| Arc::from(slots));
-        Ok(Palette { enabled, automatic, interactive, slots })
+        Ok(Palette { slots, ..base })
     }
 }
 

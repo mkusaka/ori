@@ -16,6 +16,56 @@ pub(super) fn config_error(ctx: &Context<'_>, index: usize, source: &fori_repo::
     Error::invalid(format!("unable to parse '{key}' from command-line config"))
 }
 
+pub(super) fn required<'a>(
+    ctx: &Context<'_>,
+    index: usize,
+    source: &fori_repo::Source,
+    key: &[u8],
+    value: Option<&'a [u8]>,
+) -> Result<&'a [u8]> {
+    value.ok_or_else(|| {
+        eprintln!("error: missing value for '{}'", String::from_utf8_lossy(key));
+        config_error(ctx, index, source, key)
+    })
+}
+
+pub(super) fn color_setting(key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    if !value.is_some_and(|v| [b"auto".as_slice(), b"always", b"never"].iter().any(|word| v.eq_ignore_ascii_case(word)))
+    {
+        crate::transfer::config::boolean(key, value)?;
+    }
+    Ok(())
+}
+
+// Git's default config callback validates each occurrence, even if a later value replaces it.
+pub(super) fn default_entry(
+    ctx: &Context<'_>,
+    index: usize,
+    source: &fori_repo::Source,
+    key: &[u8],
+    value: Option<&[u8]>,
+) -> Result<()> {
+    match key {
+        b"color.pager" | b"pager.color" => {
+            crate::transfer::config::boolean(key, value)?;
+        }
+        b"branch.autosetupmerge" => crate::transfer::config::check_branch_default(source, key, value)?,
+        b"branch.autosetuprebase" | b"push.default" => {
+            crate::transfer::config::check_branch_default(source, key, value)
+                .map_err(|_| config_error(ctx, index, source, key))?;
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+pub(super) fn default_config(ctx: &Context<'_>) -> Result<()> {
+    for (index, (source, key, value)) in ctx.repo.config.entries().enumerate() {
+        default_entry(ctx, index, source, key, value)?;
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Columns {
     mode: crate::column::Mode,
@@ -32,10 +82,7 @@ impl Columns {
         value: Option<&[u8]>,
     ) -> Result<()> {
         let name = String::from_utf8_lossy(key);
-        let Some(value) = value else {
-            eprintln!("error: missing value for '{name}'");
-            return Err(config_error(ctx, index, source, key));
-        };
+        let value = required(ctx, index, source, key, value)?;
         if !self.apply(value) {
             eprintln!("error: invalid {name} mode {}", String::from_utf8_lossy(value));
             return Err(config_error(ctx, index, source, key));
@@ -114,6 +161,7 @@ pub(super) fn pack_usage(out: &mut dyn std::io::Write, command: &str) -> Result<
 }
 
 fn optimize(ctx: &mut Context<'_>, args: &[OsString], command: &str) -> Result<ExitStatus> {
+    default_config(ctx)?;
     const FLAGS: &[&[u8]] = &[b"all", b"prune", b"auto", b"include", b"exclude"];
     let usage = || {
         pack_usage(&mut std::io::stderr().lock(), command)?;
