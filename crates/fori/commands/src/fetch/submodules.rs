@@ -206,6 +206,7 @@ impl<H: HashKind> Task<H> {
             super::forced_updates(config, &mut opts, None)?;
             super::remote_policy(&ctx, &remote, &mut opts)?;
             let configured = configured_specs(config, &remote, &opts)?;
+            let follow = opts.follow_head::<H>(&ctx, &remote, &[], &configured)?;
             let observed = updates::tracking(&*effects::refs::store::<H>(&ctx)?, &[], &configured)?;
             let mut peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
             super::automatic_filter(config, &mut opts, &mut peer)?;
@@ -223,7 +224,8 @@ impl<H: HashKind> Task<H> {
             } else {
                 self.wants
             };
-            let request = Request { action: &action, opts, remote: &remote, specs: Vec::new(), configured, observed };
+            let request =
+                Request { action: &action, opts, remote: &remote, specs: Vec::new(), configured, observed, follow };
             stage::prepare(&ctx, request, peer, required, self.remote.as_deref(), depth)?
                 .ok_or_else(|| Error::invalid("submodule fetch rejected"))
         })();
@@ -317,8 +319,15 @@ fn fetch_gitlinks<H: HashKind>(
     let remote = config::fetch_remote(&ctx.repo.config, Some(&ctx.repo.layout), Some(name))?;
     opts.negotiation_defaults(&ctx.repo.config, &remote)?;
     let peer = transfer::open_remote(&ctx.repo.config, &ctx.cwd, &remote)?;
-    let request =
-        Request { action: &action, opts, remote: &remote, specs, configured: Vec::new(), observed: Default::default() };
+    let request = Request {
+        action: &action,
+        opts,
+        remote: &remote,
+        specs,
+        configured: Vec::new(),
+        observed: Default::default(),
+        follow: None,
+    };
     let plan = stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0)?
         .ok_or_else(|| Error::invalid("submodule fetch rejected"))?;
     plan.publish(ctx, out)?;
@@ -527,10 +536,12 @@ pub(super) fn multiple<H: HashKind>(
         let mut args = super::child_args(opts, jobs > 1);
         args.push(name.clone());
         let action = super::action(b"fetch", &args);
+        let follow = child.follow_head::<H>(ctx, &remote, &[], &configured)?;
         let observed = updates::tracking(&*effects::refs::store::<H>(ctx)?, &[], &configured)?;
         let mut peer = transfer::open_remote(config, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), &remote)?;
         super::automatic_filter(config, &mut child, &mut peer)?;
         let request = Request {
+            follow,
             observed,
             action: inherited.unwrap_or(&action),
             opts: child,

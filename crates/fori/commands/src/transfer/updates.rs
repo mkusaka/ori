@@ -392,8 +392,7 @@ pub(crate) fn publish<H: HashKind>(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FollowHead<'a> {
+enum FollowHead<'a> {
     Never,
     Create,
     Always,
@@ -401,42 +400,108 @@ pub(crate) enum FollowHead<'a> {
 }
 
 impl<'a> FollowHead<'a> {
-    pub(crate) fn parse(value: &'a [u8]) -> Result<Self> {
+    fn parse(value: &'a [u8], global: bool) -> Option<Self> {
         match value {
-            b"never" => Ok(Self::Never),
-            b"create" => Ok(Self::Create),
-            b"always" => Ok(Self::Always),
-            b"warn" => Ok(Self::Warn(None)),
-            _ => value
-                .strip_prefix(b"warn-if-not-")
-                .map(|name| Self::Warn(Some(name)))
-                .ok_or_else(|| Error::invalid("invalid followRemoteHEAD setting")),
+            b"never" => Some(Self::Never),
+            b"create" => Some(Self::Create),
+            b"always" => Some(Self::Always),
+            b"warn" => Some(Self::Warn(None)),
+            _ if !global && let Some(branch) = value.strip_prefix(b"warn-if-not-") => Some(Self::Warn(Some(branch))),
+            _ => {
+                let prefix = if global { "fetch." } else { "" };
+                eprintln!(
+                    "warning: unrecognized {prefix}followRemoteHEAD value '{}' ignored",
+                    String::from_utf8_lossy(value)
+                );
+                None
+            }
         }
     }
 }
 
-pub(crate) fn remote_head<H: HashKind>(
-    ctx: &Context<'_>,
-    refs: &dyn RefStore<H>,
-    remote: &[u8],
-    head: &[u8],
-    policy: FollowHead<'_>,
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    let Some(branch) = head.strip_prefix(b"refs/heads/") else { return Ok(()) };
-    // Only a bare push mirror tracks the upstream default directly in
-    // HEAD. --mirror=fetch alone sets a refspec but not remote.*.mirror.
-    let mirror = ctx.repo.layout.worktree.is_none()
-        && std::str::from_utf8(remote)
-            .is_ok_and(|name| ctx.repo.config.boolean(&format!("remote.{name}.mirror"), false).unwrap_or(false));
-    let prefix = if mirror { b"refs/heads/".to_vec() } else { [b"refs/remotes/", remote, b"/"].concat() };
-    let target = [prefix.as_slice(), branch].concat();
-    let name = [prefix.as_slice(), b"HEAD"].concat();
-    let name = if mirror { RefName::new(b"HEAD")? } else { RefName::qualified(&name)? };
-    let target = RefName::qualified(&target)?;
-    if refs.read(target)?.is_some() {
-        let previous = if let FollowHead::Warn(skip) = policy
-            && skip != Some(branch)
+pub(crate) enum RemoteHead<H: HashKind> {
+    Create,
+    Warn { skip: Option<Vec<u8>>, advice: bool },
+    Replace { previous: Option<fori_refs::Target<H>>, mirror: bool },
+}
+
+impl<H: HashKind> RemoteHead<H> {
+    pub(crate) fn plan(ctx: &Context<'_>, remote: &[u8], quiet: bool, dry_run: bool) -> Result<Option<Self>> {
+        let config = &ctx.repo.config;
+        let key = [b"remote.".as_slice(), remote, b".followremotehead"].concat();
+        let mut policy = None;
+        for (_, k, raw) in config.entries().filter(|(_, k, _)| *k == key) {
+            let value =
+                raw.ok_or_else(|| Error::invalid(format!("missing value for '{}'", String::from_utf8_lossy(k))))?;
+            if let Some(valid) = FollowHead::parse(value, false) {
+                policy = Some(valid);
+            }
+        }
+        if policy.is_none()
+            && let Some(raw) = config.raw("fetch.followremotehead")
+        {
+            policy = FollowHead::parse(
+                raw.ok_or_else(|| Error::invalid("missing value for 'fetch.followRemoteHEAD'"))?,
+                true,
+            );
+        }
+        let policy = policy.unwrap_or(FollowHead::Create);
+        if matches!(policy, FollowHead::Never) {
+            return Ok(None);
+        }
+        let mirror = ctx.repo.layout.worktree.is_none()
+            && std::str::from_utf8(remote)
+                .is_ok_and(|n| config.boolean(&format!("remote.{n}.mirror"), false).unwrap_or(false));
+        if !dry_run && (mirror || matches!(policy, FollowHead::Always)) {
+            let name = if mirror { b"HEAD".to_vec() } else { [b"refs/remotes/", remote, b"/HEAD"].concat() };
+            let previous = effects::refs::store::<H>(ctx)?.read(RefName::new(&name)?)?;
+            return Ok(Some(Self::Replace { previous, mirror }));
+        }
+        if !quiet && let FollowHead::Warn(skip) = policy {
+            let advice = super::send::advice(ctx, "advice.fetchremoteheadwarn")?;
+            return Ok(Some(Self::Warn { skip: skip.map(<[u8]>::to_vec), advice }));
+        }
+        Ok((!dry_run).then_some(Self::Create))
+    }
+
+    // A detached tracking HEAD can itself be pruned. Only our checked
+    // deletion changes the precondition for the subsequent symref update.
+    pub(crate) fn plan_prune(&mut self, remote: &[u8], stale: &[(Vec<u8>, Id<H>)]) -> Result<()> {
+        if let Self::Replace { previous, mirror: false } = self
+            && !stale.is_empty()
+        {
+            let name = [b"refs/remotes/", remote, b"/HEAD"].concat();
+            if let Some((_, old)) = stale.iter().find(|(candidate, _)| *candidate == name) {
+                if !matches!(previous, Some(fori_refs::Target::Direct(id, _)) if id == old) {
+                    return Err(Error::invalid("remote HEAD changed during fetch"));
+                }
+                *previous = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply(
+        &self,
+        ctx: &Context<'_>,
+        refs: &dyn RefStore<H>,
+        remote: &[u8],
+        head: &[u8],
+        dry_run: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let Some(branch) = head.strip_prefix(b"refs/heads/") else { return Ok(()) };
+        let mirror = matches!(self, Self::Replace { mirror: true, .. });
+        let prefix = if mirror { b"refs/heads/".to_vec() } else { [b"refs/remotes/", remote, b"/"].concat() };
+        let target = [prefix.as_slice(), branch].concat();
+        let name = [prefix.as_slice(), b"HEAD"].concat();
+        let name = if mirror { RefName::new(b"HEAD")? } else { RefName::qualified(&name)? };
+        let target = RefName::qualified(&target)?;
+        if refs.resolve(target)?.id.is_none() {
+            return Ok(());
+        }
+        let previous = if let Self::Warn { skip, .. } = self
+            && skip.as_deref() != Some(branch)
         {
             refs.read(name)?
         } else {
@@ -444,22 +509,44 @@ pub(crate) fn remote_head<H: HashKind>(
         };
         let edit = Edit {
             name,
-            expected: if mirror || policy == FollowHead::Always { Expected::Any } else { Expected::Missing },
+            expected: if matches!(self, Self::Replace { .. }) { Expected::Any } else { Expected::Missing },
             change: Change::Symbolic(target),
             follow: Follow::NoDeref,
             message: b"fetch",
         };
+        if let Self::Replace { previous, .. } = self {
+            // Expected::Id follows symrefs even with NoDeref. Compare the raw
+            // target under lock so a peer's same-ID retarget is preserved.
+            let result = effects::refs::publish_with(ctx, refs, &[edit], false, || {
+                let current = effects::refs::store::<H>(ctx)?.read(name)?;
+                let unchanged = match (&current, previous) {
+                    (Some(fori_refs::Target::Direct(a, _)), Some(fori_refs::Target::Direct(b, _))) => a == b,
+                    _ => current == *previous,
+                };
+                if !unchanged {
+                    return Err(Error::invalid("remote HEAD changed during fetch"));
+                }
+                Ok(())
+            });
+            return match result {
+                Err(e) if matches!(e.reason(), fori_core::Reason::Locked(_)) => Ok(()),
+                other => other,
+            };
+        }
         // Even a create-only attempt that finds an existing HEAD runs preparing.
-        let committer = ctx.repo.config.reflog_ident()?;
-        if let Err(error) = effects::refs::try_publish_as(ctx, refs, &[edit], &committer)?
-            && matches!(error.reason(), fori_core::Reason::Io { .. })
-        {
-            return Err(error);
+        if !dry_run {
+            let committer = ctx.repo.config.reflog_ident()?;
+            if let Err(error) = effects::refs::try_publish_as(ctx, refs, &[edit], &committer)?
+                && matches!(error.reason(), fori_core::Reason::Io { .. })
+            {
+                return Err(error);
+            }
         }
         if let Some(old) = previous {
             let (description, old_name): (&[u8], Vec<u8>) = match old {
                 fori_refs::Target::Symbolic(old) if old != target.as_bytes() => {
-                    (b"", old.strip_prefix(prefix.as_slice()).unwrap_or(&old).to_vec())
+                    let Some(short) = old.strip_prefix(prefix.as_slice()) else { return Ok(()) };
+                    (b"", short.to_vec())
                 }
                 fori_refs::Target::Direct(id, _) => (b"a detached HEAD pointing to ", id.hex().as_bytes().to_vec()),
                 _ => return Ok(()),
@@ -478,7 +565,24 @@ pub(crate) fn remote_head<H: HashKind>(
             ] {
                 out.extend_from_slice(part);
             }
+            if matches!(self, Self::Warn { advice: true, .. }) {
+                let remote = String::from_utf8_lossy(remote);
+                let branch = String::from_utf8_lossy(branch);
+                eprintln!(
+                    "hint: Run 'git remote set-head {remote} {branch}' to follow the change, or modify\n\
+                    hint: either of the 'remote.{remote}.followRemoteHEAD' or 'fetch.followRemoteHEAD'\n\
+                    hint: configuration variables to handle the situation differently.\n\
+                    hint:\nhint: Using this specific setting\nhint:\n\
+                    hint:     git config set remote.{remote}.followRemoteHEAD warn-if-not-{branch}\n\
+                    hint:\nhint: will suppress the warning until the remote changes HEAD to something else."
+                );
+                if ctx.repo.config.raw("advice.fetchremoteheadwarn").is_none() {
+                    eprintln!(
+                        "hint: Disable this message with \"git config set --global advice.fetchRemoteHEADWarn false\""
+                    );
+                }
+            }
         }
+        Ok(())
     }
-    Ok(())
 }

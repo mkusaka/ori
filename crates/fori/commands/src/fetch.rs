@@ -6,7 +6,7 @@ use crate::{
         map::{Entry, Listing, Plan, Tags},
         receive,
         refspec::Spec,
-        updates::{self, Action, Decided, FollowHead, Publication},
+        updates::{self, Action, Decided, Publication, RemoteHead},
     },
 };
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
@@ -576,6 +576,7 @@ fn execute_for<H: HashKind>(
         None => remote.field(config, b".uploadpack")?.last().copied().map(std::ffi::OsStr::from_bytes),
     };
     let server = transfer::server::Options::select(config, remote.name, &opts.server)?;
+    let follow = opts.follow_head::<H>(ctx, &remote, &specs, &configured)?;
     let observed = updates::tracking(&*effects::refs::store::<H>(ctx)?, &specs, &configured)?;
     let Some(peer) = transfer::contact(
         config,
@@ -598,7 +599,7 @@ fn execute_for<H: HashKind>(
     };
     let mut peer = server.apply(peer)?;
     automatic_filter(config, &mut opts, &mut peer)?;
-    let request = Request { action, opts, remote: &remote, specs, configured, observed };
+    let request = Request { action, opts, remote: &remote, specs, configured, observed, follow };
     let mut output = Vec::new();
     let status = fetch::<H>(ctx, request, peer, &mut output, deferred)?;
     if deferred.is_some() {
@@ -654,26 +655,17 @@ impl Options {
         Plan::select(list, remote, specs, configured, self.tags, Some(store))
     }
 
-    fn follow_head<'a>(
+    fn follow_head<H: HashKind>(
         &self,
-        config: &'a fori_repo::Config,
-        remote: &'a Remote<'_>,
+        ctx: &Context<'_>,
+        remote: &Remote<'_>,
         specs: &[Spec<'_>],
         configured: &[Spec<'_>],
-    ) -> Result<FollowHead<'a>> {
-        if self.dry_run || self.prefetch_explicit || !specs.is_empty() || configured.is_empty() {
-            return Ok(FollowHead::Never);
+    ) -> Result<Option<RemoteHead<H>>> {
+        if self.prefetch_explicit || !specs.is_empty() || configured.is_empty() || self.refmap {
+            return Ok(None);
         }
-        let setting = remote
-            .field(config, b".followremotehead")?
-            .last()
-            .copied()
-            .or_else(|| config.get("fetch.followremotehead"))
-            .unwrap_or(b"create");
-        Ok(match FollowHead::parse(setting)? {
-            FollowHead::Warn(_) if self.quiet => FollowHead::Create,
-            policy => policy,
-        })
+        RemoteHead::plan(ctx, remote.name, self.quiet, self.dry_run)
     }
 
     fn negotiation_defaults(&mut self, config: &fori_repo::Config, remote: &Remote<'_>) -> Result<()> {
@@ -931,6 +923,7 @@ fn prefetch(specs: &[Spec<'_>]) -> Vec<Vec<u8>> {
 }
 
 struct Request<'a, H: HashKind> {
+    follow: Option<RemoteHead<H>>,
     observed: std::collections::HashMap<Vec<u8>, Id<H>>,
     action: &'a [u8],
     opts: Options,
@@ -978,11 +971,10 @@ fn fetch<H: HashKind>(
     if !missing_sources && submodules::needed::<H>(ctx, &request.opts)? {
         return submodules::fetch::<H>(ctx, request, peer, out, deferred);
     }
-    let Request { action, opts, remote, specs, configured, observed } = request;
+    let Request { action, opts, remote, specs, configured, observed, mut follow } = request;
     let refs = effects::refs::store::<H>(ctx)?;
     let store = ctx.objects::<H>()?;
     let mut haves = receive::Haves::resolve(ctx, &store, &opts.restrict, &opts.include)?;
-    let follow = opts.follow_head(&ctx.repo.config, remote, &specs, &configured)?;
     let (list, mut session) = match peer {
         transfer::source::Peer::Wire(peer)
             if peer.is_v2()
@@ -1001,7 +993,7 @@ fn fetch<H: HashKind>(
                 &configured,
                 &remote.merge,
                 opts.tags != Tags::None,
-                !matches!(follow, FollowHead::Never),
+                follow.is_some(),
             )
             .map_err(transfer::transport_error)?;
             let _region = fori_core::trace::region("fetch", "remote_refs");
@@ -1068,6 +1060,9 @@ fn fetch<H: HashKind>(
     // FETCH_HEAD. Do not materialize it just because it was named by ID.
     let empty_tree = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
     let stale = stale_refs(ctx, &*refs, &list, &opts, &specs, &configured)?;
+    if let Some(policy) = &mut follow {
+        policy.plan_prune(remote.name, &stale)?;
+    }
     let prune_widths = prune_widths(ctx, &store, &opts, &stale, &rows)?;
     let mut deletions = Vec::with_capacity(stale.len());
     let mut displayed = false;
@@ -1365,10 +1360,10 @@ fn fetch<H: HashKind>(
         }
     }
     if !(opts.atomic && rejected)
-        && follow != FollowHead::Never
+        && let Some(follow) = follow
         && let Some(head) = list.unique_head()
     {
-        updates::remote_head(ctx, &*refs, remote.name, head, follow, out)?;
+        follow.apply(ctx, &*refs, remote.name, head, opts.dry_run, out)?;
     }
     if opts.set_upstream && !(opts.atomic && rejected) && !opts.dry_run {
         // Git selects ref_map entries with no peer_ref. Mapped rows

@@ -257,6 +257,89 @@ def remote_names(r):
     yield step('remote', 'add', 'outer', '.')
 
 
+def follow_head(r, staged=False):
+    seed(r)
+    r.setup('branch', 'old')
+    r.setup('remote', 'add', 'up', '.')
+    r.setup('fetch', '-q', 'up')
+    if staged:
+        (r.root/'.git/modules').mkdir(exist_ok=True)
+    name = 'refs/remotes/up/HEAD'
+    r.setup('symbolic-ref', name, 'refs/remotes/up/old')
+    r.setup('config', 'remote.up.followRemoteHEAD', 'warn')
+    for options in [(), ('--quiet',), ('--porcelain',), ('--dry-run',)]:
+        yield step('fetch', *options, 'up')
+        assert r.setup('symbolic-ref', name) == b'refs/remotes/up/old\n'
+    for setting in ('warn-if-not-main', 'warn-if-not-other', 'create', 'never'):
+        yield step('-c', 'remote.up.followRemoteHEAD='+setting, 'fetch', 'up')
+        assert r.setup('symbolic-ref', name) == b'refs/remotes/up/old\n'
+    yield step('-c', 'remote.up.followRemoteHEAD=always', 'fetch', '--atomic', 'up')
+    assert r.setup('symbolic-ref', name) == b'refs/remotes/up/main\n'
+    yield step('fetch', 'up')
+    r.setup('update-ref', '--no-deref', name, 'HEAD')
+    yield step('fetch', 'up')
+    assert r.call(r.git, ('symbolic-ref', '-q', name))[0] == 1
+    yield step('-c', 'remote.up.followRemoteHEAD=always', 'fetch', 'up')
+    assert r.setup('symbolic-ref', name) == b'refs/remotes/up/main\n'
+    for flags in [(), ('--atomic',)]:
+        r.setup('update-ref', '--no-deref', name, 'HEAD')
+        yield step('-c', 'remote.up.followRemoteHEAD=always', 'fetch', '--prune', *flags, 'up')
+        assert r.setup('symbolic-ref', name) == b'refs/remotes/up/main\n'
+
+
+def follow_advice(r):
+    seed(r)
+    r.setup('branch', 'old')
+    r.setup('remote', 'add', 'up', '.')
+    r.setup('fetch', '-q', 'up')
+    name = 'refs/remotes/up/HEAD'
+    r.setup('config', 'fetch.followRemoteHEAD', 'warn')
+    r.setup('symbolic-ref', name, 'refs/heads/old')
+    yield step('fetch', 'up')
+    r.setup('symbolic-ref', name, 'refs/remotes/up/old')
+    for value in ('true', 'false'):
+        yield step('-c', 'advice.fetchRemoteHEADWarn='+value, 'fetch', 'up')
+    r.env['GIT_ADVICE'] = '0'
+    yield step('fetch', 'up')
+    assert r.setup('symbolic-ref', name) == b'refs/remotes/up/old\n'
+
+
+def follow_defaults(r):
+    seed(r)
+    r.setup('branch', 'old')
+    r.setup('remote', 'add', 'up', '.')
+    name = 'refs/remotes/up/HEAD'
+    yield step('-c', 'fetch.followRemoteHEAD=unknown', 'fetch', 'up')
+    assert r.setup('symbolic-ref', name) == b'refs/remotes/up/main\n'
+    r.setup('symbolic-ref', name, 'refs/remotes/up/old')
+    yield step('-c', 'fetch.followRemoteHEAD=warn-if-not-other', 'fetch', 'up')
+    yield step('-c', 'fetch.followRemoteHEAD=always', '-c', 'remote.up.followRemoteHEAD=unknown', 'fetch', 'up')
+    assert r.setup('symbolic-ref', name) == b'refs/remotes/up/main\n'
+    r.setup('config', 'remote.up.followRemoteHEAD', 'never')
+    r.setup('symbolic-ref', '--delete', name)
+    yield step('-c', 'remote.up.followRemoteHEAD=invalid', '-c', 'fetch.followRemoteHEAD=always', 'fetch', 'up')
+    assert not r.setup('for-each-ref', name)
+    yield step('-c', 'fetch.followRemoteHEAD=unknown', 'fetch', 'up', 'main')
+
+
+def follow_submodule(r):
+    seed(r)
+    fmt = r.setup('rev-parse', '--show-ref-format').strip().decode()
+    r.env.update(GIT_DEFAULT_REF_FORMAT=fmt, GIT_DEFAULT_HASH=r.algo)
+    r.setup('init', '-q', '-b', 'main', 'source')
+    r.setup('-C', 'source', 'commit', '-qm', 'base', '--allow-empty')
+    permit = ('-c', 'protocol.file.allow=always', '-c', 'maintenance.auto=false')
+    r.setup('config', 'remote.origin.url', str(r.root))
+    r.setup(*permit, 'submodule', 'add', './source', 'child')
+    r.setup('commit', '-qm', 'child')
+    r.setup('-C', 'child', 'config', 'remote.origin.followRemoteHEAD', 'always')
+    r.setup('-C', 'source', 'switch', '-qc', 'next')
+    r.setup('-C', 'source', 'commit', '-qm', 'new default', '--allow-empty')
+    yield step(*permit, 'submodule', 'update', '--remote', 'child')
+    assert r.setup('-C', 'child', 'symbolic-ref', 'refs/remotes/origin/HEAD') == b'refs/remotes/origin/next\n'
+    assert r.setup('-C', 'child', 'rev-parse', 'HEAD') == r.setup('-C', 'source', 'rev-parse', 'next')
+
+
 def discover_remote_head(r):
     seed(r)
     r.setup('clone', '-q', '--bare', '.', '../up')
@@ -5672,6 +5755,11 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.refmap': fetch_refmap,
          'remote.set-branches': set_branches,
          'remote.query': remote_query,
+         'fetch.follow-head': follow_head,
+         'fetch.follow-staged': lambda r: follow_head(r, staged=True),
+         'fetch.follow-advice': follow_advice,
+         'fetch.follow-defaults': follow_defaults,
+         'fetch.follow-submodule': follow_submodule,
          'remote.discover-head': discover_remote_head,
          'remote.remove-mirror': remote_remove_mirror,
          'remote.prune-mirror': remote_prune_mirror,
