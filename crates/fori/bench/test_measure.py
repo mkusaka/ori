@@ -744,6 +744,89 @@ class Measurement(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     rc.summary(root)
 
+    def test_count_depth_fixture(self):
+        import count_depth as depth
+
+        git = Path(shutil.which(os.getenv('FORI_GIT', 'git'))).resolve()
+        calls = []
+
+        def measure(exe, cmd, data, starts, cold, *, keep_starts):
+            self.assertEqual((starts, cold, keep_starts), (2, False, True))
+            calls.append((cmd[1:], Path('.git/shallow').read_text().strip()))
+            return {}
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), patch.dict(os.environ), \
+                patch.object(bench, 'A', git, create=True), patch.object(bench, 'TINY', True), \
+                patch.object(bench, 'launcher', return_value=None), patch.object(bench, 'measure', measure), \
+                patch.object(depth, 'PAIRS', 2):
+            root = Path.cwd()
+            job = depth.collect(root, None, git, 1)
+            self.assertEqual(job['depths'], dict(one=1, middle=13, full=25))
+            self.assertEqual(len(job['ids']), 25)
+            first, second = job['blocks']
+            self.assertEqual(first['order'], second['order'][::-1])
+            self.assertNotEqual(first['first'], second['first'])
+            expected = []
+            for block in job['blocks']:
+                for label in block['order']:
+                    boundary = job['ids'][job['depths'].get(label, 25) - 1]
+                    argv = depth.COMMANDS.get(label, ['rev-list', '--count', 'HEAD'])
+                    expected.extend([(argv, boundary)] * 2)
+            self.assertEqual(calls, expected)
+
+    def test_count_depth_report(self):
+        import count_depth as depth
+        import join
+
+        def arm(us):
+            start = dict.fromkeys(join.COLD_METRICS, 0)
+            start.update(wall_ns=us * 1000, cpu_s=us / 2e6, rss_bytes=1024)
+            return dict(wall_ns=start['wall_ns'], cpu_s=start['cpu_s'], rss_bytes=1024, count_starts=[start, start])
+
+        def job(i):
+            blocks = []
+            for order, first in depth.schedule(i):
+                pairs = {key: dict(a=arm(1200), b=arm(us)) for key, us in
+                         zip(depth.LABELS, [800, 850, 1010, 1100, 1235])}
+                blocks.append(dict(order=order, first=first, pairs=pairs))
+            return dict(host=dict(cpu='A' if i < 5 else 'B', candidate_sha256='a' * 64),
+                        ids=[f'{n:040x}' for n in range(128)] + [bench.SOURCES['linux'][1]],
+                        depths=dict(one=1, middle=65, full=129), replica=i, blocks=blocks)
+
+        jobs = [job(i) for i in range(1, 6)]
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            depth.report(jobs)
+        text = output.getvalue()
+        self.assertIn('A — jobs: 4, blocks: 80', text)
+        self.assertIn('B — jobs: 1, blocks: 20', text)
+        self.assertIn('Full count: 0.9717× Git/fori; median wall 1.200/1.235 ms', text)
+        self.assertIn('|fori 129 − 1|+225.00 [+225.00, +225.00]|+112.50', text)
+        self.assertIn('|fori 1 − Git 129 / 1.2|+10.00', text)
+        self.assertIn('|fori 129 − Git 129 / 1.2|+235.00', text)
+        # Contrasts must be calculated inside blocks, not by subtracting
+        # independent medians. The middle block changes both endpoints.
+        for block, one, full in zip(jobs[-1]['blocks'], [800, 950, 1300] * 7, [1300, 1000, 1350] * 7):
+            block['pairs']['one']['b'] = arm(one)
+            block['pairs']['full']['b'] = arm(full)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            depth.report(jobs)
+        self.assertIn('|fori 129 − 1|+50.00', output.getvalue())
+        with self.assertRaises(ValueError):
+            depth.validate(jobs[:-1])
+        for change in (dict(replica=1), dict(replica=True), dict(blocks=[]), dict(ids=jobs[0]['ids'][::-1]),
+                       dict(depths=dict(one=1, middle=64, full=129)), dict(depths=dict(one=True, middle=65, full=129)),
+                       dict(host=dict(cpu='A', candidate_sha256='b' * 64))):
+            with self.assertRaises(ValueError):
+                depth.validate([*jobs[:-1], dict(jobs[-1], **change)])
+        for change in (dict(order=[]), dict(first='?'), dict(pairs={})):
+            bad = copy.deepcopy(jobs)
+            bad[0]['blocks'][0].update(change)
+            with self.assertRaises(ValueError):
+                depth.validate(bad)
+        jobs[0]['blocks'][0]['pairs']['full']['b']['wall_ns'] += 1
+        with self.assertRaisesRegex(ValueError, 'count starts disagree'):
+            depth.validate(jobs)
+
     def test_revision_inflation_control(self):
         import log_walk
 

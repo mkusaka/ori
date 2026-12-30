@@ -270,9 +270,26 @@ def check_start(arm, label):
         raise ValueError(f'{label} system CPU exceeds total CPU')
 
 
+def check_count_arm(arm):
+    fields = join.COLD_METRICS.keys() | {'rss_bytes'}
+    starts = arm.get('count_starts')
+    if not isinstance(starts, list) or len(starts) != 2:
+        raise ValueError('expected two count starts')
+    for start in starts:
+        if not isinstance(start, dict) or start.keys() != fields:
+            raise ValueError('incomplete count start')
+        check_start(start, 'count')
+        if not start['wall_ns'] or type(start['rss_bytes']) is not int or start['rss_bytes'] < 0:
+            raise ValueError('invalid count wall or RSS')
+    for key in ('wall_ns', 'cpu_s', 'rss_bytes'):
+        a, b = (s[key] for s in starts)
+        expected = max(a, b) if key == 'rss_bytes' else (a + b) / 2
+        if type(arm.get(key)) not in (int, float) or arm[key] != expected:
+            raise ValueError(f'count starts disagree with {key}')
+
+
 def check_count_pairs(jobs):
     formats = set()
-    fields = join.COLD_METRICS.keys() | {'rss_bytes'}
     for job in jobs:
         for name, row in job.items():
             count = '/rev-list-count/' in name
@@ -290,20 +307,7 @@ def check_count_pairs(jobs):
                         if 'count_starts' in arm:
                             raise ValueError('count starts without order')
                         continue
-                    starts = arm.get('count_starts')
-                    if not isinstance(starts, list) or len(starts) != 2:
-                        raise ValueError('expected two count starts')
-                    for start in starts:
-                        if not isinstance(start, dict) or start.keys() != fields:
-                            raise ValueError('incomplete count start')
-                        check_start(start, 'count')
-                        if not start['wall_ns'] or type(start['rss_bytes']) is not int or start['rss_bytes'] < 0:
-                            raise ValueError('invalid count wall or RSS')
-                    for key in ('wall_ns', 'cpu_s', 'rss_bytes'):
-                        a, b = (s[key] for s in starts)
-                        expected = max(a, b) if key == 'rss_bytes' else (a + b) / 2
-                        if type(arm.get(key)) not in (int, float) or arm[key] != expected:
-                            raise ValueError(f'count starts disagree with {key}')
+                    check_count_arm(arm)
     if len(formats) > 1:
         raise ValueError('mixed count start evidence')
 

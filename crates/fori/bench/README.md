@@ -966,6 +966,36 @@ relocations or Apple chained fixups with unused dylibs stripped;
 the alternate build, not the baseline. Both GNU variants retain the static
 PIE baseline's linkage. Check for a RELR section in the GNU layout result.
 
+`fori-ci/profile-notes-graph-depth-*` adds a short count diagnostic after
+the normal graph profile, using its five Linux ARM jobs and the same
+restored executable. Each job builds the warm kernel history (SHA-1,
+files, 128 commits on a shallow snapshot). The count command is always
+`rev-list --count HEAD`. Move only the single shallow line in a disposable
+copy to expose 1, 65 or 129 commits. This keeps HEAD resolution, the pack
+layout and the unrestricted walk the same; `HEAD~128` would resolve the
+ancestry before counting, and `--max-count` selects a different path.
+Check the counts and exact reachable IDs against Git before and after.
+
+Each of 20 blocks includes all three depths, `--version` and `rev-parse
+HEAD`. Restore before each arm outside the clock. Keep both launches and
+average them, as in the warm count. Reverse the block order and the first
+client together on every second block. `revision-depth-1` through
+`revision-depth-5` contain `depth.json`. Download them to separate folders
+and run `python3 bench/count_depth.py --summary profiles`. Check the
+candidate digest and history across jobs, then group by CPU. Intervals
+resample jobs and then adjacent reversed block pairs, with 2,000 draws.
+A single-job interval cannot capture differences between machines.
+
+Read the signed differences within each block. The native 129 minus 1
+contrast estimates incremental traversal, not the cost of every commit.
+The one-commit case still does repository setup and a real commit read;
+version and HEAD are controls, not additive phase clocks. If even the
+one-commit case exceeds Git's full count divided by 1.2, reducing only
+the additional 128 commits to zero cost would still miss that budget.
+Do not add medians or substitute these diagnostics for the hour score.
+`python3 bench/count_depth.py --check --fori "$FORI"` uses a local
+25-commit fixture without downloads or timings.
+
 `fori-ci/profile-notes-count-*` compares unrestricted `rev-list --count HEAD`
 with four controls on Linux ARM. Five jobs each run 20 warm pairs per row
 with one process per arm, rotating the first operation across jobs. Each

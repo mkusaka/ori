@@ -154,6 +154,31 @@ jobs:
           name: history-graph-${{ matrix.repeat }}
           path: graph.json
           if-no-files-found: error
+      - if: &count-depth startsWith(github.ref_name, 'fori-ci/profile-notes-graph-depth-')
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/fori-packs
+          key: fori-packs-v2-linux-${{ runner.os }}-${{ hashFiles('compat/upstream/BASE') }}
+      - if: *count-depth
+        working-directory: crates/fori
+        run: python3 bench/count_depth.py --fori target/release/fori --replica ${{ matrix.repeat }}
+      - if: *count-depth
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: revision-depth-${{ matrix.repeat }}
+          path: crates/fori/depth.json
+          if-no-files-found: error
+  revision-depth-summary:
+    needs: history-graph
+    if: *count-depth
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - *profile-checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: revision-depth-*
+          path: profiles
+      - run: python3 crates/fori/bench/count_depth.py --summary profiles >> "$GITHUB_STEP_SUMMARY"
   history-cases:
     if: startsWith(github.ref_name, 'fori-ci/profile-notes-cases-')
     runs-on: ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
