@@ -48,6 +48,9 @@ case $1 in
 esac
 files+=("${clients[@]}")
 if [[ $1 == restore* ]]; then
+  if [[ $1 != *-bench* ]]; then
+    bash "$(dirname "$0")/archive.sh" verify "$archive" "${FORI_CLIENT_SHA256:-}"
+  fi
   # Some tar implementations silently skip existing files with -k.
   mkdir "crates/fori/$target"
   tar -xkf "$archive" -C crates/fori "${files[@]}"
@@ -77,9 +80,11 @@ if [[ $1 == *-bench* ]]; then
   fi
 fi
 if [[ $1 == pack* ]]; then
-  tar -cf "$archive" -C crates/fori "${files[@]}"
   if [[ $1 == *-bench* ]]; then
+    tar -cf "$archive" -C crates/fori "${files[@]}"
     echo "digest=$digest" >> "$GITHUB_OUTPUT"
+  else
+    bash "$(dirname "$0")/archive.sh" pack "$archive" client -C crates/fori "${files[@]}"
   fi
 elif [[ $RUNNER_OS == Linux ]]; then
   bash crates/fori/ci/static.sh "$FORI"
