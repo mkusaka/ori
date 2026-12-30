@@ -6,7 +6,7 @@ use crate::{
 };
 use fori_core::{ClosedLock, Error, FileMode, HashKind, Id, Reason, Result, TempFile};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -215,6 +215,11 @@ impl<H: HashKind> Files<H> {
 
     /// Whether packing the selected loose references would pass the auto threshold.
     pub fn pack_required(&self, selected: impl Fn(&[u8]) -> bool) -> Result<bool> {
+        self.pack_required_with(|key, _| Ok(selected(key)))
+    }
+
+    /// Count only eligible tips; callers with an object store can reject missing objects.
+    pub fn pack_required_with(&self, selected: impl Fn(&[u8], Id<H>) -> Result<bool>) -> Result<bool> {
         let path = self.common.join("packed-refs");
         let size = match fs::metadata(&path) {
             Ok(stat) => stat.len(),
@@ -224,13 +229,17 @@ impl<H: HashKind> Files<H> {
         // Git refs/files-backend.c:should_pack_refs estimates 100 bytes per packed name.
         let limit = (size / 100).checked_ilog2().unwrap_or(0).saturating_mul(5).max(16) as usize;
         let mut refs = BTreeMap::new();
-        self.overlay(b"refs/", false, &mut refs, &mut BTreeSet::new())?;
-        let mut count = 0usize;
-        for (key, target) in &refs {
-            if matches!(target, Target::Direct(..))
-                && selected(key)
-                && RefName::new(key)?.split_scope().0 == Scope::Shared
+        // Keep the same name order as packing: the threshold ends missing-tip diagnostics.
+        self.visit_entries(b"refs/", false, |name, entry| {
+            if let Some((Target::Direct(id, _), _)) = entry
+                && !crate::name::local(name)
             {
+                refs.insert(name.to_vec(), id);
+            }
+        })?;
+        let mut count = 0usize;
+        for (key, id) in refs {
+            if selected(&key, id)? {
                 count = count.saturating_add(1);
                 if count >= limit {
                     return Ok(true);
@@ -257,6 +266,17 @@ impl<H: HashKind> Files<H> {
         &self,
         prune_loose: bool,
         selected: impl Fn(&[u8]) -> bool,
+        peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
+        hook: Option<&mut dyn TransactionHook>,
+    ) -> Result<()> {
+        self.pack_checked(prune_loose, |key, _| Ok(selected(key)), peel, hook)
+    }
+
+    /// Re-evaluate selection on the locked scan, not the earlier auto-pack probe.
+    pub fn pack_checked(
+        &self,
+        prune_loose: bool,
+        selected: impl Fn(&[u8], Id<H>) -> Result<bool>,
         mut peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
         mut hook: Option<&mut dyn TransactionHook>,
     ) -> Result<()> {
@@ -270,7 +290,9 @@ impl<H: HashKind> Files<H> {
         }
         let mut refs = BTreeMap::new();
         self.visit_entries(b"refs/", false, |name, entry| {
-            if let Some((Target::Direct(id, _), stamp)) = entry {
+            if let Some((Target::Direct(id, _), stamp)) = entry
+                && !crate::name::local(name)
+            {
                 refs.insert(name.to_vec(), (id, stamp));
             }
         })?;
@@ -278,7 +300,7 @@ impl<H: HashKind> Files<H> {
         let mut lines = Vec::new();
         for (key, &(id, ref stamp)) in &refs {
             let name = RefName::new(key)?;
-            if name.split_scope().0 != Scope::Shared || !selected(key) {
+            if !selected(key, id)? {
                 continue;
             }
             // Validate before replacing an older packed value or scheduling loose pruning.

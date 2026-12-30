@@ -12,7 +12,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Some((cmd, tail)) if cmd == "verify" => verify::run(ctx, tail),
         Some((cmd, tail)) if cmd == "migrate" => migrate::run(ctx, tail),
         Some((cmd, tail)) if cmd == "list" => crate::for_each_ref::list_command(ctx, tail, "refs list"),
-        Some((cmd, tail)) if cmd == "optimize" => pack(ctx, tail),
+        Some((cmd, tail)) if cmd == "optimize" => optimize(ctx, tail, "refs optimize"),
         Some((cmd, tail)) if cmd == "exists" => crate::show_ref::exists(ctx, tail),
         Some((cmd, tail)) if cmd == "create" => change::run(ctx, change::Action::Create, tail),
         Some((cmd, tail)) if cmd == "update" => change::run(ctx, change::Action::Update, tail),
@@ -33,29 +33,82 @@ struct Pack {
 }
 
 pub(crate) fn pack(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    optimize(ctx, args, "pack-refs")
+}
+
+pub(super) fn pack_usage(out: &mut dyn std::io::Write, command: &str) -> Result<ExitStatus> {
+    writeln!(
+        out,
+        "usage: git {command} [--all] [--no-prune] [--auto] [--include <pattern>] [--exclude <pattern>]
+
+    --[no-]all            pack everything
+    --[no-]prune          prune loose refs (default)
+    --[no-]auto           auto-pack refs as needed
+    --[no-]include <pattern>
+                          references to include
+    --[no-]exclude <pattern>
+                          references to exclude\n"
+    )
+    .map_err(crate::output_error)?;
+    Ok(ExitStatus::Success)
+}
+
+fn optimize(ctx: &mut Context<'_>, args: &[OsString], command: &str) -> Result<ExitStatus> {
+    const FLAGS: &[&[u8]] = &[b"all", b"prune", b"auto", b"include", b"exclude"];
+    let usage = || {
+        pack_usage(&mut std::io::stderr().lock(), command)?;
+        Ok(ExitStatus::Usage)
+    };
     let mut options = Pack::default();
+    let mut positional = false;
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(arg) = args.next() {
-        match arg {
-            b"--all" => options.all = true,
-            b"--no-all" => options.all = false,
-            b"--auto" => options.auto = true,
-            b"--no-auto" => options.auto = false,
-            b"--prune" => options.keep = false,
-            b"--no-prune" => options.keep = true,
-            b"--no-include" => options.include.clear(),
-            b"--no-exclude" => options.exclude.clear(),
-            _ => {
-                let mut parts = arg.splitn(2, |b| *b == b'=');
-                let patterns = match parts.next() {
-                    Some(b"--include") => &mut options.include,
-                    Some(b"--exclude") => &mut options.exclude,
-                    _ => return Ok(ExitStatus::Usage),
-                };
-                let Some(glob) = parts.next().or_else(|| args.next()) else { return Ok(ExitStatus::Usage) };
-                patterns.push(fori_repo::Pattern::new(glob, false, false));
-            }
+        if matches!(arg, b"--" | b"--end-of-options") {
+            positional |= args.next().is_some();
+            break;
         }
+        if matches!(arg, b"--help" | b"--help-all") || arg.starts_with(b"-h") {
+            return pack_usage(ctx.out, command);
+        }
+        let Some(long) = arg.strip_prefix(b"--") else {
+            if let Some(short @ [switch, ..]) = arg.strip_prefix(b"-") {
+                if short.len() >= 3 && (short.starts_with(b"no-") || FLAGS.iter().any(|key| key.starts_with(short))) {
+                    eprintln!("error: did you mean `--{}` (with two dashes)?", String::from_utf8_lossy(short));
+                    return Ok(ExitStatus::Usage);
+                }
+                eprintln!("error: unknown switch `{}'", char::from(*switch));
+                return usage();
+            }
+            positional = true;
+            continue;
+        };
+        let Some((key, enabled)) = crate::options::long_option(long, FLAGS)? else { return usage() };
+        let value = long.splitn(2, |&b| b == b'=').nth(1);
+        if value.is_some() && (!enabled || !matches!(key, b"include" | b"exclude")) {
+            let prefix = if enabled { "" } else { "no-" };
+            eprintln!("error: option `{prefix}{}' takes no value", String::from_utf8_lossy(key));
+            return Ok(ExitStatus::Usage);
+        }
+        match key {
+            b"all" => options.all = enabled,
+            b"auto" => options.auto = enabled,
+            b"prune" => options.keep = !enabled,
+            b"include" | b"exclude" => {
+                let patterns = if key == b"include" { &mut options.include } else { &mut options.exclude };
+                if !enabled {
+                    patterns.clear();
+                } else if let Some(glob) = value.or_else(|| args.next()) {
+                    patterns.push(fori_repo::Pattern::new(glob, false, false));
+                } else {
+                    eprintln!("error: option `{}' requires a value", String::from_utf8_lossy(key));
+                    return Ok(ExitStatus::Usage);
+                }
+            }
+            _ => return usage(),
+        }
+    }
+    if positional {
+        return usage();
     }
     let result = match ctx.repo.layout.format {
         Format::Sha1 => options.apply::<Sha1>(ctx),
@@ -78,6 +131,18 @@ pub(crate) fn pack(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatu
     }
 }
 
+pub(super) fn pack_tip_present<H: HashKind>(
+    objects: &fori_odb::ObjectStore<H>,
+    name: &[u8],
+    id: fori_core::Id<H>,
+) -> Result<bool> {
+    let found = objects.contains(&id)?;
+    if !found {
+        eprintln!("error: {} does not point to a valid object!", String::from_utf8_lossy(name));
+    }
+    Ok(found)
+}
+
 impl Pack {
     fn selected(&self, name: &[u8]) -> bool {
         !self.exclude.iter().any(|pattern| pattern.matches(name))
@@ -94,8 +159,8 @@ impl Pack {
         let objects = ctx.objects::<H>()?;
         let mut buf = Vec::new();
         let files = refs::files::<H>(ctx)?;
-        let select = |name: &[u8]| self.selected(name);
-        if self.auto && !files.pack_required(select)? {
+        let present = |name: &[u8], id| pack_tip_present(&objects, name, id);
+        if self.auto && !files.pack_required_with(|name, id| Ok(present(name, id)? && self.selected(name)))? {
             return Ok(());
         }
         // Do not build hook input or rediscover hooks for every prune in an unhooked repository.
@@ -103,9 +168,16 @@ impl Pack {
         let event = "reference-transaction";
         let active = hooks.configured(event)?.next().is_some() || hooks.find(event).is_some();
         let mut proposal = refs::Move::<H>::checked(ctx, &[], b"", fori_refs::LogPolicy::Existing)?;
-        files.pack_with_hook(
+        files.pack_checked(
             !self.keep,
-            select,
+            |name, id| {
+                // Selected tips are already checked by peeling. Git also diagnoses excluded tips.
+                let selected = self.selected(name);
+                if !selected {
+                    present(name, id)?;
+                }
+                Ok(selected)
+            },
             |id| refs::cached_peel(&objects, id, &mut buf),
             active.then(|| proposal.pack_hook()),
         )

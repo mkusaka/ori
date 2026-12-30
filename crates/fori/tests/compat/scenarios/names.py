@@ -219,6 +219,93 @@ def alternating(r):
         r.setup('tag', 'checkpoint-' + str(index), 'HEAD')
 
 
+def pack_auto_tips(r):
+    seed(r)
+    if (r.cwd / '.git/reftable').is_dir():
+        r.setup('branch', 'topic')
+        r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/topic')
+        yield step('pack-refs', '--auto', '--all')
+        yield step('refs', 'optimize', '--auto', '--exclude=refs/heads/topic')
+        yield step('symbolic-ref', '--no-recurse', 'refs/heads/alias')
+        yield step('show-ref', '--head')
+        return
+    oid = r.setup('rev-parse', 'HEAD')
+    missing = b'1' * len(oid.strip()) + b'\n'
+    packed = r.cwd / '.git/packed-refs'
+    before = packed.read_bytes() if packed.exists() else None
+    # Fourteen more direct tips plus main are one short of the auto threshold.
+    tips = [r.write(f'.git/refs/heads/case-{i}', oid) for i in range(14)]
+    alias = r.write('.git/refs/heads/alias', b'ref: refs/heads/main\n')
+    private = r.write('.git/refs/worktree/private', oid)
+    bad = [r.write('.git/refs/heads/' + name, missing) for name in ('bad', 'zbad')]
+    for args in [('--all',), ('--include=refs/heads/*',), ('--exclude=refs/heads/bad', '--all'), ()]:
+        yield step('pack-refs', '--auto', *args)
+        assert (packed.read_bytes() if packed.exists() else None) == before
+        assert all(path.read_bytes() == oid for path in tips)
+    # Only the first missing tip precedes the sixteenth valid tip. The locked
+    # pass must check both, including the one explicitly excluded by name.
+    tips.append(r.write('.git/refs/heads/more', oid))
+    yield step('refs', 'optimize', '--auto', '--all', '--no-prune', '--exclude=refs/heads/zbad')
+    assert all(path.read_bytes() == oid for path in tips)
+    image = packed.read_bytes()
+    assert b' refs/heads/more\n' in image and b'bad\n' not in image
+    yield step('pack-refs', '--auto', '--all')
+    assert not any(path.exists() for path in tips)
+    assert alias.read_bytes() == b'ref: refs/heads/main\n' and private.read_bytes() == oid
+    for path in bad:
+        assert path.read_bytes() == missing
+        path.unlink()
+    yield step('show-ref', '--head')
+
+
+def pack_option_errors(r):
+    seed(r)
+    r.setup('tag', 'keep')
+    loose = r.cwd / '.git/refs/tags/keep'
+    for command in [('pack-refs',), ('refs', 'optimize')]:
+        for args in [('--a',), ('--no-a',), ('--no',), ('--no-',), ('--invalid',),
+                     ('-x',), ('-al',), ('-all',), ('-no-prune',), ('-inc',),
+                     ('--pr=x',), ('--no-au=x',), ('--al=',), ('--no-inc=x',),
+                     ('--no-exclude=',), ('--inc',), ('--exclude',), ('--all', 'extra'),
+                     ('--', '--all'), ('--end-of-options', '--prune'), ('extra', '--unknown'),
+                     ('--all', '-h'), ('--prune', '--help-all')]:
+            yield step(*command, *args)
+            if not (r.cwd / '.git/reftable').is_dir():
+                assert loose.is_file()
+    yield step('refs', 'optimize', '-h')
+    yield step('refs', 'optimize', '--help-all')
+
+
+def pack_selection(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('branch', 'other')
+    r.setup('tag', 'release')
+    files = not (r.cwd / '.git/reftable').is_dir()
+    topic = r.cwd / '.git/refs/heads/topic'
+    other = r.cwd / '.git/refs/heads/other'
+    tag = r.cwd / '.git/refs/tags/release'
+    yield step('pack-refs', '--au', '--no-au', '--al', '--no-al', '--i', '--all', '--')
+    yield step('refs', 'optimize', '--i=', '--end-of-options')
+    if files:
+        assert all(path.is_file() for path in (topic, other, tag))
+    yield step('pack-refs', '--inc=refs/heads/*', '--ex', 'refs/heads/other', '--no-pr')
+    if files:
+        image = (r.cwd / '.git/packed-refs').read_bytes()
+        assert b' refs/heads/topic\n' in image and b' refs/heads/other\n' not in image
+        assert topic.is_file()
+    yield step('refs', 'optimize', '--i=refs/heads/*', '--e=refs/heads/other', '--no-p', '--p')
+    if files:
+        assert not topic.exists() and other.is_file() and tag.is_file()
+    yield step('pack-refs', '--i=*', '--no-i', '--e=*', '--no-e', '--')
+    if files:
+        assert other.is_file() and not tag.exists()
+    yield step('refs', 'optimize', '--al', '--end-of-options')
+    if files:
+        assert not other.exists()
+    yield step('show-ref', '--head')
+
+
 def pack_missing_tip(r):
     seed(r)
     if (r.cwd / '.git/reftable').is_dir():
@@ -2489,6 +2576,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.ref-uri-readers': ref_uri_readers,
          'names.ref-uri-verify': ref_uri_verify,
          'names.pack-missing-tip': pack_missing_tip,
+         'names.pack-auto-tips': pack_auto_tips, 'names.pack-selection': pack_selection,
+         'names.pack-option-errors': pack_option_errors,
          'names.expire-lock': expire_lock,
          'names.delete-lock': delete_lock,
          'names.maintenance-lock': maintenance_lock,
