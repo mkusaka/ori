@@ -1036,7 +1036,11 @@ fn push_url<H: HashKind>(
     }
     let capability_error = if nonce.is_none() && opts.signed == Signing::Required {
         Some("the receiving end does not support --signed push")
-    } else if !push_options.is_empty() && !matches!(&session,Download::Wire(wire) if wire.supports_push_options()) {
+    } else if !push_options.is_empty()
+        && !matches!(&session, Download::Wire(wire) if wire.supports_push_options())
+        && !matches!(&session, Download::Helper(batch) if batch.supports_push_options()
+            && !opts.plumbing && !opts.dry && !opts.preview && opts.depth == 0 && opts.recursion == Recursion::No)
+    {
         Some("the receiving end does not support push options")
     } else {
         None
@@ -1248,6 +1252,12 @@ fn push_url<H: HashKind>(
     {
         wire.check_push(opts.atomic, rows.iter().any(|r| r.decision.send() && r.change.new.is_null()))
             .map_err(transfer::transport_error)?;
+    }
+    if !push_options.is_empty()
+        && let Download::Helper(batch) = &mut session
+        && rows.iter().any(|r| r.decision.send())
+    {
+        batch.push_options(push_options)?;
     }
     if let Some(saved) = preview.as_deref_mut() {
         session = checked(session, saved.verify(ctx, &rows, &bases, &advertised, opts.preview))?;

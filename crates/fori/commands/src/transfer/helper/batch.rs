@@ -503,6 +503,28 @@ impl Batch {
         }
         Ok(())
     }
+    pub(crate) fn supports_push_options(&self) -> bool {
+        self.helper.option && matches!(self.operation, Operation::Push { .. })
+    }
+
+    pub(crate) fn push_options(&mut self, values: &[&[u8]]) -> Result<()> {
+        let Operation::Push { quote_high, .. } = self.operation else {
+            return Err(Error::invalid("helper not opened for push"));
+        };
+        // Resolve the second connect before disclosing options. Do not probe again at dispatch.
+        self.confirm_batch()?;
+        self.helper.connect = None;
+        for value in values {
+            if value.contains(&0) || value.contains(&b'\n') {
+                return Err(Error::invalid("invalid push option"));
+            }
+            let mut option = b"push-option ".to_vec();
+            fori_diff::quote_path(&mut option, value, quote_high);
+            self.helper.option(option, true)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn push<H: HashKind>(
         mut self,
         changes: &[Update<'_, H>],
