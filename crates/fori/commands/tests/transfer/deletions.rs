@@ -14,7 +14,7 @@ fn push_patterns_preserve_captured_namespaces() -> Result<(), Box<dyn std::error
         assert!(patterns.mapping(src, &mut out)?.is_some());
         assert_eq!(out, b"refs/heads/a/b-copy");
         let mut inverse = Vec::new();
-        patterns.reverse_sources(&out, &mut inverse)?;
+        assert!(!patterns.reverse_sources(&out, &mut inverse)?);
         assert_eq!(inverse, [src.to_vec()]);
     }
     for pattern in [b"refs/heads/*:tags/*".as_slice(), b"refs/heads/*:*", b"refs/heads/*:heads/*"] {
@@ -26,6 +26,25 @@ fn push_patterns_preserve_captured_namespaces() -> Result<(), Box<dyn std::error
     let mut invalid = Patterns::default();
     invalid.parse::<Sha1>(b"*main:*")?;
     assert!(invalid.mapping(b"refs/heads/main", &mut out).is_err());
+    Ok(())
+}
+
+#[test]
+fn prune_distinguishes_unmatched_and_nonlocal_inverses() -> Result<(), Box<dyn std::error::Error>> {
+    let mut patterns = Patterns::default();
+    patterns.parse::<Sha1>(b"*:refs/saved/*")?;
+    patterns.check_prune()?;
+    let mut names = Vec::new();
+    assert!(!patterns.reverse_sources(b"refs/else/main", &mut names)?);
+    for dest in [b"refs/saved/HEAD".as_slice(), b"refs/saved/heads/main", b"refs/saved/refs/short"] {
+        assert!(patterns.reverse_sources(dest, &mut names)?);
+    }
+    assert!(names.is_empty());
+    assert!(!patterns.reverse_sources(b"refs/saved/refs/heads/main", &mut names)?);
+    assert_eq!(names, [b"refs/heads/main".to_vec()]);
+    patterns.parse::<Sha1>(b"refs/tags/*:refs/saved/*")?;
+    assert!(patterns.reverse_sources(b"refs/saved/main", &mut names)?);
+    assert_eq!(names[1], b"refs/tags/main");
     Ok(())
 }
 
@@ -60,7 +79,21 @@ fn implicit_deletions_require_absence() -> Result<(), Box<dyn std::error::Error>
         assert_eq!(plan.rows.len(), 1);
         plan.verify_deletions(&refs, &changes, rules)?;
     }
+    let mut literal = Patterns::default();
+    literal.parse::<Sha1>(b"*:refs/heads/*")?;
+    literal.parse::<Sha1>(b"refs/heads/other-*:refs/heads/*")?;
+    let mut shadowed = Plan::default();
+    shadowed.patterns(&refs, &remote, &literal, true)?;
+    assert_eq!(shadowed.rows.len(), 1);
+    let mut effective = Patterns::default();
+    effective.parse::<Sha1>(b"heads/*:refs/heads/*")?;
+    effective.parse::<Sha1>(b"refs/heads/other-*:refs/heads/*")?;
+    let mut later = Plan::default();
+    later.patterns(&refs, &remote, &effective, true)?;
+    assert_eq!(later.rows.len(), 1);
     fs::write(root.join("refs/heads/other-out"), format!("{old}\n"))?;
+    shadowed.verify_deletions(&refs, &changes, &literal)?;
+    assert!(later.verify_deletions(&refs, &changes, &effective).is_err());
     for plan in [&mapped, &overlap] {
         assert!(plan.verify_deletions(&refs, &changes, &patterns).is_err());
         plan.verify_deletions(&refs, &[], &patterns)?;

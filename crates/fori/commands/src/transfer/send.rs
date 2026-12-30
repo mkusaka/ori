@@ -20,6 +20,12 @@ pub(crate) struct Candidate<H: HashKind> {
     pub peerless: bool,
 }
 
+// Git's get_local_heads checks the part after refs/ as a multi-component ref.
+// An explicit revision can still name an object outside this set.
+fn local_head(name: &[u8]) -> bool {
+    name.strip_prefix(b"refs/").is_some_and(|tail| tail.contains(&b'/'))
+}
+
 /// Explicit updates reserve their destinations before patterns are matched.
 /// Matching `:` is the fallback in both directions, regardless of argument order.
 #[derive(Default)]
@@ -79,7 +85,7 @@ impl<'a> Patterns<'a> {
         // A wildcard may carry the namespace itself, as in *:*-copy.
         if self.maps.iter().any(|spec| {
             let dst = spec.destination.unwrap_or(spec.source);
-            if dst == spec.source || spec.source.starts_with(b"refs/") && dst.starts_with(b"refs/") {
+            if dst == spec.source || dst.starts_with(b"refs/") {
                 return false;
             }
             let prefix = spec.source.split(|&b| b == b'*').next().unwrap_or_default();
@@ -94,37 +100,40 @@ impl<'a> Patterns<'a> {
         self.excluded_names.contains(name) || self.excluded_patterns.iter().any(|p| p.matches(name))
     }
 
-    fn substitute(spec: Spec<'_>, name: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        out.clear();
-        spec.expand_pattern(name, out)?;
-        if !out.starts_with(b"refs/") {
-            return Err(Error::unsupported("push pattern expands outside refs/"));
-        }
-        RefName::qualified(out)?;
-        Ok(())
-    }
-
-    fn reverse_sources(&self, dest: &[u8], sources: &mut Vec<Vec<u8>>) -> Result<()> {
+    // A literal inverse like HEAD or heads/main matches a prune rule but can
+    // never be a wildcard source. Don't look it up as a revision or a path.
+    fn reverse_sources(&self, dest: &[u8], sources: &mut Vec<Vec<u8>>) -> Result<bool> {
+        let start = sources.len();
+        let mut first_outside = false;
         for spec in &self.maps {
             let reverse = Spec {
                 source: spec.destination.ok_or_else(|| Error::invalid("missing push destination"))?,
                 destination: Some(spec.source),
                 mode: spec.mode,
             };
-            if reverse.source == spec.source {
-                if spec.matches(dest) {
-                    sources.push(dest.to_vec());
-                }
-            } else if reverse.matches(dest) {
+            if !reverse.matches(dest) {
+                continue;
+            }
+            let source = if reverse.source == spec.source {
+                dest.to_vec()
+            } else {
                 let mut source = Vec::new();
-                Self::substitute(reverse, dest, &mut source)?;
+                reverse.expand_pattern(dest, &mut source)?;
+                source
+            };
+            if local_head(&source) {
                 sources.push(source);
+            } else {
+                if source.starts_with(b"refs/") {
+                    RefName::qualified(&source)?;
+                }
+                first_outside |= sources.len() == start;
             }
         }
         if self.matching.is_some() && dest.starts_with(b"refs/heads/") {
             sources.push(dest.to_vec());
         }
-        Ok(())
+        Ok(first_outside)
     }
 
     fn routed_elsewhere(&self, source: &[u8], dest: &[u8], out: &mut Vec<u8>) -> Result<bool> {
@@ -134,11 +143,15 @@ impl<'a> Patterns<'a> {
     fn mapping(&self, name: &[u8], out: &mut Vec<u8>) -> Result<Option<(Mode, bool)>> {
         for &spec in &self.maps {
             if spec.matches(name) {
+                out.clear();
                 if spec.destination == Some(spec.source) {
-                    out.clear();
                     out.extend_from_slice(name);
                 } else {
-                    Self::substitute(spec, name, out)?;
+                    spec.expand_pattern(name, out)?;
+                    if !out.starts_with(b"refs/") {
+                        return Err(Error::unsupported("push pattern expands outside refs/"));
+                    }
+                    RefName::qualified(out)?;
                 }
                 return Ok(Some((spec.mode, false)));
             }
@@ -306,21 +319,24 @@ impl<H: HashKind> Plan<H> {
         let mut groups = Vec::new();
         for dest in remaining {
             let start = sources.len();
-            if let Some(patterns) = patterns {
-                patterns.reverse_sources(dest, &mut sources)?;
-            } else {
+            let first_outside = if let Some(patterns) = patterns {
+                patterns.reverse_sources(dest, &mut sources)?
+            } else if local_head(dest) {
                 sources.push(dest.to_vec());
-            }
-            if mirror || sources.len() > start {
-                groups.push((dest, start..sources.len()));
+                false
+            } else {
+                true
+            };
+            if mirror || first_outside || sources.len() > start {
+                groups.push((dest, start..sources.len(), first_outside));
             }
         }
         let present = presence(refs, sources.iter().map(Vec::as_slice))?;
         let mut mapped = Vec::new();
-        'destination: for (dest, range) in groups {
+        'destination: for (dest, range, first_outside) in groups {
             // Only the first reverse match supplies a prune peer. Any effective source
             // could have supplied an update instead, including a later matching ':'.
-            let peer = prune && present[range.clone()].first() == Some(&false);
+            let peer = prune && (first_outside || present[range.clone()].first() == Some(&false));
             if !mirror && !peer {
                 continue;
             }
@@ -342,7 +358,7 @@ impl<H: HashKind> Plan<H> {
                     self.absent.push(Absence {
                         dest: row.dest.clone(),
                         source: std::mem::take(&mut sources[i]),
-                        required: patterns.is_none() || !mirror && offset == 0,
+                        required: patterns.is_none() || !mirror && !first_outside && offset == 0,
                     });
                 }
             }
@@ -461,8 +477,7 @@ impl<H: HashKind> Plan<H> {
             return Ok(Some(source));
         }
         match ref_match(src, |name| {
-            // get_local_heads requires a multi-component name below refs/.
-            if !name.strip_prefix(b"refs/").is_some_and(|tail| tail.contains(&b'/')) {
+            if !local_head(name) {
                 return Ok(None);
             }
             let Ok(reference) = RefName::qualified(name) else { return Ok(None) };
@@ -519,6 +534,9 @@ impl<H: HashKind> Plan<H> {
         let mut mapped = Vec::new();
         crate::ranges::ref_pages(refs, prefix, |page| {
             for row in page.rows() {
+                if !local_head(row.name) {
+                    continue;
+                }
                 // Keep the original tag object, not a peeled ID or a name to
                 // look up after a receiver or another writer has moved it.
                 if follow_tags && row.name.starts_with(b"refs/tags/") {

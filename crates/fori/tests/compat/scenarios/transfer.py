@@ -10520,6 +10520,114 @@ def push_prune(r):
         b'refs/other/keep', b'refs/tmp/main', b'refs/tmp/topic']
 
 
+def push_one_level_ref(r, mode):
+    upstream_peer(r)
+    r.setup('config', '--unset-all', 'remote.origin.fetch')
+    peer = '../peer'
+    tip = r.setup('rev-parse', 'main').strip()
+    blob = r.setup('hash-object', '-w', '--stdin', data=b'one level only\n').strip()
+    r.setup('update-ref', 'refs/short', blob.decode())
+    if mode == 'packed':
+        r.setup('pack-refs', '--all')
+    args = ['push', '--porcelain']
+    specs = ['refs/*:refs/saved/*']
+    target = b'refs/saved/heads/main'
+    if mode in ('mirror', 'prune'):
+        r.setup('push', '-q', peer, 'main')
+        r.setup('-C', peer, 'update-ref', 'refs/short', tip.decode())
+        args.append('--'+mode)
+        specs = [] if mode == 'mirror' else ['refs/*']
+        target = b'refs/heads/main'
+    elif mode == 'explicit':
+        specs = ['refs/short:refs/saved/one']
+        target = b'refs/saved/one'
+    elif mode == 'identity':
+        specs = ['*:*']
+        target = b'refs/heads/main'
+    elif mode == 'atomic':
+        args.append('--atomic')
+    elif mode == 'configured':
+        r.setup('config', 'remote.origin.push', specs[0])
+        specs = []
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >rows\n').chmod(0o755)
+    r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >sent\n').chmod(0o755)
+    if mode == 'plumbing':
+        yield step('send-pack', '--helper-status', peer, *specs)
+        assert not (r.root/'rows').exists()
+    else:
+        yield step(*args, 'origin', *specs)
+        rows = (r.root/'rows').read_bytes().splitlines()
+        assert all(line.split()[0] != b'refs/short' or mode == 'explicit' for line in rows)
+    sent = (r.root/peer/'sent').read_bytes().splitlines()
+    expected = blob if mode == 'explicit' else tip
+    assert len(sent) == 1
+    if mode in ('mirror', 'prune'):
+        assert sent[0].split() == [tip, b'0'*len(tip), b'refs/short']
+    else:
+        assert sent[0].split() == [b'0'*len(tip), expected, target]
+    refs = r.setup('-C', peer, 'for-each-ref', '--format=%(refname) %(objectname)')
+    assert refs.split() == [target, expected]
+    assert r.setup('rev-parse', 'refs/short').strip() == blob
+    if mode != 'explicit':
+        assert r.setup('-C', peer, 'cat-file', '--batch-check', data=blob+b'\n') == blob+b' missing\n'
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
+def push_literal_inverse(r, mode):
+    upstream_peer(r)
+    r.setup('config', '--unset-all', 'remote.origin.fetch')
+    peer = '../peer'
+    old = r.setup('rev-parse', 'main').strip()
+    stale = ['HEAD', 'main', 'heads/main', 'refs/short', 'refs/heads/gone', 'refs/heads/main']
+    r.setup('push', '-q', peer, *['main:refs/saved/'+n for n in stale])
+    before = {'refs/saved/'+n: old for n in stale}
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    tip = r.setup('rev-parse', 'main').strip()
+    args = ['--prune']
+    specs = ['*:refs/saved/*']
+    expected = {'refs/saved/refs/heads/main': tip}
+    if mode == 'outside':
+        specs = ['heads/*:refs/saved/*']
+        expected = {}
+    elif mode == 'later':
+        specs = ['heads/*:refs/saved/*', 'refs/heads/*:refs/saved/*']
+        expected = {'refs/saved/main': tip}
+    elif mode == 'shadow':
+        specs = ['refs/heads/*:refs/backup/*', '*:refs/saved/*', 'refs/heads/*:refs/saved/*']
+        expected = {'refs/backup/main': tip, 'refs/saved/refs/heads/main': old}
+    elif mode == 'exclude':
+        specs.append('^refs/saved/HEAD')
+        expected['refs/saved/HEAD'] = old
+    elif mode == 'reserve':
+        specs.append('main:refs/saved/main')
+        expected['refs/saved/main'] = tip
+    elif mode == 'dry':
+        args.append('--dry-run')
+    elif mode == 'atomic':
+        args.append('--atomic')
+    elif mode in ('configured', 'mirror', 'mirror-prune'):
+        r.setup('config', 'remote.origin.push', specs[0])
+        specs = []
+        if mode.startswith('mirror'):
+            args = ['--mirror'] if mode == 'mirror' else ['--mirror', '--prune']
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >rows\nexit '+(b'1' if mode == 'veto' else b'0')+b'\n').chmod(0o755)
+    r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >sent\n').chmod(0o755)
+    yield step('push', '--porcelain', *args, 'origin', *specs)
+    rows = (r.root/'rows').read_bytes().splitlines()
+    deleted = [line.split()[2].decode() for line in rows if line.startswith(b'(delete) ')]
+    assert sorted(deleted) == ([] if mode == 'mirror' else sorted(before.keys()-expected.keys()))
+    sent = r.root/peer/'sent'
+    if mode in ('dry', 'veto'):
+        assert not sent.exists()
+        expected = before
+    else:
+        changed = [n for n in before.keys() | expected.keys() if before.get(n) != expected.get(n)]
+        assert sorted(line.split()[2].decode() for line in sent.read_bytes().splitlines()) == sorted(changed)
+    refs = r.setup('-C', peer, 'for-each-ref', '--format=%(refname) %(objectname)')
+    assert {name.decode(): oid for name, oid in map(bytes.split, refs.splitlines())} == expected
+    r.setup('-C', peer, 'fsck', '--strict')
+
+
 def push_pattern_capture(r, mode):
     upstream_peer(r)
     r.setup('config', '--unset-all', 'remote.origin.fetch')
@@ -11916,6 +12024,27 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.optional-blob': lambda r: push_optional_base(r, False),
          'push.physical': push_physical, 'push.urls': push_urls, 'push.negotiate': push_negotiate,
          'push.prune': push_prune,
+         'push.one-level-map': lambda r: push_one_level_ref(r, 'map'),
+         'push.one-level-packed': lambda r: push_one_level_ref(r, 'packed'),
+         'push.one-level-atomic': lambda r: push_one_level_ref(r, 'atomic'),
+         'push.one-level-configured': lambda r: push_one_level_ref(r, 'configured'),
+         'push.one-level-explicit': lambda r: push_one_level_ref(r, 'explicit'),
+         'push.one-level-identity': lambda r: push_one_level_ref(r, 'identity'),
+         'push.one-level-mirror': lambda r: push_one_level_ref(r, 'mirror'),
+         'push.one-level-prune': lambda r: push_one_level_ref(r, 'prune'),
+         'send-pack.one-level-map': lambda r: push_one_level_ref(r, 'plumbing'),
+         'push.literal-inverse-all': lambda r: push_literal_inverse(r, 'all'),
+         'push.literal-inverse-outside': lambda r: push_literal_inverse(r, 'outside'),
+         'push.literal-inverse-later': lambda r: push_literal_inverse(r, 'later'),
+         'push.literal-inverse-shadow': lambda r: push_literal_inverse(r, 'shadow'),
+         'push.literal-inverse-exclude': lambda r: push_literal_inverse(r, 'exclude'),
+         'push.literal-inverse-reserve': lambda r: push_literal_inverse(r, 'reserve'),
+         'push.literal-inverse-atomic': lambda r: push_literal_inverse(r, 'atomic'),
+         'push.literal-inverse-configured': lambda r: push_literal_inverse(r, 'configured'),
+         'push.literal-inverse-mirror': lambda r: push_literal_inverse(r, 'mirror'),
+         'push.literal-inverse-mirror-prune': lambda r: push_literal_inverse(r, 'mirror-prune'),
+         'push.literal-inverse-dry': lambda r: push_literal_inverse(r, 'dry'),
+         'push.literal-inverse-veto': lambda r: push_literal_inverse(r, 'veto'),
          'push.pattern-capture-all': lambda r: push_pattern_capture(r, 'all'),
          'push.pattern-capture-partial': lambda r: push_pattern_capture(r, 'partial'),
          'push.pattern-capture-suffix': lambda r: push_pattern_capture(r, 'suffix'),
