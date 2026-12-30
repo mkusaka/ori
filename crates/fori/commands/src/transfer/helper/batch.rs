@@ -408,7 +408,9 @@ impl Batch {
         let mut commands = Vec::new();
         let mut pending = HashMap::new();
         for (i, change) in changes.iter().enumerate() {
-            pending.insert(change.name, i);
+            if pending.insert(change.name, i).is_some() {
+                return Err(Error::invalid("duplicate helper push destination"));
+            }
             commands.extend_from_slice(b"push ");
             if !change.new.is_null() {
                 if self.force.contains(change.name) {
@@ -423,32 +425,40 @@ impl Batch {
         commands.push(b'\n');
         self.confirm_batch()?;
         self.helper.upload.input.write_all(&commands).map_err(transport_error)?;
-        let mut input = BufReader::new(&mut self.helper.upload.output);
-        let mut statuses: Vec<_> = changes.iter().map(|_| Status::Missing).collect();
-        loop {
-            let row = line(&mut input)?;
-            if row.is_empty() {
-                break;
-            }
-            let mut fields = row.splitn(3, |b| *b == b' ');
-            let kind = fields.next();
-            let i = fields
-                .next()
-                .and_then(|name| pending.remove(name))
-                .ok_or_else(|| Error::invalid("unknown or duplicate helper push status"))?;
-            statuses[i] = match kind {
-                Some(b"ok") => Status::Accepted,
-                Some(b"error") => Status::Rejected(b"remote helper rejected update".to_vec()),
-                _ => return Err(Error::invalid("invalid helper push status")),
-            };
-        }
-        if !pending.is_empty()
-            || !input.buffer().is_empty()
-            || atomic && statuses.contains(&Status::Accepted) && statuses.iter().any(|s| *s != Status::Accepted)
-        {
+        let statuses = push_statuses(&mut self.helper.upload, pending, false)?;
+        if atomic && statuses.contains(&Status::Accepted) && statuses.iter().any(|s| *s != Status::Accepted) {
             return Err(Error::invalid("incomplete or inconsistent helper push status"));
         }
         self.finish().map_err(transport_error)?;
         Ok((Reports { statuses, unpack_failed: false, rewrites: HashMap::new() }, Ok(())))
     }
+}
+
+// Helpers can report refs in any order. Tracking decisions use the original command order.
+pub(super) fn push_statuses(
+    upload: &mut fori_net::process::Upload,
+    mut pending: HashMap<&[u8], usize>,
+    export: bool,
+) -> Result<Vec<Status>> {
+    let mut input = BufReader::new(&mut upload.output);
+    let mut statuses: Vec<_> = (0..pending.len()).map(|_| Status::Missing).collect();
+    let invalid = || Error::invalid(if export { "invalid helper export status" } else { "invalid helper push status" });
+    loop {
+        let row = line(&mut input)?;
+        if row.is_empty() {
+            break;
+        }
+        let mut fields = row.splitn(3, |b| *b == b' ');
+        let kind = fields.next();
+        let i = fields.next().and_then(|name| pending.remove(name)).ok_or_else(invalid)?;
+        statuses[i] = match kind {
+            Some(b"ok") if !export || fields.next().is_none() => Status::Accepted,
+            Some(b"error") => Status::Rejected(b"remote helper rejected update".to_vec()),
+            _ => return Err(invalid()),
+        };
+    }
+    if !pending.is_empty() || !input.buffer().is_empty() {
+        return Err(invalid());
+    }
+    Ok(statuses)
 }

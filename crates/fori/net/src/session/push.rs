@@ -10,7 +10,8 @@ use crate::{
 pub use diagnostics::{Controls, Diagnostics};
 
 pub type PackWriter<'a> = Box<dyn FnOnce(&mut dyn Write) -> io::Result<()> + 'a>;
-pub type Export = fn(&mut crate::process::Upload, Format, &str, &[u8], PackWriter<'_>) -> io::Result<Status>;
+pub type Export =
+    fn(&mut crate::process::Upload, Format, &[(&[u8], fori_core::Hex)], PackWriter<'_>) -> io::Result<Vec<Status>>;
 use fori_core::{Format, HashKind, Id};
 use std::{
     collections::HashMap,
@@ -233,19 +234,29 @@ impl<H: HashKind> Session<H> {
             return Err(invalid("the receiving end does not support --signed push"));
         }
         if let Some(export) = self.caps.export {
-            let [change] = changes else { return Err(unsupported("multi-ref helper export")) };
-            if !shallow.is_empty() || !change.old.is_null() || !change.name.starts_with(b"refs/heads/") {
-                return Err(unsupported("helper export requires one new branch and complete history"));
+            if !shallow.is_empty() || changes.len() > 256 {
+                return Err(unsupported("helper export requires complete history and at most 256 branches"));
             }
-            super::check_name(change.name)?;
+            let mut tips = std::collections::HashSet::new();
+            let mut branches = Vec::with_capacity(changes.len());
+            for change in changes {
+                if !change.old.is_null() || change.new.is_null() || !change.name.starts_with(b"refs/heads/") {
+                    return Err(unsupported("helper export requires new branches"));
+                }
+                if !tips.insert(change.new) {
+                    return Err(unsupported("helper export with shared tips"));
+                }
+                super::check_name(change.name)?;
+                branches.push((change.name, change.new.hex()));
+            }
             let super::Channel::Stream(helper) = &mut self.upload else {
                 return Err(invalid("invalid export channel"));
             };
-            let status = export(helper, H::FORMAT, change.new.hex().as_str(), change.name, Box::new(write_pack))?;
-            return Ok((
-                Reports { unpack_failed: false, statuses: vec![status], rewrites: HashMap::new() },
-                self.upload.finish(),
-            ));
+            let statuses = export(helper, H::FORMAT, &branches, Box::new(write_pack))?;
+            if statuses.len() != changes.len() || statuses.contains(&Status::Missing) {
+                return Err(invalid("incomplete helper export report"));
+            }
+            return Ok((Reports { unpack_failed: false, statuses, rewrites: HashMap::new() }, self.upload.finish()));
         }
         let mut commands = Vec::new();
         let mut buf = Vec::new();

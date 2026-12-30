@@ -266,7 +266,7 @@ impl Helper {
         }
         if export {
             let (helper, format) = self.list(operation, controls)?.empty_export()?;
-            return Ok(Peer::Wire(Negotiated::empty_export(helper.into_upload(), format, export_branch)));
+            return Ok(Peer::Wire(Negotiated::empty_export(helper.into_upload(), format, export_branches)));
         }
         Err(Error::unsupported("remote helper without connect"))
     }
@@ -359,43 +359,46 @@ fn native(
 }
 
 // Build from the pack selected by the push driver, not a second lookup of mutable refs.
-fn export_branch(
+fn export_branches(
     helper: &mut Upload,
     format: Format,
-    tip: &str,
-    name: &[u8],
+    branches: &[(&[u8], fori_core::Hex)],
     pack: fori_net::session::push::PackWriter<'_>,
-) -> io::Result<fori_net::session::push::Status> {
-    use fori_net::session::push::Status;
+) -> io::Result<Vec<fori_net::session::push::Status>> {
     use std::io::Seek;
-    push_name(name).map_err(io::Error::other)?;
-    let branch = OsStr::from_bytes(name);
+    let mut pending = std::collections::HashMap::new();
+    for (i, &(name, _)) in branches.iter().enumerate() {
+        push_name(name).map_err(io::Error::other)?;
+        if pending.insert(name, i).is_some() {
+            return Err(io::Error::other("duplicate helper export destination"));
+        }
+    }
     let dir = Claimed::scratch(None).map_err(io::Error::other)?;
     let init = ["init", "--bare", "-q", "--ref-format=reftable", "--object-format", format.name(), "."];
     native(&dir, &init, Stdio::null(), |_| Ok(()))?;
     native(&dir, &["index-pack", "--stdin"], Stdio::null(), pack)?;
-    native(&dir, &[OsStr::new("update-ref"), branch, OsStr::new(tip)], Stdio::null(), |_| Ok(()))?;
+    // Create the entire ref set in one private transaction before sending the export command.
+    native(&dir, &["update-ref", "--stdin", "-z"], Stdio::null(), |pipe| {
+        for (name, tip) in branches {
+            pipe.write_all(b"create ")?;
+            pipe.write_all(name)?;
+            pipe.write_all(b"\0")?;
+            pipe.write_all(tip.as_bytes())?;
+            pipe.write_all(b"\0")?;
+        }
+        Ok(())
+    })?;
     let mut data = fori_core::TempFile::new(dir.path(), fori_core::FileMode::Private).map_err(io::Error::other)?;
     native(
         &dir,
-        &[OsStr::new("fast-export"), OsStr::new("--use-done-feature"), OsStr::new("--signed-commits=abort"), branch],
+        &["fast-export", "--use-done-feature", "--signed-commits=abort", "--branches"],
         data.file().try_clone()?.into(),
         |_| Ok(()),
     )?;
     data.file_mut().rewind()?;
     helper.input.write_all(b"export\n")?;
     io::copy(data.file_mut(), &mut helper.input)?;
-    let mut input = BufReader::new(&mut helper.output);
-    let status = line(&mut input).map_err(io::Error::other)?;
-    if !line(&mut input).map_err(io::Error::other)?.is_empty() || !input.buffer().is_empty() {
-        return Err(io::Error::other("extra helper export status"));
-    }
+    let statuses = batch::push_statuses(helper, pending, true).map_err(io::Error::other)?;
     helper.end_helper()?;
-    if status.strip_prefix(b"ok ") == Some(name) {
-        Ok(Status::Accepted)
-    } else if status.strip_prefix(b"error ").and_then(|row| row.split(|&b| b == b' ').next()) == Some(name) {
-        Ok(Status::Rejected(b"remote helper rejected update".to_vec()))
-    } else {
-        Err(io::Error::other("invalid helper export status"))
-    }
+    Ok(statuses)
 }
