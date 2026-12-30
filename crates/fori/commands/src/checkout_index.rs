@@ -143,7 +143,7 @@ fn check_link_aliases<H: HashKind>(entries: &[fori_index::Entry<'_, H>]) -> Resu
 }
 
 fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
-    let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
+    let mut tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let mut snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let names = opts.paths.iter().map(|name| normalize(ctx, name)).collect::<Result<Vec<_>>>()?;
     let probe = ctx.repo.config.boolean("core.sparsecheckout", false)?
@@ -324,27 +324,44 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     if !plan.removals.is_empty() {
         tree.verify_absent(&missing)?;
     }
-    let cleanup = opts.update.then(|| prepared.cleanup(base, &plan));
-    let stats = match materialize(ctx, &store, prepared, &tree, &plan) {
-        Err(error) if matches!(error.reason(), fori_core::Reason::Io { .. }) => {
-            eprintln!("error: {error}");
-            return Ok(ExitStatus::Failure);
-        }
-        result => result?,
-    };
-    if opts.update && status == ExitStatus::Success {
-        let mut updates = Updates::for_image(base);
-        updates.force_write = true;
-        for ((path, _), &stat) in plan.files.iter().zip(&stats) {
-            updates.push(path.as_bytes(), Action::Refresh(stat));
-        }
-        if let (Some(held), Some(cleanup)) = (lock, cleanup) {
-            held.bind(snapshot)
-                .and_then(|lock| lock.check(ctx, updates))
-                .and_then(|checked| checked.publish(ctx))
-                .inspect_err(|_| cleanup(ctx, &tree, &stats))?;
-        }
+    // Displaced parents and directory contents have no matching index edit.
+    let local = displaced.is_empty() && crate::restore::can_save_inputs(&plan);
+    if local {
+        crate::restore::save_inputs(ctx, &mut tree, &plan)?;
     }
+    let cleanup = opts.update.then(|| prepared.cleanup_paths(base, &plan, false, None, local));
+    let stats = match materialize(ctx, &store, prepared, &tree, &plan) {
+        Ok(stats) => stats,
+        Err(error) => {
+            tree.restore_unopened();
+            if let Err(secondary) = tree.release_inputs(false) {
+                eprintln!("error: {secondary}");
+            }
+            if matches!(error.reason(), fori_core::Reason::Io { .. }) {
+                eprintln!("error: {error}");
+                return Ok(ExitStatus::Failure);
+            }
+            return Err(error);
+        }
+    };
+    let publish = opts.update && status == ExitStatus::Success;
+    let result = if let (Some(held), Some(cleanup)) = (lock, cleanup) {
+        // A missing argument still checks out the other names but must not refresh the index.
+        if publish {
+            let mut updates = Updates::for_image(base);
+            updates.force_write = true;
+            for ((path, _), &stat) in plan.files.iter().zip(&stats) {
+                updates.push(path.as_bytes(), Action::Refresh(stat));
+            }
+            held.bind(snapshot).and_then(|lock| lock.check(ctx, updates)).and_then(|checked| checked.publish(ctx))
+        } else {
+            held.release_submodule()
+        }
+        .inspect_err(|_| cleanup(ctx, &tree, &stats))
+    } else {
+        Ok(())
+    };
+    crate::restore::finish_inputs(&mut tree, publish, result)?;
     Ok(status)
 }
 

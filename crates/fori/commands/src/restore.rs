@@ -33,21 +33,21 @@ struct Options<'a> {
     paths: Vec<OsString>,
 }
 
-fn can_save_inputs<H: HashKind>(plan: &Plan<'_, H>) -> bool {
+pub(super) fn can_save_inputs<H: HashKind>(plan: &Plan<'_, H>) -> bool {
     !plan.removals.is_empty()
         && plan.expected.len() == plan.removals.len()
         && plan.expected.iter().all(|f| {
             f.is_some_and(|f| match f.mode & 0o170000 {
                 0o100000 => true,
                 // Linked inputs require an open pin across each link-count change.
-                0o120000 => f.nlink == 1,
+                0o120000 => f.nlink == 1 || cfg!(any(target_os = "linux", target_os = "macos")),
                 _ => false,
             })
         })
         && plan.files.iter().all(|(_, item)| matches!(item.mode, 0o100644 | 0o100755 | 0o120000))
 }
 
-fn finish_inputs(tree: &mut Worktree, publish: bool, result: Result<()>) -> Result<()> {
+pub(super) fn finish_inputs(tree: &mut Worktree, publish: bool, result: Result<()>) -> Result<()> {
     if let Err(error) = tree.release_inputs(result.is_ok()) {
         if result.is_ok() {
             if publish {
@@ -61,7 +61,7 @@ fn finish_inputs(tree: &mut Worktree, publish: bool, result: Result<()>) -> Resu
 }
 
 // Retirement moves the original inode, not a clean approximation of its bytes.
-fn save_inputs<H: HashKind>(ctx: &Context<'_>, work: &mut Worktree, plan: &Plan<'_, H>) -> Result<()> {
+pub(super) fn save_inputs<H: HashKind>(ctx: &Context<'_>, work: &mut Worktree, plan: &Plan<'_, H>) -> Result<()> {
     let removed: std::collections::HashSet<_> = plan.removals.iter().map(|p| p.as_bytes()).collect();
     let keep: Vec<_> = plan.edits.iter().map(|(p, _)| removed.contains(p.as_bytes())).collect();
     if keep.iter().filter(|&&kept| kept).count() != removed.len() {
