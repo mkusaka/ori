@@ -2,6 +2,7 @@
 use super::decode::{bad, take, word};
 use fori_core::{Error, Result};
 
+mod dirty;
 mod marker;
 pub(super) mod slot;
 pub(super) use slot::set;
@@ -136,21 +137,8 @@ impl Monitor {
     }
     // Copy a run at a new bit offset. Work is proportional to bitmap words,
     // not to index entries, even for a large clean prefix.
-    pub(super) fn copy(&self, words: &mut Vec<u64>, mut src: usize, mut dst: usize, mut len: usize) {
-        while len > 0 {
-            let Some(&word) = self.dirty.get(src / 64) else { break };
-            let n = len.min(64 - src % 64).min(64 - dst % 64);
-            let bits = (word >> (src % 64)) & (u64::MAX >> (64 - n));
-            if bits != 0 {
-                words.resize(dst / 64 + 1, 0);
-                if let Some(last) = words.last_mut() {
-                    *last |= bits << (dst % 64);
-                }
-            }
-            src += n;
-            dst += n;
-            len -= n;
-        }
+    pub(super) fn copy(&self, words: &mut Vec<u64>, src: usize, dst: usize, len: usize) {
+        dirty::copy(&self.dirty, words, src, dst, len);
     }
     pub(super) fn write(&self, out: &mut Vec<u8>, dirty: &[u64]) -> Result<()> {
         out.extend_from_slice(b"FSMN");
@@ -214,6 +202,22 @@ mod tests {
         // A literal cannot borrow bytes from the marker pointer or following bitmap.
         data[7] = 3;
         assert!(bitmap(&mut data.as_slice(), 257).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn relocated_runs_preserve_prior_flags_and_omit_clean_tails() -> Result<()> {
+        let m = Monitor { version: 2, token: vec![], dirty: vec![0x81, 1 << 63, 0x55] };
+        for (src, dst, len) in [(0, 64, 64), (7, 63, 130), (63, 1, 195), (128, 127, 1), (192, 129, 64), (0, 2, 0)] {
+            let mut output = Vec::new();
+            mark(&mut output, dst - 1)?;
+            m.copy(&mut output, src, dst, len);
+            for i in 0..dst + len + 64 {
+                let expected = i == dst - 1 || (dst..dst + len).contains(&i) && !m.valid(src + i - dst);
+                assert_eq!(set(&output, i), expected, "src={src} dst={dst} len={len} i={i}");
+            }
+            assert_ne!(output.last(), Some(&0));
+        }
         Ok(())
     }
 

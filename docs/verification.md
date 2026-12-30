@@ -689,6 +689,30 @@ Cursor advancement, population counts, path ordering, addition merging and
 monotone writer traversal are not proved. A v4 expansion test exercises deletion
 and re-addition immediately before replacements at slots 63 and 64.
 
+### F21 — moving filesystem-monitor dirty bits
+
+`compat/verify/fori_dirty.rs` imports `crates/fori/index/src/bitmap/dirty.rs`.
+`Monitor::copy` uses this loop for unchanged runs in `Splice::emit`. Changed
+rows use F20's `mark` when their monitor flag is invalid.
+
+For every nonnegative position, `copy` leaves the old destination bit set if
+it was already set. It adds exactly the dirty bits of the source run at the
+new offset. Missing source words read as zero. This is an OR, not a replacement:
+the harness proves exact copying when the destination tail was clear, then
+composes two runs around an arbitrary deleted interval, including an empty
+interval or removal of the entire input.
+
+Each step consumes the largest positive chunk fitting both current words and
+the remaining length. A bit-vector lemma relates every bit of the shifted mask
+to its source. The loop invariant tracks the relocated prefix, untouched bits,
+word bounds and remaining distance to both endpoints. Mutations change chunk
+bounds, masks, zero filling, merge operators, indexing and cursor advancement.
+
+Both run endpoints must fit `usize`. The output vector must not extend beyond
+the word containing the starting destination, so resizing cannot discard earlier
+words. Allocation success, piece construction, monitor freshness, token handling
+and serialized extension integrity are outside this proof.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
