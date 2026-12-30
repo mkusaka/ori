@@ -10069,6 +10069,145 @@ def push_child_sibling(r):
     assert r.setup('rev-parse', 'origin/main') == before
 
 
+def recursive_selection(r, case):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    parent, peer = '../parent.git', '../child.git'
+
+    def child(*args):
+        return r.setup('-C', 'sub', *args)
+
+    old = child('rev-parse', 'main^')
+    tip = child('rev-parse', 'main')
+    private = child('commit-tree', 'HEAD^{tree}', '-m', 'child only').strip()
+    child('branch', 'private', private.decode())
+    child('branch', 'topic')
+    child('tag', 'local')
+    child('push', '-q', 'origin', 'main^:refs/heads/topic', 'main^:refs/heads/keep')
+    r.setup('branch', 'extra')
+    r.setup('branch', '-u', 'origin/main', 'main')
+    r.setup('push', '-q', parent, 'main^:refs/heads/stale')
+    mode = 'on-demand'
+    flags, specs = [], []
+    if case in ('all', 'branches', 'all-only', 'all-dry', 'all-force'):
+        flags.append('--branches' if case == 'branches' else '--all')
+    elif case == 'configured':
+        r.setup('config', 'remote.origin.mirror', 'true')
+    elif case.startswith('mirror'):
+        flags.append('--mirror')
+        if case == 'mirror-map':
+            r.setup('config', 'remote.origin.push', 'refs/heads/main:refs/heads/main')
+        elif case == 'mirror-objects':
+            r.setup('tag', '-am', 'annotation', 'marker')
+            r.setup('update-ref', 'refs/data/blob', r.setup('rev-parse', 'HEAD:.gitmodules').strip().decode())
+        elif case == 'mirror-veto':
+            r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >seen\nexit 3\n').chmod(0o755)
+        elif case in ('mirror-check', 'mirror-covered'):
+            mode = 'check'
+            if case == 'mirror-covered':
+                child('push', '-q', 'origin', 'main')
+    elif case == 'wildcard':
+        specs.append('refs/heads/*:refs/heads/*')
+    elif case in ('tags', 'mixed-tags', 'tags-conflict'):
+        r.setup('tag', 'marker')
+        flags.append('--tags')
+        if case == 'mixed-tags':
+            specs.append('main')
+    elif case in ('current', 'matching', 'upstream'):
+        r.setup('config', 'push.default', case)
+        if case == 'upstream':
+            r.setup('config', 'branch.main.merge', 'refs/heads/target')
+    if case.endswith('-only'):
+        mode = 'only'
+    if case.endswith('-dry'):
+        flags.append('--dry-run')
+    if case in ('all-force', 'mirror-atomic', 'mirror-prune'):
+        flags.append('--'+case.split('-')[1])
+    if case in ('conflict', 'tags-conflict'):
+        child('config', 'remote.origin.mirror', 'true')
+    elif case == 'other':
+        child('switch', '-qc', 'other')
+        child('config', 'push.default', 'current')
+    elif case in ('current', 'configured', 'branches'):
+        child('config', 'push.default', 'nothing')
+    else:
+        # A child default must not enlarge an implicit parent selection.
+        child('config', '--add', 'remote.origin.push', 'main:refs/heads/main')
+        child('config', '--add', 'remote.origin.push', 'private:refs/heads/unrequested')
+    for dest in (parent, peer):
+        r.write(dest+'/hooks/pre-receive', b'#!/bin/sh\ncat >>sent\n').chmod(0o755)
+    r.write('sub/.git/hooks/pre-push', b'#!/bin/sh\ncat >>seen\n').chmod(0o755)
+    yield step('push', '--porcelain', '--recurse-submodules='+mode, *flags, 'origin', *specs)
+    stopped = case in ('conflict', 'tags-conflict', 'mirror-veto', 'mirror-check') or '--dry-run' in flags
+    parent_sent = not stopped and mode != 'only' and case != 'tags'
+    assert (r.root/parent/'sent').exists() == parent_sent
+    assert (r.root/peer/'sent').exists() == (not stopped and case != 'mirror-covered')
+    assert r.setup('-C', peer, 'rev-parse', 'keep') == old
+    assert not r.setup('-C', peer, 'for-each-ref', 'refs/heads/unrequested', 'refs/heads/other')
+    if case == 'wildcard':
+        assert r.setup('-C', peer, 'rev-parse', 'private').strip() == private
+    else:
+        assert not r.setup('-C', peer, 'for-each-ref', 'refs/heads/private')
+        assert r.setup('-C', peer, 'cat-file', '--batch-check', data=private+b'\n') == private+b' missing\n'
+    matching = case in ('all', 'branches', 'all-force', 'all-only', 'configured', 'matching', 'wildcard') or (
+        case.startswith('mirror') and case not in ('mirror-covered', 'mirror-map'))
+    assert r.setup('-C', peer, 'rev-parse', 'topic') == (tip if matching and not stopped else old)
+    if case in ('tags', 'mixed-tags'):
+        assert r.setup('-C', peer, 'rev-parse', 'refs/tags/local') == tip
+    if case == 'upstream':
+        assert r.setup('-C', peer, 'rev-parse', 'target') == tip
+    mirrored = '--mirror' in flags or case == 'configured'
+    assert bool(r.setup('-C', parent, 'for-each-ref', 'refs/heads/stale')) == (not mirrored or not parent_sent)
+    for dest in (peer, parent):
+        r.setup('-C', dest, 'fsck', '--strict')
+
+
+def recursive_invalid_source(r, case, mirror=False):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    peers = ('../parent.git', '../child.git')
+    for repo, peer in zip(('.', 'sub'), peers):
+        r.setup('-C', repo, 'push', '-q', 'origin', 'main^:refs/heads/keep')
+        r.write(peer+'/hooks/pre-receive', b'#!/bin/sh\ncat >sent\n').chmod(0o755)
+    if case == 'missing':
+        specs = ['refs/heads/*:refs/heads/*', '^refs/heads/missing']
+    elif case == 'detached':
+        for repo in ('.', 'sub'):
+            r.setup('-C', repo, 'switch', '-q', '--detach')
+        specs = ['HEAD:main']
+    elif case == 'alias':
+        r.setup('-C', 'sub', 'switch', '-qc', 'other')
+        specs = ['@:main']
+    else:
+        specs = ['main', ':refs/heads/keep' if case == 'delete' else 'main^:refs/heads/old']
+    args = ['push', '--recurse-submodules=on-demand']
+    if mirror:
+        for spec in specs:
+            r.setup('config', '--add', 'remote.origin.push', spec)
+        args.append('--mirror')
+        specs = []
+    yield step(*args, 'origin', *specs)
+    for peer in peers:
+        assert not (r.root/peer/'sent').exists()
+        assert r.setup('-C', peer, 'rev-parse', 'main') == r.setup('-C', peer, 'rev-parse', 'keep')
+        assert not r.setup('-C', peer, 'for-each-ref', 'refs/heads/old')
+        r.setup('-C', peer, 'fsck', '--strict')
+
+
+def recursive_bare(r, selection, mode):
+    from .nested import recursive_push
+    next(recursive_push(r))
+    r.setup('init', '-q', '--bare', '../sink')
+    r.write('../sink/hooks/pre-receive', b'#!/bin/sh\ncat >>sent\n').chmod(0o755)
+    yield step('-C', '../parent.git', 'push', '--porcelain', '--recurse-submodules='+mode, selection, '../sink')
+    if mode == 'only':
+        assert not r.setup('-C', '../sink', 'for-each-ref') and not (r.base/'sink/sent').exists()
+    else:
+        assert r.setup('-C', '../sink', 'rev-parse', 'main') == r.setup('rev-parse', 'main^')
+        assert len((r.base/'sink/sent').read_bytes().splitlines()) == 1
+    r.setup('-C', '../sink', 'fsck', '--strict')
+
+
 def push_recursive_targets(r, case, group=False):
     from .nested import recursive_push
     next(recursive_push(r))
@@ -13613,6 +13752,43 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.child-source-duplicate': lambda r: push_child_source(r, 'duplicate'),
          'push.child-source-only': lambda r: push_child_source(r, 'only'),
          'push.child-source-dry': lambda r: push_child_source(r, 'dry'),
+         'push.selection-all': lambda r: recursive_selection(r, 'all'),
+         'push.selection-branches': lambda r: recursive_selection(r, 'branches'),
+         'push.selection-all-only': lambda r: recursive_selection(r, 'all-only'),
+         'push.selection-all-dry': lambda r: recursive_selection(r, 'all-dry'),
+         'push.selection-all-force': lambda r: recursive_selection(r, 'all-force'),
+         'push.selection-wildcard': lambda r: recursive_selection(r, 'wildcard'),
+         'push.selection-mirror': lambda r: recursive_selection(r, 'mirror'),
+         'push.selection-configured': lambda r: recursive_selection(r, 'configured'),
+         'push.selection-mirror-only': lambda r: recursive_selection(r, 'mirror-only'),
+         'push.selection-mirror-dry': lambda r: recursive_selection(r, 'mirror-dry'),
+         'push.selection-mirror-atomic': lambda r: recursive_selection(r, 'mirror-atomic'),
+         'push.selection-mirror-prune': lambda r: recursive_selection(r, 'mirror-prune'),
+         'push.selection-mirror-map': lambda r: recursive_selection(r, 'mirror-map'),
+         'push.selection-mirror-objects': lambda r: recursive_selection(r, 'mirror-objects'),
+         'push.selection-mirror-check': lambda r: recursive_selection(r, 'mirror-check'),
+         'push.selection-mirror-covered': lambda r: recursive_selection(r, 'mirror-covered'),
+         'push.selection-mirror-veto': lambda r: recursive_selection(r, 'mirror-veto'),
+         'push.selection-simple': lambda r: recursive_selection(r, 'simple'),
+         'push.selection-current': lambda r: recursive_selection(r, 'current'),
+         'push.selection-matching': lambda r: recursive_selection(r, 'matching'),
+         'push.selection-upstream': lambda r: recursive_selection(r, 'upstream'),
+         'push.selection-other': lambda r: recursive_selection(r, 'other'),
+         'push.selection-tags': lambda r: recursive_selection(r, 'tags'),
+         'push.selection-mixed-tags': lambda r: recursive_selection(r, 'mixed-tags'),
+         'push.selection-conflict': lambda r: recursive_selection(r, 'conflict'),
+         'push.selection-tags-conflict': lambda r: recursive_selection(r, 'tags-conflict'),
+         'push.selection-invalid-delete': lambda r: recursive_invalid_source(r, 'delete'),
+         'push.selection-invalid-revision': lambda r: recursive_invalid_source(r, 'revision'),
+         'push.selection-invalid-mirror-delete': lambda r: recursive_invalid_source(r, 'delete', True),
+         'push.selection-invalid-mirror-revision': lambda r: recursive_invalid_source(r, 'revision', True),
+         'push.selection-invalid-exclusion': lambda r: recursive_invalid_source(r, 'missing'),
+         'push.selection-invalid-mirror-exclusion': lambda r: recursive_invalid_source(r, 'missing', True),
+         'push.selection-invalid-detached': lambda r: recursive_invalid_source(r, 'detached'),
+         'push.selection-invalid-alias': lambda r: recursive_invalid_source(r, 'alias'),
+         'push.selection-bare-all': lambda r: recursive_bare(r, '--all', 'on-demand'),
+         'push.selection-bare-mirror': lambda r: recursive_bare(r, '--mirror', 'check'),
+         'push.selection-bare-only': lambda r: recursive_bare(r, '--mirror', 'only'),
          'push.recursive-urls-check': lambda r: push_recursive_targets(r, 'check'),
          'push.recursive-urls-veto': lambda r: push_recursive_targets(r, 'veto'),
          'push.recursive-urls-restore': lambda r: push_recursive_targets(r, 'restore'),

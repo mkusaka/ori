@@ -168,6 +168,8 @@ impl<'a> Patterns<'a> {
 }
 
 pub(crate) struct Source<'a, H: HashKind> {
+    // A revision can resolve to a full name without matching a local ref.
+    pub(crate) named: bool,
     src: &'a [u8],
     dst: Option<&'a [u8]>,
     full: Option<Vec<u8>>,
@@ -198,6 +200,36 @@ fn ref_match<T>(pattern: &[u8], mut lookup: impl FnMut(&[u8]) -> Result<Option<T
         }
     }
     Ok(found)
+}
+
+type LocalMatch<H> = Match<(Id<H>, Vec<u8>)>;
+
+fn local_match<H: HashKind>(refs: &dyn RefStore<H>, src: &[u8]) -> Result<LocalMatch<H>> {
+    ref_match(src, |name| {
+        if !local_head(name) {
+            return Ok(None);
+        }
+        let Ok(reference) = RefName::qualified(name) else { return Ok(None) };
+        let resolved = refs.resolve(reference)?;
+        Ok(resolved.id.map(|id| (id, resolved.name)))
+    })
+}
+
+pub(crate) fn check_child_exclusions<H: HashKind>(layout: &fori_repo::Layout, specs: &[Vec<u8>]) -> Result<()> {
+    let mut names = specs
+        .iter()
+        .filter_map(|spec| spec.strip_prefix(b"^"))
+        .filter(|name| !name.contains(&b'*') && !matches!(*name, b"HEAD" | b"@"))
+        .peekable();
+    if names.peek().is_some() {
+        let refs = revision::refs::<H>(layout)?;
+        for name in names {
+            if !matches!(local_match(&*refs, name)?, Match::One(..)) {
+                return Err(Error::invalid("submodule push exclusion must name a ref"));
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Absence {
@@ -472,22 +504,16 @@ impl<H: HashKind> Plan<H> {
             None => (value, None),
         };
         let src = if src == b"@" { b"HEAD" } else { src };
-        let mut source = Source { src, dst, full: None, id: Id::null(), force: value != raw };
+        let mut source = Source { named: src == b"HEAD", src, dst, full: None, id: Id::null(), force: value != raw };
         if src.is_empty() {
             return Ok(Some(source));
         }
-        match ref_match(src, |name| {
-            if !local_head(name) {
-                return Ok(None);
-            }
-            let Ok(reference) = RefName::qualified(name) else { return Ok(None) };
-            let resolved = refs.resolve(reference)?;
-            Ok(resolved.id.map(|id| (id, resolved.name)))
-        })? {
+        match local_match(refs, src)? {
             Match::One(name, (id, terminal)) => {
                 if name != terminal {
                     self.symbolic.insert(name.clone(), terminal);
                 }
+                source.named = true;
                 source.full = Some(name);
                 source.id = id;
             }
@@ -592,7 +618,7 @@ impl<H: HashKind> Plan<H> {
         input: Source<'_, H>,
         remap: Option<&[&[u8]]>,
     ) -> Result<()> {
-        let Source { src, dst, full, id, force } = input;
+        let Source { src, dst, full, id, force, .. } = input;
         let source = full.as_deref().unwrap_or(src);
         let terminal = self.symbolic.get(source);
         let base = terminal.map_or(source, Vec::as_slice);

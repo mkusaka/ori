@@ -54,6 +54,10 @@ fn gitlinks<H: HashKind>(
     remote: Option<&[u8]>,
 ) -> Result<BTreeMap<Vec<u8>, Vec<Id<H>>>> {
     let mut changes = BTreeMap::<Vec<u8>, Vec<Id<H>>>::new();
+    // Bare senders skip submodule discovery, but --only still suppresses the parent send.
+    if ctx.repo.layout.worktree.is_none() {
+        return Ok(changes);
+    }
     let mut buf = Vec::new();
     let mut tips = Vec::new();
     for &id in ids {
@@ -352,11 +356,13 @@ impl<H: HashKind> Plan<H> {
             let head = revision::head::<H>(&child.repo.layout)?;
             for spec in &specs {
                 let src = spec.split(|&c| c == b':').next().unwrap_or_default();
-                let src = src.strip_prefix(b"+").unwrap_or(src);
+                let src = src.strip_prefix(b"+").or_else(|| src.strip_prefix(b"^")).unwrap_or(src);
                 if Id::<H>::from_hex(src).is_some() {
                     return Err(Error::invalid("cannot propagate an object ID to a submodule"));
                 }
-                if src == b"HEAD" && revision::head::<H>(&ctx.repo.layout)?.name != head.name {
+                if matches!(src, b"HEAD" | b"@")
+                    && (head.name == b"HEAD" || revision::head::<H>(&ctx.repo.layout)?.name != head.name)
+                {
                     return Err(Error::invalid("submodule has a different checked out branch"));
                 }
             }
@@ -386,6 +392,8 @@ impl Request {
             if tracked(&child, &task.preview.required)? {
                 return Ok(());
             }
+            // An excluded ref can be created by the parent hook without changing the preview.
+            super::send::check_child_exclusions::<H>(&child.repo.layout, &self.specs)?;
             eprintln!("Pushing submodule '{}'", String::from_utf8_lossy(&task.path));
         }
         let mut opts = super::upstream::defaults::<H>(&child.repo.config, false)?;
@@ -422,7 +430,8 @@ impl<H: HashKind> Plan<H> {
         }
         // Check later siblings before the first send, then reopen each at use.
         for task in self.tasks.iter().skip(1) {
-            task.open(ctx)?;
+            let child = task.open(ctx)?;
+            super::send::check_child_exclusions::<H>(&child.repo.layout, &self.request.specs)?;
         }
         for task in &mut self.tasks {
             self.request.run(ctx, task, dry, false)?;

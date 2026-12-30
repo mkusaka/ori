@@ -292,9 +292,6 @@ fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) 
     if opts.mirror && !specs.is_empty() {
         return Err(Error::invalid("--mirror can't be combined with refspecs"));
     }
-    if opts.mirror && opts.recursion != Recursion::No {
-        return Err(Error::unsupported("recursive mirror push"));
-    }
     let mut receipts = Receipts::default();
     let mut checks = Vec::new();
     let status = push_targets::<H>(ctx, opts, requested, specs, &mut receipts, &mut Vec::new(), &mut checks);
@@ -758,8 +755,8 @@ fn push_url<H: HashKind>(
         if !specs.is_empty() {
             return Err(Error::invalid("--mirror can't be combined with refspecs"));
         }
-        if opts.all || opts.tags || opts.delete || opts.recursion != Recursion::No {
-            return Err(Error::unsupported("mirror push with other selections or recursion"));
+        if opts.all || opts.tags || opts.delete {
+            return Err(Error::unsupported("mirror push with other selections"));
         }
         opts.mirror = true;
         opts.force = true;
@@ -939,6 +936,10 @@ fn push_url<H: HashKind>(
     let mut select = |plan: &mut Plan<H>| {
         for &(spec, remap) in &singles {
             if let Some(source) = plan.source(ctx, &*refs, spec)? {
+                // A propagated refspec may not delete a child ref or resolve a revision there.
+                if opts.depth != 0 && explicit && !source.named {
+                    return Err(Error::invalid("submodule push source must name a ref"));
+                }
                 sources.push((source, remap));
             }
         }
@@ -1026,7 +1027,30 @@ fn push_url<H: HashKind>(
         // send-pack reads local refs only after receiving the advertisement.
         select(&mut plan)?;
     }
-    let child_specs = (opts.recursion != Recursion::No).then_some(specs);
+    // Git passes the effective refspecs, not the parent's selection flags.
+    // In particular, --all and an unmapped mirror give children matching ':';
+    // forwarding the synthetic heads wildcard would publish child-only branches.
+    let child_default;
+    let child_specs = if opts.recursion == Recursion::No {
+        None
+    } else {
+        let mut specs = specs;
+        if opts.all || (opts.mirror && !mapped_mirror) {
+            specs.clear();
+            specs.push(b":");
+        } else if let Some(spec) = default_spec {
+            // An explicit destination prevents the child's push rules from remapping it.
+            specs.push(if spec == head {
+                child_default = [head, b":", head].concat();
+                &child_default
+            } else {
+                spec
+            });
+        } else if opts.tags {
+            specs.push(b"refs/tags/*");
+        }
+        Some(specs)
+    };
     for (source, remap) in sources {
         plan.expand(ctx, &*refs, &advertised, source, remap.then_some(&configured))?;
     }
