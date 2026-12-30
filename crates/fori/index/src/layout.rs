@@ -8,6 +8,14 @@ use std::ops::Range;
 
 pub(super) mod bounds;
 mod name;
+mod validate;
+
+fn component_error(failure: validate::Failure) -> Error {
+    match failure {
+        validate::Failure::Invalid => bad(),
+        validate::Failure::Depth => Error::unsupported("index nesting exceeds 128 levels"),
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Span {
@@ -20,7 +28,7 @@ pub(super) struct Span {
 impl Span {
     #[inline]
     pub(super) fn stage(self) -> u8 {
-        ((self.bits >> 12) & 3) as u8
+        validate::stage(self.bits)
     }
     #[inline]
     pub(super) fn path(self, names: &[u8]) -> Result<&[u8]> {
@@ -116,20 +124,12 @@ fn directories(
     }
     let tail = path.get(start..).ok_or_else(bad)?;
     // The common prefix has already been checked for embedded NULs.
-    for (i, &b) in tail.iter().enumerate() {
-        match b {
-            0 => return Err(bad()),
-            b'/' => {
-                if i == 0 || tail.get(i - 1) == Some(&b'/') {
-                    return Err(bad());
-                }
-                if active.len() >= 128 {
-                    return Err(Error::unsupported("index nesting exceeds 128 levels"));
-                }
-                active.push(dirs.len());
-                dirs.push(Directory { first: pos, end: count, len: (start + i + 1) as u32 });
-            }
-            _ => (),
+    let mut component = start;
+    for (i, &byte) in tail.iter().enumerate() {
+        if matches!(byte, 0 | b'/') {
+            component = validate::separator(component, start + i, byte, active.len()).map_err(component_error)?;
+            active.push(dirs.len());
+            dirs.push(Directory { first: pos, end: count, len: component as u32 });
         }
     }
     Ok(())
@@ -245,11 +245,8 @@ impl Layout {
                     return Err(bad());
                 }
                 layout.unnamed = true;
-            } else if match prev.get(prefix..).ok_or_else(bad)?.cmp(tail) {
-                std::cmp::Ordering::Less => false,
-                std::cmp::Ordering::Equal => previous.is_some_and(|p| p.stage() == 0 || p.stage() >= row.stage()),
-                std::cmp::Ordering::Greater => true,
-            } {
+            } else if !validate::ordered(prev.get(prefix..).ok_or_else(bad)?.cmp(tail), previous.map(|p| p.bits), bits)
+            {
                 return Err(Error::corrupt("unordered index entries"));
             }
             if RANGES {
@@ -257,14 +254,9 @@ impl Layout {
             } else {
                 let base = prefix;
                 for n in memchr::memchr2_iter(0, b'/', tail) {
-                    if tail.get(n) == Some(&0) || n + base == prefix {
-                        return Err(bad());
-                    }
+                    let byte = *tail.get(n).ok_or_else(bad)?;
+                    prefix = validate::separator(prefix, base + n, byte, depth).map_err(component_error)?;
                     depth += 1;
-                    if depth > 128 {
-                        return Err(Error::unsupported("index nesting exceeds 128 levels"));
-                    }
-                    prefix = base + n + 1;
                 }
             }
             if row.stage() != 0 {
@@ -273,14 +265,7 @@ impl Layout {
             if layout.sparse && prev.ends_with(b"/") && path.starts_with(prev) {
                 return Err(bad());
             }
-            if mode == 0o040000 {
-                if extra & 0x4000 == 0 || row.stage() != 0 || !path.ends_with(b"/") {
-                    return Err(bad());
-                }
-                layout.sparse = true;
-            } else if path.ends_with(b"/") {
-                return Err(bad());
-            }
+            layout.sparse |= validate::sparse(mode, extra, row.stage(), path.ends_with(b"/")).ok_or_else(bad)?;
             if RACY && (StatData { mtime, ..StatData::default() }).is_racy(mode, time, nanos) {
                 layout.racy.push(Slot(layout.owner, i));
             }

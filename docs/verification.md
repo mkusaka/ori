@@ -803,6 +803,29 @@ valid path spans and the caller's normalized directory length. They do not prove
 sorting, the standard library's binary searches, directory table construction
 or the resulting range for a malformed index.
 
+### F26 — index row validation and directory components
+
+`compat/verify/fori_validate.rs` imports `crates/fori/index/src/layout/validate.rs`
+and F25's `layout/bounds.rs`. `Span::stage` extracts exactly flag bits 12–13.
+For consecutive named rows the reader accepts increasing paths, or equal paths
+with strictly increasing nonzero stages. The harness relates this rule to the
+search predicate: stage zero cannot precede another row of the same name, and
+three accepted conflicts must have stages 1, 2 and 3 with no possible fourth.
+
+The full directory builder and compact scan share `separator`. Given a NUL or
+slash at a valid offset, NUL and empty components are malformed even at the
+depth limit. The 128th nonempty directory component is allowed, the 129th is
+unsupported. Success gives the absolute position just past the separator.
+The harness checks that this prefix length fits a 32-bit row for a bounded name.
+`sparse` admits directory mode only with skip-worktree, stage zero and a trailing
+slash, and rejects a trailing slash on other modes. Controls alter stage bits,
+ordering, component bounds, error selection and sparse flags.
+
+These are local checks. They assume correct name comparison, retained prefix,
+separator positions, current depth and decoded fields. They do not prove the
+active directory stack, the full traversal, split-index unnamed rows, sparse
+extension presence or exclusion of subsequent rows under a collapsed directory.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

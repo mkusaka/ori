@@ -92,6 +92,7 @@ BITMAP_EVIDENCE = "crates/fori/index/src/bitmap/evidence.rs"
 MONITOR_EVENT = "crates/fori/index/src/changes/event.rs"
 INDEX_CURSOR = "crates/fori/index/src/cursor.rs"
 INDEX_BOUNDS = "crates/fori/index/src/layout/bounds.rs"
+INDEX_VALIDATE = "crates/fori/index/src/layout/validate.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -663,6 +664,25 @@ PROOFS = [
         ("below", INDEX_BOUNDS, "&& matches(&name[..n])", "&& !matches(&name[..n])", "postcondition not satisfied"),
         ("below", INDEX_BOUNDS, "&& matches(&name[..n])", "&& matches(name)",
          r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+    ]),
+    ("F26", "verus", "compat/verify/fori_validate.rs", set(), [
+        ("stage", INDEX_VALIDATE, "((flags >> 12) & 3) as u8", "((flags >> 11) & 3) as u8", "postcondition not satisfied"),
+        ("stage", INDEX_VALIDATE, "((flags >> 12) & 3) as u8", "((flags >> 12) & 1) as u8", "postcondition not satisfied"),
+        ("ordered", INDEX_VALIDATE, "Ordering::Less => true", "Ordering::Less => false", "postcondition not satisfied"),
+        ("ordered", INDEX_VALIDATE, "Ordering::Greater => false", "Ordering::Greater => true", "postcondition not satisfied"),
+        ("ordered", INDEX_VALIDATE, "(stage(old) != 0) & ", "", "postcondition not satisfied"),
+        ("ordered", INDEX_VALIDATE, "stage(old) < stage(current)", "stage(old) <= stage(current)", "postcondition not satisfied"),
+        ("separator", INDEX_VALIDATE, "if byte == 0 || at == start", "if at == start", "postcondition not satisfied"),
+        ("separator", INDEX_VALIDATE, "if byte == 0 || at == start", "if byte == 0", "postcondition not satisfied"),
+        ("separator", INDEX_VALIDATE, "if depth >= 128", "if depth > 128", "postcondition not satisfied"),
+        ("separator", INDEX_VALIDATE, "if depth >= 128", "if depth >= 127", "postcondition not satisfied"),
+        ("separator", INDEX_VALIDATE, "return Err(Failure::Depth);", "return Err(Failure::Invalid);", "postcondition not satisfied"),
+        ("separator", INDEX_VALIDATE, "Ok(at + 1)", "Ok(at)", "postcondition not satisfied"),
+        ("sparse", INDEX_VALIDATE, "if mode == 0o040000", "if mode != 0o040000", "postcondition not satisfied"),
+        ("sparse", INDEX_VALIDATE, "(extra & 0x4000 != 0 && stage", "(extra & 0x2000 != 0 && stage", "postcondition not satisfied"),
+        ("sparse", INDEX_VALIDATE, "stage == 0 && slash).then_some", "slash).then_some", "postcondition not satisfied"),
+        ("sparse", INDEX_VALIDATE, "&& slash).then_some(true)", ").then_some(true)", "postcondition not satisfied"),
+        ("sparse", INDEX_VALIDATE, "(!slash).then_some(false)", "Some(false)", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
