@@ -63,7 +63,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         eprintln!("error: unknown subcommand: `{}'\n{USAGE}", action.to_string_lossy());
         return Ok(ExitStatus::Usage);
     }
-    gc::check_expiries(ctx)?;
     let (child, rest) = if query { (false, rest) } else { background::enter(rest)? };
     let (watched, rest) = background::watched(rest)?;
     let mut detach = false;
@@ -95,6 +94,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 continue;
             }
             b"--" if args.len() == 0 => break,
+            b"--no-schedule" if !query => return Err(Error::invalid("--no-schedule is not allowed")),
             raw if !query && (raw == b"--schedule" || raw.starts_with(b"--schedule=")) => {
                 let Some(value) = raw.strip_prefix(b"--schedule=").or_else(|| args.next().map(|s| s.as_bytes())) else {
                     eprintln!("error: option `schedule' requires a value");
@@ -105,7 +105,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 })?);
                 continue;
             }
-            b"--task" => args.next().map(|s| s.as_bytes()),
+            b"--task" => {
+                let Some(value) = args.next() else {
+                    eprintln!("error: option `task' requires a value");
+                    return Ok(ExitStatus::Usage);
+                };
+                Some(value.as_bytes())
+            }
             raw => raw.strip_prefix(b"--task="),
         };
         let name = task.ok_or_else(|| Error::unsupported("maintenance task or option"))?;
@@ -135,9 +141,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         let option = if auto { "--auto" } else { "--task=" };
         return Err(Error::invalid(format!("options '{option}' and '--schedule=' cannot be used together")));
     }
-    if query && !auto {
-        return Ok(ExitStatus::Success);
-    }
+    gc::defaults(ctx)?;
     let pack_tasks = !query
         && !child
         && !auto
@@ -149,6 +153,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     if tasks.is_empty() {
         tasks = configured(ctx, scheduled)?;
+    }
+    if query && !auto {
+        return Ok(ExitStatus::Success);
     }
     if tasks.contains(&Task::Prefetch) && !auto {
         let remotes = crate::transfer::config::names(&ctx.repo.config);
@@ -276,7 +283,7 @@ pub(super) fn automatic<H: fori_core::HashKind>(
         let flag = if quiet { "--quiet" } else { "--no-quiet" };
         return run(ctx, &["run".into(), "--auto".into(), flag.into(), "--detach".into()]);
     }
-    gc::check_expiries(ctx)?;
+    gc::defaults(ctx)?;
     let tasks = configured(ctx, None)?;
     let run = Invocation { auto: true, quiet, child: false, companion: None, phase: Phase::Acquire };
     if run.blocked(ctx)? {
@@ -376,7 +383,10 @@ pub(super) fn rerere(ctx: &mut Context<'_>, auto: bool) -> Result<ExitStatus> {
 fn configured(ctx: &Context<'_>, scheduled: Option<Schedule>) -> Result<Vec<Task>> {
     use Schedule::{Daily, Hourly, Weekly};
     let cfg = &ctx.repo.config;
-    let (geometric, incremental, gc) = match cfg.get("maintenance.strategy") {
+    let string = |key: &str| {
+        cfg.raw(key).map(|v| v.ok_or_else(|| Error::invalid(format!("missing value for {key}")))).transpose()
+    };
+    let (geometric, incremental, gc) = match string("maintenance.strategy")? {
         None => (scheduled.is_none(), false, false),
         Some(s) if s.eq_ignore_ascii_case(b"geometric") => (true, false, false),
         Some(s) if s.eq_ignore_ascii_case(b"incremental") => (false, scheduled.is_some(), scheduled.is_none()),
@@ -390,7 +400,7 @@ fn configured(ctx: &Context<'_>, scheduled: Option<Schedule>) -> Result<Vec<Task
             return Ok(false);
         }
         let Some(request) = scheduled else { return Ok(true) };
-        let frequency = cfg.get(&format!("maintenance.{name}.schedule")).map_or(default, schedule);
+        let frequency = string(&format!("maintenance.{name}.schedule"))?.map_or(default, schedule);
         Ok(frequency.is_some_and(|f| f <= request))
     };
     let mut tasks = Vec::new();

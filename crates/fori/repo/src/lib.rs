@@ -29,7 +29,9 @@ pub use parameters::command as command_config;
 mod parse;
 mod pathspec;
 mod precompose;
-pub use config::{Config, Scope, Source, boolean as config_boolean, integer as config_integer};
+pub use config::{
+    Config, Scope, Source, boolean as config_boolean, integer as config_integer, unsigned as config_unsigned,
+};
 pub use parse::parse;
 pub use pathspec::{PathMatch, Pathspec, PathspecDefaults};
 pub use precompose::{Precompose, precompose_args};

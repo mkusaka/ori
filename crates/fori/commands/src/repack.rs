@@ -138,14 +138,20 @@ fn write_bitmaps(ctx: &Context<'_>) -> Result<bool> {
     cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)
 }
 
-pub(super) fn cruft_limit(value: &[u8]) -> Result<u64> {
-    let size =
-        u64::try_from(fori_repo::config_integer(value)?).map_err(|_| Error::invalid("invalid maximum cruft size"))?;
+pub(super) fn pack_size(value: Option<&[u8]>) -> Option<u64> {
+    let size = value.and_then(|v| fori_repo::config_unsigned(v).ok());
+    if size.is_none() {
+        eprintln!("error: pack size requires an unsigned integer");
+    }
+    size
+}
+
+pub(super) fn pack_limit(size: u64) -> u64 {
     if size != 0 && size < 1 << 20 {
         eprintln!("warning: minimum pack size limit is 1 MiB");
-        return Ok(1 << 20);
+        return 1 << 20;
     }
-    Ok(size)
+    size
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -182,7 +188,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             raw if let Some(value) = raw.strip_prefix(b"--filter=") => filters.push(value),
             b"--pack-kept-objects" => opts.pack_kept = true,
             b"--path-walk" | b"--no-path-walk" => path_walk = Some(arg == "--path-walk"),
-            raw if let Some(value) = raw.strip_prefix(b"--max-pack-size=") => opts.filter_limit = cruft_limit(value)?,
+            raw if let Some(value) = raw.strip_prefix(b"--max-pack-size=") => {
+                let Some(size) = pack_size(Some(value)) else { return Ok(ExitStatus::Usage) };
+                opts.filter_limit = pack_limit(size);
+            }
             raw if let Some(value) = raw.strip_prefix(b"--window=") => opts.pack.window = revision::number(value)?,
             raw if let Some(value) = raw.strip_prefix(b"--window-memory=") => {
                 opts.pack.window_memory =
@@ -202,7 +211,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-keep-unreachable" => keep = false,
             b"--cruft" => cruft = true,
             raw if let Some(value) = raw.strip_prefix(b"--max-cruft-size=") => {
-                opts.cruft_limit = cruft_limit(value)?;
+                let Some(size) = pack_size(Some(value)) else { return Ok(ExitStatus::Usage) };
+                opts.cruft_limit = pack_limit(size);
             }
             b"--no-combine-cruft-below-size" => opts.combine_below = 0,
             raw if raw == b"--combine-cruft-below-size" || raw.starts_with(b"--combine-cruft-below-size=") => {

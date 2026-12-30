@@ -5,7 +5,10 @@ import os
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+import zlib
 
+import gc_faults
 import io_errors
 from overlap import FORI, GIT, Repo, argv, build_trace, check, require_dynamic
 from retry_tables import compaction_diagnostic
@@ -32,12 +35,15 @@ def diagnostic(proc, site, step, name, published):
 
 def maintenance(base, repo, algo, names, expected):
     # Neither maintenance copy may change the input used to test the next GC.
+    original = gc_faults.physical(repo.root)
     before = writers.retry_state(repo, algo)
     images = []
     for i, tool in enumerate((GIT, FORI)):
         copy = Repo(base / f'auto-{i}', tool, {}, True, seed=repo)
         held = private_stamp(peer(copy))
         check(writers.retry_state(copy, algo) == before, 'changed maintenance input')
+        copied = gc_faults.check_copy(original, copy.root)
+        gc_faults.check_source(original, repo.root)
         proc = copy.run('pack-refs --auto', exe=tool)
         check(not proc.returncode, ('failed auto compaction', tool.name, proc.returncode))
         check(private_stamp(peer(copy)) == held, 'changed peer during maintenance')
@@ -46,9 +52,53 @@ def maintenance(base, repo, algo, names, expected):
         after = writers.retry_state(copy, algo)
         check(non_tables(after) == non_tables(before), 'maintenance changed unrelated state')
         images.append(stack(copy))
+        gc_faults.check_maintenance(copied, copy.root)
+        gc_faults.check_source(original, repo.root)
     check(images[0] == images[1], 'maintenance layers differ from Git')
     check(writers.retry_state(repo, algo) == before, 'maintenance modified retry input')
     return images[0]
+
+
+def maintenance_controls(base, seed, algo, names, expected):
+    # These edits keep every object readable and escape the logical snapshot.
+    run_command = Repo.run
+    for i, change in enumerate(('reencode', 'replace', 'alias', 'source')):
+        directory = base / ('damage-' + change)
+        repo = Repo(directory / 'input', FORI, {}, True, seed=seed)
+        injected = False
+
+        def damage(copy, command, *args, **kwargs):
+            nonlocal injected
+            proc = run_command(copy, command, *args, **kwargs)
+            if command == 'pack-refs --auto' and copy.base.name == f'auto-{i % 2}':
+                check(not proc.returncode and not injected, 'invalid maintenance control')
+                target = repo if change == 'source' else copy
+                obj = next((target.dot / 'objects').glob('??/*'))
+                if change == 'alias':
+                    os.link(obj, directory / 'alias')
+                else:
+                    data = obj.read_bytes()
+                    if change == 'reencode':
+                        encoded = zlib.compress(zlib.decompress(data), 0)
+                        check(encoded != data, 'unchanged loose encoding')
+                        data = encoded
+                    replacement = directory / 'replacement'
+                    replacement.write_bytes(data)
+                    replacement.chmod(obj.stat().st_mode)
+                    replacement.replace(obj)
+                injected = True
+            return proc
+
+        with patch.object(Repo, 'run', damage):
+            try:
+                maintenance(directory, repo, algo, names, expected)
+            except RuntimeError as err:
+                message = {'alias': 'missing or shared GC recovery input',
+                           'source': 'GC recovery changed interrupted source'}
+                check(injected and str(err) == message.get(change, 'GC maintenance replaced non-table input'),
+                      ('wrong maintenance refusal', change, str(err)))
+            else:
+                raise AssertionError(('accepted changed maintenance input', change))
 
 
 def pin_sites(base, seed, trace, command, data):
@@ -85,10 +135,13 @@ def interrupted_pin(base, repo, algo, names, initial, original, seed_stack, clea
     check(stack(repo) == stack(clean), 'pin failure changed completed expiry')
     expected = initial[:2] + (b'', initial[3])
     check(maintenance(base, repo, algo, names, expected) == stack(clean), 'unexpected compaction at pin failure')
+    source = gc_faults.physical(repo.root)
     control = Repo(base / 'second', GIT, {}, True, seed=repo)
     check(writers.retry_state(control, algo) == writers.retry_state(repo, algo), 'changed second GC input')
+    gc_faults.check_copy(source, control.root)
     images = []
     for copy, tool, lock in ((control, GIT, private_stamp(peer(control))), (repo, FORI, held)):
+        gc_faults.check_source(source, repo.root)
         proc = copy.run('gc --quiet', exe=tool)
         check(not proc.returncode, ('second GC failed', tool.name, proc.returncode))
         physical, _, _ = inspect(copy, lock, initial, names, original, complete=True)
@@ -137,6 +190,7 @@ def run(base, algo):
     original = log_rows(seed_stack)
     check(names.strip() and initial[2] and b' missing\n' not in initial[3], 'missing seed receipts')
     verify(seed, names, initial)
+    maintenance_controls(base, seed, algo, names, initial)
     pins = pin_sites(base, seed, trace, command, data)
     clean = Repo(base / 'clean', FORI, {}, True, seed=seed)
     guard = private_stamp(peer(clean))

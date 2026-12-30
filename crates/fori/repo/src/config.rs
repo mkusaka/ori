@@ -405,6 +405,18 @@ fn number_error() -> Error {
     Error::invalid("invalid config number")
 }
 pub fn integer(v: &[u8]) -> Result<i64> {
+    i64::try_from(scaled_integer(v)?).map_err(|_| number_error())
+}
+
+pub fn unsigned(v: &[u8]) -> Result<u64> {
+    // Reject the sign even when the magnitude is zero.
+    if v.contains(&b'-') {
+        return Err(number_error());
+    }
+    u64::try_from(scaled_integer(v)?).map_err(|_| number_error())
+}
+
+fn scaled_integer(v: &[u8]) -> Result<i128> {
     let (digits, scale) = match v.split_last() {
         Some((b'k' | b'K', r)) => (r, 1024),
         Some((b'm' | b'M', r)) => (r, 1 << 20),
@@ -425,5 +437,24 @@ pub fn integer(v: &[u8]) -> Result<i64> {
         return Err(number_error());
     }
     let n = i128::from_str_radix(num, radix).map_err(|_| number_error())?;
-    n.checked_mul(if neg { -scale } else { scale }).and_then(|x| i64::try_from(x).ok()).ok_or_else(number_error)
+    n.checked_mul(if neg { -scale } else { scale }).ok_or_else(number_error)
+}
+
+#[test]
+fn scaled_integer_limits() -> Result<()> {
+    assert_eq!(integer(b"-8589934592G")?, i64::MIN);
+    assert_eq!(integer(b"0x7fffffffffffffff")?, i64::MAX);
+    assert_eq!(integer(b"-0")?, 0);
+    assert!(integer(b"-9223372036854775809").is_err());
+    assert!(integer(b"8589934592g").is_err());
+    assert_eq!(unsigned(b"8589934592g")?, 1 << 63);
+    assert_eq!(unsigned(b"  +017K")?, 15 << 10);
+    assert_eq!(unsigned(b"0xffffffffffffffff")?, u64::MAX);
+    assert_eq!(unsigned(b"18446744073709551615")?, u64::MAX);
+    for bad in
+        ["-0", " -1M", "08", "++1", "", "18446744073709551616", "17179869184G", "0x1000000000000000000000000000000G"]
+    {
+        assert!(unsigned(bad.as_bytes()).is_err(), "{bad}");
+    }
+    Ok(())
 }

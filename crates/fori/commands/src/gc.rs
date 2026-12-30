@@ -14,23 +14,47 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-struct Options {
+pub(super) struct Options {
     auto: bool,
+    pack_refs: bool,
     keep_largest: Option<bool>,
     quiet: bool,
     aggressive: bool,
     cruft: bool,
     cruft_limit: u64,
     archive: Option<PathBuf>,
-    detach: Option<bool>,
+    detach: bool,
     expiry: u64,
     expire_logs: bool,
 }
 
-// GC reads these defaults before command-line overrides or maintenance task selection.
-// Only the literal "now" opts into an immediate cutoff in configuration.
-pub(super) fn check_expiries(ctx: &Context<'_>) -> Result<bool> {
+fn number(ctx: &Context<'_>, key: &str, default: i32) -> Result<i32> {
+    i32::try_from(ctx.repo.config.integer(key, i64::from(default))?)
+        .map_err(|_| Error::invalid(format!("invalid {key}")))
+}
+
+fn size(ctx: &Context<'_>, key: &str) -> Result<u64> {
+    match ctx.repo.config.raw(key) {
+        None => Ok(0),
+        Some(Some(value)) => fori_repo::config_unsigned(value),
+        Some(None) => Err(Error::invalid(format!("missing value for {key}"))),
+    }
+}
+
+// Git reads these defaults even for unrelated maintenance tasks and before GC overrides.
+pub(super) fn defaults(ctx: &Context<'_>) -> Result<Options> {
+    let cfg = &ctx.repo.config;
+    let pack_refs = match cfg.get("gc.packrefs") {
+        Some(b"notbare") => ctx.repo.layout.worktree.is_some(),
+        _ => cfg.boolean("gc.packrefs", true)?,
+    };
     let expire_logs = crate::reflog::expire::gc_enabled(ctx)?;
+    number(ctx, "gc.aggressivewindow", 250)?;
+    number(ctx, "gc.aggressivedepth", 50)?;
+    let detach = cfg.boolean("gc.autodetach", true)?;
+    let cruft = cfg.boolean("gc.cruftpacks", true)?;
+    let cruft_limit = size(ctx, "gc.maxcruftsize")?;
+    // Only the literal "now" opts into an immediate cutoff in configuration.
     for key in ["gc.pruneexpire", "gc.worktreepruneexpire", "gc.logexpiry"] {
         let Some(value) = ctx.repo.config.raw(key) else { continue };
         let invalid = || Error::invalid(format!("invalid {key}"));
@@ -45,7 +69,19 @@ pub(super) fn check_expiries(ctx: &Context<'_>) -> Result<bool> {
             return Err(invalid());
         }
     }
-    Ok(expire_logs)
+    Ok(Options {
+        auto: false,
+        pack_refs,
+        keep_largest: None,
+        quiet: false,
+        aggressive: false,
+        cruft,
+        cruft_limit,
+        archive: None,
+        detach,
+        expiry: 0,
+        expire_logs,
+    })
 }
 
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -64,21 +100,12 @@ fn start(
     let (child, args) = background::enter(args)?;
     let cfg = &ctx.repo.config;
     let mut date = cfg.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago");
-    let mut opts = Options {
-        expire_logs: check_expiries(ctx)?,
-        auto: false,
-        keep_largest: None,
-        quiet: false,
-        aggressive: false,
-        cruft: cfg.boolean("gc.cruftpacks", true)?,
-        cruft_limit: cfg.get("gc.maxcruftsize").map(repack::cruft_limit).transpose()?.unwrap_or(0),
-        archive: None,
-        detach: None,
-        expiry: 0,
-    };
-    for (i, arg) in args.iter().enumerate() {
+    let mut opts = defaults(ctx)?;
+    let mut detach = None;
+    let mut arguments = args.iter();
+    while let Some(arg) = arguments.next() {
         match arg.as_bytes() {
-            b"--" if i + 1 == args.len() => (),
+            b"--" if arguments.len() == 0 => (),
             b"--quiet" | b"-q" => opts.quiet = true,
             b"--no-quiet" => opts.quiet = false,
             b"--auto" => opts.auto = true,
@@ -86,13 +113,15 @@ fn start(
             b"--keep-largest-pack" | b"--no-keep-largest-pack" => {
                 opts.keep_largest = Some(arg == "--keep-largest-pack")
             }
-            b"--detach" => opts.detach = Some(true),
-            b"--no-detach" => opts.detach = Some(false),
+            b"--detach" => detach = Some(true),
+            b"--no-detach" => detach = Some(false),
             b"--aggressive" => opts.aggressive = true,
             b"--no-aggressive" => opts.aggressive = false,
             b"--cruft" => opts.cruft = true,
-            raw if let Some(value) = raw.strip_prefix(b"--max-cruft-size=") => {
-                opts.cruft_limit = repack::cruft_limit(value)?;
+            raw if raw == b"--max-cruft-size" || raw.starts_with(b"--max-cruft-size=") => {
+                let value = raw.strip_prefix(b"--max-cruft-size=").or_else(|| arguments.next().map(|v| v.as_bytes()));
+                let Some(size) = repack::pack_size(value) else { return Ok(ExitStatus::Usage) };
+                opts.cruft_limit = size;
             }
             b"--no-cruft" => opts.cruft = false,
             raw if let Some(prefix) = raw.strip_prefix(b"--expire-to=") => {
@@ -114,8 +143,7 @@ fn start(
             | b"--no-force"
             | b"--skip-foreground-tasks"
             | b"--no-skip-foreground-tasks"
-            | b"--expire-to"
-            | b"--max-cruft-size" => return Err(Error::unsupported("gc option")),
+            | b"--expire-to" => return Err(Error::unsupported("gc option")),
             raw if raw.starts_with(b"--") => {
                 eprintln!(
                     "error: unknown option `{}'\nusage: git gc [<options>]",
@@ -126,12 +154,14 @@ fn start(
             _ => return Err(Error::unsupported("gc option")),
         }
     }
+    opts.cruft_limit = repack::pack_limit(opts.cruft_limit);
     opts.expiry = prune::collection_cutoff(date)?;
+    opts.detach = detach.unwrap_or(opts.auto && opts.detach);
     if let Some(task) = invocation {
         opts.auto = task.auto;
         opts.quiet = task.quiet;
-        opts.detach = Some(false);
-    } else if !child && opts.detach.unwrap_or(opts.auto && cfg.boolean("gc.autodetach", true)?) {
+        opts.detach = false;
+    } else if !child && opts.detach {
         if opts.auto
             && match ctx.repo.layout.format {
                 Format::Sha1 => automatic::<Sha1>(ctx)?.is_none(),
@@ -152,12 +182,11 @@ fn start(
 // up to the next multiple of 256. Kept packs don't count toward a full GC.
 pub(super) fn automatic<H: HashKind>(ctx: &Context<'_>) -> Result<Option<bool>> {
     let root = &ctx.repo.layout.objects_dir;
-    let cfg = &ctx.repo.config;
-    let threshold = usize::try_from(cfg.integer("gc.auto", 6700)?).unwrap_or(0);
+    let threshold = usize::try_from(number(ctx, "gc.auto", 6700)?).unwrap_or(0);
+    let limit = usize::try_from(number(ctx, "gc.autopacklimit", 50)?).unwrap_or(0);
     if threshold == 0 {
         return Ok(None);
     }
-    let limit = usize::try_from(cfg.integer("gc.autopacklimit", 50)?).unwrap_or(0);
     let loose = too_many_loose::<H>(root, threshold);
     let dir = root.join("pack");
     if !loose {
@@ -249,7 +278,7 @@ fn collect<H: HashKind>(
     let host = fori_repo::hostname().ok_or_else(|| Error::invalid("missing hostname"))?;
     let log = ctx.repo.layout.git_dir.join("gc.log");
     let old_log = Stamp::get(&log)?;
-    if opts.detach.unwrap_or(opts.auto && cfg.boolean("gc.autodetach", true)?) {
+    if opts.detach {
         let cutoff = prune::collection_cutoff(cfg.get("gc.logexpiry").unwrap_or(b"1.day.ago"))?;
         if let Some(stamp) = old_log
             && stamp.len > 0
@@ -484,10 +513,7 @@ fn finish_collection<H: HashKind>(
     if cfg.entries().any(|(_, k, _)| k.starts_with(b"repack.cruft")) {
         return Err(Error::unsupported("gc pack tuning"));
     }
-    let pack_refs = match cfg.get("gc.packrefs") {
-        Some(value) if value.eq_ignore_ascii_case(b"notbare") => ctx.repo.layout.worktree.is_some(),
-        _ => cfg.boolean("gc.packrefs", true)?,
-    };
+    let pack_refs = opts.pack_refs;
     let precious = ctx.repo.layout.precious_objects;
     // A sequencer can hide pruning roots without truncating the history reachable from refs.
     let incomplete = !precious && prune::incomplete_history(ctx)?;
@@ -525,10 +551,11 @@ fn finish_collection<H: HashKind>(
         prune::check_layout(ctx, true)?;
     }
     crate::maintenance::preflight_refs::<H>(ctx)?;
-    let bytes =
-        u64::try_from(cfg.integer("gc.bigpackthreshold", 0)?).map_err(|_| Error::invalid("gc.bigPackThreshold"))?;
-    let auto_limit =
-        if opts.auto && bytes != 0 { usize::try_from(cfg.integer("gc.autopacklimit", 50)?).ok() } else { None };
+    // Validate the object-store settings before foreground expiry or packing refs.
+    number(ctx, "gc.auto", 6700)?;
+    let limit = number(ctx, "gc.autopacklimit", 50)?;
+    let bytes = size(ctx, "gc.bigpackthreshold")?;
+    let auto_limit = if opts.auto && bytes != 0 { usize::try_from(limit).ok() } else { None };
     let prepare = |ctx: &Context<'_>, plan_expiry| {
         let bases = match (opts.auto, opts.keep_largest) {
             (false, Some(true)) => repack::BasePacks::Largest,
@@ -609,7 +636,7 @@ fn finish_collection<H: HashKind>(
         );
     };
     if opts.auto && !opts.quiet && !auto_task {
-        announce(opts.detach.unwrap_or(ctx.repo.config.boolean("gc.autodetach", true)?));
+        announce(opts.detach);
     }
     if let Some(mut task) = invocation
         && task.foreground_with_gc::<H>(ctx, false, &permit)? != ExitStatus::Success
@@ -660,7 +687,7 @@ fn finish_collection<H: HashKind>(
     check_owner(direct_pid.as_ref())?;
     let log_lock = if invocation.is_some_and(|task| task.child) {
         background::release(None)?
-    } else if opts.detach.unwrap_or(opts.auto && ctx.repo.config.boolean("gc.autodetach", true)?) {
+    } else if opts.detach {
         let pid = direct_pid.as_ref().ok_or_else(|| Error::invalid("missing GC reservation"))?;
         background::release(Some((&log, old_log, pid)))?
     } else {
