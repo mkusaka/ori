@@ -31,6 +31,7 @@ impl Action {
 pub(crate) struct Mapping {
     force: bool,
     wildcard: bool,
+    peer_changed: bool,
 }
 
 pub(crate) type Mapped<'a, H> = Update<'a, H, Mapping>;
@@ -148,7 +149,7 @@ pub(crate) fn prepare<'a, H: HashKind>(
             old: None,
             new: row.id,
             entry: row.entry,
-            action: Mapping { force: force || row.force, wildcard: row.wildcard },
+            action: Mapping { force: force || row.force, wildcard: row.wildcard, peer_changed: false },
         });
     }
     if !update_head && let Some((name, root)) = occupied_branch(ctx, refs, targets.iter().map(|name| name.as_bytes()))?
@@ -177,20 +178,32 @@ pub(crate) fn prepare<'a, H: HashKind>(
     if explicit_symref {
         return Err(Error::unsupported("symbolic fetch destination"));
     }
-    for row in &rows {
+    for row in &mut rows {
+        // Tags can be selected implicitly, outside the requested mappings.
         if let Some(name) = row.dest.map(RefName::as_bytes)
-            // Tags can be selected implicitly, outside the requested mappings.
             && !name.starts_with(b"refs/tags/")
-            && row.old != Some(row.new)
-            && expected(observed, name) != row.old.map_or(Expected::Missing, Expected::Id)
         {
-            return Err(Error::invalid(format!(
-                "tracking reference '{}' changed during fetch",
-                String::from_utf8_lossy(name)
-            )));
+            row.action.peer_changed = observed.get(name).copied() != row.old;
+            row.check_tracking()?;
         }
     }
     Ok(rows)
+}
+
+impl<H: HashKind> Mapped<'_, H> {
+    // A want-ref reply can turn a harmless no-op into an overwrite.
+    pub(super) fn check_tracking(&self) -> Result<()> {
+        if self.action.peer_changed
+            && self.old != Some(self.new)
+            && let Some(name) = self.dest
+        {
+            return Err(Error::invalid(format!(
+                "tracking reference '{}' changed during fetch",
+                String::from_utf8_lossy(name.as_bytes())
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl<H: HashKind, State> Update<'_, H, State> {

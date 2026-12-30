@@ -129,7 +129,6 @@ pub(super) fn prepare<H: HashKind>(
         || opts.auto_filter && opts.filter.is_none()
         || opts.update_shallow && (opts.integrate != crate::fetch::Integration::None || opts.dry_run)
         || opts.register
-        || opts.refetch
     {
         return Err(Error::unsupported("recursive fetch policy"));
     }
@@ -168,6 +167,7 @@ pub(super) fn prepare<H: HashKind>(
     }
     let prune_widths = super::super::prune_widths(ctx, &store, &opts, &stale, &rows)?;
     let mut options = receive::options::<H>(ctx, true)?;
+    options.refetch = opts.refetch;
     options.existing_promises = opts.existing_promises;
     if let Some(filter) = opts.filter {
         options.filter = filter;
@@ -181,7 +181,6 @@ pub(super) fn prepare<H: HashKind>(
     }
     let mut packs = Vec::new();
     let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
-    let mut tips = rows.iter().filter(|r| !r.virtual_tree(empty)).map(|r| r.new).collect::<Vec<_>>();
     if matches!(&session, transfer::source::Download::Wire(s) if !s.allows_unadvertised()) {
         let raw =
             rows.iter().filter(|r| Id::<H>::from_hex(r.source) == Some(r.new) && !r.virtual_tree(empty)).map(|r| r.new);
@@ -190,11 +189,14 @@ pub(super) fn prepare<H: HashKind>(
             return Ok(None);
         }
     }
-    let received = receive::fetch_with_haves(&options, session, None, &*refs, &store, tips.iter().copied(), &haves);
+    let received = receive::try_fetch(&options, session, None, &*refs, &store, (&mut rows, empty), &haves)
+        .and_then(receive::Receipt::into_pack);
     if depth == 0 && received.as_ref().is_err_and(super::super::wire_failure) {
         invalidate_head::<H>(ctx, &opts)?;
     }
     packs.extend(received?);
+    // The server may have resolved a named want to a newer tip.
+    let mut tips = rows.iter().filter(|r| !r.virtual_tree(empty)).map(|r| r.new).collect::<Vec<_>>();
     let backfill;
     if plan.follow_tags {
         backfill = plan.backfill(&list, if specs.is_empty() { &configured } else { &specs }, &store)?;

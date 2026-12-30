@@ -269,6 +269,44 @@ def redirected_upstream(base, cli, trace, table):
               'upstream redirects retained; clean retry PASS', flush=True)
 
 
+def competing_wanted_ref(base, cli, trace, table):
+    for staged in (False, True):
+        r = overlap.Repo(base/str(staged), cli, trace, table)
+        r.git('clone -q . ../source')
+        r.git('remote add origin ../source')
+        r.git('update-ref refs/remotes/origin/main HEAD^')
+        r.git('-C ../source config uploadpack.allowRefInWant true')
+        r.git('-C ../source commit --allow-empty -qm next')
+        next_tip = r.git('-C ../source rev-parse HEAD')
+        r.git('-C ../source reset --hard HEAD^')
+        if staged:
+            (r.dot/'modules').mkdir()
+        # The peer advances to the advertised value. A second advance on
+        # the server during want-ref must not replace that local receipt.
+        peer = r.base/'move'
+        peer.write_bytes(b'''#!/bin/sh
+set -e
+git update-ref refs/remotes/origin/main HEAD
+git rev-parse origin/main >../accepted
+git upload-pack --stateless-rpc --advertise-refs "$@"
+git upload-pack --stateless-rpc "$@"
+git -C "$1" update-ref refs/heads/main '''+next_tip+b'''
+exec git upload-pack --stateless-rpc "$@"
+''')
+        peer.chmod(0o755)
+        result = r.run('fetch --refetch --upload-pack=../move origin', exe=cli)
+        assert result.returncode == 128 and b'changed during fetch' in result.stderr, result
+        assert (r.base/'accepted').read_bytes().strip() == r.git('rev-parse origin/main') == r.b.encode()
+        assert r.git('-C ../source rev-parse HEAD') == next_tip
+        assert not list(r.dot.rglob('*.lock')) and not list(r.packs.glob('*.keep'))
+        r.git('fsck --full --strict')
+        assert r.run('fetch --refetch origin', exe=cli).returncode == 0
+        assert r.git('rev-parse origin/main') == r.git('rev-parse FETCH_HEAD') == next_tip
+        r.git('fsck --full --strict')
+        print('reftable' if table else 'files', 'staged' if staged else 'ordinary',
+              'wanted ref retained peer; clean retry PASS', flush=True)
+
+
 def competing_tracking(base, cli, trace, table, peer):
     r = overlap.Repo(base, cli, trace, table)
     r.env['GIT_CONFIG_VALUE_0'] = 'true'  # maintenance.auto
@@ -440,6 +478,7 @@ def check(base, cli):
     locked_submodule_head(base/'locked-child', cli, trace)
     for table in (False, True):
         competing_head(base/('head'+str(table)), cli, trace, table)
+        competing_wanted_ref(base/('wanted'+str(table)), cli, trace, table)
         competing_upstream(base/('upstream'+str(table)), cli, trace, table)
         redirected_upstream(base/('redirect'+str(table)), cli, trace, table)
         protected_prune(base/('protected'+str(table)), cli, trace, table)
