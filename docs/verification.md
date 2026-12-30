@@ -72,15 +72,36 @@ proof rows and items whose recorded inputs in `compat/verify/costs.tsv` changed.
 each current harness's direct `#[path]` and sibling modules, so adding a module does not require
 refreshing the timing table. Keep those imports at the root: the runner selects the harness on
 every comparison if it finds nested file imports or an unsupported include. Kani builds `gitcore`.
-Without a recorded file list, it runs unless the changes are confined to `crates/fori`, Verus Rust sources under
-`compat/verify`, the proof table and this document. Changed rows and mutation targets still run.
-Recorded Kani lists can miss files used only for types or constants. Run everything for each candidate.
+
+For Kani, CBMC reports locations of checks, not a complete list of called functions.
+For example, E30 can report the check in `patch_delta.rs` without naming the
+implementation in `patch_delta/apply.rs`. Changing the implementation must run
+both the original harness and the two controls, not just the broken copies.
+
+The planner combines the recorded locations for a harness and its controls, the
+crate root, its mutation targets and the targets of functions it declares in
+`proofs.py`. A function label can point to several files; all count. Even when
+selecting one ID, one harness or `--no-controls`, the planner uses the full table
+for those dependencies. A table edit that changes the set also selects the user.
+Without a nonempty file list for the original, Kani runs unless changes are confined
+to `crates/fori`, Verus Rust sources under `compat/verify`, the proof table and this
+document. Changed rows and known inputs still run. These sources of evidence can
+miss undeclared calls, types and constants. Run everything for each candidate.
 
 Each proof and each control has its own result. The planner divides them among machines
 by the recorded times. IDs verified by the same unmodified Verus root stay on one machine;
 the planner charges the largest recorded time in the group, not their sum. Verus-only shares
 skip the system libraries needed by Cargo build scripts. The last job checks that each item
 has exactly one result. Kani runs one harness at a time with limits of 14.5 GB and one hour.
+
+Kani controls can share a compilation only if they have distinct harnesses and
+neither changes a function or file the other is known to use. The check works in
+both directions, including when a share contains only controls. For example,
+changing how `ObjRecord::decode` copies the hash prefix for O12 can independently
+break the E22 object round trip's record comparison. Both mutations are in
+`reftable/record.rs`; run them in separate copies even though they target different
+functions. Unrelated files can still share a build. This is isolation against known
+dependencies, not a guarantee that every transitive call has been identified.
 
 Verus checks an entire root in one invocation. Within one runner process, a successful proof
 can serve another ID with the same root and byte-for-byte identical source inputs. A hit
@@ -90,6 +111,27 @@ and negative controls never use this cache. Each Verus control gets a fresh dire
 just the root and its imports, or the whole source tree if imports could not be enumerated.
 It must exit with a verification failure and the expected diagnostic. A timeout or crash
 is not a refutation even if the log already contains that diagnostic.
+
+A Verus result needs exactly one summary line. A proof needs exit zero, at least one
+verified query and no errors. A control needs exit one, a positive error count and
+at least one diagnostic matching its registered expression. **Every** error must
+be a recognized proof failure. One failed query can emit several diagnostics, so
+their count need not equal the summary count. A failed postcondition alongside a
+solver resource limit is inconclusive, not a successful control. The share fails
+and records both messages. Only clean proofs can enter the reuse cache.
+
+`run.py` lists the accepted diagnostics for the pinned verifier. A new error form
+requires checking the log before adding it. A compiler error, panic or unknown
+error is not evidence that the mutation broke its contract.
+
+`count.py --total` checks the current plan and result format, not just the `ok`
+prefix. It checks Verus control messages again against the current proof table,
+including results uploaded by an older runner. Kani diagnostic matching stays in
+the share because a CBMC message can contain the separator used in the summary.
+Duplicate requests, missing, repeated or unplanned results and malformed rows fail
+the total. A cancelled run with missing shares is incomplete, not a counterexample.
+Use the matching checkout to total an older inventory. `--compare` and `--costs`
+are historical reporting tools, not substitutes for the total gate.
 
 **The result that counts is the one from Actions.** Elsewhere only proofs that are being written are tried. No proof is about code that exists on macOS only, and none
 has to run elsewhere because of its size.

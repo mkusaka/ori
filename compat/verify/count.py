@@ -9,15 +9,41 @@ FILE, A and B are results of run.py, or directories with such files in them.
 """
 
 import sys
+from collections import Counter
 from pathlib import Path
 
+import proofs
+import run
 
-def rows(path):
+
+def rows(path, *, current=False):
     path = Path(path)
     for file in sorted(path.rglob("*.tsv")) if path.is_dir() else [path]:
-        for line in file.read_text().splitlines()[1:]:
+        lines = file.read_text().splitlines()
+        if current and (not lines or lines[0] != run.RESULT_HEADER):
+            sys.exit(f'Invalid proof results header: {file}')
+        for line in lines[1:]:
             name, *rest = line.split("\t")
             yield name, rest
+
+
+def accepted(item, rest):
+    # Recheck downloaded verdicts against this plan. An older runner could
+    # mark a mixed Verus failure 'ok' despite a solver limit in the log.
+    if item is None or len(rest) != 5:
+        return False
+    status, text = rest[:2]
+    if not status.startswith('ok '):
+        return False
+    _, tool, _, _, control = item
+    if tool == 'kani':
+        # Kani messages can contain the delimiter. Leave diagnostic matching
+        # to the runner, which has the individual CBMC checks.
+        if control:
+            return status == 'ok failed'
+        return status == 'ok proved' and not text
+    messages = text.split('; ') if text else []
+    return (not control or run.refuted(messages)) and run.expected(status[3:], messages, control)
 
 
 def main():
@@ -25,13 +51,19 @@ def main():
         case ["--total", want, *files]:
             want = Path(want).read_text().splitlines()
             try:
-                found = [row for file in files for row in rows(file)]
+                found = [row for file in files for row in rows(file, current=True)]
             except FileNotFoundError as error:
                 sys.exit(f"Missing proof results: {error.filename}. Check share uploads; the total is incomplete.")
-            names = [name for name, _ in found]
-            bad = [f"{name}: {rest[0]} {rest[1]}" for name, rest in found if not rest[0].startswith("ok ")]
-            bad += [f"{name}: {names.count(name)} results" for name in want if names.count(name) != 1]
-            bad += [f"{name}: not asked for" for name in names if name not in want]
+            names = Counter(name for name, _ in found)
+            plan = run.items_of(proofs.PROOFS)
+            bad = []
+            for name, rest in found:
+                if not accepted(plan.get(name), rest):
+                    detail = ' '.join(rest[:2]) if len(rest) == 5 else 'incomplete row'
+                    bad.append(f'{name}: rejected result: {detail}')
+            bad += [f'{name}: {count} requests' for name, count in Counter(want).items() if count != 1]
+            bad += [f'{name}: {names[name]} results' for name in want if names[name] != 1]
+            bad += [f'{name}: not asked for' for name in sorted(names.keys() - set(want))]
             controls = sum("-control" in name for name in want)
             print(f"{len(want)} items: {len(want) - controls} proofs, {controls} controls; {len(bad)} without the expected result")
         case ["--compare", a, b]:

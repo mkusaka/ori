@@ -14,7 +14,7 @@ that its end is reached.
 Each proof and each control is an item of its own. One successful Verus invocation can
 cover several IDs for the same unmodified root. --share takes a part of the items,
 --changed those that a change since a commit can affect: their row in the table,
-a current Verus input, or one of the files that costs.tsv has for them. --results keeps status, time,
+a current Verus input, a Kani harness dependency, or a file in costs.tsv. --results keeps status, time,
 memory and files of each item; count.py puts such files together and compares
 them.
 
@@ -34,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,6 +50,7 @@ VERUS = TOOLS / f"verus/verus-{'arm64' if MACHINE == 'aarch64' else 'x86'}-{'lin
 VERUS_TOOLCHAIN = f"1.100.1-{MACHINE}-{'unknown-linux-gnu' if LINUX else 'apple-darwin'}"
 # Time for an item that has none in costs.tsv.
 UNKNOWN = 60
+RESULT_HEADER = 'item\tresult\tmessages\tseconds\tGB\tfiles'
 
 
 def table(source):
@@ -98,9 +100,35 @@ def verus_files(tree, path):
     return files, complete
 
 
-def affected(items, commit):
-    """Use current Verus imports as well as earlier results. Without a Kani file list,
-    run the item unless the changes are known to be outside its build."""
+def kani_inputs(items, known):
+    """Collect evidence before filtering by ID, control or share.
+
+    CBMC check locations can miss called code. A mutation identifies a file
+    even when the check itself is reported in a different module. Keep all
+    targets for a shared function name: these are labels, not Rust paths.
+    """
+    targets = defaultdict(set)
+    files = defaultdict(set)
+    for name, (_, tool, harness, _, control) in items.items():
+        if tool != 'kani':
+            continue
+        files[harness].update(known.get(name, (0, []))[1])
+        if control:
+            function, path = control[:2]
+            files[harness].add(path)
+            targets[function].add(path)
+    for _, tool, harness, uses, control in items.values():
+        if tool == 'kani' and not control:
+            files[harness].add('crates/gitcore/src/lib.rs')
+            for function in uses:
+                files[harness].update(targets.get(function, ()))
+    return files
+
+
+def affected(items, commit, *, plan=None):
+    """Inspect only requested roots, but resolve Kani dependencies against the full plan."""
+    if plan is None:
+        plan = items
     changed = {name for name in git("diff", "--name-only", "-z", "--no-renames", commit).split("\0") if name}
     if changed & {"Cargo.lock", "Cargo.toml", "crates/gitcore/Cargo.toml", HERE + "tools.sh"}:
         return items
@@ -111,18 +139,21 @@ def affected(items, commit):
         except subprocess.CalledProcessError:
             pass  # It was not there.
     else:
-        before = items
+        before = plan
     # Kani builds gitcore, not the independent fori workspace or the Verus roots.
     # Table rows and mutation paths are checked separately below.
     may_affect_kani = any(
         not (path.startswith('crates/fori/') or path.startswith(HERE) and path.endswith('.rs'))
         for path in changed - {HERE + 'proofs.py', 'docs/verification.md'}
     )
+    inputs = kani_inputs(plan, known)
+    previous = inputs if before is plan else kani_inputs(before, known)
     result, imports = {}, {}
     for name, item in items.items():
         ident, tool, harness, _, control = item
-        files = set(known.get(name, (0, []))[1]) | set(known.get(f"{ident} {harness}", (0, []))[1])
+        positive = f'{ident} {harness}'
         if tool == "verus":
+            files = set(known.get(name, (0, []))[1]) | set(known.get(positive, (0, []))[1])
             if harness not in imports:
                 imports[harness] = verus_files(ROOT, harness)
             current, complete = imports[harness]
@@ -130,10 +161,14 @@ def affected(items, commit):
                 result[name] = item
                 continue
             files |= current
-        elif may_affect_kani and name not in known and f"{ident} {harness}" not in known:
-            result[name] = item
-            continue
-        files |= {control[1]} if control else set()
+            if control:
+                files.add(control[1])
+        else:
+            # Mutation targets supplement, never replace, recorded inputs.
+            files = inputs[harness]
+            if files != previous.get(harness) or (may_affect_kani and not known.get(positive, (0, []))[1]):
+                result[name] = item
+                continue
         # Exercise Verus input discovery and the smallest Kani proof when the runner changes.
         if before.get(name) != item or files & changed or HERE + "run.py" in changed and (tool == 'verus' or ident == 'E01'):
             result[name] = item
@@ -280,6 +315,59 @@ def kani(tree, target, harnesses, log, args):
     return results
 
 
+# A single Verus invocation can refute one obligation and exhaust the solver
+# on another. Only proof diagnostics from the pinned verifier count, even
+# when one of several messages matches the mutation's expected expression.
+PROOF_ERRORS = {
+    'assertion failed',
+    'postcondition not satisfied',
+    'precondition not satisfied',
+    'requires not satisfied',
+    'invariant not satisfied before loop',
+    'invariant not satisfied at end of loop body',
+    'loop invariant not satisfied',
+    'decreases not satisfied at end of loop',
+    'decreases not satisfied at continue',
+    'possible arithmetic underflow/overflow',
+    'possible bit shift underflow/overflow',
+    'precondition not met: index in bounds for this access',
+    'unable to prove post-condition of closure',
+    'Call to non-static function fails to satisfy `callee.requires(args)`',
+}
+
+
+def refuted(messages):
+    return bool(messages) and all(
+        message in PROOF_ERRORS or re.fullmatch(r'could not show invariant `\w+` on the `post` state', message)
+        for message in messages
+    )
+
+
+def verus_result(code, text, log):
+    missing = f'no result: see {log.name}'
+    # The summary counts failed queries, not diagnostics. A single query
+    # can report multiple legitimate failures, in either order.
+    summaries = re.findall(r'^verification results:: (\d+) verified, (\d+) errors$', text, re.M)
+    if len(summaries) != 1 or code not in (0, 1):
+        return missing, []
+    verified, errors = map(int, summaries[0])
+    messages = [msg for msg in re.findall(r'^error: (.*)', text, re.M)
+                if not re.fullmatch(r'aborting due to \d+ previous errors?(?:; \d+ warnings? emitted)?', msg)]
+    if re.search(r'^error\[|^thread .*panicked|^fatal runtime error:', text, re.M):
+        return missing, messages
+    if code == 0 and verified and not errors and not messages:
+        return 'proved', []
+    if code == 1 and errors and refuted(messages):
+        return 'failed', messages
+    return missing, messages
+
+
+def expected(status, messages, control):
+    if control:
+        return status == 'failed' and any(re.fullmatch(control[4], msg) for msg in messages)
+    return status == 'proved' and not messages
+
+
 def verus(tree, path, log, args, cache=None):
     argv = [str(VERUS), "--crate-type=lib", "--edition", "2024", "--num-threads", JOBS, str(tree / path)]
     start = time.monotonic()
@@ -295,15 +383,10 @@ def verus(tree, path, log, args, cache=None):
             return "proved", [], 0, 0, files
     code, text = finish(argv, {"RUSTUP_TOOLCHAIN": VERUS_TOOLCHAIN}, log, args.timeout)
     rest = time.monotonic() - start, 0, files
-    m = re.search(r"verification results:: (\d+) verified, (\d+) errors", text)
-    if m and code == 0 and int(m[1]) and not int(m[2]):
-        if inputs is not None and all((tree / name).read_bytes() == data for name, data in inputs.items()):
-            cache[path] = inputs, log.name, text
-        return "proved", [], *rest
-    # A partial log from a killed process is not a refutation, even with an expected diagnostic.
-    if m and code == 1 and int(m[2]):
-        return "failed", re.findall(r"^error: (?!aborting)(.*)", text, re.M), *rest
-    return f"no result: see {log.name}", [], *rest
+    status, messages = verus_result(code, text, log)
+    if status == 'proved' and inputs is not None and all((tree / name).read_bytes() == data for name, data in inputs.items()):
+        cache[path] = inputs, log.name, text
+    return status, messages, *rest
 
 
 def verus_control(path, control, log, args):
@@ -338,13 +421,14 @@ def broken_copy(tree, changes, files=None):
             copy.write_bytes(data)
 
 
-def rounds(controls):
-    """Puts controls for Kani together that do not touch the same functions, since
-    each copy has to be compiled."""
+def rounds(controls, inputs):
+    """Compile independent mutations together, never changing a peer's known inputs."""
     result = []
     for name, (_, _, harness, uses, control) in controls.items():
         for others in result:
-            if all(control[0] not in o[1] and o[2][0] not in uses and o[0] != harness for o in others.values()):
+            if all(other != harness and control[0] not in dependencies and mutation[0] not in uses
+                   and control[1] not in inputs[other] and mutation[1] not in inputs[harness]
+                   for other, dependencies, mutation in others.values()):
                 break
         else:
             others = {}
@@ -368,14 +452,15 @@ def main():
     parser.add_argument("ids", nargs="*", help="IDs, or names of harnesses")
     args = parser.parse_args()
 
-    items = items_of(table((ROOT / HERE / "proofs.py").read_text()))
-    wanted = {i: {name for name, item in items.items() if i == item[0] or i == item[2].rsplit("::", 1)[-1]} for i in args.ids}
+    plan = items_of(table((ROOT / HERE / "proofs.py").read_text()))
+    wanted = {i: {name for name, item in plan.items() if i == item[0] or i == item[2].rsplit("::", 1)[-1]} for i in args.ids}
     if unknown := [i for i, names in wanted.items() if not names]:
         sys.exit(f"no proof for {', '.join(unknown)}")
-    items = {name: item for name, item in items.items()
-             if (not args.ids or name in set().union(*wanted.values())) and not (args.no_controls and item[4])}
+    selected = set().union(*wanted.values())
+    items = {name: item for name, item in plan.items()
+             if (not args.ids or name in selected) and not (args.no_controls and item[4])}
     if args.changed:
-        items = affected(items, args.changed)
+        items = affected(items, args.changed, plan=plan)
     if args.shares:
         units = work_units(items)
         # Each share has to install the tools and to compile, so that small ones are not worth it.
@@ -402,14 +487,14 @@ def main():
     shutil.rmtree(copy, ignore_errors=True)
     bad = 0
     if args.results:
-        args.results.write_text("item\tresult\tmessages\tseconds\tGB\tfiles\n")
+        args.results.write_text(RESULT_HEADER + '\n')
 
     def report(name, result):
         nonlocal bad
         status, found, seconds, size, files = result
         control = items[name][4]
         found = list(dict.fromkeys(found))
-        ok = status == "failed" and any(re.fullmatch(control[4], m) for m in found) if control else status == "proved"
+        ok = expected(status, found, control)
         bad += not ok
         print(f"{'ok ' if ok else 'BAD'} {name:60} {': '.join([status, *filter(None, ['; '.join(found)])])}"
               f" ({seconds:.0f} s, {size:.1f} GB)", flush=True)
@@ -424,7 +509,7 @@ def main():
         for name, item in proofs.items():
             report(name, results[item[2]])
     controls = {name: item for name, item in items.items() if item[1] == "kani" and item[4]}
-    for i, some in enumerate(rounds(controls), 1):
+    for i, some in enumerate(rounds(controls, kani_inputs(plan, costs())), 1):
         broken_copy(copy, [control[1:4] for *_, control in some.values()])
         results = kani(copy, WORK / "verify/target-broken", [harness for harness, *_ in some.values()], LOGS / f"kani-controls{i}.log", args)
         for name, (harness, *_) in some.items():
