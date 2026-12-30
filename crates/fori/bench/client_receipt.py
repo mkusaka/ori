@@ -54,6 +54,7 @@ def verify(samples, run, commit, producer):
     require_client(receipt['client'], receipt['candidate_sha256'], producer)
     if receipt['samples_sha256'] != sha256(samples):
         raise ValueError('sample bytes differ from receipt')
+    return receipt['candidate_sha256']
 
 
 if __name__ == '__main__':

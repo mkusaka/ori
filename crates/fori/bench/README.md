@@ -52,6 +52,15 @@ Dispatch `fori-bench.yml` with `operations: hour`, or use a branch such as
 - Go: `status-clean`, `commit-a`, `switch-far`, `fetch-ssh-little`, `clone-ssh`
   cover the worktree, recording, sibling writes, loose receive and a full checkout.
 
+On standard `fori-ci/bench-hour-*` pushes, the `hour-linux` job publishes
+`hour-linux.md` as soon as the Linux matrix succeeds, without waiting for
+Mac runners. It checks the ten Linux receipts, operation and pair counts,
+then uses the same sorted inputs and `join.py` as the final summary. It
+lists the CPU model per replica and keeps every model in the calculations.
+This is a diagnostic subset, not a CPU-controlled comparison. The final
+`join` still reads both platforms' raw artifacts and does not depend on the
+preview. Manual runs and the wider `bench-hour-perf13-*` panel skip it.
+
 Two shards × five replicas × two systems = 20 sample jobs, 20 pairs per row.
 Allow five minutes to plan, up to 45 for the two parallel hosted builds,
 two 20-minute waves at five slots per system and 15 minutes to join,
