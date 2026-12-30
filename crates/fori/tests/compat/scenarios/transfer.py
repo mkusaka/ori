@@ -76,6 +76,67 @@ def listing_sort(r):
     yield step('-C', '..', 'ls-remote', '--sort=refname:lstrip=2', 'repo')
 
 
+def listing_metadata(r):
+    seed(r)
+    for name, size in [('ten', 10), ('two', 2), ('hundred', 100)]:
+        r.setup('tag', name, r.setup('hash-object', '-w', '--stdin', data=b'x'*size).strip())
+    r.setup('tag', 'tree', 'HEAD:')
+    r.setup('tag', '-am', 'annotated', 'annotated')
+    for keys in [('objecttype',), ('-objectsize',), ('objectsize:disk',), ('v:objectsize',),
+                 ('-refname', 'objecttype'), ('-objectsize', 'objecttype'), ('-deltabase', 'raw:size')]:
+        yield step('ls-remote', '--symref', *('--sort='+key for key in keys), '.')
+    r.setup('replace', 'two', 'hundred')
+    yield step('ls-remote', '--tags', '--sort=objectsize', '.')
+    r.env['GIT_NO_REPLACE_OBJECTS'] = '1'
+    yield step('ls-remote', '--tags', '--sort=objectsize', '.')
+
+
+def listing_storage(r):
+    seed(r)
+    for i in range(4):
+        data = b'common line\n'*100 + bytes([i])
+        r.setup('tag', 'blob'+str(i), r.setup('hash-object', '-w', '--stdin', data=data).strip())
+    r.setup('-c', 'pack.threads=1', 'repack', '-ad')
+    bases = r.setup('for-each-ref', '--format=%(deltabase)', 'refs/tags').splitlines()
+    assert len(set(bases)) > 1
+    r.setup('clone', '-q', '--shared', '.', '../shared')
+    for key in ('deltabase', '-v:deltabase', 'objectsize:disk', '-objectsize'):
+        yield step('-C', '../shared', 'ls-remote', '--sort=-refname', '--sort='+key, '--tags', '../repo')
+
+
+def listing_missing(r):
+    seed(r)
+    for name in ('a', 'b', 'c'):
+        r.setup('tag', name, r.setup('hash-object', '-w', '--stdin', data=name.encode()).strip())
+    for algo in (r.algo, 'sha256' if r.algo == 'sha1' else 'sha1'):
+        client = '../'+algo
+        r.setup('init', '-q', '--object-format='+algo, client)
+        cmd = ('-C', client, 'ls-remote', '--show-object-format', '--exit-code')
+        for patterns in [(), ('main',), ('absent',), ('a', 'b', 'c')]:
+            yield step(*cmd, '--sort=objecttype', '--sort=refname', '../repo', *patterns)
+        for key in ('objectsize', 'objectsize:disk', 'deltabase'):
+            yield step(*cmd, '--sort='+key, '../repo')
+        assert not r.setup('-C', client, 'cat-file', '--batch-all-objects', '--batch-check')
+    client = '../'+r.algo
+    r.setup('-C', client, 'remote', 'add', 'origin', '../repo')
+    r.setup('-C', client, 'config', 'remote.origin.promisor', 'true')
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    # The first pair is b,c. Both are local, but a is missing at the final merge.
+    for data in (b'b', b'c'):
+        r.setup('-C', client, 'hash-object', '-w', '--stdin', data=data)
+    before = r.setup('-C', client, 'cat-file', '--batch-all-objects', '--batch-check')
+    yield step('-C', client, 'ls-remote', '--tags', '--sort=raw:size', 'origin')
+    assert r.setup('-C', client, 'cat-file', '--batch-all-objects', '--batch-check') == before
+
+
+def listing_metadata_errors(r):
+    seed(r)
+    for key in ('objectsize:short', 'objecttype:strip=1', 'deltabase:short', 'raw:disk'):
+        yield step('ls-remote', '--show-object-format', '--sort='+key, '.')
+    yield step('ls-remote', '--sort=objectsize:bad', '--no-sort', '.')
+    yield step('ls-remote', '--sort=deltabase:bad', '--get-url', '.')
+
+
 def listing_short_names(r):
     seed(r)
     for name in ('a', 'g', 'v10', 'v2'):
@@ -1308,6 +1369,17 @@ def existing_tag_targets(r):
 def legacy_rename(r):
     r.write('.git/branches/legacy', b'../source#main\n')
     yield step('remote', 'rename', 'legacy', 'legacy')
+
+
+def legacy_listing_metadata(r):
+    seed(r)
+    for directory, data in [('remotes', b'URL: .\r\nURL: ../unused\r\nPull: HEAD\n'),
+                            ('branches', b'  .#main  \r\nignored\n')]:
+        path = r.write('.git/'+directory+'/peer', data)
+        yield step('ls-remote', '--get-url', 'peer')
+        yield step('ls-remote', '--sort=objectsize', 'peer')
+        assert path.read_bytes() == data
+        path.unlink()
 
 
 def legacy_migrate(r):
@@ -5709,6 +5781,11 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'ls-remote.prefixes': listing_prefixes,
          'ls-remote.reset': listing_reset,
          'ls-remote.sort': listing_sort,
+         'ls-remote.metadata': listing_metadata,
+         'ls-remote.storage': listing_storage,
+         'ls-remote.missing': listing_missing,
+         'ls-remote.metadata-errors': listing_metadata_errors,
+         'ls-remote.legacy-metadata': legacy_listing_metadata,
          'ls-remote.short-names': listing_short_names,
          'ls-remote.local-head': listing_local_head,
          'ls-remote.short-ids': listing_short_ids,
